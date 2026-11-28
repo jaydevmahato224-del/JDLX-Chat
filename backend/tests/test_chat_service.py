@@ -92,6 +92,13 @@ def test_chat_web_oauth_handoff_returns_code_not_url_tokens(
         }),
     )
 
+    monkeypatch.setenv("CHAT_GOOGLE_CLIENT_ID", "chat-client-id")
+    monkeypatch.setenv("CHAT_GOOGLE_CLIENT_SECRET", "chat-client-secret")
+    monkeypatch.setenv(
+        "CHAT_GOOGLE_REDIRECT_URI",
+        "https://jdlx-chat-backend.onrender.com/google/callback",
+    )
+
     with chat_app.app.test_client() as client:
         registered = client.post("/api/chat/auth/register", json={
             "full_name": "Web OAuth User",
@@ -102,8 +109,14 @@ def test_chat_web_oauth_handoff_returns_code_not_url_tokens(
         })
         assert registered.status_code == 201
 
+        start_res = client.get(
+            f"/login/google?flow=chat&frontend_url=https://jdlx-chat.vercel.app&ref=ref&state_challenge={challenge}"
+        )
+        assert start_res.status_code == 302
+        signed_state = parse_qs(urlparse(start_res.headers["Location"]).query)["state"][0]
+
         response = client.get("/google/callback", query_string={
-            "state": f"chat|https://jdlx-chat.vercel.app|ref|nonce|{challenge}",
+            "state": signed_state,
             "code": "google-auth-code",
         })
         assert response.status_code == 302

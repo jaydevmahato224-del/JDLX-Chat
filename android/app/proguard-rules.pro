@@ -1,21 +1,26 @@
-# Add project specific ProGuard rules here.
-# You can control the set of applied configuration files using the
-# proguardFiles setting in build.gradle.
+# Add project specific ProGuard / R8 rules here.
 #
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
+# Preserve annotations and generic/inner signatures needed by Capacitor plugin
+# reflection and Firebase Messaging payload deserialization.
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
+# Keep Manifest components & native call notification helper
+-keep public class in.jdlxmobile.chat.MainActivity { *; }
+-keep public class in.jdlxmobile.chat.IncomingCallActivity { *; }
+-keep public class in.jdlxmobile.chat.CallActionReceiver { *; }
+-keep public class in.jdlxmobile.chat.CallMessagingService { *; }
+-keepclassmembers class in.jdlxmobile.chat.CallNotificationHelper { *; }
+-keepclassmembers class in.jdlxmobile.chat.AppVisibility { *; }
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# Keep custom Capacitor plugins and reflection-invoked methods/callbacks
+-keep @com.getcapacitor.annotation.CapacitorPlugin public class in.jdlxmobile.chat.** { *; }
+-keepclassmembers class * extends com.getcapacitor.Plugin {
+    @com.getcapacitor.PluginMethod <methods>;
+    @com.getcapacitor.annotation.PermissionCallback <methods>;
+    @com.getcapacitor.annotation.ActivityCallback <methods>;
+}
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Keep Capacitor JS bridge methods invoked natively by WebView
+-keepclassmembers class com.getcapacitor.** {
+    @android.webkit.JavascriptInterface <methods>;
+}

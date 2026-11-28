@@ -218,7 +218,7 @@ def _get_turso_http_session():
     session = getattr(_TURSO_SESSION_LOCAL, "session", None)
     if session is None:
         session = requests.Session()
-        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+        adapter = HTTPAdapter(pool_connections=2, pool_maxsize=4)
         session.mount("https://", adapter)
         session.mount("http://", adapter)
         _TURSO_SESSION_LOCAL.session = session
@@ -849,8 +849,8 @@ _POOL_MAX_IDLE_SECONDS = float(os.environ.get("DB_POOL_MAX_IDLE_SECONDS", "25"))
 # the pool empty has to build a whole connection (DNS + TLS + Hrana) with no
 # timeout of its own, which is how a send could spend 43 of 44 seconds before
 # touching the row.
-_POOL_WARM_MIN = int(os.environ.get("DB_POOL_WARM_MIN", "2"))
-_POOL_WARM_INTERVAL = float(os.environ.get("DB_POOL_WARM_INTERVAL", "10"))
+_POOL_WARM_MIN = int(os.environ.get("DB_POOL_WARM_MIN", "0"))
+_POOL_WARM_INTERVAL = float(os.environ.get("DB_POOL_WARM_INTERVAL", "30"))
 _WARMER_STARTED = False
 _WARMER_LOCK = threading.Lock()
 
@@ -1312,6 +1312,7 @@ def chat_schema_is_current():
         "chat_push_tokens",
         "chat_vapid_keys",
         "chat_rate_limits",
+        "chat_refresh_tokens",
         "system_settings",
         "oauth_handoff_codes",
     )
@@ -1334,6 +1335,15 @@ def chat_schema_is_current():
             "gender", "bio", "profile_image", "last_seen_at",
         },
     }
+    required_indexes = (
+        "idx_chat_msg_unread_partial",
+        "idx_chat_msg_media_partial",
+        "idx_chat_msg_hides_user",
+        "idx_chat_calls_callee_state",
+        "idx_chat_calls_caller_state",
+        "idx_chat_notif_user_read",
+        "idx_chat_notif_user_created",
+    )
     conn = _open_connection()
     try:
         cur = conn.cursor()
@@ -1350,6 +1360,14 @@ def chat_schema_is_current():
             existing_cols = {row[1] for row in cur.fetchall()}
             if not cols.issubset(existing_cols):
                 return False
+        idx_placeholders = ",".join("?" for _ in required_indexes)
+        cur.execute(
+            f"SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ({idx_placeholders})",
+            required_indexes,
+        )
+        found_indexes = {row[0] for row in cur.fetchall()}
+        if not set(required_indexes).issubset(found_indexes):
+            return False
         cur.execute(
             "SELECT COUNT(*) FROM system_settings WHERE key IN ('official_chat_logo', 'official_chat_name')"
         )
@@ -2771,6 +2789,8 @@ def init_db():
         'ON official_chat_messages(room_id, user_id, client_message_id)'
     )
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_msg_unread ON official_chat_messages(room_id, user_id, is_read)')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_msg_unread_partial ON official_chat_messages(room_id, id) WHERE is_read = 0')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_msg_media_partial ON official_chat_messages(id) WHERE media_url IS NOT NULL')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_rooms_user ON official_chat_rooms(user_id, user_two_id)')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_rooms_group ON official_chat_rooms(room_type, status)')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_rooms_user2 ON official_chat_rooms(user_two_id, user_id)')
@@ -2781,6 +2801,7 @@ def init_db():
         user_id INTEGER NOT NULL,
         PRIMARY KEY(message_id, user_id)
     )''')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_msg_hides_user ON chat_message_hides(user_id, message_id)')
     cursor.execute('''CREATE TABLE IF NOT EXISTS chat_message_reactions (
         message_id INTEGER NOT NULL,
         user_id INTEGER NOT NULL,
@@ -2835,6 +2856,8 @@ def init_db():
         FOREIGN KEY(room_id) REFERENCES official_chat_rooms(id)
     )''')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_calls_room_state ON official_chat_calls(room_id, state)')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_calls_callee_state ON official_chat_calls(callee_id, state, id DESC)')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_calls_caller_state ON official_chat_calls(caller_id, state, id DESC)')
     ensure_columns('official_chat_calls', [
         ('candidates', 'TEXT'),
         # ICE/SDP signalling columns referenced by the call endpoints; older
@@ -2903,6 +2926,8 @@ def init_db():
     ensure_columns('official_chat_notifications', [
         ('is_read', 'INTEGER DEFAULT 0'),
     ])
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_notif_user_read ON official_chat_notifications(user_id, is_read, id)')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_notif_user_created ON official_chat_notifications(user_id, created_at DESC)')
 
     # Isolated Official Chat Security Audit & Handshake Tables
     cursor.execute('''CREATE TABLE IF NOT EXISTS official_chat_security_events (
@@ -3038,6 +3063,21 @@ def init_db():
         count INTEGER NOT NULL DEFAULT 0
     )''')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_rate_limits_window ON chat_rate_limits(window_start)')
+
+    # Refresh token rotation store: tracks single-use JTIs per session family
+    # with a short concurrent-tab grace window so stolen tokens cannot replay.
+    cursor.execute('''CREATE TABLE IF NOT EXISTS chat_refresh_tokens (
+        jti TEXT PRIMARY KEY,
+        family_id TEXT NOT NULL,
+        user_id INTEGER NOT NULL,
+        rotated_at INTEGER,
+        replaced_by_jti TEXT,
+        revoked INTEGER DEFAULT 0,
+        expires_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+    )''')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_refresh_user ON chat_refresh_tokens(user_id, revoked)')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_refresh_family ON chat_refresh_tokens(family_id)')
 
     cursor.execute('''CREATE TABLE IF NOT EXISTS complaints (
         id INTEGER PRIMARY KEY AUTOINCREMENT,

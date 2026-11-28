@@ -6,6 +6,7 @@ shared chat identity, DB and JWT secret.  It intentionally lives outside
 ``app.py`` so the separate service never needs to import the storefront app.
 """
 
+import hashlib
 import hmac
 import json
 import logging
@@ -36,6 +37,54 @@ chat_oauth_bp = Blueprint("chat_oauth", __name__)
 _GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 _GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 _GOOGLE_USERINFO_URL = "https://www.googleapis.com/oauth2/v3/userinfo"
+_OAUTH_STATE_TTL_S = 900
+
+
+def _sign_oauth_nonce(raw_nonce, issued_at, frontend_url, ref, challenge):
+    msg = f"chat-oauth|{frontend_url}|{ref}|{challenge}|{raw_nonce}|{issued_at}".encode("utf-8")
+    return hmac.new(get_jwt_secret().encode("utf-8"), msg, hashlib.sha256).hexdigest()[:24]
+
+
+def _build_oauth_nonce(frontend_url, ref, challenge):
+    raw_nonce = secrets.token_urlsafe(12).replace(".", "")
+    issued_at = int(time.time())
+    sig = _sign_oauth_nonce(raw_nonce, issued_at, frontend_url, ref, challenge)
+    return f"{raw_nonce}.{issued_at}.{sig}"
+
+
+def _verify_signed_oauth_nonce(nonce_token, frontend_url, ref, challenge):
+    parts = str(nonce_token or "").split(".")
+    if len(parts) != 3:
+        return False
+    raw_nonce, issued_raw, sig = parts
+    if not raw_nonce or not sig:
+        return False
+    try:
+        issued_at = int(issued_raw)
+    except (TypeError, ValueError):
+        return False
+    now = int(time.time())
+    if issued_at > now + 60 or (now - issued_at) > _OAUTH_STATE_TTL_S:
+        return False
+    expected = _sign_oauth_nonce(raw_nonce, issued_at, frontend_url, ref, challenge)
+    return hmac.compare_digest(expected, sig)
+
+
+def _is_chat_account_locked(email):
+    if not email:
+        return False
+    try:
+        conn = get_db()
+        try:
+            row = conn.execute(
+                "SELECT is_active FROM chat_users WHERE LOWER(email) = ? LIMIT 1",
+                (email.strip().lower(),),
+            ).fetchone()
+            return bool(row is not None and not row["is_active"])
+        finally:
+            conn.close()
+    except Exception:
+        return False
 
 
 def _env(name):
@@ -54,7 +103,13 @@ def _redirect_uri():
     configured = _env("CHAT_GOOGLE_REDIRECT_URI") or _env("GOOGLE_REDIRECT_URI")
     if configured:
         return configured
-    return request.url_root.rstrip("/") + "/google/callback"
+    fallback = request.url_root.rstrip("/") + "/google/callback"
+    if (
+        os.environ.get("RENDER", "").lower() == "true"
+        or os.environ.get("FORCE_HTTPS", "").lower() == "true"
+    ) and fallback.startswith("http://"):
+        fallback = "https://" + fallback[len("http://"):]
+    return fallback
 
 
 def _canonical_frontend():
@@ -136,6 +191,8 @@ def _chat_handoff(frontend_url, native, challenge, google_sub, email, name, pict
             )
 
         user = dict(user)
+        if not user.get("is_active", 1):
+            return _error_redirect(frontend_url, native, "account_locked")
         if google_sub and not user.get("google_sub"):
             cursor.execute(
                 "UPDATE chat_users SET google_sub = ? WHERE id = ?",
@@ -152,7 +209,11 @@ def _chat_handoff(frontend_url, native, challenge, google_sub, email, name, pict
         user = dict(cursor.fetchone())
 
         token, refresh_token = issue_chat_token(
-            user["id"], user["email"], user.get("name"), user.get("username")
+            user["id"],
+            user["email"],
+            user.get("name"),
+            user.get("username"),
+            cursor=cursor,
         )
         room = get_or_create_chat_room(
             conn, user["id"], user.get("name") or "Valued Customer", user.get("username")
@@ -240,8 +301,8 @@ def chat_google_start():
     )
     challenge = normalize_challenge(request.args.get("state_challenge"))
     native = _is_native(frontend_url, challenge)
-    ref = (request.args.get("ref") or "").strip()[:24]
-    nonce = secrets.token_urlsafe(18)
+    ref = (request.args.get("ref") or "").strip()[:24].replace("|", "")
+    nonce = _build_oauth_nonce(frontend_url, ref, challenge)
     session["chat_oauth_csrf_nonce"] = nonce
 
     state = f"chat|{frontend_url}|{ref}|{nonce}"
@@ -270,14 +331,19 @@ def chat_google_callback():
     state = request.args.get("state") or ""
     parts = state.split("|")
     frontend_url = _safe_frontend(parts[1] if len(parts) > 1 else "")
+    ref = parts[2] if len(parts) > 2 else ""
     challenge = normalize_challenge(parts[4] if len(parts) > 4 else "")
     native = _is_native(frontend_url, challenge)
     received_nonce = parts[3] if len(parts) > 3 else ""
 
     stored_nonce = session.pop("chat_oauth_csrf_nonce", None)
-    if stored_nonce and received_nonce and not hmac.compare_digest(
+    if not received_nonce:
+        return _error_redirect(frontend_url, native, "csrf_validation_failed")
+    if stored_nonce and not hmac.compare_digest(
         str(stored_nonce), str(received_nonce)
     ):
+        return _error_redirect(frontend_url, native, "csrf_validation_failed")
+    if not _verify_signed_oauth_nonce(received_nonce, frontend_url, ref, challenge):
         return _error_redirect(frontend_url, native, "csrf_validation_failed")
 
     error = (request.args.get("error") or "").strip()
@@ -325,13 +391,8 @@ def chat_google_callback():
     if not google_sub or not email:
         return _error_redirect(frontend_url, native, "google_email_missing")
 
-    try:
-        from security.login_guard import is_account_locked
-
-        if is_account_locked(email):
-            return _error_redirect(frontend_url, native, "account_locked")
-    except Exception:
-        pass
+    if _is_chat_account_locked(email):
+        return _error_redirect(frontend_url, native, "account_locked")
 
     name = str(userinfo.get("name") or email.split("@")[0]).strip()[:120]
     picture = str(userinfo.get("picture") or "").strip()

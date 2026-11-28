@@ -87,6 +87,7 @@ import { apiFetch, refreshChatAccessToken } from '../utils/apiFetch'
 import { compressImageForChat, compressAvatarImage } from '../utils/imageCompression'
 import { resolveMediaUrl, API_BASE_URL, isCapacitorNative } from '../config'
 import { sameId } from '../utils/ids'
+import { fingerprintPublicKey } from '../utils/chatCrypto'
 import { triggerHaptic } from '../utils/haptics'
 import { copyTextToClipboard } from '../utils/clipboard'
 import {
@@ -1119,7 +1120,7 @@ function getChatAttachmentKind(m) {
 function sanitizeSafeUrl(url, fallback = '#') {
   if (!url || typeof url !== 'string') return fallback
   const trimmed = url.trim()
-  if (/^(https?:\/\/|blob:|\/)/i.test(trimmed)) {
+  if (/^(https?:\/\/|blob:|\/(?!\/))/i.test(trimmed)) {
     return trimmed
   }
   return fallback
@@ -1614,6 +1615,7 @@ export default function ChatConversation() {
   const [showSafetyVerificationModal, setShowSafetyVerificationModal] = useState(false)
   const [qrCodeDataUrl, setQrCodeDataUrl] = useState('')
   const [safetyNumberBlocks, setSafetyNumberBlocks] = useState([])
+  const [activePeerKeyHash, setActivePeerKeyHash] = useState('')
   const [verifiedContacts, setVerifiedContacts] = useState(() => {
     try {
       const saved = localStorage.getItem('jdlx_chat_verified_contacts')
@@ -1623,25 +1625,61 @@ export default function ChatConversation() {
     }
   })
 
+  useEffect(() => {
+    let cancelled = false
+    const rawKey = activeConversation?.contact_public_key || ''
+    if (!rawKey) {
+      setActivePeerKeyHash('')
+      return undefined
+    }
+    fingerprintPublicKey(rawKey).then((hash) => {
+      if (!cancelled) setActivePeerKeyHash(hash || '')
+    })
+    return () => { cancelled = true }
+  }, [activeConversation?.contact_public_key])
+
+  const getVerificationState = useCallback((contactId) => {
+    if (!contactId) return 'unverified'
+    const entry = verifiedContacts[contactId]
+    if (!entry) return 'unverified'
+    if (typeof entry === 'object' && entry.keyFingerprint && activePeerKeyHash) {
+      return entry.keyFingerprint === activePeerKeyHash ? 'verified' : 'changed'
+    }
+    return 'verified'
+  }, [verifiedContacts, activePeerKeyHash])
+
+  const activeVerificationState = getVerificationState(activeConversation?.id)
+
   const toggleContactVerification = useCallback((contactId) => {
     if (!contactId) return
     triggerHaptic('medium')
     setVerifiedContacts((prev) => {
-      const isVerified = Boolean(prev[contactId])
+      const existing = prev[contactId]
+      const keyChanged = Boolean(
+        existing &&
+        typeof existing === 'object' &&
+        existing.keyFingerprint &&
+        activePeerKeyHash &&
+        existing.keyFingerprint !== activePeerKeyHash
+      )
+      const isVerified = Boolean(existing) && !keyChanged
       const next = { ...prev }
       if (isVerified) {
         delete next[contactId]
         toast('Verification unpinned', { icon: 'ℹ️' })
       } else {
-        next[contactId] = new Date().toISOString()
-        toast.success('Security code verified & saved! 🛡️')
+        next[contactId] = {
+          verifiedAt: new Date().toISOString(),
+          keyFingerprint: activePeerKeyHash || null,
+        }
+        toast.success('Security code verified & pinned! 🛡️')
       }
       try {
         localStorage.setItem('jdlx_chat_verified_contacts', JSON.stringify(next))
       } catch {}
       return next
     })
-  }, [])
+  }, [activePeerKeyHash])
 
   // Generate scannable QR Code & 60-digit deterministic safety numbers (Signal/WhatsApp Standard)
   useEffect(() => {
@@ -13085,7 +13123,9 @@ export default function ChatConversation() {
                         >
                           {getContactDisplayName(activeConversation)}
                         </h3>
-                        {verifiedContacts[activeConversation.id] ? (
+                        {activeVerificationState === 'changed' ? (
+                          <AlertTriangle className="w-5 h-5 text-rose-500 shrink-0" title="Security Key Changed — Re-verify" />
+                        ) : activeVerificationState === 'verified' ? (
                           <ShieldCheck className="w-5 h-5 text-emerald-500 shrink-0" title="Security Code Verified" />
                         ) : (
                           <ShieldCheck className={`w-5 h-5 shrink-0 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} title="Verified JDLX Contact" />
@@ -14115,16 +14155,28 @@ export default function ChatConversation() {
                     <span>End-to-End Encrypted (ECDH v2)</span>
                   </div>
                   <span className={`text-[9px] font-black uppercase px-2 py-0.5 rounded-full border ${
-                    verifiedContacts[activeConversation.id]
-                      ? 'bg-emerald-500 text-white border-emerald-600 shadow-xs'
-                      : 'bg-emerald-500/20 text-emerald-500 border-emerald-500/30'
+                    activeVerificationState === 'changed'
+                      ? 'bg-rose-500 text-white border-rose-600 shadow-xs'
+                      : activeVerificationState === 'verified'
+                        ? 'bg-emerald-500 text-white border-emerald-600 shadow-xs'
+                        : 'bg-emerald-500/20 text-emerald-500 border-emerald-500/30'
                   }`}>
-                    {verifiedContacts[activeConversation.id] ? 'Verified ✓' : 'ECDH Active'}
+                    {activeVerificationState === 'changed'
+                      ? 'Key Changed!'
+                      : activeVerificationState === 'verified'
+                        ? 'Verified ✓'
+                        : 'ECDH Active'}
                   </span>
                 </div>
-                <p className="text-[11px] leading-relaxed opacity-85">
-                  Messages in this conversation are cryptographically secured with client-side ECDH keys. Nobody outside this chat, not even JDLX servers, can read your text messages.
-                </p>
+                {activeVerificationState === 'changed' ? (
+                  <p className="text-[11px] leading-relaxed font-semibold text-rose-500">
+                    Warning: this contact&apos;s security key changed since you verified them (new device or reinstall). Compare their safety number before sharing sensitive information.
+                  </p>
+                ) : (
+                  <p className="text-[11px] leading-relaxed opacity-85">
+                    Messages in this conversation are cryptographically secured with client-side ECDH keys. Nobody outside this chat, not even JDLX servers, can read your text messages.
+                  </p>
+                )}
 
                 {/* Safety Number Fingerprint (Signal/WhatsApp standard - Clickable) */}
                 <div 
@@ -14158,17 +14210,23 @@ export default function ChatConversation() {
                     setShowSafetyVerificationModal(true)
                   }}
                   className={`w-full py-2 px-3 rounded-xl border text-xs font-bold flex items-center justify-between transition-all active:scale-95 cursor-pointer shadow-xs ${
-                    verifiedContacts[activeConversation.id]
-                      ? 'bg-emerald-500 hover:bg-emerald-600 text-white border-emerald-600 shadow-emerald-500/20'
-                      : isLight
-                        ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-700 shadow-emerald-600/15'
-                        : 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border-emerald-500/40'
+                    activeVerificationState === 'changed'
+                      ? 'bg-rose-600 hover:bg-rose-700 text-white border-rose-700 shadow-rose-500/20'
+                      : activeVerificationState === 'verified'
+                        ? 'bg-emerald-500 hover:bg-emerald-600 text-white border-emerald-600 shadow-emerald-500/20'
+                        : isLight
+                          ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-700 shadow-emerald-600/15'
+                          : 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border-emerald-500/40'
                   }`}
                 >
                   <div className="flex items-center gap-2">
                     <QrCode className="w-4 h-4" />
                     <span>
-                      {verifiedContacts[activeConversation.id] ? 'Security Code Verified (View QR)' : 'Verify Security Code & QR'}
+                      {activeVerificationState === 'changed'
+                        ? 'Key Changed — Re-verify Now'
+                        : activeVerificationState === 'verified'
+                          ? 'Security Code Verified (View QR)'
+                          : 'Verify Security Code & QR'}
                     </span>
                   </div>
                   <ChevronRight className="w-3.5 h-3.5 opacity-70" />
@@ -14342,7 +14400,13 @@ export default function ChatConversation() {
               <div className="space-y-1">
                 <h3 className="text-base sm:text-lg font-black tracking-tight flex items-center justify-center gap-1.5">
                   <span>{getContactDisplayName(activeConversation)}</span>
-                  <ShieldCheck className={`w-4.5 h-4.5 ${verifiedContacts[activeConversation.id] ? 'text-emerald-500' : 'text-zinc-400'}`} />
+                  <ShieldCheck className={`w-4.5 h-4.5 ${
+                    activeVerificationState === 'changed'
+                      ? 'text-rose-500'
+                      : activeVerificationState === 'verified'
+                        ? 'text-emerald-500'
+                        : 'text-zinc-400'
+                  }`} />
                 </h3>
                 <p className="text-xs text-zinc-400 max-w-xs mx-auto leading-relaxed">
                   {activeConversation.contact_username
@@ -14425,22 +14489,33 @@ export default function ChatConversation() {
 
               {/* Verification Status & Toggle Action */}
               <div className="pt-1 pb-2 space-y-2.5">
+                {activeVerificationState === 'changed' && (
+                  <div className={`p-3 rounded-xl border text-xs font-semibold text-left ${
+                    isLight ? 'bg-rose-50 border-rose-200 text-rose-700' : 'bg-rose-950/30 border-rose-500/30 text-rose-300'
+                  }`}>
+                    This contact&apos;s encryption key changed after your previous verification. Compare the 60-digit code above before pinning the new key.
+                  </div>
+                )}
                 <button
                   type="button"
                   onClick={() => toggleContactVerification(activeConversation.id)}
                   className={`w-full py-3 px-4 rounded-2xl font-black text-xs sm:text-sm flex items-center justify-center gap-2 transition-all active:scale-95 cursor-pointer shadow-md ${
-                    verifiedContacts[activeConversation.id]
-                      ? 'bg-emerald-500 hover:bg-emerald-600 text-white shadow-emerald-500/25'
-                      : isLight
-                        ? 'bg-slate-900 hover:bg-slate-800 text-white'
-                        : 'bg-[#facc15] hover:bg-[#eab308] text-black shadow-yellow-500/20'
+                    activeVerificationState === 'changed'
+                      ? 'bg-rose-600 hover:bg-rose-700 text-white shadow-rose-500/25'
+                      : activeVerificationState === 'verified'
+                        ? 'bg-emerald-500 hover:bg-emerald-600 text-white shadow-emerald-500/25'
+                        : isLight
+                          ? 'bg-slate-900 hover:bg-slate-800 text-white'
+                          : 'bg-[#facc15] hover:bg-[#eab308] text-black shadow-yellow-500/20'
                   }`}
                 >
                   <ShieldCheck className="w-4.5 h-4.5" />
                   <span>
-                    {verifiedContacts[activeConversation.id]
-                      ? 'Verified Contact ✓ (Tap to unmark)'
-                      : 'Mark as Verified'}
+                    {activeVerificationState === 'changed'
+                      ? 'Re-verify & Pin New Security Code'
+                      : activeVerificationState === 'verified'
+                        ? 'Verified Contact ✓ (Tap to unmark)'
+                        : 'Mark as Verified'}
                   </span>
                 </button>
 

@@ -6,8 +6,11 @@ The storefront/admin/warehouse app keeps its own entrypoint and can keep its
 chat fallback enabled until the new URL is verified.
 """
 
+import gzip
+import hashlib
 import logging
 import os
+import tempfile
 import threading
 
 from dotenv import load_dotenv
@@ -198,6 +201,48 @@ def service_root():
     )
 
 
+def _build_media_disk_response(upload_folder, rel_path, cache_control, mimetype=None):
+    kwargs = {"mimetype": mimetype} if mimetype else {}
+    response = send_from_directory(upload_folder, rel_path, **kwargs)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+    if cache_control:
+        response.headers["Cache-Control"] = cache_control
+    return response
+
+
+def _cache_and_serve_media(upload_folder, rel_path, file_path, data, mime_type, cache_control):
+    """Persist rehydrated media atomically to disk and serve with matching ETag."""
+    try:
+        target_dir = os.path.dirname(file_path) or upload_folder
+        os.makedirs(target_dir, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".cache_", dir=target_dir)
+        try:
+            with os.fdopen(fd, "wb") as cache_file:
+                cache_file.write(data)
+            os.replace(tmp_path, file_path)
+        except Exception:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            raise
+    except Exception as exc:
+        logger.warning("Could not cache media to disk: %s", exc)
+    else:
+        if os.path.isfile(file_path):
+            return _build_media_disk_response(
+                upload_folder, rel_path, cache_control, mimetype=mime_type
+            )
+
+    response = Response(data, mimetype=mime_type)
+    response.set_etag(hashlib.sha1(data).hexdigest()[:16])
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+    if cache_control:
+        response.headers["Cache-Control"] = cache_control
+    response.make_conditional(request)
+    return response
+
+
 @app.route("/api/media-proxy/<path:media_ref>")
 def media_proxy(media_ref):
     """Serve an image from uploaded_media when the source host is blocked."""
@@ -223,6 +268,12 @@ def media_proxy(media_ref):
         abort(403)
 
     base_name = os.path.basename(candidate)
+    upload_folder = app.config["UPLOAD_FOLDER"]
+    file_path = os.path.join(upload_folder, base_name)
+    cache_control = "public, max-age=86400"
+    if os.path.isfile(file_path):
+        return _build_media_disk_response(upload_folder, base_name, cache_control)
+
     conn = get_db()
     try:
         row = conn.execute(
@@ -242,10 +293,9 @@ def media_proxy(media_ref):
         if saved_mime in _IMAGE_MIME_TYPES.values()
         else _IMAGE_MIME_TYPES[ext]
     )
-    response = Response(data, mimetype=mime_type)
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["Cache-Control"] = "public, max-age=86400"
-    return response
+    return _cache_and_serve_media(
+        upload_folder, base_name, file_path, data, mime_type, cache_control
+    )
 
 
 @app.route("/static/uploads/<path:filename>")
@@ -267,21 +317,26 @@ def serve_upload(filename):
         if not verify_media_signature(os.path.basename(filename), provided_sig):
             abort(403)
 
-    file_path = os.path.join(app.config["UPLOAD_FOLDER"], filename)
+    upload_folder = app.config["UPLOAD_FOLDER"]
+    file_path = os.path.join(upload_folder, filename)
+    disk_cache_control = "public, max-age=31536000, immutable" if signed else None
     if os.path.isfile(file_path):
-        response = send_from_directory(app.config["UPLOAD_FOLDER"], filename)
-        if signed:
-            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
-        return response
+        return _build_media_disk_response(upload_folder, filename, disk_cache_control)
 
     conn = get_db()
     try:
         base_name = os.path.basename(filename)
         row = conn.execute(
             "SELECT mime_type, data FROM uploaded_media "
-            "WHERE filename = ? OR filename = ? OR filename LIKE ? LIMIT 1",
-            (filename, base_name, f"%{base_name}"),
+            "WHERE filename IN (?, ?) LIMIT 1",
+            (filename, base_name),
         ).fetchone()
+        if not row and base_name:
+            row = conn.execute(
+                "SELECT mime_type, data FROM uploaded_media "
+                "WHERE filename LIKE ? LIMIT 1",
+                (f"%{base_name}",),
+            ).fetchone()
     finally:
         conn.close()
     if not row:
@@ -296,19 +351,12 @@ def serve_upload(filename):
         if saved_mime in set(_MEDIA_MIME_TYPES.values())
         else _MEDIA_MIME_TYPES.get(ext, "application/octet-stream")
     )
-    try:
-        os.makedirs(os.path.dirname(file_path), exist_ok=True)
-        with open(file_path, "wb") as cache_file:
-            cache_file.write(data)
-    except Exception as exc:
-        logger.warning("Could not cache chat media to disk: %s", exc)
-
-    response = Response(data, mimetype=mime_type)
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["Cache-Control"] = (
+    fallback_cache_control = (
         "public, max-age=31536000, immutable" if signed else "public, max-age=86400"
     )
-    return response
+    return _cache_and_serve_media(
+        upload_folder, filename, file_path, data, mime_type, fallback_cache_control
+    )
 
 
 @app.teardown_appcontext
@@ -333,11 +381,75 @@ def close_request_db(exception=None):
             pass
 
 
+_GZIP_MIN_BYTES = 512
+_GZIP_MIMETYPES = frozenset({
+    "application/json",
+    "text/plain",
+    "text/html",
+    "application/javascript",
+    "image/svg+xml",
+})
+
+
 @app.after_request
 def security_headers(response):
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault(
+        "Permissions-Policy",
+        "camera=(self), microphone=(self), geolocation=()",
+    )
+    if (
+        request.is_secure
+        or os.environ.get("RENDER", "").lower() == "true"
+        or os.environ.get("FORCE_HTTPS", "").lower() == "true"
+    ):
+        response.headers.setdefault(
+            "Strict-Transport-Security",
+            "max-age=31536000; includeSubDomains",
+        )
+    if (
+        request.path.startswith("/api/")
+        and not request.path.startswith("/api/media-proxy/")
+        and request.path != "/api/chat/download/apk"
+        and "Cache-Control" not in response.headers
+    ):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers.setdefault("Pragma", "no-cache")
+    return response
+
+
+@app.after_request
+def compress_response(response):
+    if (
+        request.method == "HEAD"
+        or response.status_code != 200
+        or response.direct_passthrough
+        or "Content-Encoding" in response.headers
+        or "Content-Range" in response.headers
+    ):
+        return response
+    accept_encoding = (request.headers.get("Accept-Encoding") or "").lower()
+    if "gzip" not in accept_encoding:
+        return response
+    mimetype = (response.mimetype or "").lower()
+    if mimetype not in _GZIP_MIMETYPES:
+        return response
+    raw = response.get_data()
+    if not raw or len(raw) < _GZIP_MIN_BYTES:
+        return response
+    compressed = gzip.compress(raw, compresslevel=5)
+    if len(compressed) >= len(raw):
+        return response
+    response.set_data(compressed)
+    response.headers["Content-Encoding"] = "gzip"
+    response.headers["Content-Length"] = str(len(compressed))
+    vary = response.headers.get("Vary")
+    if not vary:
+        response.headers["Vary"] = "Accept-Encoding"
+    elif "accept-encoding" not in vary.lower():
+        response.headers["Vary"] = f"{vary}, Accept-Encoding"
     return response
 
 

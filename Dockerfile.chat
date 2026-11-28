@@ -16,8 +16,8 @@ EXPOSE 10000
 
 # migrations_boot is idempotent and uses the same Turso/SQLite schema as the
 # main backend.  Do not run two different migration mechanisms here.
-# threads 32 (was 8): every open chat holds a thread in a 3-4s long-poll, so
-# 2x8=16 slots served only ~8 concurrent users and new sends queued until the
-# client's 35s abort. 2x32=64 slots keeps sends off the queue; override with
-# GUNICORN_THREADS on the host if needed.
-CMD ["sh", "-c", "python migrations_boot.py && exec gunicorn --bind 0.0.0.0:${PORT} --worker-class gthread --workers ${WEB_CONCURRENCY:-2} --threads ${GUNICORN_THREADS:-32} --timeout 120 --access-logfile - --access-logformat '%(h)s %(r)s %(s)s %(b)s %(L)s' --error-logfile - chat_app:app"]
+# TursoHttpConnection releases the GIL on network I/O, so 1 worker x 64 threads
+# preserves all 64 concurrent slots while roughly halving container RAM and
+# sharing in-process long-poll wakeups and auth cache; override with
+# WEB_CONCURRENCY / GUNICORN_THREADS on the host if needed.
+CMD ["sh", "-c", "python migrations_boot.py && exec gunicorn --bind 0.0.0.0:${PORT} --worker-class gthread --workers ${WEB_CONCURRENCY:-1} --threads ${GUNICORN_THREADS:-64} --worker-tmp-dir /dev/shm --timeout 120 --access-logfile - --access-logformat '%(h)s %(r)s %(s)s %(b)s %(L)s' --error-logfile - chat_app:app"]

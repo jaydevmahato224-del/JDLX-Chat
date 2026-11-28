@@ -5,6 +5,7 @@ import { useShallow } from 'zustand/react/shallow'
 import { useChatStore } from '../store/useChatStore'
 import { useDialogA11y } from '../hooks/useDialogA11y'
 import { backdropMotionClass, modalMotionClass, useAnimatedPresence } from '../hooks/useAnimatedPresence'
+import { validateRecoveryPinStrength } from '../utils/chatCrypto'
 
 const SETUP_SNOOZE_MS = 7 * 24 * 60 * 60 * 1000
 
@@ -33,6 +34,7 @@ export default function RecoveryPinModal() {
   const uid = chatUser?.id
   const isLight = resolvedChatTheme === 'light'
   const [mode, setMode] = useState(null)
+  const [currentPin, setCurrentPin] = useState('')
   const [pin, setPin] = useState('')
   const [confirmPin, setConfirmPin] = useState('')
   const [busy, setBusy] = useState(false)
@@ -117,6 +119,7 @@ export default function RecoveryPinModal() {
   const displayMode = mode || presence.data || 'setup'
 
   const resetInputs = () => {
+    setCurrentPin('')
     setPin('')
     setConfirmPin('')
     setError('')
@@ -136,12 +139,22 @@ export default function RecoveryPinModal() {
     setMode(null)
   }
 
+  const requiresCurrentPin = Boolean(
+    displayMode === 'setup' && identityKeypair?.privateKey && identityKeypair.privateKey.extractable === false
+  )
+
   const handleSetup = async (event) => {
     event.preventDefault()
     setError('')
+    const cleanCurrent = currentPin.trim()
+    if (requiresCurrentPin && !cleanCurrent) {
+      setError('Enter your current Recovery PIN to update it.')
+      return
+    }
     const cleanPin = pin.trim()
-    if (cleanPin.length < 6) {
-      setError('Recovery PIN must be at least 6 characters.')
+    const strengthErr = validateRecoveryPinStrength(cleanPin)
+    if (strengthErr) {
+      setError(strengthErr)
       return
     }
     if (cleanPin !== confirmPin.trim()) {
@@ -149,7 +162,7 @@ export default function RecoveryPinModal() {
       return
     }
     setBusy(true)
-    const result = await saveRecoveryPin(cleanPin)
+    const result = await saveRecoveryPin(cleanPin, cleanCurrent)
     setBusy(false)
     if (!result?.success) {
       setError(result?.error || 'Could not save the recovery backup.')
@@ -265,12 +278,24 @@ export default function RecoveryPinModal() {
               account's chats on a new device. The PIN is never sent to the server and cannot be
               recovered if you forget it.
             </p>
+            {requiresCurrentPin && (
+              <input
+                className={fieldClass}
+                type="password"
+                autoComplete="current-password"
+                aria-label="Current Recovery PIN"
+                placeholder="Current Recovery PIN"
+                value={currentPin}
+                onChange={(e) => setCurrentPin(e.target.value)}
+                disabled={busy}
+              />
+            )}
             <input
               className={fieldClass}
               type="password"
               autoComplete="new-password"
               aria-label="Recovery PIN, at least 6 characters"
-              placeholder="Recovery PIN (min 6 characters)"
+              placeholder={requiresCurrentPin ? 'New Recovery PIN (min 6 characters)' : 'Recovery PIN (min 6 characters)'}
               value={pin}
               onChange={(e) => setPin(e.target.value)}
               disabled={busy}

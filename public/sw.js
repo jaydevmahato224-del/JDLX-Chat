@@ -41,9 +41,10 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
-  // Let network handle non-GET or API calls
+  // Let network handle non-GET, API calls, or cross-origin media/CDN URLs
   if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
+  if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith('/api/')) return;
 
   // Bypass SW cache completely on localhost/dev to ensure 100% fresh live Vite HMR

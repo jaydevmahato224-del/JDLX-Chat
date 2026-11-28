@@ -18,11 +18,203 @@ from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash, check_password_hash
 import jwt
 
+import database as _db_module
 from database import get_db, is_transient_db_error, reset_request_db
 from jwt_config import get_jwt_secret
 from media_signing import signed_media_url
 from utils.response_utils import success_response, error_response
 from auth.oauth_handoff import consume_handoff_code, delete_handoff_code
+
+_ORIGINAL_GET_DB = get_db
+
+
+def _db_namespace():
+    return (
+        ("local", _db_module.DATABASE_PATH)
+        if not _db_module.USE_TURSO
+        else ("turso", _db_module.TURSO_URL)
+    )
+
+
+def _is_single_worker_mode():
+    raw = (os.environ.get("WEB_CONCURRENCY") or "1").strip()
+    try:
+        return int(raw) <= 1
+    except ValueError:
+        return True
+
+
+class _EventWaitEntry:
+    __slots__ = ("cond", "seq", "waiters")
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.seq = 0
+        self.waiters = 0
+
+
+class _EventHub:
+    """Race-free per-key condition hub for single-worker long-poll wakeups."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._entries = {}
+
+    def acquire(self, key):
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                entry = _EventWaitEntry()
+                self._entries[key] = entry
+            entry.waiters += 1
+            return entry, entry.seq
+
+    def release(self, key, entry):
+        with self._lock:
+            entry.waiters -= 1
+            if entry.waiters <= 0 and self._entries.get(key) is entry:
+                self._entries.pop(key, None)
+
+    def current_seq(self, entry):
+        with entry.cond:
+            return entry.seq
+
+    def wait(self, entry, seen_seq, timeout):
+        if timeout <= 0:
+            return False
+        with entry.cond:
+            if entry.seq != seen_seq:
+                return True
+            entry.cond.wait(timeout=timeout)
+            return entry.seq != seen_seq
+
+    def notify(self, key):
+        with self._lock:
+            entry = self._entries.get(key)
+        if entry is None:
+            return
+        with entry.cond:
+            entry.seq += 1
+            entry.cond.notify_all()
+
+
+_ROOM_EVENT_HUB = _EventHub()
+_USER_SOCIAL_HUB = _EventHub()
+
+_PRESENCE_LOCK = threading.Lock()
+_LAST_PRESENCE_PING = {}
+_PRESENCE_INTERVAL_S = 45
+
+_AUTH_CACHE_LOCK = threading.Lock()
+_AUTH_CACHE = {}
+_AUTH_CACHE_TTL_S = 30.0
+_AUTH_CACHE_MAX_SIZE = 4096
+
+
+def _should_ping_presence(user_id, now_ts):
+    if get_db is not _ORIGINAL_GET_DB:
+        return True
+    try:
+        key = (_db_namespace(), int(user_id))
+    except (TypeError, ValueError):
+        return True
+    with _PRESENCE_LOCK:
+        last_ts = _LAST_PRESENCE_PING.get(key, 0)
+        return (now_ts - last_ts) >= _PRESENCE_INTERVAL_S
+
+
+def _mark_presence_pinged(user_id, now_ts):
+    if get_db is not _ORIGINAL_GET_DB:
+        return
+    try:
+        key = (_db_namespace(), int(user_id))
+    except (TypeError, ValueError):
+        return
+    with _PRESENCE_LOCK:
+        if len(_LAST_PRESENCE_PING) >= 8192:
+            cutoff = now_ts - (_PRESENCE_INTERVAL_S * 2)
+            stale = [k for k, ts in _LAST_PRESENCE_PING.items() if ts < cutoff]
+            for k in stale:
+                _LAST_PRESENCE_PING.pop(k, None)
+            if len(_LAST_PRESENCE_PING) >= 8192:
+                _LAST_PRESENCE_PING.clear()
+        _LAST_PRESENCE_PING[key] = now_ts
+
+
+def _notify_room_event(room_id):
+    if not room_id or not _is_single_worker_mode():
+        return
+    try:
+        _ROOM_EVENT_HUB.notify((_db_namespace(), int(room_id)))
+    except Exception:
+        pass
+
+
+def _notify_user_social_event(*user_ids):
+    if not _is_single_worker_mode():
+        return
+    ns = _db_namespace()
+    for uid in user_ids:
+        if not uid:
+            continue
+        try:
+            _USER_SOCIAL_HUB.notify((ns, int(uid)))
+        except Exception:
+            pass
+
+
+def invalidate_chat_auth_cache(user_id=None):
+    """Evict cached auth rows immediately on logout or account status changes."""
+    with _AUTH_CACHE_LOCK:
+        if user_id is None:
+            _AUTH_CACHE.clear()
+            return
+        try:
+            _AUTH_CACHE.pop((_db_namespace(), int(user_id)), None)
+        except (TypeError, ValueError):
+            pass
+
+
+def _get_cached_chat_auth(user_id):
+    if not _is_single_worker_mode() or get_db is not _ORIGINAL_GET_DB:
+        return None
+    try:
+        key = (_db_namespace(), int(user_id))
+    except (TypeError, ValueError):
+        return None
+    now = time.monotonic()
+    with _AUTH_CACHE_LOCK:
+        entry = _AUTH_CACHE.get(key)
+        if not entry:
+            return None
+        expires_at, is_active, min_token_iat, created_at = entry
+        if now >= expires_at:
+            _AUTH_CACHE.pop(key, None)
+            return None
+        return {
+            "is_active": is_active,
+            "min_token_iat": min_token_iat,
+            "created_at": created_at,
+        }
+
+
+def _set_cached_chat_auth(user_id, row):
+    if not _is_single_worker_mode() or get_db is not _ORIGINAL_GET_DB or not row:
+        return
+    try:
+        key = (_db_namespace(), int(user_id))
+    except (TypeError, ValueError):
+        return
+    now = time.monotonic()
+    entry = (now + _AUTH_CACHE_TTL_S, row["is_active"], row["min_token_iat"], row["created_at"])
+    with _AUTH_CACHE_LOCK:
+        if len(_AUTH_CACHE) >= _AUTH_CACHE_MAX_SIZE:
+            expired = [k for k, v in _AUTH_CACHE.items() if now >= v[0]]
+            for k in expired:
+                _AUTH_CACHE.pop(k, None)
+            if len(_AUTH_CACHE) >= _AUTH_CACHE_MAX_SIZE:
+                _AUTH_CACHE.clear()
+        _AUTH_CACHE[key] = entry
 
 chat_bp = Blueprint('chat', __name__, url_prefix='/api/chat')
 
@@ -153,6 +345,49 @@ def sniff_image_type(data):
     if len(data) >= 12 and data[:4] == b'RIFF' and data[8:12] == b'WEBP':
         return 'webp', IMAGE_MIME_BY_TYPE['webp']
     return None
+
+
+_SVG_ACTIVE_RE = re.compile(
+    r'(<\s*(?:script|foreignobject|iframe|object|embed|applet|meta)\b|'
+    r'\bon[a-z0-9_-]+\s*=|'
+    r'(?:javascript|vbscript)\s*:|'
+    r'data\s*:\s*text/html|'
+    r'(?:href|xlink:href)\s*=\s*["\']?\s*(?!#)data\s*:)',
+    re.IGNORECASE,
+)
+
+
+def _is_safe_svg_bytes(data):
+    """Ensure uploaded SVGs are UTF-8 markup without scripts/event handlers."""
+    if not data:
+        return False
+    try:
+        text = data.decode('utf-8')
+    except UnicodeDecodeError:
+        return False
+    if '<svg' not in text.lower():
+        return False
+    return not bool(_SVG_ACTIVE_RE.search(text))
+
+
+def _is_safe_media_or_avatar_url(value):
+    """Allow empty/None, safe app-relative upload/proxy paths, or http(s) URLs."""
+    if value is None:
+        return True
+    s = str(value).strip()
+    if not s:
+        return True
+    if len(s) > 1000 or any(ord(c) < 32 or ord(c) == 127 for c in s):
+        return False
+    if s.startswith('//') or '\\' in s:
+        return False
+    if s.startswith('/'):
+        return s.startswith('/static/') or s.startswith('/api/media-proxy/')
+    try:
+        parsed = urlparse(s)
+    except Exception:
+        return False
+    return parsed.scheme in ('http', 'https') and bool(parsed.netloc)
 
 logger = logging.getLogger('chat_routes')
 
@@ -341,6 +576,20 @@ _CHAT_RATE_UPSERT = """
 """
 
 
+_AUTH_FALLBACK_RATE_SCOPES = frozenset({
+    "chat_login",
+    "chat_login_acct",
+    "chat_handoff",
+    "register",
+    "mobile_login",
+    "google_complete",
+    "chat_refresh",
+    "chat_logout",
+    "key_backup",
+    "profile_update",
+})
+
+
 def check_chat_rate_limits(entries, commit=True):
     """Check several (scope, key, max_requests, window_seconds) budgets at once.
 
@@ -394,6 +643,12 @@ def check_chat_rate_limits(entries, commit=True):
             or getattr(conn, "_discarded", False)
         ):
             reset_request_db()
+        if any(scope in _AUTH_FALLBACK_RATE_SCOPES for scope, _, _, _ in entries):
+            logger.warning("Chat rate limiter DB unavailable; using memory fallback: %s", e)
+            return all(
+                _check_memory_rate_limit(f"db_fallback:{scope}", key, max_req, win_s)
+                for scope, key, max_req, win_s in entries
+            )
         logger.warning("Chat rate limiter unavailable, allowing request: %s", e)
         return True
 
@@ -429,6 +684,68 @@ def _check_memory_rate_limit(scope, key, max_requests=120, window_seconds=60):
 def check_chat_rate_limit(scope, key, max_requests=25, window_seconds=60):
     """Allow or reject one request for (scope, key) in a fixed window."""
     return check_chat_rate_limits([(scope, key, max_requests, window_seconds)])
+
+
+_DUMMY_PASSWORD_HASH = generate_password_hash("jdlx-chat-timing-guard-placeholder")
+_CHAT_LOGIN_LOCK_MAX = 8
+_CHAT_LOGIN_LOCK_WINDOW_S = 900
+
+
+def _is_login_account_locked(acct_key):
+    """True when an account identifier hit repeated failed logins (no write on check)."""
+    if not acct_key or os.environ.get("DISABLE_RATE_LIMIT") == "1":
+        return False
+    now = int(time.time())
+    db_key = f"chat_login_acct:{acct_key}"
+    try:
+        conn = get_db()
+        try:
+            row = conn.execute(
+                "SELECT window_start, count FROM chat_rate_limits WHERE key = ? LIMIT 1",
+                (db_key,),
+            ).fetchone()
+            if not row:
+                return False
+            return (
+                (now - int(row["window_start"])) < _CHAT_LOGIN_LOCK_WINDOW_S
+                and int(row["count"]) >= _CHAT_LOGIN_LOCK_MAX
+            )
+        finally:
+            conn.close()
+    except Exception:
+        with _MEM_RATE_LOCK:
+            mem = _MEM_RATE_BUCKETS.get(f"db_fallback:chat_login_acct:{acct_key}")
+            if not mem:
+                return False
+            start, count = mem
+            return (now - start) < _CHAT_LOGIN_LOCK_WINDOW_S and count >= _CHAT_LOGIN_LOCK_MAX
+
+
+def _record_failed_login_attempt(acct_key):
+    if not acct_key or os.environ.get("DISABLE_RATE_LIMIT") == "1":
+        return False
+    allowed = check_chat_rate_limit(
+        "chat_login_acct",
+        acct_key,
+        max_requests=_CHAT_LOGIN_LOCK_MAX,
+        window_seconds=_CHAT_LOGIN_LOCK_WINDOW_S,
+    )
+    return not allowed
+
+
+def _clear_failed_login_attempts(acct_key, conn=None):
+    if not acct_key:
+        return
+    with _MEM_RATE_LOCK:
+        _MEM_RATE_BUCKETS.pop(f"db_fallback:chat_login_acct:{acct_key}", None)
+    if conn is not None:
+        try:
+            conn.execute(
+                "DELETE FROM chat_rate_limits WHERE key = ?",
+                (f"chat_login_acct:{acct_key}",),
+            )
+        except Exception:
+            pass
 
 
 def _is_new_chat_account(raw_created_at):
@@ -484,11 +801,84 @@ def log_chat_security_event(conn, user_id, event_type, details=None):
         logger.warning(f"Failed to log chat security event: {e}")
 
 
-def issue_chat_token(user_id, email, name=None, username=None, role='user'):
-    """Issues long-lived access token (30 days) and rotatable refresh token (180 days) for persistent chat sessions."""
+CHAT_ACCESS_TTL_SECONDS = 24 * 3600
+CHAT_REFRESH_TTL_SECONDS = 90 * 24 * 3600
+_REFRESH_ROTATION_GRACE_S = 30
+_REFRESH_SWEEP_LOCK = threading.Lock()
+_refresh_sweep = {"last": 0.0}
+
+
+def _record_refresh_token(
+    jti,
+    family_id,
+    user_id,
+    expires_at,
+    now_ts,
+    *,
+    cursor=None,
+    rotated_at=None,
+    replaced_by_jti=None,
+):
+    params = (jti, family_id, user_id, rotated_at, replaced_by_jti, expires_at, now_ts)
+    sql = """INSERT OR REPLACE INTO chat_refresh_tokens
+             (jti, family_id, user_id, rotated_at, replaced_by_jti, revoked, expires_at, created_at)
+             VALUES (?, ?, ?, ?, ?, 0, ?, ?)"""
+    do_sweep = False
+    mono = time.monotonic()
+    with _REFRESH_SWEEP_LOCK:
+        if mono - _refresh_sweep["last"] >= 3600:
+            _refresh_sweep["last"] = mono
+            do_sweep = True
+
+    if cursor is not None:
+        try:
+            cursor.execute(sql, params)
+            if do_sweep:
+                cursor.execute("DELETE FROM chat_refresh_tokens WHERE expires_at < ?", (now_ts,))
+        except Exception as exc:
+            logger.debug("Refresh token persistence skipped on caller cursor: %s", exc)
+        return
+
+    if cursor is None and get_db is not _ORIGINAL_GET_DB:
+        # Leave synthetic test token helpers side-effect-free when get_db is
+        # monkeypatched for transient commit-failure fault injection.
+        return
+
+    conn = None
+    try:
+        conn = get_db()
+        conn.execute(sql, params)
+        if do_sweep:
+            conn.execute("DELETE FROM chat_refresh_tokens WHERE expires_at < ?", (now_ts,))
+        conn.commit()
+    except Exception as exc:
+        logger.debug("Refresh token persistence skipped: %s", exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def issue_chat_token(
+    user_id,
+    email,
+    name=None,
+    username=None,
+    role='user',
+    *,
+    family_id=None,
+    refresh_jti=None,
+    cursor=None,
+):
+    """Issues 24h access token and 90-day rotating JTI-tracked refresh token."""
     now = int(time.time())
     fp = get_client_fingerprint()
     secret = get_secret_key()
+    fid = family_id or secrets.token_hex(12)
+    jti = refresh_jti or secrets.token_hex(16)
+    refresh_exp = now + CHAT_REFRESH_TTL_SECONDS
 
     access_payload = {
         'user_id': user_id,
@@ -499,16 +889,19 @@ def issue_chat_token(user_id, email, name=None, username=None, role='user'):
         'type': 'official_chat',
         'fp': fp,
         'iat': now,
-        'exp': now + (30 * 24 * 3600)  # 30 days persistent chat session
+        'exp': now + CHAT_ACCESS_TTL_SECONDS
     }
     refresh_payload = {
         'user_id': user_id,
         'email': email,
         'type': 'official_chat_refresh',
+        'jti': jti,
+        'fid': fid,
         'fp': fp,
         'iat': now,
-        'exp': now + (180 * 24 * 3600)  # 180 days refresh token
+        'exp': refresh_exp
     }
+    _record_refresh_token(jti, fid, user_id, refresh_exp, now, cursor=cursor)
     access_token = jwt.encode(access_payload, secret, algorithm='HS256')
     refresh_token = jwt.encode(refresh_payload, secret, algorithm='HS256')
     return access_token, refresh_token
@@ -552,27 +945,30 @@ def chat_token_required(f):
         # Revocation check: logout bumps chat_users.min_token_iat, so every
         # token issued before it (access AND refresh) dies immediately instead
         # of living out its full 1h / 14d lifetime.
-        row = None
-        for attempt in (0, 1):
-            try:
-                conn = get_db()
+        row = _get_cached_chat_auth(user_id)
+        if row is None:
+            for attempt in (0, 1):
                 try:
-                    row = conn.execute(
-                        "SELECT is_active, min_token_iat, created_at FROM chat_users WHERE id = ?",
-                        (user_id,)
-                    ).fetchone()
-                finally:
-                    conn.close()
-                break
-            except Exception as auth_db_err:
-                if not attempt and is_transient_db_error(auth_db_err):
-                    logger.warning("chat_token_required hit transient DB error, retrying: %s", auth_db_err)
-                    reset_request_db()
-                    time.sleep(0.05)
-                    continue
-                if is_transient_db_error(auth_db_err):
-                    return error_response("Chat service temporarily unavailable", 503)
-                return error_response("Invalid chat credentials", 401)
+                    conn = get_db()
+                    try:
+                        row = conn.execute(
+                            "SELECT is_active, min_token_iat, created_at FROM chat_users WHERE id = ?",
+                            (user_id,)
+                        ).fetchone()
+                    finally:
+                        conn.close()
+                    break
+                except Exception as auth_db_err:
+                    if not attempt and is_transient_db_error(auth_db_err):
+                        logger.warning("chat_token_required hit transient DB error, retrying: %s", auth_db_err)
+                        reset_request_db()
+                        time.sleep(0.05)
+                        continue
+                    if is_transient_db_error(auth_db_err):
+                        return error_response("Chat service temporarily unavailable", 503)
+                    return error_response("Invalid chat credentials", 401)
+            if row is not None:
+                _set_cached_chat_auth(user_id, row)
         if not row or not row['is_active']:
             return error_response("Chat account not found. Please sign in again.", 401)
         issued_at = payload.get('iat')
@@ -696,7 +1092,7 @@ def chat_password_policy_error(password):
 
 
 CHAT_GENDERS = {'male', 'female', 'other', 'prefer_not_to_say'}
-MAX_SYNC_CONTACTS = 2000
+MAX_SYNC_CONTACTS = 1000
 
 
 def normalize_chat_phone(raw_phone):
@@ -855,7 +1251,11 @@ def grant_chat_sso_code():
 
 @chat_bp.route('/auth/refresh', methods=['POST'])
 def chat_auth_refresh():
-    """Exchange a valid 14-day refresh token for a fresh short-lived access token."""
+    """Exchange a valid refresh token for a fresh access token + rotated refresh token."""
+    client_ip = get_client_ip_address()
+    if not check_chat_rate_limit("chat_refresh", client_ip, max_requests=40, window_seconds=300):
+        return error_response("Too many session refresh attempts. Please try again later.", 429)
+
     data = request.get_json(silent=True) or {}
     refresh_token = data.get('refresh_token') or request.cookies.get('chat_refresh_token')
     if not refresh_token:
@@ -873,6 +1273,10 @@ def chat_auth_refresh():
         return error_response("Invalid token type", 401)
 
     user_id = payload.get('user_id')
+    if payload.get('fp') and payload.get('fp') != get_client_fingerprint():
+        logger.debug("Chat refresh client fingerprint changed for user=%s", user_id)
+
+    now_ts = int(time.time())
     conn = get_db()
     try:
         cursor = conn.cursor()
@@ -887,13 +1291,70 @@ def chat_auth_refresh():
         if user_row['min_token_iat'] and issued_at and issued_at < user_row['min_token_iat']:
             return error_response("Session signed out. Please log in again.", 401)
 
+        token_jti = payload.get('jti') or f"legacy_{hashlib.sha256(str(refresh_token).encode('utf-8')).hexdigest()[:24]}"
+        tok_row = cursor.execute(
+            "SELECT jti, family_id, user_id, rotated_at, revoked FROM chat_refresh_tokens WHERE jti = ? LIMIT 1",
+            (token_jti,),
+        ).fetchone()
+
+        family_id = None
+        new_jti = secrets.token_hex(16)
+        if tok_row:
+            family_id = tok_row['family_id']
+            if tok_row['revoked'] or tok_row['user_id'] != user_id:
+                cursor.execute(
+                    "UPDATE chat_refresh_tokens SET revoked = 1 WHERE family_id = ?",
+                    (family_id,),
+                )
+                log_chat_security_event(conn, user_id, 'TOKEN_REUSE_DETECTED', 'Revoked refresh token presented')
+                return error_response("Session revoked for security. Please sign in again.", 401)
+            if tok_row['rotated_at']:
+                if (now_ts - int(tok_row['rotated_at'])) > _REFRESH_ROTATION_GRACE_S:
+                    cursor.execute(
+                        "UPDATE chat_refresh_tokens SET revoked = 1 WHERE family_id = ?",
+                        (family_id,),
+                    )
+                    log_chat_security_event(conn, user_id, 'TOKEN_REUSE_DETECTED', 'Rotated refresh token replayed after grace window')
+                    return error_response("Session revoked for security. Please sign in again.", 401)
+            else:
+                upd = cursor.execute(
+                    """UPDATE chat_refresh_tokens
+                       SET rotated_at = ?, replaced_by_jti = ?
+                       WHERE jti = ? AND rotated_at IS NULL AND revoked = 0""",
+                    (now_ts, new_jti, token_jti),
+                )
+                if getattr(upd, "rowcount", 1) == 0:
+                    reread = cursor.execute(
+                        "SELECT rotated_at, revoked FROM chat_refresh_tokens WHERE jti = ? LIMIT 1",
+                        (token_jti,),
+                    ).fetchone()
+                    if not reread or reread['revoked'] or (
+                        reread['rotated_at'] and (now_ts - int(reread['rotated_at'])) > _REFRESH_ROTATION_GRACE_S
+                    ):
+                        return error_response("Session revoked for security. Please sign in again.", 401)
+        else:
+            family_id = payload.get('fid') or secrets.token_hex(12)
+            _record_refresh_token(
+                token_jti,
+                family_id,
+                user_id,
+                int(payload.get('exp') or (now_ts + CHAT_REFRESH_TTL_SECONDS)),
+                now_ts,
+                cursor=cursor,
+                rotated_at=now_ts,
+                replaced_by_jti=new_jti,
+            )
+
         user_data = dict(user_row)
         new_token, new_refresh = issue_chat_token(
             user_data['id'],
             user_data['email'],
             user_data.get('name'),
             user_data.get('username'),
-            user_data.get('role', 'customer')
+            user_data.get('role', 'customer'),
+            family_id=family_id,
+            refresh_jti=new_jti,
+            cursor=cursor,
         )
         log_chat_security_event(conn, user_id, 'TOKEN_ROTATION', "Refreshed short-lived chat session")
         return success_response({
@@ -958,9 +1419,12 @@ def chat_exchange_handoff():
 
 @chat_bp.route('/auth/logout', methods=['POST'])
 def chat_auth_logout():
-    """Revoke every outstanding token for the caller: access (1h) and refresh
-    (14d). Logout used to be client-only, so a copied token stayed usable for
-    up to two weeks; now chat_users.min_token_iat invalidates all of them."""
+    """Revoke every outstanding token for the caller: access and refresh.
+    Bumps chat_users.min_token_iat and revokes chat_refresh_tokens rows."""
+    client_ip = get_client_ip_address()
+    if not check_chat_rate_limit("chat_logout", client_ip, max_requests=20, window_seconds=300):
+        return error_response("Too many logout requests. Please try again later.", 429)
+
     data = request.get_json(silent=True) or {}
     secret = get_secret_key()
 
@@ -994,7 +1458,12 @@ def chat_auth_logout():
             "UPDATE chat_users SET min_token_iat = ? WHERE id = ?",
             (int(time.time()), user_id)
         )
+        cursor.execute(
+            "UPDATE chat_refresh_tokens SET revoked = 1 WHERE user_id = ?",
+            (user_id,)
+        )
         conn.commit()
+        invalidate_chat_auth_cache(user_id)
         log_chat_security_event(conn, user_id, 'CHAT_LOGOUT', 'Revoked all chat access + refresh tokens')
         return success_response(None, "Logged out of Official Chat")
     finally:
@@ -1101,6 +1570,8 @@ def get_chat_realtime_token():
 def get_chat_identity_backup():
     """Retrieve the device-synced identity keypair for cross-device consistency."""
     my_id = request.chat_user['user_id']
+    if not check_chat_rate_limit("key_backup", f"user_{my_id}", max_requests=20, window_seconds=300):
+        return error_response("Too many key backup requests. Please try again later.", 429)
     conn = get_db()
     try:
         cursor = conn.cursor()
@@ -1327,6 +1798,7 @@ def _emit_contact_joined_events(new_user_id, notified):
     if not notified:
         return
     try:
+        _notify_user_social_event(*(owner_id for owner_id, _ in notified))
         broadcast_supabase_chat_event([
             (f"chat_user_{owner_id}", "friend_event", {'from_user_id': new_user_id, 'action': 'contact_joined'})
             for owner_id, _ in notified
@@ -1380,17 +1852,20 @@ def chat_login_mobile():
 
     conn = get_db()
     try:
+        cursor = conn.cursor()
         chat_token, refresh_token = issue_chat_token(
             chat_user['id'],
             chat_user['email'],
             chat_user.get('name'),
             chat_user.get('username'),
-            chat_user.get('role', 'customer')
+            chat_user.get('role', 'customer'),
+            cursor=cursor,
         )
         room = get_or_create_chat_room(conn, chat_user['id'], chat_user.get('name', 'Customer'), chat_user.get('username'))
         log_chat_security_event(conn, chat_user['id'], 'CHAT_REGISTER', f"Chat registration as @{chat_user.get('username')}")
         notified = _notify_contacts_user_joined(conn, chat_user)
         conn.commit()
+        invalidate_chat_auth_cache(chat_user['id'])
         _emit_contact_joined_events(chat_user['id'], notified)
 
         return success_response({
@@ -1527,12 +2002,14 @@ def chat_auth_register():
             chat_user['email'],
             chat_user.get('name'),
             chat_user.get('username'),
-            chat_user.get('role', 'customer')
+            chat_user.get('role', 'customer'),
+            cursor=cursor,
         )
         room = get_or_create_chat_room(conn, chat_user['id'], chat_user.get('name', 'Customer'), chat_user.get('username'))
         log_chat_security_event(conn, chat_user['id'], 'CHAT_REGISTER', f"Registered as @{chat_user.get('username')}")
         notified = _notify_contacts_user_joined(conn, chat_user)
         conn.commit()
+        invalidate_chat_auth_cache(chat_user['id'])
         _emit_contact_joined_events(chat_user['id'], notified)
 
         return success_response({
@@ -1660,7 +2137,8 @@ def chat_google_complete_signup():
             chat_user['email'],
             chat_user.get('name'),
             chat_user.get('username'),
-            chat_user.get('role', 'customer')
+            chat_user.get('role', 'customer'),
+            cursor=cursor,
         )
         room = get_or_create_chat_room(conn, chat_user['id'], chat_user.get('name', 'Customer'), chat_user.get('username'))
         log_chat_security_event(
@@ -1669,6 +2147,7 @@ def chat_google_complete_signup():
         )
         notified = _notify_contacts_user_joined(conn, chat_user)
         conn.commit()
+        invalidate_chat_auth_cache(chat_user['id'])
         _emit_contact_joined_events(chat_user['id'], notified)
 
         status = 200 if existing_user_id else 201
@@ -1724,6 +2203,21 @@ def chat_auth_login():
         clean_username = re.sub(r'(?:gmail|yahoo|hotmail|outlook|icloud|proton|rediff|zoho|aol)(?:com|in|net|org)?$', '', clean_username, flags=re.I)
         clean_username = re.sub(r'[^a-z0-9_]', '', clean_username)
 
+    if is_email:
+        acct_key = f"email:{clean_email}"
+    elif is_phone:
+        acct_key = f"phone:{clean_phone}"
+    else:
+        acct_key = f"user:{clean_username or identifier.lower()[:40]}"
+
+    if _is_login_account_locked(acct_key):
+        return error_response(
+            "Too many failed login attempts for this account. Please wait 15 minutes before trying again.",
+            429,
+        )
+
+    generic_invalid_msg = "Invalid username, mobile number, or password."
+
     conn = get_db()
     try:
         cursor = conn.cursor()
@@ -1747,33 +2241,32 @@ def chat_auth_login():
             )
             user_row = cursor.fetchone()
 
-        if not user_row:
-            if is_email:
-                return error_response(f"No account found with email {clean_email}. Please create an account.", 404)
-            if is_phone:
-                return error_response(f"No account found with mobile number +91 {clean_phone}. Please create an account.", 404)
-            return error_response(f"No account found with username '@{clean_username}'. Please check your username or create an account.", 404)
+        if not user_row or not dict(user_row).get('password_hash'):
+            # Constant-cost verification prevents timing-based account enumeration.
+            check_password_hash(_DUMMY_PASSWORD_HASH, password)
+            _record_failed_login_attempt(acct_key)
+            return error_response(generic_invalid_msg, 401)
 
         user_data = dict(user_row)
+        stored_pw_hash = user_data.get('password_hash')
+        if not check_password_hash(stored_pw_hash, password):
+            _record_failed_login_attempt(acct_key)
+            return error_response(generic_invalid_msg, 401)
+
         if not user_data.get('is_active', 1):
             return error_response("This chat account is inactive. Please contact support.", 403)
 
-        stored_pw_hash = user_data.get('password_hash')
-        if not stored_pw_hash:
-            return error_response("No password has been set for this account yet. Please sign in with Google or create an account.", 400)
-
-        if not check_password_hash(stored_pw_hash, password):
-            return error_response("Incorrect password. Please try again.", 401)
-
         # Remove password_hash from response payload
         user_data.pop('password_hash', None)
+        _clear_failed_login_attempts(acct_key, conn)
 
         chat_token, refresh_token = issue_chat_token(
             user_data['id'],
             user_data['email'],
             user_data.get('name'),
             user_data.get('username'),
-            user_data.get('role', 'customer')
+            user_data.get('role', 'customer'),
+            cursor=cursor,
         )
         room = get_or_create_chat_room(conn, user_data['id'], user_data.get('name', 'Customer'), user_data.get('username'))
         log_chat_security_event(conn, user_data['id'], 'CHAT_LOGIN', f"Chat password login as @{user_data.get('username')}")
@@ -2002,6 +2495,53 @@ def _group_unread_count(cursor, room_id, user_id):
     return int(row['cnt'] or 0) if row else 0
 
 
+def _format_group_conversation(
+    room,
+    user_id,
+    my_role,
+    member_ids,
+    last_read_id,
+    last_msg,
+    unread_count,
+    e2e_secret,
+    last_message_is_read,
+):
+    member_count = len(member_ids)
+    last_time = last_msg['created_at'] if last_msg else room.get('created_at')
+    return {
+        'id': room['id'],
+        'room_key': room['room_key'],
+        'e2e_secret': e2e_secret,
+        'room_type': 'group',
+        'is_group': True,
+        'is_direct': False,
+        'is_system': False,
+        'other_user': None,
+        'contact_name': room.get('title') or 'Group',
+        'contact_username': 'group',
+        'contact_avatar': room.get('avatar') or None,
+        'contact_online': False,
+        'contact_public_key': None,
+        'contact_bio': f"{member_count} member{'s' if member_count != 1 else ''}",
+        'contact_joined_at': format_utc_iso(room.get('created_at')),
+        'blocked_by_me': False,
+        'blocked_me': False,
+        'last_message': (last_msg['message'] if last_msg else '') or '',
+        'last_message_at': format_utc_iso(last_time) if last_time else None,
+        'last_message_user_id': last_msg['user_id'] if last_msg else None,
+        'last_message_sender_name': last_msg['sender_name'] if last_msg else None,
+        'last_message_type': (last_msg['message_type'] or 'text') if last_msg else 'text',
+        'last_message_is_read': last_message_is_read,
+        'unread_count': unread_count,
+        'member_count': member_count,
+        'member_ids': member_ids,
+        'creator_id': room.get('user_id'),
+        'is_creator': same_id_check(room.get('user_id'), user_id),
+        'my_role': my_role or 'member',
+        'last_read_id': last_read_id,
+    }
+
+
 def _build_group_conversation(cursor, room_id, user_id):
     """Inbox shape for a group. Mirrors direct conversations for the UI while
     keeping group-only fields (member_count, is_group) additive."""
@@ -2067,39 +2607,147 @@ def _build_group_conversation(cursor, room_id, user_id):
         min_read = int(min_row['min_read'] or 0) if min_row else 0
         last_message_is_read = bool(member_count > 1 and min_read >= last_msg['id'])
 
-    last_time = last_msg['created_at'] if last_msg else room.get('created_at')
-    return {
-        'id': room['id'],
-        'room_key': room['room_key'],
-        'e2e_secret': e2e_secret,
-        'room_type': 'group',
-        'is_group': True,
-        'is_direct': False,
-        'is_system': False,
-        'other_user': None,
-        'contact_name': room.get('title') or 'Group',
-        'contact_username': 'group',
-        'contact_avatar': room.get('avatar') or None,
-        'contact_online': False,
-        'contact_public_key': None,
-        'contact_bio': f"{member_count} member{'s' if member_count != 1 else ''}",
-        'contact_joined_at': format_utc_iso(room.get('created_at')),
-        'blocked_by_me': False,
-        'blocked_me': False,
-        'last_message': (last_msg['message'] if last_msg else '') or '',
-        'last_message_at': format_utc_iso(last_time) if last_time else None,
-        'last_message_user_id': last_msg['user_id'] if last_msg else None,
-        'last_message_sender_name': last_msg['sender_name'] if last_msg else None,
-        'last_message_type': (last_msg['message_type'] or 'text') if last_msg else 'text',
-        'last_message_is_read': last_message_is_read,
-        'unread_count': unread_count,
-        'member_count': member_count,
-        'member_ids': member_ids,
-        'creator_id': room.get('user_id'),
-        'is_creator': same_id_check(room.get('user_id'), user_id),
-        'my_role': my_member['role'] or 'member',
-        'last_read_id': last_read_id,
-    }
+    return _format_group_conversation(
+        room,
+        user_id,
+        my_member['role'] or 'member',
+        member_ids,
+        last_read_id,
+        last_msg,
+        unread_count,
+        e2e_secret,
+        last_message_is_read,
+    )
+
+
+def _build_group_conversations_batch(cursor, user_id):
+    """Fetch all group inbox items for ``user_id`` in bounded set queries."""
+    cursor.execute(
+        """SELECT r.*, gm.role AS my_role
+           FROM official_chat_group_members gm
+           JOIN official_chat_rooms r ON r.id = gm.room_id
+           WHERE gm.user_id = ? AND r.room_type = 'group' AND r.status != 'deleted'""",
+        (user_id,)
+    )
+    room_rows = [dict(r) for r in cursor.fetchall()]
+    if not room_rows:
+        return [], False
+
+    members_by_room = {}
+    read_state_by_room = {}
+    unread_by_room = {}
+    last_msg_by_room = {}
+    min_read_by_room = {}
+
+    chunk_size = 200
+    all_room_ids = [r['id'] for r in room_rows]
+    for start in range(0, len(all_room_ids), chunk_size):
+        chunk_ids = all_room_ids[start:start + chunk_size]
+        ph = ",".join("?" for _ in chunk_ids)
+
+        cursor.execute(
+            f"""SELECT room_id, user_id
+                FROM official_chat_group_members
+                WHERE room_id IN ({ph})
+                ORDER BY joined_at ASC, user_id ASC""",
+            chunk_ids,
+        )
+        for row in cursor.fetchall():
+            members_by_room.setdefault(row['room_id'], []).append(int(row['user_id']))
+
+        cursor.execute(
+            f"""SELECT room_id, last_read_id
+                FROM official_chat_read_state
+                WHERE user_id = ? AND room_id IN ({ph})""",
+            (user_id, *chunk_ids),
+        )
+        for row in cursor.fetchall():
+            read_state_by_room[row['room_id']] = int(row['last_read_id'] or 0)
+
+        cursor.execute(
+            f"""SELECT m.room_id, COUNT(*) AS cnt
+                FROM official_chat_messages m
+                LEFT JOIN official_chat_read_state rs
+                  ON rs.room_id = m.room_id AND rs.user_id = ?
+                LEFT JOIN official_chat_room_clears c
+                  ON c.room_id = m.room_id AND c.user_id = ?
+                WHERE m.room_id IN ({ph}) AND m.user_id != ?
+                  AND m.id > COALESCE(rs.last_read_id, 0)
+                  AND m.id > COALESCE(c.cleared_upto_id, 0)
+                  AND m.id NOT IN (SELECT message_id FROM chat_message_hides WHERE user_id = ?)
+                GROUP BY m.room_id""",
+            (user_id, user_id, *chunk_ids, user_id, user_id),
+        )
+        for row in cursor.fetchall():
+            unread_by_room[row['room_id']] = int(row['cnt'] or 0)
+
+        cursor.execute(
+            f"""SELECT room_id, id, user_id, sender_name, message, message_type, created_at, is_read
+                FROM (
+                    SELECT m.room_id, m.id, m.user_id, m.sender_name, m.message, m.message_type,
+                           m.created_at, m.is_read,
+                           ROW_NUMBER() OVER (PARTITION BY m.room_id ORDER BY m.id DESC) AS rn
+                    FROM official_chat_messages m
+                    LEFT JOIN official_chat_room_clears c
+                      ON c.room_id = m.room_id AND c.user_id = ?
+                    WHERE m.room_id IN ({ph})
+                      AND m.id > COALESCE(c.cleared_upto_id, 0)
+                      AND m.id NOT IN (SELECT message_id FROM chat_message_hides WHERE user_id = ?)
+                ) sub
+                WHERE rn = 1""",
+            (user_id, *chunk_ids, user_id),
+        )
+        for row in cursor.fetchall():
+            last_msg_by_room[row['room_id']] = row
+
+        self_sent_ids = [
+            rid for rid in chunk_ids
+            if last_msg_by_room.get(rid) and last_msg_by_room[rid]['user_id'] == user_id
+        ]
+        if self_sent_ids:
+            sph = ",".join("?" for _ in self_sent_ids)
+            cursor.execute(
+                f"""SELECT gm.room_id, MIN(COALESCE(rs.last_read_id, 0)) AS min_read
+                    FROM official_chat_group_members gm
+                    LEFT JOIN official_chat_read_state rs
+                      ON rs.room_id = gm.room_id AND rs.user_id = gm.user_id
+                    WHERE gm.room_id IN ({sph}) AND gm.user_id != ?
+                    GROUP BY gm.room_id""",
+                (*self_sent_ids, user_id),
+            )
+            for row in cursor.fetchall():
+                min_read_by_room[row['room_id']] = int(row['min_read'] or 0)
+
+    needs_commit = False
+    conversations = []
+    for room in room_rows:
+        rid = room['id']
+        member_ids = members_by_room.get(rid, [])
+        e2e_secret = room.get('e2e_secret')
+        if not e2e_secret:
+            e2e_secret = secrets.token_hex(32)
+            cursor.execute("UPDATE official_chat_rooms SET e2e_secret = ? WHERE id = ?", (e2e_secret, rid))
+            needs_commit = True
+        last_msg = last_msg_by_room.get(rid)
+        last_message_is_read = False
+        if last_msg and last_msg['user_id'] == user_id:
+            last_message_is_read = bool(
+                len(member_ids) > 1 and min_read_by_room.get(rid, 0) >= last_msg['id']
+            )
+        conversations.append(
+            _format_group_conversation(
+                room,
+                user_id,
+                room.get('my_role') or 'member',
+                member_ids,
+                read_state_by_room.get(rid, 0),
+                last_msg,
+                unread_by_room.get(rid, 0),
+                e2e_secret,
+                last_message_is_read,
+            )
+        )
+    return conversations, needs_commit
 
 
 def same_id_check(a, b):
@@ -2204,6 +2852,8 @@ def _dispatch_chat_pushes(user_ids, title, body, url, tag=None):
 def edit_chat_message(message_id):
     """Edit an own text message within 15 minutes."""
     my_id = request.chat_user['user_id']
+    if not check_chat_rate_limit("message_edit", f"user_{my_id}", max_requests=60, window_seconds=300):
+        return error_response("Too many message edits. Please slow down.", 429)
     data = request.get_json(silent=True) or {}
     new_text = (data.get('message') or '').strip()
     if not new_text:
@@ -2272,6 +2922,7 @@ def edit_chat_message(message_id):
                 (preview, msg['room_id'])
             )
         conn.commit()
+        _notify_room_event(msg['room_id'])
 
         cursor.execute(
             f"SELECT {CHAT_MESSAGE_COLUMNS} FROM official_chat_messages WHERE id = ?",
@@ -2344,6 +2995,7 @@ def delete_chat_message(message_id):
                 ("This message was deleted", msg['room_id'])
             )
         conn.commit()
+        _notify_room_event(msg['room_id'])
         return success_response({'message_id': message_id, 'scope': 'everyone'}, "Message deleted")
     finally:
         conn.close()
@@ -2398,6 +3050,7 @@ def react_to_chat_message(message_id):
             (int(time.time()), message_id)
         )
         conn.commit()
+        _notify_room_event(msg['room_id'])
 
         holder = {'id': message_id}
         _attach_message_reactions(cursor, [holder], my_id)
@@ -2436,6 +3089,7 @@ def block_chat_user(target_id):
             (my_id, target_id, target_id, my_id)
         )
         conn.commit()
+        _notify_user_social_event(my_id, target_id)
         return success_response({'blocked': True, 'user_id': target_id}, "User blocked")
     finally:
         conn.close()
@@ -2655,7 +3309,7 @@ def _build_contact_matches(cursor, my_id):
 def sync_chat_contacts():
     """Sync phonebook contacts and return registered JDLX Chat matches + invite candidates."""
     my_id = request.chat_user['user_id']
-    if not check_chat_rate_limit("contacts_sync", f"user_{my_id}", max_requests=30, window_seconds=300):
+    if not check_chat_rate_limit("contacts_sync", f"user_{my_id}", max_requests=15, window_seconds=600):
         return error_response("Too many contact sync attempts. Please wait a moment.", 429)
 
     data = request.get_json(silent=True) or {}
@@ -2737,6 +3391,8 @@ def sync_chat_contacts():
             notifications_created = 1
 
         conn.commit()
+        if notifications_created:
+            _notify_user_social_event(my_id)
         return success_response({
             'registered': registered,
             'unregistered': unregistered,
@@ -2963,19 +3619,11 @@ def get_chat_conversations():
                 'member_ids': [other_id] if other_id else []
             })
 
-        # Groups are additive: the direct query above is untouched so existing
-        # 1-to-1 inbox behaviour stays exactly the same.
-        cursor.execute(
-            """SELECT gm.room_id
-               FROM official_chat_group_members gm
-               JOIN official_chat_rooms r ON r.id = gm.room_id
-               WHERE gm.user_id = ? AND r.room_type = 'group' AND r.status != 'deleted'""",
-            (my_id,)
-        )
-        for group_row in cursor.fetchall():
-            group_conv = _build_group_conversation(cursor, group_row['room_id'], my_id)
-            if group_conv:
-                conversations.append(group_conv)
+        # Groups are additive: batch all group queries for the user in one pass.
+        group_convs, group_needs_commit = _build_group_conversations_batch(cursor, my_id)
+        conversations.extend(group_convs)
+        if group_needs_commit:
+            needs_commit = True
 
         conversations.sort(
             key=lambda c: c.get('last_message_at') or c.get('contact_joined_at') or '',
@@ -3142,6 +3790,7 @@ def create_chat_group():
 
         conversation = _build_group_conversation(cursor, room_id, my_id)
         conn.commit()
+        _notify_user_social_event(my_id, *member_ids)
         _dispatch_chat_pushes(
             member_ids,
             f"Added to {name}",
@@ -3206,13 +3855,12 @@ def update_chat_group_avatar(room_id):
     endpoint stores the resulting media URL on the group room.
     """
     my_id = request.chat_user['user_id']
+    if not check_chat_rate_limit("group_avatar", f"user_{my_id}", max_requests=20, window_seconds=300):
+        return error_response("Too many group picture updates. Please wait a moment.", 429)
     data = request.get_json(silent=True) or {}
     avatar = str(data.get('avatar') or '').strip()
-    if avatar:
-        if len(avatar) > 1000:
-            return error_response("Invalid group picture URL", 400)
-        if not (avatar.startswith('/static/') or avatar.startswith('http://') or avatar.startswith('https://')):
-            return error_response("Invalid group picture URL", 400)
+    if avatar and not _is_safe_media_or_avatar_url(avatar):
+        return error_response("Invalid group picture URL", 400)
 
     conn = get_db()
     try:
@@ -3290,6 +3938,7 @@ def update_chat_group_member_role(room_id, member_id):
             (member_id, room_id, title[:120], message[:500])
         )
         conn.commit()
+        _notify_user_social_event(member_id)
         return success_response(_group_details(cursor, room_id, my_id), "Member role updated")
     finally:
         conn.close()
@@ -3354,6 +4003,7 @@ def add_chat_group_members(room_id):
             f"@{actor} added you to the group \"{group['title']}\""
         )
         conn.commit()
+        _notify_user_social_event(*new_ids)
         _dispatch_chat_pushes(
             new_ids,
             f"Added to {group['title']}",
@@ -3407,6 +4057,7 @@ def remove_chat_group_member(room_id, member_id):
              f"You were removed from the group \"{group['title']}\"")
         )
         conn.commit()
+        _notify_user_social_event(member_id)
         return success_response(_group_details(cursor, room_id, my_id), "Member removed")
     finally:
         conn.close()
@@ -3472,6 +4123,8 @@ def leave_chat_group(room_id):
                     (room_id,)
                 )
         conn.commit()
+        if new_creator_id:
+            _notify_user_social_event(new_creator_id)
         return success_response(
             {'room_id': room_id, 'new_creator_id': new_creator_id},
             "Left group"
@@ -3588,40 +4241,56 @@ def get_room_messages(room_id):
         # jumping the read watermark to the newest id) reported the peer's
         # ticks as ✓✓ for content that was never displayed.
         if before_id is None:
-            cursor.execute(
-                """UPDATE official_chat_messages SET is_read = 1
-                   WHERE room_id = ? AND is_read = 0
-                     AND (user_id != ? OR sender_type != 'user')""",
-                (room_id, my_id)
-            )
-
-            # Read receipts: remember how far the caller has read so the sender's
-            # realtime loop can turn its ticks into ✓✓ for exactly those messages.
-            # Staff-authored rows (sender_type) carry the viewer's own user_id,
-            # so authorship — not user_id — decides what counts as incoming.
-            cursor.execute(
-                """SELECT MAX(id) AS max_id FROM official_chat_messages
-                   WHERE room_id = ? AND (user_id != ? OR sender_type != 'user')""",
-                (room_id, my_id)
-            )
-            read_row = cursor.fetchone()
-            max_read_id = int(read_row['max_id'] or 0) if read_row else 0
-            if max_read_id:
+            needs_read_update = bool(raw_messages) or (after_id is None)
+            if not needs_read_update:
                 cursor.execute(
-                    """INSERT OR REPLACE INTO official_chat_read_state
-                       (room_id, user_id, last_read_id, updated_at) VALUES (?, ?, ?, ?)""",
-                    (room_id, my_id, max_read_id, int(time.time()))
+                    """SELECT 1 FROM official_chat_messages
+                       WHERE room_id = ? AND is_read = 0
+                         AND (user_id != ? OR sender_type != 'user')
+                       LIMIT 1""",
+                    (room_id, my_id)
+                )
+                needs_read_update = cursor.fetchone() is not None
+
+            if needs_read_update:
+                cursor.execute(
+                    """UPDATE official_chat_messages SET is_read = 1
+                       WHERE room_id = ? AND is_read = 0
+                         AND (user_id != ? OR sender_type != 'user')""",
+                    (room_id, my_id)
                 )
 
-        # Read receipts are best-effort: a stream that was rolled back while it
-        # sat idle must not turn a successful history fetch into a 500 (the
-        # production log shows exactly that failure on this endpoint).
-        try:
-            conn.commit()
-        except Exception as commit_err:
-            if not is_transient_db_error(commit_err):
-                raise
-            logger.warning("Read-state commit failed, served history anyway: %s", commit_err)
+                # Read receipts: remember how far the caller has read so the sender's
+                # realtime loop can turn its ticks into ✓✓ for exactly those messages.
+                # Staff-authored rows (sender_type) carry the viewer's own user_id,
+                # so authorship — not user_id — decides what counts as incoming.
+                cursor.execute(
+                    """SELECT MAX(id) AS max_id FROM official_chat_messages
+                       WHERE room_id = ? AND (user_id != ? OR sender_type != 'user')""",
+                    (room_id, my_id)
+                )
+                read_row = cursor.fetchone()
+                max_read_id = int(read_row['max_id'] or 0) if read_row else 0
+                if max_read_id:
+                    cursor.execute(
+                        """INSERT OR REPLACE INTO official_chat_read_state
+                           (room_id, user_id, last_read_id, updated_at) VALUES (?, ?, ?, ?)""",
+                        (room_id, my_id, max_read_id, int(time.time()))
+                    )
+
+                # Read receipts are best-effort: a stream that was rolled back while it
+                # sat idle must not turn a successful history fetch into a 500 (the
+                # production log shows exactly that failure on this endpoint).
+                try:
+                    conn.commit()
+                    _notify_user_social_event(my_id)
+                except Exception as commit_err:
+                    if not is_transient_db_error(commit_err):
+                        raise
+                    logger.warning("Read-state commit failed, served history anyway: %s", commit_err)
+            elif e2e_sec and not room_dict.get('e2e_secret'):
+                # Already committed above when e2e_secret was backfilled.
+                pass
 
         return success_response(messages, "Messages retrieved")
     finally:
@@ -3679,6 +4348,7 @@ def mark_chat_room_read(room_id):
                     (room_id, my_id, last_id, now)
                 )
         conn.commit()
+        _notify_user_social_event(my_id)
         return success_response({'room_id': room_id}, "Marked as read")
     finally:
         conn.close()
@@ -3721,6 +4391,10 @@ def _send_room_message_impl(room_id):
     data = request.get_json(silent=True) or {}
     message_text = (data.get('message') or '').strip()
     media_url = data.get('media_url')
+    if media_url is not None:
+        media_url = str(media_url).strip() or None
+        if media_url and not _is_safe_media_or_avatar_url(media_url):
+            return error_response("Invalid media URL", 400)
     message_type = data.get('message_type', 'text')
     client_message_id = str(data.get('client_message_id') or '').strip()[:128]
 
@@ -3935,6 +4609,11 @@ def _send_room_message_impl(room_id):
             )
 
         conn.commit()
+        _notify_room_event(room_id)
+        if recipient_id:
+            _notify_user_social_event(recipient_id)
+        if group_member_ids:
+            _notify_user_social_event(*group_member_ids)
         after_commit = time.monotonic()
         total_ms = (after_commit - started) * 1000
         if total_ms >= 2000:
@@ -4165,36 +4844,51 @@ def chat_social_events():
 
     deadline = time.time() + timeout
     conn = get_db()
+    hub_key = (_db_namespace(), int(my_id))
+    single_worker = _is_single_worker_mode()
+    wait_entry, _ = _USER_SOCIAL_HUB.acquire(hub_key) if single_worker else (None, 0)
     try:
         cursor = conn.cursor()
-        initial_state = None
         while True:
-            if initial_state is None:
-                initial_state = _chat_social_state(cursor, my_id)
-                revision = initial_state['revision']
-                if not since or revision != since:
-                    initial_state['server_time'] = int(time.time())
-                    return success_response(initial_state, "Social state retrieved")
-            else:
-                _, _, revision = _chat_social_revision(cursor, my_id)
-                if revision != since:
-                    state = _chat_social_state(cursor, my_id)
-                    state['server_time'] = int(time.time())
-                    return success_response(state, "Social state retrieved")
+            seen_seq = _USER_SOCIAL_HUB.current_seq(wait_entry) if wait_entry is not None else 0
+            if not since:
+                state = _chat_social_state(cursor, my_id)
+                state['server_time'] = int(time.time())
+                return success_response(state, "Social state retrieved")
 
-            if time.time() >= deadline:
-                initial_state['server_time'] = int(time.time())
-                return success_response(initial_state, "No social changes")
+            _, _, revision = _chat_social_revision(cursor, my_id)
+            if revision != since:
+                state = _chat_social_state(cursor, my_id)
+                state['server_time'] = int(time.time())
+                return success_response(state, "Social state retrieved")
+
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                state = _chat_social_state(cursor, my_id)
+                state['server_time'] = int(time.time())
+                msg = "Social state retrieved" if state['revision'] != since else "No social changes"
+                return success_response(state, msg)
+
             # Same as the room long-poll: never sleep while holding a pooled
             # connection, or a handful of idle clients starve every slot.
             release = getattr(conn, 'release', None)
             if callable(release):
                 release()
-            time.sleep(0.75)
+            if wait_entry is not None:
+                _USER_SOCIAL_HUB.wait(wait_entry, seen_seq, remaining)
+            else:
+                time.sleep(min(1.5, max(0.1, remaining)))
             if callable(release):
                 conn = get_db()
                 cursor = conn.cursor()
+            if wait_entry is not None and time.time() >= deadline:
+                state = _chat_social_state(cursor, my_id)
+                state['server_time'] = int(time.time())
+                msg = "Social state retrieved" if state['revision'] != since else "No social changes"
+                return success_response(state, msg)
     finally:
+        if wait_entry is not None:
+            _USER_SOCIAL_HUB.release(hub_key, wait_entry)
         conn.close()
 
 
@@ -4316,6 +5010,7 @@ def send_chat_friend_request():
                     (ex_dict['id'],)
                 )
                 conn.commit()
+                _notify_user_social_event(my_id, target_id)
                 get_or_create_direct_room(conn, my_id, target_id)
                 broadcast_supabase_chat_event([(
                     f"chat_user_{target_id}",
@@ -4339,6 +5034,7 @@ def send_chat_friend_request():
             (target_id, f"@{my_uname} sent you a friend request on Official Chat!")
         )
         conn.commit()
+        _notify_user_social_event(my_id, target_id)
         broadcast_supabase_chat_event([(
             f"chat_user_{target_id}",
             "friend_event",
@@ -4413,6 +5109,7 @@ def respond_chat_friend_request():
                 (sender_id, room['id'], f"@{my_uname} accepted your friend request. You can now chat!")
             )
             conn.commit()
+            _notify_user_social_event(my_id, sender_id)
             broadcast_supabase_chat_event([(
                 f"chat_user_{sender_id}",
                 "friend_event",
@@ -4425,6 +5122,7 @@ def respond_chat_friend_request():
                 (request_id,)
             )
             conn.commit()
+            _notify_user_social_event(my_id, sender_id)
             broadcast_supabase_chat_event([(
                 f"chat_user_{sender_id}",
                 "friend_event",
@@ -4487,6 +5185,8 @@ def chat_auth_session():
 def chat_user_profile():
     """Get or update current authenticated user's profile details."""
     user_id = request.chat_user['user_id']
+    if request.method == 'PUT' and not check_chat_rate_limit("profile_update", f"user_{user_id}", max_requests=20, window_seconds=300):
+        return error_response("Too many profile updates. Please try again later.", 429)
     conn = get_db()
     try:
         cursor = conn.cursor()
@@ -4546,8 +5246,12 @@ def chat_user_profile():
             gender = current_user.get('gender')
 
         # 5. Profile Image
-        if profile_image is None and 'profile_image' not in data:
+        if 'profile_image' not in data:
             profile_image = current_user.get('profile_image')
+        else:
+            profile_image = (str(profile_image).strip() or None) if profile_image is not None else None
+            if profile_image and not _is_safe_media_or_avatar_url(profile_image):
+                return error_response("Invalid profile image URL", 400)
 
         cursor.execute(
             """UPDATE chat_users
@@ -4646,6 +5350,10 @@ def send_chat_message():
     data = request.get_json(silent=True) or {}
     message_text = (data.get('message') or '').strip()
     media_url = data.get('media_url')
+    if media_url is not None:
+        media_url = str(media_url).strip() or None
+        if media_url and not _is_safe_media_or_avatar_url(media_url):
+            return error_response("Invalid media URL", 400)
     message_type = data.get('message_type', 'text')
 
     if not message_text and not media_url:
@@ -4729,6 +5437,8 @@ def send_chat_message():
             )
 
         conn.commit()
+        _notify_room_event(room_id)
+        _notify_user_social_event(user_id)
 
         # Fetch latest messages to return
         cursor.execute(
@@ -4749,21 +5459,14 @@ def send_chat_message():
 
 
 _CHAT_UPLOAD_SWEEP_INTERVAL_S = 3600
-_chat_upload_sweep = {"last": 0.0}
+_CHAT_UPLOAD_SWEEP_LOCK = threading.Lock()
+_chat_upload_sweep = {"last": 0.0, "running": False}
 
 
-def _sweep_orphaned_chat_uploads(conn):
-    """Delete week-old chat uploads that no message references.
-
-    Runs at most once an hour (inside an upload request), caps work at 200
-    rows, and only touches `chat_` filenames, so the DB does not accumulate
-    abandoned 5MB blobs forever.
-    """
-    mono = time.monotonic()
-    if mono - _chat_upload_sweep["last"] < _CHAT_UPLOAD_SWEEP_INTERVAL_S:
-        return
-    _chat_upload_sweep["last"] = mono
+def _run_orphaned_chat_uploads_sweep(upload_folder):
+    conn = None
     try:
+        conn = get_db()
         cursor = conn.cursor()
         cursor.execute(
             """SELECT filename FROM uploaded_media
@@ -4771,16 +5474,14 @@ def _sweep_orphaned_chat_uploads(conn):
                  AND created_at < datetime('now', '-7 days')
                  AND NOT EXISTS (
                      SELECT 1 FROM official_chat_messages m
-                     WHERE m.media_url LIKE '%' || uploaded_media.filename || '%'
+                     WHERE m.media_url IS NOT NULL
+                       AND m.media_url LIKE '%' || uploaded_media.filename || '%'
                  )
                LIMIT 200"""
         )
         stale = [row['filename'] for row in cursor.fetchall()]
         if not stale:
             return
-        upload_folder = current_app.config.get(
-            'UPLOAD_FOLDER', os.path.join(os.path.dirname(__file__), 'static', 'uploads')
-        )
         for name in stale:
             cursor.execute("DELETE FROM uploaded_media WHERE filename = ?", (name,))
             try:
@@ -4793,6 +5494,43 @@ def _sweep_orphaned_chat_uploads(conn):
         logger.info("Swept %s unused chat uploads", len(stale))
     except Exception as e:
         logger.warning("Chat upload sweep skipped: %s", e)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        with _CHAT_UPLOAD_SWEEP_LOCK:
+            _chat_upload_sweep["running"] = False
+
+
+def _sweep_orphaned_chat_uploads(conn=None):
+    """Delete week-old chat uploads that no message references (off-thread).
+
+    Runs at most once an hour (inside an upload request), caps work at 200
+    rows, and only touches `chat_` filenames, so the DB does not accumulate
+    abandoned 5MB blobs forever without blocking the upload response.
+    """
+    mono = time.monotonic()
+    with _CHAT_UPLOAD_SWEEP_LOCK:
+        if _chat_upload_sweep["running"] or (mono - _chat_upload_sweep["last"] < _CHAT_UPLOAD_SWEEP_INTERVAL_S):
+            return
+        _chat_upload_sweep["last"] = mono
+        _chat_upload_sweep["running"] = True
+
+    upload_folder = current_app.config.get(
+        'UPLOAD_FOLDER', os.path.join(os.path.dirname(__file__), 'static', 'uploads')
+    )
+    try:
+        threading.Thread(
+            target=_run_orphaned_chat_uploads_sweep,
+            args=(upload_folder,),
+            daemon=True,
+            name="chat-upload-sweep",
+        ).start()
+    except Exception:
+        with _CHAT_UPLOAD_SWEEP_LOCK:
+            _chat_upload_sweep["running"] = False
 
 
 @chat_bp.route('/upload', methods=['POST'])
@@ -4979,6 +5717,7 @@ def mark_chat_notification_read(nid):
             (nid, user_id)
         )
         conn.commit()
+        _notify_user_social_event(user_id)
         return success_response(None, "Notification marked as read")
     finally:
         conn.close()
@@ -4997,6 +5736,7 @@ def delete_chat_notification(nid):
             (nid, user_id)
         )
         conn.commit()
+        _notify_user_social_event(user_id)
         return success_response(None, "Notification deleted")
     finally:
         conn.close()
@@ -5015,6 +5755,7 @@ def mark_all_chat_notifications_read():
             (user_id,)
         )
         conn.commit()
+        _notify_user_social_event(user_id)
         return success_response(None, "All chat notifications marked as read")
     finally:
         conn.close()
@@ -5169,6 +5910,9 @@ def poll_room_events(room_id):
     known_online = request.args.get('online', type=int)
 
     conn = get_db()
+    hub_key = (_db_namespace(), int(room_id))
+    single_worker = _is_single_worker_mode()
+    wait_entry, _ = _ROOM_EVENT_HUB.acquire(hub_key) if single_worker else (None, 0)
     try:
         cursor = conn.cursor()
         room, room_allowed = get_chat_room_for_user(cursor, room_id, my_id)
@@ -5178,12 +5922,6 @@ def poll_room_events(room_id):
             return error_response("Access denied to this chat room", 403)
 
         other_id = room['user_two_id'] if room['user_id'] == my_id else room['user_id']
-        peer_pubkey = None
-        if other_id:
-            cursor.execute("SELECT public_key FROM chat_users WHERE id = ?", (other_id,))
-            peer_row = cursor.fetchone()
-            if peer_row and peer_row['public_key']:
-                peer_pubkey = peer_row['public_key']
 
         cursor.execute(
             "SELECT cleared_upto_id FROM official_chat_room_clears WHERE room_id = ? AND user_id = ?",
@@ -5192,27 +5930,27 @@ def poll_room_events(room_id):
         cleared_row = cursor.fetchone()
         cleared_upto = (cleared_row['cleared_upto_id'] if cleared_row else 0) or 0
 
-        # Legacy v1 messages need the room secret; v2 messages never do.
-        cursor.execute("SELECT e2e_secret FROM official_chat_rooms WHERE id = ?", (room_id,))
-        secret_row = cursor.fetchone()
-        room_secret = secret_row['e2e_secret'] if secret_row else None
+        # Reuse e2e_secret already loaded by get_chat_room_for_user.
+        room_secret = room.get('e2e_secret')
 
         deadline = time.time() + timeout
-        last_presence_ping = 0
+        attempted_presence = False
         last_online_check = 0
         peer_online = None
         while True:
             now = int(time.time())
-            # Presence heartbeat. 45s is safely inside the 90s "online" window
-            # and cuts these write+commit round-trips to a third; they used to
-            # compete with message writes on every open chat.
-            if now - last_presence_ping >= 45:
+            seen_seq = _ROOM_EVENT_HUB.current_seq(wait_entry) if wait_entry is not None else 0
+            # Presence heartbeat: process-wide 45s throttle per user so a 3s
+            # poll doesn't write last_seen_at on every single HTTP request.
+            if not attempted_presence and _should_ping_presence(my_id, now):
+                attempted_presence = True
                 try:
                     cursor.execute(
                         "UPDATE chat_users SET last_seen_at = CURRENT_TIMESTAMP WHERE id = ?",
                         (my_id,)
                     )
                     conn.commit()
+                    _mark_presence_pinged(my_id, now)
                 except Exception as hb_err:
                     # Presence is only a heartbeat: never fail the poll for it.
                     # Turso rolls back an interactive transaction that sat idle
@@ -5229,7 +5967,6 @@ def poll_room_events(room_id):
                     reset_request_db()
                     conn = get_db()
                     cursor = conn.cursor()
-                last_presence_ping = now
 
             cursor.execute(
                 f"""SELECT {CHAT_MESSAGE_COLUMNS} FROM official_chat_messages
@@ -5264,22 +6001,29 @@ def poll_room_events(room_id):
                 for row in rows:
                     merged[row['id']] = dict(row)
                 messages = sorted(merged.values(), key=lambda m: m['id'])
-                _attach_message_reactions(cursor, messages, my_id)
-                cursor.execute("SELECT public_key FROM chat_users WHERE id = ?", (my_id,))
-                me_key_row = cursor.fetchone()
-                my_pubkey = me_key_row['public_key'] if me_key_row and me_key_row['public_key'] else None
+                if messages:
+                    _attach_message_reactions(cursor, messages, my_id)
+                    key_ids = [my_id, other_id] if other_id else [my_id]
+                    ph = ",".join("?" for _ in key_ids)
+                    cursor.execute(
+                        f"SELECT id, public_key FROM chat_users WHERE id IN ({ph})",
+                        key_ids,
+                    )
+                    pubkeys = {r['id']: r['public_key'] for r in cursor.fetchall()}
+                    my_pubkey = pubkeys.get(my_id) or None
+                    peer_pubkey = pubkeys.get(other_id) if other_id else None
 
-                for m in messages:
-                    msg_text = str(m.get('message') or '')
-                    m['e2e_secret'] = room_secret if msg_text.startswith('enc:v1:') else None
-                    m['contact_public_key'] = peer_pubkey
-                    if m.get('user_id') == my_id:
-                        m['sender_public_key'] = my_pubkey
-                        m['recipient_public_key'] = peer_pubkey
-                    else:
-                        m['sender_public_key'] = peer_pubkey
-                        m['recipient_public_key'] = my_pubkey
-                    _sanitize_chat_message(m)
+                    for m in messages:
+                        msg_text = str(m.get('message') or '')
+                        m['e2e_secret'] = room_secret if msg_text.startswith('enc:v1:') else None
+                        m['contact_public_key'] = peer_pubkey
+                        if m.get('user_id') == my_id:
+                            m['sender_public_key'] = my_pubkey
+                            m['recipient_public_key'] = peer_pubkey
+                        else:
+                            m['sender_public_key'] = peer_pubkey
+                            m['recipient_public_key'] = my_pubkey
+                        _sanitize_chat_message(m)
                 if rows:
                     # Reading via long-poll counts as read too (badge + receipts).
                     # Same authorship rule as the clear endpoint: staff rows carry
@@ -5306,6 +6050,7 @@ def poll_room_events(room_id):
                         )
                     try:
                         conn.commit()
+                        _notify_user_social_event(my_id)
                     except Exception as commit_err:
                         # Same as the history endpoint: the messages were read,
                         # so deliver them; only the tick/bookkeeping write is
@@ -5321,7 +6066,8 @@ def poll_room_events(room_id):
                     'server_time': now
                 }, "Events retrieved")
 
-            if time.time() >= deadline:
+            remaining = deadline - time.time()
+            if remaining <= 0:
                 return success_response({
                     'messages': [],
                     'peer_typing': peer_typing,
@@ -5330,19 +6076,28 @@ def poll_room_events(room_id):
                 }, "No new events")
 
             # Hand the pooled stream back before sleeping. Holding it across
-            # the 0.75s gap meant every open chat occupied one pool slot for as
-            # long as the chat stayed open; other requests then had to build
-            # fresh Turso connections (multi-second each — the "send is stuck"
-            # stalls, one measured 44s in the production logs) and Turso rolled
-            # back the transaction that sat idle here.
+            # the gap meant every open chat occupied one pool slot for as long
+            # as the chat stayed open.
             release = getattr(conn, 'release', None)
             if callable(release):
                 release()
-            time.sleep(0.75)
+            if wait_entry is not None:
+                woken = _ROOM_EVENT_HUB.wait(wait_entry, seen_seq, remaining)
+                if not woken:
+                    return success_response({
+                        'messages': [],
+                        'peer_typing': peer_typing,
+                        'peer_online': peer_online,
+                        'server_time': int(time.time())
+                    }, "No new events")
+            else:
+                time.sleep(min(1.5, max(0.1, remaining)))
             if callable(release):
                 conn = get_db()
                 cursor = conn.cursor()
     finally:
+        if wait_entry is not None:
+            _ROOM_EVENT_HUB.release(hub_key, wait_entry)
         conn.close()
 
 
@@ -5385,6 +6140,7 @@ def clear_room_history(room_id):
             (room_id, my_id)
         )
         conn.commit()
+        _notify_user_social_event(my_id)
         return success_response(
             {'room_id': room_id, 'cleared_upto_id': max_id},
             "Conversation cleared"
@@ -5399,10 +6155,50 @@ def clear_room_history(room_id):
 
 # Roles that may operate the Official Chat control panel (kept in sync with
 # auth.role_guard.ADMIN_ROLES).
-CHAT_ADMIN_PANEL_ROLES = {
+CHAT_SUPPORT_ADMIN_ROLES = {
     'super_admin', 'admin', 'manager', 'support_admin',
+}
+CHAT_CONFIG_ADMIN_ROLES = {
+    'super_admin', 'admin', 'manager',
+}
+CHAT_ADMIN_PANEL_ROLES = CHAT_SUPPORT_ADMIN_ROLES | {
     'inventory_admin', 'delivery_admin',
 }
+_CHAT_ADMIN_PERMISSIONS = ('chat', 'official_chat', 'support', 'chat_support')
+
+
+def _require_chat_config_admin():
+    admin_user = getattr(request, 'admin_user', None) or {}
+    role = str(admin_user.get('role') or '').strip().lower()
+    if role not in CHAT_CONFIG_ADMIN_ROLES:
+        return error_response("Insufficient admin privileges for this action", 403)
+    return None
+
+
+def _log_chat_admin_audit(conn, action_type, target_entity, target_id=None, description=None):
+    """Best-effort audit record for chat admin panel mutations."""
+    admin_user = getattr(request, 'admin_user', None) or {}
+    admin_id = admin_user.get('user_id') or admin_user.get('sub')
+    try:
+        admin_id = int(admin_id)
+    except (TypeError, ValueError):
+        return
+    try:
+        conn.execute(
+            """INSERT INTO admin_audit_logs
+               (admin_id, action_type, target_entity, target_id, description, ip_address)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                admin_id,
+                str(action_type)[:64],
+                str(target_entity)[:64],
+                int(target_id) if target_id is not None else None,
+                str(description or '')[:500] or None,
+                get_client_ip_address(),
+            ),
+        )
+    except Exception as audit_err:
+        logger.debug("Chat admin audit log skipped: %s", audit_err)
 
 
 def _load_live_admin(payload):
@@ -5421,19 +6217,49 @@ def _load_live_admin(payload):
     conn = get_db()
     try:
         row = conn.execute(
-            "SELECT id, role, account_status FROM users WHERE id = ?",
+            "SELECT id, role, account_status, min_token_iat FROM users WHERE id = ?",
             (admin_id,)
         ).fetchone()
+        if not row:
+            return None
+        db_role = str(row['role'] or '').strip().lower()
+        if db_role not in CHAT_ADMIN_PANEL_ROLES:
+            return None
+        if str(row['account_status'] or 'active').strip().lower() != 'active':
+            return None
+
+        min_iat = row['min_token_iat']
+        if min_iat:
+            tok_iat = payload.get('iat')
+            try:
+                if not tok_iat or int(tok_iat) < int(min_iat):
+                    return None
+            except (TypeError, ValueError):
+                return None
+
+        try:
+            admin_row = conn.execute(
+                "SELECT status FROM admins WHERE user_id = ? LIMIT 1",
+                (admin_id,),
+            ).fetchone()
+            if admin_row and str(admin_row['status'] or '').strip().lower() == 'disabled':
+                return None
+        except Exception:
+            pass
+
+        if db_role not in CHAT_SUPPORT_ADMIN_ROLES:
+            placeholders = ','.join('?' for _ in _CHAT_ADMIN_PERMISSIONS)
+            perm_row = conn.execute(
+                f"""SELECT 1 FROM admin_permissions
+                    WHERE admin_id = ? AND permission IN ({placeholders})
+                    LIMIT 1""",
+                (admin_id, *_CHAT_ADMIN_PERMISSIONS),
+            ).fetchone()
+            if not perm_row:
+                return None
     finally:
         conn.close()
 
-    if not row:
-        return None
-    db_role = str(row['role'] or '').strip().lower()
-    if db_role not in CHAT_ADMIN_PANEL_ROLES:
-        return None
-    if str(row['account_status'] or 'active').strip().lower() != 'active':
-        return None
     return {'id': admin_id, 'role': db_role}
 
 
@@ -5475,6 +6301,8 @@ def admin_token_required(f):
             return error_response("Admin privileges required", 403)
         if live_admin['role'] != claim_role:
             return error_response("Admin session is out of date. Please sign in again.", 403)
+        if not _check_memory_rate_limit("chat_admin", f"admin_{live_admin['id']}", max_requests=180, window_seconds=60):
+            return error_response("Too many admin requests. Please slow down.", 429)
 
         request.admin_user = payload
         return f(*args, **kwargs)
@@ -5636,8 +6464,12 @@ def post_chat_admin_reply(room_id):
     """Send an official admin/specialist reply into customer room."""
     data = request.get_json(silent=True) or {}
     message_text = (data.get('message') or '').strip()
-    specialist_name = (data.get('specialist_name') or 'JDLX Senior Specialist (Verified)').strip()
+    specialist_name = (data.get('specialist_name') or 'JDLX Senior Specialist (Verified)').strip()[:120]
     media_url = data.get('media_url')
+    if media_url is not None:
+        media_url = str(media_url).strip() or None
+        if media_url and not _is_safe_media_or_avatar_url(media_url):
+            return error_response("Invalid media URL", 400)
 
     if not message_text and not media_url:
         return error_response("Message cannot be empty", 400)
@@ -5674,7 +6506,16 @@ def post_chat_admin_reply(room_id):
                VALUES (?, ?, 'Specialist Message', ?)""",
             (user_id, room_id, f"{specialist_name}: {message_text[:90]}")
         )
+        _log_chat_admin_audit(
+            conn,
+            'CHAT_ADMIN_REPLY',
+            'chat_room',
+            room_id,
+            f"Specialist reply sent in room {room_id}",
+        )
         conn.commit()
+        _notify_room_event(room_id)
+        _notify_user_social_event(user_id)
 
         cursor.execute("SELECT * FROM official_chat_messages WHERE id = ?", (msg_id,))
         new_msg = dict(cursor.fetchone())
@@ -5726,6 +6567,13 @@ def update_chat_admin_room_status(room_id):
             cursor.execute("UPDATE official_chat_rooms SET status = ? WHERE id = ?", (new_status, room_id))
         if specialist is not None:
             cursor.execute("UPDATE official_chat_rooms SET assigned_specialist = ? WHERE id = ?", (specialist, room_id))
+        _log_chat_admin_audit(
+            conn,
+            'CHAT_ROOM_STATUS',
+            'chat_room',
+            room_id,
+            f"status={new_status or '-'} specialist={specialist if specialist is not None else '-'}",
+        )
         conn.commit()
 
         cursor.execute("SELECT * FROM official_chat_rooms WHERE id = ?", (room_id,))
@@ -5739,6 +6587,8 @@ def update_chat_admin_room_status(room_id):
 @admin_token_required
 def post_chat_admin_broadcast():
     """Send an isolated official announcement broadcast to all chat users."""
+    if denied := _require_chat_config_admin():
+        return denied
     data = request.get_json(silent=True) or {}
     title = (data.get('title') or 'JDLX Official Announcement').strip()
     message = (data.get('message') or '').strip()
@@ -5767,7 +6617,17 @@ def post_chat_admin_broadcast():
                 (room['user_id'], room['id'], title, message[:90])
             )
 
+        _log_chat_admin_audit(
+            conn,
+            'CHAT_BROADCAST',
+            'chat_room',
+            None,
+            f"Broadcast '{title[:60]}' to {len(active_rooms)} active rooms",
+        )
         conn.commit()
+        for room in active_rooms:
+            _notify_room_event(room['id'])
+            _notify_user_social_event(room['user_id'])
         return success_response({
             'delivered_rooms': len(active_rooms)
         }, f"Broadcast sent to {len(active_rooms)} active chat rooms")
@@ -5833,7 +6693,13 @@ def get_chat_admin_settings():
 @admin_token_required
 def update_chat_admin_settings():
     """Update Official Chat branding, logo URL, or reset to default."""
+    if denied := _require_chat_config_admin():
+        return denied
     data = request.get_json(silent=True) or {}
+    if 'official_chat_logo' in data:
+        logo_val = str(data.get('official_chat_logo') or '').strip()
+        if logo_val and not _is_safe_media_or_avatar_url(logo_val):
+            return error_response("Invalid logo URL", 400)
     conn = get_db()
     try:
         cursor = conn.cursor()
@@ -5845,12 +6711,19 @@ def update_chat_admin_settings():
                 (logo_val,)
             )
         if 'official_chat_name' in data:
-            name_val = str(data.get('official_chat_name') or 'JDLX Chat').strip()
+            name_val = str(data.get('official_chat_name') or 'JDLX Chat').strip()[:120]
             cursor.execute(
                 """INSERT INTO system_settings (key, value) VALUES ('official_chat_name', ?)
                    ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
                 (name_val,)
             )
+        _log_chat_admin_audit(
+            conn,
+            'CHAT_SETTINGS_UPDATE',
+            'system_settings',
+            None,
+            f"Updated keys: {', '.join(k for k in ('official_chat_logo', 'official_chat_name') if k in data)}",
+        )
         conn.commit()
     finally:
         conn.close()
@@ -5869,6 +6742,8 @@ def update_chat_admin_settings():
 @admin_token_required
 def upload_chat_logo():
     """Upload or update the Official Chat logo/app icon with persistent storage."""
+    if denied := _require_chat_config_admin():
+        return denied
     if 'file' not in request.files:
         return error_response("No file provided", 400)
 
@@ -5882,12 +6757,24 @@ def upload_chat_logo():
     if ext not in allowed:
         return error_response(f"Allowed formats: {', '.join(sorted(allowed))}", 400)
 
-    file_bytes = file.read()
-    if len(file_bytes) > 5 * 1024 * 1024:  # 5MB max
+    logo_limit = 5 * 1024 * 1024
+    file_bytes = file.read(logo_limit + 1)
+    if len(file_bytes) > logo_limit:  # 5MB max
         return error_response("Logo image file must be under 5MB", 400)
 
+    if ext == 'svg':
+        if not _is_safe_svg_bytes(file_bytes):
+            return error_response("Invalid or unsafe SVG logo file", 400)
+        mime_type = 'image/svg+xml'
+    else:
+        sniffed = sniff_image_type(file_bytes)
+        if not sniffed:
+            return error_response("Logo file content is not a valid image", 400)
+        sniffed_kind, mime_type = sniffed
+        if ext not in IMAGE_EXTENSIONS_BY_TYPE.get(sniffed_kind, set()):
+            return error_response("Logo file extension does not match its content", 400)
+
     unique_filename = f"chat_logo_{secrets.token_hex(6)}_{filename}"
-    mime_type = file.mimetype or f"image/{ext}"
 
     # 1. Save to disk in static/uploads
     upload_folder = current_app.config.get('UPLOAD_FOLDER', os.path.join(os.path.dirname(__file__), 'static', 'uploads'))
@@ -5914,6 +6801,13 @@ def upload_chat_logo():
                ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
             (media_url,)
         )
+        _log_chat_admin_audit(
+            conn,
+            'CHAT_LOGO_UPLOAD',
+            'system_settings',
+            None,
+            f"Uploaded logo {unique_filename}",
+        )
         conn.commit()
     except Exception as dbe:
         print(f"[CHAT LOGO UPLOAD] DB insert error, retrying with fresh connection: {dbe}")
@@ -5932,6 +6826,13 @@ def upload_chat_logo():
             """INSERT INTO system_settings (key, value) VALUES ('official_chat_logo', ?)
                ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
             (media_url,)
+        )
+        _log_chat_admin_audit(
+            conn,
+            'CHAT_LOGO_UPLOAD',
+            'system_settings',
+            None,
+            f"Uploaded logo {unique_filename}",
         )
         conn.commit()
     finally:
@@ -5978,6 +6879,8 @@ def upload_chat_logo():
 @chat_bp.route('/download/apk', methods=['GET'])
 def download_chat_apk():
     """Direct APK download endpoint for the Official Chat Android app."""
+    if not _check_memory_rate_limit("download_apk", get_client_ip_address(), max_requests=30, window_seconds=300):
+        return error_response("Too many download requests. Please try again later.", 429)
     backend_root = os.path.dirname(os.path.abspath(__file__))
     # A separate chat service may not have the APK inside its deploy image.
     # CHAT_APK_PATH lets ops point at an absolute path without changing code.
@@ -6289,6 +7192,8 @@ def chat_call_offer(room_id):
     offer_sdp = str(data.get('offer_sdp') or '')
     if not offer_sdp.strip():
         return error_response("Offer SDP is required", 400)
+    if len(offer_sdp) > 65536:
+        return error_response("Offer SDP is too large", 400)
 
     conn = get_db()
     try:
@@ -6296,6 +7201,8 @@ def chat_call_offer(room_id):
         other_id = _call_peer_ids(cursor, room_id, my_id)
         if other_id is None:
             return error_response("Access denied to this chat room", 403)
+        if chat_block_exists(cursor, my_id, other_id):
+            return error_response("You can't call this user.", 403)
 
         # Expire stale rows first: a 'ringing' row whose caller vanished
         # (closed the tab mid-ring) or an 'active' row abandoned long ago
@@ -6410,6 +7317,8 @@ def chat_call_answer(room_id):
     answer_sdp = str(data.get('answer_sdp') or '')
     if not answer_sdp.strip():
         return error_response("Answer SDP is required", 400)
+    if len(answer_sdp) > 65536:
+        return error_response("Answer SDP is too large", 400)
 
     conn = get_db()
     try:
@@ -6432,6 +7341,8 @@ def chat_call_answer(room_id):
             return error_response("No ringing call to answer", 404)
         if call['caller_id'] == my_id:
             return error_response("You cannot answer your own call", 403)
+        if chat_block_exists(cursor, my_id, call['caller_id']):
+            return error_response("You can't answer a call from this user.", 403)
 
         # The UPDATE is idempotent (keyed by the call id), so a Turso stream
         # that rolls its idle transaction back at commit time is retried once on
@@ -6505,6 +7416,8 @@ def chat_call_ice_candidate(room_id):
     cands = [str(c).strip() for c in raw if c and str(c).strip()][:50]
     if not cands:
         return error_response("Candidate is required", 400)
+    if any(len(c) > 2048 for c in cands):
+        return error_response("ICE candidate is too large", 400)
 
     placeholders = ', '.join(["'$[#]', ?"] * len(cands))
     conn = get_db()

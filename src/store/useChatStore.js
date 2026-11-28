@@ -34,6 +34,7 @@ import {
   readIdentity,
   clearIdentity,
   restoreIdentityFromJwkString,
+  hardenIdentityNonExtractable,
   encryptRoomMessageV2,
   decryptRoomMessageV2,
   deriveRoomKeyV2,
@@ -41,7 +42,8 @@ import {
   isEncryptedMessage,
   encryptIdentityBackup,
   decryptIdentityBackup,
-  isEncryptedIdentityBackup
+  isEncryptedIdentityBackup,
+  validateRecoveryPinStrength
 } from '../utils/chatCrypto'
 
 const CHAT_TOKEN_KEY = 'jdlx_chat_token'
@@ -1060,7 +1062,7 @@ async function ensureLocalIdentity(get, set) {
       if (backup) {
         // Legacy plaintext backup from an older build: keep the existing
         // cross-device restore flow working, then encourage PIN setup.
-        identity = await restoreIdentityFromJwkString(uid, backup)
+        identity = await restoreIdentityFromJwkString(uid, backup, { extractable: true })
       }
       if (!identity?.privateKey) {
         identity = await getOrCreateIdentityKeypair(uid)
@@ -1550,32 +1552,52 @@ export const useChatStore = create((set, get) => ({
   // Encrypt this device's identity key with a recovery PIN and store only the
   // ciphertext on the server. Cross-device restore stays available, but the
   // backend cannot decrypt the backup.
-  saveRecoveryPin: async (passphrase) => {
+  saveRecoveryPin: async (passphrase, currentPassphrase = '') => {
     const token = get().chatToken
     const uid = get().chatUser?.id
     const pin = typeof passphrase === 'string' ? passphrase.trim() : ''
     if (!token || !uid) return { success: false, error: 'Not signed in' }
-    if (pin.length < 6) return { success: false, error: 'Recovery PIN must be at least 6 characters' }
+    const strengthErr = validateRecoveryPinStrength(pin)
+    if (strengthErr) return { success: false, error: strengthErr }
 
     try {
       const identity = await ensureLocalIdentity(get, set)
       if (!identity) return { success: false, error: 'Unlock your chats before setting a recovery PIN' }
 
-      let { jwkPrivate, jwkPublic } = identity
-      if (!jwkPrivate || !jwkPublic) {
+      let backupJwk = null
+      let jwkPrivate = null
+      let jwkPublic = null
+
+      if (identity.privateKey?.extractable) {
         const cryptoObj = typeof window !== 'undefined' ? (window.crypto || null) : null
         if (!cryptoObj?.subtle) return { success: false, error: 'Encryption is not supported in this browser' }
         jwkPrivate = await cryptoObj.subtle.exportKey('jwk', identity.privateKey)
         jwkPublic = await cryptoObj.subtle.exportKey('jwk', identity.publicKey)
-        identity.jwkPrivate = jwkPrivate
-        identity.jwkPublic = jwkPublic
+        backupJwk = JSON.stringify({
+          jwkPrivate,
+          jwkPublic,
+          publicKeyB64: identity.publicKeyB64
+        })
+      } else {
+        // Local key is already hardened (non-extractable); rotate PIN via server backup.
+        const curPin = typeof currentPassphrase === 'string' ? currentPassphrase.trim() : ''
+        if (!curPin) {
+          return { success: false, error: 'Enter your current Recovery PIN to update it.' }
+        }
+        const bkRes = await apiFetch('/chat/keys/backup', {
+          headers: { Authorization: `Bearer ${token}` }
+        })
+        const bkJson = await bkRes.json().catch(() => ({}))
+        const blob = bkJson?.data?.identity_backup
+        if (!bkRes.ok || !bkJson?.success || !isEncryptedIdentityBackup(blob)) {
+          return { success: false, error: 'Could not load existing recovery backup.' }
+        }
+        backupJwk = await decryptIdentityBackup(blob, curPin)
+        if (!backupJwk) {
+          return { success: false, error: 'Current recovery PIN is incorrect.' }
+        }
       }
 
-      const backupJwk = JSON.stringify({
-        jwkPrivate,
-        jwkPublic,
-        publicKeyB64: identity.publicKeyB64
-      })
       const encryptedBackup = await encryptIdentityBackup(backupJwk, pin)
       if (!encryptedBackup) return { success: false, error: 'Could not encrypt the recovery backup' }
 
@@ -1594,13 +1616,22 @@ export const useChatStore = create((set, get) => ({
       if (!res.ok || !json.success) {
         return { success: false, error: json.message || 'Could not save the recovery backup' }
       }
+      let nextIdentity = identity
+      if (jwkPrivate && jwkPublic) {
+        const hardened = await hardenIdentityNonExtractable(uid, jwkPrivate, jwkPublic, identity.publicKeyB64)
+        if (hardened) nextIdentity = hardened
+      }
       try {
         localStorage.setItem(`jdlx_chat_recovery_pin_set_${uid}`, 'true')
         localStorage.removeItem(`jdlx_chat_recovery_snoozed_${uid}`)
       } catch {
         /* ignore */
       }
-      set({ identityPublished: true, identityNeedsPassphrase: false })
+      set({
+        identityKeypair: nextIdentity,
+        identityPublished: true,
+        identityNeedsPassphrase: false
+      })
       return { success: true }
     } catch (err) {
       return { success: false, error: err.message || 'Could not save the recovery backup' }
@@ -3851,7 +3882,7 @@ export const useChatStore = create((set, get) => ({
 
       // One automatic retry for a timeout, transport failure, or transient gateway/server
       // error, reusing the same idempotency key so a committed message is never duplicated.
-      const isTransientRetryable = !err?.httpStatus || [408, 429, 500, 502, 503, 504].includes(err.httpStatus)
+      const isTransientRetryable = !err?.nonRetryable && (!err?.httpStatus || [408, 429, 500, 502, 503, 504].includes(err.httpStatus))
       if (!existingTempId && isTransientRetryable) {
         console.warn('[chat] retrying message send once after transient failure', failReason)
         if (err?.httpStatus) await wait(300)

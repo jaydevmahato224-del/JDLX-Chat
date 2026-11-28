@@ -103,24 +103,26 @@ def test_chat_registration_and_password_login_flow(client, db):
     assert login_p_data['success'] is True
     assert login_p_data['data']['user']['username'] == 'aarav_patel'
 
-    # 8. Login with WRONG PASSWORD should return 401
+    # 8. Login with WRONG PASSWORD should return generic 401 anti-enumeration error
     bad_pw_res = client.post('/api/chat/auth/login', json={
         'identifier': 'aarav_patel',
         'password': 'WrongPasswordXYZ'
     })
     assert bad_pw_res.status_code == 401
-    assert "Incorrect password" in bad_pw_res.get_json()['message']
+    assert "Invalid username, mobile number, or password" in bad_pw_res.get_json()['message']
 
-    # 9. Login with NON-EXISTENT USERNAME should return 404
+    # 9. Login with NON-EXISTENT USERNAME returns the same generic 401 (no enumeration)
     no_u_res = client.post('/api/chat/auth/login', json={
         'identifier': 'nobody_here_xyz',
         'password': 'SomePassword123'
     })
-    assert no_u_res.status_code == 404
+    assert no_u_res.status_code == 401
+    assert no_u_res.get_json()['message'] == bad_pw_res.get_json()['message']
 
-    # 10. Login with NON-EXISTENT PHONE should return 404
+    # 10. Login with NON-EXISTENT PHONE returns the same generic 401 (no enumeration)
     no_p_res = client.post('/api/chat/auth/login', json={
         'identifier': '9999900000',
         'password': 'SomePassword123'
     })
-    assert no_p_res.status_code == 404
+    assert no_p_res.status_code == 401
+    assert no_p_res.get_json()['message'] == bad_pw_res.get_json()['message']

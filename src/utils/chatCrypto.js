@@ -76,13 +76,20 @@ function base64ToBytes(value) {
   return new Uint8Array(Buffer.from(value, 'base64'))
 }
 
+function cryptoError(message) {
+  const err = new Error(message)
+  err.nonRetryable = true
+  return err
+}
+
 /**
  * Derives a deterministic 256-bit AES-GCM CryptoKey for the specific room.
  * Combines roomSecret and roomId with SHA-256 HKDF/Digest. LEGACY (v1) only:
  * the server knows roomSecret, so this is not end-to-end encryption.
  */
 export async function getRoomKey(roomSecret, roomId) {
-  if (typeof window === 'undefined' || !window.crypto?.subtle) {
+  const cryptoObj = getCrypto()
+  if (!cryptoObj) {
     return null
   }
   // No predictable fallback key: without the room secret we must not pretend
@@ -97,8 +104,8 @@ export async function getRoomKey(roomSecret, roomId) {
   try {
     const rawSeed = `JDLX-E2EE-v1:${roomId}:${effectiveSecret}`
     const enc = new TextEncoder()
-    const hashBuffer = await window.crypto.subtle.digest('SHA-256', enc.encode(rawSeed))
-    const cryptoKey = await window.crypto.subtle.importKey(
+    const hashBuffer = await cryptoObj.subtle.digest('SHA-256', enc.encode(rawSeed))
+    const cryptoKey = await cryptoObj.subtle.importKey(
       'raw',
       hashBuffer,
       { name: 'AES-GCM', length: 256 },
@@ -119,18 +126,24 @@ export async function getRoomKey(roomSecret, roomId) {
  */
 export async function encryptChatMessage(plaintext, roomSecret, roomId) {
   if (!plaintext || typeof plaintext !== 'string') return plaintext
-  if (typeof window === 'undefined' || !window.crypto?.subtle) return plaintext
+  if (!roomSecret) return plaintext
+  const cryptoObj = getCrypto()
+  if (!cryptoObj) {
+    throw cryptoError('Encryption is not supported in this environment')
+  }
+
+  const key = await getRoomKey(roomSecret, roomId)
+  if (!key) {
+    throw cryptoError('Could not initialize room encryption key')
+  }
 
   try {
-    const key = await getRoomKey(roomSecret, roomId)
-    if (!key) return plaintext
-
     // 12-byte cryptographically secure random IV
-    const iv = window.crypto.getRandomValues(new Uint8Array(12))
+    const iv = cryptoObj.getRandomValues(new Uint8Array(12))
     const enc = new TextEncoder()
     const encoded = enc.encode(plaintext)
 
-    const cipherBuffer = await window.crypto.subtle.encrypt(
+    const cipherBuffer = await cryptoObj.subtle.encrypt(
       { name: 'AES-GCM', iv },
       key,
       encoded
@@ -141,7 +154,7 @@ export async function encryptChatMessage(plaintext, roomSecret, roomId) {
     return `enc:v1:${ivHex}:${cipherHex}`
   } catch (err) {
     console.warn('E2EE encryption error:', err)
-    return plaintext
+    throw cryptoError('Could not encrypt message')
   }
 }
 
@@ -152,7 +165,8 @@ export async function encryptChatMessage(plaintext, roomSecret, roomId) {
 export async function decryptChatMessage(rawMessage, roomSecret, roomId) {
   if (!rawMessage || typeof rawMessage !== 'string') return rawMessage
   if (!rawMessage.startsWith('enc:v1:')) return rawMessage
-  if (typeof window === 'undefined' || !window.crypto?.subtle) return rawMessage
+  const cryptoObj = getCrypto()
+  if (!cryptoObj) return rawMessage
 
   try {
     const parts = rawMessage.split(':')
@@ -166,7 +180,7 @@ export async function decryptChatMessage(rawMessage, roomSecret, roomId) {
     const key = await getRoomKey(roomSecret, roomId)
     if (!key) return rawMessage
 
-    const decryptedBuffer = await window.crypto.subtle.decrypt(
+    const decryptedBuffer = await cryptoObj.subtle.decrypt(
       { name: 'AES-GCM', iv },
       key,
       ciphertext
@@ -203,6 +217,51 @@ function openIdentityDb() {
   })
 }
 
+function hasRecoveryPinFlag(key) {
+  if (typeof localStorage === 'undefined') return false
+  try {
+    return localStorage.getItem(`jdlx_chat_recovery_pin_set_${key}`) === 'true'
+  } catch {
+    return false
+  }
+}
+
+function clearLegacyLocalStorageKey(key) {
+  if (typeof localStorage === 'undefined') return
+  try {
+    localStorage.removeItem(`${LOCAL_STORAGE_KEY_PREFIX}${key}`)
+  } catch {
+    /* ignore */
+  }
+}
+
+async function importIdentityPairFromJwk(cryptoObj, jwkPrivate, jwkPublic, extractable) {
+  const privateKey = await cryptoObj.subtle.importKey(
+    'jwk',
+    jwkPrivate,
+    { name: 'ECDH', namedCurve: 'P-256' },
+    Boolean(extractable),
+    ['deriveBits']
+  )
+  const publicKey = await cryptoObj.subtle.importKey(
+    'jwk',
+    jwkPublic,
+    { name: 'ECDH', namedCurve: 'P-256' },
+    true,
+    []
+  )
+  return { privateKey, publicKey }
+}
+
+function buildCleanIdentityRecord(userId, privateKey, publicKey, publicKeyB64) {
+  return {
+    userId: String(userId),
+    privateKey,
+    publicKey,
+    publicKeyB64
+  }
+}
+
 export async function readIdentity(userId) {
   const key = String(userId)
   if (inMemoryIdentities.has(key)) return inMemoryIdentities.get(key)
@@ -210,45 +269,9 @@ export async function readIdentity(userId) {
   const cryptoObj = getCrypto()
   if (!cryptoObj) return null
 
-  // 1. Primary storage: localStorage with exported JWK (cross-origin resilient, survives all reloads)
-  if (typeof localStorage !== 'undefined') {
-    try {
-      const raw = localStorage.getItem(`${LOCAL_STORAGE_KEY_PREFIX}${key}`)
-      if (raw) {
-        const parsed = JSON.parse(raw)
-        if (parsed?.jwkPrivate && parsed?.jwkPublic && parsed?.publicKeyB64) {
-          const privateKey = await cryptoObj.subtle.importKey(
-            'jwk',
-            parsed.jwkPrivate,
-            { name: 'ECDH', namedCurve: 'P-256' },
-            true,
-            ['deriveBits']
-          )
-          const publicKey = await cryptoObj.subtle.importKey(
-            'jwk',
-            parsed.jwkPublic,
-            { name: 'ECDH', namedCurve: 'P-256' },
-            true,
-            []
-          )
-          const record = {
-            userId: key,
-            privateKey,
-            publicKey,
-            publicKeyB64: parsed.publicKeyB64,
-            jwkPrivate: parsed.jwkPrivate,
-            jwkPublic: parsed.jwkPublic
-          }
-          inMemoryIdentities.set(key, record)
-          return record
-        }
-      }
-    } catch (err) {
-      console.warn('E2EE identity read from localStorage error:', err)
-    }
-  }
+  const pinSet = hasRecoveryPinFlag(key)
 
-  // 2. Secondary storage: IndexedDB fallback
+  // 1. Primary storage: IndexedDB holding CryptoKey objects only (never plaintext jwkPrivate in localStorage).
   const db = await openIdentityDb()
   if (db) {
     try {
@@ -259,20 +282,59 @@ export async function readIdentity(userId) {
         request.onerror = () => resolve(null)
       })
       if (stored?.privateKey && stored?.publicKeyB64) {
-        if (!stored.jwkPrivate && cryptoObj?.subtle) {
+        let clean = buildCleanIdentityRecord(key, stored.privateKey, stored.publicKey, stored.publicKeyB64)
+        if (stored.jwkPrivate) {
+          // Scrub raw jwkPrivate from older IndexedDB records and harden if backed up.
+          if (pinSet && stored.jwkPublic) {
+            const pair = await importIdentityPairFromJwk(cryptoObj, stored.jwkPrivate, stored.jwkPublic, false)
+            clean = buildCleanIdentityRecord(key, pair.privateKey, pair.publicKey, stored.publicKeyB64)
+          }
+          await writeIdentity(clean)
+        } else if (pinSet && stored.privateKey.extractable && stored.publicKey) {
           try {
-            stored.jwkPrivate = await cryptoObj.subtle.exportKey('jwk', stored.privateKey)
-            stored.jwkPublic = await cryptoObj.subtle.exportKey('jwk', stored.publicKey)
-            await writeIdentity(stored)
+            const jwkPriv = await cryptoObj.subtle.exportKey('jwk', stored.privateKey)
+            const jwkPub = await cryptoObj.subtle.exportKey('jwk', stored.publicKey)
+            const pair = await importIdentityPairFromJwk(cryptoObj, jwkPriv, jwkPub, false)
+            clean = buildCleanIdentityRecord(key, pair.privateKey, pair.publicKey, stored.publicKeyB64)
+            await writeIdentity(clean)
           } catch {
-            /* ignore export errors if non-extractable */
+            /* keep existing usable key */
           }
         }
-        inMemoryIdentities.set(key, stored)
-        return stored
+        clearLegacyLocalStorageKey(key)
+        inMemoryIdentities.set(key, clean)
+        return clean
       }
     } catch {
-      /* ignore IDB lookup errors */
+      /* fall through to legacy localStorage migration */
+    } finally {
+      try { db.close() } catch { /* ignore */ }
+    }
+  }
+
+  // 2. One-time migration from legacy localStorage JWK JSON -> IndexedDB, then scrub localStorage.
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const raw = localStorage.getItem(`${LOCAL_STORAGE_KEY_PREFIX}${key}`)
+      if (raw) {
+        const parsed = JSON.parse(raw)
+        if (parsed?.jwkPrivate && parsed?.jwkPublic && parsed?.publicKeyB64) {
+          const { privateKey, publicKey } = await importIdentityPairFromJwk(
+            cryptoObj,
+            parsed.jwkPrivate,
+            parsed.jwkPublic,
+            !pinSet
+          )
+          const record = buildCleanIdentityRecord(key, privateKey, publicKey, parsed.publicKeyB64)
+          const persistedToIdb = await writeIdentity(record)
+          if (persistedToIdb) {
+            clearLegacyLocalStorageKey(key)
+          }
+          return record
+        }
+      }
+    } catch (err) {
+      console.warn('E2EE identity migration error:', err)
     }
   }
 
@@ -286,13 +348,7 @@ export async function clearIdentity(userId) {
   KEY_CACHE.clear()
   V2_KEY_CACHE = new WeakMap()
 
-  if (typeof localStorage !== 'undefined') {
-    try {
-      localStorage.removeItem(`${LOCAL_STORAGE_KEY_PREFIX}${key}`)
-    } catch {
-      /* ignore storage errors */
-    }
-  }
+  clearLegacyLocalStorageKey(key)
 
   const db = await openIdentityDb()
   if (!db) return
@@ -313,75 +369,62 @@ export async function clearIdentity(userId) {
 
 async function writeIdentity(record) {
   const key = String(record.userId)
-  inMemoryIdentities.set(key, record)
+  const cleanRecord = buildCleanIdentityRecord(
+    key,
+    record.privateKey,
+    record.publicKey,
+    record.publicKeyB64
+  )
+  inMemoryIdentities.set(key, cleanRecord)
 
-  // 1. Primary write: localStorage JWK JSON
-  if (typeof localStorage !== 'undefined' && record.jwkPrivate && record.jwkPublic) {
-    try {
-      localStorage.setItem(
-        `${LOCAL_STORAGE_KEY_PREFIX}${key}`,
-        JSON.stringify({
-          jwkPrivate: record.jwkPrivate,
-          jwkPublic: record.jwkPublic,
-          publicKeyB64: record.publicKeyB64
-        })
-      )
-    } catch (err) {
-      console.warn('E2EE identity write to localStorage error:', err)
-    }
-  }
-
-  // 2. Secondary write: IndexedDB
   const db = await openIdentityDb()
-  if (!db) return
+  if (!db) return false
   try {
-    await new Promise((resolve) => {
+    const written = await new Promise((resolve) => {
       const tx = db.transaction(IDENTITY_STORE, 'readwrite')
-      tx.objectStore(IDENTITY_STORE).put(record)
-      tx.oncomplete = resolve
-      tx.onerror = resolve
-      tx.onabort = resolve
+      tx.objectStore(IDENTITY_STORE).put(cleanRecord)
+      tx.oncomplete = () => resolve(true)
+      tx.onerror = () => resolve(false)
+      tx.onabort = () => resolve(false)
     })
+    if (!written) return false
+    const verified = await new Promise((resolve) => {
+      const tx = db.transaction(IDENTITY_STORE, 'readonly')
+      const req = tx.objectStore(IDENTITY_STORE).get(key)
+      req.onsuccess = () => resolve(Boolean(req.result?.privateKey && req.result?.publicKeyB64))
+      req.onerror = () => resolve(false)
+    })
+    return verified
   } catch {
-    /* localStorage copy already preserved */
+    return false
+  } finally {
+    try { db.close() } catch { /* ignore */ }
   }
 }
 
 /**
  * Restore an identity keypair from a JSON string containing exported JWKs.
- * Used only after the user's recovery PIN decrypts their server backup
- * (Web <-> PWA <-> APK).
+ * PIN-protected restores default to extractable=false so raw key bytes cannot
+ * be read back by script after unlocking.
  */
-export async function restoreIdentityFromJwkString(userId, jwkString) {
+export async function restoreIdentityFromJwkString(userId, jwkString, { extractable = false } = {}) {
   if (!userId || !jwkString) return null
   const cryptoObj = getCrypto()
   if (!cryptoObj) return null
   try {
     const parsed = typeof jwkString === 'string' ? JSON.parse(jwkString) : jwkString
     if (parsed?.jwkPrivate && parsed?.jwkPublic && parsed?.publicKeyB64) {
-      const privateKey = await cryptoObj.subtle.importKey(
-        'jwk',
+      const { privateKey, publicKey } = await importIdentityPairFromJwk(
+        cryptoObj,
         parsed.jwkPrivate,
-        { name: 'ECDH', namedCurve: 'P-256' },
-        true,
-        ['deriveBits']
-      )
-      const publicKey = await cryptoObj.subtle.importKey(
-        'jwk',
         parsed.jwkPublic,
-        { name: 'ECDH', namedCurve: 'P-256' },
-        true,
-        []
+        extractable
       )
-      const record = {
-        userId: String(userId),
-        privateKey,
-        publicKey,
-        publicKeyB64: parsed.publicKeyB64,
-        jwkPrivate: parsed.jwkPrivate,
-        jwkPublic: parsed.jwkPublic
+      const record = buildCleanIdentityRecord(userId, privateKey, publicKey, parsed.publicKeyB64)
+      const persistedToIdb = await writeIdentity(record)
+      if (persistedToIdb) {
+        clearLegacyLocalStorageKey(String(userId))
       }
-      await writeIdentity(record)
       return record
     }
   } catch (err) {
@@ -391,18 +434,42 @@ export async function restoreIdentityFromJwkString(userId, jwkString) {
 }
 
 /**
+ * Replace an extractable identity key in IndexedDB/memory with a non-extractable
+ * CryptoKey copy once a PIN-encrypted backup has been safely stored on the server.
+ */
+export async function hardenIdentityNonExtractable(userId, jwkPrivate, jwkPublic, publicKeyB64) {
+  const cryptoObj = getCrypto()
+  if (!cryptoObj || !userId || !jwkPrivate || !jwkPublic || !publicKeyB64) return null
+  try {
+    const { privateKey, publicKey } = await importIdentityPairFromJwk(
+      cryptoObj,
+      jwkPrivate,
+      jwkPublic,
+      false
+    )
+    const record = buildCleanIdentityRecord(userId, privateKey, publicKey, publicKeyB64)
+    const persisted = await writeIdentity(record)
+    if (persisted) {
+      clearLegacyLocalStorageKey(String(userId))
+    }
+    return record
+  } catch (err) {
+    console.warn('Could not harden identity keypair:', err)
+    return null
+  }
+}
+
+/**
  * Returns (creating + persisting on first use) this device's ECDH identity
- * keypair for a chat user. The private key only leaves the device inside a
- * PIN-encrypted recovery backup.
+ * keypair for a chat user. Stored in IndexedDB (never plaintext localStorage).
  */
 export async function getOrCreateIdentityKeypair(userId, serverBackupJwk = null) {
   const key = String(userId || 'anonymous')
   const stored = await readIdentity(key)
   if (stored?.privateKey && stored?.publicKeyB64) return stored
 
-  // Attempt restoring from server backup if provided
   if (serverBackupJwk) {
-    const restored = await restoreIdentityFromJwkString(key, serverBackupJwk)
+    const restored = await restoreIdentityFromJwkString(key, serverBackupJwk, { extractable: true })
     if (restored?.privateKey && restored?.publicKeyB64) return restored
   }
 
@@ -416,16 +483,7 @@ export async function getOrCreateIdentityKeypair(userId, serverBackupJwk = null)
       ['deriveBits']
     )
     const spki = new Uint8Array(await cryptoObj.subtle.exportKey('spki', pair.publicKey))
-    const jwkPrivate = await cryptoObj.subtle.exportKey('jwk', pair.privateKey)
-    const jwkPublic = await cryptoObj.subtle.exportKey('jwk', pair.publicKey)
-    const record = {
-      userId: key,
-      privateKey: pair.privateKey,
-      publicKey: pair.publicKey,
-      publicKeyB64: bytesToBase64(spki),
-      jwkPrivate,
-      jwkPublic
-    }
+    const record = buildCleanIdentityRecord(key, pair.privateKey, pair.publicKey, bytesToBase64(spki))
     await writeIdentity(record)
     return record
   } catch (err) {
@@ -497,7 +555,9 @@ export async function encryptRoomMessageV2(plaintext, roomId, identity, peerPubl
   if (!plaintext || typeof plaintext !== 'string') return plaintext
   const cryptoObj = getCrypto()
   const key = await deriveRoomKeyV2(identity?.privateKey, peerPublicKeyB64, roomId)
-  if (!cryptoObj || !key) return plaintext
+  if (!cryptoObj || !key) {
+    throw cryptoError('Could not derive end-to-end encryption key')
+  }
 
   try {
     const iv = cryptoObj.getRandomValues(new Uint8Array(12))
@@ -509,7 +569,7 @@ export async function encryptRoomMessageV2(plaintext, roomId, identity, peerPubl
     return `enc:v2:${bytesToHex(iv)}:${bytesToHex(new Uint8Array(cipherBuffer))}`
   } catch (err) {
     console.warn('E2EE v2 encryption error:', err)
-    return plaintext
+    throw cryptoError('End-to-end encryption failed')
   }
 }
 
@@ -613,6 +673,49 @@ export async function encryptIdentityBackup(jwkString, passphrase) {
  * Decrypts a recovery backup with the user's PIN. Returns the JWK JSON string,
  * or null for a wrong PIN / malformed backup.
  */
+const _COMMON_WEAK_PINS = new Set([
+  '123456', '1234567', '12345678', '123456789', '1234567890',
+  '654321', '7654321', '87654321', '987654321', '987654',
+  '012345', '543210', '112233', '121212', '123123', '111222',
+  'abcdef', 'qwerty', 'password', 'pass123', 'jdlx123'
+])
+
+/**
+ * Validate new recovery PIN strength (setup only — never blocks legacy unlocks).
+ */
+export function validateRecoveryPinStrength(passphrase) {
+  const clean = typeof passphrase === 'string' ? passphrase.trim() : ''
+  if (clean.length < 6) {
+    return 'Recovery PIN must be at least 6 characters.'
+  }
+  const lower = clean.toLowerCase()
+  if (/^(.)\1+$/.test(lower)) {
+    return 'Choose a stronger Recovery PIN (avoid repeated characters like 000000).'
+  }
+  if (_COMMON_WEAK_PINS.has(lower)) {
+    return 'Choose a stronger Recovery PIN (avoid common sequential patterns like 123456).'
+  }
+  if (/^\d{6,10}$/.test(lower) && ('0123456789'.includes(lower) || '9876543210'.includes(lower))) {
+    return 'Choose a stronger Recovery PIN (avoid sequential digits like 123456).'
+  }
+  return null
+}
+
+/**
+ * Deterministic SHA-256 hex fingerprint for an SPKI public key string.
+ */
+export async function fingerprintPublicKey(publicKeyB64) {
+  const clean = typeof publicKeyB64 === 'string' ? publicKeyB64.trim() : ''
+  const cryptoObj = getCrypto()
+  if (!clean || !cryptoObj) return ''
+  try {
+    const digest = await cryptoObj.subtle.digest('SHA-256', new TextEncoder().encode(clean))
+    return bytesToHex(new Uint8Array(digest))
+  } catch {
+    return ''
+  }
+}
+
 export async function decryptIdentityBackup(blob, passphrase) {
   const cryptoObj = getCrypto()
   if (!cryptoObj || !isEncryptedIdentityBackup(blob) || !passphrase) return null

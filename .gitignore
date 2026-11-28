@@ -27,6 +27,7 @@ local.properties
 .gradle/
 build/
 .env*
+!.env.example
 
 # Python & SQLite
 __pycache__/
