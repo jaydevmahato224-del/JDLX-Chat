@@ -29,6 +29,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 from chat_oauth import chat_oauth_bp
 from chat_routes import chat_bp
+from chat_innovation_routes import chat_innovation_bp, start_reconnect_scheduler_if_needed
 from database import USE_TURSO, _open_connection, get_db, init_db
 from jwt_config import get_jwt_secret
 
@@ -85,7 +86,7 @@ CORS(
     app,
     resources={r"/api/.*": {"origins": default_cors_origins + _extra_origins}},
     supports_credentials=True,
-    allow_headers=["Authorization", "Content-Type", "X-Requested-With", "Accept"],
+    allow_headers=["Authorization", "Content-Type", "X-Requested-With", "Accept", "X-JDLX-Platform"],
     methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     # Cache the CORS preflight for a day. Without this the browser re-sent an
     # OPTIONS round-trip before EVERY authenticated call (an extra ~0.5s hop to
@@ -96,6 +97,8 @@ CORS(
 
 app.register_blueprint(chat_bp)
 app.register_blueprint(chat_oauth_bp)
+app.register_blueprint(chat_innovation_bp)
+start_reconnect_scheduler_if_needed(app)
 
 _ALLOWED_EXTENSIONS = {
     "png", "jpg", "jpeg", "gif", "webp", "svg",

@@ -79,7 +79,9 @@ import {
   Calendar,
   Star,
   AlertTriangle,
-  History
+  History,
+  HeartHandshake,
+  Smartphone
 } from 'lucide-react'
 import QRCode from 'qrcode'
 import { useChatStore } from '../store/useChatStore'
@@ -133,6 +135,13 @@ import { playSound, setSoundEnabled } from '../utils/sounds'
 import CallScreen from '../components/CallScreen'
 import CallHistorySheet from '../components/CallHistorySheet'
 import CallEndedScreen from '../components/CallEndedScreen'
+import MoodConnectModal from '../components/MoodConnectModal'
+import ReconnectModal from '../components/ReconnectModal'
+import ReconnectSuggestionsCard from '../components/ReconnectSuggestionsCard'
+import PrivacyShieldModal from '../components/PrivacyShieldModal'
+import AppOnlyFeatureNotice from '../components/AppOnlyFeatureNotice'
+import { splitTextWithUrls } from '../utils/privacyShield'
+import { getCapabilityStatus, openSafeExternalUrl } from '../utils/platformCapabilities'
 
 // Intl formatters are expensive to construct. Reuse one per format instead of
 // building a new formatter for every timestamp on every render.
@@ -1250,7 +1259,17 @@ export default function ChatConversation() {
     uploadProfileAvatar,
     addOptimisticMediaMessage,
     updateMessageUploadState,
-    removeOptimisticMessage
+    removeOptimisticMessage,
+    identityPublicKey,
+    featureFlags,
+    myMood,
+    friendMoods,
+    reconnectSuggestions,
+    reconnectSettings,
+    fetchFeatureFlags,
+    fetchMoodState,
+    fetchReconnectState,
+    trackInnovationEvent
   // Shallow selector: the 3s realtime long-poll writes to the store even when
   // nothing changed, and subscribing without an equality check re-rendered
   // this whole screen (and every bubble) on each cycle.
@@ -1339,6 +1358,11 @@ export default function ChatConversation() {
   const [showNotificationsDrawer, setShowNotificationsDrawer] = useState(false)
   const [showContactInfoModal, setShowContactInfoModal] = useState(false)
   const [contactMediaTab, setContactMediaTab] = useState('media') // 'media' | 'docs' | 'links'
+  const [showMoodModal, setShowMoodModal] = useState(false)
+  const [moodModalTab, setMoodModalTab] = useState('mine')
+  const [showReconnectModal, setShowReconnectModal] = useState(false)
+  const [privacyShieldTarget, setPrivacyShieldTarget] = useState(null)
+  const [appOnlyNoticeTitle, setAppOnlyNoticeTitle] = useState('')
   // ── Group chat UI state ──
   const [showCreateGroupModal, setShowCreateGroupModal] = useState(false)
   const [newGroupName, setNewGroupName] = useState('')
@@ -1686,28 +1710,40 @@ export default function ChatConversation() {
     if (!showSafetyVerificationModal || !activeConversation) return
     let cancelled = false
 
-    const verifyPayload = JSON.stringify({
-      app: 'JDLX Chat',
-      room: activeConversation.id,
-      p1: (chatUser?.public_key || chatUser?.id || '').slice(0, 32),
-      p2: (activeConversation.contact_public_key || '').slice(0, 32),
-    })
-    QRCode.toDataURL(verifyPayload, {
-      width: 320,
-      margin: 1.5,
-      color: { dark: '#000000', light: '#ffffff' },
-    })
-      .then((url) => { if (!cancelled) setQrCodeDataUrl(url) })
-      .catch((err) => console.error('Failed to generate verification QR code:', err))
+    const myKeyMaterial = String(identityPublicKey || chatUser?.public_key || chatUser?.id || '')
+    const peerKeyMaterial = String(
+      activeConversation.contact_public_key || activeConversation.other_user?.public_key || ''
+    )
+
+    try {
+      const verifyPayload = JSON.stringify({
+        app: 'JDLX Chat',
+        room: activeConversation.id,
+        p1: myKeyMaterial.slice(0, 32),
+        p2: peerKeyMaterial.slice(0, 32),
+      })
+      QRCode.toDataURL(verifyPayload, {
+        width: 320,
+        margin: 1.5,
+        color: { dark: '#000000', light: '#ffffff' },
+      })
+        .then((url) => { if (!cancelled) setQrCodeDataUrl(url) })
+        .catch((err) => console.error('Failed to generate verification QR code:', err))
+    } catch (err) {
+      console.error('Failed to build verification QR payload:', err)
+    }
 
     async function computeSafetyDigits() {
       try {
-        const k1 = String(chatUser?.public_key || chatUser?.id || 'key-a')
-        const k2 = String(activeConversation.contact_public_key || activeConversation.id || 'key-b')
+        const k1 = String(identityPublicKey || chatUser?.public_key || chatUser?.id || 'key-a')
+        const k2 = String(peerKeyMaterial || activeConversation.id || 'key-b')
         const sorted = [k1, k2].sort().join('::') + `::${activeConversation.id || 'room'}`
+        if (!window.crypto?.subtle?.digest) {
+          throw new Error('SubtleCrypto unavailable')
+        }
         const encoder = new TextEncoder()
         const data = encoder.encode(sorted)
-        const hashBuffer = await crypto.subtle.digest('SHA-256', data)
+        const hashBuffer = await window.crypto.subtle.digest('SHA-256', data)
         const hashArray = Array.from(new Uint8Array(hashBuffer))
         const blocks = []
         for (let i = 0; i < 12; i++) {
@@ -1718,7 +1754,7 @@ export default function ChatConversation() {
         }
         if (!cancelled) setSafetyNumberBlocks(blocks)
       } catch {
-        const seed = `${activeConversation.id}-${activeConversation.contact_public_key || 'key'}`
+        const seed = `${activeConversation.id}-${peerKeyMaterial || 'key'}`
         let h = 0
         for (let i = 0; i < seed.length; i++) h = (h << 5) - h + seed.charCodeAt(i)
         const pos = Math.abs(h)
@@ -1729,7 +1765,7 @@ export default function ChatConversation() {
 
     computeSafetyDigits()
     return () => { cancelled = true }
-  }, [showSafetyVerificationModal, activeConversation, chatUser?.public_key, chatUser?.id])
+  }, [showSafetyVerificationModal, activeConversation, identityPublicKey, chatUser?.public_key, chatUser?.id])
 
   // Disappearing Messages (timers) & per-friend auto-delete state
   const [showDisappearingModal, setShowDisappearingModal] = useState(false)
@@ -2488,7 +2524,7 @@ export default function ChatConversation() {
   }
 
   const handleCopyPublicKey = async () => {
-    const key = chatUser?.public_key || 'No ECDH public key found'
+    const key = String(identityPublicKey || chatUser?.public_key || '') || 'No ECDH public key found'
     const copied = await copyTextToClipboard(key)
     if (copied) toast.success('Device fingerprint copied to clipboard!')
     else toast.error('Could not copy to clipboard')
@@ -3557,22 +3593,27 @@ export default function ChatConversation() {
 
   // 2. Initial load and periodic safety net (30-second interval)
   useEffect(() => {
+    fetchFeatureFlags()
     fetchConversations()
     fetchFriendsAndRequests()
     fetchNotifications()
     fetchUnreadCount()
     fetchInviteInfo()
     fetchContactSuggestions()
+    fetchMoodState()
+    fetchReconnectState()
 
     const interval = setInterval(() => {
       fetchConversations()
       fetchFriendsAndRequests()
       fetchNotifications()
       fetchUnreadCount()
+      fetchMoodState()
+      fetchReconnectState()
     }, 30000)
 
     return () => clearInterval(interval)
-  }, [fetchConversations, fetchFriendsAndRequests, fetchNotifications, fetchUnreadCount, fetchInviteInfo, fetchContactSuggestions])
+  }, [fetchFeatureFlags, fetchConversations, fetchFriendsAndRequests, fetchNotifications, fetchUnreadCount, fetchInviteInfo, fetchContactSuggestions, fetchMoodState, fetchReconnectState])
 
   // 2a-contacts. Sync device contacts & load permission status after startup prompt.
   useEffect(() => {
@@ -3831,6 +3872,9 @@ export default function ChatConversation() {
       }
       const roomId = parsed.searchParams.get('room')
       if (!roomId) return
+      if (parsed.searchParams.get('reconnect') === '1') {
+        useChatStore.getState().trackInnovationEvent('reconnect_mvp', 'opened')
+      }
       await fetchConversations()
       const conv = useChatStore.getState().conversations
         .find((c) => sameId(c.id, roomId))
@@ -3979,6 +4023,10 @@ export default function ChatConversation() {
   const backHandlerStateRef = useRef({})
   useEffect(() => {
     backHandlerStateRef.current = {
+      appOnlyNoticeTitle,
+      privacyShieldTarget,
+      showMoodModal,
+      showReconnectModal,
       confirmDialog,
       selectedPreviewImage,
       friendQuickActionsTarget,
@@ -4026,6 +4074,10 @@ export default function ChatConversation() {
           if (storeState.callHistoryOpen) { storeState.closeCallHistory(); return }
 
           const s = backHandlerStateRef.current
+          if (s.appOnlyNoticeTitle) { setAppOnlyNoticeTitle(''); return }
+          if (s.privacyShieldTarget) { setPrivacyShieldTarget(null); return }
+          if (s.showMoodModal) { setShowMoodModal(false); return }
+          if (s.showReconnectModal) { setShowReconnectModal(false); return }
           if (s.confirmDialog) { setConfirmDialog(null); return }
           if (s.selectedPreviewImage) { handleClosePreview(); return }
           if (s.friendQuickActionsTarget) { setFriendQuickActionsTarget(null); return }
@@ -4076,11 +4128,27 @@ export default function ChatConversation() {
     let active = true
     let listener = null
 
-    const handleUrl = (rawUrl) => {
+    const handleUrl = async (rawUrl) => {
       if (!rawUrl) return
       try {
         const parsed = new URL(rawUrl)
-        if (parsed.protocol !== 'jdlxchat:' || parsed.hostname !== 'call') return
+        if (parsed.protocol !== 'jdlxchat:') return
+        if (parsed.hostname === 'reconnect') {
+          const roomId = parsed.pathname.replace(/^\/+/, '')
+          if (roomId) {
+            const store = useChatStore.getState()
+            store.trackInnovationEvent('reconnect_mvp', 'opened')
+            await store.fetchConversations()
+            const conv = useChatStore.getState().conversations.find((c) => sameId(c.id, roomId))
+            if (conv) {
+              await store.selectConversation(conv)
+              setMobileView('chat')
+              scrollToBottom(false)
+            }
+          }
+          return
+        }
+        if (parsed.hostname !== 'call') return
         const callId = parsed.pathname.replace(/^\/+/, '')
         const action = parsed.searchParams.get('action') === 'decline' ? 'decline' : 'answer'
         handleCallDeepLink(callId, action).catch(() => {})
@@ -6041,38 +6109,110 @@ export default function ChatConversation() {
     setChatSearchMatchIndex(0)
   }, [activeRoomId])
 
-  const renderHighlightedMessageText = useCallback((text, query, isCurrentMatch) => {
-    if (!query || !query.trim() || !text) {
-      return <span className="whitespace-pre-line">{text}</span>
+  const friendMoodByUserId = useMemo(() => {
+    const map = new Map()
+    for (const fm of friendMoods || []) {
+      if (fm?.user_id != null) map.set(String(fm.user_id), fm)
     }
-    const trimmed = query.trim()
-    try {
-      const regex = new RegExp(`(${trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'gi')
-      const parts = text.split(regex)
-      return (
-        <span className="whitespace-pre-line">
-          {parts.map((part, idx) =>
-            regex.test(part) ? (
-              <mark
-                key={idx}
-                className={`rounded px-1 py-0.2 font-bold transition-all ${
-                  isCurrentMatch
-                    ? 'bg-amber-400 text-black shadow-xs ring-2 ring-amber-400'
-                    : 'bg-yellow-300/40 text-inherit dark:bg-yellow-400/35'
-                }`}
-              >
-                {part}
-              </mark>
-            ) : (
-              part
-            )
-          )}
-        </span>
+    return map
+  }, [friendMoods])
+
+  const activeFriendMood = (!activeConversation?.is_group && activeConversation?.other_user?.id != null)
+    ? (friendMoodByUserId.get(String(activeConversation.other_user.id)) || null)
+    : null
+
+  const handleOpenExternalLink = useCallback((rawUrl, meta = null) => {
+    const cleanUrl = String(rawUrl || '').trim()
+    if (!/^https?:\/\//i.test(cleanUrl)) return
+    triggerHaptic('light')
+    if (featureFlags?.privacy_shield === false) {
+      openSafeExternalUrl(cleanUrl)
+      return
+    }
+    setPrivacyShieldTarget({
+      url: cleanUrl,
+      roomId: meta?.roomId || activeRoomId || null,
+      senderId: meta?.senderId || null,
+      senderName: meta?.senderName || '',
+    })
+  }, [featureFlags?.privacy_shield, activeRoomId])
+
+  const handleOpenReconnectChat = useCallback(async (suggestion) => {
+    if (!suggestion?.room_id) return
+    const conv = conversations.find((c) => sameId(c.id, suggestion.room_id))
+    if (conv) {
+      await selectConversation(conv)
+      setMobileView('chat')
+      setTimeout(() => textareaRef.current?.focus?.(), 150)
+    } else {
+      await fetchConversations()
+      const refreshed = useChatStore.getState().conversations.find((c) => sameId(c.id, suggestion.room_id))
+      if (refreshed) {
+        await selectConversation(refreshed)
+        setMobileView('chat')
+        setTimeout(() => textareaRef.current?.focus?.(), 150)
+      }
+    }
+  }, [conversations, selectConversation, fetchConversations])
+
+  const renderHighlightedMessageText = useCallback((text, query, isCurrentMatch, linkMeta = null) => {
+    if (!text) return null
+    const segments = splitTextWithUrls(String(text))
+    const trimmed = query && query.trim() ? query.trim() : ''
+    let searchRegex = null
+    if (trimmed) {
+      try {
+        searchRegex = new RegExp(`(${trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'gi')
+      } catch {
+        searchRegex = null
+      }
+    }
+
+    const renderTextSegment = (chunk, keyPrefix) => {
+      if (!searchRegex) return chunk
+      const parts = chunk.split(searchRegex)
+      return parts.map((part, idx) =>
+        searchRegex.test(part) ? (
+          <mark
+            key={`${keyPrefix}-${idx}`}
+            className={`rounded px-1 py-0.2 font-bold transition-all ${
+              isCurrentMatch
+                ? 'bg-amber-400 text-black shadow-xs ring-2 ring-amber-400'
+                : 'bg-yellow-300/40 text-inherit dark:bg-yellow-400/35'
+            }`}
+          >
+            {part}
+          </mark>
+        ) : (
+          part
+        )
       )
-    } catch {
-      return <span className="whitespace-pre-line">{text}</span>
     }
-  }, [])
+
+    return (
+      <span className="whitespace-pre-line">
+        {segments.map((seg, idx) => {
+          if (seg.type === 'url') {
+            return (
+              <button
+                key={`u-${idx}`}
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  handleOpenExternalLink(seg.value, linkMeta)
+                }}
+                className="inline text-left underline decoration-current/60 underline-offset-2 font-medium break-all cursor-pointer hover:opacity-80"
+                title="Checked by Privacy Shield before opening"
+              >
+                {seg.value}
+              </button>
+            )
+          }
+          return <span key={`t-${idx}`}>{renderTextSegment(seg.value, `s-${idx}`)}</span>
+        })}
+      </span>
+    )
+  }, [handleOpenExternalLink])
 
   // Active contact wallpaper derivation (Item 2.7)
   const activeContactWallpaper = getContactWallpaper(activeConversation)
@@ -6176,8 +6316,38 @@ export default function ChatConversation() {
           </div>
         </div>
 
-        {/* Right: Quick Actions (Add Friend, Theme Toggle, Notifications, User Menu) */}
+        {/* Right: Quick Actions (Mood, Add Friend, Theme Toggle, Notifications) */}
         <div className="flex items-center gap-1 sm:gap-2 shrink-0">
+          {featureFlags?.mood_connect !== false && (
+            <button
+              type="button"
+              onClick={() => {
+                triggerHaptic('light')
+                setMoodModalTab('mine')
+                setShowMoodModal(true)
+              }}
+              title={myMood ? `Mood: ${myMood.label}` : 'Share Mood (Mood Connect)'}
+              aria-label="Mood Connect"
+              className={`ui-btn h-9 min-h-0 gap-1 px-2 text-xs border transition-colors ${
+                myMood
+                  ? isLight
+                    ? 'bg-amber-50 border-amber-200 text-amber-900'
+                    : 'bg-amber-500/15 border-amber-500/30 text-amber-300'
+                  : isLight
+                    ? 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                    : 'bg-[#18181b] border-white/10 text-zinc-300 hover:bg-white/5'
+              }`}
+            >
+              {myMood ? (
+                <span className="text-sm leading-none">{myMood.emoji}</span>
+              ) : (
+                <HeartHandshake className="w-4 h-4 text-amber-500" />
+              )}
+              <span className="hidden lg:inline text-[11px] font-bold">
+                {myMood ? myMood.label : 'Mood'}
+              </span>
+            </button>
+          )}
           {/* Add Friend Button (+👤) */}
           <button type="button"
             onClick={() => {
@@ -6710,6 +6880,14 @@ export default function ChatConversation() {
                               ⏱
                             </span>
                           )}
+                          {friendMoodByUserId.get(String(fr.friend_id)) && (
+                            <span
+                              className="absolute -top-1 -left-1 flex h-4 w-4 items-center justify-center rounded-full bg-white dark:bg-[#111216] text-[10px] pointer-events-none shadow-xs border border-amber-400/50"
+                              title={`Mood: ${friendMoodByUserId.get(String(fr.friend_id)).label}`}
+                            >
+                              {friendMoodByUserId.get(String(fr.friend_id)).emoji}
+                            </span>
+                          )}
                         </div>
                         <span className={`text-[10px] font-bold truncate w-full text-center ${isLight ? 'text-slate-800' : 'text-white'}`}>
                           {getContactDisplayName(fr) || fr.name || (fr.username ? `@${fr.username}` : 'Friend')}
@@ -6766,6 +6944,16 @@ export default function ChatConversation() {
                 Connect
               </span>
             </div>
+          )}
+
+          {/* JDLX Reconnect Gentle Suggestion Strip (Order 1 MVP) */}
+          {featureFlags?.reconnect_mvp !== false && reconnectSuggestions.length > 0 && (
+            <ReconnectSuggestionsCard
+              suggestions={reconnectSuggestions}
+              onOpenChat={handleOpenReconnectChat}
+              onOpenSettings={() => setShowReconnectModal(true)}
+              isLight={isLight}
+            />
           )}
 
           {/* Conversation Threads Scroll List */}
@@ -7362,6 +7550,22 @@ export default function ChatConversation() {
                           >
                             <Timer className="w-2.5 h-2.5" />
                             <span>{currentDisappearingMode}</span>
+                          </button>
+                        )}
+                        {featureFlags?.mood_connect !== false && activeFriendMood && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              triggerHaptic('light')
+                              setMoodModalTab('friends')
+                              setShowMoodModal(true)
+                            }}
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9.5px] font-bold bg-amber-500/15 text-amber-600 dark:text-amber-300 border border-amber-500/30 hover:bg-amber-500/25 transition-all cursor-pointer shrink-0"
+                            title={activeFriendMood.note ? `${activeFriendMood.label}: ${activeFriendMood.note}` : activeFriendMood.label}
+                          >
+                            <span>{activeFriendMood.emoji}</span>
+                            <span className="hidden sm:inline">{activeFriendMood.label}</span>
                           </button>
                         )}
                       </div>
@@ -8219,7 +8423,12 @@ export default function ChatConversation() {
                                           {renderHighlightedMessageText(
                                             cap,
                                             isSearchingChat ? chatSearchQuery : '',
-                                            sameId(m.id, chatSearchMatches[chatSearchMatchIndex])
+                                            sameId(m.id, chatSearchMatches[chatSearchMatchIndex]),
+                                            {
+                                              roomId: activeRoomId,
+                                              senderId: !isUser ? (m.user_id || activeConversation?.other_user?.id || null) : null,
+                                              senderName: !isUser ? getContactDisplayName(activeConversation) : ''
+                                            }
                                           )}
                                         </p>
                                       ))}
@@ -8388,7 +8597,12 @@ export default function ChatConversation() {
                                           {renderHighlightedMessageText(
                                             m.message,
                                             isSearchingChat ? chatSearchQuery : '',
-                                            sameId(m.id, chatSearchMatches[chatSearchMatchIndex])
+                                            sameId(m.id, chatSearchMatches[chatSearchMatchIndex]),
+                                            {
+                                              roomId: activeRoomId,
+                                              senderId: !isUser ? (m.user_id || activeConversation?.other_user?.id || null) : null,
+                                              senderName: !isUser ? getContactDisplayName(activeConversation) : ''
+                                            }
                                           )}
                                         </div>
                                       ) : null}
@@ -10736,7 +10950,7 @@ export default function ChatConversation() {
                     </div>
                   </div>
 
-                  {/* 3. Push Notifications Setup */}
+                  {/* 3. Push Notifications & Innovation Controls */}
                   <div className="space-y-3 pt-2 border-t border-inherit">
                     <div className="flex items-center gap-1.5">
                       <Bell className={`w-4 h-4 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
@@ -10744,6 +10958,63 @@ export default function ChatConversation() {
                         Notifications &amp; Alerts
                       </h4>
                     </div>
+
+                    {featureFlags?.mood_connect !== false && (
+                      <div className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
+                        isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
+                      }`}>
+                        <div className="min-w-0">
+                          <div className={`text-xs font-black flex items-center gap-1.5 ${isLight ? 'text-slate-900' : 'text-white'}`}>
+                            <HeartHandshake className="w-3.5 h-3.5 text-amber-500" />
+                            <span>Mood Connect</span>
+                          </div>
+                          <div className={`text-[10px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                            {myMood ? `Active: ${myMood.emoji} ${myMood.label}` : 'Share your current mood or preference manually'}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowProfileDrawer(false)
+                            setMoodModalTab('mine')
+                            setShowMoodModal(true)
+                          }}
+                          className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-black text-xs font-black cursor-pointer active:scale-95 transition-all shadow-sm shrink-0"
+                        >
+                          {myMood ? 'Edit' : 'Set Mood'}
+                        </button>
+                      </div>
+                    )}
+
+                    {featureFlags?.reconnect_mvp !== false && (
+                      <div className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
+                        isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
+                      }`}>
+                        <div className="min-w-0">
+                          <div className={`text-xs font-black flex items-center gap-1.5 ${isLight ? 'text-slate-900' : 'text-white'}`}>
+                            <Sparkles className="w-3.5 h-3.5 text-amber-500" />
+                            <span>JDLX Reconnect</span>
+                          </div>
+                          <div className={`text-[10px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                            {reconnectSettings?.enabled ? 'Gentle reminders active • quiet hours enabled' : 'Opt-in gentle nudges for quiet friend chats'}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowProfileDrawer(false)
+                            setShowReconnectModal(true)
+                          }}
+                          className={`px-3 py-1.5 rounded-xl text-xs font-black cursor-pointer active:scale-95 transition-all shrink-0 ${
+                            reconnectSettings?.enabled
+                              ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
+                              : 'bg-gradient-to-r from-[#facc15] to-[#eab308] text-black shadow-sm'
+                          }`}
+                        >
+                          {reconnectSettings?.enabled ? 'Manage' : 'Enable'}
+                        </button>
+                      </div>
+                    )}
 
                     <div className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
                       isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
@@ -11107,10 +11378,19 @@ export default function ChatConversation() {
                         <p className={`text-[10.5px] font-medium mt-1 leading-relaxed ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
                           Restricts screenshots, screen recordings, and recent app switcher previews on chats, profile pages, and profile photos.
                         </p>
-                        {isCapacitorNative && (
+                        {isCapacitorNative() ? (
                           <p className="text-[9.5px] font-bold text-amber-500/90 mt-1 flex items-center gap-1">
                             <span>• Hardware security active (Android FLAG_SECURE)</span>
                           </p>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setAppOnlyNoticeTitle('Hardware Screen Capture Protection')}
+                            className="mt-1.5 inline-flex items-center gap-1 text-[10px] font-bold text-amber-500 hover:underline cursor-pointer"
+                          >
+                            <Smartphone className="w-3 h-3" />
+                            <span>Hardware OS Screen Shield (Android App Only)</span>
+                          </button>
                         )}
                       </div>
                       <button
@@ -11202,8 +11482,8 @@ export default function ChatConversation() {
                     <div className={`p-2.5 rounded-xl font-mono text-[10px] break-all leading-normal select-all ${
                       isLight ? 'bg-white text-slate-600 border border-slate-200' : 'bg-black/40 text-amber-400/90 border border-white/5'
                     }`}>
-                      {chatUser?.public_key 
-                        ? `${chatUser.public_key.slice(0, 48)}...${chatUser.public_key.slice(-32)}`
+                      {(identityPublicKey || chatUser?.public_key)
+                        ? `${String(identityPublicKey || chatUser.public_key).slice(0, 48)}...${String(identityPublicKey || chatUser.public_key).slice(-32)}`
                         : 'ECDH P-256 active on this browser session'}
                     </div>
                   </div>
@@ -14115,16 +14395,20 @@ export default function ChatConversation() {
                               >
                                 <Copy className="w-3.5 h-3.5" />
                               </button>
-                              <a
-                                href={sanitizeSafeUrl(linkItem.url)}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                onClick={() => triggerHaptic('light')}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  handleOpenExternalLink(linkItem.url, {
+                                    roomId: activeRoomId,
+                                    senderId: activeConversation?.other_user?.id || null,
+                                    senderName: getContactDisplayName(activeConversation)
+                                  })
+                                }}
                                 className="p-1.5 rounded-lg bg-emerald-500/15 text-emerald-500 hover:bg-emerald-500/25 transition cursor-pointer"
-                                title="Open URL in new tab"
+                                title="Check link with Privacy Shield & open"
                               >
                                 <ExternalLink className="w-3.5 h-3.5" />
-                              </a>
+                              </button>
                             </div>
                           </div>
                         ))}
@@ -14958,21 +15242,24 @@ export default function ChatConversation() {
                 {/* E2EE Safety Number & QR Verification */}
                 <button
                   type="button"
-                  onClick={() => {
+                  onClick={async () => {
                     triggerHaptic('light')
                     const target = friendQuickActionsTarget
                     const matchingConv = getConversationForFriend(target)
                     setFriendQuickActionsTarget(null)
                     if (matchingConv) {
                       handleSelectConversation(matchingConv)
-                    } else {
-                      handleDirectChatStart({
+                      setTimeout(() => setShowSafetyVerificationModal(true), 120)
+                    } else if (target) {
+                      await handleDirectChatStart({
                         id: target.friend_id,
                         username: target.username,
                         name: target.name
                       })
+                      if (useChatStore.getState().activeConversation) {
+                        setShowSafetyVerificationModal(true)
+                      }
                     }
-                    setTimeout(() => setShowSafetyVerificationModal(true), 150)
                   }}
                   className={`w-full px-3.5 py-2.5 text-left text-xs font-bold flex items-center justify-between cursor-pointer transition-colors ${
                     isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-[#202026] text-zinc-200'
@@ -15802,6 +16089,34 @@ export default function ChatConversation() {
       {/* Post-call summary + the call history sheet they can open from */}
       <CallEndedScreen />
       <CallHistorySheet />
+
+      {/* ── INNOVATION ORDER 1 MODALS (MOOD, RECONNECT, PRIVACY SHIELD, APP-ONLY FALLBACK) ── */}
+      <MoodConnectModal
+        open={showMoodModal}
+        initialTab={moodModalTab}
+        onClose={() => setShowMoodModal(false)}
+        isLight={isLight}
+      />
+      <ReconnectModal
+        open={showReconnectModal}
+        onClose={() => setShowReconnectModal(false)}
+        onOpenAppOnlyNotice={(title) => setAppOnlyNoticeTitle(title || 'JDLX Chat App Feature')}
+        isLight={isLight}
+      />
+      <PrivacyShieldModal
+        url={privacyShieldTarget?.url || ''}
+        roomId={privacyShieldTarget?.roomId || null}
+        senderId={privacyShieldTarget?.senderId || null}
+        senderName={privacyShieldTarget?.senderName || ''}
+        onClose={() => setPrivacyShieldTarget(null)}
+        isLight={isLight}
+      />
+      <AppOnlyFeatureNotice
+        open={Boolean(appOnlyNoticeTitle)}
+        featureTitle={appOnlyNoticeTitle || 'Android App Feature'}
+        onClose={() => setAppOnlyNoticeTitle('')}
+        isLight={isLight}
+      />
     </div>
   )
 }

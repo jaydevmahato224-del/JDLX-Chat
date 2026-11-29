@@ -209,6 +209,13 @@ export async function initChatNativePush() {
           lights: true,
           lightColor: '#22c55e'
         })
+        await PushNotifications.createChannel({
+          id: 'reconnect',
+          name: 'Gentle Reconnect',
+          description: 'Optional gentle reminders for quiet friend chats',
+          importance: 3, // IMPORTANCE_DEFAULT
+          visibility: 0 // VISIBILITY_PRIVATE (respects lock-screen privacy)
+        })
       } catch (err) {
         console.warn('[chat push] could not create notification channel:', err)
       }

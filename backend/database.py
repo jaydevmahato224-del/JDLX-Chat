@@ -1313,6 +1313,14 @@ def chat_schema_is_current():
         "chat_vapid_keys",
         "chat_rate_limits",
         "chat_refresh_tokens",
+        "chat_feature_flags",
+        "chat_feature_analytics",
+        "chat_user_moods",
+        "chat_user_mood_responses",
+        "chat_reconnect_settings",
+        "chat_reconnect_room_state",
+        "chat_reconnect_deliveries",
+        "chat_safety_domain_reports",
         "system_settings",
         "oauth_handoff_codes",
     )
@@ -1343,6 +1351,9 @@ def chat_schema_is_current():
         "idx_chat_calls_caller_state",
         "idx_chat_notif_user_read",
         "idx_chat_notif_user_created",
+        "idx_chat_mood_resp_target",
+        "idx_chat_reconnect_deliv_user",
+        "idx_chat_safety_domain",
     )
     conn = _open_connection()
     try:
@@ -3079,6 +3090,93 @@ def init_db():
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_refresh_user ON chat_refresh_tokens(user_id, revoked)')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_refresh_family ON chat_refresh_tokens(family_id)')
 
+    # --- JDLX Innovation Foundation & Phase 1 (Order 1) Tables ---
+    # Strictly isolated to chat_users / official_chat_*; never touches storefront tables.
+    cursor.execute('''CREATE TABLE IF NOT EXISTS chat_feature_flags (
+        flag_key TEXT PRIMARY KEY,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        rollout_stage TEXT DEFAULT 'all',
+        description TEXT,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )''')
+
+    # Privacy-preserving aggregate counters ONLY (never stores message text or PII).
+    cursor.execute('''CREATE TABLE IF NOT EXISTS chat_feature_analytics (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        feature_key TEXT NOT NULL,
+        event_name TEXT NOT NULL,
+        platform TEXT NOT NULL DEFAULT 'web',
+        bucket_date TEXT NOT NULL,
+        count INTEGER NOT NULL DEFAULT 0,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(feature_key, event_name, platform, bucket_date)
+    )''')
+
+    # 2. Mood Connect: manual mood / communication preference (never inferred).
+    cursor.execute('''CREATE TABLE IF NOT EXISTS chat_user_moods (
+        user_id INTEGER PRIMARY KEY,
+        mood_key TEXT NOT NULL,
+        note TEXT DEFAULT '',
+        visibility TEXT NOT NULL DEFAULT 'friends',
+        audience_ids_json TEXT NOT NULL DEFAULT '[]',
+        expires_at TIMESTAMP,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )''')
+    cursor.execute('''CREATE TABLE IF NOT EXISTS chat_user_mood_responses (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        sender_id INTEGER NOT NULL,
+        target_user_id INTEGER NOT NULL,
+        mood_key TEXT NOT NULL,
+        response_key TEXT NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )''')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_mood_resp_target ON chat_user_mood_responses(target_user_id, created_at DESC)')
+
+    # 11. JDLX Reconnect: metadata-only inactivity nudges (opt-in default = 0).
+    cursor.execute('''CREATE TABLE IF NOT EXISTS chat_reconnect_settings (
+        user_id INTEGER PRIMARY KEY,
+        enabled INTEGER NOT NULL DEFAULT 0,
+        milestones_json TEXT NOT NULL DEFAULT '[7]',
+        quiet_start TEXT DEFAULT '22:00',
+        quiet_end TEXT DEFAULT '08:00',
+        lock_screen_privacy INTEGER NOT NULL DEFAULT 1,
+        timezone TEXT DEFAULT 'Asia/Kolkata',
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )''')
+    cursor.execute('''CREATE TABLE IF NOT EXISTS chat_reconnect_room_state (
+        user_id INTEGER NOT NULL,
+        room_id INTEGER NOT NULL,
+        muted INTEGER NOT NULL DEFAULT 0,
+        snoozed_until TIMESTAMP,
+        dismissed_at TIMESTAMP,
+        last_reminded_at TIMESTAMP,
+        last_milestone_days INTEGER NOT NULL DEFAULT 0,
+        last_reminded_msg_id INTEGER NOT NULL DEFAULT 0,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY(user_id, room_id)
+    )''')
+    cursor.execute('''CREATE TABLE IF NOT EXISTS chat_reconnect_deliveries (
+        idempotency_key TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        room_id INTEGER NOT NULL,
+        milestone_days INTEGER NOT NULL,
+        delivered_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )''')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_reconnect_deliv_user ON chat_reconnect_deliveries(user_id, room_id, delivered_at DESC)')
+
+    # 3. Privacy Shield: community-reported risky domains (stores domain + URL hash, never chat text).
+    cursor.execute('''CREATE TABLE IF NOT EXISTS chat_safety_domain_reports (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        reporter_id INTEGER NOT NULL,
+        room_id INTEGER,
+        domain TEXT NOT NULL,
+        url_hash TEXT NOT NULL,
+        reason TEXT DEFAULT 'suspicious_link',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )''')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_safety_domain ON chat_safety_domain_reports(domain, created_at DESC)')
+
     cursor.execute('''CREATE TABLE IF NOT EXISTS complaints (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         user_id INTEGER NOT NULL,
@@ -4046,6 +4144,20 @@ def init_db():
     cursor.execute("INSERT OR IGNORE INTO system_settings (key, value) VALUES ('official_chat_name', 'JDLX Chat')")
     # Upgrade legacy default name 'Official Chat' to 'JDLX Chat' if never customized
     cursor.execute("UPDATE system_settings SET value = 'JDLX Chat' WHERE key = 'official_chat_name' AND value = 'Official Chat'")
+
+    # Seed innovation feature flags (instant staged rollout & rollback)
+    cursor.execute(
+        "INSERT OR IGNORE INTO chat_feature_flags (flag_key, enabled, rollout_stage, description) VALUES (?, ?, ?, ?)",
+        ("reconnect_mvp", 1, "mvp", "JDLX Reconnect gentle friend inactivity reminders"),
+    )
+    cursor.execute(
+        "INSERT OR IGNORE INTO chat_feature_flags (flag_key, enabled, rollout_stage, description) VALUES (?, ?, ?, ?)",
+        ("mood_connect", 1, "mvp", "Mood Connect manual mood and communication preference sharing"),
+    )
+    cursor.execute(
+        "INSERT OR IGNORE INTO chat_feature_flags (flag_key, enabled, rollout_stage, description) VALUES (?, ?, ?, ?)",
+        ("privacy_shield", 1, "mvp", "Privacy Shield risky URL and shortened link warnings"),
+    )
 
     # --- Quick-delivery era repair (runs EVERY boot — idempotent) ---
     # Quick delivery was retired system-wide, but legacy databases carry a

@@ -1,17 +1,33 @@
 import React from 'react'
 
+function getSafeErrorCode(error) {
+  const raw = String(error?.name || error?.message || '').toLowerCase()
+  if (/chunk|dynamically imported module|preload/i.test(raw)) return 'ERR-ASSET-SYNC'
+  if (/failed to fetch|networkerror|load failed/i.test(raw)) return 'ERR-NET'
+  if (/quotaexceeded|indexeddb|storage/i.test(raw)) return 'ERR-STORAGE'
+  return 'ERR-UI'
+}
+
 export class ChatErrorBoundary extends React.Component {
   constructor(props) {
     super(props)
-    this.state = { hasError: false, error: null }
+    this.state = { hasError: false, error: null, safeCode: 'ERR-UI' }
   }
 
   static getDerivedStateFromError(error) {
-    return { hasError: true, error }
+    return {
+      hasError: true,
+      error,
+      safeCode: getSafeErrorCode(error),
+    }
   }
 
   componentDidCatch(error, errorInfo) {
-    console.error('JDLX Chat Uncaught Render Error:', error, errorInfo)
+    if (import.meta.env.DEV) {
+      console.error('JDLX Chat Uncaught Render Error:', error, errorInfo)
+    } else {
+      console.error('JDLX Chat safe recovery triggered:', getSafeErrorCode(error))
+    }
   }
 
   handleReload = () => {
@@ -43,7 +59,10 @@ export class ChatErrorBoundary extends React.Component {
 
   render() {
     if (this.state.hasError) {
-      const errorMsg = this.state.error?.message || String(this.state.error || 'Unknown startup error')
+      const devMessage = import.meta.env.DEV
+        ? (this.state.error?.message || String(this.state.error || ''))
+        : ''
+
       return (
         <div
           role="alert"
@@ -56,14 +75,12 @@ export class ChatErrorBoundary extends React.Component {
             Something went wrong
           </h2>
           <p className="mb-5 max-w-sm text-center text-[13px] leading-relaxed text-zinc-400">
-            JDLX Chat hit an unexpected error. Reload to resume your encrypted session — your chats are safe.
+            JDLX Chat hit an unexpected display issue. Reload to resume your encrypted session — your chats are safe.
           </p>
 
-          {errorMsg && (
-            <div className="mb-6 max-w-sm break-all rounded-xl border border-white/10 bg-[#14171b] px-3 py-2 text-center font-mono text-[11px] leading-relaxed text-zinc-500 select-text">
-              {errorMsg}
-            </div>
-          )}
+          <div className="mb-6 max-w-sm break-all rounded-xl border border-white/10 bg-[#14171b] px-3 py-2 text-center font-mono text-[11px] leading-relaxed text-zinc-500">
+            {devMessage || `Reference: ${this.state.safeCode}`}
+          </div>
 
           <div className="flex w-full max-w-sm flex-col gap-2.5 sm:flex-row">
             <button

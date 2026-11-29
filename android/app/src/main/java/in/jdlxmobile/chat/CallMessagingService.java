@@ -31,6 +31,12 @@ public class CallMessagingService extends MessagingService {
             CallNotificationHelper.showIncomingCall(getApplicationContext(), data);
             return;
         }
+        if (data != null && "reconnect_nudge".equals(data.get("type"))) {
+            if (!AppVisibility.isForeground()) {
+                ReconnectNotificationHelper.showReconnectNotification(getApplicationContext(), data);
+            }
+            return;
+        }
         super.onMessageReceived(remoteMessage);
     }
 }

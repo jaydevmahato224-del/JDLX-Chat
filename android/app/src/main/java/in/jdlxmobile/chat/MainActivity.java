@@ -28,8 +28,14 @@ public class MainActivity extends BridgeActivity {
     private void dismissCallNotification(Intent intent) {
         if (intent == null) return;
         Uri data = intent.getData();
-        if (data == null) return;
-        if (!"jdlxchat".equals(data.getScheme()) || !"call".equals(data.getHost())) return;
+        if (data == null || !"jdlxchat".equals(data.getScheme())) return;
+        if ("reconnect".equals(data.getHost())) {
+            String path = data.getPath();
+            String roomId = path != null ? path.replaceFirst("^/+", "") : "";
+            ReconnectNotificationHelper.cancelForRoom(this, roomId);
+            return;
+        }
+        if (!"call".equals(data.getHost())) return;
         CallNotificationHelper.cancel(this);
         Intent dismiss = new Intent(CallNotificationHelper.ACTION_DISMISS);
         dismiss.setPackage(getPackageName());

@@ -4,6 +4,8 @@ import { apiFetch } from '../utils/apiFetch'
 import { sameId } from '../utils/ids'
 import { supabase, setSupabaseRealtimeAuth } from '../utils/supabaseClient'
 import { SUPABASE_PRIVATE_CHANNELS, isCapacitorNative } from '../config'
+import { getClientPlatform } from '../utils/platformCapabilities'
+import { inspectUrlLocally } from '../utils/privacyShield'
 import { subscribeToChatPush, unsubscribeFromChatPush } from '../utils/push'
 import { disableChatNativePush, enableChatNativePush } from '../utils/nativePush'
 import {
@@ -1152,6 +1154,39 @@ export const useChatStore = create((set, get) => ({
   messagesError: null,
   _presenceVisibilityHandler: null,
   error: null,
+  // ── Innovation Order 1 state (Feature Flags, Mood Connect, Reconnect) ──
+  featureFlags: { reconnect_mvp: true, mood_connect: true, privacy_shield: true },
+  myMood: null,
+  moodCatalog: [
+    { key: 'happy', label: 'Happy', emoji: '😊', hint: 'Up for chatting' },
+    { key: 'okay', label: 'Doing Okay', emoji: '🙂', hint: 'Chill & around' },
+    { key: 'need_to_talk', label: 'Want to Talk', emoji: '💬', hint: 'Would love company' },
+    { key: 'low', label: 'Feeling Low', emoji: '🌧️', hint: 'Taking things slow' },
+    { key: 'stressed', label: 'Stressed', emoji: '😮‍💨', hint: 'Busy or overwhelmed' },
+    { key: 'need_space', label: 'Need Space', emoji: '🌙', hint: 'Quiet time right now' },
+    { key: 'busy', label: 'Busy', emoji: '⚡', hint: 'Replies may be delayed' },
+    { key: 'celebrating', label: 'Celebrating', emoji: '🎉', hint: 'Good news today' },
+  ],
+  moodQuickReplies: [
+    { key: 'sending_hug', label: 'Sending a warm hug', emoji: '🫂' },
+    { key: 'here_for_you', label: 'Here whenever you want to talk', emoji: '💛' },
+    { key: 'ping_when_free', label: "Ping me when you're free", emoji: '👋' },
+    { key: 'take_your_time', label: 'Take your time, no rush', emoji: '🌿' },
+    { key: 'lets_chat', label: 'Want to hop on a quick chat?', emoji: '💬' },
+    { key: 'happy_for_you', label: 'So happy for you!', emoji: '🎉' },
+  ],
+  friendMoods: [],
+  moodResponses: [],
+  reconnectSettings: {
+    enabled: false,
+    milestones: [7],
+    quiet_start: '22:00',
+    quiet_end: '08:00',
+    lock_screen_privacy: true,
+    timezone: 'Asia/Kolkata',
+  },
+  reconnectSuggestions: [],
+  reconnectInQuietHours: false,
   // ── Voice / Video call state ──
   activeCall: null,            // { roomId, callType, callerId, calleeId, state, ... }
   callLocalStream: null,       // MediaStream (mic)
@@ -1434,6 +1469,11 @@ export const useChatStore = create((set, get) => ({
       socialRealtimeRevision: '',
       notifications: [],
       unreadCount: 0,
+      myMood: null,
+      friendMoods: [],
+      moodResponses: [],
+      reconnectSuggestions: [],
+      reconnectInQuietHours: false,
       error: null
     })
   },
@@ -4199,6 +4239,7 @@ export const useChatStore = create((set, get) => ({
             get().fetchConversations()
             get().fetchUnreadCount()
             get().fetchNotifications()
+            get().fetchMoodState()
             if (get().contactSuggestions.length > 0 || get().unregisteredContacts.length > 0) {
               get().fetchContactSuggestions()
             }
@@ -5745,6 +5786,300 @@ export const useChatStore = create((set, get) => ({
       return true
     } catch (e) {
       console.warn('Clear chat error:', e)
+      return false
+    }
+  },
+
+  // ── Innovation Order 1 Actions (Feature Flags, Analytics, Mood, Reconnect, Privacy Shield) ──
+  fetchFeatureFlags: async () => {
+    try {
+      const res = await apiFetch('/chat/features', { timeoutMs: 10000 })
+      const json = await res.json().catch(() => null)
+      if (res.ok && json?.success && json.data?.flags) {
+        set({ featureFlags: { ...get().featureFlags, ...json.data.flags } })
+        return json.data.flags
+      }
+    } catch {
+      /* keep defaults */
+    }
+    return get().featureFlags
+  },
+
+  trackInnovationEvent: async (featureKey, eventName) => {
+    if (!get().chatToken) return
+    try {
+      await apiFetch('/chat/analytics/event', {
+        method: 'POST',
+        headers: { 'X-JDLX-Platform': getClientPlatform() },
+        body: JSON.stringify({
+          feature_key: featureKey,
+          event_name: eventName,
+          platform: getClientPlatform(),
+        }),
+        timeoutMs: 8000,
+      })
+    } catch {
+      /* best-effort aggregate telemetry */
+    }
+  },
+
+  fetchMoodState: async () => {
+    const token = get().chatToken
+    if (!token) return
+    try {
+      const [mineRes, friendsRes] = await Promise.all([
+        apiFetch('/chat/mood', { headers: { Authorization: `Bearer ${token}` } }),
+        apiFetch('/chat/friends/moods', { headers: { Authorization: `Bearer ${token}` } }),
+      ])
+      const mineJson = await mineRes.json().catch(() => null)
+      const friendsJson = await friendsRes.json().catch(() => null)
+      const patch = {}
+      if (mineRes.ok && mineJson?.success && mineJson.data) {
+        patch.myMood = mineJson.data.mood || null
+        if (Array.isArray(mineJson.data.catalog)) patch.moodCatalog = mineJson.data.catalog
+        if (Array.isArray(mineJson.data.quick_replies)) patch.moodQuickReplies = mineJson.data.quick_replies
+      }
+      if (friendsRes.ok && friendsJson?.success && friendsJson.data) {
+        patch.friendMoods = friendsJson.data.friend_moods || []
+        patch.moodResponses = friendsJson.data.recent_responses || []
+      }
+      if (Object.keys(patch).length) set(patch)
+    } catch (e) {
+      console.warn('Mood fetch error:', e)
+    }
+  },
+
+  saveMyMood: async (payload) => {
+    const token = get().chatToken
+    if (!token) return { success: false, error: 'Not authenticated' }
+    try {
+      const res = await apiFetch('/chat/mood', {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-JDLX-Platform': getClientPlatform(),
+        },
+        body: JSON.stringify({ ...payload, platform: getClientPlatform() }),
+      })
+      const json = await res.json().catch(() => null)
+      if (res.ok && json?.success) {
+        set({ myMood: json.data?.mood || null })
+        return { success: true, mood: json.data?.mood || null }
+      }
+      return { success: false, error: json?.message || json?.error || 'Could not update mood' }
+    } catch (e) {
+      return { success: false, error: e?.message || 'Network error' }
+    }
+  },
+
+  clearMyMood: async () => {
+    const token = get().chatToken
+    if (!token) return false
+    try {
+      const res = await apiFetch('/chat/mood', {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-JDLX-Platform': getClientPlatform(),
+        },
+      })
+      if (res.ok) {
+        set({ myMood: null })
+        return true
+      }
+    } catch {
+      /* ignore */
+    }
+    return false
+  },
+
+  sendMoodQuickReply: async (targetUserId, responseKey) => {
+    const token = get().chatToken
+    if (!token) return { success: false, error: 'Not authenticated' }
+    try {
+      const res = await apiFetch(`/chat/mood/${targetUserId}/quick-reply`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-JDLX-Platform': getClientPlatform(),
+        },
+        body: JSON.stringify({ response_key: responseKey, platform: getClientPlatform() }),
+      })
+      const json = await res.json().catch(() => null)
+      if (res.ok && json?.success) return { success: true }
+      return { success: false, error: json?.message || json?.error || 'Could not send quick reply' }
+    } catch (e) {
+      return { success: false, error: e?.message || 'Network error' }
+    }
+  },
+
+  fetchReconnectState: async () => {
+    const token = get().chatToken
+    if (!token) return
+    try {
+      const res = await apiFetch('/chat/reconnect/suggestions', {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      const json = await res.json().catch(() => null)
+      if (res.ok && json?.success && json.data) {
+        set({
+          reconnectSuggestions: json.data.suggestions || [],
+          reconnectSettings: json.data.settings || get().reconnectSettings,
+          reconnectInQuietHours: Boolean(json.data.in_quiet_hours),
+        })
+      }
+    } catch (e) {
+      console.warn('Reconnect fetch error:', e)
+    }
+  },
+
+  updateReconnectSettings: async (payload) => {
+    const token = get().chatToken
+    if (!token) return { success: false, error: 'Not authenticated' }
+    try {
+      const res = await apiFetch('/chat/reconnect/settings', {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-JDLX-Platform': getClientPlatform(),
+        },
+        body: JSON.stringify({ ...payload, platform: getClientPlatform() }),
+      })
+      const json = await res.json().catch(() => null)
+      if (res.ok && json?.success) {
+        set({ reconnectSettings: json.data?.settings || get().reconnectSettings })
+        get().fetchReconnectState()
+        return { success: true }
+      }
+      return { success: false, error: json?.message || json?.error || 'Could not save settings' }
+    } catch (e) {
+      return { success: false, error: e?.message || 'Network error' }
+    }
+  },
+
+  snoozeReconnectRoom: async (roomId, days = 1) => {
+    const token = get().chatToken
+    if (!token || !roomId) return false
+    try {
+      const res = await apiFetch(`/chat/reconnect/rooms/${roomId}/snooze`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-JDLX-Platform': getClientPlatform(),
+        },
+        body: JSON.stringify({ days, platform: getClientPlatform() }),
+      })
+      if (res.ok) {
+        set((state) => ({
+          reconnectSuggestions: state.reconnectSuggestions.filter((s) => !sameId(s.room_id, roomId)),
+        }))
+        return true
+      }
+    } catch {
+      /* ignore */
+    }
+    return false
+  },
+
+  dismissReconnectRoom: async (roomId) => {
+    const token = get().chatToken
+    if (!token || !roomId) return false
+    try {
+      const res = await apiFetch(`/chat/reconnect/rooms/${roomId}/dismiss`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-JDLX-Platform': getClientPlatform(),
+        },
+        body: JSON.stringify({ platform: getClientPlatform() }),
+      })
+      if (res.ok) {
+        set((state) => ({
+          reconnectSuggestions: state.reconnectSuggestions.filter((s) => !sameId(s.room_id, roomId)),
+        }))
+        return true
+      }
+    } catch {
+      /* ignore */
+    }
+    return false
+  },
+
+  muteReconnectRoom: async (roomId, muted = true) => {
+    const token = get().chatToken
+    if (!token || !roomId) return false
+    try {
+      const res = await apiFetch(`/chat/reconnect/rooms/${roomId}/mute`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-JDLX-Platform': getClientPlatform(),
+        },
+        body: JSON.stringify({ muted, platform: getClientPlatform() }),
+      })
+      if (res.ok) {
+        if (muted) {
+          set((state) => ({
+            reconnectSuggestions: state.reconnectSuggestions.filter((s) => !sameId(s.room_id, roomId)),
+          }))
+        } else {
+          get().fetchReconnectState()
+        }
+        return true
+      }
+    } catch {
+      /* ignore */
+    }
+    return false
+  },
+
+  checkUrlSafety: async (url, { externalLookupConsented = false } = {}) => {
+    const local = inspectUrlLocally(url)
+    const token = get().chatToken
+    if (!token) return local
+    try {
+      const res = await apiFetch('/chat/safety/check-url', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-JDLX-Platform': getClientPlatform(),
+        },
+        body: JSON.stringify({
+          url,
+          external_lookup_consented: externalLookupConsented,
+          platform: getClientPlatform(),
+        }),
+        timeoutMs: 8000,
+      })
+      const json = await res.json().catch(() => null)
+      if (res.ok && json?.success && json.data) {
+        return json.data
+      }
+    } catch {
+      /* fallback gracefully to local rules */
+    }
+    return local
+  },
+
+  reportSuspiciousUrl: async (url, roomId = null, reason = 'suspicious_link') => {
+    const token = get().chatToken
+    if (!token) return false
+    try {
+      const res = await apiFetch('/chat/safety/report-link', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-JDLX-Platform': getClientPlatform(),
+        },
+        body: JSON.stringify({
+          url,
+          room_id: roomId || null,
+          reason,
+          platform: getClientPlatform(),
+        }),
+      })
+      return res.ok
+    } catch {
       return false
     }
   }
