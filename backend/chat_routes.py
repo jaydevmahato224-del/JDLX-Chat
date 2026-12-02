@@ -13,7 +13,7 @@ import threading
 import urllib.request
 from functools import wraps
 from urllib.parse import urlparse
-from flask import Blueprint, request, jsonify, current_app, send_file, redirect, g
+from flask import Blueprint, request, jsonify, current_app, send_file, redirect, g, make_response
 from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash, check_password_hash
 import jwt
@@ -592,6 +592,7 @@ _AUTH_FALLBACK_RATE_SCOPES = frozenset({
     "chat_refresh",
     "chat_logout",
     "key_backup",
+    "key_backup_ip",
     "profile_update",
 })
 
@@ -809,9 +810,103 @@ def log_chat_security_event(conn, user_id, event_type, details=None):
 
 CHAT_ACCESS_TTL_SECONDS = 24 * 3600
 CHAT_REFRESH_TTL_SECONDS = 90 * 24 * 3600
+CHAT_REFRESH_COOKIE_NAME = "chat_refresh_token"
 _REFRESH_ROTATION_GRACE_S = 30
 _REFRESH_SWEEP_LOCK = threading.Lock()
 _refresh_sweep = {"last": 0.0}
+
+
+def _chat_refresh_cookie_settings():
+    is_https = (
+        request.is_secure
+        or os.environ.get("RENDER", "").lower() == "true"
+        or os.environ.get("FORCE_HTTPS", "").lower() == "true"
+        or os.environ.get("SESSION_COOKIE_SECURE", "").lower() == "true"
+    )
+    return {
+        "httponly": True,
+        "secure": is_https,
+        "samesite": "None" if is_https else "Lax",
+        "path": "/api/chat/auth",
+    }
+
+
+def _set_chat_refresh_cookie(response, refresh_token):
+    if not refresh_token:
+        return response
+    response.set_cookie(
+        CHAT_REFRESH_COOKIE_NAME,
+        refresh_token,
+        max_age=CHAT_REFRESH_TTL_SECONDS,
+        **_chat_refresh_cookie_settings(),
+    )
+    return response
+
+
+def _clear_chat_refresh_cookie(response):
+    response.set_cookie(
+        CHAT_REFRESH_COOKIE_NAME,
+        "",
+        max_age=0,
+        expires=0,
+        **_chat_refresh_cookie_settings(),
+    )
+    return response
+
+
+def _prefers_cookie_only_refresh():
+    return (request.headers.get("X-Requested-With") or "").strip() == "JDLXChat-Cookie"
+
+
+def _is_allowed_cookie_auth_origin():
+    """Verify Origin on cookie-authenticated auth endpoints to block cross-site CSRF."""
+    origin = (request.headers.get("Origin") or "").strip().rstrip("/")
+    if not origin:
+        return True
+    if origin == "capacitor://localhost" or _is_allowed_chat_origin(origin):
+        return True
+    try:
+        parsed_origin = urlparse(origin)
+        req_host = (request.host or "").split(":")[0].lower()
+        if parsed_origin.hostname and req_host and parsed_origin.hostname.lower() == req_host:
+            return True
+        configured_frontend = (CHAT_FRONTEND_URL or "").strip().rstrip("/")
+        if configured_frontend and origin == configured_frontend:
+            return True
+        extra = (
+            os.environ.get("CHAT_CORS_ORIGINS")
+            or os.environ.get("CORS_ORIGINS")
+            or ""
+        ).split(",")
+        if any(item.strip().rstrip("/") == origin for item in extra if item.strip()):
+            return True
+    except Exception:
+        return False
+    return False
+
+
+def _build_auth_session_response(
+    *,
+    chat_token,
+    refresh_token,
+    user,
+    room=None,
+    message="Success",
+    code=200,
+    include_room=True,
+):
+    payload = {
+        "chat_token": chat_token,
+        "user": user,
+    }
+    if include_room:
+        payload["room"] = room
+    if refresh_token and not _prefers_cookie_only_refresh():
+        payload["refresh_token"] = refresh_token
+    resp = make_response(success_response(payload, message, code))
+    if refresh_token:
+        _set_chat_refresh_cookie(resp, refresh_token)
+    return resp
 
 
 def _record_refresh_token(
@@ -1263,20 +1358,32 @@ def chat_auth_refresh():
         return error_response("Too many session refresh attempts. Please try again later.", 429)
 
     data = request.get_json(silent=True) or {}
-    refresh_token = data.get('refresh_token') or request.cookies.get('chat_refresh_token')
+    body_refresh = data.get('refresh_token')
+    cookie_refresh = request.cookies.get(CHAT_REFRESH_COOKIE_NAME)
+    using_cookie = (not body_refresh) and bool(cookie_refresh)
+    if using_cookie and not _is_allowed_cookie_auth_origin():
+        return error_response("Cross-origin session refresh denied", 403)
+
+    refresh_token = body_refresh or cookie_refresh
     if not refresh_token:
         return error_response("Refresh token required", 400)
+
+    def _cookie_aware_error(msg, code=401):
+        resp = make_response(error_response(msg, code))
+        if using_cookie and code in (401, 404):
+            _clear_chat_refresh_cookie(resp)
+        return resp
 
     secret = get_secret_key()
     try:
         payload = jwt.decode(refresh_token, secret, algorithms=["HS256"])
     except jwt.ExpiredSignatureError:
-        return error_response("Refresh token has expired. Please sign in again.", 401)
+        return _cookie_aware_error("Refresh token has expired. Please sign in again.", 401)
     except Exception:
-        return error_response("Invalid refresh token", 401)
+        return _cookie_aware_error("Invalid refresh token", 401)
 
     if payload.get('type') != 'official_chat_refresh':
-        return error_response("Invalid token type", 401)
+        return _cookie_aware_error("Invalid token type", 401)
 
     user_id = payload.get('user_id')
     if payload.get('fp') and payload.get('fp') != get_client_fingerprint():
@@ -1292,10 +1399,10 @@ def chat_auth_refresh():
         )
         user_row = cursor.fetchone()
         if not user_row or not user_row['is_active']:
-            return error_response("Chat account not found. Please sign in again.", 404)
+            return _cookie_aware_error("Chat account not found. Please sign in again.", 404)
         issued_at = payload.get('iat')
         if user_row['min_token_iat'] and issued_at and issued_at < user_row['min_token_iat']:
-            return error_response("Session signed out. Please log in again.", 401)
+            return _cookie_aware_error("Session signed out. Please log in again.", 401)
 
         token_jti = payload.get('jti') or f"legacy_{hashlib.sha256(str(refresh_token).encode('utf-8')).hexdigest()[:24]}"
         tok_row = cursor.execute(
@@ -1313,7 +1420,7 @@ def chat_auth_refresh():
                     (family_id,),
                 )
                 log_chat_security_event(conn, user_id, 'TOKEN_REUSE_DETECTED', 'Revoked refresh token presented')
-                return error_response("Session revoked for security. Please sign in again.", 401)
+                return _cookie_aware_error("Session revoked for security. Please sign in again.", 401)
             if tok_row['rotated_at']:
                 if (now_ts - int(tok_row['rotated_at'])) > _REFRESH_ROTATION_GRACE_S:
                     cursor.execute(
@@ -1321,7 +1428,7 @@ def chat_auth_refresh():
                         (family_id,),
                     )
                     log_chat_security_event(conn, user_id, 'TOKEN_REUSE_DETECTED', 'Rotated refresh token replayed after grace window')
-                    return error_response("Session revoked for security. Please sign in again.", 401)
+                    return _cookie_aware_error("Session revoked for security. Please sign in again.", 401)
             else:
                 upd = cursor.execute(
                     """UPDATE chat_refresh_tokens
@@ -1337,7 +1444,7 @@ def chat_auth_refresh():
                     if not reread or reread['revoked'] or (
                         reread['rotated_at'] and (now_ts - int(reread['rotated_at'])) > _REFRESH_ROTATION_GRACE_S
                     ):
-                        return error_response("Session revoked for security. Please sign in again.", 401)
+                        return _cookie_aware_error("Session revoked for security. Please sign in again.", 401)
         else:
             family_id = payload.get('fid') or secrets.token_hex(12)
             _record_refresh_token(
@@ -1362,12 +1469,15 @@ def chat_auth_refresh():
             refresh_jti=new_jti,
             cursor=cursor,
         )
+        conn.commit()
         log_chat_security_event(conn, user_id, 'TOKEN_ROTATION', "Refreshed short-lived chat session")
-        return success_response({
-            'chat_token': new_token,
-            'refresh_token': new_refresh,
-            'user': user_data
-        }, "Session refreshed")
+        return _build_auth_session_response(
+            chat_token=new_token,
+            refresh_token=new_refresh,
+            user=user_data,
+            message="Session refreshed",
+            include_room=False,
+        )
     finally:
         conn.close()
 
@@ -1404,6 +1514,30 @@ def chat_exchange_handoff():
                 "This sign-in link is invalid or has expired. Please sign in again.", 401
             )
         delete_handoff_code(cursor, code)
+
+        chat_user = dict(payload.get('user') or {})
+        refresh_token = chat_user.pop('refresh_token', None)
+        if not payload.get('token') or not chat_user.get('id'):
+            conn.rollback()
+            return error_response("Invalid sign-in session. Please sign in again.", 401)
+
+        # Re-validate the authenticated user row server-side at redemption time
+        # and ensure private auth columns never leave the server.
+        cursor.execute(
+            "SELECT id, google_sub, email, phone, name, username, profile_image, gender, role, is_active FROM chat_users WHERE id = ? LIMIT 1",
+            (chat_user['id'],),
+        )
+        fresh_row = cursor.fetchone()
+        if fresh_row is not None:
+            fresh_user = dict(fresh_row)
+            if not fresh_user.get('is_active', 1):
+                conn.commit()
+                return error_response("Chat account is temporarily locked. Please contact support.", 403)
+            chat_user = fresh_user
+        else:
+            for hidden_col in ('password_hash', 'security_pin_hash', 'min_token_iat', 'failed_login_attempts', 'locked_until'):
+                chat_user.pop(hidden_col, None)
+
         conn.commit()
     except Exception as e:
         logger.error("Chat OAuth hand-off exchange failed: %s", e)
@@ -1411,16 +1545,13 @@ def chat_exchange_handoff():
     finally:
         conn.close()
 
-    chat_user = dict(payload.get('user') or {})
-    refresh_token = chat_user.pop('refresh_token', None)
-    if not payload.get('token') or not chat_user.get('id'):
-        return error_response("Invalid sign-in session. Please sign in again.", 401)
-
-    return success_response({
-        'chat_token': payload['token'],
-        'refresh_token': refresh_token,
-        'user': chat_user,
-    }, "Signed in")
+    return _build_auth_session_response(
+        chat_token=payload['token'],
+        refresh_token=refresh_token,
+        user=chat_user,
+        message="Signed in",
+        include_room=False,
+    )
 
 
 @chat_bp.route('/auth/logout', methods=['POST'])
@@ -1440,6 +1571,11 @@ def chat_auth_logout():
         candidates.append(auth_header.split(' ', 1)[1].strip())
     if data.get('refresh_token'):
         candidates.append(str(data['refresh_token']).strip())
+    cookie_refresh = request.cookies.get(CHAT_REFRESH_COOKIE_NAME)
+    if cookie_refresh:
+        if not candidates and not _is_allowed_cookie_auth_origin():
+            return error_response("Cross-origin logout denied", 403)
+        candidates.append(str(cookie_refresh).strip())
 
     user_id = None
     for candidate in candidates:
@@ -1455,7 +1591,10 @@ def chat_auth_logout():
                 break
 
     if not user_id:
-        return error_response("Invalid chat session", 401)
+        resp = make_response(error_response("Invalid chat session", 401))
+        if cookie_refresh:
+            _clear_chat_refresh_cookie(resp)
+        return resp
 
     conn = get_db()
     try:
@@ -1471,7 +1610,9 @@ def chat_auth_logout():
         conn.commit()
         invalidate_chat_auth_cache(user_id)
         log_chat_security_event(conn, user_id, 'CHAT_LOGOUT', 'Revoked all chat access + refresh tokens')
-        return success_response(None, "Logged out of Official Chat")
+        resp = make_response(success_response(None, "Logged out of Official Chat"))
+        _clear_chat_refresh_cookie(resp)
+        return resp
     finally:
         conn.close()
 
@@ -1571,16 +1712,42 @@ def get_chat_realtime_token():
     }, 'Realtime token issued')
 
 
+def _get_backup_lockout_remaining(cursor, user_id, now_ts=None):
+    now = int(now_ts if now_ts is not None else time.time())
+    row = cursor.execute(
+        "SELECT window_start, count FROM chat_rate_limits WHERE key = ?",
+        (f"key_backup_lock:user_{user_id}",),
+    ).fetchone()
+    if not row:
+        return 0, 0
+    locked_until = int(row['window_start'] or 0) + int(row['count'] or 0)
+    if locked_until > now:
+        return locked_until - now, locked_until
+    return 0, 0
+
+
 @chat_bp.route('/keys/backup', methods=['GET'])
 @chat_token_required
 def get_chat_identity_backup():
     """Retrieve the device-synced identity keypair for cross-device consistency."""
     my_id = request.chat_user['user_id']
-    if not check_chat_rate_limit("key_backup", f"user_{my_id}", max_requests=20, window_seconds=300):
+    client_ip = get_client_ip_address()
+    if not check_chat_rate_limits([
+        ("key_backup", f"user_{my_id}", 20, 300),
+        ("key_backup_ip", f"ip_{client_ip}", 30, 300),
+    ]):
         return error_response("Too many key backup requests. Please try again later.", 429)
     conn = get_db()
     try:
         cursor = conn.cursor()
+        retry_after, locked_until = _get_backup_lockout_remaining(cursor, my_id)
+        if retry_after > 0:
+            resp = make_response(error_response(
+                f"Recovery PIN temporarily locked after repeated failures. Try again in {retry_after}s.",
+                429,
+            ))
+            resp.headers['Retry-After'] = str(retry_after)
+            return resp
         cursor.execute("SELECT public_key, identity_backup FROM chat_users WHERE id = ?", (my_id,))
         row = cursor.fetchone()
         if not row:
@@ -1589,6 +1756,63 @@ def get_chat_identity_backup():
             'public_key': row['public_key'],
             'identity_backup': row['identity_backup'] if 'identity_backup' in row.keys() else None
         }, "Identity backup retrieved")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/keys/backup/attempt', methods=['POST'])
+@chat_token_required
+def record_chat_backup_attempt():
+    """Server-enforced brute-force lockout for Recovery PIN unlock attempts."""
+    my_id = request.chat_user['user_id']
+    data = request.get_json(silent=True) or {}
+    status_val = str(data.get('status') or '').strip().lower()
+    if status_val not in ('failed', 'succeeded'):
+        return error_response("Invalid attempt status", 400)
+
+    now_ts = int(time.time())
+    fail_key = f"key_backup_fail:user_{my_id}"
+    lock_key = f"key_backup_lock:user_{my_id}"
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        if status_val == 'succeeded':
+            cursor.execute("DELETE FROM chat_rate_limits WHERE key IN (?, ?)", (fail_key, lock_key))
+            conn.commit()
+            return success_response({'attempts': 0, 'retry_after': 0, 'locked_until': 0}, "Backup unlocked")
+
+        rows = cursor.execute(_CHAT_RATE_UPSERT, (fail_key, now_ts, 1800, 1800)).fetchall()
+        attempts = int(rows[0]['count']) if rows else 1
+        cooldown_s = 0
+        if attempts >= 8:
+            cooldown_s = 900
+        elif attempts >= 5:
+            cooldown_s = 300
+        elif attempts >= 4:
+            cooldown_s = 120
+        elif attempts >= 3:
+            cooldown_s = 30
+
+        locked_until = 0
+        if cooldown_s > 0:
+            locked_until = now_ts + cooldown_s
+            cursor.execute(
+                """INSERT INTO chat_rate_limits (key, window_start, count) VALUES (?, ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET window_start = excluded.window_start, count = excluded.count""",
+                (lock_key, now_ts, cooldown_s),
+            )
+        conn.commit()
+        if cooldown_s > 0:
+            return jsonify({
+                'success': False,
+                'message': f"Incorrect PIN. Too many attempts — try again in {cooldown_s}s.",
+                'data': {
+                    'attempts': attempts,
+                    'retry_after': cooldown_s,
+                    'locked_until': locked_until,
+                },
+            }), 429
+        return success_response({'attempts': attempts, 'retry_after': 0, 'locked_until': 0}, "Attempt recorded")
     finally:
         conn.close()
 
@@ -1874,12 +2098,13 @@ def chat_login_mobile():
         invalidate_chat_auth_cache(chat_user['id'])
         _emit_contact_joined_events(chat_user['id'], notified)
 
-        return success_response({
-            'chat_token': chat_token,
-            'refresh_token': refresh_token,
-            'user': chat_user,
-            'room': room
-        }, "Official Chat login successful")
+        return _build_auth_session_response(
+            chat_token=chat_token,
+            refresh_token=refresh_token,
+            user=chat_user,
+            room=room,
+            message="Official Chat login successful",
+        )
     finally:
         conn.close()
 
@@ -2018,12 +2243,14 @@ def chat_auth_register():
         invalidate_chat_auth_cache(chat_user['id'])
         _emit_contact_joined_events(chat_user['id'], notified)
 
-        return success_response({
-            'chat_token': chat_token,
-            'refresh_token': refresh_token,
-            'user': chat_user,
-            'room': room
-        }, "Account created successfully", 201)
+        return _build_auth_session_response(
+            chat_token=chat_token,
+            refresh_token=refresh_token,
+            user=chat_user,
+            room=room,
+            message="Account created successfully",
+            code=201,
+        )
     finally:
         conn.close()
 
@@ -2157,12 +2384,14 @@ def chat_google_complete_signup():
         _emit_contact_joined_events(chat_user['id'], notified)
 
         status = 200 if existing_user_id else 201
-        return success_response({
-            'chat_token': chat_token,
-            'refresh_token': refresh_token,
-            'user': chat_user,
-            'room': room
-        }, "Account ready", status)
+        return _build_auth_session_response(
+            chat_token=chat_token,
+            refresh_token=refresh_token,
+            user=chat_user,
+            room=room,
+            message="Account ready",
+            code=status,
+        )
     finally:
         conn.close()
 
@@ -2278,12 +2507,13 @@ def chat_auth_login():
         log_chat_security_event(conn, user_data['id'], 'CHAT_LOGIN', f"Chat password login as @{user_data.get('username')}")
         conn.commit()
 
-        return success_response({
-            'chat_token': chat_token,
-            'refresh_token': refresh_token,
-            'user': user_data,
-            'room': room
-        }, "Official Chat login successful")
+        return _build_auth_session_response(
+            chat_token=chat_token,
+            refresh_token=refresh_token,
+            user=user_data,
+            room=room,
+            message="Official Chat login successful",
+        )
     finally:
         conn.close()
 

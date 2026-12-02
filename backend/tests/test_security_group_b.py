@@ -164,3 +164,33 @@ def test_security_scopes_fallback_to_memory_when_db_down_and_backup_rate_limited
     assert chat_routes.check_chat_rate_limit("chat_login", "198.51.100.77", max_requests=2, window_seconds=60) is True
     assert chat_routes.check_chat_rate_limit("chat_login", "198.51.100.77", max_requests=2, window_seconds=60) is True
     assert chat_routes.check_chat_rate_limit("chat_login", "198.51.100.77", max_requests=2, window_seconds=60) is False
+
+
+def test_recovery_pin_attempt_server_lockout_blocks_backup_fetch(client):
+    reg = _register(client, "Pin Lock", f"pinlock_{uuid.uuid4().hex[:6]}", "9867100032")
+    auth = {"Authorization": f"Bearer {reg['chat_token']}"}
+
+    r1 = client.post("/api/chat/keys/backup/attempt", json={"status": "failed"}, headers=auth)
+    assert r1.status_code == 200
+    assert r1.get_json()["data"]["attempts"] == 1
+
+    r2 = client.post("/api/chat/keys/backup/attempt", json={"status": "failed"}, headers=auth)
+    assert r2.status_code == 200
+    assert r2.get_json()["data"]["attempts"] == 2
+
+    # 3rd failed attempt triggers a 30s server cooldown and blocks backup retrieval.
+    r3 = client.post("/api/chat/keys/backup/attempt", json={"status": "failed"}, headers=auth)
+    assert r3.status_code == 429
+    assert r3.get_json()["data"]["retry_after"] == 30
+
+    blocked_get = client.get("/api/chat/keys/backup", headers=auth)
+    assert blocked_get.status_code == 429
+    assert int(blocked_get.headers.get("Retry-After", "0")) > 0
+
+    # Successful unlock clears server lockout and restores backup access.
+    ok_unlock = client.post("/api/chat/keys/backup/attempt", json={"status": "succeeded"}, headers=auth)
+    assert ok_unlock.status_code == 200
+    assert ok_unlock.get_json()["data"]["attempts"] == 0
+
+    restored_get = client.get("/api/chat/keys/backup", headers=auth)
+    assert restored_get.status_code == 200

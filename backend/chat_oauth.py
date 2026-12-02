@@ -13,7 +13,7 @@ import logging
 import os
 import secrets
 import time
-from urllib.parse import quote, urlencode, urlparse
+from urllib.parse import urlencode, urlparse
 
 import jwt
 import requests
@@ -146,19 +146,6 @@ def _error_redirect(frontend_url, native, error):
     return _login_redirect(frontend_url, native, {"error": error})
 
 
-def _cookie_settings():
-    secure = (
-        os.environ.get("RENDER", "").lower() == "true"
-        or os.environ.get("FORCE_HTTPS", "").lower() == "true"
-        or os.environ.get("SESSION_COOKIE_SECURE", "").lower() == "true"
-    )
-    return {
-        "httponly": True,
-        "secure": secure,
-        "samesite": "None" if secure else "Lax",
-    }
-
-
 def _chat_signup_ticket(email, name, picture, google_sub):
     now = int(time.time())
     payload = {
@@ -219,7 +206,10 @@ def _chat_handoff(frontend_url, native, challenge, google_sub, email, name, pict
             )
         conn.commit()
 
-        cursor.execute("SELECT * FROM chat_users WHERE id = ?", (user["id"],))
+        cursor.execute(
+            "SELECT id, google_sub, email, phone, name, username, profile_image, gender, role, is_active FROM chat_users WHERE id = ?",
+            (user["id"],),
+        )
         user = dict(cursor.fetchone())
 
         token, refresh_token = issue_chat_token(
@@ -256,12 +246,10 @@ def _chat_handoff(frontend_url, native, challenge, google_sub, email, name, pict
             )
 
         if frontend_url.startswith(("http://", "https://")):
-            # Web client without a PKCE challenge (a stale cached login page
-            # from an older deployment). Never release session tokens through
-            # the URL for web: bind the session behind a challenge-less
-            # one-time code instead — single-use, short TTL, and the URL only
-            # ever carries the code. The frontend exchanges it for the session
-            # over HTTPS.
+            # Web client without a PKCE challenge (legacy callers/tests): never
+            # release session tokens or user objects through the URL; return
+            # a single-use short-TTL handoff code instead, and the frontend
+            # refuses code redemption unless it holds a matching PKCE verifier.
             code = issue_handoff_code(
                 cursor,
                 user["id"],
@@ -274,33 +262,10 @@ def _chat_handoff(frontend_url, native, challenge, google_sub, email, name, pict
                 frontend_url, False, {"code": code, "flow": "chat"}
             )
 
-        # Native deep-link fallback (packaged apps released before the PKCE
-        # rollout): keep the legacy token flow so old clients keep signing in.
-        response = _login_redirect(
-            frontend_url,
-            False,
-            {
-                "token": token,
-                "refresh": refresh_token,
-                "user": quote(json.dumps(handoff_user, separators=(",", ":"))),
-                "flow": "chat",
-            },
-        )
-        response.set_cookie(
-            "official_chat_token",
-            token,
-            max_age=3600,
-            path="/",
-            **_cookie_settings(),
-        )
-        response.set_cookie(
-            "official_chat_refresh",
-            refresh_token,
-            max_age=14 * 24 * 3600,
-            path="/",
-            **_cookie_settings(),
-        )
-        return response
+        # Native custom-scheme callbacks must always carry a PKCE challenge so
+        # session tokens never appear in custom-scheme URLs or cookies.
+        conn.commit()
+        return _error_redirect(frontend_url, True, "pkce_required")
     finally:
         conn.close()
 
@@ -314,6 +279,8 @@ def chat_google_start():
         request.args.get("frontend_url") or request.headers.get("Origin")
     )
     challenge = normalize_challenge(request.args.get("state_challenge"))
+    if not challenge and not frontend_url.startswith(("http://", "https://")):
+        return _error_redirect(frontend_url, True, "pkce_required")
     native = _is_native(frontend_url, challenge)
     ref = (request.args.get("ref") or "").strip()[:24].replace("|", "")
     nonce = _build_oauth_nonce(frontend_url, ref, challenge)
