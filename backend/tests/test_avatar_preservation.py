@@ -1,0 +1,190 @@
+"""Regression tests for user/group/logo avatar persistence and loading."""
+
+import io
+import uuid
+
+from media_signing import signed_media_url
+
+
+def _register(client, name, username, phone):
+    res = client.post(
+        "/api/chat/auth/register",
+        json={
+            "full_name": name,
+            "username": username,
+            "phone": phone,
+            "password": "AvatarPass123",
+        },
+    )
+    assert res.status_code == 201, res.get_json()
+    return res.get_json()["data"]
+
+
+def test_orphan_upload_sweep_preserves_avatars_logos_memories_and_capsules(client, db, tmp_path, monkeypatch):
+    import chat_app
+    import chat_routes
+
+    monkeypatch.setitem(chat_app.app.config, "UPLOAD_FOLDER", str(tmp_path))
+
+    user_a = _register(client, "Avatar A", f"av_a_{uuid.uuid4().hex[:6]}", "9877100001")
+    user_b = _register(client, "Avatar B", f"av_b_{uuid.uuid4().hex[:6]}", "9877100002")
+    auth_a = {"Authorization": f"Bearer {user_a['chat_token']}"}
+    auth_b = {"Authorization": f"Bearer {user_b['chat_token']}"}
+
+    req = client.post(
+        "/api/chat/friends/request",
+        headers=auth_a,
+        json={"target_user_id": user_b["user"]["id"]},
+    )
+    assert req.status_code == 200
+    resp = client.post(
+        "/api/chat/friends/respond",
+        headers=auth_b,
+        json={"request_id": req.get_json()["data"]["request_id"], "action": "accept"},
+    )
+    assert resp.status_code == 200
+    room_id = resp.get_json()["data"]["room_id"]
+
+    # Create week-old uploads for each protected reference category plus one true orphan.
+    files = {
+        "user_avatar": f"chat_{uuid.uuid4().hex[:8]}_user_dp.png",
+        "group_avatar": f"chat_{uuid.uuid4().hex[:8]}_group_dp.png",
+        "brand_logo": f"chat_logo_{uuid.uuid4().hex[:6]}_brand.png",
+        "msg_media": f"chat_{uuid.uuid4().hex[:8]}_msg.png",
+        "status_media": f"chat_{uuid.uuid4().hex[:8]}_status.png",
+        "memory_media": f"chat_{uuid.uuid4().hex[:8]}_memory.png",
+        "capsule_media": f"chat_{uuid.uuid4().hex[:8]}_capsule.png",
+        "orphan": f"chat_{uuid.uuid4().hex[:8]}_orphan.png",
+    }
+    png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+
+    for fname in files.values():
+        db.execute(
+            "INSERT INTO uploaded_media (filename, mime_type, data, created_at) VALUES (?, 'image/png', ?, datetime('now', '-30 days'))",
+            (fname, png_bytes),
+        )
+        (tmp_path / fname).write_bytes(png_bytes)
+
+    db.execute(
+        "UPDATE chat_users SET profile_image = ? WHERE id = ?",
+        (signed_media_url(f"/static/uploads/{files['user_avatar']}"), user_b["user"]["id"]),
+    )
+    db.execute(
+        "UPDATE official_chat_rooms SET avatar = ? WHERE id = ?",
+        (signed_media_url(f"/static/uploads/{files['group_avatar']}"), room_id),
+    )
+    db.execute(
+        """INSERT INTO system_settings (key, value) VALUES ('official_chat_logo', ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+        (signed_media_url(f"/static/uploads/{files['brand_logo']}"),),
+    )
+    db.execute(
+        """INSERT INTO official_chat_messages (room_id, user_id, sender_type, sender_name, message, media_url, message_type)
+           VALUES (?, ?, 'user', 'A', '', ?, 'image')""",
+        (room_id, user_a["user"]["id"], signed_media_url(f"/static/uploads/{files['msg_media']}")),
+    )
+    db.execute(
+        """INSERT INTO chat_statuses (user_id, status_type, media_url, expires_at)
+           VALUES (?, 'image', ?, datetime('now', '+1 day'))""",
+        (user_a["user"]["id"], signed_media_url(f"/static/uploads/{files['status_media']}")),
+    )
+    db.execute(
+        """INSERT INTO chat_memories (user_id, room_id, encrypted_snapshot, media_url, event_date)
+           VALUES (?, ?, 'enc:v1:snap', ?, '2026-11-20')""",
+        (user_a["user"]["id"], room_id, signed_media_url(f"/static/uploads/{files['memory_media']}")),
+    )
+    db.execute(
+        """INSERT INTO chat_message_capsules (room_id, sender_id, encrypted_payload, media_url, unlock_at_utc)
+           VALUES (?, ?, 'enc:v1:cap', ?, datetime('now', '+1 day'))""",
+        (room_id, user_a["user"]["id"], signed_media_url(f"/static/uploads/{files['capsule_media']}")),
+    )
+    db.commit()
+
+    chat_routes._run_orphaned_chat_uploads_sweep(str(tmp_path))
+
+    remaining = {
+        r["filename"]
+        for r in db.execute("SELECT filename FROM uploaded_media").fetchall()
+    }
+    for key, fname in files.items():
+        if key == "orphan":
+            assert fname not in remaining
+            assert not (tmp_path / fname).exists()
+        else:
+            assert fname in remaining, f"{key} ({fname}) was unexpectedly swept"
+            assert (tmp_path / fname).exists()
+
+    # Verify user B's avatar survives and loads via both /static/uploads/ and /api/media-proxy/
+    convs_res = client.get("/api/chat/conversations", headers=auth_a)
+    assert convs_res.status_code == 200
+    avatar_url = convs_res.get_json()["data"][0]["contact_avatar"]
+    assert files["user_avatar"] in avatar_url
+    assert client.get(avatar_url).status_code == 200
+    proxy_url = avatar_url.replace("/static/uploads/", "/api/media-proxy/")
+    assert client.get(proxy_url).status_code == 200
+
+
+def test_avatar_upload_and_oauth_google_refresh_vs_custom_avatar(client, db):
+    import chat_app
+    import chat_oauth
+
+    user = _register(client, "Avatar Owner", f"avo_{uuid.uuid4().hex[:6]}", "9877100003")
+    uid = user["user"]["id"]
+    auth = {"Authorization": f"Bearer {user['chat_token']}"}
+    email = f"avo_{uuid.uuid4().hex[:6]}@example.com"
+    db.execute("UPDATE chat_users SET email = ?, google_sub = 'sub-avo-1' WHERE id = ?", (email, uid))
+    db.commit()
+
+    # 1. Empty avatar gets Google OAuth picture.
+    with chat_app.app.test_request_context():
+        chat_oauth._chat_handoff(
+            "https://jdlx-chat.vercel.app",
+            False,
+            "",
+            "sub-avo-1",
+            email,
+            "Avatar Owner",
+            "https://lh3.googleusercontent.com/a/initial-pic=s96-c",
+        )
+    row = db.execute("SELECT profile_image FROM chat_users WHERE id = ?", (uid,)).fetchone()
+    assert row["profile_image"] == "https://lh3.googleusercontent.com/a/initial-pic=s96-c"
+
+    # 2. Stale Google-hosted avatar refreshes to the new Google picture on subsequent login.
+    with chat_app.app.test_request_context():
+        chat_oauth._chat_handoff(
+            "https://jdlx-chat.vercel.app",
+            False,
+            "",
+            "sub-avo-1",
+            email,
+            "Avatar Owner",
+            "https://lh3.googleusercontent.com/a/refreshed-pic=s96-c",
+        )
+    row = db.execute("SELECT profile_image FROM chat_users WHERE id = ?", (uid,)).fetchone()
+    assert row["profile_image"] == "https://lh3.googleusercontent.com/a/refreshed-pic=s96-c"
+
+    # 3. Custom uploaded avatar is NEVER overwritten by Google OAuth login.
+    png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+    up_res = client.post(
+        "/api/chat/upload",
+        headers=auth,
+        data={"kind": "avatar", "file": (io.BytesIO(png_bytes), "dp.png", "image/png")},
+        content_type="multipart/form-data",
+    )
+    assert up_res.status_code == 200
+    custom_url = up_res.get_json()["data"]["url"]
+    prof_res = client.put("/api/chat/profile", headers=auth, json={"profile_image": custom_url})
+    assert prof_res.status_code == 200
+
+    with chat_app.app.test_request_context():
+        chat_oauth._chat_handoff(
+            "https://jdlx-chat.vercel.app",
+            False,
+            "",
+            "sub-avo-1",
+            email,
+            "Avatar Owner",
+            "https://lh3.googleusercontent.com/a/should-not-overwrite=s96-c",
+        )
+    row = db.execute("SELECT profile_image FROM chat_users WHERE id = ?", (uid,)).fetchone()
+    assert row["profile_image"] == custom_url

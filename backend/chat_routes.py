@@ -5544,6 +5544,7 @@ def _run_orphaned_chat_uploads_sweep(upload_folder):
         cursor.execute(
             """SELECT filename FROM uploaded_media
                WHERE filename LIKE 'chat_%'
+                 AND filename NOT LIKE 'chat_logo_%'
                  AND created_at < datetime('now', '-7 days')
                  AND NOT EXISTS (
                      SELECT 1 FROM official_chat_messages m
@@ -5554,6 +5555,31 @@ def _run_orphaned_chat_uploads_sweep(upload_folder):
                      SELECT 1 FROM chat_statuses s
                      WHERE s.media_url IS NOT NULL
                        AND s.media_url LIKE '%' || uploaded_media.filename || '%'
+                 )
+                 AND NOT EXISTS (
+                     SELECT 1 FROM chat_users u
+                     WHERE u.profile_image IS NOT NULL
+                       AND u.profile_image LIKE '%' || uploaded_media.filename || '%'
+                 )
+                 AND NOT EXISTS (
+                     SELECT 1 FROM official_chat_rooms r
+                     WHERE r.avatar IS NOT NULL
+                       AND r.avatar LIKE '%' || uploaded_media.filename || '%'
+                 )
+                 AND NOT EXISTS (
+                     SELECT 1 FROM chat_memories cm
+                     WHERE cm.media_url IS NOT NULL
+                       AND cm.media_url LIKE '%' || uploaded_media.filename || '%'
+                 )
+                 AND NOT EXISTS (
+                     SELECT 1 FROM chat_message_capsules cc
+                     WHERE cc.media_url IS NOT NULL
+                       AND cc.media_url LIKE '%' || uploaded_media.filename || '%'
+                 )
+                 AND NOT EXISTS (
+                     SELECT 1 FROM system_settings ss
+                     WHERE ss.value IS NOT NULL
+                       AND ss.value LIKE '%' || uploaded_media.filename || '%'
                  )
                LIMIT 200"""
         )

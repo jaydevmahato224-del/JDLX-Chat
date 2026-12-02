@@ -14,6 +14,7 @@ import {
 } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { resolveMediaUrl } from '../config'
+import AvatarImage from './AvatarImage'
 import { useDialogA11y } from '../hooks/useDialogA11y'
 import { useChatStore } from '../store/useChatStore'
 import { triggerHaptic } from '../utils/haptics'
@@ -282,10 +283,12 @@ export default function StatusViewerModal({
           onPointerCancel={() => setPaused(false)}
         >
           {currentStatus.status_type === 'image' && (
-            <img
-              src={resolveMediaUrl(currentStatus.media_url)}
+            <AvatarImage
+              src={currentStatus.media_url}
               alt="Status"
+              loading="eager"
               className="max-h-full w-full object-contain pointer-events-none"
+              fallback={<div className="px-6 py-4 text-xs text-zinc-400">Image unavailable</div>}
             />
           )}
 
@@ -363,15 +366,12 @@ export default function StatusViewerModal({
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2.5 min-w-0">
                 <div className="w-9 h-9 rounded-full overflow-hidden border border-white/25 bg-[#1a1d22] flex items-center justify-center font-bold text-xs text-amber-300 shrink-0">
-                  {currentBundle.avatar ? (
-                    <img
-                      src={resolveMediaUrl(currentBundle.avatar)}
-                      alt=""
-                      className="w-full h-full object-cover"
-                    />
-                  ) : (
-                    (authorTitle[0] || 'U').toUpperCase()
-                  )}
+                  <AvatarImage
+                    src={currentBundle.avatar}
+                    loading="eager"
+                    className="w-full h-full object-cover"
+                    fallback={(authorTitle[0] || 'U').toUpperCase()}
+                  />
                 </div>
                 <div className="min-w-0">
                   <p className="text-xs font-bold truncate">{authorTitle}</p>
@@ -541,15 +541,11 @@ export default function StatusViewerModal({
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
                         <div className="w-9 h-9 rounded-full overflow-hidden bg-[#1e2128] flex items-center justify-center text-xs font-bold text-amber-300 shrink-0">
-                          {viewer.avatar ? (
-                            <img
-                              src={resolveMediaUrl(viewer.avatar)}
-                              alt=""
-                              className="w-full h-full object-cover"
-                            />
-                          ) : (
-                            (viewer.name?.[0] || viewer.username?.[0] || 'U').toUpperCase()
-                          )}
+                          <AvatarImage
+                            src={viewer.avatar}
+                            className="w-full h-full object-cover"
+                            fallback={(viewer.name?.[0] || viewer.username?.[0] || 'U').toUpperCase()}
+                          />
                         </div>
                         <div className="min-w-0">
                           <p className="text-xs font-bold truncate">

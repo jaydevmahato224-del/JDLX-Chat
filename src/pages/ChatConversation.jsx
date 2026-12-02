@@ -95,7 +95,7 @@ import QRCode from 'qrcode'
 import { useChatStore } from '../store/useChatStore'
 import { apiFetch, refreshChatAccessToken } from '../utils/apiFetch'
 import { compressImageForChat, compressAvatarImage } from '../utils/imageCompression'
-import { resolveMediaUrl, mediaProxyUrl, API_BASE_URL, isCapacitorNative } from '../config'
+import { resolveMediaUrl, mediaProxyUrl, getUploadProxyFallbackUrl, API_BASE_URL, isCapacitorNative } from '../config'
 import { downloadMediaUrl } from '../utils/fileDownload'
 import { buildDownloadFetchCandidates, isValidDownloadedBlob } from '../utils/fileDownloadHelpers'
 import { normalizeUploadFilename, classifyRetryStrategy } from '../utils/uploadHelpers'
@@ -156,6 +156,7 @@ import MemoriesModal from '../components/MemoriesModal'
 import GhostModeModal from '../components/GhostModeModal'
 import StatusComposerModal from '../components/StatusComposerModal'
 import StatusViewerModal from '../components/StatusViewerModal'
+import AvatarImage from '../components/AvatarImage'
 import { splitTextWithUrls } from '../utils/privacyShield'
 import { getCapabilityStatus, openSafeExternalUrl } from '../utils/platformCapabilities'
 
@@ -2512,6 +2513,7 @@ export default function ChatConversation() {
   const [showPwaInstallModal, setShowPwaInstallModal] = useState(false)
   const [isPwaInstalled, setIsPwaInstalled] = useState(false)
   const [selectedPreviewImage, setSelectedPreviewImage] = useState(null)
+  const [previewImageFailed, setPreviewImageFailed] = useState(false)
   const [isClosingPreview, setIsClosingPreview] = useState(false)
   const isClosingPreviewRef = useRef(false)
   const [previewImages, setPreviewImages] = useState([])
@@ -2752,6 +2754,7 @@ export default function ChatConversation() {
     const validIndex = initialIndex >= 0 && initialIndex < list.length ? initialIndex : 0
     setPreviewImages(list)
     setPreviewIndex(validIndex)
+    setPreviewImageFailed(false)
     setSelectedPreviewImage(url || list[validIndex]?.url)
     setPreviewZoom(1)
     setPreviewRotation(0)
@@ -2764,6 +2767,7 @@ export default function ChatConversation() {
     setIsClosingPreview(true)
     setTimeout(() => {
       setSelectedPreviewImage(null)
+      setPreviewImageFailed(false)
       setPreviewImages([])
       setPreviewIndex(0)
       setPreviewZoom(1)
@@ -2790,6 +2794,7 @@ export default function ChatConversation() {
     if (!list || nextIndex < 0 || nextIndex >= list.length) return
     previewIndexRef.current = nextIndex
     setPreviewIndex(nextIndex)
+    setPreviewImageFailed(false)
     setSelectedPreviewImage(list[nextIndex]?.url)
     setPreviewZoom(1)
     setPreviewRotation(0)
@@ -6658,19 +6663,16 @@ export default function ChatConversation() {
                 isLight ? 'border-slate-200 bg-amber-50 text-amber-800' : 'border-white/10 bg-[#1a1d22] text-amber-300'
               }`}>
                 <div className="flex h-full w-full items-center justify-center overflow-hidden text-xs font-semibold sm:text-sm">
-                  {(chatUser?.profile_image || chatUser?.avatar) ? (
-                    <img
-                      src={resolveMediaUrl(chatUser.profile_image || chatUser.avatar)}
-                      alt={chatUser?.name || chatUser?.username || 'Profile'}
-                      loading="lazy"
-                      decoding="async"
-                      className="w-full h-full object-cover rounded-full"
-                    />
-                  ) : (
-                    <span>
-                      {chatUser?.name?.[0]?.toUpperCase() || chatUser?.username?.[0]?.toUpperCase() || 'U'}
-                    </span>
-                  )}
+                  <AvatarImage
+                    src={chatUser?.profile_image || chatUser?.avatar}
+                    alt={chatUser?.name || chatUser?.username || 'Profile'}
+                    className="w-full h-full object-cover rounded-full"
+                    fallback={
+                      <span>
+                        {chatUser?.name?.[0]?.toUpperCase() || chatUser?.username?.[0]?.toUpperCase() || 'U'}
+                      </span>
+                    }
+                  />
                 </div>
               </div>
               {/* Subtle online beacon dot on user avatar */}
@@ -7395,17 +7397,11 @@ export default function ChatConversation() {
                             ? 'border-white bg-amber-50 text-amber-800'
                             : 'border-[#0f1114] bg-[#1a1d22] text-amber-300'
                         }`}>
-                          {(chatUser?.profile_image || chatUser?.avatar) ? (
-                            <img
-                              src={resolveMediaUrl(chatUser.profile_image || chatUser.avatar)}
-                              alt=""
-                              loading="lazy"
-                              decoding="async"
-                              className="w-full h-full object-cover pointer-events-none"
-                            />
-                          ) : (
-                            (chatUser?.name?.[0] || chatUser?.username?.[0] || 'U').toUpperCase()
-                          )}
+                          <AvatarImage
+                            src={chatUser?.profile_image || chatUser?.avatar}
+                            className="w-full h-full object-cover pointer-events-none"
+                            fallback={(chatUser?.name?.[0] || chatUser?.username?.[0] || 'U').toUpperCase()}
+                          />
                         </div>
                       </div>
                       <span
@@ -7501,17 +7497,11 @@ export default function ChatConversation() {
                                 ? 'border-white bg-slate-100 text-slate-700'
                                 : 'border-[#0f1114] bg-[#1a1d22] text-zinc-200'
                             }`}>
-                              {fb.avatar ? (
-                                <img
-                                  src={resolveMediaUrl(fb.avatar)}
-                                  alt=""
-                                  loading="lazy"
-                                  decoding="async"
-                                  className="w-full h-full object-cover pointer-events-none"
-                                />
-                              ) : (
-                                (displayName[0] || 'U').toUpperCase()
-                              )}
+                              <AvatarImage
+                                src={fb.avatar}
+                                className="w-full h-full object-cover pointer-events-none"
+                                fallback={(displayName[0] || 'U').toUpperCase()}
+                              />
                             </div>
                           </div>
                           {fb.unseen_count > 1 && (
@@ -7936,11 +7926,11 @@ export default function ChatConversation() {
                                 ? isLight ? 'border-emerald-400/70 bg-amber-50 text-amber-800' : 'border-emerald-500/40 bg-[#1a1d22] text-[#facc15]'
                                 : isLight ? 'border-slate-200 bg-[#f2f4f7] text-slate-600' : 'border-white/[0.08] bg-[#1a1d22] text-zinc-300'
                             }`}>
-                              {fr.profile_image ? (
-                                <img src={resolveMediaUrl(fr.profile_image)} alt="" loading="lazy" decoding="async" className="h-full w-full object-cover pointer-events-none" />
-                              ) : (
-                                (fr.name?.[0] || fr.username?.[0] || 'U').toUpperCase()
-                              )}
+                              <AvatarImage
+                                src={fr.profile_image}
+                                className="h-full w-full object-cover pointer-events-none"
+                                fallback={(fr.name?.[0] || fr.username?.[0] || 'U').toUpperCase()}
+                              />
                             </div>
                             {isOnline && (
                               <span className="absolute bottom-0 right-0 flex h-3 w-3 items-center justify-center pointer-events-none" title="Online">
@@ -8201,11 +8191,11 @@ export default function ChatConversation() {
                                 ? 'border-slate-200 bg-[#f2f4f7] text-slate-600'
                                 : 'border-white/[0.08] bg-[#1a1d22] text-zinc-300'
                           }`}>
-                            {conv.contact_avatar ? (
-                              <img src={resolveMediaUrl(conv.contact_avatar)} alt="" loading="lazy" decoding="async" className="h-full w-full object-cover" />
-                            ) : (
-                              getContactDisplayName(conv)?.[0]?.toUpperCase() || 'U'
-                            )}
+                            <AvatarImage
+                              src={conv.contact_avatar}
+                              className="h-full w-full object-cover"
+                              fallback={conv.is_group ? <Users className="w-5 h-5" /> : (getContactDisplayName(conv)?.[0]?.toUpperCase() || 'U')}
+                            />
                           </div>
                           {isOnline && (
                             <span className="absolute bottom-0 right-0 flex h-3 w-3 items-center justify-center pointer-events-none" title="Online">
@@ -8526,10 +8516,16 @@ export default function ChatConversation() {
                       }`}>
                         {activeConversation?.is_group && !activeConversation.contact_avatar ? (
                           <Users className="w-5 h-5" />
-                        ) : activeConversation.contact_avatar ? (
-                          <img src={resolveMediaUrl(activeConversation.contact_avatar)} alt="" loading="lazy" decoding="async" className="h-full w-full object-cover" />
                         ) : (
-                          getContactDisplayName(activeConversation)?.[0]?.toUpperCase() || 'U'
+                          <AvatarImage
+                            src={activeConversation.contact_avatar}
+                            className="h-full w-full object-cover"
+                            fallback={
+                              activeConversation?.is_group
+                                ? <Users className="w-5 h-5" />
+                                : (getContactDisplayName(activeConversation)?.[0]?.toUpperCase() || 'U')
+                            }
+                          />
                         )}
                       </div>
                       {peerTyping ? (
@@ -11145,14 +11141,14 @@ export default function ChatConversation() {
                               }`}
                             >
                               <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                                <div className={`w-8 h-8 rounded-xl font-black text-xs flex items-center justify-center shrink-0 border ${
+                                <div className={`w-8 h-8 rounded-xl overflow-hidden font-black text-xs flex items-center justify-center shrink-0 border ${
                                   isLight ? 'bg-emerald-100 text-emerald-700 border-emerald-300' : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30'
                                 }`}>
-                                  {u.profile_image ? (
-                                    <img src={resolveMediaUrl(u.profile_image)} alt="" loading="lazy" decoding="async" className="w-full h-full object-cover rounded-xl" />
-                                  ) : (
-                                    (u.contact_name || u.name || 'U')[0].toUpperCase()
-                                  )}
+                                  <AvatarImage
+                                    src={u.profile_image}
+                                    className="w-full h-full object-cover rounded-xl"
+                                    fallback={(u.contact_name || u.name || 'U')[0].toUpperCase()}
+                                  />
                                 </div>
                                 <div className="min-w-0">
                                   <div className={`text-xs font-bold truncate ${isLight ? 'text-slate-900' : 'text-white'}`}>
@@ -11220,16 +11216,16 @@ export default function ChatConversation() {
                           }`}
                         >
                           <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                            <div className={`w-9 h-9 rounded-xl font-black text-xs flex items-center justify-center shrink-0 border ${
+                            <div className={`w-9 h-9 rounded-xl overflow-hidden font-black text-xs flex items-center justify-center shrink-0 border ${
                               isLight 
                                 ? 'bg-amber-100 text-amber-700 border-amber-300' 
                                 : 'bg-yellow-500/20 text-[#facc15] border-yellow-500/30'
                             }`}>
-                              {u.profile_image ? (
-                                <img src={resolveMediaUrl(u.profile_image)} alt="" loading="lazy" decoding="async" className="w-full h-full object-cover rounded-xl" />
-                              ) : (
-                                u.name?.[0]?.toUpperCase() || 'U'
-                              )}
+                              <AvatarImage
+                                src={u.profile_image}
+                                className="w-full h-full object-cover rounded-xl"
+                                fallback={u.name?.[0]?.toUpperCase() || 'U'}
+                              />
                             </div>
                             <div className="min-w-0">
                               <div className={`text-xs font-bold truncate ${
@@ -11395,14 +11391,14 @@ export default function ChatConversation() {
                           >
                             <div className="flex items-center gap-2.5 min-w-0 flex-1">
                               <div className="relative shrink-0">
-                                <div className={`w-9 h-9 rounded-xl font-black text-xs flex items-center justify-center border ${
+                                <div className={`w-9 h-9 rounded-xl overflow-hidden font-black text-xs flex items-center justify-center border ${
                                   isLight ? 'bg-emerald-100 text-emerald-700 border-emerald-300' : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30'
                                 }`}>
-                                  {u.profile_image ? (
-                                    <img src={resolveMediaUrl(u.profile_image)} alt="" loading="lazy" decoding="async" className="w-full h-full object-cover rounded-xl" />
-                                  ) : (
-                                    (u.contact_name || u.name || 'U')[0].toUpperCase()
-                                  )}
+                                  <AvatarImage
+                                    src={u.profile_image}
+                                    className="w-full h-full object-cover rounded-xl"
+                                    fallback={(u.contact_name || u.name || 'U')[0].toUpperCase()}
+                                  />
                                 </div>
                                 {u.is_online && (
                                   <span className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-emerald-500 border-2 border-white dark:border-[#18181b]" />
@@ -11887,15 +11883,15 @@ export default function ChatConversation() {
                       }`}>
                         {isUploadingAvatar ? (
                           <Loader2 className="w-8 h-8 animate-spin text-[#facc15]" />
-                        ) : chatUser?.profile_image ? (
-                          <img
-                            src={resolveMediaUrl(chatUser.profile_image)}
+                        ) : (
+                          <AvatarImage
+                            src={chatUser?.profile_image}
                             alt={chatUser?.name || 'User'}
+                            loading="eager"
                             className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300 jdlx-protected-image"
+                            fallback={<span>{chatUser?.name?.[0]?.toUpperCase() || 'U'}</span>}
                             {...protectedMediaProps}
                           />
-                        ) : (
-                          <span>{chatUser?.name?.[0]?.toUpperCase() || 'U'}</span>
                         )}
                       </div>
                       <div 
@@ -14239,14 +14235,37 @@ export default function ChatConversation() {
                     <div className="absolute -inset-6 sm:-inset-12 rounded-[50px] bg-gradient-to-tr from-[#facc15]/30 via-amber-500/20 to-yellow-600/10 blur-3xl pointer-events-none -z-10 animate-ambient-glow" />
                   )}
 
-                  <img
-                    key={selectedPreviewImage}
-                    src={selectedPreviewImage}
-                    alt={isAvatarPreview ? "Profile Photo" : "Enlarged Attachment"}
-                    style={{
-                      transform: `translate(${panOffset.x}px, ${panOffset.y}px) scale(${previewZoom}) rotate(${previewRotation}deg)`,
-                      cursor: previewZoom > 1 ? 'grab' : 'zoom-in'
-                    }}
+                  {previewImageFailed ? (
+                    <div className={
+                      isAvatarPreview
+                        ? "w-[min(88vw,420px)] h-[min(88vw,420px)] sm:w-[min(80vw,520px)] sm:h-[min(80vw,520px)] max-h-[75vh] sm:max-h-[80vh] aspect-square rounded-[36px] sm:rounded-[44px] bg-[#16181d] text-amber-300 flex flex-col items-center justify-center gap-3 shadow-2xl border-2 sm:border-4 border-yellow-500/30 ring-4 sm:ring-8 ring-black/60 select-none"
+                        : "px-8 py-12 rounded-2xl bg-[#16181d] text-zinc-400 flex flex-col items-center justify-center gap-2 border border-white/10 shadow-2xl"
+                    }>
+                      <span className="text-5xl font-black">
+                        {(currentPreview?.sender_name?.[0] || 'U').toUpperCase()}
+                      </span>
+                      <span className="text-xs font-medium text-zinc-400">
+                        {isAvatarPreview ? 'Profile photo unavailable' : 'Image unavailable'}
+                      </span>
+                    </div>
+                  ) : (
+                    <img
+                      key={selectedPreviewImage}
+                      src={selectedPreviewImage}
+                      alt={isAvatarPreview ? "Profile Photo" : "Enlarged Attachment"}
+                      referrerPolicy="no-referrer"
+                      onError={() => {
+                        const proxyFallback = getUploadProxyFallbackUrl(selectedPreviewImage)
+                        if (proxyFallback && proxyFallback !== selectedPreviewImage) {
+                          setSelectedPreviewImage(proxyFallback)
+                          return
+                        }
+                        setPreviewImageFailed(true)
+                      }}
+                      style={{
+                        transform: `translate(${panOffset.x}px, ${panOffset.y}px) scale(${previewZoom}) rotate(${previewRotation}deg)`,
+                        cursor: previewZoom > 1 ? 'grab' : 'zoom-in'
+                      }}
                     onPointerDown={(e) => {
                       if (previewZoom > 1) {
                         isPanningRef.current = true
@@ -14334,6 +14353,7 @@ export default function ChatConversation() {
                     }
                     {...(isAvatarPreview ? protectedMediaProps : {})}
                   />
+                  )}
                   {isAvatarPreview && (
                     <div 
                       className="absolute inset-0 z-20 pointer-events-auto cursor-default rounded-[36px] sm:rounded-[44px]"
@@ -14432,17 +14452,11 @@ export default function ChatConversation() {
               <div className="flex flex-col items-center gap-2 text-center">
                 <div className="relative">
                   <div className={`flex h-20 w-20 items-center justify-center overflow-hidden rounded-3xl border text-2xl font-black ${isLight ? 'border-amber-200 bg-amber-50 text-amber-700' : 'border-amber-500/25 bg-amber-500/10 text-amber-300'}`}>
-                    {(groupDetails?.avatar || activeConversation.contact_avatar) ? (
-                      <img
-                        src={resolveMediaUrl(groupDetails?.avatar || activeConversation.contact_avatar)}
-                        alt=""
-                        loading="lazy"
-                        decoding="async"
-                        className="h-full w-full object-cover"
-                      />
-                    ) : (
-                      <Users className="h-8 w-8" />
-                    )}
+                    <AvatarImage
+                      src={groupDetails?.avatar || activeConversation.contact_avatar}
+                      className="h-full w-full object-cover"
+                      fallback={<Users className="h-8 w-8" />}
+                    />
                     {isUploadingGroupAvatar && (
                       <span className="absolute inset-0 flex items-center justify-center bg-black/50">
                         <Loader2 className="h-6 w-6 animate-spin text-white" />
@@ -14574,11 +14588,11 @@ export default function ChatConversation() {
                     return (
                       <div key={memberId} className="flex items-center gap-2.5 px-3 py-2.5">
                         <div className={`flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-xl border text-xs font-bold ${isLight ? 'border-slate-200 bg-amber-50 text-amber-800' : 'border-white/10 bg-[#1a1d22] text-amber-300'}`}>
-                          {member.profile_image ? (
-                            <img src={resolveMediaUrl(member.profile_image)} alt="" loading="lazy" className="h-full w-full object-cover" />
-                          ) : (
-                            (member.name || member.username || 'U')[0]?.toUpperCase()
-                          )}
+                          <AvatarImage
+                            src={member.profile_image}
+                            className="h-full w-full object-cover"
+                            fallback={(member.name || member.username || 'U')[0]?.toUpperCase()}
+                          />
                         </div>
                         <div className="min-w-0 flex-1">
                           <p className={`truncate text-xs font-bold ${isLight ? 'text-slate-900' : 'text-white'}`}>
@@ -14665,11 +14679,11 @@ export default function ChatConversation() {
                     className={`flex w-full items-center gap-2.5 rounded-xl border px-3 py-2 text-left transition-colors ${selected ? (isLight ? 'border-amber-300 bg-amber-50' : 'border-amber-500/40 bg-amber-500/10') : (isLight ? 'border-slate-200 bg-white hover:bg-slate-50' : 'border-white/[0.07] bg-[#14161a] hover:bg-white/[0.04]')}`}
                   >
                     <div className={`flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-full border text-xs font-bold ${isLight ? 'border-slate-200 bg-slate-100 text-slate-700' : 'border-white/10 bg-[#1a1d22] text-zinc-200'}`}>
-                      {friend.profile_image ? (
-                        <img src={resolveMediaUrl(friend.profile_image)} alt="" loading="lazy" className="h-full w-full object-cover" />
-                      ) : (
-                        (friend.name || friend.username || 'U')[0]?.toUpperCase()
-                      )}
+                      <AvatarImage
+                        src={friend.profile_image}
+                        className="h-full w-full object-cover"
+                        fallback={(friend.name || friend.username || 'U')[0]?.toUpperCase()}
+                      />
                     </div>
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-xs font-bold">{friend.name || friend.username || 'Friend'}</p>
@@ -14742,11 +14756,11 @@ export default function ChatConversation() {
                     className={`flex w-full items-center gap-2.5 rounded-xl border px-3 py-2 text-left transition-colors ${selected ? (isLight ? 'border-amber-300 bg-amber-50' : 'border-amber-500/40 bg-amber-500/10') : (isLight ? 'border-slate-200 bg-white hover:bg-slate-50' : 'border-white/[0.07] bg-[#14161a] hover:bg-white/[0.04]')}`}
                   >
                     <div className={`flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-full border text-xs font-bold ${isLight ? 'border-slate-200 bg-slate-100 text-slate-700' : 'border-white/10 bg-[#1a1d22] text-zinc-200'}`}>
-                      {friend.profile_image ? (
-                        <img src={resolveMediaUrl(friend.profile_image)} alt="" loading="lazy" className="h-full w-full object-cover" />
-                      ) : (
-                        (friend.name || friend.username || 'U')[0]?.toUpperCase()
-                      )}
+                      <AvatarImage
+                        src={friend.profile_image}
+                        className="h-full w-full object-cover"
+                        fallback={(friend.name || friend.username || 'U')[0]?.toUpperCase()}
+                      />
                     </div>
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-xs font-bold">{friend.name || friend.username || 'Friend'}</p>
@@ -14897,18 +14911,12 @@ export default function ChatConversation() {
                         ? 'bg-gradient-to-tr from-amber-100 to-amber-200 text-amber-800 border-white/80' 
                         : 'bg-gradient-to-tr from-[#1a1a20] to-[#121215] text-[#facc15] border-white/10'
                     }`}>
-                      {activeConversation.contact_avatar ? (
-                        <img 
-                          src={resolveMediaUrl(activeConversation.contact_avatar)} 
-                          alt="" 
-                          loading="lazy" 
-                          decoding="async" 
-                          className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105 jdlx-protected-image" 
-                          {...protectedMediaProps}
-                        />
-                      ) : (
-                        getContactDisplayName(activeConversation)?.[0]?.toUpperCase() || 'U'
-                      )}
+                      <AvatarImage
+                        src={activeConversation.contact_avatar}
+                        className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105 jdlx-protected-image"
+                        fallback={getContactDisplayName(activeConversation)?.[0]?.toUpperCase() || 'U'}
+                        {...protectedMediaProps}
+                      />
                     </div>
                   </div>
 
@@ -16594,11 +16602,11 @@ export default function ChatConversation() {
                 <div className={`w-14 h-14 rounded-2xl flex items-center justify-center font-black text-lg border overflow-hidden ${
                   isLight ? 'bg-amber-100 text-amber-800 border-amber-200' : 'bg-yellow-500/15 text-[#facc15] border-yellow-500/30'
                 }`}>
-                  {friendQuickActionsTarget.profile_image ? (
-                    <img src={resolveMediaUrl(friendQuickActionsTarget.profile_image)} alt="" className="w-full h-full object-cover" />
-                  ) : (
-                    (friendQuickActionsTarget.name?.[0] || friendQuickActionsTarget.username?.[0] || 'U').toUpperCase()
-                  )}
+                  <AvatarImage
+                    src={friendQuickActionsTarget.profile_image}
+                    className="w-full h-full object-cover"
+                    fallback={(friendQuickActionsTarget.name?.[0] || friendQuickActionsTarget.username?.[0] || 'U').toUpperCase()}
+                  />
                 </div>
                 {friendQuickActionsTarget.is_online ? (
                   <span className="absolute -bottom-0.5 -right-0.5 flex h-3.5 w-3.5 items-center justify-center">

@@ -1,0 +1,77 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {
+  buildImageFallbackCandidates,
+  buildMediaProxyUrl,
+  buildUploadProxyFallbackUrl,
+  normalizeMediaValue,
+  resolveMediaUrlWithOrigin,
+} from './avatarHelpers.js'
+
+const ORIGIN = 'https://jdlx-chat-production.up.railway.app'
+const API_BASE = 'https://jdlx-chat-production.up.railway.app/api'
+
+test('normalizeMediaValue strips invalid placeholders and whitespace', () => {
+  assert.equal(normalizeMediaValue(''), '')
+  assert.equal(normalizeMediaValue('   '), '')
+  assert.equal(normalizeMediaValue('null'), '')
+  assert.equal(normalizeMediaValue('undefined'), '')
+  assert.equal(normalizeMediaValue(null), '')
+  assert.equal(normalizeMediaValue('  /static/uploads/a.jpg  '), '/static/uploads/a.jpg')
+})
+
+test('resolveMediaUrlWithOrigin resolves relative paths and preserves absolute/data URLs', () => {
+  assert.equal(
+    resolveMediaUrlWithOrigin('/static/uploads/chat_123_avatar.jpg?m=abc', ORIGIN),
+    `${ORIGIN}/static/uploads/chat_123_avatar.jpg?m=abc`
+  )
+  assert.equal(
+    resolveMediaUrlWithOrigin('static/uploads/chat_123_avatar.jpg', ORIGIN),
+    `${ORIGIN}/static/uploads/chat_123_avatar.jpg`
+  )
+  assert.equal(
+    resolveMediaUrlWithOrigin('https://lh3.googleusercontent.com/a/ACg8ocTest=s96-c', ORIGIN),
+    'https://lh3.googleusercontent.com/a/ACg8ocTest=s96-c'
+  )
+  assert.equal(resolveMediaUrlWithOrigin('blob:https://jdlx-chat.vercel.app/123', ORIGIN), 'blob:https://jdlx-chat.vercel.app/123')
+  assert.equal(resolveMediaUrlWithOrigin('   ', ORIGIN), '')
+})
+
+test('buildImageFallbackCandidates retries uploads via media-proxy without breaking external avatars', () => {
+  assert.deepEqual(
+    buildImageFallbackCandidates('/static/uploads/chat_abc_avatar.jpg?m=sig1', ORIGIN, API_BASE),
+    [
+      `${ORIGIN}/static/uploads/chat_abc_avatar.jpg?m=sig1`,
+      `${API_BASE}/media-proxy/chat_abc_avatar.jpg?m=sig1`,
+    ]
+  )
+
+  // Legacy Render URLs stored in DB still fall back to the active Railway media-proxy
+  assert.deepEqual(
+    buildImageFallbackCandidates('https://jdlx-mobile.onrender.com/static/uploads/chat_old_dp.png?m=sig2', ORIGIN, API_BASE),
+    [
+      'https://jdlx-mobile.onrender.com/static/uploads/chat_old_dp.png?m=sig2',
+      `${API_BASE}/media-proxy/chat_old_dp.png?m=sig2`,
+    ]
+  )
+
+  // External OAuth avatars should not trigger bogus /api/media-proxy hits
+  assert.deepEqual(
+    buildImageFallbackCandidates('https://lh3.googleusercontent.com/a/ACg8ocTest=s96-c', ORIGIN, API_BASE),
+    ['https://lh3.googleusercontent.com/a/ACg8ocTest=s96-c']
+  )
+  assert.equal(
+    buildUploadProxyFallbackUrl('https://cdn.example.com/avatar.png', ORIGIN, API_BASE),
+    ''
+  )
+
+  // Already-proxied URLs do not loop back onto themselves
+  assert.deepEqual(
+    buildImageFallbackCandidates('/api/media-proxy/chat_abc.jpg?m=sig3', ORIGIN, API_BASE),
+    [`${ORIGIN}/api/media-proxy/chat_abc.jpg?m=sig3`]
+  )
+  assert.equal(
+    buildMediaProxyUrl('/static/uploads/chat_abc.jpg?m=sig3', ORIGIN, API_BASE),
+    `${API_BASE}/media-proxy/chat_abc.jpg?m=sig3`
+  )
+})

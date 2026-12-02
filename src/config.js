@@ -2,6 +2,13 @@
 // The chat frontend is deployed on its OWN origin (e.g. chat.jdlxmobile.in).
 // The backend lives on Railway; chat identity (chat_users) and chat data are
 // fully separate from the JDLX storefront. Chat has NO links back to the store.
+import {
+  buildImageFallbackCandidates,
+  buildMediaProxyUrl,
+  buildUploadProxyFallbackUrl,
+  resolveMediaUrlWithOrigin,
+} from './utils/avatarHelpers.js'
+
 const DEFAULT_PROD_BACKEND_URL = 'https://jdlx-chat-production.up.railway.app/api'
 const DEFAULT_PROD_BACKEND_ORIGIN = 'https://jdlx-chat-production.up.railway.app'
 
@@ -75,10 +82,7 @@ export function isUsingProdBackend() {
  * Absolute http(s) URLs pass through untouched.
  */
 export function resolveMediaUrl(value) {
-  if (!value || typeof value !== 'string') return ''
-  if (/^(https?|blob|data):/i.test(value)) return value
-  const base = value.startsWith('/') ? '' : '/'
-  return `${BACKEND_ORIGIN}${base}${value}`
+  return resolveMediaUrlWithOrigin(value, BACKEND_ORIGIN)
 }
 
 /**
@@ -86,15 +90,13 @@ export function resolveMediaUrl(value) {
  * DB-backed /api/media-proxy route while preserving signed `?m=` tokens.
  */
 export function mediaProxyUrl(value) {
-  if (!value || typeof value !== 'string') return ''
-  if (/^(blob|data):/i.test(value)) return ''
-  const normalized = /^https?:\/\//i.test(value) ? value : resolveMediaUrl(value)
-  if (!/^https?:\/\//i.test(normalized)) return ''
-  const [withoutHash] = normalized.split('#')
-  const [pathOnly, query = ''] = withoutHash.split('?')
-  const base = pathOnly.split('/').filter(Boolean).pop() || ''
-  if (!base || !base.includes('.')) return ''
-  const sig = new URLSearchParams(query).get('m')
-  const suffix = sig ? `?m=${encodeURIComponent(sig)}` : ''
-  return `${API_BASE_URL}/media-proxy/${encodeURIComponent(base)}${suffix}`
+  return buildMediaProxyUrl(value, BACKEND_ORIGIN, API_BASE_URL)
+}
+
+export function getUploadProxyFallbackUrl(value) {
+  return buildUploadProxyFallbackUrl(value, BACKEND_ORIGIN, API_BASE_URL)
+}
+
+export function getAvatarCandidates(value) {
+  return buildImageFallbackCandidates(value, BACKEND_ORIGIN, API_BASE_URL)
 }

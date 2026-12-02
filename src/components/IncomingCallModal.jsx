@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Phone, PhoneOff, Mic, MicOff, X, Loader2 } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
 import { useChatStore, CALL_RING_TIMEOUT_MS } from '../store/useChatStore'
-import { resolveMediaUrl } from '../config'
+import AvatarImage from './AvatarImage'
 import toast from 'react-hot-toast'
 import { startIncomingRingtone, stopIncomingRingtone, unlockSounds } from '../utils/sounds'
 import { subscribeNativeAudioRoutes } from '../utils/callAudio'
@@ -132,7 +132,7 @@ export default function IncomingCallModal() {
   if (!presence.mounted) return null
 
   const displayName = presence.data?.peerName || 'Incoming Call'
-  const displayAvatar = resolveMediaUrl(currentPeerAvatar || presence.data?.peerAvatar || '')
+  const rawAvatar = currentPeerAvatar || presence.data?.peerAvatar || ''
   const displayCallType = activeCall?.callType || presence.data?.callType || 'voice'
 
   return (
@@ -173,12 +173,13 @@ export default function IncomingCallModal() {
           <div className="relative">
             <div className="absolute inset-0 rounded-full border border-white/5 bg-gradient-to-b from-white/5 to-transparent animate-pulse" />
             <div className="relative z-10 flex h-28 w-28 sm:h-32 sm:w-32 shrink-0 items-center justify-center overflow-hidden rounded-full border-2 border-[#facc15]/40 bg-[#090a0c]/80 shadow-[0_0_30px_rgba(250,204,21,0.15)]">
-              {displayAvatar && !avatarFailed ? (
-                <img
-                  src={displayAvatar}
-                  alt=""
+              {!avatarFailed ? (
+                <AvatarImage
+                  src={rawAvatar}
+                  loading="eager"
                   onError={() => setAvatarFailed(true)}
                   className="h-full w-full object-cover"
+                  fallback={<Phone className="h-9 w-9 sm:h-10 sm:w-10 text-[#facc15]" />}
                 />
               ) : (
                 <Phone className="h-9 w-9 sm:h-10 sm:w-10 text-[#facc15]" />

@@ -18,7 +18,7 @@ import {
 import { useShallow } from 'zustand/react/shallow'
 import toast from 'react-hot-toast'
 import { useChatStore } from '../store/useChatStore'
-import { resolveMediaUrl } from '../config'
+import AvatarImage from './AvatarImage'
 import {
   CALL_SPEAKER_MODES,
   playRemoteCallAudio,
@@ -38,22 +38,23 @@ const formatTime = (s) => {
 function PeerAvatarCircle({ avatarUrl, peerName, failed, onError, sizeClass = 'h-32 w-32', textClass = 'text-3xl' }) {
   const trimmed = (peerName || '').trim()
   const initial = trimmed && trimmed !== 'Call' ? trimmed.charAt(0).toUpperCase() : ''
-  const resolvedUrl = resolveMediaUrl(avatarUrl)
+  const fallbackNode = initial ? (
+    <span className={`${textClass} font-black text-zinc-200`}>{initial}</span>
+  ) : (
+    <User className="h-14 w-14 text-zinc-400" />
+  )
 
   return (
     <div className={`flex ${sizeClass} items-center justify-center overflow-hidden rounded-full border-2 border-amber-500/30 bg-[#0f1114] shadow-xl shadow-amber-500/5`}>
-      {resolvedUrl && !failed ? (
-        <img
-          src={resolvedUrl}
-          alt=""
+      {!failed ? (
+        <AvatarImage
+          src={avatarUrl}
+          loading="eager"
           onError={onError}
           className="h-full w-full object-cover"
+          fallback={fallbackNode}
         />
-      ) : initial ? (
-        <span className={`${textClass} font-black text-zinc-200`}>{initial}</span>
-      ) : (
-        <User className="h-14 w-14 text-zinc-400" />
-      )}
+      ) : fallbackNode}
     </div>
   )
 }

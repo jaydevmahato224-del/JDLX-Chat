@@ -1,10 +1,10 @@
-import { useEffect, useState } from 'react'
+import { useEffect } from 'react'
 import { ArrowDownLeft, ArrowUpRight, Loader2, Phone, PhoneMissed, RefreshCw, Video, X } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
 import { useChatStore } from '../store/useChatStore'
-import { resolveMediaUrl } from '../config'
 import { useDialogA11y } from '../hooks/useDialogA11y'
 import { backdropMotionClass, sheetModalMotionClass, useAnimatedPresence } from '../hooks/useAnimatedPresence'
+import AvatarImage from './AvatarImage'
 
 function formatDuration(seconds) {
   const total = Math.max(0, Math.round(Number(seconds) || 0))
@@ -36,28 +36,21 @@ function subtitle(item) {
 }
 
 function HistoryPeerAvatar({ src, name, isLight }) {
-  const [failed, setFailed] = useState(false)
-  const resolved = resolveMediaUrl(src)
   const initial = (name || 'Unknown').trim().charAt(0).toUpperCase()
 
   return (
     <div className={`relative h-10 w-10 shrink-0 overflow-hidden rounded-full ${
       isLight ? 'bg-slate-100 text-slate-600' : 'bg-[#1e1e24] text-zinc-400'
     }`}>
-      {resolved && !failed ? (
-        <img
-          src={resolved}
-          alt=""
-          loading="lazy"
-          decoding="async"
-          onError={() => setFailed(true)}
-          className="h-full w-full object-cover"
-        />
-      ) : (
-        <span className="flex h-full w-full items-center justify-center text-sm font-black">
-          {initial}
-        </span>
-      )}
+      <AvatarImage
+        src={src}
+        className="h-full w-full object-cover"
+        fallback={
+          <span className="flex h-full w-full items-center justify-center text-sm font-black">
+            {initial}
+          </span>
+        }
+      />
     </div>
   )
 }
