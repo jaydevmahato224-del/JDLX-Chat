@@ -19,6 +19,7 @@ import { isCapacitorNative } from '../config'
 import { useDialogA11y } from '../hooks/useDialogA11y'
 import { useChatStore } from '../store/useChatStore'
 import { getCapabilityStatus } from '../utils/platformCapabilities'
+import { saveBlobCrossPlatform } from '../utils/fileDownload'
 
 const MEMORY_LABELS = [
   { key: 'all', label: 'All' },
@@ -155,7 +156,7 @@ export default function MemoriesModal({
     }
   }
 
-  const handleExportJson = () => {
+  const handleExportJson = async () => {
     try {
       const exportPayload = {
         exported_at: new Date().toISOString(),
@@ -172,16 +173,14 @@ export default function MemoriesModal({
         })),
       }
       const blob = new Blob([JSON.stringify(exportPayload, null, 2)], { type: 'application/json' })
-      const url = URL.createObjectURL(blob)
-      const link = document.createElement('a')
-      link.href = url
-      link.download = `jdlx-memories-${new Date().toISOString().slice(0, 10)}.json`
-      document.body.appendChild(link)
-      link.click()
-      document.body.removeChild(link)
-      URL.revokeObjectURL(url)
-      trackInnovationEvent('our_memories', 'memory_exported')
-      toast.success('Decrypted Memories exported locally')
+      const filename = `jdlx-memories-${new Date().toISOString().slice(0, 10)}.json`
+      const result = await saveBlobCrossPlatform({ blob, filename, mimeType: 'application/json' })
+      if (result?.ok) {
+        trackInnovationEvent('our_memories', 'memory_exported')
+        toast.success(isCapacitorNative() ? 'Memories saved to Downloads' : 'Decrypted Memories exported locally')
+      } else if (!result?.cancelled) {
+        toast.error(result?.error || 'Could not export memories')
+      }
     } catch {
       toast.error('Could not export memories')
     }

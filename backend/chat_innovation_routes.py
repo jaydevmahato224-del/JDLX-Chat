@@ -38,6 +38,7 @@ from chat_routes import (
     _notify_user_social_event,
     _require_chat_config_admin,
     admin_token_required,
+    broadcast_supabase_chat_event,
     chat_token_required,
     check_chat_rate_limit,
     format_utc_iso,
@@ -60,6 +61,7 @@ DEFAULT_FEATURE_FLAGS = {
     "secret_capsule": True,
     "our_memories": True,
     "ghost_mode": True,
+    "status_stories": True,
 }
 
 ALLOWED_ANALYTICS_FEATURES = frozenset({
@@ -69,6 +71,7 @@ ALLOWED_ANALYTICS_FEATURES = frozenset({
     "secret_capsule",
     "our_memories",
     "ghost_mode",
+    "status_stories",
     "platform_gate",
 })
 
@@ -100,6 +103,10 @@ ALLOWED_ANALYTICS_EVENTS = frozenset({
     "memory_cleaned",
     "ghost_opened",
     "ghost_saved",
+    "status_posted",
+    "status_viewed",
+    "status_deleted",
+    "status_replied",
     "app_only_prompt_shown",
 })
 
@@ -920,7 +927,7 @@ def _load_reconnect_settings(cursor, user_id):
     row = cursor.fetchone()
     if not row:
         return {
-            "enabled": False,  # MVP: opt-in by default
+            "enabled": True,  # Active by default for every ID; user may disable anytime
             "milestones": [7],
             "quiet_start": "22:00",
             "quiet_end": "08:00",
@@ -1177,10 +1184,10 @@ def run_reconnect_cycle(*, now_utc=None, send_push=True):
         if not _is_feature_enabled(cursor, "reconnect_mvp"):
             return 0
         cursor.execute(
-            """SELECT s.user_id
-               FROM chat_reconnect_settings s
-               JOIN chat_users u ON u.id = s.user_id
-               WHERE s.enabled = 1 AND u.is_active = 1"""
+            """SELECT u.id AS user_id
+               FROM chat_users u
+               LEFT JOIN chat_reconnect_settings s ON s.user_id = u.id
+               WHERE u.is_active = 1 AND COALESCE(s.enabled, 1) = 1"""
         )
         user_ids = [int(r["user_id"]) for r in cursor.fetchall()]
         for uid in user_ids:
@@ -2676,5 +2683,395 @@ def update_ghost_mode():
             },
             "Ghost Mode updated",
         )
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 8. Chat Status / Stories (24h Text, Photo & Video Statuses for Friends)
+# ---------------------------------------------------------------------------
+ALLOWED_STATUS_TYPES = frozenset({"text", "image", "video"})
+ALLOWED_STATUS_GRADIENTS = frozenset({
+    "amber_gold",
+    "obsidian",
+    "emerald",
+    "indigo",
+    "sunset",
+    "crimson",
+})
+ALLOWED_STATUS_FONTS = frozenset({"sans", "serif", "bold", "mono"})
+ALLOWED_STATUS_VISIBILITY = frozenset({"friends", "except", "only"})
+
+
+def _parse_status_audience(raw_val):
+    if isinstance(raw_val, str):
+        try:
+            raw_val = json.loads(raw_val)
+        except Exception:
+            raw_val = []
+    if not isinstance(raw_val, list):
+        return []
+    out = []
+    for item in raw_val:
+        try:
+            val = int(item)
+            if val > 0 and val not in out:
+                out.append(val)
+        except (TypeError, ValueError):
+            continue
+    return out[:200]
+
+
+def _can_viewer_see_status(row, viewer_id):
+    visibility = str(row["visibility"] or "friends").strip().lower()
+    if visibility == "friends":
+        return True
+    audience_ids = _parse_status_audience(row["audience_ids_json"])
+    if visibility == "only":
+        return int(viewer_id) in audience_ids
+    if visibility == "except":
+        return int(viewer_id) not in audience_ids
+    return False
+
+
+def _serialize_status_item(row, *, viewed_by_me=False, viewers=None):
+    data = {
+        "id": int(row["id"]),
+        "user_id": int(row["user_id"]),
+        "status_type": row["status_type"] or "text",
+        "text_content": row["text_content"] or "",
+        "media_url": row["media_url"] or None,
+        "bg_gradient": row["bg_gradient"] or "amber_gold",
+        "font_style": row["font_style"] or "sans",
+        "visibility": row["visibility"] or "friends",
+        "audience_ids": _parse_status_audience(row["audience_ids_json"]),
+        "created_at": format_utc_iso(row["created_at"]) if row["created_at"] else None,
+        "expires_at": format_utc_iso(row["expires_at"]) if row["expires_at"] else None,
+        "viewed_by_me": bool(viewed_by_me),
+    }
+    if viewers is not None:
+        data["viewers"] = viewers
+        data["views_count"] = len(viewers)
+    return data
+
+
+def _purge_expired_statuses(cursor, now_str):
+    cursor.execute(
+        """DELETE FROM chat_status_views
+           WHERE status_id IN (SELECT id FROM chat_statuses WHERE expires_at <= ?)""",
+        (now_str,),
+    )
+    cursor.execute("DELETE FROM chat_statuses WHERE expires_at <= ?", (now_str,))
+
+
+@chat_innovation_bp.route("/statuses", methods=["GET"])
+@chat_token_required
+def list_statuses():
+    my_id = request.chat_user["user_id"]
+    now_dt = _utc_now()
+    now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        if denied := _require_feature_enabled(cursor, "status_stories", "Chat Status"):
+            return denied
+
+        _purge_expired_statuses(cursor, now_str)
+
+        # 1. My active statuses + viewers (exclude blocked users)
+        cursor.execute(
+            """SELECT * FROM chat_statuses
+               WHERE user_id = ? AND expires_at > ?
+               ORDER BY id ASC""",
+            (my_id, now_str),
+        )
+        my_rows = cursor.fetchall()
+        my_ids = [int(r["id"]) for r in my_rows]
+
+        viewers_by_status = {sid: [] for sid in my_ids}
+        if my_ids:
+            placeholders = ",".join("?" for _ in my_ids)
+            cursor.execute(
+                f"""SELECT v.status_id, v.viewer_id, v.viewed_at,
+                           u.name AS viewer_name, u.username AS viewer_username, u.profile_image AS viewer_avatar
+                    FROM chat_status_views v
+                    JOIN chat_users u ON u.id = v.viewer_id
+                    WHERE v.status_id IN ({placeholders})
+                      AND u.is_active = 1
+                      AND NOT EXISTS (
+                          SELECT 1 FROM chat_blocks b
+                          WHERE (b.blocker_id = ? AND b.blocked_id = v.viewer_id)
+                             OR (b.blocker_id = v.viewer_id AND b.blocked_id = ?)
+                      )
+                    ORDER BY v.viewed_at DESC""",
+                (*my_ids, my_id, my_id),
+            )
+            for vrow in cursor.fetchall():
+                viewers_by_status.setdefault(int(vrow["status_id"]), []).append({
+                    "user_id": int(vrow["viewer_id"]),
+                    "name": vrow["viewer_name"] or "",
+                    "username": vrow["viewer_username"] or "",
+                    "avatar": vrow["viewer_avatar"] or "",
+                    "viewed_at": format_utc_iso(vrow["viewed_at"]) if vrow["viewed_at"] else None,
+                })
+
+        my_statuses = [
+            _serialize_status_item(r, viewed_by_me=True, viewers=viewers_by_status.get(int(r["id"]), []))
+            for r in my_rows
+        ]
+
+        # 2. Friends' active statuses (only unblocked accepted friends)
+        friend_ids = _accepted_friend_ids(cursor, my_id)
+        friend_ids.discard(int(my_id))
+
+        friend_buckets = {}
+        if friend_ids:
+            cursor.execute(
+                """SELECT blocked_id AS other_id FROM chat_blocks WHERE blocker_id = ?
+                   UNION
+                   SELECT blocker_id AS other_id FROM chat_blocks WHERE blocked_id = ?""",
+                (my_id, my_id),
+            )
+            blocked_ids = {int(r["other_id"]) for r in cursor.fetchall()}
+            eligible_friend_ids = sorted(friend_ids - blocked_ids)
+
+            if eligible_friend_ids:
+                f_placeholders = ",".join("?" for _ in eligible_friend_ids)
+                cursor.execute(
+                    f"""SELECT s.*, u.name AS author_name, u.username AS author_username, u.profile_image AS author_avatar,
+                               EXISTS(
+                                   SELECT 1 FROM chat_status_views sv
+                                   WHERE sv.status_id = s.id AND sv.viewer_id = ?
+                               ) AS is_viewed
+                        FROM chat_statuses s
+                        JOIN chat_users u ON u.id = s.user_id
+                        WHERE s.user_id IN ({f_placeholders})
+                          AND s.expires_at > ?
+                          AND u.is_active = 1
+                        ORDER BY s.id ASC""",
+                    (my_id, *eligible_friend_ids, now_str),
+                )
+                for row in cursor.fetchall():
+                    if not _can_viewer_see_status(row, my_id):
+                        continue
+                    uid = int(row["user_id"])
+                    if uid not in friend_buckets:
+                        friend_buckets[uid] = {
+                            "user_id": uid,
+                            "name": row["author_name"] or "",
+                            "username": row["author_username"] or "",
+                            "avatar": row["author_avatar"] or "",
+                            "latest_at": format_utc_iso(row["created_at"]) if row["created_at"] else None,
+                            "latest_ts": _parse_utc_dt(row["created_at"]).timestamp() if _parse_utc_dt(row["created_at"]) else 0.0,
+                            "unseen_count": 0,
+                            "total_count": 0,
+                            "statuses": [],
+                        }
+                    viewed = bool(row["is_viewed"])
+                    bucket = friend_buckets[uid]
+                    bucket["statuses"].append(_serialize_status_item(row, viewed_by_me=viewed))
+                    bucket["total_count"] += 1
+                    if not viewed:
+                        bucket["unseen_count"] += 1
+                    row_dt = _parse_utc_dt(row["created_at"])
+                    if row_dt and row_dt.timestamp() >= bucket["latest_ts"]:
+                        bucket["latest_ts"] = row_dt.timestamp()
+                        bucket["latest_at"] = format_utc_iso(row["created_at"])
+
+        friend_statuses = sorted(
+            friend_buckets.values(),
+            key=lambda item: (0 if item["unseen_count"] > 0 else 1, -item["latest_ts"]),
+        )
+        for item in friend_statuses:
+            item.pop("latest_ts", None)
+
+        conn.commit()
+        return success_response(
+            {
+                "my_statuses": my_statuses,
+                "friend_statuses": friend_statuses,
+            },
+            "Statuses retrieved",
+        )
+    finally:
+        conn.close()
+
+
+@chat_innovation_bp.route("/statuses", methods=["POST"])
+@chat_token_required
+def create_status():
+    my_id = request.chat_user["user_id"]
+    if not check_chat_rate_limit("chat_status_post", f"user_{my_id}", max_requests=25, window_seconds=3600):
+        return error_response("Too many status updates in the last hour.", 429)
+
+    data = request.get_json(silent=True) or {}
+    status_type = str(data.get("status_type") or "text").strip().lower()
+    if status_type not in ALLOWED_STATUS_TYPES:
+        return error_response("Unsupported status type", 400)
+
+    text_content = str(data.get("text_content") or "").strip()
+    media_url = str(data.get("media_url") or "").strip() or None
+    bg_gradient = str(data.get("bg_gradient") or "amber_gold").strip().lower()
+    if bg_gradient not in ALLOWED_STATUS_GRADIENTS:
+        bg_gradient = "amber_gold"
+    font_style = str(data.get("font_style") or "sans").strip().lower()
+    if font_style not in ALLOWED_STATUS_FONTS:
+        font_style = "sans"
+    visibility = str(data.get("visibility") or "friends").strip().lower()
+    if visibility not in ALLOWED_STATUS_VISIBILITY:
+        visibility = "friends"
+    audience_ids = _parse_status_audience(data.get("audience_ids"))
+
+    if status_type == "text":
+        if not text_content:
+            return error_response("Please enter status text", 400)
+        if len(text_content) > 700:
+            return error_response("Text status must be 700 characters or fewer", 400)
+        media_url = None
+    else:
+        if not media_url or not _is_safe_media_or_avatar_url(media_url):
+            return error_response("Valid status media is required", 400)
+        if len(text_content) > 300:
+            text_content = text_content[:300]
+
+    now_dt = _utc_now()
+    created_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    expires_str = (now_dt + datetime.timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S")
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        if denied := _require_feature_enabled(cursor, "status_stories", "Chat Status"):
+            return denied
+
+        rows = cursor.execute(
+            """INSERT INTO chat_statuses
+                 (user_id, status_type, text_content, media_url, bg_gradient, font_style, visibility, audience_ids_json, created_at, expires_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               RETURNING *""",
+            (
+                my_id,
+                status_type,
+                text_content,
+                media_url,
+                bg_gradient,
+                font_style,
+                visibility,
+                json.dumps(audience_ids),
+                created_str,
+                expires_str,
+            ),
+        ).fetchall()
+        row = rows[0] if rows else None
+        if not row:
+            return error_response("Could not publish status", 500)
+
+        record_feature_analytics(cursor, "status_stories", "status_posted", platform=_request_platform())
+        friend_ids = sorted(_accepted_friend_ids(cursor, my_id) - {int(my_id)})
+        conn.commit()
+
+        # Notify friends asynchronously/lightweight so their Status strip updates live
+        try:
+            _notify_user_social_event(*friend_ids)
+            if friend_ids:
+                broadcast_supabase_chat_event([
+                    (f"chat_user_{fid}", "status_event", {"user_id": my_id, "action": "posted"})
+                    for fid in friend_ids
+                ])
+        except Exception:
+            pass
+
+        return success_response(
+            {"status": _serialize_status_item(row, viewed_by_me=True, viewers=[])},
+            "Status posted for 24 hours",
+        )
+    finally:
+        conn.close()
+
+
+@chat_innovation_bp.route("/statuses/<int:status_id>/view", methods=["POST"])
+@chat_token_required
+def mark_status_viewed(status_id):
+    my_id = request.chat_user["user_id"]
+    now_str = _utc_now().strftime("%Y-%m-%d %H:%M:%S")
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        if denied := _require_feature_enabled(cursor, "status_stories", "Chat Status"):
+            return denied
+
+        cursor.execute(
+            "SELECT * FROM chat_statuses WHERE id = ? AND expires_at > ? LIMIT 1",
+            (status_id, now_str),
+        )
+        row = cursor.fetchone()
+        if not row:
+            return error_response("Status not found or expired", 404)
+
+        owner_id = int(row["user_id"])
+        if owner_id == int(my_id):
+            return success_response({"viewed": True}, "Own status")
+
+        if not _are_friends_unblocked(cursor, my_id, owner_id) or not _can_viewer_see_status(row, my_id):
+            return error_response("You do not have permission to view this status", 403)
+
+        cursor.execute(
+            """INSERT INTO chat_status_views (status_id, viewer_id, viewed_at)
+               VALUES (?, ?, CURRENT_TIMESTAMP)
+               ON CONFLICT(status_id, viewer_id) DO NOTHING""",
+            (status_id, my_id),
+        )
+        record_feature_analytics(cursor, "status_stories", "status_viewed", platform=_request_platform())
+        conn.commit()
+
+        try:
+            _notify_user_social_event(owner_id)
+            broadcast_supabase_chat_event([
+                (f"chat_user_{owner_id}", "status_event", {"status_id": status_id, "action": "viewed"})
+            ])
+        except Exception:
+            pass
+
+        return success_response({"viewed": True}, "Status view recorded")
+    finally:
+        conn.close()
+
+
+@chat_innovation_bp.route("/statuses/<int:status_id>", methods=["DELETE"])
+@chat_token_required
+def delete_status(status_id):
+    my_id = request.chat_user["user_id"]
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        if denied := _require_feature_enabled(cursor, "status_stories", "Chat Status"):
+            return denied
+
+        cursor.execute("SELECT id, user_id FROM chat_statuses WHERE id = ? LIMIT 1", (status_id,))
+        row = cursor.fetchone()
+        if not row:
+            return error_response("Status not found", 404)
+        if int(row["user_id"]) != int(my_id):
+            return error_response("You can only delete your own status", 403)
+
+        cursor.execute("DELETE FROM chat_status_views WHERE status_id = ?", (status_id,))
+        cursor.execute("DELETE FROM chat_statuses WHERE id = ? AND user_id = ?", (status_id, my_id))
+        record_feature_analytics(cursor, "status_stories", "status_deleted", platform=_request_platform())
+        friend_ids = sorted(_accepted_friend_ids(cursor, my_id) - {int(my_id)})
+        conn.commit()
+
+        try:
+            _notify_user_social_event(*friend_ids)
+            if friend_ids:
+                broadcast_supabase_chat_event([
+                    (f"chat_user_{fid}", "status_event", {"user_id": my_id, "action": "deleted"})
+                    for fid in friend_ids
+                ])
+        except Exception:
+            pass
+
+        return success_response({"deleted": True, "id": status_id}, "Status deleted")
     finally:
         conn.close()

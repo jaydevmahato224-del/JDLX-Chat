@@ -82,13 +82,19 @@ export function resolveMediaUrl(value) {
 }
 
 /**
- * Cloud-image retry proxy: retries a failed cloud-hosted image once through
- * the backend's DB-backed media backup.
+ * Cloud-image retry proxy: retries failed media through the backend's
+ * DB-backed /api/media-proxy route while preserving signed `?m=` tokens.
  */
 export function mediaProxyUrl(value) {
   if (!value || typeof value !== 'string') return ''
-  if (!/^https?:\/\//i.test(value)) return ''
-  const base = value.split('?')[0].split('/').filter(Boolean).pop() || ''
+  if (/^(blob|data):/i.test(value)) return ''
+  const normalized = /^https?:\/\//i.test(value) ? value : resolveMediaUrl(value)
+  if (!/^https?:\/\//i.test(normalized)) return ''
+  const [withoutHash] = normalized.split('#')
+  const [pathOnly, query = ''] = withoutHash.split('?')
+  const base = pathOnly.split('/').filter(Boolean).pop() || ''
   if (!base || !base.includes('.')) return ''
-  return `${API_BASE_URL}/media-proxy/${base}`
+  const sig = new URLSearchParams(query).get('m')
+  const suffix = sig ? `?m=${encodeURIComponent(sig)}` : ''
+  return `${API_BASE_URL}/media-proxy/${encodeURIComponent(base)}${suffix}`
 }

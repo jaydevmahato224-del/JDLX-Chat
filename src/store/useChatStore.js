@@ -6,6 +6,7 @@ import { supabase, setSupabaseRealtimeAuth } from '../utils/supabaseClient'
 import { SUPABASE_PRIVATE_CHANNELS, isCapacitorNative } from '../config'
 import { getClientPlatform } from '../utils/platformCapabilities'
 import { inspectUrlLocally } from '../utils/privacyShield'
+import { normalizeUploadFilename } from '../utils/uploadHelpers'
 import { subscribeToChatPush, unsubscribeFromChatPush } from '../utils/push'
 import { disableChatNativePush, enableChatNativePush } from '../utils/nativePush'
 import {
@@ -541,6 +542,7 @@ const hasFreshConfirmation = (messages, optimistic, text, mediaUrl, myId) => {
 // Room+content keys of sends currently in flight, so a double-fired submit
 // cannot post the same text twice with two different idempotency keys.
 const inFlightSendKeys = new Map()
+const inFlightTempSendIds = new Set()
 
 // Clear peer typing indicator + its expiry timeout consistently everywhere
 // (disconnects, room switches, incoming messages, explicit stop broadcasts).
@@ -1164,7 +1166,11 @@ export const useChatStore = create((set, get) => ({
     secret_capsule: true,
     our_memories: true,
     ghost_mode: true,
+    status_stories: true,
   },
+  myStatuses: [],
+  friendStatuses: [],
+  statusesLoading: false,
   ghostSettings: {
     hide_online_status: false,
     hide_last_seen: false,
@@ -1201,7 +1207,7 @@ export const useChatStore = create((set, get) => ({
   friendMoods: [],
   moodResponses: [],
   reconnectSettings: {
-    enabled: false,
+    enabled: true,
     milestones: [7],
     quiet_start: '22:00',
     quiet_end: '08:00',
@@ -1511,6 +1517,9 @@ export const useChatStore = create((set, get) => ({
         updated_at: null,
       },
       ghostLoading: false,
+      myStatuses: [],
+      friendStatuses: [],
+      statusesLoading: false,
       error: null
     })
   },
@@ -1983,7 +1992,7 @@ export const useChatStore = create((set, get) => ({
 
     try {
       const formData = new FormData()
-      formData.append('file', file)
+      formData.append('file', file, normalizeUploadFilename(file, 'avatar'))
       formData.append('kind', 'avatar')
       const res = await apiFetch('/chat/upload', {
         method: 'POST',
@@ -2297,7 +2306,7 @@ export const useChatStore = create((set, get) => ({
     if (!token || !roomId || !file) return { success: false, error: 'Not authenticated' }
     try {
       const formData = new FormData()
-      formData.append('file', file)
+      formData.append('file', file, normalizeUploadFilename(file, 'avatar'))
       formData.append('kind', 'avatar')
       const uploadRes = await apiFetch('/chat/upload', {
         method: 'POST',
@@ -3478,7 +3487,7 @@ export const useChatStore = create((set, get) => ({
     const token = get().chatToken
     const targetRoomId = get().activeRoomId
     const trimmed = (text || '').trim()
-    if (!token || !messageId || !targetRoomId || !trimmed) return false
+    if (!token || !messageId || isOptimisticMessage({ id: messageId }) || !targetRoomId || !trimmed) return false
 
     try {
       const activeConv = get().activeConversation || get().conversations.find((c) => sameId(c.id, targetRoomId))
@@ -3516,8 +3525,30 @@ export const useChatStore = create((set, get) => ({
   },
 
   deleteMessage: async (messageId, scope = 'me') => {
+    if (!messageId) return false
     const token = get().chatToken
-    if (!token || !messageId) return false
+
+    // Optimistic / failed local messages have negative client IDs and were never
+    // saved on the server; remove them cleanly without a failing DELETE request.
+    if (isOptimisticMessage({ id: messageId })) {
+      const target = get().messages.find((m) => sameId(m.id, messageId))
+      const updated = get().messages.filter((m) => !sameId(m.id, messageId))
+      set({ messages: updated })
+      const uid = get().chatUser?.id
+      const roomId = get().activeRoomId
+      if (uid && roomId) setCachedMessages(uid, roomId, updated)
+      const blobUrls = [target?._previewUrl, target?.media_url].filter(
+        (u) => typeof u === 'string' && u.startsWith('blob:')
+      )
+      if (blobUrls.length > 0 && typeof URL !== 'undefined') {
+        setTimeout(() => {
+          blobUrls.forEach((u) => { try { URL.revokeObjectURL(u) } catch {} })
+        }, 300)
+      }
+      return true
+    }
+
+    if (!token) return false
 
     // Apply the delete right away so the bubble reacts to the tap instead of
     // waiting a network round-trip. If the server rejects it, put the message
@@ -3603,7 +3634,7 @@ export const useChatStore = create((set, get) => ({
   toggleReaction: async (messageId, emoji) => {
     const token = get().chatToken
     const myId = get().chatUser?.id
-    if (!token || !messageId || !emoji) return false
+    if (!token || !messageId || isOptimisticMessage({ id: messageId }) || !emoji) return false
 
     // 1. OPTIMISTIC UPDATE: calculate and apply reaction locally with 0ms delay!
     const prevMessages = get().messages
@@ -3714,23 +3745,48 @@ export const useChatStore = create((set, get) => ({
   },
 
   removeOptimisticMessage: (tempId) => {
+    const target = get().messages.find((m) => sameId(m.id, tempId))
     set((state) => ({
       messages: state.messages.filter((m) => !sameId(m.id, tempId))
     }))
+    const blobUrls = [target?._previewUrl, target?.media_url].filter(
+      (u) => typeof u === 'string' && u.startsWith('blob:')
+    )
+    if (blobUrls.length > 0 && typeof URL !== 'undefined') {
+      setTimeout(() => {
+        blobUrls.forEach((u) => { try { URL.revokeObjectURL(u) } catch {} })
+      }, 300)
+    }
   },
 
   // 4. Send Message in Current or Specific Room
-  sendRoomMessage: async (roomId, text, mediaUrl = null, messageType = 'text', replyToId = null, existingTempId = null, existingClientMessageId = null) => {
+  sendRoomMessage: async (roomId, text, mediaUrl = null, messageType = 'text', replyToId = null, existingTempId = null, existingClientMessageId = null, allowTransientRetry = !existingTempId) => {
     const token = get().chatToken
     const targetRoomId = roomId || get().activeRoomId
-    if (!token || !targetRoomId) return { success: false, error: 'No active chat room' }
+    if (!token || !targetRoomId) {
+      if (existingTempId) {
+        set((state) => ({
+          messages: state.messages.map((m) =>
+            sameId(m.id, existingTempId)
+              ? { ...m, _pending: false, _uploading: false, _failed: true, _failReason: 'No active session' }
+              : m
+          )
+        }))
+      }
+      return { success: false, error: 'No active chat room' }
+    }
 
     // One send per room+content at a time. A double-fired submit (Enter plus
     // form submit, or a double tap) used to create a second bubble with its own
     // idempotency key, and the backend could only store it as a second message.
     const sendKey = `${targetRoomId}|${messageType}|${mediaUrl || ''}|${text || ''}`
     let ownsSendKey = false
-    if (!existingTempId) {
+    let ownsTempId = false
+    if (existingTempId) {
+      if (inFlightTempSendIds.has(existingTempId)) return { success: true, deduped: true }
+      inFlightTempSendIds.add(existingTempId)
+      ownsTempId = true
+    } else {
       const now = Date.now()
       for (const [key, at] of inFlightSendKeys) {
         if (now - at > 90000) inFlightSendKeys.delete(key)
@@ -3804,7 +3860,18 @@ export const useChatStore = create((set, get) => ({
       set((state) => ({
         sending: false,
         messages: state.messages.map((m) =>
-          sameId(m.id, tempId) ? { ...m, _pending: true, _uploading: false, _uploadProgress: 100, _failed: false, media_url: mediaUrl } : m
+          sameId(m.id, tempId)
+            ? {
+                ...m,
+                _pending: true,
+                _uploading: false,
+                _uploadFailed: false,
+                _uploadProgress: 100,
+                _failed: false,
+                _failReason: null,
+                media_url: mediaUrl ?? m.media_url
+              }
+            : m
         )
       }))
     }
@@ -3993,11 +4060,15 @@ export const useChatStore = create((set, get) => ({
       // One automatic retry for a timeout, transport failure, or transient gateway/server
       // error, reusing the same idempotency key so a committed message is never duplicated.
       const isTransientRetryable = !err?.nonRetryable && (!err?.httpStatus || [408, 429, 500, 502, 503, 504].includes(err.httpStatus))
-      if (!existingTempId && isTransientRetryable) {
+      if (allowTransientRetry && isTransientRetryable) {
         console.warn('[chat] retrying message send once after transient failure', failReason)
+        if (ownsTempId) {
+          inFlightTempSendIds.delete(existingTempId)
+          ownsTempId = false
+        }
         if (err?.httpStatus) await wait(300)
         return get().sendRoomMessage(
-          targetRoomId, text, mediaUrl, messageType, replyToId, tempId, clientMessageId
+          targetRoomId, text, mediaUrl, messageType, replyToId, tempId, clientMessageId, false
         )
       }
 
@@ -4015,6 +4086,7 @@ export const useChatStore = create((set, get) => ({
       return { success: false, error: isTimeout ? 'Message sending timed out. Please check connection and try again.' : (err?.message || 'Failed to send message') }
     } finally {
       if (ownsSendKey) inFlightSendKeys.delete(sendKey)
+      if (ownsTempId) inFlightTempSendIds.delete(existingTempId)
       set({ sending: false })
     }
   },
@@ -4245,6 +4317,7 @@ export const useChatStore = create((set, get) => ({
             playSound('notification')
             get().fetchFriendsAndRequests()
             get().fetchConversations()
+            get().fetchStatuses()
             if (action === 'contact_joined') {
               get().fetchNotifications()
               get().fetchUnreadCount()
@@ -4252,6 +4325,9 @@ export const useChatStore = create((set, get) => ({
             } else if (get().contactSuggestions.length > 0 || get().unregisteredContacts.length > 0) {
               get().fetchContactSuggestions()
             }
+          })
+          .on('broadcast', { event: 'status_event' }, () => {
+            get().fetchStatuses()
           })
           .subscribe((status) => {
             userWsSubscribed = (status === 'SUBSCRIBED')
@@ -6686,6 +6762,124 @@ export const useChatStore = create((set, get) => ({
       set({ ghostSettings: prev, ghostLoading: false })
       return { success: false, error: e?.message || 'Could not update Ghost Mode' }
     }
+  },
+
+  // ── Chat Status / Stories (24h WhatsApp & Instagram style friend updates) ──
+  fetchStatuses: async () => {
+    const token = get().chatToken
+    if (!token) return { my_statuses: [], friend_statuses: [] }
+    if (get().featureFlags?.status_stories === false) {
+      set({ myStatuses: [], friendStatuses: [] })
+      return { my_statuses: [], friend_statuses: [] }
+    }
+    set({ statusesLoading: true })
+    try {
+      const res = await apiFetch('/chat/statuses', {
+        headers: { Authorization: `Bearer ${token}` },
+        timeoutMs: 12000,
+      })
+      const json = await res.json().catch(() => null)
+      if (res.ok && json?.success && json.data) {
+        const myStatuses = Array.isArray(json.data.my_statuses) ? json.data.my_statuses : []
+        const friendStatuses = Array.isArray(json.data.friend_statuses) ? json.data.friend_statuses : []
+        set({ myStatuses, friendStatuses, statusesLoading: false })
+        return json.data
+      }
+    } catch (e) {
+      console.warn('Status fetch error:', e)
+    }
+    set({ statusesLoading: false })
+    return { my_statuses: get().myStatuses, friend_statuses: get().friendStatuses }
+  },
+
+  createStatus: async (payload) => {
+    const token = get().chatToken
+    if (!token) return { success: false, error: 'Not authenticated' }
+    try {
+      const res = await apiFetch('/chat/statuses', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-JDLX-Platform': getClientPlatform(),
+        },
+        body: JSON.stringify({ ...payload, platform: getClientPlatform() }),
+        timeoutMs: 15000,
+      })
+      const json = await res.json().catch(() => null)
+      if (res.ok && json?.success && json.data?.status) {
+        const created = json.data.status
+        set((state) => ({
+          myStatuses: [...(state.myStatuses || []), created],
+        }))
+        get().fetchStatuses().catch(() => {})
+        return { success: true, status: created }
+      }
+      return { success: false, error: json?.message || json?.error || 'Could not post status' }
+    } catch (e) {
+      return { success: false, error: e?.message || 'Could not post status' }
+    }
+  },
+
+  markStatusViewed: async (statusId) => {
+    const token = get().chatToken
+    if (!token || !statusId) return false
+    set((state) => ({
+      friendStatuses: (state.friendStatuses || []).map((friend) => {
+        if (!Array.isArray(friend.statuses)) return friend
+        let changed = false
+        const nextStatuses = friend.statuses.map((st) => {
+          if (sameId(st.id, statusId) && !st.viewed_by_me) {
+            changed = true
+            return { ...st, viewed_by_me: true }
+          }
+          return st
+        })
+        if (!changed) return friend
+        return {
+          ...friend,
+          statuses: nextStatuses,
+          unseen_count: nextStatuses.filter((st) => !st.viewed_by_me).length,
+        }
+      }),
+    }))
+    try {
+      const res = await apiFetch(`/chat/statuses/${statusId}/view`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-JDLX-Platform': getClientPlatform(),
+        },
+        body: JSON.stringify({ platform: getClientPlatform() }),
+        timeoutMs: 10000,
+      })
+      return res.ok
+    } catch {
+      return false
+    }
+  },
+
+  deleteStatus: async (statusId) => {
+    const token = get().chatToken
+    if (!token || !statusId) return false
+    try {
+      const res = await apiFetch(`/chat/statuses/${statusId}`, {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-JDLX-Platform': getClientPlatform(),
+        },
+        timeoutMs: 10000,
+      })
+      if (res.ok) {
+        set((state) => ({
+          myStatuses: (state.myStatuses || []).filter((st) => !sameId(st.id, statusId)),
+        }))
+        return true
+      }
+    } catch {
+      /* ignore */
+    }
+    return false
   }
 }))
 

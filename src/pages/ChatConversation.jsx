@@ -95,7 +95,10 @@ import QRCode from 'qrcode'
 import { useChatStore } from '../store/useChatStore'
 import { apiFetch, refreshChatAccessToken } from '../utils/apiFetch'
 import { compressImageForChat, compressAvatarImage } from '../utils/imageCompression'
-import { resolveMediaUrl, API_BASE_URL, isCapacitorNative } from '../config'
+import { resolveMediaUrl, mediaProxyUrl, API_BASE_URL, isCapacitorNative } from '../config'
+import { downloadMediaUrl } from '../utils/fileDownload'
+import { buildDownloadFetchCandidates, isValidDownloadedBlob } from '../utils/fileDownloadHelpers'
+import { normalizeUploadFilename, classifyRetryStrategy } from '../utils/uploadHelpers'
 import { sameId } from '../utils/ids'
 import { fingerprintPublicKey } from '../utils/chatCrypto'
 import { triggerHaptic } from '../utils/haptics'
@@ -151,6 +154,8 @@ import AppOnlyFeatureNotice from '../components/AppOnlyFeatureNotice'
 import CapsuleComposerModal from '../components/CapsuleComposerModal'
 import MemoriesModal from '../components/MemoriesModal'
 import GhostModeModal from '../components/GhostModeModal'
+import StatusComposerModal from '../components/StatusComposerModal'
+import StatusViewerModal from '../components/StatusViewerModal'
 import { splitTextWithUrls } from '../utils/privacyShield'
 import { getCapabilityStatus, openSafeExternalUrl } from '../utils/platformCapabilities'
 
@@ -474,6 +479,8 @@ function SwipeableConversationRow({
   onTogglePin,
   onClear,
   onSelect,
+  onLongPress,
+  onContextMenu,
   isLight
 }) {
   const [offsetX, setOffsetX] = useState(0)
@@ -486,6 +493,10 @@ function SwipeableConversationRow({
   const hasTickHapticRef = useRef(false)
   const offsetXRef = useRef(0)
   const animTimerRef = useRef(null)
+  const longPressTimerRef = useRef(null)
+  const longPressFiredRef = useRef(false)
+  const onLongPressRef = useRef(onLongPress)
+  onLongPressRef.current = onLongPress
 
   const triggerRowSnapAnimation = useCallback(() => {
     clearTimeout(animTimerRef.current)
@@ -503,7 +514,10 @@ function SwipeableConversationRow({
     setIsAnimating(false)
   }, [])
 
-  useEffect(() => () => clearTimeout(animTimerRef.current), [])
+  useEffect(() => () => {
+    clearTimeout(animTimerRef.current)
+    clearTimeout(longPressTimerRef.current)
+  }, [])
 
   // Keep internal offset synchronized with external isOpen state
   useEffect(() => {
@@ -518,6 +532,13 @@ function SwipeableConversationRow({
     const el = rowRef.current
     if (!el) return
 
+    const clearLongPress = () => {
+      if (longPressTimerRef.current) {
+        clearTimeout(longPressTimerRef.current)
+        longPressTimerRef.current = null
+      }
+    }
+
     const handleTouchStart = (e) => {
       if (e.touches.length !== 1) return
       const touch = e.touches[0]
@@ -529,6 +550,18 @@ function SwipeableConversationRow({
       isSwipingRef.current = false
       isVerticalScrollRef.current = false
       hasTickHapticRef.current = false
+      longPressFiredRef.current = false
+      clearLongPress()
+      if (!isOpen && onLongPressRef.current) {
+        longPressTimerRef.current = setTimeout(() => {
+          longPressTimerRef.current = null
+          if (!isSwipingRef.current && !isVerticalScrollRef.current) {
+            longPressFiredRef.current = true
+            triggerHaptic('heavy')
+            onLongPressRef.current?.(conv)
+          }
+        }, 480)
+      }
       finishRowSnapAnimation()
     }
 
@@ -541,6 +574,10 @@ function SwipeableConversationRow({
       const deltaY = touch.clientY - touchStartRef.current.y
       const absX = Math.abs(deltaX)
       const absY = Math.abs(deltaY)
+
+      if (absX > 8 || absY > 8) {
+        clearLongPress()
+      }
 
       if (!isSwipingRef.current) {
         if (absY > 7 && absY > absX) {
@@ -580,6 +617,16 @@ function SwipeableConversationRow({
     }
 
     const handleTouchEnd = () => {
+      clearLongPress()
+      if (longPressFiredRef.current) {
+        setTimeout(() => {
+          longPressFiredRef.current = false
+        }, 160)
+        isSwipingRef.current = false
+        isVerticalScrollRef.current = false
+        hasTickHapticRef.current = false
+        return
+      }
       if (isSwipingRef.current) {
         triggerRowSnapAnimation()
         if (startOffsetRef.current === 0) {
@@ -623,6 +670,11 @@ function SwipeableConversationRow({
   }, [isOpen, conv.id, onOpen, onClose, triggerRowSnapAnimation, finishRowSnapAnimation])
 
   const handleCardClick = (e) => {
+    if (longPressFiredRef.current) {
+      e.preventDefault()
+      e.stopPropagation()
+      return
+    }
     if (isOpen || Math.abs(offsetX) > 10) {
       e.preventDefault()
       e.stopPropagation()
@@ -692,6 +744,10 @@ function SwipeableConversationRow({
       {/* Foreground Content Card */}
       <div
         onClick={handleCardClick}
+        onContextMenu={(e) => {
+          if (!onContextMenu) return
+          onContextMenu(e)
+        }}
         onTransitionEnd={(e) => {
           if (e.target === e.currentTarget && e.propertyName === 'transform') {
             finishRowSnapAnimation()
@@ -1136,6 +1192,39 @@ function getChatAttachmentKind(m) {
   return 'image'
 }
 
+const ATTACHMENT_PLACEHOLDER_CAPTIONS = new Set([
+  'Sent an attachment',
+  'Sent an image attachment',
+  'Sent an audio attachment',
+  'Sent a video attachment',
+  'Sent a document attachment',
+  'Attachment',
+])
+
+/**
+ * Returns real user-authored text/caption for a message, hiding auto-generated
+ * attachment placeholders stored by the server or legacy upload flows.
+ */
+function getMeaningfulMessageText(m) {
+  if (!m || m.deleted || m.message_type === 'deleted') return ''
+  const raw = typeof m.message === 'string' ? m.message : ''
+  if (!raw) return ''
+  if (m.media_url && ATTACHMENT_PLACEHOLDER_CAPTIONS.has(raw.trim())) {
+    return ''
+  }
+  return raw
+}
+
+function getMessageMediaFallbackLabel(m) {
+  if (!m || !m.media_url) return ''
+  const kind = getChatAttachmentKind(m)
+  if (kind === 'image') return 'Photo'
+  if (kind === 'audio') return 'Voice note'
+  if (kind === 'video') return 'Video'
+  if (kind === 'document') return 'Document'
+  return 'Attachment'
+}
+
 /**
  * XSS & Scheme injection sanitizer for URLs (allows only http, https, blob, or root-relative paths).
  */
@@ -1291,7 +1380,10 @@ export default function ChatConversation() {
     saveMemory,
     unsaveMemoryByMessage,
     ghostSettings,
-    fetchGhostSettings
+    fetchGhostSettings,
+    myStatuses,
+    friendStatuses,
+    fetchStatuses
   // Shallow selector: the 3s realtime long-poll writes to the store even when
   // nothing changed, and subscribing without an equality check re-rendered
   // this whole screen (and every bubble) on each cycle.
@@ -1386,6 +1478,8 @@ export default function ChatConversation() {
   const [showCapsuleModal, setShowCapsuleModal] = useState(false)
   const [showMemoriesModal, setShowMemoriesModal] = useState(false)
   const [showGhostModal, setShowGhostModal] = useState(false)
+  const [showStatusComposer, setShowStatusComposer] = useState(false)
+  const [statusViewerState, setStatusViewerState] = useState(null)
   const [privacyShieldTarget, setPrivacyShieldTarget] = useState(null)
   const [appOnlyNoticeTitle, setAppOnlyNoticeTitle] = useState('')
   // ── Group chat UI state ──
@@ -1963,13 +2057,16 @@ export default function ChatConversation() {
   const [showFriendsMenu, setShowFriendsMenu] = useState(false)
   const friendsMenuRef = useRef(null)
 
-  // Friend Quick Actions Bottom Sheet (Mobile Tap & Hold / Desktop 3-dot)
+  // Friend Quick Actions Bottom Sheet (Mobile Tap & Hold / 3-Dot)
   const [friendQuickActionsTarget, setFriendQuickActionsTarget] = useState(null)
   const touchTimerRef = useRef(null)
+  const friendTouchOriginRef = useRef({ x: 0, y: 0 })
   const isLongPressTriggeredRef = useRef(false)
 
-  const handleFriendTouchStart = useCallback((fr) => {
+  const handleFriendTouchStart = useCallback((fr, e) => {
     isLongPressTriggeredRef.current = false
+    const t = e?.touches?.[0]
+    friendTouchOriginRef.current = t ? { x: t.clientX, y: t.clientY } : { x: 0, y: 0 }
     if (touchTimerRef.current) clearTimeout(touchTimerRef.current)
     touchTimerRef.current = setTimeout(() => {
       isLongPressTriggeredRef.current = true
@@ -1988,15 +2085,20 @@ export default function ChatConversation() {
       e?.stopPropagation()
       setTimeout(() => {
         isLongPressTriggeredRef.current = false
-      }, 120)
+      }, 140)
     }
   }, [])
 
-  const handleFriendTouchMove = useCallback(() => {
-    if (touchTimerRef.current) {
-      clearTimeout(touchTimerRef.current)
-      touchTimerRef.current = null
+  const handleFriendTouchMove = useCallback((e) => {
+    if (!touchTimerRef.current) return
+    const t = e?.touches?.[0]
+    if (t) {
+      const dx = t.clientX - friendTouchOriginRef.current.x
+      const dy = t.clientY - friendTouchOriginRef.current.y
+      if (Math.hypot(dx, dy) <= 10) return
     }
+    clearTimeout(touchTimerRef.current)
+    touchTimerRef.current = null
   }, [])
 
   // Clean up any pending touch timer on unmount
@@ -2056,6 +2158,60 @@ export default function ChatConversation() {
     return list
   }, [friends, friendsSortMode, activeConversation, isContactOnline, getContactDisplayName])
 
+  const filteredSortedFriends = useMemo(() => {
+    if (!sortedFriends.length) return []
+    const q = conversationFilter.trim().toLowerCase()
+    if (!q) return sortedFriends
+    return sortedFriends.filter((fr) => {
+      const display = (getContactDisplayName(fr) || '').toLowerCase()
+      const name = (fr.name || '').toLowerCase()
+      const uname = (fr.username || '').toLowerCase()
+      return display.includes(q) || name.includes(q) || uname.includes(q)
+    })
+  }, [sortedFriends, conversationFilter, getContactDisplayName])
+
+  const getFriendForConversation = useCallback((conv) => {
+    if (!conv || conv.is_group) return null
+    const peerId = conv.other_user?.id || conv.user_two_id || conv.contact_id
+    const uname = (conv.contact_username || conv.other_user?.username || '').toLowerCase()
+    const match = (friends || []).find((f) =>
+      (peerId && sameId(f.friend_id, peerId)) ||
+      (uname && f.username && f.username.toLowerCase() === uname)
+    )
+    if (match) return match
+    if (!peerId) return null
+    return {
+      friend_id: peerId,
+      id: peerId,
+      name: conv.contact_name || conv.other_user?.name || uname || 'Friend',
+      username: conv.contact_username || conv.other_user?.username || '',
+      profile_image: conv.contact_avatar || conv.other_user?.profile_image || '',
+      is_online: Boolean(conv.contact_online || conv.other_user?.is_online),
+    }
+  }, [friends])
+
+  const statusBundles = useMemo(() => {
+    const list = []
+    if (Array.isArray(myStatuses) && myStatuses.length > 0) {
+      list.push({
+        user_id: chatUser?.id,
+        name: chatUser?.name || 'My Status',
+        username: chatUser?.username || '',
+        avatar: chatUser?.profile_image || chatUser?.avatar || '',
+        isMe: true,
+        statuses: myStatuses,
+        unseen_count: 0,
+        total_count: myStatuses.length,
+      })
+    }
+    for (const fb of friendStatuses || []) {
+      if (Array.isArray(fb?.statuses) && fb.statuses.length > 0) {
+        list.push({ ...fb, isMe: false })
+      }
+    }
+    return list
+  }, [myStatuses, friendStatuses, chatUser])
+
   // Auto-Delete (timer) Engine
   useEffect(() => {
     if (!activeRoomId || !currentDisappearingMode || currentDisappearingMode === 'off') return
@@ -2099,7 +2255,7 @@ export default function ChatConversation() {
       if (!opt || !opt.ms) return
 
       currentMessages.forEach((m) => {
-        if (!m || m.deleted || m.message_type === 'deleted' || !m.created_at) return
+        if (!m || (typeof m.id === 'number' && m.id < 0) || m.deleted || m.message_type === 'deleted' || !m.created_at) return
         const createdMs = new Date(m.created_at).getTime()
         if (!createdMs || createdMs < baselineMs) return
         if (now - createdMs >= opt.ms) {
@@ -2141,7 +2297,11 @@ export default function ChatConversation() {
             key="failed-retry"
             type="button"
             onClick={(e) => { e.stopPropagation(); onRetry(targetMsg); }}
-            className="inline-flex items-center gap-1 text-[9px] font-black text-rose-900 bg-rose-200/90 px-1.5 py-0.5 rounded-md hover:scale-105 active:scale-95 transition cursor-pointer shadow-xs ml-0.5"
+            className={`inline-flex items-center gap-1 text-[9.5px] font-black px-2 py-0.5 rounded-full hover:scale-105 active:scale-95 transition cursor-pointer shadow-xs ml-0.5 ${
+              isFloatingDark
+                ? 'text-white bg-rose-500 hover:bg-rose-400'
+                : 'text-rose-950 bg-rose-200/95 hover:bg-rose-300'
+            }`}
             title="Send failed. Tap to retry."
           >
             <span>Retry</span>
@@ -2490,6 +2650,7 @@ export default function ChatConversation() {
   // 4. Friend / Contact Info Modal
   useScreenProtection('contact_profile', Boolean(showContactInfoModal && screenSecurity))
   // 5. Media & Avatar Lightbox
+  const [downloadingPreview, setDownloadingPreview] = useState(false)
   useScreenProtection('lightbox', Boolean(selectedPreviewImage && screenSecurity))
 
   const handleAvatarSelect = async (e) => {
@@ -2651,50 +2812,88 @@ export default function ChatConversation() {
     showPreviewAt(idx)
   }, [showPreviewAt])
 
-  const handleDownloadMedia = useCallback(async (url, customName) => {
+  const handleDownloadMedia = useCallback(async (url, customName = '', fallbackPrefix = 'JDLX_Photo') => {
     if (!url) return
+    setDownloadingPreview(true)
+    const isGenericPhoto = !customName && fallbackPrefix === 'JDLX_Photo'
+    const toastId = toast.loading(isGenericPhoto ? 'Downloading photo...' : 'Downloading file...')
     try {
-      toast('Downloading image...', { icon: '⬇️' })
-      const res = await fetch(url)
-      const blob = await res.blob()
-      const blobUrl = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = blobUrl
-      const timeTag = new Date().toISOString().replace(/[-:T.]/g, '').slice(0, 14)
-      a.download = customName || `JDLX_Photo_${timeTag}.jpg`
-      document.body.appendChild(a)
-      a.click()
-      document.body.removeChild(a)
-      setTimeout(() => URL.revokeObjectURL(blobUrl), 1000)
-      toast.success('Photo downloaded!')
+      const result = await downloadMediaUrl({ url, customName, fallbackPrefix })
+      if (result?.ok) {
+        const successText = isCapacitorNative()
+          ? (result.method === 'capacitor_browser' ? 'Download started!' : 'Saved to Downloads!')
+          : (isGenericPhoto ? 'Photo downloaded!' : 'File downloaded!')
+        toast.success(successText, { id: toastId })
+      } else if (result?.cancelled) {
+        toast.dismiss(toastId)
+      } else {
+        toast.error(result?.error || 'Could not download file', { id: toastId })
+      }
     } catch (err) {
-      console.warn('Download fallback:', err)
-      const a = document.createElement('a')
-      a.href = url
-      a.target = '_blank'
-      a.download = customName || `JDLX_Photo_${Date.now()}.jpg`
-      document.body.appendChild(a)
-      a.click()
-      document.body.removeChild(a)
+      console.warn('Download error:', err)
+      toast.error('Could not download file', { id: toastId })
+    } finally {
+      setDownloadingPreview(false)
     }
   }, [])
 
   const handleCopyMedia = useCallback(async (url) => {
     if (!url) return
+    const candidates = buildDownloadFetchCandidates(url, mediaProxyUrl(url))
     try {
       if (navigator.clipboard && window.ClipboardItem) {
-        const res = await fetch(url)
-        const blob = await res.blob()
-        await navigator.clipboard.write([
-          new ClipboardItem({ [blob.type || 'image/png']: blob })
-        ])
-        toast.success('Image copied to clipboard!')
-        return
+        let fetchedBlob = null
+        for (const candidate of candidates) {
+          try {
+            const isLocal = /^(blob|data):/i.test(candidate)
+            const res = await fetch(candidate, isLocal ? undefined : { mode: 'cors', credentials: 'omit' })
+            if (!res.ok) continue
+            const ct = res.headers?.get?.('content-type') || ''
+            const b = await res.blob()
+            if (isValidDownloadedBlob(b, ct)) {
+              fetchedBlob = b
+              break
+            }
+          } catch {}
+        }
+        if (fetchedBlob) {
+          let clipboardBlob = fetchedBlob
+          // ClipboardItem in desktop browsers reliably accepts image/png.
+          if (fetchedBlob.type && fetchedBlob.type !== 'image/png' && fetchedBlob.type.startsWith('image/')) {
+            try {
+              const objUrl = URL.createObjectURL(fetchedBlob)
+              try {
+                const img = await new Promise((resolve, reject) => {
+                  const el = new window.Image()
+                  el.onload = () => resolve(el)
+                  el.onerror = reject
+                  el.src = objUrl
+                })
+                const canvas = document.createElement('canvas')
+                canvas.width = img.naturalWidth || img.width
+                canvas.height = img.naturalHeight || img.height
+                const ctx = canvas.getContext('2d')
+                ctx?.drawImage(img, 0, 0)
+                const pngBlob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'))
+                if (pngBlob) clipboardBlob = pngBlob
+              } finally {
+                URL.revokeObjectURL(objUrl)
+              }
+            } catch {
+              /* fall back to original blob type */
+            }
+          }
+          await navigator.clipboard.write([
+            new ClipboardItem({ [clipboardBlob.type || 'image/png']: clipboardBlob })
+          ])
+          toast.success('Image copied to clipboard!')
+          return
+        }
       }
       const copied = await copyTextToClipboard(url)
       if (copied) toast.success('Image link copied!')
       else toast.error('Could not copy image')
-    } catch (err) {
+    } catch {
       const copied = await copyTextToClipboard(url)
       if (copied) toast.success('Image link copied!')
       else toast.error('Could not copy image')
@@ -3315,6 +3514,13 @@ export default function ChatConversation() {
   // Tracks uploads cancelled while a token refresh was in flight, so the
   // retried XHR cannot upload an orphan after the bubble was removed.
   const cancelledUploadsRef = useRef(new Set())
+
+  useEffect(() => () => {
+    Object.values(activeUploadsRef.current || {}).forEach((xhr) => {
+      try { xhr?.abort?.() } catch {}
+    })
+    activeUploadsRef.current = {}
+  }, [])
   const [voiceReview, setVoiceReview] = useState(null)
   const [reviewPlaybackRate, setReviewPlaybackRate] = useState(1)
 
@@ -3389,7 +3595,7 @@ export default function ChatConversation() {
   }
 
   const handleDoubleTapReaction = useCallback((m) => {
-    if (!m || m.deleted || m.message_type === 'deleted') return
+    if (!m || (typeof m.id === 'number' && m.id < 0) || m.deleted || m.message_type === 'deleted') return
     triggerHaptic('double')
     setFloatingHeartId(m.id)
     setTimeout(() => setFloatingHeartId(null), 700)
@@ -3397,6 +3603,7 @@ export default function ChatConversation() {
   }, [toggleReaction])
 
   const handleSwipeReply = useCallback((msg) => {
+    if (!msg || (typeof msg.id === 'number' && msg.id < 0)) return
     setReplyTo(msg)
     if (textareaRef.current) {
       textareaRef.current.focus()
@@ -3655,6 +3862,7 @@ export default function ChatConversation() {
     fetchReconnectState()
     fetchMemories()
     fetchGhostSettings()
+    fetchStatuses()
 
     const interval = setInterval(() => {
       fetchConversations()
@@ -3664,12 +3872,13 @@ export default function ChatConversation() {
       fetchMoodState()
       fetchReconnectState()
       fetchGhostSettings()
+      fetchStatuses()
       const currentRoom = useChatStore.getState().activeRoomId
       if (currentRoom) fetchRoomCapsules(currentRoom)
     }, 30000)
 
     return () => clearInterval(interval)
-  }, [fetchFeatureFlags, fetchConversations, fetchFriendsAndRequests, fetchNotifications, fetchUnreadCount, fetchInviteInfo, fetchContactSuggestions, fetchMoodState, fetchReconnectState, fetchMemories, fetchRoomCapsules, fetchGhostSettings])
+  }, [fetchFeatureFlags, fetchConversations, fetchFriendsAndRequests, fetchNotifications, fetchUnreadCount, fetchInviteInfo, fetchContactSuggestions, fetchMoodState, fetchReconnectState, fetchMemories, fetchRoomCapsules, fetchGhostSettings, fetchStatuses])
 
   useEffect(() => {
     if (!chatToken || !activeRoomId) return
@@ -4089,6 +4298,8 @@ export default function ChatConversation() {
       showCapsuleModal,
       showMemoriesModal,
       showGhostModal,
+      showStatusComposer,
+      statusViewerState,
       showMoodModal,
       showReconnectModal,
       confirmDialog,
@@ -4142,6 +4353,8 @@ export default function ChatConversation() {
           const s = backHandlerStateRef.current
           if (s.appOnlyNoticeTitle) { setAppOnlyNoticeTitle(''); return }
           if (s.privacyShieldTarget) { setPrivacyShieldTarget(null); return }
+          if (s.statusViewerState) { setStatusViewerState(null); return }
+          if (s.showStatusComposer) { setShowStatusComposer(false); return }
           if (s.showCapsuleModal) { setShowCapsuleModal(false); return }
           if (s.showMemoriesModal) { setShowMemoriesModal(false); return }
           if (s.showGhostModal) { setShowGhostModal(false); return }
@@ -4350,21 +4563,25 @@ export default function ChatConversation() {
     }
   }
 
-  const handleRetryMessage = async (failedMsg) => {
+  const handleRetryMessage = useCallback(async (failedMsg) => {
     const targetRoomId = failedMsg?.room_id || activeRoomId
     if (!failedMsg || !targetRoomId) return
     // Keep the same optimistic bubble (and its _clientId) so the backend
     // deduplicates a send that actually committed before the timeout/500.
-    await sendRoomMessage(
+    const res = await sendRoomMessage(
       targetRoomId,
       failedMsg.message,
       failedMsg.media_url,
       failedMsg.message_type,
       failedMsg.reply_to_id,
       failedMsg.id,
-      failedMsg._clientId
+      failedMsg._clientId,
+      false
     )
-  }
+    if (res && res.success === false && !res.deduped) {
+      toast.error(res.error || 'Failed to send. Tap Retry.')
+    }
+  }, [activeRoomId, sendRoomMessage])
 
   // 7. Image attachment upload & rotation helper
   // WhatsApp-grade client-side adaptive compression (1280px max, quality 0.74,
@@ -4417,88 +4634,62 @@ export default function ChatConversation() {
     Math.max(60 * 1000, Math.ceil(((file && file.size) || 0) / (64 * 1024)) * 1000 + 30000)
   )
 
-  const uploadChatMedia = async (file, kind, customCaption = null, targetRoomId = null) => {
-    if (isBlockedConversation) {
-      toast.error('Unblock this user to send attachments')
-      return
-    }
-    const roomId = targetRoomId || activeRoomId
-    if (!roomId) {
-      toast.error('Please select a conversation first')
-      return
-    }
-    setUploadingImage(true)
-    const formData = new FormData()
-    formData.append('file', file)
-    // Uploads are bound to the room the user is chatting in (server validates
-    // participation and uses it to garbage-collect unreferenced files).
-    formData.append('room_id', String(roomId))
-    formData.append('kind', kind)
-
-    try {
-      const res = await apiFetch('/chat/upload', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${chatToken}` },
-        body: formData,
-        timeoutMs: getUploadTimeoutMs(file)
-      })
-      const json = await res.json()
-      if (res.ok && json.success && json.data?.url) {
-        const defaultCaptions = {
-          image: '',
-          audio: 'Sent an audio attachment',
-          video: 'Sent a video attachment',
-          document: 'Sent a document attachment'
-        }
-        const finalMessage = (customCaption && customCaption.trim())
-          ? customCaption.trim()
-          : (defaultCaptions[json.data.media_kind || kind] ?? '')
-
-        await sendRoomMessage(
-          roomId,
-          finalMessage,
-          json.data.url,
-          json.data.media_kind || kind
-        )
-        scrollToBottom(true)
-        return true
-      }
-      toast.error(json.message || 'Upload failed')
-      return false
-    } catch (err) {
-      toast.error(err?.name === 'AbortError' ? 'Upload timed out. Please try again.' : 'Network error during upload')
-      return false
-    } finally {
-      setUploadingImage(false)
-    }
-  }
-
   const uploadSingleMediaWithProgress = useCallback((optimisticMsg) => {
-    if (isBlockedConversation) {
-      toast.error('Unblock this user to send attachments')
-      return
-    }
+    if (!optimisticMsg) return
     const { id: tempId, _rawFile: file, _kind: kind, _caption: customCaption, room_id: targetRoomId } = optimisticMsg
-    if (!file || !targetRoomId) return
-
-    const formData = new FormData()
-    formData.append('file', file)
-    formData.append('room_id', String(targetRoomId))
-    formData.append('kind', kind || 'image')
 
     const markFailed = (message) => {
       if (cancelledUploadsRef.current.has(tempId)) {
         cancelledUploadsRef.current.delete(tempId)
         return
       }
-      updateMessageUploadState(tempId, { _uploading: false, _uploadFailed: true })
+      updateMessageUploadState(tempId, {
+        _uploading: false,
+        _uploadFailed: true,
+        _pending: false,
+        _failReason: message
+      })
       toast.error(message)
     }
 
-    const startUpload = (authToken, isRetry = false) => {
-      if (!authToken || cancelledUploadsRef.current.has(tempId)) return
+    const storeState = useChatStore.getState()
+    const targetConv = (storeState.conversations || []).find((c) => sameId(c.id, targetRoomId)) || activeConversation
+    const targetBlocked = Boolean(targetConv?.blocked_by_me || targetConv?.blocked_me)
+    if (targetBlocked) {
+      markFailed('Unblock this user to send attachments')
+      return
+    }
+    if (!file || !targetRoomId) {
+      markFailed('Attachment unavailable. Please re-select the file.')
+      return
+    }
+    if (activeUploadsRef.current[tempId]) return
 
-      updateMessageUploadState(tempId, { _uploading: true, _uploadProgress: 0, _uploadFailed: false })
+    const formData = new FormData()
+    formData.append('file', file, normalizeUploadFilename(file, kind || 'image'))
+    formData.append('room_id', String(targetRoomId))
+    formData.append('kind', kind || 'image')
+
+    const startUpload = (initialToken, isRetry = false) => {
+      if (cancelledUploadsRef.current.has(tempId)) return
+
+      let authToken = initialToken || useChatStore.getState().chatToken || chatToken
+      if (!authToken) {
+        try { authToken = localStorage.getItem('jdlx_chat_token') } catch {}
+      }
+      if (!authToken) {
+        markFailed('Session expired while uploading. Tap Retry to send again.')
+        return
+      }
+
+      updateMessageUploadState(tempId, {
+        _uploading: true,
+        _pending: true,
+        _uploadProgress: 0,
+        _uploadFailed: false,
+        _failed: false,
+        _failReason: null
+      })
 
       const xhr = new XMLHttpRequest()
       activeUploadsRef.current[tempId] = xhr
@@ -4547,8 +4738,16 @@ export default function ChatConversation() {
           try {
             const json = JSON.parse(xhr.responseText)
             if (json.success && json.data?.url) {
-              cancelledUploadsRef.current.delete(tempId)
-              updateMessageUploadState(tempId, { _uploadProgress: 100, _uploading: false, media_url: json.data.url })
+              if (cancelledUploadsRef.current.has(tempId)) {
+                cancelledUploadsRef.current.delete(tempId)
+                return
+              }
+              updateMessageUploadState(tempId, {
+                _uploadProgress: 100,
+                _uploading: false,
+                _uploadFailed: false,
+                media_url: json.data.url
+              })
               const defaultCaptions = {
                 image: '',
                 audio: 'Sent an audio attachment',
@@ -4559,15 +4758,21 @@ export default function ChatConversation() {
                 ? customCaption.trim()
                 : (defaultCaptions[json.data.media_kind || kind] ?? '')
 
-              await sendRoomMessage(
+              const sendRes = await sendRoomMessage(
                 targetRoomId,
                 finalMessage,
                 json.data.url,
                 json.data.media_kind || kind,
                 null,
-                tempId
+                tempId,
+                optimisticMsg?._clientId || null,
+                true
               )
-              scrollToBottom(true)
+              if (sendRes?.success) {
+                scrollToBottom(true)
+              } else if (sendRes?.error) {
+                toast.error(sendRes.error)
+              }
               return
             }
           } catch (err) {
@@ -4575,16 +4780,25 @@ export default function ChatConversation() {
           }
         }
 
+        let serverErrorMsg = null
+        try {
+          const errJson = JSON.parse(xhr.responseText || '{}')
+          serverErrorMsg = [errJson?.message, errJson?.error].find(
+            (v) => typeof v === 'string' && v.trim()
+          ) || null
+        } catch { /* non-JSON body */ }
+
+        const kindLabel = kind === 'image' ? 'photo' : (kind || 'file')
         markFailed(
           xhr.status === 401
             ? 'Session expired while uploading. Tap Retry to send again.'
-            : 'Upload failed. Tap Retry on photo.'
+            : (serverErrorMsg || `Upload failed. Tap Retry on ${kindLabel}.`)
         )
       }
 
       xhr.onerror = () => {
         delete activeUploadsRef.current[tempId]
-        markFailed('Network error during upload. Tap Retry on photo.')
+        markFailed('Network error during upload. Tap Retry.')
       }
 
       xhr.ontimeout = () => {
@@ -4601,17 +4815,79 @@ export default function ChatConversation() {
       xhr.send(formData)
     }
 
-    startUpload(chatToken)
-  }, [API_BASE_URL, chatToken, isBlockedConversation, sendRoomMessage, scrollToBottom, updateMessageUploadState])
+    startUpload(useChatStore.getState().chatToken || chatToken)
+  }, [API_BASE_URL, chatToken, activeConversation, sendRoomMessage, scrollToBottom, updateMessageUploadState])
+
+  const uploadChatMedia = useCallback((file, kind, customCaption = null, targetRoomId = null) => {
+    const roomId = targetRoomId || activeRoomId
+    if (!roomId) {
+      toast.error('Please select a conversation first')
+      return false
+    }
+    const storeState = useChatStore.getState()
+    const targetConv = (storeState.conversations || []).find((c) => sameId(c.id, roomId)) || activeConversation
+    if (targetConv?.blocked_by_me || targetConv?.blocked_me) {
+      toast.error('Unblock this user to send attachments')
+      return false
+    }
+    if (!file) return false
+
+    const localBlobUrl = URL.createObjectURL(file)
+    const tempId = -Date.now() - Math.floor(Math.random() * 100000)
+    const optimisticMsg = {
+      id: tempId,
+      room_id: roomId,
+      user_id: chatUser?.id,
+      sender_type: 'user',
+      sender_name: chatUser?.name || 'You',
+      username: chatUser?.username,
+      message: (customCaption && customCaption.trim()) || '',
+      media_url: localBlobUrl,
+      _previewUrl: localBlobUrl,
+      message_type: kind || 'document',
+      created_at: new Date().toISOString(),
+      is_read: 0,
+      _pending: true,
+      _uploading: true,
+      _uploadProgress: 0,
+      _uploadFailed: false,
+      _failed: false,
+      _rawFile: file,
+      _caption: (customCaption && customCaption.trim()) || '',
+      _kind: kind || 'document',
+    }
+    addOptimisticMediaMessage(optimisticMsg)
+    scrollToBottom(true)
+    uploadSingleMediaWithProgress(optimisticMsg)
+    return true
+  }, [activeRoomId, activeConversation, chatUser, addOptimisticMediaMessage, scrollToBottom, uploadSingleMediaWithProgress])
 
   const handleRetryUpload = useCallback((msg) => {
     if (!msg || !msg._rawFile) {
-      toast.error('Cannot retry. Please re-select the image.')
+      toast.error('Cannot retry. Please re-select the file.')
       return
     }
     cancelledUploadsRef.current.delete(msg.id)
     uploadSingleMediaWithProgress(msg)
   }, [uploadSingleMediaWithProgress])
+
+  const handleRetryAnyMessage = useCallback((msg) => {
+    const strategy = classifyRetryStrategy(msg)
+    if (strategy === 'none') return
+    if (strategy === 'upload') {
+      handleRetryUpload(msg)
+      return
+    }
+    handleRetryMessage(msg)
+  }, [handleRetryUpload, handleRetryMessage])
+
+  const handleRetryAlbum = useCallback((albumMessages) => {
+    (albumMessages || []).forEach((pm) => {
+      if (pm && (pm._uploadFailed || pm._failed)) {
+        handleRetryAnyMessage(pm)
+      }
+    })
+  }, [handleRetryAnyMessage])
 
   const handleCancelUpload = useCallback((tempId) => {
     cancelledUploadsRef.current.add(tempId)
@@ -4620,7 +4896,7 @@ export default function ChatConversation() {
       delete activeUploadsRef.current[tempId]
     }
     removeOptimisticMessage(tempId)
-    toast('Upload cancelled', { icon: '🗑️' })
+    toast('Removed unsent message', { icon: '🗑️' })
   }, [removeOptimisticMessage])
 
   // ── PRE-SEND IMAGE PREVIEW & CAPTION MODAL HANDLERS ──
@@ -4763,7 +5039,7 @@ export default function ChatConversation() {
     }
     const files = Array.from(e.target.files || [])
     if (!files.length) return
-    const imageFiles = files.filter((f) => f.type.startsWith('image/'))
+    const imageFiles = files.filter((f) => getChatMediaKind(f) === 'image')
     if (imageFiles.length) {
       openImageSendPreview(imageFiles)
     }
@@ -4804,6 +5080,7 @@ export default function ChatConversation() {
           username: chatUser?.username,
           message: item.caption?.trim() || '',
           media_url: localBlobUrl,
+          _previewUrl: localBlobUrl,
           message_type: 'image',
           created_at: new Date().toISOString(),
           is_read: 0,
@@ -4811,6 +5088,7 @@ export default function ChatConversation() {
           _uploading: true,
           _uploadProgress: 0,
           _uploadFailed: false,
+          _failed: false,
           _rawFile: compressedFile,
           _caption: item.caption?.trim() || '',
           _kind: 'image',
@@ -4835,11 +5113,11 @@ export default function ChatConversation() {
 
   const getChatMediaKind = (file) => {
     if (!file) return null
-    const type = file.type || ''
+    const type = (file.type || '').toLowerCase()
     const name = (file.name || '').toLowerCase()
-    if (type.startsWith('image/')) return 'image'
-    if (type.startsWith('audio/')) return 'audio'
-    if (type.startsWith('video/')) return 'video'
+    if (type.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif|bmp|avif)$/.test(name)) return 'image'
+    if (type.startsWith('audio/') || /\.(mp3|m4a|ogg|aac|wav)$/.test(name)) return 'audio'
+    if (type.startsWith('video/') || /\.(mp4|webm|mov|m4v)$/.test(name)) return 'video'
     if (type === 'application/pdf' || name.endsWith('.pdf')) return 'document'
     return null
   }
@@ -5534,6 +5812,31 @@ export default function ChatConversation() {
     }
   }
 
+  const handleReplyToStatus = useCallback(async ({ user, status, replyText }) => {
+    if (!user?.user_id || !replyText?.trim()) return false
+    let targetConv = getConversationForFriend({ friend_id: user.user_id, username: user.username })
+    if (!targetConv) {
+      const res = await openDirectChat(user.user_id)
+      if (!res?.success || !res?.conversation) {
+        toast.error(res?.error || 'Could not open chat to reply')
+        return false
+      }
+      targetConv = res.conversation
+    }
+    const snippet = (status?.text_content || '').trim()
+    const preview = snippet
+      ? snippet.slice(0, 70) + (snippet.length > 70 ? '…' : '')
+      : (status?.status_type === 'video' ? 'Video status' : status?.status_type === 'image' ? 'Photo status' : 'Status update')
+    const msgBody = `Replied to status ("${preview}"):\n${replyText.trim()}`
+    const sent = await sendRoomMessage(targetConv.id, msgBody, null, 'text')
+    if (sent?.success === false) {
+      toast.error(sent.error || 'Could not send status reply')
+      return false
+    }
+    trackInnovationEvent('status_stories', 'status_replied')
+    return true
+  }, [getConversationForFriend, openDirectChat, sendRoomMessage, trackInnovationEvent])
+
   // 12. Handle clicking a notification in the Notifications Drawer
   const handleNotificationClick = async (n) => {
     if (!n) return
@@ -6051,11 +6354,17 @@ export default function ChatConversation() {
   // All photos in conversation for full Lightbox gallery browsing
   const allChatImages = useMemo(() => {
     return (messages || [])
-      .filter(isChatImageMessage)
+      .filter((m) => (
+        isChatImageMessage(m)
+        && Number(m.id) > 0
+        && !m._uploading
+        && !m._uploadFailed
+        && !m._failed
+      ))
       .map((m, idx) => ({
         url: resolveMediaUrl(m.media_url),
         id: m.id,
-        caption: (m.message && !['Sent an image attachment', 'Sent an audio attachment', 'Sent a video attachment', 'Sent a document attachment'].includes(m.message)) ? m.message : '',
+        caption: getMeaningfulMessageText(m),
         sender_name: m.sender_name,
         created_at: m.created_at,
         index: idx,
@@ -6066,7 +6375,7 @@ export default function ChatConversation() {
   const allChatMedia = useMemo(() => {
     return (messages || [])
       .filter((m) => {
-        if (!m || !m.media_url || m.deleted || m.message_type === 'deleted' || m._locked) return false
+        if (!m || !m.media_url || Number(m.id) <= 0 || m._uploading || m._uploadFailed || m._failed || m.deleted || m.message_type === 'deleted' || m._locked) return false
         const kind = getChatAttachmentKind(m)
         return kind !== 'document' && kind !== 'deleted'
       })
@@ -6076,7 +6385,7 @@ export default function ChatConversation() {
           url: resolveMediaUrl(m.media_url),
           id: m.id,
           type: kind === 'video' ? 'video' : kind === 'audio' ? 'audio' : 'image',
-          caption: (m.message && !['Sent an image attachment', 'Sent an audio attachment', 'Sent a video attachment', 'Sent a document attachment'].includes(m.message)) ? m.message : '',
+          caption: getMeaningfulMessageText(m),
           sender_name: m.sender_name,
           created_at: m.created_at,
           index: idx,
@@ -6088,7 +6397,7 @@ export default function ChatConversation() {
   const allChatDocs = useMemo(() => {
     return (messages || [])
       .filter((m) => {
-        if (!m || !m.media_url || m.deleted || m.message_type === 'deleted' || m._locked) return false
+        if (!m || !m.media_url || Number(m.id) <= 0 || m._uploading || m._uploadFailed || m._failed || m.deleted || m.message_type === 'deleted' || m._locked) return false
         return getChatAttachmentKind(m) === 'document'
       })
       .map((m) => {
@@ -6141,7 +6450,7 @@ export default function ChatConversation() {
     return (messages || [])
       .filter((m) => {
         if (!m || m.deleted || m.message_type === 'deleted' || m._locked) return false
-        const text = (m.message || '').toLowerCase()
+        const text = getMeaningfulMessageText(m).toLowerCase()
         return text.includes(q)
       })
       .map((m) => m.id)
@@ -6924,6 +7233,36 @@ export default function ChatConversation() {
                   </span>
                 )}
               </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  triggerHaptic('light')
+                  setConversationTabFilter('friends')
+                }}
+                aria-pressed={conversationTabFilter === 'friends'}
+                className={`flex min-h-[32px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3 py-1 text-xs sm:text-[11px] font-semibold transition-colors ${
+                  conversationTabFilter === 'friends'
+                    ? isLight
+                      ? 'bg-[#101828] text-white shadow-sm'
+                      : 'bg-white/[0.12] text-white shadow-sm'
+                    : isLight
+                      ? 'bg-slate-100/80 text-slate-600 hover:bg-slate-200/70'
+                      : 'bg-white/[0.04] text-zinc-400 hover:bg-white/[0.08]'
+                }`}
+              >
+                <Users className="w-3 h-3 shrink-0" />
+                <span>Friends</span>
+                {friends.length > 0 && (
+                  <span className={`rounded-full px-1.5 py-0.2 text-[10px] font-semibold tabular-nums ${
+                    conversationTabFilter === 'friends'
+                      ? isLight ? 'bg-white/20 text-white' : 'bg-white/15 text-white'
+                      : isLight ? 'bg-slate-200 text-slate-600' : 'bg-white/[0.08] text-zinc-400'
+                  }`}>
+                    {friends.length}
+                  </span>
+                )}
+              </button>
             </div>
           </div>
 
@@ -6988,353 +7327,206 @@ export default function ChatConversation() {
             </div>
           )}
 
-          {/* Friends stay visible even after a chat is closed, so a connection
-              never has to be re-searched and re-added. */}
-          {friends && friends.length > 0 && (
-            <div className={`p-3 border-b ${isLight ? 'border-slate-200 bg-white' : 'border-white/[0.07] bg-[#0f1114]'}`}>
+          {/* WhatsApp / Instagram Style 24h Status (Stories) Strip */}
+          {featureFlags?.status_stories !== false && (
+            <div className={`px-3 py-2.5 border-b ${isLight ? 'border-slate-200 bg-white' : 'border-white/[0.07] bg-[#0f1114]'}`}>
               <div className="flex items-center justify-between mb-2">
                 <div className="flex items-center gap-1.5">
-                  <span className={`text-[10px] font-black uppercase tracking-wider ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                    Friends ({friends.length})
+                  <span className={`text-[10.5px] font-black uppercase tracking-wider ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                    Status
                   </span>
-                  {friendsSortMode !== 'online' && (
-                    <span className="text-[9px] font-mono font-bold px-1.5 py-0.2 rounded-full bg-amber-500/15 text-amber-500">
-                      {friendsSortMode === 'alphabetical' ? 'A-Z' : 'Recent'}
-                    </span>
-                  )}
+                  {(() => {
+                    const unseenUpdates = (friendStatuses || []).reduce((acc, fb) => acc + (fb.unseen_count || 0), 0)
+                    return unseenUpdates > 0 ? (
+                      <span className="px-1.5 py-0.2 rounded-full bg-amber-500/15 text-amber-500 text-[9.5px] font-bold tabular-nums">
+                        {unseenUpdates} new
+                      </span>
+                    ) : null
+                  })()}
                 </div>
 
-                <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    triggerHaptic('light')
+                    setShowStatusComposer(true)
+                  }}
+                  className={`text-[10.5px] font-bold px-2.5 py-1 rounded-full border transition-all active:scale-95 cursor-pointer flex items-center gap-1 ${
+                    isLight
+                      ? 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-200'
+                      : 'bg-amber-500/10 hover:bg-amber-500/20 text-[#facc15] border-amber-500/30'
+                  }`}
+                >
+                  <Plus className="w-3 h-3 stroke-[2.4]" />
+                  <span>Add Status</span>
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2 overflow-x-auto pb-0.5 scrollbar-none overscroll-x-contain touch-scroll">
+                {/* My Status Ring */}
+                <div className="relative shrink-0">
                   <button
                     type="button"
                     onClick={() => {
                       triggerHaptic('light')
-                      setShowAddFriendModal(true)
-                      setFriendModalTab('search')
+                      if (myStatuses && myStatuses.length > 0) {
+                        setStatusViewerState({ bundleIndex: 0, statusIndex: 0 })
+                      } else {
+                        setShowStatusComposer(true)
+                      }
                     }}
-                    className={`text-[10px] font-black px-2 py-0.5 rounded-lg border transition-all active:scale-95 cursor-pointer flex items-center gap-1 ${
-                      isLight 
-                        ? 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-200' 
-                        : 'bg-yellow-500/10 hover:bg-yellow-500/20 text-[#facc15] border-yellow-500/30'
+                    title={myStatuses?.length > 0 ? `View my status (${myStatuses.length})` : 'Add a 24h status update'}
+                    className={`w-[68px] py-1 px-1 rounded-2xl flex flex-col items-center gap-1.5 active:scale-95 transition-all cursor-pointer select-none ${
+                      isLight ? 'hover:bg-slate-100/80' : 'hover:bg-white/[0.04]'
                     }`}
                   >
-                    <Plus className="w-3 h-3" />
-                    <span>Add</span>
-                  </button>
-
-                  {/* 3-Dot Kebab Menu Button (Desktop & Touch) */}
-                  <div className="relative" ref={friendsMenuRef}>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        triggerHaptic('light')
-                        setShowFriendsMenu((prev) => !prev)
-                      }}
-                      className={`p-1 rounded-lg border transition-all active:scale-90 cursor-pointer ${
-                        showFriendsMenu
-                          ? isLight ? 'bg-amber-100 border-amber-300 text-amber-900 shadow-xs' : 'bg-yellow-500/20 border-yellow-500/40 text-[#facc15] shadow-xs'
-                          : isLight ? 'hover:bg-slate-100 text-slate-600 border-transparent hover:border-slate-200' : 'hover:bg-[#1f1f24] text-zinc-400 border-transparent hover:border-[#2f2f38]'
-                      }`}
-                      title="Friends Options & Settings"
-                      aria-label="Friends options and settings"
-                    >
-                      <MoreVertical className="w-3.5 h-3.5" />
-                    </button>
-
-                    {/* Dropdown Menu */}
-                    {friendsMenuPresence.mounted && (
-                      <div 
-                        onClick={(e) => e.stopPropagation()}
-                        className={`absolute right-0 top-full mt-1.5 w-60 rounded-2xl border shadow-2xl p-1.5 z-40 origin-top-right ${popoverMotionClass(friendsMenuPresence.isClosing)} ${
-                          isLight 
-                            ? 'bg-white/95 backdrop-blur-md border-slate-200 text-slate-900 shadow-slate-300/60' 
-                            : 'bg-[#151518]/95 backdrop-blur-md border-[#2b2b32] text-white shadow-black/90'
+                    <div className="relative shrink-0">
+                      <div
+                        className={`rounded-full transition-all ${
+                          myStatuses && myStatuses.length > 0
+                            ? 'p-[2.5px] bg-gradient-to-tr from-amber-400 via-yellow-500 to-rose-500 shadow-xs'
+                            : isLight
+                              ? 'p-[1.5px] border border-dashed border-slate-300'
+                              : 'p-[1.5px] border border-dashed border-zinc-600'
                         }`}
                       >
-                        <div className="px-2.5 py-1.5 border-b border-amber-500/15 mb-1 flex items-center justify-between">
-                          <span className="text-[10px] font-black uppercase tracking-wider text-amber-500 flex items-center gap-1.5">
-                            <Users className="w-3 h-3" />
-                            Friends &amp; Chat Tools
-                          </span>
-                          <span className="text-[9.5px] font-mono opacity-50">{friends.length} friends</span>
-                        </div>
-
-                        {/* Add Friend */}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            triggerHaptic('light')
-                            setShowFriendsMenu(false)
-                            setShowAddFriendModal(true)
-                            setFriendModalTab('search')
-                          }}
-                          className={`w-full px-2.5 py-1.5 text-left rounded-xl text-xs font-bold flex items-center gap-2.5 transition-colors cursor-pointer ${
-                            isLight ? 'hover:bg-amber-50 text-slate-800' : 'hover:bg-yellow-500/10 text-zinc-200'
-                          }`}
-                        >
-                          <UserPlus className="w-3.5 h-3.5 text-amber-500" />
-                          <span>Add New Friend</span>
-                        </button>
-
-                        {/* Friend Requests */}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            triggerHaptic('light')
-                            setShowFriendsMenu(false)
-                            setShowAddFriendModal(true)
-                            setFriendModalTab('requests')
-                          }}
-                          className={`w-full px-2.5 py-1.5 text-left rounded-xl text-xs font-bold flex items-center justify-between transition-colors cursor-pointer ${
-                            isLight ? 'hover:bg-amber-50 text-slate-800' : 'hover:bg-yellow-500/10 text-zinc-200'
-                          }`}
-                        >
-                          <div className="flex items-center gap-2.5">
-                            <Users className="w-3.5 h-3.5 text-amber-500" />
-                            <span>Friend Requests</span>
-                          </div>
-                          {pendingRequestsCount > 0 && (
-                            <span className="px-1.5 py-0.2 rounded-full bg-amber-500 text-black text-[9px] font-mono font-black">
-                              {pendingRequestsCount} new
-                            </span>
+                        <div className={`w-11 h-11 rounded-full flex items-center justify-center font-semibold text-sm overflow-hidden border-2 ${
+                          isLight
+                            ? 'border-white bg-amber-50 text-amber-800'
+                            : 'border-[#0f1114] bg-[#1a1d22] text-amber-300'
+                        }`}>
+                          {(chatUser?.profile_image || chatUser?.avatar) ? (
+                            <img
+                              src={resolveMediaUrl(chatUser.profile_image || chatUser.avatar)}
+                              alt=""
+                              loading="lazy"
+                              decoding="async"
+                              className="w-full h-full object-cover pointer-events-none"
+                            />
+                          ) : (
+                            (chatUser?.name?.[0] || chatUser?.username?.[0] || 'U').toUpperCase()
                           )}
-                        </button>
-
-                        {/* Disappearing Messages Quick Action */}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            triggerHaptic('light')
-                            setShowFriendsMenu(false)
-                            setDisappearingModalContact(activeConversation)
-                            setShowDisappearingModal(true)
-                          }}
-                          className={`w-full px-2.5 py-1.5 text-left rounded-xl text-xs font-bold flex items-center justify-between transition-colors cursor-pointer ${
-                            isLight ? 'hover:bg-amber-50 text-slate-800' : 'hover:bg-yellow-500/10 text-zinc-200'
-                          }`}
-                        >
-                          <div className="flex items-center gap-2.5">
-                            <Timer className="w-3.5 h-3.5 text-amber-500" />
-                            <span>Auto-Delete Messages</span>
-                          </div>
-                          <span className="text-[9px] font-mono font-bold px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-400">
-                            {currentDisappearingMode === 'off' ? 'Off' : currentDisappearingMode}
-                          </span>
-                        </button>
-
-                        {/* Sort Friends Submenu / Toggles */}
-                        <div className="pt-1 mt-1 border-t border-amber-500/10 space-y-0.5">
-                          <span className="px-2.5 py-1 text-[9px] font-black uppercase tracking-wider opacity-50 block">
-                            Sort Friends By
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              triggerHaptic('light')
-                              setFriendsSortMode('online')
-                            }}
-                            className={`w-full px-2.5 py-1 text-left rounded-lg text-[11px] font-bold flex items-center justify-between cursor-pointer ${
-                              friendsSortMode === 'online'
-                                ? isLight ? 'bg-amber-100 text-amber-900' : 'bg-yellow-500/20 text-[#facc15]'
-                                : isLight ? 'hover:bg-slate-100 text-slate-600' : 'hover:bg-white/5 text-zinc-400'
-                            }`}
-                          >
-                            <span className="flex items-center gap-1.5">
-                              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                              Active / Online First
-                            </span>
-                            {friendsSortMode === 'online' && <Check className="w-3 h-3 text-amber-500" />}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              triggerHaptic('light')
-                              setFriendsSortMode('alphabetical')
-                            }}
-                            className={`w-full px-2.5 py-1 text-left rounded-lg text-[11px] font-bold flex items-center justify-between cursor-pointer ${
-                              friendsSortMode === 'alphabetical'
-                                ? isLight ? 'bg-amber-100 text-amber-900' : 'bg-yellow-500/20 text-[#facc15]'
-                                : isLight ? 'hover:bg-slate-100 text-slate-600' : 'hover:bg-white/5 text-zinc-400'
-                            }`}
-                          >
-                            <span>Alphabetical (A - Z)</span>
-                            {friendsSortMode === 'alphabetical' && <Check className="w-3 h-3 text-amber-500" />}
-                          </button>
-                        </div>
-
-                        {/* Our Memories & All Settings Shortcut */}
-                        <div className="pt-1 mt-1 border-t border-amber-500/10 space-y-0.5">
-                          {featureFlags?.our_memories !== false && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                triggerHaptic('light')
-                                setShowFriendsMenu(false)
-                                setShowMemoriesModal(true)
-                              }}
-                              className={`w-full px-2.5 py-1.5 text-left rounded-xl text-xs font-bold flex items-center justify-between transition-colors cursor-pointer ${
-                                isLight ? 'hover:bg-amber-50 text-slate-800' : 'hover:bg-yellow-500/10 text-zinc-200'
-                              }`}
-                            >
-                              <div className="flex items-center gap-2.5">
-                                <Bookmark className="w-3.5 h-3.5 text-rose-500" />
-                                <span>Our Memories</span>
-                              </div>
-                              {Number(memoriesStats?.total_count || 0) > 0 && (
-                                <span className="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-400">
-                                  {memoriesStats.total_count}
-                                </span>
-                              )}
-                            </button>
-                          )}
-                          {featureFlags?.ghost_mode !== false && (() => {
-                            const ghostActive = Boolean(
-                              ghostSettings?.hide_online_status
-                              || ghostSettings?.hide_last_seen
-                              || ghostSettings?.hide_read_receipts
-                              || ghostSettings?.hide_typing_indicator
-                            )
-                            return (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  triggerHaptic('light')
-                                  setShowFriendsMenu(false)
-                                  setShowGhostModal(true)
-                                }}
-                                className={`w-full px-2.5 py-1.5 text-left rounded-xl text-xs font-bold flex items-center justify-between transition-colors cursor-pointer ${
-                                  isLight ? 'hover:bg-amber-50 text-slate-800' : 'hover:bg-yellow-500/10 text-zinc-200'
-                                }`}
-                              >
-                                <div className="flex items-center gap-2.5">
-                                  <Ghost className="w-3.5 h-3.5 text-indigo-400" />
-                                  <span>Ghost Mode</span>
-                                </div>
-                                <span className={`text-[9px] font-mono font-bold px-1.5 py-0.5 rounded ${
-                                  ghostActive
-                                    ? 'bg-indigo-500/20 text-indigo-400'
-                                    : 'bg-zinc-500/15 text-zinc-400'
-                                }`}>
-                                  {ghostActive ? 'Active' : 'Off'}
-                                </span>
-                              </button>
-                            )
-                          })()}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              triggerHaptic('light')
-                              setShowFriendsMenu(false)
-                              setShowProfileDrawer(true)
-                            }}
-                            className={`w-full px-2.5 py-1.5 text-left rounded-xl text-xs font-bold flex items-center gap-2.5 transition-colors cursor-pointer ${
-                              isLight ? 'hover:bg-amber-50 text-slate-800' : 'hover:bg-yellow-500/10 text-zinc-200'
-                            }`}
-                          >
-                            <Settings className="w-3.5 h-3.5 text-amber-500" />
-                            <span>All Chat &amp; App Settings</span>
-                          </button>
                         </div>
                       </div>
-                    )}
-                  </div>
-                </div>
-              </div>
-
-              {/* Friends Horizontal Scroll List (Tap to Chat, Tap & Hold on Mobile / 3-Dot on Desktop for Settings) */}
-              <div className="flex gap-1.5 overflow-x-auto pb-0.5 scrollbar-none overscroll-x-contain touch-scroll">
-                {sortedFriends.map((fr) => {
-                  const friendDisappearing = getDisappearingMode(fr)
-                  const isOnline = !ghostSettings?.hide_online_status && Boolean(
-                    fr.is_online || 
-                    (activeConversation && (sameId(fr.friend_id, activeConversation.other_user?.id) || sameId(fr.friend_id, activeConversation.contact_id)) && isContactOnline)
-                  )
-
-                  return (
-                    <div key={fr.friend_id} className="relative group shrink-0">
-                      <button
-                        type="button"
-                        onTouchStart={() => handleFriendTouchStart(fr)}
-                        onTouchEnd={(e) => handleFriendTouchEnd(e, fr)}
-                        onTouchMove={handleFriendTouchMove}
-                        onContextMenu={(e) => {
-                          e.preventDefault()
-                          e.stopPropagation()
-                          triggerHaptic('medium')
-                          setFriendQuickActionsTarget(fr)
-                        }}
-                        onClick={(e) => {
-                          if (isLongPressTriggeredRef.current) {
-                            e.preventDefault()
-                            e.stopPropagation()
-                            return
-                          }
-                          handleDirectChatStart({ id: fr.friend_id, username: fr.username, name: fr.name })
-                        }}
-                        title={`Chat with @${fr.username || fr.name}\n• Mobile: Tap & hold for friend settings\n• Desktop: Click 3-dot or right-click`}
-                        className={`w-[68px] py-1.5 px-1 rounded-2xl flex flex-col items-center gap-1.5 active:scale-95 tap-bounce transition-all cursor-pointer select-none ${
-                          isLight
-                            ? 'hover:bg-slate-100/80'
-                            : 'hover:bg-white/[0.04]'
-                        }`}
-                      >
-                        <div className="relative shrink-0">
-                          <span className={`w-11 h-11 rounded-full flex items-center justify-center font-semibold text-sm overflow-hidden border ${
-                            isOnline
-                              ? isLight ? 'border-emerald-400/70 bg-amber-50 text-amber-800' : 'border-emerald-500/50 bg-[#1a1d22] text-[#facc15]'
-                              : isLight ? 'border-slate-200 bg-slate-100 text-slate-700' : 'border-white/10 bg-[#1a1d22] text-zinc-200'
-                          }`}>
-                            {fr.profile_image ? (
-                              <img src={resolveMediaUrl(fr.profile_image)} alt="" loading="lazy" decoding="async" className="w-full h-full object-cover pointer-events-none" />
-                            ) : (
-                              (fr.name?.[0] || fr.username?.[0] || 'U').toUpperCase()
-                            )}
-                          </span>
-                          {isOnline ? (
-                            <span className="absolute bottom-0 right-0 flex h-3 w-3 items-center justify-center pointer-events-none" title="Online">
-                              <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-emerald-500 border-2 border-white dark:border-[#0f1114]" />
-                            </span>
-                          ) : null}
-                          {friendDisappearing !== 'off' && (
-                            <span 
-                              className="absolute -top-0.5 -right-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-amber-400 text-[#171204] pointer-events-none shadow-xs border border-white dark:border-[#0f1114]" 
-                              title={`Auto-delete: ${friendDisappearing}`}
-                            >
-                              <Timer className="w-2.5 h-2.5 stroke-[2.2]" />
-                            </span>
-                          )}
-                          {friendMoodByUserId.get(String(fr.friend_id)) && (
-                            <span
-                              className="absolute -top-0.5 -left-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-white dark:bg-[#111216] text-[10px] pointer-events-none shadow-xs border border-amber-400/50"
-                              title={`Mood: ${friendMoodByUserId.get(String(fr.friend_id)).label}`}
-                            >
-                              {friendMoodByUserId.get(String(fr.friend_id)).emoji}
-                            </span>
-                          )}
-                        </div>
-                        <span className={`text-[11px] font-medium truncate w-full text-center leading-tight ${isLight ? 'text-slate-700' : 'text-zinc-200'}`}>
-                          {getContactDisplayName(fr) || fr.name || (fr.username ? `@${fr.username}` : 'Friend')}
-                        </span>
-                      </button>
-
-                      {/* Desktop Only 3-Dot Options Button */}
-                      <button
-                        type="button"
+                      <span
+                        role="button"
+                        tabIndex={0}
+                        aria-label="Create new status"
                         onClick={(e) => {
                           e.stopPropagation()
                           triggerHaptic('light')
-                          setFriendQuickActionsTarget(fr)
+                          setShowStatusComposer(true)
                         }}
-                        className={`hidden md:flex absolute top-1 right-1 p-0.5 rounded-md border opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer shadow-xs ${
-                          isLight 
-                            ? 'bg-white/95 hover:bg-white text-slate-700 border-slate-300' 
-                            : 'bg-[#18181b]/95 hover:bg-[#25252c] text-zinc-300 border-[#2f2f38]'
-                        }`}
-                        title={`Settings for ${fr.name || fr.username}`}
-                        aria-label={`Settings for ${fr.name || fr.username}`}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault()
+                            e.stopPropagation()
+                            setShowStatusComposer(true)
+                          }
+                        }}
+                        className="absolute -bottom-0.5 -right-0.5 flex h-5 w-5 items-center justify-center rounded-full bg-amber-400 text-[#171204] border-2 border-white dark:border-[#0f1114] shadow-xs hover:scale-110 transition-transform"
+                        title="Post a new status"
                       >
-                        <MoreVertical className="w-2.5 h-2.5" />
+                        <Plus className="w-3 h-3 stroke-[2.8]" />
+                      </span>
+                    </div>
+                    <span className={`text-[11px] font-semibold truncate w-full text-center leading-tight ${isLight ? 'text-slate-700' : 'text-zinc-200'}`}>
+                      {myStatuses?.length > 0 ? `My Status (${myStatuses.length})` : 'My Status'}
+                    </span>
+                  </button>
+                </div>
+
+                {/* Empty Callout Beside My Status When No Friends Posted Yet */}
+                {(!myStatuses || myStatuses.length === 0) && (!friendStatuses || friendStatuses.length === 0) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      triggerHaptic('light')
+                      setShowStatusComposer(true)
+                    }}
+                    className={`flex-1 min-w-[175px] rounded-2xl border border-dashed px-3 py-2 text-left transition-colors cursor-pointer ${
+                      isLight
+                        ? 'border-slate-200 bg-slate-50/70 hover:bg-slate-100 text-slate-600'
+                        : 'border-white/10 bg-white/[0.02] hover:bg-white/[0.05] text-zinc-400'
+                    }`}
+                  >
+                    <p className={`text-[11.5px] font-bold ${isLight ? 'text-slate-800' : 'text-zinc-200'}`}>
+                      Share a 24h Status
+                    </p>
+                    <p className="text-[10.5px] opacity-75 truncate">
+                      Post text, photo or video for friends
+                    </p>
+                  </button>
+                )}
+
+                {/* Friends' Active Status Rings */}
+                {(friendStatuses || []).map((fb) => {
+                  const hasUnseen = (fb.unseen_count || 0) > 0
+                  const displayName =
+                    getContactDisplayName({ friend_id: fb.user_id, name: fb.name, username: fb.username }) ||
+                    fb.name ||
+                    (fb.username ? `@${fb.username}` : 'Friend')
+
+                  return (
+                    <div key={fb.user_id} className="relative shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          triggerHaptic('light')
+                          const bIdx = statusBundles.findIndex((b) => !b.isMe && sameId(b.user_id, fb.user_id))
+                          if (bIdx < 0) return
+                          const firstUnseen = (fb.statuses || []).findIndex((st) => !st.viewed_by_me)
+                          setStatusViewerState({
+                            bundleIndex: bIdx,
+                            statusIndex: firstUnseen >= 0 ? firstUnseen : 0,
+                          })
+                        }}
+                        title={`View ${displayName}'s status (${fb.total_count})`}
+                        className={`w-[68px] py-1 px-1 rounded-2xl flex flex-col items-center gap-1.5 active:scale-95 tap-bounce transition-all cursor-pointer select-none ${
+                          isLight ? 'hover:bg-slate-100/80' : 'hover:bg-white/[0.04]'
+                        }`}
+                      >
+                        <div className="relative shrink-0">
+                          <div
+                            className={`rounded-full transition-all ${
+                              hasUnseen
+                                ? 'p-[2.5px] bg-gradient-to-tr from-amber-400 via-yellow-500 to-rose-500 shadow-xs'
+                                : isLight
+                                  ? 'p-[2px] bg-slate-300'
+                                  : 'p-[2px] bg-white/20'
+                            }`}
+                          >
+                            <div className={`w-11 h-11 rounded-full flex items-center justify-center font-semibold text-sm overflow-hidden border-2 ${
+                              isLight
+                                ? 'border-white bg-slate-100 text-slate-700'
+                                : 'border-[#0f1114] bg-[#1a1d22] text-zinc-200'
+                            }`}>
+                              {fb.avatar ? (
+                                <img
+                                  src={resolveMediaUrl(fb.avatar)}
+                                  alt=""
+                                  loading="lazy"
+                                  decoding="async"
+                                  className="w-full h-full object-cover pointer-events-none"
+                                />
+                              ) : (
+                                (displayName[0] || 'U').toUpperCase()
+                              )}
+                            </div>
+                          </div>
+                          {fb.unseen_count > 1 && (
+                            <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-amber-400 text-[#171204] text-[9px] font-black flex items-center justify-center border-2 border-white dark:border-[#0f1114]">
+                              {fb.unseen_count}
+                            </span>
+                          )}
+                        </div>
+                        <span className={`text-[11px] truncate w-full text-center leading-tight ${
+                          hasUnseen
+                            ? isLight ? 'font-bold text-slate-900' : 'font-bold text-white'
+                            : isLight ? 'font-medium text-slate-500' : 'font-medium text-zinc-400'
+                        }`}>
+                          {displayName}
+                        </span>
                       </button>
                     </div>
                   )
@@ -7406,7 +7598,425 @@ export default function ChatConversation() {
                 </div>
               </div>
             )}
-            {((!conversationsLoaded || conversationsLoading) && conversations.length === 0) ? (
+            {conversationTabFilter === 'friends' ? (
+              <div>
+                {/* Vertical Friends Header Toolbar with Add & 3-Dot Sort/Tools Menu */}
+                <div className={`sticky top-0 z-10 px-3.5 py-2.5 border-b flex items-center justify-between ${
+                  isLight ? 'bg-white/95 border-slate-200 backdrop-blur-md' : 'bg-[#0f1114]/95 border-white/[0.07] backdrop-blur-md'
+                }`}>
+                  <div className="flex items-center gap-1.5">
+                    <span className={`text-[11px] font-black uppercase tracking-wider ${isLight ? 'text-slate-600' : 'text-zinc-300'}`}>
+                      Friends ({filteredSortedFriends.length})
+                    </span>
+                    {friendsSortMode !== 'online' && (
+                      <span className="text-[9.5px] font-mono font-bold px-1.5 py-0.2 rounded-full bg-amber-500/15 text-amber-500">
+                        A-Z
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        triggerHaptic('light')
+                        setShowAddFriendModal(true)
+                        setFriendModalTab('search')
+                      }}
+                      className={`text-[10.5px] font-bold px-2.5 py-1 rounded-full border transition-all active:scale-95 cursor-pointer flex items-center gap-1 ${
+                        isLight
+                          ? 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-200'
+                          : 'bg-amber-500/10 hover:bg-amber-500/20 text-[#facc15] border-amber-500/30'
+                      }`}
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>Add</span>
+                    </button>
+
+                    <div className="relative" ref={friendsMenuRef}>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          triggerHaptic('light')
+                          setShowFriendsMenu((prev) => !prev)
+                        }}
+                        className={`ui-icon-btn h-7 w-7 ${
+                          showFriendsMenu
+                            ? isLight ? 'bg-amber-100 text-amber-900' : 'bg-yellow-500/20 text-[#facc15]'
+                            : ''
+                        }`}
+                        title="Friends Options & Settings"
+                        aria-label="Friends options and settings"
+                      >
+                        <MoreVertical className="w-3.5 h-3.5" />
+                      </button>
+
+                      {friendsMenuPresence.mounted && (
+                        <div
+                          onClick={(e) => e.stopPropagation()}
+                          className={`absolute right-0 top-full mt-1.5 w-60 rounded-2xl border shadow-2xl p-1.5 z-40 origin-top-right ${popoverMotionClass(friendsMenuPresence.isClosing)} ${
+                            isLight
+                              ? 'bg-white/95 backdrop-blur-md border-slate-200 text-slate-900 shadow-slate-300/60'
+                              : 'bg-[#151518]/95 backdrop-blur-md border-[#2b2b32] text-white shadow-black/90'
+                          }`}
+                        >
+                          <div className="px-2.5 py-1.5 border-b border-amber-500/15 mb-1 flex items-center justify-between">
+                            <span className="text-[10px] font-black uppercase tracking-wider text-amber-500 flex items-center gap-1.5">
+                              <Users className="w-3 h-3" />
+                              Friends &amp; Chat Tools
+                            </span>
+                            <span className="text-[9.5px] font-mono opacity-50">{friends.length} friends</span>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              triggerHaptic('light')
+                              setShowFriendsMenu(false)
+                              setShowAddFriendModal(true)
+                              setFriendModalTab('search')
+                            }}
+                            className={`w-full px-2.5 py-1.5 text-left rounded-xl text-xs font-bold flex items-center gap-2.5 transition-colors cursor-pointer ${
+                              isLight ? 'hover:bg-amber-50 text-slate-800' : 'hover:bg-yellow-500/10 text-zinc-200'
+                            }`}
+                          >
+                            <UserPlus className="w-3.5 h-3.5 text-amber-500" />
+                            <span>Add New Friend</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              triggerHaptic('light')
+                              setShowFriendsMenu(false)
+                              setShowAddFriendModal(true)
+                              setFriendModalTab('requests')
+                            }}
+                            className={`w-full px-2.5 py-1.5 text-left rounded-xl text-xs font-bold flex items-center justify-between transition-colors cursor-pointer ${
+                              isLight ? 'hover:bg-amber-50 text-slate-800' : 'hover:bg-yellow-500/10 text-zinc-200'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2.5">
+                              <Users className="w-3.5 h-3.5 text-amber-500" />
+                              <span>Friend Requests</span>
+                            </div>
+                            {pendingRequestsCount > 0 && (
+                              <span className="px-1.5 py-0.2 rounded-full bg-amber-500 text-black text-[9px] font-mono font-black">
+                                {pendingRequestsCount} new
+                              </span>
+                            )}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              triggerHaptic('light')
+                              setShowFriendsMenu(false)
+                              setDisappearingModalContact(activeConversation)
+                              setShowDisappearingModal(true)
+                            }}
+                            className={`w-full px-2.5 py-1.5 text-left rounded-xl text-xs font-bold flex items-center justify-between transition-colors cursor-pointer ${
+                              isLight ? 'hover:bg-amber-50 text-slate-800' : 'hover:bg-yellow-500/10 text-zinc-200'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2.5">
+                              <Timer className="w-3.5 h-3.5 text-amber-500" />
+                              <span>Auto-Delete Messages</span>
+                            </div>
+                            <span className="text-[9px] font-mono font-bold px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-400">
+                              {currentDisappearingMode === 'off' ? 'Off' : currentDisappearingMode}
+                            </span>
+                          </button>
+
+                          <div className="pt-1 mt-1 border-t border-amber-500/10 space-y-0.5">
+                            <span className="px-2.5 py-1 text-[9px] font-black uppercase tracking-wider opacity-50 block">
+                              Sort Friends By
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                triggerHaptic('light')
+                                setFriendsSortMode('online')
+                              }}
+                              className={`w-full px-2.5 py-1 text-left rounded-lg text-[11px] font-bold flex items-center justify-between cursor-pointer ${
+                                friendsSortMode === 'online'
+                                  ? isLight ? 'bg-amber-100 text-amber-900' : 'bg-yellow-500/20 text-[#facc15]'
+                                  : isLight ? 'hover:bg-slate-100 text-slate-600' : 'hover:bg-white/5 text-zinc-400'
+                              }`}
+                            >
+                              <span className="flex items-center gap-1.5">
+                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                                Active / Online First
+                              </span>
+                              {friendsSortMode === 'online' && <Check className="w-3 h-3 text-amber-500" />}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                triggerHaptic('light')
+                                setFriendsSortMode('alphabetical')
+                              }}
+                              className={`w-full px-2.5 py-1 text-left rounded-lg text-[11px] font-bold flex items-center justify-between cursor-pointer ${
+                                friendsSortMode === 'alphabetical'
+                                  ? isLight ? 'bg-amber-100 text-amber-900' : 'bg-yellow-500/20 text-[#facc15]'
+                                  : isLight ? 'hover:bg-slate-100 text-slate-600' : 'hover:bg-white/5 text-zinc-400'
+                              }`}
+                            >
+                              <span>Alphabetical (A - Z)</span>
+                              {friendsSortMode === 'alphabetical' && <Check className="w-3 h-3 text-amber-500" />}
+                            </button>
+                          </div>
+
+                          <div className="pt-1 mt-1 border-t border-amber-500/10 space-y-0.5">
+                            {featureFlags?.our_memories !== false && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  triggerHaptic('light')
+                                  setShowFriendsMenu(false)
+                                  setShowMemoriesModal(true)
+                                }}
+                                className={`w-full px-2.5 py-1.5 text-left rounded-xl text-xs font-bold flex items-center justify-between transition-colors cursor-pointer ${
+                                  isLight ? 'hover:bg-amber-50 text-slate-800' : 'hover:bg-yellow-500/10 text-zinc-200'
+                                }`}
+                              >
+                                <div className="flex items-center gap-2.5">
+                                  <Bookmark className="w-3.5 h-3.5 text-rose-500" />
+                                  <span>Our Memories</span>
+                                </div>
+                                {Number(memoriesStats?.total_count || 0) > 0 && (
+                                  <span className="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-400">
+                                    {memoriesStats.total_count}
+                                  </span>
+                                )}
+                              </button>
+                            )}
+                            {featureFlags?.ghost_mode !== false && (() => {
+                              const ghostActive = Boolean(
+                                ghostSettings?.hide_online_status
+                                || ghostSettings?.hide_last_seen
+                                || ghostSettings?.hide_read_receipts
+                                || ghostSettings?.hide_typing_indicator
+                              )
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    triggerHaptic('light')
+                                    setShowFriendsMenu(false)
+                                    setShowGhostModal(true)
+                                  }}
+                                  className={`w-full px-2.5 py-1.5 text-left rounded-xl text-xs font-bold flex items-center justify-between transition-colors cursor-pointer ${
+                                    isLight ? 'hover:bg-amber-50 text-slate-800' : 'hover:bg-yellow-500/10 text-zinc-200'
+                                  }`}
+                                >
+                                  <div className="flex items-center gap-2.5">
+                                    <Ghost className="w-3.5 h-3.5 text-indigo-400" />
+                                    <span>Ghost Mode</span>
+                                  </div>
+                                  <span className={`text-[9px] font-mono font-bold px-1.5 py-0.5 rounded ${
+                                    ghostActive
+                                      ? 'bg-indigo-500/20 text-indigo-400'
+                                      : 'bg-zinc-500/15 text-zinc-400'
+                                  }`}>
+                                    {ghostActive ? 'Active' : 'Off'}
+                                  </span>
+                                </button>
+                              )
+                            })()}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                triggerHaptic('light')
+                                setShowFriendsMenu(false)
+                                setShowProfileDrawer(true)
+                              }}
+                              className={`w-full px-2.5 py-1.5 text-left rounded-xl text-xs font-bold flex items-center gap-2.5 transition-colors cursor-pointer ${
+                                isLight ? 'hover:bg-amber-50 text-slate-800' : 'hover:bg-yellow-500/10 text-zinc-200'
+                              }`}
+                            >
+                              <Settings className="w-3.5 h-3.5 text-amber-500" />
+                              <span>All Chat &amp; App Settings</span>
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Vertical Friend List (Tap to chat, Tap & Hold or 3-Dot for Quick Actions) */}
+                {filteredSortedFriends.length === 0 ? (
+                  <div className="p-8 text-center space-y-3">
+                    <div className={`w-12 h-12 mx-auto rounded-2xl flex items-center justify-center ${
+                      isLight ? 'bg-slate-100 text-slate-400' : 'bg-[#18181b] text-zinc-400'
+                    }`}>
+                      <Users className="w-6 h-6" />
+                    </div>
+                    <div className="space-y-1">
+                      <h4 className={`text-sm font-bold ${isLight ? 'text-slate-900' : 'text-white'}`}>
+                        {conversationFilter.trim() ? `No friends matching "${conversationFilter.trim()}"` : 'No friends yet'}
+                      </h4>
+                      <p className={`text-xs ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
+                        {conversationFilter.trim()
+                          ? 'Search across all JDLX Chat users to send a friend request.'
+                          : 'Add friends by username, phone, or contacts to chat and view statuses.'}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (conversationFilter.trim()) setGlobalSearchQuery(conversationFilter.trim())
+                        setShowAddFriendModal(true)
+                        setFriendModalTab('search')
+                      }}
+                      className={`mt-2 px-4 py-2 rounded-xl text-xs font-black inline-flex items-center gap-1.5 cursor-pointer transition-transform active:scale-95 ${
+                        isLight
+                          ? 'bg-amber-500 text-white hover:bg-amber-600'
+                          : 'bg-[#facc15] text-[#09090b] hover:bg-[#eab308]'
+                      }`}
+                    >
+                      <UserPlus className="w-3.5 h-3.5" />
+                      <span>{conversationFilter.trim() ? `Find "${conversationFilter.trim()}"` : 'Find Friends'}</span>
+                    </button>
+                  </div>
+                ) : (
+                  <div>
+                    {filteredSortedFriends.map((fr) => {
+                      const friendDisappearing = getDisappearingMode(fr)
+                      const isOnline = !ghostSettings?.hide_online_status && Boolean(
+                        fr.is_online ||
+                        (activeConversation && (sameId(fr.friend_id, activeConversation.other_user?.id) || sameId(fr.friend_id, activeConversation.contact_id)) && isContactOnline)
+                      )
+                      const friendMood = friendMoodByUserId.get(String(fr.friend_id))
+                      const matchedConv = getConversationForFriend(fr)
+                      const isSelected = Boolean(matchedConv && sameId(activeRoomId, matchedConv.id))
+
+                      return (
+                        <div
+                          key={fr.friend_id}
+                          onTouchStart={(e) => handleFriendTouchStart(fr, e)}
+                          onTouchEnd={(e) => handleFriendTouchEnd(e, fr)}
+                          onTouchMove={handleFriendTouchMove}
+                          onContextMenu={(e) => {
+                            e.preventDefault()
+                            e.stopPropagation()
+                            triggerHaptic('medium')
+                            setFriendQuickActionsTarget(fr)
+                          }}
+                          onClick={(e) => {
+                            if (isLongPressTriggeredRef.current) {
+                              e.preventDefault()
+                              e.stopPropagation()
+                              return
+                            }
+                            handleDirectChatStart({ id: fr.friend_id, username: fr.username, name: fr.name })
+                          }}
+                          role="button"
+                          tabIndex={0}
+                          onKeyDown={(e) => {
+                            if (e.target !== e.currentTarget) return
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault()
+                              handleDirectChatStart({ id: fr.friend_id, username: fr.username, name: fr.name })
+                            }
+                          }}
+                          className={`group relative flex cursor-pointer select-none items-center gap-3 border-l-2 px-3.5 py-3 transition-colors sm:p-3.5 after:content-[''] after:absolute after:bottom-0 after:left-[72px] after:right-3.5 after:h-px ${
+                            isLight ? 'after:bg-slate-100' : 'after:bg-white/[0.04]'
+                          } ${
+                            isSelected
+                              ? isLight ? 'border-amber-500 bg-amber-50/60' : 'border-amber-400/80 bg-white/[0.045]'
+                              : isLight ? 'border-transparent bg-white hover:bg-[#f7f8fa]' : 'border-transparent bg-transparent hover:bg-white/[0.025]'
+                          }`}
+                        >
+                          <div className="relative shrink-0">
+                            <div className={`flex h-12 w-12 items-center justify-center overflow-hidden rounded-full border text-sm font-semibold ${
+                              isOnline
+                                ? isLight ? 'border-emerald-400/70 bg-amber-50 text-amber-800' : 'border-emerald-500/40 bg-[#1a1d22] text-[#facc15]'
+                                : isLight ? 'border-slate-200 bg-[#f2f4f7] text-slate-600' : 'border-white/[0.08] bg-[#1a1d22] text-zinc-300'
+                            }`}>
+                              {fr.profile_image ? (
+                                <img src={resolveMediaUrl(fr.profile_image)} alt="" loading="lazy" decoding="async" className="h-full w-full object-cover pointer-events-none" />
+                              ) : (
+                                (fr.name?.[0] || fr.username?.[0] || 'U').toUpperCase()
+                              )}
+                            </div>
+                            {isOnline && (
+                              <span className="absolute bottom-0 right-0 flex h-3 w-3 items-center justify-center pointer-events-none" title="Online">
+                                <span className="relative inline-flex h-3 w-3 rounded-full bg-emerald-500 border-2 border-white dark:border-[#0f1114]" />
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex-1 min-w-0">
+                            <div className="flex items-center justify-between gap-2">
+                              <h4 className={`flex min-w-0 items-center gap-1.5 truncate text-[14.5px] sm:text-[13.5px] font-semibold ${
+                                isLight ? 'text-slate-900' : 'text-zinc-100'
+                              }`}>
+                                <span className="truncate">
+                                  {getContactDisplayName(fr) || fr.name || (fr.username ? `@${fr.username}` : 'Friend')}
+                                </span>
+                                {getContactCustomNickname(fr) && (
+                                  <Tag className="w-2.5 h-2.5 text-amber-500 shrink-0 opacity-70" />
+                                )}
+                                {friendMood && (
+                                  <span
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-amber-500/15 text-amber-500 shrink-0"
+                                    title={friendMood.note || friendMood.label}
+                                  >
+                                    <span>{friendMood.emoji}</span>
+                                    <span className="hidden sm:inline">{friendMood.label}</span>
+                                  </span>
+                                )}
+                              </h4>
+
+                              {friendDisappearing !== 'off' && (
+                                <span
+                                  className="inline-flex items-center gap-0.5 text-[10px] font-mono font-bold text-amber-500 shrink-0"
+                                  title={`Auto-delete: ${friendDisappearing}`}
+                                >
+                                  <Timer className="w-3 h-3" />
+                                  <span>{friendDisappearing}</span>
+                                </span>
+                              )}
+                            </div>
+                            <p className={`text-[12px] sm:text-[11px] truncate flex items-center gap-1.5 ${
+                              isOnline ? 'text-emerald-500 font-semibold' : isLight ? 'text-slate-500' : 'text-zinc-400'
+                            }`}>
+                              <span>{isOnline ? 'Online' : (fr.username ? `@${fr.username}` : 'Offline')}</span>
+                              {isOnline && fr.username && (
+                                <span className={`font-mono opacity-75 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                                  • @{fr.username}
+                                </span>
+                              )}
+                            </p>
+                          </div>
+
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                triggerHaptic('light')
+                                setFriendQuickActionsTarget(fr)
+                              }}
+                              title={`Friend options for ${fr.name || fr.username}`}
+                              aria-label={`Friend options for ${fr.name || fr.username}`}
+                              className={`ui-icon-btn h-8 w-8 ${
+                                isLight ? 'text-slate-500 hover:text-slate-800' : 'text-zinc-400 hover:text-white'
+                              }`}
+                            >
+                              <MoreVertical className="w-4 h-4" />
+                            </button>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+            ) : ((!conversationsLoaded || conversationsLoading) && conversations.length === 0) ? (
               <div className="p-3 space-y-2" aria-label="Loading chats">
                 {[0, 1, 2, 3].map((i) => (
                   <div
@@ -7545,6 +8155,7 @@ export default function ChatConversation() {
                   const isSentByMe = Boolean(chatUser?.id && sameId(conv.last_message_user_id, chatUser.id) && conv.last_message)
                   const isPinned = pinnedRoomIds.some((id) => sameId(id, conv.id))
                   const isPeerTypingThisRoom = !ghostSettings?.hide_typing_indicator && Boolean(sameId(activeRoomId, conv.id) && peerTyping)
+                  const friendTarget = getFriendForConversation(conv)
 
                   return (
                     <SwipeableConversationRow
@@ -7557,6 +8168,13 @@ export default function ChatConversation() {
                       onTogglePin={togglePinConversation}
                       onClear={handleSwipeClear}
                       onSelect={handleSelectConversation}
+                      onLongPress={friendTarget ? () => setFriendQuickActionsTarget(friendTarget) : null}
+                      onContextMenu={friendTarget ? (e) => {
+                        e.preventDefault()
+                        e.stopPropagation()
+                        triggerHaptic('medium')
+                        setFriendQuickActionsTarget(friendTarget)
+                      } : undefined}
                       isLight={isLight}
                     >
                       <div
@@ -7709,6 +8327,13 @@ export default function ChatConversation() {
                                     <Ban className="w-3 h-3 shrink-0" />
                                     <span>This message was deleted</span>
                                   </span>
+                                ) : conv.last_message && ATTACHMENT_PLACEHOLDER_CAPTIONS.has(conv.last_message.trim()) ? (
+                                  <span className="inline-flex items-center gap-1 text-[13px] sm:text-xs truncate">
+                                    <Paperclip className={`w-3.5 h-3.5 shrink-0 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
+                                    <span className={conv.unread_count > 0 ? (isLight ? 'text-slate-900 font-bold' : 'text-white font-bold') : (isLight ? 'text-slate-600' : 'text-zinc-300')}>
+                                      Attachment
+                                    </span>
+                                  </span>
                                 ) : conv.last_message ? (
                                   <p className={`text-[13px] sm:text-xs truncate font-medium ${
                                     conv.unread_count > 0
@@ -7745,6 +8370,25 @@ export default function ChatConversation() {
                                 }`}>
                                   {conv.unread_count > 99 ? '99+' : conv.unread_count}
                                 </span>
+                              )}
+
+                              {/* Friend 3-Dot Quick Actions Trigger */}
+                              {friendTarget && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    triggerHaptic('light')
+                                    setFriendQuickActionsTarget(friendTarget)
+                                  }}
+                                  title={`Options for ${getContactDisplayName(conv)}`}
+                                  aria-label={`Options for ${getContactDisplayName(conv)}`}
+                                  className={`ui-icon-btn h-7 w-7 opacity-75 md:opacity-0 md:group-hover:opacity-100 focus-visible:opacity-100 transition-opacity ${
+                                    isLight ? 'text-slate-500 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
+                                  }`}
+                                >
+                                  <MoreVertical className="w-3.5 h-3.5" />
+                                </button>
                               )}
                             </div>
                           </div>
@@ -8668,17 +9312,7 @@ export default function ChatConversation() {
 
                     const hasMedia = Boolean(m.media_url)
                     const isImage = isChatImageMessage(m)
-                    const hasText = Boolean(
-                      m.message &&
-                      !m.deleted &&
-                      m.message_type !== 'deleted' &&
-                      (!hasMedia || (
-                        m.message !== 'Sent an image attachment' &&
-                        m.message !== 'Sent an audio attachment' &&
-                        m.message !== 'Sent a video attachment' &&
-                        m.message !== 'Sent a document attachment'
-                      ))
-                    )
+                    const hasText = Boolean(getMeaningfulMessageText(m))
 
                     const singleImageIdx = isImage ? allChatImages.findIndex((img) => sameId(img.id, m.id)) : -1
 
@@ -8686,7 +9320,7 @@ export default function ChatConversation() {
                       ? album.map((pm, pIdx) => ({
                           url: resolveMediaUrl(pm.media_url),
                           id: pm.id,
-                          caption: (pm.message && !['Sent an image attachment', 'Sent an audio attachment', 'Sent a video attachment', 'Sent a document attachment'].includes(pm.message)) ? pm.message : '',
+                          caption: getMeaningfulMessageText(pm),
                           sender_name: pm.sender_name,
                           created_at: pm.created_at,
                           index: pIdx,
@@ -8695,11 +9329,8 @@ export default function ChatConversation() {
 
                     const albumCaptions = isAlbum
                       ? album
-                          .map((pm) => pm.message?.trim())
-                          .filter((msg) => Boolean(
-                            msg &&
-                            !['Sent an image attachment', 'Sent an audio attachment', 'Sent a video attachment', 'Sent a document attachment'].includes(msg)
-                          ))
+                          .map((pm) => getMeaningfulMessageText(pm).trim())
+                          .filter(Boolean)
                       : []
                     const hasAlbumCaptions = albumCaptions.length > 0
 
@@ -8754,23 +9385,28 @@ export default function ChatConversation() {
                           </div>
                         )
                       }
-                      if (pm._uploadFailed) {
+                      if (pm._uploadFailed || pm._failed) {
                         return (
-                          <div className="absolute inset-0 bg-black/75 backdrop-blur-xs flex flex-col items-center justify-center gap-1 p-2 text-center z-10 select-none">
-                            <div className="w-7 h-7 rounded-full bg-red-500/20 border border-red-500/40 flex items-center justify-center text-red-400">
+                          <div
+                            title={pm._failReason || 'Failed to send'}
+                            className="absolute inset-0 bg-black/70 backdrop-blur-[2px] flex flex-col items-center justify-center gap-1.5 p-2 text-center z-10 select-none"
+                          >
+                            <div className="w-8 h-8 rounded-full bg-rose-500/25 border border-rose-400/50 flex items-center justify-center text-rose-300 shadow">
                               <AlertCircle className="w-4 h-4" />
                             </div>
-                            <p className="text-[10px] font-bold text-white drop-shadow">Failed</p>
+                            <p className="text-[10.5px] font-bold text-white drop-shadow">
+                              {pm._uploadFailed ? 'Upload failed' : 'Send failed'}
+                            </p>
                             <div className="flex items-center gap-1.5 mt-0.5">
                               <button
                                 type="button"
                                 onClick={(e) => {
                                   e.stopPropagation()
-                                  handleRetryUpload(pm)
+                                  handleRetryAnyMessage(pm)
                                 }}
-                                className="px-2 py-0.5 rounded-full bg-[#facc15] text-[#09090b] text-[10px] font-black flex items-center gap-1 shadow-md hover:bg-yellow-400 active:scale-95 transition cursor-pointer"
+                                className="px-2.5 py-1 rounded-full bg-[#facc15] text-[#09090b] text-[10.5px] font-black flex items-center gap-1 shadow-md hover:bg-yellow-400 active:scale-95 transition cursor-pointer"
                               >
-                                <RotateCw className="w-2.5 h-2.5" />
+                                <RotateCw className="w-3 h-3" />
                                 <span>Retry</span>
                               </button>
                               <button
@@ -8779,9 +9415,10 @@ export default function ChatConversation() {
                                   e.stopPropagation()
                                   handleCancelUpload(pm.id)
                                 }}
-                                className="px-2 py-0.5 rounded-full bg-white/20 text-white text-[10px] font-semibold hover:bg-white/30 active:scale-95 transition cursor-pointer"
+                                title="Remove failed attachment"
+                                className="px-2 py-1 rounded-full bg-white/20 text-white text-[10.5px] font-semibold hover:bg-rose-500/80 active:scale-95 transition cursor-pointer"
                               >
-                                ✕
+                                <Trash2 className="w-3 h-3" />
                               </button>
                             </div>
                           </div>
@@ -8909,7 +9546,7 @@ export default function ChatConversation() {
                                       {quoted
                                         ? (quoted.deleted || quoted.message_type === 'deleted'
                                           ? 'This message was deleted'
-                                          : quoted.message)
+                                          : (getMeaningfulMessageText(quoted) || getMessageMediaFallbackLabel(quoted)))
                                         : 'Original message'}
                                     </p>
                                   </div>
@@ -8926,12 +9563,12 @@ export default function ChatConversation() {
                                         {album.slice(0, 2).map((pm, pIdx) => (
                                           <div key={pm.id} className="relative aspect-square overflow-hidden group/cell bg-zinc-900/60">
                                             <img
-                                              src={resolveMediaUrl(pm.media_url)}
+                                              src={pm._previewUrl || resolveMediaUrl(pm.media_url)}
                                               alt={`Photo ${pIdx + 1}`}
                                               loading="lazy"
                                               decoding="async"
                                               onClick={() => {
-                                                if (pm._uploading || pm._uploadFailed) return
+                                                if (pm._uploading || pm._uploadFailed || pm._failed || (typeof pm.id === 'number' && pm.id < 0)) return
                                                 openLightbox(resolveMediaUrl(pm.media_url), albumImages, pIdx)
                                               }}
                                               className={`w-full h-full object-cover transition-transform duration-200 ${
@@ -8949,12 +9586,12 @@ export default function ChatConversation() {
                                       <div className="grid grid-cols-2 gap-1 rounded-xl overflow-hidden bg-black/20">
                                         <div className="col-span-2 relative aspect-[16/10] overflow-hidden group/cell bg-zinc-900/60">
                                           <img
-                                            src={resolveMediaUrl(album[0].media_url)}
+                                            src={album[0]._previewUrl || resolveMediaUrl(album[0].media_url)}
                                             alt="Photo 1"
                                             loading="lazy"
                                             decoding="async"
                                             onClick={() => {
-                                              if (album[0]._uploading || album[0]._uploadFailed) return
+                                              if (album[0]._uploading || album[0]._uploadFailed || album[0]._failed || (typeof album[0].id === 'number' && album[0].id < 0)) return
                                               openLightbox(resolveMediaUrl(album[0].media_url), albumImages, 0)
                                             }}
                                             className={`w-full h-full object-cover transition-transform duration-200 ${
@@ -8968,12 +9605,12 @@ export default function ChatConversation() {
                                           return (
                                             <div key={pm.id} className="col-span-1 relative aspect-square overflow-hidden group/cell bg-zinc-900/60">
                                               <img
-                                                src={resolveMediaUrl(pm.media_url)}
+                                                src={pm._previewUrl || resolveMediaUrl(pm.media_url)}
                                                 alt={`Photo ${pIdx + 1}`}
                                               loading="lazy"
                                               decoding="async"
                                                 onClick={() => {
-                                                  if (pm._uploading || pm._uploadFailed) return
+                                                  if (pm._uploading || pm._uploadFailed || pm._failed || (typeof pm.id === 'number' && pm.id < 0)) return
                                                   openLightbox(resolveMediaUrl(pm.media_url), albumImages, pIdx)
                                                 }}
                                                 className={`w-full h-full object-cover transition-transform duration-200 ${
@@ -8993,12 +9630,12 @@ export default function ChatConversation() {
                                         {album.slice(0, 4).map((pm, pIdx) => (
                                           <div key={pm.id} className="col-span-1 relative aspect-square overflow-hidden group/cell bg-zinc-900/60">
                                             <img
-                                              src={resolveMediaUrl(pm.media_url)}
+                                              src={pm._previewUrl || resolveMediaUrl(pm.media_url)}
                                               alt={`Photo ${pIdx + 1}`}
                                               loading="lazy"
                                               decoding="async"
                                               onClick={() => {
-                                                if (pm._uploading || pm._uploadFailed) return
+                                                if (pm._uploading || pm._uploadFailed || pm._failed || (typeof pm.id === 'number' && pm.id < 0)) return
                                                 openLightbox(resolveMediaUrl(pm.media_url), albumImages, pIdx)
                                               }}
                                               className={`w-full h-full object-cover transition-transform duration-200 ${
@@ -9017,12 +9654,12 @@ export default function ChatConversation() {
                                         {album.slice(0, 3).map((pm, pIdx) => (
                                           <div key={pm.id} className="col-span-1 relative aspect-square overflow-hidden group/cell bg-zinc-900/60">
                                             <img
-                                              src={resolveMediaUrl(pm.media_url)}
+                                              src={pm._previewUrl || resolveMediaUrl(pm.media_url)}
                                               alt={`Photo ${pIdx + 1}`}
                                               loading="lazy"
                                               decoding="async"
                                               onClick={() => {
-                                                if (pm._uploading || pm._uploadFailed) return
+                                                if (pm._uploading || pm._uploadFailed || pm._failed || (typeof pm.id === 'number' && pm.id < 0)) return
                                                 openLightbox(resolveMediaUrl(pm.media_url), albumImages, pIdx)
                                               }}
                                               className={`w-full h-full object-cover transition-transform duration-200 ${
@@ -9036,12 +9673,12 @@ export default function ChatConversation() {
                                           className="col-span-1 relative aspect-square overflow-hidden group/cell bg-zinc-900/60 cursor-pointer"
                                           onClick={() => {
                                             const pm = album[3]
-                                            if (pm._uploading || pm._uploadFailed) return
+                                            if (pm._uploading || pm._uploadFailed || pm._failed || (typeof pm.id === 'number' && pm.id < 0)) return
                                             openLightbox(resolveMediaUrl(pm.media_url), albumImages, 3)
                                           }}
                                         >
                                           <img
-                                            src={resolveMediaUrl(album[3].media_url)}
+                                            src={album[3]._previewUrl || resolveMediaUrl(album[3].media_url)}
                                             alt="Photo 4"
                                             loading="lazy"
                                             decoding="async"
@@ -9062,14 +9699,21 @@ export default function ChatConversation() {
 
                                     {/* Floating Timestamp & Read Status for Album when NO Caption is attached */}
                                     {!hasAlbumCaptions && (
-                                      <div className="absolute bottom-2 right-2 px-2 py-0.5 rounded-full bg-black/60 backdrop-blur-md text-white text-[10px] flex items-center gap-1 shadow-md z-10 pointer-events-none select-none">
+                                      <div className={`absolute bottom-2 right-2 px-2 py-0.5 rounded-full bg-black/60 backdrop-blur-md text-white text-[10px] flex items-center gap-1 shadow-md z-10 select-none ${
+                                        album.some((pm) => pm._failed || pm._uploadFailed) ? 'pointer-events-auto' : 'pointer-events-none'
+                                      }`}>
                                         <span className="tracking-tight">{formatMessageTime(lastMsg.created_at)}</span>
                                         {album.some((pm) => isMessageStarred(pm.id)) && (
                                           <span title="Starred message" className="inline-flex items-center text-amber-400 fill-amber-400">
                                             <Star className="w-2.5 h-2.5 fill-current" />
                                           </span>
                                         )}
-                                        {isUser && renderMessageStatusTicks(lastMsg, { isFloatingDark: true, isAlbum: true, albumMessages: album })}
+                                        {isUser && renderMessageStatusTicks(lastMsg, {
+                                          isFloatingDark: true,
+                                          isAlbum: true,
+                                          albumMessages: album,
+                                          onRetry: () => handleRetryAlbum(album)
+                                        })}
                                       </div>
                                     )}
                                   </div>
@@ -9144,7 +9788,12 @@ export default function ChatConversation() {
                                       >
                                         <MoreVertical className="w-3 h-3" />
                                       </button>
-                                      {isUser && renderMessageStatusTicks(lastMsg, { isFloatingDark: false, isAlbum: true, albumMessages: album })}
+                                      {isUser && renderMessageStatusTicks(lastMsg, {
+                                        isFloatingDark: false,
+                                        isAlbum: true,
+                                        albumMessages: album,
+                                        onRetry: () => handleRetryAlbum(album)
+                                      })}
                                     </div>
                                   )}
                                 </div>
@@ -9154,7 +9803,7 @@ export default function ChatConversation() {
                                   {/* Voice Note Player */}
                                   {m.media_url && getChatAttachmentKind(m) === 'audio' && (
                                     <VoiceNotePlayer
-                                      audioUrl={resolveMediaUrl(m.media_url)}
+                                      audioUrl={m._previewUrl || resolveMediaUrl(m.media_url)}
                                       isUser={isUser}
                                       isLight={isLight}
                                       seedId={m.id}
@@ -9166,48 +9815,115 @@ export default function ChatConversation() {
                                     <video
                                       controls
                                       playsInline
-                                      src={resolveMediaUrl(m.media_url)}
+                                      src={m._previewUrl || resolveMediaUrl(m.media_url)}
                                       className="max-h-60 rounded-xl mb-1.5"
                                     />
                                   )}
 
                                   {/* Document (PDF) Attachment */}
-                                  {m.media_url && getChatAttachmentKind(m) === 'document' && (
-                                    <a
-                                      href={sanitizeSafeUrl(resolveMediaUrl(m.media_url))}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      className={`mb-2 p-2.5 rounded-xl border flex items-center gap-3 transition-all ${
-                                        isUser
-                                          ? 'bg-black/15 border-black/20 text-[#09090b] hover:bg-black/20'
-                                          : isLight
-                                            ? 'bg-slate-100 border-slate-200 text-slate-800 hover:bg-slate-200/80'
-                                            : 'bg-white/10 border-white/15 text-white hover:bg-white/15'
-                                      }`}
-                                    >
-                                      <div className="w-10 h-10 rounded-xl flex items-center justify-center bg-blue-500/20 text-blue-500 shrink-0 shadow-xs">
-                                        <FileText className="w-5 h-5" />
-                                      </div>
-                                      <div className="min-w-0 flex-1">
-                                        <p className="text-xs font-bold truncate">
-                                          {getMediaFileName(m.media_url, 'Document.pdf').replace(/^chat_[a-f0-9]+_/, '')}
-                                        </p>
-                                        <span className="text-[10px] opacity-75 font-semibold">PDF Document • Tap to open</span>
-                                      </div>
-                                      <Download className="w-4 h-4 shrink-0 opacity-70" />
-                                    </a>
+                                  {m.media_url && getChatAttachmentKind(m) === 'document' && (() => {
+                                    const isUnsentMedia = Boolean(m._uploading || m._uploadFailed || m._failed || (typeof m.id === 'number' && m.id < 0))
+                                    const docUrl = isUnsentMedia ? '#' : sanitizeSafeUrl(resolveMediaUrl(m.media_url))
+                                    const docName = m._rawFile?.name || getMediaFileName(m.media_url, 'Document.pdf').replace(/^chat_[a-f0-9]+_/i, '')
+                                    return (
+                                      <a
+                                        href={docUrl}
+                                        download={docName}
+                                        onClick={(e) => {
+                                          e.preventDefault()
+                                          if (isUnsentMedia) return
+                                          triggerHaptic('light')
+                                          handleDownloadMedia(docUrl, docName, 'JDLX_Document')
+                                        }}
+                                        className={`mb-2 p-2.5 rounded-xl border flex items-center gap-3 transition-all ${
+                                          isUser
+                                            ? 'bg-black/15 border-black/20 text-[#09090b] hover:bg-black/20'
+                                            : isLight
+                                              ? 'bg-slate-100 border-slate-200 text-slate-800 hover:bg-slate-200/80'
+                                              : 'bg-white/10 border-white/15 text-white hover:bg-white/15'
+                                        }`}
+                                      >
+                                        <div className="w-10 h-10 rounded-xl flex items-center justify-center bg-blue-500/20 text-blue-500 shrink-0 shadow-xs">
+                                          <FileText className="w-5 h-5" />
+                                        </div>
+                                        <div className="min-w-0 flex-1">
+                                          <p className="text-xs font-bold truncate">
+                                            {docName}
+                                          </p>
+                                          <span className="text-[10px] opacity-75 font-semibold">
+                                            {m._uploading
+                                              ? `Uploading PDF… ${m._uploadProgress || 0}%`
+                                              : (m._uploadFailed || m._failed)
+                                                ? 'PDF send failed'
+                                                : 'PDF Document • Tap to download'}
+                                          </span>
+                                        </div>
+                                        <Download className="w-4 h-4 shrink-0 opacity-70" />
+                                      </a>
+                                    )
+                                  })()}
+
+                                  {/* Upload / Failure Controls for Audio, Video, and Document Bubbles */}
+                                  {!isImage && m.media_url && (m._uploading || m._uploadFailed || m._failed) && (
+                                    <div className="mb-1.5 flex items-center justify-between gap-2 rounded-lg bg-black/15 px-2.5 py-1.5 text-[11px] font-bold">
+                                      {m._uploading ? (
+                                        <>
+                                          <span className="opacity-85">Uploading… {m._uploadProgress || 0}%</span>
+                                          <button
+                                            type="button"
+                                            onClick={(e) => {
+                                              e.stopPropagation()
+                                              handleCancelUpload(m.id)
+                                            }}
+                                            className="px-2 py-0.5 rounded-full bg-black/20 hover:bg-rose-500 hover:text-white transition cursor-pointer"
+                                          >
+                                            Cancel
+                                          </button>
+                                        </>
+                                      ) : (
+                                        <>
+                                          <span className="text-rose-700 dark:text-rose-300 truncate">
+                                            {m._uploadFailed ? 'Upload failed' : 'Send failed'}
+                                          </span>
+                                          <div className="flex items-center gap-1.5 shrink-0">
+                                            <button
+                                              type="button"
+                                              onClick={(e) => {
+                                                e.stopPropagation()
+                                                handleRetryAnyMessage(m)
+                                              }}
+                                              className="px-2 py-0.5 rounded-full bg-[#09090b] text-[#facc15] text-[10px] font-black inline-flex items-center gap-1 hover:opacity-90 active:scale-95 transition cursor-pointer"
+                                            >
+                                              <RotateCw className="w-2.5 h-2.5" />
+                                              <span>Retry</span>
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={(e) => {
+                                                e.stopPropagation()
+                                                handleCancelUpload(m.id)
+                                              }}
+                                              title="Remove"
+                                              className="p-1 rounded-full bg-black/15 hover:bg-rose-500 hover:text-white transition cursor-pointer"
+                                            >
+                                              <Trash2 className="w-3 h-3" />
+                                            </button>
+                                          </div>
+                                        </>
+                                      )}
+                                    </div>
                                   )}
 
                                   {/* Single Image Attachment */}
                                   {isImage && (
                                     <div className="relative mb-1 overflow-hidden rounded-xl cursor-pointer group/single select-none">
                                       <img
-                                        src={resolveMediaUrl(m.media_url)}
+                                        src={m._previewUrl || resolveMediaUrl(m.media_url)}
                                         alt="Attachment"
                                         loading="lazy"
                                         decoding="async"
                                         onClick={() => {
-                                          if (m._uploading || m._uploadFailed) return
+                                          if (m._uploading || m._uploadFailed || m._failed || (typeof m.id === 'number' && m.id < 0)) return
                                           openLightbox(resolveMediaUrl(m.media_url), allChatImages, singleImageIdx >= 0 ? singleImageIdx : 0)
                                         }}
                                         className={`max-h-72 w-full rounded-xl object-cover transition-all duration-200 ${
@@ -9218,14 +9934,16 @@ export default function ChatConversation() {
 
                                       {/* Floating Timestamp & Read ticks for Single Photo without Caption */}
                                       {!hasText && (
-                                        <div className="absolute bottom-2 right-2 px-2 py-0.5 rounded-full bg-black/60 backdrop-blur-md text-white text-[10px] flex items-center gap-1 shadow-md z-10 pointer-events-none select-none">
+                                        <div className={`absolute bottom-2 right-2 px-2 py-0.5 rounded-full bg-black/60 backdrop-blur-md text-white text-[10px] flex items-center gap-1 shadow-md z-10 select-none ${
+                                          (m._failed || m._uploadFailed) ? 'pointer-events-auto' : 'pointer-events-none'
+                                        }`}>
                                           <span className="tracking-tight">{formatMessageTime(m.created_at)}</span>
                                           {isMessageStarred(m.id) && (
                                             <span title="Starred message" className="inline-flex items-center text-amber-400 fill-amber-400">
                                               <Star className="w-2.5 h-2.5 fill-current" />
                                             </span>
                                           )}
-                                          {isUser && renderMessageStatusTicks(m, { isFloatingDark: true })}
+                                          {isUser && renderMessageStatusTicks(m, { isFloatingDark: true, onRetry: handleRetryAnyMessage })}
                                         </div>
                                       )}
                                     </div>
@@ -9356,7 +10074,7 @@ export default function ChatConversation() {
                                         >
                                           <MoreVertical className="w-3 h-3" />
                                         </button>
-                                        {isUser && renderMessageStatusTicks(m, { isFloatingDark: false, onRetry: handleRetryMessage })}
+                                        {isUser && renderMessageStatusTicks(m, { isFloatingDark: false, onRetry: handleRetryAnyMessage })}
                                       </div>
                                     </div>
                                   )}
@@ -9621,7 +10339,7 @@ export default function ChatConversation() {
                         <p className="text-[11px] truncate opacity-90 font-medium">
                           {replyTo.deleted || replyTo.message_type === 'deleted'
                             ? 'This message was deleted'
-                            : (replyTo.message || (replyTo.media_url ? 'Attachment' : 'Message'))}
+                            : (getMeaningfulMessageText(replyTo) || getMessageMediaFallbackLabel(replyTo) || 'Message')}
                         </p>
                       </div>
                     </div>
@@ -12652,6 +13370,7 @@ export default function ChatConversation() {
       {/* ── FLOATING MESSAGE ACTIONS POPUP (WhatsApp Style Floating Popover) ── */}
       {actionMenuPresence.mounted && ((actionMessage, actionMessageAnchor) => {
         if (!actionMessage) return null
+        const isUnsentOptimistic = typeof actionMessage.id === 'number' && actionMessage.id < 0
         const isUser = sameId(actionMessage.user_id, chatUser?.id) || (actionMessage.sender_type === 'user' && actionMessage.username === chatUser?.username)
         const vw = typeof window !== 'undefined' ? window.innerWidth : 380
         const vh = typeof window !== 'undefined' ? window.innerHeight : 700
@@ -12700,38 +13419,40 @@ export default function ChatConversation() {
             onClick={handleCloseActionMenu}
             className={`fixed inset-0 z-50 bg-black/60 backdrop-blur-[2.5px] select-none overflow-hidden touch-none ${backdropMotionClass(actionMenuPresence.isClosing)}`}
           >
-            {/* 1. Floating Quick Emoji Pill */}
-            <div
-              onClick={(e) => e.stopPropagation()}
-              style={{
-                position: 'fixed',
-                ...(placeAbove
-                  ? { bottom: `${Math.max(footerSafeBottom + 60, vh - bubbleTop + 8)}px` }
-                  : { top: `${Math.max(headerSafeTop + 8, bubbleBottom + 8)}px` }
-                ),
-                ...emojiHorizontalStyle,
-              }}
-              className={`z-50 max-w-[calc(100vw-24px)] overflow-x-auto scrollbar-none p-1 sm:p-1.5 rounded-full border shadow-2xl backdrop-blur-2xl flex items-center gap-0.5 sm:gap-1 ${popoverMotionClass(actionMenuPresence.isClosing)} origin-center ${
-                isLight 
-                  ? 'bg-white/95 border-slate-200/90 shadow-slate-400/30 text-slate-800' 
-                  : 'bg-[#1e1e24]/95 border-[#32323a] shadow-black/90 text-white'
-              }`}
-            >
-              {['❤️', '👍', '🔥', '😂', '😮', '😢', '🙏'].map((emoji) => (
-                <button
-                  key={emoji}
-                  type="button"
-                  onClick={async () => {
-                    triggerHaptic('medium')
-                    await toggleReaction(actionMessage.id, emoji)
-                    handleCloseActionMenu()
-                  }}
-                  className="w-9 h-9 sm:w-10 sm:h-10 shrink-0 rounded-full flex items-center justify-center text-xl sm:text-2xl hover:scale-130 active:scale-95 transition-all duration-150 cursor-pointer hover:bg-amber-500/15"
-                >
-                  {emoji}
-                </button>
-              ))}
-            </div>
+            {/* 1. Floating Quick Emoji Pill (only for confirmed messages) */}
+            {!isUnsentOptimistic && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                style={{
+                  position: 'fixed',
+                  ...(placeAbove
+                    ? { bottom: `${Math.max(footerSafeBottom + 60, vh - bubbleTop + 8)}px` }
+                    : { top: `${Math.max(headerSafeTop + 8, bubbleBottom + 8)}px` }
+                  ),
+                  ...emojiHorizontalStyle,
+                }}
+                className={`z-50 max-w-[calc(100vw-24px)] overflow-x-auto scrollbar-none p-1 sm:p-1.5 rounded-full border shadow-2xl backdrop-blur-2xl flex items-center gap-0.5 sm:gap-1 ${popoverMotionClass(actionMenuPresence.isClosing)} origin-center ${
+                  isLight 
+                    ? 'bg-white/95 border-slate-200/90 shadow-slate-400/30 text-slate-800' 
+                    : 'bg-[#1e1e24]/95 border-[#32323a] shadow-black/90 text-white'
+                }`}
+              >
+                {['❤️', '👍', '🔥', '😂', '😮', '😢', '🙏'].map((emoji) => (
+                  <button
+                    key={emoji}
+                    type="button"
+                    onClick={async () => {
+                      triggerHaptic('medium')
+                      await toggleReaction(actionMessage.id, emoji)
+                      handleCloseActionMenu()
+                    }}
+                    className="w-9 h-9 sm:w-10 sm:h-10 shrink-0 rounded-full flex items-center justify-center text-xl sm:text-2xl hover:scale-130 active:scale-95 transition-all duration-150 cursor-pointer hover:bg-amber-500/15"
+                  >
+                    {emoji}
+                  </button>
+                ))}
+              </div>
+            )}
 
             {/* 2. Floating Contextual Action Menu */}
             <div
@@ -12753,32 +13474,55 @@ export default function ChatConversation() {
                   : 'bg-[#18181d]/95 border-[#2c2c34] text-white shadow-black/90'
               }`}
             >
+              {/* Retry Failed Local Message */}
+              {isUnsentOptimistic && (actionMessage._uploadFailed || actionMessage._failed) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    triggerHaptic('medium')
+                    const targetMsg = actionMessage
+                    handleCloseActionMenu()
+                    handleRetryAnyMessage(targetMsg)
+                  }}
+                  className={`w-full text-left px-3.5 py-2.5 rounded-xl text-xs font-bold flex items-center justify-between transition-colors cursor-pointer ${
+                    isLight ? 'hover:bg-amber-50 text-amber-700' : 'hover:bg-amber-500/15 text-[#facc15]'
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5">
+                    <RotateCw className="w-4 h-4 shrink-0" />
+                    <span>Retry Send</span>
+                  </div>
+                </button>
+              )}
+
               {/* Action 1: Reply */}
-              <button
-                type="button"
-                onClick={() => {
-                  triggerHaptic('light')
-                  setReplyTo(actionMessage)
-                  handleCloseActionMenu()
-                  if (textareaRef.current) textareaRef.current.focus()
-                }}
-                className={`w-full text-left px-3.5 py-2.5 rounded-xl text-xs font-bold flex items-center justify-between transition-colors cursor-pointer ${
-                  isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-[#25252e] text-zinc-100'
-                }`}
-              >
-                <div className="flex items-center gap-2.5">
-                  <Reply className="w-4 h-4 text-amber-500 shrink-0" />
-                  <span>Reply</span>
-                </div>
-              </button>
+              {!isUnsentOptimistic && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    triggerHaptic('light')
+                    setReplyTo(actionMessage)
+                    handleCloseActionMenu()
+                    if (textareaRef.current) textareaRef.current.focus()
+                  }}
+                  className={`w-full text-left px-3.5 py-2.5 rounded-xl text-xs font-bold flex items-center justify-between transition-colors cursor-pointer ${
+                    isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-[#25252e] text-zinc-100'
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5">
+                    <Reply className="w-4 h-4 text-amber-500 shrink-0" />
+                    <span>Reply</span>
+                  </div>
+                </button>
+              )}
 
               {/* Action 2: Copy Text */}
-              {actionMessage.message && !actionMessage.deleted && actionMessage.message_type !== 'deleted' && (
+              {Boolean(getMeaningfulMessageText(actionMessage)) && !actionMessage._locked && (
                 <button
                   type="button"
                   onClick={async () => {
                     triggerHaptic('light')
-                    const copied = await copyTextToClipboard(actionMessage.message)
+                    const copied = await copyTextToClipboard(getMeaningfulMessageText(actionMessage))
                     if (copied) toast.success('Text copied to clipboard')
                     else toast.error('Could not copy text')
                     handleCloseActionMenu()
@@ -12795,13 +13539,13 @@ export default function ChatConversation() {
               )}
 
               {/* Action 3: Edit Message (Own text messages only) */}
-              {sameId(actionMessage.user_id, chatUser?.id) && !actionMessage.deleted && (
+              {!isUnsentOptimistic && sameId(actionMessage.user_id, chatUser?.id) && !actionMessage.deleted && (
                 <button
                   type="button"
                   onClick={() => {
                     triggerHaptic('light')
                     setEditingId(actionMessage.id)
-                    setInputText(actionMessage.message || '')
+                    setInputText(getMeaningfulMessageText(actionMessage))
                     handleCloseActionMenu()
                     if (textareaRef.current) {
                       textareaRef.current.focus()
@@ -12820,7 +13564,7 @@ export default function ChatConversation() {
               )}
 
               {/* Action 4: Star / Unstar Message (Item 2.8) */}
-              {!actionMessage.deleted && actionMessage.message_type !== 'deleted' && (
+              {!isUnsentOptimistic && !actionMessage.deleted && actionMessage.message_type !== 'deleted' && (
                 <button
                   type="button"
                   onClick={() => {
@@ -12842,7 +13586,7 @@ export default function ChatConversation() {
               )}
 
               {/* Action 4b: Save / Unsave to Our Memories (Order 2 MVP — private per-user E2EE save) */}
-              {featureFlags?.our_memories !== false && !actionMessage.deleted && actionMessage.message_type !== 'deleted' && !actionMessage._locked && Number(actionMessage.id) > 0 && (() => {
+              {!isUnsentOptimistic && featureFlags?.our_memories !== false && !actionMessage.deleted && actionMessage.message_type !== 'deleted' && !actionMessage._locked && Number(actionMessage.id) > 0 && (() => {
                 const isSavedMem = (savedMemoryMessageIds || []).some((sid) => sameId(sid, actionMessage.id))
                 return (
                   <button
@@ -12886,30 +13630,36 @@ export default function ChatConversation() {
               {/* Divider */}
               <div className={`h-px my-1 ${isLight ? 'bg-slate-100' : 'bg-white/5'}`} />
 
-              {/* Action 4: Delete for me */}
+              {/* Action 4: Delete for me / Remove unsent message */}
               <button
                 type="button"
                 onClick={() => {
                   triggerHaptic('medium')
                   const targetId = actionMessage.id
                   handleCloseActionMenu()
+                  if (isUnsentOptimistic) {
+                    handleCancelUpload(targetId)
+                    return
+                  }
                   deleteMessage(targetId, 'me').then((ok) => {
                     if (ok) toast.success('Deleted for you')
                     else toast.error('Could not delete message')
                   })
                 }}
                 className={`w-full text-left px-3.5 py-2.5 rounded-xl text-xs font-bold flex items-center justify-between transition-colors cursor-pointer ${
-                  isLight ? 'hover:bg-slate-100 text-slate-700' : 'hover:bg-[#25252e] text-zinc-300'
+                  isUnsentOptimistic
+                    ? 'text-rose-500 hover:bg-rose-500/10'
+                    : isLight ? 'hover:bg-slate-100 text-slate-700' : 'hover:bg-[#25252e] text-zinc-300'
                 }`}
               >
                 <div className="flex items-center gap-2.5">
-                  <Trash2 className="w-4 h-4 opacity-60 shrink-0" />
-                  <span>Delete for me</span>
+                  <Trash2 className={`w-4 h-4 shrink-0 ${isUnsentOptimistic ? 'text-rose-500' : 'opacity-60'}`} />
+                  <span>{isUnsentOptimistic ? 'Delete message' : 'Delete for me'}</span>
                 </div>
               </button>
 
-              {/* Action 5: Delete for everyone (Own messages only) */}
-              {sameId(actionMessage.user_id, chatUser?.id) && !actionMessage.deleted && (
+              {/* Action 5: Delete for everyone (Confirmed own messages only) */}
+              {!isUnsentOptimistic && sameId(actionMessage.user_id, chatUser?.id) && !actionMessage.deleted && (
                 <button
                   type="button"
                   onClick={() => {
@@ -13395,11 +14145,17 @@ export default function ChatConversation() {
                     {/* Download Media */}
                     <button
                       type="button"
+                      disabled={downloadingPreview}
                       onClick={() => handleDownloadMedia(selectedPreviewImage)}
                       title="Download photo (D)"
-                      className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-white/10 hover:bg-white/20 active:scale-95 text-white/90 hover:text-[#facc15] flex items-center justify-center transition border border-white/10 backdrop-blur-md cursor-pointer"
+                      aria-label="Download photo"
+                      className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-white/10 hover:bg-white/20 active:scale-95 text-white/90 hover:text-[#facc15] flex items-center justify-center transition border border-white/10 backdrop-blur-md cursor-pointer disabled:opacity-60 disabled:cursor-wait"
                     >
-                      <Download className="w-4 h-4 sm:w-5 sm:h-5" />
+                      {downloadingPreview ? (
+                        <Loader2 className="w-4 h-4 sm:w-5 sm:h-5 animate-spin" />
+                      ) : (
+                        <Download className="w-4 h-4 sm:w-5 sm:h-5" />
+                      )}
                     </button>
                   </>
                 )}
@@ -15164,12 +15920,15 @@ export default function ChatConversation() {
                               </button>
                               <a
                                 href={sanitizeSafeUrl(doc.url)}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                download
-                                onClick={() => triggerHaptic('light')}
+                                download={doc.name}
+                                onClick={(e) => {
+                                  e.preventDefault()
+                                  triggerHaptic('light')
+                                  handleDownloadMedia(sanitizeSafeUrl(doc.url), doc.name, 'JDLX_Document')
+                                }}
                                 className="p-1.5 rounded-lg bg-blue-500/15 text-blue-500 hover:bg-blue-500/25 transition cursor-pointer"
-                                title="Download / Open Document"
+                                title="Download Document"
+                                aria-label={`Download ${doc.name}`}
                               >
                                 <Download className="w-3.5 h-3.5" />
                               </a>
@@ -16531,6 +17290,7 @@ export default function ChatConversation() {
                 activeRoomStarredMessages.map((sMsg) => {
                   const isMine = sameId(sMsg.user_id, chatUser?.id)
                   const senderName = isMine ? 'You' : (sMsg.sender_name || getContactDisplayName(activeConversation))
+                  const starredText = getMeaningfulMessageText(sMsg)
 
                   return (
                     <div
@@ -16578,15 +17338,15 @@ export default function ChatConversation() {
                               className="max-h-48 w-full object-cover rounded-xl"
                             />
                           </div>
-                          {sMsg.message && (
+                          {starredText && (
                             <p className="text-xs leading-relaxed break-words line-clamp-3 select-text">
-                              {sMsg.message}
+                              {starredText}
                             </p>
                           )}
                         </div>
                       ) : (
                         <p className="text-xs leading-relaxed break-words line-clamp-4 select-text">
-                          {sMsg.message || <span className="italic opacity-60">Empty message</span>}
+                          {starredText || <span className="italic opacity-60">Empty message</span>}
                         </p>
                       )}
 
@@ -16597,12 +17357,12 @@ export default function ChatConversation() {
                         </span>
 
                         <div className="flex items-center gap-2">
-                          {sMsg.message && (
+                          {starredText && (
                             <button
                               type="button"
                               onClick={async () => {
                                 triggerHaptic('light')
-                                const ok = await copyTextToClipboard(sMsg.message)
+                                const ok = await copyTextToClipboard(starredText)
                                 if (ok) toast.success('Text copied')
                               }}
                               className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition flex items-center gap-1 cursor-pointer ${
@@ -16983,6 +17743,20 @@ export default function ChatConversation() {
         onClose={() => setShowGhostModal(false)}
         onOpenAppOnlyNotice={(title) => setAppOnlyNoticeTitle(title || 'JDLX Chat App Feature')}
         isLight={isLight}
+      />
+      <StatusComposerModal
+        open={showStatusComposer}
+        onClose={() => setShowStatusComposer(false)}
+        isLight={isLight}
+      />
+      <StatusViewerModal
+        open={Boolean(statusViewerState && statusBundles.length > 0)}
+        bundles={statusBundles}
+        initialBundleIndex={statusViewerState?.bundleIndex || 0}
+        initialStatusIndex={statusViewerState?.statusIndex || 0}
+        onClose={() => setStatusViewerState(null)}
+        onOpenComposer={() => setShowStatusComposer(true)}
+        onReplyToStatus={handleReplyToStatus}
       />
       <AppOnlyFeatureNotice
         open={Boolean(appOnlyNoticeTitle)}

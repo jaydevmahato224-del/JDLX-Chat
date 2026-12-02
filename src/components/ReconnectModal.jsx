@@ -33,7 +33,7 @@ export default function ReconnectModal({
   })))
 
   const dialogRef = useDialogA11y(open, onClose)
-  const [enabled, setEnabled] = useState(false)
+  const [enabled, setEnabled] = useState(true)
   const [milestones, setMilestones] = useState([7])
   const [quietStart, setQuietStart] = useState('22:00')
   const [quietEnd, setQuietEnd] = useState('08:00')

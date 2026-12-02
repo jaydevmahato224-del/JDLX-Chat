@@ -1,0 +1,65 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {
+  buildDownloadFetchCandidates,
+  buildForcedDownloadUrl,
+  extensionFromMimeType,
+  inferDownloadFilename,
+  isBackendMediaPathUrl,
+  isValidDownloadedBlob,
+  sanitizeDownloadFilename,
+} from './fileDownloadHelpers.js'
+
+test('inferDownloadFilename cleans server prefixes and detects mime extensions', () => {
+  assert.equal(
+    inferDownloadFilename({
+      url: 'https://jdlx-chat-production.up.railway.app/static/uploads/chat_0123456789abcdef_Report.pdf?m=sig123',
+      fallbackPrefix: 'JDLX_Document',
+    }),
+    'Report.pdf'
+  )
+
+  assert.equal(
+    inferDownloadFilename({
+      url: 'blob:https://chat.jdlxmobile.in/1234-5678',
+      mimeType: 'image/png',
+      fallbackPrefix: 'JDLX_Photo',
+      timestampTag: '20261202140000',
+    }),
+    'JDLX_Photo_20261202140000.png'
+  )
+
+  assert.equal(
+    inferDownloadFilename({
+      customName: 'jdlx-memories-2026-12-02',
+      mimeType: 'application/json',
+    }),
+    'jdlx-memories-2026-12-02.json'
+  )
+})
+
+test('buildForcedDownloadUrl preserves signatures on backend URLs and leaves external CDN untouched', () => {
+  const signedUpload = 'https://jdlx-chat-production.up.railway.app/static/uploads/chat_abc123456789_photo.jpg?m=mysig'
+  assert.equal(isBackendMediaPathUrl(signedUpload), true)
+  const forced = buildForcedDownloadUrl(signedUpload, 'My Photo.jpg')
+  const parsed = new URL(forced)
+  assert.equal(parsed.searchParams.get('m'), 'mysig')
+  assert.equal(parsed.searchParams.get('download'), '1')
+  assert.equal(parsed.searchParams.get('filename'), 'My_Photo.jpg')
+
+  const externalSigned = 'https://bucket.r2.cloudflarestorage.com/abc.jpg?X-Amz-Signature=deadbeef'
+  assert.equal(isBackendMediaPathUrl(externalSigned), false)
+  assert.equal(buildForcedDownloadUrl(externalSigned, 'abc.jpg'), externalSigned)
+})
+
+test('sanitizeDownloadFilename, candidates, mime map, and blob validation handle edge cases', () => {
+  assert.equal(sanitizeDownloadFilename('../../etc/passwd'), 'passwd')
+  assert.equal(extensionFromMimeType('application/pdf; charset=utf-8'), 'pdf')
+  assert.deepEqual(
+    buildDownloadFetchCandidates('https://a.test/x.png', 'https://a.test/x.png'),
+    ['https://a.test/x.png']
+  )
+  assert.equal(isValidDownloadedBlob({ size: 256, type: 'text/html' }, 'text/html'), false)
+  assert.equal(isValidDownloadedBlob({ size: 256, type: 'image/png' }, 'image/png'), true)
+  assert.equal(isValidDownloadedBlob({ size: 0, type: 'image/png' }, 'image/png'), false)
+})

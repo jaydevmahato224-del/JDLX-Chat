@@ -53,6 +53,15 @@ def test_chat_service_serves_db_backed_upload(app_module, db, monkeypatch, tmp_p
         assert response.mimetype == "image/png"
         assert (tmp_path / filename).read_bytes() == payload
 
+        cors_res = client.get(
+            f"/static/uploads/{filename}?download=1&filename=SavedPhoto.png",
+            headers={"Origin": "https://chat.jdlxmobile.in"},
+        )
+        assert cors_res.status_code == 200
+        assert cors_res.headers.get("Access-Control-Allow-Origin") == "https://chat.jdlxmobile.in"
+        assert 'attachment; filename="SavedPhoto.png"' == cors_res.headers.get("Content-Disposition")
+        assert "sandbox" in (cors_res.headers.get("Content-Security-Policy") or "")
+
 
 def test_chat_web_oauth_handoff_returns_code_not_url_tokens(
     app_module, db, monkeypatch

@@ -5550,6 +5550,11 @@ def _run_orphaned_chat_uploads_sweep(upload_folder):
                      WHERE m.media_url IS NOT NULL
                        AND m.media_url LIKE '%' || uploaded_media.filename || '%'
                  )
+                 AND NOT EXISTS (
+                     SELECT 1 FROM chat_statuses s
+                     WHERE s.media_url IS NOT NULL
+                       AND s.media_url LIKE '%' || uploaded_media.filename || '%'
+                 )
                LIMIT 200"""
         )
         stale = [row['filename'] for row in cursor.fetchall()]
@@ -5621,7 +5626,8 @@ def upload_chat_media():
         return error_response("Unsupported media type", 400)
 
     room_row = None
-    if declared_kind in ('avatar', 'profile'):
+    upload_scope = (request.form.get('scope') or request.args.get('scope') or '').strip().lower()
+    if declared_kind in ('avatar', 'profile') or (upload_scope == 'status' and declared_kind in ('image', 'video')):
         room_id = None
     else:
         raw_room_id = request.form.get('room_id') or request.args.get('room_id')

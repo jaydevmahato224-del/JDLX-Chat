@@ -3,6 +3,8 @@ package in.jdlxmobile.chat;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
+import android.webkit.WebView;
+import android.widget.Toast;
 import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
@@ -13,8 +15,29 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(CallBridgePlugin.class);
         registerPlugin(AppPermissionsPlugin.class);
         registerPlugin(ContactsPlugin.class);
+        registerPlugin(FileDownloadPlugin.class);
         super.onCreate(savedInstanceState);
+        configureWebViewDownloads();
         dismissCallNotification(getIntent());
+    }
+
+    private void configureWebViewDownloads() {
+        if (getBridge() == null) return;
+        WebView webView = getBridge().getWebView();
+        if (webView == null) return;
+        webView.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) -> {
+            if (url == null || (!url.startsWith("http://") && !url.startsWith("https://"))) {
+                return;
+            }
+            try {
+                String savedName = FileDownloadPlugin.enqueueUrlDownload(
+                    this, url, null, mimetype, userAgent, contentDisposition
+                );
+                Toast.makeText(this, "Downloading " + savedName, Toast.LENGTH_SHORT).show();
+            } catch (Exception e) {
+                Toast.makeText(this, "Could not start download", Toast.LENGTH_SHORT).show();
+            }
+        });
     }
 
     @Override

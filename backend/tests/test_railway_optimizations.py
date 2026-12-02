@@ -251,3 +251,20 @@ def test_gzip_and_media_proxy_disk_cache_and_etag(client, db, monkeypatch, tmp_p
 
     cond = client.get(f"/api/media-proxy/{fname}", headers={"If-None-Match": etag})
     assert cond.status_code == 304
+
+    origin = {"Origin": "https://chat.jdlxmobile.in"}
+    proxy_dl = client.get(
+        f"/api/media-proxy/{fname}?download=1&filename=Saved%20Image.png",
+        headers=origin,
+    )
+    assert proxy_dl.status_code == 200
+    assert proxy_dl.headers.get("Access-Control-Allow-Origin") == "https://chat.jdlxmobile.in"
+    assert 'attachment; filename="Saved_Image.png"' in proxy_dl.headers.get("Content-Disposition", "")
+
+    static_dl = client.get(
+        f"/static/uploads/{fname}?download=1&filename=Saved%20Image.png",
+        headers=origin,
+    )
+    assert static_dl.status_code == 200
+    assert static_dl.headers.get("Access-Control-Allow-Origin") == "https://chat.jdlxmobile.in"
+    assert 'attachment; filename="Saved_Image.png"' in static_dl.headers.get("Content-Disposition", "")

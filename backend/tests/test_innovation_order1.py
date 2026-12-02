@@ -201,11 +201,22 @@ def test_reconnect_mvp_milestones_cooldown_quiet_hours_and_reset(client, db):
     tok_b, user_b = _register_chat_user(client, "rb", "9811110032")
     room_id = _make_friends_and_dm(client, tok_a, user_a, tok_b, user_b)
 
-    # Reconnect is opt-in by default.
+    # Reconnect is active by default for every account until the user disables it.
     init_sugg = client.get("/api/chat/reconnect/suggestions", headers={"Authorization": f"Bearer {tok_a}"})
     assert init_sugg.status_code == 200
-    assert init_sugg.get_json()["data"]["settings"]["enabled"] is False
-    assert init_sugg.get_json()["data"]["suggestions"] == []
+    assert init_sugg.get_json()["data"]["settings"]["enabled"] is True
+
+    # User can opt out cleanly, clearing active suggestions.
+    disable_cfg = client.put(
+        "/api/chat/reconnect/settings",
+        headers={"Authorization": f"Bearer {tok_a}"},
+        json={"enabled": False},
+    )
+    assert disable_cfg.status_code == 200
+    assert disable_cfg.get_json()["data"]["settings"]["enabled"] is False
+    paused_sugg = client.get("/api/chat/reconnect/suggestions", headers={"Authorization": f"Bearer {tok_a}"})
+    assert paused_sugg.status_code == 200
+    assert paused_sugg.get_json()["data"]["suggestions"] == []
 
     # Send a message so there is real chat history, then backdate it by 8 days.
     send_res = client.post(

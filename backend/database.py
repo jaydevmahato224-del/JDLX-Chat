@@ -1324,6 +1324,8 @@ def chat_schema_is_current():
         "chat_message_capsules",
         "chat_memories",
         "chat_ghost_settings",
+        "chat_statuses",
+        "chat_status_views",
         "system_settings",
         "oauth_handoff_codes",
     )
@@ -1365,6 +1367,8 @@ def chat_schema_is_current():
         "idx_chat_capsules_room",
         "idx_chat_memories_user_date",
         "idx_chat_memories_user_src",
+        "idx_chat_statuses_user_exp",
+        "idx_chat_statuses_exp",
     )
     conn = _open_connection()
     try:
@@ -3151,10 +3155,10 @@ def init_db():
     )''')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_mood_resp_target ON chat_user_mood_responses(target_user_id, created_at DESC)')
 
-    # 11. JDLX Reconnect: metadata-only inactivity nudges (opt-in default = 0).
+    # 11. JDLX Reconnect: metadata-only inactivity nudges (active by default = 1; users may disable anytime).
     cursor.execute('''CREATE TABLE IF NOT EXISTS chat_reconnect_settings (
         user_id INTEGER PRIMARY KEY,
-        enabled INTEGER NOT NULL DEFAULT 0,
+        enabled INTEGER NOT NULL DEFAULT 1,
         milestones_json TEXT NOT NULL DEFAULT '[7]',
         quiet_start TEXT DEFAULT '22:00',
         quiet_end TEXT DEFAULT '08:00',
@@ -3243,6 +3247,29 @@ def init_db():
         hide_read_receipts INTEGER NOT NULL DEFAULT 0,
         hide_typing_indicator INTEGER NOT NULL DEFAULT 0,
         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )''')
+
+    # 8. Chat Statuses (24-hour WhatsApp / Instagram style friend stories).
+    cursor.execute('''CREATE TABLE IF NOT EXISTS chat_statuses (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        status_type TEXT NOT NULL DEFAULT 'text',
+        text_content TEXT DEFAULT '',
+        media_url TEXT,
+        bg_gradient TEXT NOT NULL DEFAULT 'amber_gold',
+        font_style TEXT NOT NULL DEFAULT 'sans',
+        visibility TEXT NOT NULL DEFAULT 'friends',
+        audience_ids_json TEXT NOT NULL DEFAULT '[]',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        expires_at TIMESTAMP NOT NULL
+    )''')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_statuses_user_exp ON chat_statuses(user_id, expires_at DESC)')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_statuses_exp ON chat_statuses(expires_at)')
+    cursor.execute('''CREATE TABLE IF NOT EXISTS chat_status_views (
+        status_id INTEGER NOT NULL,
+        viewer_id INTEGER NOT NULL,
+        viewed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY(status_id, viewer_id)
     )''')
 
     cursor.execute('''CREATE TABLE IF NOT EXISTS complaints (

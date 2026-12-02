@@ -1,0 +1,251 @@
+import { Capacitor, registerPlugin } from '@capacitor/core'
+import { isCapacitorNative, mediaProxyUrl, resolveMediaUrl } from '../config'
+import {
+  buildDownloadFetchCandidates,
+  buildForcedDownloadUrl,
+  inferDownloadFilename,
+  isBackendMediaPathUrl,
+  isValidDownloadedBlob,
+  sanitizeDownloadFilename,
+} from './fileDownloadHelpers'
+
+const NativeFileDownload = registerPlugin('FileDownload')
+
+function hasNativeFileDownloadPlugin() {
+  return (
+    isCapacitorNative() &&
+    typeof Capacitor?.isPluginAvailable === 'function' &&
+    Capacitor.isPluginAvailable('FileDownload')
+  )
+}
+
+function triggerAnchorDownload(href, filename, { newTab = false } = {}) {
+  if (typeof document === 'undefined' || !href) return false
+  const a = document.createElement('a')
+  a.href = href
+  if (filename) a.download = sanitizeDownloadFilename(filename)
+  if (newTab) {
+    a.target = '_blank'
+    a.rel = 'noopener noreferrer'
+  }
+  a.style.display = 'none'
+  document.body.appendChild(a)
+  a.click()
+  setTimeout(() => {
+    a.remove()
+  }, 150)
+  return true
+}
+
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onloadend = () => {
+      const res = String(reader.result || '')
+      const commaIdx = res.indexOf(',')
+      if (commaIdx < 0) {
+        reject(new Error('Invalid data URL while encoding file'))
+        return
+      }
+      resolve(res.slice(commaIdx + 1))
+    }
+    reader.onerror = () => reject(reader.error || new Error('Failed to read file data'))
+    reader.readAsDataURL(blob)
+  })
+}
+
+async function fetchMediaBlob(resolvedUrl) {
+  const candidates = buildDownloadFetchCandidates(resolvedUrl, mediaProxyUrl(resolvedUrl))
+  let lastError = null
+
+  for (const candidate of candidates) {
+    try {
+      const isLocalScheme = /^(blob|data):/i.test(candidate)
+      const res = await fetch(
+        candidate,
+        isLocalScheme ? undefined : { mode: 'cors', credentials: 'omit' }
+      )
+      if (!res.ok) {
+        lastError = new Error(`Download failed (${res.status})`)
+        continue
+      }
+      const contentType = res.headers?.get?.('content-type') || ''
+      const blob = await res.blob()
+      if (!isValidDownloadedBlob(blob, contentType)) {
+        lastError = new Error('Received unexpected response instead of file')
+        continue
+      }
+      return { blob, mimeType: blob.type || contentType || '' }
+    } catch (err) {
+      lastError = err
+    }
+  }
+
+  throw lastError || new Error('Could not fetch media file')
+}
+
+/**
+ * Save an already-constructed Blob (e.g., JSON export, locally recorded clip)
+ * across Web browsers, Desktop PWAs, and Capacitor Android builds.
+ */
+export async function saveBlobCrossPlatform({ blob, filename, mimeType = '' }) {
+  if (!blob) return { ok: false, error: 'Nothing to save' }
+  const finalMime = mimeType || blob.type || 'application/octet-stream'
+  const finalName = inferDownloadFilename({
+    customName: filename,
+    mimeType: finalMime,
+    fallbackPrefix: 'JDLX_Export',
+  })
+
+  if (isCapacitorNative()) {
+    if (hasNativeFileDownloadPlugin()) {
+      try {
+        const base64 = await blobToBase64(blob)
+        const res = await NativeFileDownload.saveBase64File({
+          base64,
+          filename: finalName,
+          mimeType: finalMime,
+        })
+        return { ok: true, method: 'native_base64', filename: finalName, detail: res }
+      } catch (err) {
+        console.warn('Native base64 save failed:', err)
+      }
+    }
+
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function' && typeof File === 'function') {
+      try {
+        const file = new File([blob], finalName, { type: finalMime })
+        if (!navigator.canShare || navigator.canShare({ files: [file] })) {
+          await navigator.share({ files: [file], title: finalName })
+          return { ok: true, method: 'native_share', filename: finalName }
+        }
+      } catch (err) {
+        if (err?.name === 'AbortError') return { ok: false, cancelled: true }
+      }
+    }
+
+    return { ok: false, error: 'File export requires an updated app build on Android' }
+  }
+
+  const blobUrl = URL.createObjectURL(blob)
+  try {
+    triggerAnchorDownload(blobUrl, finalName)
+    setTimeout(() => {
+      try { URL.revokeObjectURL(blobUrl) } catch {}
+    }, 5000)
+    return { ok: true, method: 'blob', filename: finalName }
+  } catch (err) {
+    try { URL.revokeObjectURL(blobUrl) } catch {}
+    return { ok: false, error: err?.message || 'Browser blocked file download' }
+  }
+}
+
+/**
+ * Download media or document URL reliably across WebApp, Desktop PWA, and Android APK.
+ */
+export async function downloadMediaUrl({
+  url,
+  customName = '',
+  fallbackPrefix = 'JDLX_Photo',
+} = {}) {
+  const resolvedUrl = resolveMediaUrl(url)
+  if (!resolvedUrl || !/^(https?|blob|data):/i.test(resolvedUrl)) {
+    return { ok: false, error: 'Invalid file URL' }
+  }
+
+  const initialName = inferDownloadFilename({
+    url: resolvedUrl,
+    customName,
+    fallbackPrefix,
+  })
+
+  // 1. Blob / Data URLs always live in WebView/browser memory: read & save cleanly
+  if (/^(blob|data):/i.test(resolvedUrl)) {
+    try {
+      const { blob, mimeType } = await fetchMediaBlob(resolvedUrl)
+      const exactName = inferDownloadFilename({
+        url: resolvedUrl,
+        customName,
+        mimeType,
+        fallbackPrefix,
+      })
+      return await saveBlobCrossPlatform({ blob, filename: exactName, mimeType })
+    } catch (err) {
+      return { ok: false, error: err?.message || 'Could not save file' }
+    }
+  }
+
+  // 2. Capacitor Android Native APK
+  if (isCapacitorNative()) {
+    const forcedUrl = buildForcedDownloadUrl(resolvedUrl, initialName)
+    if (hasNativeFileDownloadPlugin()) {
+      try {
+        const result = await NativeFileDownload.downloadUrl({
+          url: forcedUrl,
+          filename: initialName,
+        })
+        return {
+          ok: true,
+          method: 'native_download_manager',
+          filename: result?.filename || initialName,
+        }
+      } catch (err) {
+        console.warn('Native DownloadManager fallback to fetch:', err)
+      }
+    }
+
+    // Try fetching + saving via base64/Share before falling back to system Browser
+    try {
+      const { blob, mimeType } = await fetchMediaBlob(resolvedUrl)
+      const exactName = inferDownloadFilename({
+        url: resolvedUrl,
+        customName,
+        mimeType,
+        fallbackPrefix,
+      })
+      const saved = await saveBlobCrossPlatform({ blob, filename: exactName, mimeType })
+      if (saved.ok || saved.cancelled) return saved
+    } catch {
+      /* ignore and fall back to external browser */
+    }
+
+    try {
+      const { Browser } = await import('@capacitor/browser')
+      if (Browser?.open) {
+        await Browser.open({ url: forcedUrl })
+        return { ok: true, method: 'capacitor_browser', filename: initialName }
+      }
+    } catch (err) {
+      return { ok: false, error: err?.message || 'Could not open download' }
+    }
+  }
+
+  // 3. WebApp & Desktop Browser / Installed PWA
+  try {
+    const { blob, mimeType } = await fetchMediaBlob(resolvedUrl)
+    const exactName = inferDownloadFilename({
+      url: resolvedUrl,
+      customName,
+      mimeType,
+      fallbackPrefix,
+    })
+    return await saveBlobCrossPlatform({ blob, filename: exactName, mimeType })
+  } catch (err) {
+    // CORS or upstream restriction fallback:
+    // For first-party backend URLs or proxy-able URLs, `?download=1` returns
+    // `Content-Disposition: attachment`, so same-window anchor triggers a real file save
+    // in Chrome / Edge / Safari / Desktop PWA without opening a stray blank tab.
+    const proxyUrl = mediaProxyUrl(resolvedUrl)
+    const backendTarget = isBackendMediaPathUrl(resolvedUrl) ? resolvedUrl : proxyUrl
+    if (backendTarget) {
+      const forcedBackendUrl = buildForcedDownloadUrl(backendTarget, initialName)
+      triggerAnchorDownload(forcedBackendUrl, initialName, { newTab: false })
+      return { ok: true, method: 'content_disposition', filename: initialName }
+    }
+
+    // Third-party cross-origin URL without CORS and without proxy filename match
+    console.warn('Cross-origin direct open fallback:', err)
+    triggerAnchorDownload(resolvedUrl, initialName, { newTab: true })
+    return { ok: true, method: 'external_tab', filename: initialName }
+  }
+}

@@ -10,6 +10,7 @@ import gzip
 import hashlib
 import logging
 import os
+import re
 import tempfile
 import threading
 
@@ -84,7 +85,10 @@ _extra_origins = [
 ]
 CORS(
     app,
-    resources={r"/api/.*": {"origins": default_cors_origins + _extra_origins}},
+    resources={
+        r"/api/.*": {"origins": default_cors_origins + _extra_origins},
+        r"/static/uploads/.*": {"origins": default_cors_origins + _extra_origins},
+    },
     supports_credentials=True,
     allow_headers=["Authorization", "Content-Type", "X-Requested-With", "Accept", "X-JDLX-Platform"],
     methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
@@ -102,7 +106,7 @@ start_reconnect_scheduler_if_needed(app)
 
 _ALLOWED_EXTENSIONS = {
     "png", "jpg", "jpeg", "gif", "webp", "svg",
-    "mp4", "webm", "ogg", "mp3", "m4a",
+    "mp4", "webm", "ogg", "mp3", "m4a", "aac", "pdf",
 }
 _IMAGE_MIME_TYPES = {
     "png": "image/png",
@@ -119,7 +123,10 @@ _MEDIA_MIME_TYPES = {
     "ogg": "audio/ogg",
     "mp3": "audio/mpeg",
     "m4a": "audio/mp4",
+    "aac": "audio/aac",
+    "pdf": "application/pdf",
 }
+_PROXY_MIME_TYPES = {k: v for k, v in _MEDIA_MIME_TYPES.items() if k != "svg"}
 
 
 def _row_value(row, name, index):
@@ -204,14 +211,36 @@ def service_root():
     )
 
 
-def _build_media_disk_response(upload_folder, rel_path, cache_control, mimetype=None):
-    kwargs = {"mimetype": mimetype} if mimetype else {}
-    response = send_from_directory(upload_folder, rel_path, **kwargs)
+def _build_safe_download_filename(raw_name, source_name):
+    cleaned_source = os.path.basename((source_name or "").replace("\\", "/")).strip()
+    cleaned_source = re.sub(r"^chat_[a-f0-9]{8,}_", "", cleaned_source, flags=re.IGNORECASE)
+    src_ext = os.path.splitext(cleaned_source)[1].lower()
+
+    candidate = os.path.basename((raw_name or "").replace("\\", "/")).strip()
+    candidate = re.sub(r"[^A-Za-z0-9._-]+", "_", candidate).strip("._")
+    if not candidate:
+        candidate = re.sub(r"[^A-Za-z0-9._-]+", "_", cleaned_source).strip("._") or "JDLX_Media"
+    if src_ext and os.path.splitext(candidate)[1].lower() != src_ext:
+        stem = os.path.splitext(candidate)[0] or "JDLX_Media"
+        candidate = f"{stem}{src_ext}"
+    return candidate
+
+
+def _apply_media_headers(response, cache_control, source_name=None):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
     if cache_control:
         response.headers["Cache-Control"] = cache_control
+    if (request.args.get("download") or "").strip().lower() in ("1", "true", "yes"):
+        dl_name = _build_safe_download_filename(request.args.get("filename"), source_name)
+        response.headers["Content-Disposition"] = f'attachment; filename="{dl_name}"'
     return response
+
+
+def _build_media_disk_response(upload_folder, rel_path, cache_control, mimetype=None):
+    kwargs = {"mimetype": mimetype} if mimetype else {}
+    response = send_from_directory(upload_folder, rel_path, **kwargs)
+    return _apply_media_headers(response, cache_control, source_name=rel_path)
 
 
 def _cache_and_serve_media(upload_folder, rel_path, file_path, data, mime_type, cache_control):
@@ -238,17 +267,14 @@ def _cache_and_serve_media(upload_folder, rel_path, file_path, data, mime_type, 
 
     response = Response(data, mimetype=mime_type)
     response.set_etag(hashlib.sha1(data).hexdigest()[:16])
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
-    if cache_control:
-        response.headers["Cache-Control"] = cache_control
+    _apply_media_headers(response, cache_control, source_name=rel_path)
     response.make_conditional(request)
     return response
 
 
 @app.route("/api/media-proxy/<path:media_ref>")
 def media_proxy(media_ref):
-    """Serve an image from uploaded_media when the source host is blocked."""
+    """Serve chat media from uploaded_media when the source host is blocked."""
     ref = (media_ref or "").strip()
     if not ref:
         abort(404)
@@ -267,7 +293,7 @@ def media_proxy(media_ref):
     if not candidate or "." not in candidate:
         abort(404)
     ext = candidate.rsplit(".", 1)[1].lower()
-    if ext not in _IMAGE_MIME_TYPES:
+    if ext not in _PROXY_MIME_TYPES:
         abort(403)
 
     base_name = os.path.basename(candidate)
@@ -293,8 +319,8 @@ def media_proxy(media_ref):
         abort(404)
     mime_type = (
         saved_mime
-        if saved_mime in _IMAGE_MIME_TYPES.values()
-        else _IMAGE_MIME_TYPES[ext]
+        if saved_mime in _PROXY_MIME_TYPES.values()
+        else _PROXY_MIME_TYPES[ext]
     )
     return _cache_and_serve_media(
         upload_folder, base_name, file_path, data, mime_type, cache_control
