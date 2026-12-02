@@ -23,7 +23,7 @@ import {
   Users,
   LogIn,
   Loader2,
-  ExternalLink,
+  ShoppingBag,
   Download
 } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
@@ -678,35 +678,39 @@ export default function ChatLogin() {
       isLight ? 'bg-[#f6f7f9] text-slate-900' : 'official-chat-dark dark bg-[#090a0c] text-white'
     }`}>
       {/* Full-bleed sticky top bar (no horizontal scroll gaps on mobile) */}
-      <header className={`sticky top-0 z-30 w-full ios-safe-header border-b px-4 pt-[max(0.9rem,env(safe-area-inset-top))] pb-2 transition-colors duration-200 sm:px-6 ${
-        isLight ? 'bg-white border-slate-200' : 'bg-[#090a0c] border-white/10'
+      <header className={`sticky top-0 z-30 w-full ios-safe-header border-b px-3.5 pt-[max(0.85rem,env(safe-area-inset-top))] pb-2.5 transition-colors duration-200 sm:px-6 ${
+        isLight ? 'bg-white/95 border-slate-200/90' : 'bg-[#090a0c]/95 border-white/[0.08]'
       }`}>
-        <div className="mx-auto flex w-full max-w-[440px] items-center justify-between gap-3">
+        <div className="mx-auto flex w-full max-w-[440px] items-center justify-between gap-2.5">
         <div className="flex min-w-0 items-center gap-2.5">
-          <div className={`h-9 w-9 shrink-0 overflow-hidden rounded-xl border ${isLight ? 'border-slate-200 bg-white shadow-sm' : 'border-white/10 bg-[#14171b]'}`}>
+          <div className={`h-9 w-9 shrink-0 overflow-hidden rounded-full border ${isLight ? 'border-slate-200 bg-white shadow-sm' : 'border-white/10 bg-[#14171b]'}`}>
             <img src="/logo192.png" alt="" className="h-full w-full object-contain" />
           </div>
           <div className="min-w-0">
-            <p className={`truncate text-[13px] font-semibold leading-tight ${isLight ? 'text-slate-900' : 'text-white'}`}>
+            <p className={`truncate text-[14px] font-semibold leading-tight ${isLight ? 'text-slate-900' : 'text-white'}`}>
               {chatBrandName}
             </p>
-            <p className={`mt-0.5 flex items-center gap-1 text-[10px] font-medium ${isLight ? 'text-slate-500' : 'text-zinc-500'}`}>
-              <Lock className="h-2.5 w-2.5 shrink-0" />
-              End-to-end encrypted
+            <p className={`mt-0.5 flex items-center gap-1 text-[10.5px] font-medium ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+              <Lock className="h-2.5 w-2.5 shrink-0 text-emerald-500" />
+              <span className="truncate">End-to-end encrypted</span>
             </p>
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1.5">
           <a
             href="https://jdlxmobile.in"
             target="_blank"
             rel="noopener noreferrer"
             title="Open the JDLX store"
             aria-label="Open the JDLX store in a new tab"
-            className={`ui-btn ui-btn-ghost h-9 min-h-0 gap-1.5 px-2.5 text-[11px] ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}
+            className={`inline-flex h-9 w-9 sm:w-auto sm:px-2.5 items-center justify-center gap-1.5 rounded-full border text-[11px] font-semibold transition-colors ${
+              isLight
+                ? 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 hover:text-slate-900 shadow-xs'
+                : 'border-white/10 bg-[#14171b] text-zinc-300 hover:bg-white/5 hover:text-white'
+            }`}
           >
-            <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+            <ShoppingBag className="h-4 w-4 shrink-0 stroke-[1.85]" />
             <span className="hidden sm:inline">Store</span>
           </a>
 
@@ -716,9 +720,13 @@ export default function ChatLogin() {
               download="official-chat.apk"
               title="Download the JDLX Chat Android APK"
               aria-label="Download the JDLX Chat Android APK"
-              className={`ui-btn ui-btn-ghost h-9 min-h-0 gap-1.5 px-2.5 text-[11px] ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}
+              className={`inline-flex h-9 w-9 sm:w-auto sm:px-2.5 items-center justify-center gap-1.5 rounded-full border text-[11px] font-semibold transition-colors ${
+                isLight
+                  ? 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 hover:text-slate-900 shadow-xs'
+                  : 'border-white/10 bg-[#14171b] text-zinc-300 hover:bg-white/5 hover:text-white'
+              }`}
             >
-              <Download className="h-3.5 w-3.5 shrink-0" />
+              <Download className="h-4 w-4 shrink-0 stroke-[1.85]" />
               <span className="hidden sm:inline">APK</span>
             </a>
           )}
@@ -729,29 +737,29 @@ export default function ChatLogin() {
             onClick={toggleChatTheme}
             title={`Theme: ${themeLabel} — click to change`}
             aria-label={`Theme: ${themeLabel}. Click to change.`}
-            className={`ui-icon-btn h-9 w-9 border ${isLight ? 'border-slate-200 bg-white shadow-sm' : 'border-white/10 bg-[#14171b]'}`}
+            className={`ui-icon-btn h-9 w-9 border ${isLight ? 'border-slate-200 bg-white text-slate-700 shadow-xs' : 'border-white/10 bg-[#14171b] text-zinc-200'}`}
           >
             {chatTheme === 'system'
-              ? <Monitor className="h-4 w-4" />
+              ? <Monitor className="h-4 w-4 stroke-[1.85]" />
               : chatTheme === 'light'
-                ? <Moon className="h-4 w-4" />
-                : <Sun className="h-4 w-4 text-amber-500" />}
+                ? <Moon className="h-4 w-4 stroke-[1.85]" />
+                : <Sun className="h-4 w-4 text-amber-400 stroke-[1.85]" />}
           </button>
         </div>
         </div>
       </header>
 
-      <div className="mx-auto flex w-full max-w-[440px] flex-1 flex-col px-4 sm:px-6 pb-[env(safe-area-inset-bottom)]">
+      <div className="mx-auto flex w-full max-w-[440px] flex-1 flex-col px-3.5 sm:px-6 pb-[env(safe-area-inset-bottom)]">
       {/* Main Card */}
       <main className="flex w-full flex-1 flex-col pt-3 sm:pt-5 pb-4 sm:pb-8">
-        <div ref={cardRef} className={`ui-card relative overflow-hidden p-5 transition-colors sm:p-6 w-full min-w-0 ${
+        <div ref={cardRef} className={`ui-card relative overflow-hidden p-4 transition-colors sm:p-6 w-full min-w-0 ${
           isLight
-            ? 'border-slate-200/90 bg-white rounded-3xl md:rounded-2xl shadow-2xl'
-            : 'border-white/[0.07] bg-[#0f1114] rounded-3xl md:rounded-2xl shadow-2xl'
+            ? 'border-slate-200/90 bg-white rounded-3xl md:rounded-2xl shadow-xl shadow-slate-200/70'
+            : 'border-white/[0.08] bg-[#0f1114] rounded-3xl md:rounded-2xl shadow-2xl'
         }`}>
           {/* Emblem & Branding */}
-          <div className="mb-5 flex items-start gap-3.5">
-            <div className={`flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-xl border ${
+          <div className="mb-4 flex items-center gap-3.5">
+            <div className={`flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-2xl border ${
               isLight ? 'border-slate-200 bg-white shadow-sm' : 'border-white/10 bg-[#14171b]'
             }`}>
               <img
@@ -760,14 +768,14 @@ export default function ChatLogin() {
                 className="h-full w-full object-contain"
               />
             </div>
-            <div className="min-w-0 pt-0.5">
-              <div className={`mb-1 flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.14em] ${
+            <div className="min-w-0">
+              <div className={`mb-0.5 flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.14em] ${
                 isLight ? 'text-amber-700' : 'text-amber-400'
               }`}>
                 <Shield className="h-3 w-3" />
                 <span>Secure access</span>
               </div>
-              <h1 className={`text-[22px] font-semibold leading-tight tracking-tight ${
+              <h1 className={`text-[21px] sm:text-[22px] font-semibold leading-tight tracking-tight ${
                 isLight ? 'text-slate-900' : 'text-white'
               }`}>
                 {authMode === 'signin'
@@ -776,7 +784,7 @@ export default function ChatLogin() {
               </h1>
             </div>
           </div>
-          <p className={`mb-5 text-[12.5px] leading-relaxed ${
+          <p className={`mb-4 text-[12.5px] leading-relaxed ${
             isLight ? 'text-slate-600' : 'text-zinc-400'
           }`}>
             {authMode === 'signin'
@@ -855,12 +863,11 @@ export default function ChatLogin() {
           {authMode === 'signin' && (
             <form onSubmit={handleSignInSubmit} className="space-y-3">
               {/* Identifier Input (Username, Email or Mobile) */}
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
                   <label className="field-label flex items-center gap-1.5">
-                    <User className={`w-3.5 h-3.5 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
+                    <User className={`w-3.5 h-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
                     <span>Username, Email or Mobile</span>
-                    <span className="text-amber-500 font-black">*</span>
                   </label>
                   {detectedLoginType && (
                     <span className={`text-[10px] font-bold ${detectedLoginType.color} flex items-center gap-1 animate-fade-in`}>
@@ -886,11 +893,10 @@ export default function ChatLogin() {
               </div>
 
               {/* Password Input */}
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 <label className="field-label flex items-center gap-1.5">
-                  <Lock className={`w-3.5 h-3.5 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
+                  <Lock className={`w-3.5 h-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
                   <span>Password</span>
-                  <span className="text-amber-500 font-black">*</span>
                 </label>
                 <div className="relative flex items-center">
                   <input
@@ -900,7 +906,7 @@ export default function ChatLogin() {
                     placeholder="Enter your password"
                     value={loginPassword}
                     onChange={(e) => setLoginPassword(e.target.value)}
-                    className="ui-input pr-10 text-base sm:text-sm"
+                    className="ui-input pr-11 text-base sm:text-sm"
                     required
                   />
                   <button
@@ -966,9 +972,8 @@ export default function ChatLogin() {
               {/* 1. Full Name */}
               <div className="space-y-1">
                 <label className="field-label flex items-center gap-1.5">
-                  <User className={`w-3.5 h-3.5 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
+                  <User className={`w-3.5 h-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
                   <span>Full Name</span>
-                  <span className="text-amber-500 font-black">*</span>
                 </label>
                 <input
                   type="text"
@@ -989,9 +994,8 @@ export default function ChatLogin() {
               <div className="space-y-1">
                 <div className="flex items-center justify-between">
                   <label className="field-label flex items-center gap-1.5">
-                    <AtSign className={`w-3.5 h-3.5 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
+                    <AtSign className={`w-3.5 h-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
                     <span>Unique Handle</span>
-                    <span className="text-amber-500 font-black">*</span>
                   </label>
                   <span className={`text-[10px] ${isLight ? 'text-slate-400' : 'text-zinc-400'}`}>
                     No email domains
@@ -1043,9 +1047,8 @@ export default function ChatLogin() {
               {/* 3. Email Address (primary sign-in identity) */}
               <div className="space-y-1">
                 <label className="field-label flex items-center gap-1.5">
-                  <Mail className={`w-3.5 h-3.5 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
+                  <Mail className={`w-3.5 h-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
                   <span>Email Address</span>
-                  <span className="text-amber-500 font-black">*</span>
                 </label>
                 <input
                   type="email"
@@ -1068,9 +1071,8 @@ export default function ChatLogin() {
               <div className="space-y-1">
                 <div className="flex items-center justify-between">
                   <label className="field-label flex items-center gap-1.5">
-                    <Smartphone className={`w-3.5 h-3.5 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
+                    <Smartphone className={`w-3.5 h-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
                     <span>Mobile Number</span>
-                    <span className="text-amber-500 font-black">*</span>
                   </label>
                   {regPhone.length === 10 && (
                     <span className="text-[10px] font-bold text-emerald-500 flex items-center gap-1 animate-fade-in">
@@ -1118,9 +1120,8 @@ export default function ChatLogin() {
               {/* 5. Gender */}
               <div className="space-y-1">
                 <label className="field-label flex items-center gap-1.5">
-                  <Users className={`w-3.5 h-3.5 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
+                  <Users className={`w-3.5 h-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
                   <span>Gender</span>
-                  <span className="text-amber-500 font-black">*</span>
                 </label>
                 <select
                   value={regGender}
@@ -1140,9 +1141,8 @@ export default function ChatLogin() {
               {/* 6. Set Password */}
               <div className="space-y-1">
                 <label className="field-label flex items-center gap-1.5">
-                  <Lock className={`w-3.5 h-3.5 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
+                  <Lock className={`w-3.5 h-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
                   <span>Create Password</span>
-                  <span className="text-amber-500 font-black">*</span>
                 </label>
                 <div className="relative flex items-center">
                   <input
@@ -1152,7 +1152,7 @@ export default function ChatLogin() {
                     placeholder="Min 8 characters (A-Z, a-z, 0-9)"
                     value={regPassword}
                     onChange={(e) => setRegPassword(e.target.value)}
-                    className="ui-input pr-10 text-base sm:text-sm"
+                    className="ui-input pr-11 text-base sm:text-sm"
                     required
                   />
                   <button

@@ -43,7 +43,7 @@ from chat_routes import (
     format_utc_iso,
     get_chat_room_for_user,
 )
-from database import get_db
+from database import get_db, get_ghost_settings_for_user
 from utils.response_utils import error_response, success_response
 
 logger = logging.getLogger(__name__)
@@ -59,6 +59,7 @@ DEFAULT_FEATURE_FLAGS = {
     "privacy_shield": True,
     "secret_capsule": True,
     "our_memories": True,
+    "ghost_mode": True,
 }
 
 ALLOWED_ANALYTICS_FEATURES = frozenset({
@@ -67,6 +68,7 @@ ALLOWED_ANALYTICS_FEATURES = frozenset({
     "privacy_shield",
     "secret_capsule",
     "our_memories",
+    "ghost_mode",
     "platform_gate",
 })
 
@@ -96,6 +98,8 @@ ALLOWED_ANALYTICS_EVENTS = frozenset({
     "memory_edited",
     "memory_exported",
     "memory_cleaned",
+    "ghost_opened",
+    "ghost_saved",
     "app_only_prompt_shown",
 })
 
@@ -2569,6 +2573,108 @@ def cleanup_memories_storage():
                 "freed_approx_bytes": freed_bytes,
             },
             "Cleanup preview ready" if dry_run else "Memories storage updated",
+        )
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. Ghost Mode (Presence, Last Seen, Read Receipts & Typing Controls)
+# ---------------------------------------------------------------------------
+GHOST_RECIPROCITY_RULES = {
+    "hide_online_status": "Hiding your Online status also hides others' Online dots from you.",
+    "hide_last_seen": "Hiding your Last Seen timestamp also hides others' Last Seen times from you.",
+    "hide_read_receipts": "Hiding Read Receipts also hides blue Seen ticks on messages you send.",
+    "hide_typing_indicator": "Hiding your Typing indicator also hides others' Typing indicators from you.",
+}
+
+GHOST_LIMITS_DISCLOSURE = (
+    "Ghost Mode hides your online status, last seen, read receipts, and typing signals, "
+    "but cannot prevent screenshots, screen recording, recipient notification previews, "
+    "or external network/server connection metadata."
+)
+
+
+def _format_ghost_payload(settings):
+    return {
+        "hide_online_status": bool(settings.get("hide_online_status")),
+        "hide_last_seen": bool(settings.get("hide_last_seen")),
+        "hide_read_receipts": bool(settings.get("hide_read_receipts")),
+        "hide_typing_indicator": bool(settings.get("hide_typing_indicator")),
+        "updated_at": format_utc_iso(settings.get("updated_at")) if settings.get("updated_at") else None,
+    }
+
+
+@chat_innovation_bp.route("/ghost-mode", methods=["GET"])
+@chat_token_required
+def get_ghost_mode():
+    my_id = request.chat_user["user_id"]
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        if denied := _require_feature_enabled(cursor, "ghost_mode", "Ghost Mode"):
+            return denied
+        settings = get_ghost_settings_for_user(cursor, my_id)
+        return success_response(
+            {
+                "settings": _format_ghost_payload(settings),
+                "reciprocity_rules": GHOST_RECIPROCITY_RULES,
+                "limits_disclosure": GHOST_LIMITS_DISCLOSURE,
+            },
+            "Ghost Mode settings retrieved",
+        )
+    finally:
+        conn.close()
+
+
+@chat_innovation_bp.route("/ghost-mode", methods=["PUT", "PATCH"])
+@chat_token_required
+def update_ghost_mode():
+    my_id = request.chat_user["user_id"]
+    if not check_chat_rate_limit("ghost_save", f"user_{my_id}", max_requests=40, window_seconds=3600):
+        return error_response("Too many privacy setting updates.", 429)
+
+    data = request.get_json(silent=True) or {}
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        if denied := _require_feature_enabled(cursor, "ghost_mode", "Ghost Mode"):
+            return denied
+
+        current = get_ghost_settings_for_user(cursor, my_id)
+        hide_online = bool(data["hide_online_status"]) if "hide_online_status" in data else bool(current["hide_online_status"])
+        hide_last_seen = bool(data["hide_last_seen"]) if "hide_last_seen" in data else bool(current["hide_last_seen"])
+        hide_receipts = bool(data["hide_read_receipts"]) if "hide_read_receipts" in data else bool(current["hide_read_receipts"])
+        hide_typing = bool(data["hide_typing_indicator"]) if "hide_typing_indicator" in data else bool(current["hide_typing_indicator"])
+
+        cursor.execute(
+            """INSERT INTO chat_ghost_settings
+                 (user_id, hide_online_status, hide_last_seen, hide_read_receipts, hide_typing_indicator, updated_at)
+               VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+               ON CONFLICT(user_id) DO UPDATE SET
+                 hide_online_status = excluded.hide_online_status,
+                 hide_last_seen = excluded.hide_last_seen,
+                 hide_read_receipts = excluded.hide_read_receipts,
+                 hide_typing_indicator = excluded.hide_typing_indicator,
+                 updated_at = CURRENT_TIMESTAMP""",
+            (my_id, int(hide_online), int(hide_last_seen), int(hide_receipts), int(hide_typing)),
+        )
+
+        if hide_typing:
+            cursor.execute("DELETE FROM chat_typing WHERE user_id = ?", (my_id,))
+
+        record_feature_analytics(cursor, "ghost_mode", "ghost_saved", platform=_request_platform())
+        conn.commit()
+        _notify_user_social_event(my_id)
+
+        updated = get_ghost_settings_for_user(cursor, my_id)
+        return success_response(
+            {
+                "settings": _format_ghost_payload(updated),
+                "reciprocity_rules": GHOST_RECIPROCITY_RULES,
+                "limits_disclosure": GHOST_LIMITS_DISCLOSURE,
+            },
+            "Ghost Mode updated",
         )
     finally:
         conn.close()

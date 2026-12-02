@@ -95,7 +95,7 @@ export default function ReconnectModal({
 
   return (
     <div
-      className="fixed inset-0 z-[10030] flex items-center justify-center p-4 bg-black/65 backdrop-blur-sm"
+      className="fixed inset-0 z-[10030] flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/65 backdrop-blur-sm"
       onClick={onClose}
     >
       <div
@@ -104,36 +104,45 @@ export default function ReconnectModal({
         aria-modal="true"
         aria-labelledby="reconnect-modal-title"
         onClick={(e) => e.stopPropagation()}
-        className={`relative w-full max-w-md rounded-3xl border p-5 shadow-2xl space-y-4 ${
+        className={`relative w-full max-w-md rounded-t-[24px] sm:rounded-3xl border border-b-0 sm:border-b shadow-2xl max-h-[90dvh] flex flex-col overflow-hidden ${
           isLight
             ? 'bg-white border-slate-200 text-slate-900'
             : 'bg-[#111216] border-white/10 text-white'
         }`}
       >
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Close Reconnect settings"
-          className={`absolute top-4 right-4 p-1.5 rounded-xl transition cursor-pointer ${
-            isLight ? 'hover:bg-slate-100 text-slate-500' : 'hover:bg-white/10 text-zinc-400'
-          }`}
-        >
-          <X className="w-4 h-4" />
-        </button>
-
-        <div className="flex items-start gap-3 pr-6">
-          <div className="w-10 h-10 rounded-2xl bg-amber-500/15 border border-amber-500/30 text-amber-500 flex items-center justify-center shrink-0">
-            <Sparkles className="w-5 h-5" />
-          </div>
-          <div>
-            <h3 id="reconnect-modal-title" className="text-base font-black">
-              JDLX Reconnect
-            </h3>
-            <p className={`text-[11px] leading-snug ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-              Gentle reminders for friends you haven&apos;t chatted with in a while. Metadata-only — never reads messages.
-            </p>
-          </div>
+        <div className="sm:hidden flex justify-center pt-2.5 pb-0.5 shrink-0">
+          <div className="w-11 h-1 rounded-full bg-zinc-500/35" />
         </div>
+
+        <div className={`px-4 sm:px-5 py-3.5 sm:py-4 border-b flex items-start justify-between gap-3 shrink-0 ${
+          isLight ? 'border-slate-200' : 'border-white/[0.08]'
+        }`}>
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-2xl bg-amber-500/15 border border-amber-500/30 text-amber-500 flex items-center justify-center shrink-0">
+              <Sparkles className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <h3 id="reconnect-modal-title" className="text-base font-black">
+                JDLX Reconnect
+              </h3>
+              <p className={`text-[11px] leading-snug ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                Gentle reminders for friends you haven&apos;t chatted with in a while. Metadata-only — never reads messages.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close Reconnect settings"
+            className={`ui-icon-btn h-8 w-8 shrink-0 ${
+              isLight ? 'text-slate-500' : 'text-zinc-400'
+            }`}
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 sm:p-5 space-y-4">
 
         {/* Global opt-in toggle */}
         <div className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
@@ -273,15 +282,21 @@ export default function ReconnectModal({
           )}
         </div>
 
-        <button
-          type="button"
-          disabled={saving}
-          onClick={handleSave}
-          className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-black text-xs font-black flex items-center justify-center gap-1.5 shadow-md cursor-pointer active:scale-95 transition-transform"
-        >
-          {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : null}
-          <span>Save Preferences</span>
-        </button>
+        </div>
+
+        <div className={`px-4 sm:px-5 pt-3 pb-[max(1rem,env(safe-area-inset-bottom,0px))] sm:pb-4 border-t shrink-0 ${
+          isLight ? 'border-slate-200 bg-white' : 'border-white/[0.08] bg-[#111216]'
+        }`}>
+          <button
+            type="button"
+            disabled={saving}
+            onClick={handleSave}
+            className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-black text-xs font-black flex items-center justify-center gap-1.5 shadow-md cursor-pointer active:scale-95 transition-transform"
+          >
+            {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : null}
+            <span>Save Preferences</span>
+          </button>
+        </div>
       </div>
     </div>
   )

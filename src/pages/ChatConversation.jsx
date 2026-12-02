@@ -83,7 +83,13 @@ import {
   HeartHandshake,
   Smartphone,
   Hourglass,
-  Bookmark
+  Bookmark,
+  Ghost,
+  MessageSquarePlus,
+  SmilePlus,
+  PenLine,
+  CircleOff,
+  Info
 } from 'lucide-react'
 import QRCode from 'qrcode'
 import { useChatStore } from '../store/useChatStore'
@@ -144,6 +150,7 @@ import PrivacyShieldModal from '../components/PrivacyShieldModal'
 import AppOnlyFeatureNotice from '../components/AppOnlyFeatureNotice'
 import CapsuleComposerModal from '../components/CapsuleComposerModal'
 import MemoriesModal from '../components/MemoriesModal'
+import GhostModeModal from '../components/GhostModeModal'
 import { splitTextWithUrls } from '../utils/privacyShield'
 import { getCapabilityStatus, openSafeExternalUrl } from '../utils/platformCapabilities'
 
@@ -351,6 +358,7 @@ function VoiceNotePlayer({ audioUrl, isUser, isLight, seedId }) {
         <div className="flex-1 flex flex-col justify-center min-w-0">
           <div
             ref={waveformRef}
+            onTouchStart={(e) => e.stopPropagation()}
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
@@ -401,6 +409,7 @@ function VoiceNotePlayer({ audioUrl, isUser, isLight, seedId }) {
 
             <button
               type="button"
+              onTouchStart={(e) => e.stopPropagation()}
               onClick={cycleSpeed}
               title="Change playback speed"
               className={`px-2 py-0.5 rounded-full text-[10px] font-black transition-all active:scale-95 cursor-pointer shadow-xs ${
@@ -1280,7 +1289,9 @@ export default function ChatConversation() {
     memoriesStats,
     fetchMemories,
     saveMemory,
-    unsaveMemoryByMessage
+    unsaveMemoryByMessage,
+    ghostSettings,
+    fetchGhostSettings
   // Shallow selector: the 3s realtime long-poll writes to the store even when
   // nothing changed, and subscribing without an equality check re-rendered
   // this whole screen (and every bubble) on each cycle.
@@ -1374,6 +1385,7 @@ export default function ChatConversation() {
   const [showReconnectModal, setShowReconnectModal] = useState(false)
   const [showCapsuleModal, setShowCapsuleModal] = useState(false)
   const [showMemoriesModal, setShowMemoriesModal] = useState(false)
+  const [showGhostModal, setShowGhostModal] = useState(false)
   const [privacyShieldTarget, setPrivacyShieldTarget] = useState(null)
   const [appOnlyNoticeTitle, setAppOnlyNoticeTitle] = useState('')
   // ── Group chat UI state ──
@@ -1551,7 +1563,7 @@ export default function ChatConversation() {
 
   // ── UNIFIED ONLINE PRESENCE ACROSS ALL SOURCES ──
   const isContactOnline = useMemo(() => {
-    if (!activeConversation) return false
+    if (!activeConversation || ghostSettings?.hide_online_status) return false
     // 1. Live socket / polling peer online flag
     if (peerOnline) return true
     // 2. Direct flags on active conversation
@@ -1572,7 +1584,7 @@ export default function ChatConversation() {
       if (matchConv && (matchConv.contact_online || matchConv.other_user?.is_online)) return true
     }
     return false
-  }, [peerOnline, activeConversation, activeRoomId, friends, conversations])
+  }, [peerOnline, activeConversation, activeRoomId, friends, conversations, ghostSettings?.hide_online_status])
 
   // ── CUSTOM CHAT WALLPAPER PER CONTACT (Item 2.7) ──
   const [showWallpaperModal, setShowWallpaperModal] = useState(false)
@@ -1943,9 +1955,7 @@ export default function ChatConversation() {
 
     const opt = DISAPPEARING_OPTIONS.find((o) => o.id === mode)
     const targetName = conv ? getContactDisplayName(conv) : 'this chat'
-    toast.success(`Auto-delete for ${targetName}: ${opt ? opt.label : mode}`, {
-      icon: mode === 'off' ? '⭕' : '⏱️',
-    })
+    toast.success(`Auto-delete for ${targetName}: ${opt ? opt.label : mode}`)
   }, [activeConversation, activeRoomId, getContactKeys, getContactDisplayName])
 
   // Friends Bar Custom Settings & Sorting State
@@ -2148,11 +2158,11 @@ export default function ChatConversation() {
 
     // 3. Sent / Delivered / Seen states
     const msgId = Number(targetMsg.id) || 0
-    const isRead = Boolean(
+    const isRead = !ghostSettings?.hide_read_receipts && Boolean(
       (peerLastReadId && peerLastReadId >= msgId) || 
       targetMsg.is_read
     )
-    const isPeerOnline = Boolean(
+    const isPeerOnline = !ghostSettings?.hide_online_status && Boolean(
       isContactOnline ||
       peerOnline || 
       activeConversation?.contact_online || 
@@ -2213,7 +2223,7 @@ export default function ChatConversation() {
         )}
       </span>
     )
-  }, [peerLastReadId, peerLastDeliveredId, peerOnline, activeConversation?.contact_online, activeConversation?.other_user?.is_online])
+  }, [peerLastReadId, peerLastDeliveredId, peerOnline, activeConversation?.contact_online, activeConversation?.other_user?.is_online, ghostSettings?.hide_read_receipts, ghostSettings?.hide_online_status])
 
   // ── MUTE NOTIFICATIONS STATE & DURATION ENGINE (Item 2.6) ──
   const [showMuteModal, setShowMuteModal] = useState(false)
@@ -3169,16 +3179,22 @@ export default function ChatConversation() {
   const isTouchRecordingRef = useRef(false)
   const [showAttachmentTray, setShowAttachmentTray] = useState(false)
   const [showEmojiPicker, setShowEmojiPicker] = useState(false)
+  const [showMobileListMenu, setShowMobileListMenu] = useState(false)
+  const [showMobileChatMenu, setShowMobileChatMenu] = useState(false)
+  const mobileListMenuRef = useRef(null)
+  const mobileChatMenuRef = useRef(null)
 
   // Symmetric exit-animation presence trackers (keeps overlays mounted cleanly
   // through CSS exit keyframes without delaying state cleanup or business logic).
   const mobileChatPresence = useAnimatedPresence(mobileView === 'chat', 310)
   const [mobileChatSlideIn, setMobileChatSlideIn] = useState(false)
   useEffect(() => {
+    setShowMobileChatMenu(false)
     if (mobileView !== 'chat') {
       setMobileChatSlideIn(false)
       return undefined
     }
+    setShowMobileListMenu(false)
     let raf2 = null
     const raf1 = requestAnimationFrame(() => {
       raf2 = requestAnimationFrame(() => setMobileChatSlideIn(true))
@@ -3189,7 +3205,27 @@ export default function ChatConversation() {
     }
   }, [mobileView])
 
+  useEffect(() => {
+    setShowMobileChatMenu(false)
+  }, [activeRoomId])
+
+  useEffect(() => {
+    if (!showMobileListMenu && !showMobileChatMenu) return undefined
+    const handleOutside = (e) => {
+      if (showMobileListMenu && mobileListMenuRef.current && !mobileListMenuRef.current.contains(e.target)) {
+        setShowMobileListMenu(false)
+      }
+      if (showMobileChatMenu && mobileChatMenuRef.current && !mobileChatMenuRef.current.contains(e.target)) {
+        setShowMobileChatMenu(false)
+      }
+    }
+    document.addEventListener('pointerdown', handleOutside)
+    return () => document.removeEventListener('pointerdown', handleOutside)
+  }, [showMobileListMenu, showMobileChatMenu])
+
   const friendsMenuPresence = useAnimatedPresence(showFriendsMenu, 210)
+  const mobileListMenuPresence = useAnimatedPresence(showMobileListMenu, 210)
+  const mobileChatMenuPresence = useAnimatedPresence(showMobileChatMenu, 210)
   const attachmentTrayPresence = useAnimatedPresence(showAttachmentTray && !isBlockedConversation, 210)
   const emojiPickerPresence = useAnimatedPresence(showEmojiPicker, 210)
   const actionMenuPresence = useAnimatedPresence(
@@ -3236,15 +3272,17 @@ export default function ChatConversation() {
 
   // Popovers are dismissible with Escape, matching the modal sheets.
   useEffect(() => {
-    if (!showAttachmentTray && !showEmojiPicker) return undefined
+    if (!showAttachmentTray && !showEmojiPicker && !showMobileListMenu && !showMobileChatMenu) return undefined
     const handleKeyDown = (event) => {
       if (event.key !== 'Escape') return
       setShowAttachmentTray(false)
       setShowEmojiPicker(false)
+      setShowMobileListMenu(false)
+      setShowMobileChatMenu(false)
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [showAttachmentTray, showEmojiPicker])
+  }, [showAttachmentTray, showEmojiPicker, showMobileListMenu, showMobileChatMenu])
   const [activeEmojiCategory, setActiveEmojiCategory] = useState(0)
   const [recordingDuration, setRecordingDuration] = useState(0)
   const [showScrollBottomFab, setShowScrollBottomFab] = useState(false)
@@ -3616,6 +3654,7 @@ export default function ChatConversation() {
     fetchMoodState()
     fetchReconnectState()
     fetchMemories()
+    fetchGhostSettings()
 
     const interval = setInterval(() => {
       fetchConversations()
@@ -3624,12 +3663,13 @@ export default function ChatConversation() {
       fetchUnreadCount()
       fetchMoodState()
       fetchReconnectState()
+      fetchGhostSettings()
       const currentRoom = useChatStore.getState().activeRoomId
       if (currentRoom) fetchRoomCapsules(currentRoom)
     }, 30000)
 
     return () => clearInterval(interval)
-  }, [fetchFeatureFlags, fetchConversations, fetchFriendsAndRequests, fetchNotifications, fetchUnreadCount, fetchInviteInfo, fetchContactSuggestions, fetchMoodState, fetchReconnectState, fetchMemories, fetchRoomCapsules])
+  }, [fetchFeatureFlags, fetchConversations, fetchFriendsAndRequests, fetchNotifications, fetchUnreadCount, fetchInviteInfo, fetchContactSuggestions, fetchMoodState, fetchReconnectState, fetchMemories, fetchRoomCapsules, fetchGhostSettings])
 
   useEffect(() => {
     if (!chatToken || !activeRoomId) return
@@ -4048,6 +4088,7 @@ export default function ChatConversation() {
       privacyShieldTarget,
       showCapsuleModal,
       showMemoriesModal,
+      showGhostModal,
       showMoodModal,
       showReconnectModal,
       confirmDialog,
@@ -4069,6 +4110,8 @@ export default function ChatConversation() {
       showAddFriendModal,
       showAttachmentTray,
       showEmojiPicker,
+      showMobileListMenu,
+      showMobileChatMenu,
       actionMessage,
       editingId,
       showMenu,
@@ -4101,12 +4144,15 @@ export default function ChatConversation() {
           if (s.privacyShieldTarget) { setPrivacyShieldTarget(null); return }
           if (s.showCapsuleModal) { setShowCapsuleModal(false); return }
           if (s.showMemoriesModal) { setShowMemoriesModal(false); return }
+          if (s.showGhostModal) { setShowGhostModal(false); return }
           if (s.showMoodModal) { setShowMoodModal(false); return }
           if (s.showReconnectModal) { setShowReconnectModal(false); return }
           if (s.confirmDialog) { setConfirmDialog(null); return }
           if (s.selectedPreviewImage) { handleClosePreview(); return }
           if (s.friendQuickActionsTarget) { setFriendQuickActionsTarget(null); return }
           if (s.showFriendsMenu) { setShowFriendsMenu(false); return }
+          if (s.showMobileListMenu) { setShowMobileListMenu(false); return }
+          if (s.showMobileChatMenu) { setShowMobileChatMenu(false); return }
           if (s.showSafetyVerificationModal) { setShowSafetyVerificationModal(false); return }
           if (s.showDisappearingModal) { setShowDisappearingModal(false); return }
           if (s.showStarredModal) { setShowStarredModal(false); return }
@@ -6273,7 +6319,7 @@ export default function ChatConversation() {
       }`}
     >
       {/* ── TOP APPLICATION HEADER ── */}
-      <header className={`ios-safe-header z-30 flex min-h-[58px] sm:min-h-[64px] shrink-0 items-center justify-between border-b px-2.5 sm:px-5 transition-[color,background-color,border-color,transform,opacity] duration-200 select-none ${
+      <header className={`ios-safe-header z-30 flex min-h-[58px] sm:min-h-[64px] shrink-0 items-center justify-between gap-2 border-b px-3 sm:px-5 transition-[color,background-color,border-color,transform,opacity] duration-200 select-none ${
         mobileView === 'chat' ? 'max-md:-translate-x-4 max-md:opacity-90 max-md:pointer-events-none' : 'max-md:translate-x-0 max-md:opacity-100'
       } ${
         isLight 
@@ -6281,7 +6327,7 @@ export default function ChatConversation() {
           : 'border-white/[0.07] bg-[#0f1114] text-white'
       }`}>
         {/* Left: User Profile & Identity (Clickable to open Profile & Settings) */}
-        <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+        <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1">
           <div 
             onClick={() => setShowProfileDrawer(true)}
             onKeyDown={(e) => {
@@ -6297,9 +6343,9 @@ export default function ChatConversation() {
             className="group flex min-w-0 cursor-pointer select-none items-center gap-2.5"
             title="Open Profile & Settings"
           >
-            {/* User Avatar with luxury aura */}
+            {/* User Avatar */}
             <div className="relative shrink-0">
-              <div className={`h-9 w-9 shrink-0 overflow-hidden rounded-xl border transition-transform duration-200 group-hover:scale-[1.03] sm:h-10 sm:w-10 ${
+              <div className={`h-9 w-9 shrink-0 overflow-hidden rounded-full border transition-transform duration-200 group-hover:scale-[1.03] sm:h-10 sm:w-10 ${
                 isLight ? 'border-slate-200 bg-amber-50 text-amber-800' : 'border-white/10 bg-[#1a1d22] text-amber-300'
               }`}>
                 <div className="flex h-full w-full items-center justify-center overflow-hidden text-xs font-semibold sm:text-sm">
@@ -6309,7 +6355,7 @@ export default function ChatConversation() {
                       alt={chatUser?.name || chatUser?.username || 'Profile'}
                       loading="lazy"
                       decoding="async"
-                      className="w-full h-full object-cover rounded-[14px]"
+                      className="w-full h-full object-cover rounded-full"
                     />
                   ) : (
                     <span>
@@ -6319,15 +6365,17 @@ export default function ChatConversation() {
                 </div>
               </div>
               {/* Subtle online beacon dot on user avatar */}
-              <span className="absolute -bottom-0.5 -right-0.5 flex h-3 w-3 items-center justify-center pointer-events-none">
-                <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-500 ring-2 ring-white dark:ring-[#121215]" />
+              <span className="absolute bottom-0 right-0 flex h-2.5 w-2.5 items-center justify-center pointer-events-none">
+                <span className={`relative inline-flex h-2.5 w-2.5 rounded-full ring-2 ring-white dark:ring-[#0f1114] ${
+                  ghostSettings?.hide_online_status ? 'bg-indigo-400' : 'bg-emerald-500'
+                }`} />
               </span>
             </div>
 
             {/* User Name & Handle */}
             <div className="min-w-0">
               <div className="flex items-center gap-1.5 min-w-0">
-                <h1 className={`truncate text-sm font-semibold tracking-tight transition-colors group-hover:text-amber-600 dark:group-hover:text-amber-400 sm:text-[15px] ${
+                <h1 className={`truncate text-[15px] font-semibold tracking-tight transition-colors group-hover:text-amber-600 dark:group-hover:text-amber-400 ${
                   isLight ? 'text-slate-900' : 'text-white'
                 }`}>
                   {chatUser?.name || chatUser?.full_name || chatBrandName}
@@ -6339,17 +6387,30 @@ export default function ChatConversation() {
                   Encrypted
                 </span>
               </div>
-              <p className={`text-[10px] sm:text-[11px] font-mono truncate group-hover:underline flex items-center gap-1 ${
-                isLight ? 'text-amber-700' : 'text-[#facc15]'
-              }`}>
-                {chatUser?.username ? `@${chatUser.username}` : '@member'}
-              </p>
+              <div className="flex items-center gap-1.5 min-w-0">
+                <p className={`text-[11px] font-mono truncate group-hover:underline ${
+                  isLight ? 'text-slate-500' : 'text-zinc-400'
+                }`}>
+                  {chatUser?.username ? `@${chatUser.username}` : '@member'}
+                </p>
+                {featureFlags?.ghost_mode !== false && (
+                  ghostSettings?.hide_online_status
+                  || ghostSettings?.hide_last_seen
+                  || ghostSettings?.hide_read_receipts
+                  || ghostSettings?.hide_typing_indicator
+                ) && (
+                  <span className="inline-flex items-center gap-0.5 rounded-full bg-indigo-500/15 px-1.5 py-0.2 text-[9px] font-bold text-indigo-400 shrink-0">
+                    <Ghost className="w-2.5 h-2.5" />
+                    <span className="hidden xs:inline">Ghost</span>
+                  </span>
+                )}
+              </div>
             </div>
           </div>
         </div>
 
-        {/* Right: Quick Actions (Mood, Add Friend, Theme Toggle, Notifications) */}
-        <div className="flex items-center gap-1 sm:gap-2 shrink-0">
+        {/* Right (Mobile < sm): Streamlined 4-Icon Classic Action Cluster + Quick Menu */}
+        <div className="flex sm:hidden items-center gap-0.5 shrink-0">
           {featureFlags?.mood_connect !== false && (
             <button
               type="button"
@@ -6360,7 +6421,281 @@ export default function ChatConversation() {
               }}
               title={myMood ? `Mood: ${myMood.label}` : 'Share Mood (Mood Connect)'}
               aria-label="Mood Connect"
-              className={`ui-btn h-9 min-h-0 gap-1 px-2 text-xs border transition-colors ${
+              className={`ui-icon-btn h-9 w-9 ${
+                myMood
+                  ? isLight ? 'bg-amber-50 text-amber-800 border-amber-200' : 'bg-amber-500/15 text-amber-300 border-amber-500/25'
+                  : ''
+              }`}
+            >
+              {myMood ? (
+                <span className="text-[17px] leading-none">{myMood.emoji}</span>
+              ) : (
+                <SmilePlus className="w-[19px] h-[19px] stroke-[1.85]" />
+              )}
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              triggerHaptic('light')
+              setShowAddFriendModal(true)
+              fetchFriendsAndRequests()
+            }}
+            title="Add Friend & Search Users"
+            aria-label="Add friend and search users"
+            className="ui-icon-btn relative h-9 w-9"
+          >
+            <UserPlus className="w-[19px] h-[19px] stroke-[1.85]" />
+            {pendingRequestsCount > 0 && (
+              <span className="absolute top-1 right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-rose-500 text-white text-[9px] font-black flex items-center justify-center shadow-xs">
+                {pendingRequestsCount > 9 ? '9+' : pendingRequestsCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              triggerHaptic('light')
+              setShowNotificationsDrawer(true)
+              fetchNotifications()
+            }}
+            title="Chat Notifications"
+            aria-label={unreadCount > 0 ? `Chat notifications, ${unreadCount} unread` : 'Chat notifications'}
+            className="ui-icon-btn relative h-9 w-9"
+          >
+            <Bell className="w-[19px] h-[19px] stroke-[1.85]" />
+            {unreadCount > 0 && (
+              <span className={`absolute top-1 right-1 min-w-[15px] h-[15px] px-1 rounded-full text-[9px] font-black flex items-center justify-center shadow-xs ${
+                isLight ? 'bg-amber-500 text-white' : 'bg-[#facc15] text-[#09090b]'
+              }`}>
+                {unreadCount > 9 ? '9+' : unreadCount}
+              </span>
+            )}
+          </button>
+
+          {/* Mobile Quick Tools & Settings Overflow Menu */}
+          <div className="relative" ref={mobileListMenuRef}>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation()
+                triggerHaptic('light')
+                setShowMobileListMenu((prev) => !prev)
+              }}
+              aria-expanded={showMobileListMenu}
+              aria-label="More options"
+              title="More options"
+              className={`ui-icon-btn relative h-9 w-9 ${
+                showMobileListMenu
+                  ? isLight ? 'bg-slate-100 text-slate-900' : 'bg-white/10 text-white'
+                  : ''
+              }`}
+            >
+              <MoreVertical className="w-[19px] h-[19px] stroke-[1.85]" />
+            </button>
+
+            {mobileListMenuPresence.mounted && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className={`absolute right-0 top-full mt-2 w-60 rounded-2xl border shadow-2xl p-1.5 z-50 origin-top-right ${popoverMotionClass(mobileListMenuPresence.isClosing)} ${
+                  isLight
+                    ? 'bg-white/98 backdrop-blur-xl border-slate-200 text-slate-900 shadow-slate-300/60'
+                    : 'bg-[#15171c]/98 backdrop-blur-xl border-white/10 text-white shadow-black/90'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    triggerHaptic('light')
+                    setShowMobileListMenu(false)
+                    setShowCreateGroupModal(true)
+                    fetchFriendsAndRequests()
+                  }}
+                  className={`w-full px-3 py-2.5 text-left rounded-xl text-xs font-semibold flex items-center gap-3 transition-colors cursor-pointer ${
+                    isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-white/[0.06] text-zinc-100'
+                  }`}
+                >
+                  <Users className="w-4 h-4 text-amber-500 shrink-0 stroke-[1.85]" />
+                  <span>New Group</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    triggerHaptic('light')
+                    setShowMobileListMenu(false)
+                    openCallHistory()
+                  }}
+                  className={`w-full px-3 py-2.5 text-left rounded-xl text-xs font-semibold flex items-center gap-3 transition-colors cursor-pointer ${
+                    isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-white/[0.06] text-zinc-100'
+                  }`}
+                >
+                  <History className="w-4 h-4 text-sky-500 shrink-0 stroke-[1.85]" />
+                  <span>Call History</span>
+                </button>
+
+                {featureFlags?.our_memories !== false && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      triggerHaptic('light')
+                      setShowMobileListMenu(false)
+                      setShowMemoriesModal(true)
+                    }}
+                    className={`w-full px-3 py-2.5 text-left rounded-xl text-xs font-semibold flex items-center justify-between transition-colors cursor-pointer ${
+                      isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-white/[0.06] text-zinc-100'
+                    }`}
+                  >
+                    <span className="flex items-center gap-3">
+                      <Bookmark className="w-4 h-4 text-rose-500 shrink-0 stroke-[1.85]" />
+                      <span>Our Memories</span>
+                    </span>
+                    {Number(memoriesStats?.total_count || 0) > 0 && (
+                      <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded-full bg-rose-500/15 text-rose-400">
+                        {memoriesStats.total_count}
+                      </span>
+                    )}
+                  </button>
+                )}
+
+                {featureFlags?.ghost_mode !== false && (() => {
+                  const ghostActive = Boolean(
+                    ghostSettings?.hide_online_status
+                    || ghostSettings?.hide_last_seen
+                    || ghostSettings?.hide_read_receipts
+                    || ghostSettings?.hide_typing_indicator
+                  )
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        triggerHaptic('light')
+                        setShowMobileListMenu(false)
+                        setShowGhostModal(true)
+                      }}
+                      className={`w-full px-3 py-2.5 text-left rounded-xl text-xs font-semibold flex items-center justify-between transition-colors cursor-pointer ${
+                        isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-white/[0.06] text-zinc-100'
+                      }`}
+                    >
+                      <span className="flex items-center gap-3">
+                        <Ghost className="w-4 h-4 text-indigo-400 shrink-0 stroke-[1.85]" />
+                        <span>Ghost Mode</span>
+                      </span>
+                      <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-full ${
+                        ghostActive
+                          ? 'bg-indigo-500/20 text-indigo-400'
+                          : isLight ? 'bg-slate-100 text-slate-500' : 'bg-white/10 text-zinc-400'
+                      }`}>
+                        {ghostActive ? 'Active' : 'Off'}
+                      </span>
+                    </button>
+                  )
+                })()}
+
+                {featureFlags?.reconnect_mvp !== false && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      triggerHaptic('light')
+                      setShowMobileListMenu(false)
+                      setShowReconnectModal(true)
+                    }}
+                    className={`w-full px-3 py-2.5 text-left rounded-xl text-xs font-semibold flex items-center justify-between transition-colors cursor-pointer ${
+                      isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-white/[0.06] text-zinc-100'
+                    }`}
+                  >
+                    <span className="flex items-center gap-3">
+                      <Sparkles className="w-4 h-4 text-amber-500 shrink-0 stroke-[1.85]" />
+                      <span>JDLX Reconnect</span>
+                    </span>
+                    <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-full ${
+                      reconnectSettings?.enabled
+                        ? 'bg-emerald-500/15 text-emerald-500'
+                        : isLight ? 'bg-slate-100 text-slate-500' : 'bg-white/10 text-zinc-400'
+                    }`}>
+                      {reconnectSettings?.enabled ? 'On' : 'Off'}
+                    </span>
+                  </button>
+                )}
+
+                <div className={`my-1 h-px ${isLight ? 'bg-slate-100' : 'bg-white/[0.07]'}`} />
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    triggerHaptic('light')
+                    toggleChatTheme()
+                  }}
+                  className={`w-full px-3 py-2.5 text-left rounded-xl text-xs font-semibold flex items-center justify-between transition-colors cursor-pointer ${
+                    isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-white/[0.06] text-zinc-100'
+                  }`}
+                >
+                  <span className="flex items-center gap-3">
+                    {chatTheme === 'system'
+                      ? <Monitor className="w-4 h-4 text-zinc-400 shrink-0 stroke-[1.85]" />
+                      : chatTheme === 'light'
+                        ? <Sun className="w-4 h-4 text-amber-500 shrink-0 stroke-[1.85]" />
+                        : <Moon className="w-4 h-4 text-amber-400 shrink-0 stroke-[1.85]" />}
+                    <span>Appearance</span>
+                  </span>
+                  <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-full ${
+                    isLight ? 'bg-slate-100 text-slate-600' : 'bg-white/10 text-zinc-300'
+                  }`}>
+                    {themeLabel}
+                  </span>
+                </button>
+
+                {!isPwaInstalled && !isCapacitorNative() && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      triggerHaptic('light')
+                      setShowMobileListMenu(false)
+                      triggerPwaInstall()
+                    }}
+                    className={`w-full px-3 py-2.5 text-left rounded-xl text-xs font-semibold flex items-center gap-3 transition-colors cursor-pointer ${
+                      isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-white/[0.06] text-zinc-100'
+                    }`}
+                  >
+                    <Download className="w-4 h-4 text-amber-500 shrink-0 stroke-[1.85]" />
+                    <span>Install App</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    triggerHaptic('light')
+                    setShowMobileListMenu(false)
+                    setShowProfileDrawer(true)
+                  }}
+                  className={`w-full px-3 py-2.5 text-left rounded-xl text-xs font-semibold flex items-center gap-3 transition-colors cursor-pointer ${
+                    isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-white/[0.06] text-zinc-100'
+                  }`}
+                >
+                  <Settings className="w-4 h-4 text-amber-500 shrink-0 stroke-[1.85]" />
+                  <span>Profile &amp; Settings</span>
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Right (Desktop & Tablet sm+): Full Quick Actions */}
+        <div className="hidden sm:flex items-center gap-1.5 sm:gap-2 shrink-0">
+          {featureFlags?.mood_connect !== false && (
+            <button
+              type="button"
+              onClick={() => {
+                triggerHaptic('light')
+                setMoodModalTab('mine')
+                setShowMoodModal(true)
+              }}
+              title={myMood ? `Mood: ${myMood.label}` : 'Share Mood (Mood Connect)'}
+              aria-label="Mood Connect"
+              className={`ui-btn h-9 min-h-0 gap-1.5 px-2.5 text-xs border transition-colors ${
                 myMood
                   ? isLight
                     ? 'bg-amber-50 border-amber-200 text-amber-900'
@@ -6373,7 +6708,7 @@ export default function ChatConversation() {
               {myMood ? (
                 <span className="text-sm leading-none">{myMood.emoji}</span>
               ) : (
-                <HeartHandshake className="w-4 h-4 text-amber-500" />
+                <SmilePlus className="w-4 h-4 text-amber-500" />
               )}
               <span className="hidden lg:inline text-[11px] font-bold">
                 {myMood ? myMood.label : 'Mood'}
@@ -6388,10 +6723,10 @@ export default function ChatConversation() {
             }}
             title="Add Friend & Search Users"
             aria-label="Add friend and search users"
-            className="ui-btn ui-btn-primary h-9 min-h-0 gap-1.5 px-2.5 text-xs sm:px-3"
+            className="ui-btn ui-btn-primary h-9 min-h-0 gap-1.5 px-3 text-xs"
           >
             <UserPlus className="w-4 h-4" />
-            <span className="hidden sm:inline">Add Friend</span>
+            <span>Add Friend</span>
             {pendingRequestsCount > 0 && (
               <span className="w-4 h-4 rounded-full bg-rose-500 text-white text-[9px] font-black flex items-center justify-center">
                 {pendingRequestsCount}
@@ -6410,7 +6745,7 @@ export default function ChatConversation() {
             aria-label="Create a group"
             className="ui-icon-btn"
           >
-            <Users className="w-5 h-5" />
+            <Users className="w-5 h-5 stroke-[1.85]" />
           </button>
 
           {/* Quick Theme Switcher Button */}
@@ -6421,10 +6756,10 @@ export default function ChatConversation() {
             className="ui-icon-btn"
           >
             {chatTheme === 'system'
-              ? <Monitor className="w-5 h-5" />
+              ? <Monitor className="w-5 h-5 stroke-[1.85]" />
               : chatTheme === 'light'
-                ? <Moon className="w-5 h-5" />
-                : <Sun className="w-5 h-5 text-[#facc15]" />}
+                ? <Moon className="w-5 h-5 stroke-[1.85]" />
+                : <Sun className="w-5 h-5 text-[#facc15] stroke-[1.85]" />}
           </button>
 
           {/* Install App Button (PWA - hidden in native APK) */}
@@ -6450,7 +6785,7 @@ export default function ChatConversation() {
             aria-label={unreadCount > 0 ? `Chat notifications, ${unreadCount} unread` : 'Chat notifications'}
             className="ui-icon-btn relative"
           >
-            <Bell className="w-5 h-5" />
+            <Bell className="w-5 h-5 stroke-[1.85]" />
             {unreadCount > 0 && (
               <span className={`absolute top-1.5 right-1.5 w-4 h-4 rounded-full text-[9px] font-black flex items-center justify-center shadow-sm ${
                 isLight ? 'bg-amber-500 text-white' : 'bg-[#facc15] text-[#09090b]'
@@ -6471,9 +6806,9 @@ export default function ChatConversation() {
           isLight ? 'border-[#e4e7ec] bg-white' : 'border-white/[0.07] bg-[#0f1114]'
         } ${mobileView === 'chat' ? 'max-md:-translate-x-4 max-md:opacity-90 max-md:pointer-events-none' : 'max-md:translate-x-0 max-md:opacity-100'}`}>
           {/* Search Contacts / Filter Bar */}
-          <div className={`border-b p-3 ${isLight ? 'border-[#e4e7ec] bg-white' : 'border-white/[0.07] bg-[#0f1114]'}`}>
+          <div className={`border-b px-3 pt-2.5 pb-2.5 ${isLight ? 'border-[#e4e7ec] bg-white' : 'border-white/[0.07] bg-[#0f1114]'}`}>
             <div className="relative flex items-center">
-              <Search className={`pointer-events-none absolute left-3 top-2.5 h-4 w-4 ${isLight ? 'text-slate-400' : 'text-zinc-500'}`} />
+              <Search className={`pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 ${isLight ? 'text-slate-400' : 'text-zinc-500'}`} />
               <input
                 type="text"
                 placeholder="Search chats or friends"
@@ -6481,7 +6816,7 @@ export default function ChatConversation() {
                 onChange={(e) => setConversationFilter(e.target.value)}
                 aria-label="Search chats or friends"
                 role="searchbox"
-                className={`h-9 w-full rounded-lg border py-0 pl-9 pr-8 text-xs font-medium transition-colors focus:outline-none ${
+                className={`h-10 w-full rounded-xl border py-0 pl-9 pr-9 text-sm sm:text-xs font-medium transition-colors focus:outline-none ${
                   isLight
                     ? 'border-transparent bg-[#f2f4f7] text-slate-900 placeholder:text-slate-500 hover:bg-[#eef0f4] focus:border-amber-500/50 focus:bg-white'
                     : 'border-transparent bg-[#16191e] text-white placeholder:text-zinc-500 hover:bg-[#1a1e24] focus:border-amber-500/40 focus:bg-[#16191e]'
@@ -6493,7 +6828,7 @@ export default function ChatConversation() {
                   onClick={() => setConversationFilter('')}
                   title="Clear search"
                   aria-label="Clear search"
-                  className={`absolute right-2 top-1/2 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md transition-colors ${
+                  className={`absolute right-2 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full transition-colors ${
                     isLight ? 'text-slate-400 hover:bg-slate-200 hover:text-slate-600' : 'text-zinc-500 hover:bg-white/10 hover:text-zinc-200'
                   }`}
                 >
@@ -6503,7 +6838,7 @@ export default function ChatConversation() {
             </div>
 
             {/* Thumb-friendly Filter Tabs (All / Unread / Pinned) */}
-            <div className="flex items-center gap-1.5 pt-2 select-none overflow-x-auto scrollbar-none touch-scroll">
+            <div className="flex items-center gap-1.5 pt-2.5 select-none overflow-x-auto scrollbar-none touch-scroll">
               <button
                 type="button"
                 onClick={() => {
@@ -6511,21 +6846,21 @@ export default function ChatConversation() {
                   setConversationTabFilter('all')
                 }}
                 aria-pressed={conversationTabFilter === 'all'}
-                className={`flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                className={`flex min-h-[32px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3 py-1 text-xs sm:text-[11px] font-semibold transition-colors ${
                   conversationTabFilter === 'all'
                     ? isLight
                       ? 'bg-[#101828] text-white shadow-sm'
-                      : 'bg-white/[0.1] text-white shadow-sm'
+                      : 'bg-white/[0.12] text-white shadow-sm'
                     : isLight
-                      ? 'text-slate-600 hover:bg-slate-100'
-                      : 'text-zinc-400 hover:bg-white/[0.05]'
+                      ? 'bg-slate-100/80 text-slate-600 hover:bg-slate-200/70'
+                      : 'bg-white/[0.04] text-zinc-400 hover:bg-white/[0.08]'
                 }`}
               >
                 <span>All</span>
-                <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium tabular-nums ${
+                <span className={`rounded-full px-1.5 py-0.2 text-[10px] font-semibold tabular-nums ${
                   conversationTabFilter === 'all'
                     ? isLight ? 'bg-white/20 text-white' : 'bg-white/15 text-white'
-                    : isLight ? 'bg-slate-200 text-slate-600' : 'bg-white/[0.07] text-zinc-400'
+                    : isLight ? 'bg-slate-200 text-slate-600' : 'bg-white/[0.08] text-zinc-400'
                 }`}>
                   {conversations.length}
                 </span>
@@ -6538,19 +6873,19 @@ export default function ChatConversation() {
                   setConversationTabFilter('unread')
                 }}
                 aria-pressed={conversationTabFilter === 'unread'}
-                className={`flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                className={`flex min-h-[32px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3 py-1 text-xs sm:text-[11px] font-semibold transition-colors ${
                   conversationTabFilter === 'unread'
                     ? isLight
                       ? 'bg-[#101828] text-white shadow-sm'
-                      : 'bg-white/[0.1] text-white shadow-sm'
+                      : 'bg-white/[0.12] text-white shadow-sm'
                     : isLight
-                      ? 'text-slate-600 hover:bg-slate-100'
-                      : 'text-zinc-400 hover:bg-white/[0.05]'
+                      ? 'bg-slate-100/80 text-slate-600 hover:bg-slate-200/70'
+                      : 'bg-white/[0.04] text-zinc-400 hover:bg-white/[0.08]'
                 }`}
               >
                 <span>Unread</span>
                 {unreadConversationsCount > 0 && (
-                  <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium tabular-nums ${
+                  <span className={`rounded-full px-1.5 py-0.2 text-[10px] font-semibold tabular-nums ${
                     conversationTabFilter === 'unread'
                       ? isLight ? 'bg-white/20 text-white' : 'bg-white/15 text-white'
                       : 'bg-amber-500 text-white'
@@ -6567,23 +6902,23 @@ export default function ChatConversation() {
                   setConversationTabFilter('pinned')
                 }}
                 aria-pressed={conversationTabFilter === 'pinned'}
-                className={`flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                className={`flex min-h-[32px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3 py-1 text-xs sm:text-[11px] font-semibold transition-colors ${
                   conversationTabFilter === 'pinned'
                     ? isLight
                       ? 'bg-[#101828] text-white shadow-sm'
-                      : 'bg-white/[0.1] text-white shadow-sm'
+                      : 'bg-white/[0.12] text-white shadow-sm'
                     : isLight
-                      ? 'text-slate-600 hover:bg-slate-100'
-                      : 'text-zinc-400 hover:bg-white/[0.05]'
+                      ? 'bg-slate-100/80 text-slate-600 hover:bg-slate-200/70'
+                      : 'bg-white/[0.04] text-zinc-400 hover:bg-white/[0.08]'
                 }`}
               >
                 <Pin className="w-3 h-3 shrink-0 fill-current" />
                 <span>Pinned</span>
                 {pinnedConversationsCount > 0 && (
-                  <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium tabular-nums ${
+                  <span className={`rounded-full px-1.5 py-0.2 text-[10px] font-semibold tabular-nums ${
                     conversationTabFilter === 'pinned'
                       ? isLight ? 'bg-white/20 text-white' : 'bg-white/15 text-white'
-                      : isLight ? 'bg-slate-200 text-slate-600' : 'bg-white/[0.07] text-zinc-400'
+                      : isLight ? 'bg-slate-200 text-slate-600' : 'bg-white/[0.08] text-zinc-400'
                   }`}>
                     {pinnedConversationsCount}
                   </span>
@@ -6853,6 +7188,39 @@ export default function ChatConversation() {
                               )}
                             </button>
                           )}
+                          {featureFlags?.ghost_mode !== false && (() => {
+                            const ghostActive = Boolean(
+                              ghostSettings?.hide_online_status
+                              || ghostSettings?.hide_last_seen
+                              || ghostSettings?.hide_read_receipts
+                              || ghostSettings?.hide_typing_indicator
+                            )
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  triggerHaptic('light')
+                                  setShowFriendsMenu(false)
+                                  setShowGhostModal(true)
+                                }}
+                                className={`w-full px-2.5 py-1.5 text-left rounded-xl text-xs font-bold flex items-center justify-between transition-colors cursor-pointer ${
+                                  isLight ? 'hover:bg-amber-50 text-slate-800' : 'hover:bg-yellow-500/10 text-zinc-200'
+                                }`}
+                              >
+                                <div className="flex items-center gap-2.5">
+                                  <Ghost className="w-3.5 h-3.5 text-indigo-400" />
+                                  <span>Ghost Mode</span>
+                                </div>
+                                <span className={`text-[9px] font-mono font-bold px-1.5 py-0.5 rounded ${
+                                  ghostActive
+                                    ? 'bg-indigo-500/20 text-indigo-400'
+                                    : 'bg-zinc-500/15 text-zinc-400'
+                                }`}>
+                                  {ghostActive ? 'Active' : 'Off'}
+                                </span>
+                              </button>
+                            )
+                          })()}
                           <button
                             type="button"
                             onClick={() => {
@@ -6875,10 +7243,10 @@ export default function ChatConversation() {
               </div>
 
               {/* Friends Horizontal Scroll List (Tap to Chat, Tap & Hold on Mobile / 3-Dot on Desktop for Settings) */}
-              <div className="flex gap-2 overflow-x-auto pb-1 scrollbar-none overscroll-x-contain touch-scroll">
+              <div className="flex gap-1.5 overflow-x-auto pb-0.5 scrollbar-none overscroll-x-contain touch-scroll">
                 {sortedFriends.map((fr) => {
                   const friendDisappearing = getDisappearingMode(fr)
-                  const isOnline = Boolean(
+                  const isOnline = !ghostSettings?.hide_online_status && Boolean(
                     fr.is_online || 
                     (activeConversation && (sameId(fr.friend_id, activeConversation.other_user?.id) || sameId(fr.friend_id, activeConversation.contact_id)) && isContactOnline)
                   )
@@ -6905,15 +7273,17 @@ export default function ChatConversation() {
                           handleDirectChatStart({ id: fr.friend_id, username: fr.username, name: fr.name })
                         }}
                         title={`Chat with @${fr.username || fr.name}\n• Mobile: Tap & hold for friend settings\n• Desktop: Click 3-dot or right-click`}
-                        className={`w-20 p-2 rounded-2xl border flex flex-col items-center gap-1 active:scale-95 tap-bounce transition-all cursor-pointer select-none ${
+                        className={`w-[68px] py-1.5 px-1 rounded-2xl flex flex-col items-center gap-1.5 active:scale-95 tap-bounce transition-all cursor-pointer select-none ${
                           isLight
-                            ? 'bg-slate-50 border-slate-200 hover:border-amber-300'
-                            : 'bg-[#18181b] border-white/[0.07] hover:border-[#facc15]/40'
+                            ? 'hover:bg-slate-100/80'
+                            : 'hover:bg-white/[0.04]'
                         }`}
                       >
                         <div className="relative shrink-0">
-                          <span className={`w-8 h-8 rounded-xl flex items-center justify-center font-black text-xs overflow-hidden ${
-                            isLight ? 'bg-amber-100 text-amber-700' : 'bg-yellow-500/20 text-[#facc15]'
+                          <span className={`w-11 h-11 rounded-full flex items-center justify-center font-semibold text-sm overflow-hidden border ${
+                            isOnline
+                              ? isLight ? 'border-emerald-400/70 bg-amber-50 text-amber-800' : 'border-emerald-500/50 bg-[#1a1d22] text-[#facc15]'
+                              : isLight ? 'border-slate-200 bg-slate-100 text-slate-700' : 'border-white/10 bg-[#1a1d22] text-zinc-200'
                           }`}>
                             {fr.profile_image ? (
                               <img src={resolveMediaUrl(fr.profile_image)} alt="" loading="lazy" decoding="async" className="w-full h-full object-cover pointer-events-none" />
@@ -6922,32 +7292,30 @@ export default function ChatConversation() {
                             )}
                           </span>
                           {isOnline ? (
-                            <span className="absolute -bottom-0.5 -right-0.5 flex h-3 w-3 items-center justify-center pointer-events-none" title="Online">
-                              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
-                              <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-emerald-500 border-2 border-white dark:border-[#18181b] animate-presence-beacon" />
+                            <span className="absolute bottom-0 right-0 flex h-3 w-3 items-center justify-center pointer-events-none" title="Online">
+                              <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-emerald-500 border-2 border-white dark:border-[#0f1114]" />
                             </span>
                           ) : null}
                           {friendDisappearing !== 'off' && (
                             <span 
-                              className="absolute -top-1 -right-1 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-amber-500 text-black text-[8px] font-black pointer-events-none shadow-xs border border-white dark:border-black" 
+                              className="absolute -top-0.5 -right-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-amber-400 text-[#171204] pointer-events-none shadow-xs border border-white dark:border-[#0f1114]" 
                               title={`Auto-delete: ${friendDisappearing}`}
                             >
-                              ⏱
+                              <Timer className="w-2.5 h-2.5 stroke-[2.2]" />
                             </span>
                           )}
                           {friendMoodByUserId.get(String(fr.friend_id)) && (
                             <span
-                              className="absolute -top-1 -left-1 flex h-4 w-4 items-center justify-center rounded-full bg-white dark:bg-[#111216] text-[10px] pointer-events-none shadow-xs border border-amber-400/50"
+                              className="absolute -top-0.5 -left-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-white dark:bg-[#111216] text-[10px] pointer-events-none shadow-xs border border-amber-400/50"
                               title={`Mood: ${friendMoodByUserId.get(String(fr.friend_id)).label}`}
                             >
                               {friendMoodByUserId.get(String(fr.friend_id)).emoji}
                             </span>
                           )}
                         </div>
-                        <span className={`text-[10px] font-bold truncate w-full text-center ${isLight ? 'text-slate-800' : 'text-white'}`}>
+                        <span className={`text-[11px] font-medium truncate w-full text-center leading-tight ${isLight ? 'text-slate-700' : 'text-zinc-200'}`}>
                           {getContactDisplayName(fr) || fr.name || (fr.username ? `@${fr.username}` : 'Friend')}
                         </span>
-                        <span className="text-[9px] font-black text-emerald-500 uppercase">Message</span>
                       </button>
 
                       {/* Desktop Only 3-Dot Options Button */}
@@ -7166,7 +7534,7 @@ export default function ChatConversation() {
               <>
                 {filteredConversations.map((conv) => {
                   const isSelected = sameId(activeRoomId, conv.id)
-                  const isOnline = Boolean(
+                  const isOnline = !ghostSettings?.hide_online_status && Boolean(
                     (sameId(activeRoomId, conv.id) && isContactOnline) || 
                     conv.contact_online ||
                     conv.other_user?.is_online ||
@@ -7176,7 +7544,7 @@ export default function ChatConversation() {
                   const hasDraft = Boolean(roomDraft && !isSelected)
                   const isSentByMe = Boolean(chatUser?.id && sameId(conv.last_message_user_id, chatUser.id) && conv.last_message)
                   const isPinned = pinnedRoomIds.some((id) => sameId(id, conv.id))
-                  const isPeerTypingThisRoom = Boolean(sameId(activeRoomId, conv.id) && peerTyping)
+                  const isPeerTypingThisRoom = !ghostSettings?.hide_typing_indicator && Boolean(sameId(activeRoomId, conv.id) && peerTyping)
 
                   return (
                     <SwipeableConversationRow
@@ -7192,7 +7560,9 @@ export default function ChatConversation() {
                       isLight={isLight}
                     >
                       <div
-                        className={`group relative flex cursor-pointer select-none items-center gap-3 border-l-2 p-3 transition-colors sm:p-3.5 ${
+                        className={`group relative flex cursor-pointer select-none items-center gap-3 border-l-2 px-3.5 py-3 transition-colors sm:p-3.5 after:content-[''] after:absolute after:bottom-0 after:left-[72px] after:right-3.5 after:h-px ${
+                          isLight ? 'after:bg-slate-100' : 'after:bg-white/[0.04]'
+                        } ${
                           isSelected
                             ? isLight
                               ? 'border-amber-500 bg-amber-50/60'
@@ -7202,16 +7572,16 @@ export default function ChatConversation() {
                               : 'border-transparent bg-transparent hover:bg-white/[0.025]'
                         }`}
                       >
-                        {/* Contact Avatar with Live Online Presence Beacon & Luxury Bezel */}
+                        {/* Contact Avatar with Live Online Presence Beacon */}
                         <div className="relative shrink-0">
-                          <div className={`flex h-12 w-12 items-center justify-center overflow-hidden rounded-xl border text-sm font-semibold transition-transform group-hover:scale-[1.02] ${
+                          <div className={`flex h-12 w-12 items-center justify-center overflow-hidden rounded-full border text-sm font-semibold transition-transform group-hover:scale-[1.02] ${
                             isSelected
                               ? isLight
                                 ? 'border-amber-300 bg-amber-100 text-amber-800'
                                 : 'border-amber-500/30 bg-amber-500/15 text-amber-200'
                               : isLight
                                 ? 'border-slate-200 bg-[#f2f4f7] text-slate-600'
-                                : 'border-white/[0.07] bg-[#1a1d22] text-zinc-300'
+                                : 'border-white/[0.08] bg-[#1a1d22] text-zinc-300'
                           }`}>
                             {conv.contact_avatar ? (
                               <img src={resolveMediaUrl(conv.contact_avatar)} alt="" loading="lazy" decoding="async" className="h-full w-full object-cover" />
@@ -7220,9 +7590,8 @@ export default function ChatConversation() {
                             )}
                           </div>
                           {isOnline && (
-                            <span className="absolute -bottom-0.5 -right-0.5 flex h-3.5 w-3.5 items-center justify-center pointer-events-none" title="Online">
-                              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
-                              <span className="relative inline-flex h-3 w-3 rounded-full bg-emerald-500 border-2 border-white dark:border-[#121215] shadow-xs presence-beacon ring-1 ring-emerald-400/40" />
+                            <span className="absolute bottom-0 right-0 flex h-3 w-3 items-center justify-center pointer-events-none" title="Online">
+                              <span className="relative inline-flex h-3 w-3 rounded-full bg-emerald-500 border-2 border-white dark:border-[#0f1114]" />
                             </span>
                           )}
                         </div>
@@ -7230,7 +7599,7 @@ export default function ChatConversation() {
                         {/* Chat Details */}
                         <div className="flex-1 min-w-0">
                           <div className="flex items-center justify-between mb-1">
-                            <h4 className={`flex min-w-0 items-center gap-1.5 truncate text-[13px] font-semibold transition-colors ${
+                            <h4 className={`flex min-w-0 items-center gap-1.5 truncate text-[14.5px] sm:text-[13.5px] font-semibold transition-colors ${
                               isLight ? 'text-slate-900' : 'text-zinc-100'
                             }`}>
                               <span className="truncate">{getContactDisplayName(conv)}</span>
@@ -7247,15 +7616,15 @@ export default function ChatConversation() {
                             <div className="flex items-center gap-1.5 shrink-0 ml-2">
                               {/* Muted Icon */}
                               {isRoomMuted(conv.id) && (
-                                <VolumeX className="w-3 h-3 text-zinc-400 dark:text-zinc-500 shrink-0" title={`Notifications muted (${getMuteRemainingLabel(conv.id)})`} />
+                                <VolumeX className="w-3.5 h-3.5 text-zinc-400 dark:text-zinc-500 shrink-0" title={`Notifications muted (${getMuteRemainingLabel(conv.id)})`} />
                               )}
                               {/* Pinned Icon */}
                               {isPinned && (
                                 <Pin className="w-3 h-3 text-[#facc15] fill-[#facc15] shrink-0" title="Pinned chat" />
                               )}
-                              <span className={`text-[10px] font-normal tabular-nums ${
+                              <span className={`text-[11px] sm:text-[10px] font-normal tabular-nums ${
                                 conv.unread_count > 0
-                                  ? isLight ? 'font-medium text-amber-700' : 'font-medium text-amber-400'
+                                  ? isLight ? 'font-semibold text-amber-700' : 'font-semibold text-amber-400'
                                   : isLight ? 'text-slate-500' : 'text-zinc-400'
                               }`}>
                                 {conv.last_message ? formatTime(conv.last_message_at) : ''}
@@ -7266,7 +7635,7 @@ export default function ChatConversation() {
                           {/* Message preview snippet or live typing */}
                           <div className="flex items-center justify-between gap-1.5">
                             {isPeerTypingThisRoom ? (
-                              <div className={`flex items-center gap-1.5 h-4 text-xs font-semibold min-w-0 ${
+                              <div className={`flex items-center gap-1.5 h-4 text-[13px] sm:text-xs font-semibold min-w-0 ${
                                 isLight ? 'text-amber-600' : 'text-[#facc15]'
                               }`}>
                                 <span className="flex items-center gap-0.5 shrink-0 pt-0.5">
@@ -7274,78 +7643,82 @@ export default function ChatConversation() {
                                   <span className={`w-1.5 h-1.5 rounded-full animate-typing-dot-2 ${isLight ? 'bg-amber-500' : 'bg-[#facc15]'}`} />
                                   <span className={`w-1.5 h-1.5 rounded-full animate-typing-dot-3 ${isLight ? 'bg-amber-500' : 'bg-[#facc15]'}`} />
                                 </span>
-                                <span className="truncate tracking-tight text-[11px]">
+                                <span className="truncate tracking-tight text-xs sm:text-[11px]">
                                   {(conv.is_group || conv.room_type === 'group') && peerTypingUser?.name
                                     ? `${peerTypingUser.name.split(' ')[0]} typing…`
                                     : 'typing…'}
                                 </span>
                               </div>
                             ) : hasDraft ? (
-                              <p className="text-xs truncate font-medium flex items-center gap-1 min-w-0">
-                                <span className="text-rose-500 font-black shrink-0 text-[11px]">Draft:</span>
-                                <span className={`truncate text-xs ${isLight ? 'text-slate-600' : 'text-zinc-300'}`}>
+                              <p className="text-[13px] sm:text-xs truncate font-medium flex items-center gap-1 min-w-0">
+                                <span className="text-rose-500 font-bold shrink-0 text-xs sm:text-[11px]">Draft:</span>
+                                <span className={`truncate text-[13px] sm:text-xs ${isLight ? 'text-slate-600' : 'text-zinc-300'}`}>
                                   {roomDraft}
                                 </span>
                               </p>
                             ) : (
                               <div className="flex items-center gap-1.5 min-w-0 flex-1">
                                 {/* Sent by me delivery / read receipts */}
-                                {isSentByMe && (
-                                  <span className="shrink-0 inline-flex items-center" title={conv.last_message_is_read ? 'Seen' : ((conv.peer_online || conv.contact_online || conv.last_msg_is_delivered) ? 'Delivered' : 'Sent')}>
-                                    {conv.last_message_is_read ? (
-                                      <CheckCheck className="w-3.5 h-3.5 text-sky-500 stroke-[2.3]" />
-                                    ) : (conv.peer_online || conv.contact_online || conv.last_msg_is_delivered) ? (
-                                      <CheckCheck className={`w-3.5 h-3.5 ${isLight ? 'text-slate-400' : 'text-zinc-500'}`} />
-                                    ) : (
-                                      <Check className={`w-3.5 h-3.5 ${isLight ? 'text-slate-400' : 'text-zinc-500'}`} />
-                                    )}
-                                  </span>
-                                )}
+                                {isSentByMe && (() => {
+                                  const convIsRead = !ghostSettings?.hide_read_receipts && Boolean(conv.last_message_is_read)
+                                  const convIsDelivered = !ghostSettings?.hide_online_status && Boolean(conv.peer_online || conv.contact_online || conv.last_msg_is_delivered)
+                                  return (
+                                    <span className="shrink-0 inline-flex items-center" title={convIsRead ? 'Seen' : (convIsDelivered || conv.last_msg_is_delivered ? 'Delivered' : 'Sent')}>
+                                      {convIsRead ? (
+                                        <CheckCheck className="w-3.5 h-3.5 text-sky-500 stroke-[2.3]" />
+                                      ) : (convIsDelivered || conv.last_msg_is_delivered) ? (
+                                        <CheckCheck className={`w-3.5 h-3.5 ${isLight ? 'text-slate-400' : 'text-zinc-500'}`} />
+                                      ) : (
+                                        <Check className={`w-3.5 h-3.5 ${isLight ? 'text-slate-400' : 'text-zinc-500'}`} />
+                                      )}
+                                    </span>
+                                  )
+                                })()}
 
                                 {/* Rich media snippet indicator */}
                                 {conv.last_message_type === 'audio' ? (
-                                  <span className="inline-flex items-center gap-1 text-xs truncate">
+                                  <span className="inline-flex items-center gap-1 text-[13px] sm:text-xs truncate">
                                     <Mic className={`w-3.5 h-3.5 shrink-0 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
                                     <span className={conv.unread_count > 0 ? (isLight ? 'text-slate-900 font-bold' : 'text-white font-bold') : (isLight ? 'text-slate-600' : 'text-zinc-300')}>
                                       Voice note
                                     </span>
                                   </span>
                                 ) : conv.last_message_type === 'image' ? (
-                                  <span className="inline-flex items-center gap-1 text-xs truncate">
+                                  <span className="inline-flex items-center gap-1 text-[13px] sm:text-xs truncate">
                                     <Camera className={`w-3.5 h-3.5 shrink-0 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
                                     <span className={conv.unread_count > 0 ? (isLight ? 'text-slate-900 font-bold' : 'text-white font-bold') : (isLight ? 'text-slate-600' : 'text-zinc-300')}>
                                       Photo
                                     </span>
                                   </span>
                                 ) : conv.last_message_type === 'document' || (conv.last_message && conv.last_message.toLowerCase().includes('document')) ? (
-                                  <span className="inline-flex items-center gap-1 text-xs truncate">
+                                  <span className="inline-flex items-center gap-1 text-[13px] sm:text-xs truncate">
                                     <FileText className={`w-3.5 h-3.5 shrink-0 ${isLight ? 'text-blue-600' : 'text-blue-400'}`} />
                                     <span className={conv.unread_count > 0 ? (isLight ? 'text-slate-900 font-bold' : 'text-white font-bold') : (isLight ? 'text-slate-600' : 'text-zinc-300')}>
                                       Document
                                     </span>
                                   </span>
                                 ) : conv.last_message_type === 'video' ? (
-                                  <span className="inline-flex items-center gap-1 text-xs truncate">
+                                  <span className="inline-flex items-center gap-1 text-[13px] sm:text-xs truncate">
                                     <Video className={`w-3.5 h-3.5 shrink-0 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
                                     <span className={conv.unread_count > 0 ? (isLight ? 'text-slate-900 font-bold' : 'text-white font-bold') : (isLight ? 'text-slate-600' : 'text-zinc-300')}>
                                       Video
                                     </span>
                                   </span>
                                 ) : conv.last_message_type === 'deleted' ? (
-                                  <span className="inline-flex items-center gap-1 text-xs italic opacity-70 truncate">
+                                  <span className="inline-flex items-center gap-1 text-[13px] sm:text-xs italic opacity-70 truncate">
                                     <Ban className="w-3 h-3 shrink-0" />
                                     <span>This message was deleted</span>
                                   </span>
                                 ) : conv.last_message ? (
-                                  <p className={`text-xs truncate font-medium ${
+                                  <p className={`text-[13px] sm:text-xs truncate font-medium ${
                                     conv.unread_count > 0
-                                      ? (isLight ? 'text-slate-900 font-bold' : 'text-white font-bold')
+                                      ? (isLight ? 'text-slate-900 font-semibold' : 'text-white font-semibold')
                                       : (isLight ? 'text-slate-500' : 'text-zinc-400')
                                   }`}>
                                     {conv.last_message}
                                   </p>
                                 ) : (
-                                  <p className={`text-xs truncate italic ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>
+                                  <p className={`text-[13px] sm:text-xs truncate italic ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>
                                     No messages yet
                                   </p>
                                 )}
@@ -7353,12 +7726,12 @@ export default function ChatConversation() {
                             )}
 
                             <div className="flex items-center gap-1.5 shrink-0 ml-1">
-                              {/* Hover pin toggle button */}
+                              {/* Desktop Hover pin toggle button */}
                               <button
                                 type="button"
                                 onClick={(e) => togglePinConversation(e, conv.id)}
                                 title={isPinned ? 'Unpin chat' : 'Pin chat to top'}
-                                className={`cursor-pointer rounded-lg p-1 opacity-0 transition-all hover:scale-110 focus-visible:opacity-100 group-hover:opacity-100 active:scale-95 ${
+                                className={`hidden md:inline-flex cursor-pointer rounded-lg p-1 opacity-0 transition-all hover:scale-110 focus-visible:opacity-100 group-hover:opacity-100 active:scale-95 ${
                                   isPinned ? 'text-[#facc15]' : isLight ? 'text-slate-400 hover:text-amber-600' : 'text-zinc-500 hover:text-white'
                                 }`}
                               >
@@ -7367,7 +7740,7 @@ export default function ChatConversation() {
 
                               {/* Unread badge pill */}
                               {conv.unread_count > 0 && (
-                                <span className={`flex h-5 min-w-[20px] animate-badge-bounce items-center justify-center rounded-full px-1.5 text-[10px] font-semibold tabular-nums ${
+                                <span className={`flex h-5 min-w-[20px] animate-badge-bounce items-center justify-center rounded-full px-1.5 text-[10.5px] font-bold tabular-nums ${
                                   isLight ? 'bg-amber-500 text-white' : 'bg-amber-400 text-[#171204]'
                                 }`}>
                                   {conv.unread_count > 99 ? '99+' : conv.unread_count}
@@ -7414,9 +7787,10 @@ export default function ChatConversation() {
                 setShowAddFriendModal(true)
               }}
               title="Start new chat or add friend"
-              className="tap-bounce flex h-14 w-14 animate-fab-spring cursor-pointer items-center justify-center rounded-full bg-amber-400 text-[#171204] shadow-lg shadow-amber-500/20 transition-all hover:bg-amber-300 active:scale-95"
+              aria-label="Start new chat or add friend"
+              className="tap-bounce relative flex h-14 w-14 animate-fab-spring cursor-pointer items-center justify-center rounded-2xl bg-amber-400 text-[#171204] shadow-xl shadow-amber-500/25 transition-all hover:bg-amber-300 active:scale-95"
             >
-              <UserPlus className="w-6 h-6 stroke-[2.2]" />
+              <MessageSquarePlus className="w-6 h-6 stroke-[2]" />
             </button>
           </div>
         </aside>
@@ -7467,7 +7841,7 @@ export default function ChatConversation() {
           {activeConversation ? (
             <>
               {/* Active Chat Header */}
-              <div className={`ios-safe-header relative z-20 flex min-h-[58px] sm:min-h-[64px] shrink-0 items-center justify-between border-b px-2 sm:px-4 md:px-5 transition-colors select-none ${
+              <div className={`ios-safe-header relative z-20 flex min-h-[58px] sm:min-h-[64px] shrink-0 items-center justify-between border-b px-2.5 sm:px-4 md:px-5 transition-colors select-none ${
                 isLight ? 'border-[#e4e7ec] bg-white' : 'border-white/[0.07] bg-[#0f1114]'
               }`}>
                 <div className="flex items-center gap-1.5 sm:gap-2.5 min-w-0 flex-1">
@@ -7479,9 +7853,9 @@ export default function ChatConversation() {
                       setMobileView('list')
                     }}
                     aria-label="Back to chats"
-                    className="ui-icon-btn h-8 w-8 sm:h-9 sm:w-9 md:hidden shrink-0"
+                    className="ui-icon-btn h-9 w-9 md:hidden shrink-0"
                   >
-                    <ArrowLeft className="h-4 w-4 sm:h-5 sm:w-5" />
+                    <ArrowLeft className="h-[19px] w-[19px] stroke-[2]" />
                   </button>
 
                   {/* Active Contact Avatar & Name (Clickable Profile) */}
@@ -7497,11 +7871,11 @@ export default function ChatConversation() {
                     role="button"
                     tabIndex={0}
                     aria-label="View contact profile and encryption details"
-                    className="group flex min-w-0 flex-1 cursor-pointer select-none items-center gap-2 sm:gap-2.5 transition-all hover:opacity-90 active:scale-[0.99]"
+                    className="group flex min-w-0 flex-1 cursor-pointer select-none items-center gap-2.5 transition-all hover:opacity-90 active:scale-[0.99]"
                     title="Click to view contact profile & encryption details"
                   >
                     <div className="relative shrink-0">
-                      <div className={`flex h-9 w-9 sm:h-10 sm:w-10 items-center justify-center overflow-hidden rounded-xl border text-sm font-semibold transition-transform group-hover:scale-[1.03] ${
+                      <div className={`flex h-9 w-9 sm:h-10 sm:w-10 items-center justify-center overflow-hidden rounded-full border text-sm font-semibold transition-transform group-hover:scale-[1.03] ${
                         isLight 
                           ? 'border-slate-200 bg-amber-50 text-amber-800' 
                           : 'border-white/10 bg-[#1a1d22] text-amber-300'
@@ -7626,7 +8000,7 @@ export default function ChatConversation() {
                       </div>
                       <p className="text-[10.5px] sm:text-[11px] font-medium flex items-center gap-1 sm:gap-1.5">
                         <span className={`font-bold flex items-center gap-1 sm:gap-1.5 ${
-                          peerTyping
+                          (peerTyping && !ghostSettings?.hide_typing_indicator)
                             ? 'text-amber-600 dark:text-amber-400'
                             : activeConversation?.is_group
                               ? 'text-amber-600 dark:text-amber-400'
@@ -7634,7 +8008,7 @@ export default function ChatConversation() {
                                 ? 'text-emerald-600 dark:text-emerald-400'
                                 : isLight ? 'text-slate-500' : 'text-zinc-400'
                         }`}>
-                          {peerTyping ? (
+                          {(peerTyping && !ghostSettings?.hide_typing_indicator) ? (
                             <span className="relative flex h-2 w-2 shrink-0 items-center justify-center">
                               <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-amber-400 opacity-75" />
                               <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-amber-500" />
@@ -7647,17 +8021,28 @@ export default function ChatConversation() {
                             }`} />
                           )}
                           <span className="truncate">
-                            {peerTyping
+                            {(peerTyping && !ghostSettings?.hide_typing_indicator)
                               ? ((activeConversation?.is_group || activeConversation?.room_type === 'group') && peerTypingUser?.name
                                 ? `${peerTypingUser.name.split(' ')[0]} typing…`
                                 : 'typing…')
                               : activeConversation?.is_group
                                 ? `${activeConversation?.member_count || 0} members`
-                                : (isContactOnline ? 'Online' : 'Offline')}
+                                : isContactOnline
+                                  ? 'Online'
+                                  : (() => {
+                                      const rawLastSeen = !ghostSettings?.hide_last_seen
+                                        ? (activeConversation?.contact_last_seen || activeConversation?.other_user?.last_seen_at)
+                                        : null
+                                      if (!rawLastSeen) return 'Offline'
+                                      const dt = new Date(rawLastSeen)
+                                      if (Number.isNaN(dt.getTime())) return 'Offline'
+                                      const sameDay = dt.toDateString() === new Date().toDateString()
+                                      return sameDay ? `Last seen ${timeFormatter.format(dt)}` : `Last seen ${shortDateFormatter.format(dt)}`
+                                    })()}
                           </span>
                         </span>
-                        <span className={`opacity-30 ${isLight ? 'text-slate-400' : 'text-zinc-600'}`}>•</span>
-                        <span className="flex items-center gap-1 text-[9.5px] sm:text-[10px] font-medium text-emerald-600 dark:text-emerald-400 truncate" title="End-to-End Encrypted Messaging">
+                        <span className={`hidden sm:inline opacity-30 ${isLight ? 'text-slate-400' : 'text-zinc-600'}`}>•</span>
+                        <span className="hidden sm:flex items-center gap-1 text-[10px] font-medium text-emerald-600 dark:text-emerald-400 truncate" title="End-to-End Encrypted Messaging">
                           <Lock className="w-2.5 h-2.5 shrink-0" />
                           <span>{activeConversation?.contact_public_key ? 'Text E2EE' : 'Encrypted text'}</span>
                         </span>
@@ -7667,7 +8052,7 @@ export default function ChatConversation() {
                 </div>
 
                 {/* Active Chat Header Quick Actions: Voice Call, Video Call, Search, More */}
-                <div className="flex items-center gap-0.5 sm:gap-1.5 shrink-0 ml-1 sm:ml-2">
+                <div className="flex items-center gap-1 sm:gap-1.5 shrink-0 ml-1.5 sm:ml-2">
                   {/* Voice Call — direct chats only (the call signaling is 1-to-1) */}
                   {!activeConversation?.is_group && <button
                     type="button"
@@ -7675,9 +8060,9 @@ export default function ChatConversation() {
                     title="Start voice call"
                     aria-label="Start voice call"
                     disabled={callStarting || Boolean(activeCall?.state === 'ringing' || activeCall?.state === 'active')}
-                    className="ui-icon-btn h-8 w-8 sm:h-9 sm:w-9"
+                    className="ui-icon-btn h-9 w-9"
                   >
-                    <Phone className={`w-3.5 h-3.5 sm:w-4 sm:h-4 ${activeCall?.state === 'ringing' || activeCall?.state === 'active' ? 'opacity-50' : 'opacity-100'}`} />
+                    <Phone className={`w-[18px] h-[18px] sm:w-4 sm:h-4 stroke-[1.85] ${activeCall?.state === 'ringing' || activeCall?.state === 'active' ? 'opacity-50' : 'opacity-100'}`} />
                   </button>}
 
                   {/* Video Call — direct chats only */}
@@ -7687,12 +8072,12 @@ export default function ChatConversation() {
                     title="Start video call"
                     aria-label="Start video call"
                     disabled={callStarting || Boolean(activeCall?.state === 'ringing' || activeCall?.state === 'active')}
-                    className="ui-icon-btn h-8 w-8 sm:h-9 sm:w-9"
+                    className="ui-icon-btn h-9 w-9"
                   >
-                    <Video className={`w-3.5 h-3.5 sm:w-4 sm:h-4 ${activeCall?.state === 'ringing' || activeCall?.state === 'active' ? 'opacity-50' : 'opacity-100'}`} />
+                    <Video className={`w-[18px] h-[18px] sm:w-4 sm:h-4 stroke-[1.85] ${activeCall?.state === 'ringing' || activeCall?.state === 'active' ? 'opacity-50' : 'opacity-100'}`} />
                   </button>}
 
-                  {/* Call history — voice/video only, so direct chats only */}
+                  {/* Call history — voice/video only, so direct chats only (mobile accesses via header menu) */}
                   {!activeConversation?.is_group && <button
                     type="button"
                     onClick={() => {
@@ -7701,12 +8086,12 @@ export default function ChatConversation() {
                     }}
                     title="Call history"
                     aria-label="Call history"
-                    className="ui-icon-btn h-8 w-8 sm:h-9 sm:w-9"
+                    className="hidden sm:inline-flex ui-icon-btn h-9 w-9"
                   >
-                    <History className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                    <History className="w-4 h-4 stroke-[1.85]" />
                   </button>}
 
-                  {/* Search in conversation */}
+                  {/* Search in conversation (mobile accesses via header menu) */}
                   <button
                     type="button"
                     onClick={() => {
@@ -7718,12 +8103,12 @@ export default function ChatConversation() {
                     }}
                     title={isSearchingChat ? "Close search" : "Search in conversation"}
                     aria-label={isSearchingChat ? "Close search" : "Search in conversation"}
-                    className={`ui-icon-btn h-8 w-8 sm:h-9 sm:w-9 ${isSearchingChat ? 'bg-amber-500/15 text-amber-500 dark:text-[#facc15]' : ''}`}
+                    className={`hidden sm:inline-flex ui-icon-btn h-9 w-9 ${isSearchingChat ? 'bg-amber-500/15 text-amber-500 dark:text-[#facc15]' : ''}`}
                   >
-                    <Search className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                    <Search className="w-4 h-4 stroke-[1.85]" />
                   </button>
 
-                  {/* Contact Info & Settings */}
+                  {/* Desktop Contact Info & Settings */}
                   <button
                     type="button"
                     onClick={() => {
@@ -7732,10 +8117,194 @@ export default function ChatConversation() {
                     }}
                     title="Contact info & settings"
                     aria-label="Contact info & settings"
-                    className="ui-icon-btn h-8 w-8 sm:h-9 sm:w-9"
+                    className="hidden sm:inline-flex ui-icon-btn h-9 w-9"
                   >
-                    <MoreVertical className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+                    <MoreVertical className="w-4 h-4 stroke-[1.85]" />
                   </button>
+
+                  {/* Mobile Chat Overflow Menu (Contact Info, Search, History, Capsule, Timer, Mute, Wallpaper, Starred) */}
+                  <div className="relative sm:hidden" ref={mobileChatMenuRef}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        triggerHaptic('light')
+                        setShowMobileChatMenu((prev) => !prev)
+                      }}
+                      title="Conversation options"
+                      aria-label="Conversation options"
+                      aria-expanded={showMobileChatMenu}
+                      className={`ui-icon-btn h-9 w-9 ${
+                        showMobileChatMenu
+                          ? isLight ? 'bg-slate-100 text-slate-900' : 'bg-white/10 text-white'
+                          : ''
+                      }`}
+                    >
+                      <MoreVertical className="w-[18px] h-[18px] stroke-[1.85]" />
+                    </button>
+
+                    {mobileChatMenuPresence.mounted && (
+                      <div
+                        onClick={(e) => e.stopPropagation()}
+                        className={`absolute right-0 top-full mt-2 w-60 rounded-2xl border shadow-2xl p-1.5 z-50 origin-top-right ${popoverMotionClass(mobileChatMenuPresence.isClosing)} ${
+                          isLight
+                            ? 'bg-white/98 backdrop-blur-xl border-slate-200 text-slate-900 shadow-slate-300/60'
+                            : 'bg-[#15171c]/98 backdrop-blur-xl border-white/10 text-white shadow-black/90'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            triggerHaptic('light')
+                            setShowMobileChatMenu(false)
+                            setShowContactInfoModal(true)
+                          }}
+                          className={`w-full px-3 py-2.5 text-left rounded-xl text-xs font-semibold flex items-center gap-3 transition-colors cursor-pointer ${
+                            isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-white/[0.06] text-zinc-100'
+                          }`}
+                        >
+                          <Info className="w-4 h-4 text-amber-500 shrink-0 stroke-[1.85]" />
+                          <span>{activeConversation?.is_group ? 'Group Info' : 'Contact Info'}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            triggerHaptic('light')
+                            setShowMobileChatMenu(false)
+                            setIsSearchingChat((prev) => !prev)
+                            if (!isSearchingChat) {
+                              setTimeout(() => chatSearchInputRef.current?.focus(), 140)
+                            }
+                          }}
+                          className={`w-full px-3 py-2.5 text-left rounded-xl text-xs font-semibold flex items-center gap-3 transition-colors cursor-pointer ${
+                            isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-white/[0.06] text-zinc-100'
+                          }`}
+                        >
+                          <Search className="w-4 h-4 text-sky-500 shrink-0 stroke-[1.85]" />
+                          <span>{isSearchingChat ? 'Close Chat Search' : 'Search in Chat'}</span>
+                        </button>
+
+                        {!activeConversation?.is_group && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              triggerHaptic('light')
+                              setShowMobileChatMenu(false)
+                              openCallHistory()
+                            }}
+                            className={`w-full px-3 py-2.5 text-left rounded-xl text-xs font-semibold flex items-center gap-3 transition-colors cursor-pointer ${
+                              isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-white/[0.06] text-zinc-100'
+                            }`}
+                          >
+                            <History className="w-4 h-4 text-indigo-400 shrink-0 stroke-[1.85]" />
+                            <span>Call History</span>
+                          </button>
+                        )}
+
+                        {featureFlags?.secret_capsule !== false && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              triggerHaptic('light')
+                              setShowMobileChatMenu(false)
+                              setShowCapsuleModal(true)
+                            }}
+                            className={`w-full px-3 py-2.5 text-left rounded-xl text-xs font-semibold flex items-center gap-3 transition-colors cursor-pointer ${
+                              isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-white/[0.06] text-zinc-100'
+                            }`}
+                          >
+                            <Lock className="w-4 h-4 text-amber-400 shrink-0 stroke-[1.85]" />
+                            <span>Secret Capsule</span>
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            triggerHaptic('light')
+                            setShowMobileChatMenu(false)
+                            setShowDisappearingModal(true)
+                          }}
+                          className={`w-full px-3 py-2.5 text-left rounded-xl text-xs font-semibold flex items-center justify-between transition-colors cursor-pointer ${
+                            isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-white/[0.06] text-zinc-100'
+                          }`}
+                        >
+                          <span className="flex items-center gap-3">
+                            <Timer className="w-4 h-4 text-emerald-500 shrink-0 stroke-[1.85]" />
+                            <span>Auto-Delete Timer</span>
+                          </span>
+                          {currentDisappearingMode !== 'off' && (
+                            <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-500 dark:text-[#facc15]">
+                              {currentDisappearingMode}
+                            </span>
+                          )}
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            triggerHaptic('light')
+                            setShowMobileChatMenu(false)
+                            setShowMuteModal(true)
+                          }}
+                          className={`w-full px-3 py-2.5 text-left rounded-xl text-xs font-semibold flex items-center justify-between transition-colors cursor-pointer ${
+                            isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-white/[0.06] text-zinc-100'
+                          }`}
+                        >
+                          <span className="flex items-center gap-3">
+                            {isRoomMuted(activeRoomId) ? (
+                              <VolumeX className="w-4 h-4 text-amber-500 shrink-0 stroke-[1.85]" />
+                            ) : (
+                              <BellOff className="w-4 h-4 text-zinc-400 shrink-0 stroke-[1.85]" />
+                            )}
+                            <span>{isRoomMuted(activeRoomId) ? 'Mute Settings' : 'Mute Notifications'}</span>
+                          </span>
+                          {isRoomMuted(activeRoomId) && (
+                            <span className="text-[10px] font-mono font-bold text-amber-500 dark:text-[#facc15]">
+                              {getMuteRemainingLabel(activeRoomId)}
+                            </span>
+                          )}
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            triggerHaptic('light')
+                            setShowMobileChatMenu(false)
+                            setShowWallpaperModal(true)
+                          }}
+                          className={`w-full px-3 py-2.5 text-left rounded-xl text-xs font-semibold flex items-center gap-3 transition-colors cursor-pointer ${
+                            isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-white/[0.06] text-zinc-100'
+                          }`}
+                        >
+                          <Palette className="w-4 h-4 text-purple-400 shrink-0 stroke-[1.85]" />
+                          <span>Chat Wallpaper</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            triggerHaptic('light')
+                            setShowMobileChatMenu(false)
+                            setShowStarredModal(true)
+                          }}
+                          className={`w-full px-3 py-2.5 text-left rounded-xl text-xs font-semibold flex items-center justify-between transition-colors cursor-pointer ${
+                            isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-white/[0.06] text-zinc-100'
+                          }`}
+                        >
+                          <span className="flex items-center gap-3">
+                            <Star className="w-4 h-4 text-yellow-500 shrink-0 stroke-[1.85]" />
+                            <span>Starred Messages</span>
+                          </span>
+                          {activeRoomStarredMessages.length > 0 && (
+                            <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-500">
+                              {activeRoomStarredMessages.length}
+                            </span>
+                          )}
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
 
@@ -7878,10 +8447,10 @@ export default function ChatConversation() {
                 {/* WhatsApp-Style End-to-End Encryption Notice (Appears only once messages are loaded) */}
                 {!((messagesLoading || (activeRoomId && !sameId(initialRoomFetchedRef.current, activeRoomId))) && (!messages || messages.length === 0)) && (
                   <div className="w-full flex justify-center my-3 px-3 select-none animate-in fade-in duration-300">
-                    <div className={`max-w-xs sm:max-w-sm rounded-xl px-3.5 py-2 text-center flex items-center justify-center gap-2 border shadow-xs ${
+                    <div className={`max-w-[92%] sm:max-w-sm rounded-2xl px-3.5 py-2 text-center flex items-center justify-center gap-2 border shadow-xs ${
                       isLight 
-                        ? 'bg-[#fffbeb] border-[#fde68a] text-[#78350f]' 
-                        : 'bg-[#18181b]/95 border-yellow-500/25 text-[#facc15]'
+                        ? 'bg-amber-50/90 border-amber-200/80 text-amber-900' 
+                        : 'bg-[#14171c]/95 border-amber-500/20 text-amber-100/90'
                     }`}>
                       <Lock className="w-3.5 h-3.5 text-amber-500 shrink-0" />
                       <p className="text-[11px] leading-snug font-medium">
@@ -8527,7 +9096,7 @@ export default function ChatConversation() {
 
                                   {/* Combined Reactions for Album */}
                                   {albumReactions.length > 0 && (
-                                    <div className="flex flex-wrap gap-1 px-1.5 pt-1.5 pb-0.5 w-full">
+                                    <div className="flex flex-wrap gap-1.5 px-1.5 pt-1.5 pb-0.5 w-full">
                                       {albumReactions.map((r) => (
                                         <button
                                           key={r.emoji}
@@ -8535,7 +9104,7 @@ export default function ChatConversation() {
                                           aria-pressed={Boolean(r.mine)}
                                           aria-label={`${r.mine ? 'Remove' : 'Add'} ${r.emoji} reaction`}
                                           onClick={() => toggleReaction(r.targetId || m.id, r.emoji)}
-                                          className={`px-1.5 py-0.5 rounded-full text-[11px] border active:scale-95 transition ${
+                                          className={`min-h-[26px] px-2 py-0.5 rounded-full text-[11.5px] inline-flex items-center gap-1 border active:scale-95 transition ${
                                             r.mine
                                               ? 'bg-amber-500/20 border-amber-500/50'
                                               : isUser
@@ -8545,7 +9114,8 @@ export default function ChatConversation() {
                                                   : 'bg-[#27272a] border-[#3f3f46]'
                                           }`}
                                         >
-                                          {r.emoji} {r.count}
+                                          <span>{r.emoji}</span>
+                                          <span className="font-semibold">{r.count}</span>
                                         </button>
                                       ))}
                                     </div>
@@ -8677,10 +9247,14 @@ export default function ChatConversation() {
                                         </div>
                                       )}
                                       {m.deleted || m.message_type === 'deleted' ? (
-                                        <p className="italic text-[13px] opacity-70">🚫 This message was deleted</p>
+                                        <p className="italic text-[13.5px] opacity-75 inline-flex items-center gap-1.5">
+                                          <Ban className="w-3.5 h-3.5 shrink-0" />
+                                          <span>This message was deleted</span>
+                                        </p>
                                       ) : (m._locked || m.message === '🔒 [Encrypted Message]') ? (
-                                        <div className="text-[13px] sm:text-[14px] leading-relaxed break-words flex items-center gap-1.5 py-0.5">
-                                          <span className="opacity-80 select-none md:select-text">🔒 [Encrypted Message]</span>
+                                        <div className="text-[14px] leading-relaxed break-words flex flex-wrap items-center gap-1.5 py-0.5">
+                                          <Lock className={`w-3.5 h-3.5 shrink-0 ${isUser ? 'text-[#09090b]/80' : 'text-amber-500'}`} />
+                                          <span className="opacity-85 select-none md:select-text">Encrypted message</span>
                                           <button
                                             type="button"
                                             onClick={(e) => {
@@ -8688,14 +9262,16 @@ export default function ChatConversation() {
                                               if (activeRoomId) fetchRoomMessages(activeRoomId)
                                               fetchConversations()
                                             }}
-                                            className="text-[11px] font-semibold text-amber-500 hover:text-amber-400 underline cursor-pointer ml-1"
+                                            className={`text-[11px] font-bold underline cursor-pointer px-1 py-0.5 ${
+                                              isUser ? 'text-[#09090b] hover:opacity-80' : 'text-amber-500 hover:text-amber-400'
+                                            }`}
                                             title="Click to retry decrypting message"
                                           >
                                             Tap to decrypt
                                           </button>
                                         </div>
                                       ) : hasText ? (
-                                        <div className="text-[13px] sm:text-[14px] leading-relaxed break-words select-none md:select-text">
+                                        <div className="text-[14.5px] sm:text-[14px] leading-[1.45] break-words select-none md:select-text">
                                           {renderHighlightedMessageText(
                                             m.message,
                                             isSearchingChat ? chatSearchQuery : '',
@@ -8711,7 +9287,7 @@ export default function ChatConversation() {
 
                                       {/* Emoji reactions */}
                                       {Array.isArray(m.reactions) && m.reactions.length > 0 && (
-                                        <div className="flex flex-wrap gap-1 mt-1 mb-0.5 w-full">
+                                        <div className="flex flex-wrap gap-1.5 mt-1 mb-0.5 w-full">
                                           {m.reactions.map((r) => (
                                             <button
                                               key={r.emoji}
@@ -8719,7 +9295,7 @@ export default function ChatConversation() {
                                               aria-pressed={Boolean(r.mine)}
                                               aria-label={`${r.mine ? 'Remove' : 'Add'} ${r.emoji} reaction`}
                                               onClick={() => toggleReaction(m.id, r.emoji)}
-                                              className={`px-1.5 py-0.5 rounded-full text-[11px] border active:scale-95 transition animate-reaction-pop ${
+                                              className={`min-h-[26px] px-2 py-0.5 rounded-full text-[11.5px] inline-flex items-center gap-1 border active:scale-95 transition animate-reaction-pop ${
                                                 r.mine
                                                   ? 'bg-amber-500/20 border-amber-500/50'
                                                   : isUser
@@ -8729,7 +9305,8 @@ export default function ChatConversation() {
                                                       : 'bg-[#27272a] border-[#3f3f46]'
                                               }`}
                                             >
-                                              {r.emoji} {r.count}
+                                              <span>{r.emoji}</span>
+                                              <span className="font-semibold">{r.count}</span>
                                             </button>
                                           ))}
                                         </div>
@@ -8865,7 +9442,7 @@ export default function ChatConversation() {
                       className={`fixed inset-0 z-30 ${attachmentTrayPresence.isClosing ? 'pointer-events-none' : ''}`}
                       onClick={() => setShowAttachmentTray(false)}
                     />
-                    <div className={`absolute bottom-full left-2 sm:left-4 mb-3 p-3 sm:p-3.5 rounded-3xl border shadow-2xl z-40 grid ${featureFlags?.secret_capsule !== false ? 'grid-cols-4' : 'grid-cols-3'} gap-2.5 sm:gap-4 origin-bottom-left backdrop-blur-2xl ${popoverMotionClass(attachmentTrayPresence.isClosing)} ${
+                    <div className={`absolute bottom-full inset-x-2 sm:inset-x-auto sm:left-4 sm:w-[340px] mb-3 p-3.5 sm:p-4 rounded-3xl border shadow-2xl z-40 grid ${featureFlags?.secret_capsule !== false ? 'grid-cols-4' : 'grid-cols-3'} gap-2.5 sm:gap-4 origin-bottom sm:origin-bottom-left backdrop-blur-2xl ${popoverMotionClass(attachmentTrayPresence.isClosing)} ${
                       isLight
                         ? 'bg-white/95 border-slate-200 shadow-slate-300/70'
                         : 'bg-[#18181b]/95 border-white/10 shadow-black/80'
@@ -8966,13 +9543,15 @@ export default function ChatConversation() {
                       className={`fixed inset-0 z-30 ${emojiPickerPresence.isClosing ? 'pointer-events-none' : ''}`}
                       onClick={() => setShowEmojiPicker(false)}
                     />
-                    <div className={`absolute bottom-full left-2 sm:left-14 mb-3 w-[320px] sm:w-[360px] max-w-[calc(100vw-1rem)] p-3 rounded-3xl border shadow-2xl z-40 origin-bottom-left backdrop-blur-2xl ${popoverMotionClass(emojiPickerPresence.isClosing)} ${
+                    <div className={`absolute bottom-full inset-x-2 sm:inset-x-auto sm:left-4 sm:w-[360px] mb-3 p-3 rounded-3xl border shadow-2xl z-40 origin-bottom sm:origin-bottom-left backdrop-blur-2xl ${popoverMotionClass(emojiPickerPresence.isClosing)} ${
                       isLight
                         ? 'bg-white/95 border-slate-200 shadow-slate-300/70'
                         : 'bg-[#18181b]/95 border-white/10 shadow-black/80'
                     }`}>
                       {/* Emoji Header with Category Tabs */}
-                      <div className="flex items-center justify-between pb-2 mb-2 border-b border-white/10 gap-1 overflow-x-auto custom-scrollbar touch-scroll">
+                      <div className={`flex items-center justify-between pb-2 mb-2 border-b gap-1.5 overflow-x-auto custom-scrollbar touch-scroll ${
+                        isLight ? 'border-slate-200/80' : 'border-white/10'
+                      }`}>
                         <div className="flex items-center gap-1">
                           {QUICK_EMOJI_CATEGORIES.map((cat, idx) => (
                             <button
@@ -8980,7 +9559,7 @@ export default function ChatConversation() {
                               type="button"
                               aria-pressed={activeEmojiCategory === idx}
                               onClick={() => setActiveEmojiCategory(idx)}
-                              className={`px-2 py-1 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1 select-none ${
+                              className={`min-h-[30px] px-2.5 py-1 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1 select-none shrink-0 ${
                                 activeEmojiCategory === idx
                                   ? 'bg-[#facc15] text-[#09090b] shadow-xs'
                                   : isLight
@@ -8996,21 +9575,22 @@ export default function ChatConversation() {
                         <button
                           type="button"
                           onClick={() => setShowEmojiPicker(false)}
-                          className={`p-1 rounded-lg shrink-0 ${isLight ? 'hover:bg-slate-100 text-slate-500' : 'hover:bg-white/10 text-zinc-400'} cursor-pointer`}
+                          className={`ui-icon-btn h-7 w-7 shrink-0 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}
                           title="Close"
+                          aria-label="Close emoji picker"
                         >
                           <X className="w-3.5 h-3.5" />
                         </button>
                       </div>
 
                       {/* Active Category Emoji Grid */}
-                      <div className="grid grid-cols-8 gap-1 max-h-48 overflow-y-auto pr-1 select-none custom-scrollbar">
+                      <div className="grid grid-cols-8 gap-1 max-h-48 overflow-y-auto pr-0.5 select-none custom-scrollbar">
                         {QUICK_EMOJI_CATEGORIES[activeEmojiCategory]?.emojis.map((em, idx) => (
                           <button
                             key={idx}
                             type="button"
                             onClick={() => handleInsertEmoji(em)}
-                            className="w-8 h-8 flex items-center justify-center text-lg rounded-xl hover:bg-amber-500/15 hover:scale-125 active:scale-90 transition-all cursor-pointer"
+                            className="h-9 w-full flex items-center justify-center text-lg rounded-xl hover:bg-amber-500/15 hover:scale-115 active:scale-90 transition-all cursor-pointer"
                           >
                             {em}
                           </button>
@@ -9147,38 +9727,9 @@ export default function ChatConversation() {
                     className="hidden"
                   />
 
-                  {/* Attachment Button */}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      triggerHaptic('light')
-                      setShowAttachmentTray((prev) => !prev)
-                      setShowEmojiPicker(false)
-                    }}
-                    disabled={uploadingImage || isRecording || Boolean(voiceReview) || isBlockedConversation}
-                    aria-expanded={showAttachmentTray}
-                    aria-label={isBlockedConversation ? 'Unblock this user to attach files' : 'Attach photo, video, document or audio'}
-                    title={isBlockedConversation ? 'Unblock this user to attach files' : 'Attach photo, video, document or audio'}
-                    className={`${(isRecording || voiceReview) ? 'hidden sm:flex' : 'flex'} h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-xl border transition-colors active:scale-95 ${
-                      showAttachmentTray
-                        ? 'border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                        : isLight
-                          ? 'border-[#e4e7ec] bg-white text-slate-600 hover:border-amber-300 hover:bg-amber-50 hover:text-amber-700'
-                          : 'border-white/[0.07] bg-[#16191e] text-zinc-400 hover:border-amber-500/30 hover:text-amber-300'
-                    }`}
-                  >
-                    {uploadingImage ? (
-                      <div className={`w-5 h-5 border-2 border-t-transparent rounded-full animate-spin ${
-                        isLight ? 'border-amber-600' : 'border-[#facc15]'
-                      }`}></div>
-                    ) : (
-                      <Paperclip className="w-5 h-5" />
-                    )}
-                  </button>
-
-                  {/* Center Composer: Voice Review Mode OR Live Recording Bar OR Luxury Input Capsule */}
+                  {/* Center Composer: Voice Review Mode OR Live Recording Bar OR Unified Pill Input Capsule */}
                   {voiceReview ? (
-                    <div className={`flex flex-1 min-w-0 animate-in items-center justify-between rounded-2xl border px-2.5 py-2 transition-all fade-in duration-200 sm:px-3.5 sm:py-2.5 ${
+                    <div className={`flex flex-1 min-w-0 animate-in items-center justify-between rounded-[24px] border px-2.5 py-2 transition-all fade-in duration-200 sm:px-3.5 sm:py-2.5 ${
                       isLight ? 'border-amber-300/70 bg-amber-50' : 'border-amber-500/20 bg-[#16191e]'
                     }`}>
                       {/* Hidden audio element for preview */}
@@ -9261,7 +9812,7 @@ export default function ChatConversation() {
                       </button>
                     </div>
                   ) : isRecording ? (
-                    <div className={`flex flex-1 min-w-0 animate-in items-center justify-between gap-1.5 rounded-2xl border px-2.5 py-2.5 transition-all fade-in duration-200 sm:px-4 ${
+                    <div className={`flex flex-1 min-w-0 animate-in items-center justify-between gap-1.5 rounded-[24px] border px-3 py-2.5 transition-all fade-in duration-200 sm:px-4 ${
                       isLight ? 'border-rose-200 bg-rose-50' : 'border-rose-500/25 bg-rose-500/[0.08]'
                     }`}>
                       {/* Left: Pulsing Red Recording Indicator & Duration */}
@@ -9322,10 +9873,10 @@ export default function ChatConversation() {
                       </div>
                     </div>
                   ) : (
-                    <div className={`flex flex-1 min-w-0 items-end rounded-2xl border py-1 pl-1 pr-1.5 transition-colors sm:pl-1.5 sm:pr-3.5 ${
+                    <div className={`flex flex-1 min-w-0 items-end rounded-[24px] border py-1 pl-1.5 pr-1.5 transition-colors ${
                       isLight
-                        ? 'border-transparent bg-[#f2f4f7] hover:bg-[#eef0f4] focus-within:border-amber-500/40 focus-within:bg-white'
-                        : 'border-white/[0.06] bg-[#16191e] hover:border-white/10 focus-within:border-amber-500/30 focus-within:bg-[#171b21]'
+                        ? 'border-slate-200/80 bg-[#f2f4f7] hover:bg-[#eef0f4] focus-within:border-amber-500/45 focus-within:bg-white'
+                        : 'border-white/[0.07] bg-[#16191e] hover:border-white/15 focus-within:border-amber-500/35 focus-within:bg-[#171b21]'
                     }`}>
                       {/* Emoji Smile Button */}
                       <button
@@ -9337,15 +9888,15 @@ export default function ChatConversation() {
                         aria-expanded={showEmojiPicker}
                         aria-label="Choose emoji"
                         title="Choose emoji"
-                        className={`mb-0.5 flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center self-end rounded-lg transition-colors active:scale-95 ${
+                        className={`mb-0.5 flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center self-end rounded-full transition-colors active:scale-95 ${
                           showEmojiPicker
                             ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300'
                             : isLight
-                              ? 'text-slate-400 hover:bg-slate-200/60 hover:text-amber-600'
+                              ? 'text-slate-500 hover:bg-slate-200/70 hover:text-amber-600'
                               : 'text-zinc-400 hover:bg-white/5 hover:text-amber-300'
                         }`}
                       >
-                        <Smile className="w-5 h-5" />
+                        <Smile className="w-[19px] h-[19px] stroke-[1.9]" />
                       </button>
 
                       {/* Auto-expanding Textarea */}
@@ -9353,7 +9904,7 @@ export default function ChatConversation() {
                         ref={textareaRef}
                         rows={1}
                         cols={1}
-                        placeholder={mobileView === 'chat' ? "Type a message…" : (enterToSend ? "Type a message (Shift+Enter for new line)…" : "Type a message (Enter for new line)…")}
+                        placeholder={mobileView === 'chat' ? "Message…" : (enterToSend ? "Type a message (Shift+Enter for new line)…" : "Type a message (Enter for new line)…")}
                         value={inputText}
                         enterKeyHint={enterToSend ? "send" : "enter"}
                         onFocus={() => {
@@ -9393,7 +9944,7 @@ export default function ChatConversation() {
                           }
                         }}
                         disabled={isBlockedConversation}
-                        className={`flex-1 w-full min-w-0 px-1.5 sm:px-2 py-1.5 sm:py-2 bg-transparent border-0 focus:outline-none focus-visible:outline-none focus:ring-0 focus-visible:ring-0 no-focus-outline text-base sm:text-sm font-medium resize-none overflow-x-hidden overflow-y-auto max-h-[120px] leading-relaxed ${
+                        className={`flex-1 w-full min-w-0 px-2 py-1.5 sm:py-2 bg-transparent border-0 focus:outline-none focus-visible:outline-none focus:ring-0 focus-visible:ring-0 no-focus-outline text-base sm:text-sm font-medium resize-none overflow-x-hidden overflow-y-auto max-h-[120px] leading-relaxed ${
                           isLight ? 'text-slate-900 placeholder:text-slate-400' : 'text-white placeholder:text-zinc-400'
                         }`}
                       />
@@ -9408,14 +9959,44 @@ export default function ChatConversation() {
                             updateDraft(activeRoomId, '')
                             adjustTextareaHeight()
                           }}
-                          className={`p-1.5 rounded-full opacity-40 hover:opacity-100 transition-opacity shrink-0 self-end mb-1 cursor-pointer ${
-                            isLight ? 'text-slate-500 hover:bg-slate-200/50' : 'text-zinc-400 hover:bg-white/10'
+                          className={`p-1.5 rounded-full opacity-55 hover:opacity-100 transition-opacity shrink-0 self-end mb-1 cursor-pointer ${
+                            isLight ? 'text-slate-500 hover:bg-slate-200/60' : 'text-zinc-400 hover:bg-white/10'
                           }`}
                           title="Clear text"
+                          aria-label="Clear message text"
                         >
                           <X className="w-3.5 h-3.5" />
                         </button>
                       )}
+
+                      {/* Attachment Button Inside Input Pill */}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          triggerHaptic('light')
+                          setShowAttachmentTray((prev) => !prev)
+                          setShowEmojiPicker(false)
+                        }}
+                        disabled={uploadingImage || isRecording || Boolean(voiceReview) || isBlockedConversation}
+                        aria-expanded={showAttachmentTray}
+                        aria-label={isBlockedConversation ? 'Unblock this user to attach files' : 'Attach photo, video, document or audio'}
+                        title={isBlockedConversation ? 'Unblock this user to attach files' : 'Attach photo, video, document or audio'}
+                        className={`mb-0.5 flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center self-end rounded-full transition-colors active:scale-95 ${
+                          showAttachmentTray
+                            ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300'
+                            : isLight
+                              ? 'text-slate-500 hover:bg-slate-200/70 hover:text-amber-600'
+                              : 'text-zinc-400 hover:bg-white/5 hover:text-amber-300'
+                        }`}
+                      >
+                        {uploadingImage ? (
+                          <div className={`w-4 h-4 border-2 border-t-transparent rounded-full animate-spin ${
+                            isLight ? 'border-amber-600' : 'border-[#facc15]'
+                          }`}></div>
+                        ) : (
+                          <Paperclip className="w-[18px] h-[18px] stroke-[1.9] -rotate-45" />
+                        )}
+                      </button>
                     </div>
                   )}
 
@@ -9440,27 +10021,30 @@ export default function ChatConversation() {
                       type="button"
                       onClick={sendReviewedVoiceNote}
                       title="Send voice note"
-                      className="flex h-11 w-11 shrink-0 animate-in cursor-pointer items-center justify-center rounded-xl bg-amber-400 text-[#171204] shadow-sm transition-all zoom-in-90 fade-in duration-150 hover:bg-amber-300 active:scale-95"
+                      aria-label="Send voice note"
+                      className="flex h-11 w-11 shrink-0 animate-in cursor-pointer items-center justify-center rounded-full bg-amber-400 text-[#171204] shadow-md shadow-amber-500/20 transition-all zoom-in-90 fade-in duration-150 hover:bg-amber-300 active:scale-95"
                     >
-                      <Send className="h-5 w-5" />
+                      <Send className="h-[19px] w-[19px] ml-0.5" />
                     </button>
                   ) : isRecording ? (
                     <button
                       type="button"
                       onClick={stopVoiceRecording}
                       title="Send immediately"
-                      className="flex h-11 w-11 shrink-0 animate-in cursor-pointer items-center justify-center rounded-xl bg-emerald-600 text-white shadow-sm transition-all zoom-in-90 fade-in duration-150 hover:bg-emerald-500 active:scale-95"
+                      aria-label="Send voice note immediately"
+                      className="flex h-11 w-11 shrink-0 animate-in cursor-pointer items-center justify-center rounded-full bg-emerald-600 text-white shadow-md shadow-emerald-600/25 transition-all zoom-in-90 fade-in duration-150 hover:bg-emerald-500 active:scale-95"
                     >
-                      <Send className="w-5 h-5" />
+                      <Send className="w-[19px] h-[19px] ml-0.5" />
                     </button>
                   ) : inputText.trim() ? (
                     <button
                       type="submit"
                       disabled={isBlockedConversation}
                       title="Send message (Enter)"
-                      className="flex h-11 w-11 shrink-0 animate-in cursor-pointer items-center justify-center rounded-xl bg-amber-400 text-[#171204] shadow-sm transition-all zoom-in-90 fade-in duration-150 hover:bg-amber-300 active:scale-95"
+                      aria-label="Send message"
+                      className="flex h-11 w-11 shrink-0 animate-in cursor-pointer items-center justify-center rounded-full bg-amber-400 text-[#171204] shadow-md shadow-amber-500/20 transition-all zoom-in-90 fade-in duration-150 hover:bg-amber-300 active:scale-95"
                     >
-                      <Send className="h-5 w-5" />
+                      <Send className="h-[19px] w-[19px] ml-0.5" />
                     </button>
                   ) : (
                     <button
@@ -9472,13 +10056,14 @@ export default function ChatConversation() {
                       onTouchCancel={handleMicTouchEnd}
                       disabled={uploadingImage || isBlockedConversation}
                       title="Record voice note (Hold to speak, slide left to cancel, slide up to lock)"
-                      className={`flex h-11 w-11 shrink-0 animate-in cursor-pointer items-center justify-center rounded-xl border transition-colors zoom-in-90 fade-in duration-150 active:scale-95 ${
+                      aria-label="Record voice note"
+                      className={`flex h-11 w-11 shrink-0 animate-in cursor-pointer items-center justify-center rounded-full border transition-colors zoom-in-90 fade-in duration-150 active:scale-95 ${
                         isLight
-                          ? 'border-[#e4e7ec] bg-white text-slate-600 hover:border-amber-300 hover:bg-amber-50 hover:text-amber-700'
-                          : 'border-white/[0.07] bg-[#16191e] text-zinc-400 hover:border-amber-500/30 hover:text-amber-300'
+                          ? 'border-slate-200/90 bg-white text-slate-600 shadow-xs hover:border-amber-300 hover:bg-amber-50 hover:text-amber-700'
+                          : 'border-white/[0.08] bg-[#16191e] text-zinc-300 hover:border-amber-500/30 hover:text-amber-300'
                       }`}
                     >
-                      <Mic className="w-5 h-5" />
+                      <Mic className="w-5 h-5 stroke-[1.9]" />
                     </button>
                   )}
                 </form>
@@ -9571,7 +10156,7 @@ export default function ChatConversation() {
             aria-modal="true"
             aria-label="Add friend"
             tabIndex={-1}
-            className={`w-full max-w-md rounded-t-2xl sm:rounded-2xl border border-b-0 sm:border-b p-5 sm:p-6 shadow-2xl flex flex-col space-y-4 max-h-[88dvh] overflow-hidden pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] sm:pb-6 ${sheetModalMotionClass(addFriendModalPresence.isClosing, 'sm')} ${
+            className={`w-full max-w-md rounded-t-[24px] sm:rounded-2xl border border-b-0 sm:border-b p-5 sm:p-6 shadow-2xl flex flex-col space-y-4 max-h-[88dvh] overflow-hidden pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] sm:pb-6 ${sheetModalMotionClass(addFriendModalPresence.isClosing, 'sm')} ${
               isLight ? 'border-slate-200 bg-white text-slate-900' : 'border-white/[0.07] bg-[#0f1114] text-[#f4f4f5]'
             }`}
           >
@@ -10437,7 +11022,7 @@ export default function ChatConversation() {
             aria-modal="true"
             aria-label="My profile"
             tabIndex={-1}
-            className={`w-full max-w-lg rounded-t-2xl sm:rounded-2xl border border-b-0 sm:border-b shadow-2xl relative overflow-hidden transition-colors flex flex-col max-h-[90dvh] pb-[max(0.75rem,env(safe-area-inset-bottom,0px))] sm:pb-0 ${sheetModalMotionClass(profileDrawerPresence.isClosing, 'sm')} jdlx-privacy-sensitive ${
+            className={`w-full max-w-lg rounded-t-[24px] sm:rounded-2xl border border-b-0 sm:border-b shadow-2xl relative overflow-hidden transition-colors flex flex-col max-h-[90dvh] pb-[max(0.75rem,env(safe-area-inset-bottom,0px))] sm:pb-0 ${sheetModalMotionClass(profileDrawerPresence.isClosing, 'sm')} jdlx-privacy-sensitive ${
               isLight ? 'bg-white border-slate-200 text-slate-900' : 'bg-[#0f1114] border-white/[0.07] text-white'
             }`}
           >
@@ -11534,6 +12119,49 @@ export default function ChatConversation() {
                     </p>
                   </div>
 
+                  {/* Ghost Mode (Order 4 / Task 7 — Online, Last Seen, Read Receipts, Typing) */}
+                  {featureFlags?.ghost_mode !== false && (() => {
+                    const hiddenCount = [
+                      ghostSettings?.hide_online_status,
+                      ghostSettings?.hide_last_seen,
+                      ghostSettings?.hide_read_receipts,
+                      ghostSettings?.hide_typing_indicator,
+                    ].filter(Boolean).length
+                    return (
+                      <div className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 transition-all ${
+                        isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
+                      }`}>
+                        <div className="min-w-0 flex-1">
+                          <div className={`text-xs font-black uppercase tracking-wider flex items-center gap-1.5 ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
+                            <Ghost className="w-3.5 h-3.5 text-indigo-400" />
+                            <span>Ghost Mode</span>
+                            <span className={`text-[9px] px-1.5 py-0.5 rounded-full font-bold uppercase tracking-wider ${
+                              hiddenCount > 0
+                                ? 'bg-indigo-500/20 text-indigo-400 border border-indigo-500/30'
+                                : 'bg-zinc-700/40 text-zinc-400 border border-zinc-600/30'
+                            }`}>
+                              {hiddenCount > 0 ? `${hiddenCount}/4 Hidden` : 'Visible'}
+                            </span>
+                          </div>
+                          <p className={`text-[10.5px] font-medium mt-1 leading-relaxed ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                            Control Online status, Last Seen, Read Receipts, and Typing indicators across all devices with reciprocal visibility rules.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            triggerHaptic('light')
+                            setShowProfileDrawer(false)
+                            setShowGhostModal(true)
+                          }}
+                          className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-black text-xs font-black cursor-pointer active:scale-95 transition-all shadow-sm shrink-0"
+                        >
+                          Manage
+                        </button>
+                      </div>
+                    )
+                  })()}
+
                   {/* Screenshot Protection & Screen Security */}
                   <div className={`p-3.5 rounded-2xl border transition-all ${
                     isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
@@ -11828,7 +12456,7 @@ export default function ChatConversation() {
             aria-modal="true"
             aria-label="Notifications"
             tabIndex={-1}
-            className={`w-full sm:max-w-sm max-h-[85dvh] sm:max-h-full rounded-t-2xl sm:rounded-none border-t sm:border-t-0 sm:border-l flex flex-col shadow-2xl ${drawerMotionClass(notificationsDrawerPresence.isClosing, 'sm')} transition-colors pb-[max(0.75rem,env(safe-area-inset-bottom,0px))] sm:pb-0 ${
+            className={`w-full sm:max-w-sm max-h-[85dvh] sm:max-h-full rounded-t-[24px] sm:rounded-none border-t sm:border-t-0 sm:border-l flex flex-col shadow-2xl ${drawerMotionClass(notificationsDrawerPresence.isClosing, 'sm')} transition-colors pb-[max(0.75rem,env(safe-area-inset-bottom,0px))] sm:pb-0 ${
               isLight ? 'bg-white border-slate-200 text-slate-900' : 'bg-[#0f1114] border-white/[0.07] text-white'
             }`}
           >
@@ -12083,7 +12711,7 @@ export default function ChatConversation() {
                 ),
                 ...emojiHorizontalStyle,
               }}
-              className={`z-50 p-1 sm:p-1.5 rounded-full border shadow-2xl backdrop-blur-2xl flex items-center gap-0.5 sm:gap-1 ${popoverMotionClass(actionMenuPresence.isClosing)} origin-center ${
+              className={`z-50 max-w-[calc(100vw-24px)] overflow-x-auto scrollbar-none p-1 sm:p-1.5 rounded-full border shadow-2xl backdrop-blur-2xl flex items-center gap-0.5 sm:gap-1 ${popoverMotionClass(actionMenuPresence.isClosing)} origin-center ${
                 isLight 
                   ? 'bg-white/95 border-slate-200/90 shadow-slate-400/30 text-slate-800' 
                   : 'bg-[#1e1e24]/95 border-[#32323a] shadow-black/90 text-white'
@@ -12098,7 +12726,7 @@ export default function ChatConversation() {
                     await toggleReaction(actionMessage.id, emoji)
                     handleCloseActionMenu()
                   }}
-                  className="w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center text-xl sm:text-2xl hover:scale-130 active:scale-95 transition-all duration-150 cursor-pointer hover:bg-amber-500/15"
+                  className="w-9 h-9 sm:w-10 sm:h-10 shrink-0 rounded-full flex items-center justify-center text-xl sm:text-2xl hover:scale-130 active:scale-95 transition-all duration-150 cursor-pointer hover:bg-amber-500/15"
                 >
                   {emoji}
                 </button>
@@ -12327,7 +12955,7 @@ export default function ChatConversation() {
             aria-modal="true"
             aria-label="Report user"
             tabIndex={-1}
-            className={`w-full max-w-sm rounded-t-2xl sm:rounded-2xl border border-b-0 sm:border-b p-5 sm:p-6 space-y-4 ${sheetModalMotionClass(reportModalPresence.isClosing, 'sm')} pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] sm:pb-6 ${
+            className={`w-full max-w-sm rounded-t-[24px] sm:rounded-2xl border border-b-0 sm:border-b p-5 sm:p-6 space-y-4 ${sheetModalMotionClass(reportModalPresence.isClosing, 'sm')} pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] sm:pb-6 ${
               isLight ? 'bg-white border-slate-200' : 'bg-[#121214] border-white/[0.07]'
             }`}
           >
@@ -13026,8 +13654,9 @@ export default function ChatConversation() {
             onClick={(e) => e.stopPropagation()}
             ref={contactDialogRef}
             tabIndex={-1}
-            className={`flex max-h-[92dvh] w-full max-w-md flex-col overflow-hidden rounded-t-[28px] border-t shadow-2xl ${sheetModalMotionClass(contactInfoPresence.isClosing, 'md')} md:rounded-2xl md:border ${isLight ? 'border-slate-200 bg-white text-slate-900' : 'border-white/[0.07] bg-[#0f1114] text-white'}`}
+            className={`flex max-h-[92dvh] w-full max-w-md flex-col overflow-hidden rounded-t-[24px] border-t shadow-2xl ${sheetModalMotionClass(contactInfoPresence.isClosing, 'md')} md:rounded-2xl md:border ${isLight ? 'border-slate-200 bg-white text-slate-900' : 'border-white/[0.07] bg-[#0f1114] text-white'}`}
           >
+            <SheetGrabHandle onDismiss={() => setShowContactInfoModal(false)} />
             <div className={`flex shrink-0 items-center justify-between border-b px-4 py-3 ${isLight ? 'border-slate-200' : 'border-white/[0.07]'}`}>
               <div className="flex items-center gap-2">
                 <Users className="h-4 w-4 text-amber-500" />
@@ -13259,8 +13888,9 @@ export default function ChatConversation() {
             onClick={(e) => e.stopPropagation()}
             ref={addGroupMembersDialogRef}
             tabIndex={-1}
-            className={`flex max-h-[88dvh] w-full max-w-md flex-col overflow-hidden rounded-t-2xl border p-4 shadow-2xl ${sheetModalMotionClass(addGroupMembersPresence.isClosing, 'md')} md:rounded-2xl ${isLight ? 'border-slate-200 bg-white text-slate-900' : 'border-white/[0.07] bg-[#0f1114] text-white'}`}
+            className={`flex max-h-[88dvh] w-full max-w-md flex-col overflow-hidden rounded-t-[24px] border p-4 pb-[max(1rem,env(safe-area-inset-bottom,0px))] md:pb-4 shadow-2xl ${sheetModalMotionClass(addGroupMembersPresence.isClosing, 'md')} md:rounded-2xl ${isLight ? 'border-slate-200 bg-white text-slate-900' : 'border-white/[0.07] bg-[#0f1114] text-white'}`}
           >
+            <SheetGrabHandle onDismiss={() => setShowAddGroupMembers(false)} />
             <div className={`mb-3 flex items-center justify-between border-b pb-2 ${isLight ? 'border-slate-200' : 'border-white/[0.07]'}`}>
               <h3 className="flex items-center gap-2 text-sm font-bold"><UserPlus className="h-4 w-4 text-amber-500" /> Add members</h3>
               <button type="button" onClick={() => setShowAddGroupMembers(false)} aria-label="Close add members" className="ui-icon-btn h-8 w-8"><X className="h-4 w-4" /></button>
@@ -13278,7 +13908,7 @@ export default function ChatConversation() {
                     onClick={() => setAddGroupMemberIds((prev) => (selected ? prev.filter((x) => x !== id) : [...prev, id]))}
                     className={`flex w-full items-center gap-2.5 rounded-xl border px-3 py-2 text-left transition-colors ${selected ? (isLight ? 'border-amber-300 bg-amber-50' : 'border-amber-500/40 bg-amber-500/10') : (isLight ? 'border-slate-200 bg-white hover:bg-slate-50' : 'border-white/[0.07] bg-[#14161a] hover:bg-white/[0.04]')}`}
                   >
-                    <div className={`flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-xl border text-xs font-bold ${isLight ? 'border-slate-200 bg-slate-100 text-slate-700' : 'border-white/10 bg-[#1a1d22] text-zinc-200'}`}>
+                    <div className={`flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-full border text-xs font-bold ${isLight ? 'border-slate-200 bg-slate-100 text-slate-700' : 'border-white/10 bg-[#1a1d22] text-zinc-200'}`}>
                       {friend.profile_image ? (
                         <img src={resolveMediaUrl(friend.profile_image)} alt="" loading="lazy" className="h-full w-full object-cover" />
                       ) : (
@@ -13324,8 +13954,9 @@ export default function ChatConversation() {
             onClick={(e) => e.stopPropagation()}
             ref={createGroupDialogRef}
             tabIndex={-1}
-            className={`flex max-h-[88dvh] w-full max-w-md flex-col overflow-hidden rounded-t-2xl border p-4 shadow-2xl ${sheetModalMotionClass(createGroupPresence.isClosing, 'md')} md:rounded-2xl ${isLight ? 'border-slate-200 bg-white text-slate-900' : 'border-white/[0.07] bg-[#0f1114] text-white'}`}
+            className={`flex max-h-[88dvh] w-full max-w-md flex-col overflow-hidden rounded-t-[24px] border p-4 pb-[max(1rem,env(safe-area-inset-bottom,0px))] md:pb-4 shadow-2xl ${sheetModalMotionClass(createGroupPresence.isClosing, 'md')} md:rounded-2xl ${isLight ? 'border-slate-200 bg-white text-slate-900' : 'border-white/[0.07] bg-[#0f1114] text-white'}`}
           >
+            <SheetGrabHandle onDismiss={() => setShowCreateGroupModal(false)} />
             <div className={`mb-3 flex items-center justify-between border-b pb-2 ${isLight ? 'border-slate-200' : 'border-white/[0.07]'}`}>
               <h3 className="flex items-center gap-2 text-sm font-bold"><Users className="h-4 w-4 text-amber-500" /> New group</h3>
               <button type="button" onClick={() => setShowCreateGroupModal(false)} aria-label="Close create group" className="ui-icon-btn h-8 w-8"><X className="h-4 w-4" /></button>
@@ -13354,7 +13985,7 @@ export default function ChatConversation() {
                     onClick={() => toggleNewGroupMember(id)}
                     className={`flex w-full items-center gap-2.5 rounded-xl border px-3 py-2 text-left transition-colors ${selected ? (isLight ? 'border-amber-300 bg-amber-50' : 'border-amber-500/40 bg-amber-500/10') : (isLight ? 'border-slate-200 bg-white hover:bg-slate-50' : 'border-white/[0.07] bg-[#14161a] hover:bg-white/[0.04]')}`}
                   >
-                    <div className={`flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-xl border text-xs font-bold ${isLight ? 'border-slate-200 bg-slate-100 text-slate-700' : 'border-white/10 bg-[#1a1d22] text-zinc-200'}`}>
+                    <div className={`flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-full border text-xs font-bold ${isLight ? 'border-slate-200 bg-slate-100 text-slate-700' : 'border-white/10 bg-[#1a1d22] text-zinc-200'}`}>
                       {friend.profile_image ? (
                         <img src={resolveMediaUrl(friend.profile_image)} alt="" loading="lazy" className="h-full w-full object-cover" />
                       ) : (
@@ -13400,7 +14031,7 @@ export default function ChatConversation() {
             onClick={(e) => e.stopPropagation()}
             ref={contactDialogRef}
             tabIndex={-1}
-            className={`w-full max-w-md md:max-w-[420px] lg:max-w-[450px] md:h-full max-h-[92dvh] md:max-h-full rounded-t-[36px] md:rounded-none md:rounded-l-3xl border-t md:border-t-0 md:border-l shadow-2xl overflow-hidden ${drawerMotionClass(contactInfoPresence.isClosing, 'md')} flex flex-col jdlx-privacy-sensitive ${
+            className={`w-full max-w-md md:max-w-[420px] lg:max-w-[450px] md:h-full max-h-[92dvh] md:max-h-full rounded-t-[24px] md:rounded-none md:rounded-l-3xl border-t md:border-t-0 md:border-l shadow-2xl overflow-hidden ${drawerMotionClass(contactInfoPresence.isClosing, 'md')} flex flex-col jdlx-privacy-sensitive ${
               isLight ? 'bg-white border-slate-200 text-slate-900 shadow-slate-400/30' : 'bg-[#0f1114] border-white/[0.07] text-white shadow-black/90'
             }`}
           >
@@ -13529,8 +14160,8 @@ export default function ChatConversation() {
                   {peerTyping ? (
                     <span className="absolute -bottom-1 -right-1 flex h-6 w-6 items-center justify-center pointer-events-none z-10" title="Typing a message…">
                       <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-amber-400 opacity-75" />
-                      <span className="relative inline-flex h-5 w-5 rounded-full bg-amber-500 border-2 border-white dark:border-[#121215] shadow-md items-center justify-center text-[10px] text-black font-black">
-                        ✏️
+                      <span className="relative inline-flex h-5 w-5 rounded-full bg-amber-500 border-2 border-white dark:border-[#121215] shadow-md items-center justify-center text-black">
+                        <PenLine className="w-2.5 h-2.5 stroke-[2.5]" />
                       </span>
                     </span>
                   ) : isContactOnline ? (
@@ -14155,12 +14786,13 @@ export default function ChatConversation() {
                   {/* 4 One-Tap Direct Selectors */}
                   <div className="grid grid-cols-4 gap-1.5 pt-1 border-t border-amber-500/10">
                     {[
-                      { id: 'off', label: 'Off', icon: '⭕' },
-                      { id: '5m', label: '5 Min', icon: '⏱️' },
-                      { id: '1h', label: '1 Hour', icon: '⏱️' },
-                      { id: '24h', label: '24 Hours', icon: '⏳' },
+                      { id: 'off', label: 'Off', Icon: CircleOff },
+                      { id: '5m', label: '5 Min', Icon: Timer },
+                      { id: '1h', label: '1 Hour', Icon: Clock },
+                      { id: '24h', label: '24 Hours', Icon: Hourglass },
                     ].map((chip) => {
                       const isCur = currentDisappearingMode === chip.id
+                      const ChipIcon = chip.Icon
                       return (
                         <button
                           key={chip.id}
@@ -14169,7 +14801,7 @@ export default function ChatConversation() {
                             e.stopPropagation()
                             setRoomDisappearingMode(activeConversation, chip.id)
                           }}
-                          className={`py-1.5 px-1 rounded-xl text-[10.5px] font-bold flex flex-col items-center justify-center gap-0.5 border transition-all cursor-pointer ${
+                          className={`py-1.5 px-1 rounded-xl text-[10.5px] font-bold flex flex-col items-center justify-center gap-1 border transition-all cursor-pointer ${
                             isCur
                               ? isLight
                                 ? 'bg-amber-100 border-amber-400 text-amber-950 font-black shadow-xs ring-1 ring-amber-400/40'
@@ -14179,7 +14811,7 @@ export default function ChatConversation() {
                                 : 'bg-[#141417] hover:bg-[#1f1f24] border-[#2b2b32] text-zinc-300'
                           }`}
                         >
-                          <span className="text-xs">{chip.icon}</span>
+                          <ChipIcon className="w-3.5 h-3.5 shrink-0 stroke-[2]" />
                           <span className="truncate w-full text-center leading-tight">{chip.label}</span>
                         </button>
                       )
@@ -14867,7 +15499,7 @@ export default function ChatConversation() {
             aria-modal="true"
             aria-label="Safety number verification"
             tabIndex={-1}
-            className={`w-full max-w-md rounded-t-2xl sm:rounded-2xl border border-b-0 sm:border-b shadow-2xl overflow-hidden ${sheetModalMotionClass(safetyModalPresence.isClosing, 'sm')} max-h-[92dvh] flex flex-col pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] sm:pb-0 ${
+            className={`w-full max-w-md rounded-t-[24px] sm:rounded-2xl border border-b-0 sm:border-b shadow-2xl overflow-hidden ${sheetModalMotionClass(safetyModalPresence.isClosing, 'sm')} max-h-[92dvh] flex flex-col pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] sm:pb-0 ${
               isLight ? 'bg-white border-slate-200 text-slate-900 shadow-slate-300/50' : 'bg-[#0f1114] border-white/[0.07] text-white shadow-black/90'
             }`}
           >
@@ -15047,7 +15679,7 @@ export default function ChatConversation() {
               aria-modal="true"
               aria-label="Disappearing messages"
               tabIndex={-1}
-              className={`w-full max-w-md rounded-t-2xl sm:rounded-2xl border border-b-0 sm:border-b shadow-2xl overflow-hidden ${sheetModalMotionClass(disappearingModalPresence.isClosing, 'sm')} max-h-[92dvh] flex flex-col pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] sm:pb-0 ${
+              className={`w-full max-w-md rounded-t-[24px] sm:rounded-2xl border border-b-0 sm:border-b shadow-2xl overflow-hidden ${sheetModalMotionClass(disappearingModalPresence.isClosing, 'sm')} max-h-[92dvh] flex flex-col pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] sm:pb-0 ${
                 isLight ? 'bg-white border-slate-200 text-slate-900 shadow-slate-300/50' : 'bg-[#0f1114] border-white/[0.07] text-white shadow-black/90'
               }`}
             >
@@ -15167,7 +15799,7 @@ export default function ChatConversation() {
             aria-modal="true"
             aria-label={`Settings for ${friendQuickActionsTarget.name || friendQuickActionsTarget.username}`}
             tabIndex={-1}
-            className={`w-full max-w-md rounded-t-2xl sm:rounded-2xl border border-b-0 sm:border-b shadow-2xl overflow-hidden ${sheetModalMotionClass(friendQuickPresence.isClosing, 'sm')} max-h-[92dvh] flex flex-col pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] sm:pb-0 ${
+            className={`w-full max-w-md rounded-t-[24px] sm:rounded-2xl border border-b-0 sm:border-b shadow-2xl overflow-hidden ${sheetModalMotionClass(friendQuickPresence.isClosing, 'sm')} max-h-[92dvh] flex flex-col pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] sm:pb-0 ${
               isLight ? 'bg-white border-slate-200 text-slate-900 shadow-slate-300/50' : 'bg-[#0f1114] border-white/[0.07] text-white shadow-black/90'
             }`}
           >
@@ -15296,12 +15928,13 @@ export default function ChatConversation() {
                 {/* 4 Quick Chips */}
                 <div className="grid grid-cols-4 gap-1.5 pt-1">
                   {[
-                    { id: 'off', label: 'Off', icon: '⭕' },
-                    { id: '5m', label: '5 Min', icon: '⏱️' },
-                    { id: '1h', label: '1 Hour', icon: '⏱️' },
-                    { id: '24h', label: '24 Hours', icon: '⏳' },
+                    { id: 'off', label: 'Off', Icon: CircleOff },
+                    { id: '5m', label: '5 Min', Icon: Timer },
+                    { id: '1h', label: '1 Hour', Icon: Clock },
+                    { id: '24h', label: '24 Hours', Icon: Hourglass },
                   ].map((chip) => {
                     const isCur = getDisappearingMode(friendQuickActionsTarget) === chip.id
+                    const ChipIcon = chip.Icon
                     return (
                       <button
                         key={chip.id}
@@ -15309,7 +15942,7 @@ export default function ChatConversation() {
                         onClick={() => {
                           setRoomDisappearingMode(friendQuickActionsTarget, chip.id)
                         }}
-                        className={`py-1.5 px-1 rounded-xl text-[11px] font-bold flex flex-col items-center justify-center gap-0.5 border transition-all cursor-pointer ${
+                        className={`py-1.5 px-1 rounded-xl text-[11px] font-bold flex flex-col items-center justify-center gap-1 border transition-all cursor-pointer ${
                           isCur
                             ? isLight
                               ? 'bg-amber-100 border-amber-400 text-amber-950 font-black shadow-xs ring-1 ring-amber-400/40'
@@ -15319,7 +15952,7 @@ export default function ChatConversation() {
                               : 'bg-[#0f1114] hover:bg-[#1f1f24] border-[#2b2b32] text-zinc-300'
                         }`}
                       >
-                        <span className="text-xs">{chip.icon}</span>
+                        <ChipIcon className="w-3.5 h-3.5 shrink-0 stroke-[2]" />
                         <span className="truncate w-full text-center leading-tight">{chip.label}</span>
                       </button>
                     )
@@ -15507,7 +16140,7 @@ export default function ChatConversation() {
             role="dialog"
             aria-modal="true"
             aria-label="Mute notifications"
-            className={`w-full max-w-md rounded-t-2xl sm:rounded-2xl border border-b-0 sm:border-b shadow-2xl overflow-hidden ${sheetModalMotionClass(muteModalPresence.isClosing, 'sm')} max-h-[92dvh] flex flex-col pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] sm:pb-0 ${
+            className={`w-full max-w-md rounded-t-[24px] sm:rounded-2xl border border-b-0 sm:border-b shadow-2xl overflow-hidden ${sheetModalMotionClass(muteModalPresence.isClosing, 'sm')} max-h-[92dvh] flex flex-col pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] sm:pb-0 ${
               isLight ? 'bg-white border-slate-200 text-slate-900 shadow-slate-300/50' : 'bg-[#0f1114] border-white/[0.07] text-white shadow-black/90'
             }`}
           >
@@ -15698,7 +16331,7 @@ export default function ChatConversation() {
             role="dialog"
             aria-modal="true"
             aria-label="Chat wallpaper"
-            className={`w-full max-w-md rounded-t-2xl sm:rounded-2xl border border-b-0 sm:border-b shadow-2xl overflow-hidden ${sheetModalMotionClass(wallpaperModalPresence.isClosing, 'sm')} max-h-[92dvh] flex flex-col pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] sm:pb-0 ${
+            className={`w-full max-w-md rounded-t-[24px] sm:rounded-2xl border border-b-0 sm:border-b shadow-2xl overflow-hidden ${sheetModalMotionClass(wallpaperModalPresence.isClosing, 'sm')} max-h-[92dvh] flex flex-col pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] sm:pb-0 ${
               isLight ? 'bg-white border-slate-200 text-slate-900 shadow-slate-300/50' : 'bg-[#0f1114] border-white/[0.07] text-white shadow-black/90'
             }`}
           >
@@ -15836,7 +16469,7 @@ export default function ChatConversation() {
             aria-modal="true"
             aria-label="Starred Messages"
             onClick={(e) => e.stopPropagation()}
-            className={`w-full max-w-lg max-h-[85dvh] rounded-t-2xl sm:rounded-2xl border border-b-0 sm:border-b flex flex-col shadow-2xl ${sheetModalMotionClass(starredModalPresence.isClosing, 'sm')} overflow-hidden pb-[max(1rem,env(safe-area-inset-bottom,0px))] sm:pb-0 ${
+            className={`w-full max-w-lg max-h-[85dvh] rounded-t-[24px] sm:rounded-2xl border border-b-0 sm:border-b flex flex-col shadow-2xl ${sheetModalMotionClass(starredModalPresence.isClosing, 'sm')} overflow-hidden pb-[max(1rem,env(safe-area-inset-bottom,0px))] sm:pb-0 ${
               isLight ? 'bg-white border-slate-200 text-slate-900' : 'bg-[#0f1114] border-white/[0.07] text-white'
             }`}
           >
@@ -16068,7 +16701,7 @@ export default function ChatConversation() {
             aria-modal="true"
             aria-label="Install app"
             tabIndex={-1}
-            className={`w-full max-w-sm rounded-t-2xl sm:rounded-2xl border border-b-0 sm:border-b shadow-2xl p-5 sm:p-6 space-y-4 ${sheetModalMotionClass(pwaInstallPresence.isClosing, 'sm')} pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] sm:pb-6 ${
+            className={`w-full max-w-sm rounded-t-[24px] sm:rounded-2xl border border-b-0 sm:border-b shadow-2xl p-5 sm:p-6 space-y-4 ${sheetModalMotionClass(pwaInstallPresence.isClosing, 'sm')} pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] sm:pb-6 ${
               isLight ? 'bg-white border-slate-200 text-slate-900' : 'bg-[#0f1114] border-white/[0.07] text-white'
             }`}
           >
@@ -16342,6 +16975,12 @@ export default function ChatConversation() {
         open={showMemoriesModal}
         onClose={() => setShowMemoriesModal(false)}
         activeRoomId={activeRoomId}
+        onOpenAppOnlyNotice={(title) => setAppOnlyNoticeTitle(title || 'JDLX Chat App Feature')}
+        isLight={isLight}
+      />
+      <GhostModeModal
+        open={showGhostModal}
+        onClose={() => setShowGhostModal(false)}
         onOpenAppOnlyNotice={(title) => setAppOnlyNoticeTitle(title || 'JDLX Chat App Feature')}
         isLight={isLight}
       />

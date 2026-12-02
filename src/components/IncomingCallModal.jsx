@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Phone, Mic, MicOff, X, Loader2 } from 'lucide-react'
+import { Phone, PhoneOff, Mic, MicOff, X, Loader2 } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
 import { useChatStore, CALL_RING_TIMEOUT_MS } from '../store/useChatStore'
 import { resolveMediaUrl } from '../config'
@@ -204,12 +204,24 @@ export default function IncomingCallModal() {
               headsetInfo={callHeadsetInfo}
               variant="card"
             />
-            <div className="flex w-full justify-center gap-6">
+            <div className="flex w-full justify-center gap-6 sm:gap-7">
+              <div className="flex flex-col items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={endCall}
+                  disabled={answering}
+                  className="h-14 w-14 shrink-0 rounded-full border border-rose-500/50 bg-rose-600 flex items-center justify-center text-white shadow-[0_0_22px_rgba(239,68,68,0.35)] transition-all hover:bg-rose-500 active:scale-95 cursor-pointer disabled:cursor-not-allowed disabled:opacity-70"
+                  aria-label="Decline call"
+                >
+                  <PhoneOff className="h-6 w-6" />
+                </button>
+                <span className="text-[11px] font-medium text-rose-400">Decline</span>
+              </div>
               <div className="flex flex-col items-center gap-1.5">
                 <button
                   type="button"
                   onClick={toggleMute}
-                  className={`h-12 w-12 sm:h-13 sm:w-13 shrink-0 rounded-2xl border flex items-center justify-center transition-all cursor-pointer active:scale-95 ${
+                  className={`h-14 w-14 shrink-0 rounded-full border flex items-center justify-center transition-all cursor-pointer active:scale-95 ${
                     callIsMuted
                       ? 'bg-rose-500/20 border-rose-500/40 text-rose-400'
                       : 'bg-white/5 border-white/10 text-white hover:bg-white/10'
@@ -231,7 +243,7 @@ export default function IncomingCallModal() {
                   type="button"
                   onClick={handleAnswer}
                   disabled={answering}
-                  className="h-12 w-12 sm:h-13 sm:w-13 shrink-0 rounded-2xl border border-emerald-500/50 bg-emerald-600 flex items-center justify-center text-white shadow-[0_0_24px_rgba(16,185,129,0.35)] transition-all hover:bg-emerald-500 hover:scale-105 active:scale-95 cursor-pointer disabled:cursor-not-allowed disabled:opacity-70"
+                  className="h-14 w-14 shrink-0 rounded-full border border-emerald-500/50 bg-emerald-600 flex items-center justify-center text-white shadow-[0_0_24px_rgba(16,185,129,0.35)] transition-all hover:bg-emerald-500 hover:scale-105 active:scale-95 cursor-pointer disabled:cursor-not-allowed disabled:opacity-70"
                   aria-label={answering ? 'Connecting call' : 'Accept call'}
                 >
                   {answering ? <Loader2 className="h-6 w-6 animate-spin" /> : <Phone className="h-6 w-6" />}

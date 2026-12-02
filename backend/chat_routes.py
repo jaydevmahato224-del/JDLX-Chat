@@ -19,7 +19,13 @@ from werkzeug.security import generate_password_hash, check_password_hash
 import jwt
 
 import database as _db_module
-from database import get_db, is_transient_db_error, reset_request_db
+from database import (
+    get_db,
+    get_ghost_settings_for_user,
+    get_ghost_settings_map,
+    is_transient_db_error,
+    reset_request_db,
+)
 from jwt_config import get_jwt_secret
 from media_signing import signed_media_url
 from utils.response_utils import success_response, error_response
@@ -2328,24 +2334,54 @@ def get_or_create_direct_room(conn, user1_id, user2_id):
 
 CHAT_MESSAGE_COLUMNS = (
     "id, room_id, user_id, sender_type, sender_name, message, media_url, "
-    "message_type, is_read, created_at, username, reply_to_id, deleted, "
-    "edited_at, updated_at"
+    "message_type, is_read, COALESCE(receipt_hidden, 0) AS receipt_hidden, "
+    "created_at, username, reply_to_id, deleted, edited_at, updated_at"
 )
 
 CHAT_REACTION_EMOJIS = {'👍', '❤️', '😂', '😮', '😢', '🙏'}
 
 
-def _sanitize_chat_message(m):
-    """Normalises timestamps and hides ciphertext of deleted messages."""
+def _sanitize_chat_message(m, viewer_id=None, viewer_hide_receipts=False):
+    """Normalises timestamps, enforces Ghost read-receipt rules, and hides deleted ciphertext."""
     if m.get('deleted'):
         m['message'] = ''
         m['media_url'] = None
         m['message_type'] = 'deleted'
+    receipt_hidden = bool(m.pop('receipt_hidden', 0))
+    if viewer_id is not None and same_id_check(m.get('user_id'), viewer_id):
+        if receipt_hidden or viewer_hide_receipts:
+            m['is_read'] = 0
     for key in ('created_at', 'edited_at'):
         if m.get(key):
             m[key] = format_utc_iso(m[key])
     m.setdefault('reactions', [])
     return m
+
+
+def _record_room_read_progress(cursor, room_id, user_id, max_read_id, now_ts, hide_receipt=False):
+    """Advance unread watermark while optionally suppressing peer-visible read receipts."""
+    if not max_read_id:
+        return
+    cursor.execute(
+        """INSERT INTO official_chat_read_state
+             (room_id, user_id, last_read_id, visible_last_read_id, updated_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(room_id, user_id) DO UPDATE SET
+             last_read_id = MAX(COALESCE(official_chat_read_state.last_read_id, 0), excluded.last_read_id),
+             visible_last_read_id = CASE
+               WHEN ? = 1 THEN COALESCE(official_chat_read_state.visible_last_read_id, 0)
+               ELSE MAX(COALESCE(official_chat_read_state.visible_last_read_id, 0), excluded.last_read_id)
+             END,
+             updated_at = excluded.updated_at""",
+        (
+            room_id,
+            user_id,
+            max_read_id,
+            0 if hide_receipt else max_read_id,
+            now_ts,
+            1 if hide_receipt else 0,
+        ),
+    )
 
 
 def _attach_message_reactions(cursor, messages, my_id):
@@ -2447,7 +2483,7 @@ def get_chat_room_for_user(cursor, room_id, user_id):
     return room, False
 
 
-def _group_member_rows(cursor, room_id):
+def _group_member_rows(cursor, room_id, viewer_id=None):
     cursor.execute(
         """SELECT gm.user_id, gm.role, gm.joined_at,
                   u.name, u.username, u.profile_image,
@@ -2460,11 +2496,18 @@ def _group_member_rows(cursor, room_id):
                     gm.joined_at ASC, gm.user_id ASC""",
         (room_id,)
     )
+    rows = cursor.fetchall()
+    uid_list = [r['user_id'] for r in rows] + ([viewer_id] if viewer_id is not None else [])
+    ghost_map = get_ghost_settings_map(cursor, uid_list)
+    viewer_ghost = ghost_map.get(int(viewer_id), {}) if viewer_id is not None else {}
     members = []
-    for row in cursor.fetchall():
+    for row in rows:
         member = dict(row)
-        member['id'] = member.pop('user_id')
-        member['is_online'] = bool(member.get('is_online'))
+        uid = int(member.pop('user_id'))
+        member['id'] = uid
+        member_ghost = ghost_map.get(uid, {})
+        hide_online = bool(viewer_ghost.get('hide_online_status') or member_ghost.get('hide_online_status'))
+        member['is_online'] = False if hide_online else bool(member.get('is_online'))
         member['joined_at'] = format_utc_iso(member.get('joined_at'))
         members.append(member)
     return members
@@ -2594,18 +2637,20 @@ def _build_group_conversation(cursor, room_id, user_id):
 
     last_message_is_read = False
     if last_msg and last_msg['user_id'] == user_id:
-        # A group message counts as seen only when every other member has read it.
-        cursor.execute(
-            """SELECT MIN(COALESCE(rs.last_read_id, 0)) AS min_read
-               FROM official_chat_group_members gm
-               LEFT JOIN official_chat_read_state rs
-                 ON rs.room_id = gm.room_id AND rs.user_id = gm.user_id
-               WHERE gm.room_id = ? AND gm.user_id != ?""",
-            (room_id, user_id)
-        )
-        min_row = cursor.fetchone()
-        min_read = int(min_row['min_read'] or 0) if min_row else 0
-        last_message_is_read = bool(member_count > 1 and min_read >= last_msg['id'])
+        my_ghost = get_ghost_settings_for_user(cursor, user_id)
+        if not my_ghost.get('hide_read_receipts'):
+            # A group message counts as seen only when every other member visibly read it.
+            cursor.execute(
+                """SELECT MIN(CASE WHEN rs.visible_last_read_id IS NULL THEN COALESCE(rs.last_read_id, 0) ELSE rs.visible_last_read_id END) AS min_read
+                   FROM official_chat_group_members gm
+                   LEFT JOIN official_chat_read_state rs
+                     ON rs.room_id = gm.room_id AND rs.user_id = gm.user_id
+                   WHERE gm.room_id = ? AND gm.user_id != ?""",
+                (room_id, user_id)
+            )
+            min_row = cursor.fetchone()
+            min_read = int(min_row['min_read'] or 0) if min_row else 0
+            last_message_is_read = bool(member_count > 1 and min_read >= last_msg['id'])
 
     return _format_group_conversation(
         room,
@@ -2707,7 +2752,7 @@ def _build_group_conversations_batch(cursor, user_id):
         if self_sent_ids:
             sph = ",".join("?" for _ in self_sent_ids)
             cursor.execute(
-                f"""SELECT gm.room_id, MIN(COALESCE(rs.last_read_id, 0)) AS min_read
+                f"""SELECT gm.room_id, MIN(CASE WHEN rs.visible_last_read_id IS NULL THEN COALESCE(rs.last_read_id, 0) ELSE rs.visible_last_read_id END) AS min_read
                     FROM official_chat_group_members gm
                     LEFT JOIN official_chat_read_state rs
                       ON rs.room_id = gm.room_id AND rs.user_id = gm.user_id
@@ -2718,6 +2763,7 @@ def _build_group_conversations_batch(cursor, user_id):
             for row in cursor.fetchall():
                 min_read_by_room[row['room_id']] = int(row['min_read'] or 0)
 
+    my_ghost = get_ghost_settings_for_user(cursor, user_id)
     needs_commit = False
     conversations = []
     for room in room_rows:
@@ -2730,7 +2776,7 @@ def _build_group_conversations_batch(cursor, user_id):
             needs_commit = True
         last_msg = last_msg_by_room.get(rid)
         last_message_is_read = False
-        if last_msg and last_msg['user_id'] == user_id:
+        if last_msg and last_msg['user_id'] == user_id and not my_ghost.get('hide_read_receipts'):
             last_message_is_read = bool(
                 len(member_ids) > 1 and min_read_by_room.get(rid, 0) >= last_msg['id']
             )
@@ -2771,7 +2817,7 @@ def _group_details(cursor, room_id, user_id):
     my_member = cursor.fetchone()
     if not my_member:
         return None
-    members = _group_member_rows(cursor, room_id)
+    members = _group_member_rows(cursor, room_id, viewer_id=user_id)
     return {
         'id': room['id'],
         'title': room.get('title') or 'Group',
@@ -3186,14 +3232,18 @@ def report_chat_user():
         conn.close()
 
 
-def _serialize_discovery_user(row, my_id):
+def _serialize_discovery_user(row, my_id, ghost_map=None):
+    target_id = row['id']
+    gmap = ghost_map or {}
+    my_hide_online = bool(gmap.get(int(my_id), {}).get('hide_online_status'))
+    target_hide_online = bool(gmap.get(int(target_id), {}).get('hide_online_status'))
     u = {
-        'id': row['id'],
+        'id': target_id,
         'name': row['name'],
         'username': row['username'],
         'profile_image': row['profile_image'],
         'role': row['role'],
-        'is_online': bool(row['is_online']),
+        'is_online': False if (my_hide_online or target_hide_online) else bool(row['is_online']),
         'room_id': row['room_id'],
         'friend_request_id': row['friend_request_id']
     }
@@ -3276,7 +3326,9 @@ def _build_contact_matches(cursor, my_id):
             """,
             (my_id, my_id, my_id, my_id, *chunk, my_id, my_id, my_id),
         )
-        for row in cursor.fetchall():
+        rows = cursor.fetchall()
+        ghost_map = get_ghost_settings_map(cursor, [my_id, *[r['id'] for r in rows]])
+        for row in rows:
             phone_val = normalize_chat_phone(row['matched_phone'])
             if phone_val:
                 matched_phones.add(phone_val)
@@ -3284,7 +3336,7 @@ def _build_contact_matches(cursor, my_id):
             if uid in seen_user_ids:
                 continue
             seen_user_ids.add(uid)
-            user_obj = _serialize_discovery_user(row, my_id)
+            user_obj = _serialize_discovery_user(row, my_id, ghost_map=ghost_map)
             user_obj['contact_name'] = phone_to_name.get(phone_val) or row['name']
             user_obj['uses_jdlx_chat'] = True
             registered.append(user_obj)
@@ -3494,7 +3546,8 @@ def search_chat_users():
             )
 
         rows = cursor.fetchall()
-        users = [_serialize_discovery_user(row, my_id) for row in rows]
+        ghost_map = get_ghost_settings_map(cursor, [my_id, *[r['id'] for r in rows]])
+        users = [_serialize_discovery_user(row, my_id, ghost_map=ghost_map) for row in rows]
         return success_response(users, "Users found")
     finally:
         conn.close()
@@ -3524,6 +3577,7 @@ def get_chat_conversations():
                    u.public_key AS contact_public_key,
                    COALESCE(u.bio, 'Hey there! I am using JDLX Chat') AS contact_bio,
                    u.created_at AS contact_joined_at,
+                   u.last_seen_at AS contact_last_seen,
                    CASE WHEN u.last_seen_at >= datetime('now', '-90 seconds') THEN 1 ELSE 0 END AS contact_online,
                    CASE WHEN b_me.blocker_id IS NOT NULL THEN 1 ELSE 0 END AS blocked_by_me,
                    CASE WHEN b_them.blocker_id IS NOT NULL THEN 1 ELSE 0 END AS blocked_me,
@@ -3538,7 +3592,8 @@ def get_chat_conversations():
                        WHEN last_msg.message_type IS NOT NULL AND last_msg.message_type != '' THEN last_msg.message_type
                        ELSE 'text'
                    END AS last_msg_type,
-                   COALESCE(last_msg.is_read, 0) AS last_msg_is_read
+                   COALESCE(last_msg.is_read, 0) AS last_msg_is_read,
+                   COALESCE(last_msg.receipt_hidden, 0) AS last_msg_receipt_hidden
                FROM official_chat_rooms r
                JOIN chat_users u ON u.id = CASE WHEN r.user_id = ? THEN r.user_two_id ELSE r.user_id END
                LEFT JOIN chat_blocks b_me ON b_me.blocker_id = ? AND b_me.blocked_id = u.id
@@ -3563,12 +3618,25 @@ def get_chat_conversations():
             (my_id, my_id, my_id, my_id, my_id, my_id, my_id, my_id)
         )
         rows = cursor.fetchall()
+        ghost_map = get_ghost_settings_map(
+            cursor,
+            [my_id, *[r['other_id'] for r in rows if r['other_id'] is not None]],
+        )
+        my_ghost = ghost_map.get(int(my_id), {})
         conversations = []
         needs_commit = False
 
         for r in rows:
             room_id = r['room_id']
             other_id = r['other_id']
+            peer_ghost = ghost_map.get(int(other_id), {}) if other_id is not None else {}
+            is_blocked = bool(r['blocked_by_me'] or r['blocked_me'])
+            online_visible = (not is_blocked) and (not my_ghost.get('hide_online_status')) and (not peer_ghost.get('hide_online_status'))
+            last_seen_visible = (not is_blocked) and (not my_ghost.get('hide_last_seen')) and (not peer_ghost.get('hide_last_seen'))
+            receipt_visible = (not my_ghost.get('hide_read_receipts')) and (not peer_ghost.get('hide_read_receipts'))
+            contact_online = bool(r['contact_online']) if online_visible else False
+            contact_last_seen = format_utc_iso(r['contact_last_seen']) if (last_seen_visible and r['contact_last_seen']) else None
+
             e2e_sec = r['e2e_secret']
             if not e2e_sec:
                 e2e_sec = secrets.token_hex(32)
@@ -3581,6 +3649,12 @@ def get_chat_conversations():
             has_last_msg = r['last_msg_id'] is not None
             raw_last_msg = r['last_msg_text'] if has_last_msg else ''
             last_msg_time = r['last_msg_created_at'] if has_last_msg else r['created_at']
+            last_msg_is_mine = bool(has_last_msg and same_id_check(r['last_msg_user_id'], my_id))
+            last_msg_seen = (
+                bool(r['last_msg_is_read'])
+                and (not bool(r['last_msg_receipt_hidden']))
+                and (receipt_visible if last_msg_is_mine else True)
+            ) if has_last_msg else False
 
             conversations.append({
                 'id': room_id,
@@ -3597,12 +3671,14 @@ def get_chat_conversations():
                     'profile_image': r['contact_avatar'],
                     'public_key': r['contact_public_key'],
                     'bio': r['contact_bio'] or 'Hey there! I am using JDLX Chat',
-                    'is_online': bool(r['contact_online'])
+                    'is_online': contact_online,
+                    'last_seen_at': contact_last_seen,
                 },
                 'contact_name': contact_name,
                 'contact_username': contact_username,
                 'contact_avatar': r['contact_avatar'],
-                'contact_online': bool(r['contact_online']),
+                'contact_online': contact_online,
+                'contact_last_seen': contact_last_seen,
                 'contact_public_key': r['contact_public_key'],
                 'contact_bio': r['contact_bio'] or 'Hey there! I am using JDLX Chat',
                 'contact_joined_at': format_utc_iso(r['contact_joined_at']) if r['contact_joined_at'] else None,
@@ -3613,7 +3689,7 @@ def get_chat_conversations():
                 'last_message_user_id': r['last_msg_user_id'] if has_last_msg else None,
                 'last_message_sender_name': r['last_msg_sender_name'] if has_last_msg else None,
                 'last_message_type': (r['last_msg_type'] or 'text') if has_last_msg else 'text',
-                'last_message_is_read': bool(r['last_msg_is_read']) if has_last_msg else False,
+                'last_message_is_read': last_msg_seen,
                 'unread_count': int(r['unread_count']),
                 'member_count': 2,
                 'member_ids': [other_id] if other_id else []
@@ -3992,8 +4068,8 @@ def add_chat_group_members(room_id):
             if joined_at_id:
                 cursor.execute(
                     """INSERT OR REPLACE INTO official_chat_read_state
-                       (room_id, user_id, last_read_id, updated_at) VALUES (?, ?, ?, ?)""",
-                    (room_id, member_id, joined_at_id, int(time.time()))
+                       (room_id, user_id, last_read_id, visible_last_read_id, updated_at) VALUES (?, ?, ?, ?, ?)""",
+                    (room_id, member_id, joined_at_id, joined_at_id, int(time.time()))
                 )
 
         actor = request.chat_user.get('username') or f"user_{my_id}"
@@ -4183,11 +4259,7 @@ def get_room_messages(room_id):
         limit = request.args.get('limit', type=int) or 200
         limit = max(1, min(limit, 500))
 
-        msg_columns = (
-            "id, room_id, user_id, sender_type, sender_name, message, media_url, "
-            "message_type, is_read, created_at, username, reply_to_id, deleted, "
-            "edited_at, updated_at"
-        )
+        msg_columns = CHAT_MESSAGE_COLUMNS
         hidden_filter = "AND id NOT IN (SELECT message_id FROM chat_message_hides WHERE user_id = ?)"
         if after_id is not None:
             # Polling: only what arrived after the client's newest message.
@@ -4221,6 +4293,9 @@ def get_room_messages(room_id):
         me_key_row = cursor.fetchone()
         my_pubkey = me_key_row['public_key'] if me_key_row and me_key_row['public_key'] else None
 
+        my_ghost = get_ghost_settings_for_user(cursor, my_id)
+        hide_receipts = bool(my_ghost.get('hide_read_receipts'))
+
         messages = [dict(m) for m in raw_messages]
         _attach_message_reactions(cursor, messages, my_id)
         for m in messages:
@@ -4233,7 +4308,7 @@ def get_room_messages(room_id):
             else:
                 m['sender_public_key'] = peer_pubkey
                 m['recipient_public_key'] = my_pubkey
-            _sanitize_chat_message(m)
+            _sanitize_chat_message(m, viewer_id=my_id, viewer_hide_receipts=hide_receipts)
 
         # Mark messages sent by others as read. SKIPPED for history-pagination
         # fetches (before_id): the viewer is scrolling OLDER content they
@@ -4254,10 +4329,10 @@ def get_room_messages(room_id):
 
             if needs_read_update:
                 cursor.execute(
-                    """UPDATE official_chat_messages SET is_read = 1
+                    """UPDATE official_chat_messages SET is_read = 1, receipt_hidden = ?
                        WHERE room_id = ? AND is_read = 0
                          AND (user_id != ? OR sender_type != 'user')""",
-                    (room_id, my_id)
+                    (1 if hide_receipts else 0, room_id, my_id)
                 )
 
                 # Read receipts: remember how far the caller has read so the sender's
@@ -4272,10 +4347,8 @@ def get_room_messages(room_id):
                 read_row = cursor.fetchone()
                 max_read_id = int(read_row['max_id'] or 0) if read_row else 0
                 if max_read_id:
-                    cursor.execute(
-                        """INSERT OR REPLACE INTO official_chat_read_state
-                           (room_id, user_id, last_read_id, updated_at) VALUES (?, ?, ?, ?)""",
-                        (room_id, my_id, max_read_id, int(time.time()))
+                    _record_room_read_progress(
+                        cursor, room_id, my_id, max_read_id, int(time.time()), hide_receipt=hide_receipts
                     )
 
                 # Read receipts are best-effort: a stream that was rolled back while it
@@ -4315,25 +4388,23 @@ def mark_chat_room_read(room_id):
             return error_response("Access denied", 403)
 
         is_group_room = room.get('room_type') == 'group'
+        my_ghost = get_ghost_settings_for_user(cursor, my_id)
+        hide_receipts = bool(my_ghost.get('hide_read_receipts'))
         now = int(time.time())
         if max_id:
             cursor.execute(
-                """UPDATE official_chat_messages SET is_read = 1
+                """UPDATE official_chat_messages SET is_read = 1, receipt_hidden = ?
                    WHERE room_id = ? AND id <= ? AND is_read = 0
                      AND (user_id != ? OR sender_type != 'user')""",
-                (room_id, max_id, my_id)
+                (1 if hide_receipts else 0, room_id, max_id, my_id)
             )
-            cursor.execute(
-                """INSERT OR REPLACE INTO official_chat_read_state
-                   (room_id, user_id, last_read_id, updated_at) VALUES (?, ?, ?, ?)""",
-                (room_id, my_id, max_id, now)
-            )
+            _record_room_read_progress(cursor, room_id, my_id, max_id, now, hide_receipt=hide_receipts)
         else:
             cursor.execute(
-                """UPDATE official_chat_messages SET is_read = 1
+                """UPDATE official_chat_messages SET is_read = 1, receipt_hidden = ?
                    WHERE room_id = ? AND is_read = 0
                      AND (user_id != ? OR sender_type != 'user')""",
-                (room_id, my_id)
+                (1 if hide_receipts else 0, room_id, my_id)
             )
             cursor.execute(
                 """SELECT COALESCE(MAX(id), 0) AS max_id FROM official_chat_messages
@@ -4342,11 +4413,7 @@ def mark_chat_room_read(room_id):
             )
             last_id = cursor.fetchone()['max_id'] or 0
             if last_id:
-                cursor.execute(
-                    """INSERT OR REPLACE INTO official_chat_read_state
-                       (room_id, user_id, last_read_id, updated_at) VALUES (?, ?, ?, ?)""",
-                    (room_id, my_id, last_id, now)
-                )
+                _record_room_read_progress(cursor, room_id, my_id, last_id, now, hide_receipt=hide_receipts)
         conn.commit()
         _notify_user_social_event(my_id)
         return success_response({'room_id': room_id}, "Marked as read")
@@ -4915,6 +4982,12 @@ def get_chat_friends_and_requests():
             (my_id, my_id, my_id, my_id)
         )
         friends = [dict(f) for f in cursor.fetchall()]
+        ghost_map = get_ghost_settings_map(cursor, [my_id, *[f['friend_id'] for f in friends]])
+        my_hide_online = bool(ghost_map.get(int(my_id), {}).get('hide_online_status'))
+        for f in friends:
+            fg = ghost_map.get(int(f['friend_id']), {})
+            if my_hide_online or fg.get('hide_online_status'):
+                f['is_online'] = 0
 
         # 2. Incoming Requests
         cursor.execute(
@@ -5873,6 +5946,10 @@ def set_room_typing(room_id):
         if not room_allowed:
             return error_response("Access denied to this chat room", 403)
 
+        my_ghost = get_ghost_settings_for_user(cursor, my_id)
+        if my_ghost.get('hide_typing_indicator'):
+            return success_response(None, "Typing suppressed by Ghost Mode")
+
         cursor.execute(
             "INSERT OR REPLACE INTO chat_typing (room_id, user_id, updated_at) VALUES (?, ?, ?)",
             (room_id, my_id, int(time.time()))
@@ -5937,6 +6014,13 @@ def poll_room_events(room_id):
         attempted_presence = False
         last_online_check = 0
         peer_online = None
+        peer_last_seen = None
+        ghost_map = get_ghost_settings_map(cursor, [my_id, other_id] if other_id else [my_id])
+        my_ghost = ghost_map.get(int(my_id), {})
+        peer_ghost = ghost_map.get(int(other_id), {}) if other_id else {}
+        can_see_peer_online = bool(other_id) and (not my_ghost.get('hide_online_status')) and (not peer_ghost.get('hide_online_status'))
+        can_see_peer_last_seen = bool(other_id) and (not my_ghost.get('hide_last_seen')) and (not peer_ghost.get('hide_last_seen'))
+        hide_receipts = bool(my_ghost.get('hide_read_receipts'))
         while True:
             now = int(time.time())
             seen_seq = _ROOM_EVENT_HUB.current_seq(wait_entry) if wait_entry is not None else 0
@@ -5978,21 +6062,28 @@ def poll_room_events(room_id):
             rows = cursor.fetchall()
 
             peer_typing = False
-            if other_id:
+            if other_id and (can_see_peer_online or can_see_peer_last_seen):
                 # The peer's online flag changes slowly; querying it every
                 # 0.75s cycle was one of the biggest remote-DB read loads.
                 if peer_online is None or now - last_online_check >= 15:
                     cursor.execute(
                         """SELECT CASE WHEN last_seen_at >= datetime('now', '-90 seconds')
-                                       THEN 1 ELSE 0 END AS online
+                                       THEN 1 ELSE 0 END AS online,
+                                  last_seen_at
                            FROM chat_users WHERE id = ?""",
                         (other_id,)
                     )
                     online_row = cursor.fetchone()
-                    peer_online = bool(online_row and online_row['online'])
+                    peer_online = bool(online_row and online_row['online']) if can_see_peer_online else False
+                    peer_last_seen = (
+                        format_utc_iso(online_row['last_seen_at'])
+                        if (can_see_peer_last_seen and online_row and online_row['last_seen_at'])
+                        else None
+                    )
                     last_online_check = now
             else:
                 peer_online = False
+                peer_last_seen = None
 
             online_changed = (known_online is not None) and (int(peer_online) != int(known_online))
 
@@ -6023,16 +6114,16 @@ def poll_room_events(room_id):
                         else:
                             m['sender_public_key'] = peer_pubkey
                             m['recipient_public_key'] = my_pubkey
-                        _sanitize_chat_message(m)
+                        _sanitize_chat_message(m, viewer_id=my_id, viewer_hide_receipts=hide_receipts)
                 if rows:
                     # Reading via long-poll counts as read too (badge + receipts).
                     # Same authorship rule as the clear endpoint: staff rows carry
                     # the viewer's own user_id, so they must still mark as read.
                     cursor.execute(
-                        """UPDATE official_chat_messages SET is_read = 1
+                        """UPDATE official_chat_messages SET is_read = 1, receipt_hidden = ?
                            WHERE room_id = ? AND is_read = 0
                              AND (user_id != ? OR sender_type != 'user')""",
-                        (room_id, my_id)
+                        (1 if hide_receipts else 0, room_id, my_id)
                     )
                     cursor.execute(
                         """SELECT MAX(id) AS max_id FROM official_chat_messages
@@ -6042,12 +6133,7 @@ def poll_room_events(room_id):
                     latest = cursor.fetchone()
                     latest_id = int(latest['max_id'] or 0) if latest else 0
                     if latest_id:
-                        cursor.execute(
-                            """INSERT OR REPLACE INTO official_chat_read_state
-                               (room_id, user_id, last_read_id, updated_at)
-                               VALUES (?, ?, ?, ?)""",
-                            (room_id, my_id, latest_id, now)
-                        )
+                        _record_room_read_progress(cursor, room_id, my_id, latest_id, now, hide_receipt=hide_receipts)
                     try:
                         conn.commit()
                         _notify_user_social_event(my_id)
@@ -6063,6 +6149,7 @@ def poll_room_events(room_id):
                     'messages': messages,
                     'peer_typing': peer_typing,
                     'peer_online': peer_online,
+                    'peer_last_seen': peer_last_seen,
                     'server_time': now
                 }, "Events retrieved")
 
@@ -6072,6 +6159,7 @@ def poll_room_events(room_id):
                     'messages': [],
                     'peer_typing': peer_typing,
                     'peer_online': peer_online,
+                    'peer_last_seen': peer_last_seen,
                     'server_time': now
                 }, "No new events")
 
@@ -6088,6 +6176,7 @@ def poll_room_events(room_id):
                         'messages': [],
                         'peer_typing': peer_typing,
                         'peer_online': peer_online,
+                        'peer_last_seen': peer_last_seen,
                         'server_time': int(time.time())
                     }, "No new events")
             else:

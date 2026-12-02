@@ -75,7 +75,7 @@ export default function AppOnlyFeatureNotice({
 
   return (
     <div
-      className="fixed inset-0 z-[10050] flex items-center justify-center p-4 bg-black/65 backdrop-blur-sm"
+      className="fixed inset-0 z-[10050] flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/65 backdrop-blur-sm"
       onClick={onClose}
     >
       <div
@@ -84,18 +84,22 @@ export default function AppOnlyFeatureNotice({
         aria-modal="true"
         aria-labelledby="app-only-title"
         onClick={(e) => e.stopPropagation()}
-        className={`relative w-full max-w-sm rounded-3xl border p-5 shadow-2xl space-y-4 ${
+        className={`relative w-full max-w-sm rounded-t-[24px] sm:rounded-3xl border border-b-0 sm:border-b shadow-2xl max-h-[90dvh] flex flex-col overflow-hidden ${
           isLight
             ? 'bg-white border-slate-200 text-slate-900'
             : 'bg-[#121318] border-white/10 text-white'
         }`}
       >
+        <div className="sm:hidden flex justify-center pt-2.5 pb-0.5 shrink-0">
+          <div className="w-11 h-1 rounded-full bg-zinc-500/35" />
+        </div>
+        <div className="relative flex-1 min-h-0 overflow-y-auto overscroll-contain p-5 pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] sm:pb-5 space-y-4">
         <button
           type="button"
           onClick={onClose}
           aria-label="Close notice"
-          className={`absolute top-4 right-4 p-1.5 rounded-xl transition cursor-pointer ${
-            isLight ? 'hover:bg-slate-100 text-slate-500' : 'hover:bg-white/10 text-zinc-400'
+          className={`ui-icon-btn h-8 w-8 absolute top-4 right-4 ${
+            isLight ? 'text-slate-500' : 'text-zinc-400'
           }`}
         >
           <X className="w-4 h-4" />
@@ -152,6 +156,7 @@ export default function AppOnlyFeatureNotice({
             <Download className="w-3.5 h-3.5" />
             <span>Get APK</span>
           </a>
+        </div>
         </div>
       </div>
     </div>

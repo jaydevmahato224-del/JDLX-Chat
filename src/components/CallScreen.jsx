@@ -366,7 +366,7 @@ export default function CallScreen() {
               <button
                 type="button"
                 onClick={cycleSpeakerModeForMiniBar}
-                className="inline-flex h-8 items-center gap-1 rounded-xl border border-amber-400/30 bg-amber-400/15 px-2 text-[11px] font-semibold text-[#facc15] transition active:scale-95 cursor-pointer"
+                className="inline-flex h-9 items-center gap-1 rounded-full border border-amber-400/30 bg-amber-400/15 px-2.5 text-[11px] font-semibold text-[#facc15] transition active:scale-95 cursor-pointer"
                 aria-label={`Speaker mode: ${speakerLabel}. Tap to switch`}
                 title={`Speaker: ${speakerLabel}`}
               >
@@ -376,7 +376,7 @@ export default function CallScreen() {
               <button
                 type="button"
                 onClick={toggleMute}
-                className={`flex h-8 w-8 items-center justify-center rounded-xl border transition active:scale-95 cursor-pointer ${
+                className={`flex h-9 w-9 items-center justify-center rounded-full border transition active:scale-95 cursor-pointer ${
                   callIsMuted
                     ? 'border-rose-500/40 bg-rose-500/20 text-rose-400'
                     : 'border-white/10 bg-white/5 text-white'
@@ -388,7 +388,7 @@ export default function CallScreen() {
               <button
                 type="button"
                 onClick={restoreCall}
-                className="flex h-8 w-8 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-zinc-200 transition active:scale-95 cursor-pointer"
+                className="flex h-9 w-9 items-center justify-center rounded-full border border-white/10 bg-white/5 text-zinc-200 transition active:scale-95 cursor-pointer"
                 aria-label="Expand call screen"
                 title="Expand"
               >
@@ -397,7 +397,7 @@ export default function CallScreen() {
               <button
                 type="button"
                 onClick={endCall}
-                className="flex h-8 w-8 items-center justify-center rounded-xl border border-rose-500/50 bg-rose-600 text-white transition active:scale-95 cursor-pointer"
+                className="flex h-9 w-9 items-center justify-center rounded-full border border-rose-500/50 bg-rose-600 text-white transition active:scale-95 cursor-pointer"
                 aria-label="End call"
                 title="End call"
               >
@@ -751,12 +751,12 @@ export default function CallScreen() {
               headsetInfo={callHeadsetInfo}
               variant="card"
             />
-            <div className="flex w-full justify-center gap-6">
+            <div className="flex w-full justify-center gap-7">
               <div className="flex flex-col items-center gap-1.5">
                 <button
                   type="button"
                   onClick={toggleMute}
-                  className={`h-12 w-12 sm:h-13 sm:w-13 shrink-0 rounded-2xl border flex items-center justify-center transition-all cursor-pointer active:scale-95 ${
+                  className={`h-14 w-14 shrink-0 rounded-full border flex items-center justify-center transition-all cursor-pointer active:scale-95 ${
                     callIsMuted
                       ? 'bg-rose-500/20 border-rose-500/40 text-rose-400'
                       : 'bg-white/5 border-white/10 text-white hover:bg-white/10'
@@ -778,7 +778,7 @@ export default function CallScreen() {
                 <button
                   type="button"
                   onClick={endCall}
-                  className="h-12 w-12 sm:h-13 sm:w-13 shrink-0 rounded-2xl border border-rose-500/50 bg-rose-600 flex items-center justify-center text-white shadow-[0_0_20px_rgba(239,68,68,0.35)] transition-all hover:bg-rose-500 active:scale-95 cursor-pointer"
+                  className="h-14 w-14 shrink-0 rounded-full border border-rose-500/50 bg-rose-600 flex items-center justify-center text-white shadow-[0_0_20px_rgba(239,68,68,0.35)] transition-all hover:bg-rose-500 active:scale-95 cursor-pointer"
                   title="End call"
                   aria-label="End call"
                 >

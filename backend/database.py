@@ -1323,6 +1323,7 @@ def chat_schema_is_current():
         "chat_safety_domain_reports",
         "chat_message_capsules",
         "chat_memories",
+        "chat_ghost_settings",
         "system_settings",
         "oauth_handoff_codes",
     )
@@ -1332,8 +1333,12 @@ def chat_schema_is_current():
             "username", "user_two_id", "room_type", "e2e_secret", "avatar",
         },
         "official_chat_messages": {
-            "media_url", "message_type", "is_read", "username", "sender_type",
-            "reply_to_id", "deleted", "edited_at", "updated_at", "client_message_id",
+            "media_url", "message_type", "is_read", "receipt_hidden", "username",
+            "sender_type", "reply_to_id", "deleted", "edited_at", "updated_at",
+            "client_message_id",
+        },
+        "official_chat_read_state": {
+            "visible_last_read_id",
         },
         "official_chat_calls": {
             "candidates", "callee_id", "call_type", "state", "offer_sdp",
@@ -2799,6 +2804,9 @@ def init_db():
         # Client-generated idempotency key: a timed-out send that is retried
         # must not create a duplicate bubble. Unique per sender per room.
         ('client_message_id', 'TEXT'),
+        # Ghost Mode: suppresses read receipt visibility for sender while still
+        # letting the reader clear their local unread counter.
+        ('receipt_hidden', 'INTEGER DEFAULT 0'),
     ])
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_msg_room_id ON official_chat_messages(room_id, id DESC)')
     cursor.execute(
@@ -2851,9 +2859,13 @@ def init_db():
         room_id INTEGER NOT NULL,
         user_id INTEGER NOT NULL,
         last_read_id INTEGER NOT NULL DEFAULT 0,
+        visible_last_read_id INTEGER,
         updated_at INTEGER NOT NULL,
         PRIMARY KEY(room_id, user_id)
     )''')
+    ensure_columns('official_chat_read_state', [
+        ('visible_last_read_id', 'INTEGER'),
+    ])
 
     # Voice/video call signaling state. One active call row per room at a time;
     # the callee polls /call/state to learn of an incoming offer, and both peers
@@ -3222,6 +3234,16 @@ def init_db():
     )''')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_memories_user_date ON chat_memories(user_id, event_date DESC, id DESC)')
     cursor.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_memories_user_src ON chat_memories(user_id, source_message_id) WHERE source_message_id IS NOT NULL')
+
+    # 7. Ghost Mode: synchronized per-user presence, last_seen, read receipt & typing controls.
+    cursor.execute('''CREATE TABLE IF NOT EXISTS chat_ghost_settings (
+        user_id INTEGER PRIMARY KEY,
+        hide_online_status INTEGER NOT NULL DEFAULT 0,
+        hide_last_seen INTEGER NOT NULL DEFAULT 0,
+        hide_read_receipts INTEGER NOT NULL DEFAULT 0,
+        hide_typing_indicator INTEGER NOT NULL DEFAULT 0,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )''')
 
     cursor.execute('''CREATE TABLE IF NOT EXISTS complaints (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -4212,6 +4234,10 @@ def init_db():
         "INSERT OR IGNORE INTO chat_feature_flags (flag_key, enabled, rollout_stage, description) VALUES (?, ?, ?, ?)",
         ("our_memories", 1, "phase2", "Our Memories private per-user timeline for saved moments"),
     )
+    cursor.execute(
+        "INSERT OR IGNORE INTO chat_feature_flags (flag_key, enabled, rollout_stage, description) VALUES (?, ?, ?, ?)",
+        ("ghost_mode", 1, "phase3", "Ghost Mode granular online, last seen, read receipt, and typing visibility controls"),
+    )
 
     # --- Quick-delivery era repair (runs EVERY boot — idempotent) ---
     # Quick delivery was retired system-wide, but legacy databases carry a
@@ -4250,6 +4276,85 @@ def init_db():
     conn.commit()
     conn.close()
     print("Database initialized successfully.")
+
+
+DEFAULT_GHOST_SETTINGS = {
+    "hide_online_status": False,
+    "hide_last_seen": False,
+    "hide_read_receipts": False,
+    "hide_typing_indicator": False,
+}
+
+
+def _is_ghost_mode_feature_enabled(cursor):
+    try:
+        row = cursor.execute(
+            "SELECT enabled FROM chat_feature_flags WHERE flag_key = 'ghost_mode' LIMIT 1"
+        ).fetchone()
+        if row is not None:
+            return bool(row[0])
+    except Exception:
+        pass
+    return True
+
+
+def get_ghost_settings_map(cursor, user_ids):
+    """Return {int(user_id): settings_dict} cleanly across SQLite/Turso."""
+    clean_ids = []
+    seen = set()
+    for uid in (user_ids or []):
+        try:
+            iuid = int(uid)
+            if iuid not in seen:
+                seen.add(iuid)
+                clean_ids.append(iuid)
+        except (TypeError, ValueError):
+            continue
+
+    result = {uid: {**DEFAULT_GHOST_SETTINGS, "updated_at": None} for uid in clean_ids}
+    if not clean_ids or not _is_ghost_mode_feature_enabled(cursor):
+        return result
+
+    try:
+        for i in range(0, len(clean_ids), 200):
+            chunk = clean_ids[i : i + 200]
+            ph = ",".join("?" for _ in chunk)
+            rows = cursor.execute(
+                f"""SELECT user_id, hide_online_status, hide_last_seen,
+                           hide_read_receipts, hide_typing_indicator, updated_at
+                    FROM chat_ghost_settings
+                    WHERE user_id IN ({ph})""",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                uid = int(r[0] if not hasattr(r, "keys") else r["user_id"])
+                if hasattr(r, "keys"):
+                    result[uid] = {
+                        "hide_online_status": bool(r["hide_online_status"]),
+                        "hide_last_seen": bool(r["hide_last_seen"]),
+                        "hide_read_receipts": bool(r["hide_read_receipts"]),
+                        "hide_typing_indicator": bool(r["hide_typing_indicator"]),
+                        "updated_at": r["updated_at"],
+                    }
+                else:
+                    result[uid] = {
+                        "hide_online_status": bool(r[1]),
+                        "hide_last_seen": bool(r[2]),
+                        "hide_read_receipts": bool(r[3]),
+                        "hide_typing_indicator": bool(r[4]),
+                        "updated_at": r[5],
+                    }
+    except Exception:
+        pass
+    return result
+
+
+def get_ghost_settings_for_user(cursor, user_id):
+    if user_id is None:
+        return {**DEFAULT_GHOST_SETTINGS, "updated_at": None}
+    uid = int(user_id)
+    return get_ghost_settings_map(cursor, [uid]).get(uid, {**DEFAULT_GHOST_SETTINGS, "updated_at": None})
+
 
 if __name__ == "__main__":
     init_db()

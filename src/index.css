@@ -2493,12 +2493,12 @@ html, body {
     width: 40px;
     height: 40px;
     flex-shrink: 0;
-    border-radius: 12px;
+    border-radius: 9999px;
     border: 1px solid transparent;
     background-color: transparent;
     color: var(--app-text-muted);
     cursor: pointer;
-    transition: background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+    transition: background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease, transform 0.12s ease;
   }
 
   @media (hover: hover) {
@@ -2509,7 +2509,11 @@ html, body {
     }
   }
 
-  .ui-icon-btn:active { transform: scale(0.95); }
+  .ui-icon-btn:active {
+    transform: scale(0.94);
+    background-color: var(--app-surface-2);
+    color: var(--app-text);
+  }
 
   /* Surfaces -------------------------------------------------------------- */
   .ui-card {
@@ -2751,6 +2755,9 @@ html.jdlx-blank-capture #jdlx-blank-overlay {
   input[type="email"],
   input[type="tel"],
   input[type="number"],
+  input[type="search"],
+  input[type="date"],
+  input[type="time"],
   textarea,
   select {
     font-size: 16px !important;

@@ -1163,7 +1163,16 @@ export const useChatStore = create((set, get) => ({
     privacy_shield: true,
     secret_capsule: true,
     our_memories: true,
+    ghost_mode: true,
   },
+  ghostSettings: {
+    hide_online_status: false,
+    hide_last_seen: false,
+    hide_read_receipts: false,
+    hide_typing_indicator: false,
+    updated_at: null,
+  },
+  ghostLoading: false,
   capsulesByRoom: {},
   capsulesLoading: false,
   memories: [],
@@ -1494,6 +1503,14 @@ export const useChatStore = create((set, get) => ({
       savedMemoryMessageIds: [],
       memoriesStats: { total_count: 0, approx_bytes: 0, by_label: {} },
       memoriesLoading: false,
+      ghostSettings: {
+        hide_online_status: false,
+        hide_last_seen: false,
+        hide_read_receipts: false,
+        hide_typing_indicator: false,
+        updated_at: null,
+      },
+      ghostLoading: false,
       error: null
     })
   },
@@ -2412,7 +2429,9 @@ export const useChatStore = create((set, get) => ({
       messagesHasMore: rawCachedMsgs.length > 35,
       peerTyping: false,
       peerTypingUser: null,
-      peerOnline: Boolean(conv.contact_online || conv.other_user?.is_online),
+      peerOnline: get().ghostSettings?.hide_online_status
+        ? false
+        : Boolean(conv.contact_online || conv.other_user?.is_online),
       _peerPresenceKnown: false,
       peerLastReadId: 0,
       peerLastDeliveredId: savedDelivered,
@@ -2599,7 +2618,7 @@ export const useChatStore = create((set, get) => ({
                       last_message_at: latestMsg.created_at || c.last_message_at,
                       last_message_type: latestMsg.deleted ? 'deleted' : (latestMsg.message_type || 'text'),
                       last_message_user_id: latestMsg.user_id,
-                      last_message_is_read: Boolean(latestMsg.is_read)
+                      last_message_is_read: !get().ghostSettings?.hide_read_receipts && Boolean(latestMsg.is_read)
                     }
                   : c
               ),
@@ -2610,7 +2629,7 @@ export const useChatStore = create((set, get) => ({
                     last_message_at: latestMsg.created_at || state.activeConversation.last_message_at,
                     last_message_type: latestMsg.deleted ? 'deleted' : (latestMsg.message_type || 'text'),
                     last_message_user_id: latestMsg.user_id,
-                    last_message_is_read: Boolean(latestMsg.is_read)
+                    last_message_is_read: !get().ghostSettings?.hide_read_receipts && Boolean(latestMsg.is_read)
                   }
                 : state.activeConversation
             }
@@ -2666,8 +2685,8 @@ export const useChatStore = create((set, get) => ({
               })
             }
 
-            // If page is currently visible, also send read_receipt
-            if (isPageVisible) {
+            // If page is currently visible and Ghost Mode isn't hiding read receipts, also send read_receipt
+            if (isPageVisible && !get().ghostSettings?.hide_read_receipts) {
               if (roomChannel) {
                 roomChannel.send({
                   type: 'broadcast',
@@ -2887,7 +2906,7 @@ export const useChatStore = create((set, get) => ({
 
             // Read receipts are derived from fetched messages, never from a spoofable broadcast id
             const pageVisible = typeof document === 'undefined' || document.visibilityState === 'visible'
-            if (currentMyId && maxPeerMsgId > 0 && pageVisible) {
+            if (currentMyId && maxPeerMsgId > 0 && pageVisible && !get().ghostSettings?.hide_read_receipts) {
               channel.send({
                 type: 'broadcast',
                 event: 'read_receipt',
@@ -2924,6 +2943,7 @@ export const useChatStore = create((set, get) => ({
             }))
           })
           .on('broadcast', { event: 'typing' }, ({ payload }) => {
+            if (get().ghostSettings?.hide_typing_indicator) return
             const currentMyId = get().chatUser?.id
             if (!payload || payload.user_id == null) return
             if (currentMyId && sameId(payload.user_id, currentMyId)) return
@@ -2966,6 +2986,7 @@ export const useChatStore = create((set, get) => ({
             })
           })
           .on('broadcast', { event: 'read_receipt' }, ({ payload }) => {
+            if (get().ghostSettings?.hide_read_receipts) return
             const currentMyId = get().chatUser?.id
             const lastReadId = Number(payload?.last_read_id)
             if (!payload || !Number.isFinite(lastReadId) || lastReadId <= 0) return
@@ -3024,6 +3045,10 @@ export const useChatStore = create((set, get) => ({
             }))
           })
           .on('presence', { event: 'sync' }, () => {
+            if (get().ghostSettings?.hide_online_status) {
+              set({ _peerPresenceKnown: false, peerOnline: false })
+              return
+            }
             const presenceState = channel.presenceState()
             const activeConv = get().activeConversation
             const currentMyId = get().chatUser?.id
@@ -3053,14 +3078,19 @@ export const useChatStore = create((set, get) => ({
                 : convUserId
             )
             if (otherId && key === `user_${otherId}`) {
-              set({ _peerPresenceKnown: false, peerOnline: Boolean(activeConv?.contact_online || activeConv?.other_user?.is_online) })
+              const hidden = Boolean(get().ghostSettings?.hide_online_status)
+              set({
+                _peerPresenceKnown: false,
+                peerOnline: hidden ? false : Boolean(activeConv?.contact_online || activeConv?.other_user?.is_online)
+              })
             }
           })
           .subscribe((status) => {
             roomWsSubscribed = (status === 'SUBSCRIBED')
             if (status === 'SUBSCRIBED' && myId) {
               realtimePrivateFailures = 0
-              if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+              const hideOnline = Boolean(get().ghostSettings?.hide_online_status)
+              if (!hideOnline && (typeof document === 'undefined' || document.visibilityState === 'visible')) {
                 channel.track({ user_id: myId, online_at: Date.now() }).catch(() => {})
               }
               // Immediately announce delivery receipt for any existing peer messages
@@ -3078,7 +3108,7 @@ export const useChatStore = create((set, get) => ({
                 }).catch(() => {})
 
                 const isPageVisible = typeof document === 'undefined' || document.visibilityState === 'visible'
-                if (isPageVisible) {
+                if (isPageVisible && !get().ghostSettings?.hide_read_receipts) {
                   channel.send({
                     type: 'broadcast',
                     event: 'read_receipt',
@@ -3113,7 +3143,7 @@ export const useChatStore = create((set, get) => ({
         const handlePresenceVisibility = () => {
           if (!myId) return
           try {
-            if (document.visibilityState === 'hidden') {
+            if (document.visibilityState === 'hidden' || get().ghostSettings?.hide_online_status) {
               channel.untrack().catch(() => {})
             } else {
               channel.track({ user_id: myId, online_at: Date.now() }).catch(() => {})
@@ -3163,15 +3193,34 @@ export const useChatStore = create((set, get) => ({
           // zustand and skips notifying listeners entirely.
           // After a presence leave, the server's 90-second last_seen window
           // can still report "online"; do not resurrect a false presence.
-          const nextPeerOnline = Boolean(
-            (get()._peerPresenceKnown && get().peerOnline) ||
-            data.peer_online ||
-            get().activeConversation?.contact_online ||
-            get().activeConversation?.other_user?.is_online
-          )
+          const nextPeerOnline = get().ghostSettings?.hide_online_status
+            ? false
+            : Boolean(
+                (get()._peerPresenceKnown && get().peerOnline) ||
+                data.peer_online ||
+                get().activeConversation?.contact_online ||
+                get().activeConversation?.other_user?.is_online
+              )
+          const nextPeerLastSeen = get().ghostSettings?.hide_last_seen ? null : (data.peer_last_seen ?? undefined)
           set((state) => {
-            if (state.peerOnline === nextPeerOnline) return state
-            return { peerOnline: nextPeerOnline }
+            const convChanged = (
+              nextPeerLastSeen !== undefined
+              && state.activeConversation
+              && sameId(state.activeConversation.id, roomId)
+              && state.activeConversation.contact_last_seen !== nextPeerLastSeen
+            )
+            if (state.peerOnline === nextPeerOnline && !convChanged) return state
+            const patch = { peerOnline: nextPeerOnline }
+            if (convChanged) {
+              patch.activeConversation = {
+                ...state.activeConversation,
+                contact_last_seen: nextPeerLastSeen,
+                other_user: state.activeConversation.other_user
+                  ? { ...state.activeConversation.other_user, last_seen_at: nextPeerLastSeen }
+                  : state.activeConversation.other_user,
+              }
+            }
+            return patch
           })
 
           const incoming = Array.isArray(data.messages) ? data.messages : []
@@ -3294,6 +3343,7 @@ export const useChatStore = create((set, get) => ({
   },
 
   sendTyping: (roomId) => {
+    if (get().ghostSettings?.hide_typing_indicator) return
     const token = get().chatToken
     const target = roomId || get().activeRoomId
     if (!token || !target) return
@@ -4166,6 +4216,7 @@ export const useChatStore = create((set, get) => ({
             })
           })
           .on('broadcast', { event: 'read_receipt' }, ({ payload }) => {
+            if (get().ghostSettings?.hide_read_receipts) return
             const lastReadId = Number(payload?.last_read_id)
             const roomId = payload?.room_id
             if (!payload || !lastReadId) return
@@ -6536,6 +6587,104 @@ export const useChatStore = create((set, get) => ({
       return { success: false, error: json?.message || 'Cleanup failed' }
     } catch (e) {
       return { success: false, error: e?.message || 'Cleanup failed' }
+    }
+  },
+
+  // ── Innovation #7: Ghost Mode Actions (Global Presence, Last Seen, Read Receipts, Typing) ──
+  fetchGhostSettings: async () => {
+    const token = get().chatToken
+    if (!token) return get().ghostSettings
+    try {
+      const res = await apiFetch('/chat/ghost-mode', {
+        headers: { Authorization: `Bearer ${token}` },
+        timeoutMs: 10000,
+      })
+      const json = await res.json().catch(() => null)
+      if (res.ok && json?.success && json.data?.settings) {
+        const next = json.data.settings
+        const patch = { ghostSettings: next }
+        if (next.hide_online_status) {
+          patch.peerOnline = false
+          patch._peerPresenceKnown = false
+          const ch = get().supabaseRoomChannel
+          if (ch) ch.untrack().catch(() => {})
+        }
+        if (next.hide_typing_indicator) {
+          patch.peerTyping = false
+          patch.peerTypingUser = null
+        }
+        if (next.hide_read_receipts) {
+          patch.peerLastReadId = 0
+        }
+        set(patch)
+        return next
+      }
+    } catch {
+      /* keep current */
+    }
+    return get().ghostSettings
+  },
+
+  updateGhostSettings: async (partial) => {
+    const token = get().chatToken
+    if (!token) return { success: false, error: 'Not authenticated' }
+    const prev = get().ghostSettings || {}
+    const optimistic = {
+      ...prev,
+      ...partial,
+    }
+    const immediatePatch = { ghostSettings: optimistic, ghostLoading: true }
+    if (optimistic.hide_online_status) {
+      immediatePatch.peerOnline = false
+      immediatePatch._peerPresenceKnown = false
+    }
+    if (optimistic.hide_typing_indicator) {
+      immediatePatch.peerTyping = false
+      immediatePatch.peerTypingUser = null
+    }
+    if (optimistic.hide_read_receipts) {
+      immediatePatch.peerLastReadId = 0
+    }
+    set(immediatePatch)
+
+    const ch = get().supabaseRoomChannel
+    const myId = get().chatUser?.id
+    if (ch && myId) {
+      if (optimistic.hide_online_status) {
+        ch.untrack().catch(() => {})
+      } else if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        ch.track({ user_id: myId, online_at: Date.now() }).catch(() => {})
+      }
+    }
+    if (optimistic.hide_typing_indicator && get().activeRoomId) {
+      get().stopTyping(get().activeRoomId)
+    }
+
+    try {
+      const res = await apiFetch('/chat/ghost-mode', {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-JDLX-Platform': getClientPlatform(),
+        },
+        body: JSON.stringify({
+          ...partial,
+          platform: getClientPlatform(),
+        }),
+        timeoutMs: 10000,
+      })
+      const json = await res.json().catch(() => null)
+      if (res.ok && json?.success && json.data?.settings) {
+        set({ ghostSettings: json.data.settings, ghostLoading: false })
+        get().fetchConversations().catch(() => {})
+        if (get().activeRoomId) get().fetchRoomMessages(get().activeRoomId).catch(() => {})
+        return { success: true, settings: json.data.settings }
+      }
+      set({ ghostSettings: prev, ghostLoading: false })
+      return { success: false, error: json?.message || 'Could not update Ghost Mode' }
+    } catch (e) {
+      set({ ghostSettings: prev, ghostLoading: false })
+      return { success: false, error: e?.message || 'Could not update Ghost Mode' }
     }
   }
 }))

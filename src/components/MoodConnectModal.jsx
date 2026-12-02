@@ -137,7 +137,7 @@ export default function MoodConnectModal({
 
   return (
     <div
-      className="fixed inset-0 z-[10030] flex items-center justify-center p-4 bg-black/65 backdrop-blur-sm"
+      className="fixed inset-0 z-[10030] flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/65 backdrop-blur-sm"
       onClick={onClose}
     >
       <div
@@ -146,25 +146,28 @@ export default function MoodConnectModal({
         aria-modal="true"
         aria-labelledby="mood-connect-title"
         onClick={(e) => e.stopPropagation()}
-        className={`relative w-full max-w-lg max-h-[88dvh] flex flex-col rounded-3xl border shadow-2xl overflow-hidden ${
+        className={`relative w-full max-w-lg max-h-[90dvh] sm:max-h-[88dvh] flex flex-col rounded-t-[24px] sm:rounded-3xl border border-b-0 sm:border-b shadow-2xl overflow-hidden pb-[max(0.75rem,env(safe-area-inset-bottom,0px))] sm:pb-0 ${
           isLight
             ? 'bg-white border-slate-200 text-slate-900'
             : 'bg-[#111216] border-white/10 text-white'
         }`}
       >
+        <div className="sm:hidden flex justify-center pt-2.5 pb-0.5 shrink-0">
+          <div className="w-11 h-1 rounded-full bg-zinc-500/35" />
+        </div>
         {/* Header */}
-        <div className={`px-5 py-4 border-b flex items-center justify-between gap-3 ${
+        <div className={`px-4 sm:px-5 py-3.5 sm:py-4 border-b flex items-center justify-between gap-3 shrink-0 ${
           isLight ? 'border-slate-200' : 'border-white/[0.08]'
         }`}>
-          <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-2xl bg-amber-500/15 border border-amber-500/30 text-amber-500 flex items-center justify-center">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-2xl bg-amber-500/15 border border-amber-500/30 text-amber-500 flex items-center justify-center shrink-0">
               <HeartHandshake className="w-4.5 h-4.5" />
             </div>
-            <div>
+            <div className="min-w-0">
               <h3 id="mood-connect-title" className="text-sm font-black tracking-tight">
                 Mood Connect
               </h3>
-              <p className={`text-[10.5px] ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+              <p className={`text-[10.5px] truncate ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
                 Manual mood &amp; preference sharing — never inferred automatically
               </p>
             </div>
@@ -173,9 +176,7 @@ export default function MoodConnectModal({
             type="button"
             onClick={onClose}
             aria-label="Close Mood Connect"
-            className={`p-1.5 rounded-xl transition cursor-pointer ${
-              isLight ? 'hover:bg-slate-100 text-slate-500' : 'hover:bg-white/10 text-zinc-400'
-            }`}
+            className="ui-icon-btn h-8 w-8 shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
@@ -221,7 +222,7 @@ export default function MoodConnectModal({
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-5 space-y-4">
+        <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 sm:p-5 space-y-4">
           {tab === 'mine' ? (
             <>
               <div className="grid grid-cols-2 gap-2">

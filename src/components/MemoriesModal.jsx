@@ -226,19 +226,22 @@ export default function MemoriesModal({
   }
 
   return (
-    <div className="fixed inset-0 z-[150] flex items-center justify-center p-4 bg-black/70 backdrop-blur-md">
+    <div className="fixed inset-0 z-[150] flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/70 backdrop-blur-md">
       <div
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label="Our Memories"
         tabIndex={-1}
-        className={`w-full max-w-2xl rounded-3xl border shadow-2xl overflow-hidden flex flex-col max-h-[88dvh] ${
+        className={`w-full max-w-2xl rounded-t-[24px] sm:rounded-3xl border border-b-0 sm:border-b shadow-2xl overflow-hidden flex flex-col max-h-[90dvh] sm:max-h-[88dvh] pb-[max(0.75rem,env(safe-area-inset-bottom,0px))] sm:pb-0 ${
           isLight ? 'bg-white border-slate-200 text-slate-900' : 'bg-[#121216] border-white/10 text-white'
         }`}
       >
+        <div className="sm:hidden flex justify-center pt-2.5 pb-0.5 shrink-0">
+          <div className="w-11 h-1 rounded-full bg-zinc-500/35" />
+        </div>
         {/* Header */}
-        <div className={`px-5 py-4 border-b flex items-center justify-between gap-3 ${
+        <div className={`px-4 sm:px-5 py-3.5 sm:py-4 border-b flex items-center justify-between gap-3 shrink-0 ${
           isLight ? 'border-slate-100 bg-slate-50/70' : 'border-white/10 bg-[#18181f]'
         }`}>
           <div className="flex items-center gap-3 min-w-0">
@@ -323,7 +326,7 @@ export default function MemoriesModal({
           )}
         </div>
 
-        <div className="p-5 overflow-y-auto space-y-4">
+        <div className="p-4 sm:p-5 flex-1 min-h-0 overflow-y-auto overscroll-contain space-y-4">
           {view === 'timeline' ? (
             <>
               {/* Local search + Label filter */}
@@ -522,10 +525,10 @@ export default function MemoriesModal({
               </div>
 
               {/* Export Card */}
-              <div className={`rounded-2xl border p-4 flex items-center justify-between gap-3 ${
+              <div className={`rounded-2xl border p-4 flex flex-wrap items-center justify-between gap-3 ${
                 isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#181820] border-white/10'
               }`}>
-                <div>
+                <div className="min-w-0 flex-1">
                   <p className="text-xs font-black">Export Local Decrypted JSON</p>
                   <p className={`text-[11px] mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
                     Downloads your unlocked memories directly from this device.
@@ -542,12 +545,12 @@ export default function MemoriesModal({
               </div>
 
               {/* Offline APK Vault */}
-              <div className={`rounded-2xl border p-4 flex items-center justify-between gap-3 ${
+              <div className={`rounded-2xl border p-4 flex flex-wrap items-center justify-between gap-3 ${
                 isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#181820] border-white/10'
               }`}>
-                <div className="flex items-start gap-2.5">
+                <div className="flex items-start gap-2.5 min-w-0 flex-1">
                   <Smartphone className="w-4 h-4 text-[#facc15] shrink-0 mt-0.5" />
-                  <div>
+                  <div className="min-w-0">
                     <p className="text-xs font-black">Offline Encrypted Vault (Android APK)</p>
                     <p className={`text-[11px] mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
                       {isCapacitorNative()
