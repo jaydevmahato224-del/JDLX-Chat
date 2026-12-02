@@ -126,6 +126,21 @@ self.addEventListener('fetch', (event) => {
   );
 });
 
+function resolveSafeNotificationUrl(rawUrl, baseOrigin) {
+  const fallback = new URL('/chat', baseOrigin).href;
+  if (!rawUrl || typeof rawUrl !== 'string') return fallback;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /^(\/\/|javascript:|data:|vbscript:)/i.test(trimmed)) return fallback;
+  try {
+    const parsed = new URL(trimmed, baseOrigin);
+    if (parsed.origin !== baseOrigin) return fallback;
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return fallback;
+    return parsed.href;
+  } catch {
+    return fallback;
+  }
+}
+
 // ─── Web Push (VAPID) ──────────────────────────────────────────────────────
 // The backend delivers friend-request pushes with pywebpush. When a visible
 // Chat tab exists the in-app toast already informs the user, so we skip the OS
@@ -139,7 +154,7 @@ self.addEventListener('push', (event) => {
   }
 
   const title = payload.title || 'JDLX Chat';
-  const targetUrl = payload.url || '/chat';
+  const targetUrl = resolveSafeNotificationUrl(payload.url, self.location.origin);
   const isCall = payload.type === 'incoming_call';
   const options = {
     body: payload.body || 'You have a new notification',
@@ -166,7 +181,7 @@ self.addEventListener('push', (event) => {
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const targetUrl = event.notification.data?.url || '/chat';
+  const targetUrl = resolveSafeNotificationUrl(event.notification.data?.url, self.location.origin);
 
   event.waitUntil((async () => {
     const windowClients = await self.clients.matchAll({

@@ -4,6 +4,7 @@
 // to /api/chat/push/subscribe and stored per chat user. This keeps working
 // while the app is closed because the push handler lives in public/sw.js.
 import { apiFetch } from './apiFetch'
+import { withBlurShieldPaused } from './screenProtection'
 
 let cachedPublicKey = null
 
@@ -70,7 +71,7 @@ export async function subscribeToChatPush({ requestPermission = true } = {}) {
       if (!requestPermission) {
         return { success: false, error: 'Notification permission not granted yet.' }
       }
-      permission = await Notification.requestPermission()
+      permission = await withBlurShieldPaused(() => Notification.requestPermission(), 15000)
     }
     if (permission !== 'granted') {
       return { success: false, error: 'Notification permission was not granted.' }

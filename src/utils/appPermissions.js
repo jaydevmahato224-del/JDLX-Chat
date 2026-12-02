@@ -1,4 +1,5 @@
 import { Capacitor, registerPlugin } from '@capacitor/core'
+import { withBlurShieldPaused } from './screenProtection'
 
 // Native counterpart: android/.../AppPermissionsPlugin.java. No-op on Web.
 const AppPermissions = registerPlugin('AppPermissions')
@@ -30,7 +31,10 @@ export function ensureStartupPermissions({ force = false } = {}) {
 
   const run = (async () => {
     try {
-      const status = await AppPermissions.requestStartupPermissions({ force })
+      const status = await withBlurShieldPaused(
+        () => AppPermissions.requestStartupPermissions({ force }),
+        15000
+      )
       return status || { ...WEB_FALLBACK_STATUS }
     } catch (err) {
       console.warn('[permissions] startup permission prompt failed:', err)
@@ -67,7 +71,11 @@ export async function getAppPermissionsStatus() {
 export async function requestSingleAppPermission(alias) {
   if (!isNative()) return { ...WEB_FALLBACK_STATUS }
   try {
-    return (await AppPermissions.requestPermission({ alias })) || (await getAppPermissionsStatus())
+    const status = await withBlurShieldPaused(
+      () => AppPermissions.requestPermission({ alias }),
+      15000
+    )
+    return status || (await getAppPermissionsStatus())
   } catch (err) {
     console.warn(`[permissions] request for ${alias} failed:`, err)
     return await getAppPermissionsStatus()

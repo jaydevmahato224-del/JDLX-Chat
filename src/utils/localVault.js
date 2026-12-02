@@ -1,0 +1,207 @@
+/**
+ * Per-user encrypted IndexedDB vault for sensitive local UI data:
+ *   - starred messages (`starred`)
+ *   - unsent message drafts (`drafts`)
+ *   - custom contact nicknames/notes/wallpapers (`contact_custom`)
+ *
+ * Replaces global plaintext localStorage keys (`jdlx_chat_starred_messages`,
+ * `jdlx_chat_drafts`, `jdlx_chat_contact_custom_data`) so decrypted text never
+ * sits unencrypted at rest or leaks across user accounts.
+ */
+
+import {
+  decryptLocalVaultData,
+  encryptLocalVaultData,
+} from './chatCrypto.js'
+
+const VAULT_DB_NAME = 'jdlx-chat-local-vault'
+const VAULT_STORE_NAME = 'entries'
+
+export const LEGACY_LOCAL_VAULT_KEYS = {
+  starred: 'jdlx_chat_starred_messages',
+  drafts: 'jdlx_chat_drafts',
+  contact_custom: 'jdlx_chat_contact_custom_data',
+}
+
+export const LOCAL_VAULT_KINDS = Object.keys(LEGACY_LOCAL_VAULT_KEYS)
+
+function makeVaultKey(userId, kind) {
+  return `${String(userId)}:${String(kind)}`
+}
+
+function openLocalVaultDb() {
+  return new Promise((resolve) => {
+    if (typeof indexedDB === 'undefined') return resolve(null)
+    try {
+      const request = indexedDB.open(VAULT_DB_NAME, 1)
+      request.onupgradeneeded = () => {
+        try {
+          const db = request.result
+          if (!db.objectStoreNames.contains(VAULT_STORE_NAME)) {
+            db.createObjectStore(VAULT_STORE_NAME, { keyPath: 'vaultKey' })
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+      request.onsuccess = () => resolve(request.result)
+      request.onerror = () => resolve(null)
+    } catch {
+      resolve(null)
+    }
+  })
+}
+
+async function idbGetVaultRecord(vaultKey) {
+  const db = await openLocalVaultDb()
+  if (!db) return null
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(VAULT_STORE_NAME, 'readonly')
+      const req = tx.objectStore(VAULT_STORE_NAME).get(vaultKey)
+      req.onsuccess = () => resolve(req.result || null)
+      req.onerror = () => resolve(null)
+      tx.oncomplete = () => { try { db.close() } catch {} }
+    } catch {
+      try { db.close() } catch {}
+      resolve(null)
+    }
+  })
+}
+
+async function idbPutVaultRecord(vaultKey, userId, kind, ciphertext) {
+  const db = await openLocalVaultDb()
+  if (!db) return false
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(VAULT_STORE_NAME, 'readwrite')
+      const req = tx.objectStore(VAULT_STORE_NAME).put({
+        vaultKey,
+        userId: String(userId),
+        kind,
+        ciphertext,
+        updatedAt: Date.now(),
+      })
+      req.onsuccess = () => resolve(true)
+      req.onerror = () => resolve(false)
+      tx.oncomplete = () => { try { db.close() } catch {} }
+    } catch {
+      try { db.close() } catch {}
+      resolve(false)
+    }
+  })
+}
+
+async function idbDeleteVaultRecord(vaultKey) {
+  const db = await openLocalVaultDb()
+  if (!db) return
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(VAULT_STORE_NAME, 'readwrite')
+      tx.objectStore(VAULT_STORE_NAME).delete(vaultKey)
+      tx.oncomplete = () => { try { db.close() } catch {}; resolve() }
+      tx.onerror = () => { try { db.close() } catch {}; resolve() }
+      tx.onabort = () => { try { db.close() } catch {}; resolve() }
+    } catch {
+      try { db.close() } catch {}
+      resolve()
+    }
+  })
+}
+
+/**
+ * Removes any legacy plaintext localStorage keys (global and legacy per-user variants).
+ */
+export function scrubLegacyLocalVaultStorage() {
+  if (typeof localStorage === 'undefined') return
+  try {
+    Object.values(LEGACY_LOCAL_VAULT_KEYS).forEach((legacyKey) => {
+      try {
+        localStorage.removeItem(legacyKey)
+      } catch {
+        /* ignore */
+      }
+    })
+  } catch {
+    /* ignore */
+  }
+}
+
+function consumeLegacyLocalStorageJson(kind) {
+  const legacyKey = LEGACY_LOCAL_VAULT_KEYS[kind]
+  if (!legacyKey || typeof localStorage === 'undefined') return null
+  try {
+    const raw = localStorage.getItem(legacyKey)
+    localStorage.removeItem(legacyKey)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Object.keys(parsed).length > 0) {
+      return parsed
+    }
+    return null
+  } catch {
+    try { localStorage.removeItem(legacyKey) } catch {}
+    return null
+  }
+}
+
+/**
+ * Loads one per-user vault dictionary from IndexedDB, decrypting with the user's
+ * non-extractable identity key. If no vault entry exists yet and a legacy global
+ * localStorage entry is present, migrates it once into encrypted IndexedDB and
+ * removes the plaintext localStorage copy immediately.
+ */
+export async function readEncryptedVaultEntry(userId, identity, kind) {
+  if (!userId || !kind) return {}
+  if (!identity?.privateKey) return {}
+
+  const vaultKey = makeVaultKey(userId, kind)
+  const record = await idbGetVaultRecord(vaultKey)
+  if (record?.ciphertext) {
+    // Scrub any remaining legacy plaintext key cleanly.
+    consumeLegacyLocalStorageJson(kind)
+    const decrypted = await decryptLocalVaultData(record.ciphertext, userId, identity, kind)
+    return decrypted || {}
+  }
+
+  const migrated = consumeLegacyLocalStorageJson(kind)
+  if (migrated) {
+    await writeEncryptedVaultEntry(userId, identity, kind, migrated)
+    return migrated
+  }
+  return {}
+}
+
+/**
+ * Encrypts and stores one per-user dictionary into IndexedDB, deleting the record
+ * cleanly when empty and ensuring legacy plaintext localStorage keys stay removed.
+ */
+export async function writeEncryptedVaultEntry(userId, identity, kind, dataObj) {
+  if (!userId || !kind) return false
+  const legacyKey = LEGACY_LOCAL_VAULT_KEYS[kind]
+  if (legacyKey && typeof localStorage !== 'undefined') {
+    try { localStorage.removeItem(legacyKey) } catch {}
+  }
+
+  const clean = dataObj && typeof dataObj === 'object' ? dataObj : {}
+  const vaultKey = makeVaultKey(userId, kind)
+  if (Object.keys(clean).length === 0) {
+    await idbDeleteVaultRecord(vaultKey)
+    return true
+  }
+  if (!identity?.privateKey) return false
+
+  const ciphertext = await encryptLocalVaultData(clean, userId, identity, kind)
+  return idbPutVaultRecord(vaultKey, userId, kind, ciphertext)
+}
+
+/**
+ * Deletes every encrypted local vault record belonging to `userId`.
+ */
+export async function clearUserLocalVault(userId) {
+  scrubLegacyLocalVaultStorage()
+  if (!userId) return
+  await Promise.all(
+    LOCAL_VAULT_KINDS.map((kind) => idbDeleteVaultRecord(makeVaultKey(userId, kind)))
+  )
+}

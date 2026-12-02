@@ -76,10 +76,15 @@ function base64ToBytes(value) {
   return new Uint8Array(Buffer.from(value, 'base64'))
 }
 
-function cryptoError(message) {
+function cryptoError(message, code = null) {
   const err = new Error(message)
   err.nonRetryable = true
+  if (code) err.code = code
   return err
+}
+
+function buildRoomAad(protocolVersion, roomId) {
+  return new TextEncoder().encode(`JDLX-CHAT|${protocolVersion}|room:${String(roomId ?? '')}`)
 }
 
 /**
@@ -121,12 +126,15 @@ export async function getRoomKey(roomSecret, roomId) {
 }
 
 /**
- * Encrypts a message string with 256-bit AES-GCM (legacy v1).
- * Output format: enc:v1:<iv_hex>:<ciphertext_hex>
+ * Encrypts a message string with 256-bit AES-GCM (legacy v1) using protocol+room AAD.
+ * Output format: enc:v1:aad:<iv_hex>:<ciphertext_hex>
+ * Never silently returns plaintext when roomSecret is missing.
  */
 export async function encryptChatMessage(plaintext, roomSecret, roomId) {
   if (!plaintext || typeof plaintext !== 'string') return plaintext
-  if (!roomSecret) return plaintext
+  if (!roomSecret) {
+    throw cryptoError('Room encryption key is missing', 'MISSING_ROOM_SECRET')
+  }
   const cryptoObj = getCrypto()
   if (!cryptoObj) {
     throw cryptoError('Encryption is not supported in this environment')
@@ -144,14 +152,14 @@ export async function encryptChatMessage(plaintext, roomSecret, roomId) {
     const encoded = enc.encode(plaintext)
 
     const cipherBuffer = await cryptoObj.subtle.encrypt(
-      { name: 'AES-GCM', iv },
+      { name: 'AES-GCM', iv, additionalData: buildRoomAad('v1', roomId) },
       key,
       encoded
     )
 
     const ivHex = bytesToHex(iv)
     const cipherHex = bytesToHex(new Uint8Array(cipherBuffer))
-    return `enc:v1:${ivHex}:${cipherHex}`
+    return `enc:v1:aad:${ivHex}:${cipherHex}`
   } catch (err) {
     console.warn('E2EE encryption error:', err)
     throw cryptoError('Could not encrypt message')
@@ -160,28 +168,40 @@ export async function encryptChatMessage(plaintext, roomSecret, roomId) {
 
 /**
  * Decrypts an encrypted message string with 256-bit AES-GCM (legacy v1).
- * Transparently returns plaintext if message is unencrypted (legacy messages).
+ * Fails closed to a locked placeholder whenever crypto or key is missing or auth fails.
  */
 export async function decryptChatMessage(rawMessage, roomSecret, roomId) {
   if (!rawMessage || typeof rawMessage !== 'string') return rawMessage
   if (!rawMessage.startsWith('enc:v1:')) return rawMessage
   const cryptoObj = getCrypto()
-  if (!cryptoObj) return rawMessage
+  if (!cryptoObj || !roomSecret) return '🔒 [Encrypted Message]'
 
   try {
     const parts = rawMessage.split(':')
-    if (parts.length !== 4) return rawMessage
-    const ivHex = parts[2]
-    const cipherHex = parts[3]
+    let ivHex = ''
+    let cipherHex = ''
+    let aad = null
+    if (parts.length === 5 && parts[2] === 'aad') {
+      ivHex = parts[3]
+      cipherHex = parts[4]
+      aad = buildRoomAad('v1', roomId)
+    } else if (parts.length === 4) {
+      ivHex = parts[2]
+      cipherHex = parts[3]
+    } else {
+      return '🔒 [Encrypted Message]'
+    }
 
     const iv = hexToBytes(ivHex)
     const ciphertext = hexToBytes(cipherHex)
+    if (!iv.length || !ciphertext.length) return '🔒 [Encrypted Message]'
 
     const key = await getRoomKey(roomSecret, roomId)
-    if (!key) return rawMessage
+    if (!key) return '🔒 [Encrypted Message]'
 
+    const algo = aad ? { name: 'AES-GCM', iv, additionalData: aad } : { name: 'AES-GCM', iv }
     const decryptedBuffer = await cryptoObj.subtle.decrypt(
-      { name: 'AES-GCM', iv },
+      algo,
       key,
       ciphertext
     )
@@ -461,15 +481,16 @@ export async function hardenIdentityNonExtractable(userId, jwkPrivate, jwkPublic
 
 /**
  * Returns (creating + persisting on first use) this device's ECDH identity
- * keypair for a chat user. Stored in IndexedDB (never plaintext localStorage).
+ * keypair for a chat user. Defaults to non-extractable (extractable: false) so
+ * runtime scripts cannot export the raw private key via exportKey('jwk').
  */
-export async function getOrCreateIdentityKeypair(userId, serverBackupJwk = null) {
+export async function getOrCreateIdentityKeypair(userId, serverBackupJwk = null, { extractable = false } = {}) {
   const key = String(userId || 'anonymous')
   const stored = await readIdentity(key)
   if (stored?.privateKey && stored?.publicKeyB64) return stored
 
   if (serverBackupJwk) {
-    const restored = await restoreIdentityFromJwkString(key, serverBackupJwk, { extractable: true })
+    const restored = await restoreIdentityFromJwkString(key, serverBackupJwk, { extractable: Boolean(extractable) })
     if (restored?.privateKey && restored?.publicKeyB64) return restored
   }
 
@@ -479,7 +500,7 @@ export async function getOrCreateIdentityKeypair(userId, serverBackupJwk = null)
   try {
     const pair = await cryptoObj.subtle.generateKey(
       { name: 'ECDH', namedCurve: 'P-256' },
-      true,
+      Boolean(extractable),
       ['deriveBits']
     )
     const spki = new Uint8Array(await cryptoObj.subtle.exportKey('spki', pair.publicKey))
@@ -488,6 +509,40 @@ export async function getOrCreateIdentityKeypair(userId, serverBackupJwk = null)
     return record
   } catch (err) {
     console.warn('E2EE identity key generation failed:', err)
+    return null
+  }
+}
+
+/**
+ * Generates an identity pair cleanly for initial Recovery PIN setup, immediately
+ * seals its JWK inside the PBKDF2-600k AES-GCM backup, and persists ONLY the
+ * hardened non-extractable CryptoKey copy in IndexedDB/memory.
+ */
+export async function createBackedUpIdentityKeypair(userId, passphrase) {
+  const uid = String(userId || 'anonymous')
+  const cryptoObj = getCrypto()
+  if (!cryptoObj || !passphrase) return null
+
+  try {
+    const pair = await cryptoObj.subtle.generateKey(
+      { name: 'ECDH', namedCurve: 'P-256' },
+      true,
+      ['deriveBits']
+    )
+    const spki = new Uint8Array(await cryptoObj.subtle.exportKey('spki', pair.publicKey))
+    const publicKeyB64 = bytesToBase64(spki)
+    const jwkPrivate = await cryptoObj.subtle.exportKey('jwk', pair.privateKey)
+    const jwkPublic = await cryptoObj.subtle.exportKey('jwk', pair.publicKey)
+    const jwkPayload = JSON.stringify({ jwkPrivate, jwkPublic, publicKeyB64 })
+
+    const encryptedBackup = await encryptIdentityBackup(jwkPayload, passphrase)
+    if (!encryptedBackup) return null
+
+    const hardened = await hardenIdentityNonExtractable(uid, jwkPrivate, jwkPublic, publicKeyB64)
+    if (!hardened) return null
+    return { identity: hardened, encryptedBackup }
+  } catch (err) {
+    console.warn('Could not create PIN-backed identity keypair:', err)
     return null
   }
 }
@@ -548,11 +603,15 @@ export async function deriveRoomKeyV2(privateKey, peerPublicKeyB64, roomId) {
 }
 
 /**
- * Encrypts a direct-chat message with the ECDH-derived room key.
- * Output: enc:v2:<iv_hex>:<ciphertext_hex>
+ * Encrypts a direct-chat message with the ECDH-derived room key and binds
+ * protocol version + room id via AES-GCM Additional Authenticated Data (AAD).
+ * Output: enc:v2:aad:<iv_hex>:<ciphertext_hex>
  */
 export async function encryptRoomMessageV2(plaintext, roomId, identity, peerPublicKeyB64) {
   if (!plaintext || typeof plaintext !== 'string') return plaintext
+  if (roomId == null || String(roomId).trim() === '') {
+    throw cryptoError('Missing room ID for end-to-end encryption')
+  }
   const cryptoObj = getCrypto()
   const key = await deriveRoomKeyV2(identity?.privateKey, peerPublicKeyB64, roomId)
   if (!cryptoObj || !key) {
@@ -562,11 +621,11 @@ export async function encryptRoomMessageV2(plaintext, roomId, identity, peerPubl
   try {
     const iv = cryptoObj.getRandomValues(new Uint8Array(12))
     const cipherBuffer = await cryptoObj.subtle.encrypt(
-      { name: 'AES-GCM', iv },
+      { name: 'AES-GCM', iv, additionalData: buildRoomAad('v2', roomId) },
       key,
       new TextEncoder().encode(plaintext)
     )
-    return `enc:v2:${bytesToHex(iv)}:${bytesToHex(new Uint8Array(cipherBuffer))}`
+    return `enc:v2:aad:${bytesToHex(iv)}:${bytesToHex(new Uint8Array(cipherBuffer))}`
   } catch (err) {
     console.warn('E2EE v2 encryption error:', err)
     throw cryptoError('End-to-end encryption failed')
@@ -575,8 +634,7 @@ export async function encryptRoomMessageV2(plaintext, roomId, identity, peerPubl
 
 /**
  * Decrypts a v2 direct-chat message. Returns a lock placeholder when the local
- * identity key or the peer key is missing (e.g. a different device), never the
- * ciphertext itself.
+ * identity key or the peer key is missing, or when AAD/auth tag verification fails.
  */
 export async function decryptRoomMessageV2(rawMessage, roomId, identity, peerPublicKeyB64) {
   if (!isV2Message(rawMessage)) return rawMessage
@@ -586,11 +644,29 @@ export async function decryptRoomMessageV2(rawMessage, roomId, identity, peerPub
 
   try {
     const parts = rawMessage.split(':')
-    if (parts.length !== 4) return '🔒 [Encrypted Message]'
+    let ivHex = ''
+    let cipherHex = ''
+    let aad = null
+    if (parts.length === 5 && parts[2] === 'aad') {
+      ivHex = parts[3]
+      cipherHex = parts[4]
+      aad = buildRoomAad('v2', roomId)
+    } else if (parts.length === 4) {
+      ivHex = parts[2]
+      cipherHex = parts[3]
+    } else {
+      return '🔒 [Encrypted Message]'
+    }
+
+    const iv = hexToBytes(ivHex)
+    const ciphertext = hexToBytes(cipherHex)
+    if (!iv.length || !ciphertext.length) return '🔒 [Encrypted Message]'
+
+    const algo = aad ? { name: 'AES-GCM', iv, additionalData: aad } : { name: 'AES-GCM', iv }
     const plainBuffer = await cryptoObj.subtle.decrypt(
-      { name: 'AES-GCM', iv: hexToBytes(parts[2]) },
+      algo,
       key,
-      hexToBytes(parts[3])
+      ciphertext
     )
     return new TextDecoder().decode(plainBuffer)
   } catch (err) {
@@ -608,6 +684,265 @@ export function isEncryptedMessage(text) {
 
 export function isV2Message(text) {
   return typeof text === 'string' && text.startsWith('enc:v2:')
+}
+
+/**
+ * Explicit legacy/group rooms that are permitted to use room-secret v1 encryption.
+ * Direct 1-to-1 rooms never use v1 unless explicitly marked as a legacy room.
+ */
+export function isLegacyV1Room(conv) {
+  if (!conv || typeof conv !== 'object') return false
+  return Boolean(
+    conv.is_group ||
+    conv.room_type === 'group' ||
+    conv.legacy_room === true ||
+    conv.allow_legacy_v1 === true ||
+    conv.is_system === true
+  )
+}
+
+export function getPeerPublicKeyFromConv(conv) {
+  if (!conv || typeof conv !== 'object') return null
+  const raw = conv.contact_public_key || conv.other_user?.public_key || ''
+  const trimmed = typeof raw === 'string' ? raw.trim() : ''
+  return trimmed || null
+}
+
+export function getRoomSecretFromConv(conv, message = null) {
+  const raw = message?.e2e_secret || conv?.e2e_secret || conv?.room_key || ''
+  const trimmed = typeof raw === 'string' ? raw.trim() : ''
+  return trimmed || null
+}
+
+/**
+ * Resolves room encryption policy for both send gating and honest UI status badges.
+ * Standard direct chats fail closed when peer public key or local private key is missing.
+ */
+export function resolveRoomEncryptionState(conv, identity, { identityNeedsPassphrase = false } = {}) {
+  if (!conv) {
+    return {
+      mode: 'v2_blocked',
+      canSend: false,
+      isE2EE: false,
+      isGroup: false,
+      isLegacyRoom: false,
+      peerKey: null,
+      roomSecret: null,
+      reason: 'no_conversation',
+      warning: 'Conversation details are unavailable.',
+    }
+  }
+
+  const isGroup = Boolean(conv.is_group || conv.room_type === 'group')
+  const isLegacy = isLegacyV1Room(conv)
+  const peerKey = getPeerPublicKeyFromConv(conv)
+  const roomSecret = getRoomSecretFromConv(conv)
+
+  if (isLegacy) {
+    if (!roomSecret) {
+      return {
+        mode: 'legacy_blocked',
+        canSend: false,
+        isE2EE: false,
+        isGroup,
+        isLegacyRoom: true,
+        peerKey: null,
+        roomSecret: null,
+        reason: 'missing_room_secret',
+        warning: isGroup
+          ? 'Group encryption key is unavailable. Refresh chats before sending.'
+          : 'Room encryption key is unavailable. Refresh chats before sending.',
+      }
+    }
+    return {
+      mode: 'legacy_v1',
+      canSend: true,
+      isE2EE: false,
+      isGroup,
+      isLegacyRoom: true,
+      peerKey: null,
+      roomSecret,
+      reason: null,
+      warning: null,
+    }
+  }
+
+  if (identityNeedsPassphrase) {
+    return {
+      mode: 'v2_blocked',
+      canSend: false,
+      isE2EE: false,
+      isGroup: false,
+      isLegacyRoom: false,
+      peerKey,
+      roomSecret,
+      reason: 'pin_required',
+      warning: 'Enter your Recovery PIN to unlock end-to-end encrypted messaging on this device.',
+    }
+  }
+
+  if (!peerKey) {
+    const label = conv.contact_name || conv.contact_username || 'This contact'
+    return {
+      mode: 'v2_blocked',
+      canSend: false,
+      isE2EE: false,
+      isGroup: false,
+      isLegacyRoom: false,
+      peerKey: null,
+      roomSecret,
+      reason: 'missing_peer_key',
+      warning: `${label}'s encryption key is missing. Sending is blocked so messages cannot be downgraded or sent in plaintext.`,
+    }
+  }
+
+  if (!identity?.privateKey) {
+    return {
+      mode: 'v2_blocked',
+      canSend: false,
+      isE2EE: false,
+      isGroup: false,
+      isLegacyRoom: false,
+      peerKey,
+      roomSecret,
+      reason: 'missing_identity_key',
+      warning: 'Local encryption key is unavailable. Please unlock or refresh keys before sending.',
+    }
+  }
+
+  return {
+    mode: 'v2_ready',
+    canSend: true,
+    isE2EE: true,
+    isGroup: false,
+    isLegacyRoom: false,
+    peerKey,
+    roomSecret,
+    reason: null,
+    warning: null,
+  }
+}
+
+/**
+ * Encrypts outbound text strictly according to room policy:
+ * - Direct chats MUST encrypt with pairwise ECDH v2 (never fall back to v1 or plaintext).
+ * - Group / explicit legacy rooms encrypt with v1 room secret (never plaintext).
+ */
+export async function encryptMessageForRoom(
+  plaintext,
+  roomId,
+  conv,
+  identity,
+  { identityNeedsPassphrase = false } = {}
+) {
+  if (!plaintext || typeof plaintext !== 'string') return plaintext
+  const policy = resolveRoomEncryptionState(conv, identity, { identityNeedsPassphrase })
+  if (policy.mode === 'v2_ready') {
+    return encryptRoomMessageV2(plaintext, roomId, identity, policy.peerKey)
+  }
+  if (policy.mode === 'legacy_v1') {
+    return encryptChatMessage(plaintext, policy.roomSecret, roomId)
+  }
+  throw cryptoError(policy.warning || 'Encryption key unavailable', policy.reason)
+}
+
+/**
+ * Decrypts inbound/stored payloads strictly according to envelope version:
+ * - `enc:v2:` ONLY attempts ECDH v2 (NEVER coerces/downgrades to v1 room secret).
+ * - `enc:v1:` ONLY decrypts when `allowLegacyV1` or `isLegacyV1Room(conv)` is true;
+ *   otherwise blocks silent v1 injection with `_downgraded: true`.
+ * - Plaintext in a non-legacy direct chat is surfaced with `_unencryptedWarning: true`.
+ */
+export async function decryptMessageForRoom(
+  raw,
+  {
+    roomId,
+    conv = null,
+    identity = null,
+    peerKeys = [],
+    roomSecret = null,
+    allowLegacyV1 = false,
+    isSystemOrNonText = false,
+  } = {}
+) {
+  if (!raw || typeof raw !== 'string') {
+    return {
+      text: raw,
+      isEncrypted: false,
+      locked: false,
+      downgraded: false,
+      tampered: false,
+      unencryptedWarning: false,
+      e2eeVersion: null,
+    }
+  }
+
+  const explicitLegacy = Boolean(allowLegacyV1 || isLegacyV1Room(conv))
+  const effectiveSecret = roomSecret || getRoomSecretFromConv(conv)
+  const effectivePeerKeys = peerKeys.length
+    ? peerKeys
+    : (getPeerPublicKeyFromConv(conv) ? [getPeerPublicKeyFromConv(conv)] : [])
+
+  if (isV2Message(raw)) {
+    for (const pKey of effectivePeerKeys) {
+      const v2Text = await decryptRoomMessageV2(raw, roomId, identity, pKey)
+      if (v2Text && v2Text !== '🔒 [Encrypted Message]') {
+        return {
+          text: v2Text,
+          isEncrypted: true,
+          locked: false,
+          downgraded: false,
+          tampered: false,
+          unencryptedWarning: false,
+          e2eeVersion: 'v2',
+        }
+      }
+    }
+    return {
+      text: '🔒 [Encrypted Message]',
+      isEncrypted: true,
+      locked: true,
+      downgraded: false,
+      tampered: true,
+      unencryptedWarning: false,
+      e2eeVersion: 'v2',
+    }
+  }
+
+  if (raw.startsWith('enc:v1:')) {
+    if (!explicitLegacy) {
+      return {
+        text: '🔒 [Downgraded Message Blocked]',
+        isEncrypted: true,
+        locked: true,
+        downgraded: true,
+        tampered: false,
+        unencryptedWarning: false,
+        e2eeVersion: 'v1',
+      }
+    }
+    const v1Text = await decryptChatMessage(raw, effectiveSecret, roomId)
+    const isLocked = !v1Text || v1Text === '🔒 [Encrypted Message]' || v1Text.startsWith('enc:v1:')
+    return {
+      text: isLocked ? '🔒 [Encrypted Message]' : v1Text,
+      isEncrypted: true,
+      locked: isLocked,
+      downgraded: false,
+      tampered: isLocked,
+      unencryptedWarning: false,
+      e2eeVersion: 'v1',
+    }
+  }
+
+  return {
+    text: raw,
+    isEncrypted: false,
+    locked: false,
+    downgraded: false,
+    tampered: false,
+    unencryptedWarning: !explicitLegacy && !isSystemOrNonText,
+    e2eeVersion: 'none',
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -682,21 +1017,22 @@ const _COMMON_WEAK_PINS = new Set([
 
 /**
  * Validate new recovery PIN strength (setup only — never blocks legacy unlocks).
+ * Requires at least 8 characters containing both letters and numbers.
  */
 export function validateRecoveryPinStrength(passphrase) {
   const clean = typeof passphrase === 'string' ? passphrase.trim() : ''
-  if (clean.length < 6) {
-    return 'Recovery PIN must be at least 6 characters.'
+  if (clean.length < 8) {
+    return 'Recovery PIN must be at least 8 characters and include letters and numbers.'
+  }
+  if (!/[a-zA-Z]/.test(clean) || !/[0-9]/.test(clean)) {
+    return 'Recovery PIN must include both letters and numbers (e.g., Jdlx8429).'
   }
   const lower = clean.toLowerCase()
   if (/^(.)\1+$/.test(lower)) {
-    return 'Choose a stronger Recovery PIN (avoid repeated characters like 000000).'
+    return 'Choose a stronger Recovery PIN (avoid repeated characters).'
   }
-  if (_COMMON_WEAK_PINS.has(lower)) {
-    return 'Choose a stronger Recovery PIN (avoid common sequential patterns like 123456).'
-  }
-  if (/^\d{6,10}$/.test(lower) && ('0123456789'.includes(lower) || '9876543210'.includes(lower))) {
-    return 'Choose a stronger Recovery PIN (avoid sequential digits like 123456).'
+  if (_COMMON_WEAK_PINS.has(lower) || /^(?:password|qwerty|12345678|abcd1234)/i.test(lower)) {
+    return 'Choose a stronger Recovery PIN (avoid common patterns).'
   }
   return null
 }
@@ -874,5 +1210,71 @@ export async function decryptPersonalMemory(rawSnapshot, userId, identity) {
     return { text: decoded, note: '', locked: false }
   } catch {
     return { text: '🔒 [Locked Memory — key mismatch]', note: '', locked: true }
+  }
+}
+
+const LOCAL_VAULT_PREFIX = 'enc:v2vault:'
+
+function buildVaultAad(userId, kind) {
+  return new TextEncoder().encode(`JDLX-VAULT-v1|user:${String(userId ?? '')}|kind:${String(kind || 'default')}`)
+}
+
+export function isEncryptedVaultPayload(value) {
+  return typeof value === 'string' && value.startsWith(LOCAL_VAULT_PREFIX)
+}
+
+/**
+ * Encrypts per-user local data (starred messages, drafts, contact notes) using
+ * a key derived from the non-extractable IndexedDB ECDH identity key and bound
+ * to both userId and data kind via AES-GCM AAD.
+ */
+export async function encryptLocalVaultData(payloadObj, userId, identity, kind = 'default') {
+  const cryptoObj = getCrypto()
+  const key = await derivePersonalMemoryKey(identity, userId)
+  if (!cryptoObj || !key) {
+    throw cryptoError('Could not derive personal local vault encryption key')
+  }
+  const serialized = JSON.stringify(payloadObj ?? {})
+  try {
+    const iv = cryptoObj.getRandomValues(new Uint8Array(12))
+    const cipherBuffer = await cryptoObj.subtle.encrypt(
+      { name: 'AES-GCM', iv, additionalData: buildVaultAad(userId, kind) },
+      key,
+      new TextEncoder().encode(serialized)
+    )
+    return `${LOCAL_VAULT_PREFIX}${bytesToHex(iv)}:${bytesToHex(new Uint8Array(cipherBuffer))}`
+  } catch (err) {
+    console.warn('Local vault encryption error:', err)
+    throw cryptoError('Local vault encryption failed')
+  }
+}
+
+/**
+ * Decrypts a local vault ciphertext payload for the specific user + kind.
+ * Returns null if missing, corrupt, wrong user, or wrong key.
+ */
+export async function decryptLocalVaultData(rawCiphertext, userId, identity, kind = 'default') {
+  if (!isEncryptedVaultPayload(rawCiphertext)) return null
+  const cryptoObj = getCrypto()
+  const key = await derivePersonalMemoryKey(identity, userId)
+  if (!cryptoObj || !key) return null
+
+  try {
+    const parts = rawCiphertext.split(':')
+    if (parts.length !== 4) return null
+    const iv = hexToBytes(parts[2])
+    const ciphertext = hexToBytes(parts[3])
+    if (!iv.length || !ciphertext.length) return null
+
+    const plainBuffer = await cryptoObj.subtle.decrypt(
+      { name: 'AES-GCM', iv, additionalData: buildVaultAad(userId, kind) },
+      key,
+      ciphertext
+    )
+    const decoded = new TextDecoder().decode(plainBuffer)
+    const parsed = JSON.parse(decoded)
+    return parsed && typeof parsed === 'object' ? parsed : null
+  } catch {
+    return null
   }
 }

@@ -1,36 +1,87 @@
-import { API_BASE_URL } from '../config'
+import { API_BASE_URL, isCapacitorNative } from '../config'
+import {
+  AUTH_COOKIE_REQUEST_HEADER,
+  SESSION_HINT_KEY,
+  consumeLegacyAuthFromStorage,
+  hasSessionHintInStorage,
+  isAuthSkipRetryEndpoint,
+  isCookieAuthEndpoint,
+  resolveChatRequestUrl,
+  scrubAuthFromStorage,
+} from './authSessionHelpers'
 
 /**
- * Chat-side fetch wrapper. ONLY-ever authenticates with the CHAT token
- * (jdlx_chat_token) — it never reads the storefront's userToken/'token'
- * localStorage keys, so the two apps can never borrow each other's session.
+ * Chat-side fetch wrapper.
  *
- * It also owns session refresh: a 401 from a chat endpoint transparently
- * exchanges the 14-day refresh token for a new 1-hour access token and retries
- * the request once. When refresh fails, `jdlx:chat-session-expired` is fired so
- * the store can hard-log-out instead of silently freezing (the previous
- * behaviour: polling swallowed 401s and the inbox stopped updating).
+ * Security model:
+ * - Access token lives strictly in module memory (never written to localStorage
+ *   or sessionStorage), preventing XSS/storage dumps from persisting credentials.
+ * - Long-lived refresh token lives strictly inside a server-issued `HttpOnly`
+ *   cookie (`chat_refresh_token`), scoped to `/api/chat/auth` and rotated on
+ *   every refresh.
+ * - On startup, any legacy `localStorage` tokens from older builds are read once
+ *   for seamless migration via `/chat/auth/refresh` and scrubbed immediately.
  */
-const TOKEN_KEY = 'jdlx_chat_token'
-const REFRESH_KEY = 'jdlx_chat_refresh_token'
-const USER_KEY = 'jdlx_chat_user'
 
-const AUTH_PATHS = ['/chat/auth/login', '/chat/auth/register', '/chat/auth/refresh', '/chat/auth/logout']
+let memoryAccessToken = null
 
-function readStorage(key) {
+export function getMemoryChatToken() {
+  return memoryAccessToken
+}
+
+export function setMemoryChatToken(token) {
+  memoryAccessToken = token || null
+}
+
+export function clearMemoryChatToken() {
+  memoryAccessToken = null
+}
+
+function getLocalStorageSafe() {
   try {
-    return localStorage.getItem(key)
+    return typeof window !== 'undefined' ? window.localStorage : null
   } catch {
     return null
   }
 }
 
-function writeStorage(key, value) {
+export function setChatSessionHint(active) {
+  const storage = getLocalStorageSafe()
+  if (!storage) return
   try {
-    if (value) localStorage.setItem(key, value)
-    else localStorage.removeItem(key)
+    if (active) storage.setItem(SESSION_HINT_KEY, '1')
+    else storage.removeItem(SESSION_HINT_KEY)
   } catch {
     /* storage blocked */
+  }
+}
+
+export function hasChatSessionHint() {
+  const pathname = typeof window !== 'undefined' ? window.location.pathname : ''
+  return hasSessionHintInStorage(getLocalStorageSafe(), pathname)
+}
+
+export function scrubLegacyAuthStorage() {
+  scrubAuthFromStorage(getLocalStorageSafe())
+}
+
+function buildChatUrl(endpoint) {
+  const hostname = typeof window !== 'undefined' ? window.location.hostname : ''
+  return resolveChatRequestUrl(endpoint, {
+    apiBaseUrl: API_BASE_URL,
+    hostname,
+    isNative: isCapacitorNative(),
+  })
+}
+
+export function notifyCrossTabLogout() {
+  if (typeof BroadcastChannel === 'undefined') return
+  try {
+    const ch = new BroadcastChannel('jdlx_chat_auth')
+    ch.postMessage({ type: 'logout' })
+    ch.close()
+  } catch {
+    /* ignore */
   }
 }
 
@@ -45,55 +96,56 @@ const TOKEN_REFRESH_TIMEOUT_MS = 15000
 // Single-flight: concurrent 401s share ONE refresh call, otherwise a rotating
 // refresh token would race against itself and log the user out.
 let refreshInFlight = null
+let bootstrapInFlight = null
 
-async function refreshChatToken() {
+async function refreshChatToken(explicitRefreshToken = null) {
   if (refreshInFlight) return refreshInFlight
 
-  const refreshToken = readStorage(REFRESH_KEY)
-  if (!refreshToken) {
-    return { token: null, isExplicitAuthFailure: false }
-  }
-
   refreshInFlight = (async () => {
-    // A hung refresh used to block the original 401 request indefinitely.
     const controller = new AbortController()
     const timeoutId = setTimeout(() => controller.abort(), TOKEN_REFRESH_TIMEOUT_MS)
     try {
-      const res = await fetch(`${API_BASE_URL}/chat/auth/refresh`, {
+      const res = await fetch(buildChatUrl('/chat/auth/refresh'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ refresh_token: refreshToken }),
-        signal: controller.signal
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': AUTH_COOKIE_REQUEST_HEADER,
+        },
+        credentials: 'include',
+        body: JSON.stringify(explicitRefreshToken ? { refresh_token: explicitRefreshToken } : {}),
+        signal: controller.signal,
       })
 
-      if (res.status === 401) {
-        // Refresh token is genuinely invalid, revoked, or expired on the server
-        return { token: null, isExplicitAuthFailure: true }
+      if (res.status === 400 || res.status === 401 || res.status === 403 || res.status === 404) {
+        clearMemoryChatToken()
+        setChatSessionHint(false)
+        scrubLegacyAuthStorage()
+        return { token: null, user: null, isExplicitAuthFailure: true }
       }
 
       if (!res.ok) {
-        // 5xx server error, deployment restart, or temporary issue: DO NOT log the user out
-        return { token: null, isExplicitAuthFailure: false }
+        // 5xx / 429 / temporary server restart: preserve session hint so next retry recovers
+        return { token: null, user: null, isExplicitAuthFailure: false }
       }
 
-      const json = await res.json()
+      const json = await res.json().catch(() => null)
       const data = json?.data || {}
       if (!data.chat_token) {
-        return { token: null, isExplicitAuthFailure: false }
+        return { token: null, user: null, isExplicitAuthFailure: false }
       }
 
-      writeStorage(TOKEN_KEY, data.chat_token)
-      if (data.refresh_token) writeStorage(REFRESH_KEY, data.refresh_token)
-      if (data.user) writeStorage(USER_KEY, JSON.stringify(data.user))
+      setMemoryChatToken(data.chat_token)
+      setChatSessionHint(true)
+      scrubLegacyAuthStorage()
 
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('jdlx:chat-token-refreshed', { detail: data }))
       }
-      return { token: data.chat_token, isExplicitAuthFailure: false }
+      return { token: data.chat_token, user: data.user || null, isExplicitAuthFailure: false }
     } catch (networkError) {
-      // Offline, airplane mode, WiFi handoff, or connection timeout: DO NOT log the user out!
+      // Offline, airplane mode, WiFi handoff, or connection timeout: DO NOT clear session hint
       console.warn('Chat token refresh connection error (session preserved):', networkError)
-      return { token: null, isExplicitAuthFailure: false }
+      return { token: null, user: null, isExplicitAuthFailure: false }
     } finally {
       clearTimeout(timeoutId)
       refreshInFlight = null
@@ -101,6 +153,83 @@ async function refreshChatToken() {
   })()
 
   return refreshInFlight
+}
+
+async function verifyLegacyAccessToken(legacyToken) {
+  if (!legacyToken) return { token: null, user: null, isExplicitAuthFailure: false }
+  const controller = new AbortController()
+  const timeoutId = setTimeout(() => controller.abort(), TOKEN_REFRESH_TIMEOUT_MS)
+  try {
+    const res = await fetch(buildChatUrl('/chat/auth/session'), {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${legacyToken}`,
+        'Content-Type': 'application/json',
+      },
+      credentials: 'include',
+      signal: controller.signal,
+    })
+    if (res.status === 401 || res.status === 403 || res.status === 404) {
+      return { token: null, user: null, isExplicitAuthFailure: true }
+    }
+    if (!res.ok) {
+      return { token: null, user: null, isExplicitAuthFailure: false }
+    }
+    const json = await res.json().catch(() => null)
+    const user = json?.data?.user || null
+    if (!user) return { token: null, user: null, isExplicitAuthFailure: false }
+    setMemoryChatToken(legacyToken)
+    setChatSessionHint(true)
+    return { token: legacyToken, user, isExplicitAuthFailure: false }
+  } catch {
+    return { token: null, user: null, isExplicitAuthFailure: false }
+  } finally {
+    clearTimeout(timeoutId)
+  }
+}
+
+/**
+ * Restore an active session into JS memory on app startup:
+ * 1. Migrates any legacy `localStorage` refresh token to the HttpOnly cookie and
+ *    scrubs legacy keys immediately.
+ * 2. Otherwise calls `/chat/auth/refresh` with `credentials: 'include'` whenever
+ *    a session hint exists (or the user opened `/chat` directly).
+ */
+export async function bootstrapChatSession() {
+  if (bootstrapInFlight) return bootstrapInFlight
+
+  bootstrapInFlight = (async () => {
+    const shouldCheckCookie = hasChatSessionHint()
+    const { legacyToken, legacyRefresh } = consumeLegacyAuthFromStorage(getLocalStorageSafe())
+
+    if (legacyRefresh) {
+      const migrated = await refreshChatToken(legacyRefresh)
+      if (migrated?.token || migrated?.isExplicitAuthFailure) return migrated
+      if (legacyToken) {
+        return await verifyLegacyAccessToken(legacyToken)
+      }
+      return migrated
+    }
+
+    if (shouldCheckCookie) {
+      const refreshed = await refreshChatToken()
+      if (refreshed?.token) return refreshed
+      if (legacyToken) {
+        return await verifyLegacyAccessToken(legacyToken)
+      }
+      return refreshed
+    }
+
+    if (legacyToken) {
+      return await verifyLegacyAccessToken(legacyToken)
+    }
+
+    return { token: null, user: null, isExplicitAuthFailure: false }
+  })().finally(() => {
+    bootstrapInFlight = null
+  })
+
+  return bootstrapInFlight
 }
 
 // Shared by non-fetch transports (e.g. XHR media uploads) so they participate
@@ -115,18 +244,8 @@ export async function refreshChatAccessToken() {
 
 export async function apiFetch(endpoint, options = {}) {
   const { _chatRetried, timeoutMs, ...fetchOptions } = options
-
-  let url
-  if (endpoint.startsWith('http')) {
-    url = endpoint
-  } else {
-    const base = /\/api(\/|$)/.test(endpoint)
-      ? API_BASE_URL.replace(/\/api\/?$/, '')
-      : API_BASE_URL
-    url = `${base}${endpoint.startsWith('/') ? endpoint : `/${endpoint}`}`
-  }
-
-  const chatToken = readStorage(TOKEN_KEY)
+  const url = buildChatUrl(endpoint)
+  const chatToken = getMemoryChatToken()
 
   // Per-call timeout when supplied, otherwise a default deadline for requests
   // that do not bring their own cancellation signal. `timeoutMs: 0` disables.
@@ -155,8 +274,10 @@ export async function apiFetch(endpoint, options = {}) {
       : fetchOptions.headers
 
   const isFormData = typeof FormData !== 'undefined' && fetchOptions.body instanceof FormData
+  const isAuthCookieCall = isCookieAuthEndpoint(endpoint)
   const defaultHeaders = {
     ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
+    ...(isAuthCookieCall ? { 'X-Requested-With': AUTH_COOKIE_REQUEST_HEADER } : {}),
     ...(chatToken && !extraHeaders?.Authorization ? { 'Authorization': `Bearer ${chatToken}` } : {}),
     ...(extraHeaders || {}),
   }
@@ -172,19 +293,19 @@ export async function apiFetch(endpoint, options = {}) {
       credentials: 'include',
     })
 
-    const isAuthPath = AUTH_PATHS.some((path) => endpoint.includes(path))
-    if (response.status === 401 && chatToken && !_chatRetried && !isAuthPath) {
-      // 1. Concurrency shortcut: check if another concurrent request already refreshed the token in storage
-      const currentStoredToken = readStorage(TOKEN_KEY)
-      if (currentStoredToken && currentStoredToken !== chatToken) {
+    const isAuthSkip = isAuthSkipRetryEndpoint(endpoint)
+    if (response.status === 401 && chatToken && !_chatRetried && !isAuthSkip) {
+      // 1. Concurrency shortcut: check if another concurrent request already refreshed the token in memory
+      const currentMemToken = getMemoryChatToken()
+      if (currentMemToken && currentMemToken !== chatToken) {
         return apiFetch(endpoint, {
           ...options,
           _chatRetried: true,
-          headers: { ...(extraHeaders || {}), Authorization: `Bearer ${currentStoredToken}` },
+          headers: { ...(extraHeaders || {}), Authorization: `Bearer ${currentMemToken}` },
         })
       }
 
-      // 2. Perform safe single-flight token refresh
+      // 2. Perform safe single-flight cookie token refresh
       const refreshResult = await refreshChatToken()
       if (refreshResult?.token) {
         return apiFetch(endpoint, {
@@ -194,7 +315,7 @@ export async function apiFetch(endpoint, options = {}) {
         })
       }
 
-      // 3. ONLY log the user out if the server explicitly rejected the refresh token as invalid/expired.
+      // 3. ONLY log the user out if the server explicitly rejected the refresh session.
       // Transient network drops, timeouts, and server 5xx errors will NEVER log the user out!
       if (refreshResult?.isExplicitAuthFailure) {
         if (typeof window !== 'undefined') {

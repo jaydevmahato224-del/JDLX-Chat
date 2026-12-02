@@ -17,6 +17,7 @@ export default function PrivacyShieldModal({
   roomId = null,
   senderId = null,
   senderName = '',
+  serverCheckDisabled = false,
   onClose,
   isLight = false,
 }) {
@@ -24,6 +25,8 @@ export default function PrivacyShieldModal({
   const reportSuspiciousUrl = useChatStore((s) => s.reportSuspiciousUrl)
   const blockUser = useChatStore((s) => s.blockUser)
   const trackInnovationEvent = useChatStore((s) => s.trackInnovationEvent)
+  const privacyShieldFlagOff = useChatStore((s) => s.featureFlags?.privacy_shield === false)
+  const isServerDisabled = Boolean(serverCheckDisabled || privacyShieldFlagOff)
 
   const open = Boolean(url)
   const dialogRef = useDialogA11y(open, onClose)
@@ -45,6 +48,10 @@ export default function PrivacyShieldModal({
     let active = true
     setReport(inspectUrlLocally(url))
     setReported(false)
+    if (isServerDisabled) {
+      setLoading(false)
+      return () => { active = false }
+    }
     setLoading(true)
     checkUrlSafety(url, { externalLookupConsented: externalConsented })
       .then((serverData) => {
@@ -56,7 +63,7 @@ export default function PrivacyShieldModal({
     return () => {
       active = false
     }
-  }, [url, externalConsented, checkUrlSafety])
+  }, [url, externalConsented, checkUrlSafety, isServerDisabled])
 
   if (!open || !report) return null
 
@@ -196,6 +203,11 @@ export default function PrivacyShieldModal({
           isLight ? 'bg-slate-50 border-slate-200 text-slate-600' : 'bg-white/[0.03] border-white/[0.07] text-zinc-400'
         }`}>
           {report.caution_notice}
+          {isServerDisabled && (
+            <span className="mt-1 block font-semibold text-amber-500">
+              Note: Server-side link check is currently disabled; local URL inspection and confirmation remain active.
+            </span>
+          )}
         </p>
 
         {/* Optional external reputation lookup consent */}

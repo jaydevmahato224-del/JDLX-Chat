@@ -1,6 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { normalizeUploadFilename, classifyRetryStrategy } from './uploadHelpers.js'
+import {
+  CHAT_UPLOAD_LIMITS_MB,
+  classifyRetryStrategy,
+  normalizeUploadFilename,
+  validateChatUploadFile,
+} from './uploadHelpers.js'
 
 test('normalizeUploadFilename preserves clean ASCII names and fixes emoji/missing names', () => {
   assert.equal(
@@ -47,4 +52,59 @@ test('classifyRetryStrategy distinguishes stage-1 upload failures from stage-2 s
     'message'
   )
   assert.equal(classifyRetryStrategy(null), 'none')
+})
+
+function mockUploadFile(name, type, bytes, declaredSize = null) {
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
+  return {
+    name,
+    type,
+    size: declaredSize ?? u8.byteLength,
+    slice(start = 0, end = u8.byteLength) {
+      const sliced = u8.slice(start, end)
+      return { arrayBuffer: async () => sliced.buffer }
+    },
+  }
+}
+
+test('Audit #12: validateChatUploadFile rejects spoofed executables, markup, archives, and oversized files', async () => {
+  // .exe ("MZ") renamed to .jpg
+  const fakeJpg = mockUploadFile('evil.jpg', 'image/jpeg', [0x4d, 0x5a, 0x90, 0x00])
+  assert.equal((await validateChatUploadFile(fakeJpg, { allowedKinds: ['image'] })).ok, false)
+
+  // SVG / HTML payload renamed to .png
+  const svgBytes = Array.from(Buffer.from('<svg onload=alert(1)></svg>'))
+  const fakePng = mockUploadFile('avatar.png', 'image/png', svgBytes)
+  assert.equal((await validateChatUploadFile(fakePng, { allowedKinds: ['image'] })).ok, false)
+
+  // ZIP/APK ("PK\x03\x04") disguised as .pdf
+  const fakePdf = mockUploadFile('doc.pdf', 'application/pdf', [0x50, 0x4b, 0x03, 0x04, 0x14, 0x00])
+  assert.equal((await validateChatUploadFile(fakePdf, { allowedKinds: ['document'] })).ok, false)
+
+  // Oversized image (> CHAT_UPLOAD_LIMITS_MB.image MB)
+  const validJpgHeader = [0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]
+  const bigJpg = mockUploadFile('huge.jpg', 'image/jpeg', validJpgHeader, (CHAT_UPLOAD_LIMITS_MB.image + 1) * 1024 * 1024)
+  const bigRes = await validateChatUploadFile(bigJpg, { allowedKinds: ['image'] })
+  assert.equal(bigRes.ok, false)
+  assert.equal(bigRes.oversized, true)
+
+  // Valid JPEG, PNG, and PDF headers pass
+  assert.deepEqual(
+    await validateChatUploadFile(mockUploadFile('photo.jpg', 'image/jpeg', validJpgHeader), { allowedKinds: ['image'] }),
+    { ok: true, kind: 'image' }
+  )
+  assert.deepEqual(
+    await validateChatUploadFile(
+      mockUploadFile('pic.png', 'image/png', [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      { allowedKinds: ['image'] }
+    ),
+    { ok: true, kind: 'image' }
+  )
+  assert.deepEqual(
+    await validateChatUploadFile(
+      mockUploadFile('report.pdf', 'application/pdf', Array.from(Buffer.from('%PDF-1.7\n'))),
+      { allowedKinds: ['document'] }
+    ),
+    { ok: true, kind: 'document' }
+  )
 })

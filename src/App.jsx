@@ -3,6 +3,7 @@ import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-d
 import { Toaster } from 'react-hot-toast'
 import { useShallow } from 'zustand/react/shallow'
 import { useChatStore } from './store/useChatStore'
+import { hasChatSessionHint } from './utils/apiFetch'
 import { initChatNativePush, syncChatPushToken } from './utils/nativePush'
 import { configureNativeCalls, clearNativeCalls } from './utils/callNative'
 import { ensureStartupPermissions } from './utils/appPermissions'
@@ -20,11 +21,56 @@ function App() {
   const {
     chatToken,
     chatUser,
+    authHydrating,
+    hydrateChatSession,
+    chatLogout,
     resolvedChatTheme,
     setSystemPrefersDark,
     fetchChatBranding,
     initRealtimeAuth
   } = useChatStore(useShallow((state) => state))
+
+  // Restore in-memory access token from HttpOnly refresh cookie (or migrate
+  // legacy localStorage tokens once) on initial boot.
+  useEffect(() => {
+    hydrateChatSession()
+  }, [hydrateChatSession])
+
+  // Recover session automatically if the app opened offline and regains network.
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined
+    const handleOnline = () => {
+      const st = useChatStore.getState()
+      if (!st.chatToken && hasChatSessionHint()) {
+        st.hydrateChatSession()
+      }
+    }
+    window.addEventListener('online', handleOnline)
+    return () => window.removeEventListener('online', handleOnline)
+  }, [])
+
+  // Cross-tab logout propagation (no tokens ever travel over BroadcastChannel).
+  useEffect(() => {
+    if (typeof BroadcastChannel === 'undefined') return undefined
+    let channel = null
+    try {
+      channel = new BroadcastChannel('jdlx_chat_auth')
+      channel.onmessage = (event) => {
+        if (event?.data?.type === 'logout') {
+          chatLogout(false)
+        }
+      }
+    } catch {
+      return undefined
+    }
+    return () => {
+      try {
+        channel?.close()
+      } catch {
+        /* ignore */
+      }
+    }
+  }, [chatLogout])
 
   // Load the official room branding once (Fetch official chat name & logo)
   useEffect(() => {
@@ -141,6 +187,7 @@ function App() {
       />
 
       <Suspense fallback={routeFallback}>
+      {authHydrating ? routeFallback : (
       <Routes>
         {/* Direct Root Route: instant landing on /chat when logged in, without flashing /login */}
         <Route
@@ -176,6 +223,7 @@ function App() {
         {/* Default → login */}
         <Route path="*" element={<Navigate to="/login" replace />} />
       </Routes>
+      )}
 
       {/* PIN-encrypted E2EE key backup: setup on this device, unlock on a new one. */}
       <RecoveryPinModal />

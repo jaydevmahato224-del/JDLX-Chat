@@ -1,12 +1,29 @@
 import { create } from 'zustand'
 import toast from 'react-hot-toast'
-import { apiFetch } from '../utils/apiFetch'
+import {
+  apiFetch,
+  bootstrapChatSession,
+  clearMemoryChatToken,
+  getMemoryChatToken,
+  hasChatSessionHint,
+  notifyCrossTabLogout,
+  refreshChatAccessToken,
+  scrubLegacyAuthStorage,
+  setChatSessionHint,
+  setMemoryChatToken,
+} from '../utils/apiFetch'
 import { sameId } from '../utils/ids'
 import { supabase, setSupabaseRealtimeAuth } from '../utils/supabaseClient'
 import { SUPABASE_PRIVATE_CHANNELS, isCapacitorNative } from '../config'
 import { getClientPlatform } from '../utils/platformCapabilities'
 import { inspectUrlLocally } from '../utils/privacyShield'
 import { normalizeUploadFilename } from '../utils/uploadHelpers'
+import {
+  sanitizeCachedConversation,
+  sanitizeCachedFriend,
+  sanitizeCachedMessage,
+} from '../utils/cacheSanitizers'
+import { clearUserLocalVault, scrubLegacyLocalVaultStorage } from '../utils/localVault'
 import { subscribeToChatPush, unsubscribeFromChatPush } from '../utils/push'
 import { disableChatNativePush, enableChatNativePush } from '../utils/nativePush'
 import {
@@ -31,18 +48,18 @@ import {
 } from '../utils/callAudio'
 import { playSound, stopAllCallSounds, unlockSounds } from '../utils/sounds'
 import {
-  encryptChatMessage,
-  decryptChatMessage,
+  createBackedUpIdentityKeypair,
   getOrCreateIdentityKeypair,
   readIdentity,
   clearIdentity,
   restoreIdentityFromJwkString,
   hardenIdentityNonExtractable,
-  encryptRoomMessageV2,
-  decryptRoomMessageV2,
   deriveRoomKeyV2,
-  isV2Message,
   isEncryptedMessage,
+  isLegacyV1Room,
+  resolveRoomEncryptionState,
+  encryptMessageForRoom,
+  decryptMessageForRoom,
   encryptIdentityBackup,
   decryptIdentityBackup,
   isEncryptedIdentityBackup,
@@ -50,10 +67,17 @@ import {
   encryptPersonalMemory,
   decryptPersonalMemory
 } from '../utils/chatCrypto'
+import { resolveRealtimeChannelConfig } from '../utils/realtimePolicy'
+import {
+  buildRoomDecryptKeySignature,
+  getCachedPreviewDecryption,
+  isMessageLockedPlaceholder,
+  reuseDecryptedMessageIfValid,
+  setCachedPreviewDecryption,
+  shouldRetryLockedMessages,
+  stampMessageKeySignature,
+} from '../utils/storePerformanceHelpers'
 
-const CHAT_TOKEN_KEY = 'jdlx_chat_token'
-const CHAT_REFRESH_KEY = 'jdlx_chat_refresh_token'
-const CHAT_USER_KEY = 'jdlx_chat_user'
 const CHAT_THEME_KEY = 'jdlx_chat_theme'
 
 // Call signaling can fail in ways that have no useful message of their own.
@@ -354,8 +378,8 @@ function resetRealtimePrivateFallback() {
   realtimePrivateDisabled = false
 }
 
-// Returns true only when this failure just switched the session to public
-// channels, so callers can skip their normal reconnect bookkeeping.
+// Returns true only when this failure disables private WebSocket channels
+// cleanly so callers rely on authenticated API polling (never public channels).
 function notePrivateChannelFailure(isPrivateChannel) {
   if (!isPrivateChannel || realtimePrivateDisabled) return false
   realtimePrivateFailures += 1
@@ -363,8 +387,8 @@ function notePrivateChannelFailure(isPrivateChannel) {
   realtimePrivateDisabled = true
   resetSupabaseRealtimeAuth()
   console.warn(
-    '[SUPABASE REALTIME] Private channels rejected twice — check SUPABASE_JWT_SECRET ' +
-    '(must be the project signing key) and the RLS policies. Falling back to public channels.'
+    '[SUPABASE REALTIME] Private channel auth rejected twice — disabling Supabase WebSocket ' +
+    'and continuing with authenticated HTTP polling (public channel fallback is disabled).'
   )
   return true
 }
@@ -419,30 +443,8 @@ async function ensureSupabaseRealtimeAuth(get, requiredTopic = null) {
   return realtimeAuthPromise
 }
 
-const getStoredChatToken = () => {
-  try {
-    return localStorage.getItem(CHAT_TOKEN_KEY) || null
-  } catch {
-    return null
-  }
-}
-
-const getStoredChatRefreshToken = () => {
-  try {
-    return localStorage.getItem(CHAT_REFRESH_KEY) || null
-  } catch {
-    return null
-  }
-}
-
-const getStoredChatUser = () => {
-  try {
-    const raw = localStorage.getItem(CHAT_USER_KEY)
-    return raw ? JSON.parse(raw) : null
-  } catch {
-    return null
-  }
-}
+// Legacy auth keys are scrubbed at boot via bootstrapChatSession().
+scrubLegacyAuthStorage()
 
 // Resolve the other participant of a 1:1 conversation. Broadcast payloads are
 // never trusted for identity; handlers compare their user_id against this.
@@ -581,36 +583,9 @@ let callIceServersPromise = null
 // INSTANT HYDRATION CACHE (Stale-While-Revalidate)
 // Ensures conversations, friends, and active chat load in 0ms on startup / refresh
 // -----------------------------------------------------------------------------
-// Cache only ciphertext at rest. Decrypted previews/text must never be written
-// to localStorage; they are rebuilt from the encrypted payload when needed.
-const isCachedCiphertext = (value) => {
-  if (typeof value !== 'string') return false
-  const text = value.trim()
-  return text.startsWith('enc:v1:') || text.startsWith('enc:v2:')
-}
-
-const sanitizeCachedMessage = (m) => {
-  if (!m || typeof m !== 'object') return null
-  const raw = isCachedCiphertext(m.raw_message)
-    ? m.raw_message
-    : (isCachedCiphertext(m.message) ? m.message : null)
-  if (!raw) return null
-  const { message: _plaintext, ...rest } = m
-  return {
-    ...rest,
-    raw_message: raw,
-    message: '🔒 [Encrypted Message]',
-    is_e2e_encrypted: true,
-    _locked: true
-  }
-}
-
-const sanitizeCachedConversation = (c) => {
-  if (!c || typeof c !== 'object') return null
-  const { last_message: _plaintextPreview, ...rest } = c
-  return { ...rest, last_message: '' }
-}
-
+// Cache ONLY strict allowlisted metadata + verified ciphertext at rest.
+// Secrets and keys (e2e_secret, room_key, contact_public_key, sender/recipient keys)
+// and plaintext messages are never persisted to localStorage.
 const getCachedConversations = (userId) => {
   if (!userId) return []
   try {
@@ -621,9 +596,9 @@ const getCachedConversations = (userId) => {
     if (!Array.isArray(parsed)) return []
     const sanitized = parsed.map(sanitizeCachedConversation).filter(Boolean)
     const serialized = JSON.stringify(sanitized)
-    // Scrub previews cached by older builds on the first read.
+    // Scrub previews and legacy secret fields (e2e_secret/room_key/public keys) on first read.
     if (serialized !== raw) localStorage.setItem(key, serialized)
-    return sanitized
+    return sanitized.map((c) => ({ ...c, _fromCache: true }))
   } catch {
     return []
   }
@@ -645,8 +620,15 @@ const setCachedConversations = (userId, convs) => {
 const getCachedFriends = (userId) => {
   if (!userId) return []
   try {
-    const raw = localStorage.getItem(`jdlx_chat_cache_friends_${userId}`)
-    return raw ? JSON.parse(raw) : []
+    const key = `jdlx_chat_cache_friends_${userId}`
+    const raw = localStorage.getItem(key)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    const sanitized = parsed.map(sanitizeCachedFriend).filter(Boolean)
+    const serialized = JSON.stringify(sanitized)
+    if (serialized !== raw) localStorage.setItem(key, serialized)
+    return sanitized
   } catch {
     return []
   }
@@ -655,7 +637,8 @@ const getCachedFriends = (userId) => {
 const setCachedFriends = (userId, friends) => {
   if (!userId) return
   try {
-    localStorage.setItem(`jdlx_chat_cache_friends_${userId}`, JSON.stringify(friends || []))
+    const toCache = (friends || []).map(sanitizeCachedFriend).filter(Boolean)
+    localStorage.setItem(`jdlx_chat_cache_friends_${userId}`, JSON.stringify(toCache))
   } catch {
     /* ignore */
   }
@@ -783,44 +766,7 @@ const clearUserChatCaches = (userId) => {
   } catch {
     /* ignore storage errors */
   }
-}
-
-const INITIAL_CHAT_USER = getStoredChatUser()
-const INITIAL_USER_ID = INITIAL_CHAT_USER?.id || null
-const INITIAL_CONVERSATIONS = getCachedConversations(INITIAL_USER_ID)
-const INITIAL_FRIENDS = getCachedFriends(INITIAL_USER_ID)
-const INITIAL_CACHED_ROOM_ID = getCachedActiveRoomId(INITIAL_USER_ID)
-
-const isDesktopInitial = typeof window !== 'undefined'
-  && typeof window.matchMedia === 'function'
-  && window.matchMedia('(min-width: 768px)').matches
-
-let INITIAL_ACTIVE_CONV = null
-let INITIAL_ACTIVE_ROOM_ID = null
-let INITIAL_MESSAGES = []
-
-if (INITIAL_CONVERSATIONS.length > 0) {
-  // On phones the list screen is the entry point. Restoring a room here would
-  // fetch it on mount and mark its unread messages read before the user taps.
-  if (INITIAL_CACHED_ROOM_ID && isDesktopInitial) {
-    INITIAL_ACTIVE_CONV = INITIAL_CONVERSATIONS.find((c) => sameId(c.id, INITIAL_CACHED_ROOM_ID)) || null
-  }
-  if (!INITIAL_ACTIVE_CONV && isDesktopInitial) {
-    INITIAL_ACTIVE_CONV = INITIAL_CONVERSATIONS[0]
-  }
-  if (INITIAL_ACTIVE_CONV) {
-    INITIAL_ACTIVE_ROOM_ID = INITIAL_ACTIVE_CONV.id
-    const savedDelivered = getStoredDeliveredId(INITIAL_USER_ID, INITIAL_ACTIVE_ROOM_ID)
-    const hasActiveMessages = Boolean(INITIAL_ACTIVE_CONV.last_message && INITIAL_ACTIVE_CONV.last_message.trim())
-    INITIAL_MESSAGES = hasActiveMessages
-      ? getCachedMessages(INITIAL_USER_ID, INITIAL_ACTIVE_ROOM_ID).map((m) => {
-          if (savedDelivered > 0 && m && m.id <= savedDelivered) {
-            return { ...m, is_delivered: 1 }
-          }
-          return m
-        })
-      : []
-  }
+  clearUserLocalVault(uid).catch(() => {})
 }
 
 function getStoredDeliveredId(uid, roomId) {
@@ -844,17 +790,32 @@ function setStoredDeliveredId(uid, roomId, deliveredId) {
   }
 }
 
-const INITIAL_DELIVERED_ID = getStoredDeliveredId(INITIAL_USER_ID, INITIAL_ACTIVE_ROOM_ID)
+const isDesktopViewport = () => (
+  typeof window !== 'undefined'
+  && typeof window.matchMedia === 'function'
+  && window.matchMedia('(min-width: 768px)').matches
+)
+
+const INITIAL_CONVERSATIONS = []
+const INITIAL_FRIENDS = []
+const INITIAL_ACTIVE_CONV = null
+const INITIAL_ACTIVE_ROOM_ID = null
+const INITIAL_MESSAGES = []
+const INITIAL_DELIVERED_ID = 0
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 // Safe helper to dispatch one-off Supabase user broadcast pings without leaking channels
 function sendSupabaseUserAlert(targetUserId, event, payload) {
   if (!supabase || !targetUserId) return
-  // On private channels a client may only write to its own topics. The backend
-  // sends these alerts with a service-role token, so skip the duplicate that
-  // RLS would reject anyway.
-  if (SUPABASE_PRIVATE_CHANNELS && realtimeAuthReady) return
+  // Never emit room IDs, message IDs, or receipt timing onto unauthenticated
+  // public `chat_user_<id>` topics when private channels are enabled.
+  const policy = resolveRealtimeChannelConfig({
+    privateChannelsEnabled: SUPABASE_PRIVATE_CHANNELS,
+    privateReady: realtimeAuthReady,
+  })
+  if (!policy.allowPublicUserBroadcast) return
+  if (!supabase || !targetUserId) return
   try {
     const channelName = `chat_user_${targetUserId}`
     const existing = (typeof supabase.getChannels === 'function' ? supabase.getChannels() : [])
@@ -910,9 +871,23 @@ function sendSupabaseUserAlert(targetUserId, event, payload) {
 // the crypto work for every preview.
 let conversationsInFlight = null
 let conversationsRefreshQueued = false
+let conversationsDebounceTimer = null
+const roomMessagesInFlightByRoom = new Map()
+const roomMessagesQueuedByRoom = new Map()
+const previewDecryptCache = new Map()
 // One trailing inbox/unread refresh per burst of sends. Every send used to
 // fire two extra API calls on the same small server thread pool.
 let postSendRefreshTimer = null
+
+function scheduleConversationsRefresh(get, delayMs = 150) {
+  if (conversationsDebounceTimer) return
+  conversationsDebounceTimer = setTimeout(() => {
+    conversationsDebounceTimer = null
+    if (get().chatToken) {
+      get().fetchConversations().catch(() => {})
+    }
+  }, delayMs)
+}
 
 const CHAT_THEMES = new Set(['system', 'light', 'dark'])
 
@@ -995,39 +970,34 @@ async function decryptStoredMessage(m, roomId, activeConv, identity) {
   )
 
   const resolvedIdentity = identity || state.identityKeypair
+  const isSystemOrNonText = Boolean(
+    m?.deleted ||
+    m?.message_type === 'deleted' ||
+    m?.message_type === 'call' ||
+    m?.sender_type === 'system' ||
+    (m?.media_url && (!raw || raw === 'Sent an attachment'))
+  )
 
-  if (isV2Message(raw)) {
-    // Attempt v2 ECDH decryption with each candidate peer public key
-    for (const pKey of peerKeys) {
-      const v2Text = await decryptRoomMessageV2(raw, roomId, resolvedIdentity, pKey)
-      if (v2Text && v2Text !== '🔒 [Encrypted Message]') {
-        return { ...m, is_e2e_encrypted: true, message: v2Text, raw_message: raw, _locked: false }
-      }
-    }
-    // Fallback: If v2 ECDH failed, attempt room secret decryption
-    if (roomSecret) {
-      const v1Candidate = raw.replace('enc:v2:', 'enc:v1:')
-      const v1Text = await decryptChatMessage(v1Candidate, roomSecret, roomId)
-      if (v1Text && v1Text !== '🔒 [Encrypted Message]' && !v1Text.startsWith('enc:')) {
-        return { ...m, is_e2e_encrypted: true, message: v1Text, raw_message: raw, _locked: false }
-      }
-    }
-    return { ...m, is_e2e_encrypted: true, message: '🔒 [Encrypted Message]', raw_message: raw, _locked: true }
+  const dec = await decryptMessageForRoom(raw, {
+    roomId,
+    conv,
+    identity: resolvedIdentity,
+    peerKeys,
+    roomSecret,
+    isSystemOrNonText,
+  })
+
+  return {
+    ...m,
+    is_e2e_encrypted: dec.isEncrypted,
+    message: dec.text,
+    ...(dec.isEncrypted ? { raw_message: raw } : {}),
+    _locked: dec.locked,
+    _downgraded: dec.downgraded,
+    _e2eeTampered: dec.tampered,
+    _unencryptedWarning: dec.unencryptedWarning,
+    _e2eeVersion: dec.e2eeVersion,
   }
-
-  if (raw.startsWith('enc:v1:')) {
-    const v1Text = await decryptChatMessage(raw, roomSecret, roomId)
-    const isLocked = v1Text === '🔒 [Encrypted Message]' || v1Text.startsWith('enc:v1:')
-    return {
-      ...m,
-      is_e2e_encrypted: true,
-      message: v1Text,
-      raw_message: raw,
-      _locked: isLocked
-    }
-  }
-
-  return { ...m, is_e2e_encrypted: false, message: raw }
 }
 
 // Read (or create) the local identity key without waiting for the key-publish
@@ -1062,13 +1032,13 @@ async function ensureLocalIdentity(get, set) {
       if (isEncryptedIdentityBackup(backup)) {
         // Do not silently replace a recoverable identity with a new keypair;
         // wait for the user to enter their recovery PIN (or start fresh).
-        set({ identityNeedsPassphrase: true })
+        set({ identityNeedsPassphrase: true, identityHasBackup: true })
         return null
       }
       if (backup) {
-        // Legacy plaintext backup from an older build: keep the existing
-        // cross-device restore flow working, then encourage PIN setup.
-        identity = await restoreIdentityFromJwkString(uid, backup, { extractable: true })
+        // Legacy plaintext backup from an older build: import non-extractable
+        // cleanly, then prompt PIN setup to migrate it safely.
+        identity = await restoreIdentityFromJwkString(uid, backup, { extractable: false })
       }
       if (!identity?.privateKey) {
         identity = await getOrCreateIdentityKeypair(uid)
@@ -1076,11 +1046,20 @@ async function ensureLocalIdentity(get, set) {
     }
     if (!identity) return null
     if (!sameId(get().chatUser?.id, uid)) return null
+    let pinSetFlag = get().identityHasBackup
+    try {
+      if (localStorage.getItem(`jdlx_chat_recovery_pin_set_${uid}`) === 'true') {
+        pinSetFlag = true
+      }
+    } catch {
+      /* ignore */
+    }
     set({
       identityKeypair: identity,
       identityPublicKey: identity.publicKeyB64,
       identityUserId: String(uid),
-      identityNeedsPassphrase: false
+      identityNeedsPassphrase: false,
+      identityHasBackup: Boolean(pinSetFlag),
     })
     return identity
   } catch {
@@ -1089,9 +1068,9 @@ async function ensureLocalIdentity(get, set) {
 }
 
 export const useChatStore = create((set, get) => ({
-  chatToken: getStoredChatToken(),
-  chatRefreshToken: getStoredChatRefreshToken(),
-  chatUser: getStoredChatUser(),
+  chatToken: null,
+  chatUser: null,
+  authHydrating: hasChatSessionHint(),
   chatTheme: INITIAL_CHAT_THEME,
   systemPrefersDark: INITIAL_SYSTEM_DARK,
   resolvedChatTheme: resolveChatTheme(INITIAL_CHAT_THEME, INITIAL_SYSTEM_DARK),
@@ -1125,6 +1104,7 @@ export const useChatStore = create((set, get) => ({
   // True when this device found a PIN-encrypted backup but has no local key.
   // Chat stays readable in locked mode until the user unlocks with the PIN.
   identityNeedsPassphrase: false,
+  identityHasBackup: false,
   // Bumped by the Security tab to reopen the recovery-PIN dialog manually.
   recoveryPromptNonce: 0,
   // Realtime (long-poll) state for the open room
@@ -1152,8 +1132,8 @@ export const useChatStore = create((set, get) => ({
   unreadCount: 0,
   loading: false,
   sending: false,
-  conversationsLoading: Boolean(getStoredChatToken() && (!INITIAL_CONVERSATIONS || INITIAL_CONVERSATIONS.length === 0)),
-  conversationsLoaded: INITIAL_CONVERSATIONS.length > 0,
+  conversationsLoading: false,
+  conversationsLoaded: false,
   conversationsError: null,
   messagesError: null,
   _presenceVisibilityHandler: null,
@@ -1296,19 +1276,50 @@ export const useChatStore = create((set, get) => ({
     }
   },
 
-  setChatAuth: (token, user, room = null, refreshToken = null) => {
-    try {
-      if (token) localStorage.setItem(CHAT_TOKEN_KEY, token)
-      else localStorage.removeItem(CHAT_TOKEN_KEY)
-
-      if (refreshToken) localStorage.setItem(CHAT_REFRESH_KEY, refreshToken)
-      else if (!token) localStorage.removeItem(CHAT_REFRESH_KEY)
-
-      if (user) localStorage.setItem(CHAT_USER_KEY, JSON.stringify(user))
-      else localStorage.removeItem(CHAT_USER_KEY)
-    } catch (e) {
-      console.warn('Storage blocked for chat auth:', e)
+  hydrateChatSession: async () => {
+    if (get().chatToken && get().chatUser) {
+      if (get().authHydrating) set({ authHydrating: false })
+      return true
     }
+    try {
+      const result = await bootstrapChatSession()
+      if (result?.token) {
+        let resolvedUser = result.user || null
+        if (!resolvedUser) {
+          try {
+            const res = await apiFetch('/chat/auth/session', {
+              headers: { Authorization: `Bearer ${result.token}` }
+            })
+            const json = await res.json().catch(() => null)
+            if (res.ok && json?.success && json.data?.user) {
+              resolvedUser = json.data.user
+            }
+          } catch {
+            /* keep null */
+          }
+        }
+        if (resolvedUser) {
+          get().setChatAuth(result.token, resolvedUser)
+          return true
+        }
+      }
+      if (result?.isExplicitAuthFailure) {
+        clearMemoryChatToken()
+        setChatSessionHint(false)
+        set({ chatToken: null, chatUser: null, authHydrating: false })
+      } else {
+        set({ authHydrating: false })
+      }
+    } catch {
+      set({ authHydrating: false })
+    }
+    return false
+  },
+
+  setChatAuth: (token, user, room = null) => {
+    setMemoryChatToken(token)
+    scrubLegacyAuthStorage()
+    setChatSessionHint(Boolean(token && user))
 
     const previousUserId = get().chatUser?.id
     const userChanged = Boolean(user?.id && previousUserId && !sameId(user.id, previousUserId))
@@ -1319,7 +1330,7 @@ export const useChatStore = create((set, get) => ({
     const cachedRoomId = uid ? getCachedActiveRoomId(uid) : null
     let cachedActiveConv = null
     let cachedMsgs = []
-    if (cachedConvs.length > 0) {
+    if (cachedConvs.length > 0 && isDesktopViewport()) {
       if (cachedRoomId) {
         cachedActiveConv = cachedConvs.find((c) => sameId(c.id, cachedRoomId)) || null
       }
@@ -1361,9 +1372,9 @@ export const useChatStore = create((set, get) => ({
       : (cachedMsgs.length > 0 ? cachedMsgs : get().messages)
 
     set({
-      chatToken: token,
-      chatRefreshToken: refreshToken || get().chatRefreshToken,
-      chatUser: user,
+      chatToken: token || null,
+      chatUser: user || null,
+      authHydrating: false,
       activeRoom: userChanged ? (room || null) : (room || get().activeRoom),
       activeConversation: nextActiveConversation,
       activeRoomId: nextActiveRoomId,
@@ -1395,7 +1406,7 @@ export const useChatStore = create((set, get) => ({
       eventsCursor: userChanged ? 0 : get().eventsCursor,
       error: null,
       ...(userChanged
-        ? { identityKeypair: null, identityPublicKey: '', identityUserId: null, identityPublished: false, identityNeedsPassphrase: false }
+        ? { identityKeypair: null, identityPublicKey: '', identityUserId: null, identityPublished: false, identityNeedsPassphrase: false, identityHasBackup: false }
         : {})
     })
 
@@ -1421,11 +1432,18 @@ export const useChatStore = create((set, get) => ({
     releaseIdleCallMic()
     resetSupabaseRealtimeAuth()
     resetRealtimePrivateFallback()
+    if (conversationsDebounceTimer) {
+      clearTimeout(conversationsDebounceTimer)
+      conversationsDebounceTimer = null
+    }
+    conversationsRefreshQueued = false
+    roomMessagesInFlightByRoom.clear()
+    roomMessagesQueuedByRoom.clear()
+    previewDecryptCache.clear()
     // Drop this APK device's FCM token before the session is cleared, so a
     // signed-out phone cannot keep receiving the previous account's messages.
     disableChatNativePush().catch(() => {})
-    const token = get().chatToken
-    const refreshToken = get().chatRefreshToken
+    const token = getMemoryChatToken() || get().chatToken
     if (isManual && uid) {
       // A user-initiated logout removes offline chat data and the local E2EE
       // private key. Automatic session expiry keeps the key so re-login can
@@ -1433,26 +1451,28 @@ export const useChatStore = create((set, get) => ({
       clearUserChatCaches(uid)
       clearIdentity(uid).catch(() => {})
     }
-    if (isManual && (token || refreshToken)) {
+    if (isManual) {
       // Server-side revocation: only when the user explicitly clicks logout,
-      // bumping chat_users.min_token_iat revokes this session on the server.
+      // bumping chat_users.min_token_iat revokes this session on the server and
+      // clears the HttpOnly refresh cookie.
       apiFetch('/chat/auth/logout', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(refreshToken ? { refresh_token: refreshToken } : {})
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({})
       }).catch(() => {})
+      notifyCrossTabLogout()
     }
-    try {
-      localStorage.removeItem(CHAT_TOKEN_KEY)
-      localStorage.removeItem(CHAT_REFRESH_KEY)
-      localStorage.removeItem(CHAT_USER_KEY)
-    } catch {
-      /* ignore storage error */
-    }
+    clearMemoryChatToken()
+    setChatSessionHint(false)
+    scrubLegacyAuthStorage()
+    scrubLegacyLocalVaultStorage()
     set({
       chatToken: null,
-      chatRefreshToken: null,
       chatUser: null,
+      authHydrating: false,
       activeRoom: null,
       activeConversation: null,
       activeRoomId: null,
@@ -1524,24 +1544,21 @@ export const useChatStore = create((set, get) => ({
     })
   },
 
-  // Refresh short-lived token using 14-day refresh token rotation
+  // Refresh in-memory access token using HttpOnly refresh cookie rotation
   refreshChatSession: async () => {
-    const refreshToken = get().chatRefreshToken || getStoredChatRefreshToken()
-    if (!refreshToken) return { success: false, error: 'No refresh token' }
-
     try {
-      const res = await apiFetch('/chat/auth/refresh', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ refresh_token: refreshToken })
-      })
-      const json = await res.json()
-      if (res.ok && json.success && json.data?.chat_token) {
-        const { chat_token, refresh_token: newRefresh, user } = json.data
-        get().setChatAuth(chat_token, user || get().chatUser, null, newRefresh)
-        return { success: true, token: chat_token }
+      const result = await refreshChatAccessToken()
+      if (result?.token) {
+        const nextUser = result.user || get().chatUser
+        if (nextUser) {
+          get().setChatAuth(result.token, nextUser)
+        } else {
+          setMemoryChatToken(result.token)
+          set({ chatToken: result.token })
+        }
+        return { success: true, token: result.token }
       }
-      return { success: false, error: json.message || 'Token refresh failed' }
+      return { success: false, error: 'Token refresh failed' }
     } catch (err) {
       return { success: false, error: err.message }
     }
@@ -1653,6 +1670,9 @@ export const useChatStore = create((set, get) => ({
       let backupJwk = null
       let jwkPrivate = null
       let jwkPublic = null
+      let encryptedBackup = null
+      let targetPublicKeyB64 = identity.publicKeyB64
+      let nextIdentity = identity
 
       if (identity.privateKey?.extractable) {
         const cryptoObj = typeof window !== 'undefined' ? (window.crypto || null) : null
@@ -1664,27 +1684,43 @@ export const useChatStore = create((set, get) => ({
           jwkPublic,
           publicKeyB64: identity.publicKeyB64
         })
+        encryptedBackup = await encryptIdentityBackup(backupJwk, pin)
       } else {
-        // Local key is already hardened (non-extractable); rotate PIN via server backup.
-        const curPin = typeof currentPassphrase === 'string' ? currentPassphrase.trim() : ''
-        if (!curPin) {
-          return { success: false, error: 'Enter your current Recovery PIN to update it.' }
-        }
+        // Local key is already non-extractable from creation: check whether an
+        // encrypted server backup already exists (PIN change) vs initial setup.
         const bkRes = await apiFetch('/chat/keys/backup', {
           headers: { Authorization: `Bearer ${token}` }
         })
         const bkJson = await bkRes.json().catch(() => ({}))
-        const blob = bkJson?.data?.identity_backup
-        if (!bkRes.ok || !bkJson?.success || !isEncryptedIdentityBackup(blob)) {
-          return { success: false, error: 'Could not load existing recovery backup.' }
+        if (!bkRes.ok || !bkJson?.success) {
+          return { success: false, error: bkJson?.message || 'Could not load recovery backup status.' }
         }
-        backupJwk = await decryptIdentityBackup(blob, curPin)
-        if (!backupJwk) {
-          return { success: false, error: 'Current recovery PIN is incorrect.' }
+        const blob = bkJson?.data?.identity_backup
+        if (isEncryptedIdentityBackup(blob)) {
+          const curPin = typeof currentPassphrase === 'string' ? currentPassphrase.trim() : ''
+          if (!curPin) {
+            set({ identityHasBackup: true })
+            return { success: false, error: 'Enter your current Recovery PIN to update it.' }
+          }
+          backupJwk = await decryptIdentityBackup(blob, curPin)
+          if (!backupJwk) {
+            return { success: false, error: 'Current recovery PIN is incorrect.' }
+          }
+          encryptedBackup = await encryptIdentityBackup(backupJwk, pin)
+        } else {
+          // Initial backup on a device whose identity was born non-extractable:
+          // mint a backed-up pair atomically, seal it under PIN, and keep only
+          // the non-extractable hardened copy locally.
+          const minted = await createBackedUpIdentityKeypair(uid, pin)
+          if (!minted?.identity || !minted?.encryptedBackup) {
+            return { success: false, error: 'Could not create encrypted recovery backup' }
+          }
+          nextIdentity = minted.identity
+          targetPublicKeyB64 = minted.identity.publicKeyB64
+          encryptedBackup = minted.encryptedBackup
         }
       }
 
-      const encryptedBackup = await encryptIdentityBackup(backupJwk, pin)
       if (!encryptedBackup) return { success: false, error: 'Could not encrypt the recovery backup' }
 
       const res = await apiFetch('/chat/keys', {
@@ -1694,7 +1730,7 @@ export const useChatStore = create((set, get) => ({
           Authorization: `Bearer ${token}`
         },
         body: JSON.stringify({
-          public_key: identity.publicKeyB64,
+          public_key: targetPublicKeyB64,
           identity_backup: encryptedBackup
         })
       })
@@ -1702,21 +1738,23 @@ export const useChatStore = create((set, get) => ({
       if (!res.ok || !json.success) {
         return { success: false, error: json.message || 'Could not save the recovery backup' }
       }
-      let nextIdentity = identity
       if (jwkPrivate && jwkPublic) {
-        const hardened = await hardenIdentityNonExtractable(uid, jwkPrivate, jwkPublic, identity.publicKeyB64)
+        const hardened = await hardenIdentityNonExtractable(uid, jwkPrivate, jwkPublic, targetPublicKeyB64)
         if (hardened) nextIdentity = hardened
       }
       try {
         localStorage.setItem(`jdlx_chat_recovery_pin_set_${uid}`, 'true')
+        localStorage.setItem(`jdlx_chat_pubkey_synced_${uid}`, targetPublicKeyB64)
         localStorage.removeItem(`jdlx_chat_recovery_snoozed_${uid}`)
       } catch {
         /* ignore */
       }
       set({
         identityKeypair: nextIdentity,
+        identityPublicKey: targetPublicKeyB64,
         identityPublished: true,
-        identityNeedsPassphrase: false
+        identityNeedsPassphrase: false,
+        identityHasBackup: true
       })
       return { success: true }
     } catch (err) {
@@ -1745,7 +1783,15 @@ export const useChatStore = create((set, get) => ({
       const res = await apiFetch('/chat/keys/backup', {
         headers: { Authorization: `Bearer ${token}` }
       })
-      const json = await res.json()
+      const json = await res.json().catch(() => ({}))
+      if (res.status === 429) {
+        const retryAfterHeader = Number(res.headers.get('Retry-After') || 0)
+        return {
+          success: false,
+          error: json?.message || 'Too many Recovery PIN attempts. Please wait before trying again.',
+          retryAfterSeconds: retryAfterHeader || 60,
+        }
+      }
       if (!res.ok || !json.success) {
         return { success: false, error: json.message || 'Could not load the recovery backup' }
       }
@@ -1754,16 +1800,49 @@ export const useChatStore = create((set, get) => ({
         return { success: false, error: 'This account has no PIN-protected backup' }
       }
       const jwkString = await decryptIdentityBackup(blob, passphrase)
-      if (!jwkString) return { success: false, error: 'Incorrect recovery PIN' }
+      if (!jwkString) {
+        let retryAfterSeconds = 0
+        let lockedUntil = 0
+        let errMessage = 'Incorrect recovery PIN'
+        try {
+          const attRes = await apiFetch('/chat/keys/backup/attempt', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ status: 'failed' }),
+          })
+          const attJson = await attRes.json().catch(() => ({}))
+          retryAfterSeconds = Number(attJson?.data?.retry_after || 0)
+          lockedUntil = Number(attJson?.data?.locked_until || 0) * 1000
+          if (attJson?.message && attRes.status === 429) {
+            errMessage = attJson.message
+          }
+        } catch {
+          /* ignore network tracking error */
+        }
+        return { success: false, error: errMessage, retryAfterSeconds, lockedUntil }
+      }
       const identity = await restoreIdentityFromJwkString(uid, jwkString)
       if (!identity) return { success: false, error: 'Could not restore the encryption key' }
+
+      apiFetch('/chat/keys/backup/attempt', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ status: 'succeeded' }),
+      }).catch(() => {})
 
       set({
         identityKeypair: identity,
         identityPublicKey: identity.publicKeyB64,
         identityUserId: String(uid),
         identityPublished: false,
-        identityNeedsPassphrase: false
+        identityNeedsPassphrase: false,
+        identityHasBackup: true
       })
       try {
         localStorage.setItem(`jdlx_chat_recovery_pin_set_${uid}`, 'true')
@@ -1799,7 +1878,8 @@ export const useChatStore = create((set, get) => ({
         identityPublicKey: identity.publicKeyB64,
         identityUserId: String(uid),
         identityPublished: false,
-        identityNeedsPassphrase: false
+        identityNeedsPassphrase: false,
+        identityHasBackup: false
       })
       try {
         localStorage.removeItem(`jdlx_chat_recovery_pin_set_${uid}`)
@@ -1836,8 +1916,8 @@ export const useChatStore = create((set, get) => ({
         throw new Error(json.message || 'Login failed')
       }
 
-      const { chat_token, refresh_token, user, room } = json.data
-      get().setChatAuth(chat_token, user, room, refresh_token)
+      const { chat_token, user, room } = json.data
+      get().setChatAuth(chat_token, user, room)
       set({ loading: false })
       return { success: true, user }
     } catch (err) {
@@ -1878,8 +1958,8 @@ export const useChatStore = create((set, get) => ({
         throw new Error(json.message || 'Login failed')
       }
 
-      const { chat_token, refresh_token, user, room } = json.data
-      get().setChatAuth(chat_token, user, room, refresh_token)
+      const { chat_token, user, room } = json.data
+      get().setChatAuth(chat_token, user, room)
       set({ loading: false })
       return { success: true, user }
     } catch (err) {
@@ -1910,8 +1990,8 @@ export const useChatStore = create((set, get) => ({
         throw new Error(json.message || 'Registration failed')
       }
 
-      const { chat_token, refresh_token, user, room } = json.data
-      get().setChatAuth(chat_token, user, room, refresh_token)
+      const { chat_token, user, room } = json.data
+      get().setChatAuth(chat_token, user, room)
       set({ loading: false })
       return { success: true, user }
     } catch (err) {
@@ -1943,8 +2023,8 @@ export const useChatStore = create((set, get) => ({
         throw new Error(json.message || 'Could not complete Google sign-up')
       }
 
-      const { chat_token, refresh_token, user, room } = json.data
-      get().setChatAuth(chat_token, user, room, refresh_token)
+      const { chat_token, user, room } = json.data
+      get().setChatAuth(chat_token, user, room)
       set({ loading: false })
       return { success: true, user }
     } catch (err) {
@@ -1973,10 +2053,9 @@ export const useChatStore = create((set, get) => ({
       }
       const updatedUser = json.data?.user || json.data
       const currentToken = get().chatToken
-      const currentRefresh = get().chatRefreshToken
       const currentRoom = get().activeRoom
 
-      get().setChatAuth(currentToken, updatedUser, currentRoom, currentRefresh)
+      get().setChatAuth(currentToken, updatedUser, currentRoom)
       set({ chatUser: updatedUser, loading: false })
       return { success: true, user: updatedUser }
     } catch (err) {
@@ -2048,28 +2127,52 @@ export const useChatStore = create((set, get) => ({
         // Publishing the public key is not needed to render the inbox.
         if (identity) get().initE2EE().catch(() => {})
 
-        // Decrypt previews transparently
+        // Decrypt previews strictly with in-memory LRU cache so unchanged inbox rows
+        // skip redundant WebCrypto calls on bursts and polls.
+        const myPubB64 = identity?.publicKeyB64 || get().identityPublicKey || ''
         const decryptedConvs = await Promise.all(
           convs.map(async (c) => {
-            let preview = c.last_message
-            if (isV2Message(preview)) {
-              const v2Text = await decryptRoomMessageV2(preview, c.id, identity, c.contact_public_key)
-              if (v2Text && v2Text !== '🔒 [Encrypted Message]') {
-                preview = v2Text
-              } else if (c.e2e_secret || c.room_key) {
-                const v1Fallback = await decryptChatMessage(preview.replace('enc:v2:', 'enc:v1:'), c.e2e_secret || c.room_key, c.id)
-                if (v1Fallback && v1Fallback !== '🔒 [Encrypted Message]' && !v1Fallback.startsWith('enc:')) {
-                  preview = v1Fallback
-                } else {
-                  preview = '🔒 Encrypted Message'
-                }
-              } else {
-                preview = '🔒 Encrypted Message'
-              }
-            } else if (preview?.startsWith('enc:v1:')) {
-              preview = await decryptChatMessage(preview, c.e2e_secret || c.room_key, c.id)
+            const rawPreview = c.last_message
+            const isSystemPreview = Boolean(
+              !rawPreview ||
+              rawPreview === 'Chat started' ||
+              rawPreview === 'Conversation opened' ||
+              rawPreview === 'Sent an attachment' ||
+              c.last_message_user_id == null
+            )
+            const previewCacheKey = [
+              c.id,
+              c.room_type || '',
+              c.is_group ? 1 : 0,
+              rawPreview || '',
+              c.contact_public_key || c.other_user?.public_key || '',
+              c.e2e_secret || '',
+              c.room_key || '',
+              myPubB64,
+              c.last_message_user_id ?? '',
+            ].join('|')
+            let dec = getCachedPreviewDecryption(previewDecryptCache, previewCacheKey)
+            if (!dec) {
+              dec = await decryptMessageForRoom(rawPreview, {
+                roomId: c.id,
+                conv: c,
+                identity,
+                isSystemOrNonText: isSystemPreview,
+              })
+              setCachedPreviewDecryption(previewDecryptCache, previewCacheKey, dec)
             }
-            return { ...c, last_message: preview }
+            let preview = dec.text
+            if (dec.downgraded) {
+              preview = '⚠️ Downgraded message blocked'
+            } else if (dec.locked) {
+              preview = '🔒 Encrypted Message'
+            }
+            return {
+              ...c,
+              last_message: preview,
+              last_message_unencrypted: Boolean(dec.unencryptedWarning),
+              last_message_downgraded: Boolean(dec.downgraded),
+            }
           })
         )
         if (get().chatToken !== token) return
@@ -2087,9 +2190,18 @@ export const useChatStore = create((set, get) => ({
 
         set({ conversations: cleanedConvs, conversationsLoaded: true, conversationsLoading: false, conversationsError: null })
 
-        // Auto-unlock: If open room currently holds any locked messages, re-decrypt them now with the fresh contact keys
-        if (get().activeRoomId && get().messages.some((m) => m._locked)) {
-          get().fetchRoomMessages(get().activeRoomId).catch(() => {})
+        // Auto-unlock: only re-fetch active room when locked rows haven't already failed with current keys
+        if (activeRoomId) {
+          const freshActiveConv = cleanedConvs.find((c) => sameId(c.id, activeRoomId)) || get().activeConversation
+          const activeSig = buildRoomDecryptKeySignature({
+            roomId: activeRoomId,
+            myPublicKey: myPubB64,
+            peerPublicKey: freshActiveConv?.contact_public_key || freshActiveConv?.other_user?.public_key || '',
+            roomSecret: freshActiveConv?.e2e_secret || freshActiveConv?.room_key || '',
+          })
+          if (shouldRetryLockedMessages(get().messages, activeSig)) {
+            get().fetchRoomMessages(activeRoomId).catch(() => {})
+          }
         }
 
         const uid = get().chatUser?.id
@@ -2125,6 +2237,9 @@ export const useChatStore = create((set, get) => ({
                 }
               : updated
             set({ activeConversation: next })
+            if (next.contact_public_key) {
+              get().preDeriveRoomKey(next.id, next.contact_public_key).catch(() => {})
+            }
           }
         }
       } catch (e) {
@@ -2485,12 +2600,20 @@ export const useChatStore = create((set, get) => ({
     if (!identity) return
     if (!sameId(get().chatUser?.id, uid) || !sameId(get().activeRoomId, roomId)) return
 
+    const currentKeySig = buildRoomDecryptKeySignature({
+      roomId,
+      myPublicKey: identity?.publicKeyB64 || get().identityPublicKey || '',
+      peerPublicKey: activeConv?.contact_public_key || activeConv?.other_user?.public_key || '',
+      roomSecret: activeConv?.e2e_secret || activeConv?.room_key || '',
+    })
+
     const decrypted = await Promise.all(
-      snapshot.map((m) => (
-        m && m.raw_message && m._locked
-          ? decryptStoredMessage(m, roomId, activeConv, identity)
-          : m
-      ))
+      snapshot.map(async (m) => {
+        if (m && m.raw_message && isMessageLockedPlaceholder(m) && m._attemptedKeySig !== currentKeySig) {
+          return stampMessageKeySignature(await decryptStoredMessage(m, roomId, activeConv, identity), currentKeySig)
+        }
+        return m
+      })
     )
 
     // A server fetch may have replaced the list while keys were loading.
@@ -2504,241 +2627,281 @@ export const useChatStore = create((set, get) => ({
     const targetRoomId = roomId || get().activeRoomId
     if (!token || !targetRoomId) return
 
-    const existing = sameId(get().activeRoomId, targetRoomId) ? get().messages : []
-    const hasLockedMessages = existing.some((m) => m && (m._locked || m.message === '🔒 [Encrypted Message]'))
-    const confirmedIds = existing.filter((m) => m && typeof m.id === 'number' && m.id > 0).map((m) => m.id)
-    const newestId = (!hasLockedMessages && confirmedIds.length) ? Math.max(...confirmedIds) : null
-    // Smart Chat Load: 35 messages on initial load (fast & lightweight), 50 on incremental polling
-    const SMART_LIMIT = newestId ? 50 : 35
-    const query = newestId ? `?after_id=${newestId}&limit=${SMART_LIMIT}` : `?limit=${SMART_LIMIT}`
-
-    if (existing.length === 0) {
-      set({ messagesLoading: true, messagesError: null })
-    } else {
-      set({ messagesError: null })
+    const roomKey = String(targetRoomId)
+    const inFlight = roomMessagesInFlightByRoom.get(roomKey)
+    if (inFlight) {
+      roomMessagesQueuedByRoom.set(roomKey, true)
+      return inFlight
     }
 
-    // Load the key alongside the request; do not block the messages on the
-    // key-publish POST.
-    const identityPromise = ensureLocalIdentity(get, set)
-
-    try {
-      const res = await apiFetch(`/chat/rooms/${targetRoomId}/messages${query}`, {
-        headers: { Authorization: `Bearer ${token}` }
+    const fetchTask = (async () => {
+      const existing = sameId(get().activeRoomId, targetRoomId) ? get().messages : []
+      const preConv = (
+        (get().activeConversation && sameId(get().activeConversation.id, targetRoomId) ? get().activeConversation : null)
+        || get().conversations.find((c) => sameId(c.id, targetRoomId))
+      )
+      const preKeySig = buildRoomDecryptKeySignature({
+        roomId: targetRoomId,
+        myPublicKey: get().identityPublicKey || get().identityKeypair?.publicKeyB64 || '',
+        peerPublicKey: preConv?.contact_public_key || preConv?.other_user?.public_key || '',
+        roomSecret: preConv?.e2e_secret || preConv?.room_key || '',
       })
-      const json = await res.json().catch(() => null)
-      if (res.ok && json?.success) {
-        const rawMsgs = json.data || []
-        const identity = await identityPromise
-        if (identity) get().initE2EE().catch(() => {})
-        const activeConv = get().activeConversation || get().conversations.find((c) => sameId(c.id, targetRoomId))
-        
-        // Progressive micro-batched WebCrypto decryption (prevents UI thread lockups)
-        const decryptedMsgs = []
-        const BATCH_SIZE = 12
-        for (let i = 0; i < rawMsgs.length; i += BATCH_SIZE) {
-          const chunk = rawMsgs.slice(i, i + BATCH_SIZE)
-          const chunkDecrypted = await Promise.all(
-            chunk.map((m) => decryptStoredMessage(m, targetRoomId, activeConv, identity))
-          )
-          decryptedMsgs.push(...chunkDecrypted)
-          if (i + BATCH_SIZE < rawMsgs.length) {
-            await new Promise((r) => setTimeout(r, 0))
+      const hasRetryableLocked = shouldRetryLockedMessages(existing, preKeySig)
+      const confirmedIds = existing.filter((m) => m && typeof m.id === 'number' && m.id > 0).map((m) => m.id)
+      const newestId = (!hasRetryableLocked && confirmedIds.length) ? Math.max(...confirmedIds) : null
+      // Smart Chat Load: 35 messages on initial load (fast & lightweight), 50 on incremental polling
+      const SMART_LIMIT = newestId ? 50 : 35
+      const query = newestId ? `?after_id=${newestId}&limit=${SMART_LIMIT}` : `?limit=${SMART_LIMIT}`
+
+      if (existing.length === 0) {
+        set({ messagesLoading: true, messagesError: null })
+      } else {
+        set({ messagesError: null })
+      }
+
+      // Load the key alongside the request; do not block the messages on the
+      // key-publish POST.
+      const identityPromise = ensureLocalIdentity(get, set)
+
+      try {
+        const res = await apiFetch(`/chat/rooms/${targetRoomId}/messages${query}`, {
+          headers: { Authorization: `Bearer ${token}` }
+        })
+        const json = await res.json().catch(() => null)
+        if (res.ok && json?.success) {
+          const rawMsgs = json.data || []
+          const identity = await identityPromise
+          if (identity) get().initE2EE().catch(() => {})
+          const activeConv = get().activeConversation || get().conversations.find((c) => sameId(c.id, targetRoomId))
+          const currentKeySig = buildRoomDecryptKeySignature({
+            roomId: targetRoomId,
+            myPublicKey: identity?.publicKeyB64 || get().identityPublicKey || '',
+            peerPublicKey: activeConv?.contact_public_key || activeConv?.other_user?.public_key || '',
+            roomSecret: activeConv?.e2e_secret || activeConv?.room_key || '',
+          })
+          const existingById = new Map()
+          for (const prevMsg of (sameId(get().activeRoomId, targetRoomId) ? get().messages : existing)) {
+            if (prevMsg?.id != null) existingById.set(prevMsg.id, prevMsg)
           }
-        }
-        if (!sameId(get().activeRoomId, targetRoomId)) return
 
-        let merged = []
-        if (!newestId) {
-          // This branch replaces the whole list with one server page. Anything
-          // that arrived while that page was in flight (a message the user just
-          // sent, or a realtime event) is not in it, so merge instead of
-          // clobbering: otherwise the new bubble blinks out and only comes back
-          // on the next poll.
-          const knownIds = new Set(existing.map((m) => m.id))
-          const fresh = get().messages
-          const optimistic = fresh.filter((m) => typeof m.id === 'number' && m.id < 0)
-          const arrivedDuringFetch = fresh.filter(
-            (m) => typeof m.id === 'number' && m.id > 0 && !knownIds.has(m.id)
-          )
-          const byId = new Map()
-          for (const m of [...decryptedMsgs, ...arrivedDuringFetch]) byId.set(m.id, m)
-          const confirmed = [...byId.values()]
-          merged = [
-            ...confirmed,
-            ...unreconciledOptimistic(confirmed, optimistic)
-          ]
-          merged.sort(sortChatMessages)
-          set({ messages: merged, messagesHasMore: rawMsgs.length >= SMART_LIMIT, messagesLoading: false, messagesError: null })
-        } else {
-          // Re-decrypt any existing messages that were previously locked
-          const redecryptedExisting = await Promise.all(
-            get().messages.map(async (m) => {
-              if ((m._locked || m.message === '🔒 [Encrypted Message]') && (m.raw_message || isEncryptedMessage(m.message))) {
-                return await decryptStoredMessage(m, targetRoomId, activeConv, identity)
-              }
-              return m
-            })
-          )
-          const serverIds = new Set(decryptedMsgs.map((m) => m.id))
-          // Remove only optimistic bubbles that received their own server row.
-          // Existing confirmed rows are included too: a realtime delivery can
-          // land in state before this fetch, and then the incremental page no
-          // longer contains the row that confirms the bubble.
-          const existingConfirmed = redecryptedExisting.filter(
-            (m) => m && typeof m.id === 'number' && m.id > 0
-          )
-          const remainingOptimistic = unreconciledOptimistic(
-            [...existingConfirmed, ...decryptedMsgs],
-            redecryptedExisting.filter(isOptimisticMessage)
-          )
-          const remainingOptimisticIds = new Set(remainingOptimistic.map((m) => m.id))
-          const cleanedExisting = redecryptedExisting.filter((m) => (
-            isOptimisticMessage(m) ? remainingOptimisticIds.has(m.id) : !serverIds.has(m.id)
-          ))
-          merged = [...cleanedExisting, ...decryptedMsgs]
-          merged.sort(sortChatMessages)
-          set({ messages: merged, messagesLoading: false, messagesError: null })
-        }
-
-        // Reconcile conversation preview snippet with verified confirmed messages
-        set((state) => {
-          if (merged.length === 0) {
-            return {
-              conversations: state.conversations.map((c) =>
-                sameId(c.id, targetRoomId)
-                  ? { ...c, last_message: '', last_message_user_id: null, last_message_type: 'text', last_message_is_read: false }
-                  : c
-              ),
-              activeConversation: state.activeConversation && sameId(state.activeConversation.id, targetRoomId)
-                ? { ...state.activeConversation, last_message: '', last_message_user_id: null, last_message_type: 'text', last_message_is_read: false }
-                : state.activeConversation
+          // Progressive micro-batched WebCrypto decryption (reuses already decrypted unchanged rows)
+          const decryptedMsgs = []
+          const BATCH_SIZE = 12
+          for (let i = 0; i < rawMsgs.length; i += BATCH_SIZE) {
+            const chunk = rawMsgs.slice(i, i + BATCH_SIZE)
+            const chunkDecrypted = await Promise.all(
+              chunk.map(async (m) => {
+                const reused = reuseDecryptedMessageIfValid(m, existingById, currentKeySig)
+                if (reused) return reused
+                return stampMessageKeySignature(
+                  await decryptStoredMessage(m, targetRoomId, activeConv, identity),
+                  currentKeySig
+                )
+              })
+            )
+            decryptedMsgs.push(...chunkDecrypted)
+            if (i + BATCH_SIZE < rawMsgs.length) {
+              await new Promise((r) => setTimeout(r, 0))
             }
           }
-          const latestMsg = merged[merged.length - 1]
-          if (latestMsg) {
-            const previewText = latestMsg.deleted ? 'This message was deleted' : latestMsg.message
-            return {
-              conversations: state.conversations.map((c) =>
-                sameId(c.id, targetRoomId)
+          if (!sameId(get().activeRoomId, targetRoomId)) return
+
+          let merged = []
+          if (!newestId) {
+            const knownIds = new Set(existing.map((m) => m.id))
+            const fresh = get().messages
+            const optimistic = fresh.filter((m) => typeof m.id === 'number' && m.id < 0)
+            const arrivedDuringFetch = fresh.filter(
+              (m) => typeof m.id === 'number' && m.id > 0 && !knownIds.has(m.id)
+            )
+            const byId = new Map()
+            for (const m of [...decryptedMsgs, ...arrivedDuringFetch]) byId.set(m.id, m)
+            const confirmed = [...byId.values()]
+            merged = [
+              ...confirmed,
+              ...unreconciledOptimistic(confirmed, optimistic)
+            ]
+            merged.sort(sortChatMessages)
+            set({ messages: merged, messagesHasMore: rawMsgs.length >= SMART_LIMIT, messagesLoading: false, messagesError: null })
+          } else {
+            // Re-decrypt only previously locked messages that have not failed under currentKeySig
+            const redecryptedExisting = await Promise.all(
+              get().messages.map(async (m) => {
+                if (isMessageLockedPlaceholder(m) && m._attemptedKeySig !== currentKeySig && (m.raw_message || isEncryptedMessage(m.message))) {
+                  return stampMessageKeySignature(
+                    await decryptStoredMessage(m, targetRoomId, activeConv, identity),
+                    currentKeySig
+                  )
+                }
+                return m
+              })
+            )
+            const serverIds = new Set(decryptedMsgs.map((m) => m.id))
+            const existingConfirmed = redecryptedExisting.filter(
+              (m) => m && typeof m.id === 'number' && m.id > 0
+            )
+            const remainingOptimistic = unreconciledOptimistic(
+              [...existingConfirmed, ...decryptedMsgs],
+              redecryptedExisting.filter(isOptimisticMessage)
+            )
+            const remainingOptimisticIds = new Set(remainingOptimistic.map((m) => m.id))
+            const cleanedExisting = redecryptedExisting.filter((m) => (
+              isOptimisticMessage(m) ? remainingOptimisticIds.has(m.id) : !serverIds.has(m.id)
+            ))
+            merged = [...cleanedExisting, ...decryptedMsgs]
+            merged.sort(sortChatMessages)
+            set({ messages: merged, messagesLoading: false, messagesError: null })
+          }
+
+          // Reconcile conversation preview snippet with verified confirmed messages
+          set((state) => {
+            if (merged.length === 0) {
+              return {
+                conversations: state.conversations.map((c) =>
+                  sameId(c.id, targetRoomId)
+                    ? { ...c, last_message: '', last_message_user_id: null, last_message_type: 'text', last_message_is_read: false }
+                    : c
+                ),
+                activeConversation: state.activeConversation && sameId(state.activeConversation.id, targetRoomId)
+                  ? { ...state.activeConversation, last_message: '', last_message_user_id: null, last_message_type: 'text', last_message_is_read: false }
+                  : state.activeConversation
+              }
+            }
+            const latestMsg = merged[merged.length - 1]
+            if (latestMsg) {
+              const previewText = latestMsg.deleted ? 'This message was deleted' : latestMsg.message
+              return {
+                conversations: state.conversations.map((c) =>
+                  sameId(c.id, targetRoomId)
+                    ? {
+                        ...c,
+                        last_message: previewText,
+                        last_message_at: latestMsg.created_at || c.last_message_at,
+                        last_message_type: latestMsg.deleted ? 'deleted' : (latestMsg.message_type || 'text'),
+                        last_message_user_id: latestMsg.user_id,
+                        last_message_is_read: !get().ghostSettings?.hide_read_receipts && Boolean(latestMsg.is_read)
+                      }
+                    : c
+                ),
+                activeConversation: state.activeConversation && sameId(state.activeConversation.id, targetRoomId)
                   ? {
-                      ...c,
+                      ...state.activeConversation,
                       last_message: previewText,
-                      last_message_at: latestMsg.created_at || c.last_message_at,
+                      last_message_at: latestMsg.created_at || state.activeConversation.last_message_at,
                       last_message_type: latestMsg.deleted ? 'deleted' : (latestMsg.message_type || 'text'),
                       last_message_user_id: latestMsg.user_id,
                       last_message_is_read: !get().ghostSettings?.hide_read_receipts && Boolean(latestMsg.is_read)
                     }
-                  : c
-              ),
-              activeConversation: state.activeConversation && sameId(state.activeConversation.id, targetRoomId)
-                ? {
-                    ...state.activeConversation,
-                    last_message: previewText,
-                    last_message_at: latestMsg.created_at || state.activeConversation.last_message_at,
-                    last_message_type: latestMsg.deleted ? 'deleted' : (latestMsg.message_type || 'text'),
-                    last_message_user_id: latestMsg.user_id,
-                    last_message_is_read: !get().ghostSettings?.hide_read_receipts && Boolean(latestMsg.is_read)
-                  }
-                : state.activeConversation
+                  : state.activeConversation
+              }
+            }
+            return {}
+          })
+
+          const uid = get().chatUser?.id
+          if (uid) {
+            setCachedMessages(uid, targetRoomId, merged)
+          }
+          // If incremental fetch brought in a new peer message (e.g. poll fallback), clear active typing dots
+          if (confirmedIds.length > 0 && get().peerTyping && sameId(get().activeRoomId, targetRoomId)) {
+            const prevConfirmedSet = new Set(confirmedIds)
+            const typingUser = get().peerTypingUser
+            const arrivedPeerMsg = decryptedMsgs.some((m) => (
+              m && typeof m.id === 'number' && m.id > 0 &&
+              !prevConfirmedSet.has(m.id) &&
+              !sameId(m.user_id, uid) &&
+              (!typingUser?.id || sameId(m.user_id, typingUser.id))
+            ))
+            if (arrivedPeerMsg) {
+              resetPeerTypingState(get, set)
             }
           }
-          return {}
-        })
-
-        const uid = get().chatUser?.id
-        if (uid) {
-          setCachedMessages(uid, targetRoomId, merged)
-        }
-        // If incremental fetch brought in a new peer message (e.g. poll fallback), clear active typing dots
-        if (confirmedIds.length > 0 && get().peerTyping && sameId(get().activeRoomId, targetRoomId)) {
-          const prevConfirmedSet = new Set(confirmedIds)
-          const typingUser = get().peerTypingUser
-          const arrivedPeerMsg = decryptedMsgs.some((m) => (
-            m && typeof m.id === 'number' && m.id > 0 &&
-            !prevConfirmedSet.has(m.id) &&
-            !sameId(m.user_id, uid) &&
-            (!typingUser?.id || sameId(m.user_id, typingUser.id))
-          ))
-          if (arrivedPeerMsg) {
-            resetPeerTypingState(get, set)
+          const savedDelivered = uid ? getStoredDeliveredId(uid, targetRoomId) : 0
+          if (savedDelivered > (get().peerLastDeliveredId || 0)) {
+            set({ peerLastDeliveredId: savedDelivered })
           }
-        }
-        const savedDelivered = uid ? getStoredDeliveredId(uid, targetRoomId) : 0
-        if (savedDelivered > (get().peerLastDeliveredId || 0)) {
-          set({ peerLastDeliveredId: savedDelivered })
-        }
-        // Send instant delivery and read receipts over Supabase WebSocket to turn peer tick into double tick.
-        // Skip while the tab/window is hidden: a desktop tab in the background is not
-        // actually being read, so the sender should not get blue ticks yet.
-        const isPageVisible = typeof document === 'undefined' || document.visibilityState === 'visible'
-        const peerMsgs = merged.filter((m) => m && !sameId(m.user_id, uid))
-        const peerId = getConversationPeerId(activeConv, uid)
-        if (peerMsgs.length > 0) {
-          const maxPeerMsgId = Math.max(...peerMsgs.map((m) => m.id))
-          const roomChannel = get().supabaseRoomChannel
-          if (maxPeerMsgId > 0) {
-            // Recipient client received the messages: send delivery_receipt
-            if (roomChannel) {
-              roomChannel.send({
-                type: 'broadcast',
-                event: 'delivery_receipt',
-                payload: { user_id: uid, last_delivered_id: maxPeerMsgId, room_id: targetRoomId }
-              }).catch(() => {})
-            }
-            if (peerId) {
-              sendSupabaseUserAlert(peerId, 'delivery_receipt', {
-                room_id: targetRoomId,
-                user_id: uid,
-                last_delivered_id: maxPeerMsgId
-              })
-            }
-
-            // If page is currently visible and Ghost Mode isn't hiding read receipts, also send read_receipt
-            if (isPageVisible && !get().ghostSettings?.hide_read_receipts) {
+          const isPageVisible = typeof document === 'undefined' || document.visibilityState === 'visible'
+          const peerMsgs = merged.filter((m) => m && !sameId(m.user_id, uid))
+          const peerId = getConversationPeerId(activeConv, uid)
+          if (peerMsgs.length > 0) {
+            const maxPeerMsgId = Math.max(...peerMsgs.map((m) => m.id))
+            const roomChannel = get().supabaseRoomChannel
+            if (maxPeerMsgId > 0) {
               if (roomChannel) {
                 roomChannel.send({
                   type: 'broadcast',
-                  event: 'read_receipt',
-                  payload: { user_id: uid, last_read_id: maxPeerMsgId, room_id: targetRoomId }
+                  event: 'delivery_receipt',
+                  payload: { user_id: uid, last_delivered_id: maxPeerMsgId, room_id: targetRoomId }
                 }).catch(() => {})
               }
               if (peerId) {
-                sendSupabaseUserAlert(peerId, 'read_receipt', {
+                sendSupabaseUserAlert(peerId, 'delivery_receipt', {
                   room_id: targetRoomId,
                   user_id: uid,
-                  last_read_id: maxPeerMsgId
+                  last_delivered_id: maxPeerMsgId
                 })
               }
+
+              if (isPageVisible && !get().ghostSettings?.hide_read_receipts) {
+                if (roomChannel) {
+                  roomChannel.send({
+                    type: 'broadcast',
+                    event: 'read_receipt',
+                    payload: { user_id: uid, last_read_id: maxPeerMsgId, room_id: targetRoomId }
+                  }).catch(() => {})
+                }
+                if (peerId) {
+                  sendSupabaseUserAlert(peerId, 'read_receipt', {
+                    room_id: targetRoomId,
+                    user_id: uid,
+                    last_read_id: maxPeerMsgId
+                  })
+                }
+              }
+            }
+            if (isPageVisible && token && maxPeerMsgId > 0) {
+              apiFetch(`/chat/rooms/${targetRoomId}/read`, {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${token}`
+                },
+                body: JSON.stringify({ max_id: maxPeerMsgId })
+              }).catch(() => {})
             }
           }
-          if (isPageVisible && token && maxPeerMsgId > 0) {
-            apiFetch(`/chat/rooms/${targetRoomId}/read`, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${token}`
-              },
-              body: JSON.stringify({ max_id: maxPeerMsgId })
-            }).catch(() => {})
-          }
+        } else {
+          if (!sameId(get().activeRoomId, targetRoomId)) return
+          const hasCached = get().messages.length > 0
+          set({
+            messagesLoading: false,
+            messagesError: hasCached ? null : (json?.error || json?.message || 'Could not load messages. Check your connection.')
+          })
         }
-      } else {
+      } catch (e) {
         if (!sameId(get().activeRoomId, targetRoomId)) return
         const hasCached = get().messages.length > 0
         set({
           messagesLoading: false,
-          messagesError: hasCached ? null : (json?.error || json?.message || 'Could not load messages. Check your connection.')
+          messagesError: hasCached ? null : 'Could not load messages. Check your connection.',
         })
+        console.warn('Fetch room messages error:', e)
       }
-    } catch (e) {
-      if (!sameId(get().activeRoomId, targetRoomId)) return
-      const hasCached = get().messages.length > 0
-      set({
-        messagesLoading: false,
-        messagesError: hasCached ? null : 'Could not load messages. Check your connection.',
-      })
-      console.warn('Fetch room messages error:', e)
+    })()
+
+    roomMessagesInFlightByRoom.set(roomKey, fetchTask)
+    try {
+      return await fetchTask
+    } finally {
+      if (roomMessagesInFlightByRoom.get(roomKey) === fetchTask) {
+        roomMessagesInFlightByRoom.delete(roomKey)
+      }
+      if (roomMessagesQueuedByRoom.get(roomKey)) {
+        roomMessagesQueuedByRoom.delete(roomKey)
+        if (sameId(get().activeRoomId, targetRoomId) && get().chatToken) {
+          get().fetchRoomMessages(targetRoomId).catch(() => {})
+        }
+      }
     }
   },
 
@@ -2769,13 +2932,23 @@ export const useChatStore = create((set, get) => ({
       const activeConv = get().activeConversation || get().conversations.find((c) => sameId(c.id, targetRoomId))
       const identity = get().identityKeypair || await ensureLocalIdentity(get, set)
       
+      const olderKeySig = buildRoomDecryptKeySignature({
+        roomId: targetRoomId,
+        myPublicKey: identity?.publicKeyB64 || get().identityPublicKey || '',
+        peerPublicKey: activeConv?.contact_public_key || activeConv?.other_user?.public_key || '',
+        roomSecret: activeConv?.e2e_secret || activeConv?.room_key || '',
+      })
+
       // Progressive micro-batched decryption
       const decrypted = []
       const BATCH_SIZE = 12
       for (let i = 0; i < rawMsgs.length; i += BATCH_SIZE) {
         const chunk = rawMsgs.slice(i, i + BATCH_SIZE)
         const chunkDecrypted = await Promise.all(
-          chunk.map((m) => decryptStoredMessage(m, targetRoomId, activeConv, identity))
+          chunk.map(async (m) => stampMessageKeySignature(
+            await decryptStoredMessage(m, targetRoomId, activeConv, identity),
+            olderKeySig
+          ))
         )
         decrypted.push(...chunkDecrypted)
         if (i + BATCH_SIZE < rawMsgs.length) {
@@ -2836,6 +3009,11 @@ export const useChatStore = create((set, get) => ({
           ? await ensureSupabaseRealtimeAuth(get, `chat_room_${roomId}`)
           : false
         if (controller.signal.aborted || !sameId(get().realtimeRoomId, roomId)) return
+        const channelPolicy = resolveRealtimeChannelConfig({
+          privateChannelsEnabled: SUPABASE_PRIVATE_CHANNELS,
+          privateReady,
+        })
+        if (!channelPolicy.shouldSubscribe) return
         try {
         const channelName = `chat_room_${roomId}`
         // Clean up any stale or lingering channel with same name
@@ -2849,7 +3027,7 @@ export const useChatStore = create((set, get) => ({
         }
 
         const channelConfig = { presence: { key: `user_${myId || 'anon'}` } }
-        if (privateReady) channelConfig.private = true
+        if (channelPolicy.isPrivate) channelConfig.private = true
         const channel = supabase.channel(channelName, { config: channelConfig })
         channel
           .on('broadcast', { event: 'new_message' }, async ({ payload }) => {
@@ -2931,7 +3109,7 @@ export const useChatStore = create((set, get) => ({
                 })
               }
             }
-            get().fetchConversations().catch(() => {})
+            scheduleConversationsRefresh(get, 150)
             get().fetchUnreadCount().catch(() => {})
           })
           .on('broadcast', { event: 'delivery_receipt' }, ({ payload }) => {
@@ -3251,17 +3429,37 @@ export const useChatStore = create((set, get) => ({
               activeConv = { ...activeConv, contact_public_key: incoming[0].contact_public_key }
               set({ activeConversation: activeConv })
             }
+            const longPollKeySig = buildRoomDecryptKeySignature({
+              roomId,
+              myPublicKey: identity?.publicKeyB64 || get().identityPublicKey || '',
+              peerPublicKey: activeConv?.contact_public_key || activeConv?.other_user?.public_key || '',
+              roomSecret: activeConv?.e2e_secret || activeConv?.room_key || '',
+            })
+            const liveById = new Map()
+            for (const em of get().messages || []) {
+              if (em?.id != null) liveById.set(em.id, em)
+            }
             const decrypted = await Promise.all(
-              incoming.map((m) => decryptStoredMessage(m, roomId, activeConv, identity))
+              incoming.map(async (m) => {
+                const reused = reuseDecryptedMessageIfValid(m, liveById, longPollKeySig)
+                if (reused) return reused
+                return stampMessageKeySignature(
+                  await decryptStoredMessage(m, roomId, activeConv, identity),
+                  longPollKeySig
+                )
+              })
             )
             // Second guard: decryption is the long await — re-verify before
             // touching the (possibly new room's) live state.
             if (controller.signal.aborted || !sameId(get().activeRoomId, roomId)) return
-            // Also attempt to re-decrypt any previously locked messages in existing state
+            // Also attempt to re-decrypt any previously locked messages that have not failed under this key sig
             const redecryptedExisting = await Promise.all(
               get().messages.map(async (m) => {
-                if (m._locked && (m.raw_message || isEncryptedMessage(m.message))) {
-                  return await decryptStoredMessage(m, roomId, activeConv, identity)
+                if (isMessageLockedPlaceholder(m) && m._attemptedKeySig !== longPollKeySig && (m.raw_message || isEncryptedMessage(m.message))) {
+                  return stampMessageKeySignature(
+                    await decryptStoredMessage(m, roomId, activeConv, identity),
+                    longPollKeySig
+                  )
                 }
                 return m
               })
@@ -3275,7 +3473,7 @@ export const useChatStore = create((set, get) => ({
             if (uid) {
               setCachedMessages(uid, roomId, merged)
             }
-            get().fetchConversations()
+            scheduleConversationsRefresh(get, 150)
           }
           // Brief pause before next cycle releases connection pool and worker slots;
           // relax cadence cleanly while Supabase WebSocket is actively delivering events.
@@ -3490,13 +3688,17 @@ export const useChatStore = create((set, get) => ({
     if (!token || !messageId || isOptimisticMessage({ id: messageId }) || !targetRoomId || !trimmed) return false
 
     try {
-      const activeConv = get().activeConversation || get().conversations.find((c) => sameId(c.id, targetRoomId))
-      let identity = get().identityKeypair || await ensureLocalIdentity(get, set)
-      const peerKey = activeConv?.contact_public_key
-      // Re-encrypt before upload: the server never receives edit plaintext.
-      const payload = (peerKey && identity?.privateKey)
-        ? await encryptRoomMessageV2(trimmed, targetRoomId, identity, peerKey)
-        : await encryptChatMessage(trimmed, activeConv?.e2e_secret || activeConv?.room_key || null, targetRoomId)
+      const activeConv = (
+        (sameId(get().activeRoomId, targetRoomId) ? get().activeConversation : null) ||
+        get().conversations.find((c) => sameId(c.id, targetRoomId)) ||
+        null
+      )
+      const identityNeedsPin = Boolean(get().identityNeedsPassphrase)
+      const identity = get().identityKeypair || (identityNeedsPin ? null : await ensureLocalIdentity(get, set))
+      // Re-encrypt strictly according to room policy (direct chats MUST use v2; no silent v1/plaintext fallback).
+      const payload = await encryptMessageForRoom(trimmed, targetRoomId, activeConv, identity, {
+        identityNeedsPassphrase: identityNeedsPin,
+      })
 
       const res = await apiFetch(`/chat/messages/${messageId}`, {
         method: 'PATCH',
@@ -3776,6 +3978,30 @@ export const useChatStore = create((set, get) => ({
       return { success: false, error: 'No active chat room' }
     }
 
+    const preCheckConv = (
+      (sameId(get().activeRoomId, targetRoomId) ? get().activeConversation : null) ||
+      get().conversations.find((c) => sameId(c.id, targetRoomId)) ||
+      null
+    )
+    const preCheckNeedsPin = Boolean(get().identityNeedsPassphrase)
+    const preCheckIdentity = get().identityKeypair || (preCheckNeedsPin ? null : await ensureLocalIdentity(get, set))
+    if (preCheckIdentity) get().initE2EE().catch(() => {})
+    const preCheckPolicy = resolveRoomEncryptionState(preCheckConv, preCheckIdentity, {
+      identityNeedsPassphrase: preCheckNeedsPin,
+    })
+    if (!preCheckPolicy.canSend) {
+      if (existingTempId) {
+        set((state) => ({
+          messages: state.messages.map((m) =>
+            sameId(m.id, existingTempId)
+              ? { ...m, _pending: false, _uploading: false, _failed: true, _failReason: preCheckPolicy.warning }
+              : m
+          )
+        }))
+      }
+      return { success: false, error: preCheckPolicy.warning, code: preCheckPolicy.reason }
+    }
+
     // One send per room+content at a time. A double-fired submit (Enter plus
     // form submit, or a double tap) used to create a second bubble with its own
     // idempotency key, and the backend could only store it as a second message.
@@ -3884,39 +4110,22 @@ export const useChatStore = create((set, get) => ({
       const activeConv = (
         (sameId(get().activeRoomId, targetRoomId) ? get().activeConversation : null) ||
         get().conversations.find((c) => sameId(c.id, targetRoomId)) ||
-        get().activeConversation
+        preCheckConv
       )
-      const e2eSecret = activeConv?.e2e_secret || activeConv?.room_key || null
-
-      // Do NOT block the send on a server backup fetch. Use the local identity
-      // if present; otherwise generate a fresh keypair locally (no network call).
-      // Publishing the public key to the server happens in the background below.
-      let identity = get().identityKeypair
-      if (!identity) {
-        const uid = get().chatUser?.id
-        identity = uid ? await getOrCreateIdentityKeypair(uid) : null
-        if (identity) {
-          set({
-            identityKeypair: identity,
-            identityPublicKey: identity.publicKeyB64,
-            identityUserId: String(uid),
-            identityNeedsPassphrase: false
-          })
-        }
-      }
+      const identityNeedsPin = Boolean(get().identityNeedsPassphrase)
+      const identity = get().identityKeypair || preCheckIdentity || (identityNeedsPin ? null : await ensureLocalIdentity(get, set))
       if (identity) get().initE2EE().catch(() => {})
-      const peerKey = activeConv?.contact_public_key
+      const peerKey = activeConv?.contact_public_key || activeConv?.other_user?.public_key || null
 
       // Mark sending while the network request is in flight so the UI reflects reality.
       set({ sending: true })
 
-      // True E2EE when the peer published a key: only the two devices can
-      // derive this room key. Legacy/support rooms keep v1 (or stay plaintext).
+      // Strict E2EE policy: direct rooms MUST use ECDH v2; v1 only allowed on explicit group/legacy rooms.
       let payloadMessage = text
       if (text && typeof text === 'string') {
-        payloadMessage = (peerKey && identity?.privateKey)
-          ? await encryptRoomMessageV2(text, targetRoomId, identity, peerKey)
-          : await encryptChatMessage(text, e2eSecret, targetRoomId)
+        payloadMessage = await encryptMessageForRoom(text, targetRoomId, activeConv, identity, {
+          identityNeedsPassphrase: identityNeedsPin,
+        })
       }
 
       const res = await apiFetch(`/chat/rooms/${targetRoomId}/messages`, {
@@ -4195,6 +4404,11 @@ export const useChatStore = create((set, get) => ({
           ? await ensureSupabaseRealtimeAuth(get, `chat_user_${myId}`)
           : false
         if (controller.signal.aborted || get().supabaseUserChannel) return
+        const channelPolicy = resolveRealtimeChannelConfig({
+          privateChannelsEnabled: SUPABASE_PRIVATE_CHANNELS,
+          privateReady,
+        })
+        if (!channelPolicy.shouldSubscribe) return
         try {
         const channelName = `chat_user_${myId}`
         const existing = (typeof supabase.getChannels === 'function' ? supabase.getChannels() : [])
@@ -4208,7 +4422,7 @@ export const useChatStore = create((set, get) => ({
 
         const userChannel = supabase.channel(
           channelName,
-          privateReady ? { config: { private: true } } : undefined
+          channelPolicy.isPrivate ? { config: { private: true } } : undefined
         )
         userChannel
           .on('broadcast', { event: 'incoming_call' }, () => {
@@ -4241,7 +4455,7 @@ export const useChatStore = create((set, get) => ({
             get().applyCallIceCandidates(payload.candidates)
           })
           .on('broadcast', { event: 'incoming_chat' }, (ev) => {
-            get().fetchConversations()
+            scheduleConversationsRefresh(get, 150)
             get().fetchUnreadCount()
             const senderId = ev.payload?.sender_id
             const msgId = Number(ev.payload?.message_id) || 0
@@ -4316,7 +4530,7 @@ export const useChatStore = create((set, get) => ({
             const action = msg?.payload?.action
             playSound('notification')
             get().fetchFriendsAndRequests()
-            get().fetchConversations()
+            scheduleConversationsRefresh(get, 150)
             get().fetchStatuses()
             if (action === 'contact_joined') {
               get().fetchNotifications()
@@ -4383,7 +4597,7 @@ export const useChatStore = create((set, get) => ({
 
           // New incoming message or friendship/notification status changed: sync inbox, notifications & active chat in real-time
           if (previousRevision && data.revision && data.revision !== previousRevision) {
-            get().fetchConversations()
+            scheduleConversationsRefresh(get, 150)
             get().fetchUnreadCount()
             get().fetchNotifications()
             get().fetchMoodState()
@@ -6300,27 +6514,14 @@ export const useChatStore = create((set, get) => ({
       const activeConv = (
         (sameId(get().activeRoomId, roomId) ? get().activeConversation : null) ||
         get().conversations.find((c) => sameId(c.id, roomId)) ||
-        get().activeConversation
+        null
       )
-      const e2eSecret = activeConv?.e2e_secret || activeConv?.room_key || null
-      let identity = get().identityKeypair
-      if (!identity) {
-        const uid = get().chatUser?.id
-        identity = uid ? await getOrCreateIdentityKeypair(uid) : null
-        if (identity) {
-          set({
-            identityKeypair: identity,
-            identityPublicKey: identity.publicKeyB64,
-            identityUserId: String(uid),
-            identityNeedsPassphrase: false,
-          })
-        }
-      }
+      const identityNeedsPin = Boolean(get().identityNeedsPassphrase)
+      const identity = get().identityKeypair || (identityNeedsPin ? null : await ensureLocalIdentity(get, set))
       if (identity) get().initE2EE().catch(() => {})
-      const peerKey = activeConv?.contact_public_key || activeConv?.other_user?.public_key || null
-      const encryptedPayload = (peerKey && identity?.privateKey && activeConv?.room_type !== 'group')
-        ? await encryptRoomMessageV2(plainText, roomId, identity, peerKey)
-        : await encryptChatMessage(plainText, e2eSecret, roomId)
+      const encryptedPayload = await encryptMessageForRoom(plainText, roomId, activeConv, identity, {
+        identityNeedsPassphrase: identityNeedsPin,
+      })
 
       const res = await apiFetch(`/chat/rooms/${roomId}/capsules`, {
         method: 'POST',
@@ -6369,17 +6570,13 @@ export const useChatStore = create((set, get) => ({
         const activeConv = (
           (sameId(get().activeRoomId, roomId) ? get().activeConversation : null) ||
           get().conversations.find((c) => sameId(c.id, roomId)) ||
-          get().activeConversation
+          null
         )
-        const e2eSecret = activeConv?.e2e_secret || activeConv?.room_key || null
-        let identity = get().identityKeypair
-        if (!identity && get().chatUser?.id) {
-          identity = await getOrCreateIdentityKeypair(get().chatUser.id)
-        }
-        const peerKey = activeConv?.contact_public_key || activeConv?.other_user?.public_key || null
-        body.encrypted_payload = (peerKey && identity?.privateKey && activeConv?.room_type !== 'group')
-          ? await encryptRoomMessageV2(plainText, roomId, identity, peerKey)
-          : await encryptChatMessage(plainText, e2eSecret, roomId)
+        const identityNeedsPin = Boolean(get().identityNeedsPassphrase)
+        const identity = get().identityKeypair || (identityNeedsPin ? null : await ensureLocalIdentity(get, set))
+        body.encrypted_payload = await encryptMessageForRoom(plainText, roomId, activeConv, identity, {
+          identityNeedsPassphrase: identityNeedsPin,
+        })
       }
 
       const res = await apiFetch(`/chat/capsules/${capsuleId}`, {
@@ -6890,9 +7087,9 @@ if (typeof window !== 'undefined') {
   window.addEventListener('jdlx:chat-token-refreshed', (event) => {
     const data = event.detail || {}
     if (!data.chat_token) return
+    setMemoryChatToken(data.chat_token)
     useChatStore.setState((state) => ({
       chatToken: data.chat_token,
-      chatRefreshToken: data.refresh_token || state.chatRefreshToken,
       chatUser: data.user || state.chatUser
     }))
   })

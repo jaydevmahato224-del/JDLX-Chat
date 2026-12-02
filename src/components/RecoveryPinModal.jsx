@@ -23,6 +23,7 @@ export default function RecoveryPinModal() {
     chatToken,
     chatUser,
     identityKeypair,
+    identityHasBackup,
     identityNeedsPassphrase,
     recoveryPromptNonce,
     resolvedChatTheme,
@@ -139,8 +140,14 @@ export default function RecoveryPinModal() {
     setMode(null)
   }
 
+  let storedPinSet = false
+  try {
+    storedPinSet = Boolean(uid && localStorage.getItem(`jdlx_chat_recovery_pin_set_${uid}`) === 'true')
+  } catch {
+    storedPinSet = false
+  }
   const requiresCurrentPin = Boolean(
-    displayMode === 'setup' && identityKeypair?.privateKey && identityKeypair.privateKey.extractable === false
+    displayMode === 'setup' && (identityHasBackup || storedPinSet)
   )
 
   const handleSetup = async (event) => {
@@ -189,6 +196,20 @@ export default function RecoveryPinModal() {
     const result = await unlockWithRecoveryPin(cleanPin)
     setBusy(false)
     if (!result?.success) {
+      if (result?.retryAfterSeconds > 0 || result?.lockedUntil > Date.now()) {
+        const until = result.lockedUntil > Date.now()
+          ? result.lockedUntil
+          : Date.now() + result.retryAfterSeconds * 1000
+        try {
+          localStorage.setItem(`jdlx_chat_recovery_lock_${uid}`, String(until))
+        } catch {
+          /* ignore */
+        }
+        setLockUntil(until)
+        setNowTick(Date.now())
+        setError(result.error || `Too many attempts — try again in ${Math.ceil((until - Date.now()) / 1000)}s.`)
+        return
+      }
       const attemptsKey = `jdlx_chat_recovery_attempts_${uid}`
       const lockKey = `jdlx_chat_recovery_lock_${uid}`
       let attempts = 1
@@ -294,8 +315,8 @@ export default function RecoveryPinModal() {
               className={fieldClass}
               type="password"
               autoComplete="new-password"
-              aria-label="Recovery PIN, at least 6 characters"
-              placeholder={requiresCurrentPin ? 'New Recovery PIN (min 6 characters)' : 'Recovery PIN (min 6 characters)'}
+              aria-label="Recovery PIN, at least 8 characters with letters and numbers"
+              placeholder={requiresCurrentPin ? 'New Recovery PIN (min 8 chars, letters + numbers)' : 'Recovery PIN (min 8 chars, letters + numbers)'}
               value={pin}
               onChange={(e) => setPin(e.target.value)}
               disabled={busy}

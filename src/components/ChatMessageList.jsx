@@ -1,0 +1,1066 @@
+import { memo, useCallback, useMemo } from 'react'
+import {
+  AlertCircle,
+  AlertTriangle,
+  Ban,
+  ChevronUp,
+  Download,
+  FileText,
+  Hourglass,
+  Lock,
+  MoreVertical,
+  RotateCw,
+  ShieldAlert,
+  Star,
+  Timer,
+  Trash2,
+  X,
+} from 'lucide-react'
+import { resolveMediaUrl } from '../config'
+import { sameId } from '../utils/ids'
+import {
+  formatMessageDateDivider,
+  formatMessageTime,
+  getChatAttachmentKind,
+  getMeaningfulMessageText,
+  getMessageMediaFallbackLabel,
+  sanitizeSafeUrl,
+} from '../utils/chatUiHelpers'
+import SwipeableMessageBubble from './SwipeableMessageBubble'
+import VoiceNotePlayer from './VoiceNotePlayer'
+
+function CellUploadOverlay({ pm, onRetryAnyMessage, onCancelUpload }) {
+  if (pm._uploading) {
+    return (
+      <div className="absolute inset-0 bg-black/55 backdrop-blur-[2px] flex flex-col items-center justify-center gap-1 z-10 select-none">
+        <div className="relative w-10 h-10 flex items-center justify-center">
+          <svg className="w-10 h-10 -rotate-90 transform" viewBox="0 0 48 48">
+            <circle cx="24" cy="24" r="20" className="stroke-white/20 fill-none" strokeWidth="3.5" />
+            <circle
+              cx="24"
+              cy="24"
+              r="20"
+              className="stroke-[#facc15] fill-none transition-all duration-150 ease-out"
+              strokeWidth="3.5"
+              strokeDasharray={2 * Math.PI * 20}
+              strokeDashoffset={2 * Math.PI * 20 * (1 - (pm._uploadProgress || 0) / 100)}
+              strokeLinecap="round"
+            />
+          </svg>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation()
+              onCancelUpload(pm.id)
+            }}
+            className="absolute inset-0 flex items-center justify-center text-white/90 hover:text-white transition cursor-pointer"
+            title="Cancel upload"
+          >
+            <X className="w-3.5 h-3.5 drop-shadow" />
+          </button>
+        </div>
+        <span className="text-[10px] font-black text-white tracking-wider drop-shadow-md">
+          {pm._uploadProgress || 0}%
+        </span>
+      </div>
+    )
+  }
+
+  if (pm._uploadFailed || pm._failed) {
+    return (
+      <div
+        title={pm._failReason || 'Failed to send'}
+        className="absolute inset-0 bg-black/70 backdrop-blur-[2px] flex flex-col items-center justify-center gap-1.5 p-2 text-center z-10 select-none"
+      >
+        <div className="w-8 h-8 rounded-full bg-rose-500/25 border border-rose-400/50 flex items-center justify-center text-rose-300 shadow">
+          <AlertCircle className="w-4 h-4" />
+        </div>
+        <p className="text-[10.5px] font-bold text-white drop-shadow">
+          {pm._uploadFailed ? 'Upload failed' : 'Send failed'}
+        </p>
+        <div className="flex items-center gap-1.5 mt-0.5">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation()
+              onRetryAnyMessage(pm)
+            }}
+            className="px-2.5 py-1 rounded-full bg-[#facc15] text-[#09090b] text-[10.5px] font-black flex items-center gap-1 shadow-md hover:bg-yellow-400 active:scale-95 transition cursor-pointer"
+          >
+            <RotateCw className="w-3 h-3" />
+            <span>Retry</span>
+          </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation()
+              onCancelUpload(pm.id)
+            }}
+            title="Remove failed attachment"
+            className="px-2 py-1 rounded-full bg-white/20 text-white text-[10.5px] font-semibold hover:bg-rose-500/80 active:scale-95 transition cursor-pointer"
+          >
+            <Trash2 className="w-3 h-3" />
+          </button>
+        </div>
+      </div>
+    )
+  }
+
+  return null
+}
+
+const ChatMessageRow = memo(function ChatMessageRow({
+  item,
+  showDateDivider,
+  isFirstInGroup,
+  isLastInGroup,
+  isUser,
+  bubbleCorners,
+  bubbleAnim,
+  quotedMessage,
+  singleImageIdx,
+  allChatImages,
+  isCurrentSearchMatch,
+  isAnySearchMatch,
+  activeSearchQuery,
+  hasFloatingHeart,
+  isMessageStarredFlag,
+  hasStarredInAlbum,
+  disappearingMode,
+  activeRoomId,
+  isGroupRoom,
+  contactDisplayName,
+  otherUserId,
+  isLight,
+  renderMessageStatusTicks,
+  renderHighlightedMessageText,
+  openLightbox,
+  handleDownloadMedia,
+  handleOpenActionMenu,
+  handleCancelUpload,
+  handleRetryAnyMessage,
+  handleRetryAlbum,
+  handleSwipeReply,
+  handleDoubleTapReaction,
+  handleLongPressMessage,
+  toggleReaction,
+  onRetryDecryptRoom,
+}) {
+  const isAlbum = item.type === 'album'
+  const m = item.message
+  const lastMsg = item.lastMessage || m
+  const album = item.messages || [m]
+
+  const isImage = Boolean(
+    m && m.media_url && !m.deleted && m.message_type !== 'deleted' && !m._locked &&
+    m.message !== '🔒 [Encrypted Message]' && getChatAttachmentKind(m) === 'image'
+  )
+  const hasText = Boolean(getMeaningfulMessageText(m))
+
+  const albumImages = useMemo(() => {
+    if (!isAlbum) return []
+    return album.map((pm, pIdx) => ({
+      url: resolveMediaUrl(pm.media_url),
+      id: pm.id,
+      caption: getMeaningfulMessageText(pm),
+      sender_name: pm.sender_name,
+      created_at: pm.created_at,
+      index: pIdx,
+    }))
+  }, [isAlbum, album])
+
+  const albumCaptions = useMemo(() => {
+    if (!isAlbum) return []
+    return album.map((pm) => getMeaningfulMessageText(pm).trim()).filter(Boolean)
+  }, [isAlbum, album])
+  const hasAlbumCaptions = albumCaptions.length > 0
+
+  const albumReactions = useMemo(() => {
+    if (!isAlbum) return []
+    const map = {}
+    album.forEach((pm) => {
+      ;(pm.reactions || []).forEach((r) => {
+        if (!map[r.emoji]) {
+          map[r.emoji] = { emoji: r.emoji, count: 0, mine: false, targetId: pm.id }
+        }
+        map[r.emoji].count += r.count || 1
+        if (r.mine) map[r.emoji].mine = true
+      })
+    })
+    return Object.values(map)
+  }, [isAlbum, album])
+
+  return (
+    <div
+      id={`chat-msg-${m.id}`}
+      style={{
+        contentVisibility: 'auto',
+        containIntrinsicSize: '64px',
+      }}
+      className={`chat-message-row w-full flex flex-col transition-all duration-300 rounded-2xl ${
+        isCurrentSearchMatch
+          ? 'ring-2 ring-amber-400 bg-amber-400/15 p-1 -m-1 shadow-[0_0_24px_rgba(250,204,21,0.35)]'
+          : isAnySearchMatch
+            ? 'ring-1 ring-amber-400/40 bg-amber-400/5'
+            : ''
+      }`}
+    >
+      {/* Date Divider */}
+      {showDateDivider && (
+        <div className="flex justify-center my-3 select-none pointer-events-none">
+          <span className={`rounded-full border px-3 py-1 text-[10.5px] font-medium tracking-wide backdrop-blur-md ${
+            isLight
+              ? 'border-[#e4e7ec] bg-white/90 text-slate-500 shadow-sm'
+              : 'border-white/[0.07] bg-[#16181d]/90 text-zinc-400 shadow-sm'
+          }`}>
+            {formatMessageDateDivider(m.created_at)}
+          </span>
+        </div>
+      )}
+
+      <div
+        style={bubbleAnim?.delayMs ? { animationDelay: `${bubbleAnim.delayMs}ms` } : undefined}
+        className={`flex flex-col ${isUser ? 'items-end' : 'items-start'} max-w-[85%] sm:max-w-[70%] ${
+          isUser ? 'ml-auto' : 'mr-auto'
+        } ${isFirstInGroup ? 'mt-2.5 sm:mt-3' : 'mt-1'} ${isLastInGroup ? 'mb-2' : 'mb-0.5'} ${
+          bubbleAnim?.className || ''
+        }`}
+      >
+        <SwipeableMessageBubble
+          isUser={isUser}
+          m={m}
+          onSwipeReply={handleSwipeReply}
+          onDoubleTap={handleDoubleTapReaction}
+          onLongPress={handleLongPressMessage}
+        >
+          <div
+            id={`msg-${m.id}`}
+            data-message-id={m.id}
+            data-message-bubble="true"
+            onDoubleClick={() => handleDoubleTapReaction(m)}
+            style={{ WebkitTouchCallout: 'none' }}
+            className={`group relative jdlx-stealth-msg ${
+              isAlbum
+                ? 'p-1 sm:p-1.5 w-[280px] sm:w-[320px] max-w-full'
+                : (isImage && !hasText)
+                  ? 'p-1 sm:p-1.5 w-[260px] sm:w-[300px] max-w-full'
+                  : 'px-3.5 py-2 sm:px-4 sm:py-2.5 text-[13px] sm:text-[14px]'
+            } break-words leading-relaxed shadow-sm select-none md:select-text ${bubbleCorners} ${
+              isUser
+                ? 'bg-[var(--bubble-out)] font-medium text-[#201804]'
+                : isLight
+                  ? 'border border-[#e4e7ec] bg-white text-slate-900'
+                  : 'border border-white/[0.06] bg-[#16181d] text-zinc-100'
+            }`}
+          >
+            {hasFloatingHeart && (
+              <span className="absolute top-1/2 left-1/2 pointer-events-none text-3xl z-30 animate-heart-float select-none">
+                ❤️
+              </span>
+            )}
+
+            {isLastInGroup && (
+              isUser ? (
+                <span className="absolute -right-2 bottom-0 w-2 h-3.5 pointer-events-none select-none z-10" aria-hidden="true">
+                  <svg viewBox="0 0 8 14" className="h-3.5 w-2 fill-[var(--bubble-out-edge)]">
+                    <path d="M0,0 C0,7 3,12 8,14 L0,14 Z" />
+                  </svg>
+                </span>
+              ) : (
+                <span className="absolute -left-2 bottom-0 w-2 h-3.5 pointer-events-none select-none z-10" aria-hidden="true">
+                  <svg viewBox="0 0 8 14" className={`h-3.5 w-2 ${isLight ? 'fill-white' : 'fill-[#16181d]'}`}>
+                    <path d="M8,0 C8,7 5,12 0,14 L8,14 Z" />
+                  </svg>
+                </span>
+              )
+            )}
+
+            {!isUser && isFirstInGroup && isGroupRoom && (
+              <p className={`text-[11px] font-bold mb-1 tracking-tight select-none ${isAlbum || (isImage && !hasText) ? 'px-1.5 pt-0.5' : ''} ${
+                isLight ? 'text-amber-700' : 'text-amber-400'
+              }`}>
+                {m.sender_name || 'Member'}
+              </p>
+            )}
+
+            {m.reply_to_id && (
+              <div className={`mb-1.5 px-2.5 py-1.5 rounded-lg border-l-2 text-[11px] ${
+                isUser
+                  ? 'bg-black/10 border-[#09090b]/50 text-[#09090b]'
+                  : isLight
+                    ? 'bg-slate-50 border-amber-400 text-slate-700'
+                    : 'bg-[#09090b]/80 border-[#facc15] text-zinc-300'
+              } ${isAlbum || (isImage && !hasText) ? 'mx-1 mt-1 mb-1.5' : ''}`}>
+                <p className="font-black truncate">
+                  {quotedMessage ? (quotedMessage.sender_name || 'Message') : 'Message'}
+                </p>
+                <p className="truncate opacity-80">
+                  {quotedMessage
+                    ? (quotedMessage.deleted || quotedMessage.message_type === 'deleted'
+                      ? 'This message was deleted'
+                      : (getMeaningfulMessageText(quotedMessage) || getMessageMediaFallbackLabel(quotedMessage)))
+                    : 'Original message'}
+                </p>
+              </div>
+            )}
+
+            {isAlbum ? (
+              <div className="flex flex-col">
+                <div className="relative rounded-xl overflow-hidden shadow-xs">
+                  {album.length === 2 && (
+                    <div className="grid grid-cols-2 gap-1 rounded-xl overflow-hidden bg-black/20">
+                      {album.slice(0, 2).map((pm, pIdx) => (
+                        <div key={pm.id} className="relative aspect-square overflow-hidden group/cell bg-zinc-900/60">
+                          <img
+                            src={pm._previewUrl || resolveMediaUrl(pm.media_url)}
+                            alt={`Photo ${pIdx + 1}`}
+                            loading="lazy"
+                            decoding="async"
+                            onClick={() => {
+                              if (pm._uploading || pm._uploadFailed || pm._failed || (typeof pm.id === 'number' && pm.id < 0)) return
+                              openLightbox(resolveMediaUrl(pm.media_url), albumImages, pIdx)
+                            }}
+                            className={`w-full h-full object-cover transition-transform duration-200 ${
+                              pm._uploading ? 'filter brightness-75' : 'cursor-pointer hover:scale-[1.03]'
+                            }`}
+                          />
+                          <CellUploadOverlay pm={pm} onRetryAnyMessage={handleRetryAnyMessage} onCancelUpload={handleCancelUpload} />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {album.length === 3 && (
+                    <div className="grid grid-cols-2 gap-1 rounded-xl overflow-hidden bg-black/20">
+                      <div className="col-span-2 relative aspect-[16/10] overflow-hidden group/cell bg-zinc-900/60">
+                        <img
+                          src={album[0]._previewUrl || resolveMediaUrl(album[0].media_url)}
+                          alt="Photo 1"
+                          loading="lazy"
+                          decoding="async"
+                          onClick={() => {
+                            if (album[0]._uploading || album[0]._uploadFailed || album[0]._failed || (typeof album[0].id === 'number' && album[0].id < 0)) return
+                            openLightbox(resolveMediaUrl(album[0].media_url), albumImages, 0)
+                          }}
+                          className={`w-full h-full object-cover transition-transform duration-200 ${
+                            album[0]._uploading ? 'filter brightness-75' : 'cursor-pointer hover:scale-[1.03]'
+                          }`}
+                        />
+                        <CellUploadOverlay pm={album[0]} onRetryAnyMessage={handleRetryAnyMessage} onCancelUpload={handleCancelUpload} />
+                      </div>
+                      {album.slice(1, 3).map((pm, idx) => {
+                        const pIdx = idx + 1
+                        return (
+                          <div key={pm.id} className="col-span-1 relative aspect-square overflow-hidden group/cell bg-zinc-900/60">
+                            <img
+                              src={pm._previewUrl || resolveMediaUrl(pm.media_url)}
+                              alt={`Photo ${pIdx + 1}`}
+                              loading="lazy"
+                              decoding="async"
+                              onClick={() => {
+                                if (pm._uploading || pm._uploadFailed || pm._failed || (typeof pm.id === 'number' && pm.id < 0)) return
+                                openLightbox(resolveMediaUrl(pm.media_url), albumImages, pIdx)
+                              }}
+                              className={`w-full h-full object-cover transition-transform duration-200 ${
+                                pm._uploading ? 'filter brightness-75' : 'cursor-pointer hover:scale-[1.03]'
+                              }`}
+                            />
+                            <CellUploadOverlay pm={pm} onRetryAnyMessage={handleRetryAnyMessage} onCancelUpload={handleCancelUpload} />
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+
+                  {album.length === 4 && (
+                    <div className="grid grid-cols-2 gap-1 rounded-xl overflow-hidden bg-black/20">
+                      {album.slice(0, 4).map((pm, pIdx) => (
+                        <div key={pm.id} className="col-span-1 relative aspect-square overflow-hidden group/cell bg-zinc-900/60">
+                          <img
+                            src={pm._previewUrl || resolveMediaUrl(pm.media_url)}
+                            alt={`Photo ${pIdx + 1}`}
+                            loading="lazy"
+                            decoding="async"
+                            onClick={() => {
+                              if (pm._uploading || pm._uploadFailed || pm._failed || (typeof pm.id === 'number' && pm.id < 0)) return
+                              openLightbox(resolveMediaUrl(pm.media_url), albumImages, pIdx)
+                            }}
+                            className={`w-full h-full object-cover transition-transform duration-200 ${
+                              pm._uploading ? 'filter brightness-75' : 'cursor-pointer hover:scale-[1.03]'
+                            }`}
+                          />
+                          <CellUploadOverlay pm={pm} onRetryAnyMessage={handleRetryAnyMessage} onCancelUpload={handleCancelUpload} />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {album.length >= 5 && (
+                    <div className="grid grid-cols-2 gap-1 rounded-xl overflow-hidden bg-black/20">
+                      {album.slice(0, 3).map((pm, pIdx) => (
+                        <div key={pm.id} className="col-span-1 relative aspect-square overflow-hidden group/cell bg-zinc-900/60">
+                          <img
+                            src={pm._previewUrl || resolveMediaUrl(pm.media_url)}
+                            alt={`Photo ${pIdx + 1}`}
+                            loading="lazy"
+                            decoding="async"
+                            onClick={() => {
+                              if (pm._uploading || pm._uploadFailed || pm._failed || (typeof pm.id === 'number' && pm.id < 0)) return
+                              openLightbox(resolveMediaUrl(pm.media_url), albumImages, pIdx)
+                            }}
+                            className={`w-full h-full object-cover transition-transform duration-200 ${
+                              pm._uploading ? 'filter brightness-75' : 'cursor-pointer hover:scale-[1.03]'
+                            }`}
+                          />
+                          <CellUploadOverlay pm={pm} onRetryAnyMessage={handleRetryAnyMessage} onCancelUpload={handleCancelUpload} />
+                        </div>
+                      ))}
+                      <div
+                        className="col-span-1 relative aspect-square overflow-hidden group/cell bg-zinc-900/60 cursor-pointer"
+                        onClick={() => {
+                          const pm = album[3]
+                          if (pm._uploading || pm._uploadFailed || pm._failed || (typeof pm.id === 'number' && pm.id < 0)) return
+                          openLightbox(resolveMediaUrl(pm.media_url), albumImages, 3)
+                        }}
+                      >
+                        <img
+                          src={album[3]._previewUrl || resolveMediaUrl(album[3].media_url)}
+                          alt="Photo 4"
+                          loading="lazy"
+                          decoding="async"
+                          className="w-full h-full object-cover filter brightness-[0.55] transition-transform duration-200 hover:scale-[1.03]"
+                        />
+                        <div className="absolute inset-0 bg-black/45 backdrop-blur-[2px] flex flex-col items-center justify-center text-white pointer-events-none">
+                          <span className="text-2xl sm:text-3xl font-black drop-shadow-lg tracking-tight">
+                            +{album.length - 3}
+                          </span>
+                          <span className="text-[10px] font-bold uppercase tracking-wider opacity-90 drop-shadow">
+                            photos
+                          </span>
+                        </div>
+                        <CellUploadOverlay pm={album[3]} onRetryAnyMessage={handleRetryAnyMessage} onCancelUpload={handleCancelUpload} />
+                      </div>
+                    </div>
+                  )}
+
+                  {!hasAlbumCaptions && (
+                    <div className={`absolute bottom-2 right-2 px-2 py-0.5 rounded-full bg-black/60 backdrop-blur-md text-white text-[10px] flex items-center gap-1 shadow-md z-10 select-none ${
+                      album.some((pm) => pm._failed || pm._uploadFailed) ? 'pointer-events-auto' : 'pointer-events-none'
+                    }`}>
+                      <span className="tracking-tight">{formatMessageTime(lastMsg.created_at)}</span>
+                      {hasStarredInAlbum && (
+                        <span title="Starred message" className="inline-flex items-center text-amber-400 fill-amber-400">
+                          <Star className="w-2.5 h-2.5 fill-current" />
+                        </span>
+                      )}
+                      {isUser && renderMessageStatusTicks(lastMsg, {
+                        isFloatingDark: true,
+                        isAlbum: true,
+                        albumMessages: album,
+                        onRetry: () => handleRetryAlbum(album),
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {hasAlbumCaptions && (
+                  <div className="px-2 pt-2 pb-0.5 space-y-1">
+                    {albumCaptions.map((cap, cIdx) => (
+                      <p key={cIdx} className="text-[13px] sm:text-[14px] leading-relaxed select-none md:select-text break-words">
+                        {renderHighlightedMessageText(
+                          cap,
+                          activeSearchQuery,
+                          isCurrentSearchMatch,
+                          {
+                            roomId: activeRoomId,
+                            senderId: !isUser ? (m.user_id || otherUserId || null) : null,
+                            senderName: !isUser ? contactDisplayName : '',
+                          }
+                        )}
+                      </p>
+                    ))}
+                  </div>
+                )}
+
+                {albumReactions.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 px-1.5 pt-1.5 pb-0.5 w-full">
+                    {albumReactions.map((r) => (
+                      <button
+                        key={r.emoji}
+                        type="button"
+                        aria-pressed={Boolean(r.mine)}
+                        aria-label={`${r.mine ? 'Remove' : 'Add'} ${r.emoji} reaction`}
+                        onClick={() => toggleReaction(r.targetId || m.id, r.emoji)}
+                        className={`min-h-[26px] px-2 py-0.5 rounded-full text-[11.5px] inline-flex items-center gap-1 border active:scale-95 transition ${
+                          r.mine
+                            ? 'bg-amber-500/20 border-amber-500/50'
+                            : isUser
+                              ? 'bg-black/10 border-black/20'
+                              : isLight
+                                ? 'bg-slate-100 border-slate-200'
+                                : 'bg-[#27272a] border-[#3f3f46]'
+                        }`}
+                      >
+                        <span>{r.emoji}</span>
+                        <span className="font-semibold">{r.count}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {hasAlbumCaptions && (
+                  <div
+                    className={`flex items-center justify-end gap-1 text-[10px] select-none ml-auto shrink-0 self-end px-2 pb-1 ${
+                      isUser
+                        ? 'text-[#09090b]/80 font-semibold'
+                        : isLight
+                          ? 'text-slate-500 font-medium'
+                          : 'text-zinc-400 font-medium'
+                    }`}
+                  >
+                    <span className="tracking-tight">{formatMessageTime(lastMsg.created_at)}</span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        const rect = e.currentTarget.closest('[data-message-bubble]')?.getBoundingClientRect() || e.currentTarget.getBoundingClientRect()
+                        handleOpenActionMenu(lastMsg, rect)
+                      }}
+                      title="Message actions"
+                      className="hidden md:inline-flex opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity p-0.5 -mr-0.5 cursor-pointer"
+                    >
+                      <MoreVertical className="w-3 h-3" />
+                    </button>
+                    {isUser && renderMessageStatusTicks(lastMsg, {
+                      isFloatingDark: false,
+                      isAlbum: true,
+                      albumMessages: album,
+                      onRetry: () => handleRetryAlbum(album),
+                    })}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <>
+                {m.media_url && getChatAttachmentKind(m) === 'audio' && (
+                  <VoiceNotePlayer
+                    audioUrl={m._previewUrl || resolveMediaUrl(m.media_url)}
+                    isUser={isUser}
+                    isLight={isLight}
+                    seedId={m.id}
+                  />
+                )}
+
+                {m.media_url && getChatAttachmentKind(m) === 'video' && (
+                  <video
+                    controls
+                    playsInline
+                    src={m._previewUrl || resolveMediaUrl(m.media_url)}
+                    className="max-h-60 rounded-xl mb-1.5"
+                  />
+                )}
+
+                {m.media_url && getChatAttachmentKind(m) === 'document' && (() => {
+                  const isUnsentMedia = Boolean(m._uploading || m._uploadFailed || m._failed || (typeof m.id === 'number' && m.id < 0))
+                  const docUrl = isUnsentMedia ? '#' : sanitizeSafeUrl(resolveMediaUrl(m.media_url))
+                  const docPath = String(m.media_url).split('#')[0].split('?')[0]
+                  const rawFileName = docPath.slice(docPath.lastIndexOf('/') + 1) || 'Document.pdf'
+                  const docName = m._rawFile?.name || rawFileName.replace(/^chat_[a-f0-9]+_/i, '')
+                  return (
+                    <a
+                      href={docUrl}
+                      download={docName}
+                      onClick={(e) => {
+                        e.preventDefault()
+                        if (isUnsentMedia) return
+                        triggerHaptic('light')
+                        handleDownloadMedia(docUrl, docName, 'JDLX_Document')
+                      }}
+                      className={`mb-2 p-2.5 rounded-xl border flex items-center gap-3 transition-all ${
+                        isUser
+                          ? 'bg-black/15 border-black/20 text-[#09090b] hover:bg-black/20'
+                          : isLight
+                            ? 'bg-slate-100 border-slate-200 text-slate-800 hover:bg-slate-200/80'
+                            : 'bg-white/10 border-white/15 text-white hover:bg-white/15'
+                      }`}
+                    >
+                      <div className="w-10 h-10 rounded-xl flex items-center justify-center bg-blue-500/20 text-blue-500 shrink-0 shadow-xs">
+                        <FileText className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <p className="text-xs font-bold truncate">{docName}</p>
+                        <span className="text-[10px] opacity-75 font-semibold">
+                          {m._uploading
+                            ? `Uploading PDF… ${m._uploadProgress || 0}%`
+                            : (m._uploadFailed || m._failed)
+                              ? 'PDF send failed'
+                              : 'PDF Document • Tap to download'}
+                        </span>
+                      </div>
+                      <Download className="w-4 h-4 shrink-0 opacity-70" />
+                    </a>
+                  )
+                })()}
+
+                {!isImage && m.media_url && (m._uploading || m._uploadFailed || m._failed) && (
+                  <div className="mb-1.5 flex items-center justify-between gap-2 rounded-lg bg-black/15 px-2.5 py-1.5 text-[11px] font-bold">
+                    {m._uploading ? (
+                      <>
+                        <span className="opacity-85">Uploading… {m._uploadProgress || 0}%</span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            handleCancelUpload(m.id)
+                          }}
+                          className="px-2 py-0.5 rounded-full bg-black/20 hover:bg-rose-500 hover:text-white transition cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <span className="text-rose-700 dark:text-rose-300 truncate">
+                          {m._uploadFailed ? 'Upload failed' : 'Send failed'}
+                        </span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              handleRetryAnyMessage(m)
+                            }}
+                            className="px-2 py-0.5 rounded-full bg-[#09090b] text-[#facc15] text-[10px] font-black inline-flex items-center gap-1 hover:opacity-90 active:scale-95 transition cursor-pointer"
+                          >
+                            <RotateCw className="w-2.5 h-2.5" />
+                            <span>Retry</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              handleCancelUpload(m.id)
+                            }}
+                            title="Remove"
+                            className="p-1 rounded-full bg-black/15 hover:bg-rose-500 hover:text-white transition cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {isImage && (
+                  <div className="relative mb-1 overflow-hidden rounded-xl cursor-pointer group/single select-none">
+                    <img
+                      src={m._previewUrl || resolveMediaUrl(m.media_url)}
+                      alt="Attachment"
+                      loading="lazy"
+                      decoding="async"
+                      onClick={() => {
+                        if (m._uploading || m._uploadFailed || m._failed || (typeof m.id === 'number' && m.id < 0)) return
+                        openLightbox(resolveMediaUrl(m.media_url), allChatImages, singleImageIdx >= 0 ? singleImageIdx : 0)
+                      }}
+                      className={`max-h-72 w-full rounded-xl object-cover transition-all duration-200 ${
+                        m._uploading ? 'filter brightness-75' : 'hover:scale-[1.01]'
+                      }`}
+                    />
+                    <CellUploadOverlay pm={m} onRetryAnyMessage={handleRetryAnyMessage} onCancelUpload={handleCancelUpload} />
+
+                    {!hasText && (
+                      <div className={`absolute bottom-2 right-2 px-2 py-0.5 rounded-full bg-black/60 backdrop-blur-md text-white text-[10px] flex items-center gap-1 shadow-md z-10 select-none ${
+                        (m._failed || m._uploadFailed) ? 'pointer-events-auto' : 'pointer-events-none'
+                      }`}>
+                        <span className="tracking-tight">{formatMessageTime(m.created_at)}</span>
+                        {isMessageStarredFlag && (
+                          <span title="Starred message" className="inline-flex items-center text-amber-400 fill-amber-400">
+                            <Star className="w-2.5 h-2.5 fill-current" />
+                          </span>
+                        )}
+                        {isUser && renderMessageStatusTicks(m, { isFloatingDark: true, onRetry: handleRetryAnyMessage })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {(!isImage || hasText) && (
+                  <div className="flex flex-wrap items-end justify-between gap-x-2.5 gap-y-0.5 min-w-[80px]">
+                    {m.message_type === 'capsule' && !m.deleted && m.message_type !== 'deleted' && (
+                      <div className="w-full mb-1">
+                        <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-black ${
+                          isUser
+                            ? 'bg-black/15 text-[#09090b]'
+                            : 'bg-[#facc15]/15 text-[#facc15] border border-[#facc15]/30'
+                        }`}>
+                          <Hourglass className="w-3 h-3 shrink-0" />
+                          <span>Secret Capsule Unlocked</span>
+                        </span>
+                      </div>
+                    )}
+                    {m.deleted || m.message_type === 'deleted' ? (
+                      <p className="italic text-[13.5px] opacity-75 inline-flex items-center gap-1.5">
+                        <Ban className="w-3.5 h-3.5 shrink-0" />
+                        <span>This message was deleted</span>
+                      </p>
+                    ) : m._downgraded ? (
+                      <div className={`text-[13px] leading-relaxed break-words flex flex-wrap items-center gap-1.5 py-0.5 ${
+                        isUser ? 'text-rose-900 font-semibold' : 'text-rose-500 font-semibold'
+                      }`}>
+                        <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                        <span className="select-none md:select-text">Downgraded (v1) message blocked</span>
+                      </div>
+                    ) : (m._locked || m.message === '🔒 [Encrypted Message]') ? (
+                      <div className="text-[14px] leading-relaxed break-words flex flex-wrap items-center gap-1.5 py-0.5">
+                        {m._e2eeTampered ? (
+                          <ShieldAlert className={`w-3.5 h-3.5 shrink-0 ${isUser ? 'text-rose-900' : 'text-rose-500'}`} />
+                        ) : (
+                          <Lock className={`w-3.5 h-3.5 shrink-0 ${isUser ? 'text-[#09090b]/80' : 'text-amber-500'}`} />
+                        )}
+                        <span className="opacity-85 select-none md:select-text">
+                          {m._e2eeTampered ? 'Unverified encrypted message' : 'Encrypted message'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            onRetryDecryptRoom?.()
+                          }}
+                          className={`text-[11px] font-bold underline cursor-pointer px-1 py-0.5 ${
+                            isUser ? 'text-[#09090b] hover:opacity-80' : 'text-amber-500 hover:text-amber-400'
+                          }`}
+                          title="Click to retry decrypting message"
+                        >
+                          Tap to decrypt
+                        </button>
+                      </div>
+                    ) : hasText ? (
+                      <div className="text-[14.5px] sm:text-[14px] leading-[1.45] break-words select-none md:select-text">
+                        {renderHighlightedMessageText(
+                          m.message,
+                          activeSearchQuery,
+                          isCurrentSearchMatch,
+                          {
+                            roomId: activeRoomId,
+                            senderId: !isUser ? (m.user_id || otherUserId || null) : null,
+                            senderName: !isUser ? contactDisplayName : '',
+                          }
+                        )}
+                      </div>
+                    ) : null}
+
+                    {Array.isArray(m.reactions) && m.reactions.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5 mt-1 mb-0.5 w-full">
+                        {m.reactions.map((r) => (
+                          <button
+                            key={r.emoji}
+                            type="button"
+                            aria-pressed={Boolean(r.mine)}
+                            aria-label={`${r.mine ? 'Remove' : 'Add'} ${r.emoji} reaction`}
+                            onClick={() => toggleReaction(m.id, r.emoji)}
+                            className={`min-h-[26px] px-2 py-0.5 rounded-full text-[11.5px] inline-flex items-center gap-1 border active:scale-95 transition animate-reaction-pop ${
+                              r.mine
+                                ? 'bg-amber-500/20 border-amber-500/50'
+                                : isUser
+                                  ? 'bg-black/10 border-black/20'
+                                  : isLight
+                                    ? 'bg-slate-100 border-slate-200'
+                                    : 'bg-[#27272a] border-[#3f3f46]'
+                            }`}
+                          >
+                            <span>{r.emoji}</span>
+                            <span className="font-semibold">{r.count}</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    <div
+                      className={`flex items-center justify-end gap-1 text-[10px] select-none ml-auto shrink-0 self-end pb-0.5 ${
+                        isUser
+                          ? 'text-[#09090b]/80 font-semibold'
+                          : isLight
+                            ? 'text-slate-500 font-medium'
+                            : 'text-zinc-400 font-medium'
+                      }`}
+                    >
+                      {isUser && m._failed && m._failReason && (
+                        <span
+                          className="text-[9px] font-bold text-rose-700/90 truncate max-w-[190px]"
+                          title={m._failReason}
+                        >
+                          {m._failReason}
+                        </span>
+                      )}
+                      {m._downgraded || m._e2eeTampered ? (
+                        <span title="Could not verify message authenticity" className="inline-flex items-center text-rose-500">
+                          <ShieldAlert className="w-2.5 h-2.5" />
+                        </span>
+                      ) : m._unencryptedWarning ? (
+                        <span title="Warning: This message was not end-to-end encrypted" className="inline-flex items-center gap-0.5 text-amber-600 dark:text-amber-400 font-bold">
+                          <AlertTriangle className="w-2.5 h-2.5" />
+                          <span>Not E2EE</span>
+                        </span>
+                      ) : (
+                        <span
+                          title={m._e2eeVersion === 'v1' ? 'Room-secret encrypted (legacy/group)' : 'End-to-end encrypted (ECDH v2)'}
+                          className="inline-flex items-center opacity-60"
+                        >
+                          <Lock className="w-2.5 h-2.5" />
+                        </span>
+                      )}
+                      <span className="tracking-tight">{formatMessageTime(m.created_at)}</span>
+                      {isMessageStarredFlag && (
+                        <span title="Starred message" className="inline-flex items-center text-amber-500 fill-amber-500">
+                          <Star className="w-2.5 h-2.5 fill-current" />
+                        </span>
+                      )}
+                      {disappearingMode !== 'off' && (
+                        <span title={`Expires in ${disappearingMode}`} className="inline-flex items-center ml-0.5">
+                          <Timer className="w-2.5 h-2.5 text-amber-400" />
+                        </span>
+                      )}
+                      {m.edited_at && <span className="opacity-60 text-[9px]">(edited)</span>}
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          const rect = e.currentTarget.closest('[data-message-bubble]')?.getBoundingClientRect() || e.currentTarget.getBoundingClientRect()
+                          handleOpenActionMenu(m, rect)
+                        }}
+                        title="Message actions"
+                        className="hidden md:inline-flex opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity p-0.5 -mr-0.5 cursor-pointer"
+                      >
+                        <MoreVertical className="w-3 h-3" />
+                      </button>
+                      {isUser && renderMessageStatusTicks(m, { isFloatingDark: false, onRetry: handleRetryAnyMessage })}
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </SwipeableMessageBubble>
+      </div>
+    </div>
+  )
+})
+
+const ChatMessageList = memo(function ChatMessageList({
+  groupedMessages,
+  windowRange,
+  onExpandWindowUp,
+  onExpandWindowDown,
+  messages,
+  allChatImages,
+  chatUserId,
+  chatUserUsername,
+  activeRoomId,
+  isGroupRoom,
+  contactDisplayName,
+  otherUserId,
+  isLight,
+  bubbleAnimById,
+  isSearchingChat,
+  chatSearchQuery,
+  chatSearchMatches,
+  chatSearchMatchIndex,
+  floatingHeartId,
+  starredMessageIds,
+  disappearingMode,
+  renderMessageStatusTicks,
+  renderHighlightedMessageText,
+  openLightbox,
+  handleDownloadMedia,
+  handleOpenActionMenu,
+  handleCancelUpload,
+  handleRetryAnyMessage,
+  handleRetryAlbum,
+  handleSwipeReply,
+  handleDoubleTapReaction,
+  handleLongPressMessage,
+  toggleReaction,
+  onRetryDecryptRoom,
+}) {
+  const totalGroups = groupedMessages?.length || 0
+  const start = Math.max(0, Math.min(windowRange?.start ?? 0, totalGroups))
+  const end = Math.max(start, Math.min(windowRange?.end ?? totalGroups, totalGroups))
+  const visibleItems = useMemo(
+    () => (groupedMessages || []).slice(start, end),
+    [groupedMessages, start, end]
+  )
+
+  const messagesByIdMap = useMemo(() => {
+    const map = new Map()
+    for (const x of messages || []) {
+      if (x && x.id != null) map.set(String(x.id), x)
+    }
+    return map
+  }, [messages])
+
+  const imageIndexByIdMap = useMemo(() => {
+    const map = new Map()
+    ;(allChatImages || []).forEach((img, idx) => {
+      if (img && img.id != null) map.set(String(img.id), idx)
+    })
+    return map
+  }, [allChatImages])
+
+  const searchMatchSet = useMemo(
+    () => new Set((chatSearchMatches || []).map((id) => String(id))),
+    [chatSearchMatches]
+  )
+  const starredSet = useMemo(
+    () => new Set((starredMessageIds || []).map((id) => String(id))),
+    [starredMessageIds]
+  )
+
+  const activeMatchId = isSearchingChat && chatSearchQuery?.trim()
+    ? chatSearchMatches?.[chatSearchMatchIndex]
+    : null
+  const normalizedQuery = isSearchingChat && chatSearchQuery?.trim() ? chatSearchQuery : ''
+
+  // Stable helper so date parsing is not duplicated across sibling checks
+  const parseDateStr = useCallback((isoString) => {
+    if (!isoString) return ''
+    let str = String(isoString).trim()
+    if (!str) return ''
+    if (!str.endsWith('Z') && !str.includes('+') && !str.includes('-', 10)) {
+      if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}/.test(str)) {
+        str = str.replace(' ', 'T') + 'Z'
+      }
+    }
+    const d = new Date(str)
+    return isNaN(d.getTime()) ? '' : d.toDateString()
+  }, [])
+
+  return (
+    <>
+      {start > 0 && (
+        <div className="text-center py-1.5">
+          <button
+            type="button"
+            onClick={onExpandWindowUp}
+            className={`px-3 py-1 rounded-xl border text-[11px] font-bold transition-all active:scale-95 cursor-pointer inline-flex items-center gap-1.5 ${
+              isLight
+                ? 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50 shadow-xs'
+                : 'bg-[#18181b] border-white/[0.07] text-zinc-300 hover:bg-[#202026]'
+            }`}
+          >
+            <ChevronUp className="w-3.5 h-3.5 opacity-70" />
+            <span>Show earlier rendered messages ({start} above)</span>
+          </button>
+        </div>
+      )}
+
+      {visibleItems.map((item, localIdx) => {
+        const idx = start + localIdx
+        const m = item.message
+        const album = item.messages || [m]
+        const isUser = sameId(m.user_id, chatUserId) || (m.sender_type === 'user' && m.username === chatUserUsername)
+        const curDateStr = parseDateStr(m.created_at)
+
+        const prevItem = idx > 0 ? groupedMessages[idx - 1] : null
+        const prevMsg = prevItem ? prevItem.message : null
+        const prevDateStr = prevMsg ? parseDateStr(prevMsg.created_at) : ''
+        const showDateDivider = idx === 0 || (Boolean(curDateStr) && curDateStr !== prevDateStr)
+
+        const isFirstInGroup = !(
+          prevMsg &&
+          (sameId(prevMsg.user_id, m.user_id) || (prevMsg.sender_type === 'user' && prevMsg.username === m.username)) &&
+          curDateStr === prevDateStr
+        )
+
+        const nextItem = idx < totalGroups - 1 ? groupedMessages[idx + 1] : null
+        const nextMsg = nextItem ? nextItem.message : null
+        const nextDateStr = nextMsg ? parseDateStr(nextMsg.created_at) : ''
+        const isLastInGroup = !(
+          nextMsg &&
+          (sameId(nextMsg.user_id, m.user_id) || (nextMsg.sender_type === 'user' && nextMsg.username === m.username)) &&
+          curDateStr === nextDateStr
+        )
+
+        const bubbleCorners = isUser
+          ? (isFirstInGroup && isLastInGroup
+              ? 'rounded-2xl rounded-br-none'
+              : isFirstInGroup
+                ? 'rounded-2xl rounded-br-md'
+                : isLastInGroup
+                  ? 'rounded-2xl rounded-tr-md rounded-br-none'
+                  : 'rounded-2xl rounded-r-md')
+          : (isFirstInGroup && isLastInGroup
+              ? 'rounded-2xl rounded-bl-none'
+              : isFirstInGroup
+                ? 'rounded-2xl rounded-bl-md'
+                : isLastInGroup
+                  ? 'rounded-2xl rounded-tl-md rounded-bl-none'
+                  : 'rounded-2xl rounded-l-md')
+
+        const quotedMessage = m.reply_to_id ? (messagesByIdMap.get(String(m.reply_to_id)) || null) : null
+        const singleImageIdx = m.id != null ? (imageIndexByIdMap.get(String(m.id)) ?? -1) : -1
+        const isCurrentSearchMatch = Boolean(activeMatchId != null && sameId(m.id, activeMatchId))
+        const isAnySearchMatch = Boolean(normalizedQuery && searchMatchSet.has(String(m.id)))
+        const activeSearchQuery = (isCurrentSearchMatch || isAnySearchMatch) ? normalizedQuery : ''
+        const hasFloatingHeart = Boolean(
+          floatingHeartId != null && album.some((x) => sameId(floatingHeartId, x.id))
+        )
+        const isMessageStarredFlag = m.id != null ? starredSet.has(String(m.id)) : false
+        const hasStarredInAlbum = item.type === 'album' && album.some((pm) => pm.id != null && starredSet.has(String(pm.id)))
+
+        return (
+          <ChatMessageRow
+            key={item.id}
+            item={item}
+            showDateDivider={showDateDivider}
+            isFirstInGroup={isFirstInGroup}
+            isLastInGroup={isLastInGroup}
+            isUser={isUser}
+            bubbleCorners={bubbleCorners}
+            bubbleAnim={bubbleAnimById.get(item.id)}
+            quotedMessage={quotedMessage}
+            singleImageIdx={singleImageIdx}
+            allChatImages={allChatImages}
+            isCurrentSearchMatch={isCurrentSearchMatch}
+            isAnySearchMatch={isAnySearchMatch}
+            activeSearchQuery={activeSearchQuery}
+            hasFloatingHeart={hasFloatingHeart}
+            isMessageStarredFlag={isMessageStarredFlag}
+            hasStarredInAlbum={hasStarredInAlbum}
+            disappearingMode={disappearingMode}
+            activeRoomId={activeRoomId}
+            isGroupRoom={isGroupRoom}
+            contactDisplayName={contactDisplayName}
+            otherUserId={otherUserId}
+            isLight={isLight}
+            renderMessageStatusTicks={renderMessageStatusTicks}
+            renderHighlightedMessageText={renderHighlightedMessageText}
+            openLightbox={openLightbox}
+            handleDownloadMedia={handleDownloadMedia}
+            handleOpenActionMenu={handleOpenActionMenu}
+            handleCancelUpload={handleCancelUpload}
+            handleRetryAnyMessage={handleRetryAnyMessage}
+            handleRetryAlbum={handleRetryAlbum}
+            handleSwipeReply={handleSwipeReply}
+            handleDoubleTapReaction={handleDoubleTapReaction}
+            handleLongPressMessage={handleLongPressMessage}
+            toggleReaction={toggleReaction}
+            onRetryDecryptRoom={onRetryDecryptRoom}
+          />
+        )
+      })}
+
+      {end < totalGroups && (
+        <div className="text-center py-2">
+          <button
+            type="button"
+            onClick={onExpandWindowDown}
+            className="px-3.5 py-1.5 rounded-full bg-amber-400 text-[#171204] text-[11px] font-bold shadow-xs hover:bg-amber-300 active:scale-95 transition cursor-pointer"
+          >
+            Jump / load {totalGroups - end} newer messages below
+          </button>
+        </div>
+      )}
+    </>
+  )
+})
+
+export default ChatMessageList

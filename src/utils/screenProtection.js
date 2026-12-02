@@ -1,5 +1,9 @@
 import { registerPlugin, Capacitor } from '@capacitor/core'
 import { useState, useEffect } from 'react'
+import {
+  BLUR_BLANK_DEBOUNCE_MS,
+  shouldOverwriteClipboardForCaptureSource,
+} from './screenProtectionHelpers.js'
 
 // Native Capacitor plugin reference for hardware FLAG_SECURE on Android
 let ScreenProtectionNative = null
@@ -85,6 +89,7 @@ let isCaptureTriggered = false
 let isWindowBlurred = false
 let isBlurPaused = false
 let blurPauseTimer = null
+let blurDebounceTimer = null
 let captureDismissTimer = null
 let blankReleaseTimer = null
 let blankHoldKind = null // 'blur' = held until focus returns, 'key' = held during region-select capture, null = auto-release
@@ -211,6 +216,7 @@ export function getShieldState() {
  * Dismisses privacy shield overlay and blank capture overlay on user click or resume.
  */
 export function dismissShield() {
+  cancelBlurDebounce()
   isCaptureTriggered = false
   isWindowBlurred = false
   if (captureDismissTimer) clearTimeout(captureDismissTimer)
@@ -221,16 +227,54 @@ export function dismissShield() {
   notifySubscribers()
 }
 
+function cancelBlurDebounce() {
+  if (blurDebounceTimer) {
+    clearTimeout(blurDebounceTimer)
+    blurDebounceTimer = null
+  }
+}
+
 /**
- * Pauses blur shield temporarily (e.g. when opening native OS file picker to upload avatar/media)
+ * Restores blur blanking immediately after a paused system dialog/picker finishes.
+ */
+export function resumeBlurShield() {
+  isBlurPaused = false
+  if (blurPauseTimer) {
+    clearTimeout(blurPauseTimer)
+    blurPauseTimer = null
+  }
+}
+
+/**
+ * Pauses blur shield temporarily (e.g. when opening native OS file picker or permission dialogs)
  */
 export function pauseBlurShield(durationMs = 5000) {
+  cancelBlurDebounce()
   isBlurPaused = true
+  isWindowBlurred = false
   releaseBlank()
+  if (typeof document !== 'undefined') {
+    document.documentElement.classList.remove('jdlx-window-blurred')
+  }
+  notifySubscribers()
   if (blurPauseTimer) clearTimeout(blurPauseTimer)
   blurPauseTimer = setTimeout(() => {
+    blurPauseTimer = null
     isBlurPaused = false
   }, durationMs)
+}
+
+/**
+ * Runs an async permission prompt or OS picker while pausing blur-blanking
+ * so system dialogs cannot blank the underlying app.
+ */
+export async function withBlurShieldPaused(fn, durationMs = 15000) {
+  pauseBlurShield(durationMs)
+  try {
+    return await fn()
+  } finally {
+    resumeBlurShield()
+  }
 }
 
 function updateNativeProtection(enable) {
@@ -260,12 +304,14 @@ function triggerCaptureProtection(source = 'unknown', holdKind = null) {
   isCaptureTriggered = true
   notifySubscribers()
 
-  // 3) Overwrite clipboard if OS or user shortcut copied the screen
-  try {
-    if (navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText('🔒 JDLX Chat: Screenshots and captures of protected chats and profiles are restricted for privacy.').catch(() => {})
-    }
-  } catch {}
+  // 3) Overwrite clipboard ONLY on actual capture signals (PrintScreen / Android ScreenCaptureCallback)
+  if (shouldOverwriteClipboardForCaptureSource(source)) {
+    try {
+      if (navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText('🔒 JDLX Chat: Screenshots and captures of protected chats and profiles are restricted for privacy.').catch(() => {})
+      }
+    } catch {}
+  }
 
   // 4) Release blank page when appropriate
   if (!holdKind) {
@@ -360,14 +406,37 @@ function handleKeyUp(e) {
   triggerCaptureProtection('printscreen')
 }
 
-function handleWindowBlur() {
+function triggerBlurBlank(reason = 'blur') {
   if (!isScreenSecurityEnabled() || activeReasons.size === 0 || isBlurPaused) return
-  isWindowBlurred = true
-  document.documentElement.classList.add('jdlx-window-blurred')
-  triggerCaptureProtection('window_blur', 'blur')
+  if (isWindowBlurred) return
+  cancelBlurDebounce()
+  blurDebounceTimer = setTimeout(() => {
+    blurDebounceTimer = null
+    if (!isScreenSecurityEnabled() || activeReasons.size === 0 || isBlurPaused) return
+    if (reason === 'window_blur' && typeof document !== 'undefined' && typeof document.hasFocus === 'function' && document.hasFocus()) {
+      return
+    }
+    if (reason === 'visibility_hidden' && typeof document !== 'undefined' && !document.hidden) {
+      return
+    }
+    isWindowBlurred = true
+    if (typeof document !== 'undefined') {
+      document.documentElement.classList.add('jdlx-window-blurred')
+    }
+    // Blur/visibility only hides the screen visually; it never overwrites the user's clipboard.
+    activateBlank('blur')
+    notifySubscribers()
+  }, BLUR_BLANK_DEBOUNCE_MS)
+}
+
+function handleWindowBlur() {
+  // Android FLAG_SECURE already protects native windows while OS/permission dialogs borrow focus.
+  if (Capacitor.isNativePlatform() && isNativeProtectionActive) return
+  triggerBlurBlank('window_blur')
 }
 
 function handleWindowFocus() {
+  cancelBlurDebounce()
   isWindowBlurred = false
   isCaptureTriggered = false
   releaseBlank()
@@ -380,10 +449,7 @@ function handleWindowFocus() {
 function handleVisibilityChange() {
   if (typeof document === 'undefined') return
   if (document.hidden) {
-    if (!isScreenSecurityEnabled() || activeReasons.size === 0 || isBlurPaused) return
-    isWindowBlurred = true
-    document.documentElement.classList.add('jdlx-window-blurred')
-    triggerCaptureProtection('visibility_hidden', 'blur')
+    triggerBlurBlank('visibility_hidden')
   } else {
     handleWindowFocus()
   }
@@ -404,6 +470,7 @@ function attachWebListeners() {
 function detachWebListeners() {
   if (typeof window === 'undefined' || !isWebListenersAttached) return
   isWebListenersAttached = false
+  cancelBlurDebounce()
   window.removeEventListener('keydown', handleKeyDown, true)
   window.removeEventListener('keyup', handleKeyUp, true)
   window.removeEventListener('blur', handleWindowBlur)

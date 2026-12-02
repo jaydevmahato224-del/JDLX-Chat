@@ -24,11 +24,221 @@ const KIND_DEFAULT_EXT = {
   document: 'pdf',
 }
 
+export const CHAT_UPLOAD_LIMITS_MB = {
+  image: 15,
+  avatar: 15,
+  audio: 15,
+  video: 30,
+  document: 20,
+}
+
 const VALID_UPLOAD_EXTENSIONS = new Set([
   'jpg', 'jpeg', 'png', 'webp', 'gif',
   'mp4', 'webm', 'm4a', 'mp3', 'ogg', 'aac',
   'pdf',
 ])
+
+const EXT_KIND_MAP = {
+  jpg: 'image',
+  jpeg: 'image',
+  png: 'image',
+  webp: 'image',
+  gif: 'image',
+  mp3: 'audio',
+  m4a: 'audio',
+  ogg: 'audio',
+  aac: 'audio',
+  wav: 'audio',
+  mp4: 'video',
+  m4v: 'video',
+  mov: 'video',
+  webm: 'video',
+  pdf: 'document',
+}
+
+const MIME_KIND_MAP = {
+  'image/jpeg': 'image',
+  'image/jpg': 'image',
+  'image/png': 'image',
+  'image/webp': 'image',
+  'image/gif': 'image',
+  'audio/mpeg': 'audio',
+  'audio/mp3': 'audio',
+  'audio/mp4': 'audio',
+  'audio/m4a': 'audio',
+  'audio/x-m4a': 'audio',
+  'audio/aac': 'audio',
+  'audio/ogg': 'audio',
+  'audio/wav': 'audio',
+  'audio/x-wav': 'audio',
+  'audio/webm': 'audio',
+  'video/mp4': 'video',
+  'video/quicktime': 'video',
+  'video/x-m4v': 'video',
+  'video/webm': 'video',
+  'application/pdf': 'document',
+}
+
+function bytesMatch(bytes, sig, offset = 0) {
+  if (!bytes || bytes.length < offset + sig.length) return false
+  for (let i = 0; i < sig.length; i += 1) {
+    if (bytes[offset + i] !== sig[i]) return false
+  }
+  return true
+}
+
+function asciiAt(bytes, offset, len) {
+  if (!bytes || bytes.length < offset + len) return ''
+  let out = ''
+  for (let i = 0; i < len; i += 1) out += String.fromCharCode(bytes[offset + i])
+  return out
+}
+
+function hasDangerousMagicHeader(bytes) {
+  if (!bytes || bytes.length < 2) return false
+  // Windows PE / .exe / .dll ("MZ")
+  if (bytes[0] === 0x4d && bytes[1] === 0x5a) return true
+  // ELF executable ("\x7FELF")
+  if (bytesMatch(bytes, [0x7f, 0x45, 0x4c, 0x46])) return true
+  // Mach-O executables / fat binaries
+  if (
+    bytesMatch(bytes, [0xfe, 0xed, 0xfa, 0xce]) ||
+    bytesMatch(bytes, [0xfe, 0xed, 0xfa, 0xcf]) ||
+    bytesMatch(bytes, [0xce, 0xfa, 0xed, 0xfe]) ||
+    bytesMatch(bytes, [0xcf, 0xfa, 0xed, 0xfe]) ||
+    bytesMatch(bytes, [0xca, 0xfe, 0xba, 0xbe])
+  ) {
+    return true
+  }
+  // Scripts / markup (`<!doctype`, `<html`, `<svg`, `<?php`, shebang `#!`)
+  if (bytes[0] === 0x23 && bytes[1] === 0x21) return true
+  const headText = asciiAt(bytes, 0, Math.min(bytes.length, 32)).trimStart().toLowerCase()
+  if (
+    headText.startsWith('<!doctype') ||
+    headText.startsWith('<html') ||
+    headText.startsWith('<svg') ||
+    headText.startsWith('<?xml') ||
+    headText.startsWith('<?php') ||
+    headText.startsWith('<script')
+  ) {
+    return true
+  }
+  // ZIP / APK / DOCX archive (`PK\x03\x04`)
+  if (bytesMatch(bytes, [0x50, 0x4b, 0x03, 0x04])) return true
+  return false
+}
+
+export async function readFileHeaderBytes(file, maxBytes = 32) {
+  if (!file) return new Uint8Array(0)
+  try {
+    if (typeof file.slice === 'function') {
+      const sliced = file.slice(0, maxBytes)
+      if (typeof sliced.arrayBuffer === 'function') {
+        return new Uint8Array(await sliced.arrayBuffer())
+      }
+    }
+    if (typeof file.arrayBuffer === 'function') {
+      const buf = await file.arrayBuffer()
+      return new Uint8Array(buf.slice(0, maxBytes))
+    }
+  } catch {
+    return new Uint8Array(0)
+  }
+  return new Uint8Array(0)
+}
+
+export function sniffChatFileHeader(bytes, expectedKind = null) {
+  if (!bytes || bytes.length < 3 || hasDangerousMagicHeader(bytes)) return null
+
+  // Images
+  if (bytesMatch(bytes, [0xff, 0xd8, 0xff])) return 'image' // JPEG
+  if (bytesMatch(bytes, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return 'image' // PNG
+  if (asciiAt(bytes, 0, 6) === 'GIF87a' || asciiAt(bytes, 0, 6) === 'GIF89a') return 'image' // GIF
+  if (asciiAt(bytes, 0, 4) === 'RIFF' && asciiAt(bytes, 8, 4) === 'WEBP') return 'image' // WEBP
+
+  // PDF Document (`%PDF-`)
+  if (asciiAt(bytes, 0, 5) === '%PDF-') return 'document'
+
+  // RIFF WAVE audio
+  if (asciiAt(bytes, 0, 4) === 'RIFF' && asciiAt(bytes, 8, 4) === 'WAVE') return 'audio'
+  // Ogg audio/video
+  if (asciiAt(bytes, 0, 4) === 'OggS') return 'audio'
+  // MP3 ID3 tag or MPEG frame sync
+  if (asciiAt(bytes, 0, 3) === 'ID3') return 'audio'
+  if (bytes[0] === 0xff && (bytes[1] === 0xfb || bytes[1] === 0xf3 || bytes[1] === 0xf2 || bytes[1] === 0xe3)) return 'audio'
+  // ADTS AAC (`FF F1` / `FF F9`)
+  if (bytes[0] === 0xff && (bytes[1] === 0xf1 || bytes[1] === 0xf9)) return 'audio'
+
+  // WebM / Matroska EBML (`1A 45 DF A3`) — shared by WebM audio & video
+  if (bytesMatch(bytes, [0x1a, 0x45, 0xdf, 0xa3])) {
+    return expectedKind === 'audio' ? 'audio' : 'video'
+  }
+
+  // ISO Base Media File (`ftyp` at offset 4) — MP4 / M4V / MOV / M4A
+  if (asciiAt(bytes, 4, 4) === 'ftyp' || asciiAt(bytes, 4, 4) === 'moov' || asciiAt(bytes, 4, 4) === 'wide') {
+    const majorBrand = asciiAt(bytes, 8, 4)
+    if (majorBrand === 'M4A ' || expectedKind === 'audio') return 'audio'
+    return 'video'
+  }
+
+  return null
+}
+
+/**
+ * Validates file type (strict extension + MIME + magic-byte header) and size limit
+ * before client compression, previewing, or uploading to the server.
+ */
+export async function validateChatUploadFile(file, { allowedKinds = null } = {}) {
+  if (!file || (typeof file.size === 'number' && file.size <= 0)) {
+    return { ok: false, error: 'Selected file is empty or unreadable.' }
+  }
+
+  const rawName = String(file.name || '').trim()
+  const dotIdx = rawName.lastIndexOf('.')
+  const ext = dotIdx > 0 ? rawName.slice(dotIdx + 1).toLowerCase() : ''
+  const mime = String(file.type || '').split(';')[0].trim().toLowerCase()
+
+  const kindFromMime = mime ? MIME_KIND_MAP[mime] || null : null
+  const kindFromExt = ext ? EXT_KIND_MAP[ext] || null : null
+
+  if (mime && !kindFromMime) {
+    return { ok: false, error: `Unsupported file type (${mime}).` }
+  }
+  if (ext && !kindFromExt) {
+    return { ok: false, error: `Unsupported file extension (.${ext}).` }
+  }
+
+  const declaredKind = (ext === 'webm' && kindFromMime === 'audio')
+    ? 'audio'
+    : (kindFromExt || kindFromMime)
+
+  if (!declaredKind) {
+    return { ok: false, error: 'Only JPG, PNG, WebP, GIF, MP4, WebM, audio, or PDF files are allowed.' }
+  }
+  if (kindFromMime && kindFromExt && kindFromMime !== kindFromExt && !(ext === 'webm' && (kindFromMime === 'audio' || kindFromMime === 'video'))) {
+    return { ok: false, error: 'File type does not match its filename extension.' }
+  }
+  if (Array.isArray(allowedKinds) && allowedKinds.length > 0 && !allowedKinds.includes(declaredKind)) {
+    return { ok: false, error: `Expected ${allowedKinds.join('/')} file, got ${declaredKind}.` }
+  }
+
+  const limitMb = CHAT_UPLOAD_LIMITS_MB[declaredKind] || 15
+  if (typeof file.size === 'number' && file.size > limitMb * 1024 * 1024) {
+    const label = declaredKind.charAt(0).toUpperCase() + declaredKind.slice(1)
+    return { ok: false, error: `${label} size must be under ${limitMb}MB.`, oversized: true, kind: declaredKind }
+  }
+
+  const headerBytes = await readFileHeaderBytes(file, 32)
+  const sniffedKind = sniffChatFileHeader(headerBytes, declaredKind)
+  if (!sniffedKind || sniffedKind !== declaredKind) {
+    return {
+      ok: false,
+      error: `File contents of "${rawName || 'attachment'}" do not match a valid ${declaredKind} file.`,
+    }
+  }
+
+  return { ok: true, kind: declaredKind }
+}
 
 /**
  * Guarantee an ASCII stem + valid extension so Werkzeug's `secure_filename()`

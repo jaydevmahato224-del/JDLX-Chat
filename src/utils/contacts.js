@@ -1,4 +1,5 @@
 import { Capacitor, registerPlugin } from '@capacitor/core'
+import { withBlurShieldPaused } from './screenProtection'
 
 // Native counterpart: android/.../ContactsPlugin.java.
 const Contacts = registerPlugin('Contacts')
@@ -61,7 +62,7 @@ export async function requestNativeContactsPermission() {
     return { state: 'unsupported', granted: false }
   }
   try {
-    const res = await Contacts.requestPermission()
+    const res = await withBlurShieldPaused(() => Contacts.requestPermission(), 15000)
     return {
       state: res?.state || (res?.granted ? 'granted' : 'denied'),
       granted: res?.granted === true

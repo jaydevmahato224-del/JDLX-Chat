@@ -93,14 +93,15 @@ import {
 } from 'lucide-react'
 import QRCode from 'qrcode'
 import { useChatStore } from '../store/useChatStore'
-import { apiFetch, refreshChatAccessToken } from '../utils/apiFetch'
+import { apiFetch, getMemoryChatToken, refreshChatAccessToken } from '../utils/apiFetch'
 import { compressImageForChat, compressAvatarImage } from '../utils/imageCompression'
 import { resolveMediaUrl, mediaProxyUrl, getUploadProxyFallbackUrl, API_BASE_URL, isCapacitorNative } from '../config'
 import { downloadMediaUrl } from '../utils/fileDownload'
 import { buildDownloadFetchCandidates, isValidDownloadedBlob } from '../utils/fileDownloadHelpers'
-import { normalizeUploadFilename, classifyRetryStrategy } from '../utils/uploadHelpers'
+import { normalizeUploadFilename, classifyRetryStrategy, validateChatUploadFile } from '../utils/uploadHelpers'
 import { sameId } from '../utils/ids'
-import { fingerprintPublicKey } from '../utils/chatCrypto'
+import { fingerprintPublicKey, getPeerPublicKeyFromConv, getRoomSecretFromConv, isLegacyV1Room, resolveRoomEncryptionState } from '../utils/chatCrypto'
+import { readEncryptedVaultEntry, writeEncryptedVaultEntry } from '../utils/localVault'
 import { triggerHaptic } from '../utils/haptics'
 import { copyTextToClipboard } from '../utils/clipboard'
 import {
@@ -157,1115 +158,44 @@ import GhostModeModal from '../components/GhostModeModal'
 import StatusComposerModal from '../components/StatusComposerModal'
 import StatusViewerModal from '../components/StatusViewerModal'
 import AvatarImage from '../components/AvatarImage'
+import ChatMessageList from '../components/ChatMessageList'
+import SwipeableConversationRow, { SheetGrabHandle } from '../components/SwipeableConversationRow'
+import ImageLightboxModal from '../components/ImageLightboxModal'
+import StarredMessagesModal from '../components/StarredMessagesModal'
+import {
+  ConfirmActionDialog,
+  PrivacyShieldOverlay,
+  PwaInstallModal,
+  ViewportDragOverlay,
+  WallpaperPickerModal,
+} from '../components/ChatUtilityModals'
 import { splitTextWithUrls } from '../utils/privacyShield'
 import { getCapabilityStatus, openSafeExternalUrl } from '../utils/platformCapabilities'
-
-// Intl formatters are expensive to construct. Reuse one per format instead of
-// building a new formatter for every timestamp on every render.
-const timeFormatter = new Intl.DateTimeFormat(undefined, {
-  hour: '2-digit',
-  minute: '2-digit',
-  hour12: true
-})
-const shortDateFormatter = new Intl.DateTimeFormat(undefined, {
-  month: 'short',
-  day: 'numeric'
-})
-const dividerDateFormatter = new Intl.DateTimeFormat(undefined, {
-  weekday: 'short',
-  month: 'short',
-  day: 'numeric'
-})
-const dividerDateWithYearFormatter = new Intl.DateTimeFormat(undefined, {
-  weekday: 'short',
-  month: 'short',
-  day: 'numeric',
-  year: 'numeric'
-})
-
-// ── CUSTOM VOICE NOTE WAVEFORM PLAYER (WhatsApp / Telegram Caliber) ──
-function VoiceNotePlayer({ audioUrl, isUser, isLight, seedId }) {
-  const [isPlaying, setIsPlaying] = useState(false)
-  const [duration, setDuration] = useState(0)
-  const [currentTime, setCurrentTime] = useState(0)
-  const [playbackRate, setPlaybackRate] = useState(1)
-  const [isScrubbing, setIsScrubbing] = useState(false)
-  const [scrubPercent, setScrubPercent] = useState(null)
-  const audioRef = useRef(null)
-  const waveformRef = useRef(null)
-
-  // Generate 32 deterministic natural harmonic waveform frequency bars
-  const bars = useRef(null)
-  if (!bars.current) {
-    let hash = 0
-    const str = String(seedId || audioUrl || 'jdlx-audio')
-    for (let i = 0; i < str.length; i++) {
-      hash = ((hash << 5) - hash) + str.charCodeAt(i)
-      hash |= 0
-    }
-    const generated = []
-    const barCount = 32
-    for (let i = 0; i < barCount; i++) {
-      const wave1 = Math.sin(hash * 0.1 + i * 0.45)
-      const wave2 = Math.sin(hash * 0.05 + i * 0.9) * 0.5
-      const wave3 = Math.cos(i * 1.618) * 0.25
-      const normalized = Math.abs(wave1 + wave2 + wave3) / 1.75
-      const height = Math.round(Math.max(18, Math.min(100, normalized * 100)))
-      generated.push(height)
-    }
-    bars.current = generated
-  }
-
-  useEffect(() => {
-    const audio = audioRef.current
-    if (!audio) return
-
-    const handleLoadedMetadata = () => {
-      if (audio.duration && !isNaN(audio.duration) && isFinite(audio.duration)) {
-        setDuration(audio.duration)
-      } else if (!isFinite(audio.duration) || audio.duration === Infinity) {
-        // Fix Chromium Infinity duration on recorded WebM/OGG audio
-        audio.currentTime = 1e101
-        audio.ontimeupdate = () => {
-          audio.ontimeupdate = null
-          if (isFinite(audio.duration)) {
-            setDuration(audio.duration)
-          }
-          audio.currentTime = 0
-        }
-      }
-    }
-
-    const handleTimeUpdate = () => {
-      if (!isScrubbing) {
-        setCurrentTime(audio.currentTime)
-      }
-    }
-
-    const handleEnded = () => {
-      setIsPlaying(false)
-      setCurrentTime(0)
-      audio.currentTime = 0
-    }
-
-    audio.addEventListener('loadedmetadata', handleLoadedMetadata)
-    audio.addEventListener('timeupdate', handleTimeUpdate)
-    audio.addEventListener('ended', handleEnded)
-
-    return () => {
-      audio.removeEventListener('loadedmetadata', handleLoadedMetadata)
-      audio.removeEventListener('timeupdate', handleTimeUpdate)
-      audio.removeEventListener('ended', handleEnded)
-    }
-  }, [audioUrl, isScrubbing])
-
-  const togglePlay = () => {
-    const audio = audioRef.current
-    if (!audio) return
-    if (isPlaying) {
-      audio.pause()
-      setIsPlaying(false)
-    } else {
-      audio.play().then(() => {
-        setIsPlaying(true)
-      }).catch((e) => {
-        console.warn('Playback error:', e)
-      })
-    }
-  }
-
-  const cycleSpeed = (e) => {
-    e.stopPropagation()
-    const rates = [1, 1.5, 2]
-    const nextIdx = (rates.indexOf(playbackRate) + 1) % rates.length
-    const nextRate = rates[nextIdx]
-    setPlaybackRate(nextRate)
-    if (audioRef.current) {
-      audioRef.current.playbackRate = nextRate
-    }
-  }
-
-  const updateScrub = (e) => {
-    if (!waveformRef.current || !audioRef.current) return
-    const rect = waveformRef.current.getBoundingClientRect()
-    const clickX = e.clientX - rect.left
-    const percent = Math.max(0, Math.min(1, clickX / rect.width))
-    setScrubPercent(percent)
-    const total = duration || audioRef.current.duration || 0
-    const targetTime = percent * total
-    if (!isNaN(targetTime) && isFinite(targetTime)) {
-      audioRef.current.currentTime = targetTime
-      setCurrentTime(targetTime)
-    }
-  }
-
-  const handlePointerDown = (e) => {
-    setIsScrubbing(true)
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId)
-    } catch {}
-    updateScrub(e)
-  }
-
-  const handlePointerMove = (e) => {
-    if (isScrubbing) {
-      updateScrub(e)
-    }
-  }
-
-  const handlePointerUp = (e) => {
-    if (isScrubbing) {
-      setIsScrubbing(false)
-      setScrubPercent(null)
-      try {
-        e.currentTarget.releasePointerCapture(e.pointerId)
-      } catch {}
-    }
-  }
-
-  const formatSeconds = (sec) => {
-    if (!sec || isNaN(sec) || !isFinite(sec)) return '0:00'
-    const mins = Math.floor(sec / 60)
-    const secs = Math.floor(sec % 60)
-    return `${mins}:${secs < 10 ? '0' : ''}${secs}`
-  }
-
-  const activePercent = isScrubbing && scrubPercent !== null 
-    ? scrubPercent 
-    : (duration > 0 ? currentTime / duration : 0)
-
-  return (
-    <div className="w-64 sm:w-72 max-w-full my-1.5 select-none">
-      <audio ref={audioRef} src={audioUrl} preload="metadata" />
-
-      <div className="flex items-center gap-3">
-        {/* Play / Pause circular luxury button */}
-        <button
-          type="button"
-          onClick={togglePlay}
-          className={`w-11 h-11 rounded-full flex items-center justify-center shrink-0 shadow-lg active:scale-90 hover:scale-105 transition-all cursor-pointer ${
-            isUser
-              ? 'bg-[#09090b] text-[#facc15] hover:bg-[#18181b] shadow-black/20'
-              : isLight
-                ? 'bg-gradient-to-tr from-amber-500 to-amber-600 text-white shadow-amber-500/25 hover:brightness-105'
-                : 'bg-gradient-to-tr from-[#facc15] to-[#eab308] text-[#09090b] shadow-yellow-500/20 hover:brightness-105'
-          }`}
-          title={isPlaying ? 'Pause voice note' : 'Play voice note'}
-          aria-label={isPlaying ? 'Pause voice note' : 'Play voice note'}
-        >
-          {isPlaying ? (
-            <Pause className="w-4 h-4 fill-current" />
-          ) : (
-            <Play className="w-4 h-4 fill-current ml-0.5" />
-          )}
-        </button>
-
-        {/* Waveform and scrubbing */}
-        <div className="flex-1 flex flex-col justify-center min-w-0">
-          <div
-            ref={waveformRef}
-            onTouchStart={(e) => e.stopPropagation()}
-            onPointerDown={handlePointerDown}
-            onPointerMove={handlePointerMove}
-            onPointerUp={handlePointerUp}
-            onPointerCancel={handlePointerUp}
-            className="flex items-center gap-[2.5px] h-7 cursor-pointer py-1 group touch-none"
-            title="Drag or click to seek"
-          >
-            {bars.current.map((height, i) => {
-              const barPercent = (i + 0.5) / bars.current.length
-              const isPlayed = barPercent <= activePercent
-              const isHead = isPlaying && Math.abs(barPercent - activePercent) <= (1.2 / bars.current.length)
-
-              return (
-                <div
-                  key={i}
-                  style={{ height: `${height}%` }}
-                  className={`flex-1 rounded-full transition-all duration-100 min-w-[2px] ${
-                    isPlayed
-                      ? isUser
-                        ? 'bg-[#09090b] shadow-xs'
-                        : isLight
-                          ? 'bg-amber-600 shadow-xs'
-                          : 'bg-[#facc15] shadow-xs'
-                      : isUser
-                        ? 'bg-black/20 group-hover:bg-black/35'
-                        : isLight
-                          ? 'bg-slate-300 group-hover:bg-slate-400'
-                          : 'bg-zinc-700/80 group-hover:bg-zinc-600'
-                  } ${isHead ? 'scale-y-125 brightness-125' : isPlaying && isPlayed ? 'brightness-110' : ''}`}
-                />
-              )
-            })}
-          </div>
-
-          {/* Time & speed multiplier pill */}
-          <div className="flex items-center justify-between text-[11px] font-mono leading-none mt-1">
-            <span className={
-              isUser
-                ? 'text-[#09090b]/80 font-bold'
-                : isLight
-                  ? 'text-slate-600 font-semibold'
-                  : 'text-zinc-400 font-semibold'
-            }>
-              {isPlaying || isScrubbing 
-                ? formatSeconds(currentTime) 
-                : (duration > 0 ? formatSeconds(duration) : 'Voice note')}
-            </span>
-
-            <button
-              type="button"
-              onTouchStart={(e) => e.stopPropagation()}
-              onClick={cycleSpeed}
-              title="Change playback speed"
-              className={`px-2 py-0.5 rounded-full text-[10px] font-black transition-all active:scale-95 cursor-pointer shadow-xs ${
-                playbackRate > 1
-                  ? isUser
-                    ? 'bg-black text-[#facc15]'
-                    : 'bg-[#facc15] text-[#09090b]'
-                  : isUser
-                    ? 'bg-black/15 text-[#09090b] hover:bg-black/25'
-                    : isLight
-                      ? 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                      : 'bg-[#27272a] text-zinc-300 hover:bg-[#3f3f46]'
-              }`}
-            >
-              {playbackRate}x
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
-  )
-}
-
-// ── MOBILE BOTTOM SHEET DRAG-TO-DISMISS GRAB HANDLE ──
-function SheetGrabHandle({ onDismiss }) {
-  const touchStartY = useRef(0)
-
-  const handleTouchStart = (e) => {
-    if (e.touches.length !== 1) return
-    touchStartY.current = e.touches[0].clientY
-  }
-
-  const handleTouchEnd = (e) => {
-    if (e.changedTouches.length !== 1) return
-    const deltaY = e.changedTouches[0].clientY - touchStartY.current
-    if (deltaY > 45) {
-      triggerHaptic('light')
-      onDismiss?.()
-    }
-  }
-
-  return (
-    <div
-      onTouchStart={handleTouchStart}
-      onTouchEnd={handleTouchEnd}
-      className="w-full pt-2.5 pb-2 flex items-center justify-center cursor-grab active:cursor-grabbing sm:hidden [@media(hover:hover)]:hidden shrink-0 touch-none select-none"
-      title="Swipe down to dismiss"
-    >
-      <div className="w-12 h-1.5 rounded-full bg-zinc-500/40 dark:bg-zinc-400/40" />
-    </div>
-  )
-}
-
-// ── SWIPEABLE CONVERSATION ROW (Mobile WhatsApp / iOS Mail style swipe to Pin & Clear) ──
-function SwipeableConversationRow({
-  children,
-  conv,
-  isPinned,
-  isOpen,
-  onOpen,
-  onClose,
-  onTogglePin,
-  onClear,
-  onSelect,
-  onLongPress,
-  onContextMenu,
-  isLight
-}) {
-  const [offsetX, setOffsetX] = useState(0)
-  const [isAnimating, setIsAnimating] = useState(false)
-  const rowRef = useRef(null)
-  const touchStartRef = useRef({ x: 0, y: 0 })
-  const startOffsetRef = useRef(0)
-  const isSwipingRef = useRef(false)
-  const isVerticalScrollRef = useRef(false)
-  const hasTickHapticRef = useRef(false)
-  const offsetXRef = useRef(0)
-  const animTimerRef = useRef(null)
-  const longPressTimerRef = useRef(null)
-  const longPressFiredRef = useRef(false)
-  const onLongPressRef = useRef(onLongPress)
-  onLongPressRef.current = onLongPress
-
-  const triggerRowSnapAnimation = useCallback(() => {
-    clearTimeout(animTimerRef.current)
-    setIsAnimating(true)
-    // Fallback ensures behind-card actions hide even if transitionend doesn't fire (e.g. reduced motion)
-    animTimerRef.current = setTimeout(() => {
-      animTimerRef.current = null
-      setIsAnimating(false)
-    }, 260)
-  }, [])
-
-  const finishRowSnapAnimation = useCallback(() => {
-    clearTimeout(animTimerRef.current)
-    animTimerRef.current = null
-    setIsAnimating(false)
-  }, [])
-
-  useEffect(() => () => {
-    clearTimeout(animTimerRef.current)
-    clearTimeout(longPressTimerRef.current)
-  }, [])
-
-  // Keep internal offset synchronized with external isOpen state
-  useEffect(() => {
-    if (!isOpen && offsetXRef.current !== 0) {
-      triggerRowSnapAnimation()
-      offsetXRef.current = 0
-      setOffsetX(0)
-    }
-  }, [isOpen, triggerRowSnapAnimation])
-
-  useEffect(() => {
-    const el = rowRef.current
-    if (!el) return
-
-    const clearLongPress = () => {
-      if (longPressTimerRef.current) {
-        clearTimeout(longPressTimerRef.current)
-        longPressTimerRef.current = null
-      }
-    }
-
-    const handleTouchStart = (e) => {
-      if (e.touches.length !== 1) return
-      const touch = e.touches[0]
-      // Never intercept gestures initiated near the screen edge (reserved for Edge Swipe-to-Back)
-      if (touch.clientX <= 28) return
-
-      touchStartRef.current = { x: touch.clientX, y: touch.clientY }
-      startOffsetRef.current = isOpen ? -140 : 0
-      isSwipingRef.current = false
-      isVerticalScrollRef.current = false
-      hasTickHapticRef.current = false
-      longPressFiredRef.current = false
-      clearLongPress()
-      if (!isOpen && onLongPressRef.current) {
-        longPressTimerRef.current = setTimeout(() => {
-          longPressTimerRef.current = null
-          if (!isSwipingRef.current && !isVerticalScrollRef.current) {
-            longPressFiredRef.current = true
-            triggerHaptic('heavy')
-            onLongPressRef.current?.(conv)
-          }
-        }, 480)
-      }
-      finishRowSnapAnimation()
-    }
-
-    const handleTouchMove = (e) => {
-      if (e.touches.length !== 1) return
-      if (isVerticalScrollRef.current) return
-
-      const touch = e.touches[0]
-      const deltaX = touch.clientX - touchStartRef.current.x
-      const deltaY = touch.clientY - touchStartRef.current.y
-      const absX = Math.abs(deltaX)
-      const absY = Math.abs(deltaY)
-
-      if (absX > 8 || absY > 8) {
-        clearLongPress()
-      }
-
-      if (!isSwipingRef.current) {
-        if (absY > 7 && absY > absX) {
-          isVerticalScrollRef.current = true
-          return
-        }
-        if (absX >= 7 && absX > absY) {
-          isSwipingRef.current = true
-        }
-      }
-
-      if (isSwipingRef.current) {
-        if (e.cancelable) e.preventDefault()
-
-        const rawTarget = startOffsetRef.current + deltaX
-        let finalOffset = rawTarget
-
-        if (rawTarget > 0) {
-          // Resist swipe right beyond 0 with elastic damping
-          finalOffset = Math.min(20, Math.pow(rawTarget, 0.6) * 1.5)
-        } else if (rawTarget < -140) {
-          // Resist swipe left beyond -140px with elastic damping
-          const over = Math.abs(rawTarget) - 140
-          finalOffset = -140 - Math.min(30, Math.pow(over, 0.6) * 2)
-        }
-
-        offsetXRef.current = finalOffset
-        setOffsetX(finalOffset)
-
-        if (finalOffset <= -70 && !hasTickHapticRef.current) {
-          hasTickHapticRef.current = true
-          triggerHaptic('light')
-        } else if (finalOffset > -70) {
-          hasTickHapticRef.current = false
-        }
-      }
-    }
-
-    const handleTouchEnd = () => {
-      clearLongPress()
-      if (longPressFiredRef.current) {
-        setTimeout(() => {
-          longPressFiredRef.current = false
-        }, 160)
-        isSwipingRef.current = false
-        isVerticalScrollRef.current = false
-        hasTickHapticRef.current = false
-        return
-      }
-      if (isSwipingRef.current) {
-        triggerRowSnapAnimation()
-        if (startOffsetRef.current === 0) {
-          if (offsetXRef.current <= -60) {
-            offsetXRef.current = -140
-            setOffsetX(-140)
-            triggerHaptic('medium')
-            onOpen?.(conv.id)
-          } else {
-            offsetXRef.current = 0
-            setOffsetX(0)
-            onClose?.()
-          }
-        } else {
-          // Started from open (-140)
-          if (offsetXRef.current > -100) {
-            offsetXRef.current = 0
-            setOffsetX(0)
-            triggerHaptic('light')
-            onClose?.()
-          } else {
-            offsetXRef.current = -140
-            setOffsetX(-140)
-          }
-        }
-      }
-      isSwipingRef.current = false
-      isVerticalScrollRef.current = false
-      hasTickHapticRef.current = false
-    }
-
-    el.addEventListener('touchstart', handleTouchStart, { passive: true })
-    el.addEventListener('touchmove', handleTouchMove, { passive: false })
-    el.addEventListener('touchend', handleTouchEnd, { passive: true })
-
-    return () => {
-      el.removeEventListener('touchstart', handleTouchStart)
-      el.removeEventListener('touchmove', handleTouchMove)
-      el.removeEventListener('touchend', handleTouchEnd)
-    }
-  }, [isOpen, conv.id, onOpen, onClose, triggerRowSnapAnimation, finishRowSnapAnimation])
-
-  const handleCardClick = (e) => {
-    if (longPressFiredRef.current) {
-      e.preventDefault()
-      e.stopPropagation()
-      return
-    }
-    if (isOpen || Math.abs(offsetX) > 10) {
-      e.preventDefault()
-      e.stopPropagation()
-      triggerRowSnapAnimation()
-      offsetXRef.current = 0
-      setOffsetX(0)
-      onClose?.()
-      return
-    }
-    onSelect?.(conv)
-  }
-
-  // Keep swipe tray hidden at rest so its amber/rose background cannot bleed 1px seams on HiDPI screens
-  const showSwipeActions = isOpen || Math.abs(offsetX) > 0.5 || isAnimating
-
-  return (
-    <div ref={rowRef} className="relative overflow-hidden w-full select-none">
-      {/* Background Action Buttons (Revealed on Swipe Left) */}
-      <div
-        className={`absolute inset-y-px right-0 flex items-stretch w-[140px] z-0 ${
-          showSwipeActions ? 'opacity-100 pointer-events-auto visible' : 'opacity-0 pointer-events-none invisible'
-        }`}
-      >
-        {/* Pin / Unpin Button */}
-        <button
-          type="button"
-          tabIndex={isOpen ? 0 : -1}
-          aria-hidden={!isOpen}
-          onClick={(e) => {
-            e.stopPropagation()
-            triggerHaptic('medium')
-            onTogglePin?.(e, conv.id)
-            triggerRowSnapAnimation()
-            offsetXRef.current = 0
-            setOffsetX(0)
-            onClose?.()
-          }}
-          className="flex w-[70px] cursor-pointer select-none flex-col items-center justify-center gap-1 bg-amber-400 text-[11px] font-semibold text-[#171204] transition-all hover:bg-amber-300 active:scale-95"
-          title={isPinned ? 'Unpin chat' : 'Pin chat'}
-        >
-          <Pin className={`w-4 h-4 ${isPinned ? 'fill-current' : ''}`} />
-          <span>{isPinned ? 'Unpin' : 'Pin'}</span>
-        </button>
-
-        {/* Clear History Button */}
-        <button
-          type="button"
-          tabIndex={isOpen ? 0 : -1}
-          aria-hidden={!isOpen}
-          onClick={(e) => {
-            e.stopPropagation()
-            triggerHaptic('medium')
-            triggerRowSnapAnimation()
-            offsetXRef.current = 0
-            setOffsetX(0)
-            onClose?.()
-            onClear?.(conv)
-          }}
-          className="flex w-[70px] cursor-pointer select-none flex-col items-center justify-center gap-1 bg-rose-600 text-[11px] font-semibold text-white transition-all hover:bg-rose-700 active:scale-95"
-          title="Clear chat history"
-        >
-          <Trash2 className="w-4 h-4" />
-          <span>Clear</span>
-        </button>
-      </div>
-
-      {/* Foreground Content Card */}
-      <div
-        onClick={handleCardClick}
-        onContextMenu={(e) => {
-          if (!onContextMenu) return
-          onContextMenu(e)
-        }}
-        onTransitionEnd={(e) => {
-          if (e.target === e.currentTarget && e.propertyName === 'transform') {
-            finishRowSnapAnimation()
-          }
-        }}
-        onKeyDown={(e) => {
-          if (e.target !== e.currentTarget) return
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault()
-            handleCardClick(e)
-          }
-        }}
-        role="button"
-        tabIndex={0}
-        aria-label={`Open chat with ${conv.contact_name || conv.name || 'contact'}`}
-        style={{
-          transform: offsetX !== 0 || isAnimating ? `translateX(${offsetX}px)` : undefined,
-          transition: isAnimating ? 'transform 0.22s cubic-bezier(0.16, 1, 0.3, 1)' : 'none'
-        }}
-        className={`relative z-10 w-full ${isLight ? 'bg-white' : 'bg-[#0f1114]'}`}
-      >
-        {children}
-      </div>
-    </div>
-  )
-}
-
-// ── SWIPE-TO-REPLY, DOUBLE-TAP & TAP-AND-HOLD ACTION WRAPPER (Mobile WhatsApp Style) ──
-function SwipeableMessageBubble({ children, isUser, onSwipeReply, onDoubleTap, onLongPress, m }) {
-  const [offsetX, setOffsetX] = useState(0)
-  const [isAnimating, setIsAnimating] = useState(false)
-  const [isPressed, setIsPressed] = useState(false)
-  const [isHighlighted, setIsHighlighted] = useState(false)
-  const touchStartRef = useRef({ x: 0, y: 0, id: null })
-  const isSwipingRef = useRef(false)
-  const isVerticalScrollRef = useRef(false)
-  const lastTapRef = useRef(0)
-  const containerRef = useRef(null)
-  const offsetXRef = useRef(0)
-  const hasTriggeredHapticRef = useRef(false)
-  const pressTimerRef = useRef(null)
-  const longPressTimerRef = useRef(null)
-  const isLongPressTriggeredRef = useRef(false)
-  const animTimerRef = useRef(null)
-
-  // Keep references fresh without triggering effect teardown/listener churn on every keystroke
-  const onSwipeReplyRef = useRef(onSwipeReply)
-  onSwipeReplyRef.current = onSwipeReply
-  const onDoubleTapRef = useRef(onDoubleTap)
-  onDoubleTapRef.current = onDoubleTap
-  const onLongPressRef = useRef(onLongPress)
-  onLongPressRef.current = onLongPress
-  const mRef = useRef(m)
-  mRef.current = m
-  const isUserRef = useRef(isUser)
-  isUserRef.current = isUser
-
-  useEffect(() => {
-    const el = containerRef.current
-    if (!el) return
-
-    const cleanupWindowListeners = () => {
-      window.removeEventListener('touchmove', handleTouchMove)
-      window.removeEventListener('touchend', handleTouchEnd)
-      window.removeEventListener('touchcancel', resetSwipe)
-    }
-
-    const resetSwipe = () => {
-      cleanupWindowListeners()
-      if (pressTimerRef.current) clearTimeout(pressTimerRef.current)
-      if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current)
-      setIsPressed(false)
-      isLongPressTriggeredRef.current = false
-      setIsAnimating(true)
-      offsetXRef.current = 0
-      setOffsetX(0)
-      isSwipingRef.current = false
-      isVerticalScrollRef.current = false
-      hasTriggeredHapticRef.current = false
-
-      if (animTimerRef.current) clearTimeout(animTimerRef.current)
-      animTimerRef.current = setTimeout(() => {
-        setIsAnimating(false)
-      }, 200)
-    }
-
-    const handleTouchStart = (e) => {
-      if (e.touches.length !== 1) return
-      const touch = e.touches[0]
-      const screenW = typeof window !== 'undefined' ? window.innerWidth : 400
-      // Never intercept gestures initiated near the screen edges (reserved for OS swipe-to-back)
-      if (touch.clientX <= 24 || touch.clientX >= screenW - 24) return
-
-      touchStartRef.current = { x: touch.clientX, y: touch.clientY, id: touch.identifier }
-      isSwipingRef.current = false
-      isVerticalScrollRef.current = false
-      hasTriggeredHapticRef.current = false
-      isLongPressTriggeredRef.current = false
-      setIsAnimating(false)
-      setIsPressed(false)
-      setIsHighlighted(false)
-      if (animTimerRef.current) {
-        clearTimeout(animTimerRef.current)
-        animTimerRef.current = null
-      }
-
-      // Attach touchmove, touchend, touchcancel to window to guarantee capture even if finger moves off bubble or scrolls
-      window.addEventListener('touchmove', handleTouchMove, { passive: false })
-      window.addEventListener('touchend', handleTouchEnd, { passive: true })
-      window.addEventListener('touchcancel', resetSwipe, { passive: true })
-
-      try {
-        if (window.getSelection) {
-          window.getSelection().removeAllRanges()
-        }
-      } catch {}
-
-      // Tactile press depression after 50ms hold (visual response)
-      if (pressTimerRef.current) clearTimeout(pressTimerRef.current)
-      pressTimerRef.current = setTimeout(() => {
-        setIsPressed(true)
-      }, 50)
-
-      // Start Tap-and-Hold timer for mobile message actions (WhatsApp style)
-      if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current)
-      longPressTimerRef.current = setTimeout(() => {
-        isLongPressTriggeredRef.current = true
-        setIsPressed(false)
-        setIsHighlighted(true)
-        try {
-          if (window.getSelection) {
-            window.getSelection().removeAllRanges()
-          }
-        } catch {}
-        triggerHaptic('heavy')
-        const rect = el ? el.getBoundingClientRect() : null
-        onLongPressRef.current?.(mRef.current, rect)
-        setTimeout(() => {
-          setIsHighlighted(false)
-        }, 350)
-      }, 360)
-    }
-
-    const handleTouchMove = (e) => {
-      if (e.touches.length !== 1) return
-      if (isVerticalScrollRef.current) return
-
-      const touch = e.touches[0]
-      const deltaX = touch.clientX - touchStartRef.current.x
-      const deltaY = touch.clientY - touchStartRef.current.y
-      const absX = Math.abs(deltaX)
-      const absY = Math.abs(deltaY)
-
-      // Cancel Tap-and-Hold if finger moves more than 7px in any direction
-      if (absX > 7 || absY > 7) {
-        if (pressTimerRef.current) {
-          clearTimeout(pressTimerRef.current)
-          pressTimerRef.current = null
-        }
-        if (longPressTimerRef.current) {
-          clearTimeout(longPressTimerRef.current)
-          longPressTimerRef.current = null
-        }
-        setIsPressed(false)
-      }
-
-      // If user is scrolling vertically, lock out horizontal swipe for this gesture
-      if (!isSwipingRef.current) {
-        if (absY > 6 && absY > absX) {
-          isVerticalScrollRef.current = true
-          resetSwipe()
-          return
-        }
-        // Direction check before claiming swipe:
-        // Incoming (!isUser): swipe RIGHT (deltaX > 0)
-        // Outgoing (isUser): swipe LEFT (deltaX < 0)
-        const validDirection = !isUserRef.current ? deltaX > 0 : deltaX < 0
-        if (absX >= 6 && absX > absY && validDirection) {
-          isSwipingRef.current = true
-        }
-      }
-
-      if (isSwipingRef.current) {
-        if (e.cancelable) {
-          e.preventDefault()
-        }
-
-        // WhatsApp swipe right (or Telegram swipe left):
-        const sign = !isUserRef.current ? (deltaX > 0 ? 1 : 0) : (deltaX < 0 ? -1 : 0)
-        // Smooth elastic damping capped at 56px maximum (never overflows screen width or touches indicator)
-        const damped = Math.min(56, Math.pow(absX, 0.74) * 2.3)
-        const finalOffset = sign * damped
-        offsetXRef.current = finalOffset
-        setOffsetX(finalOffset)
-
-        // Light haptic tick when crossing reply threshold (30px)
-        if (Math.abs(finalOffset) >= 30 && !hasTriggeredHapticRef.current) {
-          hasTriggeredHapticRef.current = true
-          triggerHaptic('light')
-        } else if (Math.abs(finalOffset) < 30) {
-          hasTriggeredHapticRef.current = false
-        }
-      }
-    }
-
-    const handleTouchEnd = () => {
-      cleanupWindowListeners()
-      if (pressTimerRef.current) {
-        clearTimeout(pressTimerRef.current)
-        pressTimerRef.current = null
-      }
-      if (longPressTimerRef.current) {
-        clearTimeout(longPressTimerRef.current)
-        longPressTimerRef.current = null
-      }
-      setIsPressed(false)
-
-      if (isLongPressTriggeredRef.current) {
-        resetSwipe()
-        return
-      }
-
-      const wasSwiping = isSwipingRef.current
-      const currentOffset = offsetXRef.current
-      const threshold = 30
-      const thresholdCrossed = wasSwiping && Math.abs(currentOffset) >= threshold
-
-      // Snap back immediately with spring animation
-      resetSwipe()
-
-      if (thresholdCrossed) {
-        triggerHaptic('medium')
-        // Dispatch reply on next animation frame so bubble snap-back starts cleanly
-        requestAnimationFrame(() => {
-          onSwipeReplyRef.current?.(mRef.current)
-        })
-      } else if (!isVerticalScrollRef.current && !wasSwiping) {
-        // Double-tap detector for quick ❤️ reaction (smooth 340ms window)
-        const now = Date.now()
-        if (now - lastTapRef.current < 340) {
-          onDoubleTapRef.current?.(mRef.current)
-          lastTapRef.current = 0
-          return
-        }
-        lastTapRef.current = now
-      }
-    }
-
-    el.addEventListener('touchstart', handleTouchStart, { passive: true })
-    window.addEventListener('blur', resetSwipe)
-
-    return () => {
-      cleanupWindowListeners()
-      if (pressTimerRef.current) clearTimeout(pressTimerRef.current)
-      if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current)
-      if (animTimerRef.current) clearTimeout(animTimerRef.current)
-      el.removeEventListener('touchstart', handleTouchStart)
-      window.removeEventListener('blur', resetSwipe)
-      offsetXRef.current = 0
-      setOffsetX(0)
-      setIsAnimating(false)
-    }
-  }, [m?.id])
-
-  const isSwipingRight = offsetX > 0
-  const isThresholdMet = Math.abs(offsetX) >= 30
-  // ONLY show indicator when actively dragged (Math.abs(offsetX) >= 8). Never stuck on screen!
-  const showIndicator = Math.abs(offsetX) >= 8
-
-  return (
-    <div
-      ref={containerRef}
-      onContextMenu={(e) => {
-        // Desktop / Mouse Right-Click opens same Floating Action Menu
-        e.preventDefault()
-        const rect = containerRef.current ? containerRef.current.getBoundingClientRect() : null
-        onLongPressRef.current?.(mRef.current, rect)
-      }}
-      className="relative max-w-full select-none"
-      style={{
-        touchAction: 'pan-y',
-        overscrollBehaviorX: 'none',
-        WebkitTouchCallout: 'none',
-        WebkitUserSelect: 'none',
-        userSelect: 'none'
-      }}
-    >
-      {/* Reply Action Indicator: pinned in the gutter revealed by the swipe */}
-      {showIndicator && (
-        <div
-          className="absolute top-1/2 flex items-center justify-center pointer-events-none z-0"
-          style={{
-            ...(isSwipingRight
-              ? {
-                  left: '8px',
-                  transform: `translateY(-50%) scale(${isThresholdMet ? 1.12 : Math.min(1, Math.max(0.5, Math.abs(offsetX) / 30))})`
-                }
-              : {
-                  right: '8px',
-                  transform: `translateY(-50%) scale(${isThresholdMet ? 1.12 : Math.min(1, Math.max(0.5, Math.abs(offsetX) / 30))})`
-                }),
-            opacity: Math.min(1, Math.max(0, (Math.abs(offsetX) - 6) / 20)),
-            transition: isAnimating ? 'transform 0.18s cubic-bezier(0.175, 0.885, 0.32, 1.275), opacity 0.15s ease' : 'none'
-          }}
-        >
-          <div
-            className={`w-7 h-7 rounded-full flex items-center justify-center transition-all ${
-              isThresholdMet
-                ? 'bg-[#facc15] text-[#09090b] shadow-md shadow-yellow-500/40 ring-2 ring-yellow-400/40'
-                : 'bg-[#facc15]/30 text-[#facc15] ring-1 ring-yellow-400/30'
-            }`}
-          >
-            <Reply className={`w-3.5 h-3.5 stroke-[2.5] ${isSwipingRight ? '' : 'scale-x-[-1]'}`} />
-          </div>
-        </div>
-      )}
-
-      {/* Moving Message Bubble Content with Tap-and-Hold Animation */}
-      <div
-        style={{
-          transform: `translateX(${offsetX}px) scale(${isHighlighted ? 1.03 : isPressed ? 0.96 : 1})`,
-          transition: isAnimating || isPressed || isHighlighted
-            ? 'transform 0.22s cubic-bezier(0.175, 0.885, 0.32, 1.275), box-shadow 0.2s ease, filter 0.2s ease'
-            : 'none'
-        }}
-        className={`relative z-10 will-change-transform max-w-full rounded-2xl transition-all duration-200 ${
-          isHighlighted ? 'ring-2 ring-yellow-400/60 shadow-lg shadow-yellow-500/20 brightness-105' : ''
-        }`}
-      >
-        {children}
-      </div>
-    </div>
-  )
-}
-
-const QUICK_EMOJI_CATEGORIES = [
-  {
-    name: 'Popular',
-    icon: '🔥',
-    emojis: ['❤️', '👍', '😂', '🔥', '🙏', '😍', '🎉', '💯', '✨', '👏', '🚀', '⭐', '🥰', '😘', '😎', '🤩']
-  },
-  {
-    name: 'Smileys',
-    icon: '😀',
-    emojis: [
-      '😀', '😃', '😄', '😁', '😆', '😅', '🤣', '😂', '🙂', '🙃', '😉', '😊',
-      '😇', '🥰', '😍', '🤩', '😘', '😗', '😚', '😙', '😋', '😛', '😜', '🤪',
-      '😝', '🤑', '🤗', '🤭', '🤫', '🤔', '🤐', '🤨', '😐', '😑', '😶', '😏',
-      '😒', '🙄', '😬', '🤥', '😌', '😔', '😪', '🤤', '😴', '😷', '🤒', '🤕',
-      '🤢', '🤮', '🤧', '🥵', '🥶', '🥴', '😵', '🤯', '🤠', '🥳', '😎', '🤓'
-    ]
-  },
-  {
-    name: 'Gestures',
-    icon: '👍',
-    emojis: [
-      '👍', '👎', '👊', '✊', '🤛', '🤜', '🤞', '✌️', '🤟', '🤘', '👌', '🤏',
-      '👈', '👉', '👆', '👇', '☝️', '✋', '🤚', '🖐️', '🖖', '👋', '🤙', '💪',
-      '🙏', '🤝', '✍️', '💅', '🤳', '👏', '🙌', '👐'
-    ]
-  },
-  {
-    name: 'Hearts & Vibes',
-    icon: '❤️',
-    emojis: [
-      '❤️', '🧡', '💛', '💚', '💙', '💜', '🖤', '🤍', '🤎', '💔', '❣️', '💕',
-      '💞', '💓', '💗', '💖', '💘', '💝', '💟', '🔥', '✨', '⭐', '🌟', '💫',
-      '💥', '🎉', '🎊', '💯', '✔️', '✅', '⚡', '💎', '👑', '🏆', '🎯', '🚀'
-    ]
-  }
-]
-
-// The chat pane is only permanently visible on md+ screens. On phones the list
-// stays visible until the user taps a conversation, so room fetches/receipts
-// must wait for mobileView === 'chat'.
-const isWideChatViewport = () => (
-  typeof window !== 'undefined'
-  && typeof window.matchMedia === 'function'
-  && window.matchMedia('(min-width: 768px)').matches
-)
-
-// Generate consistent, verified 16-digit Signal/WhatsApp safety fingerprint
-function formatSafetyFingerprint(roomId, publicKey) {
-  const seed = `${roomId || 'room'}-${publicKey || 'e2ee'}`
-  let hash = 0
-  for (let i = 0; i < seed.length; i++) {
-    hash = ((hash << 5) - hash) + seed.charCodeAt(i)
-    hash |= 0
-  }
-  const pos = Math.abs(hash)
-  const p1 = String((pos % 9000) + 1000)
-  const p2 = String(((pos * 3) % 9000) + 1000)
-  const p3 = String(((pos * 7) % 9000) + 1000)
-  const p4 = String(((pos * 13) % 9000) + 1000)
-  return `${p1}  ${p2}  ${p3}  ${p4}`
-}
-
-// ── ATTACHMENT TYPE HELPERS ──────────────────────────────────────────────────
-// media_url is a URL, so `?token=…` / `#fragment` used to defeat the old
-// endsWith('.mp4') checks: a video with a signed query string rendered as a
-// photo, a PDF with ?sig= counted as media, and office documents landed in the
-// photo grid as broken thumbnails. message_type is authoritative; the
-// extension is only a fallback for legacy rows that predate it.
-const VIDEO_EXTENSIONS = new Set(['mp4', 'webm', 'mov', 'm4v', 'avi', 'mkv', '3gp', 'ogv'])
-const AUDIO_EXTENSIONS = new Set(['mp3', 'wav', 'ogg', 'm4a', 'aac', 'opus', 'flac'])
-const DOCUMENT_EXTENSIONS = new Set([
-  'pdf', 'doc', 'docx', 'txt', 'rtf', 'zip', 'rar', '7z',
-  'xls', 'xlsx', 'csv', 'ppt', 'pptx', 'odt', 'ods', 'odp'
-])
-
-function getMediaPath(value) {
-  if (!value || typeof value !== 'string') return ''
-  return value.split('#')[0].split('?')[0]
-}
-
-function getMediaExtension(value) {
-  const path = getMediaPath(value)
-  if (/^(blob|data):/i.test(path)) return ''
-  const name = path.slice(path.lastIndexOf('/') + 1)
-  const dot = name.lastIndexOf('.')
-  return dot > -1 ? name.slice(dot + 1).toLowerCase() : ''
-}
-
-function getMediaFileName(value, fallback = '') {
-  const path = getMediaPath(value)
-  const name = path.slice(path.lastIndexOf('/') + 1)
-  return name || fallback
-}
-
-function getChatAttachmentKind(m) {
-  if (!m || !m.media_url) return 'text'
-  const declared = String(m.message_type || '').toLowerCase()
-  if (declared === 'deleted') return 'deleted'
-  if (declared === 'audio' || declared === 'voice') return 'audio'
-  if (declared === 'video') return 'video'
-  if (declared === 'document' || declared === 'file') return 'document'
-  if (declared === 'image' || declared === 'photo' || declared === 'sticker') return 'image'
-  const ext = getMediaExtension(m.media_url)
-  if (VIDEO_EXTENSIONS.has(ext)) return 'video'
-  if (AUDIO_EXTENSIONS.has(ext)) return 'audio'
-  if (DOCUMENT_EXTENSIONS.has(ext)) return 'document'
-  return 'image'
-}
-
-const ATTACHMENT_PLACEHOLDER_CAPTIONS = new Set([
-  'Sent an attachment',
-  'Sent an image attachment',
-  'Sent an audio attachment',
-  'Sent a video attachment',
-  'Sent a document attachment',
-  'Attachment',
-])
-
-/**
- * Returns real user-authored text/caption for a message, hiding auto-generated
- * attachment placeholders stored by the server or legacy upload flows.
- */
-function getMeaningfulMessageText(m) {
-  if (!m || m.deleted || m.message_type === 'deleted') return ''
-  const raw = typeof m.message === 'string' ? m.message : ''
-  if (!raw) return ''
-  if (m.media_url && ATTACHMENT_PLACEHOLDER_CAPTIONS.has(raw.trim())) {
-    return ''
-  }
-  return raw
-}
-
-function getMessageMediaFallbackLabel(m) {
-  if (!m || !m.media_url) return ''
-  const kind = getChatAttachmentKind(m)
-  if (kind === 'image') return 'Photo'
-  if (kind === 'audio') return 'Voice note'
-  if (kind === 'video') return 'Video'
-  if (kind === 'document') return 'Document'
-  return 'Attachment'
-}
-
-/**
- * XSS & Scheme injection sanitizer for URLs (allows only http, https, blob, or root-relative paths).
- */
-function sanitizeSafeUrl(url, fallback = '#') {
-  if (!url || typeof url !== 'string') return fallback
-  const trimmed = url.trim()
-  if (/^(https?:\/\/|blob:|\/(?!\/))/i.test(trimmed)) {
-    return trimmed
-  }
-  return fallback
-}
-
-// ── DISAPPEARING MESSAGES DURATIONS & AUTO-DELETE CONFIGURATION ──
-const DISAPPEARING_OPTIONS = [
-  { id: '5m', label: '5 Minutes', subtitle: 'Disappears 5 minutes after sending (great for testing)', icon: 'timer', ms: 5 * 60 * 1000 },
-  { id: '1h', label: '1 Hour', subtitle: 'Disappears 1 hour after sending', icon: 'timer', ms: 60 * 60 * 1000 },
-  { id: '24h', label: '24 Hours', subtitle: 'Disappears 24 hours after sending', icon: 'timer', ms: 24 * 60 * 60 * 1000 },
-  { id: '7d', label: '7 Days', subtitle: 'Disappears 7 days after sending', icon: 'timer', ms: 7 * 24 * 60 * 60 * 1000 },
-  { id: '90d', label: '90 Days', subtitle: 'Disappears 90 days after sending', icon: 'timer', ms: 90 * 24 * 60 * 60 * 1000 },
-  { id: 'off', label: 'Off', subtitle: 'Messages do not automatically disappear', icon: 'off' },
-]
-
-// ── MUTE DURATIONS CONFIGURATION (WhatsApp / Telegram Standard - Item 2.6) ──
-const MUTE_DURATIONS = [
-  { id: '8h', label: '8 Hours', subtitle: 'Silence notifications for work or sleep', durationMs: 8 * 60 * 60 * 1000 },
-  { id: '1w', label: '1 Week', subtitle: 'Silence notifications for 7 days', durationMs: 7 * 24 * 60 * 60 * 1000 },
-  { id: 'always', label: 'Always', subtitle: 'Silence notifications indefinitely until unmuted', durationMs: null },
-]
-
-// ── CHAT WALLPAPER & THEME PRESETS (Item 2.7) ──
-const CHAT_WALLPAPER_PRESETS = [
-  { id: 'default', label: 'Default Theme', subtitle: 'Standard app wallpaper', className: '', previewClass: 'bg-zinc-800' },
-  { id: 'doodle', label: 'Starlight Doodle', subtitle: 'Geometric star pattern', className: 'chat-wallpaper-doodle', previewClass: 'bg-[#09090b]' },
-  { id: 'midnight', label: 'Midnight Blue', subtitle: 'Deep galaxy navy gradient', className: 'chat-wallpaper-midnight', previewClass: 'bg-gradient-to-br from-blue-950 to-slate-950' },
-  { id: 'emerald', label: 'Emerald Forest', subtitle: 'Dark jade & evergreen tone', className: 'chat-wallpaper-emerald', previewClass: 'bg-gradient-to-br from-emerald-950 to-teal-950' },
-  { id: 'cyberpunk', label: 'Cyber Violet', subtitle: 'Neon purple & dark amethyst', className: 'chat-wallpaper-cyber', previewClass: 'bg-gradient-to-br from-purple-950 to-indigo-950' },
-  { id: 'sunset', label: 'Amber Sunset', subtitle: 'Warm amber glow & bronze', className: 'chat-wallpaper-sunset', previewClass: 'bg-gradient-to-br from-amber-950 to-stone-950' },
-  { id: 'crimson', label: 'Velvet Rose', subtitle: 'Dark ruby & crimson velvet', className: 'chat-wallpaper-crimson', previewClass: 'bg-gradient-to-br from-rose-950 to-zinc-950' },
-  { id: 'oled', label: 'OLED Jet Black', subtitle: 'Pure black for contrast', className: 'chat-wallpaper-oled', previewClass: 'bg-black' },
-]
+import {
+  CHAT_WALLPAPER_PRESETS,
+  DISAPPEARING_OPTIONS,
+  MUTE_DURATIONS,
+  QUICK_EMOJI_CATEGORIES,
+  formatMessageDateDivider,
+  formatMessageTime,
+  formatSafetyFingerprint,
+  formatTime,
+  getChatAttachmentKind,
+  getMeaningfulMessageText,
+  getMediaFileName,
+  getMessageMediaFallbackLabel,
+  isWideChatViewport,
+  parseUtcDate,
+  sanitizeSafeUrl,
+} from '../utils/chatUiHelpers'
+import {
+  DEFAULT_MESSAGE_WINDOW_SIZE,
+  MAX_RENDERED_WINDOW_ITEMS,
+  computeInitialMessageWindow,
+  ensureMessageIndexInWindow,
+  shiftMessageWindowDown,
+  shiftMessageWindowUp,
+} from '../utils/messageWindowHelpers'
 
 export default function ChatConversation() {
   const navigate = useNavigate()
@@ -1363,7 +293,9 @@ export default function ChatConversation() {
     addOptimisticMediaMessage,
     updateMessageUploadState,
     removeOptimisticMessage,
+    identityKeypair,
     identityPublicKey,
+    identityNeedsPassphrase,
     featureFlags,
     myMood,
     friendMoods,
@@ -1443,6 +375,30 @@ export default function ChatConversation() {
   const isBlockedConversation = Boolean(
     activeConversation?.blocked_by_me || activeConversation?.blocked_me
   )
+  const activeConvIsLegacyOrGroup = isLegacyV1Room(activeConversation)
+  const activeConvPeerKey = getPeerPublicKeyFromConv(activeConversation)
+  const activeConvSecret = getRoomSecretFromConv(activeConversation)
+  const e2eeSendBlock = useMemo(() => {
+    if (!activeConversation) return null
+    const policy = resolveRoomEncryptionState(
+      activeConversation,
+      identityKeypair || { privateKey: true },
+      { identityNeedsPassphrase: Boolean(identityNeedsPassphrase) }
+    )
+    if (policy.canSend) return null
+    if (activeConversation._fromCache && (policy.reason === 'missing_peer_key' || policy.reason === 'missing_room_secret')) {
+      return {
+        ...policy,
+        reason: 'syncing_keys',
+        warning: 'Syncing encryption keys… Sending unlocks automatically.',
+      }
+    }
+    if (policy.reason === 'missing_peer_key' || policy.reason === 'pin_required' || policy.reason === 'missing_room_secret') {
+      return policy
+    }
+    return null
+  }, [activeConversation, identityKeypair, identityNeedsPassphrase])
+  const isComposerSendDisabled = isBlockedConversation || Boolean(e2eeSendBlock)
 
   // View state: 'list' (WhatsApp chat list) or 'chat' (active room) on small screens
   const [mobileView, setMobileView] = useState('list')
@@ -1502,15 +458,15 @@ export default function ChatConversation() {
   const [chatSearchMatchIndex, setChatSearchMatchIndex] = useState(0)
   const chatSearchInputRef = useRef(null)
 
-  // ── CUSTOM CONTACT NICKNAME & PRIVATE NOTES (Item 2.5) ──
-  const [contactCustomData, setContactCustomData] = useState(() => {
-    try {
-      const saved = localStorage.getItem('jdlx_chat_contact_custom_data')
-      return saved ? JSON.parse(saved) : {}
-    } catch {
-      return {}
-    }
+  // ── CUSTOM CONTACT NICKNAME & PRIVATE NOTES (Item 2.5 — encrypted per-user IndexedDB vault) ──
+  const activeVaultRef = useRef({ uid: null, identity: null })
+  const draftPersistTimerRef = useRef(null)
+  const localVaultEditsRef = useRef({
+    contact_custom: { set: {}, deleted: new Set() },
+    starred: { set: {}, deleted: new Set() },
+    drafts: { set: {}, deleted: new Set() },
   })
+  const [contactCustomData, setContactCustomData] = useState({})
   const [isEditingNickname, setIsEditingNickname] = useState(false)
   const [nicknameDraft, setNicknameDraft] = useState('')
   const [isEditingNote, setIsEditingNote] = useState(false)
@@ -1593,16 +549,22 @@ export default function ChatConversation() {
       const nextForContact = { ...current, ...sanitizedUpdates, updatedAt: new Date().toISOString() }
       const isCleared = !nextForContact.nickname?.trim() && !nextForContact.note?.trim() && !nextForContact.wallpaper?.trim()
       const next = { ...prev }
+      const editLog = localVaultEditsRef.current.contact_custom
       for (const k of keys) {
         if (isCleared) {
           delete next[k]
+          delete editLog.set[k]
+          editLog.deleted.add(k)
         } else {
           next[k] = nextForContact
+          editLog.set[k] = nextForContact
+          editLog.deleted.delete(k)
         }
       }
-      try {
-        localStorage.setItem('jdlx_chat_contact_custom_data', JSON.stringify(next))
-      } catch {}
+      const { uid, identity } = activeVaultRef.current
+      if (uid && identity?.privateKey) {
+        writeEncryptedVaultEntry(uid, identity, 'contact_custom', next).catch(() => {})
+      }
       return next
     })
   }, [getContactKeys])
@@ -1702,16 +664,9 @@ export default function ChatConversation() {
     toast.success(`Wallpaper set to ${preset?.label || wallpaperId}! 🎨`)
   }, [saveContactCustomData])
 
-  // ── STARRED / SAVED MESSAGES (Item 2.8) ──
+  // ── STARRED / SAVED MESSAGES (Item 2.8 — encrypted per-user IndexedDB vault) ──
   const [showStarredModal, setShowStarredModal] = useState(false)
-  const [starredMessages, setStarredMessages] = useState(() => {
-    try {
-      const saved = localStorage.getItem('jdlx_chat_starred_messages')
-      return saved ? JSON.parse(saved) : {}
-    } catch {
-      return {}
-    }
-  })
+  const [starredMessages, setStarredMessages] = useState({})
 
   const isMessageStarred = useCallback((messageId) => {
     if (!messageId) return false
@@ -1724,11 +679,14 @@ export default function ChatConversation() {
     setStarredMessages((prev) => {
       const isStarred = Boolean(prev[m.id])
       const next = { ...prev }
+      const editLog = localVaultEditsRef.current.starred
       if (isStarred) {
         delete next[m.id]
+        delete editLog.set[m.id]
+        editLog.deleted.add(String(m.id))
         toast('Message unstarred', { icon: '⭐' })
       } else {
-        next[m.id] = {
+        const entry = {
           id: m.id,
           roomId: activeRoomId || m.room_id,
           message: m.message || '',
@@ -1739,11 +697,15 @@ export default function ChatConversation() {
           sender_name: m.user?.display_name || m.user?.username || m.username || 'Contact',
           starredAt: new Date().toISOString()
         }
+        next[m.id] = entry
+        editLog.set[m.id] = entry
+        editLog.deleted.delete(String(m.id))
         toast.success('Message starred! ⭐')
       }
-      try {
-        localStorage.setItem('jdlx_chat_starred_messages', JSON.stringify(next))
-      } catch {}
+      const { uid, identity } = activeVaultRef.current
+      if (uid && identity?.privateKey) {
+        writeEncryptedVaultEntry(uid, identity, 'starred', next).catch(() => {})
+      }
       return next
     })
   }, [activeRoomId])
@@ -1754,6 +716,11 @@ export default function ChatConversation() {
       .filter((m) => sameId(m.roomId, activeRoomId))
       .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
   }, [starredMessages, activeRoomId])
+
+  const starredMessageIds = useMemo(
+    () => Object.keys(starredMessages || {}),
+    [starredMessages]
+  )
 
   // Interactive E2EE Safety Verification
   const [showSafetyVerificationModal, setShowSafetyVerificationModal] = useState(false)
@@ -2658,12 +1625,10 @@ export default function ChatConversation() {
   const handleAvatarSelect = async (e) => {
     const file = e.target.files?.[0]
     if (!file) return
-    if (!file.type.startsWith('image/')) {
-      toast.error('Please choose a valid image file (PNG, JPG, WebP)')
-      return
-    }
-    if (file.size > 15 * 1024 * 1024) {
-      toast.error('Image size must be under 15MB')
+    const check = await validateChatUploadFile(file, { allowedKinds: ['image'] })
+    if (!check.ok) {
+      toast.error(check.error)
+      if (avatarFileInputRef.current) avatarFileInputRef.current.value = ''
       return
     }
     setIsUploadingAvatar(true)
@@ -2967,15 +1932,71 @@ export default function ChatConversation() {
   const [searchingGlobal, setSearchingGlobal] = useState(false)
   const [requestActionLoading, setRequestActionLoading] = useState(null)
 
-  // Messaging state & unsent drafts per room (persisted across reloads/switches)
+  // Messaging state & unsent drafts per room (persisted in encrypted per-user IndexedDB vault)
   const [inputText, setInputText] = useState('')
-  const [drafts, setDrafts] = useState(() => {
-    try {
-      return JSON.parse(localStorage.getItem('jdlx_chat_drafts') || '{}')
-    } catch {
-      return {}
+  const [drafts, setDrafts] = useState({})
+
+  useEffect(() => {
+    const uid = chatUser?.id || null
+    const prevUid = activeVaultRef.current.uid
+    activeVaultRef.current = { uid, identity: identityKeypair || null }
+
+    if (!uid || (prevUid && !sameId(prevUid, uid))) {
+      localVaultEditsRef.current = {
+        contact_custom: { set: {}, deleted: new Set() },
+        starred: { set: {}, deleted: new Set() },
+        drafts: { set: {}, deleted: new Set() },
+      }
+      if (draftPersistTimerRef.current) {
+        clearTimeout(draftPersistTimerRef.current)
+        draftPersistTimerRef.current = null
+      }
+      Promise.resolve().then(() => {
+        setContactCustomData({})
+        setStarredMessages({})
+        setDrafts({})
+      })
     }
-  })
+
+    if (!uid || !identityKeypair?.privateKey) return undefined
+    let cancelled = false
+
+    const applyVaultMerge = (loaded, editLog) => {
+      const merged = { ...(loaded || {}), ...(editLog?.set || {}) }
+      editLog?.deleted?.forEach((k) => { delete merged[k] })
+      return merged
+    }
+
+    Promise.all([
+      readEncryptedVaultEntry(uid, identityKeypair, 'contact_custom'),
+      readEncryptedVaultEntry(uid, identityKeypair, 'starred'),
+      readEncryptedVaultEntry(uid, identityKeypair, 'drafts'),
+    ]).then(([loadedCustom, loadedStarred, loadedDrafts]) => {
+      if (cancelled) return
+      const edits = localVaultEditsRef.current
+      const mergedCustom = applyVaultMerge(loadedCustom, edits.contact_custom)
+      const mergedStarred = applyVaultMerge(loadedStarred, edits.starred)
+      const mergedDrafts = applyVaultMerge(loadedDrafts, edits.drafts)
+      setContactCustomData(mergedCustom)
+      setStarredMessages(mergedStarred)
+      setDrafts(mergedDrafts)
+
+      // Persist immediately if edits occurred before IndexedDB unlocked.
+      if (Object.keys(edits.contact_custom.set).length > 0 || edits.contact_custom.deleted.size > 0) {
+        writeEncryptedVaultEntry(uid, identityKeypair, 'contact_custom', mergedCustom).catch(() => {})
+      }
+      if (Object.keys(edits.starred.set).length > 0 || edits.starred.deleted.size > 0) {
+        writeEncryptedVaultEntry(uid, identityKeypair, 'starred', mergedStarred).catch(() => {})
+      }
+      if (Object.keys(edits.drafts.set).length > 0 || edits.drafts.deleted.size > 0) {
+        writeEncryptedVaultEntry(uid, identityKeypair, 'drafts', mergedDrafts).catch(() => {})
+      }
+    }).catch(() => {})
+
+    return () => {
+      cancelled = true
+    }
+  }, [chatUser?.id, identityKeypair])
 
   // Pinned conversation IDs in sidebar (persisted in localStorage)
   const [pinnedRoomIds, setPinnedRoomIds] = useState(() => {
@@ -3118,12 +2139,10 @@ export default function ChatConversation() {
   const handleGroupAvatarChange = async (event) => {
     const file = event.target.files?.[0]
     if (!file || !activeRoomId) return
-    if (!file.type.startsWith('image/')) {
-      toast.error('Please choose a valid image file (PNG, JPG, WebP)')
-      return
-    }
-    if (file.size > 15 * 1024 * 1024) {
-      toast.error('Image size must be under 15MB')
+    const check = await validateChatUploadFile(file, { allowedKinds: ['image'] })
+    if (!check.ok) {
+      toast.error(check.error)
+      if (groupAvatarInputRef.current) groupAvatarInputRef.current.value = ''
       return
     }
     setIsUploadingGroupAvatar(true)
@@ -3362,14 +2381,33 @@ export default function ChatConversation() {
     if (!roomId) return
     setDrafts((prev) => {
       const next = { ...prev }
-      if (text && text.trim()) {
+      const editLog = localVaultEditsRef.current.drafts
+      const hasDraft = Boolean(text && text.trim())
+      if (hasDraft) {
         next[roomId] = text
+        editLog.set[roomId] = text
+        editLog.deleted.delete(String(roomId))
       } else {
         delete next[roomId]
+        delete editLog.set[roomId]
+        editLog.deleted.add(String(roomId))
       }
-      try {
-        localStorage.setItem('jdlx_chat_drafts', JSON.stringify(next))
-      } catch {}
+      const { uid, identity } = activeVaultRef.current
+      if (uid && identity?.privateKey) {
+        if (draftPersistTimerRef.current) clearTimeout(draftPersistTimerRef.current)
+        if (!hasDraft) {
+          draftPersistTimerRef.current = null
+          writeEncryptedVaultEntry(uid, identity, 'drafts', next).catch(() => {})
+        } else {
+          draftPersistTimerRef.current = setTimeout(() => {
+            draftPersistTimerRef.current = null
+            const cur = activeVaultRef.current
+            if (cur.uid && cur.identity?.privateKey) {
+              writeEncryptedVaultEntry(cur.uid, cur.identity, 'drafts', next).catch(() => {})
+            }
+          }, 120)
+        }
+      }
       return next
     })
   }, [])
@@ -3430,7 +2468,7 @@ export default function ChatConversation() {
   const friendsMenuPresence = useAnimatedPresence(showFriendsMenu, 210)
   const mobileListMenuPresence = useAnimatedPresence(showMobileListMenu, 210)
   const mobileChatMenuPresence = useAnimatedPresence(showMobileChatMenu, 210)
-  const attachmentTrayPresence = useAnimatedPresence(showAttachmentTray && !isBlockedConversation, 210)
+  const attachmentTrayPresence = useAnimatedPresence(showAttachmentTray && !isComposerSendDisabled, 210)
   const emojiPickerPresence = useAnimatedPresence(showEmojiPicker, 210)
   const actionMenuPresence = useAnimatedPresence(
     actionMessage ? { msg: actionMessage, anchor: actionMessageAnchor } : null,
@@ -3539,7 +2577,12 @@ export default function ChatConversation() {
     }
   }, [])
 
-  // ── SMART CHAT LOAD: SEAMLESS AUTO-PAGINATION & SCROLL ANCHORING ──
+  // ── SMART CHAT LOAD & BOUNDED TIMELINE WINDOWING ──
+  const [messageWindow, setMessageWindow] = useState({ start: 0, end: DEFAULT_MESSAGE_WINDOW_SIZE })
+  const messageWindowRef = useRef(messageWindow)
+  messageWindowRef.current = messageWindow
+  const groupedMessagesRef = useRef([])
+  const prevWindowMetaRef = useRef({ roomId: null, total: 0, headId: null, tailId: null })
   const scrollAnchorRef = useRef(null)
   const isAutoLoadingOlderRef = useRef(false)
 
@@ -3562,7 +2605,22 @@ export default function ChatConversation() {
     }
   }, [messagesHasMore, loadingOlderMessages, loadOlderMessages])
 
-  // Preserve viewport anchor smoothly when older messages are prepended to top
+  const handleExpandWindowUp = useCallback(() => {
+    const el = messagesContainerRef.current
+    if (el) {
+      scrollAnchorRef.current = {
+        scrollHeight: el.scrollHeight,
+        scrollTop: el.scrollTop,
+      }
+    }
+    setMessageWindow((prev) => shiftMessageWindowUp(prev, groupedMessagesRef.current.length))
+  }, [])
+
+  const handleExpandWindowDown = useCallback(() => {
+    setMessageWindow((prev) => shiftMessageWindowDown(prev, groupedMessagesRef.current.length))
+  }, [])
+
+  // Preserve viewport anchor smoothly when older messages or earlier window slices prepend to top
   useLayoutEffect(() => {
     const el = messagesContainerRef.current
     const anchor = scrollAnchorRef.current
@@ -3573,7 +2631,7 @@ export default function ChatConversation() {
       }
       scrollAnchorRef.current = null
     }
-  }, [messages])
+  }, [messages, messageWindow])
 
   const handleMessagesScroll = (e) => {
     const { scrollTop, scrollHeight, clientHeight } = e.currentTarget
@@ -3587,14 +2645,28 @@ export default function ChatConversation() {
       setUnreadBelowCount(0)
     }
 
-    // Smart Chat Load: auto-trigger earlier messages when scrolled near top (< 140px)
-    if (scrollTop < 140 && messagesHasMore && !loadingOlderMessages) {
-      handleSmartLoadOlder()
+    if (scrollTop < 140) {
+      if (messageWindowRef.current.start > 0) {
+        handleExpandWindowUp()
+      } else if (messagesHasMore && !loadingOlderMessages) {
+        // Smart Chat Load: auto-trigger earlier messages when already at top of mounted window
+        handleSmartLoadOlder()
+      }
+    } else if (distanceToBottom < 140 && messageWindowRef.current.end < groupedMessagesRef.current.length) {
+      handleExpandWindowDown()
     }
   }
 
   const handleJumpToBottom = () => {
-    scrollToBottom(true)
+    const total = groupedMessagesRef.current.length
+    if (messageWindowRef.current.end < total) {
+      setMessageWindow(computeInitialMessageWindow(total, DEFAULT_MESSAGE_WINDOW_SIZE))
+      requestAnimationFrame(() => {
+        scrollToBottom(true)
+      })
+    } else {
+      scrollToBottom(true)
+    }
     setShowScrollBottomFab(false)
     setUnreadBelowCount(0)
   }
@@ -3854,22 +2926,9 @@ export default function ChatConversation() {
     }
   }, [chatToken, navigate])
 
-  // 2. Initial load and periodic safety net (30-second interval)
+  // 2. Initial load and visibility-aware periodic safety net (30-second interval)
   useEffect(() => {
-    fetchFeatureFlags()
-    fetchConversations()
-    fetchFriendsAndRequests()
-    fetchNotifications()
-    fetchUnreadCount()
-    fetchInviteInfo()
-    fetchContactSuggestions()
-    fetchMoodState()
-    fetchReconnectState()
-    fetchMemories()
-    fetchGhostSettings()
-    fetchStatuses()
-
-    const interval = setInterval(() => {
+    const syncInboxAndStatus = () => {
       fetchConversations()
       fetchFriendsAndRequests()
       fetchNotifications()
@@ -3880,9 +2939,39 @@ export default function ChatConversation() {
       fetchStatuses()
       const currentRoom = useChatStore.getState().activeRoomId
       if (currentRoom) fetchRoomCapsules(currentRoom)
+    }
+
+    fetchFeatureFlags()
+    syncInboxAndStatus()
+    fetchInviteInfo()
+    fetchContactSuggestions()
+    fetchMemories()
+
+    let lastVisibleSyncAt = Date.now()
+    const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return
+      }
+      lastVisibleSyncAt = Date.now()
+      syncInboxAndStatus()
     }, 30000)
 
-    return () => clearInterval(interval)
+    const onVisibilitySync = () => {
+      if (document.visibilityState === 'visible' && Date.now() - lastVisibleSyncAt > 12000) {
+        lastVisibleSyncAt = Date.now()
+        syncInboxAndStatus()
+      }
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilitySync)
+    }
+
+    return () => {
+      clearInterval(interval)
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilitySync)
+      }
+    }
   }, [fetchFeatureFlags, fetchConversations, fetchFriendsAndRequests, fetchNotifications, fetchUnreadCount, fetchInviteInfo, fetchContactSuggestions, fetchMoodState, fetchReconnectState, fetchMemories, fetchRoomCapsules, fetchGhostSettings, fetchStatuses])
 
   useEffect(() => {
@@ -4127,6 +3216,7 @@ export default function ChatConversation() {
       } catch {
         return
       }
+      if (parsed.origin !== window.location.origin) return
       if (parsed.searchParams.get('open') === 'requests') {
         setShowAddFriendModal(true)
         setFriendModalTab('requests')
@@ -4526,6 +3616,13 @@ export default function ChatConversation() {
       toast.error('Please select a conversation first')
       return
     }
+    if (e2eeSendBlock) {
+      toast.error(e2eeSendBlock.warning)
+      if (e2eeSendBlock.reason === 'pin_required') {
+        openRecoverySetup()
+      }
+      return
+    }
 
     // If currently editing a previously sent message
     if (editingId) {
@@ -4639,7 +3736,7 @@ export default function ChatConversation() {
     Math.max(60 * 1000, Math.ceil(((file && file.size) || 0) / (64 * 1024)) * 1000 + 30000)
   )
 
-  const uploadSingleMediaWithProgress = useCallback((optimisticMsg) => {
+  const uploadSingleMediaWithProgress = useCallback(async (optimisticMsg) => {
     if (!optimisticMsg) return
     const { id: tempId, _rawFile: file, _kind: kind, _caption: customCaption, room_id: targetRoomId } = optimisticMsg
 
@@ -4670,6 +3767,22 @@ export default function ChatConversation() {
     }
     if (activeUploadsRef.current[tempId]) return
 
+    // Defense-in-depth validation right before XHR send so spoofed headers or
+    // oversized files can never bypass selection handlers.
+    activeUploadsRef.current[tempId] = { abort: () => {} }
+    const validation = await validateChatUploadFile(file, {
+      allowedKinds: kind ? [kind] : ['image', 'audio', 'video', 'document']
+    })
+    delete activeUploadsRef.current[tempId]
+    if (cancelledUploadsRef.current.has(tempId)) {
+      cancelledUploadsRef.current.delete(tempId)
+      return
+    }
+    if (!validation.ok) {
+      markFailed(validation.error || 'Unsupported attachment type.')
+      return
+    }
+
     const formData = new FormData()
     formData.append('file', file, normalizeUploadFilename(file, kind || 'image'))
     formData.append('room_id', String(targetRoomId))
@@ -4678,10 +3791,7 @@ export default function ChatConversation() {
     const startUpload = (initialToken, isRetry = false) => {
       if (cancelledUploadsRef.current.has(tempId)) return
 
-      let authToken = initialToken || useChatStore.getState().chatToken || chatToken
-      if (!authToken) {
-        try { authToken = localStorage.getItem('jdlx_chat_token') } catch {}
-      }
+      let authToken = initialToken || getMemoryChatToken() || useChatStore.getState().chatToken || chatToken
       if (!authToken) {
         markFailed('Session expired while uploading. Tap Retry to send again.')
         return
@@ -4697,6 +3807,7 @@ export default function ChatConversation() {
       })
 
       const xhr = new XMLHttpRequest()
+      xhr.withCredentials = true
       activeUploadsRef.current[tempId] = xhr
 
       // Hard deadline per upload attempt. Without it a stalled connection left
@@ -4717,10 +3828,7 @@ export default function ChatConversation() {
         // same token rotation. On an expired access token, refresh once and
         // retry the same upload/bubble instead of failing.
         if (xhr.status === 401 && !isRetry) {
-          let latestToken = null
-          try {
-            latestToken = localStorage.getItem('jdlx_chat_token')
-          } catch { /* ignore storage error */ }
+          let latestToken = getMemoryChatToken() || useChatStore.getState().chatToken
 
           if (!latestToken || latestToken === authToken) {
             const refreshResult = await refreshChatAccessToken()
@@ -4835,6 +3943,18 @@ export default function ChatConversation() {
       toast.error('Unblock this user to send attachments')
       return false
     }
+    const targetE2EEPolicy = resolveRoomEncryptionState(
+      targetConv,
+      storeState.identityKeypair || { privateKey: true },
+      { identityNeedsPassphrase: Boolean(storeState.identityNeedsPassphrase) }
+    )
+    if (!targetE2EEPolicy.canSend) {
+      toast.error(targetE2EEPolicy.warning)
+      if (targetE2EEPolicy.reason === 'pin_required') {
+        openRecoverySetup()
+      }
+      return false
+    }
     if (!file) return false
 
     const localBlobUrl = URL.createObjectURL(file)
@@ -4908,6 +4028,10 @@ export default function ChatConversation() {
   const openImageSendPreview = async (files) => {
     if (isBlockedConversation) {
       toast.error('Unblock this user to send attachments')
+      return
+    }
+    if (e2eeSendBlock) {
+      toast.error(e2eeSendBlock.warning)
       return
     }
     const fileList = Array.isArray(files) ? files : [files]
@@ -5037,23 +4161,39 @@ export default function ChatConversation() {
     })
   }
 
-  const handleAddMoreImages = (e) => {
+    const handleAddMoreImages = async (e) => {
     if (isBlockedConversation) {
       toast.error('Unblock this user to send attachments')
       return
     }
-    const files = Array.from(e.target.files || [])
-    if (!files.length) return
-    const imageFiles = files.filter((f) => getChatMediaKind(f) === 'image')
-    if (imageFiles.length) {
-      openImageSendPreview(imageFiles)
+    if (e2eeSendBlock) {
+      toast.error(e2eeSendBlock.warning)
+      return
     }
+    const files = Array.from(e.target.files || [])
     if (addMoreImagesInputRef.current) addMoreImagesInputRef.current.value = ''
+    if (!files.length) return
+    const imageFiles = []
+    let firstError = ''
+    for (const f of files) {
+      const check = await validateChatUploadFile(f, { allowedKinds: ['image'] })
+      if (check.ok) imageFiles.push(f)
+      else if (!firstError) firstError = check.error
+    }
+    if (firstError) toast.error(firstError)
+    if (imageFiles.length) {
+      await openImageSendPreview(imageFiles)
+    }
   }
 
   const handleConfirmSendImages = async () => {
     if (isBlockedConversation) {
       toast.error('Unblock this user to send attachments')
+      handleCloseImageSendModal()
+      return
+    }
+    if (e2eeSendBlock) {
+      toast.error(e2eeSendBlock.warning)
       handleCloseImageSendModal()
       return
     }
@@ -5114,25 +4254,18 @@ export default function ChatConversation() {
     }
   }
 
-  const CHAT_MEDIA_LIMITS = { audio: 15, video: 30, document: 20 }
-
-  const getChatMediaKind = (file) => {
-    if (!file) return null
-    const type = (file.type || '').toLowerCase()
-    const name = (file.name || '').toLowerCase()
-    if (type.startsWith('image/') || /\.(jpg|jpeg|png|webp|gif|bmp|avif)$/.test(name)) return 'image'
-    if (type.startsWith('audio/') || /\.(mp3|m4a|ogg|aac|wav)$/.test(name)) return 'audio'
-    if (type.startsWith('video/') || /\.(mp4|webm|mov|m4v)$/.test(name)) return 'video'
-    if (type === 'application/pdf' || name.endsWith('.pdf')) return 'document'
-    return null
-  }
-
-  // Shared by the file picker and drag-drop: process every selected file, not
-  // just the first one. Images keep the existing preview/caption flow; other
-  // supported files are validated per file and uploaded sequentially.
+  // Shared by the file picker and drag-drop: validates extension, MIME, size,
+  // and magic-byte header for every file before previewing or uploading.
   const processSelectedMediaFiles = async (files) => {
     if (isBlockedConversation) {
       toast.error('Unblock this user to send attachments')
+      return
+    }
+    if (e2eeSendBlock) {
+      toast.error(e2eeSendBlock.warning)
+      if (e2eeSendBlock.reason === 'pin_required') {
+        openRecoverySetup()
+      }
       return
     }
     if (!activeRoomId) {
@@ -5147,42 +4280,29 @@ export default function ChatConversation() {
     const targetRoomId = activeRoomId
     const imageFiles = []
     const mediaFiles = []
-    const oversized = []
-    const unsupported = []
+    const rejected = []
 
-    list.forEach((file) => {
-      const kind = getChatMediaKind(file)
-      if (!kind) {
-        unsupported.push(file)
-        return
+    for (const file of list) {
+      const check = await validateChatUploadFile(file)
+      if (!check.ok) {
+        rejected.push(check.error)
+        continue
       }
-      if (kind === 'image') {
+      if (check.kind === 'image') {
         imageFiles.push(file)
-        return
+      } else {
+        mediaFiles.push({ file, kind: check.kind })
       }
-      if (file.size > CHAT_MEDIA_LIMITS[kind] * 1024 * 1024) {
-        oversized.push({ file, kind })
-        return
-      }
-      mediaFiles.push({ file, kind })
-    })
-
-    if (oversized.length) {
-      const { file, kind } = oversized[0]
-      const label = kind === 'audio' ? 'Audio' : kind === 'video' ? 'Video' : 'Document'
-      const extra = oversized.length > 1 ? ` (+${oversized.length - 1} more skipped)` : ''
-      toast.error(`${label} size must be under ${CHAT_MEDIA_LIMITS[kind]}MB: ${file.name}${extra}`)
     }
 
     if (!imageFiles.length && !mediaFiles.length) {
-      if (unsupported.length) {
-        toast.error('Only images, audio, video or PDF documents are supported')
-      }
+      if (rejected.length) toast.error(rejected[0])
       return
     }
 
-    if (unsupported.length) {
-      toast.error(`${unsupported.length} unsupported file${unsupported.length > 1 ? 's were' : ' was'} skipped`)
+    if (rejected.length) {
+      const extra = rejected.length > 1 ? ` (+${rejected.length - 1} more skipped)` : ''
+      toast.error(`${rejected[0]}${extra}`)
     }
 
     if (imageFiles.length) {
@@ -5205,32 +4325,40 @@ export default function ChatConversation() {
   }
 
   const handlePaste = useCallback(async (e) => {
-    if (!activeRoomId || isBlockedConversation || uploadingImage || imageSendModal) return
+    if (!activeRoomId || isComposerSendDisabled || uploadingImage || imageSendModal) return
     const items = e.clipboardData?.items
     if (!items || !items.length) return
-    const imageFiles = []
+    const rawImages = []
     for (let i = 0; i < items.length; i++) {
       const item = items[i]
       if (item.kind === 'file' && item.type.startsWith('image/')) {
         const file = item.getAsFile()
         if (file) {
           const namedFile = new File([file], `screenshot_${Date.now()}.png`, { type: file.type })
-          imageFiles.push(namedFile)
+          rawImages.push(namedFile)
         }
       }
     }
-    if (imageFiles.length > 0) {
+    if (rawImages.length > 0) {
       e.preventDefault()
-      await openImageSendPreview(imageFiles)
+      const validImages = []
+      for (const img of rawImages) {
+        const check = await validateChatUploadFile(img, { allowedKinds: ['image'] })
+        if (check.ok) validImages.push(img)
+        else toast.error(check.error)
+      }
+      if (validImages.length > 0) {
+        await openImageSendPreview(validImages)
+      }
     }
-  }, [activeRoomId, isBlockedConversation, uploadingImage, imageSendModal, openImageSendPreview])
+  }, [activeRoomId, isComposerSendDisabled, uploadingImage, imageSendModal, openImageSendPreview])
 
   // Window-level paste listener: Catch screenshots / Ctrl+V even when textarea isn't focused
   useEffect(() => {
     if (!activeRoomId) return undefined
 
     const handleWindowPaste = async (e) => {
-      if (isBlockedConversation || imageSendModal || uploadingImage) return
+      if (isComposerSendDisabled || imageSendModal || uploadingImage) return
 
       // Don't intercept if user is typing into other inputs like search or settings
       const activeEl = document.activeElement
@@ -5245,31 +4373,39 @@ export default function ChatConversation() {
       const items = e.clipboardData?.items
       if (!items || !items.length) return
 
-      const imageFiles = []
+      const rawImages = []
       for (let i = 0; i < items.length; i++) {
         const item = items[i]
         if (item.kind === 'file' && item.type.startsWith('image/')) {
           const file = item.getAsFile()
           if (file) {
             const namedFile = new File([file], `screenshot_${Date.now()}.png`, { type: file.type })
-            imageFiles.push(namedFile)
+            rawImages.push(namedFile)
           }
         }
       }
 
-      if (imageFiles.length > 0) {
+      if (rawImages.length > 0) {
         e.preventDefault()
-        await openImageSendPreview(imageFiles)
+        const validImages = []
+        for (const img of rawImages) {
+          const check = await validateChatUploadFile(img, { allowedKinds: ['image'] })
+          if (check.ok) validImages.push(img)
+          else toast.error(check.error)
+        }
+        if (validImages.length > 0) {
+          await openImageSendPreview(validImages)
+        }
       }
     }
 
     window.addEventListener('paste', handleWindowPaste)
     return () => window.removeEventListener('paste', handleWindowPaste)
-  }, [activeRoomId, isBlockedConversation, imageSendModal, uploadingImage, openImageSendPreview])
+  }, [activeRoomId, isComposerSendDisabled, imageSendModal, uploadingImage, openImageSendPreview])
 
   // Desktop Drag & Drop: Drag files over chat window to reveal luxury dropzone
   useEffect(() => {
-    if (!activeRoomId || isBlockedConversation) return undefined
+    if (!activeRoomId || isComposerSendDisabled) return undefined
 
     const handleWindowDragEnter = (e) => {
       e.preventDefault()
@@ -5322,7 +4458,7 @@ export default function ChatConversation() {
       window.removeEventListener('dragleave', handleWindowDragLeave)
       window.removeEventListener('drop', handleWindowDrop)
     }
-  }, [activeRoomId, isBlockedConversation, imageSendModal, processSelectedMediaFiles])
+  }, [activeRoomId, isComposerSendDisabled, imageSendModal, processSelectedMediaFiles])
 
   const releaseRecordingStream = () => {
     const stream = activeRecordingStreamRef.current
@@ -5335,6 +4471,10 @@ export default function ChatConversation() {
   const startVoiceRecording = async () => {
     if (isBlockedConversation) {
       toast.error('Unblock this user to send voice notes')
+      return
+    }
+    if (e2eeSendBlock) {
+      toast.error(e2eeSendBlock.warning)
       return
     }
     // Single recorder at a time. On touch devices this same button receives
@@ -5350,6 +4490,13 @@ export default function ChatConversation() {
     }
     if (!activeRoomId) {
       toast.error('Please select a conversation first')
+      return
+    }
+    if (e2eeSendBlock) {
+      toast.error(e2eeSendBlock.warning)
+      if (e2eeSendBlock.reason === 'pin_required') {
+        openRecoverySetup()
+      }
       return
     }
     voiceRecordingRoomRef.current = activeRoomId
@@ -6054,74 +5201,6 @@ export default function ChatConversation() {
     toast.success(`Logged out from ${chatBrandName}`)
   }
 
-  // Parse UTC timestamp reliably across all browsers and Android/iOS WebViews
-  const parseUtcDate = (isoString) => {
-    if (!isoString) return null
-    let str = String(isoString).trim()
-    if (!str) return null
-    // If SQLite/Turso timestamp arrives as "YYYY-MM-DD HH:MM:SS" without "Z" or timezone
-    if (!str.endsWith('Z') && !str.includes('+') && !str.includes('-', 10)) {
-      if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}/.test(str)) {
-        str = str.replace(' ', 'T') + 'Z'
-      }
-    }
-    const d = new Date(str)
-    return isNaN(d.getTime()) ? null : d
-  }
-
-  // Format timestamp inside active message bubbles: always show exact local device time (e.g. 12:04 pm)
-  const formatMessageTime = (isoString) => {
-    const d = parseUtcDate(isoString)
-    if (!d) return ''
-    try {
-      return timeFormatter.format(d)
-    } catch {
-      return ''
-    }
-  }
-
-  // Format timestamp for conversation list and notification feeds (smart Today / Yesterday / Date)
-  const formatTime = (isoString) => {
-    const d = parseUtcDate(isoString)
-    if (!d) return ''
-    try {
-      const now = new Date()
-      const isToday = d.toDateString() === now.toDateString()
-      if (isToday) {
-        return timeFormatter.format(d)
-      }
-      const yesterday = new Date(now)
-      yesterday.setDate(now.getDate() - 1)
-      if (d.toDateString() === yesterday.toDateString()) {
-        return 'Yesterday'
-      }
-      return shortDateFormatter.format(d)
-    } catch {
-      return ''
-    }
-  }
-
-  // Format sticky floating date separator (Today, Yesterday, Mon, Nov 9, 2026)
-  const formatMessageDateDivider = (isoString) => {
-    const d = parseUtcDate(isoString)
-    if (!d) return 'Today'
-    try {
-      const now = new Date()
-      if (d.toDateString() === now.toDateString()) {
-        return 'Today'
-      }
-      const yesterday = new Date(now)
-      yesterday.setDate(now.getDate() - 1)
-      if (d.toDateString() === yesterday.toDateString()) {
-        return 'Yesterday'
-      }
-      const isSameYear = d.getFullYear() === now.getFullYear()
-      return (isSameYear ? dividerDateFormatter : dividerDateWithYearFormatter).format(d)
-    } catch {
-      return 'Today'
-    }
-  }
-
   // Filter & sort conversations in left pane (pinned chats on top + tab filter)
   const filteredConversations = useMemo(() => {
     let list = (conversations || []).filter((c) => {
@@ -6230,6 +5309,43 @@ export default function ChatConversation() {
     }
     return result
   }, [messages, isChatImageMessage])
+
+  groupedMessagesRef.current = groupedMessages
+
+  // Keep the bounded render window synchronized across room changes, live sends, and upward prepends
+  useLayoutEffect(() => {
+    const total = groupedMessages.length
+    const headId = total ? groupedMessages[0]?.id : null
+    const tailId = total ? groupedMessages[total - 1]?.id : null
+    const prevMeta = prevWindowMetaRef.current
+
+    if (!sameId(prevMeta.roomId, activeRoomId)) {
+      prevWindowMetaRef.current = { roomId: activeRoomId, total, headId, tailId }
+      setMessageWindow(computeInitialMessageWindow(total, DEFAULT_MESSAGE_WINDOW_SIZE))
+      return
+    }
+
+    setMessageWindow((prev) => {
+      if (total <= DEFAULT_MESSAGE_WINDOW_SIZE) {
+        return { start: 0, end: total }
+      }
+      // Older messages prepended to index 0 (loadOlderMessages)
+      if (total > prevMeta.total && !sameId(headId, prevMeta.headId) && sameId(tailId, prevMeta.tailId)) {
+        return { start: 0, end: Math.min(total, MAX_RENDERED_WINDOW_ITEMS) }
+      }
+      // New message(s) appended at bottom while viewing tail
+      if (prev.end >= prevMeta.total) {
+        const nextEnd = total
+        const nextStart = Math.max(prev.start, nextEnd - MAX_RENDERED_WINDOW_ITEMS)
+        return { start: nextStart, end: nextEnd }
+      }
+      return {
+        start: Math.max(0, Math.min(prev.start, total)),
+        end: Math.max(prev.start, Math.min(prev.end, total)),
+      }
+    })
+    prevWindowMetaRef.current = { roomId: activeRoomId, total, headId, tailId }
+  }, [activeRoomId, groupedMessages])
 
   // Track which bubbles have already rendered or reconciled from an optimistic
   // send so live sends/receives animate crisply without double-popping or
@@ -6461,13 +5577,59 @@ export default function ChatConversation() {
       .map((m) => m.id)
   }, [messages, chatSearchQuery])
 
-  const scrollToMessageId = useCallback((msgId) => {
+  const scrollToMessageId = useCallback((msgId, { ringHighlight = false } = {}) => {
     if (!msgId) return
-    const el = document.getElementById(`chat-msg-${msgId}`)
-    if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    const highlightAndScroll = () => {
+      const targetId = ringHighlight ? `msg-${msgId}` : `chat-msg-${msgId}`
+      const el = document.getElementById(targetId) || document.getElementById(`chat-msg-${msgId}`)
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        if (ringHighlight) {
+          el.classList.add('ring-4', 'ring-amber-400', 'ring-offset-2')
+          setTimeout(() => {
+            el.classList.remove('ring-4', 'ring-amber-400', 'ring-offset-2')
+          }, 2200)
+        }
+        return true
+      }
+      return false
+    }
+
+    const groups = groupedMessagesRef.current || []
+    const targetIdx = groups.findIndex((g) => (
+      sameId(g.message?.id, msgId) || (g.messages || []).some((pm) => sameId(pm.id, msgId))
+    ))
+    const curWin = messageWindowRef.current
+    if (targetIdx >= 0 && (targetIdx < curWin.start || targetIdx >= curWin.end)) {
+      setMessageWindow((prev) => ensureMessageIndexInWindow(prev, targetIdx, groups.length, DEFAULT_MESSAGE_WINDOW_SIZE))
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          highlightAndScroll()
+        })
+      })
+      return
+    }
+    if (!highlightAndScroll() && ringHighlight) {
+      toast.info('Message is further up in history')
     }
   }, [])
+
+  const handleRetryDecryptRoom = useCallback(() => {
+    if (activeRoomId) fetchRoomMessages(activeRoomId)
+    fetchConversations()
+  }, [activeRoomId, fetchRoomMessages, fetchConversations])
+
+  const handleCloseWallpaperModal = useCallback(() => setShowWallpaperModal(false), [])
+  const handleCloseStarredModal = useCallback(() => setShowStarredModal(false), [])
+  const handleClosePwaInstallModal = useCallback(() => setShowPwaInstallModal(false), [])
+  const handleCloseConfirmDialog = useCallback(() => setConfirmDialog(null), [])
+  const handleJumpToStarredMessage = useCallback((msgId) => {
+    setShowStarredModal(false)
+    setShowContactInfoModal(false)
+    setTimeout(() => {
+      scrollToMessageId(msgId, { ringHighlight: true })
+    }, 180)
+  }, [scrollToMessageId])
 
   const handleNextSearchMatch = useCallback(() => {
     if (chatSearchMatches.length === 0) return
@@ -6517,15 +5679,13 @@ export default function ChatConversation() {
     const cleanUrl = String(rawUrl || '').trim()
     if (!/^https?:\/\//i.test(cleanUrl)) return
     triggerHaptic('light')
-    if (featureFlags?.privacy_shield === false) {
-      openSafeExternalUrl(cleanUrl)
-      return
-    }
+    // Always enforce local URL safety inspection and confirmation regardless of server flag.
     setPrivacyShieldTarget({
       url: cleanUrl,
       roomId: meta?.roomId || activeRoomId || null,
       senderId: meta?.senderId || null,
       senderName: meta?.senderName || '',
+      serverCheckDisabled: featureFlags?.privacy_shield === false,
     })
   }, [featureFlags?.privacy_shield, activeRoomId])
 
@@ -8214,11 +7374,15 @@ export default function ChatConversation() {
                               {getContactCustomNickname(conv) && (
                                 <Tag className="w-2.5 h-2.5 text-amber-500 shrink-0 opacity-70" title={`Custom device name (Original: ${conv.contact_name})`} />
                               )}
-                              {conv.contact_public_key && (
+                              {conv.contact_public_key ? (
                                 <span title="Text messages are end-to-end encrypted" className="inline-flex items-center text-emerald-500/80 shrink-0">
                                   <Lock className="w-2.5 h-2.5" />
                                 </span>
-                              )}
+                              ) : (!conv._fromCache && !isLegacyV1Room(conv) ? (
+                                <span title="Peer encryption key missing — sending blocked" className="inline-flex items-center text-amber-500 shrink-0">
+                                  <AlertTriangle className="w-2.5 h-2.5" />
+                                </span>
+                              ) : null)}
                             </h4>
 
                             <div className="flex items-center gap-1.5 shrink-0 ml-2">
@@ -8682,10 +7846,27 @@ export default function ChatConversation() {
                           </span>
                         </span>
                         <span className={`hidden sm:inline opacity-30 ${isLight ? 'text-slate-400' : 'text-zinc-600'}`}>•</span>
-                        <span className="hidden sm:flex items-center gap-1 text-[10px] font-medium text-emerald-600 dark:text-emerald-400 truncate" title="End-to-End Encrypted Messaging">
-                          <Lock className="w-2.5 h-2.5 shrink-0" />
-                          <span>{activeConversation?.contact_public_key ? 'Text E2EE' : 'Encrypted text'}</span>
-                        </span>
+                        {activeConvIsLegacyOrGroup ? (
+                          <span className="hidden sm:flex items-center gap-1 text-[10px] font-medium text-amber-600 dark:text-amber-400 truncate" title="Room-secret encrypted chat (legacy/group)">
+                            <Lock className="w-2.5 h-2.5 shrink-0" />
+                            <span>{activeConversation?.is_group ? 'Group encrypted' : 'Legacy room'}</span>
+                          </span>
+                        ) : (activeConvPeerKey && !identityNeedsPassphrase) ? (
+                          <span className="hidden sm:flex items-center gap-1 text-[10px] font-medium text-emerald-600 dark:text-emerald-400 truncate" title="End-to-End Encrypted Messaging (ECDH v2)">
+                            <Lock className="w-2.5 h-2.5 shrink-0" />
+                            <span>Text E2EE</span>
+                          </span>
+                        ) : activeConversation?._fromCache ? (
+                          <span className="hidden sm:flex items-center gap-1 text-[10px] font-medium text-amber-600 dark:text-amber-400 truncate" title="Syncing encryption keys">
+                            <Lock className="w-2.5 h-2.5 shrink-0" />
+                            <span>Syncing keys…</span>
+                          </span>
+                        ) : (
+                          <span className="hidden sm:flex items-center gap-1 text-[10px] font-semibold text-rose-600 dark:text-rose-400 truncate" title={e2eeSendBlock?.warning || 'End-to-end encryption unavailable'}>
+                            <ShieldAlert className="w-2.5 h-2.5 shrink-0" />
+                            <span>{identityNeedsPassphrase ? 'Unlock E2EE PIN' : 'E2EE key missing'}</span>
+                          </span>
+                        )}
                       </p>
                     </div>
                   </div>
@@ -9258,832 +8439,42 @@ export default function ChatConversation() {
                     )}
                   </div>
                 ) : (
-                  (groupedMessages || []).map((item, idx) => {
-                    const isAlbum = item.type === 'album'
-                    const m = item.message
-                    const lastMsg = item.lastMessage || m
-                    const album = item.messages || [m]
-                    const isUser = sameId(m.user_id, chatUser?.id) || (m.sender_type === 'user' && m.username === chatUser?.username)
-                    const curDate = parseUtcDate(m.created_at)
-                    const curDateStr = curDate ? curDate.toDateString() : ''
-                    const prevItem = idx > 0 ? groupedMessages[idx - 1] : null
-                    const prevMsg = prevItem ? prevItem.message : null
-                    const prevDate = prevMsg ? parseUtcDate(prevMsg.created_at) : null
-                    const prevDateStr = prevDate ? prevDate.toDateString() : ''
-                    const showDateDivider = idx === 0 || (curDateStr && curDateStr !== prevDateStr)
-
-                    const isSameSenderAsPrev = Boolean(
-                      prevMsg &&
-                      (sameId(prevMsg.user_id, m.user_id) || (prevMsg.sender_type === 'user' && prevMsg.username === m.username)) &&
-                      curDateStr === prevDateStr
-                    )
-                    const isFirstInGroup = !isSameSenderAsPrev
-
-                    const nextItem = idx < groupedMessages.length - 1 ? groupedMessages[idx + 1] : null
-                    const nextMsg = nextItem ? nextItem.message : null
-                    const nextDate = nextMsg ? parseUtcDate(nextMsg.created_at) : null
-                    const nextDateStr = nextDate ? nextDate.toDateString() : ''
-                    const isSameSenderAsNext = Boolean(
-                      nextMsg &&
-                      (sameId(nextMsg.user_id, m.user_id) || (nextMsg.sender_type === 'user' && nextMsg.username === m.username)) &&
-                      curDateStr === nextDateStr
-                    )
-                    const isLastInGroup = !isSameSenderAsNext
-
-                    const bubbleCorners = isUser
-                      ? (isFirstInGroup && isLastInGroup
-                          ? 'rounded-2xl rounded-br-none'
-                          : isFirstInGroup
-                            ? 'rounded-2xl rounded-br-md'
-                            : isLastInGroup
-                              ? 'rounded-2xl rounded-tr-md rounded-br-none'
-                              : 'rounded-2xl rounded-r-md')
-                      : (isFirstInGroup && isLastInGroup
-                          ? 'rounded-2xl rounded-bl-none'
-                          : isFirstInGroup
-                            ? 'rounded-2xl rounded-bl-md'
-                            : isLastInGroup
-                              ? 'rounded-2xl rounded-tl-md rounded-bl-none'
-                              : 'rounded-2xl rounded-l-md')
-
-                    const hasMedia = Boolean(m.media_url)
-                    const isImage = isChatImageMessage(m)
-                    const hasText = Boolean(getMeaningfulMessageText(m))
-
-                    const singleImageIdx = isImage ? allChatImages.findIndex((img) => sameId(img.id, m.id)) : -1
-
-                    const albumImages = isAlbum
-                      ? album.map((pm, pIdx) => ({
-                          url: resolveMediaUrl(pm.media_url),
-                          id: pm.id,
-                          caption: getMeaningfulMessageText(pm),
-                          sender_name: pm.sender_name,
-                          created_at: pm.created_at,
-                          index: pIdx,
-                        }))
-                      : []
-
-                    const albumCaptions = isAlbum
-                      ? album
-                          .map((pm) => getMeaningfulMessageText(pm).trim())
-                          .filter(Boolean)
-                      : []
-                    const hasAlbumCaptions = albumCaptions.length > 0
-
-                    const albumReactions = (() => {
-                      if (!isAlbum) return []
-                      const map = {}
-                      album.forEach((pm) => {
-                        (pm.reactions || []).forEach((r) => {
-                          if (!map[r.emoji]) {
-                            map[r.emoji] = { emoji: r.emoji, count: 0, mine: false, targetId: pm.id }
-                          }
-                          map[r.emoji].count += r.count || 1
-                          if (r.mine) map[r.emoji].mine = true
-                        })
-                      })
-                      return Object.values(map)
-                    })()
-
-                    const renderCellUploadOverlay = (pm) => {
-                      if (pm._uploading) {
-                        return (
-                          <div className="absolute inset-0 bg-black/55 backdrop-blur-[2px] flex flex-col items-center justify-center gap-1 z-10 select-none">
-                            <div className="relative w-10 h-10 flex items-center justify-center">
-                              <svg className="w-10 h-10 -rotate-90 transform" viewBox="0 0 48 48">
-                                <circle cx="24" cy="24" r="20" className="stroke-white/20 fill-none" strokeWidth="3.5" />
-                                <circle
-                                  cx="24"
-                                  cy="24"
-                                  r="20"
-                                  className="stroke-[#facc15] fill-none transition-all duration-150 ease-out"
-                                  strokeWidth="3.5"
-                                  strokeDasharray={2 * Math.PI * 20}
-                                  strokeDashoffset={2 * Math.PI * 20 * (1 - (pm._uploadProgress || 0) / 100)}
-                                  strokeLinecap="round"
-                                />
-                              </svg>
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation()
-                                  handleCancelUpload(pm.id)
-                                }}
-                                className="absolute inset-0 flex items-center justify-center text-white/90 hover:text-white transition cursor-pointer"
-                                title="Cancel upload"
-                              >
-                                <X className="w-3.5 h-3.5 drop-shadow" />
-                              </button>
-                            </div>
-                            <span className="text-[10px] font-black text-white tracking-wider drop-shadow-md">
-                              {pm._uploadProgress || 0}%
-                            </span>
-                          </div>
-                        )
-                      }
-                      if (pm._uploadFailed || pm._failed) {
-                        return (
-                          <div
-                            title={pm._failReason || 'Failed to send'}
-                            className="absolute inset-0 bg-black/70 backdrop-blur-[2px] flex flex-col items-center justify-center gap-1.5 p-2 text-center z-10 select-none"
-                          >
-                            <div className="w-8 h-8 rounded-full bg-rose-500/25 border border-rose-400/50 flex items-center justify-center text-rose-300 shadow">
-                              <AlertCircle className="w-4 h-4" />
-                            </div>
-                            <p className="text-[10.5px] font-bold text-white drop-shadow">
-                              {pm._uploadFailed ? 'Upload failed' : 'Send failed'}
-                            </p>
-                            <div className="flex items-center gap-1.5 mt-0.5">
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation()
-                                  handleRetryAnyMessage(pm)
-                                }}
-                                className="px-2.5 py-1 rounded-full bg-[#facc15] text-[#09090b] text-[10.5px] font-black flex items-center gap-1 shadow-md hover:bg-yellow-400 active:scale-95 transition cursor-pointer"
-                              >
-                                <RotateCw className="w-3 h-3" />
-                                <span>Retry</span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation()
-                                  handleCancelUpload(pm.id)
-                                }}
-                                title="Remove failed attachment"
-                                className="px-2 py-1 rounded-full bg-white/20 text-white text-[10.5px] font-semibold hover:bg-rose-500/80 active:scale-95 transition cursor-pointer"
-                              >
-                                <Trash2 className="w-3 h-3" />
-                              </button>
-                            </div>
-                          </div>
-                        )
-                      }
-                      return null
-                    }
-
-                    return (
-                      <div
-                        key={item.id}
-                        id={`chat-msg-${m.id}`}
-                        style={{
-                          contentVisibility: 'auto',
-                          containIntrinsicSize: '64px'
-                        }}
-                        className={`chat-message-row w-full flex flex-col transition-all duration-300 rounded-2xl ${
-                          isSearchingChat && chatSearchQuery.trim() && sameId(m.id, chatSearchMatches[chatSearchMatchIndex])
-                            ? 'ring-2 ring-amber-400 bg-amber-400/15 p-1 -m-1 shadow-[0_0_24px_rgba(250,204,21,0.35)]'
-                            : isSearchingChat && chatSearchQuery.trim() && chatSearchMatches.some((mid) => sameId(mid, m.id))
-                              ? 'ring-1 ring-amber-400/40 bg-amber-400/5'
-                              : ''
-                        }`}
-                      >
-                        {/* Floating Glassmorphic Date Separator (WhatsApp / Telegram style) */}
-                        {showDateDivider && (
-                          <div className="flex justify-center my-3 select-none pointer-events-none">
-                            <span className={`rounded-full border px-3 py-1 text-[10.5px] font-medium tracking-wide backdrop-blur-md ${
-                              isLight 
-                                ? 'border-[#e4e7ec] bg-white/90 text-slate-500 shadow-sm' 
-                                : 'border-white/[0.07] bg-[#16181d]/90 text-zinc-400 shadow-sm'
-                            }`}>
-                              {formatMessageDateDivider(m.created_at)}
-                            </span>
-                          </div>
-                        )}
-
-                        {/* Message Bubble Body with Swipe-to-reply and Double-tap */}
-                        {(() => {
-                          const bubbleAnim = bubbleAnimById.get(item.id)
-                          return (
-                            <div
-                              style={bubbleAnim?.delayMs ? { animationDelay: `${bubbleAnim.delayMs}ms` } : undefined}
-                              className={`flex flex-col ${isUser ? 'items-end' : 'items-start'} max-w-[85%] sm:max-w-[70%] ${
-                                isUser ? 'ml-auto' : 'mr-auto'
-                              } ${isFirstInGroup ? 'mt-2.5 sm:mt-3' : 'mt-1'} ${isLastInGroup ? 'mb-2' : 'mb-0.5'} ${
-                                bubbleAnim?.className || ''
-                              }`}
-                            >
-                              <SwipeableMessageBubble
-                            isUser={isUser}
-                            m={m}
-                            onSwipeReply={handleSwipeReply}
-                            onDoubleTap={handleDoubleTapReaction}
-                            onLongPress={handleLongPressMessage}
-                          >
-                            <div
-                              id={`msg-${m.id}`}
-                              data-message-id={m.id}
-                              data-message-bubble="true"
-                              onDoubleClick={() => handleDoubleTapReaction(m)}
-                              style={{ WebkitTouchCallout: 'none' }}
-                              className={`group relative jdlx-stealth-msg ${
-                                isAlbum
-                                  ? 'p-1 sm:p-1.5 w-[280px] sm:w-[320px] max-w-full'
-                                  : (isImage && !hasText)
-                                    ? 'p-1 sm:p-1.5 w-[260px] sm:w-[300px] max-w-full'
-                                    : 'px-3.5 py-2 sm:px-4 sm:py-2.5 text-[13px] sm:text-[14px]'
-                              } break-words leading-relaxed shadow-sm select-none md:select-text ${bubbleCorners} ${
-                                isUser
-                                  ? 'bg-[var(--bubble-out)] font-medium text-[#201804]'
-                                  : isLight
-                                    ? 'border border-[#e4e7ec] bg-white text-slate-900'
-                                    : 'border border-white/[0.06] bg-[#16181d] text-zinc-100'
-                              }`}
-                            >
-                              {/* Floating Heart Burst on Double-Tap */}
-                              {album.some((x) => sameId(floatingHeartId, x.id)) && (
-                                <span className="absolute top-1/2 left-1/2 pointer-events-none text-3xl z-30 animate-heart-float select-none">
-                                  ❤️
-                                </span>
-                              )}
-
-                              {/* Authentic Corner Tail Notch */}
-                              {isLastInGroup && (
-                                isUser ? (
-                                  <span className="absolute -right-2 bottom-0 w-2 h-3.5 pointer-events-none select-none z-10" aria-hidden="true">
-                                    <svg viewBox="0 0 8 14" className="h-3.5 w-2 fill-[var(--bubble-out-edge)]">
-                                      <path d="M0,0 C0,7 3,12 8,14 L0,14 Z" />
-                                    </svg>
-                                  </span>
-                                ) : (
-                                  <span className="absolute -left-2 bottom-0 w-2 h-3.5 pointer-events-none select-none z-10" aria-hidden="true">
-                                    <svg viewBox="0 0 8 14" className={`h-3.5 w-2 ${isLight ? 'fill-white' : 'fill-[#16181d]'}`}>
-                                      <path d="M8,0 C8,7 5,12 0,14 L8,14 Z" />
-                                    </svg>
-                                  </span>
-                                )
-                              )}
-
-                              {/* Sender Name ONLY in Group Chats (never in 1-on-1 direct chats) */}
-                              {!isUser && isFirstInGroup && activeConversation?.room_type === 'group' && (
-                                <p className={`text-[11px] font-bold mb-1 tracking-tight select-none ${isAlbum || (isImage && !hasText) ? 'px-1.5 pt-0.5' : ''} ${
-                                  isLight ? 'text-amber-700' : 'text-amber-400'
-                                }`}>
-                                  {m.sender_name || 'Member'}
-                                </p>
-                              )}
-
-                              {/* Quoted reply context */}
-                              {m.reply_to_id && (() => {
-                                const quoted = (messages || []).find((x) => sameId(x.id, m.reply_to_id))
-                                return (
-                                  <div className={`mb-1.5 px-2.5 py-1.5 rounded-lg border-l-2 text-[11px] ${
-                                    isUser
-                                      ? 'bg-black/10 border-[#09090b]/50 text-[#09090b]'
-                                      : isLight
-                                        ? 'bg-slate-50 border-amber-400 text-slate-700'
-                                        : 'bg-[#09090b]/80 border-[#facc15] text-zinc-300'
-                                  } ${isAlbum || (isImage && !hasText) ? 'mx-1 mt-1 mb-1.5' : ''}`}>
-                                    <p className="font-black truncate">
-                                      {quoted ? (quoted.sender_name || 'Message') : 'Message'}
-                                    </p>
-                                    <p className="truncate opacity-80">
-                                      {quoted
-                                        ? (quoted.deleted || quoted.message_type === 'deleted'
-                                          ? 'This message was deleted'
-                                          : (getMeaningfulMessageText(quoted) || getMessageMediaFallbackLabel(quoted)))
-                                        : 'Original message'}
-                                    </p>
-                                  </div>
-                                )
-                              })()}
-
-                              {/* ── MULTI-PHOTO ALBUM / COLLAGE VIEW (Item 2 Standard) ── */}
-                              {isAlbum ? (
-                                <div className="flex flex-col">
-                                  <div className="relative rounded-xl overflow-hidden shadow-xs">
-                                    {/* 2 Photos: Side-by-Side 50/50 Split */}
-                                    {album.length === 2 && (
-                                      <div className="grid grid-cols-2 gap-1 rounded-xl overflow-hidden bg-black/20">
-                                        {album.slice(0, 2).map((pm, pIdx) => (
-                                          <div key={pm.id} className="relative aspect-square overflow-hidden group/cell bg-zinc-900/60">
-                                            <img
-                                              src={pm._previewUrl || resolveMediaUrl(pm.media_url)}
-                                              alt={`Photo ${pIdx + 1}`}
-                                              loading="lazy"
-                                              decoding="async"
-                                              onClick={() => {
-                                                if (pm._uploading || pm._uploadFailed || pm._failed || (typeof pm.id === 'number' && pm.id < 0)) return
-                                                openLightbox(resolveMediaUrl(pm.media_url), albumImages, pIdx)
-                                              }}
-                                              className={`w-full h-full object-cover transition-transform duration-200 ${
-                                                pm._uploading ? 'filter brightness-75' : 'cursor-pointer hover:scale-[1.03]'
-                                              }`}
-                                            />
-                                            {renderCellUploadOverlay(pm)}
-                                          </div>
-                                        ))}
-                                      </div>
-                                    )}
-
-                                    {/* 3 Photos: 1 Prominent Top Banner + 2 Side-by-Side Below */}
-                                    {album.length === 3 && (
-                                      <div className="grid grid-cols-2 gap-1 rounded-xl overflow-hidden bg-black/20">
-                                        <div className="col-span-2 relative aspect-[16/10] overflow-hidden group/cell bg-zinc-900/60">
-                                          <img
-                                            src={album[0]._previewUrl || resolveMediaUrl(album[0].media_url)}
-                                            alt="Photo 1"
-                                            loading="lazy"
-                                            decoding="async"
-                                            onClick={() => {
-                                              if (album[0]._uploading || album[0]._uploadFailed || album[0]._failed || (typeof album[0].id === 'number' && album[0].id < 0)) return
-                                              openLightbox(resolveMediaUrl(album[0].media_url), albumImages, 0)
-                                            }}
-                                            className={`w-full h-full object-cover transition-transform duration-200 ${
-                                              album[0]._uploading ? 'filter brightness-75' : 'cursor-pointer hover:scale-[1.03]'
-                                            }`}
-                                          />
-                                          {renderCellUploadOverlay(album[0])}
-                                        </div>
-                                        {album.slice(1, 3).map((pm, idx) => {
-                                          const pIdx = idx + 1
-                                          return (
-                                            <div key={pm.id} className="col-span-1 relative aspect-square overflow-hidden group/cell bg-zinc-900/60">
-                                              <img
-                                                src={pm._previewUrl || resolveMediaUrl(pm.media_url)}
-                                                alt={`Photo ${pIdx + 1}`}
-                                              loading="lazy"
-                                              decoding="async"
-                                                onClick={() => {
-                                                  if (pm._uploading || pm._uploadFailed || pm._failed || (typeof pm.id === 'number' && pm.id < 0)) return
-                                                  openLightbox(resolveMediaUrl(pm.media_url), albumImages, pIdx)
-                                                }}
-                                                className={`w-full h-full object-cover transition-transform duration-200 ${
-                                                  pm._uploading ? 'filter brightness-75' : 'cursor-pointer hover:scale-[1.03]'
-                                                }`}
-                                              />
-                                              {renderCellUploadOverlay(pm)}
-                                            </div>
-                                          )
-                                        })}
-                                      </div>
-                                    )}
-
-                                    {/* 4 Photos: Clean 2x2 Grid Collage */}
-                                    {album.length === 4 && (
-                                      <div className="grid grid-cols-2 gap-1 rounded-xl overflow-hidden bg-black/20">
-                                        {album.slice(0, 4).map((pm, pIdx) => (
-                                          <div key={pm.id} className="col-span-1 relative aspect-square overflow-hidden group/cell bg-zinc-900/60">
-                                            <img
-                                              src={pm._previewUrl || resolveMediaUrl(pm.media_url)}
-                                              alt={`Photo ${pIdx + 1}`}
-                                              loading="lazy"
-                                              decoding="async"
-                                              onClick={() => {
-                                                if (pm._uploading || pm._uploadFailed || pm._failed || (typeof pm.id === 'number' && pm.id < 0)) return
-                                                openLightbox(resolveMediaUrl(pm.media_url), albumImages, pIdx)
-                                              }}
-                                              className={`w-full h-full object-cover transition-transform duration-200 ${
-                                                pm._uploading ? 'filter brightness-75' : 'cursor-pointer hover:scale-[1.03]'
-                                              }`}
-                                            />
-                                            {renderCellUploadOverlay(pm)}
-                                          </div>
-                                        ))}
-                                      </div>
-                                    )}
-
-                                    {/* 5+ Photos: 2x2 Grid with Frosted +N Badge on 4th Cell */}
-                                    {album.length >= 5 && (
-                                      <div className="grid grid-cols-2 gap-1 rounded-xl overflow-hidden bg-black/20">
-                                        {album.slice(0, 3).map((pm, pIdx) => (
-                                          <div key={pm.id} className="col-span-1 relative aspect-square overflow-hidden group/cell bg-zinc-900/60">
-                                            <img
-                                              src={pm._previewUrl || resolveMediaUrl(pm.media_url)}
-                                              alt={`Photo ${pIdx + 1}`}
-                                              loading="lazy"
-                                              decoding="async"
-                                              onClick={() => {
-                                                if (pm._uploading || pm._uploadFailed || pm._failed || (typeof pm.id === 'number' && pm.id < 0)) return
-                                                openLightbox(resolveMediaUrl(pm.media_url), albumImages, pIdx)
-                                              }}
-                                              className={`w-full h-full object-cover transition-transform duration-200 ${
-                                                pm._uploading ? 'filter brightness-75' : 'cursor-pointer hover:scale-[1.03]'
-                                              }`}
-                                            />
-                                            {renderCellUploadOverlay(pm)}
-                                          </div>
-                                        ))}
-                                        <div
-                                          className="col-span-1 relative aspect-square overflow-hidden group/cell bg-zinc-900/60 cursor-pointer"
-                                          onClick={() => {
-                                            const pm = album[3]
-                                            if (pm._uploading || pm._uploadFailed || pm._failed || (typeof pm.id === 'number' && pm.id < 0)) return
-                                            openLightbox(resolveMediaUrl(pm.media_url), albumImages, 3)
-                                          }}
-                                        >
-                                          <img
-                                            src={album[3]._previewUrl || resolveMediaUrl(album[3].media_url)}
-                                            alt="Photo 4"
-                                            loading="lazy"
-                                            decoding="async"
-                                            className="w-full h-full object-cover filter brightness-[0.55] transition-transform duration-200 hover:scale-[1.03]"
-                                          />
-                                          <div className="absolute inset-0 bg-black/45 backdrop-blur-[2px] flex flex-col items-center justify-center text-white pointer-events-none">
-                                            <span className="text-2xl sm:text-3xl font-black drop-shadow-lg tracking-tight">
-                                              +{album.length - 3}
-                                            </span>
-                                            <span className="text-[10px] font-bold uppercase tracking-wider opacity-90 drop-shadow">
-                                              photos
-                                            </span>
-                                          </div>
-                                          {renderCellUploadOverlay(album[3])}
-                                        </div>
-                                      </div>
-                                    )}
-
-                                    {/* Floating Timestamp & Read Status for Album when NO Caption is attached */}
-                                    {!hasAlbumCaptions && (
-                                      <div className={`absolute bottom-2 right-2 px-2 py-0.5 rounded-full bg-black/60 backdrop-blur-md text-white text-[10px] flex items-center gap-1 shadow-md z-10 select-none ${
-                                        album.some((pm) => pm._failed || pm._uploadFailed) ? 'pointer-events-auto' : 'pointer-events-none'
-                                      }`}>
-                                        <span className="tracking-tight">{formatMessageTime(lastMsg.created_at)}</span>
-                                        {album.some((pm) => isMessageStarred(pm.id)) && (
-                                          <span title="Starred message" className="inline-flex items-center text-amber-400 fill-amber-400">
-                                            <Star className="w-2.5 h-2.5 fill-current" />
-                                          </span>
-                                        )}
-                                        {isUser && renderMessageStatusTicks(lastMsg, {
-                                          isFloatingDark: true,
-                                          isAlbum: true,
-                                          albumMessages: album,
-                                          onRetry: () => handleRetryAlbum(album)
-                                        })}
-                                      </div>
-                                    )}
-                                  </div>
-
-                                  {/* Album Caption(s) if attached */}
-                                  {hasAlbumCaptions && (
-                                    <div className="px-2 pt-2 pb-0.5 space-y-1">
-                                      {albumCaptions.map((cap, cIdx) => (
-                                        <p key={cIdx} className="text-[13px] sm:text-[14px] leading-relaxed select-none md:select-text break-words">
-                                          {renderHighlightedMessageText(
-                                            cap,
-                                            isSearchingChat ? chatSearchQuery : '',
-                                            sameId(m.id, chatSearchMatches[chatSearchMatchIndex]),
-                                            {
-                                              roomId: activeRoomId,
-                                              senderId: !isUser ? (m.user_id || activeConversation?.other_user?.id || null) : null,
-                                              senderName: !isUser ? getContactDisplayName(activeConversation) : ''
-                                            }
-                                          )}
-                                        </p>
-                                      ))}
-                                    </div>
-                                  )}
-
-                                  {/* Combined Reactions for Album */}
-                                  {albumReactions.length > 0 && (
-                                    <div className="flex flex-wrap gap-1.5 px-1.5 pt-1.5 pb-0.5 w-full">
-                                      {albumReactions.map((r) => (
-                                        <button
-                                          key={r.emoji}
-                                          type="button"
-                                          aria-pressed={Boolean(r.mine)}
-                                          aria-label={`${r.mine ? 'Remove' : 'Add'} ${r.emoji} reaction`}
-                                          onClick={() => toggleReaction(r.targetId || m.id, r.emoji)}
-                                          className={`min-h-[26px] px-2 py-0.5 rounded-full text-[11.5px] inline-flex items-center gap-1 border active:scale-95 transition ${
-                                            r.mine
-                                              ? 'bg-amber-500/20 border-amber-500/50'
-                                              : isUser
-                                                ? 'bg-black/10 border-black/20'
-                                                : isLight
-                                                  ? 'bg-slate-100 border-slate-200'
-                                                  : 'bg-[#27272a] border-[#3f3f46]'
-                                          }`}
-                                        >
-                                          <span>{r.emoji}</span>
-                                          <span className="font-semibold">{r.count}</span>
-                                        </button>
-                                      ))}
-                                    </div>
-                                  )}
-
-                                  {/* Inline Metadata Cluster below Album Caption */}
-                                  {hasAlbumCaptions && (
-                                    <div
-                                      className={`flex items-center justify-end gap-1 text-[10px] select-none ml-auto shrink-0 self-end px-2 pb-1 ${
-                                        isUser 
-                                          ? 'text-[#09090b]/80 font-semibold' 
-                                          : isLight 
-                                            ? 'text-slate-500 font-medium' 
-                                            : 'text-zinc-400 font-medium'
-                                      }`}
-                                    >
-                                      <span className="tracking-tight">{formatMessageTime(lastMsg.created_at)}</span>
-                                      <button
-                                        type="button"
-                                        onClick={(e) => {
-                                          const rect = e.currentTarget.closest('[data-message-bubble]')?.getBoundingClientRect() || e.currentTarget.getBoundingClientRect()
-                                          handleOpenActionMenu(lastMsg, rect)
-                                        }}
-                                        title="Message actions"
-                                        className="hidden md:inline-flex opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity p-0.5 -mr-0.5 cursor-pointer"
-                                      >
-                                        <MoreVertical className="w-3 h-3" />
-                                      </button>
-                                      {isUser && renderMessageStatusTicks(lastMsg, {
-                                        isFloatingDark: false,
-                                        isAlbum: true,
-                                        albumMessages: album,
-                                        onRetry: () => handleRetryAlbum(album)
-                                      })}
-                                    </div>
-                                  )}
-                                </div>
-                              ) : (
-                                /* ── SINGLE MESSAGE (Photo, Audio, Video, Document, or Text) ── */
-                                <>
-                                  {/* Voice Note Player */}
-                                  {m.media_url && getChatAttachmentKind(m) === 'audio' && (
-                                    <VoiceNotePlayer
-                                      audioUrl={m._previewUrl || resolveMediaUrl(m.media_url)}
-                                      isUser={isUser}
-                                      isLight={isLight}
-                                      seedId={m.id}
-                                    />
-                                  )}
-
-                                  {/* Video Player */}
-                                  {m.media_url && getChatAttachmentKind(m) === 'video' && (
-                                    <video
-                                      controls
-                                      playsInline
-                                      src={m._previewUrl || resolveMediaUrl(m.media_url)}
-                                      className="max-h-60 rounded-xl mb-1.5"
-                                    />
-                                  )}
-
-                                  {/* Document (PDF) Attachment */}
-                                  {m.media_url && getChatAttachmentKind(m) === 'document' && (() => {
-                                    const isUnsentMedia = Boolean(m._uploading || m._uploadFailed || m._failed || (typeof m.id === 'number' && m.id < 0))
-                                    const docUrl = isUnsentMedia ? '#' : sanitizeSafeUrl(resolveMediaUrl(m.media_url))
-                                    const docName = m._rawFile?.name || getMediaFileName(m.media_url, 'Document.pdf').replace(/^chat_[a-f0-9]+_/i, '')
-                                    return (
-                                      <a
-                                        href={docUrl}
-                                        download={docName}
-                                        onClick={(e) => {
-                                          e.preventDefault()
-                                          if (isUnsentMedia) return
-                                          triggerHaptic('light')
-                                          handleDownloadMedia(docUrl, docName, 'JDLX_Document')
-                                        }}
-                                        className={`mb-2 p-2.5 rounded-xl border flex items-center gap-3 transition-all ${
-                                          isUser
-                                            ? 'bg-black/15 border-black/20 text-[#09090b] hover:bg-black/20'
-                                            : isLight
-                                              ? 'bg-slate-100 border-slate-200 text-slate-800 hover:bg-slate-200/80'
-                                              : 'bg-white/10 border-white/15 text-white hover:bg-white/15'
-                                        }`}
-                                      >
-                                        <div className="w-10 h-10 rounded-xl flex items-center justify-center bg-blue-500/20 text-blue-500 shrink-0 shadow-xs">
-                                          <FileText className="w-5 h-5" />
-                                        </div>
-                                        <div className="min-w-0 flex-1">
-                                          <p className="text-xs font-bold truncate">
-                                            {docName}
-                                          </p>
-                                          <span className="text-[10px] opacity-75 font-semibold">
-                                            {m._uploading
-                                              ? `Uploading PDF… ${m._uploadProgress || 0}%`
-                                              : (m._uploadFailed || m._failed)
-                                                ? 'PDF send failed'
-                                                : 'PDF Document • Tap to download'}
-                                          </span>
-                                        </div>
-                                        <Download className="w-4 h-4 shrink-0 opacity-70" />
-                                      </a>
-                                    )
-                                  })()}
-
-                                  {/* Upload / Failure Controls for Audio, Video, and Document Bubbles */}
-                                  {!isImage && m.media_url && (m._uploading || m._uploadFailed || m._failed) && (
-                                    <div className="mb-1.5 flex items-center justify-between gap-2 rounded-lg bg-black/15 px-2.5 py-1.5 text-[11px] font-bold">
-                                      {m._uploading ? (
-                                        <>
-                                          <span className="opacity-85">Uploading… {m._uploadProgress || 0}%</span>
-                                          <button
-                                            type="button"
-                                            onClick={(e) => {
-                                              e.stopPropagation()
-                                              handleCancelUpload(m.id)
-                                            }}
-                                            className="px-2 py-0.5 rounded-full bg-black/20 hover:bg-rose-500 hover:text-white transition cursor-pointer"
-                                          >
-                                            Cancel
-                                          </button>
-                                        </>
-                                      ) : (
-                                        <>
-                                          <span className="text-rose-700 dark:text-rose-300 truncate">
-                                            {m._uploadFailed ? 'Upload failed' : 'Send failed'}
-                                          </span>
-                                          <div className="flex items-center gap-1.5 shrink-0">
-                                            <button
-                                              type="button"
-                                              onClick={(e) => {
-                                                e.stopPropagation()
-                                                handleRetryAnyMessage(m)
-                                              }}
-                                              className="px-2 py-0.5 rounded-full bg-[#09090b] text-[#facc15] text-[10px] font-black inline-flex items-center gap-1 hover:opacity-90 active:scale-95 transition cursor-pointer"
-                                            >
-                                              <RotateCw className="w-2.5 h-2.5" />
-                                              <span>Retry</span>
-                                            </button>
-                                            <button
-                                              type="button"
-                                              onClick={(e) => {
-                                                e.stopPropagation()
-                                                handleCancelUpload(m.id)
-                                              }}
-                                              title="Remove"
-                                              className="p-1 rounded-full bg-black/15 hover:bg-rose-500 hover:text-white transition cursor-pointer"
-                                            >
-                                              <Trash2 className="w-3 h-3" />
-                                            </button>
-                                          </div>
-                                        </>
-                                      )}
-                                    </div>
-                                  )}
-
-                                  {/* Single Image Attachment */}
-                                  {isImage && (
-                                    <div className="relative mb-1 overflow-hidden rounded-xl cursor-pointer group/single select-none">
-                                      <img
-                                        src={m._previewUrl || resolveMediaUrl(m.media_url)}
-                                        alt="Attachment"
-                                        loading="lazy"
-                                        decoding="async"
-                                        onClick={() => {
-                                          if (m._uploading || m._uploadFailed || m._failed || (typeof m.id === 'number' && m.id < 0)) return
-                                          openLightbox(resolveMediaUrl(m.media_url), allChatImages, singleImageIdx >= 0 ? singleImageIdx : 0)
-                                        }}
-                                        className={`max-h-72 w-full rounded-xl object-cover transition-all duration-200 ${
-                                          m._uploading ? 'filter brightness-75' : 'hover:scale-[1.01]'
-                                        }`}
-                                      />
-                                      {renderCellUploadOverlay(m)}
-
-                                      {/* Floating Timestamp & Read ticks for Single Photo without Caption */}
-                                      {!hasText && (
-                                        <div className={`absolute bottom-2 right-2 px-2 py-0.5 rounded-full bg-black/60 backdrop-blur-md text-white text-[10px] flex items-center gap-1 shadow-md z-10 select-none ${
-                                          (m._failed || m._uploadFailed) ? 'pointer-events-auto' : 'pointer-events-none'
-                                        }`}>
-                                          <span className="tracking-tight">{formatMessageTime(m.created_at)}</span>
-                                          {isMessageStarred(m.id) && (
-                                            <span title="Starred message" className="inline-flex items-center text-amber-400 fill-amber-400">
-                                              <Star className="w-2.5 h-2.5 fill-current" />
-                                            </span>
-                                          )}
-                                          {isUser && renderMessageStatusTicks(m, { isFloatingDark: true, onRetry: handleRetryAnyMessage })}
-                                        </div>
-                                      )}
-                                    </div>
-                                  )}
-
-                                  {/* Text Message Content & Inline Metadata Cluster (when text exists) */}
-                                  {(!isImage || hasText) && (
-                                    <div className="flex flex-wrap items-end justify-between gap-x-2.5 gap-y-0.5 min-w-[80px]">
-                                      {m.message_type === 'capsule' && !m.deleted && m.message_type !== 'deleted' && (
-                                        <div className={`w-full mb-1`}>
-                                          <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-black ${
-                                            isUser
-                                              ? 'bg-black/15 text-[#09090b]'
-                                              : 'bg-[#facc15]/15 text-[#facc15] border border-[#facc15]/30'
-                                          }`}>
-                                            <Hourglass className="w-3 h-3 shrink-0" />
-                                            <span>Secret Capsule Unlocked</span>
-                                          </span>
-                                        </div>
-                                      )}
-                                      {m.deleted || m.message_type === 'deleted' ? (
-                                        <p className="italic text-[13.5px] opacity-75 inline-flex items-center gap-1.5">
-                                          <Ban className="w-3.5 h-3.5 shrink-0" />
-                                          <span>This message was deleted</span>
-                                        </p>
-                                      ) : (m._locked || m.message === '🔒 [Encrypted Message]') ? (
-                                        <div className="text-[14px] leading-relaxed break-words flex flex-wrap items-center gap-1.5 py-0.5">
-                                          <Lock className={`w-3.5 h-3.5 shrink-0 ${isUser ? 'text-[#09090b]/80' : 'text-amber-500'}`} />
-                                          <span className="opacity-85 select-none md:select-text">Encrypted message</span>
-                                          <button
-                                            type="button"
-                                            onClick={(e) => {
-                                              e.stopPropagation()
-                                              if (activeRoomId) fetchRoomMessages(activeRoomId)
-                                              fetchConversations()
-                                            }}
-                                            className={`text-[11px] font-bold underline cursor-pointer px-1 py-0.5 ${
-                                              isUser ? 'text-[#09090b] hover:opacity-80' : 'text-amber-500 hover:text-amber-400'
-                                            }`}
-                                            title="Click to retry decrypting message"
-                                          >
-                                            Tap to decrypt
-                                          </button>
-                                        </div>
-                                      ) : hasText ? (
-                                        <div className="text-[14.5px] sm:text-[14px] leading-[1.45] break-words select-none md:select-text">
-                                          {renderHighlightedMessageText(
-                                            m.message,
-                                            isSearchingChat ? chatSearchQuery : '',
-                                            sameId(m.id, chatSearchMatches[chatSearchMatchIndex]),
-                                            {
-                                              roomId: activeRoomId,
-                                              senderId: !isUser ? (m.user_id || activeConversation?.other_user?.id || null) : null,
-                                              senderName: !isUser ? getContactDisplayName(activeConversation) : ''
-                                            }
-                                          )}
-                                        </div>
-                                      ) : null}
-
-                                      {/* Emoji reactions */}
-                                      {Array.isArray(m.reactions) && m.reactions.length > 0 && (
-                                        <div className="flex flex-wrap gap-1.5 mt-1 mb-0.5 w-full">
-                                          {m.reactions.map((r) => (
-                                            <button
-                                              key={r.emoji}
-                                              type="button"
-                                              aria-pressed={Boolean(r.mine)}
-                                              aria-label={`${r.mine ? 'Remove' : 'Add'} ${r.emoji} reaction`}
-                                              onClick={() => toggleReaction(m.id, r.emoji)}
-                                              className={`min-h-[26px] px-2 py-0.5 rounded-full text-[11.5px] inline-flex items-center gap-1 border active:scale-95 transition animate-reaction-pop ${
-                                                r.mine
-                                                  ? 'bg-amber-500/20 border-amber-500/50'
-                                                  : isUser
-                                                    ? 'bg-black/10 border-black/20'
-                                                    : isLight
-                                                      ? 'bg-slate-100 border-slate-200'
-                                                      : 'bg-[#27272a] border-[#3f3f46]'
-                                              }`}
-                                            >
-                                              <span>{r.emoji}</span>
-                                              <span className="font-semibold">{r.count}</span>
-                                            </button>
-                                          ))}
-                                        </div>
-                                      )}
-
-                                      {/* Integrated Inline Time & Read Status Cluster */}
-                                      <div
-                                        className={`flex items-center justify-end gap-1 text-[10px] select-none ml-auto shrink-0 self-end pb-0.5 ${
-                                          isUser 
-                                            ? 'text-[#09090b]/80 font-semibold' 
-                                            : isLight 
-                                              ? 'text-slate-500 font-medium' 
-                                              : 'text-zinc-400 font-medium'
-                                        }`}
-                                      >
-                                        {isUser && m._failed && m._failReason && (
-                                          <span
-                                            className="text-[9px] font-bold text-rose-700/90 truncate max-w-[190px]"
-                                            title={m._failReason}
-                                          >
-                                            {m._failReason}
-                                          </span>
-                                        )}
-                                        <span title="Encrypted message (AES-GCM)" className="inline-flex items-center opacity-60">
-                                          <Lock className="w-2.5 h-2.5" />
-                                        </span>
-                                        <span className="tracking-tight">{formatMessageTime(m.created_at)}</span>
-                                        {isMessageStarred(m.id) && (
-                                          <span title="Starred message" className="inline-flex items-center text-amber-500 fill-amber-500">
-                                            <Star className="w-2.5 h-2.5 fill-current" />
-                                          </span>
-                                        )}
-                                        {currentDisappearingMode !== 'off' && (
-                                          <span title={`Expires in ${currentDisappearingMode}`} className="inline-flex items-center ml-0.5">
-                                            <Timer className="w-2.5 h-2.5 text-amber-400" />
-                                          </span>
-                                        )}
-                                        {m.edited_at && <span className="opacity-60 text-[9px]">(edited)</span>}
-                                        <button
-                                          type="button"
-                                          onClick={(e) => {
-                                            const rect = e.currentTarget.closest('[data-message-bubble]')?.getBoundingClientRect() || e.currentTarget.getBoundingClientRect()
-                                            handleOpenActionMenu(m, rect)
-                                          }}
-                                          title="Message actions"
-                                          className="hidden md:inline-flex opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity p-0.5 -mr-0.5 cursor-pointer"
-                                        >
-                                          <MoreVertical className="w-3 h-3" />
-                                        </button>
-                                        {isUser && renderMessageStatusTicks(m, { isFloatingDark: false, onRetry: handleRetryAnyMessage })}
-                                      </div>
-                                    </div>
-                                  )}
-                                </>
-                              )}
-                              </div>
-                            </SwipeableMessageBubble>
-                          </div>
-                        )
-                      })()}
-                      </div>
-                    )
-                  })
+                  <ChatMessageList
+                    groupedMessages={groupedMessages}
+                    windowRange={messageWindow}
+                    onExpandWindowUp={handleExpandWindowUp}
+                    onExpandWindowDown={handleExpandWindowDown}
+                    messages={messages}
+                    allChatImages={allChatImages}
+                    chatUserId={chatUser?.id}
+                    chatUserUsername={chatUser?.username}
+                    activeRoomId={activeRoomId}
+                    isGroupRoom={activeConversation?.room_type === 'group'}
+                    contactDisplayName={getContactDisplayName(activeConversation)}
+                    otherUserId={activeConversation?.other_user?.id || null}
+                    isLight={isLight}
+                    bubbleAnimById={bubbleAnimById}
+                    isSearchingChat={isSearchingChat}
+                    chatSearchQuery={chatSearchQuery}
+                    chatSearchMatches={chatSearchMatches}
+                    chatSearchMatchIndex={chatSearchMatchIndex}
+                    floatingHeartId={floatingHeartId}
+                    starredMessageIds={starredMessageIds}
+                    disappearingMode={currentDisappearingMode}
+                    renderMessageStatusTicks={renderMessageStatusTicks}
+                    renderHighlightedMessageText={renderHighlightedMessageText}
+                    openLightbox={openLightbox}
+                    handleDownloadMedia={handleDownloadMedia}
+                    handleOpenActionMenu={handleOpenActionMenu}
+                    handleCancelUpload={handleCancelUpload}
+                    handleRetryAnyMessage={handleRetryAnyMessage}
+                    handleRetryAlbum={handleRetryAlbum}
+                    handleSwipeReply={handleSwipeReply}
+                    handleDoubleTapReaction={handleDoubleTapReaction}
+                    handleLongPressMessage={handleLongPressMessage}
+                    toggleReaction={toggleReaction}
+                    onRetryDecryptRoom={handleRetryDecryptRoom}
+                  />
                 )}
 
                 {/* Modern iMessage/Telegram 3-Dot Wave Typing Indicator */}
@@ -10421,12 +8812,39 @@ export default function ChatConversation() {
                     )}
                   </div>
                 )}
+                {!isBlockedConversation && e2eeSendBlock && (
+                  <div className={`max-w-4xl mx-auto mb-2 px-3 py-2 rounded-xl text-[11px] font-semibold border flex flex-wrap items-center justify-center gap-2 ${
+                    isLight
+                      ? 'bg-amber-50 border-amber-200 text-amber-900'
+                      : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                  }`}>
+                    <ShieldAlert className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                    <span className="text-center">{e2eeSendBlock.warning}</span>
+                    {e2eeSendBlock.reason === 'pin_required' ? (
+                      <button
+                        type="button"
+                        onClick={() => openRecoverySetup()}
+                        className="underline text-amber-600 dark:text-amber-300 font-black cursor-pointer"
+                      >
+                        Unlock PIN
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => fetchConversations()}
+                        className="underline text-amber-600 dark:text-amber-300 font-black cursor-pointer"
+                      >
+                        Refresh keys
+                      </button>
+                    )}
+                  </div>
+                )}
                 <form onSubmit={handleSendMessage} className="w-full max-w-4xl min-w-0 mx-auto flex items-end gap-1.5 sm:gap-2 relative">
                   <input
                     type="file"
                     ref={fileInputRef}
                     onChange={handleMediaSelect}
-                    disabled={isBlockedConversation}
+                    disabled={isComposerSendDisabled}
                     accept="image/*,audio/*,video/*,.pdf"
                     multiple
                     className="hidden"
@@ -10435,7 +8853,7 @@ export default function ChatConversation() {
                     type="file"
                     ref={addMoreImagesInputRef}
                     onChange={handleAddMoreImages}
-                    disabled={isBlockedConversation}
+                    disabled={isComposerSendDisabled}
                     accept="image/*"
                     multiple
                     className="hidden"
@@ -10657,7 +9075,7 @@ export default function ChatConversation() {
                             }
                           }
                         }}
-                        disabled={isBlockedConversation}
+                        disabled={isComposerSendDisabled}
                         className={`flex-1 w-full min-w-0 px-2 py-1.5 sm:py-2 bg-transparent border-0 focus:outline-none focus-visible:outline-none focus:ring-0 focus-visible:ring-0 no-focus-outline text-base sm:text-sm font-medium resize-none overflow-x-hidden overflow-y-auto max-h-[120px] leading-relaxed ${
                           isLight ? 'text-slate-900 placeholder:text-slate-400' : 'text-white placeholder:text-zinc-400'
                         }`}
@@ -10691,10 +9109,10 @@ export default function ChatConversation() {
                           setShowAttachmentTray((prev) => !prev)
                           setShowEmojiPicker(false)
                         }}
-                        disabled={uploadingImage || isRecording || Boolean(voiceReview) || isBlockedConversation}
+                        disabled={uploadingImage || isRecording || Boolean(voiceReview) || isComposerSendDisabled}
                         aria-expanded={showAttachmentTray}
-                        aria-label={isBlockedConversation ? 'Unblock this user to attach files' : 'Attach photo, video, document or audio'}
-                        title={isBlockedConversation ? 'Unblock this user to attach files' : 'Attach photo, video, document or audio'}
+                        aria-label={isBlockedConversation ? 'Unblock this user to attach files' : (e2eeSendBlock ? e2eeSendBlock.warning : 'Attach photo, video, document or audio')}
+                        title={isBlockedConversation ? 'Unblock this user to attach files' : (e2eeSendBlock ? e2eeSendBlock.warning : 'Attach photo, video, document or audio')}
                         className={`mb-0.5 flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center self-end rounded-full transition-colors active:scale-95 ${
                           showAttachmentTray
                             ? 'bg-amber-500/15 text-amber-600 dark:text-amber-300'
@@ -10753,10 +9171,10 @@ export default function ChatConversation() {
                   ) : inputText.trim() ? (
                     <button
                       type="submit"
-                      disabled={isBlockedConversation}
-                      title="Send message (Enter)"
+                      disabled={isComposerSendDisabled}
+                      title={e2eeSendBlock ? e2eeSendBlock.warning : 'Send message (Enter)'}
                       aria-label="Send message"
-                      className="flex h-11 w-11 shrink-0 animate-in cursor-pointer items-center justify-center rounded-full bg-amber-400 text-[#171204] shadow-md shadow-amber-500/20 transition-all zoom-in-90 fade-in duration-150 hover:bg-amber-300 active:scale-95"
+                      className="flex h-11 w-11 shrink-0 animate-in cursor-pointer items-center justify-center rounded-full bg-amber-400 text-[#171204] shadow-md shadow-amber-500/20 transition-all zoom-in-90 fade-in duration-150 hover:bg-amber-300 active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed"
                     >
                       <Send className="h-[19px] w-[19px] ml-0.5" />
                     </button>
@@ -10768,8 +9186,8 @@ export default function ChatConversation() {
                       onTouchMove={handleMicTouchMove}
                       onTouchEnd={handleMicTouchEnd}
                       onTouchCancel={handleMicTouchEnd}
-                      disabled={uploadingImage || isBlockedConversation}
-                      title="Record voice note (Hold to speak, slide left to cancel, slide up to lock)"
+                      disabled={uploadingImage || isComposerSendDisabled}
+                      title={e2eeSendBlock ? e2eeSendBlock.warning : 'Record voice note (Hold to speak, slide left to cancel, slide up to lock)'}
                       aria-label="Record voice note"
                       className={`flex h-11 w-11 shrink-0 animate-in cursor-pointer items-center justify-center rounded-full border transition-colors zoom-in-90 fade-in duration-150 active:scale-95 ${
                         isLight
@@ -13986,436 +12404,37 @@ export default function ChatConversation() {
         )
       })(imageSendModal?.items?.length ? imageSendModal : imageSendPresence.data)}
 
-      {/* ── IMAGE FULL PREVIEW LIGHTBOX (MINIMALISTIC, LUXURY, SMOOTH ANIMATION) ── */}
-      {selectedPreviewImage && (() => {
-        const currentPreview = previewImages[previewIndex]
-        const isAvatarPreview = Boolean(
-          currentPreview?.is_avatar ||
-          currentPreview?.id === 'avatar' ||
-          currentPreview?.id === 'contact-avatar' ||
-          currentPreview?.id === 'my-avatar' ||
-          currentPreview?.title === 'Profile Photo' ||
-          currentPreview?.url === resolveMediaUrl(activeConversation?.contact_avatar) ||
-          (chatUser?.profile_image && currentPreview?.url === resolveMediaUrl(chatUser.profile_image))
-        )
-
-        return (
-          <div
-            onClick={handleClosePreview}
-            className={`fixed inset-0 z-50 flex flex-col justify-between bg-black/95 backdrop-blur-2xl select-none overflow-hidden jdlx-privacy-sensitive ${
-              isClosingPreview ? 'animate-viewer-backdrop-exit' : 'animate-viewer-backdrop'
-            }`}
-            role="dialog"
-            aria-modal="true"
-            aria-label="Photo viewer"
-            ref={lightboxDialogRef}
-            tabIndex={-1}
-          >
-            {/* Top Minimalist Header Bar */}
-            <div
-              onClick={(e) => e.stopPropagation()}
-              className={`w-full px-3 sm:px-6 pt-[max(0.75rem,env(safe-area-inset-top,0px))] pb-3 sm:py-4 flex items-center justify-between z-30 bg-gradient-to-b from-black/85 via-black/40 to-transparent ${
-                isClosingPreview ? 'animate-viewer-header-exit' : 'animate-viewer-header'
-              }`}
-            >
-              {/* Left: Photo Info & Counter */}
-              <div className="flex items-center gap-3 min-w-0">
-                <div className="min-w-0 flex flex-col">
-                  <div className="flex items-center gap-2">
-                    <span className="text-white text-sm sm:text-base font-bold truncate">
-                      {isAvatarPreview ? 'Profile Photo' : (previewImages[previewIndex]?.title || (previewImages.length > 1
-                        ? `${previewIndex + 1} of ${previewImages.length}`
-                        : 'Photo'))}
-                    </span>
-                    <div className="w-1.5 h-1.5 rounded-full bg-[#facc15] shrink-0" />
-                    <span className="text-zinc-400 text-xs font-medium truncate">
-                      {previewImages[previewIndex]?.sender_name || 'JDLX Chat'}
-                    </span>
-                    {isAvatarPreview && (
-                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-yellow-500/15 border border-yellow-500/30 text-[#facc15] flex items-center gap-1 shrink-0">
-                        <Lock className="w-2.5 h-2.5" />
-                        <span>Protected</span>
-                      </span>
-                    )}
-                  </div>
-                  {previewImages[previewIndex] && (
-                    <p className="text-[11px] text-zinc-400 font-medium truncate">
-                      {previewImages[previewIndex].subtitle || (
-                        previewImages[previewIndex].created_at
-                          ? `${previewImages[previewIndex].sender_name ? `${previewImages[previewIndex].sender_name} • ` : ''}${formatMessageTime(previewImages[previewIndex].created_at)}`
-                          : (previewImages[previewIndex].sender_name ? `${previewImages[previewIndex].sender_name}` : '')
-                      )}
-                    </p>
-                  )}
-                </div>
-              </div>
-
-              {/* Right: Minimal Action Buttons & Dedicated Top-Right Cross Button */}
-              <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-                {isAvatarPreview && (
-                  <div className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-yellow-500/10 border border-yellow-500/25 text-[#facc15] text-[11px] font-bold select-none mr-1">
-                    <Lock className="w-3 h-3 text-amber-500 shrink-0" />
-                    <span>Screenshots &amp; Downloads Disabled</span>
-                  </div>
-                )}
-
-                {/* Desktop Zoom Controls (Hidden on mobile to keep header ultra-clean) */}
-                <div className="hidden md:flex items-center gap-1 bg-white/5 border border-white/10 rounded-full px-2 py-1 backdrop-blur-md mr-1">
-                  <button
-                    type="button"
-                    onClick={() => setPreviewZoom((z) => {
-                      const next = Math.max(1, +(z - 0.5).toFixed(1))
-                      if (next === 1) setPanOffset({ x: 0, y: 0 })
-                      return next
-                    })}
-                    disabled={previewZoom <= 1}
-                    title="Zoom out (-)"
-                    className="p-1 rounded-full text-zinc-300 hover:text-white disabled:opacity-30 disabled:cursor-not-allowed transition cursor-pointer"
-                  >
-                    <ZoomOut className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPreviewZoom(1)
-                      setPanOffset({ x: 0, y: 0 })
-                    }}
-                    title="Reset zoom (0)"
-                    className="px-1.5 text-[11px] font-mono font-bold text-[#facc15] cursor-pointer"
-                  >
-                    {Math.round(previewZoom * 100)}%
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setPreviewZoom((z) => Math.min(3.5, +(z + 0.5).toFixed(1)))}
-                    disabled={previewZoom >= 3.5}
-                    title="Zoom in (+)"
-                    className="p-1 rounded-full text-zinc-300 hover:text-white disabled:opacity-30 disabled:cursor-not-allowed transition cursor-pointer"
-                  >
-                    <ZoomIn className="w-4 h-4" />
-                  </button>
-                </div>
-
-                {/* Rotate 90° */}
-                <button
-                  type="button"
-                  onClick={() => setPreviewRotation((r) => (r + 90) % 360)}
-                  title="Rotate 90° (R)"
-                  className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-white/10 hover:bg-white/20 active:scale-95 text-white/90 hover:text-[#facc15] flex items-center justify-center transition border border-white/10 backdrop-blur-md cursor-pointer"
-                >
-                  <RotateCw className="w-4 h-4 sm:w-5 sm:h-5" />
-                </button>
-
-                {/* For standard images, show Copy, Share, and Download */}
-                {!isAvatarPreview && (
-                  <>
-                    {/* Copy Image */}
-                    <button
-                      type="button"
-                      onClick={() => handleCopyMedia(selectedPreviewImage)}
-                      title="Copy Image (C)"
-                      className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-white/10 hover:bg-white/20 active:scale-95 text-white/90 hover:text-[#facc15] flex items-center justify-center transition border border-white/10 backdrop-blur-md cursor-pointer"
-                    >
-                      <Copy className="w-4 h-4 sm:w-5 sm:h-5" />
-                    </button>
-
-                    {/* Native Web Share */}
-                    {typeof navigator !== 'undefined' && navigator.share && (
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          try {
-                            await navigator.share({
-                              title: 'JDLX Chat Photo',
-                              url: selectedPreviewImage,
-                            })
-                          } catch {}
-                        }}
-                        title="Share photo"
-                        className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-white/10 hover:bg-white/20 active:scale-95 text-white/90 hover:text-[#facc15] flex items-center justify-center transition border border-white/10 backdrop-blur-md cursor-pointer"
-                      >
-                        <Share2 className="w-4 h-4 sm:w-5 sm:h-5" />
-                      </button>
-                    )}
-
-                    {/* Download Media */}
-                    <button
-                      type="button"
-                      disabled={downloadingPreview}
-                      onClick={() => handleDownloadMedia(selectedPreviewImage)}
-                      title="Download photo (D)"
-                      aria-label="Download photo"
-                      className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-white/10 hover:bg-white/20 active:scale-95 text-white/90 hover:text-[#facc15] flex items-center justify-center transition border border-white/10 backdrop-blur-md cursor-pointer disabled:opacity-60 disabled:cursor-wait"
-                    >
-                      {downloadingPreview ? (
-                        <Loader2 className="w-4 h-4 sm:w-5 sm:h-5 animate-spin" />
-                      ) : (
-                        <Download className="w-4 h-4 sm:w-5 sm:h-5" />
-                      )}
-                    </button>
-                  </>
-                )}
-
-                {/* Fullscreen (Desktop only) */}
-                <button
-                  type="button"
-                  onClick={toggleFullscreen}
-                  title={isFullscreen ? "Exit Fullscreen (F)" : "Enter Fullscreen (F)"}
-                  className="hidden sm:flex w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-white/10 hover:bg-white/20 active:scale-95 text-white/90 hover:text-[#facc15] items-center justify-center transition border border-white/10 backdrop-blur-md cursor-pointer"
-                >
-                  {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-                </button>
-
-                {/* Dedicated Top-Right Cross Button (The ONLY close button) */}
-                <button
-                  type="button"
-                  onClick={handleClosePreview}
-                  className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-white/15 hover:bg-rose-500/90 active:scale-95 text-white flex items-center justify-center transition-all duration-200 border border-white/20 backdrop-blur-md shadow-xl ml-1 cursor-pointer hover:rotate-90 group"
-                  title="Close viewer (Esc)"
-                  aria-label="Close"
-                >
-                  <X className="w-5 h-5 sm:w-6 sm:h-6 transition-transform group-hover:scale-110" />
-                </button>
-              </div>
-            </div>
-
-          {/* Centered Image Canvas with Smooth Scale-In Animation & Navigation Arrows */}
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="flex-1 w-full flex items-center justify-center overflow-hidden p-2 sm:p-4 my-auto relative"
-          >
-            {/* Multi-Image Previous / Next Floating Arrows */}
-            {previewImages.length > 1 && (
-              <>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    handlePrevPreview()
-                  }}
-                  className="absolute left-2 sm:left-6 top-1/2 -translate-y-1/2 z-30 w-11 h-11 sm:w-12 sm:h-12 rounded-full bg-black/60 hover:bg-black/85 text-white/90 hover:text-white border border-white/15 backdrop-blur-md flex items-center justify-center transition-all hover:scale-110 active:scale-95 cursor-pointer shadow-2xl"
-                  title="Previous photo (Left Arrow)"
-                >
-                  <ChevronLeft className="w-6 h-6" />
-                </button>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    handleNextPreview()
-                  }}
-                  className="absolute right-2 sm:right-6 top-1/2 -translate-y-1/2 z-30 w-11 h-11 sm:w-12 sm:h-12 rounded-full bg-black/60 hover:bg-black/85 text-white/90 hover:text-white border border-white/15 backdrop-blur-md flex items-center justify-center transition-all hover:scale-110 active:scale-95 cursor-pointer shadow-2xl"
-                  title="Next photo (Right Arrow)"
-                >
-                  <ChevronRight className="w-6 h-6" />
-                </button>
-              </>
-            )}
-
-            {(() => {
-              const currentPreview = previewImages[previewIndex]
-              const isAvatarPreview = Boolean(
-                currentPreview?.is_avatar ||
-                currentPreview?.id === 'avatar' ||
-                currentPreview?.id === 'contact-avatar' ||
-                currentPreview?.id === 'my-avatar' ||
-                currentPreview?.title === 'Profile Photo' ||
-                currentPreview?.url === resolveMediaUrl(activeConversation?.contact_avatar) ||
-                (chatUser?.profile_image && currentPreview?.url === resolveMediaUrl(chatUser.profile_image))
-              )
-
-              return (
-                <div
-                  className={`relative flex items-center justify-center max-w-full max-h-full ${
-                    isClosingPreview ? 'animate-viewer-image-exit' : 'animate-viewer-image'
-                  }`}
-                >
-                  {/* Luxury Ambient Halo Glow behind Profile Photos */}
-                  {isAvatarPreview && (
-                    <div className="absolute -inset-6 sm:-inset-12 rounded-[50px] bg-gradient-to-tr from-[#facc15]/30 via-amber-500/20 to-yellow-600/10 blur-3xl pointer-events-none -z-10 animate-ambient-glow" />
-                  )}
-
-                  {previewImageFailed ? (
-                    <div className={
-                      isAvatarPreview
-                        ? "w-[min(88vw,420px)] h-[min(88vw,420px)] sm:w-[min(80vw,520px)] sm:h-[min(80vw,520px)] max-h-[75vh] sm:max-h-[80vh] aspect-square rounded-[36px] sm:rounded-[44px] bg-[#16181d] text-amber-300 flex flex-col items-center justify-center gap-3 shadow-2xl border-2 sm:border-4 border-yellow-500/30 ring-4 sm:ring-8 ring-black/60 select-none"
-                        : "px-8 py-12 rounded-2xl bg-[#16181d] text-zinc-400 flex flex-col items-center justify-center gap-2 border border-white/10 shadow-2xl"
-                    }>
-                      <span className="text-5xl font-black">
-                        {(currentPreview?.sender_name?.[0] || 'U').toUpperCase()}
-                      </span>
-                      <span className="text-xs font-medium text-zinc-400">
-                        {isAvatarPreview ? 'Profile photo unavailable' : 'Image unavailable'}
-                      </span>
-                    </div>
-                  ) : (
-                    <img
-                      key={selectedPreviewImage}
-                      src={selectedPreviewImage}
-                      alt={isAvatarPreview ? "Profile Photo" : "Enlarged Attachment"}
-                      referrerPolicy="no-referrer"
-                      onError={() => {
-                        const proxyFallback = getUploadProxyFallbackUrl(selectedPreviewImage)
-                        if (proxyFallback && proxyFallback !== selectedPreviewImage) {
-                          setSelectedPreviewImage(proxyFallback)
-                          return
-                        }
-                        setPreviewImageFailed(true)
-                      }}
-                      style={{
-                        transform: `translate(${panOffset.x}px, ${panOffset.y}px) scale(${previewZoom}) rotate(${previewRotation}deg)`,
-                        cursor: previewZoom > 1 ? 'grab' : 'zoom-in'
-                      }}
-                    onPointerDown={(e) => {
-                      if (previewZoom > 1) {
-                        isPanningRef.current = true
-                        panStartRef.current = { x: e.clientX - panOffset.x, y: e.clientY - panOffset.y }
-                        try { e.currentTarget.setPointerCapture(e.pointerId) } catch {}
-                      }
-                    }}
-                    onPointerMove={(e) => {
-                      if (isPanningRef.current && previewZoom > 1) {
-                        setPanOffset({
-                          x: e.clientX - panStartRef.current.x,
-                          y: e.clientY - panStartRef.current.y
-                        })
-                      }
-                    }}
-                    onPointerUp={(e) => {
-                      isPanningRef.current = false
-                      try { e.currentTarget.releasePointerCapture(e.pointerId) } catch {}
-                    }}
-                    onPointerCancel={(e) => {
-                      isPanningRef.current = false
-                      try { e.currentTarget.releasePointerCapture(e.pointerId) } catch {}
-                    }}
-                    onDoubleClick={() => {
-                      if (previewZoom > 1) {
-                        setPreviewZoom(1)
-                        setPanOffset({ x: 0, y: 0 })
-                      } else {
-                        setPreviewZoom(2)
-                      }
-                    }}
-                    onTouchStart={(e) => {
-                      if (e.touches.length === 1 && previewZoom === 1) {
-                        swipeTouchStartRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY }
-                      }
-                      if (e.touches.length === 2) {
-                        const dist = Math.hypot(
-                          e.touches[0].clientX - e.touches[1].clientX,
-                          e.touches[0].clientY - e.touches[1].clientY
-                        )
-                        touchDistRef.current = dist
-                      }
-                    }}
-                    onTouchMove={(e) => {
-                      if (e.touches.length === 2 && touchDistRef.current) {
-                        const dist = Math.hypot(
-                          e.touches[0].clientX - e.touches[1].clientX,
-                          e.touches[0].clientY - e.touches[1].clientY
-                        )
-                        const diff = dist - touchDistRef.current
-                        if (Math.abs(diff) > 8) {
-                          setPreviewZoom((z) => {
-                            const next = Math.max(1, Math.min(3.5, +(z + (diff > 0 ? 0.08 : -0.08)).toFixed(2)))
-                            if (next === 1) setPanOffset({ x: 0, y: 0 })
-                            return next
-                          })
-                          touchDistRef.current = dist
-                        }
-                      }
-                    }}
-                    onTouchEnd={(e) => {
-                      touchDistRef.current = null
-                      if (e.changedTouches.length === 1 && previewZoom === 1) {
-                        const diffX = e.changedTouches[0].clientX - swipeTouchStartRef.current.x
-                        const diffY = e.changedTouches[0].clientY - swipeTouchStartRef.current.y
-                        // Swipe down to dismiss gesture (Telegram / WhatsApp standard)
-                        if (diffY > 70 && Math.abs(diffY) > Math.abs(diffX) * 1.5) {
-                          handleClosePreview()
-                          return
-                        }
-                        // Swipe left / right navigation
-                        if (Math.abs(diffX) > 40 && Math.abs(diffX) > Math.abs(diffY) * 1.5) {
-                          if (diffX < 0) {
-                            handleNextPreview()
-                          } else {
-                            handlePrevPreview()
-                          }
-                        }
-                      }
-                    }}
-                    className={
-                      isAvatarPreview
-                        ? "w-[min(88vw,420px)] h-[min(88vw,420px)] sm:w-[min(80vw,520px)] sm:h-[min(80vw,520px)] max-h-[75vh] sm:max-h-[80vh] aspect-square rounded-[36px] sm:rounded-[44px] object-cover shadow-2xl border-2 sm:border-4 border-yellow-500/30 ring-4 sm:ring-8 ring-black/60 transition-transform duration-75 select-none touch-none jdlx-protected-image"
-                        : "max-h-[78vh] sm:max-h-[82vh] max-w-[92vw] min-w-[min(88vw,340px)] sm:min-w-[min(70vw,480px)] w-auto h-auto rounded-2xl object-contain shadow-2xl border border-white/10 transition-transform duration-75 select-none touch-none"
-                    }
-                    {...(isAvatarPreview ? protectedMediaProps : {})}
-                  />
-                  )}
-                  {isAvatarPreview && (
-                    <div 
-                      className="absolute inset-0 z-20 pointer-events-auto cursor-default rounded-[36px] sm:rounded-[44px]"
-                      onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); return false; }}
-                      onDragStart={(e) => { e.preventDefault(); e.stopPropagation(); return false; }}
-                    />
-                  )}
-                </div>
-              )
-            })()}
-          </div>
-
-          {/* Caption Bar (if present on the photo) */}
-          {previewImages[previewIndex]?.caption && (
-            <div
-              onClick={(e) => e.stopPropagation()}
-              className={`max-w-xl mx-auto px-4 py-2 my-1 rounded-2xl bg-black/75 border border-white/10 backdrop-blur-md text-white text-xs sm:text-sm text-center shadow-xl select-text z-20 ${
-                isClosingPreview ? 'animate-viewer-footer-exit' : 'animate-viewer-footer'
-              }`}
-            >
-              {previewImages[previewIndex].caption}
-            </div>
-          )}
-
-          {/* Bottom Thumbnail Filmstrip Carousel (when browsing multiple photos) */}
-          {previewImages.length > 1 && (
-            <div
-              onClick={(e) => e.stopPropagation()}
-              className={`w-full max-w-xl mx-auto flex items-center justify-center gap-2 px-3 py-2 overflow-x-auto scrollbar-none z-20 my-1 ${
-                isClosingPreview ? 'animate-viewer-footer-exit' : 'animate-viewer-footer'
-              }`}
-            >
-              {previewImages.map((pImg, pIdx) => (
-                <div
-                  key={pImg.id || pIdx}
-                  onClick={() => handleJumpToPreview(pIdx)}
-                  className={`relative w-11 h-11 sm:w-12 sm:h-12 rounded-xl overflow-hidden cursor-pointer shrink-0 transition-all ${
-                    pIdx === previewIndex
-                      ? 'ring-2 ring-[#facc15] scale-105 opacity-100 shadow-lg shadow-yellow-500/30'
-                      : 'opacity-40 hover:opacity-85'
-                  }`}
-                >
-                  <img
-                    src={pImg.url}
-                    alt=""
-                    className="w-full h-full object-cover"
-                  />
-                </div>
-              ))}
-            </div>
-          )}
-
-          {/* Bottom Hint */}
-          <div className={`text-[11px] text-zinc-400 select-none px-3 pt-0.5 pb-[max(0.65rem,env(safe-area-inset-bottom,0px))] font-medium text-center ${
-            isClosingPreview ? 'animate-viewer-footer-exit' : 'animate-viewer-footer'
-          }`}>
-            {isAvatarPreview 
-              ? '🔒 Profile Photo Protected: Screenshots & downloads are disabled • Esc to close'
-              : `${previewImages.length > 1 ? 'Use ← / → arrows or swipe to browse • ' : ''}Double-click to zoom • F for fullscreen • D to download • C to copy • Esc to close`}
-          </div>
-        </div>
-      )})()}
+      <ImageLightboxModal
+        selectedPreviewImage={selectedPreviewImage}
+        setSelectedPreviewImage={setSelectedPreviewImage}
+        previewImages={previewImages}
+        previewIndex={previewIndex}
+        isClosingPreview={isClosingPreview}
+        lightboxDialogRef={lightboxDialogRef}
+        activeConversation={activeConversation}
+        chatUser={chatUser}
+        previewZoom={previewZoom}
+        setPreviewZoom={setPreviewZoom}
+        panOffset={panOffset}
+        setPanOffset={setPanOffset}
+        previewRotation={previewRotation}
+        setPreviewRotation={setPreviewRotation}
+        downloadingPreview={downloadingPreview}
+        isFullscreen={isFullscreen}
+        toggleFullscreen={toggleFullscreen}
+        previewImageFailed={previewImageFailed}
+        setPreviewImageFailed={setPreviewImageFailed}
+        isPanningRef={isPanningRef}
+        panStartRef={panStartRef}
+        swipeTouchStartRef={swipeTouchStartRef}
+        touchDistRef={touchDistRef}
+        handleClosePreview={handleClosePreview}
+        handleNextPreview={handleNextPreview}
+        handlePrevPreview={handlePrevPreview}
+        handleJumpToPreview={handleJumpToPreview}
+        handleCopyMedia={handleCopyMedia}
+        handleDownloadMedia={handleDownloadMedia}
+      />
 
       {/* ── GROUP INFO SHEET (members, rename, add/remove, leave) ── */}
       {contactInfoPresence.mounted && (activeConversation || contactInfoPresence.data)?.is_group && ((activeConversation) => (
@@ -16045,6 +14064,38 @@ export default function ChatConversation() {
               </div>
 
               {/* Encryption & Security Verification Card */}
+              {!activeConversation.contact_public_key ? (
+                <div className={`p-4 rounded-2xl border space-y-2.5 ${
+                  isLight
+                    ? 'bg-amber-50/80 border-amber-200 text-amber-950'
+                    : 'bg-amber-950/20 border-amber-500/30 text-amber-100'
+                }`}>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 font-black text-xs text-amber-600 dark:text-amber-400">
+                      <ShieldAlert className="w-4 h-4 shrink-0" />
+                      <span>End-to-End Encryption Unavailable</span>
+                    </div>
+                    <span className="text-[9px] font-black uppercase px-2 py-0.5 rounded-full border bg-amber-500/20 text-amber-600 dark:text-amber-300 border-amber-500/30">
+                      Key Missing
+                    </span>
+                  </div>
+                  <p className="text-[11px] leading-relaxed opacity-90">
+                    This contact does not have an active E2EE public key yet. Sending is blocked so messages are never downgraded or sent unencrypted.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => fetchConversations()}
+                    className={`w-full py-2 px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition-all active:scale-95 cursor-pointer ${
+                      isLight
+                        ? 'bg-amber-600 hover:bg-amber-700 text-white border-amber-700'
+                        : 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border-amber-500/40'
+                    }`}
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Refresh Encryption Keys</span>
+                  </button>
+                </div>
+              ) : (
               <div className={`p-4 rounded-2xl border space-y-3 ${
                 isLight 
                   ? 'bg-emerald-50/70 border-emerald-200 text-emerald-950' 
@@ -16133,6 +14184,7 @@ export default function ChatConversation() {
                   <ChevronRight className="w-3.5 h-3.5 opacity-70" />
                 </button>
               </div>
+              )}
 
               {/* Chat Management & Safety (Destructive Actions) */}
               <div className={`rounded-2xl border divide-y overflow-hidden ${
@@ -17087,620 +15139,53 @@ export default function ChatConversation() {
         </div>
       ))(activeConversation || muteModalPresence.data)}
 
-      {/* ── CHAT WALLPAPER & THEME PICKER MODAL (Item 2.7) ── */}
-      {wallpaperModalPresence.mounted && (activeConversation || wallpaperModalPresence.data) && ((activeConversation) => (
-        <div
-          onClick={() => setShowWallpaperModal(false)}
-          className={`fixed inset-0 bg-black/85 backdrop-blur-xl z-[85] flex items-end sm:items-center justify-center p-0 sm:p-4 ${backdropMotionClass(wallpaperModalPresence.isClosing)}`}
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            role="dialog"
-            aria-modal="true"
-            aria-label="Chat wallpaper"
-            className={`w-full max-w-md rounded-t-[24px] sm:rounded-2xl border border-b-0 sm:border-b shadow-2xl overflow-hidden ${sheetModalMotionClass(wallpaperModalPresence.isClosing, 'sm')} max-h-[92dvh] flex flex-col pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] sm:pb-0 ${
-              isLight ? 'bg-white border-slate-200 text-slate-900 shadow-slate-300/50' : 'bg-[#0f1114] border-white/[0.07] text-white shadow-black/90'
-            }`}
-          >
-            {/* Modal Header */}
-            <div className="relative pt-3 pb-2 px-5 sm:px-6 bg-gradient-to-b from-amber-500/15 via-yellow-500/5 to-transparent shrink-0">
-              <SheetGrabHandle onDismiss={() => setShowWallpaperModal(false)} />
-              <div className="flex items-center justify-between mt-1">
-                <span className="text-[11px] font-black uppercase tracking-wider text-amber-500 flex items-center gap-1.5">
-                  <Palette className="w-4 h-4" />
-                  Chat Wallpaper &amp; Theme
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    triggerHaptic('light')
-                    setShowWallpaperModal(false)
-                  }}
-                  className={`p-1.5 rounded-full border transition-all cursor-pointer ${
-                    isLight 
-                      ? 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-200' 
-                      : 'bg-[#1a1a20] hover:bg-[#25252c] text-zinc-300 border-[#2f2f38]'
-                  }`}
-                  title="Close"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
+      <WallpaperPickerModal
+        presence={wallpaperModalPresence}
+        activeConversation={activeConversation}
+        isLight={isLight}
+        getContactDisplayName={getContactDisplayName}
+        getContactWallpaper={getContactWallpaper}
+        setContactWallpaper={setContactWallpaper}
+        onClose={handleCloseWallpaperModal}
+      />
 
-            {/* Content & Options */}
-            <div className="flex-1 min-h-0 overflow-y-auto px-5 sm:px-6 py-4 space-y-4 custom-scrollbar">
-              {/* Hero explanation */}
-              <div className="space-y-1 text-center">
-                <div className="w-12 h-12 rounded-2xl mx-auto flex items-center justify-center bg-amber-500/15 text-amber-400 border border-amber-500/30">
-                  <Palette className="w-6 h-6" />
-                </div>
-                <h3 className="text-base font-black tracking-tight pt-1">
-                  Wallpaper for {getContactDisplayName(activeConversation)}
-                </h3>
-                <p className="text-xs text-zinc-400 leading-relaxed max-w-xs mx-auto">
-                  Customize the chat background for this conversation. Only you see this wallpaper.
-                </p>
-              </div>
+      <StarredMessagesModal
+        presence={starredModalPresence}
+        isLight={isLight}
+        chatUser={chatUser}
+        activeConversation={activeConversation}
+        activeRoomStarredMessages={activeRoomStarredMessages}
+        getContactDisplayName={getContactDisplayName}
+        toggleStarMessage={toggleStarMessage}
+        onClose={handleCloseStarredModal}
+        onJumpToMessage={handleJumpToStarredMessage}
+      />
 
-              {/* Wallpaper Grid */}
-              <div className="grid grid-cols-2 gap-2.5 pt-1">
-                {CHAT_WALLPAPER_PRESETS.map((preset) => {
-                  const currentWallpaper = getContactWallpaper(activeConversation)
-                  const isSelected = currentWallpaper === preset.id
+      <ViewportDragOverlay
+        presence={dragOverlayPresence}
+        activeConversation={activeConversation}
+        getContactDisplayName={getContactDisplayName}
+      />
 
-                  return (
-                    <div
-                      key={preset.id}
-                      onClick={() => {
-                        setContactWallpaper(activeConversation, preset.id)
-                      }}
-                      className={`p-3 rounded-2xl border flex flex-col justify-between gap-2.5 cursor-pointer transition-all active:scale-[0.97] group relative overflow-hidden ${
-                        isSelected
-                          ? isLight
-                            ? 'border-amber-500 ring-2 ring-amber-400/40 bg-amber-50 shadow-xs'
-                            : 'border-yellow-500 ring-2 ring-yellow-500/30 bg-yellow-500/10 shadow-xs'
-                          : isLight
-                            ? 'bg-slate-50 hover:bg-slate-100 border-slate-200'
-                            : 'bg-[#18181b] hover:bg-[#222228] border-white/[0.07]'
-                      }`}
-                    >
-                      {/* Swatch Preview Bar */}
-                      <div className={`h-14 rounded-xl border border-white/10 overflow-hidden relative flex items-center justify-center p-2 ${preset.previewClass} ${preset.className}`}>
-                        {/* Sample Mini Bubble */}
-                        <div className="px-2.5 py-1 rounded-lg bg-amber-500 text-black text-[10px] font-bold shadow-xs">
-                          Hello 👋
-                        </div>
-                        {isSelected && (
-                          <div className="absolute top-1.5 right-1.5 w-4 h-4 rounded-full bg-emerald-500 text-white flex items-center justify-center shadow-xs">
-                            <Check className="w-2.5 h-2.5 stroke-[3]" />
-                          </div>
-                        )}
-                      </div>
+      <PwaInstallModal
+        presence={pwaInstallPresence}
+        pwaDialogRef={pwaDialogRef}
+        isLight={isLight}
+        deferredPrompt={deferredPrompt}
+        setDeferredPrompt={setDeferredPrompt}
+        setIsPwaInstalled={setIsPwaInstalled}
+        onClose={handleClosePwaInstallModal}
+      />
 
-                      <div className="min-w-0">
-                        <p className="text-xs font-bold truncate leading-tight flex items-center justify-between">
-                          <span>{preset.label}</span>
-                          {isSelected && (
-                            <span className="text-[9px] font-bold text-amber-500">Active</span>
-                          )}
-                        </p>
-                        <p className="text-[10.5px] opacity-60 truncate leading-tight pt-0.5">
-                          {preset.subtitle}
-                        </p>
-                      </div>
-                    </div>
-                  )
-                })}
-              </div>
+      <ConfirmActionDialog
+        presence={confirmDialogPresence}
+        confirmDialog={confirmDialog}
+        confirmDialogRef={confirmDialogRef}
+        isLight={isLight}
+        onClose={handleCloseConfirmDialog}
+      />
 
-              {/* Bottom Actions */}
-              <div className="pt-2 flex items-center gap-2">
-                {getContactWallpaper(activeConversation) !== 'default' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setContactWallpaper(activeConversation, 'default')
-                      toast.success('Reset to default wallpaper')
-                    }}
-                    className={`py-2.5 px-3 rounded-xl text-xs font-bold border transition cursor-pointer text-rose-500 hover:bg-rose-500/10 ${
-                      isLight ? 'border-rose-200' : 'border-rose-500/30'
-                    }`}
-                  >
-                    Reset
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setShowWallpaperModal(false)}
-                  className="flex-1 py-2.5 px-4 rounded-xl text-xs font-black bg-amber-500 hover:bg-amber-600 text-black transition active:scale-95 cursor-pointer shadow-md shadow-yellow-500/20 flex items-center justify-center gap-1.5"
-                >
-                  <Check className="w-4 h-4" />
-                  <span>Done</span>
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      ))(activeConversation || wallpaperModalPresence.data)}
-
-      {/* ── STARRED / SAVED MESSAGES HUB MODAL (Item 2.8) ── */}
-      {starredModalPresence.mounted && (
-        <div
-          role="presentation"
-          onClick={() => setShowStarredModal(false)}
-          className={`fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-end sm:items-center justify-center p-0 sm:p-4 ${backdropMotionClass(starredModalPresence.isClosing)}`}
-        >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label="Starred Messages"
-            onClick={(e) => e.stopPropagation()}
-            className={`w-full max-w-lg max-h-[85dvh] rounded-t-[24px] sm:rounded-2xl border border-b-0 sm:border-b flex flex-col shadow-2xl ${sheetModalMotionClass(starredModalPresence.isClosing, 'sm')} overflow-hidden pb-[max(1rem,env(safe-area-inset-bottom,0px))] sm:pb-0 ${
-              isLight ? 'bg-white border-slate-200 text-slate-900' : 'bg-[#0f1114] border-white/[0.07] text-white'
-            }`}
-          >
-            <SheetGrabHandle onDismiss={() => setShowStarredModal(false)} />
-
-            {/* Modal Header */}
-            <div className={`p-4 sm:p-5 border-b flex items-center justify-between shrink-0 ${
-              isLight ? 'border-slate-100 bg-slate-50/50' : 'border-[#202026] bg-[#16161a]/60'
-            }`}>
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-2xl bg-amber-500/20 text-[#facc15] border border-amber-500/30 flex items-center justify-center shadow-xs">
-                  <Star className="w-5 h-5 fill-amber-400 text-amber-400" />
-                </div>
-                <div>
-                  <h3 className="text-base font-black tracking-tight flex items-center gap-2">
-                    <span>Starred Messages</span>
-                    <span className={`text-[11px] font-mono font-bold px-2 py-0.5 rounded-full ${
-                      isLight ? 'bg-amber-100 text-amber-800' : 'bg-yellow-500/10 text-[#facc15] border border-yellow-500/25'
-                    }`}>
-                      {activeRoomStarredMessages.length}
-                    </span>
-                  </h3>
-                  <p className="text-xs text-zinc-400">
-                    Saved messages in chat with {getContactDisplayName(activeConversation)}
-                  </p>
-                </div>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => setShowStarredModal(false)}
-                className={`p-2 rounded-xl transition cursor-pointer ${
-                  isLight ? 'hover:bg-slate-100 text-slate-600' : 'hover:bg-white/10 text-zinc-400'
-                }`}
-                title="Close"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            {/* Modal Content / List */}
-            <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-3 custom-scrollbar">
-              {activeRoomStarredMessages.length === 0 ? (
-                <div className="py-12 px-4 text-center space-y-3">
-                  <div className="w-14 h-14 rounded-2xl bg-amber-500/10 border border-amber-500/20 text-amber-500 flex items-center justify-center mx-auto">
-                    <Star className="w-7 h-7 stroke-[1.8]" />
-                  </div>
-                  <div>
-                    <h4 className="text-sm font-black">No starred messages yet</h4>
-                    <p className="text-xs text-zinc-400 max-w-xs mx-auto pt-1">
-                      Star important messages, photos, links, or notes to easily find them here anytime.
-                    </p>
-                  </div>
-                  <p className="text-[11px] text-amber-500/80 font-medium">
-                    Tip: Hover over or tap any message in chat and select "Star Message".
-                  </p>
-                </div>
-              ) : (
-                activeRoomStarredMessages.map((sMsg) => {
-                  const isMine = sameId(sMsg.user_id, chatUser?.id)
-                  const senderName = isMine ? 'You' : (sMsg.sender_name || getContactDisplayName(activeConversation))
-                  const starredText = getMeaningfulMessageText(sMsg)
-
-                  return (
-                    <div
-                      key={sMsg.id}
-                      className={`p-3.5 rounded-2xl border transition-all space-y-2.5 group ${
-                        isLight 
-                          ? 'bg-slate-50 hover:bg-slate-100/80 border-slate-200' 
-                          : 'bg-[#18181b] hover:bg-[#1e1e24] border-white/[0.07]'
-                      }`}
-                    >
-                      {/* Message meta */}
-                      <div className="flex items-center justify-between text-xs">
-                        <div className="flex items-center gap-2">
-                          <span className={`font-bold ${isMine ? 'text-amber-500' : 'text-emerald-500'}`}>
-                            {senderName}
-                          </span>
-                          <span className="text-[10px] opacity-60">
-                            {formatMessageTime(sMsg.created_at)}
-                          </span>
-                        </div>
-
-                        {/* Top action: Unstar */}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            triggerHaptic('light')
-                            toggleStarMessage(sMsg)
-                          }}
-                          className={`p-1.5 rounded-lg text-amber-400 hover:text-rose-400 transition cursor-pointer ${
-                            isLight ? 'hover:bg-slate-200' : 'hover:bg-white/10'
-                          }`}
-                          title="Unstar message"
-                        >
-                          <Star className="w-4 h-4 fill-amber-400 hover:fill-none" />
-                        </button>
-                      </div>
-
-                      {/* Content Preview */}
-                      {sMsg.media_url ? (
-                        <div className="space-y-2">
-                          <div className="rounded-xl overflow-hidden max-h-48 border border-black/10 bg-black/20 flex items-center justify-center">
-                            <img
-                              src={resolveMediaUrl(sMsg.media_url)}
-                              alt="Starred media"
-                              className="max-h-48 w-full object-cover rounded-xl"
-                            />
-                          </div>
-                          {starredText && (
-                            <p className="text-xs leading-relaxed break-words line-clamp-3 select-text">
-                              {starredText}
-                            </p>
-                          )}
-                        </div>
-                      ) : (
-                        <p className="text-xs leading-relaxed break-words line-clamp-4 select-text">
-                          {starredText || <span className="italic opacity-60">Empty message</span>}
-                        </p>
-                      )}
-
-                      {/* Bottom Quick Actions: Jump to chat & Copy text */}
-                      <div className="flex items-center justify-between pt-1 border-t border-black/5 dark:border-white/5">
-                        <span className="text-[10px] opacity-50">
-                          {sMsg.starredAt ? `Starred ${new Date(sMsg.starredAt).toLocaleDateString([], { month: 'short', day: 'numeric' })}` : ''}
-                        </span>
-
-                        <div className="flex items-center gap-2">
-                          {starredText && (
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                triggerHaptic('light')
-                                const ok = await copyTextToClipboard(starredText)
-                                if (ok) toast.success('Text copied')
-                              }}
-                              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition flex items-center gap-1 cursor-pointer ${
-                                isLight 
-                                  ? 'border-slate-300 hover:bg-slate-200 text-slate-700' 
-                                  : 'border-zinc-700 hover:bg-white/10 text-zinc-300'
-                              }`}
-                            >
-                              <Copy className="w-3 h-3" />
-                              <span>Copy</span>
-                            </button>
-                          )}
-
-                          <button
-                            type="button"
-                            onClick={() => {
-                              triggerHaptic('light')
-                              setShowStarredModal(false)
-                              setShowContactInfoModal(false)
-                              setTimeout(() => {
-                                const targetEl = document.getElementById(`msg-${sMsg.id}`)
-                                if (targetEl) {
-                                  targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
-                                  targetEl.classList.add('ring-4', 'ring-amber-400', 'ring-offset-2')
-                                  setTimeout(() => {
-                                    targetEl.classList.remove('ring-4', 'ring-amber-400', 'ring-offset-2')
-                                  }, 2200)
-                                } else {
-                                  toast.info('Message is further up in history')
-                                }
-                              }, 180)
-                            }}
-                            className="px-3 py-1 rounded-lg text-[11px] font-bold bg-amber-500 hover:bg-amber-600 text-black transition flex items-center gap-1 cursor-pointer shadow-xs active:scale-95"
-                          >
-                            <span>Go to message</span>
-                            <ChevronRight className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  )
-                })
-              )}
-            </div>
-
-            {/* Modal Footer */}
-            {activeRoomStarredMessages.length > 0 && (
-              <div className={`p-3 border-t text-center shrink-0 ${
-                isLight ? 'border-slate-100 bg-slate-50/50' : 'border-[#202026] bg-[#16161a]/60'
-              }`}>
-                <p className="text-[11px] text-zinc-400">
-                  Starred messages are private to your device &amp; session.
-                </p>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* ── DRAG & DROP LUXURY VIEWPORT DROPZONE OVERLAY (Item 4) ── */}
-      {dragOverlayPresence.mounted && (activeConversation || dragOverlayPresence.data) && (
-        <div className={`fixed inset-0 z-50 bg-black/60 backdrop-blur-md flex flex-col items-center justify-center p-6 select-none pointer-events-none ${backdropMotionClass(dragOverlayPresence.isClosing)}`}>
-          <div className={`w-full max-w-md border-2 border-dashed border-[#facc15] bg-[#18181b]/95 rounded-3xl p-8 flex flex-col items-center justify-center gap-4 text-center shadow-2xl shadow-yellow-500/25 ${modalMotionClass(dragOverlayPresence.isClosing)}`}>
-            <div className="w-20 h-20 rounded-3xl bg-yellow-400/10 border border-yellow-400/30 flex items-center justify-center text-[#facc15] animate-bounce">
-              <Upload className="w-10 h-10 stroke-[2.2]" />
-            </div>
-            <div className="space-y-1.5">
-              <h3 className="text-lg font-black text-white tracking-tight">
-                Drop photos to send
-              </h3>
-              <p className="text-xs text-zinc-400 font-medium max-w-xs">
-                Drop your image here to preview, crop, add captions, and send to{' '}
-                <span className="text-[#facc15] font-bold">
-                  {getContactDisplayName(activeConversation || dragOverlayPresence.data) || 'chat'}
-                </span>
-              </p>
-            </div>
-            <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-white/5 border border-white/10 text-[11px] text-zinc-300 font-mono">
-              <ImageIcon className="w-3.5 h-3.5 text-[#facc15]" />
-              <span>Supports JPG, PNG, WEBP, GIF, PDF</span>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ── PWA & APK INSTALL MODAL ── */}
-      {pwaInstallPresence.mounted && (
-        <div
-          onClick={() => setShowPwaInstallModal(false)}
-          className={`fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 ${backdropMotionClass(pwaInstallPresence.isClosing)}`}
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            ref={pwaDialogRef}
-            role="dialog"
-            aria-modal="true"
-            aria-label="Install app"
-            tabIndex={-1}
-            className={`w-full max-w-sm rounded-t-[24px] sm:rounded-2xl border border-b-0 sm:border-b shadow-2xl p-5 sm:p-6 space-y-4 ${sheetModalMotionClass(pwaInstallPresence.isClosing, 'sm')} pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] sm:pb-6 ${
-              isLight ? 'bg-white border-slate-200 text-slate-900' : 'bg-[#0f1114] border-white/[0.07] text-white'
-            }`}
-          >
-            <SheetGrabHandle onDismiss={() => setShowPwaInstallModal(false)} />
-
-            <div className="flex items-center justify-between pb-1 border-b border-inherit">
-              <span className="text-xs font-black uppercase tracking-wider text-[#facc15]">Install App</span>
-              <button
-                type="button"
-                onClick={() => {
-                  triggerHaptic('light')
-                  setShowPwaInstallModal(false)
-                }}
-                title="Close install dialog"
-                aria-label="Close install dialog"
-                className="rounded-xl p-1 opacity-60 transition hover:opacity-100"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="text-center space-y-2">
-              <div className="w-16 h-16 mx-auto rounded-2xl bg-gradient-to-tr from-[#facc15] to-[#eab308] p-0.5 flex items-center justify-center text-[#09090b] shadow-lg shadow-yellow-500/20 font-black text-2xl overflow-hidden">
-                <div className="w-full h-full rounded-[14px] bg-[#09090b] flex items-center justify-center overflow-hidden">
-                  <img src="/logo192.png" alt="JDLX Chat" className="w-full h-full object-contain rounded-[14px]" />
-                </div>
-              </div>
-              <div>
-                <h3 className="text-base font-black">Get JDLX Chat App</h3>
-                <p className={`text-xs ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
-                  Install for the fastest experience, instant push alerts, and direct home screen access.
-                </p>
-              </div>
-            </div>
-
-            {deferredPrompt ? (
-              <button
-                type="button"
-                onClick={async () => {
-                  try {
-                    await deferredPrompt.prompt()
-                    const choice = await deferredPrompt.userChoice
-                    if (choice?.outcome === 'accepted') {
-                      setDeferredPrompt(null)
-                      setIsPwaInstalled(true)
-                      setShowPwaInstallModal(false)
-                    }
-                  } catch {
-                    /* fallback */
-                  }
-                }}
-                className="w-full py-3 rounded-2xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-[#09090b] font-black text-xs shadow-md shadow-yellow-500/20 active:scale-98 transition flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <Download className="w-4 h-4" />
-                <span>Install JDLX Chat Now</span>
-              </button>
-            ) : /iphone|ipad|ipod/i.test(navigator?.userAgent || '') ? (
-              <div className={`p-3.5 rounded-2xl border text-xs space-y-2 text-left ${
-                isLight ? 'bg-amber-50/70 border-amber-200 text-amber-900' : 'bg-yellow-500/10 border-yellow-500/30 text-zinc-200'
-              }`}>
-                <p className="font-bold">To install on iOS Safari:</p>
-                <ol className="list-decimal list-inside space-y-1 text-[11px] opacity-90">
-                  <li>Tap the <strong>Share</strong> button (⎋) at bottom of Safari</li>
-                  <li>Scroll down and tap <strong>Add to Home Screen</strong> (⊞)</li>
-                  <li>Tap <strong>Add</strong> at top-right to launch standalone</li>
-                </ol>
-              </div>
-            ) : (
-              <div className="space-y-2">
-                <a
-                  href="/downloads/official-chat.apk"
-                  download="official-chat.apk"
-                  className="w-full py-3 rounded-2xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-[#09090b] font-black text-xs shadow-md shadow-yellow-500/20 active:scale-98 transition flex items-center justify-center gap-2 cursor-pointer text-center"
-                >
-                  <Download className="w-4 h-4" />
-                  <span>Download Android APK</span>
-                </a>
-                <p className="text-[10px] text-center opacity-60">
-                  Or tap browser menu (⋮) &gt; "Add to Home screen" / "Install app"
-                </p>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* ── POLISHED CONFIRMATION DIALOG (Item 3.5: Luxury Animated Action Sheet) ── */}
-      {confirmDialogPresence.mounted && ((confirmDialog) => {
-        if (!confirmDialog) return null
-        return (
-        <div
-          role="presentation"
-          onClick={() => setConfirmDialog(null)}
-          className={`fixed inset-0 z-[70] bg-black/75 backdrop-blur-md flex items-center justify-center p-4 ${backdropMotionClass(confirmDialogPresence.isClosing)}`}
-        >
-          <div
-            role="alertdialog"
-            aria-modal="true"
-            aria-labelledby="confirm-dialog-title"
-            aria-describedby="confirm-dialog-message"
-            ref={confirmDialogRef}
-            tabIndex={-1}
-            onClick={(e) => e.stopPropagation()}
-            className={`w-full max-w-sm rounded-[28px] border p-5 sm:p-6 space-y-5 shadow-2xl ${modalMotionClass(confirmDialogPresence.isClosing)} origin-center relative overflow-hidden ${
-              isLight 
-                ? 'bg-white/95 border-slate-200 text-slate-900 shadow-slate-900/15' 
-                : 'bg-[#141418]/95 border-[#282830] text-white shadow-black/90'
-            }`}
-          >
-            {/* Ambient Backlight Glow */}
-            <div className={`absolute -top-12 -left-12 w-36 h-36 rounded-full blur-3xl pointer-events-none -z-10 ${
-              confirmDialog.destructive 
-                ? 'bg-rose-500/25' 
-                : 'bg-amber-500/25'
-            }`} />
-
-            {/* Top Close Button (for desktop/mouse users) */}
-            <button
-              type="button"
-              onClick={() => setConfirmDialog(null)}
-              className={`absolute top-4 right-4 p-1.5 rounded-xl transition cursor-pointer ${
-                isLight ? 'hover:bg-slate-100 text-slate-500' : 'hover:bg-white/10 text-zinc-400'
-              }`}
-              title="Cancel (Esc)"
-            >
-              <X className="w-4 h-4" />
-            </button>
-
-            {/* Icon & Title Cluster */}
-            <div className="flex items-start gap-3.5">
-              <div className={`w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 border shadow-xs ${
-                confirmDialog.destructive
-                  ? 'bg-rose-500/15 text-rose-500 border-rose-500/30 shadow-rose-500/10'
-                  : 'bg-amber-500/15 text-amber-500 dark:text-[#facc15] border-amber-500/30 shadow-yellow-500/10'
-              }`}>
-                {confirmDialog.icon === 'ban' ? (
-                  <Ban className="w-6 h-6 stroke-[2.2]" />
-                ) : confirmDialog.icon === 'logout' ? (
-                  <LogOut className="w-6 h-6 stroke-[2.2]" />
-                ) : confirmDialog.icon === 'check' ? (
-                  <Check className="w-6 h-6 stroke-[2.4]" />
-                ) : confirmDialog.destructive ? (
-                  <Trash2 className="w-6 h-6 stroke-[2.2]" />
-                ) : (
-                  <AlertTriangle className="w-6 h-6 stroke-[2.2]" />
-                )}
-              </div>
-
-              <div className="space-y-1 pt-0.5 min-w-0 pr-6">
-                <h3 id="confirm-dialog-title" className="text-base font-black tracking-tight leading-snug">
-                  {confirmDialog.title || 'Are you sure?'}
-                </h3>
-                <p id="confirm-dialog-message" className={`text-xs leading-relaxed ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
-                  {confirmDialog.message}
-                </p>
-              </div>
-            </div>
-
-            {/* Action Buttons */}
-            <div className="flex items-center gap-2.5 pt-1">
-              <button
-                type="button"
-                autoFocus
-                onClick={() => setConfirmDialog(null)}
-                className={`flex-1 py-2.5 px-4 rounded-xl text-xs font-bold border transition-all active:scale-95 cursor-pointer text-center ${
-                  isLight 
-                    ? 'bg-slate-100 hover:bg-slate-200 border-slate-200 text-slate-700' 
-                    : 'bg-[#1e1e24] hover:bg-[#282832] border-[#2c2c36] text-zinc-300'
-                }`}
-              >
-                {confirmDialog.cancelLabel || 'Cancel'}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const action = confirmDialog.onConfirm
-                  setConfirmDialog(null)
-                  if (action) {
-                    Promise.resolve().then(action).catch((err) => {
-                      console.warn('Confirm action failed:', err)
-                      toast.error('Something went wrong. Please try again.')
-                    })
-                  }
-                }}
-                className={`flex-1 py-2.5 px-4 rounded-xl text-xs font-black transition-all active:scale-95 cursor-pointer flex items-center justify-center gap-1.5 shadow-md ${
-                  confirmDialog.destructive 
-                    ? 'bg-gradient-to-r from-rose-600 to-rose-700 hover:from-rose-500 hover:to-rose-600 text-white shadow-rose-600/25' 
-                    : 'bg-gradient-to-r from-[#facc15] to-[#eab308] hover:from-amber-400 hover:to-amber-500 text-black shadow-yellow-500/25'
-                }`}
-              >
-                <span>{confirmDialog.confirmLabel || 'Confirm'}</span>
-              </button>
-            </div>
-          </div>
-        </div>
-        )
-      })(confirmDialog || confirmDialogPresence.data)}
-
-      {/* ── DESKTOP PRIVACY SHIELD OVERLAY (ACTIVATES ON PRINT-SCREEN, SNIPPING TOOL & DESKTOP WINDOW BLUR) ── */}
-      {showShield && (
-        <div
-          onClick={dismissShield}
-          role="alert"
-          aria-live="assertive"
-          className="fixed inset-0 z-[999999] flex flex-col items-center justify-center p-6 text-center select-none bg-[#090a0c]/98 backdrop-blur-2xl animate-in fade-in duration-75 cursor-pointer"
-        >
-          <div className="relative mb-5 flex items-center justify-center">
-            <div className="absolute -inset-4 rounded-full bg-gradient-to-tr from-amber-500/30 to-yellow-400/20 blur-xl animate-pulse" />
-            <div className="relative w-20 h-20 rounded-3xl bg-amber-500/15 border-2 border-yellow-500/40 text-[#facc15] flex items-center justify-center shadow-2xl shadow-yellow-500/20">
-              <ShieldAlert className="w-10 h-10" />
-            </div>
-          </div>
-          
-          <div className="inline-flex items-center gap-2 px-3.5 py-1 rounded-full bg-yellow-500/15 border border-yellow-500/30 text-[#facc15] text-[11px] font-black uppercase tracking-wider mb-3">
-            <Lock className="w-3.5 h-3.5" />
-            <span>Screenshot &amp; Screen Capture Restricted</span>
-          </div>
-
-          <h2 className="text-xl sm:text-2xl font-black text-white max-w-md tracking-tight">
-            JDLX Privacy Shield Active
-          </h2>
-
-          <p className="text-xs sm:text-sm text-zinc-400 max-w-sm mt-2 leading-relaxed">
-            This chat, profile and media are protected. Screen capture, snipping tool, and unauthorized recordings are blocked to safeguard privacy.
-          </p>
-
-          <div className="mt-6 flex items-center gap-2 px-4 py-2 rounded-xl bg-white/5 border border-white/10 text-xs text-zinc-300 font-medium hover:bg-white/10 transition">
-            <span>Click anywhere to resume</span>
-          </div>
-        </div>
-      )}
+      <PrivacyShieldOverlay show={showShield} onDismiss={dismissShield} />
 
       {/* ── INCOMING CALL MODAL / ACTIVE CALL SCREEN ── */}
       <IncomingCallModal />
@@ -17727,6 +15212,7 @@ export default function ChatConversation() {
         roomId={privacyShieldTarget?.roomId || null}
         senderId={privacyShieldTarget?.senderId || null}
         senderName={privacyShieldTarget?.senderName || ''}
+        serverCheckDisabled={Boolean(privacyShieldTarget?.serverCheckDisabled)}
         onClose={() => setPrivacyShieldTarget(null)}
         isLight={isLight}
       />

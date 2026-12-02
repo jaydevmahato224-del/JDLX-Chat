@@ -30,6 +30,7 @@ import { useShallow } from 'zustand/react/shallow'
 import { useChatStore } from '../store/useChatStore'
 import { API_BASE_URL, resolveMediaUrl, isCapacitorNative } from '../config'
 import { apiFetch } from '../utils/apiFetch'
+import { mapOAuthErrorMessage, parseOAuthCallbackParams, sanitizeUsernameInput } from '../utils/authSessionHelpers'
 import { useScreenProtection } from '../utils/screenProtection'
 import toast from 'react-hot-toast'
 
@@ -300,51 +301,51 @@ export default function ChatLogin() {
   // 1. Consume Google OAuth redirect parameters if returning from Google
   useEffect(() => {
     try {
-      const params = new URLSearchParams(window.location.search)
-      const codeParam = params.get('code')
-      const tokenParam = params.get('token')
-      const userParam = params.get('user')
-      const refreshParam = params.get('refresh')
-      const errorParam = params.get('error')
-      const googleSignupParam = params.get('google_signup')
+      let webVerifier = ''
+      try {
+        webVerifier = sessionStorage.getItem(OAUTH_WEB_VERIFIER_KEY) || ''
+      } catch {
+        webVerifier = ''
+      }
 
-      if (googleSignupParam) {
-        let ticketPayload = null
-        try {
-          const part = googleSignupParam.split('.')[1] || ''
-          const padded = part.replace(/-/g, '+').replace(/_/g, '/')
-            .padEnd(Math.ceil(part.length / 4) * 4, '=')
-          ticketPayload = JSON.parse(decodeURIComponent(escape(atob(padded))))
-        } catch (e) {
-          console.warn('Could not read Google sign-up ticket:', e)
+      const parsed = parseOAuthCallbackParams(window.location.search, {
+        verifier: webVerifier,
+      })
+      if (parsed.type === 'none') return
+
+      if (parsed.type === 'google_signup') {
+        const ticketPayload = parseGoogleTicket(parsed.ticket)
+        Promise.resolve().then(() => {
+          setGoogleSignupTicket(parsed.ticket)
+          setAuthMode('register')
+          setRegFullName(ticketPayload?.name || '')
+          setRegEmail(ticketPayload?.email || '')
+        })
+        if (parsed.stripUrl) {
+          window.history.replaceState({}, document.title, window.location.pathname)
         }
-        setGoogleSignupTicket(googleSignupParam)
-        setAuthMode('register')
-        setRegFullName(ticketPayload?.name || '')
-        setRegEmail(ticketPayload?.email || '')
-        window.history.replaceState({}, document.title, window.location.pathname)
         return
       }
 
-      if (codeParam) {
+      if (parsed.type === 'code_exchange') {
         if (oauthHandoffHandledRef.current) return
         oauthHandoffHandledRef.current = true
 
-        let verifier = ''
         try {
-          verifier = sessionStorage.getItem(OAUTH_WEB_VERIFIER_KEY) || ''
-        } catch {}
-        window.history.replaceState({}, document.title, window.location.pathname)
+          sessionStorage.removeItem(OAUTH_WEB_VERIFIER_KEY)
+        } catch {
+          /* ignore */
+        }
+        if (parsed.stripUrl) {
+          window.history.replaceState({}, document.title, window.location.pathname)
+        }
 
-        // A missing verifier is fine for challenge-less codes (stale-page
-        // rollout path): the backend enforces the PKCE binding for codes that
-        // were issued with one, so nothing is weakened by attempting anyway.
-        exchangeOAuthHandoff(codeParam, verifier)
+        exchangeOAuthHandoff(parsed.code, parsed.verifier)
           .then((data) => {
-            try {
-              sessionStorage.removeItem(OAUTH_WEB_VERIFIER_KEY)
-            } catch {}
-            setChatAuth(data.chat_token, data.user, null, data.refresh_token)
+            if (!data?.chat_token || !data?.user?.id) {
+              throw new Error('Invalid sign-in response. Please try again.')
+            }
+            setChatAuth(data.chat_token, data.user, null)
             toast.success(`Welcome to ${chatBrandName}, ${data.user?.name || 'User'}!`, { icon: '💬' })
             navigate('/chat', { replace: true })
           })
@@ -354,35 +355,11 @@ export default function ChatLogin() {
         return
       }
 
-      // Legacy callback link: kept only so a frontend deployed ahead of the
-      // backend does not lose sign-in during a rolling release. New callbacks
-      // return a one-time code, never a session token in the URL.
-      if (tokenParam && userParam) {
-        let parsedUser = null
-        try {
-          parsedUser = JSON.parse(userParam)
-        } catch {
-          try {
-            parsedUser = JSON.parse(decodeURIComponent(userParam))
-          } catch (e) {
-            console.error('Failed to parse userParam:', e)
-          }
-        }
-        if (parsedUser) {
-          setChatAuth(tokenParam, parsedUser, null, refreshParam || null)
+      if (parsed.type === 'error') {
+        if (parsed.stripUrl) {
           window.history.replaceState({}, document.title, window.location.pathname)
-          toast.success(`Welcome to ${chatBrandName}, ${parsedUser.name || 'User'}!`, { icon: '💬' })
-          navigate('/chat', { replace: true })
-          return
         }
-      }
-
-      if (errorParam === 'account_locked') {
-        Promise.resolve().then(() => setErrorMsg('This account is temporarily locked. Please try again later.'))
-      } else if (errorParam === 'google_failed') {
-        Promise.resolve().then(() => setErrorMsg('Google login failed. Please try again.'))
-      } else if (errorParam) {
-        Promise.resolve().then(() => setErrorMsg('Google login failed or was cancelled. Please try again.'))
+        Promise.resolve().then(() => setErrorMsg(parsed.message))
       }
     } catch (e) {
       console.warn('OAuth callback parse error in ChatLogin:', e)
@@ -418,7 +395,7 @@ export default function ChatLogin() {
           const error = parsed.searchParams.get('error')
 
           if (error) {
-            setErrorMsg('Google login failed or was cancelled. Please try again.')
+            setErrorMsg(mapOAuthErrorMessage(error))
             return
           }
           if (ticket) {
@@ -437,11 +414,14 @@ export default function ChatLogin() {
             setErrorMsg('Google sign-in session expired. Please try again.')
             return
           }
+          localStorage.removeItem(OAUTH_VERIFIER_KEY)
           try {
             const data = await exchangeOAuthHandoff(code, verifier)
-            localStorage.removeItem(OAUTH_VERIFIER_KEY)
-            const { chat_token, refresh_token, user } = data
-            setChatAuth(chat_token, user, null, refresh_token)
+            if (!data?.chat_token || !data?.user?.id) {
+              throw new Error('Invalid sign-in response. Please try again.')
+            }
+            const { chat_token, user } = data
+            setChatAuth(chat_token, user, null)
             toast.success(`Welcome to ${chatBrandName}, ${user.name || 'User'}!`, { icon: '💬' })
             navigate('/chat', { replace: true })
           } catch (e) {
@@ -477,19 +457,10 @@ export default function ChatLogin() {
     }
   }, [chatToken, chatUser, navigate])
 
-  // Username live sanitizer: prevents email domain concatenations & strips emails automatically
+  // Username live sanitizer: strips email domains safely when `@` or `.tld` is pasted
   const handleUsernameChange = (inputVal) => {
     setErrorMsg('')
-    let clean = (inputVal || '').toLowerCase()
-
-    // If pasted an email address (e.g. jaydev@gmail.com), strip @ and everything after
-    if (clean.includes('@')) {
-      clean = clean.split('@')[0]
-    }
-    // Remove trailing email domains accidentally glued together (e.g. jaydevgmailcom or jaydev.com)
-    clean = clean.replace(/(?:gmail|yahoo|outlook|hotmail|icloud|proton|rediff|zoho|aol)+(?:com|in|net|org)?$/gi, '')
-    clean = clean.replace(/\.(?:com|in|net|org|co|io|app|ai)$/gi, '')
-    clean = clean.replace(/[^a-z0-9_]/g, '')
+    const clean = sanitizeUsernameInput(inputVal)
 
     setRegUsername(clean)
 

@@ -2,9 +2,14 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   clearIdentity,
+  createBackedUpIdentityKeypair,
+  decryptChatMessage,
+  decryptIdentityBackup,
+  decryptMessageForRoom,
   decryptPersonalMemory,
   decryptRoomMessageV2,
   encryptChatMessage,
+  encryptMessageForRoom,
   encryptPersonalMemory,
   encryptRoomMessageV2,
   fingerprintPublicKey,
@@ -12,6 +17,7 @@ import {
   hardenIdentityNonExtractable,
   isEncryptedMemory,
   readIdentity,
+  resolveRoomEncryptionState,
   restoreIdentityFromJwkString,
   validateRecoveryPinStrength
 } from './chatCrypto.js'
@@ -116,17 +122,33 @@ test('Group C: localStorage JWK migrates to IndexedDB cleanly and scrubs plainte
   await clearIdentity(uid)
 })
 
-test('Group C: new keypair never writes jwkPrivate to localStorage and hardens cleanly', async () => {
+test('Group C: new keypair defaults to extractable:false and backed-up flow encrypts safely', async () => {
   const { lsMap, idbStore } = installMockStorageAndIdb()
   const uid = 'new_202'
   const created = await getOrCreateIdentityKeypair(uid)
   assert.ok(created?.privateKey)
+  assert.equal(created.privateKey.extractable, false)
+  await assert.rejects(() => globalThis.crypto.subtle.exportKey('jwk', created.privateKey))
   assert.equal(lsMap.has(`jdlx_chat_e2ee_jwk_${uid}`), false)
   assert.equal('jwkPrivate' in idbStore.get(uid), false)
 
-  const jwkPrivate = await globalThis.crypto.subtle.exportKey('jwk', created.privateKey)
-  const jwkPublic = await globalThis.crypto.subtle.exportKey('jwk', created.publicKey)
-  const hardened = await hardenIdentityNonExtractable(uid, jwkPrivate, jwkPublic, created.publicKeyB64)
+  // createBackedUpIdentityKeypair mints an encrypted PIN backup and persists only extractable:false
+  const backedUp = await createBackedUpIdentityKeypair('new_203', 'Jdlx#2026Pin')
+  assert.ok(backedUp?.identity?.privateKey)
+  assert.ok(backedUp?.encryptedBackup)
+  assert.equal(backedUp.identity.privateKey.extractable, false)
+  assert.equal('jwkPrivate' in idbStore.get('new_203'), false)
+
+  const decryptedJwk = await decryptIdentityBackup(backedUp.encryptedBackup, 'Jdlx#2026Pin')
+  const backedUpRestored = await restoreIdentityFromJwkString('new_203_restored', decryptedJwk)
+  assert.equal(backedUpRestored.publicKeyB64, backedUp.identity.publicKeyB64)
+  assert.equal(backedUpRestored.privateKey.extractable, false)
+
+  // Explicit opt-in extractable keypair still hardens cleanly to extractable:false
+  const legacyFlow = await getOrCreateIdentityKeypair('legacy_204', null, { extractable: true })
+  const jwkPrivate = await globalThis.crypto.subtle.exportKey('jwk', legacyFlow.privateKey)
+  const jwkPublic = await globalThis.crypto.subtle.exportKey('jwk', legacyFlow.publicKey)
+  const hardened = await hardenIdentityNonExtractable('legacy_204', jwkPrivate, jwkPublic, legacyFlow.publicKeyB64)
   assert.equal(hardened.privateKey.extractable, false)
 
   // Non-extractable restored key can still perform ECDH + AES-GCM v2 round-trip.
@@ -137,10 +159,13 @@ test('Group C: new keypair never writes jwkPrivate to localStorage and hardens c
   assert.equal(pt, 'Secret hello')
 
   const restored = await restoreIdentityFromJwkString('restored_202', JSON.stringify({
-    jwkPrivate, jwkPublic, publicKeyB64: created.publicKeyB64
+    jwkPrivate, jwkPublic, publicKeyB64: legacyFlow.publicKeyB64
   }))
   assert.equal(restored.privateKey.extractable, false)
   await clearIdentity(uid)
+  await clearIdentity('new_203')
+  await clearIdentity('new_203_restored')
+  await clearIdentity('legacy_204')
   await clearIdentity('peer_202')
   await clearIdentity('restored_202')
 })
@@ -155,8 +180,11 @@ test('Group C: encryptRoomMessageV2 and encryptChatMessage fail closed when cryp
     (err) => err?.nonRetryable === true
   )
 
-  // Legacy room without secret keeps returning plaintext, while present secret fails closed without crypto.
-  assert.equal(await encryptChatMessage('hello', null, 'room_1'), 'hello')
+  // Missing roomSecret must fail closed (never silently emit plaintext), and missing crypto must fail closed too.
+  await assert.rejects(
+    () => encryptChatMessage('hello', null, 'room_1'),
+    (err) => err?.nonRetryable === true && err?.code === 'MISSING_ROOM_SECRET'
+  )
   const realCrypto = globalThis.crypto
   try {
     Object.defineProperty(globalThis, 'crypto', { value: undefined, configurable: true })
@@ -170,13 +198,16 @@ test('Group C: encryptRoomMessageV2 and encryptChatMessage fail closed when cryp
   await clearIdentity('fail_303')
 })
 
-test('Group C: PIN strength rules and deterministic key fingerprinting', async () => {
+test('Group C: PIN strength rules require min 8 alphanumeric chars and deterministic key fingerprinting', async () => {
   assert.ok(validateRecoveryPinStrength('12345'))
   assert.ok(validateRecoveryPinStrength('123456'))
   assert.ok(validateRecoveryPinStrength('654321'))
   assert.ok(validateRecoveryPinStrength('000000'))
   assert.ok(validateRecoveryPinStrength('aaaaaa'))
-  assert.equal(validateRecoveryPinStrength('482915'), null)
+  assert.ok(validateRecoveryPinStrength('482915')) // too short for new setup (6 digits)
+  assert.ok(validateRecoveryPinStrength('12345678')) // digits only rejected
+  assert.ok(validateRecoveryPinStrength('abcdefgh')) // letters only rejected
+  assert.equal(validateRecoveryPinStrength('jdlx2026'), null)
   assert.equal(validateRecoveryPinStrength('Jdlx#2026Pin'), null)
 
   const h1 = await fingerprintPublicKey('abc-pub-key-1')
@@ -217,4 +248,130 @@ test('Order 2: personal Our Memories encryption keeps data E2EE and isolated per
 
   await clearIdentity('mem_alice_1')
   await clearIdentity('mem_bob_2')
+})
+
+test('Issue 3: AAD binding prevents cross-room replay and prefix/version tampering', async () => {
+  installMockStorageAndIdb()
+  const alice = await getOrCreateIdentityKeypair('aad_alice')
+  const bob = await getOrCreateIdentityKeypair('aad_bob')
+
+  const v2 = await encryptRoomMessageV2('Private note', 'room_A', alice, bob.publicKeyB64)
+  assert.ok(v2.startsWith('enc:v2:aad:'))
+  assert.equal(await decryptRoomMessageV2(v2, 'room_A', bob, alice.publicKeyB64), 'Private note')
+
+  // Moving ciphertext to another room or stripping `:aad:` must fail authentication
+  assert.equal(await decryptRoomMessageV2(v2, 'room_B', bob, alice.publicKeyB64), '🔒 [Encrypted Message]')
+  const strippedV2 = v2.replace('enc:v2:aad:', 'enc:v2:')
+  assert.equal(await decryptRoomMessageV2(strippedV2, 'room_A', bob, alice.publicKeyB64), '🔒 [Encrypted Message]')
+
+  const v1 = await encryptChatMessage('Group note', 'group-secret-xyz', 'room_G1')
+  assert.ok(v1.startsWith('enc:v1:aad:'))
+  assert.equal(await decryptChatMessage(v1, 'group-secret-xyz', 'room_G1'), 'Group note')
+  assert.equal(await decryptChatMessage(v1, 'group-secret-xyz', 'room_G2'), '🔒 [Encrypted Message]')
+  const strippedV1 = v1.replace('enc:v1:aad:', 'enc:v1:')
+  assert.equal(await decryptChatMessage(strippedV1, 'group-secret-xyz', 'room_G1'), '🔒 [Encrypted Message]')
+
+  await clearIdentity('aad_alice')
+  await clearIdentity('aad_bob')
+})
+
+test('Issue 3: blocks missing peer key on send and blocks enc:v2->v1 downgrade on read', async () => {
+  installMockStorageAndIdb()
+  const alice = await getOrCreateIdentityKeypair('dg_alice')
+  const bob = await getOrCreateIdentityKeypair('dg_bob')
+  const serverSecret = 'server-known-secret-1234567890'
+
+  // 1. Direct room missing peer public key MUST block sending (even with e2e_secret present)
+  const missingPeerConv = {
+    id: 77,
+    room_type: 'direct',
+    is_group: false,
+    contact_name: 'Bob',
+    contact_public_key: null,
+    e2e_secret: serverSecret,
+  }
+  const missingPolicy = resolveRoomEncryptionState(missingPeerConv, alice)
+  assert.equal(missingPolicy.canSend, false)
+  assert.equal(missingPolicy.reason, 'missing_peer_key')
+  await assert.rejects(
+    () => encryptMessageForRoom('Secret text', 77, missingPeerConv, alice),
+    (err) => err?.nonRetryable === true && err?.code === 'missing_peer_key'
+  )
+
+  // 2. Recovery PIN lock MUST block sending rather than falling back
+  const readyDirectConv = {
+    id: 77,
+    room_type: 'direct',
+    is_group: false,
+    contact_public_key: bob.publicKeyB64,
+    e2e_secret: serverSecret,
+  }
+  await assert.rejects(
+    () => encryptMessageForRoom('Secret text', 77, readyDirectConv, alice, { identityNeedsPassphrase: true }),
+    (err) => err?.nonRetryable === true && err?.code === 'pin_required'
+  )
+
+  // 3. Explicit group / legacy_room IS allowed to use v1 AAD encryption (and blocks if secret is missing)
+  const groupConv = { id: 88, room_type: 'group', is_group: true, e2e_secret: serverSecret }
+  const groupCipher = await encryptMessageForRoom('Hello group', 88, groupConv, alice)
+  assert.ok(groupCipher.startsWith('enc:v1:aad:'))
+  await assert.rejects(
+    () => encryptMessageForRoom('Hello group', 88, { id: 88, is_group: true }, alice),
+    (err) => err?.nonRetryable === true && err?.code === 'missing_room_secret'
+  )
+
+  // 4. Read-side downgrade: crafted enc:v2 forged using server v1 secret MUST NOT coerce to enc:v1
+  const craftedV1 = await encryptChatMessage('Forged by server', serverSecret, 77)
+  const spoofedAsV2 = craftedV1.replace('enc:v1:', 'enc:v2:')
+  const v2Check = await decryptMessageForRoom(spoofedAsV2, {
+    roomId: 77,
+    conv: readyDirectConv,
+    identity: alice,
+    peerKeys: [bob.publicKeyB64],
+    roomSecret: serverSecret,
+  })
+  assert.equal(v2Check.locked, true)
+  assert.equal(v2Check.tampered, true)
+  assert.notEqual(v2Check.text, 'Forged by server')
+
+  // 5. Read-side downgrade: enc:v1 injected into non-legacy direct room MUST be blocked
+  const injectedV1 = await decryptMessageForRoom(craftedV1, {
+    roomId: 77,
+    conv: readyDirectConv,
+    identity: alice,
+    peerKeys: [bob.publicKeyB64],
+    roomSecret: serverSecret,
+  })
+  assert.equal(injectedV1.locked, true)
+  assert.equal(injectedV1.downgraded, true)
+  assert.notEqual(injectedV1.text, 'Forged by server')
+
+  // Same enc:v1 IS accepted when room explicitly permits legacy/group v1
+  const groupDec = await decryptMessageForRoom(groupCipher, {
+    roomId: 88,
+    conv: groupConv,
+    identity: alice,
+    roomSecret: serverSecret,
+  })
+  assert.equal(groupDec.locked, false)
+  assert.equal(groupDec.downgraded, false)
+  assert.equal(groupDec.text, 'Hello group')
+
+  // 6. Plaintext injected into a non-legacy direct chat triggers unencryptedWarning (not flagged on system placeholders)
+  const plainWarn = await decryptMessageForRoom('Unencrypted server text', {
+    roomId: 77,
+    conv: readyDirectConv,
+    isSystemOrNonText: false,
+  })
+  assert.equal(plainWarn.unencryptedWarning, true)
+
+  const sysOk = await decryptMessageForRoom('Sent an attachment', {
+    roomId: 77,
+    conv: readyDirectConv,
+    isSystemOrNonText: true,
+  })
+  assert.equal(sysOk.unencryptedWarning, false)
+
+  await clearIdentity('dg_alice')
+  await clearIdentity('dg_bob')
 })

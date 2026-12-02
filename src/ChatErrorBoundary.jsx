@@ -1,4 +1,5 @@
 import React from 'react'
+import { apiFetch, clearMemoryChatToken, scrubLegacyAuthStorage, setChatSessionHint } from './utils/apiFetch'
 
 function getSafeErrorCode(error) {
   const raw = String(error?.name || error?.message || '').toLowerCase()
@@ -49,9 +50,10 @@ export class ChatErrorBoundary extends React.Component {
           keys.forEach((k) => caches.delete(k))
         }).catch(() => {})
       }
-      localStorage.removeItem('jdlx_chat_token')
-      localStorage.removeItem('jdlx_chat_refresh_token')
-      localStorage.removeItem('jdlx_chat_user')
+      apiFetch('/chat/auth/logout', { method: 'POST', body: JSON.stringify({}) }).catch(() => {})
+      clearMemoryChatToken()
+      setChatSessionHint(false)
+      scrubLegacyAuthStorage()
       sessionStorage.clear()
     } catch {}
     window.location.href = '/login'

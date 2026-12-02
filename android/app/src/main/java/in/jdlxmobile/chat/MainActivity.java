@@ -3,6 +3,7 @@ package in.jdlxmobile.chat;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
+import android.webkit.CookieManager;
 import android.webkit.WebView;
 import android.widget.Toast;
 import com.getcapacitor.BridgeActivity;
@@ -25,6 +26,11 @@ public class MainActivity extends BridgeActivity {
         if (getBridge() == null) return;
         WebView webView = getBridge().getWebView();
         if (webView == null) return;
+        // Enable first- and third-party HttpOnly cookies so the WebView persists
+        // the chat_refresh_token cookie across app restarts without localStorage.
+        CookieManager cookieManager = CookieManager.getInstance();
+        cookieManager.setAcceptCookie(true);
+        cookieManager.setAcceptThirdPartyCookies(webView, true);
         webView.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) -> {
             if (url == null || (!url.startsWith("http://") && !url.startsWith("https://"))) {
                 return;
@@ -80,6 +86,11 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onPause() {
         AppVisibility.setForeground(false);
+        try {
+            CookieManager.getInstance().flush();
+        } catch (Exception ignored) {
+            /* ignore cookie flush error */
+        }
         super.onPause();
     }
 }
