@@ -172,6 +172,7 @@ import {
 import { splitTextWithUrls } from '../utils/privacyShield'
 import { getCapabilityStatus, openSafeExternalUrl } from '../utils/platformCapabilities'
 import {
+  ATTACHMENT_PLACEHOLDER_CAPTIONS,
   CHAT_WALLPAPER_PRESETS,
   DISAPPEARING_OPTIONS,
   MUTE_DURATIONS,
@@ -196,6 +197,18 @@ import {
   shiftMessageWindowDown,
   shiftMessageWindowUp,
 } from '../utils/messageWindowHelpers'
+
+// Intl formatters are expensive to construct. Reuse one per format instead of
+// building a new formatter for every timestamp on every render.
+const timeFormatter = new Intl.DateTimeFormat(undefined, {
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: true
+})
+const shortDateFormatter = new Intl.DateTimeFormat(undefined, {
+  month: 'short',
+  day: 'numeric'
+})
 
 export default function ChatConversation() {
   const navigate = useNavigate()
