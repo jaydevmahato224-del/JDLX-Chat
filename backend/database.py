@@ -1321,6 +1321,8 @@ def chat_schema_is_current():
         "chat_reconnect_room_state",
         "chat_reconnect_deliveries",
         "chat_safety_domain_reports",
+        "chat_message_capsules",
+        "chat_memories",
         "system_settings",
         "oauth_handoff_codes",
     )
@@ -1354,6 +1356,10 @@ def chat_schema_is_current():
         "idx_chat_mood_resp_target",
         "idx_chat_reconnect_deliv_user",
         "idx_chat_safety_domain",
+        "idx_chat_capsules_due",
+        "idx_chat_capsules_room",
+        "idx_chat_memories_user_date",
+        "idx_chat_memories_user_src",
     )
     conn = _open_connection()
     try:
@@ -3177,6 +3183,46 @@ def init_db():
     )''')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_safety_domain ON chat_safety_domain_reports(domain, created_at DESC)')
 
+    # 1. Secret Message Capsule (Order 2): E2EE-compatible future-unlock messages.
+    cursor.execute('''CREATE TABLE IF NOT EXISTS chat_message_capsules (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        room_id INTEGER NOT NULL,
+        sender_id INTEGER NOT NULL,
+        recipient_id INTEGER,
+        title TEXT DEFAULT '',
+        preset_type TEXT NOT NULL DEFAULT 'custom',
+        encrypted_payload TEXT NOT NULL,
+        media_url TEXT,
+        unlock_at_utc TIMESTAMP NOT NULL,
+        timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata',
+        status TEXT NOT NULL DEFAULT 'scheduled',
+        unlocked_message_id INTEGER,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        unlocked_at TIMESTAMP
+    )''')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_capsules_due ON chat_message_capsules(status, unlock_at_utc)')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_capsules_room ON chat_message_capsules(room_id, status, unlock_at_utc)')
+
+    # 5. Our Memories (Order 2): Private per-user timeline of E2EE saved moments.
+    cursor.execute('''CREATE TABLE IF NOT EXISTS chat_memories (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        room_id INTEGER NOT NULL,
+        source_message_id INTEGER,
+        sender_name TEXT DEFAULT '',
+        label TEXT NOT NULL DEFAULT 'moment',
+        note TEXT DEFAULT '',
+        encrypted_snapshot TEXT NOT NULL,
+        media_url TEXT,
+        message_type TEXT DEFAULT 'text',
+        event_date TEXT NOT NULL,
+        original_created_at TIMESTAMP,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )''')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_memories_user_date ON chat_memories(user_id, event_date DESC, id DESC)')
+    cursor.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_memories_user_src ON chat_memories(user_id, source_message_id) WHERE source_message_id IS NOT NULL')
+
     cursor.execute('''CREATE TABLE IF NOT EXISTS complaints (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         user_id INTEGER NOT NULL,
@@ -4157,6 +4203,14 @@ def init_db():
     cursor.execute(
         "INSERT OR IGNORE INTO chat_feature_flags (flag_key, enabled, rollout_stage, description) VALUES (?, ?, ?, ?)",
         ("privacy_shield", 1, "mvp", "Privacy Shield risky URL and shortened link warnings"),
+    )
+    cursor.execute(
+        "INSERT OR IGNORE INTO chat_feature_flags (flag_key, enabled, rollout_stage, description) VALUES (?, ?, ?, ?)",
+        ("secret_capsule", 1, "phase2", "Secret Message Capsule future-unlock E2EE messages"),
+    )
+    cursor.execute(
+        "INSERT OR IGNORE INTO chat_feature_flags (flag_key, enabled, rollout_stage, description) VALUES (?, ?, ?, ?)",
+        ("our_memories", 1, "phase2", "Our Memories private per-user timeline for saved moments"),
     )
 
     # --- Quick-delivery era repair (runs EVERY boot — idempotent) ---

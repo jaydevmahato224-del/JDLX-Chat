@@ -2,12 +2,15 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   clearIdentity,
+  decryptPersonalMemory,
   decryptRoomMessageV2,
   encryptChatMessage,
+  encryptPersonalMemory,
   encryptRoomMessageV2,
   fingerprintPublicKey,
   getOrCreateIdentityKeypair,
   hardenIdentityNonExtractable,
+  isEncryptedMemory,
   readIdentity,
   restoreIdentityFromJwkString,
   validateRecoveryPinStrength
@@ -182,4 +185,36 @@ test('Group C: PIN strength rules and deterministic key fingerprinting', async (
   assert.equal(h1.length, 64)
   assert.equal(h1, h2)
   assert.notEqual(h1, h3)
+})
+
+test('Order 2: personal Our Memories encryption keeps data E2EE and isolated per user', async () => {
+  installMockStorageAndIdb()
+  const alice = await getOrCreateIdentityKeypair('mem_alice_1')
+  const bob = await getOrCreateIdentityKeypair('mem_bob_2')
+
+  const blob = await encryptPersonalMemory(
+    { text: 'First trip together!', note: 'Unforgettable sunset', room_title: 'Alice' },
+    'mem_alice_1',
+    alice
+  )
+  assert.equal(isEncryptedMemory(blob), true)
+  assert.equal(blob.includes('First trip'), false)
+
+  const decAlice = await decryptPersonalMemory(blob, 'mem_alice_1', alice)
+  assert.equal(decAlice.locked, false)
+  assert.equal(decAlice.text, 'First trip together!')
+  assert.equal(decAlice.note, 'Unforgettable sunset')
+
+  // Bob cannot decrypt Alice's personal memory snapshot
+  const decBob = await decryptPersonalMemory(blob, 'mem_bob_2', bob)
+  assert.equal(decBob.locked, true)
+
+  // Missing identity key fails closed on decrypt and fails closed on encrypt
+  await assert.rejects(
+    () => encryptPersonalMemory({ text: 'secret' }, 'mem_alice_1', null),
+    (err) => err?.nonRetryable === true
+  )
+
+  await clearIdentity('mem_alice_1')
+  await clearIdentity('mem_bob_2')
 })

@@ -37,6 +37,12 @@ public class CallMessagingService extends MessagingService {
             }
             return;
         }
+        if (data != null && "capsule_unlock".equals(data.get("type"))) {
+            if (!AppVisibility.isForeground()) {
+                ReconnectNotificationHelper.showCapsuleUnlockNotification(getApplicationContext(), data);
+            }
+            return;
+        }
         super.onMessageReceived(remoteMessage);
     }
 }

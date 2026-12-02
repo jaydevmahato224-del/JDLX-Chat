@@ -1,4 +1,4 @@
-"""JDLX Chat Innovation Routes (Phase 0 Foundation + Order 1 MVPs).
+"""JDLX Chat Innovation Routes (Phase 0 Foundation + Order 1 & Order 2 MVPs).
 
 Strictly isolated to ``chat_users`` and ``official_chat_*`` tables — never reads
 or modifies storefront ``users`` / ``orders`` / ``wallet`` data.
@@ -8,6 +8,10 @@ Order 1 Features:
   - 11. JDLX Reconnect (7-day MVP + configurable 15/30d, quiet hours, snooze)
   - 2. Mood Connect (manual mood, audience visibility, expiry, quick reply)
   - 3. Privacy Shield Baseline (local rules + community/optional URL checks)
+
+Order 2 Features:
+  - 1. Secret Message Capsule (text-only scheduled unlock, E2EE-compatible)
+  - 5. Our Memories (private per-user E2EE saves, timeline, notes, cleanup)
 """
 
 import datetime
@@ -27,6 +31,10 @@ import requests
 from flask import Blueprint, request
 
 from chat_routes import (
+    _group_member_ids,
+    _insert_group_notifications,
+    _is_safe_media_or_avatar_url,
+    _notify_room_event,
     _notify_user_social_event,
     _require_chat_config_admin,
     admin_token_required,
@@ -49,12 +57,16 @@ DEFAULT_FEATURE_FLAGS = {
     "reconnect_mvp": True,
     "mood_connect": True,
     "privacy_shield": True,
+    "secret_capsule": True,
+    "our_memories": True,
 }
 
 ALLOWED_ANALYTICS_FEATURES = frozenset({
     "reconnect_mvp",
     "mood_connect",
     "privacy_shield",
+    "secret_capsule",
+    "our_memories",
     "platform_gate",
 })
 
@@ -74,6 +86,16 @@ ALLOWED_ANALYTICS_EVENTS = frozenset({
     "link_cancelled",
     "link_continued",
     "link_reported",
+    "capsule_scheduled",
+    "capsule_edited",
+    "capsule_cancelled",
+    "capsule_unlocked",
+    "capsule_expired",
+    "memory_saved",
+    "memory_unsaved",
+    "memory_edited",
+    "memory_exported",
+    "memory_cleaned",
     "app_only_prompt_shown",
 })
 
@@ -1174,7 +1196,11 @@ _SCHEDULER_STARTED = False
 
 
 def start_reconnect_scheduler_if_needed(app=None):
-    """Start a lightweight daemon sweep every 30 minutes in production WSGI."""
+    """Start the lightweight background scheduler in production WSGI.
+
+    Runs Secret Message Capsule due-unlocks every 60 seconds and the Reconnect
+    nudge sweep every 30 minutes (1800s).
+    """
     global _SCHEDULER_STARTED
     if "pytest" in sys.modules or os.environ.get("PYTEST_CURRENT_TEST"):
         return False
@@ -1189,12 +1215,20 @@ def start_reconnect_scheduler_if_needed(app=None):
 
     def _loop():
         # Wait briefly after boot so health probes and DB migrations finish first.
-        time.sleep(45)
+        time.sleep(20)
+        elapsed_reconnect = 1800
         while True:
-            run_reconnect_cycle()
-            time.sleep(1800)
+            try:
+                unlock_due_capsules()
+            except Exception as exc:
+                logger.warning("Capsule unlock tick failed: %s", exc)
+            if elapsed_reconnect >= 1800:
+                run_reconnect_cycle()
+                elapsed_reconnect = 0
+            time.sleep(60)
+            elapsed_reconnect += 60
 
-    threading.Thread(target=_loop, name="jdlx-reconnect-scheduler", daemon=True).start()
+    threading.Thread(target=_loop, name="jdlx-innovation-scheduler", daemon=True).start()
     return True
 
 
@@ -1407,6 +1441,1134 @@ def trigger_reconnect_check():
         return success_response(
             {"delivered_count": len(delivered), "delivered": delivered},
             "Reconnect check complete",
+        )
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 1. Secret Message Capsule (MVP — Text-only Scheduled Unlock)
+# ---------------------------------------------------------------------------
+CAPSULE_ALLOWED_PRESETS = frozenset({"24h", "birthday", "anniversary", "custom"})
+CAPSULE_MAX_PENDING_PER_ROOM = 20
+CAPSULE_MAX_LEAD_DAYS = 730
+
+
+def _verify_capsule_room_write_access(cursor, room_id, my_id):
+    """Verify sender can currently send messages/capsules in direct or group room."""
+    room, allowed = get_chat_room_for_user(cursor, room_id, my_id)
+    if not room:
+        return None, False, None, error_response("Chat room not found", 404)
+    if not allowed:
+        return None, False, None, error_response("Access denied to this chat room", 403)
+
+    is_group = room.get("room_type") == "group"
+    cursor.execute("SELECT id, name, username, is_active FROM chat_users WHERE id = ? LIMIT 1", (my_id,))
+    me_row = cursor.fetchone()
+    if not me_row or not me_row["is_active"]:
+        return None, is_group, None, error_response("Sender account is inactive", 403)
+
+    if is_group:
+        return room, True, None, None
+
+    recipient_id = room["user_two_id"] if room.get("user_id") == my_id else room.get("user_id")
+    if not recipient_id:
+        return None, False, None, error_response("Invalid direct chat room", 400)
+
+    cursor.execute(
+        """SELECT
+             EXISTS(SELECT 1 FROM chat_blocks
+                    WHERE (blocker_id = ? AND blocked_id = ?)
+                       OR (blocker_id = ? AND blocked_id = ?)) AS blocked,
+             EXISTS(SELECT 1 FROM official_chat_friend_requests
+                    WHERE ((sender_id = ? AND receiver_id = ?)
+                        OR (sender_id = ? AND receiver_id = ?))
+                      AND status = 'accepted') AS friends,
+             (SELECT is_active FROM chat_users WHERE id = ? LIMIT 1) AS peer_active""",
+        (my_id, recipient_id, recipient_id, my_id, my_id, recipient_id, recipient_id, my_id, recipient_id),
+    )
+    row = cursor.fetchone()
+    if not row or not row["peer_active"]:
+        return None, False, None, error_response("Recipient account is unavailable", 403)
+    if row["blocked"]:
+        return None, False, None, error_response("Cannot schedule a capsule while a block is active", 403)
+    if not row["friends"]:
+        return None, False, None, error_response("Capsules can only be sent to accepted friends", 403)
+    return room, False, int(recipient_id), None
+
+
+def _parse_capsule_unlock_time(data, now_utc):
+    """Validate timezone + target unlock timestamp; return (unlock_dt_utc, tz_name, err)."""
+    tz_name = str(data.get("timezone") or "Asia/Kolkata").strip() or "Asia/Kolkata"
+    if len(tz_name) > 64:
+        return None, None, error_response("Invalid timezone", 400)
+    try:
+        tz = ZoneInfo(tz_name)
+    except Exception:
+        return None, None, error_response("Unsupported timezone", 400)
+
+    preset = str(data.get("preset_type") or "custom").strip().lower()
+    if preset not in CAPSULE_ALLOWED_PRESETS:
+        return None, None, error_response("Invalid capsule preset type", 400)
+
+    unlock_dt = _parse_utc_dt(data.get("unlock_at_utc"))
+    if unlock_dt is None and data.get("local_datetime"):
+        raw_local = str(data.get("local_datetime")).strip().replace(" ", "T")
+        try:
+            naive_local = datetime.datetime.fromisoformat(raw_local)
+            if naive_local.tzinfo is not None:
+                unlock_dt = naive_local.astimezone(datetime.timezone.utc)
+            else:
+                unlock_dt = naive_local.replace(tzinfo=tz).astimezone(datetime.timezone.utc)
+        except Exception:
+            return None, None, error_response("Invalid local unlock date/time format", 400)
+
+    if unlock_dt is None and preset == "24h":
+        unlock_dt = now_utc + datetime.timedelta(hours=24)
+
+    if unlock_dt is None:
+        return None, None, error_response("Unlock date and time are required", 400)
+
+    min_unlock = now_utc + datetime.timedelta(seconds=50)
+    max_unlock = now_utc + datetime.timedelta(days=CAPSULE_MAX_LEAD_DAYS)
+    if unlock_dt < min_unlock:
+        return None, None, error_response("Unlock time must be at least 1 minute in the future", 400)
+    if unlock_dt > max_unlock:
+        return None, None, error_response("Unlock time cannot exceed 2 years in the future", 400)
+
+    return unlock_dt, tz_name, None
+
+
+def _serialize_capsule_row(row, my_id, now_utc):
+    """Serialize a capsule while preventing recipients from seeing locked content."""
+    unlock_dt = _parse_utc_dt(row["unlock_at_utc"])
+    is_sender = int(row["sender_id"]) == int(my_id)
+    status = str(row["status"] or "scheduled")
+    is_unlocked = status == "unlocked"
+    seconds_remaining = (
+        max(0, int((unlock_dt - now_utc).total_seconds()))
+        if status == "scheduled" and unlock_dt
+        else 0
+    )
+
+    # Strictly withhold ciphertext/payload from recipients until status == 'unlocked'.
+    # Only the sender can inspect their own scheduled payload to support editing.
+    can_expose_payload = is_unlocked or (is_sender and status == "scheduled")
+
+    return {
+        "id": int(row["id"]),
+        "room_id": int(row["room_id"]),
+        "sender_id": int(row["sender_id"]),
+        "recipient_id": int(row["recipient_id"]) if row["recipient_id"] is not None else None,
+        "sender_name": row["sender_name"] if "sender_name" in row.keys() else None,
+        "sender_username": row["sender_username"] if "sender_username" in row.keys() else None,
+        "title": row["title"] or "",
+        "preset_type": row["preset_type"] or "custom",
+        "encrypted_payload": (row["encrypted_payload"] or None) if can_expose_payload else None,
+        "media_url": (row["media_url"] or None) if can_expose_payload else None,
+        "unlock_at_utc": format_utc_iso(row["unlock_at_utc"]),
+        "timezone": row["timezone"] or "Asia/Kolkata",
+        "status": status,
+        "is_mine": is_sender,
+        "is_locked": status == "scheduled",
+        "can_edit": bool(is_sender and status == "scheduled" and seconds_remaining > 0),
+        "can_cancel": bool(is_sender and status == "scheduled"),
+        "seconds_remaining": seconds_remaining,
+        "unlocked_message_id": int(row["unlocked_message_id"]) if row["unlocked_message_id"] is not None else None,
+        "created_at": format_utc_iso(row["created_at"]),
+        "updated_at": format_utc_iso(row["updated_at"]),
+        "unlocked_at": format_utc_iso(row["unlocked_at"]) if row["unlocked_at"] else None,
+    }
+
+
+def _send_capsule_unlock_notifications(cursor, cap_row, room, notify_user_ids, sender_username, send_push):
+    """Send non-leaking unlock notifications via Web Push and Android APK FCM."""
+    if not send_push or not notify_user_ids:
+        return
+    room_id = int(cap_row["room_id"])
+    capsule_id = int(cap_row["id"])
+    push_url = f"/chat?room={room_id}&capsule={capsule_id}"
+    is_group = room.get("room_type") == "group"
+
+    for uid in notify_user_ids:
+        try:
+            priv_row = cursor.execute(
+                "SELECT lock_screen_privacy FROM chat_reconnect_settings WHERE user_id = ? LIMIT 1",
+                (uid,),
+            ).fetchone()
+            privacy_hidden = bool(priv_row["lock_screen_privacy"]) if priv_row else True
+        except Exception:
+            privacy_hidden = True
+
+        if privacy_hidden:
+            push_title = "Secret Capsule Unlocked"
+            push_body = "Open JDLX Chat to reveal your scheduled capsule."
+        elif is_group:
+            push_title = f"Secret Capsule in {room.get('title') or 'Group'}"
+            push_body = f"@{sender_username}'s scheduled capsule is now unlocked."
+        else:
+            push_title = f"Secret Capsule from @{sender_username}"
+            push_body = "Tap to reveal your scheduled capsule message."
+
+        try:
+            from notifications.notification_service import send_chat_device_push, send_chat_push
+
+            threading.Thread(
+                target=send_chat_push,
+                kwargs={
+                    "chat_user_id": uid,
+                    "title": push_title,
+                    "body": push_body,
+                    "url": push_url,
+                    "tag": f"capsule-{capsule_id}",
+                    "extra": {"type": "capsule_unlock", "room_id": room_id, "capsule_id": capsule_id},
+                },
+                daemon=True,
+            ).start()
+            threading.Thread(
+                target=send_chat_device_push,
+                kwargs={
+                    "chat_user_id": uid,
+                    "title": push_title,
+                    "body": push_body,
+                    "url": push_url,
+                    "data": {
+                        "type": "capsule_unlock",
+                        "room_id": str(room_id),
+                        "capsule_id": str(capsule_id),
+                        "sender_username": "" if privacy_hidden else str(sender_username or ""),
+                        "lock_screen_privacy": "1" if privacy_hidden else "0",
+                        "title": push_title,
+                        "body": push_body,
+                    },
+                    "channel_id": "capsule",
+                    "tag": f"capsule-{capsule_id}",
+                    "include_notification": False,
+                },
+                daemon=True,
+            ).start()
+        except Exception as exc:
+            logger.warning("Capsule unlock push failed for user=%s: %s", uid, exc)
+
+
+def _unlock_due_capsules_with_cursor(cursor, conn=None, *, now_utc=None, send_push=True, room_id=None):
+    """Atomically claim and unlock/expire due scheduled capsules."""
+    now_utc = now_utc or _utc_now()
+    if not _is_feature_enabled(cursor, "secret_capsule"):
+        return []
+
+    now_sql = now_utc.strftime("%Y-%m-%d %H:%M:%S")
+    if room_id is not None:
+        cursor.execute(
+            """SELECT id FROM chat_message_capsules
+               WHERE room_id = ? AND status = 'scheduled' AND unlock_at_utc <= ?
+               ORDER BY unlock_at_utc ASC, id ASC
+               LIMIT 50""",
+            (int(room_id), now_sql),
+        )
+    else:
+        cursor.execute(
+            """SELECT id FROM chat_message_capsules
+               WHERE status = 'scheduled' AND unlock_at_utc <= ?
+               ORDER BY unlock_at_utc ASC, id ASC
+               LIMIT 50""",
+            (now_sql,),
+        )
+    due_ids = [int(r["id"]) for r in cursor.fetchall()]
+    if not due_ids:
+        return []
+
+    results = []
+    for capsule_id in due_ids:
+        claimed_rows = cursor.execute(
+            """UPDATE chat_message_capsules
+               SET status = 'unlocking', updated_at = CURRENT_TIMESTAMP
+               WHERE id = ? AND status = 'scheduled' AND unlock_at_utc <= ?
+               RETURNING *""",
+            (capsule_id, now_sql),
+        ).fetchall()
+        if not claimed_rows:
+            continue
+
+        cap = dict(claimed_rows[0])
+        cap_room_id = int(cap["room_id"])
+        sender_id = int(cap["sender_id"])
+
+        room_row = cursor.execute(
+            "SELECT * FROM official_chat_rooms WHERE id = ? LIMIT 1",
+            (cap_room_id,),
+        ).fetchone()
+        sender_row = cursor.execute(
+            "SELECT id, name, username, is_active FROM chat_users WHERE id = ? LIMIT 1",
+            (sender_id,),
+        ).fetchone()
+
+        should_expire = False
+        notify_ids = []
+        recipient_id = None
+        is_group = False
+
+        if not room_row or not sender_row or not sender_row["is_active"]:
+            should_expire = True
+        else:
+            room = dict(room_row)
+            is_group = room.get("room_type") == "group"
+            if is_group:
+                is_still_member = cursor.execute(
+                    "SELECT 1 FROM official_chat_group_members WHERE room_id = ? AND user_id = ? LIMIT 1",
+                    (cap_room_id, sender_id),
+                ).fetchone()
+                if not is_still_member:
+                    should_expire = True
+                else:
+                    member_rows = cursor.execute(
+                        """SELECT gm.user_id FROM official_chat_group_members gm
+                           JOIN chat_users u ON u.id = gm.user_id
+                           WHERE gm.room_id = ? AND u.is_active = 1 AND gm.user_id != ?""",
+                        (cap_room_id, sender_id),
+                    ).fetchall()
+                    notify_ids = [int(r["user_id"]) for r in member_rows]
+            else:
+                recipient_id = room["user_two_id"] if room.get("user_id") == sender_id else room.get("user_id")
+                if not recipient_id:
+                    should_expire = True
+                else:
+                    safety = cursor.execute(
+                        """SELECT
+                             EXISTS(SELECT 1 FROM chat_blocks
+                                    WHERE (blocker_id = ? AND blocked_id = ?)
+                                       OR (blocker_id = ? AND blocked_id = ?)) AS blocked,
+                             EXISTS(SELECT 1 FROM official_chat_friend_requests
+                                    WHERE ((sender_id = ? AND receiver_id = ?)
+                                        OR (sender_id = ? AND receiver_id = ?))
+                                      AND status = 'accepted') AS friends,
+                             (SELECT is_active FROM chat_users WHERE id = ? LIMIT 1) AS peer_active""",
+                        (
+                            sender_id, recipient_id, recipient_id, sender_id,
+                            sender_id, recipient_id, recipient_id, sender_id,
+                            recipient_id,
+                        ),
+                    ).fetchone()
+                    if not safety or not safety["peer_active"] or safety["blocked"] or not safety["friends"]:
+                        should_expire = True
+                    else:
+                        notify_ids = [int(recipient_id)]
+
+        if should_expire:
+            cursor.execute(
+                """UPDATE chat_message_capsules
+                   SET status = 'expired', encrypted_payload = '', media_url = NULL,
+                       updated_at = CURRENT_TIMESTAMP
+                   WHERE id = ?""",
+                (capsule_id,),
+            )
+            record_feature_analytics(cursor, "secret_capsule", "capsule_expired", platform="web")
+            if conn is not None:
+                conn.commit()
+            _notify_room_event(cap_room_id)
+            results.append({"id": capsule_id, "room_id": cap_room_id, "status": "expired"})
+            continue
+
+        sender_name = sender_row["name"] or "Friend"
+        sender_username = sender_row["username"] or f"user_{sender_id}"
+        payload = str(cap["encrypted_payload"] or "").strip()
+        client_msg_id = f"capsule-{capsule_id}"
+        now_ts = int(now_utc.timestamp())
+
+        msg_rows = cursor.execute(
+            """INSERT INTO official_chat_messages
+                 (room_id, user_id, sender_type, sender_name, message, media_url,
+                  message_type, is_read, username, reply_to_id, updated_at, created_at, client_message_id)
+               VALUES (?, ?, 'user', ?, ?, ?, 'capsule', 0, ?, NULL, ?, ?, ?)
+               ON CONFLICT(room_id, user_id, client_message_id) DO NOTHING
+               RETURNING id""",
+            (
+                cap_room_id,
+                sender_id,
+                sender_name,
+                payload,
+                cap["media_url"],
+                sender_username,
+                now_ts,
+                now_sql,
+                client_msg_id,
+            ),
+        ).fetchall()
+        if msg_rows:
+            new_msg_id = int(msg_rows[0]["id"])
+        else:
+            existing_msg = cursor.execute(
+                """SELECT id FROM official_chat_messages
+                   WHERE room_id = ? AND user_id = ? AND client_message_id = ?
+                   LIMIT 1""",
+                (cap_room_id, sender_id, client_msg_id),
+            ).fetchone()
+            new_msg_id = int(existing_msg["id"]) if existing_msg else None
+
+        cursor.execute(
+            """UPDATE chat_message_capsules
+               SET status = 'unlocked', unlocked_message_id = ?,
+                   unlocked_at = ?, updated_at = CURRENT_TIMESTAMP
+               WHERE id = ?""",
+            (new_msg_id, now_sql, capsule_id),
+        )
+
+        is_encrypted = payload.startswith(("enc:v1:", "enc:v2:"))
+        room_preview = payload if is_encrypted else "Secret Capsule Unlocked"
+        cursor.execute(
+            """UPDATE official_chat_rooms
+               SET last_message = ?, last_message_at = CURRENT_TIMESTAMP
+               WHERE id = ?""",
+            (room_preview, cap_room_id),
+        )
+
+        notif_title = "Secret Capsule Unlocked"
+        notif_body = "Open chat to reveal your scheduled capsule."
+        if is_group and notify_ids:
+            _insert_group_notifications(cursor, cap_room_id, notify_ids, notif_title, notif_body)
+        elif recipient_id:
+            cursor.execute(
+                """INSERT INTO official_chat_notifications (user_id, room_id, title, message)
+                   VALUES (?, ?, ?, ?)""",
+                (recipient_id, cap_room_id, notif_title, notif_body),
+            )
+
+        has_apk = cursor.execute(
+            "SELECT 1 FROM chat_push_tokens WHERE chat_user_id = ? LIMIT 1",
+            (sender_id,),
+        ).fetchone()
+        record_feature_analytics(
+            cursor,
+            "secret_capsule",
+            "capsule_unlocked",
+            platform="apk" if has_apk else "web",
+        )
+        if conn is not None:
+            conn.commit()
+
+        _notify_room_event(cap_room_id)
+        if notify_ids:
+            _notify_user_social_event(*notify_ids)
+        _notify_user_social_event(sender_id)
+
+        _send_capsule_unlock_notifications(cursor, cap, room, notify_ids, sender_username, send_push)
+        results.append(
+            {
+                "id": capsule_id,
+                "room_id": cap_room_id,
+                "status": "unlocked",
+                "unlocked_message_id": new_msg_id,
+            }
+        )
+
+    return results
+
+
+def unlock_due_capsules(*, now_utc=None, send_push=True, room_id=None):
+    """Run one atomic sweep to unlock or cleanly expire all due message capsules."""
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        return _unlock_due_capsules_with_cursor(
+            cursor,
+            conn=conn,
+            now_utc=now_utc,
+            send_push=send_push,
+            room_id=room_id,
+        )
+    except Exception as exc:
+        logger.warning("unlock_due_capsules failed: %s", exc)
+        return []
+    finally:
+        conn.close()
+
+
+@chat_innovation_bp.route("/rooms/<int:room_id>/capsules", methods=["GET"])
+@chat_token_required
+def list_room_capsules(room_id):
+    my_id = request.chat_user["user_id"]
+    now_utc = _utc_now()
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        if denied := _require_feature_enabled(cursor, "secret_capsule", "Secret Message Capsule"):
+            return denied
+        room, allowed = get_chat_room_for_user(cursor, room_id, my_id)
+        if not room:
+            return error_response("Chat room not found", 404)
+        if not allowed:
+            return error_response("Access denied to this chat room", 403)
+
+        # Opportunistically unlock any due capsule for this room on room view/refresh.
+        _unlock_due_capsules_with_cursor(cursor, conn=conn, now_utc=now_utc, send_push=False, room_id=room_id)
+
+        cursor.execute(
+            """SELECT c.*, u.name AS sender_name, u.username AS sender_username
+               FROM chat_message_capsules c
+               LEFT JOIN chat_users u ON u.id = c.sender_id
+               WHERE c.room_id = ?
+                 AND c.status IN ('scheduled', 'unlocked', 'cancelled', 'expired')
+               ORDER BY
+                 CASE WHEN c.status = 'scheduled' THEN 0 ELSE 1 END,
+                 c.unlock_at_utc ASC,
+                 c.id DESC
+               LIMIT 100""",
+            (room_id,),
+        )
+        capsules = [_serialize_capsule_row(row, my_id, now_utc) for row in cursor.fetchall()]
+        scheduled_count = sum(1 for c in capsules if c["status"] == "scheduled")
+        return success_response(
+            {
+                "room_id": room_id,
+                "capsules": capsules,
+                "scheduled_count": scheduled_count,
+                "server_utc": now_utc.isoformat().replace("+00:00", "Z"),
+            },
+            "Capsules retrieved",
+        )
+    finally:
+        conn.close()
+
+
+@chat_innovation_bp.route("/rooms/<int:room_id>/capsules", methods=["POST"])
+@chat_token_required
+def create_room_capsule(room_id):
+    my_id = request.chat_user["user_id"]
+    if not check_chat_rate_limit("capsule_create", f"user_{my_id}", max_requests=20, window_seconds=3600):
+        return error_response("Too many capsules scheduled. Please try again later.", 429)
+
+    data = request.get_json(silent=True) or {}
+    payload = str(data.get("encrypted_payload") or "").strip()
+    if not payload:
+        return error_response("Capsule message cannot be empty", 400)
+    if len(payload) > 12000:
+        return error_response("Capsule message is too long", 400)
+
+    title = str(data.get("title") or "").strip()[:80]
+    preset = str(data.get("preset_type") or "custom").strip().lower()
+    media_url = data.get("media_url")
+    if media_url is not None and not _is_safe_media_or_avatar_url(media_url):
+        return error_response("Invalid media URL", 400)
+
+    now_utc = _utc_now()
+    unlock_dt, tz_name, err = _parse_capsule_unlock_time(data, now_utc)
+    if err:
+        return err
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        if denied := _require_feature_enabled(cursor, "secret_capsule", "Secret Message Capsule"):
+            return denied
+
+        _room, _is_group, recipient_id, err = _verify_capsule_room_write_access(cursor, room_id, my_id)
+        if err:
+            return err
+
+        pending_row = cursor.execute(
+            """SELECT COUNT(*) AS cnt FROM chat_message_capsules
+               WHERE room_id = ? AND sender_id = ? AND status = 'scheduled'""",
+            (room_id, my_id),
+        ).fetchone()
+        if pending_row and int(pending_row["cnt"]) >= CAPSULE_MAX_PENDING_PER_ROOM:
+            return error_response("Maximum active scheduled capsules reached for this chat", 400)
+
+        unlock_sql = unlock_dt.strftime("%Y-%m-%d %H:%M:%S")
+        inserted = cursor.execute(
+            """INSERT INTO chat_message_capsules
+                 (room_id, sender_id, recipient_id, title, preset_type, encrypted_payload,
+                  media_url, unlock_at_utc, timezone, status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'scheduled')
+               RETURNING id""",
+            (
+                room_id,
+                my_id,
+                recipient_id,
+                title,
+                preset,
+                payload,
+                str(media_url).strip() if media_url else None,
+                unlock_sql,
+                tz_name,
+            ),
+        ).fetchall()
+        capsule_id = int(inserted[0]["id"])
+        record_feature_analytics(cursor, "secret_capsule", "capsule_scheduled", platform=_request_platform())
+        conn.commit()
+
+        row = cursor.execute(
+            """SELECT c.*, u.name AS sender_name, u.username AS sender_username
+               FROM chat_message_capsules c
+               LEFT JOIN chat_users u ON u.id = c.sender_id
+               WHERE c.id = ? LIMIT 1""",
+            (capsule_id,),
+        ).fetchone()
+        _notify_room_event(room_id)
+        return success_response({"capsule": _serialize_capsule_row(row, my_id, now_utc)}, "Secret Capsule scheduled")
+    finally:
+        conn.close()
+
+
+@chat_innovation_bp.route("/capsules/<int:capsule_id>", methods=["PUT", "PATCH"])
+@chat_token_required
+def update_capsule(capsule_id):
+    my_id = request.chat_user["user_id"]
+    data = request.get_json(silent=True) or {}
+    now_utc = _utc_now()
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        if denied := _require_feature_enabled(cursor, "secret_capsule", "Secret Message Capsule"):
+            return denied
+
+        existing = cursor.execute(
+            "SELECT * FROM chat_message_capsules WHERE id = ? LIMIT 1",
+            (capsule_id,),
+        ).fetchone()
+        if not existing:
+            return error_response("Capsule not found", 404)
+        if int(existing["sender_id"]) != int(my_id):
+            return error_response("Only the capsule sender can edit it", 403)
+        if existing["status"] != "scheduled":
+            return error_response("Only scheduled capsules can be edited", 400)
+
+        unlock_existing = _parse_utc_dt(existing["unlock_at_utc"])
+        if unlock_existing and unlock_existing <= now_utc:
+            return error_response("Capsule unlock time has already passed", 400)
+
+        room_id = int(existing["room_id"])
+        _room, _is_group, _recipient_id, err = _verify_capsule_room_write_access(cursor, room_id, my_id)
+        if err:
+            return err
+
+        new_payload = existing["encrypted_payload"]
+        if "encrypted_payload" in data:
+            candidate = str(data.get("encrypted_payload") or "").strip()
+            if not candidate:
+                return error_response("Capsule message cannot be empty", 400)
+            if len(candidate) > 12000:
+                return error_response("Capsule message is too long", 400)
+            new_payload = candidate
+
+        new_title = str(data.get("title") if "title" in data else (existing["title"] or "")).strip()[:80]
+        new_preset = str(data.get("preset_type") or existing["preset_type"] or "custom").strip().lower()
+        if new_preset not in CAPSULE_ALLOWED_PRESETS:
+            return error_response("Invalid capsule preset type", 400)
+
+        new_tz = str(data.get("timezone") or existing["timezone"] or "Asia/Kolkata").strip()
+        new_unlock_sql = existing["unlock_at_utc"]
+        if any(k in data for k in ("unlock_at_utc", "local_datetime", "timezone")):
+            merged = {
+                "unlock_at_utc": data.get("unlock_at_utc"),
+                "local_datetime": data.get("local_datetime"),
+                "timezone": new_tz,
+                "preset_type": new_preset,
+            }
+            if not merged["unlock_at_utc"] and not merged["local_datetime"]:
+                merged["unlock_at_utc"] = format_utc_iso(existing["unlock_at_utc"])
+            unlock_dt, tz_name, parse_err = _parse_capsule_unlock_time(merged, now_utc)
+            if parse_err:
+                return parse_err
+            new_tz = tz_name
+            new_unlock_sql = unlock_dt.strftime("%Y-%m-%d %H:%M:%S")
+
+        cursor.execute(
+            """UPDATE chat_message_capsules
+               SET title = ?, preset_type = ?, encrypted_payload = ?,
+                   unlock_at_utc = ?, timezone = ?, updated_at = CURRENT_TIMESTAMP
+               WHERE id = ? AND sender_id = ? AND status = 'scheduled'""",
+            (new_title, new_preset, new_payload, new_unlock_sql, new_tz, capsule_id, my_id),
+        )
+        record_feature_analytics(cursor, "secret_capsule", "capsule_edited", platform=_request_platform())
+        conn.commit()
+
+        row = cursor.execute(
+            """SELECT c.*, u.name AS sender_name, u.username AS sender_username
+               FROM chat_message_capsules c
+               LEFT JOIN chat_users u ON u.id = c.sender_id
+               WHERE c.id = ? LIMIT 1""",
+            (capsule_id,),
+        ).fetchone()
+        _notify_room_event(room_id)
+        return success_response({"capsule": _serialize_capsule_row(row, my_id, now_utc)}, "Capsule updated")
+    finally:
+        conn.close()
+
+
+@chat_innovation_bp.route("/capsules/<int:capsule_id>", methods=["DELETE"])
+@chat_innovation_bp.route("/capsules/<int:capsule_id>/cancel", methods=["POST"])
+@chat_token_required
+def cancel_capsule(capsule_id):
+    my_id = request.chat_user["user_id"]
+    now_utc = _utc_now()
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        if denied := _require_feature_enabled(cursor, "secret_capsule", "Secret Message Capsule"):
+            return denied
+
+        existing = cursor.execute(
+            "SELECT * FROM chat_message_capsules WHERE id = ? LIMIT 1",
+            (capsule_id,),
+        ).fetchone()
+        if not existing:
+            return error_response("Capsule not found", 404)
+        if int(existing["sender_id"]) != int(my_id):
+            return error_response("Only the capsule sender can cancel it", 403)
+        if existing["status"] != "scheduled":
+            return error_response("Only scheduled capsules can be cancelled", 400)
+
+        unlock_dt = _parse_utc_dt(existing["unlock_at_utc"])
+        if unlock_dt and unlock_dt <= now_utc:
+            return error_response("Capsule unlock time has already passed", 400)
+
+        cursor.execute(
+            """UPDATE chat_message_capsules
+               SET status = 'cancelled', encrypted_payload = '', media_url = NULL,
+                   updated_at = CURRENT_TIMESTAMP
+               WHERE id = ? AND sender_id = ? AND status = 'scheduled'""",
+            (capsule_id, my_id),
+        )
+        record_feature_analytics(cursor, "secret_capsule", "capsule_cancelled", platform=_request_platform())
+        conn.commit()
+        _notify_room_event(int(existing["room_id"]))
+        return success_response({"id": capsule_id, "status": "cancelled"}, "Capsule cancelled")
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. Our Memories (MVP — Private Per-User Saves & Timeline)
+# ---------------------------------------------------------------------------
+MEMORY_ALLOWED_LABELS = frozenset({"moment", "milestone", "photo", "quote", "funny", "important"})
+
+
+def _validate_event_date(raw_value, fallback_ts=None):
+    if raw_value:
+        clean = str(raw_value).strip()[:10]
+        try:
+            datetime.date.fromisoformat(clean)
+            return clean, None
+        except ValueError:
+            return None, error_response("event_date must be YYYY-MM-DD", 400)
+    if fallback_ts:
+        dt = _parse_utc_dt(fallback_ts)
+        if dt:
+            return dt.strftime("%Y-%m-%d"), None
+    return _utc_now().strftime("%Y-%m-%d"), None
+
+
+def _serialize_memory_row(row):
+    return {
+        "id": int(row["id"]),
+        "user_id": int(row["user_id"]),
+        "room_id": int(row["room_id"]),
+        "source_message_id": int(row["source_message_id"]) if row["source_message_id"] is not None else None,
+        "sender_name": row["sender_name"] or "",
+        "label": row["label"] or "moment",
+        "note": row["note"] or "",
+        "encrypted_snapshot": row["encrypted_snapshot"],
+        "media_url": row["media_url"] or None,
+        "message_type": row["message_type"] or "text",
+        "event_date": row["event_date"],
+        "original_created_at": format_utc_iso(row["original_created_at"]) if row["original_created_at"] else None,
+        "created_at": format_utc_iso(row["created_at"]),
+    }
+
+
+@chat_innovation_bp.route("/memories", methods=["GET"])
+@chat_token_required
+def list_memories():
+    my_id = request.chat_user["user_id"]
+    room_id_arg = request.args.get("room_id")
+    label_arg = str(request.args.get("label") or "").strip().lower()
+    from_date = str(request.args.get("from_date") or "").strip()[:10]
+    to_date = str(request.args.get("to_date") or "").strip()[:10]
+    try:
+        limit = max(1, min(int(request.args.get("limit", 200)), 500))
+    except (TypeError, ValueError):
+        limit = 200
+    try:
+        offset = max(0, int(request.args.get("offset", 0)))
+    except (TypeError, ValueError):
+        offset = 0
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        if denied := _require_feature_enabled(cursor, "our_memories", "Our Memories"):
+            return denied
+
+        where = ["user_id = ?"]
+        params = [my_id]
+        if room_id_arg:
+            try:
+                where.append("room_id = ?")
+                params.append(int(room_id_arg))
+            except (TypeError, ValueError):
+                return error_response("Invalid room_id filter", 400)
+        if label_arg and label_arg != "all":
+            if label_arg not in MEMORY_ALLOWED_LABELS:
+                return error_response("Invalid label filter", 400)
+            where.append("label = ?")
+            params.append(label_arg)
+        if from_date:
+            where.append("event_date >= ?")
+            params.append(from_date)
+        if to_date:
+            where.append("event_date <= ?")
+            params.append(to_date)
+
+        where_sql = " AND ".join(where)
+        cursor.execute(
+            f"""SELECT * FROM chat_memories
+                WHERE {where_sql}
+                ORDER BY event_date DESC, id DESC
+                LIMIT ? OFFSET ?""",
+            (*params, limit, offset),
+        )
+        memories = [_serialize_memory_row(r) for r in cursor.fetchall()]
+
+        saved_rows = cursor.execute(
+            """SELECT source_message_id, label, LENGTH(encrypted_snapshot) + LENGTH(COALESCE(note, '')) AS bsize
+               FROM chat_memories
+               WHERE user_id = ?""",
+            (my_id,),
+        ).fetchall()
+        saved_message_ids = []
+        by_label = {}
+        approx_bytes = 0
+        for r in saved_rows:
+            if r["source_message_id"] is not None:
+                saved_message_ids.append(int(r["source_message_id"]))
+            lbl = r["label"] or "moment"
+            by_label[lbl] = by_label.get(lbl, 0) + 1
+            approx_bytes += int(r["bsize"] or 0) + 128
+
+        return success_response(
+            {
+                "memories": memories,
+                "saved_message_ids": saved_message_ids,
+                "stats": {
+                    "total_count": len(saved_rows),
+                    "approx_bytes": approx_bytes,
+                    "by_label": by_label,
+                },
+            },
+            "Memories retrieved",
+        )
+    finally:
+        conn.close()
+
+
+@chat_innovation_bp.route("/memories", methods=["POST"])
+@chat_token_required
+def save_memory():
+    my_id = request.chat_user["user_id"]
+    if not check_chat_rate_limit("memory_save", f"user_{my_id}", max_requests=60, window_seconds=3600):
+        return error_response("Too many memories saved in a short time.", 429)
+
+    data = request.get_json(silent=True) or {}
+    try:
+        room_id = int(data.get("room_id"))
+    except (TypeError, ValueError):
+        return error_response("room_id is required", 400)
+
+    encrypted_snapshot = str(data.get("encrypted_snapshot") or "").strip()
+    if not encrypted_snapshot:
+        return error_response("encrypted_snapshot is required", 400)
+    if len(encrypted_snapshot) > 24000:
+        return error_response("Saved memory payload is too large", 400)
+
+    label = str(data.get("label") or "moment").strip().lower()
+    if label not in MEMORY_ALLOWED_LABELS:
+        return error_response("Invalid memory label", 400)
+
+    note = str(data.get("note") or "").strip()[:240]
+    sender_name = str(data.get("sender_name") or "").strip()[:100]
+    message_type = str(data.get("message_type") or "text").strip()[:30]
+    media_url = data.get("media_url")
+    if media_url is not None and not _is_safe_media_or_avatar_url(media_url):
+        return error_response("Invalid media URL", 400)
+
+    source_message_id = data.get("source_message_id")
+    if source_message_id is not None:
+        try:
+            source_message_id = int(source_message_id)
+        except (TypeError, ValueError):
+            return error_response("Invalid source_message_id", 400)
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        if denied := _require_feature_enabled(cursor, "our_memories", "Our Memories"):
+            return denied
+
+        room, allowed = get_chat_room_for_user(cursor, room_id, my_id)
+        if not room:
+            return error_response("Chat room not found", 404)
+        if not allowed:
+            return error_response("Access denied to this chat room", 403)
+
+        orig_created = data.get("original_created_at")
+        if source_message_id is not None:
+            msg_row = cursor.execute(
+                """SELECT id, sender_name, message_type, created_at, deleted
+                   FROM official_chat_messages
+                   WHERE id = ? AND room_id = ? LIMIT 1""",
+                (source_message_id, room_id),
+            ).fetchone()
+            if not msg_row or msg_row["deleted"]:
+                return error_response("Source message not found in this chat", 404)
+            orig_created = orig_created or msg_row["created_at"]
+            if not sender_name:
+                sender_name = str(msg_row["sender_name"] or "")[:100]
+
+        event_date, date_err = _validate_event_date(data.get("event_date"), orig_created)
+        if date_err:
+            return date_err
+
+        inserted = cursor.execute(
+            """INSERT INTO chat_memories
+                 (user_id, room_id, source_message_id, sender_name, label, note,
+                  encrypted_snapshot, media_url, message_type, event_date, original_created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(user_id, source_message_id) WHERE source_message_id IS NOT NULL
+               DO NOTHING
+               RETURNING id""",
+            (
+                my_id,
+                room_id,
+                source_message_id,
+                sender_name,
+                label,
+                note,
+                encrypted_snapshot,
+                str(media_url).strip() if media_url else None,
+                message_type,
+                event_date,
+                orig_created,
+            ),
+        ).fetchall()
+
+        already_saved = False
+        if inserted:
+            memory_id = int(inserted[0]["id"])
+            record_feature_analytics(cursor, "our_memories", "memory_saved", platform=_request_platform())
+        else:
+            already_saved = True
+            existing = cursor.execute(
+                "SELECT id FROM chat_memories WHERE user_id = ? AND source_message_id = ? LIMIT 1",
+                (my_id, source_message_id),
+            ).fetchone()
+            memory_id = int(existing["id"]) if existing else 0
+        conn.commit()
+
+        saved_row = cursor.execute(
+            "SELECT * FROM chat_memories WHERE id = ? AND user_id = ? LIMIT 1",
+            (memory_id, my_id),
+        ).fetchone()
+        return success_response(
+            {"memory": _serialize_memory_row(saved_row), "already_saved": already_saved},
+            "Already saved in Our Memories" if already_saved else "Saved privately to Our Memories",
+        )
+    finally:
+        conn.close()
+
+
+@chat_innovation_bp.route("/memories/<int:memory_id>", methods=["PUT", "PATCH"])
+@chat_token_required
+def update_memory(memory_id):
+    my_id = request.chat_user["user_id"]
+    data = request.get_json(silent=True) or {}
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        if denied := _require_feature_enabled(cursor, "our_memories", "Our Memories"):
+            return denied
+
+        existing = cursor.execute(
+            "SELECT * FROM chat_memories WHERE id = ? AND user_id = ? LIMIT 1",
+            (memory_id, my_id),
+        ).fetchone()
+        if not existing:
+            return error_response("Saved memory not found", 404)
+
+        label = str(data.get("label") or existing["label"] or "moment").strip().lower()
+        if label not in MEMORY_ALLOWED_LABELS:
+            return error_response("Invalid memory label", 400)
+
+        event_date = existing["event_date"]
+        if "event_date" in data:
+            event_date, date_err = _validate_event_date(data.get("event_date"))
+            if date_err:
+                return date_err
+
+        note = str(data.get("note") if "note" in data else (existing["note"] or "")).strip()[:240]
+        snapshot = existing["encrypted_snapshot"]
+        if "encrypted_snapshot" in data:
+            candidate = str(data.get("encrypted_snapshot") or "").strip()
+            if not candidate or len(candidate) > 24000:
+                return error_response("Invalid encrypted_snapshot", 400)
+            snapshot = candidate
+
+        cursor.execute(
+            """UPDATE chat_memories
+               SET label = ?, event_date = ?, note = ?, encrypted_snapshot = ?
+               WHERE id = ? AND user_id = ?""",
+            (label, event_date, note, snapshot, memory_id, my_id),
+        )
+        record_feature_analytics(cursor, "our_memories", "memory_edited", platform=_request_platform())
+        conn.commit()
+
+        updated = cursor.execute(
+            "SELECT * FROM chat_memories WHERE id = ? AND user_id = ? LIMIT 1",
+            (memory_id, my_id),
+        ).fetchone()
+        return success_response({"memory": _serialize_memory_row(updated)}, "Memory updated")
+    finally:
+        conn.close()
+
+
+@chat_innovation_bp.route("/memories/<int:memory_id>", methods=["DELETE"])
+@chat_token_required
+def delete_memory(memory_id):
+    my_id = request.chat_user["user_id"]
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        if denied := _require_feature_enabled(cursor, "our_memories", "Our Memories"):
+            return denied
+
+        existing = cursor.execute(
+            "SELECT id FROM chat_memories WHERE id = ? AND user_id = ? LIMIT 1",
+            (memory_id, my_id),
+        ).fetchone()
+        if not existing:
+            return error_response("Saved memory not found", 404)
+
+        cursor.execute("DELETE FROM chat_memories WHERE id = ? AND user_id = ?", (memory_id, my_id))
+        record_feature_analytics(cursor, "our_memories", "memory_unsaved", platform=_request_platform())
+        conn.commit()
+        return success_response({"id": memory_id, "deleted": True}, "Removed from Our Memories")
+    finally:
+        conn.close()
+
+
+@chat_innovation_bp.route("/memories/by-message/<int:message_id>", methods=["DELETE"])
+@chat_token_required
+def unsave_memory_by_message(message_id):
+    my_id = request.chat_user["user_id"]
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        if denied := _require_feature_enabled(cursor, "our_memories", "Our Memories"):
+            return denied
+
+        existing = cursor.execute(
+            "SELECT id FROM chat_memories WHERE user_id = ? AND source_message_id = ? LIMIT 1",
+            (my_id, message_id),
+        ).fetchone()
+        if not existing:
+            return error_response("Saved memory not found", 404)
+
+        memory_id = int(existing["id"])
+        cursor.execute(
+            "DELETE FROM chat_memories WHERE id = ? AND user_id = ?",
+            (memory_id, my_id),
+        )
+        record_feature_analytics(cursor, "our_memories", "memory_unsaved", platform=_request_platform())
+        conn.commit()
+        return success_response(
+            {"id": memory_id, "source_message_id": message_id, "deleted": True},
+            "Removed from Our Memories",
+        )
+    finally:
+        conn.close()
+
+
+@chat_innovation_bp.route("/memories/cleanup", methods=["POST"])
+@chat_token_required
+def cleanup_memories_storage():
+    """Manage personal memory storage (prune old entries, keep latest N, or wipe all)."""
+    my_id = request.chat_user["user_id"]
+    data = request.get_json(silent=True) or {}
+    dry_run = bool(data.get("dry_run", False))
+    mode = str(data.get("mode") or "").strip().lower()
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        if denied := _require_feature_enabled(cursor, "our_memories", "Our Memories"):
+            return denied
+
+        all_rows = cursor.execute(
+            """SELECT id, label, event_date, created_at,
+                      LENGTH(encrypted_snapshot) + LENGTH(COALESCE(note, '')) + 128 AS bsize
+               FROM chat_memories
+               WHERE user_id = ?
+               ORDER BY event_date DESC, id DESC""",
+            (my_id,),
+        ).fetchall()
+
+        target_ids = []
+        freed_bytes = 0
+        if mode == "older_than_days":
+            try:
+                days = max(1, min(int(data.get("days", 90)), 3650))
+            except (TypeError, ValueError):
+                return error_response("Invalid days value", 400)
+            cutoff = (_utc_now() - datetime.timedelta(days=days)).strftime("%Y-%m-%d")
+            for r in all_rows:
+                if str(r["event_date"] or "") < cutoff:
+                    target_ids.append(int(r["id"]))
+                    freed_bytes += int(r["bsize"] or 0)
+        elif mode == "keep_latest":
+            try:
+                keep_count = max(0, min(int(data.get("keep_latest", 50)), 5000))
+            except (TypeError, ValueError):
+                return error_response("Invalid keep_latest value", 400)
+            for r in all_rows[keep_count:]:
+                target_ids.append(int(r["id"]))
+                freed_bytes += int(r["bsize"] or 0)
+        elif mode == "label":
+            label = str(data.get("label") or "").strip().lower()
+            if label not in MEMORY_ALLOWED_LABELS:
+                return error_response("Invalid label", 400)
+            for r in all_rows:
+                if (r["label"] or "moment") == label:
+                    target_ids.append(int(r["id"]))
+                    freed_bytes += int(r["bsize"] or 0)
+        elif mode == "all":
+            if not dry_run and not data.get("confirm"):
+                return error_response("Confirmation required to clear all memories", 400)
+            for r in all_rows:
+                target_ids.append(int(r["id"]))
+                freed_bytes += int(r["bsize"] or 0)
+        else:
+            return error_response("Unsupported cleanup mode", 400)
+
+        if not dry_run and target_ids:
+            for i in range(0, len(target_ids), 200):
+                chunk = target_ids[i : i + 200]
+                placeholders = ",".join("?" for _ in chunk)
+                cursor.execute(
+                    f"DELETE FROM chat_memories WHERE user_id = ? AND id IN ({placeholders})",
+                    (my_id, *chunk),
+                )
+            record_feature_analytics(cursor, "our_memories", "memory_cleaned", platform=_request_platform())
+            conn.commit()
+
+        remaining_count = max(0, len(all_rows) - len(target_ids))
+        return success_response(
+            {
+                "dry_run": dry_run,
+                "deleted_count": len(target_ids),
+                "remaining_count": remaining_count,
+                "freed_approx_bytes": freed_bytes,
+            },
+            "Cleanup preview ready" if dry_run else "Memories storage updated",
         )
     finally:
         conn.close()

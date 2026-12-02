@@ -740,3 +740,139 @@ export async function decryptIdentityBackup(blob, passphrase) {
     return null
   }
 }
+
+// -----------------------------------------------------------------------------
+// Personal Our Memories encryption: derives a deterministic AES-256-GCM key
+// from the user's own ECDH keypair (privateKey + publicKeyB64 -> HKDF).
+// Works with non-extractable keys and survives Recovery PIN restoration.
+// -----------------------------------------------------------------------------
+const PERSONAL_MEMORY_PREFIX = 'enc:v2mem:'
+let PERSONAL_MEMORY_KEY_CACHE = new WeakMap()
+
+export function isEncryptedMemory(text) {
+  return typeof text === 'string' && text.startsWith(PERSONAL_MEMORY_PREFIX)
+}
+
+async function derivePersonalMemoryKey(identity, userId) {
+  const cryptoObj = getCrypto()
+  if (!cryptoObj || !identity?.privateKey || !identity?.publicKeyB64) return null
+  const uid = String(userId || 'self')
+  let byUser = PERSONAL_MEMORY_KEY_CACHE.get(identity.privateKey)
+  if (!byUser) {
+    byUser = new Map()
+    PERSONAL_MEMORY_KEY_CACHE.set(identity.privateKey, byUser)
+  }
+  if (byUser.has(uid)) return byUser.get(uid)
+
+  try {
+    const selfPub = await cryptoObj.subtle.importKey(
+      'spki',
+      base64ToBytes(identity.publicKeyB64),
+      { name: 'ECDH', namedCurve: 'P-256' },
+      false,
+      []
+    )
+    const sharedBits = await cryptoObj.subtle.deriveBits(
+      { name: 'ECDH', public: selfPub },
+      identity.privateKey,
+      256
+    )
+    const hkdfKey = await cryptoObj.subtle.importKey('raw', sharedBits, 'HKDF', false, ['deriveKey'])
+    const enc = new TextEncoder()
+    const aesKey = await cryptoObj.subtle.deriveKey(
+      {
+        name: 'HKDF',
+        hash: 'SHA-256',
+        salt: enc.encode('JDLX-MEMORIES-v1'),
+        info: enc.encode(`user:${uid}`)
+      },
+      hkdfKey,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt']
+    )
+    byUser.set(uid, aesKey)
+    return aesKey
+  } catch (err) {
+    console.warn('Personal memory key derivation error:', err)
+    return null
+  }
+}
+
+/**
+ * Encrypts a personal Memory snapshot JSON payload client-side.
+ * Output: enc:v2mem:<iv_hex>:<ciphertext_hex>
+ */
+export async function encryptPersonalMemory(payloadObjOrText, userId, identity) {
+  const cryptoObj = getCrypto()
+  const key = await derivePersonalMemoryKey(identity, userId)
+  if (!cryptoObj || !key) {
+    throw cryptoError('Could not derive personal encryption key for Our Memories')
+  }
+  const serialized = typeof payloadObjOrText === 'string'
+    ? payloadObjOrText
+    : JSON.stringify(payloadObjOrText || {})
+  try {
+    const iv = cryptoObj.getRandomValues(new Uint8Array(12))
+    const cipherBuffer = await cryptoObj.subtle.encrypt(
+      { name: 'AES-GCM', iv },
+      key,
+      new TextEncoder().encode(serialized)
+    )
+    return `${PERSONAL_MEMORY_PREFIX}${bytesToHex(iv)}:${bytesToHex(new Uint8Array(cipherBuffer))}`
+  } catch (err) {
+    console.warn('Personal memory encryption error:', err)
+    throw cryptoError('Memory encryption failed')
+  }
+}
+
+/**
+ * Decrypts a personal Memory snapshot. Returns { text, note, locked: false, ... }
+ * or { text: lock placeholder, note: '', locked: true } if key is unavailable.
+ */
+export async function decryptPersonalMemory(rawSnapshot, userId, identity) {
+  if (!rawSnapshot || typeof rawSnapshot !== 'string') {
+    return { text: '', note: '', locked: false }
+  }
+  if (!isEncryptedMemory(rawSnapshot)) {
+    try {
+      const parsed = JSON.parse(rawSnapshot)
+      if (parsed && typeof parsed === 'object') {
+        return { text: parsed.text || '', note: parsed.note || '', ...parsed, locked: false }
+      }
+    } catch {
+      /* treat as plain text fallback */
+    }
+    return { text: rawSnapshot, note: '', locked: false }
+  }
+
+  const cryptoObj = getCrypto()
+  const key = await derivePersonalMemoryKey(identity, userId)
+  if (!cryptoObj || !key) {
+    return { text: '🔒 [Locked Memory — unlock E2EE key to view]', note: '', locked: true }
+  }
+
+  try {
+    const parts = rawSnapshot.split(':')
+    if (parts.length !== 4) {
+      return { text: '🔒 [Locked Memory]', note: '', locked: true }
+    }
+    const plainBuffer = await cryptoObj.subtle.decrypt(
+      { name: 'AES-GCM', iv: hexToBytes(parts[2]) },
+      key,
+      hexToBytes(parts[3])
+    )
+    const decoded = new TextDecoder().decode(plainBuffer)
+    try {
+      const parsed = JSON.parse(decoded)
+      if (parsed && typeof parsed === 'object') {
+        return { text: parsed.text || '', note: parsed.note || '', ...parsed, locked: false }
+      }
+    } catch {
+      /* non-json payload */
+    }
+    return { text: decoded, note: '', locked: false }
+  } catch {
+    return { text: '🔒 [Locked Memory — key mismatch]', note: '', locked: true }
+  }
+}

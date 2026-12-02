@@ -27,6 +27,10 @@ public final class ReconnectNotificationHelper {
     public static final String TAG_PREFIX = "jdlx_reconnect_";
     public static final int BASE_NOTIFICATION_ID = 7100;
 
+    public static final String CHANNEL_CAPSULE = "capsule";
+    public static final String CAPSULE_TAG_PREFIX = "jdlx_capsule_";
+    public static final int CAPSULE_BASE_NOTIFICATION_ID = 8100;
+
     public static final String ACTION_SNOOZE = "in.jdlxmobile.chat.RECONNECT_SNOOZE";
     public static final String ACTION_DISMISS = "in.jdlxmobile.chat.RECONNECT_DISMISS";
 
@@ -200,5 +204,105 @@ public final class ReconnectNotificationHelper {
                 if (connection != null) connection.disconnect();
             }
         }, "jdlx-reconnect-action").start();
+    }
+
+    private static int capsuleNotificationIdForRoom(String roomId) {
+        try {
+            return CAPSULE_BASE_NOTIFICATION_ID + (Math.abs(Integer.parseInt(roomId)) % 500);
+        } catch (NumberFormatException ignored) {
+            return CAPSULE_BASE_NOTIFICATION_ID;
+        }
+    }
+
+    private static void ensureCapsuleChannel(Context context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+        NotificationManager manager =
+            (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (manager == null || manager.getNotificationChannel(CHANNEL_CAPSULE) != null) return;
+
+        NotificationChannel channel = new NotificationChannel(
+            CHANNEL_CAPSULE,
+            "Secret Message Capsules",
+            NotificationManager.IMPORTANCE_HIGH
+        );
+        channel.setDescription("Scheduled E2EE capsule unlock alerts");
+        channel.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);
+        manager.createNotificationChannel(channel);
+    }
+
+    public static void showCapsuleUnlockNotification(Context context, Map<String, String> data) {
+        if (data == null) return;
+        String roomId = data.get(EXTRA_ROOM_ID);
+        if (roomId == null || roomId.isEmpty()) return;
+
+        ensureCapsuleChannel(context);
+
+        boolean lockPrivacy = !"0".equals(data.get(EXTRA_LOCK_PRIVACY));
+        String title = data.get(EXTRA_TITLE);
+        if (title == null || title.isEmpty()) title = "Secret Capsule Unlocked";
+        String body = data.get(EXTRA_BODY);
+        if (body == null || body.isEmpty()) {
+            body = "Open JDLX Chat to reveal your scheduled capsule.";
+        }
+
+        int nid = capsuleNotificationIdForRoom(roomId);
+        int reqBase = nid * 10;
+
+        Intent openIntent = new Intent(
+            Intent.ACTION_VIEW,
+            Uri.parse("jdlxchat://capsule/" + Uri.encode(roomId))
+        );
+        openIntent.setClass(context, MainActivity.class);
+        openIntent.addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK
+                | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                | Intent.FLAG_ACTIVITY_SINGLE_TOP
+        );
+        PendingIntent openPending = PendingIntent.getActivity(
+            context,
+            reqBase + 1,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+
+        NotificationCompat.Builder builder = new NotificationCompat.Builder(context, CHANNEL_CAPSULE)
+            .setSmallIcon(android.R.drawable.sym_action_chat)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setVisibility(
+                lockPrivacy ? NotificationCompat.VISIBILITY_PRIVATE : NotificationCompat.VISIBILITY_PUBLIC
+            )
+            .setAutoCancel(true)
+            .setContentIntent(openPending)
+            .addAction(0, "Reveal Capsule", openPending);
+
+        if (lockPrivacy) {
+            Notification publicVersion = new NotificationCompat.Builder(context, CHANNEL_CAPSULE)
+                .setSmallIcon(android.R.drawable.sym_action_chat)
+                .setContentTitle("JDLX Chat")
+                .setContentText("Secret Capsule unlocked")
+                .build();
+            builder.setPublicVersion(publicVersion);
+        }
+
+        NotificationManager manager =
+            (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (manager == null) return;
+        try {
+            manager.notify(CAPSULE_TAG_PREFIX + roomId, nid, builder.build());
+        } catch (SecurityException ignored) {
+            // Permission revoked
+        }
+    }
+
+    public static void cancelCapsuleForRoom(Context context, String roomId) {
+        if (roomId == null || roomId.isEmpty()) return;
+        NotificationManager manager =
+            (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (manager != null) {
+            manager.cancel(CAPSULE_TAG_PREFIX + roomId, capsuleNotificationIdForRoom(roomId));
+        }
     }
 }

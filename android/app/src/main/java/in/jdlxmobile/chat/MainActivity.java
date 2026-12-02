@@ -35,6 +35,12 @@ public class MainActivity extends BridgeActivity {
             ReconnectNotificationHelper.cancelForRoom(this, roomId);
             return;
         }
+        if ("capsule".equals(data.getHost())) {
+            String path = data.getPath();
+            String roomId = path != null ? path.replaceFirst("^/+", "") : "";
+            ReconnectNotificationHelper.cancelCapsuleForRoom(this, roomId);
+            return;
+        }
         if (!"call".equals(data.getHost())) return;
         CallNotificationHelper.cancel(this);
         Intent dismiss = new Intent(CallNotificationHelper.ACTION_DISMISS);

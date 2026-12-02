@@ -81,7 +81,9 @@ import {
   AlertTriangle,
   History,
   HeartHandshake,
-  Smartphone
+  Smartphone,
+  Hourglass,
+  Bookmark
 } from 'lucide-react'
 import QRCode from 'qrcode'
 import { useChatStore } from '../store/useChatStore'
@@ -140,6 +142,8 @@ import ReconnectModal from '../components/ReconnectModal'
 import ReconnectSuggestionsCard from '../components/ReconnectSuggestionsCard'
 import PrivacyShieldModal from '../components/PrivacyShieldModal'
 import AppOnlyFeatureNotice from '../components/AppOnlyFeatureNotice'
+import CapsuleComposerModal from '../components/CapsuleComposerModal'
+import MemoriesModal from '../components/MemoriesModal'
 import { splitTextWithUrls } from '../utils/privacyShield'
 import { getCapabilityStatus, openSafeExternalUrl } from '../utils/platformCapabilities'
 
@@ -1269,7 +1273,14 @@ export default function ChatConversation() {
     fetchFeatureFlags,
     fetchMoodState,
     fetchReconnectState,
-    trackInnovationEvent
+    trackInnovationEvent,
+    capsulesByRoom,
+    fetchRoomCapsules,
+    savedMemoryMessageIds,
+    memoriesStats,
+    fetchMemories,
+    saveMemory,
+    unsaveMemoryByMessage
   // Shallow selector: the 3s realtime long-poll writes to the store even when
   // nothing changed, and subscribing without an equality check re-rendered
   // this whole screen (and every bubble) on each cycle.
@@ -1361,6 +1372,8 @@ export default function ChatConversation() {
   const [showMoodModal, setShowMoodModal] = useState(false)
   const [moodModalTab, setMoodModalTab] = useState('mine')
   const [showReconnectModal, setShowReconnectModal] = useState(false)
+  const [showCapsuleModal, setShowCapsuleModal] = useState(false)
+  const [showMemoriesModal, setShowMemoriesModal] = useState(false)
   const [privacyShieldTarget, setPrivacyShieldTarget] = useState(null)
   const [appOnlyNoticeTitle, setAppOnlyNoticeTitle] = useState('')
   // ── Group chat UI state ──
@@ -3602,6 +3615,7 @@ export default function ChatConversation() {
     fetchContactSuggestions()
     fetchMoodState()
     fetchReconnectState()
+    fetchMemories()
 
     const interval = setInterval(() => {
       fetchConversations()
@@ -3610,10 +3624,17 @@ export default function ChatConversation() {
       fetchUnreadCount()
       fetchMoodState()
       fetchReconnectState()
+      const currentRoom = useChatStore.getState().activeRoomId
+      if (currentRoom) fetchRoomCapsules(currentRoom)
     }, 30000)
 
     return () => clearInterval(interval)
-  }, [fetchFeatureFlags, fetchConversations, fetchFriendsAndRequests, fetchNotifications, fetchUnreadCount, fetchInviteInfo, fetchContactSuggestions, fetchMoodState, fetchReconnectState])
+  }, [fetchFeatureFlags, fetchConversations, fetchFriendsAndRequests, fetchNotifications, fetchUnreadCount, fetchInviteInfo, fetchContactSuggestions, fetchMoodState, fetchReconnectState, fetchMemories, fetchRoomCapsules])
+
+  useEffect(() => {
+    if (!chatToken || !activeRoomId) return
+    fetchRoomCapsules(activeRoomId)
+  }, [chatToken, activeRoomId, fetchRoomCapsules])
 
   // 2a-contacts. Sync device contacts & load permission status after startup prompt.
   useEffect(() => {
@@ -4025,6 +4046,8 @@ export default function ChatConversation() {
     backHandlerStateRef.current = {
       appOnlyNoticeTitle,
       privacyShieldTarget,
+      showCapsuleModal,
+      showMemoriesModal,
       showMoodModal,
       showReconnectModal,
       confirmDialog,
@@ -4076,6 +4099,8 @@ export default function ChatConversation() {
           const s = backHandlerStateRef.current
           if (s.appOnlyNoticeTitle) { setAppOnlyNoticeTitle(''); return }
           if (s.privacyShieldTarget) { setPrivacyShieldTarget(null); return }
+          if (s.showCapsuleModal) { setShowCapsuleModal(false); return }
+          if (s.showMemoriesModal) { setShowMemoriesModal(false); return }
           if (s.showMoodModal) { setShowMoodModal(false); return }
           if (s.showReconnectModal) { setShowReconnectModal(false); return }
           if (s.confirmDialog) { setConfirmDialog(null); return }
@@ -4133,16 +4158,23 @@ export default function ChatConversation() {
       try {
         const parsed = new URL(rawUrl)
         if (parsed.protocol !== 'jdlxchat:') return
-        if (parsed.hostname === 'reconnect') {
+        if (parsed.hostname === 'reconnect' || parsed.hostname === 'capsule') {
           const roomId = parsed.pathname.replace(/^\/+/, '')
           if (roomId) {
             const store = useChatStore.getState()
-            store.trackInnovationEvent('reconnect_mvp', 'opened')
+            if (parsed.hostname === 'reconnect') {
+              store.trackInnovationEvent('reconnect_mvp', 'opened')
+            } else {
+              store.trackInnovationEvent('secret_capsule', 'opened')
+            }
             await store.fetchConversations()
             const conv = useChatStore.getState().conversations.find((c) => sameId(c.id, roomId))
             if (conv) {
               await store.selectConversation(conv)
               setMobileView('chat')
+              if (parsed.hostname === 'capsule') {
+                store.fetchRoomCapsules(roomId)
+              }
               scrollToBottom(false)
             }
           }
@@ -6796,8 +6828,31 @@ export default function ChatConversation() {
                           </button>
                         </div>
 
-                        {/* All Settings Shortcut */}
-                        <div className="pt-1 mt-1 border-t border-amber-500/10">
+                        {/* Our Memories & All Settings Shortcut */}
+                        <div className="pt-1 mt-1 border-t border-amber-500/10 space-y-0.5">
+                          {featureFlags?.our_memories !== false && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                triggerHaptic('light')
+                                setShowFriendsMenu(false)
+                                setShowMemoriesModal(true)
+                              }}
+                              className={`w-full px-2.5 py-1.5 text-left rounded-xl text-xs font-bold flex items-center justify-between transition-colors cursor-pointer ${
+                                isLight ? 'hover:bg-amber-50 text-slate-800' : 'hover:bg-yellow-500/10 text-zinc-200'
+                              }`}
+                            >
+                              <div className="flex items-center gap-2.5">
+                                <Bookmark className="w-3.5 h-3.5 text-rose-500" />
+                                <span>Our Memories</span>
+                              </div>
+                              {Number(memoriesStats?.total_count || 0) > 0 && (
+                                <span className="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-400">
+                                  {memoriesStats.total_count}
+                                </span>
+                              )}
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => {
@@ -7836,6 +7891,41 @@ export default function ChatConversation() {
                   </div>
                 )}
 
+                {/* Sealed Secret Message Capsule Countdown Strip */}
+                {featureFlags?.secret_capsule !== false && (() => {
+                  const roomCaps = (capsulesByRoom?.[String(activeRoomId)]?.capsules || []).filter((c) => c.status === 'scheduled')
+                  if (!roomCaps.length) return null
+                  const nextCap = roomCaps[0]
+                  const unlockLabel = nextCap.unlock_at_utc
+                    ? new Date(nextCap.unlock_at_utc).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+                    : ''
+                  return (
+                    <div className="w-full flex justify-center mb-3 px-3 select-none">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          triggerHaptic('light')
+                          setShowCapsuleModal(true)
+                        }}
+                        className={`max-w-sm w-full rounded-2xl px-3.5 py-2 border flex items-center justify-between gap-2.5 cursor-pointer transition-all shadow-xs active:scale-[0.99] ${
+                          isLight
+                            ? 'bg-amber-50 border-amber-200 text-amber-950 hover:bg-amber-100/70'
+                            : 'bg-[#1a1814] border-amber-500/30 text-amber-100 hover:bg-amber-500/10'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <Hourglass className="w-3.5 h-3.5 text-[#facc15] shrink-0" />
+                          <span className="text-[11px] font-bold truncate">
+                            {roomCaps.length} Secret Capsule{roomCaps.length > 1 ? 's' : ''} sealed
+                            {unlockLabel ? ` • Unlocks ${unlockLabel}` : ''}
+                          </span>
+                        </div>
+                        <span className="text-[10px] font-black uppercase text-[#facc15] shrink-0">View</span>
+                      </button>
+                    </div>
+                  )
+                })()}
+
                 {/* Smart Chat Load pagination banner */}
                 {messagesHasMore && (
                   <div className="text-center py-2 animate-in fade-in duration-200">
@@ -8574,6 +8664,18 @@ export default function ChatConversation() {
                                   {/* Text Message Content & Inline Metadata Cluster (when text exists) */}
                                   {(!isImage || hasText) && (
                                     <div className="flex flex-wrap items-end justify-between gap-x-2.5 gap-y-0.5 min-w-[80px]">
+                                      {m.message_type === 'capsule' && !m.deleted && m.message_type !== 'deleted' && (
+                                        <div className={`w-full mb-1`}>
+                                          <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-black ${
+                                            isUser
+                                              ? 'bg-black/15 text-[#09090b]'
+                                              : 'bg-[#facc15]/15 text-[#facc15] border border-[#facc15]/30'
+                                          }`}>
+                                            <Hourglass className="w-3 h-3 shrink-0" />
+                                            <span>Secret Capsule Unlocked</span>
+                                          </span>
+                                        </div>
+                                      )}
                                       {m.deleted || m.message_type === 'deleted' ? (
                                         <p className="italic text-[13px] opacity-70">🚫 This message was deleted</p>
                                       ) : (m._locked || m.message === '🔒 [Encrypted Message]') ? (
@@ -8763,7 +8865,7 @@ export default function ChatConversation() {
                       className={`fixed inset-0 z-30 ${attachmentTrayPresence.isClosing ? 'pointer-events-none' : ''}`}
                       onClick={() => setShowAttachmentTray(false)}
                     />
-                    <div className={`absolute bottom-full left-2 sm:left-4 mb-3 p-3 sm:p-3.5 rounded-3xl border shadow-2xl z-40 grid grid-cols-3 gap-3 sm:gap-5 origin-bottom-left backdrop-blur-2xl ${popoverMotionClass(attachmentTrayPresence.isClosing)} ${
+                    <div className={`absolute bottom-full left-2 sm:left-4 mb-3 p-3 sm:p-3.5 rounded-3xl border shadow-2xl z-40 grid ${featureFlags?.secret_capsule !== false ? 'grid-cols-4' : 'grid-cols-3'} gap-2.5 sm:gap-4 origin-bottom-left backdrop-blur-2xl ${popoverMotionClass(attachmentTrayPresence.isClosing)} ${
                       isLight
                         ? 'bg-white/95 border-slate-200 shadow-slate-300/70'
                         : 'bg-[#18181b]/95 border-white/10 shadow-black/80'
@@ -8833,6 +8935,26 @@ export default function ChatConversation() {
                           Audio
                         </span>
                       </button>
+
+                      {/* Option 4: Secret Message Capsule (Order 2 MVP) */}
+                      {featureFlags?.secret_capsule !== false && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            triggerHaptic('light')
+                            setShowAttachmentTray(false)
+                            setShowCapsuleModal(true)
+                          }}
+                          className="flex flex-col items-center gap-1.5 group cursor-pointer active:scale-95 transition-transform"
+                        >
+                          <span className="w-12 h-12 rounded-2xl flex items-center justify-center bg-gradient-to-tr from-amber-500 to-yellow-400 text-[#09090b] shadow-lg shadow-amber-500/25 group-hover:scale-105 group-hover:shadow-amber-500/40 transition-all">
+                            <Hourglass className="w-5 h-5" />
+                          </span>
+                          <span className={`text-[11px] font-bold tracking-tight ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
+                            Capsule
+                          </span>
+                        </button>
+                      )}
                     </div>
                   </>
                 )}
@@ -11016,6 +11138,60 @@ export default function ChatConversation() {
                       </div>
                     )}
 
+                    {featureFlags?.our_memories !== false && (
+                      <div className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
+                        isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
+                      }`}>
+                        <div className="min-w-0">
+                          <div className={`text-xs font-black flex items-center gap-1.5 ${isLight ? 'text-slate-900' : 'text-white'}`}>
+                            <Bookmark className="w-3.5 h-3.5 text-rose-500" />
+                            <span>Our Memories</span>
+                          </div>
+                          <div className={`text-[10px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                            {Number(memoriesStats?.total_count || 0) > 0
+                              ? `${memoriesStats.total_count} private E2EE saved memory item(s)`
+                              : 'Save cherished chat messages in a private E2EE timeline'}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowProfileDrawer(false)
+                            setShowMemoriesModal(true)
+                          }}
+                          className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-black text-xs font-black cursor-pointer active:scale-95 transition-all shadow-sm shrink-0"
+                        >
+                          Open
+                        </button>
+                      </div>
+                    )}
+
+                    {featureFlags?.secret_capsule !== false && activeRoomId && (
+                      <div className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
+                        isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
+                      }`}>
+                        <div className="min-w-0">
+                          <div className={`text-xs font-black flex items-center gap-1.5 ${isLight ? 'text-slate-900' : 'text-white'}`}>
+                            <Hourglass className="w-3.5 h-3.5 text-amber-500" />
+                            <span>Secret Capsules</span>
+                          </div>
+                          <div className={`text-[10px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                            Schedule an E2EE text surprise for {getContactDisplayName(activeConversation) || 'this chat'}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowProfileDrawer(false)
+                            setShowCapsuleModal(true)
+                          }}
+                          className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-black text-xs font-black cursor-pointer active:scale-95 transition-all shadow-sm shrink-0"
+                        >
+                          Schedule
+                        </button>
+                      </div>
+                    )}
+
                     <div className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
                       isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
                     }`}>
@@ -12036,6 +12212,48 @@ export default function ChatConversation() {
                   )}
                 </button>
               )}
+
+              {/* Action 4b: Save / Unsave to Our Memories (Order 2 MVP — private per-user E2EE save) */}
+              {featureFlags?.our_memories !== false && !actionMessage.deleted && actionMessage.message_type !== 'deleted' && !actionMessage._locked && Number(actionMessage.id) > 0 && (() => {
+                const isSavedMem = (savedMemoryMessageIds || []).some((sid) => sameId(sid, actionMessage.id))
+                return (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const targetMsg = actionMessage
+                      handleCloseActionMenu()
+                      if (isSavedMem) {
+                        const ok = await unsaveMemoryByMessage(targetMsg.id)
+                        if (ok) toast.success('Removed from Our Memories')
+                        else toast.error('Could not remove memory')
+                      } else {
+                        const res = await saveMemory({
+                          message: targetMsg,
+                          roomId: activeRoomId,
+                          roomTitle: getContactDisplayName(activeConversation) || 'Chat',
+                          label: targetMsg.media_url ? 'photo' : 'moment',
+                        })
+                        if (res?.success) {
+                          toast.success(res.alreadySaved ? 'Already saved in Our Memories' : 'Saved privately to Our Memories')
+                        } else {
+                          toast.error(res?.error || 'Could not save to Memories')
+                        }
+                      }
+                    }}
+                    className={`w-full text-left px-3.5 py-2.5 rounded-xl text-xs font-bold flex items-center justify-between transition-colors cursor-pointer ${
+                      isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-[#25252e] text-zinc-100'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5">
+                      <Bookmark className={`w-4 h-4 shrink-0 ${isSavedMem ? 'text-rose-500 fill-rose-500' : 'text-rose-500'}`} />
+                      <span>{isSavedMem ? 'Saved in Memories' : 'Save to Memories'}</span>
+                    </div>
+                    {isSavedMem && (
+                      <span className="text-[10px] font-mono text-rose-500 font-bold">Private</span>
+                    )}
+                  </button>
+                )
+              })()}
 
               {/* Divider */}
               <div className={`h-px my-1 ${isLight ? 'bg-slate-100' : 'bg-white/5'}`} />
@@ -16109,6 +16327,22 @@ export default function ChatConversation() {
         senderId={privacyShieldTarget?.senderId || null}
         senderName={privacyShieldTarget?.senderName || ''}
         onClose={() => setPrivacyShieldTarget(null)}
+        isLight={isLight}
+      />
+      {/* ── INNOVATION ORDER 2 MODALS (CAPSULES, OUR MEMORIES) ── */}
+      <CapsuleComposerModal
+        open={showCapsuleModal}
+        onClose={() => setShowCapsuleModal(false)}
+        roomId={activeRoomId}
+        roomTitle={getContactDisplayName(activeConversation) || 'Chat'}
+        onOpenAppOnlyNotice={(title) => setAppOnlyNoticeTitle(title || 'JDLX Chat App Feature')}
+        isLight={isLight}
+      />
+      <MemoriesModal
+        open={showMemoriesModal}
+        onClose={() => setShowMemoriesModal(false)}
+        activeRoomId={activeRoomId}
+        onOpenAppOnlyNotice={(title) => setAppOnlyNoticeTitle(title || 'JDLX Chat App Feature')}
         isLight={isLight}
       />
       <AppOnlyFeatureNotice

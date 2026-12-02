@@ -25,11 +25,13 @@ export function getCapabilityStatus(capabilityKey) {
     case 'reconnect_lockscreen_actions':
     case 'hardware_screen_shield':
     case 'walkie_talkie_ptt':
+    case 'memories_offline_vault':
       return {
         supported: false,
         platform: 'web',
         reason: APP_ONLY_MESSAGE,
       }
+    case 'capsule_unlock_alarm':
     case 'reconnect_push': {
       const browserPushSupported =
         typeof window !== 'undefined'

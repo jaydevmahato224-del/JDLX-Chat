@@ -50,6 +50,14 @@
                 <data android:scheme="jdlxchat" android:host="reconnect" />
             </intent-filter>
 
+            <!-- Open specific chat when a Secret Message Capsule unlocks. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="jdlxchat" android:host="capsule" />
+            </intent-filter>
+
         </activity>
 
         <!-- Full-screen call UI, shown over the lock screen when the app is not

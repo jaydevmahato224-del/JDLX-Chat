@@ -216,6 +216,16 @@ export async function initChatNativePush() {
           importance: 3, // IMPORTANCE_DEFAULT
           visibility: 0 // VISIBILITY_PRIVATE (respects lock-screen privacy)
         })
+        await PushNotifications.createChannel({
+          id: 'capsule',
+          name: 'Secret Message Capsules',
+          description: 'Scheduled E2EE capsule unlock alerts',
+          importance: 4, // IMPORTANCE_HIGH
+          visibility: 0, // VISIBILITY_PRIVATE (never leaks message on lock screen)
+          vibration: true,
+          lights: true,
+          lightColor: '#facc15'
+        })
       } catch (err) {
         console.warn('[chat push] could not create notification channel:', err)
       }

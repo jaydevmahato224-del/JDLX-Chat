@@ -45,7 +45,9 @@ import {
   encryptIdentityBackup,
   decryptIdentityBackup,
   isEncryptedIdentityBackup,
-  validateRecoveryPinStrength
+  validateRecoveryPinStrength,
+  encryptPersonalMemory,
+  decryptPersonalMemory
 } from '../utils/chatCrypto'
 
 const CHAT_TOKEN_KEY = 'jdlx_chat_token'
@@ -1154,8 +1156,20 @@ export const useChatStore = create((set, get) => ({
   messagesError: null,
   _presenceVisibilityHandler: null,
   error: null,
-  // ── Innovation Order 1 state (Feature Flags, Mood Connect, Reconnect) ──
-  featureFlags: { reconnect_mvp: true, mood_connect: true, privacy_shield: true },
+  // ── Innovation Order 1 & 2 state (Feature Flags, Mood Connect, Reconnect, Capsules, Memories) ──
+  featureFlags: {
+    reconnect_mvp: true,
+    mood_connect: true,
+    privacy_shield: true,
+    secret_capsule: true,
+    our_memories: true,
+  },
+  capsulesByRoom: {},
+  capsulesLoading: false,
+  memories: [],
+  savedMemoryMessageIds: [],
+  memoriesStats: { total_count: 0, approx_bytes: 0, by_label: {} },
+  memoriesLoading: false,
   myMood: null,
   moodCatalog: [
     { key: 'happy', label: 'Happy', emoji: '😊', hint: 'Up for chatting' },
@@ -1474,6 +1488,12 @@ export const useChatStore = create((set, get) => ({
       moodResponses: [],
       reconnectSuggestions: [],
       reconnectInQuietHours: false,
+      capsulesByRoom: {},
+      capsulesLoading: false,
+      memories: [],
+      savedMemoryMessageIds: [],
+      memoriesStats: { total_count: 0, approx_bytes: 0, by_label: {} },
+      memoriesLoading: false,
       error: null
     })
   },
@@ -6081,6 +6101,441 @@ export const useChatStore = create((set, get) => ({
       return res.ok
     } catch {
       return false
+    }
+  },
+
+  // ── Innovation Order 2 Actions (#1 Secret Message Capsule, #5 Our Memories) ──
+  fetchRoomCapsules: async (roomId) => {
+    const token = get().chatToken
+    if (!token || !roomId) return []
+    const prevList = get().capsulesByRoom?.[roomId]?.capsules || []
+    set({ capsulesLoading: true })
+    try {
+      const res = await apiFetch(`/chat/rooms/${roomId}/capsules`, {
+        headers: { Authorization: `Bearer ${token}` },
+        timeoutMs: 12000,
+      })
+      const json = await res.json().catch(() => null)
+      if (res.ok && json?.success && json.data) {
+        const rawList = Array.isArray(json.data.capsules) ? json.data.capsules : []
+        const activeConv = (
+          (sameId(get().activeRoomId, roomId) ? get().activeConversation : null) ||
+          get().conversations.find((c) => sameId(c.id, roomId)) ||
+          get().activeConversation
+        )
+        const identity = get().identityKeypair
+        const decryptedList = await Promise.all(
+          rawList.map(async (c) => {
+            if (!c.encrypted_payload) return { ...c, decrypted_text: null }
+            const dec = await decryptStoredMessage(
+              { message: c.encrypted_payload, raw_message: c.encrypted_payload, user_id: c.sender_id },
+              roomId,
+              activeConv,
+              identity
+            )
+            return { ...c, decrypted_text: dec?.message || '' }
+          })
+        )
+        const hadPending = prevList.some((c) => c.status === 'scheduled')
+        const newlyUnlocked = decryptedList.some(
+          (c) => c.status === 'unlocked' && c.unlocked_message_id && !get().messages.some((m) => sameId(m.id, c.unlocked_message_id))
+        )
+        set((state) => ({
+          capsulesLoading: false,
+          capsulesByRoom: {
+            ...state.capsulesByRoom,
+            [String(roomId)]: {
+              capsules: decryptedList,
+              scheduledCount: Number(json.data.scheduled_count || 0),
+              fetchedAt: Date.now(),
+            },
+          },
+        }))
+        if ((hadPending || newlyUnlocked) && sameId(get().activeRoomId, roomId) && newlyUnlocked) {
+          get().fetchRoomMessages(roomId).catch(() => {})
+        }
+        return decryptedList
+      }
+    } catch (e) {
+      console.warn('Fetch room capsules error:', e)
+    }
+    set({ capsulesLoading: false })
+    return prevList
+  },
+
+  scheduleCapsule: async (roomId, payload) => {
+    const token = get().chatToken
+    if (!token || !roomId) return { success: false, error: 'Not authenticated' }
+    try {
+      const plainText = String(payload?.text || '').trim()
+      if (!plainText) return { success: false, error: 'Please write a message for your capsule.' }
+
+      const activeConv = (
+        (sameId(get().activeRoomId, roomId) ? get().activeConversation : null) ||
+        get().conversations.find((c) => sameId(c.id, roomId)) ||
+        get().activeConversation
+      )
+      const e2eSecret = activeConv?.e2e_secret || activeConv?.room_key || null
+      let identity = get().identityKeypair
+      if (!identity) {
+        const uid = get().chatUser?.id
+        identity = uid ? await getOrCreateIdentityKeypair(uid) : null
+        if (identity) {
+          set({
+            identityKeypair: identity,
+            identityPublicKey: identity.publicKeyB64,
+            identityUserId: String(uid),
+            identityNeedsPassphrase: false,
+          })
+        }
+      }
+      if (identity) get().initE2EE().catch(() => {})
+      const peerKey = activeConv?.contact_public_key || activeConv?.other_user?.public_key || null
+      const encryptedPayload = (peerKey && identity?.privateKey && activeConv?.room_type !== 'group')
+        ? await encryptRoomMessageV2(plainText, roomId, identity, peerKey)
+        : await encryptChatMessage(plainText, e2eSecret, roomId)
+
+      const res = await apiFetch(`/chat/rooms/${roomId}/capsules`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-JDLX-Platform': getClientPlatform(),
+        },
+        body: JSON.stringify({
+          title: payload?.title || '',
+          preset_type: payload?.preset_type || 'custom',
+          encrypted_payload: encryptedPayload,
+          unlock_at_utc: payload?.unlock_at_utc || undefined,
+          local_datetime: payload?.local_datetime || undefined,
+          timezone: payload?.timezone || undefined,
+          platform: getClientPlatform(),
+        }),
+        timeoutMs: 12000,
+      })
+      const json = await res.json().catch(() => null)
+      if (res.ok && json?.success && json.data?.capsule) {
+        await get().fetchRoomCapsules(roomId)
+        return { success: true, capsule: json.data.capsule }
+      }
+      return { success: false, error: json?.message || 'Could not schedule capsule' }
+    } catch (e) {
+      return { success: false, error: e?.message || 'Could not encrypt or schedule capsule' }
+    }
+  },
+
+  updateCapsule: async (capsuleId, roomId, payload) => {
+    const token = get().chatToken
+    if (!token || !capsuleId) return { success: false, error: 'Not authenticated' }
+    try {
+      const body = {
+        platform: getClientPlatform(),
+      }
+      if (payload?.title !== undefined) body.title = payload.title
+      if (payload?.preset_type !== undefined) body.preset_type = payload.preset_type
+      if (payload?.unlock_at_utc) body.unlock_at_utc = payload.unlock_at_utc
+      if (payload?.local_datetime) body.local_datetime = payload.local_datetime
+      if (payload?.timezone) body.timezone = payload.timezone
+
+      if (typeof payload?.text === 'string') {
+        const plainText = payload.text.trim()
+        if (!plainText) return { success: false, error: 'Capsule message cannot be empty' }
+        const activeConv = (
+          (sameId(get().activeRoomId, roomId) ? get().activeConversation : null) ||
+          get().conversations.find((c) => sameId(c.id, roomId)) ||
+          get().activeConversation
+        )
+        const e2eSecret = activeConv?.e2e_secret || activeConv?.room_key || null
+        let identity = get().identityKeypair
+        if (!identity && get().chatUser?.id) {
+          identity = await getOrCreateIdentityKeypair(get().chatUser.id)
+        }
+        const peerKey = activeConv?.contact_public_key || activeConv?.other_user?.public_key || null
+        body.encrypted_payload = (peerKey && identity?.privateKey && activeConv?.room_type !== 'group')
+          ? await encryptRoomMessageV2(plainText, roomId, identity, peerKey)
+          : await encryptChatMessage(plainText, e2eSecret, roomId)
+      }
+
+      const res = await apiFetch(`/chat/capsules/${capsuleId}`, {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-JDLX-Platform': getClientPlatform(),
+        },
+        body: JSON.stringify(body),
+        timeoutMs: 12000,
+      })
+      const json = await res.json().catch(() => null)
+      if (res.ok && json?.success) {
+        if (roomId) await get().fetchRoomCapsules(roomId)
+        return { success: true, capsule: json.data?.capsule }
+      }
+      return { success: false, error: json?.message || 'Could not update capsule' }
+    } catch (e) {
+      return { success: false, error: e?.message || 'Could not update capsule' }
+    }
+  },
+
+  cancelCapsule: async (capsuleId, roomId) => {
+    const token = get().chatToken
+    if (!token || !capsuleId) return false
+    try {
+      const res = await apiFetch(`/chat/capsules/${capsuleId}`, {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-JDLX-Platform': getClientPlatform(),
+        },
+        timeoutMs: 10000,
+      })
+      if (res.ok) {
+        if (roomId) await get().fetchRoomCapsules(roomId)
+        return true
+      }
+    } catch {
+      /* ignore */
+    }
+    return false
+  },
+
+  fetchMemories: async (filters = {}) => {
+    const token = get().chatToken
+    if (!token) return []
+    set({ memoriesLoading: true })
+    try {
+      const qs = new URLSearchParams()
+      if (filters.roomId) qs.set('room_id', String(filters.roomId))
+      if (filters.label && filters.label !== 'all') qs.set('label', filters.label)
+      if (filters.fromDate) qs.set('from_date', filters.fromDate)
+      if (filters.toDate) qs.set('to_date', filters.toDate)
+      qs.set('limit', String(filters.limit || 250))
+
+      const res = await apiFetch(`/chat/memories?${qs.toString()}`, {
+        headers: { Authorization: `Bearer ${token}` },
+        timeoutMs: 12000,
+      })
+      const json = await res.json().catch(() => null)
+      if (res.ok && json?.success && json.data) {
+        const uid = get().chatUser?.id
+        let identity = get().identityKeypair
+        if (!identity && uid) {
+          identity = await readIdentity(uid).catch(() => null)
+        }
+        const rawList = Array.isArray(json.data.memories) ? json.data.memories : []
+        const decrypted = await Promise.all(
+          rawList.map(async (item) => {
+            const dec = await decryptPersonalMemory(item.encrypted_snapshot, uid, identity)
+            return {
+              ...item,
+              text: dec.text || '',
+              note: dec.note || item.note || '',
+              room_title: dec.room_title || '',
+              locked: Boolean(dec.locked),
+            }
+          })
+        )
+        set({
+          memoriesLoading: false,
+          memories: decrypted,
+          savedMemoryMessageIds: Array.isArray(json.data.saved_message_ids) ? json.data.saved_message_ids : [],
+          memoriesStats: json.data.stats || { total_count: decrypted.length, approx_bytes: 0, by_label: {} },
+        })
+        return decrypted
+      }
+    } catch (e) {
+      console.warn('Fetch memories error:', e)
+    }
+    set({ memoriesLoading: false })
+    return get().memories
+  },
+
+  saveMemory: async ({ message, roomId, roomTitle = '', label = 'moment', note = '' }) => {
+    const token = get().chatToken
+    const uid = get().chatUser?.id
+    if (!token || !uid || !roomId || !message) {
+      return { success: false, error: 'Missing message or session' }
+    }
+    try {
+      let identity = get().identityKeypair
+      if (!identity) {
+        if (get().identityNeedsPassphrase) {
+          return { success: false, error: 'Please unlock your E2EE Recovery PIN first to encrypt saved memories.' }
+        }
+        identity = await getOrCreateIdentityKeypair(uid)
+        if (identity) {
+          set({
+            identityKeypair: identity,
+            identityPublicKey: identity.publicKeyB64,
+            identityUserId: String(uid),
+            identityNeedsPassphrase: false,
+          })
+          get().initE2EE().catch(() => {})
+        }
+      }
+      const plainText = String(message.message || (message.media_url ? `[${message.message_type || 'media'}]` : '')).trim()
+      const encryptedSnapshot = await encryptPersonalMemory(
+        {
+          text: plainText,
+          note: String(note || '').trim(),
+          room_title: String(roomTitle || '').trim(),
+          sender_name: String(message.sender_name || message.username || '').trim(),
+          message_type: message.message_type || 'text',
+        },
+        uid,
+        identity
+      )
+      const createdIso = message.created_at ? new Date(message.created_at) : new Date()
+      const eventDate = Number.isNaN(createdIso.getTime())
+        ? new Date().toISOString().slice(0, 10)
+        : createdIso.toISOString().slice(0, 10)
+
+      const res = await apiFetch('/chat/memories', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-JDLX-Platform': getClientPlatform(),
+        },
+        body: JSON.stringify({
+          room_id: Number(roomId),
+          source_message_id: Number(message.id) > 0 ? Number(message.id) : null,
+          sender_name: message.sender_name || message.username || '',
+          label,
+          note: '',
+          encrypted_snapshot: encryptedSnapshot,
+          media_url: message.media_url || null,
+          message_type: message.message_type || 'text',
+          event_date: eventDate,
+          original_created_at: message.created_at || null,
+          platform: getClientPlatform(),
+        }),
+        timeoutMs: 12000,
+      })
+      const json = await res.json().catch(() => null)
+      if (res.ok && json?.success) {
+        await get().fetchMemories()
+        return { success: true, alreadySaved: Boolean(json.data?.already_saved), memory: json.data?.memory }
+      }
+      return { success: false, error: json?.message || 'Could not save to Memories' }
+    } catch (e) {
+      return { success: false, error: e?.message || 'Could not save to Memories' }
+    }
+  },
+
+  updateMemory: async (memoryId, { label, note, eventDate }) => {
+    const token = get().chatToken
+    const uid = get().chatUser?.id
+    if (!token || !uid || !memoryId) return { success: false, error: 'Not authenticated' }
+    try {
+      const existing = get().memories.find((m) => sameId(m.id, memoryId))
+      const body = { platform: getClientPlatform() }
+      if (label) body.label = label
+      if (eventDate) body.event_date = eventDate
+      if (note !== undefined && existing && !existing.locked) {
+        let identity = get().identityKeypair || (await readIdentity(uid).catch(() => null))
+        if (identity?.privateKey) {
+          body.note = ''
+          body.encrypted_snapshot = await encryptPersonalMemory(
+            {
+              text: existing.text || '',
+              note: String(note || '').trim(),
+              room_title: existing.room_title || '',
+              sender_name: existing.sender_name || '',
+              message_type: existing.message_type || 'text',
+            },
+            uid,
+            identity
+          )
+        }
+      }
+      const res = await apiFetch(`/chat/memories/${memoryId}`, {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-JDLX-Platform': getClientPlatform(),
+        },
+        body: JSON.stringify(body),
+        timeoutMs: 10000,
+      })
+      const json = await res.json().catch(() => null)
+      if (res.ok && json?.success) {
+        await get().fetchMemories()
+        return { success: true }
+      }
+      return { success: false, error: json?.message || 'Could not update memory' }
+    } catch (e) {
+      return { success: false, error: e?.message || 'Could not update memory' }
+    }
+  },
+
+  deleteMemory: async (memoryId) => {
+    const token = get().chatToken
+    if (!token || !memoryId) return false
+    try {
+      const res = await apiFetch(`/chat/memories/${memoryId}`, {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-JDLX-Platform': getClientPlatform(),
+        },
+        timeoutMs: 10000,
+      })
+      if (res.ok) {
+        await get().fetchMemories()
+        return true
+      }
+    } catch {
+      /* ignore */
+    }
+    return false
+  },
+
+  unsaveMemoryByMessage: async (messageId) => {
+    const token = get().chatToken
+    if (!token || !messageId) return false
+    try {
+      const res = await apiFetch(`/chat/memories/by-message/${messageId}`, {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-JDLX-Platform': getClientPlatform(),
+        },
+        timeoutMs: 10000,
+      })
+      if (res.ok) {
+        await get().fetchMemories()
+        return true
+      }
+    } catch {
+      /* ignore */
+    }
+    return false
+  },
+
+  cleanupMemoriesStorage: async (options = {}) => {
+    const token = get().chatToken
+    if (!token) return { success: false, error: 'Not authenticated' }
+    try {
+      const res = await apiFetch('/chat/memories/cleanup', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'X-JDLX-Platform': getClientPlatform(),
+        },
+        body: JSON.stringify({
+          ...options,
+          platform: getClientPlatform(),
+        }),
+        timeoutMs: 12000,
+      })
+      const json = await res.json().catch(() => null)
+      if (res.ok && json?.success && json.data) {
+        if (!options?.dry_run) {
+          await get().fetchMemories()
+        }
+        return { success: true, ...json.data }
+      }
+      return { success: false, error: json?.message || 'Cleanup failed' }
+    } catch (e) {
+      return { success: false, error: e?.message || 'Cleanup failed' }
     }
   }
 }))
