@@ -435,3 +435,37 @@ def test_call_history_marks_unanswered_calls(client, db):
 
     theirs = client.get("/api/chat/calls/history", headers=_headers(bob)).get_json()["data"]["calls"]
     assert theirs[0]["outcome"] == "missed"
+
+
+def test_call_end_notifies_peer_with_call_ended_signal(client, db, monkeypatch):
+    import time as _time
+    import chat_routes
+    from notifications import notification_service
+
+    alice = _chat_user(db, "Alice")
+    bob = _chat_user(db, "Bob")
+    room = _direct_room(db, alice, bob)
+    now = int(_time.time())
+    call_id = _insert_call(db, room, alice, bob, "ringing", started_at=now, last_seen=now)
+
+    broadcasts = []
+    ended_pushes = []
+    monkeypatch.setattr(
+        chat_routes, "broadcast_supabase_chat_event", lambda msgs: broadcasts.extend(msgs)
+    )
+    monkeypatch.setattr(
+        notification_service,
+        "send_chat_call_ended_push",
+        lambda uid, cid, rid: ended_pushes.append((uid, cid, rid)),
+    )
+
+    res = client.post(f"/api/chat/rooms/{room}/call/end", headers=_headers(alice))
+    assert res.status_code == 200
+
+    for _ in range(40):
+        if ended_pushes:
+            break
+        _time.sleep(0.05)
+
+    assert (f"chat_user_{bob}", "call_ended", {"room_id": room, "call_id": call_id}) in broadcasts
+    assert (bob, call_id, room) in ended_pushes

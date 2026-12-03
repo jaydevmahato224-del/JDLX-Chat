@@ -1,11 +1,15 @@
 package in.jdlxmobile.chat;
 
+import android.animation.AnimatorSet;
+import android.animation.ObjectAnimator;
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.graphics.Color;
+import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.media.AudioAttributes;
 import android.media.AudioManager;
@@ -19,20 +23,24 @@ import android.os.Looper;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.os.VibratorManager;
+import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
-import android.widget.Button;
+import android.view.animation.AccelerateDecelerateInterpolator;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import androidx.core.content.ContextCompat;
 
 /**
- * Native full-screen incoming call UI. Shown over the lock screen while the
- * app is backgrounded or killed, so the callee can answer without waiting for
- * the WebView to boot.
+ * WhatsApp-style native full-screen incoming call UI. Shown over the lock
+ * screen while the app is backgrounded or killed (when the full-screen UI
+ * preference is enabled), so the callee can answer without waiting for the
+ * WebView to boot.
  */
 public class IncomingCallActivity extends Activity {
 
@@ -43,6 +51,7 @@ public class IncomingCallActivity extends Activity {
     private Vibrator vibrator;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private BroadcastReceiver dismissReceiver;
+    private AnimatorSet pulseAnimator;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -82,99 +91,216 @@ public class IncomingCallActivity extends Activity {
             TypedValue.COMPLEX_UNIT_DIP, value, getResources().getDisplayMetrics()));
     }
 
+    private String callerInitial(String callerName) {
+        if (callerName == null) return "?";
+        String trimmed = callerName.trim();
+        if (trimmed.isEmpty()) return "?";
+        return String.valueOf(Character.toUpperCase(trimmed.charAt(0)));
+    }
+
     private View buildContentView() {
         boolean video = "video".equalsIgnoreCase(extras.getString(CallNotificationHelper.EXTRA_CALL_TYPE, "voice"));
-        String callerName = extras.getString(CallNotificationHelper.EXTRA_CALLER_NAME, "Someone");
+        String rawCaller = extras.getString(CallNotificationHelper.EXTRA_CALLER_NAME, "Someone");
+        String callerName = (rawCaller == null || rawCaller.trim().isEmpty()) ? "Someone" : rawCaller.trim();
+
+        GradientDrawable rootBg = new GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            new int[]{Color.rgb(12, 14, 18), Color.rgb(9, 10, 12), Color.rgb(10, 18, 14)}
+        );
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setGravity(Gravity.CENTER_HORIZONTAL);
-        root.setPadding(dp(28), dp(72), dp(28), dp(44));
-        root.setBackgroundColor(Color.rgb(9, 10, 12));
+        root.setPadding(dp(24), dp(52), dp(24), dp(44));
+        root.setBackground(rootBg);
 
-        TextView brand = new TextView(this);
-        brand.setText("JDLX Chat");
-        brand.setTextColor(Color.rgb(250, 204, 21));
-        brand.setTextSize(14);
-        brand.setGravity(Gravity.CENTER);
-        brand.setLetterSpacing(0.08f);
-        root.addView(brand);
+        // Top section: Encrypted brand pill + call type
+        LinearLayout topSection = new LinearLayout(this);
+        topSection.setOrientation(LinearLayout.VERTICAL);
+        topSection.setGravity(Gravity.CENTER_HORIZONTAL);
 
-        TextView type = new TextView(this);
-        type.setText(video ? "Incoming video call" : "Incoming voice call");
-        type.setTextColor(Color.rgb(161, 161, 170));
-        type.setTextSize(16);
-        type.setGravity(Gravity.CENTER);
+        TextView encryptedPill = new TextView(this);
+        encryptedPill.setText("JDLX CHAT  •  END-TO-END ENCRYPTED");
+        encryptedPill.setTextColor(Color.rgb(250, 204, 21));
+        encryptedPill.setTextSize(11);
+        encryptedPill.setTypeface(Typeface.DEFAULT_BOLD);
+        encryptedPill.setLetterSpacing(0.08f);
+        encryptedPill.setPadding(dp(14), dp(6), dp(14), dp(6));
+        GradientDrawable pillBg = new GradientDrawable();
+        pillBg.setColor(Color.argb(28, 250, 204, 21));
+        pillBg.setStroke(dp(1), Color.argb(70, 250, 204, 21));
+        pillBg.setCornerRadius(dp(99));
+        encryptedPill.setBackground(pillBg);
+        topSection.addView(encryptedPill);
+
+        TextView callTypeLabel = new TextView(this);
+        callTypeLabel.setText(video ? "Incoming Video Call" : "Incoming Voice Call");
+        callTypeLabel.setTextColor(Color.rgb(161, 161, 170));
+        callTypeLabel.setTextSize(15);
+        callTypeLabel.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams typeLp = new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         typeLp.topMargin = dp(18);
-        root.addView(type, typeLp);
+        topSection.addView(callTypeLabel, typeLp);
 
-        TextView name = new TextView(this);
-        name.setText(callerName);
-        name.setTextColor(Color.WHITE);
-        name.setTextSize(32);
-        name.setGravity(Gravity.CENTER);
-        name.setMaxLines(2);
+        root.addView(topSection);
+
+        // Center hero: pulsing avatar halo + caller name + ringing status
+        LinearLayout centerSection = new LinearLayout(this);
+        centerSection.setOrientation(LinearLayout.VERTICAL);
+        centerSection.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams centerLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
+        root.addView(centerSection, centerLp);
+
+        FrameLayout avatarContainer = new FrameLayout(this);
+        int containerSize = dp(176);
+        LinearLayout.LayoutParams avatarContainerLp = new LinearLayout.LayoutParams(containerSize, containerSize);
+        centerSection.addView(avatarContainer, avatarContainerLp);
+
+        View pulseHalo = new View(this);
+        GradientDrawable haloBg = new GradientDrawable();
+        haloBg.setShape(GradientDrawable.OVAL);
+        haloBg.setColor(Color.argb(30, 34, 197, 94));
+        haloBg.setStroke(dp(1), Color.argb(90, 34, 197, 94));
+        pulseHalo.setBackground(haloBg);
+        FrameLayout.LayoutParams haloLp = new FrameLayout.LayoutParams(dp(156), dp(156), Gravity.CENTER);
+        avatarContainer.addView(pulseHalo, haloLp);
+        startHaloPulse(pulseHalo);
+
+        FrameLayout avatarCircle = new FrameLayout(this);
+        GradientDrawable avatarBg = new GradientDrawable();
+        avatarBg.setShape(GradientDrawable.OVAL);
+        avatarBg.setColor(Color.rgb(20, 22, 28));
+        avatarBg.setStroke(dp(2), Color.argb(130, 250, 204, 21));
+        avatarCircle.setBackground(avatarBg);
+        FrameLayout.LayoutParams circleLp = new FrameLayout.LayoutParams(dp(120), dp(120), Gravity.CENTER);
+        avatarContainer.addView(avatarCircle, circleLp);
+
+        TextView initialView = new TextView(this);
+        initialView.setText(callerInitial(callerName));
+        initialView.setTextColor(Color.rgb(250, 204, 21));
+        initialView.setTextSize(44);
+        initialView.setTypeface(Typeface.DEFAULT_BOLD);
+        initialView.setGravity(Gravity.CENTER);
+        avatarCircle.addView(initialView, new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        TextView nameView = new TextView(this);
+        nameView.setText(callerName);
+        nameView.setTextColor(Color.WHITE);
+        nameView.setTextSize(30);
+        nameView.setTypeface(Typeface.DEFAULT_BOLD);
+        nameView.setGravity(Gravity.CENTER);
+        nameView.setMaxLines(2);
+        nameView.setEllipsize(TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams nameLp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        nameLp.topMargin = dp(10);
-        root.addView(name, nameLp);
+        nameLp.topMargin = dp(22);
+        centerSection.addView(nameView, nameLp);
 
-        TextView hint = new TextView(this);
-        hint.setText("Tap Answer to join");
-        hint.setTextColor(Color.rgb(113, 113, 122));
-        hint.setTextSize(13);
-        hint.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams hintLp = new LinearLayout.LayoutParams(
+        TextView statusView = new TextView(this);
+        statusView.setText("Ringing…");
+        statusView.setTextColor(Color.rgb(134, 239, 172));
+        statusView.setTextSize(15);
+        statusView.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        hintLp.topMargin = dp(12);
-        root.addView(hint, hintLp);
+        statusLp.topMargin = dp(8);
+        centerSection.addView(statusView, statusLp);
 
-        LinearLayout buttons = new LinearLayout(this);
-        buttons.setOrientation(LinearLayout.HORIZONTAL);
-        buttons.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams buttonsLp = new LinearLayout.LayoutParams(
+        // Bottom WhatsApp-style circular Decline & Answer action dock
+        LinearLayout bottomDock = new LinearLayout(this);
+        bottomDock.setOrientation(LinearLayout.HORIZONTAL);
+        bottomDock.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams dockLp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        buttonsLp.topMargin = dp(56);
-        root.addView(buttons, buttonsLp);
+        dockLp.bottomMargin = dp(12);
+        root.addView(bottomDock, dockLp);
 
-        Button decline = new Button(this);
-        decline.setText("Decline");
-        decline.setTextColor(Color.WHITE);
-        decline.setTextSize(16);
-        decline.setAllCaps(false);
-        decline.setBackground(buttonBackground(Color.rgb(127, 29, 29)));
-        decline.setOnClickListener(v -> {
-            CallNotificationHelper.decline(this, extras);
-            finish();
-        });
-        LinearLayout.LayoutParams declineLp = new LinearLayout.LayoutParams(0, dp(58), 1f);
-        declineLp.setMargins(dp(6), 0, dp(6), 0);
-        buttons.addView(decline, declineLp);
+        bottomDock.addView(buildCircleAction(
+            "Decline",
+            Color.rgb(220, 38, 38),
+            Color.rgb(252, 165, 165),
+            135f,
+            v -> {
+                CallNotificationHelper.decline(this, extras);
+                finish();
+            }
+        ), new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-        Button answer = new Button(this);
-        answer.setText("Answer");
-        answer.setTextColor(Color.rgb(6, 20, 12));
-        answer.setTextSize(16);
-        answer.setAllCaps(false);
-        answer.setBackground(buttonBackground(Color.rgb(34, 197, 94)));
-        answer.setOnClickListener(v -> {
-            CallNotificationHelper.launchAnswer(this, extras);
-            finish();
-        });
-        LinearLayout.LayoutParams answerLp = new LinearLayout.LayoutParams(0, dp(58), 1f);
-        answerLp.setMargins(dp(6), 0, dp(6), 0);
-        buttons.addView(answer, answerLp);
+        bottomDock.addView(buildCircleAction(
+            "Answer",
+            Color.rgb(22, 163, 74),
+            Color.rgb(134, 239, 172),
+            0f,
+            v -> {
+                CallNotificationHelper.launchAnswer(this, extras);
+                finish();
+            }
+        ), new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
         return root;
     }
 
-    private GradientDrawable buttonBackground(int color) {
-        GradientDrawable drawable = new GradientDrawable();
-        drawable.setColor(color);
-        drawable.setCornerRadius(dp(20));
-        return drawable;
+    private LinearLayout buildCircleAction(
+        String label,
+        int circleColor,
+        int labelColor,
+        float iconRotation,
+        View.OnClickListener onClick
+    ) {
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        column.setGravity(Gravity.CENTER_HORIZONTAL);
+
+        FrameLayout circleBtn = new FrameLayout(this);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        bg.setColor(circleColor);
+        bg.setStroke(dp(1), Color.argb(90, 255, 255, 255));
+        circleBtn.setBackground(bg);
+        circleBtn.setClickable(true);
+        circleBtn.setFocusable(true);
+        circleBtn.setContentDescription(label);
+        circleBtn.setOnClickListener(onClick);
+
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(android.R.drawable.ic_menu_call);
+        icon.setColorFilter(Color.WHITE);
+        icon.setRotation(iconRotation);
+        circleBtn.addView(icon, new FrameLayout.LayoutParams(dp(30), dp(30), Gravity.CENTER));
+
+        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(dp(72), dp(72));
+        column.addView(circleBtn, btnLp);
+
+        TextView text = new TextView(this);
+        text.setText(label);
+        text.setTextColor(labelColor);
+        text.setTextSize(13);
+        text.setTypeface(Typeface.DEFAULT_BOLD);
+        text.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        textLp.topMargin = dp(10);
+        column.addView(text, textLp);
+
+        return column;
+    }
+
+    private void startHaloPulse(View target) {
+        ObjectAnimator scaleX = ObjectAnimator.ofFloat(target, View.SCALE_X, 0.92f, 1.15f);
+        ObjectAnimator scaleY = ObjectAnimator.ofFloat(target, View.SCALE_Y, 0.92f, 1.15f);
+        ObjectAnimator alpha = ObjectAnimator.ofFloat(target, View.ALPHA, 0.85f, 0.15f);
+        for (ObjectAnimator anim : new ObjectAnimator[]{scaleX, scaleY, alpha}) {
+            anim.setDuration(1400);
+            anim.setRepeatCount(ValueAnimator.INFINITE);
+            anim.setRepeatMode(ValueAnimator.REVERSE);
+            anim.setInterpolator(new AccelerateDecelerateInterpolator());
+        }
+        pulseAnimator = new AnimatorSet();
+        pulseAnimator.playTogether(scaleX, scaleY, alpha);
+        pulseAnimator.start();
     }
 
     private void startRingtone() {
@@ -266,6 +392,10 @@ public class IncomingCallActivity extends Activity {
     @Override
     protected void onDestroy() {
         handler.removeCallbacksAndMessages(null);
+        if (pulseAnimator != null) {
+            pulseAnimator.cancel();
+            pulseAnimator = null;
+        }
         stopRingtone();
         if (dismissReceiver != null) {
             try {

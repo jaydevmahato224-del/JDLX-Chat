@@ -120,6 +120,18 @@ import {
   requestSingleAppPermission,
   openNativeAppSettings
 } from '../utils/appPermissions'
+import { openNativeFullScreenIntentSettings, syncNativeFullScreenCallUi } from '../utils/callNative'
+import {
+  isFullScreenCallUiEnabled,
+  setFullScreenCallUiEnabled,
+  subscribeFullScreenCallUi,
+  getFullScreenCallUiPlatformHint
+} from '../utils/callUiPreference'
+import {
+  initChatNativePush,
+  syncChatPushToken,
+  consumePendingChatPushNav
+} from '../utils/nativePush'
 import { useDialogA11y } from '../hooks/useDialogA11y'
 import {
   backdropMotionClass,
@@ -789,10 +801,11 @@ export default function ChatConversation() {
     if (!contactId) return 'unverified'
     const entry = verifiedContacts[contactId]
     if (!entry) return 'unverified'
+    if (!activePeerKeyHash) return 'unverified'
     if (typeof entry === 'object' && entry.keyFingerprint && activePeerKeyHash) {
       return entry.keyFingerprint === activePeerKeyHash ? 'verified' : 'changed'
     }
-    return 'verified'
+    return 'unverified'
   }, [verifiedContacts, activePeerKeyHash])
 
   const activeVerificationState = getVerificationState(activeConversation?.id)
@@ -1216,7 +1229,24 @@ export default function ChatConversation() {
     return list
   }, [myStatuses, friendStatuses, chatUser])
 
-  // Auto-Delete (timer) Engine
+  // Track when each message was first seen/read — used so auto-delete countdown
+  // starts from "seen" time, not "created" time.
+  const seenTimestampsRef = useRef(new Map())
+
+  // Sync seen timestamps: record when a message first becomes read/seen.
+  useEffect(() => {
+    const now = Date.now()
+    ;(messages || []).forEach((m) => {
+      if (!m || typeof m.id !== 'number' || m.id < 0) return
+      const isSeen = Boolean(m.is_read || (peerLastReadId && peerLastReadId >= m.id))
+      if (isSeen && !seenTimestampsRef.current.has(m.id)) {
+        seenTimestampsRef.current.set(m.id, now)
+      }
+    })
+  }, [messages, peerLastReadId])
+
+  // Auto-Delete (timer) Engine — countdown starts from when message is seen,
+  // not when it was created. Existing history and all other flows are preserved.
   useEffect(() => {
     if (!activeRoomId || !currentDisappearingMode || currentDisappearingMode === 'off') return
 
@@ -1254,7 +1284,7 @@ export default function ChatConversation() {
       const now = Date.now()
       const currentMessages = messages || []
 
-      // Time-based expiration (5m, 1h, 24h, 7d, 90d)
+      // Time-based expiration (5m, 1h, 24h, 7d, 9d) — measured from seen time.
       const opt = DISAPPEARING_OPTIONS.find((o) => o.id === currentDisappearingMode)
       if (!opt || !opt.ms) return
 
@@ -1262,7 +1292,12 @@ export default function ChatConversation() {
         if (!m || (typeof m.id === 'number' && m.id < 0) || m.deleted || m.message_type === 'deleted' || !m.created_at) return
         const createdMs = new Date(m.created_at).getTime()
         if (!createdMs || createdMs < baselineMs) return
-        if (now - createdMs >= opt.ms) {
+
+        // Seen-based timer: only start countdown after the message has been seen.
+        const seenMs = seenTimestampsRef.current.get(m.id)
+        if (!seenMs) return // not seen yet — do not delete
+
+        if (now - seenMs >= opt.ms) {
           const isUser = sameId(m.user_id, chatUser?.id) || (m.sender_type === 'user' && m.username === chatUser?.username)
           deleteMessage(m.id, isUser ? 'everyone' : 'me')
         }
@@ -1566,6 +1601,8 @@ export default function ChatConversation() {
       return true
     }
   })
+  const [fullScreenCallUi, setFullScreenCallUi] = useState(() => isFullScreenCallUiEnabled())
+  useEffect(() => subscribeFullScreenCallUi(setFullScreenCallUi), [])
   const [showDoodle, setShowDoodle] = useState(() => {
     try {
       const val = localStorage.getItem('jdlx_chat_doodle')
@@ -1621,6 +1658,19 @@ export default function ChatConversation() {
     try { localStorage.setItem('jdlx_chat_sound', String(enabled)) } catch {}
     // Preview the chime on enable (also unlocks the AudioContext on iOS).
     if (enabled) playSound('receive')
+  }
+
+  const handleToggleFullScreenCallUi = (enabled) => {
+    const next = setFullScreenCallUiEnabled(enabled)
+    setFullScreenCallUi(next)
+    if (isCapacitorNative()) {
+      syncNativeFullScreenCallUi(next)
+    }
+    toast.success(
+      next
+        ? 'Full-screen incoming call UI enabled'
+        : 'Notification-only incoming call alerts enabled'
+    )
   }
 
   const handleToggleDoodle = (enabled) => {
@@ -1747,8 +1797,8 @@ export default function ChatConversation() {
         const keys = await caches.keys()
         await Promise.all(keys.map((k) => caches.delete(k)))
       }
-      toast.success('Local cache cleared! Reloading...')
-      setTimeout(() => window.location.reload(), 600)
+      toast.success('Local cache cleared! Redirecting to login...')
+      navigate('/login', { replace: true })
     } catch (err) {
       toast.error('Failed to clear local cache')
     }
@@ -3103,6 +3153,11 @@ export default function ChatConversation() {
         if (status?.contacts === 'granted') {
           syncDeviceContacts({ requestPermission: false }).catch(() => {})
         }
+        if (status?.notifications === 'granted') {
+          initChatNativePush({ userId: chatUser?.id })
+            .then(() => syncChatPushToken({ userId: chatUser?.id }))
+            .catch(() => {})
+        }
       }).catch(() => {})
     }
     document.addEventListener('visibilitychange', onVisibility)
@@ -3356,11 +3411,28 @@ export default function ChatConversation() {
       }
     }
     const onNativePush = (event) => openTarget(event.detail?.url)
+    const onIncomingCallPush = (event) => {
+      const data = event?.detail || {}
+      useChatStore.getState().wakeIncomingCallWatcher?.()
+      if (data.call_id) {
+        handleCallDeepLink(String(data.call_id), 'ring').catch(() => {})
+      }
+    }
+    const onCallEndedPush = () => {
+      useChatStore.getState().wakeIncomingCallWatcher?.()
+    }
 
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.addEventListener('message', onServiceWorkerMessage)
     }
     window.addEventListener('jdlx:chat-push-nav', onNativePush)
+    window.addEventListener('jdlx:incoming-call-push', onIncomingCallPush)
+    window.addEventListener('jdlx:call-ended-push', onCallEndedPush)
+
+    const pendingPushUrl = consumePendingChatPushNav()
+    if (pendingPushUrl) {
+      openTarget(pendingPushUrl)
+    }
 
     try {
       const params = new URLSearchParams(window.location.search)
@@ -3378,6 +3450,8 @@ export default function ChatConversation() {
         navigator.serviceWorker.removeEventListener('message', onServiceWorkerMessage)
       }
       window.removeEventListener('jdlx:chat-push-nav', onNativePush)
+      window.removeEventListener('jdlx:incoming-call-push', onIncomingCallPush)
+      window.removeEventListener('jdlx:call-ended-push', onCallEndedPush)
     }
   }, [fetchConversations, selectConversation, scrollToBottom, handleCallDeepLink, fetchContactSuggestions])
 
@@ -3637,7 +3711,8 @@ export default function ChatConversation() {
         }
         if (parsed.hostname !== 'call') return
         const callId = parsed.pathname.replace(/^\/+/, '')
-        const action = parsed.searchParams.get('action') === 'decline' ? 'decline' : 'answer'
+        const rawAction = parsed.searchParams.get('action')
+        const action = rawAction === 'decline' ? 'decline' : rawAction === 'ring' ? 'ring' : 'answer'
         handleCallDeepLink(callId, action).catch(() => {})
       } catch {
         /* malformed deep link */
@@ -5273,6 +5348,10 @@ export default function ChatConversation() {
         toast.success('Permission granted!')
         if (alias === 'contacts') {
           syncDeviceContacts({ requestPermission: false }).catch(() => {})
+        } else if (alias === 'notifications') {
+          initChatNativePush({ userId: chatUser?.id })
+            .then(() => syncChatPushToken({ force: true, userId: chatUser?.id }))
+            .catch(() => {})
         }
       } else if (Date.now() - startedAt < 200) {
         // Android suppressed the popup (permanently denied): take user straight to App Settings.
@@ -11120,6 +11199,54 @@ export default function ChatConversation() {
                       </div>
                     )}
 
+                    <div className={`p-3.5 rounded-2xl border space-y-2.5 ${
+                      isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
+                    }`}>
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className={`text-xs font-black flex items-center gap-1.5 ${isLight ? 'text-slate-900' : 'text-white'}`}>
+                            <Maximize2 className="w-3.5 h-3.5 text-emerald-500" />
+                            <span>Full-Screen Incoming Call UI</span>
+                          </div>
+                          <div className={`text-[10px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                            {getFullScreenCallUiPlatformHint({
+                              enabled: fullScreenCallUi,
+                              isNative: isCapacitorNative(),
+                              isIOS
+                            })}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={fullScreenCallUi}
+                          aria-label="Full-screen incoming call UI"
+                          onClick={() => handleToggleFullScreenCallUi(!fullScreenCallUi)}
+                          className={`relative h-6 w-12 shrink-0 cursor-pointer rounded-full transition-colors ${
+                            fullScreenCallUi ? 'bg-amber-400' : 'bg-zinc-700'
+                          }`}
+                        >
+                          <span className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-black transition-transform ${
+                            fullScreenCallUi ? 'translate-x-6' : 'translate-x-0'
+                          }`} />
+                        </button>
+                      </div>
+                      {isCapacitorNative() && fullScreenCallUi && appPermissions && appPermissions.fullScreenIntent === false && (
+                        <button
+                          type="button"
+                          onClick={() => openNativeFullScreenIntentSettings()}
+                          className={`w-full px-2.5 py-2 rounded-xl border text-[11px] font-bold flex items-center justify-between gap-2 transition-all cursor-pointer ${
+                            isLight
+                              ? 'bg-white border-amber-300 text-amber-800 hover:bg-amber-50'
+                              : 'bg-[#27272a] border-yellow-500/30 text-[#facc15] hover:bg-yellow-500/10'
+                          }`}
+                        >
+                          <span className="text-left">Allow Lock-Screen Full-Screen Calls (Android Settings)</span>
+                          <span className="text-[9px] font-black uppercase shrink-0">Allow</span>
+                        </button>
+                      )}
+                    </div>
+
                     <div className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
                       isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
                     }`}>
@@ -11136,12 +11263,21 @@ export default function ChatConversation() {
                         type="button"
                         onClick={async () => {
                           const res = await enablePushNotifications()
-                          if (res.success) toast.success('Push notifications enabled!')
-                          else toast.error(res.error || 'Notifications permission denied')
+                          if (isCapacitorNative()) {
+                            getAppPermissionsStatus().then(setAppPermissions).catch(() => {})
+                          }
+                          if (res.success) {
+                            toast.success('Push notifications enabled!')
+                          } else if (res.denied && isCapacitorNative()) {
+                            toast('Opening Android App Settings to allow notifications…', { icon: '⚙️' })
+                            await openNativeAppSettings()
+                          } else {
+                            toast.error(res.error || 'Notifications permission denied')
+                          }
                         }}
                         className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-black text-xs font-black cursor-pointer active:scale-95 transition-all shadow-sm shrink-0"
                       >
-                        Enable
+                        {isCapacitorNative() && appPermissions?.notifications === 'granted' ? 'Enabled' : 'Enable'}
                       </button>
                     </div>
 
@@ -11197,6 +11333,20 @@ export default function ChatConversation() {
                             )
                           })}
                         </div>
+                        {appPermissions && appPermissions.fullScreenIntent === false && (
+                          <button
+                            type="button"
+                            onClick={() => openNativeFullScreenIntentSettings()}
+                            className={`w-full px-2.5 py-2 rounded-xl border text-[11px] font-bold flex items-center justify-between gap-2 transition-all cursor-pointer ${
+                              isLight
+                                ? 'bg-white border-amber-300 text-amber-800 hover:bg-amber-50'
+                                : 'bg-[#27272a] border-yellow-500/30 text-[#facc15] hover:bg-yellow-500/10'
+                            }`}
+                          >
+                            <span className="text-left">Full-Screen Call Alerts (Lock Screen)</span>
+                            <span className="text-[9px] font-black uppercase shrink-0">Allow</span>
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>

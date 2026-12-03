@@ -281,7 +281,7 @@ export default function ChatLogin() {
     // Indian mobile numbers never start with 0, but people habitually dial
     // "0" before the number: "09102852964" used to be sliced to the FIRST 10
     // digits, storing a wrong number. Strip the prefix instead of truncating.
-    if (digits.startsWith('0')) digits = digits.replace(/^0+/, '')
+    if (digits.startsWith('0')) digits = digits.replace(/^0/, '')
     if (digits.length > 10 && digits.startsWith('91')) digits = digits.slice(2)
     setRegPhone(digits.slice(0, 10))
   }

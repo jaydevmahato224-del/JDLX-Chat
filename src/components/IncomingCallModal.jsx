@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Phone, PhoneOff, Mic, MicOff, X, Loader2 } from 'lucide-react'
+import { Phone, PhoneOff, Mic, MicOff, X, Loader2, Video, Lock } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
 import { useChatStore, CALL_RING_TIMEOUT_MS } from '../store/useChatStore'
 import AvatarImage from './AvatarImage'
@@ -8,6 +8,7 @@ import { startIncomingRingtone, stopIncomingRingtone, unlockSounds } from '../ut
 import { subscribeNativeAudioRoutes } from '../utils/callAudio'
 import { backdropMotionClass, modalMotionClass, useAnimatedPresence } from '../hooks/useAnimatedPresence'
 import SpeakerSwitch from './SpeakerSwitch'
+import { isFullScreenCallUiEnabled, subscribeFullScreenCallUi } from '../utils/callUiPreference'
 
 export default function IncomingCallModal() {
   const {
@@ -33,6 +34,9 @@ export default function IncomingCallModal() {
   const answeringRef = useRef(false)
   const [answering, setAnswering] = useState(false)
   const [avatarFailed, setAvatarFailed] = useState(false)
+  const [fullScreenUi, setFullScreenUi] = useState(() => isFullScreenCallUiEnabled())
+
+  useEffect(() => subscribeFullScreenCallUi(setFullScreenUi), [])
 
   const handleAnswer = async () => {
     if (answeringRef.current) return
@@ -134,6 +138,133 @@ export default function IncomingCallModal() {
   const displayName = presence.data?.peerName || 'Incoming Call'
   const rawAvatar = currentPeerAvatar || presence.data?.peerAvatar || ''
   const displayCallType = activeCall?.callType || presence.data?.callType || 'voice'
+  const isVideo = displayCallType === 'video'
+  const callerInitial = displayName.trim() ? displayName.trim().charAt(0).toUpperCase() : ''
+
+  const avatarFallback = callerInitial ? (
+    <span className="text-4xl font-black text-[#facc15]">{callerInitial}</span>
+  ) : (
+    <Phone className="h-10 w-10 text-[#facc15]" />
+  )
+
+  const renderAvatar = (sizeClass) => (
+    <div className={`relative z-10 flex ${sizeClass} shrink-0 items-center justify-center overflow-hidden rounded-full border-2 border-[#facc15]/45 bg-[#121419] shadow-[0_0_36px_rgba(250,204,21,0.18)]`}>
+      {!avatarFailed ? (
+        <AvatarImage
+          src={rawAvatar}
+          loading="eager"
+          onError={() => setAvatarFailed(true)}
+          className="h-full w-full object-cover"
+          fallback={avatarFallback}
+        />
+      ) : avatarFallback}
+    </div>
+  )
+
+  if (fullScreenUi) {
+    const AcceptIcon = isVideo ? Video : Phone
+    return (
+      <div
+        className={`fixed inset-0 z-[110] flex flex-col justify-between overflow-y-auto overscroll-contain bg-[#090a0c] bg-[radial-gradient(ellipse_at_top,_rgba(250,204,21,0.12),_transparent_55%),radial-gradient(ellipse_at_bottom,_rgba(16,185,129,0.12),_transparent_55%)] px-6 pt-[max(1.5rem,env(safe-area-inset-top,0px))] pb-[max(2.25rem,env(safe-area-inset-bottom,0px))] ${backdropMotionClass(presence.isClosing)}`}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Incoming call"
+      >
+        {/* Top bar: E2EE pill & call type */}
+        <div className="flex flex-col items-center gap-2 pt-2 text-center shrink-0">
+          <div className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/25 bg-amber-400/10 px-3.5 py-1 text-[10.5px] font-bold uppercase tracking-widest text-[#facc15]">
+            <Lock className="h-3 w-3" />
+            <span>JDLX Chat • End-to-End Encrypted</span>
+          </div>
+          <p className="inline-flex items-center gap-1.5 text-sm font-medium text-zinc-400">
+            {isVideo ? <Video className="h-4 w-4 text-emerald-400" /> : <Phone className="h-4 w-4 text-emerald-400" />}
+            <span>{isVideo ? 'Incoming Video Call' : 'Incoming Voice Call'}</span>
+          </p>
+        </div>
+
+        {/* Center hero: pulsing halo + circular caller avatar + name */}
+        <div className={`my-auto flex flex-col items-center justify-center py-8 text-center ${modalMotionClass(presence.isClosing)}`}>
+          <div className="relative flex items-center justify-center">
+            <span className="absolute h-44 w-44 sm:h-48 sm:w-48 rounded-full border border-emerald-500/25 bg-emerald-500/5 animate-ping" style={{ animationDuration: '2.2s' }} />
+            <span className="absolute h-36 w-36 sm:h-40 sm:w-40 rounded-full border border-amber-400/25 bg-amber-400/5 animate-pulse" />
+            {renderAvatar('h-32 w-32 sm:h-36 sm:w-36')}
+          </div>
+
+          <h2 className="mt-7 max-w-full truncate px-2 text-2xl sm:text-3xl font-bold tracking-tight text-white">
+            {displayName}
+          </h2>
+          <p className="mt-1.5 text-sm font-medium text-emerald-300">
+            {answering ? 'Joining call…' : 'Ringing…'}
+          </p>
+          {callIsMuted && (
+            <span className="mt-3 inline-flex items-center gap-1 rounded-full border border-rose-500/35 bg-rose-500/15 px-3 py-0.5 text-[11px] font-semibold text-rose-300">
+              <MicOff className="h-3 w-3" /> Mic muted
+            </span>
+          )}
+        </div>
+
+        {/* Bottom WhatsApp-style action dock */}
+        <div className="mx-auto flex w-full max-w-sm flex-col items-center gap-6 shrink-0">
+          <div className="flex w-full flex-wrap items-center justify-center gap-3">
+            <SpeakerSwitch
+              mode={callSpeakerMode}
+              onChange={setSpeakerMode}
+              headsetInfo={callHeadsetInfo}
+              variant="card"
+            />
+            <button
+              type="button"
+              onClick={toggleMute}
+              className={`inline-flex h-10 items-center gap-1.5 rounded-full border px-3.5 text-xs font-semibold transition-all cursor-pointer active:scale-95 ${
+                callIsMuted
+                  ? 'border-rose-500/40 bg-rose-500/20 text-rose-300'
+                  : 'border-white/10 bg-white/5 text-zinc-200 hover:bg-white/10'
+              }`}
+              aria-label={callIsMuted ? 'Unmute microphone' : 'Mute microphone'}
+            >
+              {callIsMuted ? <MicOff className="h-4 w-4 text-rose-400" /> : <Mic className="h-4 w-4 text-[#facc15]" />}
+              <span>{callIsMuted ? 'Muted' : 'Mute'}</span>
+            </button>
+          </div>
+
+          <div className="flex w-full items-center justify-around px-4">
+            <div className="flex flex-col items-center gap-2">
+              <button
+                type="button"
+                onClick={endCall}
+                disabled={answering}
+                className="flex h-16 w-16 sm:h-[70px] sm:w-[70px] items-center justify-center rounded-full border border-rose-400/50 bg-rose-600 text-white shadow-[0_0_28px_rgba(239,68,68,0.4)] transition-all hover:bg-rose-500 active:scale-95 cursor-pointer disabled:cursor-not-allowed disabled:opacity-60"
+                aria-label="Decline call"
+              >
+                <PhoneOff className="h-7 w-7" />
+              </button>
+              <span className="text-xs font-semibold text-rose-400">Decline</span>
+            </div>
+
+            <div className="flex flex-col items-center gap-2">
+              <div className="relative flex items-center justify-center">
+                {!answering && (
+                  <span className="absolute inset-0 rounded-full bg-emerald-500/35 animate-ping" style={{ animationDuration: '1.8s' }} />
+                )}
+                <button
+                  type="button"
+                  onClick={handleAnswer}
+                  disabled={answering}
+                  className="relative z-10 flex h-16 w-16 sm:h-[70px] sm:w-[70px] items-center justify-center rounded-full border border-emerald-400/60 bg-emerald-500 text-white shadow-[0_0_30px_rgba(16,185,129,0.45)] transition-all hover:bg-emerald-400 hover:scale-105 active:scale-95 cursor-pointer disabled:cursor-not-allowed disabled:opacity-70"
+                  aria-label={answering ? 'Connecting call' : 'Accept call'}
+                >
+                  {answering ? <Loader2 className="h-7 w-7 animate-spin" /> : <AcceptIcon className="h-7 w-7" />}
+                </button>
+              </div>
+              <span className="text-xs font-semibold text-emerald-400">
+                {answering ? 'Joining…' : 'Accept'}
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+    )
+  }
 
   return (
     <div
@@ -172,24 +303,12 @@ export default function IncomingCallModal() {
           <div className="flex min-h-full flex-col items-center justify-center py-6 sm:py-8 px-4 sm:px-6">
           <div className="relative">
             <div className="absolute inset-0 rounded-full border border-white/5 bg-gradient-to-b from-white/5 to-transparent animate-pulse" />
-            <div className="relative z-10 flex h-28 w-28 sm:h-32 sm:w-32 shrink-0 items-center justify-center overflow-hidden rounded-full border-2 border-[#facc15]/40 bg-[#090a0c]/80 shadow-[0_0_30px_rgba(250,204,21,0.15)]">
-              {!avatarFailed ? (
-                <AvatarImage
-                  src={rawAvatar}
-                  loading="eager"
-                  onError={() => setAvatarFailed(true)}
-                  className="h-full w-full object-cover"
-                  fallback={<Phone className="h-9 w-9 sm:h-10 sm:w-10 text-[#facc15]" />}
-                />
-              ) : (
-                <Phone className="h-9 w-9 sm:h-10 sm:w-10 text-[#facc15]" />
-              )}
-            </div>
+            {renderAvatar('h-28 w-28 sm:h-32 sm:w-32')}
           </div>
 
           <div className="mt-5 sm:mt-6 text-center">
             <p className="text-zinc-400 text-xs sm:text-sm font-medium">Ringing…</p>
-            <p className="text-white text-lg sm:text-xl font-bold mt-1">{displayCallType === 'video' ? 'Video Call' : 'Voice Call'}</p>
+            <p className="text-white text-lg sm:text-xl font-bold mt-1">{isVideo ? 'Video Call' : 'Voice Call'}</p>
             {callIsMuted && (
               <span className="mt-2 inline-flex items-center gap-1 rounded-full border border-rose-500/30 bg-rose-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-rose-300">
                 <MicOff className="h-3 w-3" /> Mic muted

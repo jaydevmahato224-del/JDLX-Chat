@@ -18,13 +18,6 @@ from dotenv import load_dotenv
 # resolution causes a 10-30 second timeout on every outbound connection (Turso, Google OAuth, SMTP).
 logger = logging.getLogger(__name__)
 
-_orig_getaddrinfo = socket.getaddrinfo
-def _ipv4_preferred_getaddrinfo(host, port, family=0, *args, **kwargs):
-    if family == 0:
-        family = socket.AF_INET
-    return _orig_getaddrinfo(host, port, family, *args, **kwargs)
-socket.getaddrinfo = _ipv4_preferred_getaddrinfo
-
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(BASE_DIR, ".env"), override=False)
 

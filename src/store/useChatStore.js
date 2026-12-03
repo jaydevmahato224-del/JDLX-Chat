@@ -4502,6 +4502,9 @@ export const useChatStore = create((set, get) => ({
             // payload can never inject a fake call.
             wakeCallWatcher()
           })
+          .on('broadcast', { event: 'call_ended' }, () => {
+            wakeCallWatcher()
+          })
           .on('broadcast', { event: 'call_answered' }, (ev) => {
             const payload = ev?.payload || {}
             const call = get().activeCall
@@ -6178,6 +6181,10 @@ export const useChatStore = create((set, get) => ({
       try { callWatchAbortController.abort() } catch {}
       set({ callWatchAbortController: null })
     }
+  },
+
+  wakeIncomingCallWatcher: () => {
+    wakeCallWatcher()
   },
 
   // Clears ONLY the conversation the user is actually looking at. There is no

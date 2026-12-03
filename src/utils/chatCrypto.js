@@ -21,6 +21,7 @@
  */
 
 const KEY_CACHE = new Map()
+const MAX_KEY_CACHE_SIZE = 128
 let V2_KEY_CACHE = new WeakMap()
 const IDENTITY_DB = 'jdlx-chat-e2ee'
 const IDENTITY_STORE = 'identity'
@@ -118,6 +119,10 @@ export async function getRoomKey(roomSecret, roomId) {
       ['encrypt', 'decrypt']
     )
     KEY_CACHE.set(cacheKey, cryptoKey)
+    if (KEY_CACHE.size > MAX_KEY_CACHE_SIZE) {
+      const firstKey = KEY_CACHE.keys().next().value
+      KEY_CACHE.delete(firstKey)
+    }
     return cryptoKey
   } catch (err) {
     console.warn('E2EE key derivation error:', err)

@@ -26,12 +26,26 @@ public class CallBridgePlugin extends Plugin {
     public void configure(PluginCall call) {
         String token = call.getString("token", "");
         String apiBaseUrl = call.getString("apiBaseUrl", "");
+        Boolean fullScreenCallUi = call.getBoolean("fullScreenCallUi");
         SharedPreferences.Editor editor = CallNotificationHelper.prefs(getContext()).edit();
         editor.putString(CallNotificationHelper.PREF_TOKEN, token == null ? "" : token);
         if (apiBaseUrl != null && !apiBaseUrl.isEmpty()) {
             editor.putString(CallNotificationHelper.PREF_API_BASE, apiBaseUrl);
         }
+        if (fullScreenCallUi != null) {
+            editor.putBoolean(CallNotificationHelper.PREF_FULLSCREEN_CALL_UI, fullScreenCallUi);
+        }
         editor.apply();
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void setFullScreenCallUi(PluginCall call) {
+        boolean enabled = Boolean.TRUE.equals(call.getBoolean("enabled", true));
+        CallNotificationHelper.prefs(getContext())
+            .edit()
+            .putBoolean(CallNotificationHelper.PREF_FULLSCREEN_CALL_UI, enabled)
+            .apply();
         call.resolve();
     }
 

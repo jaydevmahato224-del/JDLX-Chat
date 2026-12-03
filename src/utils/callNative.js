@@ -5,13 +5,28 @@ const CallBridge = registerPlugin('CallBridge')
 
 const isNative = () => typeof window !== 'undefined' && Capacitor?.isNativePlatform?.() === true
 
-/** Keep the native decline/answer path usable while the WebView is dead. */
-export async function configureNativeCalls({ token, apiBaseUrl }) {
+/** Keep the native decline/answer path and call UI preference usable while the WebView is dead. */
+export async function configureNativeCalls({ token, apiBaseUrl, fullScreenCallUi }) {
   if (!isNative() || !token) return
   try {
-    await CallBridge.configure({ token, apiBaseUrl: apiBaseUrl || '' })
+    const payload = { token, apiBaseUrl: apiBaseUrl || '' }
+    if (typeof fullScreenCallUi === 'boolean') {
+      payload.fullScreenCallUi = fullScreenCallUi
+    }
+    await CallBridge.configure(payload)
   } catch (e) {
     console.warn('native call bridge configure failed:', e)
+  }
+}
+
+export async function syncNativeFullScreenCallUi(enabled) {
+  if (!isNative()) return false
+  try {
+    await CallBridge.setFullScreenCallUi({ enabled: Boolean(enabled) })
+    return true
+  } catch (e) {
+    console.warn('native full-screen call UI sync failed:', e)
+    return false
   }
 }
 

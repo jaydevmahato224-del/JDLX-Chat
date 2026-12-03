@@ -18,6 +18,16 @@ let started = false
 let listeners = []
 // Invalidates an in-flight init when the user logs out before registration ends.
 let initGeneration = 0
+let activeUserId = ''
+let syncedUserToken = ''
+let reportInFlight = null
+let pendingPushNavUrl = ''
+
+export function consumePendingChatPushNav() {
+  const url = pendingPushNavUrl
+  pendingPushNavUrl = ''
+  return url
+}
 
 async function clearNativePushListeners() {
   const current = listeners
@@ -47,29 +57,59 @@ function readCachedToken() {
   }
 }
 
-async function reportToken(token) {
+async function reportToken(token, { force = false } = {}) {
   if (!token) return false
-  try {
-    const res = await apiFetch('/chat/push/device', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        token,
-        device_type: Capacitor.getPlatform(),
-        device_model: (navigator.userAgent || '').slice(0, 120)
-      }),
-      timeoutMs: 15000
-    })
-    return res.ok
-  } catch {
-    return false
+  const syncKey = `${activeUserId}:${token}`
+  if (!force && syncedUserToken === syncKey) return true
+  if (reportInFlight && reportInFlight.key === syncKey) {
+    return reportInFlight.promise
   }
+
+  const run = (async () => {
+    try {
+      const res = await apiFetch('/chat/push/device', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          token,
+          device_type: Capacitor.getPlatform(),
+          device_model: (navigator.userAgent || '').slice(0, 120)
+        }),
+        timeoutMs: 15000
+      })
+      if (res.ok) {
+        syncedUserToken = syncKey
+        return true
+      }
+      return false
+    } catch {
+      return false
+    } finally {
+      if (reportInFlight?.promise === run) {
+        reportInFlight = null
+      }
+    }
+  })()
+
+  reportInFlight = { key: syncKey, promise: run }
+  return run
 }
 
 /** Re-report a cached token after login/account switch. No-op on the web. */
-export async function syncChatPushToken() {
+export async function syncChatPushToken({ force = false, userId = null } = {}) {
   if (!isCapacitorNative()) return false
-  return reportToken(readCachedToken())
+  if (userId != null) {
+    const nextId = String(userId)
+    if (nextId !== activeUserId) {
+      activeUserId = nextId
+      syncedUserToken = ''
+    }
+  }
+  const cached = readCachedToken()
+  if (cached) {
+    return reportToken(cached, { force })
+  }
+  return false
 }
 
 /** Remove this device from the signed-out chat account's push targets. */
@@ -79,6 +119,9 @@ export async function disableChatNativePush() {
   // listeners so re-registration cannot create duplicate handlers.
   initGeneration += 1
   started = false
+  activeUserId = ''
+  syncedUserToken = ''
+  pendingPushNavUrl = ''
   await clearNativePushListeners()
   const token = readCachedToken()
   if (!token) return true
@@ -125,10 +168,17 @@ export async function enableChatNativePush() {
     if (permission !== 'granted') {
       return {
         success: false,
+        denied: permission === 'denied',
         error: 'Notification permission denied. Allow notifications for JDLX Chat in Android settings.'
       }
     }
     await initChatNativePush()
+    const cached = readCachedToken()
+    if (cached) {
+      await syncChatPushToken({ force: true })
+    } else {
+      await PushNotifications.register()
+    }
     return { success: true }
   } catch (err) {
     console.warn('[chat push] could not enable native notifications:', err)
@@ -137,8 +187,33 @@ export async function enableChatNativePush() {
 }
 
 /** Ask for notification permission and register this device with FCM once. */
-export async function initChatNativePush() {
-  if (started || !isCapacitorNative()) return
+export async function initChatNativePush({ userId = null } = {}) {
+  if (!isCapacitorNative()) return
+  if (userId != null) {
+    const nextId = String(userId)
+    if (nextId !== activeUserId) {
+      activeUserId = nextId
+      syncedUserToken = ''
+    }
+  }
+  if (started) {
+    // Already wired up for listeners: if permission was just granted or token
+    // has not been synced for this account yet, ensure FCM registration runs.
+    try {
+      const permission = (await PushNotifications.checkPermissions()).receive
+      if (permission === 'granted') {
+        const cached = readCachedToken()
+        if (cached) {
+          await reportToken(cached)
+        } else {
+          await PushNotifications.register()
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    return
+  }
   const generation = ++initGeneration
   started = true
 
@@ -159,7 +234,7 @@ export async function initChatNativePush() {
     listeners = [
       await PushNotifications.addListener('registration', ({ value }) => {
         cacheToken(value)
-        reportToken(value)
+        reportToken(value, { force: true })
       }),
       await PushNotifications.addListener('registrationError', (err) => {
         console.warn('[chat push] FCM registration failed:', err)
@@ -167,9 +242,13 @@ export async function initChatNativePush() {
       await PushNotifications.addListener('pushNotificationReceived', (notification) => {
         const data = notification?.data || {}
         if (data.type === 'incoming_call') {
-          // The in-app call watcher already opens the ringing modal; a toast on
-          // top of it would be noise.
+          // The in-app call watcher already opens the ringing modal; wake it
+          // immediately when the push lands in foreground.
           window.dispatchEvent(new CustomEvent('jdlx:incoming-call-push', { detail: data }))
+          return
+        }
+        if (data.type === 'call_ended') {
+          window.dispatchEvent(new CustomEvent('jdlx:call-ended-push', { detail: data }))
           return
         }
         const title = notification?.title || 'JDLX Chat'
@@ -179,6 +258,7 @@ export async function initChatNativePush() {
       await PushNotifications.addListener('pushNotificationActionPerformed', (action) => {
         const url = action?.notification?.data?.url
         if (typeof url === 'string' && url) {
+          pendingPushNavUrl = url
           window.dispatchEvent(new CustomEvent('jdlx:chat-push-nav', { detail: { url } }))
         }
       })
@@ -195,7 +275,7 @@ export async function initChatNativePush() {
           id: 'chat',
           name: 'Chat messages',
           description: 'New messages and friend requests',
-          importance: 5, // IMPORTANCE_HIGH
+          importance: 4, // IMPORTANCE_HIGH
           visibility: 1, // VISIBILITY_PUBLIC
           vibration: true
         })
@@ -203,7 +283,7 @@ export async function initChatNativePush() {
           id: 'incoming_call',
           name: 'Incoming calls',
           description: 'Voice and video call alerts',
-          importance: 5, // IMPORTANCE_HIGH: heads-up + sound
+          importance: 4, // IMPORTANCE_HIGH: heads-up + sound
           visibility: 1, // VISIBILITY_PUBLIC (show caller on lock screen)
           vibration: true,
           lights: true,

@@ -5,7 +5,8 @@ import { useShallow } from 'zustand/react/shallow'
 import { useChatStore } from './store/useChatStore'
 import { hasChatSessionHint } from './utils/apiFetch'
 import { initChatNativePush, syncChatPushToken } from './utils/nativePush'
-import { configureNativeCalls, clearNativeCalls } from './utils/callNative'
+import { configureNativeCalls, clearNativeCalls, syncNativeFullScreenCallUi } from './utils/callNative'
+import { isFullScreenCallUiEnabled } from './utils/callUiPreference'
 import { ensureStartupPermissions } from './utils/appPermissions'
 import { API_BASE_URL, isCapacitorNative } from './config'
 
@@ -97,18 +98,32 @@ function App() {
   useEffect(() => {
     if (!chatToken || !chatUser?.id) return undefined
     let cancelled = false
-    initChatNativePush().then(() => {
-      if (!cancelled) syncChatPushToken()
+    const uid = chatUser.id
+    initChatNativePush({ userId: uid }).then(() => {
+      if (!cancelled) syncChatPushToken({ userId: uid })
     })
-    return () => { cancelled = true }
+    const onOnline = () => {
+      if (!cancelled) {
+        initChatNativePush({ userId: uid }).then(() => {
+          if (!cancelled) syncChatPushToken({ userId: uid })
+        })
+      }
+    }
+    window.addEventListener('online', onOnline)
+    return () => {
+      cancelled = true
+      window.removeEventListener('online', onOnline)
+    }
   }, [chatToken, chatUser?.id])
 
   // The native incoming-call screen can answer/decline while the WebView is
-  // dead, so keep the current token and API base available on the native side.
+  // dead, so keep the current token, API base, and UI preference synced natively.
   useEffect(() => {
     if (!isCapacitorNative()) return
+    const fullScreenCallUi = isFullScreenCallUiEnabled()
+    syncNativeFullScreenCallUi(fullScreenCallUi)
     if (chatToken) {
-      configureNativeCalls({ token: chatToken, apiBaseUrl: API_BASE_URL })
+      configureNativeCalls({ token: chatToken, apiBaseUrl: API_BASE_URL, fullScreenCallUi })
     } else {
       clearNativeCalls()
     }

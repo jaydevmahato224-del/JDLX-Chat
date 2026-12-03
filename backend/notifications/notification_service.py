@@ -407,6 +407,69 @@ class FcmTokenInvalid(Exception):
     """The provider rejected the device token; it should be deleted."""
 
 
+_fcm_unconfigured_warned = False
+
+
+def _normalize_fcm_notification_priority(value):
+    """Map shorthand priority labels to FCM HTTP v1 NotificationPriority enums."""
+    raw = str(value or '').strip().upper()
+    mapping = {
+        'MIN': 'PRIORITY_MIN',
+        'LOW': 'PRIORITY_LOW',
+        'DEFAULT': 'PRIORITY_DEFAULT',
+        'HIGH': 'PRIORITY_HIGH',
+        'MAX': 'PRIORITY_MAX',
+    }
+    if raw in mapping:
+        return mapping[raw]
+    if raw in mapping.values() or raw == 'PRIORITY_UNSPECIFIED':
+        return raw
+    return 'PRIORITY_HIGH'
+
+
+def _normalize_fcm_visibility(value):
+    """Map visibility strings to FCM HTTP v1 AndroidNotification.Visibility enums."""
+    raw = str(value or '').strip().upper()
+    if raw in ('PUBLIC', 'PRIVATE', 'SECRET'):
+        return raw
+    return 'PUBLIC'
+
+
+def _is_fcm_token_error(status_code, error_payload):
+    """True only when FCM says the device registration token itself is gone/bad.
+
+    Never treat request-schema or payload-validation 400 errors as a bad token,
+    otherwise a server payload mistake would wipe valid device tokens from DB.
+    """
+    if status_code == 404:
+        return True
+    if not isinstance(error_payload, dict):
+        return False
+
+    status = str(error_payload.get('status') or '').strip().upper()
+    message = str(error_payload.get('message') or '').strip().lower()
+    if status == 'NOT_FOUND':
+        return True
+
+    fcm_error_codes = []
+    for item in error_payload.get('details') or ():
+        if isinstance(item, dict) and item.get('errorCode'):
+            fcm_error_codes.append(str(item.get('errorCode')).strip().upper())
+
+    if 'UNREGISTERED' in fcm_error_codes:
+        return True
+
+    if 'registration token' in message or 'not a valid fcm registration token' in message:
+        return True
+
+    if 'INVALID_ARGUMENT' in fcm_error_codes and (
+        'token' in message or 'unknown name' not in message
+    ):
+        return True
+
+    return False
+
+
 def _send_fcm_message(
     service_account,
     project_id,
@@ -417,7 +480,8 @@ def _send_fcm_message(
     channel_id='chat',
     data=None,
     ttl=None,
-    notification_priority='default',
+    notification_priority='high',
+    notification_visibility='PUBLIC',
     tag=None,
     include_notification=True,
 ):
@@ -448,9 +512,8 @@ def _send_fcm_message(
         android_notification = {
             'channel_id': channel_id,
             'sound': 'default',
-            'click_action': 'FCM_PLUGIN_ACTIVITY',
-            'priority': notification_priority,
-            'visibility': 'public',
+            'notification_priority': _normalize_fcm_notification_priority(notification_priority),
+            'visibility': _normalize_fcm_visibility(notification_visibility),
         }
         if tag:
             android_notification['tag'] = str(tag)
@@ -472,13 +535,14 @@ def _send_fcm_message(
         return True
 
     detail = ''
+    error_obj = None
     try:
-        error = response.json().get('error', {})
-        detail = error.get('status') or error.get('message') or ''
+        error_obj = response.json().get('error', {})
+        detail = error_obj.get('message') or error_obj.get('status') or ''
     except ValueError:
         detail = response.text[:200]
 
-    if response.status_code == 404 or detail in ('UNREGISTERED', 'INVALID_ARGUMENT', 'NOT_FOUND'):
+    if _is_fcm_token_error(response.status_code, error_obj):
         raise FcmTokenInvalid(detail or str(response.status_code))
     raise RuntimeError(f'FCM send failed ({response.status_code}): {detail}')
 
@@ -521,7 +585,8 @@ def send_chat_device_push(
     data=None,
     channel_id='chat',
     ttl=None,
-    notification_priority='default',
+    notification_priority='high',
+    notification_visibility='PUBLIC',
     tag=None,
     include_notification=True,
 ):
@@ -529,8 +594,14 @@ def send_chat_device_push(
 
     Returns the number of tokens the FCM API accepted.
     """
+    global _fcm_unconfigured_warned
     service_account = _load_fcm_service_account()
     if not service_account:
+        if not _fcm_unconfigured_warned:
+            _fcm_unconfigured_warned = True
+            logger.warning(
+                'Chat FCM: service account is not configured; native APK push notifications are disabled'
+            )
         return 0
     project_id = str(service_account.get('project_id') or '').strip()
     if not project_id:
@@ -559,6 +630,7 @@ def send_chat_device_push(
                 data=data,
                 ttl=ttl,
                 notification_priority=notification_priority,
+                notification_visibility=notification_visibility,
                 tag=tag,
                 include_notification=include_notification,
             ):
@@ -625,6 +697,26 @@ def send_chat_call_push(chat_user_id, call_id, room_id, call_type='voice', calle
         channel_id='incoming_call',
         ttl='60s',
         notification_priority='max',
+        tag=f'call_{call_id}',
+        include_notification=False,
+    )
+
+
+def send_chat_call_ended_push(chat_user_id, call_id, room_id):
+    """Dismiss a ringing incoming-call notification on the peer's APK."""
+    return send_chat_device_push(
+        chat_user_id,
+        'Call ended',
+        'Call ended',
+        url=f'/chat?room={room_id}',
+        data={
+            'type': 'call_ended',
+            'call_id': call_id,
+            'room_id': room_id,
+        },
+        channel_id='incoming_call',
+        ttl='30s',
+        notification_priority='high',
         tag=f'call_{call_id}',
         include_notification=False,
     )

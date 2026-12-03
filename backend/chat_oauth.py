@@ -175,11 +175,21 @@ def _chat_handoff(frontend_url, native, challenge, google_sub, email, name, pict
     conn = get_db()
     try:
         cursor = conn.cursor()
-        cursor.execute(
-            "SELECT * FROM chat_users WHERE google_sub = ? OR email = ? ORDER BY id LIMIT 1",
-            (google_sub, email),
-        )
-        user = cursor.fetchone()
+        # Match Google identity first; only fall back to email when no google_sub
+        # match exists. This prevents two different Google accounts sharing one
+        # email from being merged into a single chat identity.
+        if google_sub:
+            cursor.execute(
+                "SELECT * FROM chat_users WHERE google_sub = ? ORDER BY id LIMIT 1",
+                (google_sub,),
+            )
+            user = cursor.fetchone()
+        if not user and email:
+            cursor.execute(
+                "SELECT * FROM chat_users WHERE email = ? ORDER BY id LIMIT 1",
+                (email,),
+            )
+            user = cursor.fetchone()
 
         if not user:
             ticket = _chat_signup_ticket(email, name, picture, google_sub)

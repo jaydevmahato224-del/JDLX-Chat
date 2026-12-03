@@ -26,6 +26,7 @@ import java.util.Map;
  */
 public final class CallNotificationHelper {
 
+    public static final String CHANNEL_CHAT = "chat";
     public static final String CHANNEL_SILENT = "incoming_call_native";
     public static final String CHANNEL_ALERT = "incoming_call_native_alert";
     public static final String TAG = "jdlx_call";
@@ -45,6 +46,8 @@ public final class CallNotificationHelper {
     public static final String PREFS = "jdlx_call_native";
     public static final String PREF_TOKEN = "chat_token";
     public static final String PREF_API_BASE = "api_base";
+    public static final String PREF_ACTIVE_CALL_ID = "active_ringing_call_id";
+    public static final String PREF_FULLSCREEN_CALL_UI = "fullscreen_call_ui";
     public static final String DEFAULT_API_BASE = "https://jdlx-chat-production.up.railway.app/api";
 
     private static final long RING_TIMEOUT_MS = 60_000L;
@@ -53,6 +56,28 @@ public final class CallNotificationHelper {
 
     public static SharedPreferences prefs(Context context) {
         return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    public static boolean isFullScreenCallUiEnabled(Context context) {
+        return prefs(context).getBoolean(PREF_FULLSCREEN_CALL_UI, true);
+    }
+
+    /** Ensure the default chat notification channel exists before JS boots. */
+    public static void ensureDefaultChatChannel(Context context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || context == null) return;
+        NotificationManager manager =
+            (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (manager == null || manager.getNotificationChannel(CHANNEL_CHAT) != null) return;
+
+        NotificationChannel channel = new NotificationChannel(
+            CHANNEL_CHAT,
+            "Chat messages",
+            NotificationManager.IMPORTANCE_HIGH
+        );
+        channel.setDescription("New messages and friend requests");
+        channel.enableVibration(true);
+        channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+        manager.createNotificationChannel(channel);
     }
 
     public static boolean canUseFullScreenIntent(Context context) {
@@ -87,6 +112,9 @@ public final class CallNotificationHelper {
                 .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                 .build();
             Uri ringtone = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+            if (ringtone == null) {
+                ringtone = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+            }
             if (ringtone != null) channel.setSound(ringtone, attributes);
         }
         manager.createNotificationChannel(channel);
@@ -112,7 +140,8 @@ public final class CallNotificationHelper {
         String title = extras.getString(EXTRA_TITLE, video ? "Incoming video call" : "Incoming voice call");
         String body = extras.getString(EXTRA_BODY, callerName + " is calling…");
 
-        boolean fullScreenAllowed = canUseFullScreenIntent(context);
+        boolean fullScreenUiPref = isFullScreenCallUiEnabled(context);
+        boolean fullScreenAllowed = fullScreenUiPref && canUseFullScreenIntent(context);
         String channelId = fullScreenAllowed ? CHANNEL_SILENT : CHANNEL_ALERT;
         ensureChannel(context, channelId, fullScreenAllowed);
 
@@ -123,6 +152,23 @@ public final class CallNotificationHelper {
             context,
             100,
             fullIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+
+        Intent ringAppIntent = new Intent(
+            Intent.ACTION_VIEW,
+            Uri.parse("jdlxchat://call/" + Uri.encode(callId) + "?action=ring")
+        );
+        ringAppIntent.setClass(context, MainActivity.class);
+        ringAppIntent.addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK
+                | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                | Intent.FLAG_ACTIVITY_SINGLE_TOP
+        );
+        PendingIntent ringAppPending = PendingIntent.getActivity(
+            context,
+            103,
+            ringAppIntent,
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
         );
 
@@ -156,6 +202,8 @@ public final class CallNotificationHelper {
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
         );
 
+        prefs(context).edit().putString(PREF_ACTIVE_CALL_ID, callId == null ? "" : callId).apply();
+
         NotificationCompat.Builder builder = new NotificationCompat.Builder(context, channelId)
             .setSmallIcon(android.R.drawable.ic_menu_call)
             .setContentTitle(title)
@@ -167,24 +215,49 @@ public final class CallNotificationHelper {
             .setAutoCancel(false)
             .setShowWhen(false)
             .setTimeoutAfter(RING_TIMEOUT_MS)
-            .setFullScreenIntent(fullPending, true)
+            .setContentIntent(fullScreenUiPref ? fullPending : ringAppPending)
             .addAction(0, "Decline", declinePending)
             .addAction(0, "Answer", answerPending);
+
+        if (fullScreenUiPref) {
+            builder.setFullScreenIntent(fullPending, true);
+        }
+
+        Notification notification = builder.build();
+        if (!fullScreenAllowed) {
+            // When full-screen takeover is disabled or OS restricts FSI (Android 14+),
+            // keep the alert notification ringing/vibrating until acted on.
+            notification.flags |= Notification.FLAG_INSISTENT;
+        }
 
         NotificationManager manager =
             (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
         if (manager == null) return;
         try {
-            manager.notify(TAG, NOTIFICATION_ID, builder.build());
+            manager.notify(TAG, NOTIFICATION_ID, notification);
         } catch (SecurityException ignored) {
             // Notification permission revoked: nothing else we can do natively.
         }
     }
 
     public static void cancel(Context context) {
+        prefs(context).edit().remove(PREF_ACTIVE_CALL_ID).apply();
         NotificationManager manager =
             (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
         if (manager != null) manager.cancel(TAG, NOTIFICATION_ID);
+    }
+
+    public static void dismissForCall(Context context, String callId) {
+        String activeId = prefs(context).getString(PREF_ACTIVE_CALL_ID, "");
+        if (callId != null && !callId.isEmpty() && !activeId.isEmpty() && !activeId.equals(callId)) {
+            return;
+        }
+        cancel(context);
+        Bundle extras = new Bundle();
+        if (callId != null && !callId.isEmpty()) {
+            extras.putString(EXTRA_CALL_ID, callId);
+        }
+        sendDismiss(context, extras);
     }
 
     private static void sendDismiss(Context context, Bundle extras) {

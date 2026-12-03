@@ -318,6 +318,9 @@ export async function apiFetch(endpoint, options = {}) {
       // 3. ONLY log the user out if the server explicitly rejected the refresh session.
       // Transient network drops, timeouts, and server 5xx errors will NEVER log the user out!
       if (refreshResult?.isExplicitAuthFailure) {
+        clearMemoryChatToken()
+        setChatSessionHint(false)
+        scrubLegacyAuthStorage()
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new CustomEvent('jdlx:chat-session-expired'))
         }

@@ -31,6 +31,14 @@ public class CallMessagingService extends MessagingService {
             CallNotificationHelper.showIncomingCall(getApplicationContext(), data);
             return;
         }
+        if (data != null && "call_ended".equals(data.get("type"))) {
+            if (AppVisibility.isForeground()) {
+                super.onMessageReceived(remoteMessage);
+                return;
+            }
+            CallNotificationHelper.dismissForCall(getApplicationContext(), data.get("call_id"));
+            return;
+        }
         if (data != null && "reconnect_nudge".equals(data.get("type"))) {
             if (!AppVisibility.isForeground()) {
                 ReconnectNotificationHelper.showReconnectNotification(getApplicationContext(), data);
@@ -43,6 +51,7 @@ public class CallMessagingService extends MessagingService {
             }
             return;
         }
+        CallNotificationHelper.ensureDefaultChatChannel(getApplicationContext());
         super.onMessageReceived(remoteMessage);
     }
 }

@@ -3182,7 +3182,7 @@ def edit_chat_message(message_id):
             """UPDATE official_chat_messages
                SET message = ?, edited_at = CURRENT_TIMESTAMP, updated_at = ?
                WHERE id = ?""",
-            (new_text, int(time.time()), message_id)
+            (new_text, datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S'), message_id)
         )
 
         # Keep the inbox preview in sync when the edited message is the latest.
@@ -4814,9 +4814,6 @@ def _send_room_message_impl(room_id):
             # below, saving one Turso round-trip on every send.
             if not check_chat_rate_limits(budgets, commit=False):
                 return error_response("You are sending messages too fast. Please slow down.", 429)
-            # Re-bind conn/cursor in case the limiter had to reset a dead stream.
-            conn = get_db()
-            cursor = conn.cursor()
 
         is_encrypted = message_text.startswith(('enc:v1:', 'enc:v2:'))
         if is_encrypted:
@@ -5631,10 +5628,11 @@ def get_chat_messages():
             if m.get('created_at'):
                 m['created_at'] = format_utc_iso(m['created_at'])
 
-        # Mark specialist messages as read
+        # Mark specialist messages as read — only for messages not sent by the
+        # current user, so one user's fetch doesn't mark another user's messages read.
         cursor.execute(
-            "UPDATE official_chat_messages SET is_read = 1 WHERE room_id = ? AND sender_type != 'user' AND is_read = 0",
-            (room_id,)
+            "UPDATE official_chat_messages SET is_read = 1 WHERE room_id = ? AND sender_type != 'user' AND is_read = 0 AND user_id != ?",
+            (room_id, user_id)
         )
         conn.commit()
 
@@ -7837,11 +7835,13 @@ def chat_call_end(room_id):
             # any authenticated user could end the call of any room by id.
             return error_response("Access denied to this chat room", 403)
         cursor.execute(
-            "SELECT id FROM official_chat_calls WHERE room_id = ? AND state IN ('ringing','active') ORDER BY id DESC LIMIT 1",
+            "SELECT id, state FROM official_chat_calls WHERE room_id = ? AND state IN ('ringing','active') ORDER BY id DESC LIMIT 1",
             (room_id,)
         )
         call = cursor.fetchone()
         if call:
+            call_id = call['id']
+            was_ringing = call['state'] == 'ringing'
             # Idempotent hangup: a rolled-back idle transaction at commit time
             # used to surface as a 500 and leave the row ringing/active, which
             # then blocked the room's next call.
@@ -7849,7 +7849,7 @@ def chat_call_end(room_id):
                 try:
                     cursor.execute(
                         "UPDATE official_chat_calls SET state = 'ended', ended_at = ? WHERE id = ?",
-                        (int(time.time()), call['id'])
+                        (int(time.time()), call_id)
                     )
                     conn.commit()
                     break
@@ -7864,6 +7864,28 @@ def chat_call_end(room_id):
                     reset_request_db()
                     conn = get_db()
                     cursor = conn.cursor()
+
+            try:
+                broadcast_supabase_chat_event([(
+                    f"chat_user_{peer_id}",
+                    "call_ended",
+                    {"room_id": room_id, "call_id": call_id},
+                )])
+            except Exception as bcast_err:
+                logger.debug("Call end broadcast failed for %s: %s", peer_id, bcast_err)
+
+            if was_ringing:
+                try:
+                    import threading
+                    from notifications.notification_service import send_chat_call_ended_push
+
+                    threading.Thread(
+                        target=send_chat_call_ended_push,
+                        args=(peer_id, call_id, room_id),
+                        daemon=True,
+                    ).start()
+                except Exception as push_err:
+                    logger.debug("Call end push skipped for %s: %s", peer_id, push_err)
         return success_response(None, "Call ended")
     finally:
         conn.close()

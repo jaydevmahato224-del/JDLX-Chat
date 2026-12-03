@@ -18,6 +18,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(ContactsPlugin.class);
         registerPlugin(FileDownloadPlugin.class);
         super.onCreate(savedInstanceState);
+        CallNotificationHelper.ensureDefaultChatChannel(this);
         configureWebViewDownloads();
         dismissCallNotification(getIntent());
     }

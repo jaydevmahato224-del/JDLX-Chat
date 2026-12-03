@@ -83,3 +83,163 @@ def test_other_push_errors_keep_the_subscription(monkeypatch):
 
     assert ns.send_chat_push(1, "Incoming call", "Someone is calling…") == 0
     assert deleted == []
+
+
+class _FakeFcmResponse:
+    def __init__(self, status_code, payload):
+        self.status_code = status_code
+        self._payload = payload
+        self.text = str(payload)
+
+    def json(self):
+        return self._payload
+
+
+def test_fcm_message_uses_valid_v1_notification_schema(monkeypatch):
+    from notifications import notification_service as ns
+
+    captured = []
+    monkeypatch.setattr(ns, "_get_fcm_access_token", lambda sa: "fake-access-token")
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        captured.append((url, headers, json))
+        return _FakeFcmResponse(200, {"name": "projects/p/messages/1"})
+
+    monkeypatch.setattr(ns.requests, "post", fake_post)
+
+    assert ns._send_fcm_message(
+        {"project_id": "test-proj"},
+        "test-proj",
+        "fcm-token-1",
+        "New message",
+        "Hello",
+        url="/chat?room=7",
+        channel_id="chat",
+        notification_priority="default",
+    ) is True
+
+    assert len(captured) == 1
+    msg = captured[0][2]["message"]
+    android_notif = msg["android"]["notification"]
+    assert android_notif["channel_id"] == "chat"
+    assert android_notif["notification_priority"] == "PRIORITY_DEFAULT"
+    assert android_notif["visibility"] == "PUBLIC"
+    assert "priority" not in android_notif
+    assert "click_action" not in android_notif
+    assert msg["notification"] == {"title": "New message", "body": "Hello"}
+    assert msg["data"]["url"] == "/chat?room=7"
+
+
+def test_fcm_payload_400_does_not_delete_device_token(monkeypatch):
+    from notifications import notification_service as ns
+
+    deleted = []
+    monkeypatch.setattr(ns, "_load_fcm_service_account", lambda: {"project_id": "test-proj"})
+    monkeypatch.setattr(ns, "_get_fcm_access_token", lambda sa: "fake-access-token")
+    monkeypatch.setattr(
+        ns,
+        "_load_chat_push_tokens",
+        lambda uid, limit=10: [{"id": 99, "fcm_token": "valid-device-token", "device_type": "android"}],
+    )
+    monkeypatch.setattr(ns, "_delete_chat_push_token", lambda tid: deleted.append(tid))
+    monkeypatch.setattr(
+        ns.requests,
+        "post",
+        lambda *a, **kw: _FakeFcmResponse(
+            400,
+            {
+                "error": {
+                    "code": 400,
+                    "status": "INVALID_ARGUMENT",
+                    "message": "Invalid JSON payload received. Unknown name \"priority\"",
+                }
+            },
+        ),
+    )
+
+    assert ns.send_chat_device_push(1, "Hi", "Body") == 0
+    assert deleted == []
+
+
+def test_fcm_unregistered_and_bad_token_delete_device_token(monkeypatch):
+    from notifications import notification_service as ns
+
+    deleted = []
+    monkeypatch.setattr(ns, "_load_fcm_service_account", lambda: {"project_id": "test-proj"})
+    monkeypatch.setattr(ns, "_get_fcm_access_token", lambda sa: "fake-access-token")
+    monkeypatch.setattr(
+        ns,
+        "_load_chat_push_tokens",
+        lambda uid, limit=10: [
+            {"id": 11, "fcm_token": "gone-token", "device_type": "android"},
+            {"id": 12, "fcm_token": "malformed-token", "device_type": "android"},
+        ],
+    )
+    monkeypatch.setattr(ns, "_delete_chat_push_token", lambda tid: deleted.append(tid))
+
+    responses = iter([
+        _FakeFcmResponse(
+            404,
+            {
+                "error": {
+                    "code": 404,
+                    "status": "NOT_FOUND",
+                    "message": "Requested entity was not found.",
+                    "details": [{"errorCode": "UNREGISTERED"}],
+                }
+            },
+        ),
+        _FakeFcmResponse(
+            400,
+            {
+                "error": {
+                    "code": 400,
+                    "status": "INVALID_ARGUMENT",
+                    "message": "The registration token is not a valid FCM registration token",
+                    "details": [{"errorCode": "INVALID_ARGUMENT"}],
+                }
+            },
+        ),
+    ])
+    monkeypatch.setattr(ns.requests, "post", lambda *a, **kw: next(responses))
+
+    assert ns.send_chat_device_push(1, "Hi", "Body") == 0
+    assert deleted == [11, 12]
+
+
+def test_send_chat_call_push_and_call_ended_push_are_data_only(monkeypatch):
+    from notifications import notification_service as ns
+
+    monkeypatch.setattr(ns, "_load_fcm_service_account", lambda: {"project_id": "test-proj"})
+    monkeypatch.setattr(ns, "_get_fcm_access_token", lambda sa: "fake-access-token")
+    monkeypatch.setattr(
+        ns,
+        "_load_chat_push_tokens",
+        lambda uid, limit=10: [{"id": 5, "fcm_token": "call-token", "device_type": "android"}],
+    )
+    monkeypatch.setattr(ns, "send_chat_push", lambda *a, **kw: 0)
+
+    sent_payloads = []
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        sent_payloads.append(json["message"])
+        return _FakeFcmResponse(200, {"name": "ok"})
+
+    monkeypatch.setattr(ns.requests, "post", fake_post)
+
+    assert ns.send_chat_call_push(7, 42, 9, call_type="video", caller_name="Riya") == 1
+    assert ns.send_chat_call_ended_push(7, 42, 9) == 1
+    assert len(sent_payloads) == 2
+
+    incoming_msg, ended_msg = sent_payloads
+    assert "notification" not in incoming_msg
+    assert "notification" not in incoming_msg["android"]
+    assert incoming_msg["android"]["ttl"] == "60s"
+    assert incoming_msg["data"]["type"] == "incoming_call"
+    assert incoming_msg["data"]["call_id"] == "42"
+    assert incoming_msg["data"]["room_id"] == "9"
+
+    assert "notification" not in ended_msg
+    assert ended_msg["android"]["ttl"] == "30s"
+    assert ended_msg["data"]["type"] == "call_ended"
+    assert ended_msg["data"]["call_id"] == "42"
