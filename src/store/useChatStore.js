@@ -41,6 +41,7 @@ import {
   applyCallAudioBitrate,
   applyLowDataAudioSdp
 } from '../utils/callAudioProfile'
+import { acquireCallMediaStream, describeCallMediaError } from '../utils/callMediaHelpers'
 import {
   CALL_SPEAKER_MODES,
   normalizeSpeakerMode,
@@ -351,31 +352,14 @@ if (typeof document !== 'undefined' && typeof document.addEventListener === 'fun
 }
 
 // Single place both call paths get their local media from, so a warm mic track
-// and the plain getUserMedia() constraints stay in sync.
-const acquireCallMedia = async (wantVideo) => {
-  const warmMicTrack = takeIdleCallMicTrack()
-  if (warmMicTrack) {
-    if (!wantVideo) return new MediaStream([warmMicTrack])
-    try {
-      const videoStream = await navigator.mediaDevices.getUserMedia({
-        audio: false,
-        video: { facingMode: 'user' }
-      })
-      return new MediaStream([warmMicTrack, ...videoStream.getVideoTracks()])
-    } catch (e) {
-      try { warmMicTrack.stop() } catch {}
-      throw e
-    }
-  }
-  return navigator.mediaDevices.getUserMedia({
-    // Echo cancellation / noise suppression matter enormously on a phone
-    // speaker and Android WebView honours these constraints.
-    // Mono capture halves the Opus payload, which is the cheapest data saving
-    // available on a weak mobile link (voice needs no stereo).
-    audio: { ...CALL_AUDIO_CONSTRAINTS },
-    video: wantVideo ? { facingMode: 'user' } : false
+// and fallback getUserMedia constraints stay in sync across desktop and mobile PWA.
+const acquireCallMedia = (wantVideo) =>
+  acquireCallMediaStream({
+    wantVideo,
+    warmMicTrack: takeIdleCallMicTrack(),
+    mediaDevices: typeof navigator !== 'undefined' ? navigator.mediaDevices : null,
+    audioConstraints: CALL_AUDIO_CONSTRAINTS,
   })
-}
 
 let realtimeAuthReady = false
 let realtimeAuthExpiresAt = 0
@@ -5253,7 +5237,8 @@ export const useChatStore = create((set, get) => ({
     callIceServersPromise = (async () => {
       try {
         const res = await apiFetch('/chat/ice-servers', {
-          headers: { Authorization: `Bearer ${token}` }
+          headers: { Authorization: `Bearer ${token}` },
+          timeoutMs: 4000
         })
         const json = await res.json().catch(() => null)
         const servers = json?.data?.ice_servers
@@ -5748,22 +5733,16 @@ export const useChatStore = create((set, get) => ({
       if (ev.candidate) onIceCandidate(ev.candidate)
     }
     pc.ontrack = (ev) => {
-      // ev.streams[0] is the peer's MediaStream and ev.track the new track.
-      // This used to destructure ev.streams into a variable named `track` and
-      // wrap that MediaStream in `new MediaStream([stream])`, which throws —
-      // so no remote track ever reached callRemoteStream and calls stayed
-      // silent (and video calls never showed the peer).
+      // Create a fresh MediaStream snapshot whenever a remote track arrives so
+      // React effects re-run cleanly for video tracks delivered after audio.
       const remoteTrack = ev.track
       if (!remoteTrack) return
-      let rs = get().callRemoteStream
-      if (!rs) {
-        rs = ev.streams && ev.streams[0] ? ev.streams[0] : new MediaStream()
-        set({ callRemoteStream: rs })
-      }
-      if (!rs.getTracks().some((t) => t.id === remoteTrack.id)) {
-        rs.addTrack(remoteTrack)
-      }
-      if (typeof onTrack === 'function') onTrack(remoteTrack)
+      const prev = get().callRemoteStream
+      const nextTracks = prev ? prev.getTracks().filter((t) => t.id !== remoteTrack.id) : []
+      nextTracks.push(remoteTrack)
+      const rs = new MediaStream(nextTracks)
+      set({ callRemoteStream: rs })
+      if (typeof onTrack === 'function') onTrack(remoteTrack, rs)
     }
     pc.onconnectionstatechange = () => onStateChange(pc.connectionState)
     return pc
@@ -5828,13 +5807,14 @@ export const useChatStore = create((set, get) => ({
       localStream = await acquireCallMedia(callType === 'video')
     } catch (e) {
       iceServersPromise.catch(() => {})
-      console.warn('Microphone access denied:', e)
+      const errorMsg = describeCallMediaError(e, callType === 'video')
+      console.warn('Call media access failed:', e)
       // The ringing screen is shown optimistically before the permission
-      // prompt, so a denied mic used to leave "Calling…" on screen forever —
+      // prompt, so a denied prompt used to leave "Calling…" on screen forever —
       // and the call watcher skips polling while a call exists, so incoming
       // calls stopped ringing too. Tear the optimistic call down.
       get().cleanupCallResources()
-      return { success: false, error: 'Microphone access denied' }
+      return { success: false, error: errorMsg }
     }
     const iceServers = await iceServersPromise
     // The user may have tapped end while the permission prompt / ICE fetch was
@@ -5871,12 +5851,7 @@ export const useChatStore = create((set, get) => ({
     }
 
     const pc = get().createCallPeerConnection(
-      (track) => {
-        const rs = get().callRemoteStream
-        if (!rs || !rs.getAudioTracks().length) {
-          set({ callRemoteStream: new MediaStream([track]) })
-        }
-      },
+      null,
       (candidate) => {
         const payload = serializeIceCandidate(candidate)
         if (!payload) return
@@ -6031,7 +6006,7 @@ export const useChatStore = create((set, get) => ({
             : {}
         ))
       }
-      return { success: false, error: isVideo ? 'Camera or microphone access denied' : 'Microphone access denied' }
+      return { success: false, error: describeCallMediaError(e, isVideo) }
     }
     const iceServers = await iceServersPromise
     // Respect a mute chosen while the call was still ringing: the mute button
@@ -6053,12 +6028,7 @@ export const useChatStore = create((set, get) => ({
     try {
       const answerIceBatcher = createIceBatcher(roomId, () => get().chatToken || chatToken)
       const pc = get().createCallPeerConnection(
-        (track) => {
-          const rs = get().callRemoteStream
-          if (!rs || !rs.getAudioTracks().length) {
-            set({ callRemoteStream: new MediaStream([track]) })
-          }
-        },
+        null,
         (candidate) => {
           const payload = serializeIceCandidate(candidate)
           if (!payload) return

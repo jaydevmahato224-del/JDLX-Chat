@@ -18,6 +18,7 @@ import {
 import { useShallow } from 'zustand/react/shallow'
 import toast from 'react-hot-toast'
 import { useChatStore } from '../store/useChatStore'
+import { sameId } from '../utils/ids'
 import AvatarImage from './AvatarImage'
 import {
   CALL_SPEAKER_MODES,
@@ -157,7 +158,7 @@ export default function CallScreen() {
   // The call may belong to a conversation other than the one open behind it
   // (incoming calls are detected globally), so resolve its own room.
   const callConversation = useChatStore((state) =>
-    state.conversations.find((c) => String(c.id) === String(activeCall?.roomId))
+    state.conversations.find((c) => sameId(c.id, activeCall?.roomId))
   )
 
   const isVideo = activeCall?.callType === 'video'
@@ -197,7 +198,7 @@ export default function CallScreen() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [audioBlocked])
 
-  const isCallerRinging = Boolean(activeCall && activeCall.state === 'ringing' && activeCall.callerId === chatUser?.id)
+  const isCallerRinging = Boolean(activeCall && activeCall.state === 'ringing' && sameId(activeCall.callerId, chatUser?.id))
   const isReconnecting = Boolean(activeCall && activeCall.state === 'active' && callConnectionState === 'disconnected')
   const isConnecting = Boolean(
     activeCall &&
@@ -290,7 +291,7 @@ export default function CallScreen() {
   // Outgoing ringback while the peer's phone is ringing.
   useEffect(() => {
     const isRinging = Boolean(
-      activeCall && activeCall.state === 'ringing' && activeCall.callerId === chatUser?.id
+      activeCall && activeCall.state === 'ringing' && sameId(activeCall.callerId, chatUser?.id)
     )
     if (isRinging) startOutgoingRingback()
     else stopOutgoingRingback()
@@ -328,7 +329,7 @@ export default function CallScreen() {
     setPipOffset({ x: 0, y: 0 })
   }, [activeCall])
 
-  const matchingActiveConv = String(activeConversation?.id) === String(activeCall?.roomId) ? activeConversation : null
+  const matchingActiveConv = sameId(activeConversation?.id, activeCall?.roomId) ? activeConversation : null
   const currentPeerName =
     activeCall?.peerName ||
     matchingActiveConv?.contact_name ||

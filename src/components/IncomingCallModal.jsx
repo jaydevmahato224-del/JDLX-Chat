@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Phone, PhoneOff, Mic, MicOff, X, Loader2, Video, Lock } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
 import { useChatStore, CALL_RING_TIMEOUT_MS } from '../store/useChatStore'
+import { sameId } from '../utils/ids'
 import AvatarImage from './AvatarImage'
 import toast from 'react-hot-toast'
 import { startIncomingRingtone, stopIncomingRingtone, unlockSounds } from '../utils/sounds'
@@ -85,7 +86,7 @@ export default function IncomingCallModal() {
   // caller hangs up (activeCall cleared) or when this modal unmounts.
   useEffect(() => {
     const isIncoming = Boolean(
-      activeCall && activeCall.state === 'ringing' && activeCall.callerId !== chatUser?.id
+      activeCall && activeCall.state === 'ringing' && !sameId(activeCall.callerId, chatUser?.id)
     )
     if (!isIncoming) {
       stopIncomingRingtone()
@@ -97,7 +98,7 @@ export default function IncomingCallModal() {
   }, [activeCall?.state, activeCall?.callerId, activeCall?.roomId, chatUser?.id])
 
   const isIncomingVisible = Boolean(
-    activeCall && activeCall.state === 'ringing' && activeCall.callerId !== chatUser?.id
+    activeCall && activeCall.state === 'ringing' && !sameId(activeCall.callerId, chatUser?.id)
   )
 
   useEffect(() => {
@@ -106,7 +107,7 @@ export default function IncomingCallModal() {
     return subscribeNativeAudioRoutes(applyNativeAudioRoutesPayload)
   }, [isIncomingVisible, syncNativeAudioRoutes, applyNativeAudioRoutesPayload])
 
-  const matchingConv = String(activeConversation?.id) === String(activeCall?.roomId) ? activeConversation : null
+  const matchingConv = sameId(activeConversation?.id, activeCall?.roomId) ? activeConversation : null
   const currentPeerAvatar =
     activeCall?.peerAvatar ||
     matchingConv?.contact_avatar ||

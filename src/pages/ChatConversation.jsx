@@ -7936,7 +7936,7 @@ export default function ChatConversation() {
               <div className={`ios-safe-header relative z-20 flex min-h-[58px] sm:min-h-[64px] shrink-0 items-center justify-between border-b px-2.5 sm:px-4 md:px-5 transition-colors select-none ${
                 isLight ? 'border-[#e4e7ec] bg-white' : 'border-white/[0.07] bg-[#0f1114]'
               }`}>
-                <div className="flex items-center gap-1.5 sm:gap-2.5 min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 sm:gap-2.5 min-w-0 flex-1 overflow-hidden">
                   {/* Mobile Back button to Chat List */}
                   <button
                     type="button"
@@ -8085,8 +8085,8 @@ export default function ChatConversation() {
                           </button>
                         )}
                       </div>
-                      <p className="text-[10.5px] sm:text-[11px] font-medium flex items-center gap-1 sm:gap-1.5">
-                        <span className={`font-bold flex items-center gap-1 sm:gap-1.5 ${
+                      <p className="min-w-0 text-[10.5px] sm:text-[11px] font-medium flex items-center gap-1 sm:gap-1.5">
+                        <span className={`min-w-0 font-bold flex items-center gap-1 sm:gap-1.5 ${
                           (peerTyping && !ghostSettings?.hide_typing_indicator)
                             ? 'text-amber-600 dark:text-amber-400'
                             : activeConversation?.is_group
@@ -8164,7 +8164,7 @@ export default function ChatConversation() {
                 </div>
 
                 {/* Active Chat Header Quick Actions: Voice Call, Video Call, Search, More */}
-                <div className="flex items-center gap-1 sm:gap-1.5 shrink-0 ml-1.5 sm:ml-2">
+                <div className="relative z-10 flex items-center gap-1 sm:gap-1.5 shrink-0 ml-1.5 sm:ml-2">
                   {/* Voice Call — direct chats only (the call signaling is 1-to-1) */}
                   {!activeConversation?.is_group && <button
                     type="button"
@@ -8172,7 +8172,7 @@ export default function ChatConversation() {
                     title="Start voice call"
                     aria-label="Start voice call"
                     disabled={callStarting || Boolean(activeCall?.state === 'ringing' || activeCall?.state === 'active')}
-                    className="ui-icon-btn h-9 w-9"
+                    className="ui-icon-btn h-9 w-9 touch-manipulation"
                   >
                     <Phone className={`w-[18px] h-[18px] sm:w-4 sm:h-4 stroke-[1.85] ${activeCall?.state === 'ringing' || activeCall?.state === 'active' ? 'opacity-50' : 'opacity-100'}`} />
                   </button>}
@@ -8184,7 +8184,7 @@ export default function ChatConversation() {
                     title="Start video call"
                     aria-label="Start video call"
                     disabled={callStarting || Boolean(activeCall?.state === 'ringing' || activeCall?.state === 'active')}
-                    className="ui-icon-btn h-9 w-9"
+                    className="ui-icon-btn h-9 w-9 touch-manipulation"
                   >
                     <Video className={`w-[18px] h-[18px] sm:w-4 sm:h-4 stroke-[1.85] ${activeCall?.state === 'ringing' || activeCall?.state === 'active' ? 'opacity-50' : 'opacity-100'}`} />
                   </button>}
