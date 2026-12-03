@@ -794,7 +794,7 @@ def get_client_fingerprint():
         return "generic_fp"
 
 
-def log_chat_security_event(conn, user_id, event_type, details=None):
+def log_chat_security_event(conn, user_id, event_type, details=None, *, commit=True):
     try:
         ip = get_client_ip_address()
         ua = request.headers.get("User-Agent", "")[:120]
@@ -803,8 +803,11 @@ def log_chat_security_event(conn, user_id, event_type, details=None):
             "INSERT INTO official_chat_security_events (user_id, event_type, details, ip_address, user_agent) VALUES (?, ?, ?, ?, ?)",
             (user_id, event_type, details, ip, ua)
         )
-        conn.commit()
+        if commit:
+            conn.commit()
     except Exception as e:
+        if not commit and is_transient_db_error(e):
+            raise
         logger.warning(f"Failed to log chat security event: {e}")
 
 
@@ -937,6 +940,8 @@ def _record_refresh_token(
             if do_sweep:
                 cursor.execute("DELETE FROM chat_refresh_tokens WHERE expires_at < ?", (now_ts,))
         except Exception as exc:
+            if is_transient_db_error(exc):
+                raise
             logger.debug("Refresh token persistence skipped on caller cursor: %s", exc)
         return
 
@@ -1351,6 +1356,7 @@ def grant_chat_sso_code():
 
 
 @chat_bp.route('/auth/refresh', methods=['POST'])
+@db_retry_on_transient
 def chat_auth_refresh():
     """Exchange a valid refresh token for a fresh access token + rotated refresh token."""
     client_ip = get_client_ip_address()
@@ -2397,6 +2403,7 @@ def chat_google_complete_signup():
 
 
 @chat_bp.route('/auth/login', methods=['POST'])
+@db_retry_on_transient
 def chat_auth_login():
     """Login with Identifier (Username or 10-digit Mobile Number) + Password."""
     client_ip = get_client_ip_address()
@@ -2484,7 +2491,11 @@ def chat_auth_login():
 
         user_data = dict(user_row)
         stored_pw_hash = user_data.get('password_hash')
-        if not check_password_hash(stored_pw_hash, password):
+        try:
+            pw_matches = check_password_hash(stored_pw_hash, password)
+        except ValueError:
+            pw_matches = False
+        if not pw_matches:
             _record_failed_login_attempt(acct_key)
             return error_response(generic_invalid_msg, 401)
 
@@ -2504,7 +2515,13 @@ def chat_auth_login():
             cursor=cursor,
         )
         room = get_or_create_chat_room(conn, user_data['id'], user_data.get('name', 'Customer'), user_data.get('username'))
-        log_chat_security_event(conn, user_data['id'], 'CHAT_LOGIN', f"Chat password login as @{user_data.get('username')}")
+        log_chat_security_event(
+            conn,
+            user_data['id'],
+            'CHAT_LOGIN',
+            f"Chat password login as @{user_data.get('username')}",
+            commit=False,
+        )
         conn.commit()
 
         return _build_auth_session_response(
@@ -5450,6 +5467,7 @@ def get_chat_invite_info():
 
 @chat_bp.route('/auth/session', methods=['GET'])
 @chat_token_required
+@db_retry_on_transient
 def chat_auth_session():
     """Verify active chat session and return current user and room state."""
     user_id = request.chat_user['user_id']
@@ -5482,6 +5500,7 @@ def chat_auth_session():
 
 @chat_bp.route('/profile', methods=['GET', 'PUT'])
 @chat_token_required
+@db_retry_on_transient
 def chat_user_profile():
     """Get or update current authenticated user's profile details."""
     user_id = request.chat_user['user_id']
@@ -5986,19 +6005,36 @@ def upload_chat_media():
     except Exception as e:
         print(f"[CHAT UPLOAD] Failed to save to disk: {e}")
 
-    # Persist in uploaded_media database table so Render restarts don't lose the image
-    conn = get_db()
-    try:
-        cursor = conn.cursor()
-        cursor.execute(
-            """INSERT OR REPLACE INTO uploaded_media (filename, mime_type, data)
-               VALUES (?, ?, ?)""",
-            (unique_filename, mime_type, file_bytes)
-        )
-        conn.commit()
-        _sweep_orphaned_chat_uploads(conn)
-    finally:
-        conn.close()
+    # Persist in uploaded_media database table (retrying transient Turso drops so
+    # container rebuilds on git push never lose the image).
+    last_db_err = None
+    for attempt in (0, 1):
+        conn = get_db()
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                """INSERT OR REPLACE INTO uploaded_media (filename, mime_type, data)
+                   VALUES (?, ?, ?)""",
+                (unique_filename, mime_type, file_bytes)
+            )
+            conn.commit()
+            _sweep_orphaned_chat_uploads(conn)
+            last_db_err = None
+            break
+        except Exception as db_exc:
+            last_db_err = db_exc
+            if attempt == 0 and is_transient_db_error(db_exc):
+                reset_request_db()
+                time.sleep(0.15)
+                continue
+            raise
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    if last_db_err is not None:
+        raise last_db_err
 
     media_url = signed_media_url(f"/static/uploads/{unique_filename}")
     return success_response({

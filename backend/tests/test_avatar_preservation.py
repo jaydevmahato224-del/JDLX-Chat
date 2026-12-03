@@ -188,3 +188,78 @@ def test_avatar_upload_and_oauth_google_refresh_vs_custom_avatar(client, db):
         )
     row = db.execute("SELECT profile_image FROM chat_users WHERE id = ?", (uid,)).fetchone()
     assert row["profile_image"] == custom_url
+
+
+def test_persistent_avatar_survives_expired_sig_and_ephemeral_disk_wipe_with_transient_retry(
+    client, db, tmp_path, monkeypatch
+):
+    import time as pytime
+    import chat_app
+    from media_signing import media_signature
+
+    monkeypatch.setitem(chat_app.app.config, "UPLOAD_FOLDER", str(tmp_path))
+
+    user = _register(client, "Persist User", f"per_{uuid.uuid4().hex[:6]}", "9877100004")
+    auth = {"Authorization": f"Bearer {user['chat_token']}"}
+
+    png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+    up_res = client.post(
+        "/api/chat/upload",
+        headers=auth,
+        data={"kind": "avatar", "file": (io.BytesIO(png_bytes), "dp.png", "image/png")},
+        content_type="multipart/form-data",
+    )
+    assert up_res.status_code == 200
+    fname = up_res.get_json()["data"]["filename"]
+
+    # Simulate an old (>30 days) or pre-secret-rotation ?m= signature stored on chat_users.profile_image
+    old_ts = int(pytime.time()) - (45 * 86400)
+    expired_sig = media_signature(fname, issued_at=old_ts)
+    aged_avatar_url = f"/static/uploads/{fname}?m={expired_sig}"
+    prof_res = client.put("/api/chat/profile", headers=auth, json={"profile_image": aged_avatar_url})
+    assert prof_res.status_code == 200
+
+    # Wipe container ephemeral disk to simulate a fresh Railway deploy after commit & push
+    disk_file = tmp_path / fname
+    if disk_file.exists():
+        disk_file.unlink()
+    assert not disk_file.exists()
+
+    # Transient DB failure on first rehydration lookup still recovers on retry (no 500!)
+    orig_get_db = chat_app.get_db
+    calls = {"n": 0}
+
+    class _FlakyConn:
+        def execute(self, *args, **kwargs):
+            raise ConnectionError("Turso HTTP status=404: stream not found")
+
+        def close(self):
+            pass
+
+    def _flaky_once():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return _FlakyConn()
+        return orig_get_db()
+
+    monkeypatch.setattr(chat_app, "get_db", _flaky_once)
+
+    served = client.get(aged_avatar_url)
+    assert served.status_code == 200
+    assert calls["n"] >= 2
+    assert disk_file.exists()
+
+    # Media proxy with expired sig also serves active profile avatar, then remove disk again and verify
+    disk_file.unlink()
+    proxy_res = client.get(f"/api/media-proxy/{fname}?m={expired_sig}")
+    assert proxy_res.status_code == 200
+
+    # Meanwhile non-persistent random files with expired/forged signatures are still blocked (403)
+    other_fname = f"chat_{uuid.uuid4().hex[:8]}_msg.png"
+    db.execute(
+        "INSERT INTO uploaded_media (filename, mime_type, data) VALUES (?, 'image/png', ?)",
+        (other_fname, png_bytes),
+    )
+    db.commit()
+    expired_other = f"/static/uploads/{other_fname}?m={media_signature(other_fname, issued_at=old_ts)}"
+    assert client.get(expired_other).status_code == 403

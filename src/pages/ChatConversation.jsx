@@ -329,6 +329,7 @@ export default function ChatConversation() {
     setGroupMemberRole,
     updateChatProfile,
     uploadProfileAvatar,
+    syncChatProfile,
     addOptimisticMediaMessage,
     updateMessageUploadState,
     removeOptimisticMessage,
@@ -3062,6 +3063,7 @@ export default function ChatConversation() {
   // 2. Initial load and visibility-aware periodic safety net (30-second interval)
   useEffect(() => {
     const syncInboxAndStatus = () => {
+      syncChatProfile()
       fetchConversations()
       fetchFriendsAndRequests()
       fetchNotifications()
@@ -3105,7 +3107,7 @@ export default function ChatConversation() {
         document.removeEventListener('visibilitychange', onVisibilitySync)
       }
     }
-  }, [fetchFeatureFlags, fetchConversations, fetchFriendsAndRequests, fetchNotifications, fetchUnreadCount, fetchInviteInfo, fetchContactSuggestions, fetchMoodState, fetchReconnectState, fetchMemories, fetchRoomCapsules, fetchGhostSettings, fetchStatuses])
+  }, [syncChatProfile, fetchFeatureFlags, fetchConversations, fetchFriendsAndRequests, fetchNotifications, fetchUnreadCount, fetchInviteInfo, fetchContactSuggestions, fetchMoodState, fetchReconnectState, fetchMemories, fetchRoomCapsules, fetchGhostSettings, fetchStatuses])
 
   useEffect(() => {
     if (!chatToken || !activeRoomId) return
@@ -3242,6 +3244,7 @@ export default function ChatConversation() {
   useEffect(() => {
     const handleWakeup = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        syncChatProfile()
         fetchConversations()
         fetchFriendsAndRequests()
         fetchUnreadCount()
@@ -3253,6 +3256,7 @@ export default function ChatConversation() {
       }
     }
     const handleOnline = () => {
+      syncChatProfile({ force: true })
       fetchConversations()
       fetchUnreadCount()
       if (activeRoomId && (isWideChatViewport() || mobileView === 'chat')) {
@@ -3267,7 +3271,7 @@ export default function ChatConversation() {
       document.removeEventListener('visibilitychange', handleWakeup)
       window.removeEventListener('online', handleOnline)
     }
-  }, [activeRoomId, mobileView, fetchConversations, fetchFriendsAndRequests, fetchUnreadCount, fetchRoomMessages, fetchRoomCalls, startRealtime])
+  }, [activeRoomId, mobileView, syncChatProfile, fetchConversations, fetchFriendsAndRequests, fetchUnreadCount, fetchRoomMessages, fetchRoomCalls, startRealtime])
 
   // 2a. Synchronize active room messages when activeRoomId initializes or changes
   const initialRoomFetchedRef = useRef(null)

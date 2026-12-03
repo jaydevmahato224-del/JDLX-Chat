@@ -12,6 +12,11 @@ import {
   setChatSessionHint,
   setMemoryChatToken,
 } from '../utils/apiFetch'
+import {
+  AUTH_REQUEST_TIMEOUT_MS,
+  executeAuthSubmission,
+  extractAuthErrorMessage,
+} from '../utils/authSessionHelpers'
 import { sameId } from '../utils/ids'
 import { supabase, setSupabaseRealtimeAuth } from '../utils/supabaseClient'
 import { SUPABASE_PRIVATE_CHANNELS, isCapacitorNative } from '../config'
@@ -79,6 +84,33 @@ import {
 } from '../utils/storePerformanceHelpers'
 
 const CHAT_THEME_KEY = 'jdlx_chat_theme'
+
+async function performStoreAuth(
+  set,
+  get,
+  endpoint,
+  payload,
+  fallbackError,
+  options = {}
+) {
+  set({ loading: true, error: null })
+  try {
+    const data = await executeAuthSubmission(
+      apiFetch,
+      endpoint,
+      payload,
+      fallbackError,
+      options
+    )
+    const { chat_token, user, room } = data
+    get().setChatAuth(chat_token, user, room)
+    set({ loading: false })
+    return { success: true, user }
+  } catch (err) {
+    set({ loading: false, error: err.message })
+    return { success: false, error: err.message }
+  }
+}
 
 // Call signaling can fail in ways that have no useful message of their own.
 // A backend that is unreachable (or answers the CORS preflight with a 404
@@ -873,6 +905,9 @@ let conversationsInFlight = null
 let conversationsRefreshQueued = false
 let conversationsQueuedPromise = null
 let conversationsDebounceTimer = null
+let syncProfileInFlight = null
+let lastProfileSyncAt = 0
+const CHAT_PROFILE_SYNC_COOLDOWN_MS = 25000
 const roomMessagesInFlightByRoom = new Map()
 const roomMessagesQueuedByRoom = new Map()
 const roomCallsInFlightByRoom = new Map()
@@ -1334,6 +1369,52 @@ export const useChatStore = create((set, get) => ({
     return false
   },
 
+  // Keep own profile (including newly updated profile_image across devices/PWAs)
+  // synchronized cleanly on app resume, reconnect, and periodic sync cycles.
+  syncChatProfile: async ({ force = false } = {}) => {
+    const token = get().chatToken
+    const currentUser = get().chatUser
+    if (!token || !currentUser?.id) return null
+    if (!force && Date.now() - lastProfileSyncAt < CHAT_PROFILE_SYNC_COOLDOWN_MS) {
+      return currentUser
+    }
+    if (syncProfileInFlight) return syncProfileInFlight
+
+    const targetUid = currentUser.id
+    syncProfileInFlight = (async () => {
+      try {
+        const res = await apiFetch('/chat/auth/session', {
+          headers: { Authorization: `Bearer ${token}` },
+          timeoutMs: AUTH_REQUEST_TIMEOUT_MS,
+        })
+        const json = await res.json().catch(() => null)
+        if (!res.ok || !json?.success || !json.data?.user) return null
+        lastProfileSyncAt = Date.now()
+        const freshUser = json.data.user
+        const latestUser = get().chatUser
+        if (!latestUser || !sameId(latestUser.id, targetUid) || !sameId(freshUser.id, targetUid)) {
+          return null
+        }
+        const profileFields = ['profile_image', 'name', 'username', 'bio', 'gender', 'email', 'phone', 'role']
+        const changed = profileFields.some(
+          (field) => (latestUser[field] ?? null) !== (freshUser[field] ?? null)
+        )
+        if (changed) {
+          const mergedUser = { ...latestUser, ...freshUser }
+          set({ chatUser: mergedUser })
+          return mergedUser
+        }
+        return latestUser
+      } catch {
+        return null
+      } finally {
+        syncProfileInFlight = null
+      }
+    })()
+
+    return syncProfileInFlight
+  },
+
   setChatAuth: (token, user, room = null) => {
     setMemoryChatToken(token)
     scrubLegacyAuthStorage()
@@ -1456,6 +1537,8 @@ export const useChatStore = create((set, get) => ({
     }
     conversationsRefreshQueued = false
     conversationsQueuedPromise = null
+    syncProfileInFlight = null
+    lastProfileSyncAt = 0
     roomMessagesInFlightByRoom.clear()
     roomMessagesQueuedByRoom.clear()
     roomCallsInFlightByRoom.clear()
@@ -1970,34 +2053,19 @@ export const useChatStore = create((set, get) => ({
   },
 
   // Phone / username login with the standalone chat identity system
-  loginWithMobile: async (phone, fullName, username, email = '') => {
-    set({ loading: true, error: null })
-    try {
-      const res = await apiFetch('/chat/auth/login-mobile', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          phone,
-          email,
-          full_name: fullName,
-          username: username
-        })
-      })
-
-      const json = await res.json()
-      if (!res.ok || !json.success) {
-        throw new Error(json.message || 'Login failed')
-      }
-
-      const { chat_token, user, room } = json.data
-      get().setChatAuth(chat_token, user, room)
-      set({ loading: false })
-      return { success: true, user }
-    } catch (err) {
-      set({ loading: false, error: err.message })
-      return { success: false, error: err.message }
-    }
-  },
+  loginWithMobile: async (phone, fullName, username, email = '') =>
+    performStoreAuth(
+      set,
+      get,
+      '/chat/auth/login-mobile',
+      {
+        phone,
+        email,
+        full_name: fullName,
+        username,
+      },
+      'Login failed'
+    ),
 
   // Check username availability & validate rules (no email domains)
   checkUsernameAvailability: async (username) => {
@@ -2014,97 +2082,53 @@ export const useChatStore = create((set, get) => ({
   },
 
   // Login with Username or 10-digit Mobile Number + Password
-  loginWithPassword: async (identifier, password) => {
-    set({ loading: true, error: null })
-    try {
-      const res = await apiFetch('/chat/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          identifier: (identifier || '').trim(),
-          password
-        })
-      })
-
-      const json = await res.json()
-      if (!res.ok || !json.success) {
-        throw new Error(json.message || 'Login failed')
-      }
-
-      const { chat_token, user, room } = json.data
-      get().setChatAuth(chat_token, user, room)
-      set({ loading: false })
-      return { success: true, user }
-    } catch (err) {
-      set({ loading: false, error: err.message })
-      return { success: false, error: err.message }
-    }
-  },
+  loginWithPassword: async (identifier, password) =>
+    performStoreAuth(
+      set,
+      get,
+      '/chat/auth/login',
+      {
+        identifier: (identifier || '').trim(),
+        password,
+      },
+      'Login failed',
+      { retryOnTransient: true }
+    ),
 
   // Register with Full Name, Username, Phone, Gender, Password
-  registerWithPassword: async ({ fullName, username, phone, gender = '', password, email = '' }) => {
-    set({ loading: true, error: null })
-    try {
-      const res = await apiFetch('/chat/auth/register', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          full_name: (fullName || '').trim(),
-          username: (username || '').trim(),
-          phone: (phone || '').trim(),
-          gender: (gender || '').trim(),
-          password,
-          email: (email || '').trim()
-        })
-      })
-
-      const json = await res.json()
-      if (!res.ok || !json.success) {
-        throw new Error(json.message || 'Registration failed')
-      }
-
-      const { chat_token, user, room } = json.data
-      get().setChatAuth(chat_token, user, room)
-      set({ loading: false })
-      return { success: true, user }
-    } catch (err) {
-      set({ loading: false, error: err.message })
-      return { success: false, error: err.message }
-    }
-  },
+  registerWithPassword: async ({ fullName, username, phone, gender = '', password, email = '' }) =>
+    performStoreAuth(
+      set,
+      get,
+      '/chat/auth/register',
+      {
+        full_name: (fullName || '').trim(),
+        username: (username || '').trim(),
+        phone: (phone || '').trim(),
+        gender: (gender || '').trim(),
+        password,
+        email: (email || '').trim(),
+      },
+      'Registration failed'
+    ),
 
   // Finish a Google sign-up: Google only verifies the email, so the chat
   // account (username, password, mobile, gender) is created here.
-  completeGoogleSignup: async ({ ticket, fullName, username, phone, gender, password }) => {
-    set({ loading: true, error: null })
-    try {
-      const res = await apiFetch('/chat/auth/google/complete', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ticket,
-          full_name: (fullName || '').trim(),
-          username: (username || '').trim(),
-          phone: (phone || '').trim(),
-          gender,
-          password
-        })
-      })
-
-      const json = await res.json()
-      if (!res.ok || !json.success) {
-        throw new Error(json.message || 'Could not complete Google sign-up')
-      }
-
-      const { chat_token, user, room } = json.data
-      get().setChatAuth(chat_token, user, room)
-      set({ loading: false })
-      return { success: true, user }
-    } catch (err) {
-      set({ loading: false, error: err.message })
-      return { success: false, error: err.message }
-    }
-  },
+  completeGoogleSignup: async ({ ticket, fullName, username, phone, gender, password }) =>
+    performStoreAuth(
+      set,
+      get,
+      '/chat/auth/google/complete',
+      {
+        ticket,
+        full_name: (fullName || '').trim(),
+        username: (username || '').trim(),
+        phone: (phone || '').trim(),
+        gender,
+        password,
+      },
+      'Could not complete Google sign-up'
+    ),
 
   // Update Profile details (name, username, bio, gender, profile_image)
   updateChatProfile: async ({ name, username, bio, gender, profile_image }) => {
@@ -2118,16 +2142,18 @@ export const useChatStore = create((set, get) => ({
       const res = await apiFetch('/chat/profile', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, username, bio, gender, profile_image })
+        body: JSON.stringify({ name, username, bio, gender, profile_image }),
+        timeoutMs: AUTH_REQUEST_TIMEOUT_MS,
       })
-      const json = await res.json()
-      if (!res.ok || !json.success) {
-        throw new Error(json.message || 'Profile update failed')
+      const json = await res.json().catch(() => null)
+      if (!res.ok || !json?.success) {
+        throw new Error(extractAuthErrorMessage(res, json, 'Profile update failed'))
       }
       const updatedUser = json.data?.user || json.data
       const currentToken = get().chatToken
       const currentRoom = get().activeRoom
 
+      lastProfileSyncAt = Date.now()
       get().setChatAuth(currentToken, updatedUser, currentRoom)
       set({ chatUser: updatedUser, loading: false })
       return { success: true, user: updatedUser }
@@ -2148,11 +2174,12 @@ export const useChatStore = create((set, get) => ({
       formData.append('kind', 'avatar')
       const res = await apiFetch('/chat/upload', {
         method: 'POST',
-        body: formData
+        body: formData,
+        timeoutMs: AUTH_REQUEST_TIMEOUT_MS,
       })
-      const json = await res.json()
-      if (!res.ok || !json.success) {
-        throw new Error(json.message || 'Avatar upload failed')
+      const json = await res.json().catch(() => null)
+      if (!res.ok || !json?.success) {
+        throw new Error(extractAuthErrorMessage(res, json, 'Avatar upload failed'))
       }
       const mediaUrl = json.data?.url
       if (!mediaUrl) throw new Error('No media URL returned')

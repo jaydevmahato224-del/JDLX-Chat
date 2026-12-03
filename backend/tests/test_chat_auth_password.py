@@ -126,3 +126,36 @@ def test_chat_registration_and_password_login_flow(client, db):
     })
     assert no_p_res.status_code == 401
     assert no_p_res.get_json()['message'] == bad_pw_res.get_json()['message']
+
+
+def test_chat_login_recovers_from_transient_turso_stream_failure(client, db, monkeypatch):
+    import chat_routes
+
+    reg_res = client.post('/api/chat/auth/register', json={
+        'full_name': 'Retry Tester',
+        'username': 'retry_tester',
+        'phone': '9812345679',
+        'password': 'SecurePassword123',
+    })
+    assert reg_res.status_code == 201
+
+    real_get_db = chat_routes.get_db
+    calls = {'n': 0}
+
+    def flaky_get_db():
+        calls['n'] += 1
+        # Simulate a stale pooled Turso Hrana stream on the user-lookup connection.
+        # Because chat_auth_login invokes get_db inside @db_retry_on_transient,
+        # raising ConnectionError on the first lookup must cleanly replay once.
+        if calls['n'] == 3:
+            raise ConnectionError("Turso HTTP status=404: stream not found")
+        return real_get_db()
+
+    monkeypatch.setattr(chat_routes, 'get_db', flaky_get_db)
+
+    res = client.post('/api/chat/auth/login', json={
+        'identifier': 'retry_tester',
+        'password': 'SecurePassword123',
+    })
+    assert res.status_code == 200, res.get_json()
+    assert res.get_json()['data']['user']['username'] == 'retry_tester'

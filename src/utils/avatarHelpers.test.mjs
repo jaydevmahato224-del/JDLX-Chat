@@ -6,6 +6,7 @@ import {
   buildUploadProxyFallbackUrl,
   normalizeMediaValue,
   resolveMediaUrlWithOrigin,
+  shouldUseSameOriginMediaProxy,
 } from './avatarHelpers.js'
 
 const ORIGIN = 'https://jdlx-chat-production.up.railway.app'
@@ -73,5 +74,43 @@ test('buildImageFallbackCandidates retries uploads via media-proxy without break
   assert.equal(
     buildMediaProxyUrl('/static/uploads/chat_abc.jpg?m=sig3', ORIGIN, API_BASE),
     `${API_BASE}/media-proxy/chat_abc.jpg?m=sig3`
+  )
+})
+
+test('shouldUseSameOriginMediaProxy adds /api/media-proxy fallback on web PWA origins only', () => {
+  assert.equal(
+    shouldUseSameOriginMediaProxy({ hostname: 'chat.jdlxmobile.in', origin: 'https://chat.jdlxmobile.in', backendOrigin: ORIGIN, isNative: false }),
+    true
+  )
+  assert.equal(
+    shouldUseSameOriginMediaProxy({ hostname: 'jdlx-chat.vercel.app', origin: 'https://jdlx-chat.vercel.app', backendOrigin: ORIGIN, isNative: false }),
+    true
+  )
+  assert.equal(
+    shouldUseSameOriginMediaProxy({ hostname: 'localhost', origin: 'http://localhost', backendOrigin: ORIGIN, isNative: true }),
+    false
+  )
+
+  assert.deepEqual(
+    buildImageFallbackCandidates('/static/uploads/chat_abc_avatar.jpg?m=sig1', ORIGIN, API_BASE, {
+      hostname: 'chat.jdlxmobile.in',
+      origin: 'https://chat.jdlxmobile.in',
+      isNative: false,
+    }),
+    [
+      `${ORIGIN}/static/uploads/chat_abc_avatar.jpg?m=sig1`,
+      `${API_BASE}/media-proxy/chat_abc_avatar.jpg?m=sig1`,
+      '/api/media-proxy/chat_abc_avatar.jpg?m=sig1',
+    ]
+  )
+
+  // Already-proxied URL still never adds redundant same-origin candidate
+  assert.deepEqual(
+    buildImageFallbackCandidates('/api/media-proxy/chat_abc.jpg?m=sig3', ORIGIN, API_BASE, {
+      hostname: 'chat.jdlxmobile.in',
+      origin: 'https://chat.jdlxmobile.in',
+      isNative: false,
+    }),
+    [`${ORIGIN}/api/media-proxy/chat_abc.jpg?m=sig3`]
   )
 })

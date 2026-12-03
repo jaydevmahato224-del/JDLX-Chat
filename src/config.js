@@ -98,5 +98,9 @@ export function getUploadProxyFallbackUrl(value) {
 }
 
 export function getAvatarCandidates(value) {
-  return buildImageFallbackCandidates(value, BACKEND_ORIGIN, API_BASE_URL)
+  return buildImageFallbackCandidates(value, BACKEND_ORIGIN, API_BASE_URL, {
+    hostname: typeof window !== 'undefined' ? window.location.hostname : '',
+    origin: typeof window !== 'undefined' ? window.location.origin : '',
+    isNative: isCapacitorNative(),
+  })
 }

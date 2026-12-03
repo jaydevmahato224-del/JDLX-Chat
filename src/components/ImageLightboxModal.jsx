@@ -14,7 +14,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react'
-import { getUploadProxyFallbackUrl, resolveMediaUrl } from '../config'
+import { getAvatarCandidates, resolveMediaUrl } from '../config'
 import { formatMessageTime } from '../utils/chatUiHelpers'
 import { protectedMediaProps } from '../utils/screenProtection'
 
@@ -296,9 +296,13 @@ const ImageLightboxModal = memo(function ImageLightboxModal({
               alt={isAvatarPreview ? 'Profile Photo' : 'Enlarged Attachment'}
               referrerPolicy="no-referrer"
               onError={() => {
-                const proxyFallback = getUploadProxyFallbackUrl(selectedPreviewImage)
-                if (proxyFallback && proxyFallback !== selectedPreviewImage) {
-                  setSelectedPreviewImage(proxyFallback)
+                const candidates = getAvatarCandidates(currentPreview?.url || selectedPreviewImage)
+                const currentIdx = candidates.indexOf(selectedPreviewImage)
+                const nextCandidate = currentIdx >= 0
+                  ? candidates[currentIdx + 1]
+                  : candidates.find((url) => url !== selectedPreviewImage)
+                if (nextCandidate && nextCandidate !== selectedPreviewImage) {
+                  setSelectedPreviewImage(nextCandidate)
                   return
                 }
                 setPreviewImageFailed(true)

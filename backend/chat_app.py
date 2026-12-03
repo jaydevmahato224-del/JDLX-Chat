@@ -31,7 +31,14 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from chat_oauth import chat_oauth_bp
 from chat_routes import chat_bp
 from chat_innovation_routes import chat_innovation_bp, start_reconnect_scheduler_if_needed
-from database import USE_TURSO, _open_connection, get_db, init_db
+from database import (
+    USE_TURSO,
+    _open_connection,
+    get_db,
+    init_db,
+    is_transient_db_error,
+    reset_request_db,
+)
 from jwt_config import get_jwt_secret
 
 logging.basicConfig(
@@ -272,19 +279,92 @@ def _cache_and_serve_media(upload_folder, rel_path, file_path, data, mime_type, 
     return response
 
 
+def _escape_like_contains(text):
+    escaped = str(text or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+def _is_persistent_avatar_or_logo(conn, base_name):
+    """True when `base_name` is actively referenced as a user/group avatar or brand logo."""
+    if not base_name:
+        return False
+    pattern = _escape_like_contains(base_name)
+    checks = (
+        "SELECT 1 FROM chat_users WHERE profile_image IS NOT NULL AND profile_image LIKE ? ESCAPE '\\' LIMIT 1",
+        "SELECT 1 FROM official_chat_rooms WHERE avatar IS NOT NULL AND avatar LIKE ? ESCAPE '\\' LIMIT 1",
+        "SELECT 1 FROM system_settings WHERE key = 'official_chat_logo' AND value IS NOT NULL AND value LIKE ? ESCAPE '\\' LIMIT 1",
+    )
+    for sql in checks:
+        try:
+            if conn.execute(sql, (pattern,)).fetchone():
+                return True
+        except Exception as exc:
+            if is_transient_db_error(exc):
+                raise
+            err_text = str(exc).lower()
+            if "no such table" in err_text or "no such column" in err_text:
+                continue
+            raise
+    return False
+
+
+def _query_uploaded_media_with_retry(rel_path, base_name, *, provided_sig=None, like_fallback=False):
+    """Fetch `(mime_type, data, sig_allowed)` from `uploaded_media` with transient DB retry."""
+    from media_signing import verify_media_signature
+
+    sig_valid = True
+    if provided_sig:
+        sig_valid = verify_media_signature(base_name, provided_sig)
+
+    last_exc = None
+    for attempt in (0, 1):
+        conn = None
+        try:
+            conn = get_db()
+            if provided_sig and not sig_valid:
+                # Persistent user avatars, group icons, and chat brand logos must keep
+                # loading even if their ?m= token aged past 30 days or crossed a key change.
+                if not _is_persistent_avatar_or_logo(conn, base_name):
+                    return None, None, False
+
+            row = conn.execute(
+                "SELECT mime_type, data FROM uploaded_media WHERE filename IN (?, ?) LIMIT 1",
+                (rel_path, base_name),
+            ).fetchone()
+            if not row and like_fallback and base_name:
+                row = conn.execute(
+                    "SELECT mime_type, data FROM uploaded_media WHERE filename LIKE ? ESCAPE '\\' LIMIT 1",
+                    (_escape_like_contains(base_name),),
+                ).fetchone()
+            if not row:
+                return None, None, True
+            saved_mime = _row_value(row, "mime_type", 0)
+            raw_data = _row_value(row, "data", 1)
+            return saved_mime, _bytes_value(raw_data) if raw_data is not None else b"", True
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 0 and is_transient_db_error(exc):
+                reset_request_db()
+                continue
+            raise
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    if last_exc:
+        raise last_exc
+    return None, None, True
+
+
 @app.route("/api/media-proxy/<path:media_ref>")
 def media_proxy(media_ref):
     """Serve chat media from uploaded_media when the source host is blocked."""
     ref = (media_ref or "").strip()
     if not ref:
         abort(404)
-    # Signed-URL gate: media referenced with a signature must carry a valid
-    # one (legacy signature-less references keep working with softer caching).
     provided_sig = request.args.get("m")
-    if provided_sig:
-        from media_signing import verify_media_signature
-        if not verify_media_signature(os.path.basename(ref), provided_sig):
-            abort(403)
     if ref.startswith(("http://", "https://")):
         candidate = ref.rsplit("/", 1)[-1]
     else:
@@ -300,21 +380,23 @@ def media_proxy(media_ref):
     upload_folder = app.config["UPLOAD_FOLDER"]
     file_path = os.path.join(upload_folder, base_name)
     cache_control = "public, max-age=86400"
-    if os.path.isfile(file_path):
+
+    if provided_sig:
+        from media_signing import verify_media_signature
+        sig_ok = verify_media_signature(base_name, provided_sig)
+    else:
+        sig_ok = True
+
+    if sig_ok and os.path.isfile(file_path):
         return _build_media_disk_response(upload_folder, base_name, cache_control)
 
-    conn = get_db()
-    try:
-        row = conn.execute(
-            "SELECT mime_type, data FROM uploaded_media WHERE filename = ? LIMIT 1",
-            (base_name,),
-        ).fetchone()
-    finally:
-        conn.close()
-    if not row:
-        abort(404)
-    saved_mime = _row_value(row, "mime_type", 0)
-    data = _bytes_value(_row_value(row, "data", 1))
+    saved_mime, data, sig_allowed = _query_uploaded_media_with_retry(
+        base_name, base_name, provided_sig=provided_sig, like_fallback=False
+    )
+    if not sig_allowed:
+        abort(403)
+    if not data and os.path.isfile(file_path):
+        return _build_media_disk_response(upload_folder, base_name, cache_control)
     if not data:
         abort(404)
     mime_type = (
@@ -336,52 +418,37 @@ def serve_upload(filename):
     if ext not in _ALLOWED_EXTENSIONS:
         abort(403)
 
-    # Signed-URL gate: media referenced with a signature must carry a valid
-    # one. Legacy signature-less URLs (older messages) keep working, but are
-    # served with a softened cache policy instead of long-lived immutable.
+    base_name = os.path.basename(filename)
     provided_sig = request.args.get("m")
     signed = bool(provided_sig)
     if signed:
         from media_signing import verify_media_signature
-        if not verify_media_signature(os.path.basename(filename), provided_sig):
-            abort(403)
+        sig_ok = verify_media_signature(base_name, provided_sig)
+    else:
+        sig_ok = True
 
     upload_folder = app.config["UPLOAD_FOLDER"]
     file_path = os.path.join(upload_folder, filename)
-    disk_cache_control = "public, max-age=31536000, immutable" if signed else None
-    if os.path.isfile(file_path):
+    disk_cache_control = "public, max-age=31536000, immutable" if (signed and sig_ok) else "public, max-age=86400"
+    if sig_ok and os.path.isfile(file_path):
         return _build_media_disk_response(upload_folder, filename, disk_cache_control)
 
-    conn = get_db()
-    try:
-        base_name = os.path.basename(filename)
-        row = conn.execute(
-            "SELECT mime_type, data FROM uploaded_media "
-            "WHERE filename IN (?, ?) LIMIT 1",
-            (filename, base_name),
-        ).fetchone()
-        if not row and base_name:
-            row = conn.execute(
-                "SELECT mime_type, data FROM uploaded_media "
-                "WHERE filename LIKE ? LIMIT 1",
-                (f"%{base_name}",),
-            ).fetchone()
-    finally:
-        conn.close()
-    if not row:
-        abort(404)
-
-    data = _bytes_value(_row_value(row, "data", 1))
+    saved_mime, data, sig_allowed = _query_uploaded_media_with_retry(
+        filename, base_name, provided_sig=provided_sig, like_fallback=True
+    )
+    if not sig_allowed:
+        abort(403)
+    if not data and os.path.isfile(file_path):
+        return _build_media_disk_response(upload_folder, filename, "public, max-age=86400")
     if not data:
         abort(404)
-    saved_mime = _row_value(row, "mime_type", 0)
     mime_type = (
         saved_mime
         if saved_mime in set(_MEDIA_MIME_TYPES.values())
         else _MEDIA_MIME_TYPES.get(ext, "application/octet-stream")
     )
     fallback_cache_control = (
-        "public, max-age=31536000, immutable" if signed else "public, max-age=86400"
+        "public, max-age=31536000, immutable" if (signed and sig_ok) else "public, max-age=86400"
     )
     return _cache_and_serve_media(
         upload_folder, filename, file_path, data, mime_type, fallback_cache_control

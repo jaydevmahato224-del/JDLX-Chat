@@ -48,9 +48,9 @@ export default function SpeakerSwitch({
     <div
       role="radiogroup"
       aria-label="Speaker output"
-      className={`inline-flex max-w-full flex-wrap items-center justify-center gap-1 border p-1 ${
+      className={`inline-flex max-w-full flex-wrap items-center justify-center gap-1.5 border p-1.5 ${
         isOverlay
-          ? 'rounded-full border-white/15 bg-black/55 backdrop-blur-md'
+          ? 'rounded-full border-white/15 bg-black/60 backdrop-blur-md shadow-lg'
           : 'rounded-2xl border-white/10 bg-white/5'
       }`}
     >
@@ -65,15 +65,15 @@ export default function SpeakerSwitch({
             aria-label={ariaLabel}
             title={ariaLabel}
             onClick={() => onChange(id)}
-            className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold transition-all cursor-pointer active:scale-95 ${
+            className={`inline-flex min-h-[46px] sm:min-h-[48px] min-w-[84px] items-center justify-center gap-2 px-4 py-2.5 text-[13px] font-semibold transition-all cursor-pointer active:scale-95 ${
               isOverlay ? 'rounded-full' : 'rounded-xl'
             } ${
               selected
-                ? 'border border-amber-400/40 bg-amber-400/20 text-[#facc15] shadow-sm'
-                : 'border border-transparent text-zinc-300 hover:bg-white/5 hover:text-white'
+                ? 'border border-amber-400/50 bg-amber-400/20 text-[#facc15] shadow-sm ring-1 ring-amber-400/25'
+                : 'border border-transparent text-zinc-300 hover:bg-white/10 hover:text-white'
             }`}
           >
-            <Icon className="h-4 w-4 shrink-0" />
+            <Icon className="h-[18px] w-[18px] shrink-0" />
             <span>{label}</span>
           </button>
         )

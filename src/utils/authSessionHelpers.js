@@ -198,3 +198,120 @@ export function sanitizeUsernameInput(inputVal) {
   )
   return clean.replace(/[^a-z0-9_]/g, '')
 }
+
+export const TIMEOUT_ERROR_MESSAGE =
+  'Connection timed out while contacting the server. Please try again.'
+export const SERVER_BUSY_ERROR_MESSAGE =
+  'Server is temporarily busy or restarting. Please try again in a moment.'
+export const AUTH_REQUEST_TIMEOUT_MS = 45000
+
+export function createTimeoutError(message = TIMEOUT_ERROR_MESSAGE) {
+  const err = new Error(message)
+  err.name = 'TimeoutError'
+  err.isTimeout = true
+  return err
+}
+
+export function normalizeFetchAbortError(
+  err,
+  { timedOut = false, externalAborted = false } = {}
+) {
+  if (externalAborted) return err
+  const message = String(err?.message || '')
+  if (
+    timedOut ||
+    err?.name === 'TimeoutError' ||
+    err?.isTimeout ||
+    err?.name === 'AbortError' ||
+    /aborted without reason/i.test(message)
+  ) {
+    return createTimeoutError()
+  }
+  return err
+}
+
+export function isTransientFetchFailure(err) {
+  if (!err) return false
+  if (err.isTimeout || err.name === 'TimeoutError' || err.name === 'TypeError') return true
+  const msg = String(err.message || '').toLowerCase()
+  return (
+    msg.includes('failed to fetch') ||
+    msg.includes('networkerror') ||
+    msg.includes('load failed') ||
+    msg.includes('timed out') ||
+    msg.includes('network request failed')
+  )
+}
+
+export function extractAuthErrorMessage(res, json, fallbackError = 'Request failed') {
+  const serverMsg = typeof json?.message === 'string' ? json.message.trim() : ''
+  if (res && res.status >= 500) {
+    if (!serverMsg || /^internal server error$/i.test(serverMsg)) {
+      return SERVER_BUSY_ERROR_MESSAGE
+    }
+    return serverMsg
+  }
+  return serverMsg || fallbackError
+}
+
+/**
+ * Executes an auth POST request with a cold-boot-safe timeout, resilient JSON
+ * parsing (so proxy HTML 502/503/504 responses never throw SyntaxError), and an
+ * optional single retry on transient 5xx/timeout/network failures (for
+ * idempotent login calls only).
+ */
+export async function executeAuthSubmission(
+  fetchFn,
+  endpoint,
+  payload,
+  fallbackError,
+  {
+    retryOnTransient = false,
+    timeoutMs = AUTH_REQUEST_TIMEOUT_MS,
+    retryDelayMs = 600,
+    delayFn = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  } = {}
+) {
+  const maxAttempts = retryOnTransient ? 2 : 1
+  let lastError = null
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      const res = await fetchFn(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        timeoutMs,
+      })
+      const json = await res.json().catch(() => null)
+
+      if (res.status >= 500) {
+        const err = new Error(extractAuthErrorMessage(res, json, fallbackError))
+        err.status = res.status
+        err.isServerTransient = true
+        throw err
+      }
+
+      if (!res.ok || !json?.success) {
+        const err = new Error(extractAuthErrorMessage(res, json, fallbackError))
+        err.status = res.status
+        throw err
+      }
+
+      return json.data
+    } catch (err) {
+      lastError = err
+      const canRetry =
+        attempt + 1 < maxAttempts &&
+        (err?.isServerTransient || isTransientFetchFailure(err))
+      if (!canRetry) {
+        throw err
+      }
+      if (retryDelayMs > 0) {
+        await delayFn(retryDelayMs)
+      }
+    }
+  }
+
+  throw lastError || new Error(fallbackError)
+}

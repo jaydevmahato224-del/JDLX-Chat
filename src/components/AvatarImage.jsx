@@ -1,18 +1,21 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { getAvatarCandidates } from '../config'
+
+const AVATAR_RECOVERY_DELAYS_MS = [4000, 12000]
 
 /**
  * Resilient user/group avatar image that:
  * 1. Sends `referrerPolicy="no-referrer"` by default so external avatar CDNs
  *    (e.g. Google profile photos) are not blocked by strict Referer policies.
- * 2. Retries `/static/uploads/` assets through `/api/media-proxy/` on failure.
- * 3. Falls back cleanly to initials or an icon instead of showing a broken image.
+ * 2. Retries `/static/uploads/` assets through backend & same-origin `/api/media-proxy/` on failure.
+ * 3. Falls back cleanly to initials/icon and automatically recovers when the
+ *    device regains connectivity, returns to foreground, or finishes a deploy cold boot.
  */
 export default function AvatarImage({
   src,
   alt = '',
   className = '',
-  loading = 'lazy',
+  loading = 'eager',
   decoding = 'async',
   referrerPolicy = 'no-referrer',
   fallback = null,
@@ -20,10 +23,54 @@ export default function AvatarImage({
   ...rest
 }) {
   const candidates = useMemo(() => getAvatarCandidates(src), [src])
-  const [attemptState, setAttemptState] = useState(() => ({ forSrc: src, index: 0 }))
+  const [attemptState, setAttemptState] = useState(() => ({
+    forSrc: src,
+    index: 0,
+    recoveryCycle: 0,
+  }))
 
-  const attemptIndex = attemptState.forSrc === src ? attemptState.index : 0
+  const stateForCurrentSrc =
+    attemptState.forSrc === src
+      ? attemptState
+      : { forSrc: src, index: 0, recoveryCycle: 0 }
+  const attemptIndex = stateForCurrentSrc.index
+  const recoveryCycle = stateForCurrentSrc.recoveryCycle
+  const exhausted = candidates.length > 0 && attemptIndex >= candidates.length
   const activeUrl = candidates[attemptIndex] || ''
+
+  useEffect(() => {
+    if (!exhausted || typeof window === 'undefined') return undefined
+
+    const triggerRecovery = () => {
+      setAttemptState((prev) => {
+        if (prev.forSrc !== src || prev.index < candidates.length) return prev
+        return { forSrc: src, index: 0, recoveryCycle: prev.recoveryCycle + 1 }
+      })
+    }
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        triggerRecovery()
+      }
+    }
+
+    window.addEventListener('online', triggerRecovery)
+    document.addEventListener('visibilitychange', onVisibility)
+
+    let timerId = null
+    if (
+      recoveryCycle < AVATAR_RECOVERY_DELAYS_MS.length &&
+      (typeof navigator === 'undefined' || navigator.onLine !== false)
+    ) {
+      timerId = setTimeout(triggerRecovery, AVATAR_RECOVERY_DELAYS_MS[recoveryCycle])
+    }
+
+    return () => {
+      window.removeEventListener('online', triggerRecovery)
+      document.removeEventListener('visibilitychange', onVisibility)
+      if (timerId) clearTimeout(timerId)
+    }
+  }, [exhausted, src, candidates.length, recoveryCycle])
 
   if (!activeUrl) {
     return fallback ?? null
@@ -31,7 +78,7 @@ export default function AvatarImage({
 
   const handleError = (e) => {
     const nextIndex = attemptIndex + 1
-    setAttemptState({ forSrc: src, index: nextIndex })
+    setAttemptState({ forSrc: src, index: nextIndex, recoveryCycle })
     if (nextIndex >= candidates.length) {
       onError?.(e)
     }
@@ -39,7 +86,7 @@ export default function AvatarImage({
 
   return (
     <img
-      key={activeUrl}
+      key={`${activeUrl}#${recoveryCycle}`}
       src={activeUrl}
       alt={alt}
       loading={loading}

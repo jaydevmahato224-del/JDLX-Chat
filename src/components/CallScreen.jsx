@@ -28,11 +28,59 @@ import {
 import { playSound, startOutgoingRingback, stopOutgoingRingback } from '../utils/sounds'
 import { backdropMotionClass, modalMotionClass, useAnimatedPresence } from '../hooks/useAnimatedPresence'
 import SpeakerSwitch from './SpeakerSwitch'
+import {
+  computeCallQualityFromStats,
+  extractRtcStatsMetrics,
+  formatCallTimer,
+} from '../utils/callQualityHelpers'
 
-const formatTime = (s) => {
-  const m = Math.floor(s / 60)
-  const sec = s % 60
-  return `${m}:${sec < 10 ? '0' : ''}${sec}`
+function CallSignalBars({ quality, compact = false, showLabel = false }) {
+  const bars = Math.max(0, Math.min(4, Number(quality?.bars) || 0))
+  const tier = quality?.tier || 'connecting'
+  const activeColor =
+    tier === 'reconnecting' || tier === 'poor'
+      ? 'bg-rose-400'
+      : tier === 'fair' || tier === 'connecting'
+        ? 'bg-amber-400'
+        : 'bg-emerald-400'
+  const textColor =
+    tier === 'reconnecting' || tier === 'poor'
+      ? 'text-rose-300'
+      : tier === 'fair' || tier === 'connecting'
+        ? 'text-amber-300'
+        : 'text-emerald-300'
+  const heights = compact
+    ? ['h-1.5', 'h-2', 'h-2.5', 'h-3']
+    : ['h-1.5', 'h-2.5', 'h-3', 'h-4']
+  const titleText = quality?.rttMs != null
+    ? `${quality.label} (${quality.rttMs}ms)`
+    : (quality?.label || 'Signal quality')
+
+  return (
+    <span
+      role="status"
+      aria-label={`Call quality: ${titleText}`}
+      title={titleText}
+      className="inline-flex items-center gap-1.5 select-none"
+    >
+      <span className={`inline-flex items-end gap-[2px] ${tier === 'connecting' ? 'animate-pulse' : ''}`} aria-hidden="true">
+        {heights.map((hClass, idx) => (
+          <span
+            key={idx}
+            className={`w-[3px] rounded-full transition-colors ${hClass} ${
+              idx < bars ? activeColor : 'bg-white/20'
+            }`}
+          />
+        ))}
+      </span>
+      {showLabel && (
+        <span className={`text-[11px] font-semibold tracking-tight ${textColor}`}>
+          {quality?.label || 'Connecting'}
+          {quality?.rttMs != null && tier !== 'connecting' && tier !== 'reconnecting' ? ` · ${quality.rttMs}ms` : ''}
+        </span>
+      )}
+    </span>
+  )
 }
 
 function PeerAvatarCircle({ avatarUrl, peerName, failed, onError, sizeClass = 'h-32 w-32', textClass = 'text-3xl' }) {
@@ -66,6 +114,7 @@ export default function CallScreen() {
     chatUser,
     callLocalStream,
     callRemoteStream,
+    callPeerConnection,
     callIsMuted,
     callSpeakerMode,
     callHeadsetInfo,
@@ -87,6 +136,9 @@ export default function CallScreen() {
 
   const remoteVideoRef = useRef(null)
   const localVideoRef = useRef(null)
+  const pipRemoteVideoRef = useRef(null)
+  const pipLocalVideoRef = useRef(null)
+  const pipDragRef = useRef({ active: false, pointerId: null, startX: 0, startY: 0, origX: 0, origY: 0, moved: false })
   // Tone bookkeeping: one "picked up" cue per call, and the end cue only for a
   // call that had actually been answered.
   const connectedTonePlayedRef = useRef(false)
@@ -99,6 +151,8 @@ export default function CallScreen() {
   const [controlsHidden, setControlsHidden] = useState(false)
   const [videoSwapped, setVideoSwapped] = useState(false)
   const [switchingCamera, setSwitchingCamera] = useState(false)
+  const [pipOffset, setPipOffset] = useState({ x: 0, y: 0 })
+  const [callQuality, setCallQuality] = useState(() => computeCallQualityFromStats({ connectionState: null }))
 
   // The call may belong to a conversation other than the one open behind it
   // (incoming calls are detected globally), so resolve its own room.
@@ -160,13 +214,61 @@ export default function CallScreen() {
     return subscribeNativeAudioRoutes(applyNativeAudioRoutesPayload)
   }, [showCallScreen, syncNativeAudioRoutes, applyNativeAudioRoutesPayload])
 
-  // Attach video streams to whichever slot (main vs PiP) currently displays
-  // them, and re-bind whenever the screen restores from minimized state or
-  // local camera toggles back on.
+  // Poll live WebRTC transport stats when connected so signal quality bars stay accurate.
   useEffect(() => {
-    if (!isVideo || callIsMinimized || !showCallScreen) return
+    if (!showCallScreen) {
+      setCallQuality(computeCallQualityFromStats({ connectionState: null }))
+      return undefined
+    }
+    if (callConnectionState !== 'connected' || !callPeerConnection?.getStats) {
+      setCallQuality(computeCallQualityFromStats({ connectionState: callConnectionState }))
+      return undefined
+    }
+
+    let cancelled = false
+    const sampleStats = async () => {
+      try {
+        const report = await callPeerConnection.getStats()
+        if (cancelled) return
+        const metrics = extractRtcStatsMetrics(report)
+        setCallQuality(computeCallQualityFromStats({
+          connectionState: callConnectionState,
+          ...metrics,
+        }))
+      } catch {
+        if (!cancelled) {
+          setCallQuality(computeCallQualityFromStats({ connectionState: callConnectionState }))
+        }
+      }
+    }
+
+    sampleStats()
+    const timer = setInterval(sampleStats, 2000)
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+    }
+  }, [showCallScreen, callConnectionState, callPeerConnection])
+
+  // Attach video streams to whichever slot (fullscreen or minimized PiP) currently displays
+  // them, and re-bind whenever the screen toggles between PiP <-> fullscreen or swaps feeds.
+  useEffect(() => {
+    if (!isVideo || !showCallScreen) return
     const mainStream = videoSwapped ? callLocalStream : callRemoteStream
     const pipStream = videoSwapped ? callRemoteStream : callLocalStream
+
+    if (callIsMinimized) {
+      if (pipRemoteVideoRef.current && mainStream) {
+        pipRemoteVideoRef.current.srcObject = mainStream
+        pipRemoteVideoRef.current.play().catch(() => {})
+      }
+      if (pipLocalVideoRef.current && pipStream) {
+        pipLocalVideoRef.current.srcObject = pipStream
+        pipLocalVideoRef.current.play().catch(() => {})
+      }
+      return
+    }
+
     if (remoteVideoRef.current && mainStream) {
       remoteVideoRef.current.srcObject = mainStream
       remoteVideoRef.current.play().catch(() => {})
@@ -223,6 +325,7 @@ export default function CallScreen() {
     setControlsHidden(false)
     setVideoSwapped(false)
     setAudioBlocked(false)
+    setPipOffset({ x: 0, y: 0 })
   }, [activeCall])
 
   const matchingActiveConv = String(activeConversation?.id) === String(activeCall?.roomId) ? activeConversation : null
@@ -281,7 +384,10 @@ export default function CallScreen() {
       ? 'Reconnecting…'
       : viewIsConnecting
         ? 'Connecting…'
-        : formatTime(displayTimerSeconds)
+        : formatCallTimer(displayTimerSeconds)
+
+  const timerReady = !viewIsCallerRinging && !viewIsReconnecting && !viewIsConnecting
+  const formattedTimer = formatCallTimer(displayTimerSeconds)
 
   const statusDetailText = viewIsCallerRinging
     ? 'Ringing…'
@@ -317,8 +423,10 @@ export default function CallScreen() {
     setSpeakerMode(next)
   }
 
-  // Minimized floating call pill: lets the user browse or reply in chat
-  // without ending the call or losing WebRTC/audio playback.
+  // Minimized floating Picture-in-Picture (PiP) mode:
+  // - Video calls float a draggable live video PiP corner window with signal bars,
+  //   prominent timer, and quick Speaker/Mute/Expand/End controls.
+  // - Voice calls float a compact top bar with larger 44px+ Speaker/Mute targets.
   if (showCallScreen && callIsMinimized) {
     const speakerLabel =
       callSpeakerMode === CALL_SPEAKER_MODES.HEADSET
@@ -333,6 +441,170 @@ export default function CallScreen() {
           ? Ear
           : Volume2
 
+    if (viewIsVideo) {
+      const mainIsLocal = videoSwapped && Boolean(callLocalStream)
+      const mainStream = mainIsLocal ? callLocalStream : callRemoteStream
+      const pipIsRemote = videoSwapped && Boolean(callRemoteStream)
+      const selfStream = pipIsRemote ? callRemoteStream : callLocalStream
+      const mainMirrored = mainIsLocal && callCameraFacing === 'user'
+      const selfMirrored = !pipIsRemote && callCameraFacing === 'user'
+
+      const onPipPointerDown = (e) => {
+        if (e.target.closest('button')) return
+        pipDragRef.current = {
+          active: true,
+          pointerId: e.pointerId,
+          startX: e.clientX,
+          startY: e.clientY,
+          origX: pipOffset.x,
+          origY: pipOffset.y,
+          moved: false,
+        }
+        try { e.currentTarget.setPointerCapture?.(e.pointerId) } catch {}
+      }
+
+      const onPipPointerMove = (e) => {
+        const drag = pipDragRef.current
+        if (!drag.active || drag.pointerId !== e.pointerId) return
+        const dx = e.clientX - drag.startX
+        const dy = e.clientY - drag.startY
+        if (Math.hypot(dx, dy) > 6) drag.moved = true
+        if (!drag.moved) return
+        const maxLeft = -(window.innerWidth - 190)
+        const maxTop = -(window.innerHeight - 280)
+        const clampedX = Math.max(Math.min(maxLeft, -20), Math.min(20, drag.origX + dx))
+        const clampedY = Math.max(Math.min(maxTop, -40), Math.min(40, drag.origY + dy))
+        setPipOffset({ x: clampedX, y: clampedY })
+      }
+
+      const onPipPointerUp = (e) => {
+        const drag = pipDragRef.current
+        if (!drag.active || drag.pointerId !== e.pointerId) return
+        drag.active = false
+        try { e.currentTarget.releasePointerCapture?.(e.pointerId) } catch {}
+        if (!drag.moved && !e.target.closest('button')) {
+          restoreCall()
+        }
+      }
+
+      return (
+        <div className="pointer-events-none fixed inset-0 z-[105] flex items-end justify-end p-3 sm:p-5 pb-[max(4.75rem,calc(env(safe-area-inset-bottom,0px)+4.25rem))] sm:pb-6">
+          <div
+            style={{ transform: `translate3d(${pipOffset.x}px, ${pipOffset.y}px, 0)`, touchAction: 'none' }}
+            onPointerDown={onPipPointerDown}
+            onPointerMove={onPipPointerMove}
+            onPointerUp={onPipPointerUp}
+            onPointerCancel={onPipPointerUp}
+            role="dialog"
+            aria-label={`Minimized video call with ${peerName}`}
+            className="pointer-events-auto animate-popover-spring relative flex w-[166px] sm:w-[200px] aspect-[3/4] flex-col justify-between overflow-hidden rounded-2xl border border-amber-400/40 bg-[#0b0c10] shadow-2xl shadow-black/80 select-none cursor-grab active:cursor-grabbing"
+          >
+            {/* Live Video Feed */}
+            {mainStream && !(mainIsLocal && callIsCameraOff) ? (
+              <video
+                ref={pipRemoteVideoRef}
+                autoPlay
+                playsInline
+                muted
+                className={`absolute inset-0 h-full w-full object-cover ${mainMirrored ? '-scale-x-100' : ''}`}
+              />
+            ) : (
+              <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-[#111318] px-2 text-center">
+                <PeerAvatarCircle
+                  avatarUrl={peerAvatar}
+                  peerName={peerName}
+                  failed={avatarFailed}
+                  onError={() => setAvatarFailed(true)}
+                  sizeClass="h-14 w-14"
+                  textClass="text-lg"
+                />
+                <span className="max-w-full truncate text-[11px] font-semibold text-zinc-300">{peerName}</span>
+              </div>
+            )}
+
+            {/* Mini Self Preview */}
+            {selfStream && !(!pipIsRemote && callIsCameraOff) && (
+              <div className="absolute right-2 top-11 z-10 h-14 w-10 overflow-hidden rounded-lg border border-white/25 bg-black shadow-md pointer-events-none">
+                <video
+                  ref={pipLocalVideoRef}
+                  autoPlay
+                  playsInline
+                  muted
+                  className={`h-full w-full object-cover ${selfMirrored ? '-scale-x-100' : ''}`}
+                />
+              </div>
+            )}
+
+            {/* Top PiP Chrome: Name, Timer, Signal Bars & Expand */}
+            <div className="relative z-20 flex items-start justify-between gap-1.5 bg-gradient-to-b from-black/85 via-black/45 to-transparent p-2 pb-4">
+              <div className="min-w-0">
+                <p className="truncate text-[11.5px] font-bold text-white leading-tight">{peerName}</p>
+                <div className="mt-0.5 inline-flex items-center gap-1.5 rounded-full bg-black/55 px-2 py-0.5 backdrop-blur-xs">
+                  <span className={`h-1.5 w-1.5 rounded-full ${statusDotColor}`} />
+                  <span className="text-[11px] font-bold tabular-nums text-white">{statusLabel}</span>
+                  <CallSignalBars quality={callQuality} compact />
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={restoreCall}
+                aria-label="Expand video call"
+                title="Expand call"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-black/55 text-white border border-white/15 backdrop-blur-xs transition active:scale-95 cursor-pointer"
+              >
+                <Maximize2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            {/* Bottom PiP Controls: Larger touch targets for Speaker / Mute / End */}
+            <div className="relative z-20 flex flex-col gap-1.5 bg-gradient-to-t from-black/90 via-black/55 to-transparent p-2 pt-5">
+              {audioBlocked && (
+                <button
+                  type="button"
+                  onClick={playRemoteAudio}
+                  className="flex w-full items-center justify-center gap-1 rounded-xl border border-amber-400/40 bg-amber-500/25 py-1.5 text-[10.5px] font-bold text-[#facc15] active:scale-95 cursor-pointer"
+                >
+                  <Volume2 className="h-3 w-3" /> Tap for audio
+                </button>
+              )}
+              <div className="flex items-center justify-between gap-1.5">
+                <button
+                  type="button"
+                  onClick={cycleSpeakerModeForMiniBar}
+                  className="flex h-11 flex-1 items-center justify-center gap-1 rounded-xl border border-amber-400/30 bg-black/60 text-[11px] font-semibold text-[#facc15] backdrop-blur-xs transition active:scale-95 cursor-pointer"
+                  aria-label={`Speaker mode: ${speakerLabel}. Tap to switch`}
+                  title={`Speaker: ${speakerLabel}`}
+                >
+                  <SpeakerMiniIcon className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={toggleMute}
+                  className={`flex h-11 flex-1 items-center justify-center rounded-xl border backdrop-blur-xs transition active:scale-95 cursor-pointer ${
+                    callIsMuted
+                      ? 'border-rose-500/50 bg-rose-500/30 text-rose-200'
+                      : 'border-white/20 bg-black/60 text-white'
+                  }`}
+                  aria-label={callIsMuted ? 'Unmute microphone' : 'Mute microphone'}
+                >
+                  {callIsMuted ? <MicOff className="h-4.5 w-4.5" /> : <Mic className="h-4.5 w-4.5" />}
+                </button>
+                <button
+                  type="button"
+                  onClick={endCall}
+                  className="flex h-11 flex-1 items-center justify-center rounded-xl border border-rose-500/60 bg-rose-600 text-white transition active:scale-95 cursor-pointer"
+                  aria-label="End call"
+                  title="End call"
+                >
+                  <Phone className="h-4.5 w-4.5 rotate-[135deg]" />
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )
+    }
+
     return (
       <div className="pointer-events-none fixed inset-x-3 top-[max(0.75rem,env(safe-area-inset-top,0px))] z-[105] flex justify-center">
         <div className="pointer-events-auto animate-popover-spring flex w-full max-w-md flex-col gap-2 rounded-2xl border border-amber-400/30 bg-[#0c0d10]/95 px-3 py-2.5 shadow-2xl shadow-black/70 backdrop-blur-md">
@@ -343,7 +615,7 @@ export default function CallScreen() {
               aria-label={`Return to call with ${peerName}`}
               className="flex min-w-0 flex-1 items-center gap-2.5 text-left cursor-pointer transition active:opacity-80"
             >
-              <div className="relative h-9 w-9 shrink-0 rounded-full bg-[#15171c]">
+              <div className="relative h-10 w-10 shrink-0 rounded-full bg-[#15171c]">
                 <PeerAvatarCircle
                   avatarUrl={peerAvatar}
                   peerName={peerName}
@@ -356,9 +628,10 @@ export default function CallScreen() {
               </div>
               <div className="min-w-0">
                 <p className="truncate text-[13px] font-semibold text-white">{peerName}</p>
-                <div className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-400">
+                <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[12px] font-bold tabular-nums text-white">
                   <span>{statusLabel}</span>
-                  {callIsMuted && <span className="text-rose-400">· Muted</span>}
+                  <CallSignalBars quality={callQuality} compact />
+                  {callIsMuted && <span className="text-[11px] font-semibold text-rose-400">· Muted</span>}
                 </div>
               </div>
             </button>
@@ -367,42 +640,42 @@ export default function CallScreen() {
               <button
                 type="button"
                 onClick={cycleSpeakerModeForMiniBar}
-                className="inline-flex h-9 items-center gap-1 rounded-full border border-amber-400/30 bg-amber-400/15 px-2.5 text-[11px] font-semibold text-[#facc15] transition active:scale-95 cursor-pointer"
+                className="inline-flex h-11 min-w-[44px] items-center justify-center gap-1 rounded-full border border-amber-400/30 bg-amber-400/15 px-3 text-xs font-semibold text-[#facc15] transition active:scale-95 cursor-pointer"
                 aria-label={`Speaker mode: ${speakerLabel}. Tap to switch`}
                 title={`Speaker: ${speakerLabel}`}
               >
-                <SpeakerMiniIcon className="h-3.5 w-3.5" />
-                <span>{speakerLabel}</span>
+                <SpeakerMiniIcon className="h-4 w-4" />
+                <span className="hidden xs:inline">{speakerLabel}</span>
               </button>
               <button
                 type="button"
                 onClick={toggleMute}
-                className={`flex h-9 w-9 items-center justify-center rounded-full border transition active:scale-95 cursor-pointer ${
+                className={`flex h-11 w-11 items-center justify-center rounded-full border transition active:scale-95 cursor-pointer ${
                   callIsMuted
                     ? 'border-rose-500/40 bg-rose-500/20 text-rose-400'
                     : 'border-white/10 bg-white/5 text-white'
                 }`}
                 aria-label={callIsMuted ? 'Unmute microphone' : 'Mute microphone'}
               >
-                {callIsMuted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+                {callIsMuted ? <MicOff className="h-4.5 w-4.5" /> : <Mic className="h-4.5 w-4.5" />}
               </button>
               <button
                 type="button"
                 onClick={restoreCall}
-                className="flex h-9 w-9 items-center justify-center rounded-full border border-white/10 bg-white/5 text-zinc-200 transition active:scale-95 cursor-pointer"
+                className="flex h-11 w-11 items-center justify-center rounded-full border border-white/10 bg-white/5 text-zinc-200 transition active:scale-95 cursor-pointer"
                 aria-label="Expand call screen"
                 title="Expand"
               >
-                <Maximize2 className="h-3.5 w-3.5" />
+                <Maximize2 className="h-4 w-4" />
               </button>
               <button
                 type="button"
                 onClick={endCall}
-                className="flex h-9 w-9 items-center justify-center rounded-full border border-rose-500/50 bg-rose-600 text-white transition active:scale-95 cursor-pointer"
+                className="flex h-11 w-11 items-center justify-center rounded-full border border-rose-500/50 bg-rose-600 text-white transition active:scale-95 cursor-pointer"
                 aria-label="End call"
                 title="End call"
               >
-                <Phone className="h-3.5 w-3.5 rotate-[135deg]" />
+                <Phone className="h-4 w-4 rotate-[135deg]" />
               </button>
             </div>
           </div>
@@ -411,9 +684,9 @@ export default function CallScreen() {
             <button
               type="button"
               onClick={playRemoteAudio}
-              className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-amber-400/30 bg-amber-500/15 py-1.5 text-[11px] font-semibold text-[#facc15] active:scale-[0.99] cursor-pointer"
+              className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-amber-400/30 bg-amber-500/15 py-2 text-xs font-semibold text-[#facc15] active:scale-[0.99] cursor-pointer"
             >
-              <Volume2 className="h-3.5 w-3.5" /> Tap to hear the call
+              <Volume2 className="h-4 w-4" /> Tap to hear the call
             </button>
           )}
         </div>
@@ -497,19 +770,24 @@ export default function CallScreen() {
         >
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0">
-              <p className="truncate text-[17px] font-semibold text-white">{peerName}</p>
-              <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs font-medium text-white/75">
-                <span className="flex items-center gap-1.5">
+              <p className="truncate text-[18px] font-bold text-white drop-shadow-xs">{peerName}</p>
+              <div className="mt-1 flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-black/55 px-3 py-1 backdrop-blur-md">
                   <span className={`h-2 w-2 rounded-full animate-pulse ${statusDotColor}`} />
-                  {statusLabel}
+                  <span className="text-sm sm:text-base font-bold tabular-nums tracking-tight text-white">
+                    {statusLabel}
+                  </span>
+                </span>
+                <span className="inline-flex items-center rounded-full border border-white/15 bg-black/50 px-2.5 py-1 backdrop-blur-md">
+                  <CallSignalBars quality={callQuality} showLabel />
                 </span>
                 {callIsMuted && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/25 px-2 py-0.5 text-[10.5px] font-semibold text-rose-200">
+                  <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/30 border border-rose-400/30 px-2.5 py-1 text-[11px] font-semibold text-rose-200 backdrop-blur-md">
                     <MicOff className="h-3 w-3" /> Muted
                   </span>
                 )}
                 {callIsCameraOff && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-white/15 px-2 py-0.5 text-[10.5px] font-semibold text-zinc-200">
+                  <span className="inline-flex items-center gap-1 rounded-full bg-white/15 px-2.5 py-1 text-[11px] font-semibold text-zinc-200 backdrop-blur-md">
                     <VideoOff className="h-3 w-3" /> Cam off
                   </span>
                 )}
@@ -520,17 +798,17 @@ export default function CallScreen() {
                 <button
                   type="button"
                   onClick={minimizeCall}
-                  className="flex h-10 w-10 items-center justify-center rounded-full bg-black/40 text-white backdrop-blur-sm transition active:scale-95 cursor-pointer"
-                  aria-label="Minimize call"
-                  title="Minimize"
+                  className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/45 text-white backdrop-blur-sm transition active:scale-95 cursor-pointer"
+                  aria-label="Minimize call to PiP"
+                  title="Minimize (Picture-in-Picture)"
                 >
-                  <Minimize2 className="h-4 w-4" />
+                  <Minimize2 className="h-4.5 w-4.5" />
                 </button>
               )}
               <button
                 type="button"
                 onClick={endCall}
-                className="flex h-10 w-10 items-center justify-center rounded-full bg-black/40 text-white backdrop-blur-sm transition active:scale-95 cursor-pointer"
+                className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/45 text-white backdrop-blur-sm transition active:scale-95 cursor-pointer"
                 aria-label="End call"
               >
                 <X className="h-5 w-5" />
@@ -586,67 +864,67 @@ export default function CallScreen() {
               headsetInfo={callHeadsetInfo}
               variant="overlay"
             />
-            <div className="flex items-start justify-center gap-4 sm:gap-5">
-              <div className="flex flex-col items-center gap-1">
+            <div className="flex items-start justify-center gap-4 sm:gap-6">
+              <div className="flex flex-col items-center gap-1.5">
                 <button
                   type="button"
                   onClick={toggleMute}
-                  className={`flex h-13 w-13 sm:h-14 sm:w-14 shrink-0 items-center justify-center rounded-full border backdrop-blur-sm transition active:scale-95 cursor-pointer ${
+                  className={`flex h-14 w-14 sm:h-16 sm:w-16 shrink-0 items-center justify-center rounded-full border backdrop-blur-sm transition active:scale-95 cursor-pointer ${
                     callIsMuted
-                      ? 'border-rose-500/40 bg-rose-500/25 text-rose-300'
-                      : 'border-white/20 bg-white/10 text-white'
+                      ? 'border-rose-500/50 bg-rose-500/30 text-rose-200'
+                      : 'border-white/25 bg-white/12 text-white'
                   }`}
                   aria-label={callIsMuted ? 'Unmute microphone' : 'Mute microphone'}
                 >
                   {callIsMuted ? <MicOff className="h-6 w-6" /> : <Mic className="h-6 w-6" />}
                 </button>
-                <span className="text-[10.5px] font-medium text-white/75">
+                <span className="text-[11px] font-semibold text-white/80">
                   {callIsMuted ? 'Unmute' : 'Mute'}
                 </span>
               </div>
 
-              <div className="flex flex-col items-center gap-1">
+              <div className="flex flex-col items-center gap-1.5">
                 <button
                   type="button"
                   onClick={toggleVideoCamera}
                   disabled={!callLocalStream}
-                  className={`flex h-13 w-13 sm:h-14 sm:w-14 shrink-0 items-center justify-center rounded-full border backdrop-blur-sm transition active:scale-95 cursor-pointer disabled:opacity-45 ${
+                  className={`flex h-14 w-14 sm:h-16 sm:w-16 shrink-0 items-center justify-center rounded-full border backdrop-blur-sm transition active:scale-95 cursor-pointer disabled:opacity-45 ${
                     callIsCameraOff
-                      ? 'border-rose-500/40 bg-rose-500/25 text-rose-300'
-                      : 'border-white/20 bg-white/10 text-white'
+                      ? 'border-rose-500/50 bg-rose-500/30 text-rose-200'
+                      : 'border-white/25 bg-white/12 text-white'
                   }`}
                   aria-label={callIsCameraOff ? 'Turn camera on' : 'Turn camera off'}
                 >
                   {callIsCameraOff ? <VideoOff className="h-6 w-6" /> : <Video className="h-6 w-6" />}
                 </button>
-                <span className="text-[10.5px] font-medium text-white/75">
+                <span className="text-[11px] font-semibold text-white/80">
                   {callIsCameraOff ? 'Cam on' : 'Camera'}
                 </span>
               </div>
 
-              <div className="flex flex-col items-center gap-1">
+              <div className="flex flex-col items-center gap-1.5">
                 <button
                   type="button"
                   onClick={handleCameraSwitch}
                   disabled={!callLocalStream || switchingCamera}
-                  className="flex h-13 w-13 sm:h-14 sm:w-14 shrink-0 items-center justify-center rounded-full border border-white/20 bg-white/10 text-white backdrop-blur-sm transition active:scale-95 cursor-pointer disabled:opacity-45"
+                  className="flex h-14 w-14 sm:h-16 sm:w-16 shrink-0 items-center justify-center rounded-full border border-white/25 bg-white/12 text-white backdrop-blur-sm transition active:scale-95 cursor-pointer disabled:opacity-45"
                   aria-label="Switch front or back camera"
                 >
                   <SwitchCamera className={`h-6 w-6 ${switchingCamera ? 'animate-pulse' : ''}`} />
                 </button>
-                <span className="text-[10.5px] font-medium text-white/75">Flip</span>
+                <span className="text-[11px] font-semibold text-white/80">Flip</span>
               </div>
 
-              <div className="flex flex-col items-center gap-1">
+              <div className="flex flex-col items-center gap-1.5">
                 <button
                   type="button"
                   onClick={endCall}
-                  className="flex h-13 w-13 sm:h-14 sm:w-14 shrink-0 items-center justify-center rounded-full border border-rose-500/50 bg-rose-600 text-white shadow-[0_0_24px_rgba(239,68,68,0.4)] transition active:scale-95 cursor-pointer"
+                  className="flex h-14 w-14 sm:h-16 sm:w-16 shrink-0 items-center justify-center rounded-full border border-rose-500/60 bg-rose-600 text-white shadow-[0_0_24px_rgba(239,68,68,0.45)] transition active:scale-95 cursor-pointer"
                   aria-label="End call"
                 >
                   <Phone className="h-6 w-6 rotate-[135deg]" />
                 </button>
-                <span className="text-[10.5px] font-medium text-rose-300">End</span>
+                <span className="text-[11px] font-semibold text-rose-300">End</span>
               </div>
             </div>
           </div>
@@ -666,18 +944,19 @@ export default function CallScreen() {
         className={`w-full max-w-md max-h-[94dvh] rounded-3xl sm:rounded-[32px] border border-white/10 bg-[#090a0c] shadow-2xl overflow-hidden flex flex-col ${modalMotionClass(callPresence.isClosing)}`}
       >
         {/* Header */}
-        <div className="flex items-center justify-between gap-3 px-5 sm:px-6 py-4 sm:py-5 border-b border-white/5 shrink-0">
+        <div className="flex items-center justify-between gap-3 px-5 sm:px-6 py-4 border-b border-white/5 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="h-10 w-10 shrink-0 rounded-2xl border border-white/10 flex items-center justify-center bg-white/5">
               <Phone className="h-5 w-5 text-[#facc15]" />
             </div>
             <div className="min-w-0">
-              <p className="text-xs font-medium text-zinc-400 uppercase tracking-wider truncate">
-                {viewIsCallerRinging ? 'Calling…' : 'Voice Call'} · {peerName}
+              <p className="text-[11px] font-semibold text-zinc-400 uppercase tracking-wider truncate">
+                {viewIsCallerRinging ? 'Calling…' : 'Voice Call'}
               </p>
-              <p className="text-[17px] sm:text-[20px] font-semibold text-white">
-                {statusLabel}
-              </p>
+              <div className="flex items-center gap-2">
+                <p className="text-base sm:text-lg font-bold text-white truncate">{peerName}</p>
+                <CallSignalBars quality={callQuality} compact />
+              </div>
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-2">
@@ -685,29 +964,29 @@ export default function CallScreen() {
               <button
                 type="button"
                 onClick={minimizeCall}
-                className="h-9 w-9 rounded-full border border-white/10 flex items-center justify-center text-zinc-200 hover:bg-white/10 active:scale-95 transition cursor-pointer"
+                className="h-11 w-11 rounded-full border border-white/10 flex items-center justify-center text-zinc-200 hover:bg-white/10 active:scale-95 transition cursor-pointer"
                 aria-label="Minimize call"
                 title="Minimize"
               >
-                <Minimize2 className="h-4 w-4" />
+                <Minimize2 className="h-4.5 w-4.5" />
               </button>
             )}
             <button
               type="button"
               onClick={endCall}
-              className="h-9 w-9 rounded-full border border-white/10 flex items-center justify-center text-white hover:bg-white/10 active:scale-95 transition cursor-pointer"
+              className="h-11 w-11 rounded-full border border-white/10 flex items-center justify-center text-white hover:bg-white/10 active:scale-95 transition cursor-pointer"
               aria-label="End call"
             >
-              <X className="h-4 w-4" />
+              <X className="h-5 w-5" />
             </button>
           </div>
         </div>
 
         {/* Body */}
         <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
-          <div className="flex min-h-full flex-col items-center justify-center py-6 sm:py-8 px-4 sm:px-6">
+          <div className="flex min-h-full flex-col items-center justify-center py-5 sm:py-7 px-4 sm:px-6">
           {/* Peer avatar + live connection indicator */}
-          <div className="relative w-full aspect-square max-w-[180px] sm:max-w-[220px] mx-auto mb-5 sm:mb-6">
+          <div className="relative w-full aspect-square max-w-[164px] sm:max-w-[200px] mx-auto mb-4 sm:mb-5">
             <PeerAvatarCircle
               avatarUrl={peerAvatar}
               peerName={peerName}
@@ -722,22 +1001,33 @@ export default function CallScreen() {
             </div>
           </div>
 
-          <div className="text-center mb-5 sm:mb-6">
-            <p className={`text-xs sm:text-sm font-medium tracking-wide ${
-              viewIsReconnecting ? 'text-amber-400' : 'text-zinc-400'
+          <div className="text-center mb-5 sm:mb-6 flex flex-col items-center gap-2">
+            <p className={`font-black tracking-tight tabular-nums ${
+              timerReady
+                ? 'text-3xl sm:text-4xl text-white'
+                : 'text-2xl sm:text-3xl text-amber-300'
             }`}>
-              {statusDetailText}
+              {timerReady ? formattedTimer : statusLabel}
             </p>
+            <div className="inline-flex flex-wrap items-center justify-center gap-2.5 rounded-full border border-white/10 bg-white/[0.04] px-3.5 py-1.5">
+              <span className={`text-xs font-medium tracking-wide ${
+                viewIsReconnecting ? 'text-amber-400' : 'text-zinc-300'
+              }`}>
+                {statusDetailText}
+              </span>
+              <span className="h-3 w-px bg-white/15" aria-hidden="true" />
+              <CallSignalBars quality={callQuality} showLabel />
+            </div>
             {callIsMuted && (
-              <span className="mt-2 inline-flex items-center gap-1 rounded-full border border-rose-500/30 bg-rose-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-rose-300">
-                <MicOff className="h-3 w-3" /> Mic muted
+              <span className="mt-1 inline-flex items-center gap-1 rounded-full border border-rose-500/30 bg-rose-500/15 px-3 py-1 text-xs font-semibold text-rose-300">
+                <MicOff className="h-3.5 w-3.5" /> Mic muted
               </span>
             )}
             {audioBlocked && (
               <button
                 type="button"
                 onClick={playRemoteAudio}
-                className="mt-3 inline-flex items-center gap-2 rounded-full border border-amber-400/40 bg-amber-500/20 px-4 py-2 text-[13px] font-semibold text-[#facc15] active:scale-95"
+                className="mt-2 inline-flex items-center gap-2 rounded-full border border-amber-400/40 bg-amber-500/20 px-4 py-2.5 text-[13px] font-semibold text-[#facc15] active:scale-95"
               >
                 <Volume2 className="h-4 w-4" /> Tap to hear the call
               </button>
@@ -745,33 +1035,33 @@ export default function CallScreen() {
           </div>
 
           {/* Controls */}
-          <div className="flex w-full flex-col items-center gap-4 px-2 pb-2">
+          <div className="flex w-full flex-col items-center gap-5 px-2 pb-2">
             <SpeakerSwitch
               mode={callSpeakerMode}
               onChange={setSpeakerMode}
               headsetInfo={callHeadsetInfo}
               variant="card"
             />
-            <div className="flex w-full justify-center gap-7">
+            <div className="flex w-full justify-center gap-8">
               <div className="flex flex-col items-center gap-1.5">
                 <button
                   type="button"
                   onClick={toggleMute}
-                  className={`h-14 w-14 shrink-0 rounded-full border flex items-center justify-center transition-all cursor-pointer active:scale-95 ${
+                  className={`h-16 w-16 shrink-0 rounded-full border flex items-center justify-center transition-all cursor-pointer active:scale-95 ${
                     callIsMuted
-                      ? 'bg-rose-500/20 border-rose-500/40 text-rose-400'
-                      : 'bg-white/5 border-white/10 text-white hover:bg-white/10'
+                      ? 'bg-rose-500/20 border-rose-500/50 text-rose-400'
+                      : 'bg-white/8 border-white/15 text-white hover:bg-white/15'
                   }`}
                   title={callIsMuted ? 'Unmute microphone' : 'Mute microphone'}
                   aria-label={callIsMuted ? 'Unmute microphone' : 'Mute microphone'}
                 >
                   {callIsMuted ? (
-                    <MicOff className="h-5 w-5 text-rose-400" />
+                    <MicOff className="h-6 w-6 text-rose-400" />
                   ) : (
-                    <Mic className="h-5 w-5 text-white" />
+                    <Mic className="h-6 w-6 text-white" />
                   )}
                 </button>
-                <span className="text-[11px] font-medium text-zinc-400">
+                <span className="text-xs font-medium text-zinc-300">
                   {callIsMuted ? 'Unmute' : 'Mute'}
                 </span>
               </div>
@@ -779,13 +1069,13 @@ export default function CallScreen() {
                 <button
                   type="button"
                   onClick={endCall}
-                  className="h-14 w-14 shrink-0 rounded-full border border-rose-500/50 bg-rose-600 flex items-center justify-center text-white shadow-[0_0_20px_rgba(239,68,68,0.35)] transition-all hover:bg-rose-500 active:scale-95 cursor-pointer"
+                  className="h-16 w-16 shrink-0 rounded-full border border-rose-500/50 bg-rose-600 flex items-center justify-center text-white shadow-[0_0_24px_rgba(239,68,68,0.4)] transition-all hover:bg-rose-500 active:scale-95 cursor-pointer"
                   title="End call"
                   aria-label="End call"
                 >
                   <Phone className="h-6 w-6 rotate-[135deg]" />
                 </button>
-                <span className="text-[11px] font-medium text-rose-400">End</span>
+                <span className="text-xs font-medium text-rose-400">End</span>
               </div>
             </div>
           </div>

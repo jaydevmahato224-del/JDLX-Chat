@@ -3,9 +3,11 @@ import {
   AUTH_COOKIE_REQUEST_HEADER,
   SESSION_HINT_KEY,
   consumeLegacyAuthFromStorage,
+  createTimeoutError,
   hasSessionHintInStorage,
   isAuthSkipRetryEndpoint,
   isCookieAuthEndpoint,
+  normalizeFetchAbortError,
   resolveChatRequestUrl,
   scrubAuthFromStorage,
 } from './authSessionHelpers'
@@ -103,7 +105,10 @@ async function refreshChatToken(explicitRefreshToken = null) {
 
   refreshInFlight = (async () => {
     const controller = new AbortController()
-    const timeoutId = setTimeout(() => controller.abort(), TOKEN_REFRESH_TIMEOUT_MS)
+    const timeoutId = setTimeout(
+      () => controller.abort(createTimeoutError()),
+      TOKEN_REFRESH_TIMEOUT_MS
+    )
     try {
       const res = await fetch(buildChatUrl('/chat/auth/refresh'), {
         method: 'POST',
@@ -158,7 +163,10 @@ async function refreshChatToken(explicitRefreshToken = null) {
 async function verifyLegacyAccessToken(legacyToken) {
   if (!legacyToken) return { token: null, user: null, isExplicitAuthFailure: false }
   const controller = new AbortController()
-  const timeoutId = setTimeout(() => controller.abort(), TOKEN_REFRESH_TIMEOUT_MS)
+  const timeoutId = setTimeout(
+    () => controller.abort(createTimeoutError()),
+    TOKEN_REFRESH_TIMEOUT_MS
+  )
   try {
     const res = await fetch(buildChatUrl('/chat/auth/session'), {
       method: 'GET',
@@ -256,9 +264,13 @@ export async function apiFetch(endpoint, options = {}) {
 
   let timeoutController = null
   let timeoutId = null
+  let timedOut = false
   if (Number.isFinite(effectiveTimeoutMs) && effectiveTimeoutMs > 0) {
     timeoutController = new AbortController()
-    timeoutId = setTimeout(() => timeoutController.abort(), effectiveTimeoutMs)
+    timeoutId = setTimeout(() => {
+      timedOut = true
+      timeoutController.abort(createTimeoutError())
+    }, effectiveTimeoutMs)
   }
   const signals = [fetchOptions.signal, timeoutController?.signal].filter(Boolean)
   let combinedSignal = fetchOptions.signal
@@ -328,6 +340,11 @@ export async function apiFetch(endpoint, options = {}) {
     }
 
     return response
+  } catch (err) {
+    throw normalizeFetchAbortError(err, {
+      timedOut,
+      externalAborted: Boolean(fetchOptions.signal?.aborted),
+    })
   } finally {
     if (timeoutId) clearTimeout(timeoutId)
   }

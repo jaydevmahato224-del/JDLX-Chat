@@ -54,15 +54,38 @@ export function buildUploadProxyFallbackUrl(value, backendOrigin, apiBaseUrl) {
   return proxied && proxied !== resolved ? proxied : ''
 }
 
+export function shouldUseSameOriginMediaProxy({
+  hostname = '',
+  origin = '',
+  backendOrigin = '',
+  isNative = false,
+} = {}) {
+  if (isNative) return false
+  if (origin && backendOrigin && origin === backendOrigin) return false
+  const host = String(hostname || '').toLowerCase()
+  return (
+    host.endsWith('.vercel.app') ||
+    host === 'chat.jdlxmobile.in' ||
+    host === 'jdlxmobile.in' ||
+    host === 'www.jdlxmobile.in'
+  )
+}
+
 /**
  * Ordered list of image URLs to try for an avatar/upload before falling back
  * to initials/placeholder UI.
  */
-export function buildImageFallbackCandidates(value, backendOrigin, apiBaseUrl) {
+export function buildImageFallbackCandidates(value, backendOrigin, apiBaseUrl, options = {}) {
   const primary = resolveMediaUrlWithOrigin(value, backendOrigin)
   if (!primary) return []
   const out = [primary]
   const proxy = buildUploadProxyFallbackUrl(primary, backendOrigin, apiBaseUrl)
   if (proxy && proxy !== primary) out.push(proxy)
+  if (shouldUseSameOriginMediaProxy({ ...options, backendOrigin })) {
+    const sameOriginProxy = buildUploadProxyFallbackUrl(primary, backendOrigin, '/api')
+    if (sameOriginProxy && !out.includes(sameOriginProxy)) {
+      out.push(sameOriginProxy)
+    }
+  }
   return out
 }

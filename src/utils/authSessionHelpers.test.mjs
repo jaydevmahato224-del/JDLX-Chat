@@ -1,15 +1,21 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  AUTH_REQUEST_TIMEOUT_MS,
   LEGACY_REFRESH_KEY,
   LEGACY_TOKEN_KEY,
   LEGACY_USER_KEY,
+  SERVER_BUSY_ERROR_MESSAGE,
   SESSION_HINT_KEY,
+  TIMEOUT_ERROR_MESSAGE,
   consumeLegacyAuthFromStorage,
+  createTimeoutError,
+  executeAuthSubmission,
   hasSessionHintInStorage,
   isAuthSkipRetryEndpoint,
   isCookieAuthEndpoint,
   mapOAuthErrorMessage,
+  normalizeFetchAbortError,
   parseOAuthCallbackParams,
   resolveChatRequestUrl,
   sanitizeUsernameInput,
@@ -142,4 +148,119 @@ test('Audit #14: sanitizeUsernameInput preserves handles ending in gmail/yahooin
   assert.equal(sanitizeUsernameInput('alice@gmail.com'), 'alice')
   assert.equal(sanitizeUsernameInput('bob.yahoo.in'), 'bob')
   assert.equal(sanitizeUsernameInput('Dev_User_99'), 'dev_user_99')
+})
+
+test('normalizeFetchAbortError converts browser abort-without-reason into TimeoutError while preserving caller aborts', () => {
+  const abortWithoutReason = Object.assign(new Error('signal is aborted without reason'), {
+    name: 'AbortError',
+  })
+  const normalized = normalizeFetchAbortError(abortWithoutReason, { timedOut: false })
+  assert.equal(normalized.name, 'TimeoutError')
+  assert.equal(normalized.isTimeout, true)
+  assert.equal(normalized.message, TIMEOUT_ERROR_MESSAGE)
+
+  const callerAbort = Object.assign(new Error('Component unmounted'), { name: 'AbortError' })
+  assert.equal(
+    normalizeFetchAbortError(callerAbort, { timedOut: true, externalAborted: true }),
+    callerAbort
+  )
+})
+
+test('executeAuthSubmission retries once on transient 500 or timeout for idempotent login and surfaces friendly messages', async () => {
+  const calls = []
+  const okData = { chat_token: 'tok-1', user: { id: 'u1' }, room: { id: 'r1' } }
+
+  // 1. Transient 500 followed by 200 succeeds cleanly with cold-boot-safe timeout
+  let attempt = 0
+  const data = await executeAuthSubmission(
+    async (endpoint, opts) => {
+      calls.push({ endpoint, timeoutMs: opts.timeoutMs })
+      attempt += 1
+      if (attempt === 1) {
+        return {
+          ok: false,
+          status: 500,
+          json: async () => ({ success: false, message: 'Internal server error' }),
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ success: true, data: okData }),
+      }
+    },
+    '/chat/auth/login',
+    { identifier: 'jaydev', password: 'secret' },
+    'Login failed',
+    { retryOnTransient: true, retryDelayMs: 0 }
+  )
+  assert.deepEqual(data, okData)
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0].timeoutMs, AUTH_REQUEST_TIMEOUT_MS)
+
+  // 2. Transient timeout followed by 200 succeeds cleanly
+  let timeoutAttempt = 0
+  const dataAfterTimeout = await executeAuthSubmission(
+    async () => {
+      timeoutAttempt += 1
+      if (timeoutAttempt === 1) throw createTimeoutError()
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ success: true, data: okData }),
+      }
+    },
+    '/chat/auth/login',
+    { identifier: 'jaydev', password: 'secret' },
+    'Login failed',
+    { retryOnTransient: true, retryDelayMs: 0 }
+  )
+  assert.deepEqual(dataAfterTimeout, okData)
+  assert.equal(timeoutAttempt, 2)
+
+  // 3. 401 Invalid credentials NEVER retries and preserves server message
+  let authCalls = 0
+  await assert.rejects(
+    () =>
+      executeAuthSubmission(
+        async () => {
+          authCalls += 1
+          return {
+            ok: false,
+            status: 401,
+            json: async () => ({ success: false, message: 'Invalid credentials' }),
+          }
+        },
+        '/chat/auth/login',
+        { identifier: 'jaydev', password: 'wrong' },
+        'Login failed',
+        { retryOnTransient: true, retryDelayMs: 0 }
+      ),
+    (err) => err.message === 'Invalid credentials' && err.status === 401
+  )
+  assert.equal(authCalls, 1)
+
+  // 4. Non-JSON 502 HTML gateway response on non-retried register surfaces clean busy message (never retries)
+  let registerCalls = 0
+  await assert.rejects(
+    () =>
+      executeAuthSubmission(
+        async () => {
+          registerCalls += 1
+          return {
+            ok: false,
+            status: 502,
+            json: async () => {
+              throw new SyntaxError('Unexpected token <')
+            },
+          }
+        },
+        '/chat/auth/register',
+        { username: 'jaydev' },
+        'Registration failed',
+        { retryOnTransient: false, retryDelayMs: 0 }
+      ),
+    (err) => err.message === SERVER_BUSY_ERROR_MESSAGE
+  )
+  assert.equal(registerCalls, 1)
 })

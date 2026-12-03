@@ -30,7 +30,12 @@ import { useShallow } from 'zustand/react/shallow'
 import { useChatStore } from '../store/useChatStore'
 import { API_BASE_URL, resolveMediaUrl, isCapacitorNative } from '../config'
 import { apiFetch } from '../utils/apiFetch'
-import { mapOAuthErrorMessage, parseOAuthCallbackParams, sanitizeUsernameInput } from '../utils/authSessionHelpers'
+import {
+  executeAuthSubmission,
+  mapOAuthErrorMessage,
+  parseOAuthCallbackParams,
+  sanitizeUsernameInput,
+} from '../utils/authSessionHelpers'
 import { useScreenProtection } from '../utils/screenProtection'
 import { isIOSDevice, IOS_THEME_LOCK_NOTICE } from '../utils/platformCapabilities'
 import AppOnlyFeatureNotice from '../components/AppOnlyFeatureNotice'
@@ -52,16 +57,13 @@ async function createPkcePair() {
 }
 
 async function exchangeOAuthHandoff(code, verifier) {
-  const res = await apiFetch('/chat/auth/exchange-handoff', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ code, verifier })
-  })
-  const json = await res.json()
-  if (!res.ok || !json.success) {
-    throw new Error(json.message || 'Could not complete Google sign-in.')
-  }
-  return json.data
+  return executeAuthSubmission(
+    apiFetch,
+    '/chat/auth/exchange-handoff',
+    { code, verifier },
+    'Could not complete Google sign-in.',
+    { retryOnTransient: false }
+  )
 }
 
 function parseGoogleTicket(ticket) {
