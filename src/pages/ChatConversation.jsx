@@ -228,6 +228,7 @@ export default function ChatConversation() {
     activeConversation,
     activeRoomId,
     fetchConversations,
+    refreshEncryptionKeys,
     selectConversation,
     fetchRoomMessages,
     hydrateCachedMessages,
@@ -446,11 +447,19 @@ export default function ChatConversation() {
   const [moodModalTab, setMoodModalTab] = useState('mine')
   const [showReconnectModal, setShowReconnectModal] = useState(false)
   const [showCapsuleModal, setShowCapsuleModal] = useState(false)
+  const [capsuleModalTab, setCapsuleModalTab] = useState('compose')
+  const [capsuleClockMs, setCapsuleClockMs] = useState(() => Date.now())
+  const capsuleAutoUnlockRef = useRef(0)
+  const openCapsuleModal = useCallback((initialTab = 'compose') => {
+    setCapsuleModalTab(initialTab === 'list' ? 'list' : 'compose')
+    setShowCapsuleModal(true)
+  }, [])
   const [showMemoriesModal, setShowMemoriesModal] = useState(false)
   const [showGhostModal, setShowGhostModal] = useState(false)
   const [showStatusComposer, setShowStatusComposer] = useState(false)
   const [statusViewerState, setStatusViewerState] = useState(null)
   const [privacyShieldTarget, setPrivacyShieldTarget] = useState(null)
+  const [isRefreshingKeys, setIsRefreshingKeys] = useState(false)
   const [appOnlyNoticeTitle, setAppOnlyNoticeTitle] = useState('')
   // ── Group chat UI state ──
   const [showCreateGroupModal, setShowCreateGroupModal] = useState(false)
@@ -1693,6 +1702,30 @@ export default function ChatConversation() {
     if (copied) toast.success('Device fingerprint copied to clipboard!')
     else toast.error('Could not copy to clipboard')
   }
+
+  const handleRefreshEncryptionKeys = useCallback(async () => {
+    if (isRefreshingKeys) return
+    setIsRefreshingKeys(true)
+    triggerHaptic('light')
+    try {
+      const res = await refreshEncryptionKeys(activeConversation?.id || activeRoomId)
+      if (res?.status === 'ready') {
+        toast.success('Encryption keys updated — messaging unlocked.')
+      } else if (res?.status === 'pin_required') {
+        openRecoverySetup()
+        toast('Enter your Recovery PIN to unlock end-to-end encryption.')
+      } else if (res?.status === 'missing_peer_key') {
+        const name = res.contactName || 'This contact'
+        toast(`${name} hasn't opened JDLX Chat since end-to-end encryption v2 was enabled, so their public key isn't on the server yet.`, { duration: 4500 })
+      } else if (res?.status === 'error') {
+        toast.error(res.error || 'Could not reach server to refresh encryption keys.')
+      } else {
+        toast.error(res?.policy?.warning || 'Encryption key is still unavailable.')
+      }
+    } finally {
+      setIsRefreshingKeys(false)
+    }
+  }, [isRefreshingKeys, refreshEncryptionKeys, activeConversation?.id, activeRoomId, openRecoverySetup])
 
   const handleClearCache = async () => {
     try {
@@ -2991,6 +3024,43 @@ export default function ChatConversation() {
     if (!chatToken || !activeRoomId) return
     fetchRoomCapsules(activeRoomId)
   }, [chatToken, activeRoomId, fetchRoomCapsules])
+
+  const activeScheduledCapsules = useMemo(() => {
+    const raw = capsulesByRoom?.[String(activeRoomId)]?.capsules || []
+    return raw
+      .filter((c) => c.status === 'scheduled')
+      .slice()
+      .sort((a, b) => {
+        const ta = a.unlock_at_utc ? new Date(a.unlock_at_utc).getTime() : Infinity
+        const tb = b.unlock_at_utc ? new Date(b.unlock_at_utc).getTime() : Infinity
+        return ta - tb
+      })
+  }, [capsulesByRoom, activeRoomId])
+
+  useEffect(() => {
+    if (!chatToken || !activeRoomId || !activeScheduledCapsules.length || featureFlags?.secret_capsule === false) {
+      return undefined
+    }
+    const tickNow = () => {
+      const now = Date.now()
+      setCapsuleClockMs(now)
+      const earliestDue = activeScheduledCapsules.some((c) => {
+        const targetMs = c.unlock_at_utc ? new Date(c.unlock_at_utc).getTime() : 0
+        return Number.isFinite(targetMs) && targetMs > 0 && now >= targetMs + 1500
+      })
+      if (earliestDue && now - capsuleAutoUnlockRef.current >= 4000) {
+        capsuleAutoUnlockRef.current = now
+        fetchRoomCapsules(activeRoomId)
+      }
+    }
+    tickNow()
+    const nextTargetMs = activeScheduledCapsules[0]?.unlock_at_utc
+      ? new Date(activeScheduledCapsules[0].unlock_at_utc).getTime()
+      : Infinity
+    const intervalMs = Number.isFinite(nextTargetMs) && nextTargetMs - Date.now() <= 24 * 60 * 60 * 1000 ? 1000 : 30000
+    const timer = setInterval(tickNow, intervalMs)
+    return () => clearInterval(timer)
+  }, [chatToken, activeRoomId, activeScheduledCapsules, featureFlags?.secret_capsule, fetchRoomCapsules])
 
   // 2a-contacts. Sync device contacts & load permission status after startup prompt.
   useEffect(() => {
@@ -5339,23 +5409,23 @@ export default function ChatConversation() {
     }
 
     setMessageWindow((prev) => {
+      let next
       if (total <= DEFAULT_MESSAGE_WINDOW_SIZE) {
-        return { start: 0, end: total }
-      }
-      // Older messages prepended to index 0 (loadOlderMessages)
-      if (total > prevMeta.total && !sameId(headId, prevMeta.headId) && sameId(tailId, prevMeta.tailId)) {
-        return { start: 0, end: Math.min(total, MAX_RENDERED_WINDOW_ITEMS) }
-      }
-      // New message(s) appended at bottom while viewing tail
-      if (prev.end >= prevMeta.total) {
+        next = { start: 0, end: total }
+      } else if (total > prevMeta.total && !sameId(headId, prevMeta.headId) && sameId(tailId, prevMeta.tailId)) {
+        // Older messages prepended to index 0 (loadOlderMessages)
+        next = { start: 0, end: Math.min(total, MAX_RENDERED_WINDOW_ITEMS) }
+      } else if (prev.end >= prevMeta.total) {
+        // New message(s) appended at bottom while viewing tail
         const nextEnd = total
         const nextStart = Math.max(prev.start, nextEnd - MAX_RENDERED_WINDOW_ITEMS)
-        return { start: nextStart, end: nextEnd }
+        next = { start: nextStart, end: nextEnd }
+      } else {
+        const nextStart = Math.max(0, Math.min(prev.start, total))
+        const nextEnd = Math.max(nextStart, Math.min(prev.end, total))
+        next = { start: nextStart, end: nextEnd }
       }
-      return {
-        start: Math.max(0, Math.min(prev.start, total)),
-        end: Math.max(prev.start, Math.min(prev.end, total)),
-      }
+      return prev.start === next.start && prev.end === next.end ? prev : next
     })
     prevWindowMetaRef.current = { roomId: activeRoomId, total, headId, tailId }
   }, [activeRoomId, groupedMessages])
@@ -7705,17 +7775,6 @@ export default function ChatConversation() {
                           />
                         )}
                       </div>
-                      {peerTyping ? (
-                        <span className="absolute -bottom-0.5 -right-0.5 flex h-3.5 w-3.5 items-center justify-center pointer-events-none" title="Typing…">
-                          <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-amber-400 opacity-75" />
-                          <span className="relative inline-flex h-2.5 w-2.5 rounded-full border-2 border-white bg-amber-500 dark:border-[#0f1114]" />
-                        </span>
-                      ) : !activeConversation?.is_group && isContactOnline ? (
-                        <span className="absolute -bottom-0.5 -right-0.5 flex h-3.5 w-3.5 items-center justify-center pointer-events-none" title="Online">
-                          <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
-                          <span className="presence-beacon relative inline-flex h-2.5 w-2.5 rounded-full border-2 border-white bg-emerald-500 dark:border-[#0f1114]" />
-                        </span>
-                      ) : null}
                     </div>
 
                     <div className="min-w-0 flex-1">
@@ -7875,10 +7934,18 @@ export default function ChatConversation() {
                             <span>Syncing keys…</span>
                           </span>
                         ) : (
-                          <span className="hidden sm:flex items-center gap-1 text-[10px] font-semibold text-rose-600 dark:text-rose-400 truncate" title={e2eeSendBlock?.warning || 'End-to-end encryption unavailable'}>
-                            <ShieldAlert className="w-2.5 h-2.5 shrink-0" />
-                            <span>{identityNeedsPassphrase ? 'Unlock E2EE PIN' : 'E2EE key missing'}</span>
-                          </span>
+                          <button
+                            type="button"
+                            onClick={identityNeedsPassphrase ? openRecoverySetup : handleRefreshEncryptionKeys}
+                            disabled={isRefreshingKeys}
+                            className="hidden sm:flex items-center gap-1 text-[10px] font-semibold text-rose-600 dark:text-rose-400 truncate hover:underline cursor-pointer disabled:opacity-60"
+                            title={e2eeSendBlock?.warning || 'End-to-end encryption unavailable — click to refresh keys'}
+                          >
+                            {isRefreshingKeys
+                              ? <RefreshCw className="w-2.5 h-2.5 shrink-0 animate-spin" />
+                              : <ShieldAlert className="w-2.5 h-2.5 shrink-0" />}
+                            <span>{identityNeedsPassphrase ? 'Unlock E2EE PIN' : (isRefreshingKeys ? 'Checking keys…' : 'E2EE key missing')}</span>
+                          </button>
                         )}
                       </p>
                     </div>
@@ -8041,7 +8108,7 @@ export default function ChatConversation() {
                             onClick={() => {
                               triggerHaptic('light')
                               setShowMobileChatMenu(false)
-                              setShowCapsuleModal(true)
+                              openCapsuleModal('compose')
                             }}
                             className={`w-full px-3 py-2.5 text-left rounded-xl text-xs font-semibold flex items-center gap-3 transition-colors cursor-pointer ${
                               isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-white/[0.06] text-zinc-100'
@@ -8295,36 +8362,77 @@ export default function ChatConversation() {
                 )}
 
                 {/* Sealed Secret Message Capsule Countdown Strip */}
-                {featureFlags?.secret_capsule !== false && (() => {
-                  const roomCaps = (capsulesByRoom?.[String(activeRoomId)]?.capsules || []).filter((c) => c.status === 'scheduled')
-                  if (!roomCaps.length) return null
-                  const nextCap = roomCaps[0]
-                  const unlockLabel = nextCap.unlock_at_utc
-                    ? new Date(nextCap.unlock_at_utc).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
-                    : ''
+                {featureFlags?.secret_capsule !== false && activeScheduledCapsules.length > 0 && (() => {
+                  const nextCap = activeScheduledCapsules[0]
+                  const targetMs = nextCap.unlock_at_utc ? new Date(nextCap.unlock_at_utc).getTime() : 0
+                  const secLeft = targetMs > 0 ? Math.max(0, Math.floor((targetMs - capsuleClockMs) / 1000)) : 0
+                  let countdownLabel = ''
+                  if (targetMs > 0) {
+                    if (secLeft <= 0) {
+                      countdownLabel = 'Unlocking…'
+                    } else if (secLeft < 3600) {
+                      const m = Math.floor(secLeft / 60)
+                      const s = secLeft % 60
+                      countdownLabel = `in ${m}m ${s}s`
+                    } else if (secLeft < 86400) {
+                      const h = Math.floor(secLeft / 3600)
+                      const m = Math.floor((secLeft % 3600) / 60)
+                      countdownLabel = `in ${h}h ${m}m`
+                    } else {
+                      countdownLabel = new Date(targetMs).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+                    }
+                  }
+                  const capTitle = nextCap.title?.trim()
+                  const capSummary = activeScheduledCapsules.length > 1
+                    ? `${activeScheduledCapsules.length} Capsules sealed`
+                    : capTitle
+                      ? capTitle
+                      : (nextCap.is_mine ? 'Your Secret Capsule' : 'Surprise Capsule sealed for you')
                   return (
                     <div className="w-full flex justify-center mb-3 px-3 select-none">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          triggerHaptic('light')
-                          setShowCapsuleModal(true)
-                        }}
-                        className={`max-w-sm w-full rounded-2xl px-3.5 py-2 border flex items-center justify-between gap-2.5 cursor-pointer transition-all shadow-xs active:scale-[0.99] ${
-                          isLight
-                            ? 'bg-amber-50 border-amber-200 text-amber-950 hover:bg-amber-100/70'
-                            : 'bg-[#1a1814] border-amber-500/30 text-amber-100 hover:bg-amber-500/10'
-                        }`}
-                      >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <Hourglass className="w-3.5 h-3.5 text-[#facc15] shrink-0" />
-                          <span className="text-[11px] font-bold truncate">
-                            {roomCaps.length} Secret Capsule{roomCaps.length > 1 ? 's' : ''} sealed
-                            {unlockLabel ? ` • Unlocks ${unlockLabel}` : ''}
-                          </span>
-                        </div>
-                        <span className="text-[10px] font-black uppercase text-[#facc15] shrink-0">View</span>
-                      </button>
+                      <div className={`max-w-md w-full rounded-2xl p-1 border flex items-center gap-1 shadow-xs ${
+                        isLight
+                          ? 'bg-amber-50 border-amber-200 text-amber-950'
+                          : 'bg-[#1a1814] border-amber-500/30 text-amber-100'
+                      }`}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            triggerHaptic('light')
+                            openCapsuleModal('list')
+                          }}
+                          className={`flex-1 min-w-0 flex items-center justify-between gap-2.5 px-2.5 py-1.5 rounded-xl cursor-pointer transition-colors ${
+                            isLight ? 'hover:bg-amber-100/70' : 'hover:bg-amber-500/10'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <Hourglass className="w-3.5 h-3.5 text-[#facc15] shrink-0" />
+                            <div className="min-w-0 text-left">
+                              <p className="text-[11px] font-bold truncate">{capSummary}</p>
+                              {countdownLabel && (
+                                <p className={`text-[10px] font-mono ${isLight ? 'text-amber-700' : 'text-amber-300/80'}`}>
+                                  Unlocks {countdownLabel}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                          <span className="text-[10px] font-black uppercase text-[#facc15] shrink-0">View</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            triggerHaptic('light')
+                            openCapsuleModal('compose')
+                          }}
+                          title="Seal another Secret Capsule"
+                          aria-label="Seal new capsule"
+                          className={`p-2 rounded-xl text-[#facc15] cursor-pointer transition-colors shrink-0 ${
+                            isLight ? 'hover:bg-amber-200/70 text-amber-800' : 'hover:bg-amber-500/15'
+                          }`}
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
                   )
                 })()}
@@ -8638,7 +8746,7 @@ export default function ChatConversation() {
                           onClick={() => {
                             triggerHaptic('light')
                             setShowAttachmentTray(false)
-                            setShowCapsuleModal(true)
+                            openCapsuleModal('compose')
                           }}
                           className="flex flex-col items-center gap-1.5 group cursor-pointer active:scale-95 transition-transform"
                         >
@@ -8844,10 +8952,12 @@ export default function ChatConversation() {
                     ) : (
                       <button
                         type="button"
-                        onClick={() => fetchConversations()}
-                        className="underline text-amber-600 dark:text-amber-300 font-black cursor-pointer"
+                        onClick={handleRefreshEncryptionKeys}
+                        disabled={isRefreshingKeys}
+                        className="inline-flex items-center gap-1 underline text-amber-600 dark:text-amber-300 font-black cursor-pointer disabled:opacity-60 disabled:cursor-wait"
                       >
-                        Refresh keys
+                        <RefreshCw className={`w-3 h-3 ${isRefreshingKeys ? 'animate-spin' : ''}`} />
+                        <span>{isRefreshingKeys ? 'Checking keys…' : 'Refresh keys'}</span>
                       </button>
                     )}
                   </div>
@@ -10913,7 +11023,7 @@ export default function ChatConversation() {
                           type="button"
                           onClick={() => {
                             setShowProfileDrawer(false)
-                            setShowCapsuleModal(true)
+                            openCapsuleModal('compose')
                           }}
                           className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-black text-xs font-black cursor-pointer active:scale-95 transition-all shadow-sm shrink-0"
                         >
@@ -14097,15 +14207,16 @@ export default function ChatConversation() {
                   </p>
                   <button
                     type="button"
-                    onClick={() => fetchConversations()}
-                    className={`w-full py-2 px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition-all active:scale-95 cursor-pointer ${
+                    onClick={handleRefreshEncryptionKeys}
+                    disabled={isRefreshingKeys}
+                    className={`w-full py-2 px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition-all active:scale-95 cursor-pointer disabled:opacity-60 disabled:cursor-wait ${
                       isLight
                         ? 'bg-amber-600 hover:bg-amber-700 text-white border-amber-700'
                         : 'bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border-amber-500/40'
                     }`}
                   >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                    <span>Refresh Encryption Keys</span>
+                    <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingKeys ? 'animate-spin' : ''}`} />
+                    <span>{isRefreshingKeys ? 'Checking Encryption Keys…' : 'Refresh Encryption Keys'}</span>
                   </button>
                 </div>
               ) : (
@@ -15232,9 +15343,18 @@ export default function ChatConversation() {
       {/* ── INNOVATION ORDER 2 MODALS (CAPSULES, OUR MEMORIES) ── */}
       <CapsuleComposerModal
         open={showCapsuleModal}
+        initialTab={capsuleModalTab}
         onClose={() => setShowCapsuleModal(false)}
         roomId={activeRoomId}
         roomTitle={getContactDisplayName(activeConversation) || 'Chat'}
+        e2eeSendBlock={isBlockedConversation ? null : e2eeSendBlock}
+        isRefreshingKeys={isRefreshingKeys}
+        onRefreshKeys={handleRefreshEncryptionKeys}
+        onUnlockPin={openRecoverySetup}
+        onJumpToMessage={(msgId) => {
+          setShowCapsuleModal(false)
+          scrollToMessageId(msgId, { ringHighlight: true })
+        }}
         onOpenAppOnlyNotice={(title) => setAppOnlyNoticeTitle(title || 'JDLX Chat App Feature')}
         isLight={isLight}
       />

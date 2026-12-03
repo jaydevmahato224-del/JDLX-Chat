@@ -9,10 +9,51 @@ function getSafeErrorCode(error) {
   return 'ERR-UI'
 }
 
+async function clearStaleShellCaches() {
+  try {
+    sessionStorage.removeItem('jdlx_chunk_reloaded')
+  } catch {}
+
+  const tasks = []
+  try {
+    if ('caches' in window) {
+      tasks.push(
+        caches
+          .keys()
+          .then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
+          .catch(() => {})
+      )
+    }
+  } catch {}
+
+  try {
+    if (typeof navigator !== 'undefined' && navigator.serviceWorker?.getRegistrations) {
+      tasks.push(
+        navigator.serviceWorker
+          .getRegistrations()
+          .then((regs) =>
+            Promise.all(
+              regs.map((reg) =>
+                reg.update().catch(() => {}).finally(() => reg.unregister().catch(() => {}))
+              )
+            )
+          )
+          .catch(() => {})
+      )
+    }
+  } catch {}
+
+  if (!tasks.length) return
+  await Promise.race([
+    Promise.all(tasks),
+    new Promise((resolve) => setTimeout(resolve, 600)),
+  ])
+}
+
 export class ChatErrorBoundary extends React.Component {
   constructor(props) {
     super(props)
-    this.state = { hasError: false, error: null, safeCode: 'ERR-UI' }
+    this.state = { hasError: false, error: null, safeCode: 'ERR-UI', isRecovering: false }
   }
 
   static getDerivedStateFromError(error) {
@@ -31,25 +72,18 @@ export class ChatErrorBoundary extends React.Component {
     }
   }
 
-  handleReload = () => {
-    try {
-      sessionStorage.removeItem('jdlx_chunk_reloaded')
-      if ('caches' in window) {
-        caches.keys().then((keys) => {
-          keys.forEach((k) => caches.delete(k))
-        }).catch(() => {})
-      }
-    } catch {}
+  handleReload = async () => {
+    if (this.state.isRecovering) return
+    this.setState({ isRecovering: true })
+    await clearStaleShellCaches()
     window.location.reload()
   }
 
-  handleReset = () => {
+  handleReset = async () => {
+    if (this.state.isRecovering) return
+    this.setState({ isRecovering: true })
+    await clearStaleShellCaches()
     try {
-      if ('caches' in window) {
-        caches.keys().then((keys) => {
-          keys.forEach((k) => caches.delete(k))
-        }).catch(() => {})
-      }
       apiFetch('/chat/auth/logout', { method: 'POST', body: JSON.stringify({}) }).catch(() => {})
       clearMemoryChatToken()
       setChatSessionHint(false)
@@ -88,14 +122,16 @@ export class ChatErrorBoundary extends React.Component {
             <button
               type="button"
               onClick={this.handleReload}
-              className="ui-btn ui-btn-primary flex-1"
+              disabled={this.state.isRecovering}
+              className="ui-btn ui-btn-primary flex-1 disabled:opacity-60"
             >
-              Reload Chat
+              {this.state.isRecovering ? 'Reloading…' : 'Reload Chat'}
             </button>
             <button
               type="button"
               onClick={this.handleReset}
-              className="ui-btn ui-btn-secondary flex-1 border-white/15 bg-white/5 text-zinc-300 hover:bg-white/10"
+              disabled={this.state.isRecovering}
+              className="ui-btn ui-btn-secondary flex-1 border-white/15 bg-white/5 text-zinc-300 hover:bg-white/10 disabled:opacity-60"
             >
               Reset Session
             </button>

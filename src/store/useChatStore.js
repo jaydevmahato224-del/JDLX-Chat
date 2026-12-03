@@ -871,6 +871,7 @@ function sendSupabaseUserAlert(targetUserId, event, payload) {
 // the crypto work for every preview.
 let conversationsInFlight = null
 let conversationsRefreshQueued = false
+let conversationsQueuedPromise = null
 let conversationsDebounceTimer = null
 const roomMessagesInFlightByRoom = new Map()
 const roomMessagesQueuedByRoom = new Map()
@@ -1437,6 +1438,7 @@ export const useChatStore = create((set, get) => ({
       conversationsDebounceTimer = null
     }
     conversationsRefreshQueued = false
+    conversationsQueuedPromise = null
     roomMessagesInFlightByRoom.clear()
     roomMessagesQueuedByRoom.clear()
     previewDecryptCache.clear()
@@ -1645,6 +1647,56 @@ export const useChatStore = create((set, get) => ({
     } catch (e) {
       console.warn('E2EE key setup error:', e)
       return false
+    }
+  },
+
+  refreshEncryptionKeys: async (roomId = null) => {
+    const token = get().chatToken
+    if (!token) return { success: false, status: 'unauthenticated' }
+
+    try {
+      if (!get().identityNeedsPassphrase) {
+        await get().initE2EE(get().chatUser?.id)
+      }
+      await get().fetchConversations()
+    } catch {
+      /* errors are tracked in store state below */
+    }
+
+    const state = get()
+    if (state.conversationsError) {
+      return { success: false, status: 'error', error: state.conversationsError }
+    }
+
+    const targetId = roomId ?? state.activeRoomId
+    const conv =
+      state.conversations.find((c) => sameId(c.id, targetId)) ||
+      (sameId(state.activeConversation?.id, targetId) ? state.activeConversation : null)
+
+    if (!conv) {
+      return { success: false, status: 'no_conversation' }
+    }
+
+    const policy = resolveRoomEncryptionState(conv, state.identityKeypair, {
+      identityNeedsPassphrase: Boolean(state.identityNeedsPassphrase),
+    })
+    const contactName = conv.contact_name || conv.contact_username || 'This contact'
+
+    if (policy.canSend) {
+      if (policy.peerKey) {
+        await get().preDeriveRoomKey(conv.id, policy.peerKey).catch(() => {})
+      }
+      if (sameId(state.activeRoomId, conv.id) && (state.messages.some((m) => m._locked || m._e2eeTampered) || state.messages.length === 0)) {
+        await get().fetchRoomMessages(conv.id).catch(() => {})
+      }
+      return { success: true, status: 'ready', policy, contactName }
+    }
+
+    return {
+      success: false,
+      status: policy.reason || 'blocked',
+      policy,
+      contactName,
     }
   },
 
@@ -2094,9 +2146,15 @@ export const useChatStore = create((set, get) => ({
   fetchConversations: async () => {
     if (conversationsInFlight) {
       // A message may have arrived while the current inbox request was in
-      // flight; make sure one final refresh runs after it finishes.
+      // flight; make sure one final refresh runs and callers can await it.
       conversationsRefreshQueued = true
-      return conversationsInFlight
+      if (!conversationsQueuedPromise) {
+        conversationsQueuedPromise = conversationsInFlight.catch(() => {}).then(() => {
+          conversationsQueuedPromise = null
+          return get().fetchConversations()
+        })
+      }
+      return conversationsQueuedPromise
     }
     const token = get().chatToken
     if (!token) return
@@ -2258,9 +2316,11 @@ export const useChatStore = create((set, get) => ({
       return await conversationsInFlight
     } finally {
       conversationsInFlight = null
-      if (conversationsRefreshQueued) {
+      if (conversationsRefreshQueued && !conversationsQueuedPromise) {
         conversationsRefreshQueued = false
         get().fetchConversations()
+      } else {
+        conversationsRefreshQueued = false
       }
     }
   },
@@ -6464,17 +6524,22 @@ export const useChatStore = create((set, get) => ({
           get().conversations.find((c) => sameId(c.id, roomId)) ||
           get().activeConversation
         )
-        const identity = get().identityKeypair
+        const identityNeedsPin = Boolean(get().identityNeedsPassphrase)
+        const identity = get().identityKeypair || (identityNeedsPin ? null : await ensureLocalIdentity(get, set))
         const decryptedList = await Promise.all(
           rawList.map(async (c) => {
-            if (!c.encrypted_payload) return { ...c, decrypted_text: null }
+            if (!c.encrypted_payload) return { ...c, decrypted_text: null, _locked: false }
             const dec = await decryptStoredMessage(
               { message: c.encrypted_payload, raw_message: c.encrypted_payload, user_id: c.sender_id },
               roomId,
               activeConv,
               identity
             )
-            return { ...c, decrypted_text: dec?.message || '' }
+            return {
+              ...c,
+              decrypted_text: dec?.message || '',
+              _locked: Boolean(dec?._locked),
+            }
           })
         )
         const hadPending = prevList.some((c) => c.status === 'scheduled')

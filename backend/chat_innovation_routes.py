@@ -884,8 +884,30 @@ def _validate_hhmm(val, default):
     return s if _HHMM_RE.match(s) else default
 
 
-def _validate_timezone(tz_name):
+_TIMEZONE_ALIASES = {
+    "asia/calcutta": "Asia/Kolkata",
+    "calcutta": "Asia/Kolkata",
+    "asia/katmandu": "Asia/Kathmandu",
+    "asia/rangoon": "Asia/Yangon",
+    "asia/saigon": "Asia/Ho_Chi_Minh",
+    "europe/kiev": "Europe/Kyiv",
+    "us/eastern": "America/New_York",
+    "us/central": "America/Chicago",
+    "us/mountain": "America/Denver",
+    "us/pacific": "America/Los_Angeles",
+    "gmt": "UTC",
+    "etc/utc": "UTC",
+    "etc/gmt": "UTC",
+}
+
+
+def _canonicalize_timezone(tz_name):
     s = str(tz_name or "").strip() or "Asia/Kolkata"
+    return _TIMEZONE_ALIASES.get(s.lower(), s)
+
+
+def _validate_timezone(tz_name):
+    s = _canonicalize_timezone(tz_name)
     try:
         ZoneInfo(s)
         return s
@@ -1510,7 +1532,7 @@ def _verify_capsule_room_write_access(cursor, room_id, my_id):
 
 def _parse_capsule_unlock_time(data, now_utc):
     """Validate timezone + target unlock timestamp; return (unlock_dt_utc, tz_name, err)."""
-    tz_name = str(data.get("timezone") or "Asia/Kolkata").strip() or "Asia/Kolkata"
+    tz_name = _canonicalize_timezone(data.get("timezone"))
     if len(tz_name) > 64:
         return None, None, error_response("Invalid timezone", 400)
     try:

@@ -112,11 +112,12 @@ def test_capsule_e2ee_privacy_edit_cancel_and_atomic_unlock(client, db):
             "preset_type": "birthday",
             "encrypted_payload": "enc:v2:11223344:5566778899",
             "local_datetime": future_local,
-            "timezone": "Asia/Kolkata",
+            "timezone": "Asia/Calcutta",
         },
     )
     assert create_1.status_code == 200
     cap_1 = create_1.get_json()["data"]["capsule"]
+    assert cap_1["timezone"] == "Asia/Kolkata"
     assert cap_1["status"] == "scheduled"
     assert cap_1["seconds_remaining"] > 60
 
