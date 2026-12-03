@@ -1,10 +1,14 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { useNavigate, useLocation, Link } from 'react-router-dom'
 import { useShallow } from 'zustand/react/shallow'
-import { ArrowLeft } from 'lucide-react'
+import { ArrowLeft, Loader2 } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { useChatStore } from '../store/useChatStore'
 import { apiFetch } from '../utils/apiFetch'
+import { executePolicyAccept, resolvePostAcceptTarget } from '../utils/legalAcceptHelper'
+
+const loadChatConversation = () => import('../pages/ChatConversation')
+const loadChatLogin = () => import('../pages/ChatLogin')
 
 export default function LegalPolicyPage({
   title,
@@ -45,10 +49,19 @@ export default function LegalPolicyPage({
   const isChatAuthed = Boolean(chatToken && chatUser?.id)
 
   const contentRef = useRef(null)
+  const mountedRef = useRef(true)
+  const submittingRef = useRef(false)
+  const preloadPromiseRef = useRef(null)
   const [scrolled, setScrolled] = useState(Boolean(termsAccepted))
   const [accepted, setAccepted] = useState(Boolean(termsAccepted))
   const [policyContent, setPolicyContent] = useState(defaultContent)
   const [contentLoaded, setContentLoaded] = useState(false)
+  const [isContinuing, setIsContinuing] = useState(false)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
 
   useEffect(() => {
     let active = true
@@ -56,6 +69,7 @@ export default function LegalPolicyPage({
       try {
         const res = await apiFetch('/chat/branding', {
           headers: { Accept: 'application/json' },
+          timeoutMs: 3500,
         })
         if (res.ok) {
           const json = await res.json()
@@ -72,6 +86,23 @@ export default function LegalPolicyPage({
     })()
     return () => { active = false }
   }, [brandingField])
+
+  const getPreloadPromise = useCallback(() => {
+    if (!preloadPromiseRef.current) {
+      const loader = isChatAuthed ? loadChatConversation : loadChatLogin
+      preloadPromiseRef.current = loader().catch((err) => {
+        preloadPromiseRef.current = null
+        throw err
+      })
+    }
+    return preloadPromiseRef.current
+  }, [isChatAuthed])
+
+  useEffect(() => {
+    if (!contentLoaded) return
+    // Warm up the destination route chunk while reading so tapping Continue transitions smoothly.
+    getPreloadPromise().catch(() => {})
+  }, [contentLoaded, getPreloadPromise])
 
   const updateScrollState = useCallback(() => {
     const el = contentRef.current
@@ -94,6 +125,7 @@ export default function LegalPolicyPage({
   }, [contentLoaded, policyContent, updateScrollState])
 
   const handleBack = () => {
+    if (submittingRef.current || isContinuing) return
     if (window.history.length > 1) {
       navigate(-1)
     } else {
@@ -101,16 +133,32 @@ export default function LegalPolicyPage({
     }
   }
 
-  const handleAccept = () => {
-    if (!scrolled && !termsAccepted) {
-      toast.error(readErrorMessage)
-      return
-    }
-    acceptTerms()
-    setAccepted(true)
-    toast.success(typeof acceptToastMessage === 'function' ? acceptToastMessage(chatBrandName) : acceptToastMessage)
-    const fallbackTarget = isChatAuthed ? (location.state?.from || '/chat') : '/login'
-    navigate(fallbackTarget, { replace: true })
+  const handleAccept = async () => {
+    await executePolicyAccept({
+      isLocked: () => submittingRef.current,
+      canAccept: () => (scrolled || termsAccepted) && accepted,
+      preload: getPreloadPromise,
+      setLocked: (next) => {
+        submittingRef.current = next
+        setIsContinuing(next)
+      },
+      isMounted: () => mountedRef.current,
+      onCannotAccept: () => {
+        if (!scrolled && !termsAccepted) {
+          toast.error(readErrorMessage)
+        }
+      },
+      onAccepted: () => {
+        acceptTerms()
+        setAccepted(true)
+        toast.success(typeof acceptToastMessage === 'function' ? acceptToastMessage(chatBrandName) : acceptToastMessage)
+        const target = resolvePostAcceptTarget({ isChatAuthed, from: location.state?.from })
+        navigate(target, { replace: true })
+      },
+      onError: () => {
+        toast.error('Could not load chat screen. Check your connection and try again.')
+      },
+    })
   }
 
   const resolvedSubtitle = typeof subtitle === 'function' ? subtitle(chatBrandName) : subtitle
@@ -194,7 +242,7 @@ export default function LegalPolicyPage({
                 id={checkboxId}
                 checked={accepted}
                 onChange={(e) => setAccepted(e.target.checked)}
-                disabled={!scrolled && !termsAccepted}
+                disabled={(!scrolled && !termsAccepted) || isContinuing}
                 className={`mt-1 h-4 w-4 shrink-0 rounded border transition-colors ${
                   isLight ? 'text-amber-600 border-slate-300 focus:ring-amber-500' : 'text-amber-500 border-white/[0.2] focus:ring-amber-500'
                 }`}
@@ -205,8 +253,13 @@ export default function LegalPolicyPage({
                 I have read and agree to the <span className="font-semibold">{primaryLabel}</span> and{' '}
                 <Link
                   to={companionTo}
-                  onClick={(e) => e.stopPropagation()}
-                  className="font-semibold underline underline-offset-2 hover:text-amber-500"
+                  aria-disabled={isContinuing}
+                  tabIndex={isContinuing ? -1 : undefined}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    if (isContinuing || submittingRef.current) e.preventDefault()
+                  }}
+                  className={`font-semibold underline underline-offset-2 hover:text-amber-500 ${isContinuing ? 'pointer-events-none opacity-60' : ''}`}
                 >
                   {companionLabel}
                 </Link>.
@@ -218,12 +271,20 @@ export default function LegalPolicyPage({
             <button
               type="button"
               onClick={handleAccept}
-              disabled={!accepted}
+              disabled={!accepted || isContinuing}
+              aria-busy={isContinuing}
               className={`mt-5 w-full touch-manipulation ui-btn ui-btn-primary ${
-                !accepted ? 'opacity-50 cursor-not-allowed' : ''
+                !accepted || isContinuing ? 'opacity-65 cursor-not-allowed' : ''
               }`}
             >
-              {accepted ? 'I Accept & Continue' : idleButtonLabel}
+              {isContinuing ? (
+                <span className="inline-flex items-center justify-center gap-2">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <span>{isChatAuthed ? 'Opening chat…' : 'Continuing…'}</span>
+                </span>
+              ) : (
+                accepted ? 'I Accept & Continue' : idleButtonLabel
+              )}
             </button>
           )}
 
@@ -236,14 +297,24 @@ export default function LegalPolicyPage({
           <div className="mt-5 flex items-center justify-center gap-3 text-[11px]">
             <Link
               to={companionTo}
-              className={`underline underline-offset-2 ${isLight ? 'text-slate-500 hover:text-slate-900' : 'text-zinc-400 hover:text-white'}`}
+              aria-disabled={isContinuing}
+              tabIndex={isContinuing ? -1 : undefined}
+              onClick={(e) => {
+                if (isContinuing || submittingRef.current) e.preventDefault()
+              }}
+              className={`underline underline-offset-2 ${isLight ? 'text-slate-500 hover:text-slate-900' : 'text-zinc-400 hover:text-white'} ${isContinuing ? 'pointer-events-none opacity-60' : ''}`}
             >
               {companionLabel}
             </Link>
             <span className={isLight ? 'text-slate-300' : 'text-zinc-700'}>·</span>
             <Link
               to="/about"
-              className={`underline underline-offset-2 ${isLight ? 'text-slate-500 hover:text-slate-900' : 'text-zinc-400 hover:text-white'}`}
+              aria-disabled={isContinuing}
+              tabIndex={isContinuing ? -1 : undefined}
+              onClick={(e) => {
+                if (isContinuing || submittingRef.current) e.preventDefault()
+              }}
+              className={`underline underline-offset-2 ${isLight ? 'text-slate-500 hover:text-slate-900' : 'text-zinc-400 hover:text-white'} ${isContinuing ? 'pointer-events-none opacity-60' : ''}`}
             >
               About {chatBrandName}
             </Link>
