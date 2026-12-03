@@ -1,24 +1,34 @@
-import { memo, useCallback, useMemo } from 'react'
+import { memo, useCallback, useMemo, useState } from 'react'
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowDownLeft,
+  ArrowUpRight,
   Ban,
+  ChevronDown,
   ChevronUp,
+  Clock,
   Download,
   FileText,
   Hourglass,
   Lock,
   MoreVertical,
+  Phone,
+  PhoneCall,
+  PhoneMissed,
+  PhoneOff,
   RotateCw,
   ShieldAlert,
   Star,
   Timer,
   Trash2,
+  Video,
   X,
 } from 'lucide-react'
 import { resolveMediaUrl } from '../config'
 import { triggerHaptic } from '../utils/haptics'
 import { sameId } from '../utils/ids'
+import { buildCallPresentation } from '../utils/callTimelineHelpers'
 import {
   formatMessageDateDivider,
   formatMessageTime,
@@ -110,6 +120,207 @@ function CellUploadOverlay({ pm, onRetryAnyMessage, onCancelUpload }) {
   return null
 }
 
+const CallTimelineCard = memo(function CallTimelineCard({
+  item,
+  showDateDivider,
+  isFirstInGroup,
+  isLastInGroup,
+  isUser,
+  bubbleAnim,
+  isLight,
+  onCallBack,
+}) {
+  const [expanded, setExpanded] = useState(false)
+  const call = item._call || {}
+  const pres = useMemo(() => buildCallPresentation(call), [call])
+
+  const badgeToneClass =
+    pres.tone === 'missed'
+      ? (isLight ? 'bg-rose-100 text-rose-600' : 'bg-rose-500/15 text-rose-400')
+      : pres.tone === 'completed'
+        ? (isLight ? 'bg-emerald-100 text-emerald-700' : 'bg-emerald-500/15 text-emerald-400')
+        : pres.tone === 'live'
+          ? (isLight ? 'bg-amber-200 text-amber-800 animate-pulse' : 'bg-amber-400/20 text-amber-300 animate-pulse')
+          : (isLight ? 'bg-slate-200/80 text-slate-600' : 'bg-zinc-800 text-zinc-300')
+
+  const cardSurfaceClass =
+    pres.tone === 'missed'
+      ? (isLight
+          ? 'bg-rose-50/90 border-rose-200/90 text-slate-900 hover:bg-rose-50'
+          : 'bg-[#1a1215] border-rose-500/25 text-zinc-100 hover:bg-[#1f1519]')
+      : isUser
+        ? (isLight
+            ? 'bg-amber-50/95 border-amber-300/80 text-slate-900 hover:bg-amber-100/70'
+            : 'bg-[#19160e] border-amber-400/25 text-zinc-100 hover:bg-[#201c12]')
+        : (isLight
+            ? 'bg-white border-[#e4e7ec] text-slate-900 hover:bg-slate-50/80'
+            : 'bg-[#16181d] border-white/[0.08] text-zinc-100 hover:bg-[#1b1e25]')
+
+  const dividerColor = isLight ? 'border-black/10' : 'border-white/[0.08]'
+  const mutedColor = isLight ? 'text-slate-500' : 'text-zinc-400'
+
+  const renderCallIcon = () => {
+    if (pres.outcome === 'missed' || pres.outcome === 'declined' || pres.outcome === 'no_answer') {
+      return <PhoneMissed className="w-4 h-4" />
+    }
+    if (pres.outcome === 'cancelled') {
+      return <PhoneOff className="w-4 h-4" />
+    }
+    if (pres.isVideo) {
+      return <Video className="w-4 h-4" />
+    }
+    if (pres.tone === 'live') {
+      return <PhoneCall className="w-4 h-4" />
+    }
+    return <Phone className="w-4 h-4" />
+  }
+
+  return (
+    <div
+      id={`chat-msg-${item.id}`}
+      className="chat-message-row w-full flex flex-col transition-colors duration-200 rounded-2xl"
+    >
+      {showDateDivider && (
+        <div className="flex justify-center my-3 select-none pointer-events-none">
+          <span className={`rounded-full border px-3 py-1 text-[10.5px] font-medium tracking-wide backdrop-blur-md ${
+            isLight
+              ? 'border-[#e4e7ec] bg-white/90 text-slate-500 shadow-sm'
+              : 'border-white/[0.07] bg-[#16181d]/90 text-zinc-400 shadow-sm'
+          }`}>
+            {formatMessageDateDivider(item.created_at)}
+          </span>
+        </div>
+      )}
+
+      <div
+        style={bubbleAnim?.delayMs ? { animationDelay: `${bubbleAnim.delayMs}ms` } : undefined}
+        className={`flex flex-col ${isUser ? 'items-end' : 'items-start'} max-w-[88%] sm:max-w-[72%] ${
+          isUser ? 'ml-auto' : 'mr-auto'
+        } ${isFirstInGroup ? 'mt-2.5 sm:mt-3' : 'mt-1.5'} ${isLastInGroup ? 'mb-2' : 'mb-1'} ${
+          bubbleAnim?.className || ''
+        }`}
+      >
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={() => {
+            triggerHaptic('light')
+            setExpanded((prev) => !prev)
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault()
+              setExpanded((prev) => !prev)
+            }
+          }}
+          aria-expanded={expanded}
+          aria-label={`${pres.title}, ${pres.subtitle}${pres.timelineSummary ? `, ${pres.timelineSummary}` : ''}`}
+          className={`w-full min-w-[238px] sm:min-w-[270px] max-w-[325px] rounded-2xl border px-3 py-2.5 shadow-sm select-none cursor-pointer transition-colors ${cardSurfaceClass}`}
+        >
+          <div className="flex items-center gap-2.5">
+            <div className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 ${badgeToneClass}`}>
+              {renderCallIcon()}
+            </div>
+
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1">
+                <p className="text-[13px] font-bold leading-tight truncate">
+                  {pres.title}
+                </p>
+                {pres.isOutgoing ? (
+                  <ArrowUpRight className={`w-3.5 h-3.5 shrink-0 ${
+                    pres.tone === 'missed'
+                      ? 'text-rose-500'
+                      : pres.tone === 'completed'
+                        ? 'text-emerald-500'
+                        : mutedColor
+                  }`} />
+                ) : (
+                  <ArrowDownLeft className={`w-3.5 h-3.5 shrink-0 ${
+                    pres.tone === 'missed'
+                      ? 'text-rose-500'
+                      : pres.tone === 'completed'
+                        ? 'text-emerald-500'
+                        : mutedColor
+                  }`} />
+                )}
+              </div>
+              <p className={`text-[11.5px] font-semibold mt-0.5 truncate ${
+                pres.tone === 'missed'
+                  ? (isLight ? 'text-rose-600' : 'text-rose-400')
+                  : mutedColor
+              }`}>
+                {pres.subtitle}
+              </p>
+            </div>
+
+            {typeof onCallBack === 'function' && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  triggerHaptic('light')
+                  onCallBack(pres.isVideo ? 'video' : 'voice')
+                }}
+                title={pres.isVideo ? 'Video call back' : 'Voice call back'}
+                aria-label={pres.isVideo ? 'Video call back' : 'Voice call back'}
+                className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 transition active:scale-95 cursor-pointer ${
+                  isLight
+                    ? 'bg-slate-100 hover:bg-amber-100 text-slate-700 hover:text-amber-800'
+                    : 'bg-white/[0.07] hover:bg-[#facc15]/20 text-zinc-200 hover:text-[#facc15]'
+                }`}
+              >
+                {pres.isVideo ? <Video className="w-3.5 h-3.5" /> : <Phone className="w-3.5 h-3.5" />}
+              </button>
+            )}
+          </div>
+
+          {pres.timelineSummary && (
+            <div className={`mt-2 pt-1.5 border-t flex items-center justify-between gap-2 text-[10.5px] font-medium ${dividerColor} ${mutedColor}`}>
+              <span className="inline-flex items-center gap-1 min-w-0 truncate">
+                <Clock className="w-3 h-3 shrink-0 opacity-80" />
+                <span className="truncate">{pres.timelineSummary}</span>
+              </span>
+              {expanded ? (
+                <ChevronUp className="w-3 h-3 shrink-0 opacity-70" />
+              ) : (
+                <ChevronDown className="w-3 h-3 shrink-0 opacity-70" />
+              )}
+            </div>
+          )}
+
+          {expanded && (
+            <div className={`mt-2 pt-2 border-t grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-[11px] ${dividerColor}`}>
+              <span className={mutedColor}>{pres.isOutgoing ? 'Dialed at' : 'Incoming at'}</span>
+              <span className="text-right font-semibold tabular-nums">{pres.startedExactLabel || '—'}</span>
+
+              {pres.answeredExactLabel && (
+                <>
+                  <span className={mutedColor}>Connected at</span>
+                  <span className="text-right font-semibold tabular-nums">{pres.answeredExactLabel}</span>
+                </>
+              )}
+
+              {pres.endedExactLabel && (
+                <>
+                  <span className={mutedColor}>Disconnected</span>
+                  <span className="text-right font-semibold tabular-nums">{pres.endedExactLabel}</span>
+                </>
+              )}
+
+              <span className={mutedColor}>Call status</span>
+              <span className="text-right font-semibold">
+                {pres.statusLabel}
+                {pres.durationLabel ? ` · ${pres.durationLabel}` : ''}
+              </span>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+})
+
 const ChatMessageRow = memo(function ChatMessageRow({
   item,
   showDateDivider,
@@ -146,11 +357,27 @@ const ChatMessageRow = memo(function ChatMessageRow({
   handleLongPressMessage,
   toggleReaction,
   onRetryDecryptRoom,
+  onCallBack,
 }) {
   const isAlbum = item.type === 'album'
   const m = item.message
   const lastMsg = item.lastMessage || m
   const album = item.messages || [m]
+
+  if (m && (m._isCallEvent || m.message_type === 'call')) {
+    return (
+      <CallTimelineCard
+        item={item}
+        showDateDivider={showDateDivider}
+        isFirstInGroup={isFirstInGroup}
+        isLastInGroup={isLastInGroup}
+        isUser={isUser}
+        bubbleAnim={bubbleAnim}
+        isLight={isLight}
+        onCallBack={onCallBack}
+      />
+    )
+  }
 
   const isImage = Boolean(
     m && m.media_url && !m.deleted && m.message_type !== 'deleted' && !m._locked &&
@@ -194,11 +421,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
   return (
     <div
       id={`chat-msg-${m.id}`}
-      style={{
-        contentVisibility: 'auto',
-        containIntrinsicSize: '64px',
-      }}
-      className={`chat-message-row w-full flex flex-col transition-all duration-300 rounded-2xl ${
+      className={`chat-message-row w-full flex flex-col transition-colors duration-200 rounded-2xl ${
         isCurrentSearchMatch
           ? 'ring-2 ring-amber-400 bg-amber-400/15 p-1 -m-1 shadow-[0_0_24px_rgba(250,204,21,0.35)]'
           : isAnySearchMatch
@@ -881,6 +1104,7 @@ const ChatMessageList = memo(function ChatMessageList({
   handleLongPressMessage,
   toggleReaction,
   onRetryDecryptRoom,
+  onCallBack,
 }) {
   const totalGroups = groupedMessages?.length || 0
   const start = Math.max(0, Math.min(windowRange?.start ?? 0, totalGroups))
@@ -964,17 +1188,21 @@ const ChatMessageList = memo(function ChatMessageList({
         const prevMsg = prevItem ? prevItem.message : null
         const prevDateStr = prevMsg ? parseDateStr(prevMsg.created_at) : ''
         const showDateDivider = idx === 0 || (Boolean(curDateStr) && curDateStr !== prevDateStr)
+        const nextItem = idx < totalGroups - 1 ? groupedMessages[idx + 1] : null
+        const nextMsg = nextItem ? nextItem.message : null
+        const nextDateStr = nextMsg ? parseDateStr(nextMsg.created_at) : ''
 
-        const isFirstInGroup = !(
+        const isCurrentCall = Boolean(m && (m._isCallEvent || m.message_type === 'call'))
+        const isPrevCall = Boolean(prevMsg && (prevMsg._isCallEvent || prevMsg.message_type === 'call'))
+        const isNextCall = Boolean(nextMsg && (nextMsg._isCallEvent || nextMsg.message_type === 'call'))
+
+        const isFirstInGroup = isCurrentCall || isPrevCall || !(
           prevMsg &&
           (sameId(prevMsg.user_id, m.user_id) || (prevMsg.sender_type === 'user' && prevMsg.username === m.username)) &&
           curDateStr === prevDateStr
         )
 
-        const nextItem = idx < totalGroups - 1 ? groupedMessages[idx + 1] : null
-        const nextMsg = nextItem ? nextItem.message : null
-        const nextDateStr = nextMsg ? parseDateStr(nextMsg.created_at) : ''
-        const isLastInGroup = !(
+        const isLastInGroup = isCurrentCall || isNextCall || !(
           nextMsg &&
           (sameId(nextMsg.user_id, m.user_id) || (nextMsg.sender_type === 'user' && nextMsg.username === m.username)) &&
           curDateStr === nextDateStr
@@ -1045,6 +1273,7 @@ const ChatMessageList = memo(function ChatMessageList({
             handleLongPressMessage={handleLongPressMessage}
             toggleReaction={toggleReaction}
             onRetryDecryptRoom={onRetryDecryptRoom}
+            onCallBack={onCallBack}
           />
         )
       })}

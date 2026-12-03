@@ -1843,12 +1843,12 @@ html, body {
   box-shadow: none !important;
 }
 
-/* Keep long conversations cheap to paint: rows outside the viewport skip
-   layout/paint until scrolled near. `auto` remembers each row's real height
-   after its first render, so the scrollbar does not jump around. */
+/* Keep each bubble row isolated for layout/style without deferring offscreen
+   height calculation inside the already-windowed message slice. Deferring with
+   content-visibility: auto caused 64px/72px placeholder jumps during initial
+   upward scroll right after opening a chat. */
 .chat-message-row {
-  content-visibility: auto;
-  contain-intrinsic-block-size: auto 72px;
+  contain: layout style;
 }
 
 /* Bubble body: keep text selection off the chrome but allow copying on desktop. */
@@ -2353,13 +2353,28 @@ html, body {
 
 @layer components {
   .app-scroll-root {
-    height: 100dvh;
-    max-height: 100dvh;
+    height: var(--app-vv-height, 100dvh);
+    max-height: var(--app-vv-height, 100dvh);
     overflow-y: auto;
     overflow-x: hidden;
     overscroll-behavior-y: contain;
     -webkit-overflow-scrolling: touch;
     scrollbar-width: thin;
+  }
+
+  /* Keep fixed dialogs/modals & sheets fitted cleanly above the mobile keyboard
+     whenever any non-composer textarea/input opens the soft keyboard. */
+  html[data-keyboard-open="true"] .vv-overlay,
+  html[data-keyboard-open="true"] div.fixed.inset-0:has([role="dialog"]),
+  html[data-keyboard-open="true"] [role="dialog"].fixed.inset-0 {
+    top: var(--app-vv-top, 0px) !important;
+    bottom: auto !important;
+    height: var(--app-vv-height, 100dvh) !important;
+    max-height: var(--app-vv-height, 100dvh) !important;
+  }
+
+  html[data-keyboard-open="true"] [role="dialog"] {
+    max-height: calc(var(--app-vv-height, 100dvh) - 0.5rem) !important;
   }
 
   /* Inputs ---------------------------------------------------------------- */

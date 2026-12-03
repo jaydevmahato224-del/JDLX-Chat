@@ -8,6 +8,7 @@ import { initChatNativePush, syncChatPushToken } from './utils/nativePush'
 import { configureNativeCalls, clearNativeCalls, syncNativeFullScreenCallUi } from './utils/callNative'
 import { isFullScreenCallUiEnabled } from './utils/callUiPreference'
 import { ensureStartupPermissions } from './utils/appPermissions'
+import { installGlobalMobileKeyboardViewportFix } from './utils/mobileKeyboardHelper'
 import { API_BASE_URL, isCapacitorNative } from './config'
 
 // Route-level code splitting: the login screen no longer downloads the ~10k-line
@@ -142,6 +143,10 @@ function App() {
     media.addListener(sync)
     return () => media.removeListener(sync)
   }, [setSystemPrefersDark])
+
+  // Keep global visual-viewport vars synced on :root and keep non-composer text inputs
+  // / textareas visible above the mobile soft keyboard across all modals & routes.
+  useEffect(() => installGlobalMobileKeyboardViewportFix(), [])
 
   // Keep <html>/<body> in sync for Tailwind dark: variants and native chrome.
   useEffect(() => {

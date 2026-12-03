@@ -6476,10 +6476,15 @@ def clear_room_history(room_id):
         )
         max_id = cursor.fetchone()['max_id'] or 0
         cursor.execute(
+            "SELECT COALESCE(MAX(id), 0) AS max_call_id FROM official_chat_calls WHERE room_id = ?",
+            (room_id,)
+        )
+        max_call_id = cursor.fetchone()['max_call_id'] or 0
+        cursor.execute(
             """INSERT OR REPLACE INTO official_chat_room_clears
-               (room_id, user_id, cleared_upto_id, cleared_at)
-               VALUES (?, ?, ?, CURRENT_TIMESTAMP)""",
-            (room_id, my_id, max_id)
+               (room_id, user_id, cleared_upto_id, cleared_upto_call_id, cleared_at)
+               VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)""",
+            (room_id, my_id, max_id, max_call_id)
         )
         # Clearing also resolves the caller's unread state for this room.
         cursor.execute(
@@ -7441,6 +7446,117 @@ def chat_incoming_call():
         conn.close()
 
 
+def _parse_epoch_seconds(value):
+    """Parse integer epoch seconds or SQLite/ISO UTC timestamps into int epoch seconds."""
+    if value is None or value == '':
+        return 0
+    if isinstance(value, (int, float)):
+        return int(value)
+    s = str(value).strip()
+    if not s:
+        return 0
+    try:
+        return int(float(s))
+    except (TypeError, ValueError):
+        pass
+    try:
+        iso = format_utc_iso(s)
+        dt = datetime.datetime.fromisoformat(iso.replace('Z', '+00:00'))
+        return int(dt.timestamp())
+    except (TypeError, ValueError):
+        return 0
+
+
+def _epoch_to_utc_iso(epoch_ts):
+    """Format unix epoch seconds as YYYY-MM-DDTHH:MM:SSZ for exact local display."""
+    sec = _parse_epoch_seconds(epoch_ts)
+    if sec <= 0:
+        return None
+    dt = datetime.datetime.fromtimestamp(sec, tz=datetime.timezone.utc)
+    return dt.strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def _format_call_entry(row, viewer_id, now_ts=None, include_peer=False):
+    """Normalize a single official_chat_calls row relative to `viewer_id`."""
+    if now_ts is None:
+        now_ts = int(time.time())
+    keys = set(row.keys()) if hasattr(row, 'keys') else set(row)
+    outgoing = int(row['caller_id'] or 0) == int(viewer_id)
+    started = _parse_epoch_seconds(row['started_at'])
+    answered = _parse_epoch_seconds(row['answered_at']) if 'answered_at' in keys and row['answered_at'] else None
+    ended = _parse_epoch_seconds(row['ended_at']) if 'ended_at' in keys and row['ended_at'] else None
+    last_seen = _parse_epoch_seconds(row['last_seen']) if 'last_seen' in keys and row['last_seen'] else 0
+    ended_by = int(row['ended_by']) if ('ended_by' in keys and row['ended_by']) else None
+    end_reason = str(row['end_reason'] or '').strip().lower() if ('end_reason' in keys and row['end_reason']) else ''
+    has_sdp = bool(row['has_sdp']) if 'has_sdp' in keys else bool(row['answer_sdp'] if 'answer_sdp' in keys else False)
+
+    raw_state = str(row['state'] or 'ended')
+    stale = raw_state in ('ringing', 'active') and _call_is_stale(row, now_ts)
+    effective_state = 'ended' if stale else raw_state
+    live_ringing = effective_state == 'ringing'
+    live_active = effective_state == 'active'
+    completed = bool(answered) or has_sdp
+
+    if not (live_ringing or live_active) and not ended and started:
+        # Stale/abandoned rows retain an accurate fallback disconnect timestamp.
+        ended = min(now_ts, started + 90) if raw_state == 'ringing' else (last_seen or started)
+
+    if live_ringing:
+        duration = 0
+        outcome = 'ringing'
+    elif live_active:
+        duration = max(0, now_ts - (answered or started)) if completed else 0
+        outcome = 'in_progress'
+    elif completed:
+        duration = max(0, (ended or started) - (answered or started))
+        outcome = 'completed'
+    else:
+        duration = 0
+        callee_id = int(row['callee_id'] or 0) if ('callee_id' in keys and row['callee_id']) else 0
+        caller_id = int(row['caller_id'] or 0)
+        declined_by_callee = (
+            end_reason == 'declined'
+            or (ended_by is not None and callee_id and ended_by == callee_id)
+        )
+        cancelled_by_caller = (
+            end_reason == 'cancelled'
+            or (ended_by is not None and ended_by == caller_id)
+        )
+        if declined_by_callee:
+            outcome = 'declined'
+        elif cancelled_by_caller:
+            outcome = 'cancelled' if outgoing else 'missed'
+        else:
+            outcome = 'no_answer' if outgoing else 'missed'
+
+    entry = {
+        'id': row['id'],
+        'room_id': row['room_id'],
+        'caller_id': row['caller_id'],
+        'callee_id': row['callee_id'] if 'callee_id' in keys else None,
+        'call_type': (row['call_type'] if 'call_type' in keys else None) or 'voice',
+        'direction': 'outgoing' if outgoing else 'incoming',
+        'outcome': outcome,
+        'state': effective_state,
+        'ended_by': ended_by,
+        'started_at': started,
+        'answered_at': answered,
+        'ended_at': ended,
+        'started_at_iso': _epoch_to_utc_iso(started),
+        'answered_at_iso': _epoch_to_utc_iso(answered),
+        'ended_at_iso': _epoch_to_utc_iso(ended),
+        'duration_seconds': duration,
+    }
+    if include_peer:
+        entry['peer'] = {
+            'id': row['peer_id'] if 'peer_id' in keys else None,
+            'name': row['peer_name'] if 'peer_name' in keys else None,
+            'username': row['peer_username'] if 'peer_username' in keys else None,
+            'profile_image': row['peer_avatar'] if 'peer_avatar' in keys else None,
+        }
+    return entry
+
+
 @chat_bp.route('/calls/history', methods=['GET'])
 @chat_token_required
 @db_retry_on_transient
@@ -7463,7 +7579,8 @@ def chat_call_history():
         cursor = conn.cursor()
         cursor.execute(
             """SELECT c.id, c.room_id, c.caller_id, c.callee_id, c.call_type,
-                      c.state, c.started_at, c.answered_at, c.ended_at,
+                      c.state, c.started_at, c.answered_at, c.ended_at, c.last_seen,
+                      c.ended_by, c.end_reason,
                       CASE WHEN c.answer_sdp IS NOT NULL AND c.answer_sdp != ''
                            THEN 1 ELSE 0 END AS has_sdp,
                       u.id AS peer_id, u.name AS peer_name,
@@ -7480,44 +7597,73 @@ def chat_call_history():
     finally:
         conn.close()
 
+    now_ts = int(time.time())
+    calls = [_format_call_entry(row, my_id, now_ts=now_ts, include_peer=True) for row in rows]
+    return success_response({'calls': calls}, 'Call history')
+
+
+@chat_bp.route('/rooms/<int:room_id>/calls', methods=['GET'])
+@chat_token_required
+@db_retry_on_transient
+def chat_room_calls(room_id):
+    """Chronological call events for a specific room, respecting Clear Chat watermarks."""
+    my_id = request.chat_user['user_id']
+    try:
+        limit = int(request.args.get('limit') or 100)
+    except (TypeError, ValueError):
+        limit = 100
+    limit = max(1, min(limit, 200))
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        room_dict, can_access = get_chat_room_for_user(cursor, room_id, my_id)
+        if not room_dict:
+            return error_response("Chat room not found", 404)
+        if not can_access:
+            return error_response("Access denied to this chat room", 403)
+        if room_dict.get('room_type') != 'direct':
+            return success_response({'calls': []}, 'Room calls retrieved')
+
+        cursor.execute(
+            """SELECT cleared_upto_id, cleared_upto_call_id, cleared_at
+               FROM official_chat_room_clears
+               WHERE room_id = ? AND user_id = ?""",
+            (room_id, my_id)
+        )
+        clear_row = cursor.fetchone()
+        cleared_upto_call_id = 0
+        cleared_at_epoch = 0
+        if clear_row:
+            if clear_row['cleared_upto_call_id'] is not None:
+                cleared_upto_call_id = int(clear_row['cleared_upto_call_id'] or 0)
+            elif int(clear_row['cleared_upto_id'] or 0) > 0 and clear_row['cleared_at']:
+                cleared_at_epoch = _parse_epoch_seconds(clear_row['cleared_at'])
+
+        cursor.execute(
+            """SELECT c.id, c.room_id, c.caller_id, c.callee_id, c.call_type,
+                      c.state, c.started_at, c.answered_at, c.ended_at, c.last_seen,
+                      c.ended_by, c.end_reason,
+                      CASE WHEN c.answer_sdp IS NOT NULL AND c.answer_sdp != ''
+                           THEN 1 ELSE 0 END AS has_sdp
+               FROM official_chat_calls c
+               WHERE c.room_id = ? AND c.id > ?
+               ORDER BY c.id DESC LIMIT ?""",
+            (room_id, cleared_upto_call_id, limit)
+        )
+        rows = list(reversed(cursor.fetchall()))
+    finally:
+        conn.close()
+
+    now_ts = int(time.time())
     calls = []
     for row in rows:
-        outgoing = int(row['caller_id'] or 0) == int(my_id)
-        started = int(row['started_at'] or 0)
-        answered = int(row['answered_at']) if row['answered_at'] else None
-        ended = int(row['ended_at']) if row['ended_at'] else None
-        live = row['state'] == 'active'
-        completed = bool(answered) or bool(row['has_sdp'])
+        entry = _format_call_entry(row, my_id, now_ts=now_ts, include_peer=False)
+        if cleared_at_epoch and (entry['started_at'] or 0) <= cleared_at_epoch:
+            continue
+        calls.append(entry)
 
-        if live:
-            duration = max(0, int(time.time()) - (answered or started)) if completed else 0
-            outcome = 'in_progress'
-        elif completed:
-            # Older rows predate answered_at; fall back to the whole row span.
-            duration = max(0, (ended or started) - (answered or started))
-            outcome = 'completed'
-        else:
-            duration = 0
-            outcome = 'no_answer' if outgoing else 'missed'
-
-        calls.append({
-            'id': row['id'],
-            'room_id': row['room_id'],
-            'call_type': row['call_type'] or 'voice',
-            'direction': 'outgoing' if outgoing else 'incoming',
-            'outcome': outcome,
-            'started_at': started,
-            'ended_at': ended,
-            'duration_seconds': duration,
-            'peer': {
-                'id': row['peer_id'],
-                'name': row['peer_name'],
-                'username': row['peer_username'],
-                'profile_image': row['peer_avatar'],
-            },
-        })
-
-    return success_response({'calls': calls}, 'Call history')
+    return success_response({'calls': calls}, 'Room calls retrieved')
 
 
 @chat_bp.route('/rooms/<int:room_id>/call/offer', methods=['POST'])
@@ -7563,7 +7709,7 @@ def chat_call_offer(room_id):
         # already talking in another chat receive a second ringing call (and a
         # push); answering it silently dropped the first call.
         cursor.execute(
-            """SELECT id, room_id, caller_id, callee_id, state,
+            """SELECT id, room_id, caller_id, callee_id, state, answer_sdp, answered_at,
                       COALESCE(started_at, 0) AS started_at,
                       COALESCE(last_seen, started_at, 0) AS last_seen
                FROM official_chat_calls
@@ -7588,9 +7734,10 @@ def chat_call_offer(room_id):
             if int(row['room_id']) == room_id and _call_is_stale(row, now_ts)
         ]
         for row in stale_in_room:
+            was_answered = bool(row['answered_at']) or bool(row['answer_sdp'])
             cursor.execute(
-                "UPDATE official_chat_calls SET state = 'ended', ended_at = ? WHERE id = ?",
-                (now_ts, row['id'])
+                "UPDATE official_chat_calls SET state = 'ended', ended_at = ?, end_reason = COALESCE(end_reason, ?) WHERE id = ?",
+                (now_ts, 'completed' if was_answered else 'no_answer', row['id'])
             )
         if stale_in_room:
             conn.commit()
@@ -7835,21 +7982,28 @@ def chat_call_end(room_id):
             # any authenticated user could end the call of any room by id.
             return error_response("Access denied to this chat room", 403)
         cursor.execute(
-            "SELECT id, state FROM official_chat_calls WHERE room_id = ? AND state IN ('ringing','active') ORDER BY id DESC LIMIT 1",
+            "SELECT id, state, caller_id, callee_id, answer_sdp, answered_at FROM official_chat_calls WHERE room_id = ? AND state IN ('ringing','active') ORDER BY id DESC LIMIT 1",
             (room_id,)
         )
         call = cursor.fetchone()
         if call:
             call_id = call['id']
             was_ringing = call['state'] == 'ringing'
+            was_answered = bool(call['answered_at']) or bool(call['answer_sdp']) or call['state'] == 'active'
+            ended_at = int(time.time())
+            end_reason = (
+                'completed'
+                if was_answered
+                else ('cancelled' if int(call['caller_id'] or 0) == int(my_id) else 'declined')
+            )
             # Idempotent hangup: a rolled-back idle transaction at commit time
             # used to surface as a 500 and leave the row ringing/active, which
             # then blocked the room's next call.
             for attempt in (0, 1):
                 try:
                     cursor.execute(
-                        "UPDATE official_chat_calls SET state = 'ended', ended_at = ? WHERE id = ?",
-                        (int(time.time()), call_id)
+                        "UPDATE official_chat_calls SET state = 'ended', ended_at = ?, ended_by = ?, end_reason = ? WHERE id = ?",
+                        (ended_at, my_id, end_reason, call_id)
                     )
                     conn.commit()
                     break
@@ -7938,7 +8092,7 @@ def chat_call_state(room_id):
         if call['state'] == 'ringing' and call['started_at'] and (int(time.time()) - int(call['started_at'])) > 90:
             try:
                 cursor.execute(
-                    "UPDATE official_chat_calls SET state = 'ended', ended_at = ? WHERE id = ?",
+                    "UPDATE official_chat_calls SET state = 'ended', ended_at = ?, end_reason = COALESCE(end_reason, 'no_answer') WHERE id = ?",
                     (int(time.time()), call['id'])
                 )
                 conn.commit()

@@ -210,6 +210,16 @@ import {
   shiftMessageWindowDown,
   shiftMessageWindowUp,
 } from '../utils/messageWindowHelpers'
+import {
+  INITIAL_SETTLE_PIN_MS,
+  beginPinForRoom,
+  createInitialPinState,
+  decideMessageUpdateScroll,
+  disengagePinOnUserIntent,
+  shouldAutoPinOnResize,
+  syncPinWithScrollPosition,
+} from '../utils/chatScrollHelpers'
+import { mergeRoomCallsWithMessages } from '../utils/callTimelineHelpers'
 
 // Intl formatters are expensive to construct. Reuse one per format instead of
 // building a new formatter for every timestamp on every render.
@@ -252,6 +262,8 @@ export default function ChatConversation() {
     activeCall,
     initiateCall,
     openCallHistory,
+    fetchRoomCalls,
+    roomCalls,
     answerCall,
     handleCallDeepLink,
     endCall,
@@ -559,6 +571,15 @@ export default function ChatConversation() {
     if (custom) return custom
     return conv.contact_name || conv.name || (conv.contact_username ? conv.contact_username : 'Contact')
   }, [getContactCustomNickname])
+
+  const timelineItems = useMemo(
+    () => mergeRoomCallsWithMessages(messages, roomCalls, {
+      activeRoomId,
+      messagesHasMore,
+      peerName: getContactDisplayName(activeConversation),
+    }),
+    [messages, roomCalls, activeRoomId, messagesHasMore, activeConversation, getContactDisplayName]
+  )
 
   const getContactPrivateNote = useCallback((conv) => {
     if (!conv) return ''
@@ -2652,11 +2673,13 @@ export default function ChatConversation() {
   const textareaRef = useRef(null)
   const footerRef = useRef(null)
   const messagesContainerRef = useRef(null)
+  const messagesContentRef = useRef(null)
   const messagesEndRef = useRef(null)
-  const lastRenderedMessageIdRef = useRef(null)
+  const lastRenderedMessageIdRef = useRef({ roomId: null, lastId: null })
+  const prevRoomOpenMetaRef = useRef({ roomId: null, mobileView: null })
   // Whether the view is glued to the newest message while a freshly opened
   // room finishes loading (see effect 3b).
-  const pinStateRef = useRef({ active: false, roomId: null, expectedTop: 0 })
+  const pinStateRef = useRef(createInitialPinState())
   const lastSoundEventRef = useRef({ roomId: null, id: null })
   const isCancelledRecordingRef = useRef(false)
   const isReviewingRef = useRef(false)
@@ -2745,13 +2768,12 @@ export default function ChatConversation() {
 
   const handleMessagesScroll = (e) => {
     const { scrollTop, scrollHeight, clientHeight } = e.currentTarget
-    const distanceToBottom = scrollHeight - scrollTop - clientHeight
-    const isScrolledUp = distanceToBottom > 220
+    const { distanceToBottom, isScrolledUp } = syncPinWithScrollPosition(
+      pinStateRef.current,
+      { scrollTop, scrollHeight, clientHeight }
+    )
     setShowScrollBottomFab(isScrolledUp)
-    if (isScrolledUp) {
-      // Reading history always wins over the initial-load bottom pin.
-      pinStateRef.current.active = false
-    } else {
+    if (!isScrolledUp) {
       setUnreadBelowCount(0)
     }
 
@@ -2768,6 +2790,7 @@ export default function ChatConversation() {
   }
 
   const handleJumpToBottom = () => {
+    pinStateRef.current.userInteracted = false
     const total = groupedMessagesRef.current.length
     if (messageWindowRef.current.end < total) {
       setMessageWindow(computeInitialMessageWindow(total, DEFAULT_MESSAGE_WINDOW_SIZE))
@@ -3224,6 +3247,7 @@ export default function ChatConversation() {
         fetchUnreadCount()
         if (activeRoomId && (isWideChatViewport() || mobileView === 'chat')) {
           fetchRoomMessages(activeRoomId)
+          fetchRoomCalls(activeRoomId).catch(() => {})
           startRealtime()
         }
       }
@@ -3233,6 +3257,7 @@ export default function ChatConversation() {
       fetchUnreadCount()
       if (activeRoomId && (isWideChatViewport() || mobileView === 'chat')) {
         fetchRoomMessages(activeRoomId)
+        fetchRoomCalls(activeRoomId).catch(() => {})
         startRealtime()
       }
     }
@@ -3242,7 +3267,7 @@ export default function ChatConversation() {
       document.removeEventListener('visibilitychange', handleWakeup)
       window.removeEventListener('online', handleOnline)
     }
-  }, [activeRoomId, mobileView, fetchConversations, fetchFriendsAndRequests, fetchUnreadCount, fetchRoomMessages, startRealtime])
+  }, [activeRoomId, mobileView, fetchConversations, fetchFriendsAndRequests, fetchUnreadCount, fetchRoomMessages, fetchRoomCalls, startRealtime])
 
   // 2a. Synchronize active room messages when activeRoomId initializes or changes
   const initialRoomFetchedRef = useRef(null)
@@ -3255,8 +3280,9 @@ export default function ChatConversation() {
       initialRoomFetchedRef.current = activeRoomId
       hydrateCachedMessages()
       fetchRoomMessages(activeRoomId)
+      fetchRoomCalls(activeRoomId).catch(() => {})
     }
-  }, [activeRoomId, mobileView, fetchRoomMessages, hydrateCachedMessages])
+  }, [activeRoomId, mobileView, fetchRoomMessages, fetchRoomCalls, hydrateCachedMessages])
 
   // 2b. Realtime for the open room: messages, typing, presence, read receipts.
   // On a phone, do not subscribe until the conversation pane is actually open;
@@ -3455,87 +3481,141 @@ export default function ChatConversation() {
     }
   }, [fetchConversations, selectConversation, scrollToBottom, handleCallDeepLink, fetchContactSuggestions])
 
-  // 3. Scroll to bottom when messages update
-  // Only scroll for a NEW last message. Prepending an older page keeps the
-  // same last id, so loading history no longer yanks the user back to the
-  // bottom before they can read it.
-  useEffect(() => {
-    const lastId = messages.length ? messages[messages.length - 1].id : null
-    if (lastId == null) {
-      lastRenderedMessageIdRef.current = null
+  // 3. Synchronously position a freshly opened chat at the bottom before paint,
+  // and immediately disengage pinning the moment the user touches/wheels/scrolls.
+  useLayoutEffect(() => {
+    const prevOpen = prevRoomOpenMetaRef.current
+    const roomChanged = !sameId(prevOpen.roomId, activeRoomId)
+    const reopenedOnMobile = mobileView === 'chat' && prevOpen.mobileView !== 'chat'
+    prevRoomOpenMetaRef.current = { roomId: activeRoomId, mobileView }
+
+    if (!activeRoomId) {
+      pinStateRef.current = createInitialPinState()
+      lastRenderedMessageIdRef.current = { roomId: null, lastId: null }
+      setShowScrollBottomFab(false)
+      setUnreadBelowCount(0)
       return
     }
-    const previousId = lastRenderedMessageIdRef.current
-    lastRenderedMessageIdRef.current = lastId
-    if (!sameId(previousId, lastId)) {
-      if (showScrollBottomFab) {
-        setUnreadBelowCount((c) => c + 1)
-      } else {
-        scrollToBottom(previousId != null)
+
+    if (roomChanged || reopenedOnMobile) {
+      pinStateRef.current = beginPinForRoom(activeRoomId)
+      setShowScrollBottomFab(false)
+      setUnreadBelowCount(0)
+      const el = messagesContainerRef.current
+      if (el) {
+        el.scrollTop = el.scrollHeight - el.clientHeight
+        pinStateRef.current.expectedTop = el.scrollTop
       }
     }
-  }, [messages, scrollToBottom, showScrollBottomFab])
+  }, [activeRoomId, mobileView])
 
-  // 3a. Keep the typing bubble inside the viewport when the reader is already
+  // Disengage bottom-pinning on the very first touch, pointer, or wheel input
+  // so mobile scrolling never fights initial hydration or resize anchoring.
+  useEffect(() => {
+    const el = messagesContainerRef.current
+    if (!el) return undefined
+    const onUserIntent = () => disengagePinOnUserIntent(pinStateRef.current)
+    el.addEventListener('touchstart', onUserIntent, { passive: true })
+    el.addEventListener('pointerdown', onUserIntent, { passive: true })
+    el.addEventListener('wheel', onUserIntent, { passive: true })
+    return () => {
+      el.removeEventListener('touchstart', onUserIntent)
+      el.removeEventListener('pointerdown', onUserIntent)
+      el.removeEventListener('wheel', onUserIntent)
+    }
+  }, [])
+
+  // 3a. Scroll on timeline updates without smooth-scrolling across rooms or yanking
+  // an untouched/reading user after they already started scrolling up.
+  useEffect(() => {
+    const lastMsg = timelineItems.length ? timelineItems[timelineItems.length - 1] : null
+    const lastId = lastMsg ? lastMsg.id : null
+    const isMineMessage = Boolean(
+      lastMsg && (
+        sameId(lastMsg.user_id, chatUser?.id) ||
+        (lastMsg.sender_type === 'user' && lastMsg.username === chatUser?.username)
+      )
+    )
+    const el = messagesContainerRef.current
+    const distanceToBottom = el
+      ? Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight)
+      : 0
+    const prevMeta = lastRenderedMessageIdRef.current
+    const decision = decideMessageUpdateScroll({
+      prevRoomId: prevMeta.roomId,
+      prevLastId: prevMeta.lastId,
+      nextRoomId: activeRoomId,
+      nextLastId: lastId,
+      isMineMessage,
+      showScrollBottomFab,
+      userInteracted: pinStateRef.current.userInteracted,
+      distanceToBottom,
+    })
+    lastRenderedMessageIdRef.current = decision.nextMeta
+
+    if (decision.action === 'unread') {
+      if (!lastMsg?._isCallEvent) {
+        setUnreadBelowCount((c) => c + 1)
+      }
+    } else if (decision.action === 'instant') {
+      scrollToBottom(false)
+      if (el) pinStateRef.current.expectedTop = el.scrollTop
+    } else if (decision.action === 'smooth') {
+      if (decision.clearUserInteracted) {
+        pinStateRef.current.userInteracted = false
+        pinStateRef.current.active = false
+      }
+      scrollToBottom(true)
+    }
+  }, [activeRoomId, timelineItems, scrollToBottom, showScrollBottomFab, chatUser?.id, chatUser?.username])
+
+  // 3b. Keep the typing bubble inside the viewport when the reader is already
   // near the bottom, without ever yanking someone scrolling older history.
   useEffect(() => {
     if (!peerTyping || showScrollBottomFab) return
     const el = messagesContainerRef.current
     if (!el) return
     const distanceToBottom = el.scrollHeight - el.scrollTop - el.clientHeight
+    if (pinStateRef.current.userInteracted && distanceToBottom > 48) return
     if (distanceToBottom <= 140) {
       const rafId = requestAnimationFrame(() => scrollToBottom(true))
       return () => cancelAnimationFrame(rafId)
     }
   }, [peerTyping, showScrollBottomFab, scrollToBottom])
 
-  // 3b. Keep the newest message in view while a freshly opened chat settles.
-  // After a refresh the first paint grows underneath us (attachment thumbnails,
-  // media players and decrypted bubbles replacing "Tap to decrypt"
-  // placeholders), which pushes the latest message below the fold and makes the
-  // page look like it scrolled up on its own. Re-pin briefly, and stop at once
-  // if the user scrolls up so reading history is never fought.
+  // 3c. Re-pin via ResizeObserver (zero 60fps rAF polling) while a freshly opened
+  // chat settles (cached rows replaced, attachments/decryptions sizing in),
+  // stopping at once when the user touches/scrolls or after the settle window.
   useEffect(() => {
-    if (!activeRoomId || !messages.length) return
+    if (!activeRoomId) return undefined
     const el = messagesContainerRef.current
-    if (!el) return
+    const contentEl = messagesContentRef.current
+    if (!el || !contentEl || typeof ResizeObserver === 'undefined') return undefined
 
-    const state = pinStateRef.current
-    if (!sameId(state.roomId, activeRoomId)) {
-      state.roomId = activeRoomId
-      state.active = false
-    }
-    if (!state.active) {
-      // Only pin an update that arrives while we are already at the bottom;
-      // if the user is reading history, leave them where they are.
-      const distance = el.scrollHeight - el.scrollTop - el.clientHeight
-      if (distance > 220) return
-      state.active = true
-      state.expectedTop = el.scrollTop
-    }
-
-    let raf = 0
-    const startedAt = Date.now()
-    const pin = () => {
-      if (!state.active) return
-      // Unchanged scrollTop = the layout grew above us (cached list replaced by
-      // the server page, images/decryption settling) -> stay at the bottom.
-      // Smaller scrollTop = the user scrolled up -> stop immediately.
-      if (el.scrollTop < state.expectedTop - 40) {
-        state.active = false
+    let stopTimer = null
+    const observer = new ResizeObserver(() => {
+      const state = pinStateRef.current
+      if (!sameId(state.roomId, activeRoomId) || !shouldAutoPinOnResize(state)) {
+        observer.disconnect()
         return
       }
-      state.expectedTop = el.scrollHeight - el.clientHeight
-      el.scrollTop = state.expectedTop
-      // The room's server page can take seconds to arrive and replace the
-      // short cached list, so keep watching well past first paint.
-      if (Date.now() - startedAt < 8000) raf = requestAnimationFrame(pin)
-    }
-    pin()
+      const targetTop = Math.max(0, el.scrollHeight - el.clientHeight)
+      if (Math.abs(el.scrollTop - targetTop) > 1) {
+        el.scrollTop = targetTop
+      }
+      state.expectedTop = el.scrollTop
+    })
+    observer.observe(contentEl)
+    stopTimer = setTimeout(() => {
+      pinStateRef.current.active = false
+      observer.disconnect()
+    }, INITIAL_SETTLE_PIN_MS)
+
     return () => {
-      if (raf) cancelAnimationFrame(raf)
+      if (stopTimer) clearTimeout(stopTimer)
+      observer.disconnect()
     }
-  }, [activeRoomId, mobileView, messages.length])
+  }, [activeRoomId, mobileView])
 
   // Sound Effects preference: chime once for a new incoming message in the
   // open room. Room switches and older-page merges are treated as baseline.
@@ -3757,10 +3837,9 @@ export default function ChatConversation() {
     setShowAttachmentTray(false)
     setMobileView('chat')
     selectConversation(conv)
-    setTimeout(() => {
+    requestAnimationFrame(() => {
       adjustTextareaHeight()
-      scrollToBottom(false)
-    }, 20)
+    })
   }
 
   // 6. Send message in active room
@@ -5429,11 +5508,11 @@ export default function ChatConversation() {
 
   // Cluster consecutive image messages from same sender within 60s into Album / Collage clusters
   const groupedMessages = useMemo(() => {
-    if (!messages || !messages.length) return []
+    if (!timelineItems || !timelineItems.length) return []
     const result = []
     let i = 0
-    while (i < messages.length) {
-      const m = messages[i]
+    while (i < timelineItems.length) {
+      const m = timelineItems[i]
       const isImg = isChatImageMessage(m)
 
       if (!isImg) {
@@ -5450,15 +5529,15 @@ export default function ChatConversation() {
       // Look ahead for consecutive image messages from same sender within 60 seconds
       const album = [m]
       let j = i + 1
-      while (j < messages.length) {
-        const nextM = messages[j]
+      while (j < timelineItems.length) {
+        const nextM = timelineItems[j]
         if (!isChatImageMessage(nextM)) break
         const sameSender =
           sameId(nextM.user_id, m.user_id) ||
           (nextM.sender_type === 'user' && nextM.username === m.username)
         if (!sameSender) break
 
-        const tPrev = new Date(messages[j - 1].created_at).getTime()
+        const tPrev = new Date(timelineItems[j - 1].created_at).getTime()
         const tNext = new Date(nextM.created_at).getTime()
         if (!isNaN(tPrev) && !isNaN(tNext) && Math.abs(tNext - tPrev) > 60 * 1000) {
           break
@@ -5488,7 +5567,7 @@ export default function ChatConversation() {
       }
     }
     return result
-  }, [messages, isChatImageMessage])
+  }, [timelineItems, isChatImageMessage])
 
   groupedMessagesRef.current = groupedMessages
 
@@ -8460,6 +8539,7 @@ export default function ChatConversation() {
                   </div>
                 )}
                 {/* WhatsApp-Style End-to-End Encryption Notice (Appears only once messages are loaded) */}
+                <div ref={messagesContentRef} className="space-y-1.5">
                 {!((messagesLoading || (activeRoomId && !sameId(initialRoomFetchedRef.current, activeRoomId))) && (!messages || messages.length === 0)) && (
                   <div className="w-full flex justify-center my-3 px-3 select-none animate-in fade-in duration-300">
                     <div className={`max-w-[92%] sm:max-w-sm rounded-2xl px-3.5 py-2 text-center flex items-center justify-center gap-2 border shadow-xs ${
@@ -8583,7 +8663,7 @@ export default function ChatConversation() {
                 )}
 
                 {/* Messages Bubbles with Sticky Floating Date Separator & Tails */}
-                {((messagesLoading || (activeRoomId && !sameId(initialRoomFetchedRef.current, activeRoomId))) && (!messages || messages.length === 0)) ? (
+                {((messagesLoading || (activeRoomId && !sameId(initialRoomFetchedRef.current, activeRoomId))) && timelineItems.length === 0) ? (
                   <div className="py-6 space-y-4 px-2 sm:px-4 max-w-2xl mx-auto w-full select-none" aria-label="Loading messages">
                     {/* Shimmer Skeleton Bubble 1: Received Left */}
                     <div className="flex items-end gap-2 justify-start animate-fade-in">
@@ -8650,7 +8730,7 @@ export default function ChatConversation() {
                       </div>
                     </div>
                   </div>
-                ) : (!messages || messages.length === 0) ? (
+                ) : timelineItems.length === 0 ? (
                   <div className="py-16 text-center space-y-3">
                     <p className={`text-xs ${isLight ? 'text-slate-600' : 'text-zinc-300'}`}>
                       {messagesError || 'No messages here yet. Send a greeting to start chatting!'}
@@ -8709,6 +8789,7 @@ export default function ChatConversation() {
                     handleLongPressMessage={handleLongPressMessage}
                     toggleReaction={toggleReaction}
                     onRetryDecryptRoom={handleRetryDecryptRoom}
+                    onCallBack={startCall}
                   />
                 )}
 
@@ -8745,6 +8826,7 @@ export default function ChatConversation() {
                 )}
 
                 <div ref={messagesEndRef} />
+                </div>
               </div>
 
               {/* Active Chat Message Input Bar */}
@@ -9271,6 +9353,7 @@ export default function ChatConversation() {
                       {/* Auto-expanding Textarea */}
                       <textarea
                         ref={textareaRef}
+                        data-chat-composer="true"
                         rows={1}
                         cols={1}
                         placeholder={mobileView === 'chat' ? "Message…" : (enterToSend ? "Type a message (Shift+Enter for new line)…" : "Type a message (Enter for new line)…")}
@@ -12480,7 +12563,7 @@ export default function ChatConversation() {
             aria-modal="true"
             aria-label="Report user"
             tabIndex={-1}
-            className={`w-full max-w-sm rounded-t-[24px] sm:rounded-2xl border border-b-0 sm:border-b p-5 sm:p-6 space-y-4 ${sheetModalMotionClass(reportModalPresence.isClosing, 'sm')} pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] sm:pb-6 ${
+            className={`w-full max-w-sm max-h-[90dvh] overflow-y-auto overscroll-contain rounded-t-[24px] sm:rounded-2xl border border-b-0 sm:border-b p-5 sm:p-6 space-y-4 ${sheetModalMotionClass(reportModalPresence.isClosing, 'sm')} pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] sm:pb-6 ${
               isLight ? 'bg-white border-slate-200' : 'bg-[#121214] border-white/[0.07]'
             }`}
           >
@@ -12628,7 +12711,7 @@ export default function ChatConversation() {
             </div>
 
             {/* Center Active Image Preview Viewport with Smooth Pop-In */}
-            <div className="flex-1 flex items-center justify-center p-4 relative overflow-hidden">
+            <div className="flex-1 min-h-0 flex items-center justify-center p-4 relative overflow-hidden">
               <img
                 key={activeItem.id || activeItem.url}
                 src={activeItem.url}

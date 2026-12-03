@@ -469,3 +469,58 @@ def test_call_end_notifies_peer_with_call_ended_signal(client, db, monkeypatch):
 
     assert (f"chat_user_{bob}", "call_ended", {"room_id": room, "call_id": call_id}) in broadcasts
     assert (bob, call_id, room) in ended_pushes
+
+
+def test_room_calls_endpoint_returns_timings_outcomes_and_respects_clear_watermark(client, db):
+    alice = _chat_user(db, "Alice")
+    bob = _chat_user(db, "Bob")
+    eve = _chat_user(db, "Eve")
+    room = _direct_room(db, alice, bob)
+    now = int(time.time())
+
+    # 1) Completed call (answered + disconnected)
+    _ended_call(db, room, alice, bob, now - 300, now - 285, now - 120)
+
+    # 2) Declined call (callee rejected while ringing)
+    c2 = _insert_call(db, room, alice, bob, "ringing", started_at=now - 60, last_seen=now - 60)
+    assert client.post(f"/api/chat/rooms/{room}/call/end", headers=_headers(bob)).status_code == 200
+
+    # Non-member cannot read room calls
+    assert client.get(f"/api/chat/rooms/{room}/calls", headers=_headers(eve)).status_code == 403
+
+    alice_res = client.get(f"/api/chat/rooms/{room}/calls", headers=_headers(alice))
+    assert alice_res.status_code == 200
+    alice_calls = alice_res.get_json()["data"]["calls"]
+    assert len(alice_calls) == 2
+
+    first, second = alice_calls
+    assert first["direction"] == "outgoing"
+    assert first["outcome"] == "completed"
+    assert first["duration_seconds"] == 165
+    assert first["started_at_iso"].endswith("Z")
+    assert first["answered_at_iso"].endswith("Z")
+    assert first["ended_at_iso"].endswith("Z")
+
+    assert second["id"] == c2
+    assert second["outcome"] == "declined"
+    assert second["ended_by"] == bob
+
+    bob_calls = client.get(f"/api/chat/rooms/{room}/calls", headers=_headers(bob)).get_json()["data"]["calls"]
+    assert bob_calls[0]["direction"] == "incoming"
+    assert bob_calls[0]["outcome"] == "completed"
+    assert bob_calls[1]["direction"] == "incoming"
+    assert bob_calls[1]["outcome"] == "declined"
+
+    # Alice clears chat -> Alice no longer sees pre-clear calls, Bob still sees them
+    assert client.post(f"/api/chat/rooms/{room}/clear", headers=_headers(alice)).status_code == 200
+    assert client.get(f"/api/chat/rooms/{room}/calls", headers=_headers(alice)).get_json()["data"]["calls"] == []
+    assert len(client.get(f"/api/chat/rooms/{room}/calls", headers=_headers(bob)).get_json()["data"]["calls"]) == 2
+
+    # Caller cancels a post-clear call -> caller sees 'cancelled', callee sees 'missed'
+    c3 = _insert_call(db, room, alice, bob, "ringing", started_at=now - 10, last_seen=now - 10)
+    assert client.post(f"/api/chat/rooms/{room}/call/end", headers=_headers(alice)).status_code == 200
+    alice_after = client.get(f"/api/chat/rooms/{room}/calls", headers=_headers(alice)).get_json()["data"]["calls"]
+    bob_after = client.get(f"/api/chat/rooms/{room}/calls", headers=_headers(bob)).get_json()["data"]["calls"]
+    assert [c["id"] for c in alice_after] == [c3]
+    assert alice_after[0]["outcome"] == "cancelled"
+    assert bob_after[-1]["outcome"] == "missed"

@@ -1335,9 +1335,13 @@ def chat_schema_is_current():
         "official_chat_read_state": {
             "visible_last_read_id",
         },
+        "official_chat_room_clears": {
+            "cleared_upto_call_id",
+        },
         "official_chat_calls": {
             "candidates", "callee_id", "call_type", "state", "offer_sdp",
             "answer_sdp", "ended_at", "last_seen", "answered_at",
+            "ended_by", "end_reason",
         },
         "official_chat_notifications": {"is_read"},
         "chat_users": {
@@ -2842,6 +2846,9 @@ def init_db():
         cleared_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         PRIMARY KEY(room_id, user_id)
     )''')
+    ensure_columns('official_chat_room_clears', [
+        ('cleared_upto_call_id', 'INTEGER DEFAULT 0'),
+    ])
 
     # Realtime chat support: short-lived typing state + per-user read watermark
     # (used for ✓✓ read receipts). Timestamps are unix seconds for easy TTL
@@ -2901,6 +2908,10 @@ def init_db():
         # When the callee actually picked up. Call history needs it to show the
         # real talk time instead of "ring + talk" (started_at is the offer).
         ('answered_at', 'INTEGER'),
+        # Who ended/declined/cancelled the call and the explicit end outcome so
+        # the in-chat call log can accurately distinguish declined/cancelled/no_answer.
+        ('ended_by', 'INTEGER'),
+        ('end_reason', 'TEXT'),
     ])
 
     # Group membership is the ONLY access-control source for group rooms.
