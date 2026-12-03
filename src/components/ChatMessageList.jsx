@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react'
 import { resolveMediaUrl } from '../config'
+import { triggerHaptic } from '../utils/haptics'
 import { sameId } from '../utils/ids'
 import {
   formatMessageDateDivider,
