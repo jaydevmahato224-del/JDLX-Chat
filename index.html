@@ -32,8 +32,12 @@
       // flash the dark shell on first load.
       (function () {
         try {
-          var pref = localStorage.getItem('jdlx_chat_theme') || 'system';
-          var dark = pref === 'dark' || (pref !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+          var ua = (navigator && navigator.userAgent) || '';
+          var plat = (navigator && navigator.platform) || '';
+          var mtp = Number((navigator && navigator.maxTouchPoints) || 0);
+          var isIOS = /iPad|iPhone|iPod/i.test(ua) || ((/MacIntel|Macintosh/i.test(plat) || /Macintosh/i.test(ua)) && mtp > 1);
+          var pref = isIOS ? 'dark' : (localStorage.getItem('jdlx_chat_theme') || 'system');
+          var dark = isIOS || pref === 'dark' || (pref !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches);
           document.documentElement.classList.toggle('dark', dark);
           document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
           if (!dark) {

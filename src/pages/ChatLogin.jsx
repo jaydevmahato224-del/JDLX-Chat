@@ -32,6 +32,8 @@ import { API_BASE_URL, resolveMediaUrl, isCapacitorNative } from '../config'
 import { apiFetch } from '../utils/apiFetch'
 import { mapOAuthErrorMessage, parseOAuthCallbackParams, sanitizeUsernameInput } from '../utils/authSessionHelpers'
 import { useScreenProtection } from '../utils/screenProtection'
+import { isIOSDevice, IOS_THEME_LOCK_NOTICE } from '../utils/platformCapabilities'
+import AppOnlyFeatureNotice from '../components/AppOnlyFeatureNotice'
 import toast from 'react-hot-toast'
 
 const OAUTH_VERIFIER_KEY = 'jdlx_chat_oauth_verifier'
@@ -219,9 +221,11 @@ export default function ChatLogin() {
     if (inviteRef && chatToken) navigate('/chat', { replace: true })
   }, [inviteRef, chatToken, navigate])
 
+  const isIOS = isIOSDevice()
   const isLight = resolvedChatTheme === 'light'
   const chatBrandName = officialChatName || 'JDLX Chat'
-  const themeLabel = chatTheme === 'system' ? 'System' : chatTheme === 'light' ? 'Light' : 'Dark'
+  const themeLabel = isIOS ? 'Dark (iOS)' : (chatTheme === 'system' ? 'System' : chatTheme === 'light' ? 'Light' : 'Dark')
+  const [showIosThemeNotice, setShowIosThemeNotice] = useState(false)
 
   // Tab mode: 'signin' | 'register' (default: 'signin')
   const [authMode, setAuthMode] = useState('signin')
@@ -705,16 +709,24 @@ export default function ChatLogin() {
           {/* Theme Switcher */}
           <button
             type="button"
-            onClick={toggleChatTheme}
-            title={`Theme: ${themeLabel} — click to change`}
-            aria-label={`Theme: ${themeLabel}. Click to change.`}
+            onClick={() => {
+              if (isIOS) {
+                setShowIosThemeNotice(true)
+                return
+              }
+              toggleChatTheme()
+            }}
+            title={isIOS ? 'Obsidian Dark locked on iOS — click for info' : `Theme: ${themeLabel} — click to change`}
+            aria-label={isIOS ? 'Dark theme locked on iOS. Click for details.' : `Theme: ${themeLabel}. Click to change.`}
             className={`ui-icon-btn h-9 w-9 border ${isLight ? 'border-slate-200 bg-white text-slate-700 shadow-xs' : 'border-white/10 bg-[#14171b] text-zinc-200'}`}
           >
-            {chatTheme === 'system'
-              ? <Monitor className="h-4 w-4 stroke-[1.85]" />
-              : chatTheme === 'light'
-                ? <Moon className="h-4 w-4 stroke-[1.85]" />
-                : <Sun className="h-4 w-4 text-amber-400 stroke-[1.85]" />}
+            {isIOS
+              ? <Moon className="h-4 w-4 text-amber-400 stroke-[1.85]" />
+              : chatTheme === 'system'
+                ? <Monitor className="h-4 w-4 stroke-[1.85]" />
+                : chatTheme === 'light'
+                  ? <Moon className="h-4 w-4 stroke-[1.85]" />
+                  : <Sun className="h-4 w-4 text-amber-400 stroke-[1.85]" />}
           </button>
         </div>
         </div>
@@ -1270,6 +1282,16 @@ export default function ChatLogin() {
         {chatBrandName} · Private standalone messenger
       </footer>
       </div>
+
+      <AppOnlyFeatureNotice
+        open={showIosThemeNotice}
+        eyebrow={IOS_THEME_LOCK_NOTICE.eyebrow}
+        featureTitle={IOS_THEME_LOCK_NOTICE.title}
+        message={IOS_THEME_LOCK_NOTICE.message}
+        detail={IOS_THEME_LOCK_NOTICE.detail}
+        onClose={() => setShowIosThemeNotice(false)}
+        isLight={isLight}
+      />
     </div>
   )
 }

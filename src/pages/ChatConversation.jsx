@@ -142,6 +142,7 @@ import {
   protectedMediaProps 
 } from '../utils/screenProtection'
 import toast from 'react-hot-toast'
+import { isIOSDevice, IOS_THEME_LOCK_NOTICE } from '../utils/platformCapabilities'
 import IncomingCallModal from '../components/IncomingCallModal'
 import { playSound, setSoundEnabled } from '../utils/sounds'
 import CallScreen from '../components/CallScreen'
@@ -383,9 +384,10 @@ export default function ChatConversation() {
     }
   }, [activeRoomId, initiateCall])
 
+  const isIOS = useMemo(() => isIOSDevice(), [])
   const isLight = resolvedChatTheme === 'light'
   const chatBrandName = officialChatName || 'JDLX Chat'
-  const themeLabel = chatTheme === 'system' ? 'System' : chatTheme === 'light' ? 'Light' : 'Dark'
+  const themeLabel = isIOS ? 'Dark (iOS)' : (chatTheme === 'system' ? 'System' : chatTheme === 'light' ? 'Light' : 'Dark')
   const isBlockedConversation = Boolean(
     activeConversation?.blocked_by_me || activeConversation?.blocked_me
   )
@@ -461,6 +463,18 @@ export default function ChatConversation() {
   const [privacyShieldTarget, setPrivacyShieldTarget] = useState(null)
   const [isRefreshingKeys, setIsRefreshingKeys] = useState(false)
   const [appOnlyNoticeTitle, setAppOnlyNoticeTitle] = useState('')
+  const [appOnlyNoticeMeta, setAppOnlyNoticeMeta] = useState(null)
+  const openAppOnlyNoticeModal = useCallback((title, extra = null) => {
+    setAppOnlyNoticeMeta(typeof extra === 'string' ? { message: extra } : extra)
+    setAppOnlyNoticeTitle(title || 'JDLX Chat App Feature')
+  }, [])
+  const openIosThemeAlert = useCallback(() => {
+    openAppOnlyNoticeModal(IOS_THEME_LOCK_NOTICE.title, {
+      eyebrow: IOS_THEME_LOCK_NOTICE.eyebrow,
+      message: IOS_THEME_LOCK_NOTICE.message,
+      detail: IOS_THEME_LOCK_NOTICE.detail,
+    })
+  }, [openAppOnlyNoticeModal])
   // ── Group chat UI state ──
   const [showCreateGroupModal, setShowCreateGroupModal] = useState(false)
   const [newGroupName, setNewGroupName] = useState('')
@@ -3529,7 +3543,11 @@ export default function ChatConversation() {
           if (storeState.callHistoryOpen) { storeState.closeCallHistory(); return }
 
           const s = backHandlerStateRef.current
-          if (s.appOnlyNoticeTitle) { setAppOnlyNoticeTitle(''); return }
+          if (s.appOnlyNoticeTitle) {
+            setAppOnlyNoticeTitle('')
+            setAppOnlyNoticeMeta(null)
+            return
+          }
           if (s.privacyShieldTarget) { setPrivacyShieldTarget(null); return }
           if (s.statusViewerState) { setStatusViewerState(null); return }
           if (s.showStatusComposer) { setShowStatusComposer(false); return }
@@ -6180,6 +6198,11 @@ export default function ChatConversation() {
                   type="button"
                   onClick={() => {
                     triggerHaptic('light')
+                    if (isIOS) {
+                      setShowMobileListMenu(false)
+                      openIosThemeAlert()
+                      return
+                    }
                     toggleChatTheme()
                   }}
                   className={`w-full px-3 py-2.5 text-left rounded-xl text-xs font-semibold flex items-center justify-between transition-colors cursor-pointer ${
@@ -6187,17 +6210,20 @@ export default function ChatConversation() {
                   }`}
                 >
                   <span className="flex items-center gap-3">
-                    {chatTheme === 'system'
-                      ? <Monitor className="w-4 h-4 text-zinc-400 shrink-0 stroke-[1.85]" />
-                      : chatTheme === 'light'
-                        ? <Sun className="w-4 h-4 text-amber-500 shrink-0 stroke-[1.85]" />
-                        : <Moon className="w-4 h-4 text-amber-400 shrink-0 stroke-[1.85]" />}
+                    {isIOS
+                      ? <Moon className="w-4 h-4 text-amber-400 shrink-0 stroke-[1.85]" />
+                      : chatTheme === 'system'
+                        ? <Monitor className="w-4 h-4 text-zinc-400 shrink-0 stroke-[1.85]" />
+                        : chatTheme === 'light'
+                          ? <Sun className="w-4 h-4 text-amber-500 shrink-0 stroke-[1.85]" />
+                          : <Moon className="w-4 h-4 text-amber-400 shrink-0 stroke-[1.85]" />}
                     <span>Appearance</span>
                   </span>
-                  <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-full ${
+                  <span className={`inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded-full ${
                     isLight ? 'bg-slate-100 text-slate-600' : 'bg-white/10 text-zinc-300'
                   }`}>
-                    {themeLabel}
+                    {isIOS && <Lock className="w-2.5 h-2.5 text-amber-400" />}
+                    <span>{themeLabel}</span>
                   </span>
                 </button>
 
@@ -6304,16 +6330,25 @@ export default function ChatConversation() {
 
           {/* Quick Theme Switcher Button */}
           <button type="button"
-            onClick={toggleChatTheme}
-            title={`Theme: ${themeLabel} — click to change`}
-            aria-label={`Theme: ${themeLabel}. Click to change.`}
+            onClick={() => {
+              if (isIOS) {
+                triggerHaptic('light')
+                openIosThemeAlert()
+                return
+              }
+              toggleChatTheme()
+            }}
+            title={isIOS ? 'Obsidian Dark locked on iOS — click for info' : `Theme: ${themeLabel} — click to change`}
+            aria-label={isIOS ? 'Dark theme locked on iOS. Click for details.' : `Theme: ${themeLabel}. Click to change.`}
             className="ui-icon-btn"
           >
-            {chatTheme === 'system'
-              ? <Monitor className="w-5 h-5 stroke-[1.85]" />
-              : chatTheme === 'light'
-                ? <Moon className="w-5 h-5 stroke-[1.85]" />
-                : <Sun className="w-5 h-5 text-[#facc15] stroke-[1.85]" />}
+            {isIOS
+              ? <Moon className="w-5 h-5 text-[#facc15] stroke-[1.85]" />
+              : chatTheme === 'system'
+                ? <Monitor className="w-5 h-5 stroke-[1.85]" />
+                : chatTheme === 'light'
+                  ? <Moon className="w-5 h-5 stroke-[1.85]" />
+                  : <Sun className="w-5 h-5 text-[#facc15] stroke-[1.85]" />}
           </button>
 
           {/* Install App Button (PWA - hidden in native APK) */}
@@ -10728,25 +10763,65 @@ export default function ChatConversation() {
                 <div className="space-y-5 animate-in fade-in duration-150">
                   {/* 1. Appearance Theme Selector */}
                   <div className="space-y-2.5">
-                    <div className="flex items-center gap-1.5">
-                      <Palette className={`w-4 h-4 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
-                      <h4 className={`text-xs font-black uppercase tracking-wider ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                        Color Theme &amp; Appearance
-                      </h4>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        <Palette className={`w-4 h-4 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
+                        <h4 className={`text-xs font-black uppercase tracking-wider ${isLight ? 'text-slate-900' : 'text-white'}`}>
+                          Color Theme &amp; Appearance
+                        </h4>
+                      </div>
+                      {isIOS && (
+                        <button
+                          type="button"
+                          onClick={openIosThemeAlert}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 text-[#facc15] border border-amber-500/30 cursor-pointer"
+                        >
+                          <Lock className="w-2.5 h-2.5" />
+                          <span>iOS Dark Locked</span>
+                        </button>
+                      )}
                     </div>
+
+                    {isIOS && (
+                      <div className="p-3 rounded-2xl border border-amber-500/25 bg-amber-500/10 text-[11px] leading-relaxed text-amber-200 flex items-start justify-between gap-2.5">
+                        <div className="min-w-0">
+                          <p className="font-bold text-[#facc15]">Dark theme locked on this iOS device</p>
+                          <p className="text-[10px] text-zinc-300 mt-0.5">
+                            Light &amp; System themes are not available on iOS web/PWA so the top notch stays seamless. Download our Android APK app for all themes.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={openIosThemeAlert}
+                          className="px-2.5 py-1 rounded-xl bg-[#facc15] text-black text-[10px] font-black shrink-0 cursor-pointer"
+                        >
+                          Info
+                        </button>
+                      </div>
+                    )}
 
                     <div className="space-y-2">
                       {[
                         {
                           id: 'system',
                           label: 'System Match',
-                          description: `Follow your OS appearance (currently ${resolvedChatTheme === 'dark' ? 'Dark' : 'Light'})`,
+                          description: isIOS
+                            ? 'Not available on your iOS device / website PWA'
+                            : `Follow your OS appearance (currently ${resolvedChatTheme === 'dark' ? 'Dark' : 'Light'})`,
                           Icon: Monitor
                         },
-                        { id: 'light', label: 'Light Luxe', description: 'Bright Gold & Crisp Slate', Icon: Sun },
+                        {
+                          id: 'light',
+                          label: 'Light Luxe',
+                          description: isIOS
+                            ? 'Not available on your iOS device / website PWA'
+                            : 'Bright Gold & Crisp Slate',
+                          Icon: Sun
+                        },
                         { id: 'dark', label: 'Obsidian Dark', description: 'Matte Black & Electric Yellow', Icon: Moon }
                       ].map(({ id, label, description, Icon }) => {
-                        const selected = chatTheme === id
+                        const lockedForIos = isIOS && id !== 'dark'
+                        const selected = isIOS ? id === 'dark' : chatTheme === id
                         return (
                           <button
                             key={id}
@@ -10754,16 +10829,22 @@ export default function ChatConversation() {
                             aria-pressed={selected}
                             onClick={() => {
                               triggerHaptic('light')
+                              if (lockedForIos) {
+                                openIosThemeAlert()
+                                return
+                              }
                               setChatTheme(id)
                             }}
                             className={`w-full p-3 rounded-2xl border flex items-center gap-3 text-left transition-all cursor-pointer ${
-                              selected
-                                ? isLight
-                                  ? 'border-amber-500 bg-amber-50/70 shadow-sm'
-                                  : 'border-[#facc15] bg-[#18181b] shadow-lg shadow-yellow-500/10'
-                                : isLight
-                                  ? 'border-slate-200 bg-white hover:border-slate-300'
-                                  : 'border-white/[0.07] bg-[#18181b] hover:border-[#3f3f46]'
+                              lockedForIos
+                                ? 'border-white/[0.06] bg-[#141418] opacity-65 hover:opacity-90'
+                                : selected
+                                  ? isLight
+                                    ? 'border-amber-500 bg-amber-50/70 shadow-sm'
+                                    : 'border-[#facc15] bg-[#18181b] shadow-lg shadow-yellow-500/10'
+                                  : isLight
+                                    ? 'border-slate-200 bg-white hover:border-slate-300'
+                                    : 'border-white/[0.07] bg-[#18181b] hover:border-[#3f3f46]'
                             }`}
                           >
                             <span className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
@@ -10781,7 +10862,14 @@ export default function ChatConversation() {
                                 {description}
                               </span>
                             </span>
-                            {selected && <CheckCircle2 className={`w-4 h-4 shrink-0 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />}
+                            {lockedForIos ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9px] font-black uppercase bg-white/10 text-zinc-400 shrink-0">
+                                <Lock className="w-2.5 h-2.5" />
+                                <span>Unavailable</span>
+                              </span>
+                            ) : selected ? (
+                              <CheckCircle2 className={`w-4 h-4 shrink-0 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
+                            ) : null}
                           </button>
                         )
                       })}
@@ -11444,7 +11532,7 @@ export default function ChatConversation() {
                         ) : (
                           <button
                             type="button"
-                            onClick={() => setAppOnlyNoticeTitle('Hardware Screen Capture Protection')}
+                            onClick={() => openAppOnlyNoticeModal('Hardware Screen Capture Protection')}
                             className="mt-1.5 inline-flex items-center gap-1 text-[10px] font-bold text-amber-500 hover:underline cursor-pointer"
                           >
                             <Smartphone className="w-3 h-3" />
@@ -15328,7 +15416,7 @@ export default function ChatConversation() {
       <ReconnectModal
         open={showReconnectModal}
         onClose={() => setShowReconnectModal(false)}
-        onOpenAppOnlyNotice={(title) => setAppOnlyNoticeTitle(title || 'JDLX Chat App Feature')}
+        onOpenAppOnlyNotice={(title, msg) => openAppOnlyNoticeModal(title || 'JDLX Chat App Feature', msg || null)}
         isLight={isLight}
       />
       <PrivacyShieldModal
@@ -15355,20 +15443,20 @@ export default function ChatConversation() {
           setShowCapsuleModal(false)
           scrollToMessageId(msgId, { ringHighlight: true })
         }}
-        onOpenAppOnlyNotice={(title) => setAppOnlyNoticeTitle(title || 'JDLX Chat App Feature')}
+        onOpenAppOnlyNotice={(title, msg) => openAppOnlyNoticeModal(title || 'JDLX Chat App Feature', msg || null)}
         isLight={isLight}
       />
       <MemoriesModal
         open={showMemoriesModal}
         onClose={() => setShowMemoriesModal(false)}
         activeRoomId={activeRoomId}
-        onOpenAppOnlyNotice={(title) => setAppOnlyNoticeTitle(title || 'JDLX Chat App Feature')}
+        onOpenAppOnlyNotice={(title, msg) => openAppOnlyNoticeModal(title || 'JDLX Chat App Feature', msg || null)}
         isLight={isLight}
       />
       <GhostModeModal
         open={showGhostModal}
         onClose={() => setShowGhostModal(false)}
-        onOpenAppOnlyNotice={(title) => setAppOnlyNoticeTitle(title || 'JDLX Chat App Feature')}
+        onOpenAppOnlyNotice={(title, msg) => openAppOnlyNoticeModal(title || 'JDLX Chat App Feature', msg || null)}
         isLight={isLight}
       />
       <StatusComposerModal
@@ -15387,8 +15475,14 @@ export default function ChatConversation() {
       />
       <AppOnlyFeatureNotice
         open={Boolean(appOnlyNoticeTitle)}
+        eyebrow={appOnlyNoticeMeta?.eyebrow}
         featureTitle={appOnlyNoticeTitle || 'Android App Feature'}
-        onClose={() => setAppOnlyNoticeTitle('')}
+        message={appOnlyNoticeMeta?.message}
+        detail={appOnlyNoticeMeta?.detail}
+        onClose={() => {
+          setAppOnlyNoticeTitle('')
+          setAppOnlyNoticeMeta(null)
+        }}
         isLight={isLight}
       />
     </div>

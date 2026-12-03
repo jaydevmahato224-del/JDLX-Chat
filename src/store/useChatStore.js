@@ -15,7 +15,7 @@ import {
 import { sameId } from '../utils/ids'
 import { supabase, setSupabaseRealtimeAuth } from '../utils/supabaseClient'
 import { SUPABASE_PRIVATE_CHANNELS, isCapacitorNative } from '../config'
-import { getClientPlatform } from '../utils/platformCapabilities'
+import { getClientPlatform, isIOSDevice } from '../utils/platformCapabilities'
 import { inspectUrlLocally } from '../utils/privacyShield'
 import { normalizeUploadFilename } from '../utils/uploadHelpers'
 import {
@@ -893,6 +893,7 @@ function scheduleConversationsRefresh(get, delayMs = 150) {
 const CHAT_THEMES = new Set(['system', 'light', 'dark'])
 
 const getStoredChatTheme = () => {
+  if (isIOSDevice()) return 'dark'
   try {
     const stored = localStorage.getItem(CHAT_THEME_KEY)
     return CHAT_THEMES.has(stored) ? stored : 'system'
@@ -911,6 +912,7 @@ const getSystemPrefersDark = () => {
 }
 
 const resolveChatTheme = (preference, systemPrefersDark) => {
+  if (isIOSDevice()) return 'dark'
   if (preference === 'light' || preference === 'dark') return preference
   return systemPrefersDark ? 'dark' : 'light'
 }
@@ -1244,6 +1246,10 @@ export const useChatStore = create((set, get) => ({
   },
 
   setChatTheme: (theme) => {
+    if (isIOSDevice()) {
+      set({ chatTheme: 'dark', resolvedChatTheme: 'dark' })
+      return { blocked: true, reason: 'ios_dark_locked' }
+    }
     const validTheme = CHAT_THEMES.has(theme) ? theme : 'system'
     try {
       localStorage.setItem(CHAT_THEME_KEY, validTheme)
@@ -1254,6 +1260,7 @@ export const useChatStore = create((set, get) => ({
       chatTheme: validTheme,
       resolvedChatTheme: resolveChatTheme(validTheme, get().systemPrefersDark)
     })
+    return { blocked: false }
   },
 
   setSystemPrefersDark: (isDark) => {
@@ -1267,6 +1274,10 @@ export const useChatStore = create((set, get) => ({
   // Quick action: System -> the other visual mode -> the remaining visual mode
   // -> System. The full three-way choice lives in Profile & Appearance.
   toggleChatTheme: () => {
+    if (isIOSDevice()) {
+      set({ chatTheme: 'dark', resolvedChatTheme: 'dark' })
+      return { blocked: true, reason: 'ios_dark_locked' }
+    }
     const current = get().chatTheme
     if (current === 'system') {
       get().setChatTheme(get().resolvedChatTheme === 'dark' ? 'light' : 'dark')
@@ -1275,6 +1286,7 @@ export const useChatStore = create((set, get) => ({
     } else {
       get().setChatTheme('system')
     }
+    return { blocked: false }
   },
 
   hydrateChatSession: async () => {

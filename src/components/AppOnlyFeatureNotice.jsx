@@ -13,6 +13,7 @@ import { useChatStore } from '../store/useChatStore'
  */
 export default function AppOnlyFeatureNotice({
   open = false,
+  eyebrow = 'Android App Required',
   featureTitle = 'App Exclusive Feature',
   message = APP_ONLY_MESSAGE,
   detail = '',
@@ -115,7 +116,7 @@ export default function AppOnlyFeatureNotice({
           </div>
           <div className="space-y-1">
             <span className="inline-block text-[10px] font-black uppercase tracking-wider text-amber-500">
-              Android App Required
+              {eyebrow}
             </span>
             <h3 id="app-only-title" className="text-base font-black leading-snug">
               {featureTitle}

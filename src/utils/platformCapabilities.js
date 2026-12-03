@@ -1,4 +1,7 @@
 import { API_BASE_URL, isCapacitorNative } from '../config'
+import { IOS_THEME_LOCK_NOTICE, isIOSDevice } from './iosPlatformHelpers.js'
+
+export { IOS_THEME_LOCK_NOTICE, isIOSDevice }
 
 export const APP_ONLY_MESSAGE =
   'This feature is not available on the website. Please use our app for a better experience.'
