@@ -4831,6 +4831,11 @@ def _send_room_message_impl(room_id):
             # below, saving one Turso round-trip on every send.
             if not check_chat_rate_limits(budgets, commit=False):
                 return error_response("You are sending messages too fast. Please slow down.", 429)
+            # A failed limiter write can reset the shared request connection.
+            # Continue the already-authorized send on a usable cursor.
+            if conn.is_closed:
+                conn = get_db()
+                cursor = conn.cursor()
 
         is_encrypted = message_text.startswith(('enc:v1:', 'enc:v2:'))
         if is_encrypted:
@@ -5227,7 +5232,8 @@ def get_chat_friends_and_requests():
         )
         friends = [dict(f) for f in cursor.fetchall()]
         ghost_map = get_ghost_settings_map(cursor, [my_id, *[f['friend_id'] for f in friends]])
-        my_hide_online = bool(ghost_map.get(int(my_id), {}).get('hide_online_status'))
+        my_ghost = ghost_map[int(my_id)]
+        my_hide_online = bool(my_ghost.get('hide_online_status'))
         for f in friends:
             fg = ghost_map.get(int(f['friend_id']), {})
             if my_hide_online or fg.get('hide_online_status'):
@@ -5257,6 +5263,7 @@ def get_chat_friends_and_requests():
 
         return success_response({
             'friends': friends,
+            'my_ghost_settings': {**my_ghost, 'updated_at': format_utc_iso(my_ghost.get('updated_at'))},
             'incoming_requests': incoming,
             'outgoing_requests': outgoing,
             'pending_count': len(incoming)
@@ -7045,9 +7052,14 @@ def get_chat_branding():
         cursor = conn.cursor()
         cursor.execute(
             "SELECT key, value FROM system_settings WHERE key IN "
-            "('official_chat_logo', 'official_chat_name')"
+            "('official_chat_logo', 'official_chat_name', 'official_chat_terms_text', 'official_chat_privacy_text')"
         )
-        branding = {'official_chat_logo': '', 'official_chat_name': 'JDLX Chat'}
+        branding = {
+            'official_chat_logo': '',
+            'official_chat_name': 'JDLX Chat',
+            'official_chat_terms_text': '',
+            'official_chat_privacy_text': '',
+        }
         for row in cursor.fetchall():
             branding[row['key']] = row['value']
         body, status = success_response(branding, 'Chat branding')
@@ -7531,7 +7543,10 @@ def _format_call_entry(row, viewer_id, now_ts=None, include_peer=False):
     effective_state = 'ended' if stale else raw_state
     live_ringing = effective_state == 'ringing'
     live_active = effective_state == 'active'
-    completed = bool(answered) or has_sdp
+    completed = bool(answered) or has_sdp or end_reason == 'completed'
+
+    if not started and (answered or ended or last_seen):
+        started = answered or ended or last_seen
 
     if not (live_ringing or live_active) and not ended and started:
         # Stale/abandoned rows retain an accurate fallback disconnect timestamp.
@@ -7840,6 +7855,7 @@ def chat_call_offer(room_id):
 
 @chat_bp.route('/rooms/<int:room_id>/call/answer', methods=['POST'])
 @chat_token_required
+@db_retry_on_transient
 def chat_call_answer(room_id):
     """Callee answers with an SDP answer, moving the call to 'active'."""
     my_id = request.chat_user['user_id']
@@ -8006,9 +8022,12 @@ def chat_call_ice_candidate(room_id):
 
 @chat_bp.route('/rooms/<int:room_id>/call/end', methods=['POST'])
 @chat_token_required
+@db_retry_on_transient
 def chat_call_end(room_id):
     """End/hangup a call. Marks the call row 'ended'."""
     my_id = request.chat_user['user_id']
+    data = request.get_json(silent=True) or {}
+    requested_call_id = data.get('call_id')
     conn = get_db()
     try:
         cursor = conn.cursor()
@@ -8017,11 +8036,24 @@ def chat_call_end(room_id):
             # Same membership check as every other call endpoint — without it
             # any authenticated user could end the call of any room by id.
             return error_response("Access denied to this chat room", 403)
-        cursor.execute(
-            "SELECT id, state, caller_id, callee_id, answer_sdp, answered_at FROM official_chat_calls WHERE room_id = ? AND state IN ('ringing','active') ORDER BY id DESC LIMIT 1",
-            (room_id,)
-        )
-        call = cursor.fetchone()
+        call = None
+        if requested_call_id is not None:
+            try:
+                cid = int(requested_call_id)
+            except (TypeError, ValueError):
+                cid = None
+            if cid is not None:
+                cursor.execute(
+                    "SELECT id, state, caller_id, callee_id, answer_sdp, answered_at FROM official_chat_calls WHERE id = ? AND room_id = ? AND state IN ('ringing','active') LIMIT 1",
+                    (cid, room_id)
+                )
+                call = cursor.fetchone()
+        if not call:
+            cursor.execute(
+                "SELECT id, state, caller_id, callee_id, answer_sdp, answered_at FROM official_chat_calls WHERE room_id = ? AND state IN ('ringing','active') ORDER BY id DESC LIMIT 1",
+                (room_id,)
+            )
+            call = cursor.fetchone()
         if call:
             call_id = call['id']
             was_ringing = call['state'] == 'ringing'
@@ -8083,6 +8115,7 @@ def chat_call_end(room_id):
 
 @chat_bp.route('/rooms/<int:room_id>/call/state', methods=['GET'])
 @chat_token_required
+@db_retry_on_transient
 def chat_call_state(room_id):
     """Current call state for a room (polled by the callee / both peers)."""
     my_id = request.chat_user['user_id']
@@ -8095,7 +8128,8 @@ def chat_call_state(room_id):
         # candidate delivery the call depends on).
         call_state_sql = """SELECT c.id, c.caller_id, c.callee_id, c.call_type, c.state,
                                   c.offer_sdp, c.answer_sdp, c.candidates,
-                                  c.started_at, c.ended_at, c.last_seen
+                                  c.started_at, c.answered_at, c.ended_at,
+                                  c.ended_by, c.end_reason, c.last_seen
                            FROM official_chat_calls c
                            JOIN official_chat_rooms r ON r.id = c.room_id
                            WHERE c.room_id = ? AND r.room_type = 'direct'
@@ -8155,7 +8189,10 @@ def chat_call_state(room_id):
             "answer_sdp": call['answer_sdp'],
             "candidates": _parse_candidates(call['candidates']),
             "started_at": call['started_at'],
+            "answered_at": call['answered_at'] if 'answered_at' in call.keys() else None,
             "ended_at": call['ended_at'],
+            "ended_by": call['ended_by'] if 'ended_by' in call.keys() else None,
+            "end_reason": call['end_reason'] if 'end_reason' in call.keys() else None,
         }, "Call state")
     finally:
         conn.close()

@@ -16,6 +16,9 @@ import { API_BASE_URL, isCapacitorNative } from './config'
 const ChatLogin = lazy(() => import('./pages/ChatLogin'))
 const ChatConversation = lazy(() => import('./pages/ChatConversation'))
 const RecoveryPinModal = lazy(() => import('./components/RecoveryPinModal'))
+const TermsAndConditions = lazy(() => import('./pages/TermsAndConditions'))
+const AboutApp = lazy(() => import('./pages/AboutApp'))
+const PrivacyPolicy = lazy(() => import('./pages/PrivacyPolicy'))
 
 // Standalone Official Chat — routes only exist for this app; the JDLX Store is
 // a separate frontend (external link back to the store opens a new tab).
@@ -29,7 +32,8 @@ function App() {
     resolvedChatTheme,
     setSystemPrefersDark,
     fetchChatBranding,
-    initRealtimeAuth
+    initRealtimeAuth,
+    termsAccepted
   } = useChatStore(useShallow((state) => state))
 
   // Restore in-memory access token from HttpOnly refresh cookie (or migrate
@@ -214,7 +218,7 @@ function App() {
           path="/"
           element={
             isChatAuthed ? (
-              <Navigate to="/chat" replace />
+              !termsAccepted ? <Navigate to="/terms" replace /> : <Navigate to="/chat" replace />
             ) : (
               <Navigate to="/login" replace />
             )
@@ -225,11 +229,15 @@ function App() {
         {/* Alias kept for backend OAuth error redirects (/chat/login?error=...) */}
         <Route path="/chat/login" element={<ChatLogin />} />
 
+        <Route path="/terms" element={<TermsAndConditions />} />
+        <Route path="/about" element={<AboutApp />} />
+        <Route path="/privacy" element={<PrivacyPolicy />} />
+
         <Route
           path="/chat"
           element={
             isChatAuthed ? (
-              <ChatConversation />
+              !termsAccepted ? <Navigate to="/terms" replace /> : <ChatConversation />
             ) : (
               <Navigate to="/login" replace />
             )

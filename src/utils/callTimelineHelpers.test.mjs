@@ -3,7 +3,9 @@ import assert from 'node:assert/strict'
 import {
   formatCallDurationShort,
   buildCallPresentation,
+  callRecordToTimelineItem,
   mergeRoomCallsWithMessages,
+  resolveEndedCallOutcome,
 } from './callTimelineHelpers.js'
 
 test('formatCallDurationShort formats seconds, minutes, and hours cleanly', () => {
@@ -26,7 +28,9 @@ test('buildCallPresentation exposes start and disconnect times cleanly for compl
     duration_seconds: 135,
   })
   assert.equal(completed.title, 'Outgoing Video Call')
-  assert.equal(completed.subtitle, 'Duration 2m 15s')
+  assert.equal(completed.subtitle, 'Connected · 2m 15s')
+  assert.equal(completed.statusBadge, '2m 15s')
+  assert.equal(completed.ringDelayLabel, '10s')
   assert.equal(completed.tone, 'completed')
   assert.ok(completed.startedTimeLabel.length > 0)
   assert.ok(completed.endedTimeLabel.length > 0)
@@ -97,4 +101,119 @@ test('mergeRoomCallsWithMessages interleaves calls chronologically and respects 
     full.map((item) => item.id),
     ['call-1', 10, 'call-2', 11]
   )
+})
+
+test('resolveEndedCallOutcome recognizes completed calls across races and fallback outcomes', () => {
+  assert.equal(
+    resolveEndedCallOutcome({
+      serverCall: { end_reason: 'completed', caller_id: 1 },
+      currentCall: { state: 'ringing', callerId: 1 },
+      myUserId: 2,
+    }),
+    'completed'
+  )
+
+  assert.equal(
+    resolveEndedCallOutcome({
+      serverCall: { answered_at: 1796309650, caller_id: 1 },
+      currentCall: { state: 'ringing', callerId: 1 },
+      myUserId: 1,
+    }),
+    'completed'
+  )
+
+  assert.equal(
+    resolveEndedCallOutcome({
+      serverCall: { answer_sdp: 'v=0...', caller_id: 1 },
+      currentCall: { state: 'ringing', callerId: 1 },
+      myUserId: 2,
+    }),
+    'completed'
+  )
+
+  assert.equal(
+    resolveEndedCallOutcome({
+      serverCall: {},
+      currentCall: { state: 'active', callerId: 1 },
+      myUserId: 2,
+    }),
+    'completed'
+  )
+
+  assert.equal(
+    resolveEndedCallOutcome({
+      serverCall: { end_reason: 'declined', caller_id: 1 },
+      currentCall: { state: 'ringing', callerId: 1 },
+      myUserId: 1,
+    }),
+    'declined'
+  )
+
+  assert.equal(
+    resolveEndedCallOutcome({
+      serverCall: { end_reason: 'cancelled', caller_id: 1, ended_by: 1 },
+      currentCall: { state: 'ringing', callerId: 1 },
+      myUserId: 1,
+    }),
+    'cancelled'
+  )
+
+  assert.equal(
+    resolveEndedCallOutcome({
+      serverCall: { end_reason: 'cancelled', caller_id: 1, ended_by: 1 },
+      currentCall: { state: 'ringing', callerId: 1 },
+      myUserId: 2,
+    }),
+    'missed'
+  )
+
+  assert.equal(
+    resolveEndedCallOutcome({
+      serverCall: { caller_id: 1 },
+      currentCall: { state: 'ringing', callerId: 1 },
+      myUserId: 1,
+    }),
+    'no_answer'
+  )
+
+  assert.equal(
+    resolveEndedCallOutcome({
+      serverCall: { caller_id: 1 },
+      currentCall: { state: 'ringing', callerId: 1 },
+      myUserId: 2,
+    }),
+    'missed'
+  )
+})
+
+test('buildCallPresentation and callRecordToTimelineItem handle numeric epoch strings and missing started_at', () => {
+  const pres = buildCallPresentation({
+    id: 91,
+    call_type: 'voice',
+    direction: 'incoming',
+    outcome: 'completed',
+    ended_at: '1796309720',
+    duration_seconds: 60,
+  })
+  assert.equal(pres.tone, 'completed')
+  assert.equal(pres.subtitle, 'Connected · 1m')
+  assert.ok(pres.startedTimeLabel.length > 0)
+  assert.ok(pres.endedTimeLabel.length > 0)
+  assert.ok(pres.timelineSummary.includes('Call '))
+  assert.ok(pres.timelineSummary.includes('Disconnected '))
+
+  const timelineItem = callRecordToTimelineItem({
+    id: 91,
+    room_id: 7,
+    call_type: 'voice',
+    caller_id: 2,
+    callee_id: 1,
+    outcome: 'completed',
+    started_at: '1796309660',
+    ended_at: '1796309720',
+    duration_seconds: 60,
+  }, 'Test peer')
+  assert.equal(timelineItem._isCallEvent, true)
+  assert.equal(timelineItem._call.outcome, 'completed')
+  assert.ok(typeof timelineItem.created_at === 'string' && timelineItem.created_at.includes('T'))
 })

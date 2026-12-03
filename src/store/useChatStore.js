@@ -73,6 +73,7 @@ import {
   decryptPersonalMemory
 } from '../utils/chatCrypto'
 import { resolveRealtimeChannelConfig } from '../utils/realtimePolicy'
+import { resolveEndedCallOutcome } from '../utils/callTimelineHelpers'
 import {
   buildRoomDecryptKeySignature,
   getCachedPreviewDecryption,
@@ -84,6 +85,7 @@ import {
 } from '../utils/storePerformanceHelpers'
 
 const CHAT_THEME_KEY = 'jdlx_chat_theme'
+const TERMS_ACCEPTED_KEY = 'jdlx_chat_terms_accepted'
 
 async function performStoreAuth(
   set,
@@ -910,6 +912,7 @@ let lastProfileSyncAt = 0
 const CHAT_PROFILE_SYNC_COOLDOWN_MS = 25000
 const roomMessagesInFlightByRoom = new Map()
 const roomMessagesQueuedByRoom = new Map()
+let olderMessagesRequestVersion = 0
 const roomCallsInFlightByRoom = new Map()
 const roomCallsQueuedByRoom = new Map()
 const previewDecryptCache = new Map()
@@ -956,6 +959,19 @@ const resolveChatTheme = (preference, systemPrefersDark) => {
 
 const INITIAL_CHAT_THEME = getStoredChatTheme()
 const INITIAL_SYSTEM_DARK = getSystemPrefersDark()
+
+const getStoredTermsAccepted = () => {
+  try {
+    const raw = localStorage.getItem(TERMS_ACCEPTED_KEY)
+    if (!raw) return { accepted: false, at: null }
+    const parsed = JSON.parse(raw)
+    return { accepted: Boolean(parsed?.accepted), at: parsed?.at || null }
+  } catch {
+    return { accepted: false, at: null }
+  }
+}
+
+const INITIAL_TERMS = getStoredTermsAccepted()
 
 // Decrypt one stored message: v2 = true E2EE (ECDH identity key, server never
 // sees the key), v1 = legacy server-known room secret. Anything else is plain.
@@ -1112,6 +1128,8 @@ export const useChatStore = create((set, get) => ({
   chatUser: null,
   authHydrating: hasChatSessionHint(),
   chatTheme: INITIAL_CHAT_THEME,
+  termsAccepted: INITIAL_TERMS.accepted,
+  termsAcceptedAt: INITIAL_TERMS.at,
   systemPrefersDark: INITIAL_SYSTEM_DARK,
   resolvedChatTheme: resolveChatTheme(INITIAL_CHAT_THEME, INITIAL_SYSTEM_DARK),
   officialChatLogo: '/logo192.png',
@@ -1329,6 +1347,16 @@ export const useChatStore = create((set, get) => ({
     return { blocked: false }
   },
 
+  acceptTerms: () => {
+    const now = new Date().toISOString()
+    try {
+      localStorage.setItem(TERMS_ACCEPTED_KEY, JSON.stringify({ accepted: true, at: now }))
+    } catch {
+      /* storage blocked */
+    }
+    set({ termsAccepted: true, termsAcceptedAt: now })
+  },
+
   hydrateChatSession: async () => {
     if (get().chatToken && get().chatUser) {
       if (get().authHydrating) set({ authHydrating: false })
@@ -1440,6 +1468,7 @@ export const useChatStore = create((set, get) => ({
     }
 
     if (userChanged) {
+      olderMessagesRequestVersion++
       // Drop the previous account's realtime subscriptions before applying the
       // new account's cache; otherwise old room events can still land here.
       // Also tear down any live call state so a CallScreen/mic stream from the
@@ -1484,7 +1513,9 @@ export const useChatStore = create((set, get) => ({
       friends: nextFriends,
       messages: nextMessages,
       messagesLoading: userChanged ? false : get().messagesLoading,
-      messagesHasMore: userChanged ? false : get().messagesHasMore,
+      // A ciphertext cache is a partial snapshot. Probe the server for the
+      // previous page when the user asks, including after a desktop restore.
+      messagesHasMore: cachedMsgs.length > 0 || (!userChanged && get().messagesHasMore),
       loadingOlderMessages: userChanged ? false : get().loadingOlderMessages,
       notifications: userChanged ? [] : get().notifications,
       unreadCount: userChanged ? 0 : get().unreadCount,
@@ -1539,6 +1570,7 @@ export const useChatStore = create((set, get) => ({
     conversationsQueuedPromise = null
     syncProfileInFlight = null
     lastProfileSyncAt = 0
+    olderMessagesRequestVersion++
     roomMessagesInFlightByRoom.clear()
     roomMessagesQueuedByRoom.clear()
     roomCallsInFlightByRoom.clear()
@@ -2633,6 +2665,7 @@ export const useChatStore = create((set, get) => ({
   // 2. Select a Conversation Thread
   selectConversation: async (conv) => {
     if (!conv) return
+    olderMessagesRequestVersion++
     const prevRoomId = get().activeRoomId
     if (prevRoomId && !sameId(prevRoomId, conv.id)) {
       get().stopTyping(prevRoomId)
@@ -2658,7 +2691,8 @@ export const useChatStore = create((set, get) => ({
       activeRoomId: conv.id,
       messages: cachedMsgs,
       messagesLoading: cachedMsgs.length === 0,
-      messagesHasMore: rawCachedMsgs.length > 35,
+      messagesHasMore: cachedMsgs.length > 0,
+      loadingOlderMessages: false,
       roomCalls: sameId(state.roomCallsRoomId, conv.id) ? state.roomCalls : [],
       roomCallsRoomId: conv.id,
       peerTyping: false,
@@ -3032,6 +3066,9 @@ export const useChatStore = create((set, get) => ({
     const realMsgs = current.filter((m) => m && typeof m.id === 'number' && m.id > 0)
     if (!realMsgs.length) return
     const oldestId = Math.min(...realMsgs.map((m) => m.id))
+    const requestVersion = ++olderMessagesRequestVersion
+    const isCurrentRequest = () => requestVersion === olderMessagesRequestVersion &&
+      sameId(get().activeRoomId, targetRoomId) && sameId(get().chatUser?.id, targetUserId)
     set({ loadingOlderMessages: true })
     const SMART_OLDER_LIMIT = 35
     try {
@@ -3040,7 +3077,8 @@ export const useChatStore = create((set, get) => ({
         { headers: { Authorization: `Bearer ${token}` } }
       )
       const json = await res.json()
-      if (!res.ok || !json.success) return
+      if (!isCurrentRequest()) return
+      if (!res.ok || !json.success) return false
 
       const rawMsgs = json.data || []
       const activeConv = get().activeConversation || get().conversations.find((c) => sameId(c.id, targetRoomId))
@@ -3072,8 +3110,9 @@ export const useChatStore = create((set, get) => ({
 
       // The room or account may have changed while the page was in flight.
       // Never merge another room's history into the current conversation.
-      if (String(get().activeRoomId) !== String(targetRoomId)) return
-      if (!sameId(get().chatUser?.id, targetUserId)) return
+      if (!isCurrentRequest()) return
+      // Clearing history during the request invalidates its pagination cursor.
+      if (!get().messages.some((message) => sameId(message.id, oldestId))) return
 
       // Merge against the freshest list, not the snapshot taken before the
       // request, so messages received during the fetch are preserved.
@@ -3084,10 +3123,13 @@ export const useChatStore = create((set, get) => ({
       }
       const merged = Array.from(mergedById.values()).sort(sortChatMessages)
       set({ messages: merged, messagesHasMore: rawMsgs.length >= SMART_OLDER_LIMIT })
+      return decrypted
     } catch (e) {
+      if (!isCurrentRequest()) return
       console.warn('Load older messages error:', e)
+      return false
     } finally {
-      set({ loadingOlderMessages: false })
+      if (requestVersion === olderMessagesRequestVersion) set({ loadingOlderMessages: false })
     }
   },
 
@@ -4469,17 +4511,24 @@ export const useChatStore = create((set, get) => ({
   },
 
   // 6. Friends & Connection Management
-  fetchFriendsAndRequests: async () => {
+  fetchFriendsAndRequests: async ({ syncPrivacy = false } = {}) => {
     const token = get().chatToken
     if (!token) return
+    const accountId = get().chatUser?.id
+    let privacySnapshotMatches = false
 
     try {
       const res = await apiFetch('/chat/friends', {
         headers: { Authorization: `Bearer ${token}` }
       })
       const json = await res.json()
+      if (!sameId(get().chatUser?.id, accountId)) return
       if (res.ok && json.success) {
         const friendsList = json.data.friends || []
+        const ownSettings = json.data.my_ghost_settings
+        privacySnapshotMatches = ownSettings && Object.keys(get().ghostSettings).every(
+          (field) => ownSettings[field] === get().ghostSettings[field]
+        )
         set({
           friends: friendsList,
           incomingRequests: json.data.incoming_requests || [],
@@ -4493,6 +4542,11 @@ export const useChatStore = create((set, get) => ({
       }
     } catch (e) {
       console.warn('Fetch friends error:', e)
+    }
+    // Keep cross-device privacy enforcement on the inbox cadence. Older
+    // servers omit the snapshot and continue using the dedicated endpoint.
+    if (syncPrivacy && !privacySnapshotMatches && sameId(get().chatUser?.id, accountId) && !get().ghostLoading) {
+      await get().fetchGhostSettings()
     }
   },
 
@@ -5250,7 +5304,10 @@ export const useChatStore = create((set, get) => ({
       set({ callAbortController: null })
     }
     if (state.callPeerConnection) {
-      try { state.callPeerConnection.close() } catch {}
+      try {
+        state.callPeerConnection.onconnectionstatechange = null
+        state.callPeerConnection.close()
+      } catch {}
       set({ callPeerConnection: null })
     }
     if (state.callLocalStream) {
@@ -5379,26 +5436,79 @@ export const useChatStore = create((set, get) => ({
     }
   },
 
-  endCall: async () => {
+  handleCallPeerConnectionState: (state) => {
+    set({ callConnectionState: state })
+    const active = get().activeCall
+    if (state === 'connected' && active) {
+      if (active.state !== 'active' || active._answering) {
+        set((s) => (
+          s.activeCall
+            ? { activeCall: { ...s.activeCall, state: 'active', _answering: false } }
+            : {}
+        ))
+      }
+      get().startCallTimer()
+      return
+    }
+    if (state === 'failed') {
+      if (get().activeCall) {
+        get().endCall({ reason: 'failed' })
+      } else {
+        get().cleanupCallResources()
+      }
+      return
+    }
+    if (state === 'closed' && (get().activeCall || get().callPeerConnection)) {
+      get().cleanupCallResources()
+    }
+  },
+
+  endCall: async (options = {}) => {
     const { activeCall, chatToken } = get()
     if (!activeCall) return
     const outgoing = String(activeCall.callerId) === String(get().chatUser?.id)
-    get().finishCallWithSummary(outgoing ? 'cancelled' : 'declined')
+    const reason = typeof options?.reason === 'string' ? options.reason : null
+    const fallbackOutcome = reason === 'failed'
+      ? 'failed'
+      : (outgoing ? 'cancelled' : 'declined')
+    get().finishCallWithSummary(fallbackOutcome)
     const roomId = activeCall.roomId
+    const callId = activeCall.callId || null
     // Tear the call down IMMEDIATELY: /call/end has taken 57-64s on a stalled
     // DB, and awaiting it kept the screen, mic and remote audio live for that
     // whole wait after the user had already hung up. cleanupCallResources()
     // also silences the ringtone/ringback and aborts the state poller.
     get().cleanupCallResources()
+    set({ callHistoryFetchedAt: 0 })
     if (!chatToken || !roomId) return
     // The peer still needs the row ended, so the request goes out
     // fire-and-forget with its own deadline; nothing in the UI waits for it.
-    pendingEndCallRequest = apiFetch(`/chat/rooms/${roomId}/call/end`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${chatToken}` },
-      timeoutMs: 10000
-    })
+    const postEndOnce = () => {
+      const headers = { Authorization: `Bearer ${chatToken}` }
+      const init = {
+        method: 'POST',
+        headers,
+        timeoutMs: 25000
+      }
+      if (callId) {
+        headers['Content-Type'] = 'application/json'
+        init.body = JSON.stringify({ call_id: callId })
+      }
+      return apiFetch(`/chat/rooms/${roomId}/call/end`, init)
+    }
+    const sendEndWithRetry = async () => {
+      try {
+        const res = await postEndOnce()
+        if (res.status < 500) return res
+      } catch {
+        // Retry once below for transient network/cold-start errors.
+      }
+      await new Promise((r) => setTimeout(r, 500))
+      return postEndOnce()
+    }
+    pendingEndCallRequest = sendEndWithRetry()
       .then(() => {
+        set({ callHistoryFetchedAt: 0 })
         if (sameId(get().activeRoomId, roomId)) {
           get().fetchRoomCalls(roomId).catch(() => {})
         }
@@ -5777,8 +5887,7 @@ export const useChatStore = create((set, get) => ({
         postIceCandidate(payload)
       },
       (state) => {
-        set({ callConnectionState: state })
-        if (state === 'failed' || state === 'closed') get().cleanupCallResources()
+        get().handleCallPeerConnectionState(state)
       },
       iceServers
     )
@@ -5895,6 +6004,11 @@ export const useChatStore = create((set, get) => ({
     const roomId = activeCall?.roomId || activeRoomId
     if (!roomId) return { success: false, error: 'No room' }
     const isVideo = activeCall?.callType === 'video'
+    // Guard against startCallWatcher marking the call as missed while we are
+    // waiting on media permissions or the /call/answer POST.
+    if (activeCall) {
+      set({ activeCall: { ...activeCall, _answering: true } })
+    }
     // Unlock playback from the answer tap so the remote audio is audible.
     unlockRemoteAudio()
     // Same gesture unlocks the ringtone/connect tones.
@@ -5910,6 +6024,13 @@ export const useChatStore = create((set, get) => ({
       localStream = await acquireCallMedia(isVideo)
     } catch (e) {
       iceServersPromise.catch(() => {})
+      if (get().activeCall?._answering) {
+        set((s) => (
+          s.activeCall
+            ? { activeCall: { ...s.activeCall, _answering: false } }
+            : {}
+        ))
+      }
       return { success: false, error: isVideo ? 'Camera or microphone access denied' : 'Microphone access denied' }
     }
     const iceServers = await iceServersPromise
@@ -5944,8 +6065,7 @@ export const useChatStore = create((set, get) => ({
           answerIceBatcher.add(payload)
         },
         (state) => {
-          set({ callConnectionState: state })
-          if (state === 'failed' || state === 'closed') get().cleanupCallResources()
+          get().handleCallPeerConnectionState(state)
         },
         iceServers
       )
@@ -5988,6 +6108,9 @@ export const useChatStore = create((set, get) => ({
       const json = await res.json()
       if (!res.ok || !json.success) {
         get().cleanupCallResources()
+        if (sameId(get().activeRoomId, roomId)) {
+          get().fetchRoomCalls(roomId).catch(() => {})
+        }
         return {
           success: false,
           error: isMissingCallRoute(res, json)
@@ -5996,13 +6119,17 @@ export const useChatStore = create((set, get) => ({
         }
       }
 
+      const currentCall = get().activeCall || activeCall || {}
       set({
         activeCall: {
-          ...(activeCall || {}),
+          ...currentCall,
           roomId,
+          callId: json.data?.call_id || currentCall.callId || null,
           state: 'active',
-          calleeId: chatUser.id
-        }
+          calleeId: chatUser.id,
+          _answering: false
+        },
+        callHistoryFetchedAt: 0
       })
       get().startCallTimer()
       if (sameId(get().activeRoomId, roomId)) {
@@ -6090,12 +6217,17 @@ export const useChatStore = create((set, get) => ({
           // Candidates arrive by broadcast AND in this poll; the helper dedupes.
           await get().applyCallIceCandidates(call.candidates)
         } else if (state === 'ended' || state === 'idle') {
-          // The row is closed: show the summary (completed / no answer / missed)
-          // before the call screen disappears.
+          // The row is closed: show the summary (completed / no answer / missed /
+          // declined / cancelled) before the call screen disappears.
           const current = get().activeCall
-          const outgoing = String(current?.callerId) === String(get().chatUser?.id)
-          get().finishCallWithSummary(outgoing ? 'no_answer' : 'missed')
+          const resolvedOutcome = resolveEndedCallOutcome({
+            serverCall: call,
+            currentCall: current,
+            myUserId: get().chatUser?.id
+          })
+          get().finishCallWithSummary(resolvedOutcome)
           get().cleanupCallResources()
+          set({ callHistoryFetchedAt: 0 })
           if (sameId(get().activeRoomId, roomId)) {
             get().fetchRoomCalls(roomId).catch(() => {})
           }
@@ -6221,7 +6353,8 @@ export const useChatStore = create((set, get) => ({
       // so a caller hang-up dismisses the modal instead of ringing for 45s.
       const isIncomingRing = currentCall
         && currentCall.state === 'ringing'
-        && currentCall.callerId !== get().chatUser?.id
+        && !currentCall._answering
+        && !sameId(currentCall.callerId, get().chatUser?.id)
       if (currentCall && !isIncomingRing) {
         await waitForCallWatcherTick(1000)
         continue
@@ -6282,13 +6415,15 @@ export const useChatStore = create((set, get) => ({
           }
         } else if (
           get().activeCall?.state === 'ringing'
-          && get().activeCall?.callerId !== get().chatUser?.id
+          && !get().activeCall?._answering
+          && !sameId(get().activeCall?.callerId, get().chatUser?.id)
           && call.state !== 'ringing'
         ) {
           // The caller hung up (or the offer expired) before we answered.
           const endedRoomId = get().activeCall?.roomId
           get().finishCallWithSummary('missed')
           get().cleanupCallResources()
+          set({ callHistoryFetchedAt: 0 })
           if (endedRoomId && sameId(get().activeRoomId, endedRoomId)) {
             get().fetchRoomCalls(endedRoomId).catch(() => {})
           }

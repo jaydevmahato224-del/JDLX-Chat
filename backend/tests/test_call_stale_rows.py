@@ -524,3 +524,115 @@ def test_room_calls_endpoint_returns_timings_outcomes_and_respects_clear_waterma
     assert [c["id"] for c in alice_after] == [c3]
     assert alice_after[0]["outcome"] == "cancelled"
     assert bob_after[-1]["outcome"] == "missed"
+
+
+
+def test_call_state_exposes_answered_at_ended_by_and_end_reason(client, db):
+    alice = _chat_user(db, "Alice")
+    bob = _chat_user(db, "Bob")
+    room = _direct_room(db, alice, bob)
+    now = int(time.time())
+
+    db.execute(
+        """INSERT INTO official_chat_calls
+           (room_id, caller_id, callee_id, call_type, state, offer_sdp, answer_sdp,
+            started_at, answered_at, last_seen, ended_at, ended_by, end_reason)
+           VALUES (?, ?, ?, 'voice', 'ended', 'v=0', 'v=0', ?, ?, ?, ?, ?, ?)""",
+        (room, alice, bob, now - 80, now - 70, now - 5, now - 5, bob, "completed"),
+    )
+    db.commit()
+
+    res = client.get(f"/api/chat/rooms/{room}/call/state", headers=_headers(alice))
+    assert res.status_code == 200, res.get_json()
+    data = res.get_json()["data"]
+    assert data["state"] == "ended"
+    assert data["answered_at"] is not None
+    assert data["ended_by"] == bob
+    assert data["end_reason"] == "completed"
+
+
+def test_room_calls_marks_answer_sdp_or_completed_reason_as_completed(client, db):
+    alice = _chat_user(db, "Alice")
+    bob = _chat_user(db, "Bob")
+    room = _direct_room(db, alice, bob)
+    now = int(time.time())
+
+    # Even if answered_at was null due to a partial write or started_at was null,
+    # an existing answer_sdp or end_reason='completed' must NOT render as missed.
+    db.execute(
+        """INSERT INTO official_chat_calls
+           (room_id, caller_id, callee_id, call_type, state, offer_sdp, answer_sdp,
+            started_at, answered_at, last_seen, ended_at, ended_by, end_reason)
+           VALUES (?, ?, ?, 'voice', 'ended', 'v=0', 'v=0\r\n', NULL, NULL, ?, ?, ?, ?)""",
+        (room, alice, bob, now - 10, now - 10, bob, "completed"),
+    )
+    db.commit()
+
+    res = client.get(f"/api/chat/rooms/{room}/calls", headers=_headers(alice))
+    assert res.status_code == 200, res.get_json()
+    calls = res.get_json()["data"]["calls"]
+    assert len(calls) == 1
+    assert calls[0]["outcome"] == "completed"
+    assert calls[0]["started_at_iso"] is not None
+
+
+def test_call_end_honors_explicit_call_id_and_recovers_transient_select(client, db, monkeypatch):
+    import chat_routes
+
+    alice = _chat_user(db, "Alice")
+    bob = _chat_user(db, "Bob")
+    room = _direct_room(db, alice, bob)
+    now = int(time.time())
+
+    c1 = _insert_call(db, room, alice, bob, "ringing", started_at=now - 30, last_seen=now - 5)
+    c2 = _insert_call(db, room, alice, bob, "active", started_at=now - 10, last_seen=now)
+
+    real_get_db = chat_routes.get_db
+    state = {"failed": False}
+
+    class FlakyCursor:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def cursor(self):
+            return FlakySelect(self._inner.cursor())
+
+        def execute(self, sql, *args, **kwargs):
+            if not state["failed"] and "official_chat_calls" in str(sql):
+                state["failed"] = True
+                raise ValueError(
+                    'Hrana: `api error: `status=404 Not Found, '
+                    'body={"error":"stream not found: retry-select"}``'
+                )
+            return self._inner.execute(sql, *args, **kwargs)
+
+    class FlakySelect:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def cursor(self):
+            return FlakyCursor(self._inner.cursor())
+
+        def execute(self, sql, *args, **kwargs):
+            return FlakyCursor(self._inner).execute(sql, *args, **kwargs)
+
+    monkeypatch.setattr(chat_routes, "get_db", lambda: FlakySelect(real_get_db()))
+
+    res = client.post(
+        f"/api/chat/rooms/{room}/call/end",
+        headers=_headers(alice),
+        json={"call_id": c1},
+    )
+    assert res.status_code == 200, res.get_json()
+    assert state["failed"] is True
+
+    row1 = db.execute("SELECT state FROM official_chat_calls WHERE id = ?", (c1,)).fetchone()
+    row2 = db.execute("SELECT state FROM official_chat_calls WHERE id = ?", (c2,)).fetchone()
+    assert row1["state"] == "ended"
+    assert row2["state"] == "active"

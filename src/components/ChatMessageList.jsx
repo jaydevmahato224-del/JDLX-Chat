@@ -15,8 +15,10 @@ import {
   MoreVertical,
   Phone,
   PhoneCall,
+  PhoneIncoming,
   PhoneMissed,
   PhoneOff,
+  PhoneOutgoing,
   RotateCw,
   ShieldAlert,
   Star,
@@ -131,8 +133,10 @@ const CallTimelineCard = memo(function CallTimelineCard({
   onCallBack,
 }) {
   const [expanded, setExpanded] = useState(false)
-  const call = item._call || {}
+  const rawItem = item?.message || item || {}
+  const call = rawItem._call || item?._call || {}
   const pres = useMemo(() => buildCallPresentation(call), [call])
+  const footerSummary = pres.timelineSummary || formatMessageTime(rawItem.created_at) || ''
 
   const badgeToneClass =
     pres.tone === 'missed'
@@ -143,18 +147,31 @@ const CallTimelineCard = memo(function CallTimelineCard({
           ? (isLight ? 'bg-amber-200 text-amber-800 animate-pulse' : 'bg-amber-400/20 text-amber-300 animate-pulse')
           : (isLight ? 'bg-slate-200/80 text-slate-600' : 'bg-zinc-800 text-zinc-300')
 
+  const statusPillClass =
+    pres.tone === 'missed'
+      ? (isLight ? 'bg-rose-100/90 text-rose-700 border-rose-200' : 'bg-rose-500/15 text-rose-300 border-rose-500/25')
+      : pres.tone === 'completed'
+        ? (isLight ? 'bg-emerald-100/90 text-emerald-700 border-emerald-200' : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/25')
+        : pres.tone === 'live'
+          ? (isLight ? 'bg-amber-100 text-amber-800 border-amber-300' : 'bg-amber-400/15 text-amber-300 border-amber-400/25')
+          : (isLight ? 'bg-slate-100 text-slate-600 border-slate-200' : 'bg-white/[0.06] text-zinc-300 border-white/[0.08]')
+
   const cardSurfaceClass =
     pres.tone === 'missed'
       ? (isLight
           ? 'bg-rose-50/90 border-rose-200/90 text-slate-900 hover:bg-rose-50'
           : 'bg-[#1a1215] border-rose-500/25 text-zinc-100 hover:bg-[#1f1519]')
-      : isUser
+      : pres.tone === 'completed'
         ? (isLight
-            ? 'bg-amber-50/95 border-amber-300/80 text-slate-900 hover:bg-amber-100/70'
-            : 'bg-[#19160e] border-amber-400/25 text-zinc-100 hover:bg-[#201c12]')
-        : (isLight
-            ? 'bg-white border-[#e4e7ec] text-slate-900 hover:bg-slate-50/80'
-            : 'bg-[#16181d] border-white/[0.08] text-zinc-100 hover:bg-[#1b1e25]')
+            ? 'bg-emerald-50/60 border-emerald-200/90 text-slate-900 hover:bg-emerald-50/90'
+            : 'bg-[#101915] border-emerald-500/25 text-zinc-100 hover:bg-[#14201a]')
+        : isUser
+          ? (isLight
+              ? 'bg-amber-50/95 border-amber-300/80 text-slate-900 hover:bg-amber-100/70'
+              : 'bg-[#19160e] border-amber-400/25 text-zinc-100 hover:bg-[#201c12]')
+          : (isLight
+              ? 'bg-white border-[#e4e7ec] text-slate-900 hover:bg-slate-50/80'
+              : 'bg-[#16181d] border-white/[0.08] text-zinc-100 hover:bg-[#1b1e25]')
 
   const dividerColor = isLight ? 'border-black/10' : 'border-white/[0.08]'
   const mutedColor = isLight ? 'text-slate-500' : 'text-zinc-400'
@@ -172,12 +189,12 @@ const CallTimelineCard = memo(function CallTimelineCard({
     if (pres.tone === 'live') {
       return <PhoneCall className="w-4 h-4" />
     }
-    return <Phone className="w-4 h-4" />
+    return pres.isOutgoing ? <PhoneOutgoing className="w-4 h-4" /> : <PhoneIncoming className="w-4 h-4" />
   }
 
   return (
     <div
-      id={`chat-msg-${item.id}`}
+      id={`chat-msg-${rawItem.id || item.id}`}
       className="chat-message-row w-full flex flex-col transition-colors duration-200 rounded-2xl"
     >
       {showDateDivider && (
@@ -187,7 +204,7 @@ const CallTimelineCard = memo(function CallTimelineCard({
               ? 'border-[#e4e7ec] bg-white/90 text-slate-500 shadow-sm'
               : 'border-white/[0.07] bg-[#16181d]/90 text-zinc-400 shadow-sm'
           }`}>
-            {formatMessageDateDivider(item.created_at)}
+            {formatMessageDateDivider(rawItem.created_at)}
           </span>
         </div>
       )}
@@ -245,13 +262,22 @@ const CallTimelineCard = memo(function CallTimelineCard({
                   }`} />
                 )}
               </div>
-              <p className={`text-[11.5px] font-semibold mt-0.5 truncate ${
-                pres.tone === 'missed'
-                  ? (isLight ? 'text-rose-600' : 'text-rose-400')
-                  : mutedColor
-              }`}>
-                {pres.subtitle}
-              </p>
+              <div className="flex items-center gap-1.5 mt-0.5 min-w-0">
+                <p className={`text-[11.5px] font-semibold truncate ${
+                  pres.tone === 'missed'
+                    ? (isLight ? 'text-rose-600' : 'text-rose-400')
+                    : pres.tone === 'completed'
+                      ? (isLight ? 'text-emerald-700' : 'text-emerald-400')
+                      : mutedColor
+                }`}>
+                  {pres.subtitle}
+                </p>
+                {pres.statusBadge && pres.statusBadge !== pres.subtitle && (
+                  <span className={`shrink-0 rounded-full border px-1.5 py-0.2 text-[9.5px] font-bold tracking-wide ${statusPillClass}`}>
+                    {pres.statusBadge}
+                  </span>
+                )}
+              </div>
             </div>
 
             {typeof onCallBack === 'function' && (
@@ -275,17 +301,19 @@ const CallTimelineCard = memo(function CallTimelineCard({
             )}
           </div>
 
-          {pres.timelineSummary && (
+          {footerSummary && (
             <div className={`mt-2 pt-1.5 border-t flex items-center justify-between gap-2 text-[10.5px] font-medium ${dividerColor} ${mutedColor}`}>
               <span className="inline-flex items-center gap-1 min-w-0 truncate">
                 <Clock className="w-3 h-3 shrink-0 opacity-80" />
-                <span className="truncate">{pres.timelineSummary}</span>
+                <span className="truncate">{footerSummary}</span>
               </span>
-              {expanded ? (
-                <ChevronUp className="w-3 h-3 shrink-0 opacity-70" />
-              ) : (
-                <ChevronDown className="w-3 h-3 shrink-0 opacity-70" />
-              )}
+              <span className="inline-flex items-center gap-0.5 shrink-0 opacity-75">
+                {expanded ? (
+                  <ChevronUp className="w-3 h-3" />
+                ) : (
+                  <ChevronDown className="w-3 h-3" />
+                )}
+              </span>
             </div>
           )}
 
@@ -297,7 +325,10 @@ const CallTimelineCard = memo(function CallTimelineCard({
               {pres.answeredExactLabel && (
                 <>
                   <span className={mutedColor}>Connected at</span>
-                  <span className="text-right font-semibold tabular-nums">{pres.answeredExactLabel}</span>
+                  <span className="text-right font-semibold tabular-nums">
+                    {pres.answeredExactLabel}
+                    {pres.ringDelayLabel ? ` (${pres.ringDelayLabel} ring)` : ''}
+                  </span>
                 </>
               )}
 
@@ -1226,8 +1257,8 @@ const ChatMessageList = memo(function ChatMessageList({
 
         const quotedMessage = m.reply_to_id ? (messagesByIdMap.get(String(m.reply_to_id)) || null) : null
         const singleImageIdx = m.id != null ? (imageIndexByIdMap.get(String(m.id)) ?? -1) : -1
-        const isCurrentSearchMatch = Boolean(activeMatchId != null && sameId(m.id, activeMatchId))
-        const isAnySearchMatch = Boolean(normalizedQuery && searchMatchSet.has(String(m.id)))
+        const isCurrentSearchMatch = activeMatchId != null && album.some((pm) => sameId(pm.id, activeMatchId))
+        const isAnySearchMatch = Boolean(normalizedQuery && album.some((pm) => searchMatchSet.has(String(pm.id))))
         const activeSearchQuery = (isCurrentSearchMatch || isAnySearchMatch) ? normalizedQuery : ''
         const hasFloatingHeart = Boolean(
           floatingHeartId != null && album.some((x) => sameId(floatingHeartId, x.id))

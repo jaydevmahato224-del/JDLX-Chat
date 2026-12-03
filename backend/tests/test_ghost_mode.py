@@ -93,6 +93,8 @@ def test_ghost_mode_feature_flag_limits_and_persistence_across_relogin(client, d
     assert after_s["hide_last_seen"] is True
     assert after_s["hide_read_receipts"] is True
     assert after_s["hide_typing_indicator"] is False
+    friends = client.get("/api/chat/friends", headers={"Authorization": f"Bearer {tok_2}"}).get_json()["data"]
+    assert friends["my_ghost_settings"] == after_s
 
     # Disabling feature flag gates endpoints with 403 cleanly
     db.execute("UPDATE chat_feature_flags SET enabled = 0 WHERE flag_key = 'ghost_mode'")

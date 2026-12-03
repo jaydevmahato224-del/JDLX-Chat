@@ -1,7 +1,10 @@
 """Regression tests for Group D web headers, Android config, and repo hygiene."""
 
+import base64
+import hashlib
 import json
 import os
+import re
 import subprocess
 import uuid
 
@@ -54,13 +57,18 @@ def test_vercel_and_cloudflare_security_headers():
     assert "camera=(self)" in hdrs["Permissions-Policy"]
 
     csp = hdrs["Content-Security-Policy"]
-    assert "sha256-jAAoWN6qm7Ee1rwHbmsxAZ4vE5jZUFC335te1rORN6w=" in csp
+    inline_scripts = re.findall(r"<script>(.*?)</script>", _read_repo_file("index.html"), re.DOTALL)
+    assert len(inline_scripts) == 1
+    digest = hashlib.sha256(inline_scripts[0].encode("utf-8")).digest()
+    theme_hash = "'sha256-" + base64.b64encode(digest).decode("ascii") + "'"
+    assert theme_hash in csp
     assert "worker-src 'self'" in csp
     assert "connect-src 'self' https://jdlx-chat-production.up.railway.app https://*.supabase.co wss://*.supabase.co" in csp
     assert " https: wss:;" not in csp
 
     cf_headers = _read_repo_file("public", "_headers")
     assert "Content-Security-Policy:" in cf_headers
+    assert theme_hash in cf_headers
     assert "Strict-Transport-Security: max-age=31536000; includeSubDomains" in cf_headers
     assert "https://jdlx-chat-production.up.railway.app" in cf_headers
     assert "Cache-Control: no-cache, no-store, must-revalidate" in cf_headers

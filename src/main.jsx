@@ -12,6 +12,9 @@ import './index.css'
 // missing chunk (bad CDN/proxy cache), reloading forever would trap the user.
 const CHUNK_RELOAD_KEY = 'jdlx_chunk_reloaded'
 window.addEventListener('vite:preloadError', (event) => {
+  // A reload cannot recover an uncached asset offline. Let the importing
+  // dialog show its local fallback and keep the current conversation open.
+  if (navigator.onLine === false) return
   event.preventDefault()
   try {
     const lastReload = Number(sessionStorage.getItem(CHUNK_RELOAD_KEY) || 0)

@@ -13,7 +13,8 @@ const CHAT_APP_SHELL = [
   '/logo512.png',
   '/maskable-192.png',
   '/maskable-512.png',
-  '/apple-touch-icon.png'
+  '/apple-touch-icon.png',
+  /* __OFFLINE_CHAT_DIALOGS__ */
 ];
 
 self.addEventListener('install', (event) => {

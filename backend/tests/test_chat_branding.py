@@ -2,8 +2,8 @@
 
 It used to call `/settings`, a storefront route that does not exist on the chat
 backend: every login visit paid a 404 preflight and logged "Failed to load chat
-branding". The public `/chat/branding` route now serves only the two display
-fields that the login screen needs.
+branding". The public route serves the display fields used by the login and
+policy pages.
 """
 
 
@@ -12,7 +12,10 @@ def test_branding_is_public_and_only_exposes_display_fields(client):
     assert res.status_code == 200
     body = res.get_json()
     assert body['success'] is True
-    assert set(body['data']) == {'official_chat_name', 'official_chat_logo'}
+    assert set(body['data']) == {
+        'official_chat_name', 'official_chat_logo',
+        'official_chat_terms_text', 'official_chat_privacy_text',
+    }
     assert body['data']['official_chat_name']
 
 

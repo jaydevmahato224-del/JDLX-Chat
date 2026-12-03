@@ -1,4 +1,4 @@
-import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react'
+import { useState, useEffect, useEffectEvent, useLayoutEffect, useRef, useCallback, useMemo } from 'react'
 import { useNavigate, Link } from 'react-router-dom'
 import { useShallow } from 'zustand/react/shallow'
 import { 
@@ -158,7 +158,7 @@ import { isIOSDevice, IOS_THEME_LOCK_NOTICE } from '../utils/platformCapabilitie
 import IncomingCallModal from '../components/IncomingCallModal'
 import { playSound, setSoundEnabled } from '../utils/sounds'
 import CallScreen from '../components/CallScreen'
-import CallHistorySheet from '../components/CallHistorySheet'
+import DeferredChatDialog from '../components/DeferredChatDialog'
 import CallEndedScreen from '../components/CallEndedScreen'
 import MoodConnectModal from '../components/MoodConnectModal'
 import ReconnectModal from '../components/ReconnectModal'
@@ -166,9 +166,7 @@ import ReconnectSuggestionsCard from '../components/ReconnectSuggestionsCard'
 import PrivacyShieldModal from '../components/PrivacyShieldModal'
 import AppOnlyFeatureNotice from '../components/AppOnlyFeatureNotice'
 import CapsuleComposerModal from '../components/CapsuleComposerModal'
-import MemoriesModal from '../components/MemoriesModal'
 import GhostModeModal from '../components/GhostModeModal'
-import StatusComposerModal from '../components/StatusComposerModal'
 import StatusViewerModal from '../components/StatusViewerModal'
 import AvatarImage from '../components/AvatarImage'
 import ChatMessageList from '../components/ChatMessageList'
@@ -183,6 +181,7 @@ import {
   WallpaperPickerModal,
 } from '../components/ChatUtilityModals'
 import { splitTextWithUrls } from '../utils/privacyShield'
+import { CHAT_BADGE_REFRESH_MS, refreshChatFeatures } from '../utils/chatFeatureRefresh'
 import { getCapabilityStatus, openSafeExternalUrl } from '../utils/platformCapabilities'
 import {
   ATTACHMENT_PLACEHOLDER_CAPTIONS,
@@ -190,6 +189,7 @@ import {
   DISAPPEARING_OPTIONS,
   MUTE_DURATIONS,
   QUICK_EMOJI_CATEGORIES,
+  findChatSearchMatches,
   formatMessageDateDivider,
   formatMessageTime,
   formatSafetyFingerprint,
@@ -220,6 +220,10 @@ import {
   syncPinWithScrollPosition,
 } from '../utils/chatScrollHelpers'
 import { mergeRoomCallsWithMessages } from '../utils/callTimelineHelpers'
+
+const loadCallHistory = () => import('../components/CallHistorySheet')
+const loadMemories = () => import('../components/MemoriesModal')
+const loadStatusComposer = () => import('../components/StatusComposerModal')
 
 // Intl formatters are expensive to construct. Reuse one per format instead of
 // building a new formatter for every timestamp on every render.
@@ -262,6 +266,8 @@ export default function ChatConversation() {
     activeCall,
     initiateCall,
     openCallHistory,
+    callHistoryOpen,
+    closeCallHistory,
     fetchRoomCalls,
     roomCalls,
     answerCall,
@@ -342,8 +348,6 @@ export default function ChatConversation() {
     reconnectSuggestions,
     reconnectSettings,
     fetchFeatureFlags,
-    fetchMoodState,
-    fetchReconnectState,
     trackInnovationEvent,
     capsulesByRoom,
     fetchRoomCapsules,
@@ -356,7 +360,6 @@ export default function ChatConversation() {
     fetchGhostSettings,
     myStatuses,
     friendStatuses,
-    fetchStatuses
   // Shallow selector: the 3s realtime long-poll writes to the store even when
   // nothing changed, and subscribing without an equality check re-rendered
   // this whole screen (and every bubble) on each cycle.
@@ -516,7 +519,7 @@ export default function ChatConversation() {
   const groupAvatarInputRef = useRef(null)
   const [isSearchingChat, setIsSearchingChat] = useState(false)
   const [chatSearchQuery, setChatSearchQuery] = useState('')
-  const [chatSearchMatchIndex, setChatSearchMatchIndex] = useState(0)
+  const [selectedSearchId, setSelectedSearchId] = useState(null)
   const chatSearchInputRef = useRef(null)
 
   // ── CUSTOM CONTACT NICKNAME & PRIVATE NOTES (Item 2.5 — encrypted per-user IndexedDB vault) ──
@@ -2718,11 +2721,13 @@ export default function ChatConversation() {
   const groupedMessagesRef = useRef([])
   const prevWindowMetaRef = useRef({ roomId: null, total: 0, headId: null, tailId: null })
   const scrollAnchorRef = useRef(null)
+  const searchPageAnchorRef = useRef(null)
   const isAutoLoadingOlderRef = useRef(false)
 
   const handleSmartLoadOlder = useCallback(async () => {
     if (!messagesHasMore || loadingOlderMessages || isAutoLoadingOlderRef.current) return
     isAutoLoadingOlderRef.current = true
+    searchPageAnchorRef.current = null
     const el = messagesContainerRef.current
     if (el) {
       scrollAnchorRef.current = {
@@ -3060,59 +3065,86 @@ export default function ChatConversation() {
     }
   }, [chatToken, navigate])
 
-  // 2. Initial load and visibility-aware periodic safety net (30-second interval)
+  const hasChatSession = Boolean(chatToken && chatUser?.id)
+  const syncVisibleFeatures = useEffectEvent((refreshBadges) => {
+    refreshChatFeatures(useChatStore.getState(), {
+      refreshBadges,
+      inboxVisible: mobileView === 'list' || isWideChatViewport(),
+      moodOpen: showMoodModal,
+      reconnectOpen: showReconnectModal,
+      statusOpen: Boolean(statusViewerState) || showStatusComposer,
+    })
+  })
+
+  const syncVisibleRoom = useEffectEvent(({ wake = false } = {}) => {
+    if (!activeRoomId || (mobileView !== 'chat' && !isWideChatViewport())) return
+    if (featureFlags?.secret_capsule !== false) fetchRoomCapsules(activeRoomId)
+    if (wake) {
+      fetchRoomMessages(activeRoomId)
+      fetchRoomCalls(activeRoomId).catch(() => {})
+      startRealtime()
+    }
+  })
+
+  // Keep the inbox fallback at 30 seconds, independent of panel navigation.
   useEffect(() => {
-    const syncInboxAndStatus = () => {
-      syncChatProfile()
+    if (!hasChatSession) return
+    const syncInbox = ({ forceProfile = false, syncPrivacy = true } = {}) => {
+      syncChatProfile({ force: forceProfile })
       fetchConversations()
-      fetchFriendsAndRequests()
+      fetchFriendsAndRequests({ syncPrivacy })
       fetchNotifications()
       fetchUnreadCount()
-      fetchMoodState()
-      fetchReconnectState()
-      fetchGhostSettings()
-      fetchStatuses()
-      const currentRoom = useChatStore.getState().activeRoomId
-      if (currentRoom) fetchRoomCapsules(currentRoom)
     }
 
     fetchFeatureFlags()
-    syncInboxAndStatus()
+    fetchGhostSettings()
+    syncInbox({ syncPrivacy: false })
+    syncVisibleFeatures(true)
     fetchInviteInfo()
     fetchContactSuggestions()
     fetchMemories()
 
-    let lastVisibleSyncAt = Date.now()
+    let lastBadgeRefresh = Date.now()
     const interval = setInterval(() => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-        return
-      }
-      lastVisibleSyncAt = Date.now()
-      syncInboxAndStatus()
+      if (document.visibilityState === 'hidden') return
+      syncInbox()
+      const now = Date.now()
+      const refreshBadges = now - lastBadgeRefresh >= CHAT_BADGE_REFRESH_MS
+      if (refreshBadges) lastBadgeRefresh = now
+      syncVisibleFeatures(refreshBadges)
+      syncVisibleRoom()
     }, 30000)
 
-    const onVisibilitySync = () => {
-      if (document.visibilityState === 'visible' && Date.now() - lastVisibleSyncAt > 12000) {
-        lastVisibleSyncAt = Date.now()
-        syncInboxAndStatus()
-      }
+    const resume = (event) => {
+      if (document.visibilityState !== 'visible') return
+      lastBadgeRefresh = Date.now()
+      syncInbox({ forceProfile: event.type === 'online' })
+      syncVisibleFeatures(true)
+      syncVisibleRoom({ wake: true })
     }
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', onVisibilitySync)
-    }
+    document.addEventListener('visibilitychange', resume)
+    window.addEventListener('online', resume)
 
     return () => {
       clearInterval(interval)
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', onVisibilitySync)
-      }
+      document.removeEventListener('visibilitychange', resume)
+      window.removeEventListener('online', resume)
     }
-  }, [syncChatProfile, fetchFeatureFlags, fetchConversations, fetchFriendsAndRequests, fetchNotifications, fetchUnreadCount, fetchInviteInfo, fetchContactSuggestions, fetchMoodState, fetchReconnectState, fetchMemories, fetchRoomCapsules, fetchGhostSettings, fetchStatuses])
+  }, [hasChatSession, chatUser?.id, syncChatProfile, fetchFeatureFlags, fetchConversations, fetchFriendsAndRequests, fetchNotifications, fetchUnreadCount, fetchInviteInfo, fetchContactSuggestions, fetchMemories, fetchGhostSettings])
+
+  const previousMobileView = useRef(mobileView)
+  useEffect(() => {
+    const previous = previousMobileView.current
+    previousMobileView.current = mobileView
+    if (hasChatSession && previous === 'chat' && mobileView === 'list' && !isWideChatViewport()) {
+      syncVisibleFeatures(true)
+    }
+  }, [hasChatSession, mobileView])
 
   useEffect(() => {
-    if (!chatToken || !activeRoomId) return
-    fetchRoomCapsules(activeRoomId)
-  }, [chatToken, activeRoomId, fetchRoomCapsules])
+    if (hasChatSession) syncVisibleRoom()
+  }, [hasChatSession, chatUser?.id, activeRoomId, mobileView])
 
   const activeScheduledCapsules = useMemo(() => {
     const raw = capsulesByRoom?.[String(activeRoomId)]?.capsules || []
@@ -3239,39 +3271,6 @@ export default function ChatConversation() {
 
     return () => { cancelled = true }
   }, [chatToken, conversationsLoaded, searchUsers, openDirectChat, chatUser?.id])
-
-  // 2-wake. Auto-reconnect & resync immediately when mobile device unlocks or tab becomes visible
-  useEffect(() => {
-    const handleWakeup = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-        syncChatProfile()
-        fetchConversations()
-        fetchFriendsAndRequests()
-        fetchUnreadCount()
-        if (activeRoomId && (isWideChatViewport() || mobileView === 'chat')) {
-          fetchRoomMessages(activeRoomId)
-          fetchRoomCalls(activeRoomId).catch(() => {})
-          startRealtime()
-        }
-      }
-    }
-    const handleOnline = () => {
-      syncChatProfile({ force: true })
-      fetchConversations()
-      fetchUnreadCount()
-      if (activeRoomId && (isWideChatViewport() || mobileView === 'chat')) {
-        fetchRoomMessages(activeRoomId)
-        fetchRoomCalls(activeRoomId).catch(() => {})
-        startRealtime()
-      }
-    }
-    document.addEventListener('visibilitychange', handleWakeup)
-    window.addEventListener('online', handleOnline)
-    return () => {
-      document.removeEventListener('visibilitychange', handleWakeup)
-      window.removeEventListener('online', handleOnline)
-    }
-  }, [activeRoomId, mobileView, syncChatProfile, fetchConversations, fetchFriendsAndRequests, fetchUnreadCount, fetchRoomMessages, fetchRoomCalls, startRealtime])
 
   // 2a. Synchronize active room messages when activeRoomId initializes or changes
   const initialRoomFetchedRef = useRef(null)
@@ -5583,14 +5582,25 @@ export default function ChatConversation() {
     const prevMeta = prevWindowMetaRef.current
 
     if (!sameId(prevMeta.roomId, activeRoomId)) {
+      searchPageAnchorRef.current = null
       prevWindowMetaRef.current = { roomId: activeRoomId, total, headId, tailId }
       setMessageWindow(computeInitialMessageWindow(total, DEFAULT_MESSAGE_WINDOW_SIZE))
       return
     }
 
+    // Searching can fetch history while the user is reading far from the
+    // top. Keep the current slice visible until a search result is selected.
+    let anchorIndex = -1
+    if (searchPageAnchorRef.current != null && !sameId(headId, prevMeta.headId)) {
+      const anchorId = searchPageAnchorRef.current
+      anchorIndex = groupedMessages.findIndex((group) => group.messages.some((message) => sameId(message.id, anchorId)))
+      searchPageAnchorRef.current = null
+    }
     setMessageWindow((prev) => {
       let next
-      if (total <= DEFAULT_MESSAGE_WINDOW_SIZE) {
+      if (anchorIndex >= 0) {
+        next = { start: anchorIndex, end: Math.min(total, anchorIndex + prev.end - prev.start) }
+      } else if (total <= DEFAULT_MESSAGE_WINDOW_SIZE) {
         next = { start: 0, end: total }
       } else if (total > prevMeta.total && !sameId(headId, prevMeta.headId) && sameId(tailId, prevMeta.tailId)) {
         // Older messages prepended to index 0 (loadOlderMessages)
@@ -5828,23 +5838,36 @@ export default function ChatConversation() {
   }, [messages])
 
   // ── IN-CHAT MESSAGE SEARCH SYSTEM (WhatsApp / Telegram Standard) ──
-  const chatSearchMatches = useMemo(() => {
-    const q = chatSearchQuery.trim().toLowerCase()
-    if (!q) return []
-    return (messages || [])
-      .filter((m) => {
-        if (!m || m.deleted || m.message_type === 'deleted' || m._locked) return false
-        const text = getMeaningfulMessageText(m).toLowerCase()
-        return text.includes(q)
-      })
-      .map((m) => m.id)
-  }, [messages, chatSearchQuery])
+  const chatSearchMatches = useMemo(() => findChatSearchMatches(messages, chatSearchQuery), [messages, chatSearchQuery])
+  const chatSearchMatchIndex = Math.max(0, chatSearchMatches.indexOf(selectedSearchId))
+  const activeSearchId = chatSearchMatches[chatSearchMatchIndex]
+
+  const handleSearchOlder = async () => {
+    if (!messagesHasMore || useChatStore.getState().loadingOlderMessages) return
+    searchPageAnchorRef.current = groupedMessagesRef.current[messageWindowRef.current.start]?.message.id
+    const page = await loadOlderMessages()
+    const current = useChatStore.getState()
+    if (!sameId(current.activeRoomId, activeRoomId) || !sameId(current.chatUser?.id, chatUser?.id)) return
+    if (!page?.length) searchPageAnchorRef.current = null
+    if (chatSearchInputRef.current?.value !== chatSearchQuery) return
+    if (page === false) {
+      toast.error('Could not load older messages. Try again.')
+    } else if (page?.length) {
+      const [firstOlderMatch] = findChatSearchMatches(page, chatSearchQuery)
+      if (firstOlderMatch != null) setSelectedSearchId(firstOlderMatch)
+    }
+  }
 
   const scrollToMessageId = useCallback((msgId, { ringHighlight = false } = {}) => {
     if (!msgId) return
+    const groups = groupedMessagesRef.current || []
+    const targetIdx = groups.findIndex((g) => (
+      sameId(g.message?.id, msgId) || (g.messages || []).some((pm) => sameId(pm.id, msgId))
+    ))
+    const rowId = groups[targetIdx]?.message.id ?? msgId
     const highlightAndScroll = () => {
-      const targetId = ringHighlight ? `msg-${msgId}` : `chat-msg-${msgId}`
-      const el = document.getElementById(targetId) || document.getElementById(`chat-msg-${msgId}`)
+      const targetId = ringHighlight ? `msg-${rowId}` : `chat-msg-${rowId}`
+      const el = document.getElementById(targetId) || document.getElementById(`chat-msg-${rowId}`)
       if (el) {
         el.scrollIntoView({ behavior: 'smooth', block: 'center' })
         if (ringHighlight) {
@@ -5858,10 +5881,6 @@ export default function ChatConversation() {
       return false
     }
 
-    const groups = groupedMessagesRef.current || []
-    const targetIdx = groups.findIndex((g) => (
-      sameId(g.message?.id, msgId) || (g.messages || []).some((pm) => sameId(pm.id, msgId))
-    ))
     const curWin = messageWindowRef.current
     if (targetIdx >= 0 && (targetIdx < curWin.start || targetIdx >= curWin.end)) {
       setMessageWindow((prev) => ensureMessageIndexInWindow(prev, targetIdx, groups.length, DEFAULT_MESSAGE_WINDOW_SIZE))
@@ -5897,33 +5916,28 @@ export default function ChatConversation() {
   const handleNextSearchMatch = useCallback(() => {
     if (chatSearchMatches.length === 0) return
     triggerHaptic('light')
-    setChatSearchMatchIndex((prev) => {
-      const next = (prev + 1) % chatSearchMatches.length
-      scrollToMessageId(chatSearchMatches[next])
-      return next
-    })
-  }, [chatSearchMatches, scrollToMessageId])
+    if (chatSearchMatches.length === 1) return scrollToMessageId(chatSearchMatches[0])
+    setSelectedSearchId(chatSearchMatches[(chatSearchMatchIndex + 1) % chatSearchMatches.length])
+  }, [chatSearchMatches, chatSearchMatchIndex, scrollToMessageId])
 
   const handlePrevSearchMatch = useCallback(() => {
     if (chatSearchMatches.length === 0) return
     triggerHaptic('light')
-    setChatSearchMatchIndex((prev) => {
-      const next = (prev - 1 + chatSearchMatches.length) % chatSearchMatches.length
-      scrollToMessageId(chatSearchMatches[next])
-      return next
-    })
-  }, [chatSearchMatches, scrollToMessageId])
+    if (chatSearchMatches.length === 1) return scrollToMessageId(chatSearchMatches[0])
+    setSelectedSearchId(chatSearchMatches[(chatSearchMatchIndex - 1 + chatSearchMatches.length) % chatSearchMatches.length])
+  }, [chatSearchMatches, chatSearchMatchIndex, scrollToMessageId])
 
   useEffect(() => {
-    if (isSearchingChat && chatSearchMatches.length > 0) {
-      scrollToMessageId(chatSearchMatches[0])
+    if (isSearchingChat && activeSearchId != null) {
+      const frame = requestAnimationFrame(() => scrollToMessageId(activeSearchId))
+      return () => cancelAnimationFrame(frame)
     }
-  }, [chatSearchQuery]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [isSearchingChat, chatSearchQuery, activeSearchId, scrollToMessageId])
 
   useEffect(() => {
     setIsSearchingChat(false)
     setChatSearchQuery('')
-    setChatSearchMatchIndex(0)
+    setSelectedSearchId(null)
   }, [activeRoomId])
 
   const friendMoodByUserId = useMemo(() => {
@@ -8408,10 +8422,10 @@ export default function ChatConversation() {
 
               {/* ── IN-CHAT MESSAGE SEARCH BAR (WhatsApp / Telegram Standard) ── */}
               {isSearchingChat && (
-                <div className={`z-20 flex animate-in items-center gap-2 border-b px-3 py-2.5 slide-in-from-top-2 duration-150 sm:px-6 ${
+                <div className={`z-20 flex flex-wrap animate-in items-center gap-2 border-b px-3 py-2.5 slide-in-from-top-2 duration-150 sm:px-6 ${
                   isLight ? 'border-[#e4e7ec] bg-white text-slate-900' : 'border-white/[0.06] bg-[#111419] text-white'
                 }`}>
-                  <div className="relative flex-1 flex items-center">
+                  <div className="relative min-w-0 flex-1 flex items-center">
                     <Search className="w-4 h-4 text-amber-500 absolute left-3 pointer-events-none" />
                     <input
                       ref={chatSearchInputRef}
@@ -8419,7 +8433,7 @@ export default function ChatConversation() {
                       value={chatSearchQuery}
                       onChange={(e) => {
                         setChatSearchQuery(e.target.value)
-                        setChatSearchMatchIndex(0)
+                        setSelectedSearchId(null)
                       }}
                       onKeyDown={(e) => {
                         if (e.key === 'Escape') {
@@ -8443,7 +8457,7 @@ export default function ChatConversation() {
                         type="button"
                         onClick={() => {
                           setChatSearchQuery('')
-                          setChatSearchMatchIndex(0)
+                          setSelectedSearchId(null)
                           chatSearchInputRef.current?.focus()
                         }}
                         className="absolute right-2 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-black/5 hover:text-zinc-600 dark:hover:bg-white/10 dark:hover:text-zinc-200 cursor-pointer"
@@ -8457,14 +8471,14 @@ export default function ChatConversation() {
                   {/* Results Count & Up/Down Match Navigation */}
                   {chatSearchQuery.trim() && (
                     <div className="flex items-center gap-1 shrink-0 font-mono text-xs">
-                      <span className={`px-2 py-1 rounded-lg text-[11px] font-bold ${
+                      <span role="status" className={`px-2 py-1 rounded-lg text-[11px] font-bold ${
                         chatSearchMatches.length > 0
                           ? isLight ? 'bg-amber-100 text-amber-900' : 'bg-yellow-500/15 text-[#facc15]'
                           : 'bg-rose-500/10 text-rose-500'
                       }`}>
                         {chatSearchMatches.length > 0 
                           ? `${chatSearchMatchIndex + 1} of ${chatSearchMatches.length}` 
-                          : 'No matches'}
+                          : (messagesHasMore || messagesLoading ? 'No matches yet' : 'No matches')}
                       </span>
 
                       {chatSearchMatches.length > 1 && (
@@ -8511,6 +8525,18 @@ export default function ChatConversation() {
                   >
                     <X className="w-4 h-4" />
                   </button>
+                  {chatSearchQuery.trim() && messagesHasMore && (
+                    <div className="basis-full">
+                      <button
+                        type="button"
+                        onClick={handleSearchOlder}
+                        disabled={loadingOlderMessages}
+                        className={`rounded-md px-2 py-1 text-xs font-semibold underline underline-offset-2 disabled:opacity-60 ${isLight ? 'text-amber-800' : 'text-amber-300'}`}
+                      >
+                        {loadingOlderMessages ? 'Searching older messages…' : 'Search older messages'}
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -15641,7 +15667,12 @@ export default function ChatConversation() {
       <CallScreen />
       {/* Post-call summary + the call history sheet they can open from */}
       <CallEndedScreen />
-      <CallHistorySheet />
+      <DeferredChatDialog
+        load={loadCallHistory}
+        label="Call history"
+        open={callHistoryOpen}
+        onClose={closeCallHistory}
+      />
 
       {/* ── INNOVATION ORDER 1 MODALS (MOOD, RECONNECT, PRIVACY SHIELD, APP-ONLY FALLBACK) ── */}
       <MoodConnectModal
@@ -15683,7 +15714,9 @@ export default function ChatConversation() {
         onOpenAppOnlyNotice={(title, msg) => openAppOnlyNoticeModal(title || 'JDLX Chat App Feature', msg || null)}
         isLight={isLight}
       />
-      <MemoriesModal
+      <DeferredChatDialog
+        load={loadMemories}
+        label="Our Memories"
         open={showMemoriesModal}
         onClose={() => setShowMemoriesModal(false)}
         activeRoomId={activeRoomId}
@@ -15696,7 +15729,9 @@ export default function ChatConversation() {
         onOpenAppOnlyNotice={(title, msg) => openAppOnlyNoticeModal(title || 'JDLX Chat App Feature', msg || null)}
         isLight={isLight}
       />
-      <StatusComposerModal
+      <DeferredChatDialog
+        load={loadStatusComposer}
+        label="Status composer"
         open={showStatusComposer}
         onClose={() => setShowStatusComposer(false)}
         isLight={isLight}

@@ -1,7 +1,7 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 
 // Official Chat — standalone frontend (separate Vercel project/domain from the
@@ -22,7 +22,13 @@ export default defineConfig({
             (process.env.VERCEL_GIT_COMMIT_SHA || '').slice(0, 10) || String(Date.now())
           const swPath = 'dist/sw.js'
           const source = readFileSync(swPath, 'utf8')
-          writeFileSync(swPath, source.replaceAll('__BUILD_ID__', buildId))
+          // These dialogs used to be part of the cached chat screen. Save their
+          // bytes during PWA installation so a first offline open still works.
+          const dialogs = readdirSync('dist/assets')
+            .filter((name) => /^(CallHistorySheet|MemoriesModal|StatusComposerModal)-.*\.js$/.test(name))
+            .map((name) => JSON.stringify('/assets/' + name))
+          writeFileSync(swPath, source.replaceAll('__BUILD_ID__', buildId)
+            .replace('/* __OFFLINE_CHAT_DIALOGS__ */', dialogs.join(', ')))
         } catch {
           /* non-fatal: sw keeps its static cache name */
         }

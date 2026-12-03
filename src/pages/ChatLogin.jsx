@@ -191,7 +191,8 @@ export default function ChatLogin() {
     checkUsernameAvailability,
     completeGoogleSignup,
     setChatAuth,
-    loading
+    loading,
+    acceptTerms
   } = useChatStore(useShallow((state) => state))
 
   useEffect(() => {
@@ -269,6 +270,7 @@ export default function ChatLogin() {
   // Set when the backend redirects a verified Google identity that has no
   // completed chat profile yet. No account exists until this form is sent.
   const [googleSignupTicket, setGoogleSignupTicket] = useState('')
+  const [termsAgreed, setTermsAgreed] = useState(false)
   // React StrictMode replays mount effects; a handoff code is single-use, so
   // make sure only the first invocation attempts the exchange.
   const oauthHandoffHandledRef = useRef(false)
@@ -577,6 +579,11 @@ export default function ChatLogin() {
       return
     }
 
+    if (!termsAgreed) {
+      setErrorMsg('Please accept the Terms & Conditions to create an account.')
+      return
+    }
+
     const passwordPolicyError = getPasswordPolicyError(regPassword)
     if (passwordPolicyError) {
       setErrorMsg(`${passwordPolicyError} Use 8+ characters with an uppercase letter, a lowercase letter and a number.`)
@@ -607,6 +614,7 @@ export default function ChatLogin() {
         })
 
     if (result.success) {
+      acceptTerms()
       toast.success(googleSignupTicket
         ? `Google account ready! Welcome to ${chatBrandName}, @${cleanUsername}!`
         : `Account created! Welcome to ${chatBrandName}, @${cleanUsername}!`)
@@ -1203,11 +1211,44 @@ export default function ChatLogin() {
                 </button>
               )}
 
+              {/* Terms & Conditions agreement */}
+              <div className={`mt-3 flex items-start gap-2.5 ${isLight ? 'bg-slate-50/50 p-3 rounded-xl border border-slate-200' : 'bg-white/[0.03] p-3 rounded-xl border border-white/[0.06]'}`}>
+                <input
+                  type="checkbox"
+                  id="terms-checkbox"
+                  checked={termsAgreed}
+                  onChange={(e) => setTermsAgreed(e.target.checked)}
+                  className={`mt-1 h-4 w-4 shrink-0 rounded transition-colors ${
+                    isLight ? 'text-amber-600 border-slate-300 focus:ring-amber-500' : 'text-amber-500 border-white/[0.2] focus:ring-amber-500'
+                  }`}
+                />
+                <label htmlFor="terms-checkbox" className={`text-xs leading-relaxed cursor-pointer select-none ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
+                  I agree to the{' '}
+                  <Link
+                    to="/terms"
+                    onClick={(e) => e.stopPropagation()}
+                    className="font-semibold underline underline-offset-2 hover:text-amber-500"
+                  >
+                    Terms &amp; Conditions
+                  </Link>{' '}
+                  and{' '}
+                  <Link
+                    to="/privacy"
+                    onClick={(e) => e.stopPropagation()}
+                    className="font-semibold underline underline-offset-2 hover:text-amber-500"
+                  >
+                    Privacy Policy
+                  </Link>.
+                </label>
+              </div>
+
               {/* Register Submit Button */}
               <button
                 type="submit"
-                disabled={loading}
-                className="ui-btn ui-btn-primary mt-1 w-full touch-manipulation"
+                disabled={loading || !termsAgreed}
+                className={`ui-btn ui-btn-primary mt-1 w-full touch-manipulation ${
+                  !termsAgreed ? 'opacity-50 cursor-not-allowed' : ''
+                }`}
               >
                 {loading ? (
                   <div className="h-5 w-5 animate-spin rounded-full border-2 border-[#171204]/30 border-t-[#171204]"></div>
@@ -1281,7 +1322,35 @@ export default function ChatLogin() {
       <footer className={`py-3 pb-[max(0.9rem,env(safe-area-inset-bottom,0px))] text-center text-[10px] font-medium ${
         isLight ? 'text-slate-500' : 'text-zinc-500'
       }`}>
-        {chatBrandName} · Private standalone messenger
+        <div className="flex items-center justify-center gap-1.5">
+          <Link
+            to="/terms"
+            className={`underline underline-offset-2 hover:underline transition-colors ${
+              isLight ? 'text-slate-600 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
+            }`}
+          >
+            Terms
+          </Link>
+          <span className="text-zinc-300">·</span>
+          <Link
+            to="/about"
+            className={`underline underline-offset-2 hover:underline transition-colors ${
+              isLight ? 'text-slate-600 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
+            }`}
+          >
+            About
+          </Link>
+          <span className="text-zinc-300">·</span>
+          <Link
+            to="/privacy"
+            className={`underline underline-offset-2 hover:underline transition-colors ${
+              isLight ? 'text-slate-600 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
+            }`}
+          >
+            Privacy
+          </Link>
+        </div>
+        <div className="mt-1">{chatBrandName} · Private standalone messenger</div>
       </footer>
       </div>
 

@@ -31,10 +31,23 @@ npm run build
 ```
 
 ### 4. Build Android APK
+
+For a local debug APK, run `npm run android:apk:debug`. The APK is in
+`android/app/build/outputs/apk/debug/app-debug.apk`.
+
+For an official download, configure `android/keystore.properties` and run:
+
 ```bash
-npm run android:sync
 npm run android:apk
 ```
+
+This syncs web assets, builds the release, verifies the APK signature and updates
+the frontend, backend and built-site downloads.
+
+### 5. Run tests
+
+`npm test` runs the frontend utility and APK publishing checks. Pull requests
+also run the production web build and the Python backend test suite.
 
 ## 🌐 API & Backend Connection
 * Default backend: `https://jdlx-chat-production.up.railway.app/api` (configurable via `VITE_CHAT_API_BASE_URL` in `.env`).

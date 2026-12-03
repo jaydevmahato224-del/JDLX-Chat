@@ -143,6 +143,14 @@ export function getMeaningfulMessageText(m) {
   return raw
 }
 
+export function findChatSearchMatches(messages, query) {
+  const needle = query.trim().toLowerCase()
+  if (!needle) return []
+  return messages
+    .filter((message) => !message?._locked && getMeaningfulMessageText(message).toLowerCase().includes(needle))
+    .map((message) => message.id)
+}
+
 export function getMessageMediaFallbackLabel(m) {
   if (!m || !m.media_url) return ''
   const kind = getChatAttachmentKind(m)
