@@ -2962,6 +2962,8 @@ def init_db():
     )''')
     ensure_columns('official_chat_notifications', [
         ('is_read', 'INTEGER DEFAULT 0'),
+        ('sender_id', 'INTEGER'),
+        ('broadcast_type', 'TEXT DEFAULT \'direct\''),
     ])
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_notif_user_read ON official_chat_notifications(user_id, is_read, id)')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_notif_user_created ON official_chat_notifications(user_id, created_at DESC)')

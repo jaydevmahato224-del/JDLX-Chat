@@ -89,7 +89,8 @@ import {
   SmilePlus,
   PenLine,
   CircleOff,
-  Info
+  Info,
+  Megaphone
 } from 'lucide-react'
 import QRCode from 'qrcode'
 import { useChatStore } from '../store/useChatStore'
@@ -306,6 +307,9 @@ export default function ChatConversation() {
     markNotificationRead,
     markAllNotificationsRead,
     deleteNotification,
+    sendBroadcastNotice,
+    fetchBroadcastHistory,
+    broadcastHistory,
     clearChatHistory, 
     chatLogout,
     enablePushNotifications,
@@ -472,6 +476,26 @@ export default function ChatConversation() {
   const [showPushPrompt, setShowPushPrompt] = useState(false)
   const [showProfileDrawer, setShowProfileDrawer] = useState(false)
   const [showNotificationsDrawer, setShowNotificationsDrawer] = useState(false)
+  const [showBroadcastComposer, setShowBroadcastComposer] = useState(false)
+
+  // Broadcast composer: toggle selected-users field when mode changes.
+  useEffect(() => {
+    if (!showBroadcastComposer) return
+    const allRadio = document.getElementById('broadcast-mode-all')
+    const selRadio = document.getElementById('broadcast-mode-selected')
+    const selField = document.getElementById('broadcast-selected-users')
+    if (!allRadio || !selRadio || !selField) return
+    const toggle = () => {
+      selField.className = selRadio.checked ? 'mt-2' : 'mt-2 hidden'
+    }
+    allRadio.addEventListener('change', toggle)
+    selRadio.addEventListener('change', toggle)
+    toggle()
+    return () => {
+      allRadio.removeEventListener('change', toggle)
+      selRadio.removeEventListener('change', toggle)
+    }
+  }, [showBroadcastComposer])
   const [showContactInfoModal, setShowContactInfoModal] = useState(false)
   const [contactMediaTab, setContactMediaTab] = useState('media') // 'media' | 'docs' | 'links'
   const [showMoodModal, setShowMoodModal] = useState(false)
@@ -6223,6 +6247,28 @@ export default function ChatConversation() {
               </span>
             )}
           </button>
+
+          {/* JDLX Team Admin: Broadcast Notice (admin only) */}
+          {(chatUser?.role === 'admin' || chatUser?.role === 'team_admin' || chatUser?.role === 'super_admin') && (
+            <button
+              type="button"
+              onClick={() => {
+                triggerHaptic('light')
+                get().fetchBroadcastHistory()
+                setShowBroadcastComposer(true)
+              }}
+              title="Team Broadcast — Send Notice to All / Selected Users"
+              aria-label="Team broadcast notice"
+              className="ui-icon-btn relative h-9 w-9"
+            >
+              <Megaphone className="w-[19px] h-[19px] stroke-[1.85] text-amber-500" />
+              {broadcastHistory && broadcastHistory.length > 0 && (
+                <span className="absolute top-1 right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-amber-500 text-[#09090b] text-[9px] font-black flex items-center justify-center shadow-xs">
+                  •
+                </span>
+              )}
+            </button>
+          )}
 
           {/* Mobile Quick Tools & Settings Overflow Menu */}
           <div className="relative" ref={mobileListMenuRef}>
@@ -15695,6 +15741,130 @@ export default function ChatConversation() {
         isLight={isLight}
         onClose={handleCloseConfirmDialog}
       />
+
+      {/* JDLX Team Admin: Broadcast Composer Modal */}
+      {showBroadcastComposer && (
+        <div
+          onClick={() => setShowBroadcastComposer(false)}
+          className="fixed inset-0 z-[80] bg-black/70 backdrop-blur-md flex items-center justify-center p-4 sm:p-6"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-2xl border p-6 sm:p-8 shadow-2xl bg-[#0f1114] border-white/[0.08] text-white"
+          >
+            <div className="flex items-center gap-2 mb-4">
+              <Megaphone className="w-5 h-5 text-amber-500" />
+              <h3 className="text-lg font-black tracking-tight">Team Broadcast</h3>
+            </div>
+            <p className="text-xs text-zinc-400 mb-5">
+              Send a notice to all users or selected users. Each user receives it in their notification drawer.
+            </p>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-medium text-zinc-300 mb-1">Title</label>
+                <input
+                  id="broadcast-title"
+                  type="text"
+                  placeholder="JDLX Team Update"
+                  className="w-full px-3 py-2 rounded-xl border border-white/10 bg-[#1a1d22] text-white text-sm focus:border-amber-500 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-zinc-300 mb-1">Message</label>
+                <textarea
+                  id="broadcast-message"
+                  rows="3"
+                  placeholder="Type your announcement…"
+                  className="w-full px-3 py-2 rounded-xl border border-white/10 bg-[#1a1d22] text-white text-sm focus:border-amber-500 focus:outline-none"
+                ></textarea>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <input
+                  id="broadcast-mode-all"
+                  type="radio"
+                  name="broadcast-mode"
+                  value="all"
+                  defaultChecked
+                  className="w-4 h-4 text-amber-500 bg-[#1a1d22] border-white/10 focus:ring-amber-500"
+                />
+                <label htmlFor="broadcast-mode-all" className="text-sm text-zinc-300 cursor-pointer">
+                  All Users
+                </label>
+                <input
+                  id="broadcast-mode-selected"
+                  type="radio"
+                  name="broadcast-mode"
+                  value="selected"
+                  className="w-4 h-4 text-amber-500 bg-[#1a1d22] border-white/10 focus:ring-amber-500 ml-4"
+                />
+                <label htmlFor="broadcast-mode-selected" className="text-sm text-zinc-300 cursor-pointer">
+                  Selected Users
+                </label>
+              </div>
+
+              <div id="broadcast-selected-users" className="mt-2 hidden">
+                <label className="block text-xs font-medium text-zinc-300 mb-1">User IDs (comma-separated)</label>
+                <input
+                  id="broadcast-user-ids"
+                  type="text"
+                  placeholder="1, 2, 3"
+                  className="w-full px-3 py-2 rounded-xl border border-white/10 bg-[#1a1d22] text-white text-sm focus:border-amber-500 focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="mt-6 flex gap-2">
+              <button
+                type="button"
+                onClick={() => setShowBroadcastComposer(false)}
+                className="flex-1 py-2.5 rounded-xl text-xs font-medium border border-white/10 bg-transparent text-zinc-400 hover:bg-white/5"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const titleEl = document.getElementById('broadcast-title')
+                  const msgEl = document.getElementById('broadcast-message')
+                  const modeAll = document.getElementById('broadcast-mode-all')
+                  const modeSelected = document.getElementById('broadcast-mode-selected')
+                  const userIdsEl = document.getElementById('broadcast-user-ids')
+
+                  const title = titleEl?.value?.trim() || 'JDLX Team Update'
+                  const message = msgEl?.value?.trim()
+                  const mode = modeSelected?.checked ? 'selected' : 'all'
+                  let userIds
+                  if (mode === 'selected' && userIdsEl?.value) {
+                    userIds = userIdsEl.value
+                      .split(',')
+                      .map((s) => s.trim())
+                      .filter(Boolean)
+                      .map(Number)
+                  }
+
+                  const result = await sendBroadcastNotice({ title, message, mode, userIds })
+                  if (result.success) {
+                    titleEl.value = ''
+                    msgEl.value = ''
+                    modeAll.checked = true
+                    document.getElementById('broadcast-selected-users').className = 'mt-2 hidden'
+                    setShowBroadcastComposer(false)
+                    triggerHaptic('light')
+                  } else {
+                    // Error already toasted by store? Show here too if needed.
+                  }
+                }}
+                className="flex-1 py-2.5 rounded-xl text-xs font-black bg-gradient-to-r from-amber-500 to-amber-600 text-[#09090b] hover:from-amber-400 hover:to-amber-500 shadow-amber-500/25"
+              >
+                Send Broadcast
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <PrivacyShieldOverlay show={showShield} onDismiss={dismissShield} />
 

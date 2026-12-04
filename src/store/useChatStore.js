@@ -1188,6 +1188,7 @@ export const useChatStore = create((set, get) => ({
   _selfTypingStopTimer: null,
   _lastTypingSentAt: 0,
   notifications: [],
+  broadcastHistory: [],
   unreadCount: 0,
   loading: false,
   sending: false,
@@ -5320,6 +5321,56 @@ export const useChatStore = create((set, get) => ({
       get().fetchUnreadCount()
     } catch (e) {
       console.warn('deleteNotification error:', e)
+    }
+  },
+
+  // ── JDLX Team Admin: Broadcast Notices (WhatsApp-style broadcast) ──
+  // Admin (role == 'admin' / 'team_admin') sends a notice to all users or
+  // selected users. Each target user receives a notification in their drawer.
+  sendBroadcastNotice: async ({ title, message, mode, userIds }) => {
+    const token = get().chatToken
+    if (!token) return { success: false, error: 'Not authenticated' }
+    if (!message) return { success: false, error: 'Message is required' }
+    if (mode !== 'all' && mode !== 'selected') return { success: false, error: 'Invalid mode' }
+    if (mode === 'selected' && (!userIds || userIds.length === 0)) {
+      return { success: false, error: 'Select at least one user' }
+    }
+
+    try {
+      const res = await apiFetch('/chat/admin/broadcast', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title, message, mode, user_ids: userIds || [] }),
+      })
+      const json = await res.json()
+      if (!res.ok || !json?.success) {
+        return { success: false, error: json?.message || 'Broadcast failed' }
+      }
+      // Refresh broadcast history + notifications so UI stays current.
+      get().fetchBroadcastHistory()
+      get().fetchNotifications()
+      get().fetchUnreadCount()
+      return { success: true, data: json.data }
+    } catch (err) {
+      return { success: false, error: err.message || 'Broadcast failed' }
+    }
+  },
+
+  fetchBroadcastHistory: async () => {
+    const token = get().chatToken
+    if (!token) return
+
+    try {
+      const res = await apiFetch('/chat/admin/broadcast-history', {
+        headers: { Authorization: `Bearer ${token}` }
+      })
+      const json = await res.json()
+      if (res.ok && json?.success) {
+        set({ broadcastHistory: json.data?.broadcasts || [] })
+      }
+    } catch (e) {
+      // Non-admin users or no history: silently ignore.
+      console.warn('Fetch broadcast history error:', e)
     }
   },
 

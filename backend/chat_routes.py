@@ -6172,6 +6172,151 @@ def mark_all_chat_notifications_read():
         conn.close()
 
 
+# ── JDLX Team Admin Broadcast Notices (WhatsApp-style broadcast) ──
+# A JDLX team admin (role == 'admin' or 'team_admin') can send updates /
+# notices to all users or selected users. Notices land in each target user's
+# notification drawer (official_chat_notifications) and are pushed via FCM /
+# web push where available.
+
+def _require_chat_admin():
+    role = request.chat_user.get('role', 'customer')
+    if role not in ('admin', 'team_admin', 'super_admin'):
+        return error_response("Admin access required", 403)
+    return None
+
+
+@chat_bp.route('/admin/broadcast', methods=['POST'])
+@chat_token_required
+@db_retry_on_transient
+def admin_send_broadcast():
+    """JDLX Team Admin: send a broadcast notice to all users or selected users."""
+    admin_err = _require_chat_admin()
+    if admin_err:
+        return admin_err
+
+    data = request.get_json(silent=True) or {}
+    title = (data.get('title') or 'JDLX Team Update').strip()[:120]
+    message = (data.get('message') or '').strip()
+    mode = (data.get('mode') or 'all').strip().lower()
+    target_user_ids = data.get('user_ids') or []
+
+    if not message:
+        return error_response("Broadcast message is required", 400)
+
+    if mode not in ('all', 'selected'):
+        return error_response("mode must be 'all' or 'selected'", 400)
+
+    admin_id = request.chat_user['user_id']
+    conn = get_db()
+    try:
+        c = conn.cursor()
+
+        if mode == 'all':
+            rows = c.execute(
+                "SELECT id FROM chat_users WHERE COALESCE(is_active, 1) = 1 AND id != ?",
+                (admin_id,),
+            ).fetchall()
+            target_ids = [r['id'] for r in rows]
+        else:
+            if not target_user_ids or not isinstance(target_user_ids, list):
+                return error_response("user_ids list is required for selected mode", 400)
+            # Deduplicate, exclude admin self, and verify all targets exist.
+            seen = set()
+            target_ids = []
+            for uid in target_user_ids:
+                try:
+                    uid = int(uid)
+                except (ValueError, TypeError):
+                    continue
+                if uid == admin_id or uid in seen:
+                    continue
+                seen.add(uid)
+                if c.execute("SELECT id FROM chat_users WHERE id = ? AND COALESCE(is_active, 1) = 1", (uid,)).fetchone():
+                    target_ids.append(uid)
+
+        if not target_ids:
+            return success_response({'delivered': 0, 'broadcast_id': None}, "No eligible target users")
+
+        now = int(time.time())
+        # Insert a broadcast record per target user so each user can mark their
+        # own copy read independently (same pattern as other notifications).
+        c.executemany(
+            """INSERT INTO official_chat_notifications
+               (user_id, title, message, sender_id, broadcast_type, is_read, created_at)
+               VALUES (?, ?, ?, ?, 'broadcast', 0, datetime('now'))""",
+            [(uid, title, message[:500], admin_id) for uid in target_ids],
+        )
+        conn.commit()
+
+        # Fire-and-forget push notifications (best effort, never fails the request).
+        push_sent = 0
+        for uid in target_ids[:100]:
+            try:
+                push_sent += int(send_chat_push(uid, title, message[:160], url="/chat", tag="admin-broadcast") or 0)
+            except Exception:
+                pass
+            try:
+                push_sent += int(send_chat_device_push(uid, title, message[:160], url="/chat", tag="admin-broadcast") or 0)
+            except Exception:
+                pass
+
+        # Realtime alert to online users.
+        try:
+            chat_routes.broadcast_supabase_chat_event([
+                (f"chat_user_{uid}", "friend_event", {"action": "admin_broadcast", "title": title, "message": message[:140]})
+                for uid in target_ids[:200]
+            ])
+        except Exception:
+            pass
+
+        return success_response({
+            'delivered': len(target_ids),
+            'push_sent': push_sent,
+            'mode': mode,
+            'sender_id': admin_id,
+        }, f"Broadcast delivered to {len(target_ids)} user(s)")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/admin/broadcast-history', methods=['GET'])
+@chat_token_required
+@db_retry_on_transient
+def admin_broadcast_history():
+    """JDLX Team Admin: list broadcasts sent by this admin."""
+    admin_err = _require_chat_admin()
+    if admin_err:
+        return admin_err
+
+    admin_id = request.chat_user['user_id']
+    limit = max(1, min(int(request.args.get('limit') or 50), 200))
+
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        # Distinct broadcasts: group by (sender_id, title, message, created_at)
+        # to show one row per broadcast sent, with delivery count.
+        rows = c.execute(
+            """SELECT sender_id, title, message, broadcast_type, created_at,
+                      COUNT(*) AS delivery_count,
+                      SUM(CASE WHEN is_read = 1 THEN 1 ELSE 0 END) AS read_count
+                 FROM official_chat_notifications
+                WHERE sender_id = ? AND broadcast_type = 'broadcast'
+             GROUP BY sender_id, title, message, created_at
+             ORDER BY created_at DESC
+                 LIMIT ?""",
+            (admin_id, limit),
+        ).fetchall()
+        history = []
+        for r in rows:
+            d = dict(r)
+            d['created_at'] = format_utc_iso(d.get('created_at'))
+            history.append(d)
+        return success_response({'broadcasts': history}, "Broadcast history retrieved")
+    finally:
+        conn.close()
+
+
 @chat_bp.route('/unread-count', methods=['GET'])
 @chat_token_required
 def get_chat_unread_count():
