@@ -15,6 +15,8 @@ import android.os.Bundle;
 
 import androidx.core.app.NotificationCompat;
 
+import org.json.JSONObject;
+
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -302,7 +304,7 @@ public final class CallNotificationHelper {
                 connection.setRequestProperty("Content-Type", "application/json");
                 connection.setRequestProperty("Authorization", "Bearer " + token);
                 try (OutputStream out = connection.getOutputStream()) {
-                    out.write("{}".getBytes("UTF-8"));
+                    out.write(new JSONObject().put("call_id", callId).toString().getBytes("UTF-8"));
                 }
                 int code = connection.getResponseCode();
                 ended = code >= 200 && code < 300;

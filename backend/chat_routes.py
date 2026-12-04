@@ -5457,6 +5457,41 @@ def respond_chat_friend_request():
         conn.close()
 
 
+@chat_bp.route('/friends/<int:target_id>', methods=['DELETE'])
+@chat_token_required
+@db_retry_on_transient
+def remove_chat_friend(target_id):
+    """Remove an accepted friendship without deleting the direct chat history."""
+    my_id = request.chat_user['user_id']
+    if target_id == my_id:
+        return error_response("You cannot remove yourself as a friend", 400)
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            """DELETE FROM official_chat_friend_requests
+               WHERE status = 'accepted'
+                 AND ((sender_id = ? AND receiver_id = ?)
+                   OR (sender_id = ? AND receiver_id = ?))
+               RETURNING id""",
+            (my_id, target_id, target_id, my_id),
+        )
+        removed = cursor.fetchone()
+        if not removed:
+            return error_response("Friendship not found", 404)
+
+        conn.commit()
+        _notify_user_social_event(my_id, target_id)
+        broadcast_supabase_chat_event([
+            (f"chat_user_{my_id}", "friend_event", {'from_user_id': target_id, 'action': 'remove'}),
+            (f"chat_user_{target_id}", "friend_event", {'from_user_id': my_id, 'action': 'remove'}),
+        ])
+        return success_response({'status': 'removed', 'friend_id': target_id}, "Friend removed")
+    finally:
+        conn.close()
+
+
 @chat_bp.route('/invite-info', methods=['GET'])
 @chat_token_required
 def get_chat_invite_info():
@@ -7874,6 +7909,7 @@ def chat_call_answer(room_id):
         # Membership check and the ringing row in ONE statement: this used to be
         # two Turso round-trips (1-2.5s each) in front of the answer, which is
         # exactly the wait the callee feels as "Connecting…".
+        call_id = data.get('call_id')
         cursor.execute(
             """SELECT c.id, c.caller_id, c.state
                FROM official_chat_calls c
@@ -7881,8 +7917,9 @@ def chat_call_answer(room_id):
                WHERE c.room_id = ? AND c.state = 'ringing'
                  AND r.room_type = 'direct'
                  AND (r.user_id = ? OR r.user_two_id = ?)
+               AND c.id = COALESCE(?, c.id)
                ORDER BY c.id DESC LIMIT 1""",
-            (room_id, my_id, my_id)
+            (room_id, my_id, my_id, str(call_id) if call_id is not None else None)
         )
         call = cursor.fetchone()
         if not call:
@@ -7898,10 +7935,16 @@ def chat_call_answer(room_id):
         for attempt in (0, 1):
             try:
                 answered_at = int(time.time())
-                cursor.execute(
-                    "UPDATE official_chat_calls SET state = 'active', answer_sdp = ?, callee_id = ?, last_seen = ?, answered_at = ? WHERE id = ?",
+                updated = cursor.execute(
+                    "UPDATE official_chat_calls SET state = 'active', answer_sdp = ?, callee_id = ?, last_seen = ?, answered_at = ? WHERE id = ? AND state = 'ringing' RETURNING id",
                     (answer_sdp, my_id, answered_at, answered_at, call['id'])
-                )
+                ).fetchall()
+                if not updated:
+                    # A lost commit response may have already applied this same answer.
+                    cursor.execute("SELECT state, answer_sdp FROM official_chat_calls WHERE id = ?", (call['id'],))
+                    current = cursor.fetchone()
+                    if not current or current['state'] != 'active' or current['answer_sdp'] != answer_sdp:
+                        return error_response("Call is no longer ringing", 409)
                 conn.commit()
                 break
             except Exception as answer_err:
@@ -7934,7 +7977,7 @@ def chat_call_answer(room_id):
         except Exception as bcast_err:
             logger.debug("Call answer broadcast failed for %s: %s", call['caller_id'], bcast_err)
 
-        return success_response({"state": "active"}, "Call answered")
+        return success_response({"state": "active", "call_id": call['id']}, "Call answered")
     finally:
         conn.close()
 
@@ -7977,6 +8020,7 @@ def chat_call_ice_candidate(room_id):
         # already received them. This one indexed lookup replaces both the old
         # room lookup and the subquery inside the UPDATE, so the request still
         # costs one SELECT plus one UPDATE.
+        call_id = data.get('call_id')
         cursor.execute(
             """SELECT c.id AS call_id,
                       CASE WHEN c.caller_id = ? THEN c.callee_id ELSE c.caller_id END AS peer_id
@@ -7985,8 +8029,9 @@ def chat_call_ice_candidate(room_id):
                WHERE c.room_id = ? AND c.state IN ('ringing','active')
                  AND r.room_type = 'direct'
                  AND (r.user_id = ? OR r.user_two_id = ?)
+               AND c.id = COALESCE(?, c.id)
                ORDER BY c.id DESC LIMIT 1""",
-            (my_id, room_id, my_id, my_id)
+            (my_id, room_id, my_id, my_id, str(call_id) if call_id is not None else None)
         )
         live_call = cursor.fetchone()
         if not live_call:
@@ -8036,44 +8081,34 @@ def chat_call_end(room_id):
             # Same membership check as every other call endpoint — without it
             # any authenticated user could end the call of any room by id.
             return error_response("Access denied to this chat room", 403)
-        call = None
-        if requested_call_id is not None:
-            try:
-                cid = int(requested_call_id)
-            except (TypeError, ValueError):
-                cid = None
-            if cid is not None:
-                cursor.execute(
-                    "SELECT id, state, caller_id, callee_id, answer_sdp, answered_at FROM official_chat_calls WHERE id = ? AND room_id = ? AND state IN ('ringing','active') LIMIT 1",
-                    (cid, room_id)
-                )
-                call = cursor.fetchone()
-        if not call:
-            cursor.execute(
-                "SELECT id, state, caller_id, callee_id, answer_sdp, answered_at FROM official_chat_calls WHERE room_id = ? AND state IN ('ringing','active') ORDER BY id DESC LIMIT 1",
-                (room_id,)
-            )
-            call = cursor.fetchone()
+        cursor.execute(
+            """SELECT id, state
+               FROM official_chat_calls WHERE room_id = ? AND state IN ('ringing','active')
+               AND id = COALESCE(?, id) ORDER BY id DESC LIMIT 1""",
+            (room_id, str(requested_call_id) if requested_call_id is not None else None)
+        )
+        call = cursor.fetchone()
         if call:
             call_id = call['id']
             was_ringing = call['state'] == 'ringing'
-            was_answered = bool(call['answered_at']) or bool(call['answer_sdp']) or call['state'] == 'active'
             ended_at = int(time.time())
-            end_reason = (
-                'completed'
-                if was_answered
-                else ('cancelled' if int(call['caller_id'] or 0) == int(my_id) else 'declined')
-            )
             # Idempotent hangup: a rolled-back idle transaction at commit time
             # used to surface as a 500 and leave the row ringing/active, which
             # then blocked the room's next call.
             for attempt in (0, 1):
                 try:
-                    cursor.execute(
-                        "UPDATE official_chat_calls SET state = 'ended', ended_at = ?, ended_by = ?, end_reason = ? WHERE id = ?",
-                        (ended_at, my_id, end_reason, call_id)
-                    )
+                    # The peer can answer or hang up after the lookup above.
+                    updated = cursor.execute(
+                        """UPDATE official_chat_calls SET state = 'ended', ended_at = ?, ended_by = ?,
+                                  end_reason = CASE
+                                    WHEN state = 'active' OR answered_at OR LENGTH(answer_sdp) > 0 THEN 'completed'
+                                    WHEN caller_id = ? THEN 'cancelled' ELSE 'declined' END
+                           WHERE id = ? AND state IN ('ringing','active') RETURNING id""",
+                        (ended_at, my_id, my_id, call_id)
+                    ).fetchall()
                     conn.commit()
+                    if not updated and not attempt:
+                        return success_response(None, "Call ended")
                     break
                 except Exception as end_err:
                     if attempt or not is_transient_db_error(end_err):
@@ -8134,8 +8169,9 @@ def chat_call_state(room_id):
                            JOIN official_chat_rooms r ON r.id = c.room_id
                            WHERE c.room_id = ? AND r.room_type = 'direct'
                              AND (r.user_id = ? OR r.user_two_id = ?)
+                           AND c.id = COALESCE(?, c.id)
                            ORDER BY c.id DESC LIMIT 1"""
-        cursor.execute(call_state_sql, (room_id, my_id, my_id))
+        cursor.execute(call_state_sql, (room_id, my_id, my_id, request.args.get("call_id")))
         call = cursor.fetchone()
         if not call:
             return success_response({"state": "idle"}, "No call")
@@ -8162,7 +8198,7 @@ def chat_call_state(room_id):
         if call['state'] == 'ringing' and call['started_at'] and (int(time.time()) - int(call['started_at'])) > 90:
             try:
                 cursor.execute(
-                    "UPDATE official_chat_calls SET state = 'ended', ended_at = ?, end_reason = COALESCE(end_reason, 'no_answer') WHERE id = ?",
+                    "UPDATE official_chat_calls SET state = 'ended', ended_at = ?, end_reason = COALESCE(end_reason, 'no_answer') WHERE id = ? AND state = 'ringing'",
                     (int(time.time()), call['id'])
                 )
                 conn.commit()
@@ -8174,7 +8210,7 @@ def chat_call_state(room_id):
                 # offer/state call retires the row.
                 logger.warning("Call expiry update failed, reporting idle: %s", expiry_err)
                 return success_response({"state": "idle"}, "Call expired")
-            cursor.execute(call_state_sql, (room_id, my_id, my_id))
+            cursor.execute(call_state_sql, (room_id, my_id, my_id, request.args.get("call_id")))
             call = cursor.fetchone()
             if not call:
                 return success_response({"state": "idle"}, "No call")

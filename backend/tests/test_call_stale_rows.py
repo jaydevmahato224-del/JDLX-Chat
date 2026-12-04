@@ -636,3 +636,113 @@ def test_call_end_honors_explicit_call_id_and_recovers_transient_select(client, 
     row2 = db.execute("SELECT state FROM official_chat_calls WHERE id = ?", (c2,)).fetchone()
     assert row1["state"] == "ended"
     assert row2["state"] == "active"
+
+
+def test_delayed_actions_address_only_the_intended_call(client, db):
+    caller = _chat_user(db, "Caller")
+    callee = _chat_user(db, "Callee")
+    room = _direct_room(db, caller, callee)
+    now = int(time.time())
+    old = _insert_call(db, room, caller, callee, "ended", now - 100, now - 60)
+    current = _insert_call(db, room, caller, callee, "ringing", now, now)
+    headers = _headers(callee)
+    route = f"/api/chat/rooms/{room}/call"
+
+    for stale in (old, "unknown"):
+        assert client.post(f"{route}/end", headers=headers, json={"call_id": stale}).status_code == 200
+        assert client.post(f"{route}/answer", headers=headers, json={
+            "call_id": stale, "answer_sdp": "old answer",
+        }).status_code == 404
+        assert client.post(f"{route}/ice-candidate", headers=headers, json={
+            "call_id": stale, "candidate": "old candidate",
+        }).status_code == 404
+
+    state = client.get(f"{route}/state", headers=headers).get_json()["data"]
+    assert (state["call_id"], state["state"], state["candidates"]) == (current, "ringing", [])
+    assert client.get(f"{route}/state?call_id={old}", headers=headers).get_json()["data"]["state"] == "ended"
+    response = client.post(f"{route}/answer", headers=headers, json={
+        "call_id": str(current), "answer_sdp": "v=0\r\n",
+    })
+    assert response.get_json()["data"] == {"state": "active", "call_id": current}
+    assert client.post(f"{route}/end", headers=headers, json={}).status_code == 200
+    assert client.get(f"{route}/state?call_id={current}", headers=headers).get_json()["data"]["state"] == "ended"
+
+
+@pytest.mark.parametrize("peer_action", ["answer", "decline"])
+def test_hangup_uses_call_state_at_write_time(client, db, monkeypatch, peer_action):
+    import chat_routes
+
+    caller = _chat_user(db, "Caller")
+    callee = _chat_user(db, "Callee")
+    room = _direct_room(db, caller, callee)
+    now = int(time.time())
+    call_id = _insert_call(db, room, caller, callee, "ringing", now, now)
+    real_get_db = chat_routes.get_db
+
+    class InterleavedCursor:
+        def __init__(self, cursor):
+            self.inner = cursor
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+        def execute(self, sql, *args):
+            if "UPDATE official_chat_calls SET state = 'ended'" in sql:
+                if peer_action == "answer":
+                    self.inner.execute("UPDATE official_chat_calls SET state = 'active' WHERE id = ?", (call_id,))
+                else:
+                    self.inner.execute(
+                        "UPDATE official_chat_calls SET state = 'ended', ended_by = ?, end_reason = 'declined' WHERE id = ?",
+                        (callee, call_id),
+                    )
+            return self.inner.execute(sql, *args)
+
+    class InterleavedConnection:
+        def __init__(self):
+            self.inner = real_get_db()
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+        def cursor(self):
+            return InterleavedCursor(self.inner.cursor())
+
+    monkeypatch.setattr(chat_routes, "get_db", InterleavedConnection)
+    res = client.post(f"/api/chat/rooms/{room}/call/end", headers=_headers(caller), json={"call_id": call_id})
+    assert res.status_code == 200, res.get_json()
+    row = db.execute("SELECT ended_by, end_reason FROM official_chat_calls WHERE id = ?", (call_id,)).fetchone()
+    assert (row["ended_by"], row["end_reason"]) == (
+        (caller, "completed") if peer_action == "answer" else (callee, "declined")
+    )
+
+
+def test_unfriend_removes_only_the_accepted_link(client, db, monkeypatch):
+    import chat_routes
+
+    alice = _chat_user(db, "Alice")
+    bob = _chat_user(db, "Bob")
+    room = _direct_room(db, alice, bob)
+    message = db.execute(
+        """INSERT INTO official_chat_friend_requests (sender_id, receiver_id, status)
+           VALUES (?, ?, 'accepted')""", (alice, bob)
+    )
+    friendship_id = message.lastrowid
+    db.execute(
+        """INSERT INTO official_chat_messages
+           (room_id, user_id, sender_type, sender_name, message, message_type)
+           VALUES (?, ?, 'user', 'Alice', 'history remains', 'text')""", (room, alice)
+    )
+    db.commit()
+    events = []
+    monkeypatch.setattr(chat_routes, "broadcast_supabase_chat_event", lambda batch: events.extend(batch))
+
+    response = client.delete(f"/api/chat/friends/{bob}", headers=_headers(alice))
+    assert response.status_code == 200, response.get_json()
+    assert response.get_json()["data"] == {"status": "removed", "friend_id": bob}
+    assert db.execute("SELECT 1 FROM official_chat_friend_requests WHERE id = ?", (friendship_id,)).fetchone() is None
+    assert db.execute("SELECT message FROM official_chat_messages WHERE room_id = ?", (room,)).fetchone()["message"] == "history remains"
+    assert len(events) == 2
+    assert [event[2]["action"] for event in events] == ["remove", "remove"]
+
+    assert client.delete(f"/api/chat/friends/{bob}", headers=_headers(alice)).status_code == 404
+    assert client.delete(f"/api/chat/friends/{alice}", headers=_headers(alice)).status_code == 400
