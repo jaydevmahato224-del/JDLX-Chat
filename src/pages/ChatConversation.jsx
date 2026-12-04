@@ -15261,6 +15261,9 @@ export default function ChatConversation() {
                 onClick={async () => {
                   const target = friendQuickActionsTarget
                   const targetId = target.friend_id || target.id
+                  // Close the quick-actions sheet first so its z-75 backdrop
+                  // doesn't sit on top of (and block) the z-70 confirm dialog.
+                  setFriendQuickActionsTarget(null)
                   setConfirmDialog({
                     title: 'Remove friend?',
                     message: `${getContactDisplayName(target) || target.name || `@${target.username}`} will be removed from your friends. Existing chat history stays available.`,
