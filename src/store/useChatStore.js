@@ -910,6 +910,16 @@ let conversationsQueuedPromise = null
 let conversationsDebounceTimer = null
 let syncProfileInFlight = null
 let lastProfileSyncAt = 0
+
+// Token rotation may finish after a photo upload. The profile endpoint syncs
+// changes from other devices, while a refresh only needs to renew the session.
+function userFromTokenRefresh(current, refreshed) {
+  if (!refreshed) return current
+  if (!sameId(current?.id, refreshed.id)) return refreshed
+  const merged = { ...current, ...refreshed }
+  if (Object.hasOwn(current, 'profile_image')) merged.profile_image = current.profile_image
+  return merged
+}
 const CHAT_PROFILE_SYNC_COOLDOWN_MS = 25000
 const roomMessagesInFlightByRoom = new Map()
 const roomMessagesQueuedByRoom = new Map()
@@ -1419,12 +1429,14 @@ export const useChatStore = create((set, get) => ({
         })
         const json = await res.json().catch(() => null)
         if (!res.ok || !json?.success || !json.data?.user) return null
-        lastProfileSyncAt = Date.now()
         const freshUser = json.data.user
         const latestUser = get().chatUser
         if (!latestUser || !sameId(latestUser.id, targetUid) || !sameId(freshUser.id, targetUid)) {
           return null
         }
+        // A profile save may have completed while this snapshot was in flight.
+        if (latestUser !== currentUser) return latestUser
+        lastProfileSyncAt = Date.now()
         const profileFields = ['profile_image', 'name', 'username', 'bio', 'gender', 'email', 'phone', 'role']
         const changed = profileFields.some(
           (field) => (latestUser[field] ?? null) !== (freshUser[field] ?? null)
@@ -1712,7 +1724,7 @@ export const useChatStore = create((set, get) => ({
     try {
       const result = await refreshChatAccessToken()
       if (result?.token) {
-        const nextUser = result.user || get().chatUser
+        const nextUser = userFromTokenRefresh(get().chatUser, result.user)
         if (nextUser) {
           get().setChatAuth(result.token, nextUser)
         } else {
@@ -2190,6 +2202,8 @@ export const useChatStore = create((set, get) => ({
   // Update Profile details (name, username, bio, gender, profile_image)
   updateChatProfile: async ({ name, username, bio, gender, profile_image }) => {
     const token = get().chatToken
+    const userId = get().chatUser?.id
+    const fields = { name, username, bio, gender, profile_image }
     set({ loading: true })
     if (!token) {
       set({ loading: false })
@@ -2199,30 +2213,40 @@ export const useChatStore = create((set, get) => ({
       const res = await apiFetch('/chat/profile', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, username, bio, gender, profile_image }),
+        body: JSON.stringify(fields),
         timeoutMs: AUTH_REQUEST_TIMEOUT_MS,
       })
       const json = await res.json().catch(() => null)
       if (!res.ok || !json?.success) {
         throw new Error(extractAuthErrorMessage(res, json, 'Profile update failed'))
       }
-      const updatedUser = json.data?.user || json.data
+      const saved = json.data?.user || json.data
+      const currentUser = get().chatUser
+      if (!sameId(currentUser?.id, userId) || !sameId(saved?.id, userId)) {
+        return { success: false, error: 'Session changed' }
+      }
+      // Concurrent edits each return a full snapshot. Apply only this edit.
+      const updatedUser = { ...currentUser }
+      for (const field of Object.keys(fields)) {
+        if (fields[field] !== undefined) updatedUser[field] = saved[field]
+      }
       const currentToken = get().chatToken
       const currentRoom = get().activeRoom
 
       lastProfileSyncAt = Date.now()
       get().setChatAuth(currentToken, updatedUser, currentRoom)
-      set({ chatUser: updatedUser, loading: false })
       return { success: true, user: updatedUser }
     } catch (err) {
-      set({ loading: false })
       return { success: false, error: err.message }
+    } finally {
+      if (sameId(get().chatUser?.id, userId)) set({ loading: false })
     }
   },
 
   // Upload Profile Avatar
   uploadProfileAvatar: async (file) => {
     const token = get().chatToken
+    const userId = get().chatUser?.id
     if (!token) return { success: false, error: 'Not authenticated' }
 
     try {
@@ -2240,6 +2264,7 @@ export const useChatStore = create((set, get) => ({
       }
       const mediaUrl = json.data?.url
       if (!mediaUrl) throw new Error('No media URL returned')
+      if (!sameId(get().chatUser?.id, userId)) return { success: false, error: 'Session changed' }
 
       return await get().updateChatProfile({ profile_image: mediaUrl })
     } catch (err) {
@@ -4602,7 +4627,7 @@ export const useChatStore = create((set, get) => ({
           pendingRequestsCount: json.data.pending_count || 0
         })
         const uid = get().chatUser?.id
-        if (uid && friendsList.length > 0) {
+        if (uid) {
           setCachedFriends(uid, friendsList)
         }
       }
@@ -4977,6 +5002,7 @@ export const useChatStore = create((set, get) => ({
   },
 
   removeFriend: async (friendId) => {
+    const userId = get().chatUser?.id
     const token = get().chatToken
     if (!token) return { success: false, error: 'Not authenticated' }
     try {
@@ -4988,12 +5014,14 @@ export const useChatStore = create((set, get) => ({
       if (!res.ok || !json?.success) {
         return { success: false, error: json?.message || 'Could not remove friend' }
       }
+      if (!sameId(get().chatUser?.id, userId)) return { success: false, error: 'Session changed' }
       const removedId = json.data?.friend_id ?? friendId
       set((state) => ({
         friends: state.friends.filter((friend) => !sameId(friend.friend_id ?? friend.id, removedId)),
         friendMoods: state.friendMoods.filter((friend) => !sameId(friend.user_id ?? friend.friend_id ?? friend.id, removedId)),
         friendStatuses: state.friendStatuses.filter((friend) => !sameId(friend.user_id ?? friend.friend_id ?? friend.id, removedId)),
       }))
+      setCachedFriends(userId, get().friends)
       get().fetchFriendsAndRequests()
       get().fetchConversations()
       return { success: true }
@@ -7561,7 +7589,7 @@ if (typeof window !== 'undefined') {
     setMemoryChatToken(data.chat_token)
     useChatStore.setState((state) => ({
       chatToken: data.chat_token,
-      chatUser: data.user || state.chatUser
+      chatUser: userFromTokenRefresh(state.chatUser, data.user)
     }))
   })
 

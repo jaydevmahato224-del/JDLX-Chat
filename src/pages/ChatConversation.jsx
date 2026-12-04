@@ -1760,16 +1760,17 @@ export default function ChatConversation() {
 
   const handleAvatarSelect = async (e) => {
     const file = e.target.files?.[0]
-    if (!file) return
-    const check = await validateChatUploadFile(file, { allowedKinds: ['image'] })
-    if (!check.ok) {
-      toast.error(check.error)
-      if (avatarFileInputRef.current) avatarFileInputRef.current.value = ''
-      return
-    }
+    if (!file || isUploadingAvatar) return
+    const userId = chatUser?.id
     setIsUploadingAvatar(true)
     try {
+      const check = await validateChatUploadFile(file, { allowedKinds: ['image'] })
+      if (!check.ok) {
+        toast.error(check.error)
+        return
+      }
       const compressedAvatar = await compressAvatarImage(file)
+      if (!sameId(useChatStore.getState().chatUser?.id, userId)) return
       const res = await uploadProfileAvatar(compressedAvatar)
       if (res.success) {
         toast.success('Profile avatar updated successfully!')
@@ -5187,6 +5188,46 @@ export default function ChatConversation() {
     }
   }
 
+  function renderRemoveFriendButton(peerId) {
+    const friend = friends.find((entry) => sameId(entry.friend_id, peerId))
+    if (!friend) return null
+
+    const actionKey = `unfriend-${friend.friend_id}`
+    return (
+      <button
+        type="button"
+        disabled={requestActionLoading === actionKey}
+        onClick={() => {
+          setFriendQuickActionsTarget(null)
+          setShowContactInfoModal(false)
+          requestConfirm({
+            title: 'Remove friend?',
+            message: `${getContactDisplayName(friend)} will be removed from your friends. Existing chat history stays available.`,
+            confirmLabel: 'Remove friend',
+            destructive: true,
+            onConfirm: async () => {
+              setRequestActionLoading(actionKey)
+              try {
+                const result = await removeFriend(friend.friend_id)
+                if (result.success) {
+                  triggerHaptic('light')
+                  toast.success('Friend removed')
+                } else {
+                  toast.error(result.error || 'Could not remove friend')
+                }
+              } finally {
+                setRequestActionLoading(null)
+              }
+            }
+          })
+        }}
+        className="w-full px-3.5 py-2.5 rounded-xl border border-red-500/30 bg-red-500/10 text-left text-xs font-bold text-red-600 dark:text-red-400 disabled:opacity-50"
+      >
+        Remove friend
+      </button>
+    )
+  }
+
   // 10. Respond to Friend Request (Accept / Decline)
   const handleRespondRequest = async (reqId, action) => {
     setRequestActionLoading(reqId)
@@ -6254,7 +6295,7 @@ export default function ChatConversation() {
               type="button"
               onClick={() => {
                 triggerHaptic('light')
-                get().fetchBroadcastHistory()
+                useChatStore.getState().fetchBroadcastHistory()
                 setShowBroadcastComposer(true)
               }}
               title="Team Broadcast — Send Notice to All / Selected Users"
@@ -10663,6 +10704,7 @@ export default function ChatConversation() {
                     <input
                       type="file"
                       ref={avatarFileInputRef}
+                      disabled={isUploadingAvatar}
                       onChange={handleAvatarSelect}
                       accept="image/png,image/jpeg,image/webp,image/gif"
                       className="hidden"
@@ -14745,6 +14787,8 @@ export default function ChatConversation() {
                   <ChevronRight className="w-4 h-4 opacity-40" />
                 </button>
 
+                {renderRemoveFriendButton(activeConversation.other_user?.id ?? activeConversation.contact_id)}
+
                 {/* Block / Unblock Contact */}
                 {activeConversation?.other_user?.id && (
                   <button
@@ -15301,40 +15345,7 @@ export default function ChatConversation() {
                 </div>
               </div>
 
-              {friendQuickActionsTarget?.friend_status === 'friends' && (
-                <button
-                  type="button"
-                  disabled={requestActionLoading === `unfriend-${friendQuickActionsTarget.friend_id}`}
-                  onClick={async () => {
-                    const target = friendQuickActionsTarget
-                    const targetId = target.friend_id || target.id
-                    // Close the quick-actions sheet first so its z-75 backdrop
-                    // doesn't sit on top of (and block) the z-70 confirm dialog.
-                    setFriendQuickActionsTarget(null)
-                    setConfirmDialog({
-                      title: 'Remove friend?',
-                      message: `${getContactDisplayName(target) || target.name || `@${target.username}`} will be removed from your friends. Existing chat history stays available.`,
-                      confirmLabel: 'Remove friend',
-                      destructive: true,
-                      onConfirm: async () => {
-                        setRequestActionLoading(`unfriend-${targetId}`)
-                        const result = await removeFriend(targetId)
-                        setRequestActionLoading(null)
-                        if (result.success) {
-                          triggerHaptic('light')
-                          setFriendQuickActionsTarget(null)
-                          toast.success('Friend removed')
-                        } else {
-                          toast.error(result.error || 'Could not remove friend')
-                        }
-                      }
-                    })
-                  }}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-red-500/30 bg-red-500/10 text-left text-xs font-bold text-red-400 disabled:opacity-50"
-                >
-                  Remove friend
-                </button>
-              )}
+              {renderRemoveFriendButton(friendQuickActionsTarget.friend_id)}
 
               {/* Action List Grid */}
               <div className={`rounded-2xl border divide-y overflow-hidden ${

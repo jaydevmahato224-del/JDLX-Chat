@@ -50,6 +50,39 @@ def _is_single_worker_mode():
         return True
 
 
+def get_chat_team_user_id(cursor=None):
+    """Return the id of the dedicated JDLX Chat Team system user.
+
+    Creates it on first call if missing (defensive fallback; normally seeded
+    by database.init_db). This team identity is used as the sender of all
+    broadcast notices so notices always appear to come from "JDLX Chat Team"
+    rather than an admin's personal account.
+    """
+    own_conn = False
+    if cursor is None:
+        conn = get_db()
+        cursor = conn.cursor()
+        own_conn = True
+    try:
+        row = cursor.execute("SELECT id FROM chat_users WHERE username = 'jdlx_team' LIMIT 1").fetchone()
+        if row:
+            return row['id']
+        # Defensive: seed the team user if it was not created by init_db.
+        cursor.execute(
+            "INSERT OR IGNORE INTO chat_users (name, username, phone, email, password_hash, role, is_active, bio) "
+            "VALUES (?, ?, ?, ?, ?, 'team_system', 1, ?)",
+            ("JDLX Chat Team", "jdlx_team", "", "team@jdlxchat.in", "", "Official JDLX Chat team account."),
+        )
+        cursor.execute("SELECT id FROM chat_users WHERE username = 'jdlx_team' LIMIT 1")
+        row = cursor.fetchone()
+        if row and own_conn:
+            conn.commit()
+        return row['id'] if row else None
+    finally:
+        if own_conn:
+            conn.close()
+
+
 class _EventWaitEntry:
     __slots__ = ("cond", "seq", "waiters")
 
@@ -2261,6 +2294,25 @@ def chat_auth_register():
         conn.close()
 
 
+def _is_google_avatar_url(url):
+    if not url or not isinstance(url, str):
+        return False
+    try:
+        host = (urlparse(url.strip()).hostname or "").lower()
+    except Exception:
+        return False
+    return host == "googleusercontent.com" or host.endswith(".googleusercontent.com")
+
+
+def refresh_google_profile_image(cursor, user_id, previous_image, picture):
+    existing = (previous_image or '').strip()
+    if picture and picture != existing and (not existing or _is_google_avatar_url(existing)):
+        cursor.execute(
+            "UPDATE chat_users SET profile_image = ? WHERE id = ? AND profile_image IS ?",
+            (picture, user_id, previous_image),
+        )
+
+
 @chat_bp.route('/auth/google/complete', methods=['POST'])
 def chat_google_complete_signup():
     """Finish a Google sign-up by collecting the details Chat needs.
@@ -2324,7 +2376,7 @@ def chat_google_complete_signup():
 
         target_id = None
         if existing_user_id:
-            cursor.execute("SELECT id, google_sub, email FROM chat_users WHERE id = ?", (existing_user_id,))
+            cursor.execute("SELECT id, google_sub, email, profile_image FROM chat_users WHERE id = ?", (existing_user_id,))
             existing = cursor.fetchone()
             if not existing:
                 return error_response("Account no longer exists. Please sign in with Google again.", 404)
@@ -2348,12 +2400,13 @@ def chat_google_complete_signup():
             cursor.execute(
                 """UPDATE chat_users
                    SET name = ?, username = ?, phone = ?, gender = ?, password_hash = ?,
-                       google_sub = ?, email = ?, profile_image = COALESCE(?, profile_image),
+                       google_sub = ?, email = ?,
                        is_active = 1
                    WHERE id = ?""",
                 (full_name, clean_u, cleaned_phone, gender, pw_hash,
-                 google_sub, email, picture, target_id)
+                 google_sub, email, target_id)
             )
+            refresh_google_profile_image(cursor, target_id, existing['profile_image'], picture)
         else:
             cursor.execute("SELECT id FROM chat_users WHERE LOWER(email) = ? LIMIT 1", (email,))
             if cursor.fetchone():
@@ -3365,9 +3418,13 @@ def block_chat_user(target_id):
     conn = get_db()
     try:
         cursor = conn.cursor()
-        cursor.execute("SELECT id FROM chat_users WHERE id = ?", (target_id,))
-        if not cursor.fetchone():
+        cursor.execute("SELECT id, role FROM chat_users WHERE id = ?", (target_id,))
+        row = cursor.fetchone()
+        if not row:
             return error_response("User not found", 404)
+        # The JDLX Chat Team system user cannot be blocked by anyone.
+        if row['role'] == 'team_system':
+            return error_response("The JDLX Chat Team account cannot be blocked.", 403)
 
         cursor.execute(
             "INSERT OR IGNORE INTO chat_blocks (blocker_id, blocked_id) VALUES (?, ?)",
@@ -5607,19 +5664,20 @@ def chat_user_profile():
             gender = current_user.get('gender')
 
         # 5. Profile Image
-        if 'profile_image' not in data:
-            profile_image = current_user.get('profile_image')
-        else:
+        if 'profile_image' in data:
             profile_image = (str(profile_image).strip() or None) if profile_image is not None else None
             if profile_image and not _is_safe_media_or_avatar_url(profile_image):
                 return error_response("Invalid profile image URL", 400)
 
-        cursor.execute(
-            """UPDATE chat_users
-               SET name = ?, username = ?, bio = ?, gender = ?, profile_image = ?
-               WHERE id = ?""",
-            (name, final_username, bio, gender, profile_image, user_id)
-        )
+        # Only submitted columns belong to this edit. A concurrent bio save
+        # must not write the avatar read before an upload committed.
+        validated = {'name': name, 'username': final_username, 'bio': bio,
+                     'gender': gender, 'profile_image': profile_image}
+        updates = {column: value for column, value in validated.items() if column in data}
+        if updates:
+            assignments = ', '.join(f"{column} = ?" for column in updates)
+            cursor.execute(f"UPDATE chat_users SET {assignments} WHERE id = ?",
+                           (*updates.values(), user_id))
         conn.commit()
 
         cursor.execute(
@@ -6207,20 +6265,25 @@ def admin_send_broadcast():
         return error_response("mode must be 'all' or 'selected'", 400)
 
     admin_id = request.chat_user['user_id']
+    # The JDLX Chat Team system user is the sender of all broadcast notices,
+    # not the admin's personal account. Notices appear to come from
+    # "JDLX Chat Team" with the app logo as its profile picture.
+    team_id = get_chat_team_user_id(c)
     conn = get_db()
     try:
         c = conn.cursor()
 
         if mode == 'all':
             rows = c.execute(
-                "SELECT id FROM chat_users WHERE COALESCE(is_active, 1) = 1 AND id != ?",
-                (admin_id,),
+                "SELECT id FROM chat_users WHERE COALESCE(is_active, 1) = 1 AND id NOT IN (?, ?)",
+                (admin_id, team_id),
             ).fetchall()
             target_ids = [r['id'] for r in rows]
         else:
             if not target_user_ids or not isinstance(target_user_ids, list):
                 return error_response("user_ids list is required for selected mode", 400)
-            # Deduplicate, exclude admin self, and verify all targets exist.
+            # Deduplicate, exclude admin self and team system user, and verify
+            # all targets exist and are active.
             seen = set()
             target_ids = []
             for uid in target_user_ids:
@@ -6228,7 +6291,7 @@ def admin_send_broadcast():
                     uid = int(uid)
                 except (ValueError, TypeError):
                     continue
-                if uid == admin_id or uid in seen:
+                if uid == admin_id or uid == team_id or uid in seen:
                     continue
                 seen.add(uid)
                 if c.execute("SELECT id FROM chat_users WHERE id = ? AND COALESCE(is_active, 1) = 1", (uid,)).fetchone():
@@ -6240,11 +6303,12 @@ def admin_send_broadcast():
         now = int(time.time())
         # Insert a broadcast record per target user so each user can mark their
         # own copy read independently (same pattern as other notifications).
+        # sender_id is always the JDLX Chat Team system user, not the admin.
         c.executemany(
             """INSERT INTO official_chat_notifications
                (user_id, title, message, sender_id, broadcast_type, is_read, created_at)
                VALUES (?, ?, ?, ?, 'broadcast', 0, datetime('now'))""",
-            [(uid, title, message[:500], admin_id) for uid in target_ids],
+            [(uid, title, message[:500], team_id) for uid in target_ids],
         )
         conn.commit()
 
@@ -6273,7 +6337,8 @@ def admin_send_broadcast():
             'delivered': len(target_ids),
             'push_sent': push_sent,
             'mode': mode,
-            'sender_id': admin_id,
+            'sender_id': team_id,
+            'sender_name': 'JDLX Chat Team',
         }, f"Broadcast delivered to {len(target_ids)} user(s)")
     finally:
         conn.close()
@@ -6283,19 +6348,18 @@ def admin_send_broadcast():
 @chat_token_required
 @db_retry_on_transient
 def admin_broadcast_history():
-    """JDLX Team Admin: list broadcasts sent by this admin."""
+    """JDLX Team Admin: list broadcasts sent by the JDLX Chat Team system user."""
     admin_err = _require_chat_admin()
     if admin_err:
         return admin_err
 
-    admin_id = request.chat_user['user_id']
+    team_id = get_chat_team_user_id()
     limit = max(1, min(int(request.args.get('limit') or 50), 200))
 
     conn = get_db()
     try:
         c = conn.cursor()
-        # Distinct broadcasts: group by (sender_id, title, message, created_at)
-        # to show one row per broadcast sent, with delivery count.
+        # Distinct broadcasts sent by the JDLX Chat Team system user.
         rows = c.execute(
             """SELECT sender_id, title, message, broadcast_type, created_at,
                       COUNT(*) AS delivery_count,
@@ -6305,7 +6369,7 @@ def admin_broadcast_history():
              GROUP BY sender_id, title, message, created_at
              ORDER BY created_at DESC
                  LIMIT ?""",
-            (admin_id, limit),
+            (team_id, limit),
         ).fetchall()
         history = []
         for r in rows:

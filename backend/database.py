@@ -4246,6 +4246,29 @@ def init_db():
     # Upgrade legacy default name 'Official Chat' to 'JDLX Chat' if never customized
     cursor.execute("UPDATE system_settings SET value = 'JDLX Chat' WHERE key = 'official_chat_name' AND value = 'Official Chat'")
 
+    # ── JDLX Chat Team system user ──
+    # A dedicated system identity (role='team_system') that the admin panel uses
+    # to send broadcast notices/updates to users. It has the app logo as its
+    # profile picture and CANNOT be blocked by any user.
+    cursor.execute(
+        "INSERT OR IGNORE INTO chat_users (name, username, phone, email, password_hash, role, is_active, bio) "
+        "VALUES (?, ?, ?, ?, ?, 'team_system', 1, ?)",
+        ("JDLX Chat Team", "jdlx_team", "", "team@jdlxchat.in", "", "Official JDLX Chat team account. Receives team updates and notices.")
+    )
+    conn.commit()
+    # Resolve the team user id (works on both fresh and existing databases).
+    team_row = cursor.execute("SELECT id FROM chat_users WHERE username = 'jdlx_team' LIMIT 1").fetchone()
+    if team_row:
+        team_id = team_row['id']
+        # Set profile image to the official chat logo if configured, else default.
+        logo_row = cursor.execute("SELECT value FROM system_settings WHERE key = 'official_chat_logo' LIMIT 1").fetchone()
+        logo_val = (logo_row['value'] if logo_row and logo_row['value'] else '')
+        if logo_val:
+            cursor.execute("UPDATE chat_users SET profile_image = ? WHERE id = ? AND (profile_image IS NULL OR profile_image = '')", (logo_val, team_id))
+        else:
+            cursor.execute("UPDATE chat_users SET profile_image = ? WHERE id = ? AND (profile_image IS NULL OR profile_image = '')", ('/static/uploads/jdlx-team-logo.png', team_id))
+        conn.commit()
+
     # Seed innovation feature flags (instant staged rollout & rollback)
     cursor.execute(
         "INSERT OR IGNORE INTO chat_feature_flags (flag_key, enabled, rollout_stage, description) VALUES (?, ?, ?, ?)",
