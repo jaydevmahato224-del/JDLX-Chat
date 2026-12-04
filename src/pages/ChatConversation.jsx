@@ -15255,38 +15255,40 @@ export default function ChatConversation() {
                 </div>
               </div>
 
-              <button
-                type="button"
-                disabled={requestActionLoading === `unfriend-${friendQuickActionsTarget.friend_id}`}
-                onClick={async () => {
-                  const target = friendQuickActionsTarget
-                  const targetId = target.friend_id || target.id
-                  // Close the quick-actions sheet first so its z-75 backdrop
-                  // doesn't sit on top of (and block) the z-70 confirm dialog.
-                  setFriendQuickActionsTarget(null)
-                  setConfirmDialog({
-                    title: 'Remove friend?',
-                    message: `${getContactDisplayName(target) || target.name || `@${target.username}`} will be removed from your friends. Existing chat history stays available.`,
-                    confirmLabel: 'Remove friend',
-                    destructive: true,
-                    onConfirm: async () => {
-                      setRequestActionLoading(`unfriend-${targetId}`)
-                      const result = await removeFriend(targetId)
-                      setRequestActionLoading(null)
-                      if (result.success) {
-                        triggerHaptic('light')
-                        setFriendQuickActionsTarget(null)
-                        toast.success('Friend removed')
-                      } else {
-                        toast.error(result.error || 'Could not remove friend')
+              {friendQuickActionsTarget?.friend_status === 'friends' && (
+                <button
+                  type="button"
+                  disabled={requestActionLoading === `unfriend-${friendQuickActionsTarget.friend_id}`}
+                  onClick={async () => {
+                    const target = friendQuickActionsTarget
+                    const targetId = target.friend_id || target.id
+                    // Close the quick-actions sheet first so its z-75 backdrop
+                    // doesn't sit on top of (and block) the z-70 confirm dialog.
+                    setFriendQuickActionsTarget(null)
+                    setConfirmDialog({
+                      title: 'Remove friend?',
+                      message: `${getContactDisplayName(target) || target.name || `@${target.username}`} will be removed from your friends. Existing chat history stays available.`,
+                      confirmLabel: 'Remove friend',
+                      destructive: true,
+                      onConfirm: async () => {
+                        setRequestActionLoading(`unfriend-${targetId}`)
+                        const result = await removeFriend(targetId)
+                        setRequestActionLoading(null)
+                        if (result.success) {
+                          triggerHaptic('light')
+                          setFriendQuickActionsTarget(null)
+                          toast.success('Friend removed')
+                        } else {
+                          toast.error(result.error || 'Could not remove friend')
+                        }
                       }
-                    }
-                  })
-                }}
-                className="w-full px-3.5 py-2.5 rounded-xl border border-red-500/30 bg-red-500/10 text-left text-xs font-bold text-red-400 disabled:opacity-50"
-              >
-                Remove friend
-              </button>
+                    })
+                  }}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-red-500/30 bg-red-500/10 text-left text-xs font-bold text-red-400 disabled:opacity-50"
+                >
+                  Remove friend
+                </button>
+              )}
 
               {/* Action List Grid */}
               <div className={`rounded-2xl border divide-y overflow-hidden ${
