@@ -6265,13 +6265,17 @@ def admin_send_broadcast():
         return error_response("mode must be 'all' or 'selected'", 400)
 
     admin_id = request.chat_user['user_id']
-    # The JDLX Chat Team system user is the sender of all broadcast notices,
-    # not the admin's personal account. Notices appear to come from
-    # "JDLX Chat Team" with the app logo as its profile picture.
-    team_id = get_chat_team_user_id(c)
     conn = get_db()
     try:
         c = conn.cursor()
+        # The JDLX Chat Team system user is the sender of all broadcast notices,
+        # not the admin's personal account. Notices appear to come from
+        # "JDLX Chat Team" with the app logo as its profile picture. Resolved
+        # after the cursor exists, and a NULL id is rejected: `id NOT IN (?, ?)`
+        # with a NULL never matches, which would silently deliver to nobody.
+        team_id = get_chat_team_user_id(c)
+        if team_id is None:
+            return error_response("Could not resolve the JDLX Chat Team sender account.", 500)
 
         if mode == 'all':
             rows = c.execute(
@@ -7243,58 +7247,6 @@ def update_chat_admin_room_status(room_id):
         cursor.execute("SELECT * FROM official_chat_rooms WHERE id = ?", (room_id,))
         updated_room = dict(cursor.fetchone())
         return success_response(updated_room, "Room status updated")
-    finally:
-        conn.close()
-
-
-@chat_bp.route('/admin/broadcast', methods=['POST'])
-@admin_token_required
-def post_chat_admin_broadcast():
-    """Send an isolated official announcement broadcast to all chat users."""
-    if denied := _require_chat_config_admin():
-        return denied
-    data = request.get_json(silent=True) or {}
-    title = (data.get('title') or 'JDLX Official Announcement').strip()
-    message = (data.get('message') or '').strip()
-
-    if not message:
-        return error_response("Broadcast message is required", 400)
-
-    conn = get_db()
-    try:
-        cursor = conn.cursor()
-        cursor.execute("SELECT id, user_id FROM official_chat_rooms WHERE status = 'active'")
-        active_rooms = cursor.fetchall()
-
-        for room in active_rooms:
-            # Add message to room
-            cursor.execute(
-                """INSERT INTO official_chat_messages 
-                   (room_id, user_id, sender_type, sender_name, message, message_type, is_read)
-                   VALUES (?, ?, 'system', 'JDLX Official Announcement', ?, 'text', 0)""",
-                (room['id'], room['user_id'], f"📢 {title}\n\n{message}")
-            )
-            # Add isolated chat notification
-            cursor.execute(
-                """INSERT INTO official_chat_notifications (user_id, room_id, title, message)
-                   VALUES (?, ?, ?, ?)""",
-                (room['user_id'], room['id'], title, message[:90])
-            )
-
-        _log_chat_admin_audit(
-            conn,
-            'CHAT_BROADCAST',
-            'chat_room',
-            None,
-            f"Broadcast '{title[:60]}' to {len(active_rooms)} active rooms",
-        )
-        conn.commit()
-        for room in active_rooms:
-            _notify_room_event(room['id'])
-            _notify_user_social_event(room['user_id'])
-        return success_response({
-            'delivered_rooms': len(active_rooms)
-        }, f"Broadcast sent to {len(active_rooms)} active chat rooms")
     finally:
         conn.close()
 

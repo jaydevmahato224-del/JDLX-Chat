@@ -26,6 +26,7 @@ from chat_routes import (
     _is_allowed_chat_origin,
     get_or_create_chat_room,
     issue_chat_token,
+    refresh_google_profile_image,
     log_chat_security_event,
 )
 from database import get_db
@@ -160,16 +161,6 @@ def _chat_signup_ticket(email, name, picture, google_sub):
     return jwt.encode(payload, get_jwt_secret(), algorithm="HS256")
 
 
-def _is_google_avatar_url(url):
-    if not url or not isinstance(url, str):
-        return False
-    try:
-        host = (urlparse(url.strip()).hostname or "").lower()
-    except Exception:
-        return False
-    return host == "googleusercontent.com" or host.endswith(".googleusercontent.com")
-
-
 def _chat_handoff(frontend_url, native, challenge, google_sub, email, name, picture):
     """Find/create the chat identity and return the frontend to the app."""
     conn = get_db()
@@ -205,15 +196,7 @@ def _chat_handoff(frontend_url, native, challenge, google_sub, email, name, pict
                 "UPDATE chat_users SET google_sub = ? WHERE id = ?",
                 (google_sub, user["id"]),
             )
-        existing_pic = (user.get("profile_image") or "").strip()
-        if picture and (
-            not existing_pic
-            or (_is_google_avatar_url(existing_pic) and existing_pic != picture)
-        ):
-            cursor.execute(
-                "UPDATE chat_users SET profile_image = ? WHERE id = ?",
-                (picture, user["id"]),
-            )
+        refresh_google_profile_image(cursor, user["id"], user.get("profile_image"), picture)
         conn.commit()
 
         cursor.execute(

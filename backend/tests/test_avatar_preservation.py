@@ -189,6 +189,47 @@ def test_avatar_upload_and_oauth_google_refresh_vs_custom_avatar(client, db):
     row = db.execute("SELECT profile_image FROM chat_users WHERE id = ?", (uid,)).fetchone()
     assert row["profile_image"] == custom_url
 
+    # Older Google signup tickets can also finish linking an existing account.
+    import jwt
+    from jwt_config import get_jwt_secret
+
+    ticket = jwt.encode({
+        "type": "official_chat_google_signup", "existing_user_id": uid,
+        "google_sub": "sub-avo-1", "email": email,
+        "picture": "https://lh3.googleusercontent.com/a/google-pic",
+    }, get_jwt_secret(), algorithm="HS256")
+    completed = client.post("/api/chat/auth/google/complete", json={
+        "ticket": ticket, "full_name": "Avatar Owner", "username": user["user"]["username"],
+        "phone": "9877100003", "gender": "other", "password": "AvatarPass123",
+    })
+    assert completed.status_code == 200, completed.get_json()
+    assert completed.get_json()["data"]["user"]["profile_image"] == custom_url
+
+
+def test_text_edit_does_not_restore_an_older_avatar(client, db, monkeypatch):
+    import chat_routes
+
+    username = f"race_{uuid.uuid4().hex[:6]}"
+    account = _register(client, "Avatar Owner", username, "9877100010")
+    auth = {"Authorization": f"Bearer {account['chat_token']}"}
+    photo = signed_media_url("/static/uploads/new_photo.jpg")
+    validate = chat_routes.clean_and_validate_chat_username
+
+    def save_photo_during_validation(value):
+        # The text edit already read its original profile. Commit the photo
+        # from a second connection before that edit writes its fields.
+        db.execute("UPDATE chat_users SET profile_image = ? WHERE id = ?", (photo, account["user"]["id"]))
+        db.commit()
+        return validate(value)
+
+    monkeypatch.setattr(chat_routes, "clean_and_validate_chat_username", save_photo_during_validation)
+    edited = client.put("/api/chat/profile", headers=auth, json={"username": username, "bio": "Updated"})
+    assert edited.status_code == 200, edited.get_json()
+    session_user = client.get("/api/chat/auth/session", headers=auth).get_json()["data"]["user"]
+    assert (session_user["profile_image"], session_user["bio"]) == (photo, "Updated")
+    cleared = client.put("/api/chat/profile", headers=auth, json={"profile_image": None})
+    assert cleared.get_json()["data"]["user"]["profile_image"] is None
+
 
 def test_persistent_avatar_survives_expired_sig_and_ephemeral_disk_wipe_with_transient_retry(
     client, db, tmp_path, monkeypatch

@@ -1677,17 +1677,29 @@ export default function ChatConversation() {
   // AudioContext for the whole app and one preference behind the toggle.
   const playChatSound = useCallback(() => playSound('receive'), [])
 
-  // Prefill editable fields when Profile drawer opens
+  // Prefill editable fields when the Profile drawer opens (or the account
+  // changes). Deliberately keyed on the user id, not the whole `chatUser`
+  // object: an avatar upload or a background profile sync replaces that object
+  // and would otherwise wipe text the user is still typing in the form.
+  const profilePrefillUserId = chatUser?.id
   useEffect(() => {
-    if (!showProfileDrawer || !chatUser) return
-    setEditName(chatUser.name || '')
-    setEditUsername(chatUser.username || '')
-    setEditBio(chatUser.bio || 'Hey there! I am using JDLX Chat')
-    setEditGender(chatUser.gender || 'prefer_not_to_say')
+    if (!showProfileDrawer) return
+    const currentUser = useChatStore.getState().chatUser
+    if (!currentUser) return
+    setEditName(currentUser.name || '')
+    setEditUsername(currentUser.username || '')
+    // Only show the saved about text. The "Hey there!…" default lives in the
+    // placeholder, so saving an untouched form no longer stores that sentence
+    // as if the user had written it.
+    setEditBio(currentUser.bio || '')
+    setEditGender(currentUser.gender || 'prefer_not_to_say')
+    // The field is prefilled with a saved (already clean) handle, so any error
+    // left over from an earlier edit no longer applies.
+    setUsernameError('')
     if (isCapacitorNative()) {
       getAppPermissionsStatus().then(setAppPermissions).catch(() => {})
     }
-  }, [showProfileDrawer, chatUser])
+  }, [showProfileDrawer, profilePrefillUserId])
 
   // Reset contact rename & note draft states when modal closes
   useEffect(() => {
@@ -1800,6 +1812,7 @@ export default function ChatConversation() {
         gender: editGender
       })
       if (res.success) {
+        setUsernameError('')
         toast.success('Profile updated successfully!')
       } else {
         toast.error(res.error || 'Failed to update profile')
@@ -1812,7 +1825,11 @@ export default function ChatConversation() {
   }
 
   const handleCopyPublicKey = async () => {
-    const key = String(identityPublicKey || chatUser?.public_key || '') || 'No ECDH public key found'
+    const key = String(identityPublicKey || chatUser?.public_key || '')
+    if (!key) {
+      toast.error('No ECDH public key available to copy yet')
+      return
+    }
     const copied = await copyTextToClipboard(key)
     if (copied) toast.success('Device fingerprint copied to clipboard!')
     else toast.error('Could not copy to clipboard')
@@ -1848,8 +1865,14 @@ export default function ChatConversation() {
         const keys = await caches.keys()
         await Promise.all(keys.map((k) => caches.delete(k)))
       }
-      toast.success('Local cache cleared! Redirecting to login...')
-      navigate('/login', { replace: true })
+      // Stay signed in. Sending the user to /login while the chat session is
+      // still alive only bounced them straight back to /chat, so the cache
+      // delete never took effect until the next natural reload. Reload the
+      // workspace instead so the fresh service-worker bundles are fetched.
+      toast.success('Local cache cleared! Refreshing app...')
+      setTimeout(() => {
+        window.location.reload()
+      }, 300)
     } catch (err) {
       toast.error('Failed to clear local cache')
     }
@@ -2183,6 +2206,13 @@ export default function ChatConversation() {
       return next
     })
   }, [])
+
+  // Pinned ids can arrive as strings (localStorage / notification payloads), so
+  // compare with sameId like the rest of the inbox instead of strict ===.
+  const isActiveRoomPinned = useMemo(
+    () => Boolean(activeRoomId) && pinnedRoomIds.some((id) => sameId(id, activeRoomId)),
+    [pinnedRoomIds, activeRoomId]
+  )
 
   // Swiped-open conversation row ID (mobile swipe to reveal Pin/Clear)
   const [openSwipeId, setOpenSwipeId] = useState(null)
@@ -10777,8 +10807,34 @@ export default function ChatConversation() {
                       <Upload className="w-3.5 h-3.5" />
                       <span>{isUploadingAvatar ? 'Uploading new photo...' : 'Change Profile Photo'}</span>
                     </button>
+                    {chatUser?.profile_image && (
+                      <button
+                        type="button"
+                        disabled={isUploadingAvatar}
+                        onClick={() => {
+                          triggerHaptic('light')
+                          requestConfirm({
+                            title: 'Remove profile photo?',
+                            message: 'Your name, status and chats stay as they are. Only the photo is removed.',
+                            confirmLabel: 'Remove photo',
+                            destructive: true,
+                            onConfirm: async () => {
+                              const res = await updateChatProfile({ profile_image: null })
+                              if (res.success) toast.success('Profile photo removed')
+                              else toast.error(res.error || 'Could not remove profile photo')
+                            },
+                          })
+                        }}
+                        className={`text-[11px] font-bold inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50 ${
+                          isLight ? 'text-rose-600 hover:text-rose-700' : 'text-rose-400 hover:text-rose-300'
+                        }`}
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        <span>Remove photo</span>
+                      </button>
+                    )}
                     <p className={`text-[10px] mt-0.5 ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>
-                      Supports JPG, PNG or WebP up to 15MB
+                      Supports JPG, PNG, WebP or GIF up to 15MB
                     </p>
                   </div>
 
@@ -11609,10 +11665,10 @@ export default function ChatConversation() {
                             isLight ? 'bg-slate-50 border-slate-200 hover:bg-slate-100 text-slate-800' : 'bg-[#18181b] border-white/[0.07] hover:bg-[#202025] text-zinc-300'
                           }`}
                         >
-                          <Pin className={`w-4 h-4 shrink-0 ${pinnedRoomIds.includes(activeRoomId) ? 'text-[#facc15] fill-[#facc15]' : 'text-amber-500'}`} />
+                          <Pin className={`w-4 h-4 shrink-0 ${isActiveRoomPinned ? 'text-[#facc15] fill-[#facc15]' : 'text-amber-500'}`} />
                           <div className="min-w-0">
-                            <div className="text-xs font-black">{pinnedRoomIds.includes(activeRoomId) ? 'Unpin Conversation' : 'Pin to Top'}</div>
-                            <div className="text-[10px] text-zinc-400 truncate">{pinnedRoomIds.includes(activeRoomId) ? 'Pinned chat' : 'Keep at top'}</div>
+                            <div className="text-xs font-black">{isActiveRoomPinned ? 'Unpin Conversation' : 'Pin to Top'}</div>
+                            <div className="text-[10px] text-zinc-400 truncate">{isActiveRoomPinned ? 'Pinned chat' : 'Keep at top'}</div>
                           </div>
                         </button>
 
@@ -11653,7 +11709,7 @@ export default function ChatConversation() {
                               triggerHaptic('medium')
                               const ok = wasBlocked ? await unblockUser(targetId) : await blockUser(targetId)
                               if (ok) toast.success(wasBlocked ? 'User unblocked' : 'User blocked')
-                              else toast.error(wasBlocked ? 'Could not block user' : 'Could not block user')
+                              else toast.error(wasBlocked ? 'Could not unblock user' : 'Could not block user')
                             }}
                             className={`p-3 rounded-2xl border flex items-center gap-2.5 text-left transition-all cursor-pointer ${
                               isLight ? 'bg-slate-50 border-slate-200 hover:bg-slate-100 text-slate-800' : 'bg-[#18181b] border-white/[0.07] hover:bg-[#202025] text-zinc-300'

@@ -234,23 +234,56 @@ def test_admin_rbac_disabled_admins_and_audit_logs(client, db, make_user, mint_t
     inv_auth = {"Authorization": f"Bearer {mint_token(inv_id, role='inventory_admin')}"}
     assert client.get("/api/chat/admin/stats", headers=inv_auth).status_code == 403
 
-    # Support admin can access chat stats/rooms, but cannot broadcast or alter global branding.
+    # Support admin can access chat stats/rooms, but cannot alter global branding.
     sup_id = make_user(email="sec_sup@example.com", role="support_admin", name="Support Admin")
     sup_auth = {"Authorization": f"Bearer {mint_token(sup_id, role='support_admin')}"}
     assert client.get("/api/chat/admin/stats", headers=sup_auth).status_code == 200
-    assert client.post("/api/chat/admin/broadcast", headers=sup_auth, json={"message": "hi"}).status_code == 403
     assert client.post("/api/chat/admin/settings", headers=sup_auth, json={"official_chat_name": "Hacked"}).status_code == 403
 
-    # Disabled admin in `admins` table is rejected immediately; super_admin broadcast writes audit log.
+    # Broadcast notices live on the chat identity realm: a storefront token (no
+    # `type` claim) is rejected before RBAC even runs, and only chat admins may send.
+    assert client.post(
+        "/api/chat/admin/broadcast", headers=sup_auth, json={"message": "hi"}
+    ).status_code == 401
+
+    def _chat_admin(name, role=None):
+        cursor = db.execute(
+            "INSERT INTO chat_users (name, username, email, password_hash, role) "
+            "VALUES (?, ?, ?, 'x', ?)",
+            (name, f"sec_{uuid.uuid4().hex[:8]}", f"sec_{uuid.uuid4().hex[:8]}@example.com", role),
+        )
+        db.commit()
+        return cursor.lastrowid
+
+    chat_sup_id = _chat_admin("Chat Support", "support_admin")
+    chat_sup_auth = {"Authorization": f"Bearer {mint_token(chat_sup_id, role='support_admin', type='official_chat')}"}
+    assert client.post("/api/chat/admin/broadcast", headers=chat_sup_auth, json={"message": "hi"}).status_code == 403
+
+    target_id = _chat_admin("Broadcast Target")
+    chat_super_id = _chat_admin("Chat Super", "super_admin")
+    chat_super_auth = {"Authorization": f"Bearer {mint_token(chat_super_id, role='super_admin', type='official_chat')}"}
+    bc = client.post("/api/chat/admin/broadcast", headers=chat_super_auth, json={"message": "Security check"})
+    assert bc.status_code == 200, bc.get_json()
+    team_row = db.execute("SELECT id FROM chat_users WHERE username = 'jdlx_team'").fetchone()
+    assert team_row is not None
+    delivered = db.execute(
+        "SELECT sender_id FROM official_chat_notifications "
+        "WHERE user_id = ? AND broadcast_type = 'broadcast'",
+        (target_id,),
+    ).fetchall()
+    assert delivered and all(r["sender_id"] == team_row["id"] for r in delivered)
+
+    # Storefront super_admin mutations still write the shared admin audit log.
     super_id = make_user(email="sec_super@example.com", role="super_admin", name="Super Admin")
     super_auth = {"Authorization": f"Bearer {mint_token(super_id, role='super_admin')}"}
-    bc = client.post("/api/chat/admin/broadcast", headers=super_auth, json={"message": "Security check"})
-    assert bc.status_code == 200
+    assert client.post(
+        "/api/chat/admin/settings", headers=super_auth, json={"official_chat_name": "Security Rename"}
+    ).status_code == 200
     audit_row = db.execute(
         "SELECT action_type FROM admin_audit_logs WHERE admin_id = ? ORDER BY id DESC LIMIT 1",
         (super_id,),
     ).fetchone()
-    assert audit_row and audit_row["action_type"] == "CHAT_BROADCAST"
+    assert audit_row and audit_row["action_type"] == "CHAT_SETTINGS_UPDATE"
 
     db.execute(
         "INSERT INTO admins (user_id, role, status) VALUES (?, 'super_admin', 'disabled')",
