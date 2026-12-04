@@ -3574,6 +3574,9 @@ export const useChatStore = create((set, get) => ({
                 get().activeConversation?.other_user?.is_online
               )
           const nextPeerLastSeen = get().ghostSettings?.hide_last_seen ? null : (data.peer_last_seen ?? undefined)
+          const nextPeerTyping = get().ghostSettings?.hide_typing_indicator
+            ? false
+            : Boolean(data.peer_typing)
           set((state) => {
             const convChanged = (
               nextPeerLastSeen !== undefined
@@ -3581,8 +3584,33 @@ export const useChatStore = create((set, get) => ({
               && sameId(state.activeConversation.id, roomId)
               && state.activeConversation.contact_last_seen !== nextPeerLastSeen
             )
-            if (state.peerOnline === nextPeerOnline && !convChanged) return state
-            const patch = { peerOnline: nextPeerOnline }
+            if (
+              state.peerOnline === nextPeerOnline
+              && state.peerTyping === nextPeerTyping
+              && !convChanged
+            ) return state
+            const patch = { peerOnline: nextPeerOnline, peerTyping: nextPeerTyping }
+            if (nextPeerTyping && data.peer_typing_user_id) {
+              const peerId = data.peer_typing_user_id
+              const knownFriend = (get().friends || []).find((f) => sameId(f.friend_id ?? f.id, peerId))
+              const activeConv = get().activeConversation
+              const peerName = knownFriend?.name
+                || activeConv?.contact_name
+                || activeConv?.other_user?.name
+                || ''
+              patch.peerTypingUser = { id: peerId, name: peerName }
+              clearTimeout(get()._typingTimer)
+              const timer = setTimeout(() => {
+                if (get().peerTyping && sameId(get().peerTypingUser?.id, peerId)) {
+                  set({ peerTyping: false, peerTypingUser: null, _typingTimer: null })
+                }
+              }, 6000)
+              patch._typingTimer = timer
+            } else if (!nextPeerTyping) {
+              patch.peerTypingUser = null
+              clearTimeout(get()._typingTimer)
+              patch._typingTimer = null
+            }
             if (convChanged) {
               patch.activeConversation = {
                 ...state.activeConversation,
@@ -3770,8 +3798,16 @@ export const useChatStore = create((set, get) => ({
       }).catch(() => {})
     }
 
-    // No backend fallback: nothing polls chat_typing any more (the long-poll
-    // no longer reads it), so writing it every 2s was pure DB load.
+    // REST API fallback: mark typing in DB when the Supabase channel isn't
+    // available (e.g. SUPABASE_JWT_SECRET not configured, or private channels
+    // not ready). The backend /rooms/<id>/typing endpoint writes to chat_typing
+    // and the long-poll /events endpoint reads it back as peer_typing.
+    apiFetch(`/chat/rooms/${encodeURIComponent(target)}/typing`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+      timeoutMs: 5000,
+    }).catch(() => {})
   },
 
   // 3d. Safety controls: block/unblock + report

@@ -6400,7 +6400,27 @@ def poll_room_events(room_id):
             rows = cursor.fetchall()
 
             peer_typing = False
-            if other_id and (can_see_peer_online or can_see_peer_last_seen):
+            peer_typing_user_id = None
+            if other_id:
+                # Typing indicator: read short-lived chat_typing row for this
+                # room. A row is "active" only if updated within the last 5s so
+                # the dots disappear as soon as the peer stops typing.
+                typing_cutoff = now - 5
+                try:
+                    cursor.execute(
+                        """SELECT user_id FROM chat_typing
+                           WHERE room_id = ? AND updated_at >= ?
+                           LIMIT 1""",
+                        (room_id, typing_cutoff),
+                    )
+                    typing_row = cursor.fetchone()
+                    if typing_row and typing_row['user_id'] != my_id:
+                        peer_typing = True
+                        peer_typing_user_id = typing_row['user_id']
+                except Exception:
+                    # chat_typing table may not exist on older deployments;
+                    # typing simply stays off instead of breaking the poll.
+                    peer_typing = False
                 # The peer's online flag changes slowly; querying it every
                 # 0.75s cycle was one of the biggest remote-DB read loads.
                 if peer_online is None or now - last_online_check >= 15:
@@ -6486,6 +6506,7 @@ def poll_room_events(room_id):
                 return success_response({
                     'messages': messages,
                     'peer_typing': peer_typing,
+                    'peer_typing_user_id': peer_typing_user_id,
                     'peer_online': peer_online,
                     'peer_last_seen': peer_last_seen,
                     'server_time': now
@@ -6496,6 +6517,7 @@ def poll_room_events(room_id):
                 return success_response({
                     'messages': [],
                     'peer_typing': peer_typing,
+                    'peer_typing_user_id': peer_typing_user_id,
                     'peer_online': peer_online,
                     'peer_last_seen': peer_last_seen,
                     'server_time': now
@@ -6513,6 +6535,7 @@ def poll_room_events(room_id):
                     return success_response({
                         'messages': [],
                         'peer_typing': peer_typing,
+                        'peer_typing_user_id': peer_typing_user_id,
                         'peer_online': peer_online,
                         'peer_last_seen': peer_last_seen,
                         'server_time': int(time.time())
