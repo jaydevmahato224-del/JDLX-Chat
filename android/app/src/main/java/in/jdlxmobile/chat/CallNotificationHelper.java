@@ -141,6 +141,11 @@ public final class CallNotificationHelper {
         String callerName = extras.getString(EXTRA_CALLER_NAME, "Someone");
         String title = extras.getString(EXTRA_TITLE, video ? "Incoming video call" : "Incoming voice call");
         String body = extras.getString(EXTRA_BODY, callerName + " is calling…");
+        String nickname = CallNicknames.forRoom(context, extras.getString(EXTRA_ROOM_ID, ""));
+        if (!nickname.isEmpty()) {
+            extras.putString(EXTRA_CALLER_NAME, nickname);
+            if (body.equals(callerName + " is calling…")) body = nickname + " is calling…";
+        }
 
         boolean fullScreenUiPref = isFullScreenCallUiEnabled(context);
         boolean fullScreenAllowed = fullScreenUiPref && canUseFullScreenIntent(context);
@@ -221,8 +226,14 @@ public final class CallNotificationHelper {
             .addAction(0, "Decline", declinePending)
             .addAction(0, "Answer", answerPending);
 
-        if (fullScreenUiPref) {
-            builder.setFullScreenIntent(fullPending, true);
+        if (fullScreenAllowed) {
+            try {
+                builder.setFullScreenIntent(fullPending, true);
+            } catch (SecurityException ignored) {
+                // Full-screen intent permission not granted (Android 14+).
+                // The alert notification still rings; user must enable it in
+                // Settings > Apps > Special app access > Full screen apps.
+            }
         }
 
         Notification notification = builder.build();

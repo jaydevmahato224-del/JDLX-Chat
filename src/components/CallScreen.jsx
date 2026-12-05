@@ -108,7 +108,7 @@ function PeerAvatarCircle({ avatarUrl, peerName, failed, onError, sizeClass = 'h
   )
 }
 
-export default function CallScreen() {
+export default function CallScreen({ nickname }) {
   const {
     activeCall,
     activeConversation,
@@ -331,12 +331,14 @@ export default function CallScreen() {
 
   const matchingActiveConv = sameId(activeConversation?.id, activeCall?.roomId) ? activeConversation : null
   const currentPeerName =
+    nickname ||
     activeCall?.peerName ||
     matchingActiveConv?.contact_name ||
     matchingActiveConv?.other_user?.name ||
     callConversation?.contact_name ||
     callConversation?.other_user?.name ||
-    activeConversation?.other_user?.name ||
+    matchingActiveConv?.contact_username ||
+    callConversation?.contact_username ||
     'Call'
 
   const currentPeerAvatar =

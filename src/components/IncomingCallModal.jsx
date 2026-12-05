@@ -11,7 +11,7 @@ import { backdropMotionClass, modalMotionClass, useAnimatedPresence } from '../h
 import SpeakerSwitch from './SpeakerSwitch'
 import { isFullScreenCallUiEnabled, subscribeFullScreenCallUi } from '../utils/callUiPreference'
 
-export default function IncomingCallModal() {
+export default function IncomingCallModal({ nickname }) {
   const {
     activeCall,
     activeConversation,
@@ -122,6 +122,7 @@ export default function IncomingCallModal() {
     isIncomingVisible
       ? {
           peerName:
+            nickname ||
             activeCall.peerName ||
             matchingConv?.contact_name ||
             matchingConv?.other_user?.name ||

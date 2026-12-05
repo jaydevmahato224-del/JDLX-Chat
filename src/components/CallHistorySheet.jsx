@@ -60,7 +60,7 @@ function HistoryPeerAvatar({ src, name, isLight }) {
  * opens that conversation, so the sheet is also the fastest way back to a
  * recent caller.
  */
-export default function CallHistorySheet() {
+export default function CallHistorySheet({ getCallNickname }) {
   const {
     callHistoryOpen,
     closeCallHistory,
@@ -191,7 +191,7 @@ export default function CallHistorySheet() {
             const Icon = missed ? PhoneMissed : isVideo ? Video : Phone
             const DirectionIcon = item.direction === 'outgoing' ? ArrowUpRight : ArrowDownLeft
             const peer = item.peer || {}
-            const name = peer.name || peer.username || 'Unknown'
+            const name = getCallNickname(item.room_id, peer.id, peer.username) || peer.name || peer.username || 'Unknown'
             return (
               <button
                 key={item.id}

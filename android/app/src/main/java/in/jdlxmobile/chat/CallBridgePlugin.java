@@ -29,6 +29,7 @@ public class CallBridgePlugin extends Plugin {
         Boolean fullScreenCallUi = call.getBoolean("fullScreenCallUi");
         SharedPreferences.Editor editor = CallNotificationHelper.prefs(getContext()).edit();
         editor.putString(CallNotificationHelper.PREF_TOKEN, token == null ? "" : token);
+        editor.putString(CallNicknames.PREF_USER, call.getString("userId", ""));
         if (apiBaseUrl != null && !apiBaseUrl.isEmpty()) {
             editor.putString(CallNotificationHelper.PREF_API_BASE, apiBaseUrl);
         }
@@ -37,6 +38,16 @@ public class CallBridgePlugin extends Plugin {
         }
         editor.apply();
         call.resolve();
+    }
+
+    @PluginMethod
+    public void setCallNicknames(PluginCall call) {
+        try {
+            CallNicknames.save(getContext(), call.getString("userId", ""), call.getString("nicknames", "{}"));
+            call.resolve();
+        } catch (Exception e) {
+            call.reject("Could not save call nicknames", e);
+        }
     }
 
     @PluginMethod
@@ -53,6 +64,10 @@ public class CallBridgePlugin extends Plugin {
     public void clear(PluginCall call) {
         SharedPreferences.Editor editor = CallNotificationHelper.prefs(getContext()).edit();
         editor.remove(CallNotificationHelper.PREF_TOKEN);
+        editor.remove(CallNicknames.PREF_USER);
+        if (!Boolean.TRUE.equals(call.getBoolean("keepNicknameSnapshot", false))) {
+            editor.remove(CallNicknames.PREF_DATA);
+        }
         editor.apply();
         call.resolve();
     }

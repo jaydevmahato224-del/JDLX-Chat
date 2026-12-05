@@ -128,11 +128,11 @@ function App() {
     const fullScreenCallUi = isFullScreenCallUiEnabled()
     syncNativeFullScreenCallUi(fullScreenCallUi)
     if (chatToken) {
-      configureNativeCalls({ token: chatToken, apiBaseUrl: API_BASE_URL, fullScreenCallUi })
+      configureNativeCalls({ token: chatToken, userId: chatUser?.id, apiBaseUrl: API_BASE_URL, fullScreenCallUi })
     } else {
-      clearNativeCalls()
+      clearNativeCalls({ keepNicknameSnapshot: authHydrating })
     }
-  }, [chatToken])
+  }, [chatToken, chatUser?.id, authHydrating])
 
   // Follow the OS appearance while the saved preference is "system".
   useEffect(() => {

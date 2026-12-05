@@ -121,7 +121,8 @@ import {
   requestSingleAppPermission,
   openNativeAppSettings
 } from '../utils/appPermissions'
-import { openNativeFullScreenIntentSettings, syncNativeFullScreenCallUi } from '../utils/callNative'
+import { openNativeFullScreenIntentSettings, syncNativeCallNicknames, syncNativeFullScreenCallUi } from '../utils/callNative'
+import { createNicknameLookup, getContactKeys, getNicknameKeys, nicknamesByCallRoom } from '../utils/contactNicknames'
 import {
   isFullScreenCallUiEnabled,
   setFullScreenCallUiEnabled,
@@ -556,27 +557,11 @@ export default function ChatConversation() {
     drafts: { set: {}, deleted: new Set() },
   })
   const [contactCustomData, setContactCustomData] = useState({})
+  const [loadedContactOwner, setLoadedContactOwner] = useState(null)
   const [isEditingNickname, setIsEditingNickname] = useState(false)
   const [nicknameDraft, setNicknameDraft] = useState('')
   const [isEditingNote, setIsEditingNote] = useState(false)
   const [noteDraft, setNoteDraft] = useState('')
-
-  const getContactKeys = useCallback((conv) => {
-    if (!conv) return []
-    const keys = []
-    const userId = conv.other_user?.id || conv.other_user_id || conv.contact_id || conv.friend_id
-    if (userId) keys.push(String(userId))
-    const rawUsername = conv.contact_username || conv.username
-    if (rawUsername) {
-      const cleanUname = String(rawUsername).toLowerCase().replace(/^@/, '').trim()
-      if (cleanUname) {
-        keys.push(cleanUname)
-        keys.push(`@${cleanUname}`)
-      }
-    }
-    if (conv.id) keys.push(String(conv.id))
-    return keys
-  }, [])
 
   const getContactKey = useCallback((conv) => {
     if (!conv) return ''
@@ -584,15 +569,39 @@ export default function ChatConversation() {
     return keys[0] || String(conv.id || '')
   }, [getContactKeys])
 
-  const getContactCustomNickname = useCallback((conv) => {
-    if (!conv) return ''
-    const keys = getContactKeys(conv)
-    for (const k of keys) {
-      const nick = contactCustomData[k]?.nickname?.trim()
-      if (nick) return nick
-    }
-    return ''
-  }, [contactCustomData, getContactKeys])
+  const nicknameContacts = useMemo(
+    () => [...friends, ...conversations, activeConversation],
+    [friends, conversations, activeConversation]
+  )
+  const getContactCustomNickname = useMemo(
+    () => createNicknameLookup(contactCustomData, nicknameContacts),
+    [contactCustomData, nicknameContacts]
+  )
+
+  const callNicknames = useMemo(
+    () => nicknamesByCallRoom(conversations, activeConversation, getContactCustomNickname),
+    [conversations, activeConversation, getContactCustomNickname]
+  )
+  const getCallNickname = (roomId, peerId, username) => {
+    if (loadedContactOwner && !sameId(loadedContactOwner, chatUser?.id)) return ''
+    if (callNicknames[roomId]) return callNicknames[roomId]
+    if (peerId == null && !username) return ''
+    const peerUsername = username || friends.find(friend => sameId(friend.friend_id, peerId))?.username
+    return getContactCustomNickname({ friend_id: peerId, username: peerUsername })
+  }
+  const callPeerId = sameId(activeCall?.callerId, chatUser?.id) ? activeCall?.calleeId : activeCall?.callerId
+  const activeCallNickname = activeCall ? getCallNickname(activeCall.roomId, callPeerId) : ''
+
+  // A cold start can render before the vault and room list are hydrated.
+  // Only replace the native snapshot once both belong to the current session.
+  const nativeCallNicknames = useMemo(() => {
+    if (!isCapacitorNative() || !conversationsLoaded || conversationsError || (conversationsLoading && !conversations.length) ||
+        !sameId(loadedContactOwner, chatUser?.id)) return null
+    return JSON.stringify(callNicknames)
+  }, [callNicknames, conversationsLoaded, conversationsError, conversationsLoading, conversations.length, loadedContactOwner, chatUser?.id])
+  useEffect(() => {
+    if (nativeCallNicknames !== null) syncNativeCallNicknames(loadedContactOwner, nativeCallNicknames)
+  }, [loadedContactOwner, nativeCallNicknames])
 
   const getContactDisplayName = useCallback((conv) => {
     if (!conv) return ''
@@ -621,7 +630,8 @@ export default function ChatConversation() {
   }, [contactCustomData, getContactKeys])
 
   const saveContactCustomData = useCallback((conv, updates) => {
-    const keys = getContactKeys(conv)
+    const editingNickname = typeof updates.nickname === 'string'
+    const keys = editingNickname ? getNicknameKeys(conv).slice(0, 1) : getContactKeys(conv)
     if (keys.length === 0) return
     setContactCustomData((prev) => {
       let current = {}
@@ -645,7 +655,8 @@ export default function ChatConversation() {
           .slice(0, 500)
       }
       const nextForContact = { ...current, ...sanitizedUpdates, updatedAt: new Date().toISOString() }
-      const isCleared = !nextForContact.nickname?.trim() && !nextForContact.note?.trim() && !nextForContact.wallpaper?.trim()
+      // An explicit reset takes precedence over nicknames in older vaults.
+      const isCleared = !editingNickname && !nextForContact.nickname?.trim() && !nextForContact.note?.trim() && !nextForContact.wallpaper?.trim()
       const next = { ...prev }
       const editLog = localVaultEditsRef.current.contact_custom
       for (const k of keys) {
@@ -665,16 +676,19 @@ export default function ChatConversation() {
       }
       return next
     })
-  }, [getContactKeys])
+  }, [])
 
+  const editingContactId = showContactInfoModal ? activeConversation?.id : null
+  const savedNickname = editingContactId ? getContactCustomNickname(activeConversation) : ''
+  const savedNote = editingContactId ? getContactPrivateNote(activeConversation) : ''
   useEffect(() => {
-    if (showContactInfoModal && activeConversation) {
-      setNicknameDraft(getContactCustomNickname(activeConversation))
-      setNoteDraft(getContactPrivateNote(activeConversation))
+    if (editingContactId) {
+      setNicknameDraft(savedNickname)
+      setNoteDraft(savedNote)
       setIsEditingNickname(false)
       setIsEditingNote(false)
     }
-  }, [showContactInfoModal, activeConversation, getContactCustomNickname, getContactPrivateNote])
+  }, [editingContactId, savedNickname, savedNote])
 
   // ── LUXURY AVATAR & AMBIENT GLOW / USERNAME COPY (Item 3.3) ──
   const [copiedUsername, setCopiedUsername] = useState(false)
@@ -2137,6 +2151,7 @@ export default function ChatConversation() {
       }
       Promise.resolve().then(() => {
         setContactCustomData({})
+        setLoadedContactOwner(null)
         setStarredMessages({})
         setDrafts({})
       })
@@ -2162,6 +2177,7 @@ export default function ChatConversation() {
       const mergedStarred = applyVaultMerge(loadedStarred, edits.starred)
       const mergedDrafts = applyVaultMerge(loadedDrafts, edits.drafts)
       setContactCustomData(mergedCustom)
+      setLoadedContactOwner(uid)
       setStarredMessages(mergedStarred)
       setDrafts(mergedDrafts)
 
@@ -2191,6 +2207,16 @@ export default function ChatConversation() {
     }
   })
 
+  // Hidden conversation IDs removed from chat list (persisted in localStorage).
+  // Completely independent of friend / unfriend flow.
+  const [hiddenRoomIds, setHiddenRoomIds] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem('jdlx_chat_hidden_rooms') || '[]')
+    } catch {
+      return []
+    }
+  })
+
   const togglePinConversation = useCallback((e, roomId) => {
     if (e && typeof e.stopPropagation === 'function') e.stopPropagation()
     setPinnedRoomIds((prev) => {
@@ -2206,6 +2232,26 @@ export default function ChatConversation() {
       return next
     })
   }, [])
+
+  // Hide a conversation from the chat list. Does NOT delete messages, does NOT
+  // touch the friend / unfriend relationship. Completely standalone option.
+  const toggleHideConversationFromList = useCallback((e, roomId) => {
+    if (e && typeof e.stopPropagation === 'function') e.stopPropagation()
+    setHiddenRoomIds((prev) => {
+      const isHidden = prev.some((id) => sameId(id, roomId))
+      const next = isHidden ? prev.filter((id) => !sameId(id, roomId)) : [...prev, roomId]
+      try {
+        localStorage.setItem('jdlx_chat_hidden_rooms', JSON.stringify(next))
+      } catch {}
+      const conv = (conversations || []).find((c) => sameId(c.id, roomId))
+      const displayName = conv ? getContactDisplayName(conv) : 'this chat'
+      toast.success(isHidden ? 'Restored to chat list' : `Hidden from chat list: ${displayName}`, {
+        icon: isHidden ? '📥' : '📤',
+        duration: 2000
+      })
+      return next
+    })
+  }, [conversations, getContactDisplayName])
 
   // Pinned ids can arrive as strings (localStorage / notification payloads), so
   // compare with sameId like the rest of the inbox instead of strict ===.
@@ -5562,10 +5608,10 @@ export default function ChatConversation() {
   // Filter & sort conversations in left pane (pinned chats on top + tab filter)
   const filteredConversations = useMemo(() => {
     let list = (conversations || []).filter((c) => {
+      if (hiddenRoomIds.some((id) => sameId(id, c.id))) return false
       if (!conversationFilter.trim()) return true
       const q = conversationFilter.toLowerCase()
-      const contactKey = getContactKey(c)
-      const customNick = contactCustomData[contactKey]?.nickname
+      const customNick = getContactCustomNickname(c)
       return (
         (c.contact_name && c.contact_name.toLowerCase().includes(q)) ||
         (customNick && customNick.toLowerCase().includes(q)) ||
@@ -5587,7 +5633,7 @@ export default function ChatConversation() {
       if (!aPinned && bPinned) return 1
       return 0
     })
-  }, [conversations, conversationFilter, conversationTabFilter, pinnedRoomIds, contactCustomData, getContactKey])
+  }, [conversations, conversationFilter, conversationTabFilter, pinnedRoomIds, hiddenRoomIds, getContactCustomNickname])
 
   const unreadConversationsCount = useMemo(() => {
     return (conversations || []).filter((c) => (c.unread_count || 0) > 0).length
@@ -7720,7 +7766,7 @@ export default function ChatConversation() {
                   const friendTarget = getFriendForConversation(conv)
 
                   return (
-                    <SwipeableConversationRow
+                      <SwipeableConversationRow
                       key={conv.id}
                       conv={conv}
                       isPinned={isPinned}
@@ -7729,6 +7775,7 @@ export default function ChatConversation() {
                       onClose={() => setOpenSwipeId(null)}
                       onTogglePin={togglePinConversation}
                       onClear={handleSwipeClear}
+                      onHide={toggleHideConversationFromList}
                       onSelect={handleSelectConversation}
                       onLongPress={friendTarget ? () => setFriendQuickActionsTarget(friendTarget) : null}
                       onContextMenu={friendTarget ? (e) => {
@@ -15936,12 +15983,13 @@ export default function ChatConversation() {
       <PrivacyShieldOverlay show={showShield} onDismiss={dismissShield} />
 
       {/* ── INCOMING CALL MODAL / ACTIVE CALL SCREEN ── */}
-      <IncomingCallModal />
-      <CallScreen />
+      <IncomingCallModal nickname={activeCallNickname} />
+      <CallScreen nickname={activeCallNickname} />
       {/* Post-call summary + the call history sheet they can open from */}
-      <CallEndedScreen />
+      <CallEndedScreen getCallNickname={getCallNickname} />
       <DeferredChatDialog
         load={loadCallHistory}
+        getCallNickname={getCallNickname}
         label="Call history"
         open={callHistoryOpen}
         onClose={closeCallHistory}

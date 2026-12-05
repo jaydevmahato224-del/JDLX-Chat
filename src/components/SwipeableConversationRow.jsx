@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react'
-import { Pin, Trash2 } from 'lucide-react'
+import { Pin, Trash2, X } from 'lucide-react'
 import { triggerHaptic } from '../utils/haptics'
 
 export const SheetGrabHandle = memo(function SheetGrabHandle({ onDismiss }) {
@@ -40,6 +40,7 @@ const SwipeableConversationRow = memo(function SwipeableConversationRow({
   onClose,
   onTogglePin,
   onClear,
+  onHide,
   onSelect,
   onLongPress,
   onContextMenu,
@@ -248,7 +249,7 @@ const SwipeableConversationRow = memo(function SwipeableConversationRow({
   return (
     <div ref={rowRef} className="relative overflow-hidden w-full select-none">
       <div
-        className={`absolute inset-y-px right-0 flex items-stretch w-[140px] z-0 ${
+        className={`absolute inset-y-px right-0 flex items-stretch w-[210px] z-0 ${
           showSwipeActions ? 'opacity-100 pointer-events-auto visible' : 'opacity-0 pointer-events-none invisible'
         }`}
       >
@@ -290,6 +291,26 @@ const SwipeableConversationRow = memo(function SwipeableConversationRow({
         >
           <Trash2 className="w-4 h-4" />
           <span>Clear</span>
+        </button>
+
+        <button
+          type="button"
+          tabIndex={isOpen ? 0 : -1}
+          aria-hidden={!isOpen}
+          onClick={(e) => {
+            e.stopPropagation()
+            triggerHaptic('medium')
+            triggerRowSnapAnimation()
+            offsetXRef.current = 0
+            setOffsetX(0)
+            onClose?.()
+            onHide?.(e, conv.id)
+          }}
+          className="flex w-[70px] cursor-pointer select-none flex-col items-center justify-center gap-1 bg-zinc-700 text-[11px] font-semibold text-white transition-all hover:bg-zinc-600 active:scale-95"
+          title="Hide from chat list"
+        >
+          <X className="w-4 h-4" />
+          <span>Hide</span>
         </button>
       </div>
 

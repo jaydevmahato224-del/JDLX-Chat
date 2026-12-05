@@ -27,7 +27,7 @@ function formatDuration(seconds) {
  * with a one-tap redial. Rendered by the conversation page next to CallScreen,
  * so it appears for calls that were answered elsewhere in the app too.
  */
-export default function CallEndedScreen() {
+export default function CallEndedScreen({ getCallNickname }) {
   const callEndedInfo = useChatStore((s) => s.callEndedInfo)
   const dismissCallEnded = useChatStore((s) => s.dismissCallEnded)
   const initiateCall = useChatStore((s) => s.initiateCall)
@@ -59,7 +59,8 @@ export default function CallEndedScreen() {
   if (!info) return null
   const completed = info.outcome === 'completed'
   const isVideo = info.callType === 'video'
-  const initial = (info.peerName || '?').trim().charAt(0).toUpperCase()
+  const name = getCallNickname(info.roomId, info.peerId) || info.peerName
+  const initial = (name || '?').trim().charAt(0).toUpperCase()
   const redial = () => {
     dismissCallEnded()
     initiateCall(info.roomId, info.callType).then((res) => {
@@ -84,7 +85,7 @@ export default function CallEndedScreen() {
           )}
         </div>
 
-        <div className="mb-1 text-xl font-black text-white">{info.peerName}</div>
+        <div className="mb-1 text-xl font-black text-white">{name}</div>
         <div className={`text-sm font-semibold ${completed ? 'text-emerald-400' : 'text-amber-400'}`}>
           {OUTCOME_COPY[info.outcome] || 'Call ended'}
           {completed ? ` · ${formatDuration(info.durationSeconds)}` : ''}

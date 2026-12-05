@@ -5520,6 +5520,7 @@ export const useChatStore = create((set, get) => ({
     set({
       callEndedInfo: {
         roomId: activeCall.roomId,
+        peerId: outgoing ? activeCall.calleeId : activeCall.callerId,
         callType: activeCall.callType || 'voice',
         peerName: activeCall.peerName || conv?.contact_name || 'Unknown',
         peerAvatar: activeCall.peerAvatar || conv?.contact_avatar || null,
