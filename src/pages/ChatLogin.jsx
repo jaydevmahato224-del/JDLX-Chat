@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react'
-import { useNavigate, Link } from 'react-router-dom'
+import { useNavigate, Link, useSearchParams } from 'react-router-dom'
 import {
   MessageSquare,
   Shield,
@@ -163,6 +163,11 @@ const GoogleIcon = () => (
 
 export default function ChatLogin() {
   const navigate = useNavigate()
+  const [searchParams] = useSearchParams()
+  // In-app entry point for signed-in users: /login?change-password=1 opens the
+  // change-password tab instead of bouncing them straight back to /chat.
+  const wantsPasswordChange =
+    searchParams.get('change-password') === '1' || searchParams.get('mode') === 'changepassword'
 
   // Login screen is part of the protected surface too (blank capture shield).
   useScreenProtection('login', true)
@@ -188,6 +193,7 @@ export default function ChatLogin() {
     toggleChatTheme,
     loginWithPassword,
     registerWithPassword,
+    changeChatPassword,
     checkUsernameAvailability,
     completeGoogleSignup,
     setChatAuth,
@@ -233,6 +239,14 @@ export default function ChatLogin() {
   // Tab mode: 'signin' | 'register' (default: 'signin')
   const [authMode, setAuthMode] = useState('signin')
   const [errorMsg, setErrorMsg] = useState('')
+
+  // Open the change-password tab when the signed-in user arrives from the
+  // profile drawer. Without a session there is nothing to change, so fall back
+  // to the normal sign-in form.
+  useEffect(() => {
+    if (!wantsPasswordChange) return
+    setAuthMode(chatToken ? 'changepassword' : 'signin')
+  }, [wantsPasswordChange, chatToken])
   const cardRef = useRef(null)
   const errorRef = useRef(null)
   const authModeMountedRef = useRef(false)
@@ -271,6 +285,13 @@ export default function ChatLogin() {
   // completed chat profile yet. No account exists until this form is sent.
   const [googleSignupTicket, setGoogleSignupTicket] = useState('')
   const [termsAgreed, setTermsAgreed] = useState(false)
+  // Change Password form states (only shown when already authenticated)
+  const [cpCurrentPassword, setCpCurrentPassword] = useState('')
+  const [cpNewPassword, setCpNewPassword] = useState('')
+  const [cpConfirmPassword, setCpConfirmPassword] = useState('')
+  const [cpShowCurrent, setCpShowCurrent] = useState(false)
+  const [cpShowNew, setCpShowNew] = useState(false)
+  const [cpShowConfirm, setCpShowConfirm] = useState(false)
   // React StrictMode replays mount effects; a handoff code is single-use, so
   // make sure only the first invocation attempts the exchange.
   const oauthHandoffHandledRef = useRef(false)
@@ -459,11 +480,12 @@ export default function ChatLogin() {
   }, [navigate, setChatAuth, chatBrandName])
 
   // 2. If already authenticated in Chat, auto-redirect to active conversation
+  //    (unless the user explicitly opened the change-password screen).
   useEffect(() => {
-    if (chatToken && chatUser) {
+    if (chatToken && chatUser && !wantsPasswordChange) {
       navigate('/chat', { replace: true })
     }
-  }, [chatToken, chatUser, navigate])
+  }, [chatToken, chatUser, navigate, wantsPasswordChange])
 
   // Username live sanitizer: strips email domains safely when `@` or `.tld` is pasted
   const handleUsernameChange = (inputVal) => {
@@ -624,6 +646,57 @@ export default function ChatLogin() {
     }
   }
 
+  // Handle Change Password submission (authenticated user changes own password)
+  const handleChangePasswordSubmit = async (e) => {
+    e.preventDefault()
+    setErrorMsg('')
+
+    if (!cpCurrentPassword) {
+      setErrorMsg('Please enter your current password.')
+      return
+    }
+    if (!cpNewPassword) {
+      setErrorMsg('Please enter a new password.')
+      return
+    }
+    if (!cpConfirmPassword) {
+      setErrorMsg('Please confirm your new password.')
+      return
+    }
+    if (cpNewPassword !== cpConfirmPassword) {
+      setErrorMsg('New password and confirm password do not match.')
+      return
+    }
+    if (cpNewPassword === cpCurrentPassword) {
+      setErrorMsg('New password must be different from your current password.')
+      return
+    }
+
+    const pwPolicyErr = getPasswordPolicyError(cpNewPassword)
+    if (pwPolicyErr) {
+      setErrorMsg(`${pwPolicyErr} Use 8+ characters with an uppercase letter, a lowercase letter and a number.`)
+      return
+    }
+
+    const result = await changeChatPassword({
+      currentPassword: cpCurrentPassword,
+      newPassword: cpNewPassword,
+    })
+
+    if (result.success) {
+      toast.success(result.message || 'Password changed successfully. Please sign in again.')
+      setCpCurrentPassword('')
+      setCpNewPassword('')
+      setCpConfirmPassword('')
+      setAuthMode('signin')
+      setErrorMsg('')
+      // Drop ?change-password=1 so the page behaves like a normal sign-in screen.
+      if (wantsPasswordChange) navigate('/login', { replace: true })
+    } else {
+      setErrorMsg(result.error || 'Password change failed. Please try again.')
+    }
+  }
+
   // Login with Google — flows through backend Google OAuth for chat_users identity.
   // Inside the APK this MUST run in a Chrome Custom Tab: Google blocks embedded
   // WebViews, so the app sends a PKCE challenge and receives a one-time code.
@@ -773,7 +846,9 @@ export default function ChatLogin() {
               }`}>
                 {authMode === 'signin'
                   ? 'Welcome back'
-                  : googleSignupTicket ? 'Finish Google sign-up' : 'Create your account'}
+                  : authMode === 'changepassword'
+                    ? 'Change Password'
+                    : googleSignupTicket ? 'Finish Google sign-up' : 'Create your account'}
               </h1>
             </div>
           </div>
@@ -782,9 +857,11 @@ export default function ChatLogin() {
           }`}>
             {authMode === 'signin'
               ? 'Sign in with your username, email or mobile number to continue to your private chats.'
-              : googleSignupTicket
-                ? 'Google verified your email. Add the details your friends will see.'
-                : 'Create your handle with your email and mobile number so friends can find you.'}
+              : authMode === 'changepassword'
+                ? 'Enter your current password and set a new one. Your new password must be at least 8 characters with an uppercase letter, a lowercase letter and a number.'
+                : googleSignupTicket
+                  ? 'Google verified your email. Add the details your friends will see.'
+                  : 'Create your handle with your email and mobile number so friends can find you.'}
           </p>
 
           {inviteRef && (
@@ -801,7 +878,7 @@ export default function ChatLogin() {
           )}
 
           {/* Mode Switcher */}
-          <div className={`mb-4 grid grid-cols-2 gap-1 rounded-xl p-1 ${
+          <div className={`mb-4 grid ${chatToken ? 'grid-cols-3' : 'grid-cols-2'} gap-1 rounded-xl p-1 ${
             isLight ? 'bg-slate-100' : 'bg-white/[0.05]'
           }`}>
             <button
@@ -834,6 +911,23 @@ export default function ChatLogin() {
               <UserPlus className="h-3.5 w-3.5" />
               <span>Create account</span>
             </button>
+            {chatToken && (
+              <button
+                type="button"
+                onClick={() => { setAuthMode('changepassword'); setErrorMsg('') }}
+                aria-pressed={authMode === 'changepassword'}
+                className={`flex flex-1 cursor-pointer touch-manipulation items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition-all ${
+                  authMode === 'changepassword'
+                    ? isLight
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'bg-[#23262c] text-white shadow-sm'
+                    : isLight ? 'text-slate-600 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
+                }`}
+              >
+                <Lock className="h-3.5 w-3.5" />
+                <span>Change Password</span>
+              </button>
+            )}
           </div>
 
           {/* Error Message Box */}
@@ -942,6 +1036,146 @@ export default function ChatLogin() {
                   }`}
                 >
                   New to {chatBrandName}? Create an account →
+                </button>
+              </div>
+            </form>
+          )}
+
+          {/* TAB 3: CHANGE PASSWORD FORM */}
+          {authMode === 'changepassword' && (
+            <form onSubmit={handleChangePasswordSubmit} className="space-y-3">
+              <p className={`text-[11px] leading-relaxed ${
+                isLight ? 'text-slate-600' : 'text-zinc-400'
+              }`}>
+                Changing password will sign you out of all devices. You will need to sign in again with your new password.
+              </p>
+
+              {/* Current Password */}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <label className="field-label flex items-center gap-1.5">
+                    <Lock className={`w-3.5 h-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
+                    <span>Current Password</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setCpShowCurrent(!cpShowCurrent)}
+                    className={`text-[10px] font-medium transition-colors hover:underline ${
+                      isLight ? 'text-slate-500 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    {cpShowCurrent ? 'Hide' : 'Show'}
+                  </button>
+                </div>
+                <input
+                  type={cpShowCurrent ? 'text' : 'password'}
+                  autoComplete="current-password"
+                  aria-label="Current password"
+                  placeholder="Enter your current password"
+                  value={cpCurrentPassword}
+                  onChange={(e) => setCpCurrentPassword(e.target.value)}
+                  className="ui-input text-base sm:text-sm"
+                  required
+                />
+              </div>
+
+              {/* New Password */}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <label className="field-label flex items-center gap-1.5">
+                    <Lock className={`w-3.5 h-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
+                    <span>New Password</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setCpShowNew(!cpShowNew)}
+                    className={`text-[10px] font-medium transition-colors hover:underline ${
+                      isLight ? 'text-slate-500 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    {cpShowNew ? 'Hide' : 'Show'}
+                  </button>
+                </div>
+                <input
+                  type={cpShowNew ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  aria-label="New password"
+                  placeholder="At least 8 chars (Aa1)"
+                  value={cpNewPassword}
+                  onChange={(e) => setCpNewPassword(e.target.value)}
+                  className="ui-input text-base sm:text-sm"
+                  required
+                />
+              </div>
+
+              {/* Confirm New Password */}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <label className="field-label flex items-center gap-1.5">
+                    <Lock className={`w-3.5 h-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
+                    <span>Confirm New Password</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setCpShowConfirm(!cpShowConfirm)}
+                    className={`text-[10px] font-medium transition-colors hover:underline ${
+                      isLight ? 'text-slate-500 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    {cpShowConfirm ? 'Hide' : 'Show'}
+                  </button>
+                </div>
+                <input
+                  type={cpShowConfirm ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  aria-label="Confirm new password"
+                  placeholder="Re-enter your new password"
+                  value={cpConfirmPassword}
+                  onChange={(e) => setCpConfirmPassword(e.target.value)}
+                  className="ui-input text-base sm:text-sm"
+                  required
+                />
+              </div>
+
+              {/* Change Password Submit Button */}
+              <button
+                type="submit"
+                disabled={loading}
+                className="ui-btn ui-btn-primary w-full touch-manipulation"
+              >
+                {loading ? (
+                  <div className="h-5 w-5 animate-spin rounded-full border-2 border-[#171204]/30 border-t-[#171204]"></div>
+                ) : (
+                  <>
+                    <span>Change Password &amp; Sign Out Everywhere</span>
+                    <Lock className="h-4 w-4" />
+                  </>
+                )}
+              </button>
+
+              {/* Cancel link */}
+              <div className="text-center pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setErrorMsg('')
+                    setCpCurrentPassword('')
+                    setCpNewPassword('')
+                    setCpConfirmPassword('')
+                    // Signed-in users go back to their chats; otherwise reveal
+                    // the normal sign-in form and drop the query flag.
+                    if (chatToken) {
+                      navigate('/chat', { replace: true })
+                    } else {
+                      setAuthMode('signin')
+                      if (wantsPasswordChange) navigate('/login', { replace: true })
+                    }
+                  }}
+                  className={`text-xs font-medium underline-offset-4 transition-colors hover:underline ${
+                    isLight ? 'text-slate-600 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  ← Back
                 </button>
               </div>
             </form>

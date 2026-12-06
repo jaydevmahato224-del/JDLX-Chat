@@ -1343,7 +1343,7 @@ def chat_schema_is_current():
             "answer_sdp", "ended_at", "last_seen", "answered_at",
             "ended_by", "end_reason",
         },
-        "official_chat_notifications": {"is_read"},
+        "official_chat_notifications": {"is_read", "sender_id", "broadcast_type"},
         "chat_users": {
             "password_hash", "public_key", "identity_backup", "min_token_iat",
             "gender", "bio", "profile_image", "last_seen_at",
@@ -2978,6 +2978,11 @@ def init_db():
         user_agent TEXT,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )''')
+    ensure_columns('official_chat_security_events', [
+        ('resolved', 'INTEGER DEFAULT 0'),
+        ('resolved_at', 'TIMESTAMP'),
+        ('resolved_by', 'INTEGER'),
+    ])
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_sec_user ON official_chat_security_events(user_id, created_at)')
 
     cursor.execute('''CREATE TABLE IF NOT EXISTS official_chat_sso_codes (

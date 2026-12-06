@@ -4,11 +4,38 @@
   "webDir": "dist",
   "server": {
     "androidScheme": "https",
-    "hostname": "localhost"
+    "hostname": "jdlx-chat-production.up.railway.app",
+    "cleartext": false
+  },
+  "plugins": {
+    "SplashScreen": {
+      "launchShowDuration": 2000,
+      "launchAutoHide": true,
+      "backgroundColor": "#09090b",
+      "androidSplashResourceName": "splash",
+      "androidScaleType": "CENTER_CROP",
+      "showSpinner": false
+    },
+    "StatusBar": {
+      "style": "DARK",
+      "backgroundColor": "#09090b"
+    },
+    "Keyboard": {
+      "resize": "body",
+      "style": "DARK",
+      "resizeOnFullScreen": true
+    }
   },
   "android": {
     "allowMixedContent": false,
     "webContentsDebuggingEnabled": false,
-    "backgroundColor": "#09090b"
-  }
+    "backgroundColor": "#09090b",
+    "buildOptions": {
+      "keystorePath": "jdlx-chat-release.keystore",
+      "keystorePassword": "",
+      "alias": "",
+      "keyPassword": ""
+    }
+  },
+  "cordova": {}
 }

@@ -82,7 +82,7 @@ export default function GhostModeModal({
   const activeCount = GHOST_TOGGLES.filter((t) => Boolean(ghostSettings?.[t.key])).length
 
   const handleToggle = async (key) => {
-    const nextVal = !Boolean(ghostSettings?.[key])
+    const nextVal = !ghostSettings?.[key]
     const res = await updateGhostSettings({ [key]: nextVal })
     if (!res?.success) {
       toast.error(res?.error || 'Could not update Ghost Mode setting')

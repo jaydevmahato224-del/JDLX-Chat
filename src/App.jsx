@@ -9,6 +9,10 @@ import { configureNativeCalls, clearNativeCalls, syncNativeFullScreenCallUi } fr
 import { isFullScreenCallUiEnabled } from './utils/callUiPreference'
 import { ensureStartupPermissions } from './utils/appPermissions'
 import { installGlobalMobileKeyboardViewportFix } from './utils/mobileKeyboardHelper'
+import { initNativePlugins } from './utils/nativePlugins'
+import { initDeepLinkHandler } from './utils/deepLink'
+import { initSentry } from './utils/sentry'
+import { initOfflineQueue } from './utils/offlineQueue'
 import { API_BASE_URL, isCapacitorNative } from './config'
 
 // Route-level code splitting: the login screen no longer downloads the ~10k-line
@@ -19,6 +23,7 @@ const RecoveryPinModal = lazy(() => import('./components/RecoveryPinModal'))
 const TermsAndConditions = lazy(() => import('./pages/TermsAndConditions'))
 const AboutApp = lazy(() => import('./pages/AboutApp'))
 const PrivacyPolicy = lazy(() => import('./pages/PrivacyPolicy'))
+const AdminPanel = lazy(() => import('./pages/AdminPanel'))
 
 // Standalone Official Chat — routes only exist for this app; the JDLX Store is
 // a separate frontend (external link back to the store opens a new tab).
@@ -88,6 +93,29 @@ function App() {
   useEffect(() => {
     if (!isCapacitorNative()) return
     ensureStartupPermissions().catch(() => {})
+  }, [])
+
+  // Initialize native Capacitor plugins (splash screen, status bar, keyboard).
+  // Runs once on app open; no-op on web.
+  useEffect(() => {
+    if (!isCapacitorNative()) return
+    initNativePlugins().catch(() => {})
+  }, [])
+
+  // Initialize deep link handler (jdlxchat:// URLs).
+  useEffect(() => {
+    if (!isCapacitorNative()) return
+    initDeepLinkHandler()
+  }, [])
+
+  // Initialize Sentry crash reporting (no-op if VITE_SENTRY_DSN not set).
+  useEffect(() => {
+    initSentry()
+  }, [])
+
+  // Initialize offline request queue — retries failed requests when back online.
+  useEffect(() => {
+    initOfflineQueue()
   }, [])
 
   // Private Realtime channels: fetch the short-lived Supabase JWT once per
@@ -247,6 +275,9 @@ function App() {
         {/* Invite entry (@username deep link lands here) — login page reads the
             ?ref= param itself */}
         <Route path="/chat/invite" element={<ChatLogin />} />
+
+        {/* Official Chat Admin Panel */}
+        <Route path="/admin" element={<AdminPanel />} />
 
         {/* Default → login */}
         <Route path="*" element={<Navigate to="/login" replace />} />

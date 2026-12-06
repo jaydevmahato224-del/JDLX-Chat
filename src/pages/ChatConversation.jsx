@@ -644,12 +644,14 @@ export default function ChatConversation() {
       const sanitizedUpdates = { ...updates }
       if (typeof sanitizedUpdates.nickname === 'string') {
         sanitizedUpdates.nickname = sanitizedUpdates.nickname
+          // eslint-disable-next-line no-control-regex -- stripping control chars is the point
           .replace(/[\u0000-\u001F\u007F-\u009F]/g, '')
           .trim()
           .slice(0, 32)
       }
       if (typeof sanitizedUpdates.note === 'string') {
         sanitizedUpdates.note = sanitizedUpdates.note
+          // eslint-disable-next-line no-control-regex -- stripping control chars is the point
           .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '')
           .trim()
           .slice(0, 500)
@@ -5438,7 +5440,7 @@ export default function ChatConversation() {
     }
 
     // 4. If notification mentions @username
-    const usernameMatch = n.message?.match(/@([a-zA-Z0-9_\.]+)/)
+    const usernameMatch = n.message?.match(/@([a-zA-Z0-9_.]+)/)
     if (usernameMatch) {
       const uname = usernameMatch[1]
       let targetConv = conversations.find(
@@ -12115,6 +12117,32 @@ export default function ChatConversation() {
                         Set PIN
                       </button>
                     </div>
+                  </div>
+
+                  {/* Change Password */}
+                  <div className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
+                    isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
+                  }`}>
+                    <div className="min-w-0">
+                      <div className={`text-xs font-black uppercase tracking-wider flex items-center gap-1.5 ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
+                        <Lock className="w-3.5 h-3.5 text-amber-500" />
+                        <span>Password</span>
+                      </div>
+                      <div className={`text-[10px] font-medium mt-0.5 leading-relaxed ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                        Change your chat password. You will be signed out of all devices.
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        triggerHaptic('light')
+                        setShowProfileDrawer(false)
+                        navigate('/login?change-password=1')
+                      }}
+                      className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-black text-xs font-black cursor-pointer active:scale-95 transition-all shadow-sm shrink-0"
+                    >
+                      Change
+                    </button>
                   </div>
 
                   {/* Connected Friends Overview */}

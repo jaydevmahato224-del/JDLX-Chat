@@ -1137,6 +1137,9 @@ async function ensureLocalIdentity(get, set) {
 export const useChatStore = create((set, get) => ({
   chatToken: null,
   chatUser: null,
+  appLockEnabled: false,
+  appLockPin: null,
+  appLockUnlocked: false,
   authHydrating: hasChatSessionHint(),
   chatTheme: INITIAL_CHAT_THEME,
   termsAccepted: INITIAL_TERMS.accepted,
@@ -1580,6 +1583,29 @@ export const useChatStore = create((set, get) => ({
     if (SUPABASE_PRIVATE_CHANNELS && user?.id && token) {
       get().initRealtimeAuth().catch(() => {})
     }
+  },
+
+  // App Lock (PIN / biometric) — persists to localStorage so the lock survives
+  // app restarts. Unlocked state is in-memory only and resets on reload.
+  setAppLockEnabled: (enabled) => {
+    set({ appLockEnabled: enabled })
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.setItem('jdlx_app_lock_enabled', String(enabled))
+      } catch {}
+    }
+  },
+  setAppLockPin: (pin) => {
+    set({ appLockPin: pin })
+    if (typeof window !== 'undefined') {
+      try {
+        if (pin) localStorage.setItem('jdlx_app_lock_pin', pin)
+        else localStorage.removeItem('jdlx_app_lock_pin')
+      } catch {}
+    }
+  },
+  setAppLockUnlocked: (unlocked) => {
+    set({ appLockUnlocked: unlocked })
   },
 
   chatLogout: (isManual = false) => {
@@ -2240,6 +2266,45 @@ export const useChatStore = create((set, get) => ({
       return { success: false, error: err.message }
     } finally {
       if (sameId(get().chatUser?.id, userId)) set({ loading: false })
+    }
+  },
+
+  // Change the authenticated user's own password. Requires current password.
+  // On success min_token_iat is bumped server-side so all other sessions die.
+  changeChatPassword: async ({ currentPassword, newPassword }) => {
+    const token = get().chatToken
+    const userId = get().chatUser?.id
+    if (!token) return { success: false, error: 'Not authenticated' }
+    if (!currentPassword) return { success: false, error: 'Current password is required' }
+    if (!newPassword) return { success: false, error: 'New password is required' }
+
+    set({ loading: true })
+    try {
+      const res = await apiFetch('/chat/auth/change-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+        timeoutMs: AUTH_REQUEST_TIMEOUT_MS,
+      })
+      const json = await res.json().catch(() => null)
+      if (!res.ok || !json?.success) {
+        throw new Error(extractAuthErrorMessage(res, json, 'Password change failed'))
+      }
+      // min_token_iat bumped on server: every access and refresh token issued
+      // before this moment is dead. Run the same local teardown an expired
+      // session gets — realtime channels, call watcher/peer connection, the
+      // warm mic track and this device's FCM token — instead of only nulling
+      // the token, which left the old session live in memory. The E2EE
+      // identity key and offline caches are deliberately kept (as with
+      // automatic expiry) so the next sign-in can still decrypt history.
+      get().chatLogout(false)
+      // Sign out everywhere includes other open tabs on this browser.
+      notifyCrossTabLogout()
+      set({ loading: false })
+      return { success: true, message: json.data?.message || 'Password changed successfully' }
+    } catch (err) {
+      set({ loading: false })
+      return { success: false, error: err.message }
     }
   },
 

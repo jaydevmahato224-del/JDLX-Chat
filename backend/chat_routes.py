@@ -1111,6 +1111,10 @@ def chat_token_required(f):
         if not row or not row['is_active']:
             return error_response("Chat account not found. Please sign in again.", 401)
         issued_at = payload.get('iat')
+        # iat has one-second granularity, so `<` keeps a sign-in that happens in
+        # the same second as a logout usable. Tokens older than the revocation
+        # second die immediately; password changes additionally revoke refresh
+        # rows explicitly (see chat_change_password).
         if row['min_token_iat'] and issued_at and issued_at < row['min_token_iat']:
             return error_response("Session signed out. Please log in again.", 401)
 
@@ -1440,6 +1444,7 @@ def chat_auth_refresh():
         if not user_row or not user_row['is_active']:
             return _cookie_aware_error("Chat account not found. Please sign in again.", 404)
         issued_at = payload.get('iat')
+        # See chat_token_required for why this stays a strict `<`.
         if user_row['min_token_iat'] and issued_at and issued_at < user_row['min_token_iat']:
             return _cookie_aware_error("Session signed out. Please log in again.", 401)
 
@@ -2583,6 +2588,91 @@ def chat_auth_login():
             user=user_data,
             room=room,
             message="Official Chat login successful",
+        )
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/auth/change-password', methods=['POST'])
+@chat_token_required
+@db_retry_on_transient
+def chat_change_password():
+    """Let an authenticated chat user change their own password.
+
+    Requires current password for verification. New password must satisfy the
+    strong-password policy. On success the password hash is updated and
+    min_token_iat is bumped to revoke all other active sessions (force
+    re-login on every device). The caller's current token remains valid until
+    they next use it — after that they must sign in with the new password.
+    """
+    user_id = request.chat_user['user_id']
+    data = request.get_json(silent=True) or {}
+    current_password = data.get('current_password') or data.get('currentPassword') or ''
+    new_password = data.get('new_password') or data.get('newPassword') or ''
+
+    if not current_password:
+        return error_response("Current password is required.", 400)
+    if not new_password:
+        return error_response("New password is required.", 400)
+
+    pw_policy_err = chat_password_policy_error(new_password)
+    if pw_policy_err:
+        return error_response(pw_policy_err, 400)
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT id, password_hash, is_active, min_token_iat FROM chat_users WHERE id = ?",
+            (user_id,),
+        )
+        user_row = cursor.fetchone()
+        if not user_row:
+            return error_response("User not found", 404)
+        user_data = dict(user_row)
+
+        if not user_data.get('is_active', 1):
+            return error_response("This chat account is inactive.", 403)
+
+        stored_hash = user_data.get('password_hash')
+        if not stored_hash:
+            return error_response("No password set on this account. Use Google login instead.", 400)
+        try:
+            pw_matches = check_password_hash(stored_hash, current_password)
+        except ValueError:
+            pw_matches = False
+        if not pw_matches:
+            return error_response("Current password is incorrect.", 401)
+
+        if check_password_hash(stored_hash, new_password):
+            return error_response("New password must be different from your current password.", 400)
+
+        new_hash = generate_password_hash(new_password)
+        now_ts = int(time.time())
+        cursor.execute(
+            "UPDATE chat_users SET password_hash = ?, min_token_iat = ? WHERE id = ?",
+            (new_hash, now_ts, user_id),
+        )
+        # min_token_iat is second-granular, so a refresh token minted in the
+        # same second as this change would otherwise survive the comparison.
+        # Revoke the rows explicitly so "sign out everywhere" is exact.
+        cursor.execute(
+            "UPDATE chat_refresh_tokens SET revoked = 1 WHERE user_id = ?",
+            (user_id,),
+        )
+        invalidate_chat_auth_cache(user_id)
+        log_chat_security_event(
+            conn,
+            user_id,
+            'CHAT_PASSWORD_CHANGE',
+            "User changed their own password; all sessions revoked",
+            commit=False,
+        )
+        conn.commit()
+
+        return success_response(
+            {"password_changed": True, "min_token_iat": now_ts},
+            "Password changed successfully. Please sign in again on all devices.",
         )
     finally:
         conn.close()
@@ -6236,15 +6326,66 @@ def mark_all_chat_notifications_read():
 # notification drawer (official_chat_notifications) and are pushed via FCM /
 # web push where available.
 
+def admin_or_chat_token_required(f):
+    """Authenticate a shared admin route from either identity realm.
+
+    Broadcast notices are sent from two surfaces: the in-app Team Admin screen
+    (an Official Chat access token, ``type == 'official_chat'``) and the
+    standalone admin panel, which signs in against the storefront ``users``
+    table and receives a ``type == 'admin'`` JWT. Storefront session tokens
+    (no ``type`` claim) and chat refresh tokens stay rejected, exactly as the
+    chat realm guard always did.
+    """
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        token = ''
+        auth_header = request.headers.get("Authorization", "")
+        if auth_header.startswith("Bearer "):
+            token = auth_header.split(" ", 1)[1].strip()
+        if not token:
+            token = request.cookies.get("chat_token") or request.cookies.get("token") or ""
+        token_type = ''
+        if token:
+            try:
+                payload = jwt.decode(
+                    token, get_secret_key(), algorithms=["HS256"],
+                    options={"verify_exp": False},
+                )
+                token_type = str(payload.get("type") or "").strip().lower()
+            except Exception:
+                token_type = ''
+        # admin_token_required is defined below this point in the module; the
+        # name resolves at call time, once the module is fully loaded.
+        if token_type in ('admin', 'access'):
+            return admin_token_required(f)(*args, **kwargs)
+        return chat_token_required(f)(*args, **kwargs)
+    return decorated
+
+
 def _require_chat_admin():
-    role = request.chat_user.get('role', 'customer')
+    admin_user = getattr(request, 'admin_user', None)
+    if admin_user:
+        role = str(admin_user.get('role') or '').strip().lower()
+    else:
+        role = request.chat_user.get('role', 'customer')
     if role not in ('admin', 'team_admin', 'super_admin'):
         return error_response("Admin access required", 403)
     return None
 
 
+def _broadcast_actor_chat_user_id():
+    """Chat-user id of the sender, or None when an admin-panel token is used.
+
+    The two realms have independent id sequences, so a panel admin's
+    ``users.id`` must never be subtracted from the ``chat_users`` target list.
+    """
+    if getattr(request, 'admin_user', None):
+        return None
+    return request.chat_user.get('user_id')
+
+
 @chat_bp.route('/admin/broadcast', methods=['POST'])
-@chat_token_required
+@admin_or_chat_token_required
 @db_retry_on_transient
 def admin_send_broadcast():
     """JDLX Team Admin: send a broadcast notice to all users or selected users."""
@@ -6264,7 +6405,7 @@ def admin_send_broadcast():
     if mode not in ('all', 'selected'):
         return error_response("mode must be 'all' or 'selected'", 400)
 
-    admin_id = request.chat_user['user_id']
+    admin_id = _broadcast_actor_chat_user_id()
     conn = get_db()
     try:
         c = conn.cursor()
@@ -6278,9 +6419,11 @@ def admin_send_broadcast():
             return error_response("Could not resolve the JDLX Chat Team sender account.", 500)
 
         if mode == 'all':
+            exclude_ids = (team_id,) if admin_id is None else (admin_id, team_id)
+            placeholders = ', '.join('?' for _ in exclude_ids)
             rows = c.execute(
-                "SELECT id FROM chat_users WHERE COALESCE(is_active, 1) = 1 AND id NOT IN (?, ?)",
-                (admin_id, team_id),
+                f"SELECT id FROM chat_users WHERE COALESCE(is_active, 1) = 1 AND id NOT IN ({placeholders})",
+                exclude_ids,
             ).fetchall()
             target_ids = [r['id'] for r in rows]
         else:
@@ -6295,7 +6438,7 @@ def admin_send_broadcast():
                     uid = int(uid)
                 except (ValueError, TypeError):
                     continue
-                if uid == admin_id or uid == team_id or uid in seen:
+                if (admin_id is not None and uid == admin_id) or uid == team_id or uid in seen:
                     continue
                 seen.add(uid)
                 if c.execute("SELECT id FROM chat_users WHERE id = ? AND COALESCE(is_active, 1) = 1", (uid,)).fetchone():
@@ -6349,7 +6492,7 @@ def admin_send_broadcast():
 
 
 @chat_bp.route('/admin/broadcast-history', methods=['GET'])
-@chat_token_required
+@admin_or_chat_token_required
 @db_retry_on_transient
 def admin_broadcast_history():
     """JDLX Team Admin: list broadcasts sent by the JDLX Chat Team system user."""
@@ -6358,7 +6501,7 @@ def admin_broadcast_history():
         return admin_err
 
     team_id = get_chat_team_user_id()
-    limit = max(1, min(int(request.args.get('limit') or 50), 200))
+    limit, _offset = _admin_pagination()
 
     conn = get_db()
     try:
@@ -6900,6 +7043,7 @@ def _load_live_admin(payload):
         if min_iat:
             tok_iat = payload.get('iat')
             try:
+                # Matches chat_token_required's strictly-less comparison.
                 if not tok_iat or int(tok_iat) < int(min_iat):
                     return None
             except (TypeError, ValueError):
@@ -7493,6 +7637,317 @@ def upload_chat_logo():
         'url': media_url,
         'filename': unique_filename
     }, "Official Chat logo uploaded and updated successfully")
+
+
+# -----------------------------------------------------------------------------
+# CHAT ADMIN LOGIN ENDPOINT
+# -----------------------------------------------------------------------------
+
+@chat_bp.route('/admin/auth/login', methods=['POST'])
+def chat_admin_login():
+    """Admin login: username/email + password -> JWT Bearer token."""
+    client_ip = get_client_ip_address()
+    if not check_chat_rate_limit("admin_login", client_ip, max_requests=10, window_seconds=300):
+        return error_response("Too many login attempts. Please wait 5 minutes before trying again.", 429)
+
+    data = request.get_json(silent=True) or {}
+    identifier = (data.get('username') or data.get('email') or '').strip()
+    password = data.get('password') or ''
+
+    if not identifier or not password:
+        return error_response("Username/email and password are required.", 400)
+
+    is_email = '@' in identifier
+    acct_key = f"admin:{identifier.lower()}"
+
+    if _is_login_account_locked(acct_key):
+        return error_response(
+            "Too many failed login attempts for this admin account. Please wait 15 minutes before trying again.",
+            429,
+        )
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        if is_email:
+            cursor.execute(
+                "SELECT id, name, username, email, password_hash, role, account_status FROM users WHERE LOWER(email) = ? LIMIT 1",
+                (identifier.lower(),)
+            )
+        else:
+            cursor.execute(
+                "SELECT id, name, username, email, password_hash, role, account_status FROM users WHERE LOWER(username) = ? LIMIT 1",
+                (identifier.lower(),)
+            )
+        user_row = cursor.fetchone()
+        if not user_row or not dict(user_row).get('password_hash'):
+            _record_failed_login_attempt(acct_key)
+            return error_response("Invalid admin credentials.", 401)
+
+        user = dict(user_row)
+        if not check_password_hash(user['password_hash'], password):
+            _record_failed_login_attempt(acct_key)
+            return error_response("Invalid admin credentials.", 401)
+
+        # Verify admin role and active status
+        if str(user.get('account_status') or 'active').strip().lower() != 'active':
+            return error_response("Admin account is not active.", 403)
+
+        # The live admin guard (_load_live_admin) re-reads users.role on every
+        # request and compares it to the token claim. Minting the claim from
+        # admins.role instead let the login succeed for a role the guard then
+        # rejected, so the panel opened and every API answered 403.
+        panel_role = str(user.get('role') or '').strip().lower()
+        if panel_role not in CHAT_ADMIN_PANEL_ROLES:
+            return error_response("Admin privileges required.", 403)
+        if panel_role not in CHAT_SUPPORT_ADMIN_ROLES:
+            placeholders = ','.join('?' for _ in _CHAT_ADMIN_PERMISSIONS)
+            perm_row = cursor.execute(
+                f"""SELECT 1 FROM admin_permissions
+                    WHERE admin_id = ? AND permission IN ({placeholders})
+                    LIMIT 1""",
+                (user['id'], *_CHAT_ADMIN_PERMISSIONS),
+            ).fetchone()
+            if not perm_row:
+                return error_response("Admin privileges required.", 403)
+
+        cursor.execute("SELECT role, status FROM admins WHERE user_id = ? LIMIT 1", (user['id'],))
+        admin_row = cursor.fetchone()
+        if not admin_row:
+            return error_response("Admin privileges required.", 403)
+        admin = dict(admin_row)
+        if str(admin.get('status') or 'active').strip().lower() != 'active':
+            return error_response("Admin account is disabled.", 403)
+
+        admin_role = panel_role
+
+        # Clear any prior failed attempts on successful login
+        _clear_failed_login_attempts(acct_key, conn)
+
+        # Mint admin JWT
+        import jwt
+        now = int(time.time())
+        payload = {
+            "user_id": user['id'],
+            "role": admin_role,
+            "type": "admin",
+            "iat": now,
+            "exp": now + 86400,
+        }
+        token = jwt.encode(payload, get_jwt_secret(), algorithm="HS256")
+
+        _log_chat_admin_audit(
+            conn,
+            'ADMIN_LOGIN',
+            'admin',
+            user['id'],
+            f"Admin login: {identifier}",
+        )
+        conn.commit()
+
+        return success_response({
+            'token': token,
+            'user': {
+                'id': user['id'],
+                'name': user.get('name'),
+                'username': user.get('username'),
+                'email': user.get('email'),
+                'role': admin_role,
+            },
+        }, "Admin login successful")
+    finally:
+        conn.close()
+
+
+# -----------------------------------------------------------------------------
+# CHAT ADMIN SECURITY PANEL ENDPOINTS
+# -----------------------------------------------------------------------------
+
+@chat_bp.route('/admin/security/stats', methods=['GET'])
+@admin_token_required
+def get_chat_admin_security_stats():
+    """Aggregate security stats for the admin panel."""
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+
+        cursor.execute("SELECT COUNT(*) AS total_events FROM official_chat_security_events")
+        total_events = cursor.fetchone()['total_events'] or 0
+
+        cursor.execute("SELECT COUNT(*) AS unresolved_alerts FROM security_alerts WHERE resolved = 0")
+        unresolved_alerts = cursor.fetchone()['unresolved_alerts'] or 0
+
+        cursor.execute("SELECT COUNT(*) AS blocked_users FROM chat_blocks")
+        blocked_users = cursor.fetchone()['blocked_users'] or 0
+
+        cursor.execute("SELECT COUNT(*) AS failed_logins_today FROM login_attempts WHERE status = 'failed' AND datetime(timestamp) >= datetime('now', '-1 day')")
+        failed_logins_today = cursor.fetchone()['failed_logins_today'] or 0
+
+        cursor.execute("SELECT COUNT(*) AS rate_limit_hits FROM chat_rate_limits")
+        rate_limit_hits = cursor.fetchone()['rate_limit_hits'] or 0
+
+        return success_response({
+            'total_events': total_events,
+            'unresolved_alerts': unresolved_alerts,
+            'blocked_users': blocked_users,
+            'failed_logins_today': failed_logins_today,
+            'rate_limit_hits': rate_limit_hits,
+        }, "Security stats retrieved")
+    finally:
+        conn.close()
+
+
+def _admin_pagination(default_limit=50, max_limit=200):
+    """Parse limit/offset defensively: malformed values fall back instead of
+    raising ValueError (which used to surface as a 500 on the admin panel)."""
+    def _as_int(name, default):
+        raw = request.args.get(name)
+        if raw is None or str(raw).strip() == '':
+            return default
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return default
+
+    limit = max(1, min(_as_int('limit', default_limit), max_limit))
+    offset = max(0, _as_int('offset', 0))
+    return limit, offset
+
+
+@chat_bp.route('/admin/security/events', methods=['GET'])
+@admin_token_required
+def get_chat_admin_security_events():
+    """List chat security events for admin review."""
+    limit, offset = _admin_pagination()
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            """SELECT id, user_id, event_type, details, ip_address, user_agent,
+                      resolved, resolved_at, resolved_by, created_at
+               FROM official_chat_security_events
+               ORDER BY COALESCE(resolved, 0) ASC, created_at DESC
+               LIMIT ? OFFSET ?""",
+            (limit, offset),
+        )
+        events = [dict(r) for r in cursor.fetchall()]
+        for e in events:
+            if e.get('created_at'):
+                e['created_at'] = format_utc_iso(e['created_at'])
+        return success_response(events, "Security events retrieved")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/admin/security/events/<int:event_id>/resolve', methods=['POST'])
+@admin_token_required
+def resolve_chat_admin_security_event(event_id):
+    """Mark a security event as resolved and record who did it."""
+    admin_user = getattr(request, 'admin_user', None) or {}
+    admin_id = admin_user.get('user_id') or admin_user.get('sub')
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT id, COALESCE(resolved, 0) AS resolved FROM official_chat_security_events WHERE id = ?",
+            (event_id,),
+        )
+        event_row = cursor.fetchone()
+        if not event_row:
+            return error_response("Security event not found", 404)
+        if not event_row['resolved']:
+            cursor.execute(
+                """UPDATE official_chat_security_events
+                      SET resolved = 1, resolved_at = CURRENT_TIMESTAMP, resolved_by = ?
+                    WHERE id = ?""",
+                (admin_id, event_id),
+            )
+        _log_chat_admin_audit(
+            conn,
+            'SECURITY_EVENT_RESOLVED',
+            'security_event',
+            event_id,
+            f"Resolved security event {event_id}",
+        )
+        conn.commit()
+        return success_response(
+            {'event_id': event_id, 'resolved': True, 'resolved_by': admin_id},
+            "Security event resolved",
+        )
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/admin/security/blocked', methods=['GET'])
+@admin_token_required
+def get_chat_admin_blocked_users():
+    """List all blocked users across the chat system (admin-wide view)."""
+    limit, offset = _admin_pagination()
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            # chat_blocks has a composite primary key (blocker_id, blocked_id)
+            # and no `id` column; selecting b.id raised "no such column" and
+            # made this admin list always answer 500.
+            """SELECT b.blocker_id, b.blocked_id AS user_id, b.created_at,
+                      u.name, u.username, u.profile_image, u.phone, u.email
+               FROM chat_blocks b
+               JOIN chat_users u ON u.id = b.blocked_id
+               ORDER BY b.created_at DESC
+               LIMIT ? OFFSET ?""",
+            (limit, offset),
+        )
+        blocked = [dict(r) for r in cursor.fetchall()]
+        return success_response(blocked, "Blocked users retrieved")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/admin/security/blocked/<int:user_id>', methods=['DELETE'])
+@admin_token_required
+def admin_unblock_user(user_id):
+    """Admin-wide unblock: remove all block rows involving this user as blocked."""
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM chat_blocks WHERE blocked_id = ?", (user_id,))
+        _log_chat_admin_audit(
+            conn,
+            'ADMIN_UNBLOCK_USER',
+            'user',
+            user_id,
+            f"Admin unblocked user {user_id}",
+        )
+        # One commit for both the delete and its audit row.
+        conn.commit()
+        return success_response({'user_id': user_id, 'unblocked': True}, "User unblocked")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/admin/security/rate-limits', methods=['GET'])
+@admin_token_required
+def get_chat_admin_rate_limits():
+    """List current rate-limit entries for admin monitoring."""
+    limit, offset = _admin_pagination()
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            """SELECT key, window_start, count
+               FROM chat_rate_limits
+               ORDER BY window_start DESC
+               LIMIT ? OFFSET ?""",
+            (limit, offset),
+        )
+        limits = [dict(r) for r in cursor.fetchall()]
+        return success_response(limits, "Rate limits retrieved")
+    finally:
+        conn.close()
 
 
 # The chat APK is served from this backend only. It must never fall back to a

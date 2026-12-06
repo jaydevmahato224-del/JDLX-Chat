@@ -1,0 +1,1255 @@
+import { useState, useEffect, useCallback } from 'react'
+import {
+  Shield,
+  Users,
+  MessageCircle,
+  BarChart3,
+  Lock,
+  AlertTriangle,
+  Activity,
+  Settings,
+  LogOut,
+  Send,
+  Trash2,
+  Edit,
+  Pin,
+  Clock,
+  Plus,
+  Search,
+  ChevronRight,
+  X,
+  CheckCircle2,
+  Ban,
+  Unlock,
+  RefreshCw,
+} from 'lucide-react'
+import {
+  setMemoryAdminToken,
+  clearMemoryAdminToken,
+  getAdminRole,
+  adminLogin,
+  adminLogout,
+  getAdminStats,
+  getAdminRooms,
+  getAdminRoomMessages,
+  postAdminReply,
+  updateAdminRoomStatus,
+  getAdminBroadcastHistory,
+  postAdminBroadcast,
+  getAdminSettings,
+  updateAdminSettings,
+  getSecurityStats,
+  getSecurityEvents,
+  getBlockedUsers,
+  getRateLimits,
+  unblockUser,
+  resolveSecurityEvent,
+  isAdminAuthenticated,
+} from '../utils/adminApi'
+
+const SECTIONS = [
+  { id: 'dashboard', label: 'Dashboard', icon: BarChart3 },
+  { id: 'rooms', label: 'Chats', icon: MessageCircle },
+  { id: 'security', label: 'Security', icon: Shield },
+  { id: 'broadcast', label: 'Broadcast', icon: Activity },
+  { id: 'settings', label: 'Settings', icon: Settings },
+]
+
+// Mirrors the backend guards: POST /admin/settings needs a config admin
+// (CHAT_CONFIG_ADMIN_ROLES) and broadcast notices need a team admin role.
+// Showing those sections to other roles only produced 403s after they typed.
+const SETTINGS_ROLES = new Set(['super_admin', 'admin', 'manager'])
+const BROADCAST_ROLES = new Set(['super_admin', 'admin', 'team_admin'])
+
+const canUseSection = (sectionId, role) => {
+  if (sectionId === 'settings') return SETTINGS_ROLES.has(role)
+  if (sectionId === 'broadcast') return BROADCAST_ROLES.has(role)
+  return true
+}
+
+export default function AdminPanel() {
+  const [isAuthenticated, setIsAuthenticated] = useState(false)
+  const [isLoading, setIsLoading] = useState(false)
+  const [error, setError] = useState('')
+  const [success, setSuccess] = useState('')
+
+  // Login form state
+  const [loginUsername, setLoginUsername] = useState('')
+  const [loginPassword, setLoginPassword] = useState('')
+  const [loginLoading, setLoginLoading] = useState(false)
+
+  // Dashboard state
+  const [stats, setStats] = useState(null)
+  const [statsLoading, setStatsLoading] = useState(false)
+
+  // Rooms state
+  const [rooms, setRooms] = useState([])
+  const [roomsLoading, setRoomsLoading] = useState(false)
+  const [roomFilter, setRoomFilter] = useState('all')
+  const [roomSearch, setRoomSearch] = useState('')
+  const [selectedRoom, setSelectedRoom] = useState(null)
+  const [roomMessages, setRoomMessages] = useState([])
+  const [roomMessagesLoading, setRoomMessagesLoading] = useState(false)
+  const [replyMessage, setReplyMessage] = useState('')
+  const [replyLoading, setReplyLoading] = useState(false)
+  const [specialistName, setSpecialistName] = useState('JDLX Senior Specialist (Verified)')
+
+  // Security state
+  const [securityStats, setSecurityStats] = useState(null)
+  const [securityEvents, setSecurityEvents] = useState([])
+  const [blockedUsers, setBlockedUsers] = useState([])
+  const [rateLimits, setRateLimits] = useState([])
+  const [securityLoading, setSecurityLoading] = useState(false)
+  const [securityTab, setSecurityTab] = useState('events')
+
+  // Broadcast state
+  const [broadcastTitle, setBroadcastTitle] = useState('')
+  const [broadcastMessage, setBroadcastMessage] = useState('')
+  const [broadcastLoading, setBroadcastLoading] = useState(false)
+  const [broadcastHistory, setBroadcastHistory] = useState([])
+  const [broadcastHistoryLoading, setBroadcastHistoryLoading] = useState(false)
+
+  // Settings state
+  const [settings, setSettings] = useState({ official_chat_logo: '', official_chat_name: 'JDLX Chat' })
+  const [settingsLoading, setSettingsLoading] = useState(false)
+  const [settingsLogo, setSettingsLogo] = useState('')
+  const [settingsName, setSettingsName] = useState('JDLX Chat')
+
+  const [activeSection, setActiveSection] = useState('dashboard')
+  const [adminRole, setAdminRole] = useState(() => getAdminRole())
+
+  useEffect(() => {
+    setIsAuthenticated(isAdminAuthenticated())
+    setAdminRole(getAdminRole())
+    if (isAdminAuthenticated()) {
+      loadStats()
+      loadSecurityStats()
+    }
+  }, [])
+
+  const visibleSections = SECTIONS.filter((section) => canUseSection(section.id, adminRole))
+
+  const clearMessages = useCallback(() => {
+    setError('')
+    setSuccess('')
+  }, [])
+
+  // ── Auth ──
+
+  const handleLogin = async (e) => {
+    e.preventDefault()
+    clearMessages()
+    setLoginLoading(true)
+    try {
+      const result = await adminLogin({ username: loginUsername, password: loginPassword })
+      if (result.success) {
+        setIsAuthenticated(true)
+        setAdminRole(String(result.data?.user?.role || getAdminRole()).toLowerCase())
+        setActiveSection('dashboard')
+        loadStats()
+        loadSecurityStats()
+        setSuccess('Admin login successful')
+      } else {
+        setError(result.error || 'Login failed')
+      }
+    } catch (err) {
+      setError(err.message || 'Login failed')
+    } finally {
+      setLoginLoading(false)
+    }
+  }
+
+  const handleLogout = () => {
+    adminLogout()
+    setIsAuthenticated(false)
+    setAdminRole('')
+    setActiveSection('dashboard')
+    setStats(null)
+    setRooms([])
+    setSecurityStats(null)
+    setSecurityEvents([])
+    setBlockedUsers([])
+    setRateLimits([])
+  }
+
+  // ── Dashboard ──
+
+  const loadStats = async () => {
+    setStatsLoading(true)
+    try {
+      const result = await getAdminStats()
+      if (result.success) setStats(result.data)
+      else setError(result.error || 'Failed to load stats')
+    } catch (err) {
+      setError(err.message || 'Failed to load stats')
+    } finally {
+      setStatsLoading(false)
+    }
+  }
+
+  // ── Rooms ──
+
+  const loadRooms = async () => {
+    setRoomsLoading(true)
+    try {
+      const result = await getAdminRooms({ status: roomFilter, q: roomSearch })
+      if (result.success) setRooms(result.data || [])
+      else setError(result.error || 'Failed to load rooms')
+    } catch (err) {
+      setError(err.message || 'Failed to load rooms')
+    } finally {
+      setRoomsLoading(false)
+    }
+  }
+
+  // Load the inbox as soon as the section opens. Previously rooms only loaded
+  // from Apply/Refresh, so the first visit always showed "No rooms found".
+  // Depending on loadRooms itself would re-fetch on every render (it is a new
+  // function each time), hence the section-only dependency.
+  useEffect(() => {
+    if (activeSection === 'rooms') loadRooms()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSection])
+
+  const openRoom = async (room) => {
+    setSelectedRoom(room)
+    setRoomMessages([])
+    setRoomMessagesLoading(true)
+    try {
+      const result = await getAdminRoomMessages(room.id)
+      if (result.success) {
+        setRoomMessages(result.data?.messages || [])
+        const roomData = result.data?.room || room
+        setSelectedRoom(roomData)
+      } else {
+        setError(result.error || 'Failed to load messages')
+      }
+    } catch (err) {
+      setError(err.message || 'Failed to load messages')
+    } finally {
+      setRoomMessagesLoading(false)
+    }
+  }
+
+  const closeRoom = () => {
+    setSelectedRoom(null)
+    setRoomMessages([])
+  }
+
+  const sendReply = async (e) => {
+    e.preventDefault()
+    if (!replyMessage.trim()) return
+    setReplyLoading(true)
+    clearMessages()
+    try {
+      const result = await postAdminReply(selectedRoom.id, {
+        message: replyMessage.trim(),
+        specialistName: specialistName.trim() || 'JDLX Senior Specialist (Verified)',
+      })
+      if (result.success) {
+        setSuccess('Reply sent')
+        setReplyMessage('')
+        const fresh = await getAdminRoomMessages(selectedRoom.id)
+        if (fresh.success) setRoomMessages(fresh.data?.messages || [])
+      } else {
+        setError(result.error || 'Failed to send reply')
+      }
+    } catch (err) {
+      setError(err.message || 'Failed to send reply')
+    } finally {
+      setReplyLoading(false)
+    }
+  }
+
+  const updateRoomStatus = async (roomId, newStatus, specialist = undefined) => {
+    setRoomsLoading(true)
+    try {
+      const result = await updateAdminRoomStatus(roomId, { status: newStatus, assignedSpecialist: specialist })
+      if (result.success) {
+        setSuccess('Room updated')
+        loadRooms()
+        if (selectedRoom && selectedRoom.id === roomId) {
+          setSelectedRoom(result.data || selectedRoom)
+        }
+      } else {
+        setError(result.error || 'Failed to update room')
+      }
+    } catch (err) {
+      setError(err.message || 'Failed to update room')
+    } finally {
+      setRoomsLoading(false)
+    }
+  }
+
+  // ── Security ──
+
+  const loadSecurityStats = async () => {
+    try {
+      const result = await getSecurityStats()
+      if (result.success) setSecurityStats(result.data)
+      else setError(result.error || 'Failed to load security stats')
+    } catch (err) {
+      setError(err.message || 'Failed to load security stats')
+    }
+  }
+
+  const loadSecurityEvents = async () => {
+    setSecurityLoading(true)
+    try {
+      const result = await getSecurityEvents({ limit: 100 })
+      if (result.success) setSecurityEvents(result.data || [])
+      else setError(result.error || 'Failed to load security events')
+    } catch (err) {
+      setError(err.message || 'Failed to load security events')
+    } finally {
+      setSecurityLoading(false)
+    }
+  }
+
+  const loadBlockedUsers = async () => {
+    setSecurityLoading(true)
+    try {
+      const result = await getBlockedUsers({ limit: 100 })
+      if (result.success) setBlockedUsers(result.data || [])
+      else setError(result.error || 'Failed to load blocked users')
+    } catch (err) {
+      setError(err.message || 'Failed to load blocked users')
+    } finally {
+      setSecurityLoading(false)
+    }
+  }
+
+  const loadRateLimits = async () => {
+    setSecurityLoading(true)
+    try {
+      const result = await getRateLimits({ limit: 100 })
+      if (result.success) setRateLimits(result.data || [])
+      else setError(result.error || 'Failed to load rate limits')
+    } catch (err) {
+      setError(err.message || 'Failed to load rate limits')
+    } finally {
+      setSecurityLoading(false)
+    }
+  }
+
+  const handleUnblock = async (userId) => {
+    clearMessages()
+    try {
+      const result = await unblockUser(userId)
+      if (result.success) {
+        setSuccess('User unblocked')
+        loadBlockedUsers()
+        loadSecurityStats()
+      } else {
+        setError(result.error || 'Failed to unblock user')
+      }
+    } catch (err) {
+      setError(err.message || 'Failed to unblock user')
+    }
+  }
+
+  const handleResolveEvent = async (eventId) => {
+    clearMessages()
+    try {
+      const result = await resolveSecurityEvent(eventId)
+      if (result.success) {
+        setSuccess('Event resolved')
+        loadSecurityEvents()
+      } else {
+        setError(result.error || 'Failed to resolve event')
+      }
+    } catch (err) {
+      setError(err.message || 'Failed to resolve event')
+    }
+  }
+
+  useEffect(() => {
+    if (activeSection === 'security') {
+      if (securityTab === 'events') loadSecurityEvents()
+      else if (securityTab === 'blocked') loadBlockedUsers()
+      else if (securityTab === 'rate-limits') loadRateLimits()
+    }
+  }, [activeSection, securityTab])
+
+  // ── Broadcast ──
+
+  const loadBroadcastHistory = async () => {
+    setBroadcastHistoryLoading(true)
+    try {
+      const result = await getAdminBroadcastHistory()
+      if (result.success) setBroadcastHistory(result.data || [])
+      else setError(result.error || 'Failed to load broadcast history')
+    } catch (err) {
+      setError(err.message || 'Failed to load broadcast history')
+    } finally {
+      setBroadcastHistoryLoading(false)
+    }
+  }
+
+  const sendBroadcast = async (e) => {
+    e.preventDefault()
+    if (!broadcastTitle.trim() || !broadcastMessage.trim()) return
+    setBroadcastLoading(true)
+    clearMessages()
+    try {
+      const result = await postAdminBroadcast({ title: broadcastTitle.trim(), message: broadcastMessage.trim() })
+      if (result.success) {
+        setSuccess('Broadcast sent')
+        setBroadcastTitle('')
+        setBroadcastMessage('')
+        loadBroadcastHistory()
+      } else {
+        setError(result.error || 'Failed to send broadcast')
+      }
+    } catch (err) {
+      setError(err.message || 'Failed to send broadcast')
+    } finally {
+      setBroadcastLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    if (activeSection === 'broadcast') loadBroadcastHistory()
+  }, [activeSection])
+
+  // ── Settings ──
+
+  const loadSettings = async () => {
+    setSettingsLoading(true)
+    try {
+      const result = await getAdminSettings()
+      if (result.success) {
+        const s = result.data || {}
+        setSettings(s)
+        setSettingsLogo(s.official_chat_logo || '')
+        setSettingsName(s.official_chat_name || 'JDLX Chat')
+      } else {
+        setError(result.error || 'Failed to load settings')
+      }
+    } catch (err) {
+      setError(err.message || 'Failed to load settings')
+    } finally {
+      setSettingsLoading(false)
+    }
+  }
+
+  const saveSettings = async (e) => {
+    e.preventDefault()
+    setSettingsLoading(true)
+    clearMessages()
+    try {
+      const result = await updateAdminSettings({ officialChatLogo: settingsLogo, officialChatName: settingsName })
+      if (result.success) {
+        setSuccess('Settings saved')
+        setSettings({ official_chat_logo: settingsLogo, official_chat_name: settingsName })
+      } else {
+        setError(result.error || 'Failed to save settings')
+      }
+    } catch (err) {
+      setError(err.message || 'Failed to save settings')
+    } finally {
+      setSettingsLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    if (activeSection === 'settings') loadSettings()
+  }, [activeSection])
+
+  // ── Helpers ──
+
+  const statusColor = (status) => {
+    switch (status) {
+      case 'active': return 'bg-emerald-100 text-emerald-800 border-emerald-200'
+      case 'closed': return 'bg-rose-100 text-rose-800 border-rose-200'
+      case 'flagged': return 'bg-amber-100 text-amber-800 border-amber-200'
+      default: return 'bg-slate-100 text-slate-800 border-slate-200'
+    }
+  }
+
+  const severityColor = (type) => {
+    const t = (type || '').toLowerCase()
+    if (t.includes('failed') || t.includes('brute') || t.includes('suspicious')) return 'text-rose-600'
+    if (t.includes('token') || t.includes('session')) return 'text-amber-600'
+    return 'text-emerald-600'
+  }
+
+  const formatDate = (iso) => {
+    if (!iso) return '-'
+    try {
+      return new Date(iso).toLocaleString('en-IN', { dateStyle: 'short', timeStyle: 'short' })
+    } catch {
+      return iso
+    }
+  }
+
+  const truncate = (str, len = 40) => {
+    if (!str) return ''
+    return str.length > len ? str.slice(0, len) + '…' : str
+  }
+
+  // ── Render: Login ──
+
+  if (!isAuthenticated) {
+    return (
+      <div className="min-h-screen bg-[#0f1114] flex items-center justify-center p-4">
+        <div className="w-full max-w-md bg-white/5 border border-white/10 rounded-3xl p-8 backdrop-blur-md shadow-2xl">
+          <div className="flex items-center gap-2 mb-6">
+            <Shield className="w-7 h-7 text-amber-500" />
+            <h1 className="text-2xl font-black text-white tracking-tight">JDLX Admin</h1>
+          </div>
+          <p className="text-slate-400 text-sm mb-8">Sign in to manage chats and security</p>
+
+          <form onSubmit={handleLogin} className="space-y-4">
+            <div>
+              <label className="block text-xs font-bold text-slate-300 mb-1 uppercase tracking-wider">Admin Username / Email</label>
+              <input
+                type="text"
+                autoComplete="username"
+                required
+                value={loginUsername}
+                onChange={(e) => setLoginUsername(e.target.value)}
+                className="w-full bg-[#0a0c0f] border border-slate-600 rounded-xl px-4 py-3 text-slate-100 focus:border-amber-500 focus:outline-none focus:ring-1 focus:ring-amber-500 transition-all"
+                placeholder="admin@jdlxchat.in"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-slate-300 mb-1 uppercase tracking-wider">Password</label>
+              <input
+                type="password"
+                autoComplete="current-password"
+                required
+                value={loginPassword}
+                onChange={(e) => setLoginPassword(e.target.value)}
+                className="w-full bg-[#0a0c0f] border border-slate-600 rounded-xl px-4 py-3 text-slate-100 focus:border-amber-500 focus:outline-none focus:ring-1 focus:ring-amber-500 transition-all"
+                placeholder="••••••••"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={loginLoading}
+              className="w-full bg-amber-500 hover:bg-amber-600 disabled:opacity-60 text-black font-black text-sm py-3 rounded-xl transition-all active:scale-[0.98]"
+            >
+              {loginLoading ? 'Signing in…' : 'Sign in'}
+            </button>
+          </form>
+
+          {error && (
+            <div className="mt-4 p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-400 text-xs">
+              {error}
+            </div>
+          )}
+          {success && (
+            <div className="mt-4 p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs">
+              {success}
+            </div>
+          )}
+        </div>
+      </div>
+    )
+  }
+
+  // ── Render: Admin Panel ──
+
+  return (
+    <div className="min-h-screen bg-[#0a0c0f] text-slate-100">
+      {/* Top bar */}
+      <header className="border-b border-white/10 bg-[#0f1114]/80 backdrop-blur sticky top-0 z-40">
+        <div className="flex items-center justify-between px-6 py-4">
+          <div className="flex items-center gap-3">
+            <Shield className="w-6 h-6 text-amber-500" />
+            <span className="text-lg font-black text-white tracking-tight">JDLX Admin</span>
+          </div>
+          <div className="flex items-center gap-4">
+            <button
+              onClick={handleLogout}
+              className="flex items-center gap-2 text-xs font-bold text-slate-400 hover:text-white transition-colors"
+            >
+              <LogOut className="w-4 h-4" /> Sign out
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <div className="flex flex-1 overflow-hidden">
+        {/* Sidebar */}
+        <nav className="w-64 border-r border-white/10 bg-[#0f1114]/50 flex flex-col">
+          <div className="p-6">
+            <p className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-6">Control Panel</p>
+            {visibleSections.map((section) => {
+              const active = activeSection === section.id
+              return (
+                <button
+                  key={section.id}
+                  onClick={() => setActiveSection(section.id)}
+                  className={`flex items-center gap-3 px-4 py-3 text-sm font-bold rounded-xl transition-all ${
+                    active
+                      ? 'bg-amber-500/10 border border-amber-500/30 text-amber-400 shadow-[0_0_15px_rgba(245,158,11,0.15)]'
+                      : 'text-slate-400 hover:text-white hover:bg-white/5 hover:border-white/10 border-transparent'
+                  }`}
+                >
+                  <section.icon className={`w-5 h-5 shrink-0 ${active ? 'text-amber-400' : 'text-slate-500'}`} />
+                  <span>{section.label}</span>
+                </button>
+              )
+            })}
+          </div>
+          <div className="mt-auto p-6 border-t border-white/10">
+            <p className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-3">Account</p>
+            <button
+              onClick={handleLogout}
+              className="flex items-center gap-3 w-full px-4 py-3 text-xs font-bold text-rose-400 hover:text-rose-300 hover:bg-rose-500/10 rounded-xl transition-colors"
+            >
+              <LogOut className="w-4 h-4" /> Sign out
+            </button>
+          </div>
+        </nav>
+
+        {/* Main content */}
+        <main className="flex-1 overflow-y-auto p-8">
+          {/* Alerts */}
+          {error && (
+            <div className="mb-6 p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-400 text-sm flex items-center gap-3">
+              <AlertTriangle className="w-5 h-5 shrink-0" />
+              <span>{error}</span>
+            </div>
+          )}
+          {success && (
+            <div className="mb-6 p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-sm flex items-center gap-3">
+              <CheckCircle2 className="w-5 h-5 shrink-0" />
+              <span>{success}</span>
+            </div>
+          )}
+
+          {/* ── Dashboard ── */}
+          {activeSection === 'dashboard' && (
+            <>
+              <div className="mb-8">
+                <h2 className="text-2xl font-black text-white mb-2">Dashboard</h2>
+                <p className="text-slate-400 text-sm">Overview of Official Chat system health</p>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-8">
+                {[
+                  { label: 'Total Rooms', value: stats?.total_rooms ?? '--', icon: Users, color: 'text-amber-400' },
+                  { label: 'Total Messages', value: stats?.total_messages ?? '--', icon: MessageCircle, color: 'text-emerald-400' },
+                  { label: 'Unread Messages', value: stats?.unread_messages ?? '--', icon: Clock, color: 'text-rose-400' },
+                  { label: 'Chat Users', value: stats?.total_chat_users ?? '--', icon: Activity, color: 'text-emerald-400' },
+                ].map((card) => (
+                  <div key={card.label} className="bg-[#0f1114] border border-white/10 rounded-2xl p-6">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <p className="text-xs font-bold text-slate-500 uppercase tracking-wider">{card.label}</p>
+                        <p className="text-3xl font-black text-white mt-1">{card.value}</p>
+                      </div>
+                      <div className="w-10 h-10 rounded-xl flex items-center justify-center bg-white/5 border border-white/10">
+                        <card.icon className={`w-5 h-5 ${card.color}`} />
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="bg-[#0f1114] border border-white/10 rounded-2xl p-6">
+                <h3 className="text-lg font-bold text-white mb-6">Quick Actions</h3>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  <button
+                    onClick={() => setActiveSection('rooms')}
+                    className="p-4 bg-white/5 border border-white/10 rounded-xl hover:bg-white/10 transition-colors text-left"
+                  >
+                    <MessageCircle className="w-5 h-5 text-slate-400 mb-2" />
+                    <span className="text-sm font-bold text-white block">Manage Chats</span>
+                    <span className="text-xs text-slate-500 block">View rooms, reply, status</span>
+                  </button>
+                  <button
+                    onClick={() => { setActiveSection('security'); setSecurityTab('events') }}
+                    className="p-4 bg-white/5 border border-white/10 rounded-xl hover:bg-white/10 transition-colors text-left"
+                  >
+                    <Shield className="w-5 h-5 text-slate-400 mb-2" />
+                    <span className="text-sm font-bold text-white block">Security</span>
+                    <span className="text-xs text-slate-500 block">Events, blocked, rate limits</span>
+                  </button>
+                  {canUseSection('broadcast', adminRole) && (
+                    <button
+                      onClick={() => setActiveSection('broadcast')}
+                      className="p-4 bg-white/5 border border-white/10 rounded-xl hover:bg-white/10 transition-colors text-left"
+                    >
+                      <Activity className="w-5 h-5 text-slate-400 mb-2" />
+                      <span className="text-sm font-bold text-white block">Broadcast</span>
+                      <span className="text-xs text-slate-500 block">Send notices to all users</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            </>
+          )}
+
+          {/* ── Rooms ── */}
+          {activeSection === 'rooms' && (
+            <>
+              <div className="flex items-center justify-between mb-6">
+                <div>
+                  <h2 className="text-2xl font-black text-white">Chat Rooms</h2>
+                  <p className="text-slate-400 text-sm">Monitor and manage all customer conversations</p>
+                </div>
+                <button
+                  onClick={loadRooms}
+                  className="flex items-center gap-2 px-3 py-2 text-xs font-bold text-slate-400 hover:text-white border border-white/10 rounded-xl transition-colors"
+                >
+                  <RefreshCw className="w-4 h-4" /> Refresh
+                </button>
+              </div>
+
+              <div className="flex gap-4 mb-6">
+                <div className="relative flex-1">
+                  <Search className="w-4 h-4 text-slate-500 absolute left-3 top-3" />
+                  <input
+                    type="text"
+                    placeholder="Search users, rooms…"
+                    value={roomSearch}
+                    onChange={(e) => setRoomSearch(e.target.value)}
+                    className="w-full pl-10 pr-4 py-2.5 bg-[#0f1114] border border-white/10 rounded-xl text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+                  />
+                </div>
+                <select
+                  value={roomFilter}
+                  onChange={(e) => setRoomFilter(e.target.value)}
+                  className="px-4 py-2.5 bg-[#0f1114] border border-white/10 rounded-xl text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+                >
+                  <option value="all">All Status</option>
+                  <option value="active">Active</option>
+                  <option value="closed">Closed</option>
+                  <option value="flagged">Flagged</option>
+                </select>
+                <button
+                  onClick={loadRooms}
+                  disabled={roomsLoading}
+                  className="px-4 py-2.5 bg-amber-500 text-black font-bold rounded-xl hover:bg-amber-600 disabled:opacity-60"
+                >
+                  {roomsLoading ? 'Loading…' : 'Apply'}
+                </button>
+              </div>
+
+              {roomsLoading ? (
+                <div className="h-64 flex items-center justify-center text-slate-500">Loading rooms…</div>
+              ) : (
+                <div className="bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden">
+                  <table className="w-full text-left">
+                    <thead>
+                      <tr className="border-b border-white/10 bg-[#0a0c0f]/50">
+                        <th className="px-6 py-4 text-xs font-bold text-slate-400 uppercase">Room</th>
+                        <th className="px-6 py-4 text-xs font-bold text-slate-400 uppercase">User</th>
+                        <th className="px-6 py-4 text-xs font-bold text-slate-400 uppercase">Status</th>
+                        <th className="px-6 py-4 text-xs font-bold text-slate-400 uppercase">Unread</th>
+                        <th className="px-6 py-4 text-xs font-bold text-slate-400 uppercase text-right">Last Activity</th>
+                        <th className="px-6 py-4 text-xs font-bold text-slate-400 uppercase text-right">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-white/10">
+                      {rooms.filter((r) => {
+                        const q = roomSearch.toLowerCase()
+                        return (
+                          (r.user_name && r.user_name.toLowerCase().includes(q)) ||
+                          (r.user_handle && r.user_handle.toLowerCase().includes(q)) ||
+                          (r.room_username && r.room_username.toLowerCase().includes(q)) ||
+                          (r.title && r.title.toLowerCase().includes(q)) ||
+                          (r.phone && r.phone.includes(q))
+                        )
+                      }).map((room) => (
+                        <tr key={room.id} className="hover:bg-white/5 transition-colors">
+                          <td className="px-6 py-4">
+                            <div className="flex items-center gap-3">
+                              <div className="w-10 h-10 rounded-full flex items-center justify-center bg-white/5 text-slate-400 font-bold text-xs">
+                                {(room.user_name || room.user_handle || 'U')[0]?.toUpperCase()}
+                              </div>
+                              <div>
+                                <p className="text-sm font-bold text-white truncate">{room.user_name || room.user_handle || 'Unknown'}</p>
+                                <p className="text-xs text-slate-500 truncate">@{room.user_handle || room.room_username || '-'}</p>
+                              </div>
+                            </div>
+                          </td>
+                          <td className="px-6 py-4">
+                            <span className="text-sm text-slate-300 truncate max-w-xs">{room.title || 'Direct Chat'}</span>
+                          </td>
+                          <td className="px-6 py-4">
+                            <span className={`px-2.5 py-1 rounded-full text-xs font-bold ${statusColor(room.status || 'active')}`}>
+                              {room.status || 'active'}
+                            </span>
+                          </td>
+                          <td className="px-6 py-4">
+                            <span className={`font-mono text-xs ${(room.unread_count || 0) > 0 ? 'text-rose-400 font-bold' : 'text-slate-500'}`}>
+                              {room.unread_count || 0}
+                            </span>
+                          </td>
+                          <td className="px-6 py-4 text-right">
+                            <span className="text-xs text-slate-500">{formatDate(room.last_message_at)}</span>
+                          </td>
+                          <td className="px-6 py-4 text-right">
+                            <button
+                              onClick={() => openRoom(room)}
+                              className="text-xs font-bold text-amber-400 hover:text-amber-300"
+                            >
+                              Open
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                      {rooms.length === 0 && (
+                        <tr>
+                          <td colSpan="6" className="px-6 py-12 text-center text-slate-500">
+                            No rooms found
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </>
+          )}
+
+          {/* ── Room Detail ── */}
+          {/* Scoped to the Chats section: it used to render underneath the
+              dashboard/security/broadcast/settings views whenever a room had
+              been opened once. */}
+          {activeSection === 'rooms' && selectedRoom && (
+            <div className="max-w-4xl mx-auto mt-8">
+              <div className="flex items-center justify-between mb-6">
+                <button onClick={closeRoom} className="flex items-center gap-2 text-sm font-bold text-slate-400 hover:text-white mb-4">
+                  <X className="w-4 h-4" /> Back to rooms
+                </button>
+                <div>
+                  <h2 className="text-xl font-bold text-white">{selectedRoom.user_name || selectedRoom.user_handle || 'Room'}</h2>
+                  <p className="text-xs text-slate-500">Room #{selectedRoom.id} · {selectedRoom.title || 'Direct'}</p>
+                </div>
+                <div className="flex gap-2">
+                  <button
+                    onClick={() => updateRoomStatus(selectedRoom.id, 'active')}
+                    className="px-3 py-2 text-xs font-bold text-emerald-400 border border-emerald-500/30 rounded-lg hover:bg-emerald-500/10"
+                  >
+                    Mark Active
+                  </button>
+                  <button
+                    onClick={() => updateRoomStatus(selectedRoom.id, 'closed')}
+                    className="px-3 py-2 text-xs font-bold text-rose-400 border border-rose-500/30 rounded-lg hover:bg-rose-500/10"
+                  >
+                    Close Room
+                  </button>
+                  <button
+                    onClick={() => updateRoomStatus(selectedRoom.id, 'flagged')}
+                    className="px-3 py-2 text-xs font-bold text-amber-400 border border-amber-500/30 rounded-lg hover:bg-amber-500/10"
+                  >
+                    Flag
+                  </button>
+                </div>
+              </div>
+
+              <div className="bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden flex flex-col h-[600px]">
+                <div className="p-6 border-b border-white/10 overflow-y-auto flex-1">
+                  {roomMessagesLoading ? (
+                    <div className="flex items-center justify-center h-40 text-slate-500">Loading messages…</div>
+                  ) : (
+                    <div className="space-y-4">
+                      {roomMessages.map((msg) => (
+                        <div
+                          key={msg.id}
+                          className={`flex ${msg.sender_type === 'specialist' ? 'justify-end' : 'justify-start'} `}
+                        >
+                          <div className={`max-w-[80%] rounded-2xl p-3 text-sm ${
+                            msg.sender_type === 'specialist'
+                              ? 'bg-amber-500 text-black text-right'
+                              : 'bg-white/5 text-slate-200'
+                          } border border-white/10`}>
+                            <p className="whitespace-pre-wrap">{msg.message}</p>
+                            <p className="text-[10px] opacity-50 mt-1 text-right">
+                              {msg.sender_name || 'Specialist'} · {formatDate(msg.created_at)}
+                            </p>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                <div className="p-4 border-t border-white/10 bg-[#0f1114]">
+                  <form onSubmit={sendReply} className="flex gap-3">
+                    <input
+                      type="text"
+                      value={replyMessage}
+                      onChange={(e) => setReplyMessage(e.target.value)}
+                      placeholder="Type your reply…"
+                      disabled={replyLoading}
+                      className="flex-1 bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+                    />
+                    <input
+                      type="text"
+                      value={specialistName}
+                      onChange={(e) => setSpecialistName(e.target.value)}
+                      placeholder="Your name"
+                      className="w-32 bg-[#0a0c0f] border border-white/10 rounded-xl px-3 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={replyLoading || !replyMessage.trim()}
+                      className="bg-amber-500 text-black font-bold px-6 py-3 rounded-xl hover:bg-amber-600 disabled:opacity-60 transition-colors"
+                    >
+                      {replyLoading ? 'Sending…' : 'Send'}
+                    </button>
+                  </form>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ── Security ── */}
+          {activeSection === 'security' && (
+            <>
+              <div className="mb-6">
+                <h2 className="text-2xl font-black text-white mb-2">Security Center</h2>
+                <p className="text-slate-400 text-sm">Monitor threats, blocked users, and rate limits</p>
+              </div>
+
+              {/* Security tabs */}
+              <div className="flex gap-2 mb-6">
+                {[
+                  { id: 'events', label: 'Security Events', icon: AlertTriangle },
+                  { id: 'blocked', label: 'Blocked Users', icon: Ban },
+                  { id: 'rate-limits', label: 'Rate Limits', icon: Clock },
+                ].map((tab) => (
+                  <button
+                    key={tab.id}
+                    onClick={() => setSecurityTab(tab.id)}
+                    className={`flex items-center gap-2 px-4 py-2.5 text-xs font-bold rounded-xl transition-all ${
+                      securityTab === tab.id
+                        ? 'bg-amber-500/10 border border-amber-500/30 text-amber-400'
+                        : 'text-slate-400 hover:text-white hover:bg-white/5 border-transparent border'
+                    }`}
+                  >
+                    <tab.icon className="w-4 h-4 shrink-0" />
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Security stats cards */}
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-6 mb-8">
+                {[
+                  { label: 'Security Events', value: securityStats?.total_events ?? '--', icon: AlertTriangle, color: 'text-rose-400' },
+                  { label: 'Unresolved Alerts', value: securityStats?.unresolved_alerts ?? '--', icon: Lock, color: 'text-amber-400' },
+                  { label: 'Blocked Users', value: securityStats?.blocked_users ?? '--', icon: Ban, color: 'text-rose-400' },
+                  { label: 'Failed Logins (24h)', value: securityStats?.failed_logins_today ?? '--', icon: Clock, color: 'text-amber-400' },
+                ].map((card) => (
+                  <div key={card.label} className="bg-[#0f1114] border border-white/10 rounded-2xl p-6">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <p className="text-xs font-bold text-slate-500 uppercase tracking-wider">{card.label}</p>
+                        <p className="text-3xl font-black text-white mt-1">{card.value}</p>
+                      </div>
+                      <div className="w-10 h-10 rounded-xl flex items-center justify-center bg-white/5 border border-white/10">
+                        <card.icon className={`w-5 h-5 ${card.color}`} />
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {securityTab === 'events' && (
+                <div className="bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden">
+                  <div className="p-4 border-b border-white/10 flex items-center justify-between">
+                    <span className="text-sm font-bold text-white">Security Events</span>
+                    <button
+                      onClick={loadSecurityEvents}
+                      className="text-xs font-bold text-amber-400 hover:text-amber-300"
+                    >
+                      <RefreshCw className="w-3 h-3 mr-1" /> Refresh
+                    </button>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left">
+                      <thead>
+                        <tr className="border-b border-white/10 bg-[#0a0c0f]/50">
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Event</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">User</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">IP</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase text-right">Time</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/10">
+                        {securityEvents.map((evt) => (
+                          <tr key={evt.id}>
+                            <td className="px-6 py-3">
+                              <span className={`text-xs font-bold ${severityColor(evt.event_type)}`}>
+                                {evt.event_type}
+                              </span>
+                              <p className="text-xs text-slate-500 mt-1 truncate max-w-xs">{truncate(evt.details, 60)}</p>
+                            </td>
+                            <td className="px-6 py-3">
+                              <span className="text-sm text-slate-300">#{evt.user_id}</span>
+                            </td>
+                            <td className="px-6 py-3 text-sm text-slate-500 font-mono">{evt.ip_address || '-'}</td>
+                            <td className="px-6 py-3 text-right">
+                              <span className="text-xs text-slate-500 font-mono">{formatDate(evt.created_at)}</span>
+                            </td>
+                            <td className="px-6 py-3 text-right">
+                              {evt.resolved ? (
+                                <span className="text-xs font-bold text-emerald-400/70">✓ Resolved</span>
+                              ) : (
+                                <button
+                                  onClick={() => handleResolveEvent(evt.id)}
+                                  className="text-xs font-bold text-emerald-400 hover:text-emerald-300"
+                                >
+                                  Resolve
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                        {securityEvents.length === 0 && (
+                          <tr>
+                            <td colSpan="5" className="px-6 py-12 text-center text-slate-500">
+                              No security events
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {securityTab === 'blocked' && (
+                <div className="bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden">
+                  <div className="p-4 border-b border-white/10 flex items-center justify-between">
+                    <span className="text-sm font-bold text-white">Blocked Users</span>
+                    <button
+                      onClick={loadBlockedUsers}
+                      className="text-xs font-bold text-amber-400 hover:text-amber-300"
+                    >
+                      <RefreshCw className="w-3 h-3 mr-1" /> Refresh
+                    </button>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left">
+                      <thead>
+                        <tr className="border-b border-white/10 bg-[#0a0c0f]/50">
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">User</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Blocked By</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase text-right">Time</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/10">
+                        {blockedUsers.map((u) => (
+                          <tr key={u.user_id}>
+                            <td className="px-6 py-3">
+                              <div className="flex items-center gap-3">
+                                <div className="w-8 h-8 rounded-full bg-white/10 flex items-center justify-center text-xs font-bold text-slate-400">
+                                  {(u.name || u.username || 'U')[0]?.toUpperCase()}
+                                </div>
+                                <div>
+                                  <span className="text-sm font-bold text-white truncate block">{u.name || u.username || 'Unknown'}</span>
+                                  <span className="text-xs text-slate-500 block">@{u.username || '-'}</span>
+                                </div>
+                              </div>
+                            </td>
+                            <td className="px-6 py-3 text-sm text-slate-500">#{u.blocker_id}</td>
+                            <td className="px-6 py-3 text-right">
+                              <span className="text-xs text-slate-500 font-mono">{formatDate(u.created_at)}</span>
+                            </td>
+                            <td className="px-6 py-3 text-right">
+                              <button
+                                onClick={() => handleUnblock(u.user_id)}
+                                className="text-xs font-bold text-emerald-400 hover:text-emerald-300"
+                              >
+                                Unblock
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                        {blockedUsers.length === 0 && (
+                          <tr>
+                            <td colSpan="4" className="px-6 py-12 text-center text-slate-500">
+                              No blocked users
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {securityTab === 'rate-limits' && (
+                <div className="bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden">
+                  <div className="p-4 border-b border-white/10 flex items-center justify-between">
+                    <span className="text-sm font-bold text-white">Rate Limits</span>
+                    <button
+                      onClick={loadRateLimits}
+                      className="text-xs font-bold text-amber-400 hover:text-amber-300"
+                    >
+                      <RefreshCw className="w-3 h-3 mr-1" /> Refresh
+                    </button>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left">
+                      <thead>
+                        <tr className="border-b border-white/10 bg-[#0a0c0f]/50">
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Key</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Count</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase text-right">Window Start</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/10">
+                        {rateLimits.map((rl) => (
+                          <tr key={`${rl.key}-${rl.window_start}`}>
+                            <td className="px-6 py-3 text-sm text-slate-300 font-mono truncate max-w-xs">{rl.key}</td>
+                            <td className="px-6 py-3 text-sm text-slate-300 text-right">{rl.count}</td>
+                            <td className="px-6 py-3 text-right">
+                              <span className="text-xs text-slate-500 font-mono">{formatDate(rl.window_start)}</span>
+                            </td>
+                          </tr>
+                        ))}
+                        {rateLimits.length === 0 && (
+                          <tr>
+                            <td colSpan="3" className="px-6 py-12 text-center text-slate-500">
+                              No rate limit entries
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+
+          {/* ── Broadcast ── */}
+          {activeSection === 'broadcast' && (
+            <>
+              <div className="mb-6">
+                <h2 className="text-2xl font-black text-white mb-2">Broadcast Notice</h2>
+                <p className="text-slate-400 text-sm">Send announcements to all chat users</p>
+              </div>
+
+              <div className="bg-[#0f1114] border border-white/10 rounded-2xl p-6 mb-8">
+                <form onSubmit={sendBroadcast} className="space-y-4">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">Title</label>
+                    <input
+                      type="text"
+                      value={broadcastTitle}
+                      onChange={(e) => setBroadcastTitle(e.target.value)}
+                      disabled={broadcastLoading}
+                      className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+                      placeholder="System Maintenance"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">Message</label>
+                    <textarea
+                      value={broadcastMessage}
+                      onChange={(e) => setBroadcastMessage(e.target.value)}
+                      rows={4}
+                      disabled={broadcastLoading}
+                      className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+                      placeholder="Your broadcast message here…"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={broadcastLoading || !broadcastTitle.trim() || !broadcastMessage.trim()}
+                    className="w-full bg-amber-500 hover:bg-amber-600 disabled:opacity-60 text-black font-bold text-sm py-3 rounded-xl transition-all active:scale-[0.98]"
+                  >
+                    {broadcastLoading ? 'Sending…' : 'Send Broadcast'}
+                  </button>
+                </form>
+              </div>
+
+              <div className="bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden">
+                <div className="p-4 border-b border-white/10">
+                  <h3 className="text-sm font-bold text-white">Broadcast History</h3>
+                </div>
+                <div className="overflow-x-auto">
+                  {broadcastHistoryLoading ? (
+                    <div className="h-40 flex items-center justify-center text-slate-500">Loading…</div>
+                  ) : (
+                    <table className="w-full text-left">
+                      <thead>
+                        <tr className="border-b border-white/10 bg-[#0a0c0f]/50">
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Title</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase text-right">Sent At</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/10">
+                        {broadcastHistory.map((b) => (
+                          <tr key={b.id || b.title}>
+                            <td className="px-6 py-3 text-sm text-slate-300">{b.title || 'Untitled'}</td>
+                            <td className="px-6 py-3 text-right">
+                              <span className="text-xs text-slate-500 font-mono">{formatDate(b.created_at || b.sent_at)}</span>
+                            </td>
+                          </tr>
+                        ))}
+                        {broadcastHistory.length === 0 && (
+                          <tr>
+                            <td colSpan="2" className="px-6 py-12 text-center text-slate-500">
+                              No broadcasts sent
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              </div>
+            </>
+          )}
+
+          {/* ── Settings ── */}
+          {activeSection === 'settings' && (
+            <>
+              <div className="mb-6">
+                <h2 className="text-2xl font-black text-white mb-2">Chat Settings</h2>
+                <p className="text-slate-400 text-sm">Configure Official Chat branding and appearance</p>
+              </div>
+
+              <div className="bg-[#0f1114] border border-white/10 rounded-2xl p-6 max-w-xl">
+                <form onSubmit={saveSettings} className="space-y-6">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">Chat Name</label>
+                    <input
+                      type="text"
+                      value={settingsName}
+                      onChange={(e) => setSettingsName(e.target.value)}
+                      disabled={settingsLoading}
+                      className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+                      placeholder="JDLX Chat"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">Logo URL</label>
+                    <input
+                      type="text"
+                      value={settingsLogo}
+                      onChange={(e) => setSettingsLogo(e.target.value)}
+                      disabled={settingsLoading}
+                      className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+                      placeholder="https://example.com/logo.png"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={settingsLoading}
+                    className="w-full bg-amber-500 hover:bg-amber-600 disabled:opacity-60 text-black font-bold text-sm py-3 rounded-xl transition-all active:scale-[0.98]"
+                  >
+                    {settingsLoading ? 'Saving…' : 'Save Settings'}
+                  </button>
+                </form>
+              </div>
+            </>
+          )}
+        </main>
+      </div>
+    </div>
+  )
+}

@@ -152,6 +152,26 @@ def test_chat_schema_is_current_tracks_chat_tables(monkeypatch, tmp_path):
     assert database.chat_schema_is_current() is True
 
 
+def test_boot_migration_repairs_missing_broadcast_columns(db):
+    import database
+    import migrations_boot
+
+    notice = db.execute(
+        "INSERT INTO official_chat_notifications(user_id, title, message) VALUES (1, 'Earlier', 'Keep this notice')"
+    ).lastrowid
+    db.commit()
+    for column in ("sender_id", "broadcast_type"):
+        db.execute(f"ALTER TABLE official_chat_notifications DROP COLUMN {column}")
+        db.commit()
+        assert database.chat_schema_is_current() is False
+        assert migrations_boot.main() == 0
+        assert database.chat_schema_is_current() is True
+    row = db.execute(
+        "SELECT message, sender_id, broadcast_type FROM official_chat_notifications WHERE id = ?", (notice,)
+    ).fetchone()
+    assert tuple(row) == ("Keep this notice", None, "direct")
+
+
 def test_health_returns_degraded_without_hanging_on_db_timeout(monkeypatch):
     import threading
     import chat_app

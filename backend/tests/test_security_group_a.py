@@ -291,3 +291,163 @@ def test_admin_rbac_disabled_admins_and_audit_logs(client, db, make_user, mint_t
     )
     db.commit()
     assert client.get("/api/chat/admin/stats", headers=super_auth).status_code == 403
+
+
+def test_admin_panel_token_can_broadcast(client, db, make_user, mint_token):
+    """The standalone admin panel's type='admin' JWT may send and list broadcasts.
+
+    The in-app Team Admin screen keeps using Official Chat access tokens; both
+    surfaces share the same notices, while storefront tokens without a `type`
+    claim stay rejected (covered above).
+    """
+    panel_id = make_user(email="panel_broadcast@example.com", role="super_admin", name="Panel Admin")
+    auth = {"Authorization": f"Bearer {mint_token(panel_id, role='super_admin', type='admin')}"}
+
+    target = db.execute(
+        "INSERT INTO chat_users (name, username, email, password_hash, role) "
+        "VALUES (?, ?, ?, 'x', 'customer')",
+        ("Panel Target", f"panel_{uuid.uuid4().hex[:8]}", f"panel_{uuid.uuid4().hex[:8]}@example.com"),
+    )
+    db.commit()
+    target_id = target.lastrowid
+
+    sent = client.post(
+        "/api/chat/admin/broadcast",
+        headers=auth,
+        json={"title": "Panel Notice", "message": "Hello from the admin panel"},
+    )
+    assert sent.status_code == 200, sent.get_json()
+
+    team_row = db.execute("SELECT id FROM chat_users WHERE username = 'jdlx_team'").fetchone()
+    delivered = db.execute(
+        "SELECT sender_id FROM official_chat_notifications "
+        "WHERE user_id = ? AND broadcast_type = 'broadcast'",
+        (target_id,),
+    ).fetchall()
+    assert delivered and all(r["sender_id"] == team_row["id"] for r in delivered)
+
+    history = client.get("/api/chat/admin/broadcast-history", headers=auth)
+    assert history.status_code == 200, history.get_json()
+    titles = [b["title"] for b in history.get_json()["data"]["broadcasts"]]
+    assert "Panel Notice" in titles
+
+
+def test_security_event_resolve_persists(client, db, make_user, mint_token):
+    """Resolving an event must be stored, not just written to the audit log.
+
+    Previously the endpoint only logged SECURITY_EVENT_RESOLVED, so the event
+    came back unresolved on the next refresh and the button looked like it did
+    nothing.
+    """
+    admin_id = make_user(email="sec_resolver@example.com", role="super_admin", name="Resolver")
+    auth = {"Authorization": f"Bearer {mint_token(admin_id, role='super_admin', type='admin')}"}
+
+    cursor = db.execute(
+        "INSERT INTO official_chat_security_events (user_id, event_type, details) "
+        "VALUES (NULL, 'TEST_EVENT', 'resolve me')"
+    )
+    db.commit()
+    event_id = cursor.lastrowid
+
+    resolved = client.post(f"/api/chat/admin/security/events/{event_id}/resolve", headers=auth)
+    assert resolved.status_code == 200, resolved.get_json()
+
+    row = db.execute(
+        "SELECT resolved, resolved_by FROM official_chat_security_events WHERE id = ?",
+        (event_id,),
+    ).fetchone()
+    assert row["resolved"] == 1
+    assert row["resolved_by"] == admin_id
+
+    listing = client.get("/api/chat/admin/security/events?limit=100", headers=auth)
+    assert listing.status_code == 200
+    event = next(e for e in listing.get_json()["data"] if e["id"] == event_id)
+    assert event["resolved"] == 1
+
+
+def test_admin_login_mints_token_from_live_role(client, db, make_user):
+    """The token role must match users.role, the role the live guard re-checks.
+
+    The login used to claim admins.role, so a differing row made sign-in succeed
+    and then every panel call answer 403 "Admin session is out of date".
+    """
+    from werkzeug.security import generate_password_hash
+
+    email = "panel_role@example.com"
+    uid = make_user(email=email, role="admin", name="Panel Role")
+    db.execute(
+        "UPDATE users SET username = ?, password_hash = ? WHERE id = ?",
+        ("panelrole", generate_password_hash("PanelPass123"), uid),
+    )
+    db.execute(
+        "INSERT INTO admins (user_id, role, status) VALUES (?, 'support_admin', 'active')",
+        (uid,),
+    )
+    db.commit()
+
+    res = client.post(
+        "/api/chat/admin/auth/login",
+        json={"username": email, "password": "PanelPass123"},
+    )
+    assert res.status_code == 200, res.get_json()
+    token = res.get_json()["data"]["token"]
+    assert client.get(
+        "/api/chat/admin/stats", headers={"Authorization": f"Bearer {token}"}
+    ).status_code == 200
+
+
+def test_admin_login_rejects_role_without_chat_panel_access(client, db, make_user):
+    """A login that the live guard would reject must not hand out a token."""
+    from werkzeug.security import generate_password_hash
+
+    email = "warehouse_login@example.com"
+    uid = make_user(email=email, role="warehouse_admin", name="Warehouse Admin")
+    db.execute(
+        "UPDATE users SET username = ?, password_hash = ? WHERE id = ?",
+        ("warehouselogin", generate_password_hash("PanelPass123"), uid),
+    )
+    db.execute(
+        "INSERT INTO admins (user_id, role, status) VALUES (?, 'warehouse_admin', 'active')",
+        (uid,),
+    )
+    db.commit()
+
+    res = client.post(
+        "/api/chat/admin/auth/login",
+        json={"username": email, "password": "PanelPass123"},
+    )
+    assert res.status_code == 403
+    assert "token" not in (res.get_json().get("data") or {})
+
+
+def test_admin_security_lists_tolerate_bad_pagination(client, db, make_user, mint_token):
+    """Malformed limit/offset must fall back, not raise a 500."""
+    admin_id = make_user(email="paging_admin@example.com", role="admin", name="Paging Admin")
+    auth = {"Authorization": f"Bearer {mint_token(admin_id, role='admin', type='admin')}"}
+
+    for path in (
+        "/api/chat/admin/security/events",
+        "/api/chat/admin/security/blocked",
+        "/api/chat/admin/security/rate-limits",
+    ):
+        res = client.get(f"{path}?limit=abc&offset=-5", headers=auth)
+        assert res.status_code == 200, (path, res.get_json())
+        res = client.get(f"{path}?limit=9999&offset=abc", headers=auth)
+        assert res.status_code == 200, (path, res.get_json())
+
+
+def test_password_change_revokes_refresh_tokens(client, db):
+    """Changing the password must kill existing refresh tokens, not just access."""
+    registered = _register(client, "Password Rotator", f"rotator_{uuid.uuid4().hex[:8]}", "9865000991")
+    auth = {"Authorization": f"Bearer {registered['chat_token']}"}
+
+    changed = client.post(
+        "/api/chat/auth/change-password",
+        headers=auth,
+        json={"current_password": "SecurityPass123", "new_password": "RotatedPass456"},
+    )
+    assert changed.status_code == 200, changed.get_json()
+
+    assert client.post(
+        "/api/chat/auth/refresh", json={"refresh_token": registered["refresh_token"]}
+    ).status_code == 401

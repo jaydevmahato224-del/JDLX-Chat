@@ -395,27 +395,9 @@ const ChatMessageRow = memo(function ChatMessageRow({
   const lastMsg = item.lastMessage || m
   const album = item.messages || [m]
 
-  if (m && (m._isCallEvent || m.message_type === 'call')) {
-    return (
-      <CallTimelineCard
-        item={item}
-        showDateDivider={showDateDivider}
-        isFirstInGroup={isFirstInGroup}
-        isLastInGroup={isLastInGroup}
-        isUser={isUser}
-        bubbleAnim={bubbleAnim}
-        isLight={isLight}
-        onCallBack={onCallBack}
-      />
-    )
-  }
-
-  const isImage = Boolean(
-    m && m.media_url && !m.deleted && m.message_type !== 'deleted' && !m._locked &&
-    m.message !== '🔒 [Encrypted Message]' && getChatAttachmentKind(m) === 'image'
-  )
-  const hasText = Boolean(getMeaningfulMessageText(m))
-
+  // These hooks must run on every render. They used to sit below the
+  // call-event early return, so an instance that switched between a call
+  // event and a normal message changed hook order (React error / lost memo).
   const albumImages = useMemo(() => {
     if (!isAlbum) return []
     return album.map((pm, pIdx) => ({
@@ -448,6 +430,27 @@ const ChatMessageRow = memo(function ChatMessageRow({
     })
     return Object.values(map)
   }, [isAlbum, album])
+
+  if (m && (m._isCallEvent || m.message_type === 'call')) {
+    return (
+      <CallTimelineCard
+        item={item}
+        showDateDivider={showDateDivider}
+        isFirstInGroup={isFirstInGroup}
+        isLastInGroup={isLastInGroup}
+        isUser={isUser}
+        bubbleAnim={bubbleAnim}
+        isLight={isLight}
+        onCallBack={onCallBack}
+      />
+    )
+  }
+
+  const isImage = Boolean(
+    m && m.media_url && !m.deleted && m.message_type !== 'deleted' && !m._locked &&
+    m.message !== '🔒 [Encrypted Message]' && getChatAttachmentKind(m) === 'image'
+  )
+  const hasText = Boolean(getMeaningfulMessageText(m))
 
   return (
     <div
