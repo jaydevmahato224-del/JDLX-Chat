@@ -10940,7 +10940,7 @@ export default function ChatConversation() {
                       ref={avatarFileInputRef}
                       disabled={isUploadingAvatar}
                       onChange={handleAvatarSelect}
-                      accept="image/png,image/jpeg,image/webp,image/gif"
+                      accept="image/png,image/jpeg,image/webp"
                       className="hidden"
                     />
                     <div
@@ -11038,7 +11038,7 @@ export default function ChatConversation() {
                       </button>
                     )}
                     <p className={`text-[10px] mt-0.5 ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>
-                      Supports JPG, PNG, WebP or GIF up to 15MB
+                      Supports JPG, PNG or WebP up to 15MB
                     </p>
                   </div>
 
@@ -13355,7 +13355,7 @@ export default function ChatConversation() {
                   <input
                     ref={groupAvatarInputRef}
                     type="file"
-                    accept="image/*"
+                    accept="image/png,image/jpeg,image/webp"
                     className="hidden"
                     onChange={handleGroupAvatarChange}
                   />

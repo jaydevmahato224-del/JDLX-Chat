@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  AVATAR_RECOVERY_DELAYS_MS,
   buildImageFallbackCandidates,
   buildMediaProxyUrl,
   buildUploadProxyFallbackUrl,
   normalizeMediaValue,
+  resolveCustomTeamLogo,
   resolveMediaUrlWithOrigin,
   shouldUseSameOriginMediaProxy,
 } from './avatarHelpers.js'
@@ -112,5 +114,25 @@ test('shouldUseSameOriginMediaProxy adds /api/media-proxy fallback on web PWA or
       isNative: false,
     }),
     [`${ORIGIN}/api/media-proxy/chat_abc.jpg?m=sig3`]
+  )
+})
+
+test('avatar_ prefix builds proxy fallback candidates and recovery window covers container restarts', () => {
+  assert.deepEqual(
+    buildImageFallbackCandidates('/static/uploads/avatar_deadbeef12345678_dp.jpg?m=sig4', ORIGIN, API_BASE),
+    [
+      `${ORIGIN}/static/uploads/avatar_deadbeef12345678_dp.jpg?m=sig4`,
+      `${API_BASE}/media-proxy/avatar_deadbeef12345678_dp.jpg?m=sig4`,
+    ]
+  )
+  assert.ok(AVATAR_RECOVERY_DELAYS_MS.length >= 4)
+  assert.ok(AVATAR_RECOVERY_DELAYS_MS.reduce((a, b) => a + b, 0) >= 60000)
+
+  assert.equal(resolveCustomTeamLogo('', '/logo192.png'), '')
+  assert.equal(resolveCustomTeamLogo('/logo192.png', '/logo192.png'), '')
+  assert.equal(resolveCustomTeamLogo('null', '/logo192.png'), '')
+  assert.equal(
+    resolveCustomTeamLogo('/static/uploads/chat_logo_123_brand.png', '/logo192.png'),
+    '/static/uploads/chat_logo_123_brand.png'
   )
 })

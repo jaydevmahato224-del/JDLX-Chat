@@ -84,7 +84,7 @@ function CallSignalBars({ quality, compact = false, showLabel = false }) {
   )
 }
 
-function PeerAvatarCircle({ avatarUrl, peerName, failed, onError, sizeClass = 'h-32 w-32', textClass = 'text-3xl' }) {
+function PeerAvatarCircle({ avatarUrl, peerName, sizeClass = 'h-32 w-32', textClass = 'text-3xl' }) {
   const trimmed = (peerName || '').trim()
   const initial = trimmed && trimmed !== 'Call' ? trimmed.charAt(0).toUpperCase() : ''
   const fallbackNode = initial ? (
@@ -95,15 +95,12 @@ function PeerAvatarCircle({ avatarUrl, peerName, failed, onError, sizeClass = 'h
 
   return (
     <div className={`flex ${sizeClass} items-center justify-center overflow-hidden rounded-full border-2 border-amber-500/30 bg-[#0f1114] shadow-xl shadow-amber-500/5`}>
-      {!failed ? (
-        <AvatarImage
-          src={avatarUrl}
-          loading="eager"
-          onError={onError}
-          className="h-full w-full object-cover"
-          fallback={fallbackNode}
-        />
-      ) : fallbackNode}
+      <AvatarImage
+        src={avatarUrl}
+        loading="eager"
+        className="h-full w-full object-cover"
+        fallback={fallbackNode}
+      />
     </div>
   )
 }
@@ -148,7 +145,6 @@ export default function CallScreen({ nickname }) {
   // (autoplay policy), leaving a connected call completely silent with no way
   // to start audio. Surface a tap target and retry on the next interaction.
   const [audioBlocked, setAudioBlocked] = useState(false)
-  const [avatarFailed, setAvatarFailed] = useState(false)
   const [controlsHidden, setControlsHidden] = useState(false)
   const [videoSwapped, setVideoSwapped] = useState(false)
   const [switchingCamera, setSwitchingCamera] = useState(false)
@@ -349,10 +345,6 @@ export default function CallScreen({ nickname }) {
     callConversation?.other_user?.profile_image ||
     null
 
-  useEffect(() => {
-    setAvatarFailed(false)
-  }, [currentPeerAvatar])
-
   const callPresence = useAnimatedPresence(
     showCallScreen
       ? {
@@ -516,8 +508,6 @@ export default function CallScreen({ nickname }) {
                 <PeerAvatarCircle
                   avatarUrl={peerAvatar}
                   peerName={peerName}
-                  failed={avatarFailed}
-                  onError={() => setAvatarFailed(true)}
                   sizeClass="h-14 w-14"
                   textClass="text-lg"
                 />
@@ -622,8 +612,6 @@ export default function CallScreen({ nickname }) {
                 <PeerAvatarCircle
                   avatarUrl={peerAvatar}
                   peerName={peerName}
-                  failed={avatarFailed}
-                  onError={() => setAvatarFailed(true)}
                   sizeClass="h-full w-full"
                   textClass="text-sm"
                 />
@@ -746,8 +734,6 @@ export default function CallScreen({ nickname }) {
                   <PeerAvatarCircle
                     avatarUrl={peerAvatar}
                     peerName={peerName}
-                    failed={avatarFailed}
-                    onError={() => setAvatarFailed(true)}
                   />
                 </div>
               )}
@@ -993,8 +979,6 @@ export default function CallScreen({ nickname }) {
             <PeerAvatarCircle
               avatarUrl={peerAvatar}
               peerName={peerName}
-              failed={avatarFailed}
-              onError={() => setAvatarFailed(true)}
               sizeClass="w-full h-full"
               textClass="text-5xl"
             />

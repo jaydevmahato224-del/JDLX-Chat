@@ -4112,7 +4112,10 @@ def get_chat_conversations():
                     ORDER BY id DESC LIMIT 1""", (my_id, my_id),
             ).fetchone()
             if latest:
-                team_avatar = _db_module.resolve_official_chat_logo(cursor)
+                team_avatar = _db_module.resolve_official_chat_logo(
+                    cursor,
+                    upload_folder=current_app.config.get('UPLOAD_FOLDER'),
+                )
                 team_row = cursor.execute(
                     "SELECT bio FROM chat_users WHERE username = 'jdlx_team' AND role = 'team_system' LIMIT 1"
                 ).fetchone()
@@ -6026,6 +6029,8 @@ def _run_orphaned_chat_uploads_sweep(upload_folder):
             """SELECT filename FROM uploaded_media
                WHERE filename LIKE 'chat_%'
                  AND filename NOT LIKE 'chat_logo_%'
+                 AND filename NOT LIKE 'chat_avatar_%'
+                 AND filename NOT LIKE 'avatar_%'
                  AND created_at < datetime('now', '-7 days')
                  AND NOT EXISTS (
                      SELECT 1 FROM official_chat_messages m
@@ -6118,6 +6123,56 @@ def _sweep_orphaned_chat_uploads(conn=None):
             _chat_upload_sweep["running"] = False
 
 
+def _save_upload_file_to_disk(upload_folder, unique_filename, file_bytes, log_prefix="[CHAT UPLOAD]"):
+    """Best-effort local disk cache write alongside durable Turso DB persistence."""
+    os.makedirs(upload_folder, exist_ok=True)
+    disk_path = os.path.join(upload_folder, unique_filename)
+    try:
+        with open(disk_path, 'wb') as f:
+            f.write(file_bytes)
+    except Exception as e:
+        print(f"{log_prefix} Failed to save to disk: {e}")
+
+
+def _persist_uploaded_media(
+    unique_filename,
+    mime_type,
+    file_bytes,
+    *,
+    after_insert=None,
+    retry_any_first_error=False,
+):
+    """Persist upload bytes in `uploaded_media`, resetting poisoned request DBs on retry."""
+    last_db_err = None
+    for attempt in (0, 1):
+        conn = get_db()
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                """INSERT OR REPLACE INTO uploaded_media (filename, mime_type, data)
+                   VALUES (?, ?, ?)""",
+                (unique_filename, mime_type, file_bytes),
+            )
+            if after_insert is not None:
+                after_insert(cursor, conn)
+            conn.commit()
+            return
+        except Exception as db_exc:
+            last_db_err = db_exc
+            if attempt == 0 and (retry_any_first_error or is_transient_db_error(db_exc)):
+                reset_request_db()
+                time.sleep(0.15)
+                continue
+            raise
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    if last_db_err is not None:
+        raise last_db_err
+
+
 @chat_bp.route('/upload', methods=['POST'])
 @chat_token_required
 def upload_chat_media():
@@ -6198,7 +6253,10 @@ def upload_chat_media():
         # already trusted once the container passed the above.
         pass
 
-    unique_filename = f"chat_{secrets.token_hex(8)}_{filename}"
+    # Use a distinct `avatar_` prefix so any legacy `LIKE 'chat_%'` orphan sweep
+    # (including a sibling service sharing the Turso DB) never deletes user/group avatars.
+    unique_prefix = "avatar" if declared_kind == "avatar" else "chat"
+    unique_filename = f"{unique_prefix}_{secrets.token_hex(8)}_{filename}"
 
     # WhatsApp-grade server-side safeguard: If image exceeds max dimension or byte cap,
     # apply lossless EXIF orientation correction and adaptive Lanczos downscaling to ~150KB.
@@ -6231,44 +6289,12 @@ def upload_chat_media():
 
     # Try saving to disk if upload folder is configured
     upload_folder = current_app.config.get('UPLOAD_FOLDER', os.path.join(os.path.dirname(__file__), 'static', 'uploads'))
-    os.makedirs(upload_folder, exist_ok=True)
-    disk_path = os.path.join(upload_folder, unique_filename)
-    try:
-        with open(disk_path, 'wb') as f:
-            f.write(file_bytes)
-    except Exception as e:
-        print(f"[CHAT UPLOAD] Failed to save to disk: {e}")
+    _save_upload_file_to_disk(upload_folder, unique_filename, file_bytes, "[CHAT UPLOAD]")
 
     # Persist in uploaded_media database table (retrying transient Turso drops so
     # container rebuilds on git push never lose the image).
-    last_db_err = None
-    for attempt in (0, 1):
-        conn = get_db()
-        try:
-            cursor = conn.cursor()
-            cursor.execute(
-                """INSERT OR REPLACE INTO uploaded_media (filename, mime_type, data)
-                   VALUES (?, ?, ?)""",
-                (unique_filename, mime_type, file_bytes)
-            )
-            conn.commit()
-            _sweep_orphaned_chat_uploads(conn)
-            last_db_err = None
-            break
-        except Exception as db_exc:
-            last_db_err = db_exc
-            if attempt == 0 and is_transient_db_error(db_exc):
-                reset_request_db()
-                time.sleep(0.15)
-                continue
-            raise
-        finally:
-            try:
-                conn.close()
-            except Exception:
-                pass
-    if last_db_err is not None:
-        raise last_db_err
+    _persist_uploaded_media(unique_filename, mime_type, file_bytes)
+    _sweep_orphaned_chat_uploads()
 
     media_url = signed_media_url(f"/static/uploads/{unique_filename}")
     return success_response({
@@ -7525,6 +7551,12 @@ def get_chat_branding():
         }
         for row in cursor.fetchall():
             branding[row['key']] = row['value']
+        if branding.get('official_chat_logo') and not _db_module.is_valid_official_chat_logo(
+            cursor,
+            branding['official_chat_logo'],
+            upload_folder=current_app.config.get('UPLOAD_FOLDER'),
+        ):
+            branding['official_chat_logo'] = ''
         body, status = success_response(branding, 'Chat branding')
         # Branding changes rarely; a short shared cache keeps this off the DB
         # on every cold page load without hiding an admin rename for long.
@@ -7644,70 +7676,33 @@ def upload_chat_logo():
 
     # 1. Save to disk in static/uploads
     upload_folder = current_app.config.get('UPLOAD_FOLDER', os.path.join(os.path.dirname(__file__), 'static', 'uploads'))
-    os.makedirs(upload_folder, exist_ok=True)
-    disk_path = os.path.join(upload_folder, unique_filename)
-    try:
-        with open(disk_path, 'wb') as f:
-            f.write(file_bytes)
-    except Exception as e:
-        print(f"[CHAT LOGO UPLOAD] Failed to save to disk: {e}")
+    _save_upload_file_to_disk(upload_folder, unique_filename, file_bytes, "[CHAT LOGO UPLOAD]")
 
     # 2. Persist in uploaded_media and system_settings in a single fast, immediate DB transaction
     media_url = signed_media_url(f"/static/uploads/{unique_filename}")
-    conn = get_db()
-    try:
-        cursor = conn.cursor()
-        cursor.execute(
-            """INSERT OR REPLACE INTO uploaded_media (filename, mime_type, data)
-               VALUES (?, ?, ?)""",
-            (unique_filename, mime_type, file_bytes)
-        )
+
+    def _link_brand_logo(cursor, db_conn):
         cursor.execute(
             """INSERT INTO system_settings (key, value) VALUES ('official_chat_logo', ?)
                ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
-            (media_url,)
+            (media_url,),
         )
         _db_module.ensure_chat_team_user(cursor)
         _log_chat_admin_audit(
-            conn,
+            db_conn,
             'CHAT_LOGO_UPLOAD',
             'system_settings',
             None,
             f"Uploaded logo {unique_filename}",
         )
-        conn.commit()
-    except Exception as dbe:
-        print(f"[CHAT LOGO UPLOAD] DB insert error, retrying with fresh connection: {dbe}")
-        try:
-            conn.close()
-        except Exception:
-            pass
-        conn = get_db()
-        cursor = conn.cursor()
-        cursor.execute(
-            """INSERT OR REPLACE INTO uploaded_media (filename, mime_type, data)
-               VALUES (?, ?, ?)""",
-            (unique_filename, mime_type, file_bytes)
-        )
-        cursor.execute(
-            """INSERT INTO system_settings (key, value) VALUES ('official_chat_logo', ?)
-               ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
-            (media_url,)
-        )
-        _db_module.ensure_chat_team_user(cursor)
-        _log_chat_admin_audit(
-            conn,
-            'CHAT_LOGO_UPLOAD',
-            'system_settings',
-            None,
-            f"Uploaded logo {unique_filename}",
-        )
-        conn.commit()
-    finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
+
+    _persist_uploaded_media(
+        unique_filename,
+        mime_type,
+        file_bytes,
+        after_insert=_link_brand_logo,
+        retry_any_first_error=True,
+    )
 
     # 3. Optional async/fast cloud mirror (done AFTER DB is committed and closed)
     try:

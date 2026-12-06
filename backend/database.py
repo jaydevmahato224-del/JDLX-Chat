@@ -8,7 +8,9 @@ import socket
 import sqlite3
 import threading
 import os
+import re
 import time
+from urllib.parse import urlparse
 import requests
 from requests.adapters import HTTPAdapter
 from dotenv import load_dotenv
@@ -1419,12 +1421,52 @@ def ist_now_str():
     ).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def resolve_official_chat_logo(cursor):
-    """Return the configured app logo URL or the bundled app logo path."""
+_MANAGED_CHAT_LOGO_RE = re.compile(r"^chat_logo_[0-9a-f]{6,}_.+", re.IGNORECASE)
+
+
+def _managed_chat_logo_filename(logo_url):
+    """Return filename when `logo_url` references an uploaded `chat_logo_*` asset."""
+    raw = (logo_url or "").strip()
+    if not raw.startswith(("/static/uploads/", "/api/media-proxy/")):
+        return None
+    path = urlparse(raw).path
+    for prefix in ("/static/uploads/", "/api/media-proxy/"):
+        if path.startswith(prefix):
+            fname = os.path.basename(path[len(prefix):]).strip()
+            if fname and _MANAGED_CHAT_LOGO_RE.match(fname):
+                return fname
+    return None
+
+
+def is_valid_official_chat_logo(cursor, logo_url, upload_folder=None):
+    """False when a managed `chat_logo_*` upload blob is absent from both disk and DB."""
+    fname = _managed_chat_logo_filename(logo_url)
+    if not fname:
+        return bool((logo_url or "").strip())
+    disk_dir = upload_folder or os.path.join(BASE_DIR, "static", "uploads")
+    if os.path.isfile(os.path.join(disk_dir, fname)):
+        return True
+    try:
+        return bool(
+            cursor.execute(
+                "SELECT 1 FROM uploaded_media WHERE filename = ? LIMIT 1",
+                (fname,),
+            ).fetchone()
+        )
+    except Exception:
+        # Never mask a configured logo if the metadata check hits a transient error.
+        return True
+
+
+def resolve_official_chat_logo(cursor, *, upload_folder=None, empty_when_unset=False):
+    """Return the configured app logo URL, self-healing if a managed logo blob was wiped."""
     row = cursor.execute(
         "SELECT NULLIF(TRIM(value), '') AS val FROM system_settings WHERE key = 'official_chat_logo' LIMIT 1"
     ).fetchone()
-    return row['val'] if row and row['val'] else '/logo192.png'
+    val = row["val"] if row and row["val"] else ""
+    if val and is_valid_official_chat_logo(cursor, val, upload_folder=upload_folder):
+        return val
+    return "" if empty_when_unset else "/logo192.png"
 
 
 def ensure_chat_team_user(cursor):

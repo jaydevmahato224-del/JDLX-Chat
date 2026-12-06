@@ -220,7 +220,12 @@ def service_root():
 
 def _build_safe_download_filename(raw_name, source_name):
     cleaned_source = os.path.basename((source_name or "").replace("\\", "/")).strip()
-    cleaned_source = re.sub(r"^chat_[a-f0-9]{8,}_", "", cleaned_source, flags=re.IGNORECASE)
+    cleaned_source = re.sub(
+        r"^(?:chat_logo|chat|avatar)_[a-f0-9]{6,}_",
+        "",
+        cleaned_source,
+        flags=re.IGNORECASE,
+    )
     src_ext = os.path.splitext(cleaned_source)[1].lower()
 
     candidate = os.path.basename((raw_name or "").replace("\\", "/")).strip()
@@ -506,10 +511,13 @@ def security_headers(response):
             "max-age=31536000; includeSubDomains",
         )
     if (
-        request.path.startswith("/api/")
-        and not request.path.startswith("/api/media-proxy/")
-        and request.path != "/api/chat/download/apk"
-        and "Cache-Control" not in response.headers
+        response.status_code >= 400
+        or (
+            request.path.startswith("/api/")
+            and not request.path.startswith("/api/media-proxy/")
+            and request.path != "/api/chat/download/apk"
+            and "Cache-Control" not in response.headers
+        )
     ):
         response.headers["Cache-Control"] = "no-store"
         response.headers.setdefault("Pragma", "no-cache")

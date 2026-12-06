@@ -34,7 +34,6 @@ export default function IncomingCallModal({ nickname }) {
   // immediately; the state only drives the disabled/spinner UI.
   const answeringRef = useRef(false)
   const [answering, setAnswering] = useState(false)
-  const [avatarFailed, setAvatarFailed] = useState(false)
   const [fullScreenUi, setFullScreenUi] = useState(() => isFullScreenCallUiEnabled())
 
   useEffect(() => subscribeFullScreenCallUi(setFullScreenUi), [])
@@ -114,10 +113,6 @@ export default function IncomingCallModal({ nickname }) {
     matchingConv?.other_user?.profile_image ||
     null
 
-  useEffect(() => {
-    setAvatarFailed(false)
-  }, [currentPeerAvatar])
-
   const presence = useAnimatedPresence(
     isIncomingVisible
       ? {
@@ -151,15 +146,12 @@ export default function IncomingCallModal({ nickname }) {
 
   const renderAvatar = (sizeClass) => (
     <div className={`relative z-10 flex ${sizeClass} shrink-0 items-center justify-center overflow-hidden rounded-full border-2 border-[#facc15]/45 bg-[#121419] shadow-[0_0_36px_rgba(250,204,21,0.18)]`}>
-      {!avatarFailed ? (
-        <AvatarImage
-          src={rawAvatar}
-          loading="eager"
-          onError={() => setAvatarFailed(true)}
-          className="h-full w-full object-cover"
-          fallback={avatarFallback}
-        />
-      ) : avatarFallback}
+      <AvatarImage
+        src={rawAvatar}
+        loading="eager"
+        className="h-full w-full object-cover"
+        fallback={avatarFallback}
+      />
     </div>
   )
 

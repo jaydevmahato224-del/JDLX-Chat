@@ -2263,11 +2263,11 @@ export const useChatStore = create((set, get) => ({
       for (const field of Object.keys(fields)) {
         if (fields[field] !== undefined) updatedUser[field] = saved[field]
       }
-      const currentToken = get().chatToken
-      const currentRoom = get().activeRoom
 
       lastProfileSyncAt = Date.now()
-      get().setChatAuth(currentToken, updatedUser, currentRoom)
+      // Update only chatUser instead of calling setChatAuth(), which re-applies stale
+      // localStorage conversation/friend caches and re-runs auth bootstrap hooks.
+      set({ chatUser: updatedUser, error: null })
       return { success: true, user: updatedUser }
     } catch (err) {
       return { success: false, error: err.message }

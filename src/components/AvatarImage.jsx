@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { getAvatarCandidates } from '../config'
-
-const AVATAR_RECOVERY_DELAYS_MS = [4000, 12000]
+import { AVATAR_RECOVERY_DELAYS_MS } from '../utils/avatarHelpers'
 
 /**
  * Resilient user/group avatar image that:
@@ -55,6 +54,7 @@ export default function AvatarImage({
     }
 
     window.addEventListener('online', triggerRecovery)
+    window.addEventListener('focus', triggerRecovery)
     document.addEventListener('visibilitychange', onVisibility)
 
     let timerId = null
@@ -67,6 +67,7 @@ export default function AvatarImage({
 
     return () => {
       window.removeEventListener('online', triggerRecovery)
+      window.removeEventListener('focus', triggerRecovery)
       document.removeEventListener('visibilitychange', onVisibility)
       if (timerId) clearTimeout(timerId)
     }

@@ -304,3 +304,74 @@ def test_persistent_avatar_survives_expired_sig_and_ephemeral_disk_wipe_with_tra
     db.commit()
     expired_other = f"/static/uploads/{other_fname}?m={media_signature(other_fname, issued_at=old_ts)}"
     assert client.get(expired_other).status_code == 403
+
+
+def test_avatar_prefix_isolation_branding_self_heal_and_error_no_store(client, db, tmp_path, monkeypatch):
+    import chat_app
+    import chat_routes
+    import database
+
+    monkeypatch.setitem(chat_app.app.config, "UPLOAD_FOLDER", str(tmp_path))
+
+    user = _register(client, "Prefix User", f"pfx_{uuid.uuid4().hex[:6]}", "9877100020")
+    auth = {"Authorization": f"Bearer {user['chat_token']}"}
+
+    png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+    up = client.post(
+        "/api/chat/upload",
+        headers=auth,
+        data={"kind": "avatar", "file": (io.BytesIO(png_bytes), "my_photo.png", "image/png")},
+        content_type="multipart/form-data",
+    )
+    assert up.status_code == 200, up.get_json()
+    up_data = up.get_json()["data"]
+    fname = up_data["filename"]
+    assert fname.startswith("avatar_")
+    assert not fname.startswith("chat_")
+
+    # Backdate to 30 days old without attaching to a user yet — legacy LIKE 'chat_%'
+    # sweeps (and the current sweep) must still never delete avatar uploads.
+    db.execute(
+        "UPDATE uploaded_media SET created_at = datetime('now', '-30 days') WHERE filename = ?",
+        (fname,),
+    )
+    db.commit()
+    chat_routes._run_orphaned_chat_uploads_sweep(str(tmp_path))
+    assert db.execute("SELECT 1 FROM uploaded_media WHERE filename = ?", (fname,)).fetchone() is not None
+
+    # Save on profile, wipe disk, verify clean download filename & serving.
+    prof = client.put("/api/chat/profile", headers=auth, json={"profile_image": up_data["url"]})
+    assert prof.status_code == 200
+    (tmp_path / fname).unlink(missing_ok=True)
+    dl = client.get(f"{up_data['url']}&download=1")
+    assert dl.status_code == 200
+    assert dl.headers.get("Content-Disposition") == 'attachment; filename="my_photo.png"'
+
+    # Missing upload 404 responses on /static/uploads/ must never be cached.
+    missing_res = client.get("/static/uploads/avatar_0123456789abcdef_missing.jpg")
+    assert missing_res.status_code == 404
+    assert missing_res.headers.get("Cache-Control") == "no-store"
+
+    # Managed chat_logo_* absent from both disk and uploaded_media self-heals on branding/team sync.
+    wiped_logo_name = f"chat_logo_{uuid.uuid4().hex[:12]}_gone.png"
+    wiped_logo_url = f"/static/uploads/{wiped_logo_name}"
+    db.execute(
+        """INSERT INTO system_settings (key, value) VALUES ('official_chat_logo', ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+        (wiped_logo_url,),
+    )
+    db.commit()
+
+    branding_missing = client.get("/api/chat/branding").get_json()["data"]
+    assert branding_missing["official_chat_logo"] == ""
+    assert database.resolve_official_chat_logo(db.cursor(), upload_folder=str(tmp_path)) == "/logo192.png"
+
+    # Once the blob exists in uploaded_media, branding serves it again (even when disk is empty).
+    db.execute(
+        "INSERT INTO uploaded_media (filename, mime_type, data) VALUES (?, 'image/png', ?)",
+        (wiped_logo_name, png_bytes),
+    )
+    db.commit()
+    branding_ok = client.get("/api/chat/branding").get_json()["data"]
+    assert branding_ok["official_chat_logo"] == wiped_logo_url
+    assert database.resolve_official_chat_logo(db.cursor(), upload_folder=str(tmp_path)) == wiped_logo_url

@@ -71,6 +71,14 @@ export function shouldUseSameOriginMediaProxy({
   )
 }
 
+export const AVATAR_RECOVERY_DELAYS_MS = [3000, 8000, 20000, 45000]
+
+export function resolveCustomTeamLogo(logo, bundledLogo = '/logo192.png') {
+  const clean = normalizeMediaValue(logo)
+  if (!clean || clean === bundledLogo) return ''
+  return clean
+}
+
 /**
  * Ordered list of image URLs to try for an avatar/upload before falling back
  * to initials/placeholder UI.

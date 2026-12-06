@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ArrowLeft, Lock, ShieldCheck, X } from 'lucide-react'
-import { resolveMediaUrl } from '../config'
+import AvatarImage from './AvatarImage'
+import { resolveCustomTeamLogo } from '../utils/avatarHelpers'
 import { apiFetch } from '../utils/apiFetch'
 import { useChatStore } from '../store/useChatStore'
 
@@ -14,11 +15,15 @@ const AVATAR_SIZES = {
 }
 
 export function TeamAvatar({ logo, isLight = false, size = 'md' }) {
-  const [failedSrc, setFailedSrc] = useState('')
-  const resolved = logo && logo !== appLogo ? resolveMediaUrl(logo) : appLogo
-  const effectiveSrc = resolved && resolved !== failedSrc ? resolved : appLogo
-  const isBundledLogo = effectiveSrc === appLogo
+  const customLogo = resolveCustomTeamLogo(logo, appLogo)
   const sizeClass = AVATAR_SIZES[size] || AVATAR_SIZES.md
+  const bundledImg = (
+    <img
+      className="h-full w-full object-contain p-0.5"
+      alt="JDLX Chat Team logo"
+      src={appLogo}
+    />
+  )
 
   return (
     <span
@@ -28,14 +33,17 @@ export function TeamAvatar({ logo, isLight = false, size = 'md' }) {
           : 'border-white/10 bg-[#14171b]'
       }`}
     >
-      <img
-        className={`h-full w-full ${isBundledLogo ? 'object-contain p-0.5' : 'object-cover'}`}
-        alt="JDLX Chat Team logo"
-        src={effectiveSrc}
-        onError={() => {
-          if (effectiveSrc !== appLogo) setFailedSrc(effectiveSrc)
-        }}
-      />
+      {customLogo ? (
+        <AvatarImage
+          src={customLogo}
+          alt="JDLX Chat Team logo"
+          loading="eager"
+          className="h-full w-full object-cover"
+          fallback={bundledImg}
+        />
+      ) : (
+        bundledImg
+      )}
     </span>
   )
 }

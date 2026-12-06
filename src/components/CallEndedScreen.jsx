@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect } from 'react'
 import { Phone, Video, X, PhoneOff } from 'lucide-react'
 import { useChatStore } from '../store/useChatStore'
 import { backdropMotionClass, modalMotionClass, useAnimatedPresence } from '../hooks/useAnimatedPresence'
@@ -32,11 +32,6 @@ export default function CallEndedScreen({ getCallNickname }) {
   const dismissCallEnded = useChatStore((s) => s.dismissCallEnded)
   const initiateCall = useChatStore((s) => s.initiateCall)
   const activeCall = useChatStore((s) => s.activeCall)
-  const [avatarFailed, setAvatarFailed] = useState(false)
-
-  useEffect(() => {
-    setAvatarFailed(false)
-  }, [callEndedInfo?.peerAvatar])
 
   // Auto-dismiss so the summary never blocks the conversation behind it. A new
   // incoming call cancels it immediately (the modal takes over the screen).
@@ -72,17 +67,12 @@ export default function CallEndedScreen({ getCallNickname }) {
     <div className={`fixed inset-0 z-[95] flex items-center justify-center bg-[#0b0b0d] px-6 pt-[max(1rem,env(safe-area-inset-top,0px))] pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] ${backdropMotionClass(presence.isClosing)}`}>
       <div className={`w-full max-w-sm text-center ${modalMotionClass(presence.isClosing)}`}>
         <div className="mx-auto mb-5 flex h-24 w-24 items-center justify-center overflow-hidden rounded-full bg-[#1b1b20] ring-2 ring-[#2a2a31]">
-          {!avatarFailed ? (
-            <AvatarImage
-              src={info.peerAvatar}
-              loading="eager"
-              onError={() => setAvatarFailed(true)}
-              className="h-full w-full object-cover"
-              fallback={<span className="text-3xl font-black text-zinc-300">{initial}</span>}
-            />
-          ) : (
-            <span className="text-3xl font-black text-zinc-300">{initial}</span>
-          )}
+          <AvatarImage
+            src={info.peerAvatar}
+            loading="eager"
+            className="h-full w-full object-cover"
+            fallback={<span className="text-3xl font-black text-zinc-300">{initial}</span>}
+          />
         </div>
 
         <div className="mb-1 text-xl font-black text-white">{name}</div>
