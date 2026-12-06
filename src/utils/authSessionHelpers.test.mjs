@@ -8,6 +8,7 @@ import {
   SERVER_BUSY_ERROR_MESSAGE,
   SESSION_HINT_KEY,
   TIMEOUT_ERROR_MESSAGE,
+  classifyRefreshFailureStatus,
   consumeLegacyAuthFromStorage,
   createTimeoutError,
   executeAuthSubmission,
@@ -20,6 +21,7 @@ import {
   resolveChatRequestUrl,
   sanitizeUsernameInput,
   scrubAuthFromStorage,
+  shouldSendCookieOnlyAuthHeader,
 } from './authSessionHelpers.js'
 
 function createMockStorage(initial = {}) {
@@ -51,15 +53,44 @@ test('resolveChatRequestUrl uses same-origin /api proxy only for Vercel web cook
     resolveChatRequestUrl('/chat/conversations', { apiBaseUrl: apiBase, hostname: 'jdlx-chat.vercel.app', isNative: false }),
     `${apiBase}/chat/conversations`
   )
-  // Capacitor native and custom domains call API_BASE_URL directly
+  // Vercel web/preview domains AND custom production domain (chat.jdlxmobile.in)
+  // use the same-origin Vercel /api rewrite so third-party cookie blocking never
+  // breaks refresh tokens; Capacitor native calls Railway API directly.
+  assert.equal(
+    resolveChatRequestUrl('/chat/auth/login', { apiBaseUrl: apiBase, hostname: 'chat.jdlxmobile.in', isNative: false }),
+    '/api/chat/auth/login'
+  )
+  assert.equal(
+    resolveChatRequestUrl('/chat/auth/refresh', { apiBaseUrl: apiBase, hostname: 'chat.jdlxmobile.in', isNative: false }),
+    '/api/chat/auth/refresh'
+  )
   assert.equal(
     resolveChatRequestUrl('/chat/auth/login', { apiBaseUrl: apiBase, hostname: 'localhost', isNative: true }),
     `${apiBase}/chat/auth/login`
   )
   assert.equal(
-    resolveChatRequestUrl('/chat/auth/login', { apiBaseUrl: apiBase, hostname: 'chat.jdlxmobile.in', isNative: false }),
+    resolveChatRequestUrl('/chat/auth/login', { apiBaseUrl: apiBase, hostname: 'other.example.com', isNative: false }),
     `${apiBase}/chat/auth/login`
   )
+})
+
+test('shouldSendCookieOnlyAuthHeader and classifyRefreshFailureStatus separate native/transient from revoked', () => {
+  assert.equal(shouldSendCookieOnlyAuthHeader({ isNative: false }), true)
+  assert.equal(shouldSendCookieOnlyAuthHeader({ isNative: true }), false)
+
+  // Genuine rejection statuses log out cleanly
+  assert.equal(classifyRefreshFailureStatus(400), true)
+  assert.equal(classifyRefreshFailureStatus(401), true)
+  assert.equal(classifyRefreshFailureStatus(403), true)
+  assert.equal(classifyRefreshFailureStatus(404), true)
+
+  // Transient backend/rate-limit/network errors must never force logout
+  assert.equal(classifyRefreshFailureStatus(429), false)
+  assert.equal(classifyRefreshFailureStatus(500), false)
+  assert.equal(classifyRefreshFailureStatus(502), false)
+  assert.equal(classifyRefreshFailureStatus(503), false)
+  assert.equal(classifyRefreshFailureStatus(504), false)
+  assert.equal(classifyRefreshFailureStatus(0), false)
 })
 
 test('consumeLegacyAuthFromStorage extracts tokens once and scrubs all legacy keys', () => {

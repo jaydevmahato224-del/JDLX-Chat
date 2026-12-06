@@ -10,6 +10,8 @@ package in.jdlxmobile.chat;
 public final class AppVisibility {
 
     private static volatile boolean foreground = false;
+    private static volatile String activeRoomId = "";
+    private static volatile boolean viewingTeamUpdates = false;
 
     private AppVisibility() { }
 
@@ -19,5 +21,24 @@ public final class AppVisibility {
 
     public static void setForeground(boolean value) {
         foreground = value;
+    }
+
+    public static void setActiveRoom(String roomId, boolean teamUpdates) {
+        String normalized = roomId == null ? "" : roomId.trim();
+        if (teamUpdates && normalized.isEmpty()) {
+            activeRoomId = "";
+            viewingTeamUpdates = true;
+            return;
+        }
+        viewingTeamUpdates = false;
+        activeRoomId = normalized;
+    }
+
+    public static boolean isViewingTarget(String roomId, boolean isTeamUpdate) {
+        if (!foreground) return false;
+        if (isTeamUpdate && viewingTeamUpdates) return true;
+        String target = roomId == null ? "" : roomId.trim();
+        String current = activeRoomId == null ? "" : activeRoomId.trim();
+        return !target.isEmpty() && target.equals(current);
     }
 }

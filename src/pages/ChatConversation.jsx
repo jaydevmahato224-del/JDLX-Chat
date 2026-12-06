@@ -122,7 +122,12 @@ import {
   requestSingleAppPermission,
   openNativeAppSettings
 } from '../utils/appPermissions'
-import { openNativeFullScreenIntentSettings, syncNativeCallNicknames, syncNativeFullScreenCallUi } from '../utils/callNative'
+import {
+  openNativeFullScreenIntentSettings,
+  syncNativeActiveRoom,
+  syncNativeCallNicknames,
+  syncNativeFullScreenCallUi,
+} from '../utils/callNative'
 import { createNicknameLookup, getContactKeys, getNicknameKeys, nicknamesByCallRoom } from '../utils/contactNicknames'
 import {
   isFullScreenCallUiEnabled,
@@ -131,10 +136,13 @@ import {
   getFullScreenCallUiPlatformHint
 } from '../utils/callUiPreference'
 import {
+  clearDeliveredNotificationsForTarget,
   initChatNativePush,
   syncChatPushToken,
   consumePendingChatPushNav
 } from '../utils/nativePush'
+import { setLiveNotificationTarget } from '../utils/liveNotificationContext'
+import { registerNativeBackHandler } from '../utils/nativeBackHandler'
 import { useDialogA11y } from '../hooks/useDialogA11y'
 import {
   backdropMotionClass,
@@ -158,6 +166,7 @@ import {
 } from '../utils/screenProtection'
 import toast from 'react-hot-toast'
 import { isIOSDevice, IOS_THEME_LOCK_NOTICE } from '../utils/platformCapabilities'
+import { showNativeKeyboard } from '../utils/nativePlugins'
 import IncomingCallModal from '../components/IncomingCallModal'
 import { playSound, setSoundEnabled } from '../utils/sounds'
 import CallScreen from '../components/CallScreen'
@@ -461,6 +470,8 @@ export default function ChatConversation() {
   // Mobile VisualViewport & Keyboard Docking (Zero-jitter layout)
   const rootContainerRef = useRef(null)
   const [isKeyboardOpen, setIsKeyboardOpen] = useState(false)
+  const isKeyboardOpenRef = useRef(false)
+  isKeyboardOpenRef.current = isKeyboardOpen
   const maxViewportHeightRef = useRef(typeof window !== 'undefined' ? window.innerHeight : 800)
   const syncVisualViewportRef = useRef(null)
   const focusViewportTimersRef = useRef([])
@@ -2218,20 +2229,24 @@ export default function ChatConversation() {
     }
   })
 
+  const pinnedRoomIdsRef = useRef(pinnedRoomIds)
+  pinnedRoomIdsRef.current = pinnedRoomIds
+
   const togglePinConversation = useCallback((e, roomId) => {
     if (e && typeof e.stopPropagation === 'function') e.stopPropagation()
     if (!roomId || roomId === 'jdlx-team') return
-    setPinnedRoomIds((prev) => {
-      const isPinned = prev.some((id) => sameId(id, roomId))
-      const next = isPinned ? prev.filter((id) => !sameId(id, roomId)) : [...prev, roomId]
-      try {
-        localStorage.setItem('jdlx_chat_pinned_rooms', JSON.stringify(next))
-      } catch {}
-      toast.success(isPinned ? 'Chat unpinned' : 'Chat pinned to top', {
-        icon: isPinned ? '📌' : '⭐',
-        duration: 2000
-      })
-      return next
+    const wasPinned = pinnedRoomIdsRef.current.some((id) => sameId(id, roomId))
+    const next = wasPinned
+      ? pinnedRoomIdsRef.current.filter((id) => !sameId(id, roomId))
+      : [...pinnedRoomIdsRef.current, roomId]
+    pinnedRoomIdsRef.current = next
+    setPinnedRoomIds(next)
+    try {
+      localStorage.setItem('jdlx_chat_pinned_rooms', JSON.stringify(next))
+    } catch {}
+    toast.success(wasPinned ? 'Chat unpinned' : 'Chat pinned to top', {
+      icon: wasPinned ? '📌' : '⭐',
+      duration: 2000
     })
   }, [])
 
@@ -2941,12 +2956,43 @@ export default function ChatConversation() {
     toggleReaction(m.id, '❤️')
   }, [toggleReaction])
 
+  const focusComposerForReply = useCallback(() => {
+    const focusInput = () => {
+      const el = textareaRef.current
+      if (!el || el.disabled) return false
+      if (document.activeElement === el && !isKeyboardOpenRef.current) {
+        // When Android/iOS hides the soft keyboard via Back while keeping DOM
+        // focus on the textarea, a bare focus() is a no-op; cycle focus inline.
+        el.blur()
+      }
+      try {
+        el.focus({ preventScroll: true })
+      } catch {
+        el.focus()
+      }
+      try {
+        const len = el.value?.length ?? 0
+        el.setSelectionRange(len, len)
+      } catch {
+        /* ignore selection error */
+      }
+      return document.activeElement === el
+    }
+
+    focusInput()
+    showNativeKeyboard()
+    requestAnimationFrame(() => {
+      const el = textareaRef.current
+      if (el && !el.disabled && document.activeElement !== el) {
+        focusInput()
+      }
+    })
+  }, [])
+
   const handleSwipeReply = useCallback((msg) => {
     if (!msg || (typeof msg.id === 'number' && msg.id < 0)) return
     setReplyTo(msg)
-    if (textareaRef.current) {
-      textareaRef.current.focus()
-    }
+    focusComposerForReply()
     // Auto-scroll slightly if at bottom so the reply bar doesn't push latest message out of view
     setTimeout(() => {
       const el = messagesContainerRef.current
@@ -2957,7 +3003,7 @@ export default function ChatConversation() {
         }
       }
     }, 80)
-  }, [])
+  }, [focusComposerForReply])
 
   const handleLongPressMessage = useCallback((msg, rect) => {
     triggerHaptic('heavy')
@@ -3014,9 +3060,14 @@ export default function ChatConversation() {
           elStyle.setProperty('--mobile-vv-top', `${vTop}px`)
           elStyle.setProperty('--mobile-vv-height', `${vh}px`)
           elStyle.top = `${vTop}px`
+          elStyle.left = '0px'
+          elStyle.right = '0px'
           elStyle.height = `${vh}px`
           elStyle.maxHeight = `${vh}px`
           elStyle.bottom = 'auto'
+        }
+        if (messagesContainerRef.current && messagesContainerRef.current.scrollLeft !== 0) {
+          messagesContainerRef.current.scrollLeft = 0
         }
       })
     }
@@ -3181,9 +3232,9 @@ export default function ChatConversation() {
     }
   }
 
-  // 1. Guard route: redirect to chat login if no chat session exists
+  // 1. Guard route: redirect to chat login only when no active or reconnecting session exists
   useEffect(() => {
-    if (!chatToken) {
+    if (!chatToken && !useChatStore.getState().sessionReconnectPending) {
       navigate('/chat/login', { replace: true })
     }
   }, [chatToken, navigate])
@@ -3644,6 +3695,52 @@ export default function ChatConversation() {
     }
   }, [activeRoomId, mobileView])
 
+  // Track which conversation is actively live on screen so APK foreground
+  // push alerts & notification tray badges stay suppressed for the open chat.
+  useEffect(() => {
+    const syncLiveRoomNotificationTarget = () => {
+      const isVisible = typeof document === 'undefined' ? true : document.visibilityState === 'visible'
+      const isPaneVisible = mobileView === 'chat' || isWideChatViewport()
+      const viewingTeam = Boolean(isVisible && isPaneVisible && teamUpdatesOpen && !activeRoomId)
+      const liveRoomId =
+        isVisible && isPaneVisible && !teamUpdatesOpen && activeConversation && activeRoomId != null
+          ? activeRoomId
+          : null
+
+      setLiveNotificationTarget({
+        isVisible: Boolean(isVisible && isPaneVisible),
+        activeChatRoomId: liveRoomId,
+        isViewingTeamUpdates: viewingTeam,
+      })
+      syncNativeActiveRoom({ roomId: liveRoomId, isTeamUpdates: viewingTeam })
+
+      if (liveRoomId != null || viewingTeam) {
+        clearDeliveredNotificationsForTarget({
+          roomId: liveRoomId,
+          isTeamUpdates: viewingTeam,
+        })
+      }
+    }
+
+    syncLiveRoomNotificationTarget()
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', syncLiveRoomNotificationTarget)
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('resize', syncLiveRoomNotificationTarget, { passive: true })
+    }
+    return () => {
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', syncLiveRoomNotificationTarget)
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('resize', syncLiveRoomNotificationTarget)
+      }
+      setLiveNotificationTarget({ isVisible: false, activeChatRoomId: null, isViewingTeamUpdates: false })
+      syncNativeActiveRoom({ roomId: null, isTeamUpdates: false })
+    }
+  }, [activeRoomId, activeConversation, mobileView, teamUpdatesOpen])
+
   // Disengage bottom-pinning on the very first touch, pointer, or wheel input
   // so mobile scrolling never fights initial hydration or resize anchoring.
   useEffect(() => {
@@ -3814,82 +3911,60 @@ export default function ChatConversation() {
 
   useEffect(() => {
     if (!isCapacitorNative()) return undefined
-    let handle = null
-    let active = true
+    return registerNativeBackHandler(() => {
+      const storeState = useChatStore.getState()
+      const c = storeState.activeCall
+      const uid = storeState.chatUser?.id
+      const callFullscreen = Boolean(
+        c && !storeState.callIsMinimized
+        && (c.state === 'active' || (c.state === 'ringing' && String(c.callerId) === String(uid)))
+      )
+      if (callFullscreen) { storeState.minimizeCall(); return true }
+      if (storeState.callEndedInfo) { storeState.dismissCallEnded(); return true }
+      if (storeState.callHistoryOpen) { storeState.closeCallHistory(); return true }
 
-    ;(async () => {
-      try {
-        const { App } = await import('@capacitor/app')
-        const listener = await App.addListener('backButton', () => {
-          const storeState = useChatStore.getState()
-          const c = storeState.activeCall
-          const uid = storeState.chatUser?.id
-          const callFullscreen = Boolean(
-            c && !storeState.callIsMinimized
-            && (c.state === 'active' || (c.state === 'ringing' && String(c.callerId) === String(uid)))
-          )
-          if (callFullscreen) { storeState.minimizeCall(); return }
-          if (storeState.callEndedInfo) { storeState.dismissCallEnded(); return }
-          if (storeState.callHistoryOpen) { storeState.closeCallHistory(); return }
-
-          const s = backHandlerStateRef.current
-          if (s.appOnlyNoticeTitle) {
-            setAppOnlyNoticeTitle('')
-            setAppOnlyNoticeMeta(null)
-            return
-          }
-          if (s.privacyShieldTarget) { setPrivacyShieldTarget(null); return }
-          if (s.statusViewerState) { setStatusViewerState(null); return }
-          if (s.showStatusComposer) { setShowStatusComposer(false); return }
-          if (s.showCapsuleModal) { setShowCapsuleModal(false); return }
-          if (s.showMemoriesModal) { setShowMemoriesModal(false); return }
-          if (s.showGhostModal) { setShowGhostModal(false); return }
-          if (s.showMoodModal) { setShowMoodModal(false); return }
-          if (s.showReconnectModal) { setShowReconnectModal(false); return }
-          if (s.confirmDialog) { setConfirmDialog(null); return }
-          if (s.selectedPreviewImage) { handleClosePreview(); return }
-          if (s.friendQuickActionsTarget) { setFriendQuickActionsTarget(null); return }
-          if (s.showFriendsMenu) { setShowFriendsMenu(false); return }
-          if (s.showMobileListMenu) { setShowMobileListMenu(false); return }
-          if (s.showMobileChatMenu) { setShowMobileChatMenu(false); return }
-          if (s.showSafetyVerificationModal) { setShowSafetyVerificationModal(false); return }
-          if (s.showDisappearingModal) { setShowDisappearingModal(false); return }
-          if (s.showStarredModal) { setShowStarredModal(false); return }
-          if (s.showMuteModal) { setShowMuteModal(false); return }
-          if (s.showWallpaperModal) { setShowWallpaperModal(false); return }
-          if (s.showAddGroupMembers) { setShowAddGroupMembers(false); return }
-          if (s.showCreateGroupModal) { setShowCreateGroupModal(false); return }
-          if (s.showContactInfoModal) { setShowContactInfoModal(false); return }
-          if (s.showPwaInstallModal) { setShowPwaInstallModal(false); return }
-          if (s.showReportModal) { setShowReportModal(false); return }
-          if (s.showBroadcastComposer) { setShowBroadcastComposer(false); return }
-          if (s.showNotificationsDrawer) { setShowNotificationsDrawer(false); return }
-          if (s.showProfileDrawer) { setShowProfileDrawer(false); return }
-          if (s.showAddFriendModal) { setShowAddFriendModal(false); return }
-          if (s.showAttachmentTray) { setShowAttachmentTray(false); return }
-          if (s.showEmojiPicker) { setShowEmojiPicker(false); return }
-          if (s.actionMessage) { setActionMessage(null); return }
-          if (s.editingId) { setEditingId(null); setEditDraft(''); return }
-          if (s.showMenu) { setShowMenu(false); return }
-          if (s.mobileView === 'chat') { setMobileView('list'); return }
-          App.exitApp()
-        })
-        if (!active) {
-          listener.remove().catch(() => {})
-        } else {
-          handle = listener
-        }
-      } catch (e) {
-        console.warn('Android back handler unavailable:', e)
+      const s = backHandlerStateRef.current
+      if (s.appOnlyNoticeTitle) {
+        setAppOnlyNoticeTitle('')
+        setAppOnlyNoticeMeta(null)
+        return true
       }
-    })()
-
-    return () => {
-      active = false
-      if (handle) {
-        handle.remove().catch(() => {})
-      }
-    }
+      if (s.privacyShieldTarget) { setPrivacyShieldTarget(null); return true }
+      if (s.statusViewerState) { setStatusViewerState(null); return true }
+      if (s.showStatusComposer) { setShowStatusComposer(false); return true }
+      if (s.showCapsuleModal) { setShowCapsuleModal(false); return true }
+      if (s.showMemoriesModal) { setShowMemoriesModal(false); return true }
+      if (s.showGhostModal) { setShowGhostModal(false); return true }
+      if (s.showMoodModal) { setShowMoodModal(false); return true }
+      if (s.showReconnectModal) { setShowReconnectModal(false); return true }
+      if (s.confirmDialog) { setConfirmDialog(null); return true }
+      if (s.selectedPreviewImage) { handleClosePreview(); return true }
+      if (s.friendQuickActionsTarget) { setFriendQuickActionsTarget(null); return true }
+      if (s.showFriendsMenu) { setShowFriendsMenu(false); return true }
+      if (s.showMobileListMenu) { setShowMobileListMenu(false); return true }
+      if (s.showMobileChatMenu) { setShowMobileChatMenu(false); return true }
+      if (s.showSafetyVerificationModal) { setShowSafetyVerificationModal(false); return true }
+      if (s.showDisappearingModal) { setShowDisappearingModal(false); return true }
+      if (s.showStarredModal) { setShowStarredModal(false); return true }
+      if (s.showMuteModal) { setShowMuteModal(false); return true }
+      if (s.showWallpaperModal) { setShowWallpaperModal(false); return true }
+      if (s.showAddGroupMembers) { setShowAddGroupMembers(false); return true }
+      if (s.showCreateGroupModal) { setShowCreateGroupModal(false); return true }
+      if (s.showContactInfoModal) { setShowContactInfoModal(false); return true }
+      if (s.showPwaInstallModal) { setShowPwaInstallModal(false); return true }
+      if (s.showReportModal) { setShowReportModal(false); return true }
+      if (s.showBroadcastComposer) { setShowBroadcastComposer(false); return true }
+      if (s.showNotificationsDrawer) { setShowNotificationsDrawer(false); return true }
+      if (s.showProfileDrawer) { setShowProfileDrawer(false); return true }
+      if (s.showAddFriendModal) { setShowAddFriendModal(false); return true }
+      if (s.showAttachmentTray) { setShowAttachmentTray(false); return true }
+      if (s.showEmojiPicker) { setShowEmojiPicker(false); return true }
+      if (s.actionMessage) { setActionMessage(null); return true }
+      if (s.editingId) { setEditingId(null); setEditDraft(''); return true }
+      if (s.showMenu) { setShowMenu(false); return true }
+      if (s.mobileView === 'chat') { setMobileView('list'); return true }
+      return false
+    })
   }, [])
 
   // Native incoming-call screen / notification action deep link:
@@ -6070,6 +6145,16 @@ export default function ChatConversation() {
         if (messagesContainerRef.current && messagesContainerRef.current.scrollLeft !== 0) {
           messagesContainerRef.current.scrollLeft = 0
         }
+        requestAnimationFrame(() => {
+          if (messagesContainerRef.current && messagesContainerRef.current.scrollLeft !== 0) {
+            messagesContainerRef.current.scrollLeft = 0
+          }
+        })
+        setTimeout(() => {
+          if (messagesContainerRef.current && messagesContainerRef.current.scrollLeft !== 0) {
+            messagesContainerRef.current.scrollLeft = 0
+          }
+        }, 320)
         if (ringHighlight) {
           el.classList.add('ring-4', 'ring-amber-400', 'ring-offset-2')
           setTimeout(() => {
@@ -8869,7 +8954,7 @@ export default function ChatConversation() {
                   touchAction: 'pan-y',
                   overscrollBehaviorX: 'none'
                 }}
-                className={`relative flex-1 min-h-0 min-w-0 space-y-1.5 overflow-x-hidden overflow-y-auto overscroll-contain px-3 py-4 transition-colors sm:px-6 ${
+                className={`relative flex-1 min-h-0 min-w-0 overflow-x-hidden overflow-y-auto overscroll-contain transition-colors ${
                   activeWallpaperClass
                 } ${
                   !activeWallpaperClass ? (isLight ? 'bg-[#f8f9fb]' : 'bg-[#0b0d10]') : ''
@@ -8891,7 +8976,7 @@ export default function ChatConversation() {
                   </div>
                 )}
                 {/* WhatsApp-Style End-to-End Encryption Notice (Appears only once messages are loaded) */}
-                <div ref={messagesContentRef} className="relative z-10 w-full min-w-0 max-w-full space-y-1.5">
+                <div ref={messagesContentRef} className="relative z-10 w-full min-w-0 max-w-full overflow-x-clip px-3 py-4 sm:px-6 space-y-1.5">
                 {!((messagesLoading || (activeRoomId && !sameId(initialRoomFetchedRef.current, activeRoomId))) && (!messages || messages.length === 0)) && (
                   <div className="w-full flex justify-center my-3 px-3 select-none animate-in fade-in duration-300">
                     <div className={`max-w-[92%] sm:max-w-sm rounded-2xl px-3.5 py-2 text-center flex items-center justify-center gap-2 border shadow-xs ${
@@ -9748,7 +9833,7 @@ export default function ChatConversation() {
                           }
                         }}
                         disabled={isComposerSendDisabled}
-                        className={`flex-1 w-full min-w-0 px-2 py-1.5 sm:py-2 bg-transparent border-0 focus:outline-none focus-visible:outline-none focus:ring-0 focus-visible:ring-0 no-focus-outline text-base sm:text-sm font-medium resize-none overflow-x-hidden overflow-y-auto max-h-[120px] leading-relaxed ${
+                        className={`flex-1 w-full min-w-0 px-2 py-1.5 sm:py-2 bg-transparent border-0 focus:outline-none focus-visible:outline-none focus:ring-0 focus-visible:ring-0 no-focus-outline text-[14.5px] sm:text-sm font-medium resize-none overflow-x-hidden overflow-y-auto max-h-[120px] leading-relaxed ${
                           isLight ? 'text-slate-900 placeholder:text-slate-400' : 'text-white placeholder:text-zinc-400'
                         }`}
                       />
@@ -12772,7 +12857,7 @@ export default function ChatConversation() {
                     triggerHaptic('light')
                     setReplyTo(actionMessage)
                     handleCloseActionMenu()
-                    if (textareaRef.current) textareaRef.current.focus()
+                    focusComposerForReply()
                   }}
                   className={`w-full text-left px-3.5 py-2.5 rounded-xl text-xs font-bold flex items-center justify-between transition-colors cursor-pointer ${
                     isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-[#25252e] text-zinc-100'
@@ -15672,6 +15757,32 @@ export default function ChatConversation() {
                   </div>
                   <ChevronRight className="w-4 h-4 opacity-40" />
                 </button>
+
+                {/* Pin / Unpin Chat */}
+                {(() => {
+                  const matchingConv = getConversationForFriend(friendQuickActionsTarget)
+                  if (!matchingConv || matchingConv.id === 'jdlx-team') return null
+                  const isConvPinned = pinnedRoomIds.some((id) => sameId(id, matchingConv.id))
+                  return (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        triggerHaptic('medium')
+                        togglePinConversation(e, matchingConv.id)
+                        setFriendQuickActionsTarget(null)
+                      }}
+                      className={`w-full px-3.5 py-2.5 text-left text-xs font-bold flex items-center justify-between cursor-pointer transition-colors ${
+                        isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-[#202026] text-zinc-200'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5">
+                        <Pin className={`w-4 h-4 text-amber-500 ${isConvPinned ? 'fill-amber-500' : ''}`} />
+                        <span>{isConvPinned ? 'Unpin Chat' : 'Pin Chat to Top'}</span>
+                      </div>
+                      <ChevronRight className="w-4 h-4 opacity-40" />
+                    </button>
+                  )
+                })()}
 
                 {/* Edit Device Nickname */}
                 <button

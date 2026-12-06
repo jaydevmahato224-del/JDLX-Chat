@@ -67,3 +67,45 @@ export async function openNativeFullScreenIntentSettings() {
     return false
   }
 }
+
+export async function syncNativeActiveRoom({ roomId = null, isTeamUpdates = false } = {}) {
+  if (!isNative()) return
+  try {
+    await CallBridge.setActiveRoom({
+      roomId: roomId != null ? String(roomId) : '',
+      isTeamUpdates: Boolean(isTeamUpdates),
+    })
+  } catch {
+    /* older native shell without setActiveRoom ignores cleanly */
+  }
+}
+
+export async function saveNativeRefreshToken(token) {
+  if (!isNative() || !token) return false
+  try {
+    await CallBridge.saveRefreshToken({ token: String(token) })
+    return true
+  } catch (e) {
+    console.warn('native refresh token save failed:', e)
+    return false
+  }
+}
+
+export async function getNativeRefreshToken() {
+  if (!isNative()) return null
+  try {
+    const res = await CallBridge.getRefreshToken()
+    return typeof res?.token === 'string' && res.token.trim() ? res.token.trim() : null
+  } catch {
+    return null
+  }
+}
+
+export async function clearNativeRefreshToken() {
+  if (!isNative()) return
+  try {
+    await CallBridge.clearRefreshToken()
+  } catch (e) {
+    console.warn('native refresh token clear failed:', e)
+  }
+}

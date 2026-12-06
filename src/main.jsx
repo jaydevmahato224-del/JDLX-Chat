@@ -3,22 +3,38 @@ import ReactDOM from 'react-dom/client'
 import App from './App.jsx'
 import ChatErrorBoundary from './ChatErrorBoundary.jsx'
 import './index.css'
+import {
+  bindServiceWorkerLifecycle,
+  canHandlePreloadReload,
+  readUpdateSafetyState,
+} from './utils/pwaUpdateHelper.js'
 
 // Standalone JDLX Official Chat app — completely separate from the storefront.
 // This document/app shares zero auth state with jdlxmobile.in.
 
 // Auto-heal dynamic chunk preload errors (prevents blank screen after new bundle builds).
-// Guard against a reload loop: if the freshly loaded bundle still references a
-// missing chunk (bad CDN/proxy cache), reloading forever would trap the user.
+// Guard against reload loops, active WebRTC calls, or in-flight message sends.
 const CHUNK_RELOAD_KEY = 'jdlx_chunk_reloaded'
 window.addEventListener('vite:preloadError', (event) => {
-  // A reload cannot recover an uncached asset offline. Let the importing
-  // dialog show its local fallback and keep the current conversation open.
-  if (navigator.onLine === false) return
+  let lastReload = 0
+  try {
+    lastReload = Number(sessionStorage.getItem(CHUNK_RELOAD_KEY) || 0)
+  } catch {
+    lastReload = 0
+  }
+  const { hasActiveCall, isSending } = readUpdateSafetyState()
+  if (
+    !canHandlePreloadReload({
+      isOnline: navigator.onLine !== false,
+      hasActiveCall,
+      isSending,
+      lastReloadAt: lastReload,
+    })
+  ) {
+    return
+  }
   event.preventDefault()
   try {
-    const lastReload = Number(sessionStorage.getItem(CHUNK_RELOAD_KEY) || 0)
-    if (Date.now() - lastReload < 15000) return
     sessionStorage.setItem(CHUNK_RELOAD_KEY, String(Date.now()))
   } catch {
     // sessionStorage unavailable (private mode/quota): still attempt one reload.
@@ -36,21 +52,7 @@ if ('serviceWorker' in navigator && !import.meta.env.PROD) {
 }
 
 if ('serviceWorker' in navigator && import.meta.env.PROD) {
-  let refreshing = false
-  navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (!refreshing) {
-      refreshing = true
-      window.location.reload()
-    }
-  })
-
-  window.addEventListener('load', () => {
-    navigator.serviceWorker.register('/sw.js').then((reg) => {
-      reg.update().catch(() => {})
-    }).catch((err) => {
-      console.warn('JDLX Chat SW registration error:', err)
-    })
-  })
+  bindServiceWorkerLifecycle()
 }
 
 ReactDOM.createRoot(document.getElementById('root')).render(

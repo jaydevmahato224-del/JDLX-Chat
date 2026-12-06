@@ -5,7 +5,7 @@
   X-Frame-Options: SAMEORIGIN
   Strict-Transport-Security: max-age=31536000; includeSubDomains
   Permissions-Policy: camera=(self), microphone=(self), geolocation=()
-  Content-Security-Policy: default-src 'self'; script-src 'self' 'sha256-ZuxM3rIz1Ly5QJFILeoSOzHxSM52q7ZCZwsyn9hs9Pc='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; font-src 'self' data:; connect-src 'self' https://jdlx-chat-production.up.railway.app https://*.supabase.co wss://*.supabase.co; worker-src 'self'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'; object-src 'none'
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'sha256-SUIowTFgMmCE429wcFQnIg9W9lexg7NMVVjCAGVpc+c='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; font-src 'self' data:; connect-src 'self' https://jdlx-chat-production.up.railway.app https://*.supabase.co wss://*.supabase.co; worker-src 'self'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'; object-src 'none'
 
 /sw.js
   Cache-Control: no-cache, no-store, must-revalidate

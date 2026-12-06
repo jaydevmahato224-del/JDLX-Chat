@@ -2,6 +2,11 @@ import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import { Pin, Trash2, X } from 'lucide-react'
 import { triggerHaptic } from '../utils/haptics'
 
+const ACTIONS_PANEL_WIDTH = 210
+const SWIPE_OPEN_THRESHOLD = -75
+const SWIPE_CLOSE_THRESHOLD = -145
+const HAPTIC_THRESHOLD = -75
+
 export const SheetGrabHandle = memo(function SheetGrabHandle({ onDismiss }) {
   const touchStartY = useRef(0)
 
@@ -106,7 +111,7 @@ const SwipeableConversationRow = memo(function SwipeableConversationRow({
       if (touch.clientX <= 28) return
 
       touchStartRef.current = { x: touch.clientX, y: touch.clientY }
-      startOffsetRef.current = isOpen ? -140 : 0
+      startOffsetRef.current = isOpen ? -ACTIONS_PANEL_WIDTH : 0
       isSwipingRef.current = false
       isVerticalScrollRef.current = false
       hasTickHapticRef.current = false
@@ -157,18 +162,18 @@ const SwipeableConversationRow = memo(function SwipeableConversationRow({
 
         if (rawTarget > 0) {
           finalOffset = Math.min(20, Math.pow(rawTarget, 0.6) * 1.5)
-        } else if (rawTarget < -140) {
-          const over = Math.abs(rawTarget) - 140
-          finalOffset = -140 - Math.min(30, Math.pow(over, 0.6) * 2)
+        } else if (rawTarget < -ACTIONS_PANEL_WIDTH) {
+          const over = Math.abs(rawTarget) - ACTIONS_PANEL_WIDTH
+          finalOffset = -ACTIONS_PANEL_WIDTH - Math.min(30, Math.pow(over, 0.6) * 2)
         }
 
         offsetXRef.current = finalOffset
         setOffsetX(finalOffset)
 
-        if (finalOffset <= -70 && !hasTickHapticRef.current) {
+        if (finalOffset <= HAPTIC_THRESHOLD && !hasTickHapticRef.current) {
           hasTickHapticRef.current = true
           triggerHaptic('light')
-        } else if (finalOffset > -70) {
+        } else if (finalOffset > HAPTIC_THRESHOLD) {
           hasTickHapticRef.current = false
         }
       }
@@ -188,9 +193,9 @@ const SwipeableConversationRow = memo(function SwipeableConversationRow({
       if (isSwipingRef.current) {
         triggerRowSnapAnimation()
         if (startOffsetRef.current === 0) {
-          if (offsetXRef.current <= -60) {
-            offsetXRef.current = -140
-            setOffsetX(-140)
+          if (offsetXRef.current <= SWIPE_OPEN_THRESHOLD) {
+            offsetXRef.current = -ACTIONS_PANEL_WIDTH
+            setOffsetX(-ACTIONS_PANEL_WIDTH)
             triggerHaptic('medium')
             onOpen?.(conv.id)
           } else {
@@ -199,14 +204,14 @@ const SwipeableConversationRow = memo(function SwipeableConversationRow({
             onClose?.()
           }
         } else {
-          if (offsetXRef.current > -100) {
+          if (offsetXRef.current > SWIPE_CLOSE_THRESHOLD) {
             offsetXRef.current = 0
             setOffsetX(0)
             triggerHaptic('light')
             onClose?.()
           } else {
-            offsetXRef.current = -140
-            setOffsetX(-140)
+            offsetXRef.current = -ACTIONS_PANEL_WIDTH
+            setOffsetX(-ACTIONS_PANEL_WIDTH)
           }
         }
       }

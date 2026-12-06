@@ -2118,6 +2118,88 @@ def test_contact_sync_excludes_blocked_users_and_skips_join_alerts(client, db):
     assert data['notifications_created'] == 0
 
 
+def test_fcm_message_includes_room_id_and_room_tag_from_url(db, monkeypatch):
+    """FCM payloads for chat rooms carry data.room_id and a room-scoped tag."""
+    from notifications import notification_service as ns
+
+    db.execute(
+        "INSERT INTO chat_push_tokens (chat_user_id, fcm_token, device_type) VALUES (?, 'tok-room-tag', 'android')",
+        (515151,),
+    )
+    db.commit()
+
+    monkeypatch.setattr(ns, '_load_fcm_service_account', lambda: {'project_id': 'proj-1'})
+    monkeypatch.setattr(ns, '_get_fcm_access_token', lambda sa: 'tok-access')
+    captured = []
+
+    class _OkResp:
+        status_code = 200
+        def json(self):
+            return {'name': 'ok'}
+
+    monkeypatch.setattr(ns.requests, 'post', lambda url, headers=None, json=None, timeout=None: (captured.append(json['message']), _OkResp())[1])
+
+    sent = ns.send_chat_device_push(515151, 'New message', 'Hey', '/chat?room=42')
+    assert sent == 1
+    assert captured[0]['data']['room_id'] == '42'
+    assert captured[0]['android']['notification']['tag'] == 'chat-room-42'
+
+
+def test_mark_room_read_marks_room_notifications_read_preserves_team_updates(client, db):
+    """Reading a room marks its inbox notifications read without touching Team Updates."""
+    sender = client.post('/api/chat/auth/register', json={
+        'full_name': 'Notif Sender',
+        'username': 'notif_sender',
+        'phone': '9876500401',
+        'password': 'Password123',
+    }).get_json()['data']
+    receiver = client.post('/api/chat/auth/register', json={
+        'full_name': 'Notif Receiver',
+        'username': 'notif_receiver',
+        'phone': '9876500402',
+        'password': 'Password123',
+    }).get_json()['data']
+
+    sender_auth = {'Authorization': f"Bearer {sender['chat_token']}"}
+    recv_auth = {'Authorization': f"Bearer {receiver['chat_token']}"}
+    recv_id = receiver['user']['id']
+
+    req = client.post('/api/chat/friends/request', headers=sender_auth, json={'target_user_id': recv_id})
+    req_id = req.get_json()['data']['request_id']
+    room_id = client.post(
+        '/api/chat/friends/respond',
+        headers=recv_auth,
+        json={'request_id': req_id, 'action': 'accept'},
+    ).get_json()['data']['room_id']
+
+    client.post(f'/api/chat/rooms/{room_id}/messages', headers=sender_auth, json={'message': 'Hello live check'})
+    team_row = db.execute("SELECT id FROM chat_users WHERE username = 'jdlx_team'").fetchone()
+    db.execute(
+        """INSERT INTO official_chat_notifications (user_id, room_id, title, message, sender_id, broadcast_type, is_read)
+           VALUES (?, NULL, 'Team Update', 'Keep unread', ?, 'broadcast', 0)""",
+        (recv_id, team_row['id']),
+    )
+    db.commit()
+
+    unread_before = client.get('/api/chat/unread-count', headers=recv_auth).get_json()['data']
+    assert unread_before['unread_notifications'] >= 2
+
+    read_res = client.post(f'/api/chat/rooms/{room_id}/read', headers=recv_auth, json={})
+    assert read_res.status_code == 200
+
+    room_unread = db.execute(
+        "SELECT COUNT(*) AS c FROM official_chat_notifications WHERE user_id = ? AND room_id = ? AND is_read = 0",
+        (recv_id, room_id),
+    ).fetchone()['c']
+    team_unread = db.execute(
+        "SELECT COUNT(*) AS c FROM official_chat_notifications WHERE user_id = ? AND room_id IS NULL AND broadcast_type = 'broadcast' AND is_read = 0",
+        (recv_id,),
+    ).fetchone()['c']
+    assert room_unread == 0
+    assert team_unread == 1
+
+
+
 
 
 

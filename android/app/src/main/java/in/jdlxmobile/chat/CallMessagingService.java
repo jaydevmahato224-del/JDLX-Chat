@@ -1,5 +1,8 @@
 package in.jdlxmobile.chat;
 
+import android.app.NotificationManager;
+import android.content.Context;
+import android.net.Uri;
 import androidx.annotation.NonNull;
 
 import com.capacitorjs.plugins.pushnotifications.MessagingService;
@@ -17,10 +20,52 @@ import java.util.Map;
  */
 public class CallMessagingService extends MessagingService {
 
+    private static String extractRoomId(Map<String, String> data) {
+        if (data == null) return "";
+        String roomId = data.get("room_id");
+        if (roomId != null && !roomId.trim().isEmpty()) {
+            return roomId.trim();
+        }
+        String url = data.get("url");
+        if (url != null && !url.trim().isEmpty()) {
+            try {
+                Uri parsed = Uri.parse(url.trim());
+                if ("jdlxchat".equals(parsed.getScheme())
+                    && ("reconnect".equals(parsed.getHost()) || "capsule".equals(parsed.getHost()))) {
+                    String path = parsed.getPath();
+                    if (path != null) {
+                        return path.replaceFirst("^/+", "").trim();
+                    }
+                }
+                String queryRoom = parsed.getQueryParameter("room");
+                if (queryRoom != null && !queryRoom.trim().isEmpty()) {
+                    return queryRoom.trim();
+                }
+            } catch (Exception ignored) {
+                /* malformed push URL */
+            }
+        }
+        return "";
+    }
+
+    private static boolean isTeamUpdateTarget(Map<String, String> data) {
+        if (data == null) return false;
+        if ("team".equals(data.get("open"))) return true;
+        String url = data.get("url");
+        if (url == null || url.trim().isEmpty()) return false;
+        try {
+            Uri parsed = Uri.parse(url.trim());
+            return "team".equals(parsed.getQueryParameter("open"));
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     @Override
     public void onMessageReceived(@NonNull RemoteMessage remoteMessage) {
         Map<String, String> data = remoteMessage.getData();
-        if (data != null && "incoming_call".equals(data.get("type"))) {
+        String msgType = data != null ? data.get("type") : null;
+        if ("incoming_call".equals(msgType)) {
             if (AppVisibility.isForeground()) {
                 // The WebView is visible and its call watcher owns the ringing
                 // modal; forward so JS sees the event instead of stacking a
@@ -31,7 +76,7 @@ public class CallMessagingService extends MessagingService {
             CallNotificationHelper.showIncomingCall(getApplicationContext(), data);
             return;
         }
-        if (data != null && "call_ended".equals(data.get("type"))) {
+        if ("call_ended".equals(msgType)) {
             if (AppVisibility.isForeground()) {
                 super.onMessageReceived(remoteMessage);
                 return;
@@ -39,15 +84,37 @@ public class CallMessagingService extends MessagingService {
             CallNotificationHelper.dismissForCall(getApplicationContext(), data.get("call_id"));
             return;
         }
-        if (data != null && "reconnect_nudge".equals(data.get("type"))) {
+        if ("reconnect_nudge".equals(msgType)) {
             if (!AppVisibility.isForeground()) {
                 ReconnectNotificationHelper.showReconnectNotification(getApplicationContext(), data);
             }
             return;
         }
-        if (data != null && "capsule_unlock".equals(data.get("type"))) {
+        if ("capsule_unlock".equals(msgType)) {
             if (!AppVisibility.isForeground()) {
                 ReconnectNotificationHelper.showCapsuleUnlockNotification(getApplicationContext(), data);
+            }
+            return;
+        }
+        // Suppress foreground chat notification forwarding when the user is
+        // actively live inside this exact chat room / team updates screen.
+        String targetRoomId = extractRoomId(data);
+        boolean isTeamUpdate = isTeamUpdateTarget(data);
+        if (AppVisibility.isViewingTarget(targetRoomId, isTeamUpdate)) {
+            if (!targetRoomId.isEmpty()) {
+                NotificationManager manager =
+                    (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                if (manager != null) {
+                    manager.cancel("chat-room-" + targetRoomId, 0);
+                }
+                ReconnectNotificationHelper.cancelForRoom(getApplicationContext(), targetRoomId);
+                ReconnectNotificationHelper.cancelCapsuleForRoom(getApplicationContext(), targetRoomId);
+            } else if (isTeamUpdate) {
+                NotificationManager manager =
+                    (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                if (manager != null) {
+                    manager.cancel("chat-team-updates", 0);
+                }
             }
             return;
         }

@@ -1,6 +1,6 @@
-import { lazy, Suspense, useEffect } from 'react'
-import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom'
-import { Toaster } from 'react-hot-toast'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
+import { BrowserRouter as Router, Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-dom'
+import toast, { Toaster } from 'react-hot-toast'
 import { useShallow } from 'zustand/react/shallow'
 import { useChatStore } from './store/useChatStore'
 import { hasChatSessionHint } from './utils/apiFetch'
@@ -13,7 +13,17 @@ import { initNativePlugins } from './utils/nativePlugins'
 import { initDeepLinkHandler } from './utils/deepLink'
 import { initSentry } from './utils/sentry'
 import { initOfflineQueue } from './utils/offlineQueue'
+import {
+  applySwUpdate,
+  dismissSwUpdate,
+  registerUpdateSafetyReader,
+  subscribeSwUpdate,
+} from './utils/pwaUpdateHelper'
 import { API_BASE_URL, isCapacitorNative } from './config'
+import {
+  decideNativeBackAction,
+  dispatchRegisteredNativeBackHandlers,
+} from './utils/nativeBackHandler'
 
 // Route-level code splitting: the login screen no longer downloads the ~10k-line
 // chat screen (and QRCode/emoji/lightbox code) before the user is authenticated.
@@ -25,6 +35,82 @@ const AboutApp = lazy(() => import('./pages/AboutApp'))
 const PrivacyPolicy = lazy(() => import('./pages/PrivacyPolicy'))
 const AdminPanel = lazy(() => import('./pages/AdminPanel'))
 
+// Handles Android hardware Back across all routes while honoring screen-level
+// interceptors (open calls, modals, drawers, chat view) in LIFO order.
+function NativeBackHandler({ isChatAuthed, termsAccepted }) {
+  const location = useLocation()
+  const navigate = useNavigate()
+  const stateRef = useRef({
+    pathname: location.pathname,
+    search: location.search,
+    navigate,
+    isChatAuthed,
+    termsAccepted,
+  })
+  stateRef.current = {
+    pathname: location.pathname,
+    search: location.search,
+    navigate,
+    isChatAuthed,
+    termsAccepted,
+  }
+
+  useEffect(() => {
+    if (!isCapacitorNative()) return undefined
+    let listener = null
+    let active = true
+
+    ;(async () => {
+      try {
+        const { App } = await import('@capacitor/app')
+        const handle = await App.addListener('backButton', (event) => {
+          const cur = stateRef.current
+          const handlerOutcome = dispatchRegisteredNativeBackHandlers(event)
+          const rawIdx = typeof window !== 'undefined' ? window.history?.state?.idx : null
+          const historyIdx = typeof rawIdx === 'number' && Number.isFinite(rawIdx) ? rawIdx : null
+          const action = decideNativeBackAction({
+            pathname: cur.pathname,
+            search: cur.search,
+            canGoBack: Boolean(event?.canGoBack),
+            historyIdx,
+            isChatAuthed: cur.isChatAuthed,
+            termsAccepted: cur.termsAccepted,
+            handlerOutcome,
+          })
+          if (action.type === 'noop') return
+          if (action.type === 'back') {
+            cur.navigate(-1)
+            return
+          }
+          if (action.type === 'replace') {
+            cur.navigate(action.to, { replace: true })
+            return
+          }
+          if (action.type === 'exit') {
+            App.exitApp()
+          }
+        })
+        if (!active) {
+          handle.remove().catch(() => {})
+        } else {
+          listener = handle
+        }
+      } catch (e) {
+        console.warn('Android back handler unavailable:', e)
+      }
+    })()
+
+    return () => {
+      active = false
+      if (listener) {
+        listener.remove().catch(() => {})
+      }
+    }
+  }, [])
+
+  return null
+}
+
 // Standalone Official Chat — routes only exist for this app; the JDLX Store is
 // a separate frontend (external link back to the store opens a new tab).
 function App() {
@@ -32,14 +118,34 @@ function App() {
     chatToken,
     chatUser,
     authHydrating,
+    sessionReconnectPending,
     hydrateChatSession,
     chatLogout,
     resolvedChatTheme,
     setSystemPrefersDark,
     fetchChatBranding,
     initRealtimeAuth,
-    termsAccepted
+    termsAccepted,
+    activeCall,
+    sending,
   } = useChatStore(useShallow((state) => state))
+  const [swUpdate, setSwUpdate] = useState({ available: false, applying: false })
+  const [retryingSession, setRetryingSession] = useState(false)
+
+  useEffect(() => {
+    const unregisterSafety = registerUpdateSafetyReader(() => {
+      const state = useChatStore.getState()
+      return {
+        hasActiveCall: Boolean(state.activeCall),
+        isSending: Boolean(state.sending),
+      }
+    })
+    const unsubscribeSw = subscribeSwUpdate(setSwUpdate)
+    return () => {
+      unsubscribeSw()
+      unregisterSafety()
+    }
+  }, [])
 
   // Restore in-memory access token from HttpOnly refresh cookie (or migrate
   // legacy localStorage tokens once) on initial boot.
@@ -47,18 +153,35 @@ function App() {
     hydrateChatSession()
   }, [hydrateChatSession])
 
-  // Recover session automatically if the app opened offline and regains network.
+  // Recover session automatically when connectivity returns, app resumes, or
+  // while waiting on a transient launch failure (never force-logout on offline/5xx).
   useEffect(() => {
     if (typeof window === 'undefined') return undefined
-    const handleOnline = () => {
+    const tryRecover = () => {
       const st = useChatStore.getState()
-      if (!st.chatToken && hasChatSessionHint()) {
+      if (!st.chatToken && (hasChatSessionHint() || isCapacitorNative())) {
         st.hydrateChatSession()
       }
     }
-    window.addEventListener('online', handleOnline)
-    return () => window.removeEventListener('online', handleOnline)
+    const handleVisibility = () => {
+      if (typeof document !== 'undefined' && !document.hidden) tryRecover()
+    }
+    window.addEventListener('online', tryRecover)
+    document.addEventListener('visibilitychange', handleVisibility)
+    return () => {
+      window.removeEventListener('online', tryRecover)
+      document.removeEventListener('visibilitychange', handleVisibility)
+    }
   }, [])
+
+  useEffect(() => {
+    if (!sessionReconnectPending || chatToken) return undefined
+    const timer = setTimeout(() => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return
+      hydrateChatSession()
+    }, 5000)
+    return () => clearTimeout(timer)
+  }, [sessionReconnectPending, chatToken, hydrateChatSession])
 
   // Cross-tab logout propagation (no tokens ever travel over BroadcastChannel).
   useEffect(() => {
@@ -178,7 +301,10 @@ function App() {
 
   // Keep global visual-viewport vars synced on :root and keep non-composer text inputs
   // / textareas visible above the mobile soft keyboard across all modals & routes.
-  useEffect(() => installGlobalMobileKeyboardViewportFix(), [])
+  useEffect(() => {
+    document.documentElement.classList.toggle('jdlx-native-apk', isCapacitorNative())
+    return installGlobalMobileKeyboardViewportFix()
+  }, [])
 
   // Keep <html>/<body> in sync for Tailwind dark: variants and native chrome.
   useEffect(() => {
@@ -211,8 +337,53 @@ function App() {
     </div>
   )
 
+  const sessionReconnectScreen = (
+    <div
+      role="status"
+      aria-live="polite"
+      className={`min-h-[100dvh] flex flex-col items-center justify-center gap-4 px-6 text-center ${
+        isDark ? 'bg-[#090a0c] text-white' : 'bg-[#f6f7f9] text-slate-900'
+      }`}
+    >
+      <div className={`w-12 h-12 rounded-2xl border flex items-center justify-center overflow-hidden ${isDark ? 'border-white/10 bg-[#141519]' : 'border-slate-200 bg-white shadow-sm'}`}>
+        <img src="/logo192.png" alt="" className="w-full h-full object-contain" />
+      </div>
+      <div className="space-y-1 max-w-xs">
+        <p className="text-sm font-semibold">Reconnecting your session…</p>
+        <p className={`text-xs ${isDark ? 'text-zinc-400' : 'text-slate-500'}`}>
+          Waiting for a stable connection so your chat stays signed in.
+        </p>
+      </div>
+      <div className="flex items-center gap-2.5 pt-1">
+        <button
+          type="button"
+          disabled={retryingSession}
+          onClick={async () => {
+            setRetryingSession(true)
+            try {
+              await hydrateChatSession()
+            } finally {
+              setRetryingSession(false)
+            }
+          }}
+          className="ui-btn ui-btn-primary text-xs px-4 py-2 min-h-[38px]"
+        >
+          {retryingSession ? 'Connecting…' : 'Retry now'}
+        </button>
+        <button
+          type="button"
+          onClick={() => chatLogout(false)}
+          className="ui-btn ui-btn-secondary text-xs px-4 py-2 min-h-[38px]"
+        >
+          Sign in again
+        </button>
+      </div>
+    </div>
+  )
+
   return (
     <Router>
+      <NativeBackHandler isChatAuthed={isChatAuthed} termsAccepted={termsAccepted} />
       {/* Chat-styled toast notifications */}
       <Toaster
         position="top-center"
@@ -247,6 +418,8 @@ function App() {
           element={
             isChatAuthed ? (
               !termsAccepted ? <Navigate to="/terms" replace /> : <Navigate to="/chat" replace />
+            ) : sessionReconnectPending ? (
+              sessionReconnectScreen
             ) : (
               <Navigate to="/login" replace />
             )
@@ -266,6 +439,8 @@ function App() {
           element={
             isChatAuthed ? (
               !termsAccepted ? <Navigate to="/terms" replace /> : <ChatConversation />
+            ) : sessionReconnectPending ? (
+              sessionReconnectScreen
             ) : (
               <Navigate to="/login" replace />
             )
@@ -286,6 +461,52 @@ function App() {
 
       {/* PIN-encrypted E2EE key backup: setup on this device, unlock on a new one. */}
       <RecoveryPinModal />
+
+      {/* Explicit, non-disruptive PWA update prompt (never interrupts calls, sends, or forms) */}
+      {swUpdate.available && !activeCall && (
+        <div
+          role="status"
+          aria-live="polite"
+          style={{
+            top: 'max(0.75rem, env(safe-area-inset-top, 0px))',
+          }}
+          className="fixed inset-x-0 z-[9999998] flex justify-center px-3 pointer-events-none"
+        >
+          <div
+            className={`pointer-events-auto flex items-center gap-2.5 rounded-2xl border px-3.5 py-2 shadow-2xl backdrop-blur-xl text-xs font-medium max-w-md ${
+              isDark
+                ? 'bg-[#14171b]/95 border-amber-500/35 text-zinc-100 shadow-black/80'
+                : 'bg-white/95 border-slate-200 text-slate-900 shadow-slate-300/60'
+            }`}
+          >
+            <span className="h-2 w-2 rounded-full bg-amber-400 shrink-0" />
+            <span className="truncate">Update ready for JDLX Chat</span>
+            <button
+              type="button"
+              disabled={swUpdate.applying || Boolean(sending)}
+              onClick={() => {
+                const res = applySwUpdate()
+                if (!res.applied && (res.reason === 'active_call' || res.reason === 'sending')) {
+                  toast('Finish your active call or message before updating', { id: 'sw-update-busy' })
+                }
+              }}
+              className="shrink-0 rounded-xl bg-amber-400 px-2.5 py-1 text-[11px] font-bold text-[#171204] hover:bg-amber-300 active:scale-95 transition cursor-pointer disabled:opacity-60"
+            >
+              {swUpdate.applying ? 'Updating…' : 'Update'}
+            </button>
+            <button
+              type="button"
+              onClick={() => dismissSwUpdate()}
+              aria-label="Dismiss update notification"
+              className={`shrink-0 rounded-lg px-1.5 py-1 text-[11px] font-semibold cursor-pointer transition ${
+                isDark ? 'text-zinc-400 hover:bg-white/10 hover:text-white' : 'text-slate-500 hover:bg-slate-100 hover:text-slate-900'
+              }`}
+            >
+              Later
+            </button>
+          </div>
+        </div>
+      )}
       </Suspense>
     </Router>
   )

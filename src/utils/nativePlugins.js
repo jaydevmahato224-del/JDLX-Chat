@@ -33,3 +33,17 @@ export async function initNativePlugins() {
     /* splash screen not available */
   }
 }
+
+/**
+ * Explicitly raise the Android IME soft keyboard after programmatic composer focus
+ * (e.g. swipe-to-reply or action-menu reply). No-op on web/iOS browsers.
+ */
+export async function showNativeKeyboard() {
+  if (!Capacitor.isNativePlatform()) return
+  if (typeof Capacitor.getPlatform === 'function' && Capacitor.getPlatform() !== 'android') return
+  try {
+    await Keyboard.show()
+  } catch {
+    /* keyboard plugin not available */
+  }
+}

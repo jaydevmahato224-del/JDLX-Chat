@@ -840,7 +840,7 @@ def log_chat_security_event(conn, user_id, event_type, details=None, *, commit=T
 CHAT_ACCESS_TTL_SECONDS = 24 * 3600
 CHAT_REFRESH_TTL_SECONDS = 90 * 24 * 3600
 CHAT_REFRESH_COOKIE_NAME = "chat_refresh_token"
-_REFRESH_ROTATION_GRACE_S = 30
+_REFRESH_ROTATION_GRACE_S = 60
 _REFRESH_SWEEP_LOCK = threading.Lock()
 _refresh_sweep = {"last": 0.0}
 
@@ -4848,6 +4848,14 @@ def mark_chat_room_read(room_id):
             last_id = cursor.fetchone()['max_id'] or 0
             if last_id:
                 _record_room_read_progress(cursor, room_id, my_id, last_id, now, hide_receipt=hide_receipts)
+        # Clear message notifications belonging to this room once the user has
+        # opened/read it, while leaving official Team Updates untouched.
+        cursor.execute(
+            f"""UPDATE official_chat_notifications SET is_read = 1
+                WHERE user_id = ? AND room_id = ? AND is_read = 0
+                  AND NOT COALESCE(({_TEAM_UPDATE}), 0)""",
+            (my_id, room_id)
+        )
         conn.commit()
         _notify_user_social_event(my_id)
         return success_response({'room_id': room_id}, "Marked as read")

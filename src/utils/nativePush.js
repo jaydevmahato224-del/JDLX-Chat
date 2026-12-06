@@ -12,6 +12,14 @@ import toast from 'react-hot-toast'
 import { apiFetch } from './apiFetch'
 import { isCapacitorNative } from '../config'
 import { waitForStartupPermissions } from './appPermissions'
+import {
+  getLiveNotificationTarget,
+  readMutedRoomsFromStorage,
+} from './liveNotificationContext'
+import {
+  filterDeliveredNotificationsForTarget,
+  shouldSuppressForegroundPushNotification,
+} from './pushNotificationHelpers'
 
 const TOKEN_KEY = 'jdlx_chat_device_push_token'
 let started = false
@@ -147,6 +155,21 @@ export async function disableChatNativePush() {
   }
 }
 
+/** Remove any delivered tray notifications belonging to the currently opened room. */
+export async function clearDeliveredNotificationsForTarget({ roomId = null, isTeamUpdates = false } = {}) {
+  if (!isCapacitorNative()) return
+  if (roomId == null && !isTeamUpdates) return
+  try {
+    const { notifications } = await PushNotifications.getDeliveredNotifications()
+    const matching = filterDeliveredNotificationsForTarget(notifications, { roomId, isTeamUpdates })
+    if (matching.length > 0) {
+      await PushNotifications.removeDeliveredNotifications({ notifications: matching })
+    }
+  } catch {
+    /* ignore platforms / OS states where delivered notifications cannot be enumerated */
+  }
+}
+
 /**
  * Explicit "Enable" action from settings.
  *
@@ -249,6 +272,15 @@ export async function initChatNativePush({ userId = null } = {}) {
         }
         if (data.type === 'call_ended') {
           window.dispatchEvent(new CustomEvent('jdlx:call-ended-push', { detail: data }))
+          return
+        }
+        const liveTarget = getLiveNotificationTarget()
+        const mutedRooms = readMutedRoomsFromStorage()
+        if (shouldSuppressForegroundPushNotification(notification, liveTarget, mutedRooms)) {
+          clearDeliveredNotificationsForTarget({
+            roomId: liveTarget.activeChatRoomId,
+            isTeamUpdates: liveTarget.isViewingTeamUpdates,
+          })
           return
         }
         const title = notification?.title || 'JDLX Chat'

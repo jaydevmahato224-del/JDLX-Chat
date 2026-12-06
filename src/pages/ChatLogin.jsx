@@ -29,7 +29,7 @@ import {
 import { useShallow } from 'zustand/react/shallow'
 import { useChatStore } from '../store/useChatStore'
 import { API_BASE_URL, resolveMediaUrl, isCapacitorNative } from '../config'
-import { apiFetch } from '../utils/apiFetch'
+import { apiFetch, persistNativeRefreshSession } from '../utils/apiFetch'
 import {
   executeAuthSubmission,
   mapOAuthErrorMessage,
@@ -38,6 +38,7 @@ import {
 } from '../utils/authSessionHelpers'
 import { useScreenProtection } from '../utils/screenProtection'
 import { isIOSDevice, IOS_THEME_LOCK_NOTICE } from '../utils/platformCapabilities'
+import { registerNativeBackHandler } from '../utils/nativeBackHandler'
 import AppOnlyFeatureNotice from '../components/AppOnlyFeatureNotice'
 import toast from 'react-hot-toast'
 
@@ -57,13 +58,15 @@ async function createPkcePair() {
 }
 
 async function exchangeOAuthHandoff(code, verifier) {
-  return executeAuthSubmission(
+  const data = await executeAuthSubmission(
     apiFetch,
     '/chat/auth/exchange-handoff',
     { code, verifier },
     'Could not complete Google sign-in.',
     { retryOnTransient: false }
   )
+  await persistNativeRefreshSession(data)
+  return data
 }
 
 function parseGoogleTicket(ticket) {
@@ -198,7 +201,8 @@ export default function ChatLogin() {
     completeGoogleSignup,
     setChatAuth,
     loading,
-    acceptTerms
+    acceptTerms,
+    termsAccepted,
   } = useChatStore(useShallow((state) => state))
 
   useEffect(() => {
@@ -224,17 +228,26 @@ export default function ChatLogin() {
     }
   }, [])
 
-  // Already signed in and an invite link was opened: go straight to chat,
-  // where the pending invite is consumed.
+  // Already signed in (e.g. invite link or recovered native/cookie session):
+  // go straight to chat/terms unless explicitly changing password.
   useEffect(() => {
-    if (inviteRef && chatToken) navigate('/chat', { replace: true })
-  }, [inviteRef, chatToken, navigate])
+    if (!chatToken || !chatUser?.id || wantsPasswordChange) return
+    navigate(termsAccepted ? '/chat' : '/terms', { replace: true })
+  }, [chatToken, chatUser?.id, wantsPasswordChange, termsAccepted, navigate])
 
   const isIOS = isIOSDevice()
   const isLight = resolvedChatTheme === 'light'
   const chatBrandName = officialChatName || 'JDLX Chat'
   const themeLabel = isIOS ? 'Dark (iOS)' : (chatTheme === 'system' ? 'System' : chatTheme === 'light' ? 'Light' : 'Dark')
   const [showIosThemeNotice, setShowIosThemeNotice] = useState(false)
+
+  useEffect(() => {
+    if (!showIosThemeNotice || !isCapacitorNative()) return undefined
+    return registerNativeBackHandler(() => {
+      setShowIosThemeNotice(false)
+      return true
+    })
+  }, [showIosThemeNotice])
 
   // Tab mode: 'signin' | 'register' (default: 'signin')
   const [authMode, setAuthMode] = useState('signin')
@@ -974,7 +987,7 @@ export default function ChatLogin() {
                   placeholder="@username, email or 10-digit mobile"
                   value={loginIdentifier}
                   onChange={(e) => setLoginIdentifier(e.target.value)}
-                  className="ui-input text-base sm:text-sm"
+                  className="ui-input"
                   required
                 />
               </div>
@@ -993,7 +1006,7 @@ export default function ChatLogin() {
                     placeholder="Enter your password"
                     value={loginPassword}
                     onChange={(e) => setLoginPassword(e.target.value)}
-                    className="ui-input pr-11 text-base sm:text-sm"
+                    className="ui-input pr-11"
                     required
                   />
                   <button
@@ -1074,7 +1087,7 @@ export default function ChatLogin() {
                   placeholder="Enter your current password"
                   value={cpCurrentPassword}
                   onChange={(e) => setCpCurrentPassword(e.target.value)}
-                  className="ui-input text-base sm:text-sm"
+                  className="ui-input"
                   required
                 />
               </div>
@@ -1103,7 +1116,7 @@ export default function ChatLogin() {
                   placeholder="At least 8 chars (Aa1)"
                   value={cpNewPassword}
                   onChange={(e) => setCpNewPassword(e.target.value)}
-                  className="ui-input text-base sm:text-sm"
+                  className="ui-input"
                   required
                 />
               </div>
@@ -1132,7 +1145,7 @@ export default function ChatLogin() {
                   placeholder="Re-enter your new password"
                   value={cpConfirmPassword}
                   onChange={(e) => setCpConfirmPassword(e.target.value)}
-                  className="ui-input text-base sm:text-sm"
+                  className="ui-input"
                   required
                 />
               </div>
@@ -1212,7 +1225,7 @@ export default function ChatLogin() {
                   placeholder="e.g. Jaydev Mahato"
                   value={regFullName}
                   onChange={(e) => setRegFullName(e.target.value)}
-                  className="ui-input text-base sm:text-sm"
+                  className="ui-input"
                   required
                 />
               </div>
@@ -1241,7 +1254,7 @@ export default function ChatLogin() {
                     placeholder="choose_handle"
                     value={regUsername}
                     onChange={(e) => handleUsernameChange(e.target.value)}
-                    className="ui-input pl-8 pr-10 font-mono text-base sm:text-sm"
+                    className="ui-input pl-8 pr-10 font-mono"
                     required
                   />
                   <div className="absolute right-3 flex items-center">
@@ -1289,7 +1302,7 @@ export default function ChatLogin() {
                   value={regEmail}
                   onChange={(e) => setRegEmail(e.target.value)}
                   readOnly={Boolean(googleSignupTicket)}
-                  className={`ui-input text-base sm:text-sm ${googleSignupTicket ? 'cursor-not-allowed opacity-70' : ''}`}
+                  className={`ui-input ${googleSignupTicket ? 'cursor-not-allowed opacity-70' : ''}`}
                   required
                 />
               </div>
@@ -1330,7 +1343,7 @@ export default function ChatLogin() {
                       value={formatIndianPhone(regPhone)}
                       onChange={handlePhoneChange}
                       required
-                      className={`ui-input tracking-wide text-base sm:text-sm ${
+                      className={`ui-input tracking-wide ${
                         regPhone.length === 10 ? 'border-emerald-500/60 focus:border-emerald-500' : ''
                       }`}
                     />
@@ -1354,7 +1367,7 @@ export default function ChatLogin() {
                   value={regGender}
                   onChange={(e) => setRegGender(e.target.value)}
                   aria-label="Gender"
-                  className="ui-input ui-select text-base sm:text-sm"
+                  className="ui-input ui-select"
                   required
                 >
                   <option value="">Select gender</option>
@@ -1379,7 +1392,7 @@ export default function ChatLogin() {
                     placeholder="Min 8 characters (A-Z, a-z, 0-9)"
                     value={regPassword}
                     onChange={(e) => setRegPassword(e.target.value)}
-                    className="ui-input pr-11 text-base sm:text-sm"
+                    className="ui-input pr-11"
                     required
                   />
                   <button

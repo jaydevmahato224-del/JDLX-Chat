@@ -1,7 +1,13 @@
 import { API_BASE_URL, isCapacitorNative } from '../config'
 import {
+  clearNativeRefreshToken,
+  getNativeRefreshToken,
+  saveNativeRefreshToken,
+} from './callNative'
+import {
   AUTH_COOKIE_REQUEST_HEADER,
   SESSION_HINT_KEY,
+  classifyRefreshFailureStatus,
   consumeLegacyAuthFromStorage,
   createTimeoutError,
   hasSessionHintInStorage,
@@ -10,6 +16,7 @@ import {
   normalizeFetchAbortError,
   resolveChatRequestUrl,
   scrubAuthFromStorage,
+  shouldSendCookieOnlyAuthHeader,
 } from './authSessionHelpers'
 
 /**
@@ -92,8 +99,14 @@ export function notifyCrossTabLogout() {
 // only clear their loading flags when the promise settles). Callers that
 // already manage their own timeout (sendRoomMessage passes an AbortController)
 // keep full control; `timeoutMs: 0` disables the default explicitly.
+export async function persistNativeRefreshSession(data) {
+  if (!isCapacitorNative() || !data?.refresh_token) return false
+  return await saveNativeRefreshToken(data.refresh_token)
+}
+
 export const DEFAULT_API_TIMEOUT_MS = 20000
-const TOKEN_REFRESH_TIMEOUT_MS = 15000
+const TOKEN_REFRESH_TIMEOUT_MS = 18000
+const REFRESH_TRANSIENT_RETRY_DELAY_MS = 800
 
 // Single-flight: concurrent 401s share ONE refresh call, otherwise a rotating
 // refresh token would race against itself and log the user out.
@@ -104,58 +117,79 @@ async function refreshChatToken(explicitRefreshToken = null) {
   if (refreshInFlight) return refreshInFlight
 
   refreshInFlight = (async () => {
-    const controller = new AbortController()
-    const timeoutId = setTimeout(
-      () => controller.abort(createTimeoutError()),
-      TOKEN_REFRESH_TIMEOUT_MS
-    )
-    try {
-      const res = await fetch(buildChatUrl('/chat/auth/refresh'), {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': AUTH_COOKIE_REQUEST_HEADER,
-        },
-        credentials: 'include',
-        body: JSON.stringify(explicitRefreshToken ? { refresh_token: explicitRefreshToken } : {}),
-        signal: controller.signal,
-      })
+    const isNative = isCapacitorNative()
+    const nativeRefresh = !explicitRefreshToken && isNative
+      ? await getNativeRefreshToken()
+      : null
+    const refreshToSend = explicitRefreshToken || nativeRefresh || null
 
-      if (res.status === 400 || res.status === 401 || res.status === 403 || res.status === 404) {
-        clearMemoryChatToken()
-        setChatSessionHint(false)
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const controller = new AbortController()
+      const timeoutId = setTimeout(
+        () => controller.abort(createTimeoutError()),
+        TOKEN_REFRESH_TIMEOUT_MS
+      )
+      try {
+        const headers = { 'Content-Type': 'application/json' }
+        if (shouldSendCookieOnlyAuthHeader({ isNative })) {
+          headers['X-Requested-With'] = AUTH_COOKIE_REQUEST_HEADER
+        }
+        const res = await fetch(buildChatUrl('/chat/auth/refresh'), {
+          method: 'POST',
+          headers,
+          credentials: 'include',
+          body: JSON.stringify(refreshToSend ? { refresh_token: refreshToSend } : {}),
+          signal: controller.signal,
+        })
+
+        if (classifyRefreshFailureStatus(res.status)) {
+          clearMemoryChatToken()
+          setChatSessionHint(false)
+          scrubLegacyAuthStorage()
+          await clearNativeRefreshToken()
+          return { token: null, user: null, isExplicitAuthFailure: true }
+        }
+
+        if (!res.ok) {
+          // 5xx / 429 / temporary server restart: retry once quickly, preserve session hint
+          if (attempt === 0) {
+            await new Promise((r) => setTimeout(r, REFRESH_TRANSIENT_RETRY_DELAY_MS))
+            continue
+          }
+          return { token: null, user: null, isExplicitAuthFailure: false }
+        }
+
+        const json = await res.json().catch(() => null)
+        const data = json?.data || {}
+        if (!data.chat_token) {
+          return { token: null, user: null, isExplicitAuthFailure: false }
+        }
+
+        await persistNativeRefreshSession(data)
+        setMemoryChatToken(data.chat_token)
+        setChatSessionHint(true)
         scrubLegacyAuthStorage()
-        return { token: null, user: null, isExplicitAuthFailure: true }
-      }
 
-      if (!res.ok) {
-        // 5xx / 429 / temporary server restart: preserve session hint so next retry recovers
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('jdlx:chat-token-refreshed', { detail: data }))
+        }
+        return { token: data.chat_token, user: data.user || null, isExplicitAuthFailure: false }
+      } catch (networkError) {
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, REFRESH_TRANSIENT_RETRY_DELAY_MS))
+          continue
+        }
+        // Offline, airplane mode, WiFi handoff, or connection timeout: DO NOT clear session hint
+        console.warn('Chat token refresh connection error (session preserved):', networkError)
         return { token: null, user: null, isExplicitAuthFailure: false }
+      } finally {
+        clearTimeout(timeoutId)
       }
-
-      const json = await res.json().catch(() => null)
-      const data = json?.data || {}
-      if (!data.chat_token) {
-        return { token: null, user: null, isExplicitAuthFailure: false }
-      }
-
-      setMemoryChatToken(data.chat_token)
-      setChatSessionHint(true)
-      scrubLegacyAuthStorage()
-
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('jdlx:chat-token-refreshed', { detail: data }))
-      }
-      return { token: data.chat_token, user: data.user || null, isExplicitAuthFailure: false }
-    } catch (networkError) {
-      // Offline, airplane mode, WiFi handoff, or connection timeout: DO NOT clear session hint
-      console.warn('Chat token refresh connection error (session preserved):', networkError)
-      return { token: null, user: null, isExplicitAuthFailure: false }
-    } finally {
-      clearTimeout(timeoutId)
-      refreshInFlight = null
     }
-  })()
+    return { token: null, user: null, isExplicitAuthFailure: false }
+  })().finally(() => {
+    refreshInFlight = null
+  })
 
   return refreshInFlight
 }
@@ -208,10 +242,11 @@ export async function bootstrapChatSession() {
 
   bootstrapInFlight = (async () => {
     const shouldCheckCookie = hasChatSessionHint()
+    const nativeRefresh = isCapacitorNative() ? await getNativeRefreshToken() : null
     const { legacyToken, legacyRefresh } = consumeLegacyAuthFromStorage(getLocalStorageSafe())
 
-    if (legacyRefresh) {
-      const migrated = await refreshChatToken(legacyRefresh)
+    if (legacyRefresh || nativeRefresh) {
+      const migrated = await refreshChatToken(legacyRefresh || nativeRefresh)
       if (migrated?.token || migrated?.isExplicitAuthFailure) return migrated
       if (legacyToken) {
         return await verifyLegacyAccessToken(legacyToken)
@@ -289,7 +324,9 @@ export async function apiFetch(endpoint, options = {}) {
   const isAuthCookieCall = isCookieAuthEndpoint(endpoint)
   const defaultHeaders = {
     ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
-    ...(isAuthCookieCall ? { 'X-Requested-With': AUTH_COOKIE_REQUEST_HEADER } : {}),
+    ...(isAuthCookieCall && shouldSendCookieOnlyAuthHeader({ isNative: isCapacitorNative() })
+      ? { 'X-Requested-With': AUTH_COOKIE_REQUEST_HEADER }
+      : {}),
     ...(chatToken && !extraHeaders?.Authorization ? { 'Authorization': `Bearer ${chatToken}` } : {}),
     ...(extraHeaders || {}),
   }
@@ -333,6 +370,7 @@ export async function apiFetch(endpoint, options = {}) {
         clearMemoryChatToken()
         setChatSessionHint(false)
         scrubLegacyAuthStorage()
+        clearNativeRefreshToken().catch(() => {})
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new CustomEvent('jdlx:chat-session-expired'))
         }

@@ -199,9 +199,9 @@ const SwipeableMessageBubble = memo(function SwipeableMessageBubble({
 
       if (thresholdCrossed) {
         triggerHaptic('medium')
-        requestAnimationFrame(() => {
-          onSwipeReplyRef.current?.(mRef.current)
-        })
+        // Run synchronously inside touchend so Android WebView and iOS Safari
+        // keep the user-activation token for focusing the composer & opening keyboard.
+        onSwipeReplyRef.current?.(mRef.current)
       } else if (!isVerticalScrollRef.current && !wasSwiping) {
         const now = Date.now()
         if (now - lastTapRef.current < 340) {

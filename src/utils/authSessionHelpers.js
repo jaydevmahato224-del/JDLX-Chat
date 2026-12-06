@@ -55,7 +55,29 @@ export function isCookieAuthEndpoint(endpoint) {
 export function shouldUseSameOriginAuthProxy({ hostname = '', isNative = false } = {}) {
   if (isNative) return false
   const host = String(hostname || '').toLowerCase()
-  return host.endsWith('.vercel.app')
+  return (
+    host.endsWith('.vercel.app') ||
+    host === 'chat.jdlxmobile.in' ||
+    host === 'www.chat.jdlxmobile.in'
+  )
+}
+
+/**
+ * Web/PWA must keep refresh tokens strictly inside HttpOnly cookies (XSS-safe),
+ * while native Android APK stores the rotated refresh token inside app-private
+ * KeyStore-backed native preferences so WebView cookie flush races cannot drop sessions.
+ */
+export function shouldSendCookieOnlyAuthHeader({ isNative = false } = {}) {
+  return !isNative
+}
+
+/**
+ * Classifies a `/chat/auth/refresh` response status so transient 5xx/rate-limit
+ * responses never clear an active session hint, while revoked/expired/missing
+ * credentials trigger a clean logout.
+ */
+export function classifyRefreshFailureStatus(status) {
+  return status === 400 || status === 401 || status === 403 || status === 404
 }
 
 export function resolveChatRequestUrl(

@@ -495,6 +495,18 @@ def _send_fcm_message(
     access_token = _get_fcm_access_token(service_account)
 
     payload_data = {'url': str(url or '/chat')}
+    try:
+        from urllib.parse import parse_qs, urlparse
+        parsed_url = urlparse(payload_data['url'])
+        query_params = parse_qs(parsed_url.query)
+        room_vals = query_params.get('room')
+        if room_vals and room_vals[0]:
+            payload_data['room_id'] = str(room_vals[0]).strip()
+        open_vals = query_params.get('open')
+        if open_vals and open_vals[0]:
+            payload_data['open'] = str(open_vals[0]).strip()
+    except Exception:
+        pass
     for key, value in (data or {}).items():
         if value is not None:
             payload_data[str(key)] = str(value)
@@ -515,8 +527,13 @@ def _send_fcm_message(
             'notification_priority': _normalize_fcm_notification_priority(notification_priority),
             'visibility': _normalize_fcm_visibility(notification_visibility),
         }
-        if tag:
-            android_notification['tag'] = str(tag)
+        effective_tag = tag
+        if not effective_tag and channel_id == 'chat' and payload_data.get('room_id'):
+            effective_tag = f"chat-room-{payload_data['room_id']}"
+        elif not effective_tag and channel_id == 'chat' and payload_data.get('open') == 'team':
+            effective_tag = 'chat-team-updates'
+        if effective_tag:
+            android_notification['tag'] = str(effective_tag)
         android['notification'] = android_notification
         message_payload['notification'] = {'title': title, 'body': body}
         message_payload['apns'] = {'payload': {'aps': {'sound': 'default'}}}

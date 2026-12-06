@@ -6,6 +6,8 @@ import { useChatStore } from '../store/useChatStore'
 import { useDialogA11y } from '../hooks/useDialogA11y'
 import { backdropMotionClass, modalMotionClass, useAnimatedPresence } from '../hooks/useAnimatedPresence'
 import { validateRecoveryPinStrength } from '../utils/chatCrypto'
+import { isCapacitorNative } from '../config'
+import { registerNativeBackHandler } from '../utils/nativeBackHandler'
 
 const SETUP_SNOOZE_MS = 7 * 24 * 60 * 60 * 1000
 
@@ -116,9 +118,6 @@ export default function RecoveryPinModal() {
 
   const presence = useAnimatedPresence(mode, 250)
 
-  if (!presence.mounted) return null
-  const displayMode = mode || presence.data || 'setup'
-
   const resetInputs = () => {
     setCurrentPin('')
     setPin('')
@@ -139,6 +138,38 @@ export default function RecoveryPinModal() {
     resetInputs()
     setMode(null)
   }
+
+  const backRef = useRef(null)
+  backRef.current = {
+    mode,
+    confirmFresh,
+    later: handleLater,
+    cancelFresh: () => setConfirmFresh(false),
+  }
+
+  useEffect(() => {
+    if (!mode || !isCapacitorNative()) return undefined
+    return registerNativeBackHandler(() => {
+      const st = backRef.current
+      if (!st?.mode) return false
+      if (st.mode === 'setup') {
+        st.later()
+        return true
+      }
+      if (st.mode === 'unlock') {
+        if (st.confirmFresh) {
+          st.cancelFresh()
+          return true
+        }
+        // Unlock is mandatory before viewing chats; exit cleanly instead of dismissing underneath.
+        return 'exit'
+      }
+      return false
+    })
+  }, [mode])
+
+  if (!presence.mounted) return null
+  const displayMode = mode || presence.data || 'setup'
 
   let storedPinSet = false
   try {

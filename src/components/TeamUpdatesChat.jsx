@@ -273,13 +273,13 @@ export default function TeamUpdatesChat({ logo, isLight, latestId, isVisible = t
           </p>
         )}
 
-        <ol className="mx-auto flex max-w-3xl flex-col gap-3">
+        <ol className="mx-auto flex w-full min-w-0 max-w-3xl flex-col gap-3 overflow-x-clip">
           {page?.updates.slice().reverse().map((update) => {
             const formattedTime = formatUpdateTime(update.created_at)
             return (
               <li
                 key={update.id}
-                className={`w-fit max-w-[90%] rounded-2xl rounded-tl-sm border px-4 py-3 shadow-sm sm:max-w-lg ${
+                className={`w-fit min-w-0 max-w-[90%] rounded-2xl rounded-tl-sm border px-4 py-3 shadow-sm sm:max-w-lg ${
                   isLight
                     ? 'border-slate-200/80 bg-white text-slate-900'
                     : 'border-white/[0.06] bg-[#16191e] text-zinc-100'
@@ -290,9 +290,9 @@ export default function TeamUpdatesChat({ logo, isLight, latestId, isVisible = t
                   <ShieldCheck size={12} className="text-amber-500 shrink-0" aria-hidden="true" />
                 </div>
                 {update.title && (
-                  <h3 className="break-words text-sm font-semibold">{update.title}</h3>
+                  <h3 className="break-words [overflow-wrap:anywhere] text-sm font-semibold">{update.title}</h3>
                 )}
-                <p className="mt-1 whitespace-pre-wrap break-words text-sm leading-relaxed">{update.message}</p>
+                <p className="mt-1 whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-sm leading-relaxed">{update.message}</p>
                 {formattedTime && (
                   <time
                     className={`mt-1.5 block text-right text-[11px] ${

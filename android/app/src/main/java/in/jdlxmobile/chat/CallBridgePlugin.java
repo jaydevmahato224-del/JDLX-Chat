@@ -5,12 +5,24 @@ import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.Settings;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import android.util.Base64;
+import android.webkit.CookieManager;
 
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+
+import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
+
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
 
 /**
  * Small bridge between the WebView session and native call handling.
@@ -93,6 +105,127 @@ public class CallBridgePlugin extends Plugin {
         }
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         getContext().startActivity(intent);
+        call.resolve();
+    }
+
+    private static final String KEYSTORE_ALIAS = "jdlx_chat_refresh_aes_key";
+    private static final String PREF_REFRESH_TOKEN = "chat_refresh_token_enc";
+    private static final String PREFIX_KEYSTORE = "v1:";
+    private static final String PREFIX_PLAIN = "raw:";
+
+    private static synchronized SecretKey getOrCreateKeystoreSecretKey() throws Exception {
+        KeyStore keyStore = KeyStore.getInstance("AndroidKeyStore");
+        keyStore.load(null);
+        if (keyStore.containsAlias(KEYSTORE_ALIAS)) {
+            KeyStore.Entry entry = keyStore.getEntry(KEYSTORE_ALIAS, null);
+            if (entry instanceof KeyStore.SecretKeyEntry) {
+                return ((KeyStore.SecretKeyEntry) entry).getSecretKey();
+            }
+        }
+        KeyGenerator keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+        keyGen.init(
+            new KeyGenParameterSpec.Builder(
+                KEYSTORE_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+        );
+        return keyGen.generateKey();
+    }
+
+    private static String encryptRefreshToken(String token) {
+        try {
+            SecretKey key = getOrCreateKeystoreSecretKey();
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, key);
+            byte[] iv = cipher.getIV();
+            byte[] encrypted = cipher.doFinal(token.getBytes(StandardCharsets.UTF_8));
+            return PREFIX_KEYSTORE
+                + Base64.encodeToString(iv, Base64.NO_WRAP)
+                + ":"
+                + Base64.encodeToString(encrypted, Base64.NO_WRAP);
+        } catch (Exception ignored) {
+            return PREFIX_PLAIN + token;
+        }
+    }
+
+    private static String decryptRefreshToken(String stored) {
+        if (stored == null || stored.isEmpty()) return null;
+        if (stored.startsWith(PREFIX_PLAIN)) {
+            return stored.substring(PREFIX_PLAIN.length());
+        }
+        if (stored.startsWith(PREFIX_KEYSTORE)) {
+            try {
+                String rest = stored.substring(PREFIX_KEYSTORE.length());
+                int sep = rest.indexOf(':');
+                if (sep <= 0) return null;
+                byte[] iv = Base64.decode(rest.substring(0, sep), Base64.NO_WRAP);
+                byte[] cipherBytes = Base64.decode(rest.substring(sep + 1), Base64.NO_WRAP);
+                SecretKey key = getOrCreateKeystoreSecretKey();
+                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, iv));
+                byte[] plain = cipher.doFinal(cipherBytes);
+                return new String(plain, StandardCharsets.UTF_8);
+            } catch (Exception ignored) {
+                return null;
+            }
+        }
+        return stored;
+    }
+
+    private static void flushWebViewCookies() {
+        try {
+            CookieManager.getInstance().flush();
+        } catch (Exception ignored) {
+            /* ignore */
+        }
+    }
+
+    @PluginMethod
+    public void saveRefreshToken(PluginCall call) {
+        String token = call.getString("token", "");
+        if (token == null || token.trim().isEmpty()) {
+            call.reject("Refresh token is empty");
+            return;
+        }
+        String encoded = encryptRefreshToken(token.trim());
+        CallNotificationHelper.prefs(getContext())
+            .edit()
+            .putString(PREF_REFRESH_TOKEN, encoded)
+            .commit();
+        flushWebViewCookies();
+        JSObject result = new JSObject();
+        result.put("saved", true);
+        call.resolve(result);
+    }
+
+    @PluginMethod
+    public void getRefreshToken(PluginCall call) {
+        String stored = CallNotificationHelper.prefs(getContext()).getString(PREF_REFRESH_TOKEN, null);
+        String token = decryptRefreshToken(stored);
+        JSObject result = new JSObject();
+        result.put("token", token);
+        call.resolve(result);
+    }
+
+    @PluginMethod
+    public void clearRefreshToken(PluginCall call) {
+        CallNotificationHelper.prefs(getContext())
+            .edit()
+            .remove(PREF_REFRESH_TOKEN)
+            .commit();
+        flushWebViewCookies();
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void setActiveRoom(PluginCall call) {
+        String roomId = call.getString("roomId", "");
+        boolean isTeamUpdates = Boolean.TRUE.equals(call.getBoolean("isTeamUpdates", false));
+        AppVisibility.setActiveRoom(roomId, isTeamUpdates);
         call.resolve();
     }
 }

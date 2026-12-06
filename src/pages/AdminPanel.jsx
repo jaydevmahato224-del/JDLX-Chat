@@ -46,6 +46,8 @@ import {
   resolveSecurityEvent,
   isAdminAuthenticated,
 } from '../utils/adminApi'
+import { isCapacitorNative } from '../config'
+import { registerNativeBackHandler } from '../utils/nativeBackHandler'
 
 const SECTIONS = [
   { id: 'dashboard', label: 'Dashboard', icon: BarChart3 },
@@ -117,6 +119,16 @@ export default function AdminPanel() {
 
   const [activeSection, setActiveSection] = useState('dashboard')
   const [adminRole, setAdminRole] = useState(() => getAdminRole())
+
+  useEffect(() => {
+    if (!isCapacitorNative()) return undefined
+    if (activeSection !== 'rooms' || !selectedRoom) return undefined
+    return registerNativeBackHandler(() => {
+      setSelectedRoom(null)
+      setRoomMessages([])
+      return true
+    })
+  }, [activeSection, selectedRoom])
 
   useEffect(() => {
     setIsAuthenticated(isAdminAuthenticated())

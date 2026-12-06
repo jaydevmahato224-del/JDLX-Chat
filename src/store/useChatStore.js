@@ -7,11 +7,16 @@ import {
   getMemoryChatToken,
   hasChatSessionHint,
   notifyCrossTabLogout,
+  persistNativeRefreshSession,
   refreshChatAccessToken,
   scrubLegacyAuthStorage,
   setChatSessionHint,
   setMemoryChatToken,
 } from '../utils/apiFetch'
+import {
+  clearNativeRefreshToken,
+  getNativeRefreshToken,
+} from '../utils/callNative'
 import {
   AUTH_REQUEST_TIMEOUT_MS,
   executeAuthSubmission,
@@ -107,6 +112,7 @@ async function performStoreAuth(
       options
     )
     const { chat_token, user, room } = data
+    await persistNativeRefreshSession(data)
     get().setChatAuth(chat_token, user, room)
     set({ loading: false })
     return { success: true, user }
@@ -1142,6 +1148,7 @@ export const useChatStore = create((set, get) => ({
   appLockPin: null,
   appLockUnlocked: false,
   authHydrating: hasChatSessionHint(),
+  sessionReconnectPending: false,
   chatTheme: INITIAL_CHAT_THEME,
   termsAccepted: INITIAL_TERMS.accepted,
   termsAcceptedAt: INITIAL_TERMS.at,
@@ -1377,21 +1384,29 @@ export const useChatStore = create((set, get) => ({
 
   hydrateChatSession: async () => {
     if (get().chatToken && get().chatUser) {
-      if (get().authHydrating) set({ authHydrating: false })
+      if (get().authHydrating || get().sessionReconnectPending) {
+        set({ authHydrating: false, sessionReconnectPending: false })
+      }
       return true
     }
     try {
+      const hadSessionMarker = hasChatSessionHint()
       const result = await bootstrapChatSession()
       if (result?.token) {
         let resolvedUser = result.user || null
+        let userLookupExplicitFailure = false
         if (!resolvedUser) {
           try {
             const res = await apiFetch('/chat/auth/session', {
               headers: { Authorization: `Bearer ${result.token}` }
             })
-            const json = await res.json().catch(() => null)
-            if (res.ok && json?.success && json.data?.user) {
-              resolvedUser = json.data.user
+            if (res.status === 401 || res.status === 403 || res.status === 404) {
+              userLookupExplicitFailure = true
+            } else {
+              const json = await res.json().catch(() => null)
+              if (res.ok && json?.success && json.data?.user) {
+                resolvedUser = json.data.user
+              }
             }
           } catch {
             /* keep null */
@@ -1401,16 +1416,34 @@ export const useChatStore = create((set, get) => ({
           get().setChatAuth(result.token, resolvedUser)
           return true
         }
+        if (userLookupExplicitFailure) {
+          clearMemoryChatToken()
+          setChatSessionHint(false)
+          clearNativeRefreshToken().catch(() => {})
+          set({ chatToken: null, chatUser: null, authHydrating: false, sessionReconnectPending: false })
+          return false
+        }
+        // Refresh succeeded (token is in memory) but /chat/auth/session had a transient failure:
+        // preserve the session instead of throwing the user back to /login.
+        set({ authHydrating: false, sessionReconnectPending: true })
+        return false
       }
       if (result?.isExplicitAuthFailure) {
         clearMemoryChatToken()
         setChatSessionHint(false)
-        set({ chatToken: null, chatUser: null, authHydrating: false })
+        clearNativeRefreshToken().catch(() => {})
+        set({ chatToken: null, chatUser: null, authHydrating: false, sessionReconnectPending: false })
       } else {
-        set({ authHydrating: false })
+        set({
+          authHydrating: false,
+          sessionReconnectPending: Boolean(hadSessionMarker),
+        })
       }
     } catch {
-      set({ authHydrating: false })
+      set({
+        authHydrating: false,
+        sessionReconnectPending: Boolean(hasChatSessionHint()),
+      })
     }
     return false
   },
@@ -1527,6 +1560,7 @@ export const useChatStore = create((set, get) => ({
       chatToken: token || null,
       chatUser: user || null,
       authHydrating: false,
+      sessionReconnectPending: false,
       activeRoom: userChanged ? (room || null) : (room || get().activeRoom),
       activeConversation: nextActiveConversation,
       activeRoomId: nextActiveRoomId,
@@ -1656,16 +1690,22 @@ export const useChatStore = create((set, get) => ({
     if (isManual) {
       // Server-side revocation: only when the user explicitly clicks logout,
       // bumping chat_users.min_token_iat revokes this session on the server and
-      // clears the HttpOnly refresh cookie.
-      apiFetch('/chat/auth/logout', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        body: JSON.stringify({})
-      }).catch(() => {})
+      // clears the HttpOnly refresh cookie + native KeyStore refresh backup.
+      ;(async () => {
+        const nativeRefresh = isCapacitorNative() ? await getNativeRefreshToken() : null
+        await clearNativeRefreshToken()
+        await apiFetch('/chat/auth/logout', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify(nativeRefresh ? { refresh_token: nativeRefresh } : {})
+        }).catch(() => {})
+      })().catch(() => {})
       notifyCrossTabLogout()
+    } else {
+      clearNativeRefreshToken().catch(() => {})
     }
     clearMemoryChatToken()
     setChatSessionHint(false)
@@ -1675,6 +1715,7 @@ export const useChatStore = create((set, get) => ({
       chatToken: null,
       chatUser: null,
       authHydrating: false,
+      sessionReconnectPending: false,
       activeRoom: null,
       activeConversation: null,
       activeRoomId: null,

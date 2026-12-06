@@ -42,9 +42,9 @@
   "scope": "/",
   "id": "/jdlx-chat",
   "display": "standalone",
-  "theme_color": "#09090b",
-  "background_color": "#09090b",
-  "orientation": "portrait",
+  "theme_color": "#090a0c",
+  "background_color": "#090a0c",
+  "orientation": "any",
   "categories": ["social", "communication", "productivity"],
   "shortcuts": [
     {
