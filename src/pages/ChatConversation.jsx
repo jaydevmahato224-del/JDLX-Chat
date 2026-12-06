@@ -103,6 +103,7 @@ import { normalizeUploadFilename, classifyRetryStrategy, validateChatUploadFile 
 import { sameId } from '../utils/ids'
 import { fingerprintPublicKey, getPeerPublicKeyFromConv, getRoomSecretFromConv, isLegacyV1Room, resolveRoomEncryptionState } from '../utils/chatCrypto'
 import { readEncryptedVaultEntry, writeEncryptedVaultEntry } from '../utils/localVault'
+import { isTeamSystemIdentity } from '../utils/cacheSanitizers'
 import { triggerHaptic } from '../utils/haptics'
 import { copyTextToClipboard } from '../utils/clipboard'
 import {
@@ -172,6 +173,7 @@ import GhostModeModal from '../components/GhostModeModal'
 import StatusViewerModal from '../components/StatusViewerModal'
 import AvatarImage from '../components/AvatarImage'
 import ChatMessageList from '../components/ChatMessageList'
+import TeamUpdatesChat, { TeamAvatar } from '../components/TeamUpdatesChat'
 import SwipeableConversationRow, { SheetGrabHandle } from '../components/SwipeableConversationRow'
 import ImageLightboxModal from '../components/ImageLightboxModal'
 import StarredMessagesModal from '../components/StarredMessagesModal'
@@ -247,6 +249,8 @@ export default function ChatConversation() {
     chatTheme,
     resolvedChatTheme,
     officialChatLogo,
+    teamUpdatesSummary,
+    teamUpdatesOpen,
     officialChatName,
     conversationsLoaded,
     conversationsLoading,
@@ -478,25 +482,20 @@ export default function ChatConversation() {
   const [showProfileDrawer, setShowProfileDrawer] = useState(false)
   const [showNotificationsDrawer, setShowNotificationsDrawer] = useState(false)
   const [showBroadcastComposer, setShowBroadcastComposer] = useState(false)
+  const [broadcastTitle, setBroadcastTitle] = useState('')
+  const [broadcastMessage, setBroadcastMessage] = useState('')
+  const [broadcastMode, setBroadcastMode] = useState('all')
+  const [broadcastUserIds, setBroadcastUserIds] = useState('')
+  const [broadcastSending, setBroadcastSending] = useState(false)
 
-  // Broadcast composer: toggle selected-users field when mode changes.
   useEffect(() => {
-    if (!showBroadcastComposer) return
-    const allRadio = document.getElementById('broadcast-mode-all')
-    const selRadio = document.getElementById('broadcast-mode-selected')
-    const selField = document.getElementById('broadcast-selected-users')
-    if (!allRadio || !selRadio || !selField) return
-    const toggle = () => {
-      selField.className = selRadio.checked ? 'mt-2' : 'mt-2 hidden'
+    if (!showBroadcastComposer) return undefined
+    const handleKeyDown = (event) => {
+      if (event.key === 'Escape' && !broadcastSending) setShowBroadcastComposer(false)
     }
-    allRadio.addEventListener('change', toggle)
-    selRadio.addEventListener('change', toggle)
-    toggle()
-    return () => {
-      allRadio.removeEventListener('change', toggle)
-      selRadio.removeEventListener('change', toggle)
-    }
-  }, [showBroadcastComposer])
+    document.addEventListener('keydown', handleKeyDown)
+    return () => document.removeEventListener('keydown', handleKeyDown)
+  }, [showBroadcastComposer, broadcastSending])
   const [showContactInfoModal, setShowContactInfoModal] = useState(false)
   const [contactMediaTab, setContactMediaTab] = useState('media') // 'media' | 'docs' | 'links'
   const [showMoodModal, setShowMoodModal] = useState(false)
@@ -1254,7 +1253,7 @@ export default function ChatConversation() {
   }, [sortedFriends, conversationFilter, getContactDisplayName])
 
   const getFriendForConversation = useCallback((conv) => {
-    if (!conv || conv.is_group) return null
+    if (!conv || conv.is_group || isTeamSystemIdentity(conv)) return null
     const peerId = conv.other_user?.id || conv.user_two_id || conv.contact_id
     const uname = (conv.contact_username || conv.other_user?.username || '').toLowerCase()
     const match = (friends || []).find((f) =>
@@ -2221,6 +2220,7 @@ export default function ChatConversation() {
 
   const togglePinConversation = useCallback((e, roomId) => {
     if (e && typeof e.stopPropagation === 'function') e.stopPropagation()
+    if (!roomId || roomId === 'jdlx-team') return
     setPinnedRoomIds((prev) => {
       const isPinned = prev.some((id) => sameId(id, roomId))
       const next = isPinned ? prev.filter((id) => !sameId(id, roomId)) : [...prev, roomId]
@@ -2239,6 +2239,7 @@ export default function ChatConversation() {
   // touch the friend / unfriend relationship. Completely standalone option.
   const toggleHideConversationFromList = useCallback((e, roomId) => {
     if (e && typeof e.stopPropagation === 'function') e.stopPropagation()
+    if (!roomId || roomId === 'jdlx-team') return
     setHiddenRoomIds((prev) => {
       const isHidden = prev.some((id) => sameId(id, roomId))
       const next = isHidden ? prev.filter((id) => !sameId(id, roomId)) : [...prev, roomId]
@@ -2506,7 +2507,7 @@ export default function ChatConversation() {
   const pwaDialogRef = useDialogA11y(showPwaInstallModal, () => setShowPwaInstallModal(false))
 
   const handleSwipeClear = useCallback((conv) => {
-    if (!conv) return
+    if (!conv || isTeamSystemIdentity(conv)) return
     triggerHaptic('medium')
     const displayName = getContactDisplayName(conv) || (conv.contact_username ? `@${conv.contact_username}` : 'this user')
     requestConfirm({
@@ -2691,6 +2692,18 @@ export default function ChatConversation() {
   }, [activeRoomId])
 
   useEffect(() => {
+    if (
+      teamUpdatesOpen &&
+      !activeRoomId &&
+      !isWideChatViewport() &&
+      mobileView === 'list' &&
+      !mobileChatPresence.mounted
+    ) {
+      useChatStore.setState({ teamUpdatesOpen: false })
+    }
+  }, [teamUpdatesOpen, activeRoomId, mobileView, mobileChatPresence.mounted])
+
+  useEffect(() => {
     if (!showMobileListMenu && !showMobileChatMenu) return undefined
     const handleOutside = (e) => {
       if (showMobileListMenu && mobileListMenuRef.current && !mobileListMenuRef.current.contains(e.target)) {
@@ -2811,8 +2824,11 @@ export default function ChatConversation() {
   const scrollToBottom = useCallback((smooth = true) => {
     const el = messagesContainerRef.current
     if (!el) return
+    if (el.scrollLeft !== 0) {
+      el.scrollLeft = 0
+    }
     if (smooth) {
-      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
+      el.scrollTo({ top: el.scrollHeight, left: 0, behavior: 'smooth' })
     } else {
       el.scrollTop = el.scrollHeight
     }
@@ -2877,6 +2893,9 @@ export default function ChatConversation() {
   }, [messages, messageWindow])
 
   const handleMessagesScroll = (e) => {
+    if (e.currentTarget.scrollLeft !== 0) {
+      e.currentTarget.scrollLeft = 0
+    }
     const { scrollTop, scrollHeight, clientHeight } = e.currentTarget
     const { distanceToBottom, isScrolledUp } = syncPinWithScrollPosition(
       pinStateRef.current,
@@ -3502,6 +3521,12 @@ export default function ChatConversation() {
         return
       }
       if (parsed.origin !== window.location.origin) return
+      if (parsed.searchParams.get('open') === 'team') {
+        selectConversation({ id: 'jdlx-team', room_type: 'team_updates' })
+        setMobileView('chat')
+        fetchConversations().catch(() => {})
+        return
+      }
       if (parsed.searchParams.get('open') === 'requests') {
         setShowAddFriendModal(true)
         setFriendModalTab('requests')
@@ -3569,7 +3594,7 @@ export default function ChatConversation() {
 
     try {
       const params = new URLSearchParams(window.location.search)
-      if (params.get('open') === 'requests' || params.get('open') === 'suggestions' || params.get('room') || params.get('incoming_call')) {
+      if (['requests', 'suggestions', 'team'].includes(params.get('open')) || params.get('room') || params.get('incoming_call')) {
         const target = window.location.href
         window.history.replaceState({}, document.title, window.location.pathname)
         openTarget(target)
@@ -3610,6 +3635,9 @@ export default function ChatConversation() {
       setUnreadBelowCount(0)
       const el = messagesContainerRef.current
       if (el) {
+        if (el.scrollLeft !== 0) {
+          el.scrollLeft = 0
+        }
         el.scrollTop = el.scrollHeight - el.clientHeight
         pinStateRef.current.expectedTop = el.scrollTop
       }
@@ -3770,6 +3798,7 @@ export default function ChatConversation() {
       showPwaInstallModal,
       showReportModal,
       showNotificationsDrawer,
+      showBroadcastComposer,
       showProfileDrawer,
       showAddFriendModal,
       showAttachmentTray,
@@ -3833,6 +3862,7 @@ export default function ChatConversation() {
           if (s.showContactInfoModal) { setShowContactInfoModal(false); return }
           if (s.showPwaInstallModal) { setShowPwaInstallModal(false); return }
           if (s.showReportModal) { setShowReportModal(false); return }
+          if (s.showBroadcastComposer) { setShowBroadcastComposer(false); return }
           if (s.showNotificationsDrawer) { setShowNotificationsDrawer(false); return }
           if (s.showProfileDrawer) { setShowProfileDrawer(false); return }
           if (s.showAddFriendModal) { setShowAddFriendModal(false); return }
@@ -3939,7 +3969,16 @@ export default function ChatConversation() {
       if (editingId) { setEditingId(null); setEditDraft('') }
       if (replyTo) setReplyTo(null)
     }
-    const savedDraft = drafts[conv.id] || ''
+    const isTeamChat = isTeamSystemIdentity(conv)
+    if (isTeamChat) {
+      setShowContactInfoModal(false)
+      setFriendQuickActionsTarget(null)
+      setShowMuteModal(false)
+      setShowDisappearingModal(false)
+      setShowWallpaperModal(false)
+      setShowReportModal(false)
+    }
+    const savedDraft = isTeamChat ? '' : (drafts[conv.id] || '')
     setInputText(savedDraft)
     setShowAttachmentTray(false)
     setMobileView('chat')
@@ -5395,6 +5434,12 @@ export default function ChatConversation() {
   const handleNotificationClick = async (n) => {
     if (!n) return
 
+    if (n.is_team_update) {
+      setShowNotificationsDrawer(false)
+      handleSelectConversation({ id: 'jdlx-team', room_type: 'team_updates' })
+      return
+    }
+
     // 1. Mark as read immediately if not already read
     if (!n.is_read) {
       markNotificationRead(n.id)
@@ -5609,15 +5654,23 @@ export default function ChatConversation() {
 
   // Filter & sort conversations in left pane (pinned chats on top + tab filter)
   const filteredConversations = useMemo(() => {
-    let list = (conversations || []).filter((c) => {
-      if (hiddenRoomIds.some((id) => sameId(id, c.id))) return false
+    const inbox = [...(conversations || [])]
+    if (teamUpdatesSummary) {
+      const teamTs = teamUpdatesSummary.last_message_at || ''
+      const index = inbox.findIndex((c) => (c.last_message_at || c.contact_joined_at || '') < teamTs)
+      inbox.splice(index < 0 ? inbox.length : index, 0, teamUpdatesSummary)
+    }
+    let list = inbox.filter((c) => {
+      const isTeam = isTeamSystemIdentity(c)
+      if (!isTeam && hiddenRoomIds.some((id) => sameId(id, c.id))) return false
       if (!conversationFilter.trim()) return true
       const q = conversationFilter.toLowerCase()
-      const customNick = getContactCustomNickname(c)
+      const customNick = isTeam ? '' : getContactCustomNickname(c)
       return (
         (c.contact_name && c.contact_name.toLowerCase().includes(q)) ||
         (customNick && customNick.toLowerCase().includes(q)) ||
         (c.contact_username && c.contact_username.toLowerCase().includes(q)) ||
+        (c.last_message_title && c.last_message_title.toLowerCase().includes(q)) ||
         (c.last_message && c.last_message.toLowerCase().includes(q))
       )
     })
@@ -5625,21 +5678,21 @@ export default function ChatConversation() {
     if (conversationTabFilter === 'unread') {
       list = list.filter((c) => (c.unread_count || 0) > 0)
     } else if (conversationTabFilter === 'pinned') {
-      list = list.filter((c) => pinnedRoomIds.some((id) => sameId(id, c.id)))
+      list = list.filter((c) => !isTeamSystemIdentity(c) && pinnedRoomIds.some((id) => sameId(id, c.id)))
     }
 
     return list.slice().sort((a, b) => {
-      const aPinned = pinnedRoomIds.some((id) => sameId(id, a.id))
-      const bPinned = pinnedRoomIds.some((id) => sameId(id, b.id))
+      const aPinned = !isTeamSystemIdentity(a) && pinnedRoomIds.some((id) => sameId(id, a.id))
+      const bPinned = !isTeamSystemIdentity(b) && pinnedRoomIds.some((id) => sameId(id, b.id))
       if (aPinned && !bPinned) return -1
       if (!aPinned && bPinned) return 1
       return 0
     })
-  }, [conversations, conversationFilter, conversationTabFilter, pinnedRoomIds, hiddenRoomIds, getContactCustomNickname])
+  }, [conversations, teamUpdatesSummary, conversationFilter, conversationTabFilter, pinnedRoomIds, hiddenRoomIds, getContactCustomNickname])
 
   const unreadConversationsCount = useMemo(() => {
-    return (conversations || []).filter((c) => (c.unread_count || 0) > 0).length
-  }, [conversations])
+    return (conversations || []).filter((c) => (c.unread_count || 0) > 0).length + (teamUpdatesSummary?.unread_count > 0 ? 1 : 0)
+  }, [conversations, teamUpdatesSummary])
 
   const pinnedConversationsCount = useMemo(() => {
     return (conversations || []).filter((c) => pinnedRoomIds.some((id) => sameId(id, c.id))).length
@@ -6013,7 +6066,10 @@ export default function ChatConversation() {
       const targetId = ringHighlight ? `msg-${rowId}` : `chat-msg-${rowId}`
       const el = document.getElementById(targetId) || document.getElementById(`chat-msg-${rowId}`)
       if (el) {
-        el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' })
+        if (messagesContainerRef.current && messagesContainerRef.current.scrollLeft !== 0) {
+          messagesContainerRef.current.scrollLeft = 0
+        }
         if (ringHighlight) {
           el.classList.add('ring-4', 'ring-amber-400', 'ring-offset-2')
           setTimeout(() => {
@@ -6163,7 +6219,7 @@ export default function ChatConversation() {
     }
 
     return (
-      <span className="whitespace-pre-line">
+      <span className="whitespace-pre-line break-words [overflow-wrap:anywhere]">
         {segments.map((seg, idx) => {
           if (seg.type === 'url') {
             return (
@@ -6706,6 +6762,26 @@ export default function ChatConversation() {
             </button>
           )}
 
+          {/* JDLX Team Admin: Broadcast Notice (admin only) */}
+          {(chatUser?.role === 'admin' || chatUser?.role === 'team_admin' || chatUser?.role === 'super_admin') && (
+            <button
+              type="button"
+              onClick={() => {
+                triggerHaptic('light')
+                useChatStore.getState().fetchBroadcastHistory()
+                setShowBroadcastComposer(true)
+              }}
+              title="Team Broadcast — Send Notice to All / Selected Users"
+              aria-label="Team broadcast notice"
+              className="ui-icon-btn relative"
+            >
+              <Megaphone className="w-5 h-5 stroke-[1.85] text-amber-500" />
+              {broadcastHistory && broadcastHistory.length > 0 && (
+                <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-amber-500" />
+              )}
+            </button>
+          )}
+
           {/* Notifications Bell */}
           <button type="button"
             onClick={() => {
@@ -6793,7 +6869,7 @@ export default function ChatConversation() {
                     ? isLight ? 'bg-white/20 text-white' : 'bg-white/15 text-white'
                     : isLight ? 'bg-slate-200 text-slate-600' : 'bg-white/[0.08] text-zinc-400'
                 }`}>
-                  {conversations.length}
+                  {conversations.length + (teamUpdatesSummary ? 1 : 0)}
                 </span>
               </button>
 
@@ -7626,7 +7702,7 @@ export default function ChatConversation() {
                   </div>
                 )}
               </div>
-            ) : ((!conversationsLoaded || conversationsLoading) && conversations.length === 0) ? (
+            ) : ((!conversationsLoaded || conversationsLoading) && conversations.length === 0 && !teamUpdatesSummary) ? (
               <div className="p-3 space-y-2" aria-label="Loading chats">
                 {[0, 1, 2, 3].map((i) => (
                   <div
@@ -7665,7 +7741,7 @@ export default function ChatConversation() {
                   <h4 className={`text-sm font-bold ${isLight ? 'text-slate-900' : 'text-white'}`}>
                     {conversationsError && conversations.length === 0
                       ? 'Could not load chats'
-                      : conversationFilter.trim() && conversations.length > 0
+                      : conversationFilter.trim() && (conversations.length > 0 || Boolean(teamUpdatesSummary))
                         ? `No chats matching "${conversationFilter.trim()}"`
                         : conversationTabFilter === 'unread'
                           ? 'No unread messages'
@@ -7676,7 +7752,7 @@ export default function ChatConversation() {
                   <p className={`text-xs ${isLight ? 'text-slate-600' : 'text-zinc-300'}`}>
                     {conversationsError && conversations.length === 0
                       ? conversationsError
-                      : conversationFilter.trim() && conversations.length > 0
+                      : conversationFilter.trim() && (conversations.length > 0 || Boolean(teamUpdatesSummary))
                         ? 'You can search across all JDLX Chat users to start a new chat.'
                         : conversationTabFilter === 'unread'
                           ? 'You are all caught up on all your conversations!'
@@ -7717,7 +7793,7 @@ export default function ChatConversation() {
                   >
                     <span>View all chats</span>
                   </button>
-                ) : conversationFilter.trim() && conversations.length > 0 ? (
+                ) : conversationFilter.trim() && (conversations.length > 0 || Boolean(teamUpdatesSummary)) ? (
                   <button type="button"
                     onClick={() => {
                       setGlobalSearchQuery(conversationFilter.trim())
@@ -7753,6 +7829,66 @@ export default function ChatConversation() {
             ) : (
               <>
                 {filteredConversations.map((conv) => {
+                  if (conv.room_type === 'team_updates') {
+                    const isTeamSelected = Boolean(teamUpdatesOpen && !activeRoomId)
+                    return (
+                      <button
+                        key={conv.id}
+                        type="button"
+                        onClick={() => handleSelectConversation(conv)}
+                        onContextMenu={(e) => e.preventDefault()}
+                        aria-label={`Open chat with ${conv.contact_name}`}
+                        className={`group relative flex w-full cursor-pointer select-none items-center gap-3 border-l-2 px-3.5 py-3 text-left transition-colors sm:p-3.5 after:content-[''] after:absolute after:bottom-0 after:left-[72px] after:right-3.5 after:h-px ${
+                          isLight ? 'after:bg-slate-100' : 'after:bg-white/[0.04]'
+                        } ${
+                          isTeamSelected
+                            ? isLight
+                              ? 'border-amber-500 bg-amber-50/60'
+                              : 'border-amber-400/80 bg-white/[0.045]'
+                            : isLight
+                              ? 'border-transparent bg-white hover:bg-[#f7f8fa]'
+                              : 'border-transparent bg-transparent hover:bg-white/[0.025]'
+                        }`}
+                      >
+                        <TeamAvatar logo={conv.contact_avatar || officialChatLogo} isLight={isLight} size="lg" />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center justify-between gap-2 mb-1">
+                            <span className={`flex min-w-0 items-center gap-1.5 truncate text-[14.5px] sm:text-[13.5px] font-semibold ${
+                              isLight ? 'text-slate-900' : 'text-zinc-100'
+                            }`}>
+                              <span className="truncate">{conv.contact_name}</span>
+                              <ShieldCheck className="h-4 w-4 shrink-0 text-amber-500" aria-label="Official account" />
+                            </span>
+                            {conv.last_message_at && (
+                              <span className={`shrink-0 text-[11px] sm:text-[10px] font-normal tabular-nums ${
+                                conv.unread_count > 0
+                                  ? isLight ? 'font-semibold text-amber-700' : 'font-semibold text-amber-400'
+                                  : isLight ? 'text-slate-500' : 'text-zinc-400'
+                              }`}>
+                                {formatTime(conv.last_message_at)}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center justify-between gap-1.5">
+                            <p className={`min-w-0 flex-1 truncate text-[13px] sm:text-xs font-medium ${
+                              conv.unread_count > 0
+                                ? isLight ? 'text-slate-900 font-semibold' : 'text-white font-semibold'
+                                : isLight ? 'text-slate-500' : 'text-zinc-400'
+                            }`}>
+                              {conv.last_message}
+                            </p>
+                            {conv.unread_count > 0 && (
+                              <span className={`flex h-5 min-w-[20px] shrink-0 items-center justify-center rounded-full px-1.5 text-[10.5px] font-bold tabular-nums ${
+                                isLight ? 'bg-amber-500 text-white' : 'bg-amber-400 text-[#171204]'
+                              }`}>
+                                {conv.unread_count > 99 ? '99+' : conv.unread_count}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </button>
+                    )
+                  }
                   const isSelected = sameId(activeRoomId, conv.id)
                   const isOnline = !ghostSettings?.hide_online_status && Boolean(
                     (sameId(activeRoomId, conv.id) && isContactOnline) || 
@@ -8097,7 +8233,24 @@ export default function ChatConversation() {
             </div>
           )}
 
-          {activeConversation ? (
+          {teamUpdatesOpen && !activeRoomId ? (
+            (mobileChatPresence.mounted || isWideChatViewport()) && (
+              <TeamUpdatesChat
+                key={chatUser?.id}
+                logo={teamUpdatesSummary?.contact_avatar || officialChatLogo}
+                isLight={isLight}
+                latestId={teamUpdatesSummary?.last_message_id}
+                isVisible={mobileView === 'chat' || isWideChatViewport()}
+                onBack={() => {
+                  triggerHaptic('light')
+                  setMobileView('list')
+                  if (isWideChatViewport()) {
+                    useChatStore.setState({ teamUpdatesOpen: false })
+                  }
+                }}
+              />
+            )
+          ) : activeConversation ? (
             <>
               {/* Active Chat Header */}
               <div className={`ios-safe-header relative z-20 flex min-h-[58px] sm:min-h-[64px] shrink-0 items-center justify-between border-b px-2.5 sm:px-4 md:px-5 transition-colors select-none ${
@@ -8722,21 +8875,23 @@ export default function ChatConversation() {
                   !activeWallpaperClass ? (isLight ? 'bg-[#f8f9fb]' : 'bg-[#0b0d10]') : ''
                 }`}
               >
-                {/* Subtle End-to-End Encrypted Background Watermark */}
+                {/* Subtle End-to-End Encrypted Background Watermark (clipped inside inset-0 so rotated/scaled layers never expand scrollWidth) */}
                 {screenSecurity && (
                   <div
                     aria-hidden="true"
-                    className="pointer-events-none absolute inset-0 z-0 overflow-hidden select-none opacity-[0.03] dark:opacity-[0.045] flex flex-wrap gap-x-16 gap-y-12 p-8 font-mono text-[10.5px] font-bold uppercase tracking-widest text-current rotate-[-12deg] scale-125"
+                    className="pointer-events-none absolute inset-0 z-0 overflow-hidden select-none"
                   >
-                    {Array.from({ length: 32 }).map((_, i) => (
-                      <span key={i} className="whitespace-nowrap">
-                        🔒 End-to-End Encrypted
-                      </span>
-                    ))}
+                    <div className="h-full w-full opacity-[0.03] dark:opacity-[0.045] flex flex-wrap gap-x-16 gap-y-12 p-8 font-mono text-[10.5px] font-bold uppercase tracking-widest text-current rotate-[-12deg] scale-125">
+                      {Array.from({ length: 32 }).map((_, i) => (
+                        <span key={i} className="whitespace-nowrap">
+                          🔒 End-to-End Encrypted
+                        </span>
+                      ))}
+                    </div>
                   </div>
                 )}
                 {/* WhatsApp-Style End-to-End Encryption Notice (Appears only once messages are loaded) */}
-                <div ref={messagesContentRef} className="space-y-1.5">
+                <div ref={messagesContentRef} className="relative z-10 w-full min-w-0 max-w-full space-y-1.5">
                 {!((messagesLoading || (activeRoomId && !sameId(initialRoomFetchedRef.current, activeRoomId))) && (!messages || messages.length === 0)) && (
                   <div className="w-full flex justify-center my-3 px-3 select-none animate-in fade-in duration-300">
                     <div className={`max-w-[92%] sm:max-w-sm rounded-2xl px-3.5 py-2 text-center flex items-center justify-center gap-2 border shadow-xs ${
@@ -12359,23 +12514,29 @@ export default function ChatConversation() {
                     >
                       <div className="flex items-start gap-2.5">
                         {/* Type Icon Badge */}
-                        <div className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 mt-0.5 ${
-                          (isFriendReq || isContactSugg)
-                            ? 'bg-emerald-500/15 text-emerald-500'
-                            : isMsg
-                              ? isLight ? 'bg-amber-500/15 text-amber-600' : 'bg-yellow-500/15 text-yellow-400'
-                              : isLight ? 'bg-slate-200 text-slate-700' : 'bg-zinc-800 text-zinc-300'
-                        }`}>
-                          {isFriendReq ? (
-                            <UserPlus className="w-4 h-4" />
-                          ) : isContactSugg ? (
-                            <Users className="w-4 h-4" />
-                          ) : isMsg ? (
-                            <MessageCircle className="w-4 h-4" />
-                          ) : (
-                            <Bell className="w-4 h-4" />
-                          )}
-                        </div>
+                        {n.is_team_update ? (
+                          <div className="shrink-0 mt-0.5">
+                            <TeamAvatar logo={teamUpdatesSummary?.contact_avatar || officialChatLogo} isLight={isLight} size="sm" />
+                          </div>
+                        ) : (
+                          <div className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 mt-0.5 ${
+                            (isFriendReq || isContactSugg)
+                              ? 'bg-emerald-500/15 text-emerald-500'
+                              : isMsg
+                                ? isLight ? 'bg-amber-500/15 text-amber-600' : 'bg-yellow-500/15 text-yellow-400'
+                                : isLight ? 'bg-slate-200 text-slate-700' : 'bg-zinc-800 text-zinc-300'
+                          }`}>
+                            {isFriendReq ? (
+                              <UserPlus className="w-4 h-4" />
+                            ) : isContactSugg ? (
+                              <Users className="w-4 h-4" />
+                            ) : isMsg ? (
+                              <MessageCircle className="w-4 h-4" />
+                            ) : (
+                              <Bell className="w-4 h-4" />
+                            )}
+                          </div>
+                        )}
 
                         {/* Content */}
                         <div className="flex-1 min-w-0">
@@ -12403,7 +12564,7 @@ export default function ChatConversation() {
                             <span className={`text-[10px] font-bold inline-flex items-center gap-1 ${
                               isLight ? 'text-amber-700' : 'text-[#facc15]'
                             }`}>
-                              {n.room_id ? 'Open chat' : isFriendReq ? 'View friend requests' : isContactSugg ? 'View contact suggestions' : 'View'}
+                              {n.is_team_update ? 'Open team chat' : n.room_id ? 'Open chat' : isFriendReq ? 'View friend requests' : isContactSugg ? 'View contact suggestions' : 'View'}
                               <ChevronRight className="w-3 h-3 group-hover:translate-x-0.5 transition-transform" />
                             </span>
 
@@ -12425,7 +12586,7 @@ export default function ChatConversation() {
                                   <Check className="w-3 h-3" />
                                 </button>
                               )}
-                              <button
+                              {!n.is_team_update && <button
                                 type="button"
                                 onClick={(e) => {
                                   e.stopPropagation()
@@ -12439,7 +12600,7 @@ export default function ChatConversation() {
                                 }`}
                               >
                                 <Trash2 className="w-3 h-3" />
-                              </button>
+                              </button>}
                             </div>
                           </div>
                         </div>
@@ -15887,40 +16048,72 @@ export default function ChatConversation() {
       {/* JDLX Team Admin: Broadcast Composer Modal */}
       {showBroadcastComposer && (
         <div
-          onClick={() => setShowBroadcastComposer(false)}
+          onClick={() => { if (!broadcastSending) setShowBroadcastComposer(false) }}
           className="fixed inset-0 z-[80] bg-black/70 backdrop-blur-md flex items-center justify-center p-4 sm:p-6"
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md rounded-2xl border p-6 sm:p-8 shadow-2xl bg-[#0f1114] border-white/[0.08] text-white"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Team Broadcast"
+            className={`w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-2xl border p-6 sm:p-8 shadow-2xl ${
+              isLight ? 'bg-white border-slate-200 text-slate-900' : 'bg-[#0f1114] border-white/[0.08] text-white'
+            }`}
           >
-            <div className="flex items-center gap-2 mb-4">
-              <Megaphone className="w-5 h-5 text-amber-500" />
-              <h3 className="text-lg font-black tracking-tight">Team Broadcast</h3>
+            <div className="flex items-center justify-between gap-2 mb-3">
+              <div className="flex items-center gap-2">
+                <Megaphone className="w-5 h-5 text-amber-500" />
+                <h3 className="text-lg font-black tracking-tight">Team Broadcast</h3>
+              </div>
+              <button
+                type="button"
+                disabled={broadcastSending}
+                onClick={() => setShowBroadcastComposer(false)}
+                aria-label="Close broadcast composer"
+                className={`p-1.5 rounded-full border cursor-pointer disabled:opacity-50 ${
+                  isLight ? 'bg-slate-100 border-slate-200 text-slate-700' : 'bg-[#1a1d22] border-white/10 text-zinc-300'
+                }`}
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
-            <p className="text-xs text-zinc-400 mb-5">
-              Send a notice to all users or selected users. Each user receives it in their notification drawer.
+            <p className={`text-xs mb-5 ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
+              Send an update from JDLX Chat Team to all users or selected users. Each recipient can read it in their team chat.
             </p>
 
             <div className="space-y-3">
               <div>
-                <label className="block text-xs font-medium text-zinc-300 mb-1">Title</label>
+                <label htmlFor="broadcast-title" className={`block text-xs font-medium mb-1 ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
+                  Title
+                </label>
                 <input
                   id="broadcast-title"
                   type="text"
+                  value={broadcastTitle}
+                  onChange={(e) => setBroadcastTitle(e.target.value)}
+                  disabled={broadcastSending}
                   placeholder="JDLX Team Update"
-                  className="w-full px-3 py-2 rounded-xl border border-white/10 bg-[#1a1d22] text-white text-sm focus:border-amber-500 focus:outline-none"
+                  className={`w-full px-3 py-2 rounded-xl border text-sm focus:border-amber-500 focus:outline-none ${
+                    isLight ? 'border-slate-200 bg-slate-50 text-slate-900' : 'border-white/10 bg-[#1a1d22] text-white'
+                  }`}
                 />
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-zinc-300 mb-1">Message</label>
+                <label htmlFor="broadcast-message" className={`block text-xs font-medium mb-1 ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
+                  Message
+                </label>
                 <textarea
                   id="broadcast-message"
                   rows="3"
+                  value={broadcastMessage}
+                  onChange={(e) => setBroadcastMessage(e.target.value)}
+                  disabled={broadcastSending}
                   placeholder="Type your announcement…"
-                  className="w-full px-3 py-2 rounded-xl border border-white/10 bg-[#1a1d22] text-white text-sm focus:border-amber-500 focus:outline-none"
-                ></textarea>
+                  className={`w-full px-3 py-2 rounded-xl border text-sm focus:border-amber-500 focus:outline-none ${
+                    isLight ? 'border-slate-200 bg-slate-50 text-slate-900' : 'border-white/10 bg-[#1a1d22] text-white'
+                  }`}
+                />
               </div>
 
               <div className="flex items-center gap-2">
@@ -15929,10 +16122,12 @@ export default function ChatConversation() {
                   type="radio"
                   name="broadcast-mode"
                   value="all"
-                  defaultChecked
-                  className="w-4 h-4 text-amber-500 bg-[#1a1d22] border-white/10 focus:ring-amber-500"
+                  checked={broadcastMode === 'all'}
+                  onChange={() => setBroadcastMode('all')}
+                  disabled={broadcastSending}
+                  className="w-4 h-4 text-amber-500 focus:ring-amber-500"
                 />
-                <label htmlFor="broadcast-mode-all" className="text-sm text-zinc-300 cursor-pointer">
+                <label htmlFor="broadcast-mode-all" className={`text-sm cursor-pointer ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
                   All Users
                 </label>
                 <input
@@ -15940,70 +16135,116 @@ export default function ChatConversation() {
                   type="radio"
                   name="broadcast-mode"
                   value="selected"
-                  className="w-4 h-4 text-amber-500 bg-[#1a1d22] border-white/10 focus:ring-amber-500 ml-4"
+                  checked={broadcastMode === 'selected'}
+                  onChange={() => setBroadcastMode('selected')}
+                  disabled={broadcastSending}
+                  className="w-4 h-4 text-amber-500 focus:ring-amber-500 ml-4"
                 />
-                <label htmlFor="broadcast-mode-selected" className="text-sm text-zinc-300 cursor-pointer">
+                <label htmlFor="broadcast-mode-selected" className={`text-sm cursor-pointer ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
                   Selected Users
                 </label>
               </div>
 
-              <div id="broadcast-selected-users" className="mt-2 hidden">
-                <label className="block text-xs font-medium text-zinc-300 mb-1">User IDs (comma-separated)</label>
-                <input
-                  id="broadcast-user-ids"
-                  type="text"
-                  placeholder="1, 2, 3"
-                  className="w-full px-3 py-2 rounded-xl border border-white/10 bg-[#1a1d22] text-white text-sm focus:border-amber-500 focus:outline-none"
-                />
-              </div>
+              {broadcastMode === 'selected' && (
+                <div id="broadcast-selected-users" className="mt-2">
+                  <label htmlFor="broadcast-user-ids" className={`block text-xs font-medium mb-1 ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
+                    User IDs (comma-separated)
+                  </label>
+                  <input
+                    id="broadcast-user-ids"
+                    type="text"
+                    value={broadcastUserIds}
+                    onChange={(e) => setBroadcastUserIds(e.target.value)}
+                    disabled={broadcastSending}
+                    placeholder="1, 2, 3"
+                    className={`w-full px-3 py-2 rounded-xl border text-sm focus:border-amber-500 focus:outline-none ${
+                      isLight ? 'border-slate-200 bg-slate-50 text-slate-900' : 'border-white/10 bg-[#1a1d22] text-white'
+                    }`}
+                  />
+                </div>
+              )}
             </div>
 
             <div className="mt-6 flex gap-2">
               <button
                 type="button"
+                disabled={broadcastSending}
                 onClick={() => setShowBroadcastComposer(false)}
-                className="flex-1 py-2.5 rounded-xl text-xs font-medium border border-white/10 bg-transparent text-zinc-400 hover:bg-white/5"
+                className={`flex-1 py-2.5 rounded-xl text-xs font-medium border bg-transparent cursor-pointer disabled:opacity-50 ${
+                  isLight ? 'border-slate-200 text-slate-600 hover:bg-slate-100' : 'border-white/10 text-zinc-400 hover:bg-white/5'
+                }`}
               >
                 Cancel
               </button>
               <button
                 type="button"
+                disabled={broadcastSending || !broadcastMessage.trim()}
                 onClick={async () => {
-                  const titleEl = document.getElementById('broadcast-title')
-                  const msgEl = document.getElementById('broadcast-message')
-                  const modeAll = document.getElementById('broadcast-mode-all')
-                  const modeSelected = document.getElementById('broadcast-mode-selected')
-                  const userIdsEl = document.getElementById('broadcast-user-ids')
-
-                  const title = titleEl?.value?.trim() || 'JDLX Team Update'
-                  const message = msgEl?.value?.trim()
-                  const mode = modeSelected?.checked ? 'selected' : 'all'
+                  const title = broadcastTitle.trim() || 'JDLX Team Update'
+                  const message = broadcastMessage.trim()
+                  if (!message) {
+                    toast.error('Please enter a broadcast message')
+                    return
+                  }
                   let userIds
-                  if (mode === 'selected' && userIdsEl?.value) {
-                    userIds = userIdsEl.value
+                  if (broadcastMode === 'selected') {
+                    userIds = broadcastUserIds
                       .split(',')
-                      .map((s) => s.trim())
-                      .filter(Boolean)
-                      .map(Number)
+                      .map((s) => Number(s.trim()))
+                      .filter((n) => Number.isInteger(n) && n > 0)
+                    if (!userIds.length) {
+                      toast.error('Enter at least one valid numeric user ID')
+                      return
+                    }
                   }
 
-                  const result = await sendBroadcastNotice({ title, message, mode, userIds })
-                  if (result.success) {
-                    titleEl.value = ''
-                    msgEl.value = ''
-                    modeAll.checked = true
-                    document.getElementById('broadcast-selected-users').className = 'mt-2 hidden'
-                    setShowBroadcastComposer(false)
-                    triggerHaptic('light')
-                  } else {
-                    // Error already toasted by store? Show here too if needed.
+                  setBroadcastSending(true)
+                  try {
+                    const result = await sendBroadcastNotice({ title, message, mode: broadcastMode, userIds })
+                    if (result.success) {
+                      setBroadcastTitle('')
+                      setBroadcastMessage('')
+                      setBroadcastMode('all')
+                      setBroadcastUserIds('')
+                      setShowBroadcastComposer(false)
+                      triggerHaptic('light')
+                      toast.success(`Broadcast sent to ${result.data?.delivered ?? 0} user(s)`)
+                    } else {
+                      toast.error(result.error || 'Could not send broadcast')
+                    }
+                  } finally {
+                    setBroadcastSending(false)
                   }
                 }}
-                className="flex-1 py-2.5 rounded-xl text-xs font-black bg-gradient-to-r from-amber-500 to-amber-600 text-[#09090b] hover:from-amber-400 hover:to-amber-500 shadow-amber-500/25"
+                className="flex-1 py-2.5 rounded-xl text-xs font-black bg-gradient-to-r from-amber-500 to-amber-600 text-[#09090b] hover:from-amber-400 hover:to-amber-500 shadow-amber-500/25 cursor-pointer disabled:opacity-60"
               >
-                Send Broadcast
+                {broadcastSending ? 'Sending…' : 'Send Broadcast'}
               </button>
             </div>
+
+            {broadcastHistory && broadcastHistory.length > 0 && (
+              <div className={`mt-5 pt-4 border-t ${isLight ? 'border-slate-200' : 'border-white/10'}`}>
+                <p className={`text-[11px] font-bold uppercase tracking-wider mb-2 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                  Recent Broadcasts
+                </p>
+                <div className="space-y-2 max-h-36 overflow-y-auto pr-1">
+                  {broadcastHistory.slice(0, 5).map((item, idx) => (
+                    <div
+                      key={`${item.created_at || idx}-${item.title}`}
+                      className={`rounded-xl border px-3 py-2 text-xs ${
+                        isLight ? 'border-slate-200 bg-slate-50 text-slate-800' : 'border-white/10 bg-[#1a1d22] text-zinc-200'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold truncate">{item.title}</span>
+                        <span className="text-[10px] opacity-60 shrink-0">{item.delivery_count} sent</span>
+                      </div>
+                      <p className="mt-0.5 truncate opacity-75">{item.message}</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

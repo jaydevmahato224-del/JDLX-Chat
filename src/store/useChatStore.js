@@ -24,6 +24,7 @@ import { getClientPlatform, isIOSDevice } from '../utils/platformCapabilities'
 import { inspectUrlLocally } from '../utils/privacyShield'
 import { normalizeUploadFilename } from '../utils/uploadHelpers'
 import {
+  isTeamSystemIdentity,
   sanitizeCachedConversation,
   sanitizeCachedFriend,
   sanitizeCachedMessage,
@@ -1152,6 +1153,8 @@ export const useChatStore = create((set, get) => ({
   activeRoomId: INITIAL_ACTIVE_ROOM_ID,
   activeConversation: INITIAL_ACTIVE_CONV,
   conversations: INITIAL_CONVERSATIONS,
+  teamUpdatesSummary: null,
+  teamUpdatesOpen: false,
   friends: INITIAL_FRIENDS,
   incomingRequests: [],
   outgoingRequests: [],
@@ -1528,6 +1531,8 @@ export const useChatStore = create((set, get) => ({
       activeConversation: nextActiveConversation,
       activeRoomId: nextActiveRoomId,
       conversations: nextConversations,
+      teamUpdatesSummary: userChanged ? null : get().teamUpdatesSummary,
+      teamUpdatesOpen: !userChanged && get().teamUpdatesOpen,
       conversationsLoaded: userChanged
         ? cachedConvs.length > 0
         : (cachedConvs.length > 0 || get().conversationsLoaded),
@@ -1674,6 +1679,8 @@ export const useChatStore = create((set, get) => ({
       activeConversation: null,
       activeRoomId: null,
       conversations: [],
+      teamUpdatesSummary: null,
+      teamUpdatesOpen: false,
       friends: [],
       // Never leave a post-call summary or the history sheet on the login
       // screen of the next account.
@@ -2362,7 +2369,7 @@ export const useChatStore = create((set, get) => ({
       const identityPromise = ensureLocalIdentity(get, set)
 
       try {
-        const res = await apiFetch('/chat/conversations', {
+        const res = await apiFetch('/chat/conversations?include_team_updates=1', {
           headers: { Authorization: `Bearer ${token}` }
         })
         const json = await res.json()
@@ -2375,7 +2382,9 @@ export const useChatStore = create((set, get) => ({
           return
         }
 
-        const convs = json.data || []
+        const inbox = json.data || []
+        const teamUpdatesSummary = inbox.find((c) => c.room_type === 'team_updates') || null
+        const convs = inbox.filter((c) => !isTeamSystemIdentity(c))
         const identity = await identityPromise
         // Publishing the public key is not needed to render the inbox.
         if (identity) get().initE2EE().catch(() => {})
@@ -2441,7 +2450,7 @@ export const useChatStore = create((set, get) => ({
             )
           : decryptedConvs
 
-        set({ conversations: cleanedConvs, conversationsLoaded: true, conversationsLoading: false, conversationsError: null })
+        set({ conversations: cleanedConvs, teamUpdatesSummary, conversationsLoaded: true, conversationsLoading: false, conversationsError: null })
 
         // Auto-unlock: only re-fetch active room when locked rows haven't already failed with current keys
         if (activeRoomId) {
@@ -2469,7 +2478,7 @@ export const useChatStore = create((set, get) => ({
           && typeof window.matchMedia === 'function'
           && window.matchMedia('(min-width: 768px)').matches
         const currentActive = get().activeConversation
-        if (!currentActive && decryptedConvs.length > 0 && isDesktop) {
+        if (!currentActive && !get().teamUpdatesOpen && decryptedConvs.length > 0 && isDesktop) {
           get().selectConversation(decryptedConvs[0])
         } else if (currentActive) {
           // Update active conversation reference
@@ -2787,6 +2796,12 @@ export const useChatStore = create((set, get) => ({
     }
     get().stopRealtime()
     const uid = get().chatUser?.id
+    if (conv.room_type === 'team_updates') {
+      setCachedActiveRoomId(uid, null)
+      set({ teamUpdatesOpen: true, activeRoomId: null, activeConversation: null, messages: [],
+        roomCalls: [], roomCallsRoomId: null, peerTyping: false, peerOnline: false, derivedRoomKey: null })
+      return
+    }
     const savedDelivered = getStoredDeliveredId(uid, conv.id)
     const rawCachedMsgs = uid ? getCachedMessages(uid, conv.id) : []
     // Smart Chat Load: slice to the most recent 35 cached messages for instantaneous 0ms initial paint
@@ -2802,6 +2817,7 @@ export const useChatStore = create((set, get) => ({
     // wait on it (fire-and-forget; failures fall back to STUN).
     get().fetchCallIceServers().catch(() => {})
     set((state) => ({
+      teamUpdatesOpen: false,
       activeConversation: { ...conv, unread_count: 0 },
       activeRoomId: conv.id,
       messages: cachedMsgs,
@@ -3904,7 +3920,9 @@ export const useChatStore = create((set, get) => ({
   // 3d. Safety controls: block/unblock + report
   blockUser: async (userId) => {
     const token = get().chatToken
-    if (!token || !userId) return false
+    if (!token || !userId || userId === 'jdlx-team') return false
+    const matchedFriend = (get().friends || []).find((f) => sameId(f.friend_id ?? f.id, userId))
+    if (matchedFriend && isTeamSystemIdentity(matchedFriend)) return false
 
     // Optimistic instant UI update (0ms)
     const prevActive = get().activeConversation
@@ -3937,7 +3955,9 @@ export const useChatStore = create((set, get) => ({
 
   unblockUser: async (userId) => {
     const token = get().chatToken
-    if (!token || !userId) return false
+    if (!token || !userId || userId === 'jdlx-team') return false
+    const matchedFriend = (get().friends || []).find((f) => sameId(f.friend_id ?? f.id, userId))
+    if (matchedFriend && isTeamSystemIdentity(matchedFriend)) return false
 
     // Optimistic instant UI update (0ms)
     const prevActive = get().activeConversation
@@ -3970,7 +3990,7 @@ export const useChatStore = create((set, get) => ({
 
   reportUser: async ({ userId, roomId = null, reason = 'other', details = '' }) => {
     const token = get().chatToken
-    if (!token || !userId) return false
+    if (!token || !userId || userId === 'jdlx-team' || roomId === 'jdlx-team') return false
     try {
       const res = await apiFetch('/chat/reports', {
         method: 'POST',
@@ -4615,7 +4635,7 @@ export const useChatStore = create((set, get) => ({
   // 5. Open Direct 1-to-1 Chat with any User
   openDirectChat: async (targetUserId) => {
     const token = get().chatToken
-    if (!token || !targetUserId) return { success: false }
+    if (!token || !targetUserId || targetUserId === 'jdlx-team') return { success: false }
 
     // Instant local shortcut: if direct conversation already exists in memory, switch to it immediately!
     const existing = get().conversations.find((c) =>
@@ -4646,6 +4666,7 @@ export const useChatStore = create((set, get) => ({
             : [conv, ...state.conversations]
           return {
             conversations: newConvs,
+            teamUpdatesOpen: false,
             activeConversation: conv,
             activeRoomId: conv.id,
             messages: [],
@@ -4680,15 +4701,15 @@ export const useChatStore = create((set, get) => ({
       const json = await res.json()
       if (!sameId(get().chatUser?.id, accountId)) return
       if (res.ok && json.success) {
-        const friendsList = json.data.friends || []
+        const friendsList = (json.data.friends || []).filter((entry) => !isTeamSystemIdentity(entry))
         const ownSettings = json.data.my_ghost_settings
         privacySnapshotMatches = ownSettings && Object.keys(get().ghostSettings).every(
           (field) => ownSettings[field] === get().ghostSettings[field]
         )
         set({
           friends: friendsList,
-          incomingRequests: json.data.incoming_requests || [],
-          outgoingRequests: json.data.outgoing_requests || [],
+          incomingRequests: (json.data.incoming_requests || []).filter((entry) => !isTeamSystemIdentity(entry)),
+          outgoingRequests: (json.data.outgoing_requests || []).filter((entry) => !isTeamSystemIdentity(entry)),
           pendingRequestsCount: json.data.pending_count || 0
         })
         const uid = get().chatUser?.id
@@ -4871,6 +4892,10 @@ export const useChatStore = create((set, get) => ({
             get().fetchFriendsAndRequests()
             scheduleConversationsRefresh(get, 150)
             get().fetchStatuses()
+            if (action === 'admin_broadcast' || action === 'admin_alert') {
+              get().fetchNotifications()
+              get().fetchUnreadCount()
+            }
             if (action === 'contact_joined') {
               get().fetchNotifications()
               get().fetchUnreadCount()
@@ -4926,11 +4951,12 @@ export const useChatStore = create((set, get) => ({
 
           const data = json.data || {}
           const previousRevision = get().socialRealtimeRevision
+          const filteredIncoming = (data.incoming_requests || []).filter((entry) => !isTeamSystemIdentity(entry))
           set({
-            friends: data.friends || [],
-            incomingRequests: data.incoming_requests || [],
-            outgoingRequests: data.outgoing_requests || [],
-            pendingRequestsCount: data.pending_count || 0,
+            friends: (data.friends || []).filter((entry) => !isTeamSystemIdentity(entry)),
+            incomingRequests: filteredIncoming,
+            outgoingRequests: (data.outgoing_requests || []).filter((entry) => !isTeamSystemIdentity(entry)),
+            pendingRequestsCount: filteredIncoming.length,
             socialRealtimeRevision: data.revision || previousRevision
           })
 
@@ -4981,6 +5007,12 @@ export const useChatStore = create((set, get) => ({
   sendFriendRequest: async (targetUserId, username = null) => {
     const token = get().chatToken
     if (!token) return { success: false, error: 'Not authenticated' }
+    if (
+      targetUserId === 'jdlx-team' ||
+      String(username || '').trim().toLowerCase().replace(/^@/, '') === 'jdlx_team'
+    ) {
+      return { success: false, error: 'Cannot send a friend request to JDLX Chat Team' }
+    }
 
     try {
       const res = await apiFetch('/chat/friends/request', {
@@ -5133,7 +5165,7 @@ export const useChatStore = create((set, get) => ({
       const json = await res.json()
       if (res.ok && json.success && json.data) {
         set({
-          contactSuggestions: json.data.registered || [],
+          contactSuggestions: (json.data.registered || []).filter((entry) => !isTeamSystemIdentity(entry)),
           unregisteredContacts: json.data.unregistered || [],
           contactsSyncedCount: json.data.synced_count || 0
         })
@@ -5196,7 +5228,7 @@ export const useChatStore = create((set, get) => ({
 
       const data = json.data || {}
       set({
-        contactSuggestions: data.registered || [],
+        contactSuggestions: (data.registered || []).filter((entry) => !isTeamSystemIdentity(entry)),
         unregisteredContacts: data.unregistered || [],
         contactsSyncedCount: data.synced_count ?? contactsList.length,
         contactsSyncedAt: Date.now(),
@@ -5225,7 +5257,7 @@ export const useChatStore = create((set, get) => ({
       })
       const json = await res.json()
       if (res.ok && json.success) {
-        return json.data || []
+        return (json.data || []).filter((entry) => !isTeamSystemIdentity(entry))
       }
       return []
     } catch {
@@ -5353,12 +5385,18 @@ export const useChatStore = create((set, get) => ({
     const token = get().chatToken
     if (!token || !notifId) return
 
+    const target = get().notifications.find((n) => sameId(n.id, notifId))
+    const wasUnread = Boolean(target && !target.is_read)
+
     // Optimistically mark as read
     set((state) => ({
       notifications: state.notifications.map((n) =>
         sameId(n.id, notifId) ? { ...n, is_read: 1 } : n
       ),
-      unreadCount: Math.max(0, state.unreadCount - 1)
+      unreadCount: wasUnread ? Math.max(0, state.unreadCount - 1) : state.unreadCount,
+      teamUpdatesSummary: (target?.is_team_update && wasUnread && state.teamUpdatesSummary)
+        ? { ...state.teamUpdatesSummary, unread_count: Math.max(0, (state.teamUpdatesSummary.unread_count || 0) - 1) }
+        : state.teamUpdatesSummary
     }))
 
     try {
@@ -5367,6 +5405,9 @@ export const useChatStore = create((set, get) => ({
         headers: { Authorization: `Bearer ${token}` }
       })
       get().fetchUnreadCount()
+      if (target?.is_team_update) {
+        get().fetchConversations()
+      }
     } catch (e) {
       console.warn('markNotificationRead error:', e)
     }
@@ -5376,10 +5417,15 @@ export const useChatStore = create((set, get) => ({
     const token = get().chatToken
     if (!token) return
 
+    const hadTeamUpdates = Boolean(get().teamUpdatesSummary?.unread_count > 0 || get().notifications.some((n) => n.is_team_update && !n.is_read))
+
     // Optimistically mark all as read
     set((state) => ({
       notifications: state.notifications.map((n) => ({ ...n, is_read: 1 })),
-      unreadCount: 0
+      unreadCount: 0,
+      teamUpdatesSummary: state.teamUpdatesSummary
+        ? { ...state.teamUpdatesSummary, unread_count: 0 }
+        : state.teamUpdatesSummary
     }))
 
     try {
@@ -5388,6 +5434,9 @@ export const useChatStore = create((set, get) => ({
         headers: { Authorization: `Bearer ${token}` }
       })
       get().fetchUnreadCount()
+      if (hadTeamUpdates) {
+        get().fetchConversations()
+      }
     } catch (e) {
       console.warn('markAllNotificationsRead error:', e)
     }
@@ -5397,7 +5446,10 @@ export const useChatStore = create((set, get) => ({
     const token = get().chatToken
     if (!token || !notifId) return
 
-    const target = get().notifications.find((n) => sameId(n.id, notifId))
+    const prevNotifications = get().notifications
+    const prevUnreadCount = get().unreadCount
+    const target = prevNotifications.find((n) => sameId(n.id, notifId))
+    if (target?.is_team_update) return
     const wasUnread = target && !target.is_read
 
     // Optimistically remove
@@ -5407,12 +5459,17 @@ export const useChatStore = create((set, get) => ({
     }))
 
     try {
-      await apiFetch(`/chat/notifications/${notifId}`, {
+      const res = await apiFetch(`/chat/notifications/${notifId}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token}` }
       })
+      if (!res.ok) {
+        set({ notifications: prevNotifications, unreadCount: prevUnreadCount })
+        return
+      }
       get().fetchUnreadCount()
     } catch (e) {
+      set({ notifications: prevNotifications, unreadCount: prevUnreadCount })
       console.warn('deleteNotification error:', e)
     }
   },
@@ -5435,9 +5492,9 @@ export const useChatStore = create((set, get) => ({
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ title, message, mode, user_ids: userIds || [] }),
       })
-      const json = await res.json()
+      const json = await res.json().catch(() => null)
       if (!res.ok || !json?.success) {
-        return { success: false, error: json?.message || 'Broadcast failed' }
+        return { success: false, error: json?.message || json?.error || 'Broadcast failed' }
       }
       // Refresh broadcast history + notifications so UI stays current.
       get().fetchBroadcastHistory()
@@ -6667,7 +6724,7 @@ export const useChatStore = create((set, get) => ({
     // POST /chat/rooms/<room_id>/clear.
     const uid = get().chatUser?.id
     const roomId = targetRoomId || get().activeRoomId
-    if (!roomId) return false
+    if (!roomId || roomId === 'jdlx-team') return false
     try {
       const res = await apiFetch(`/chat/rooms/${roomId}/clear`, {
         method: 'POST',

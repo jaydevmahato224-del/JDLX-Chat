@@ -211,7 +211,7 @@ const CallTimelineCard = memo(function CallTimelineCard({
 
       <div
         style={bubbleAnim?.delayMs ? { animationDelay: `${bubbleAnim.delayMs}ms` } : undefined}
-        className={`flex flex-col ${isUser ? 'items-end' : 'items-start'} max-w-[88%] sm:max-w-[72%] ${
+        className={`flex flex-col min-w-0 ${isUser ? 'items-end' : 'items-start'} max-w-[88%] sm:max-w-[72%] ${
           isUser ? 'ml-auto' : 'mr-auto'
         } ${isFirstInGroup ? 'mt-2.5 sm:mt-3' : 'mt-1.5'} ${isLastInGroup ? 'mb-2' : 'mb-1'} ${
           bubbleAnim?.className || ''
@@ -232,7 +232,7 @@ const CallTimelineCard = memo(function CallTimelineCard({
           }}
           aria-expanded={expanded}
           aria-label={`${pres.title}, ${pres.subtitle}${pres.timelineSummary ? `, ${pres.timelineSummary}` : ''}`}
-          className={`w-full min-w-[238px] sm:min-w-[270px] max-w-[325px] rounded-2xl border px-3 py-2.5 shadow-sm select-none cursor-pointer transition-colors ${cardSurfaceClass}`}
+          className={`w-full min-w-[min(238px,100%)] sm:min-w-[270px] max-w-full sm:max-w-[325px] rounded-2xl border px-3 py-2.5 shadow-sm select-none cursor-pointer transition-colors ${cardSurfaceClass}`}
         >
           <div className="flex items-center gap-2.5">
             <div className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 ${badgeToneClass}`}>
@@ -478,7 +478,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
 
       <div
         style={bubbleAnim?.delayMs ? { animationDelay: `${bubbleAnim.delayMs}ms` } : undefined}
-        className={`flex flex-col ${isUser ? 'items-end' : 'items-start'} max-w-[85%] sm:max-w-[70%] ${
+        className={`flex flex-col min-w-0 ${isUser ? 'items-end' : 'items-start'} max-w-[85%] sm:max-w-[70%] ${
           isUser ? 'ml-auto' : 'mr-auto'
         } ${isFirstInGroup ? 'mt-2.5 sm:mt-3' : 'mt-1'} ${isLastInGroup ? 'mb-2' : 'mb-0.5'} ${
           bubbleAnim?.className || ''
@@ -497,7 +497,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
             data-message-bubble="true"
             onDoubleClick={() => handleDoubleTapReaction(m)}
             style={{ WebkitTouchCallout: 'none' }}
-            className={`group relative jdlx-stealth-msg ${
+            className={`group relative min-w-0 max-w-full jdlx-stealth-msg ${
               isAlbum
                 ? 'p-1 sm:p-1.5 w-[280px] sm:w-[320px] max-w-full'
                 : (isImage && !hasText)
@@ -813,7 +813,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                     controls
                     playsInline
                     src={m._previewUrl || resolveMediaUrl(m.media_url)}
-                    className="max-h-60 rounded-xl mb-1.5"
+                    className="max-w-full h-auto max-h-60 rounded-xl mb-1.5"
                   />
                 )}
 
@@ -943,7 +943,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                 )}
 
                 {(!isImage || hasText) && (
-                  <div className="flex flex-wrap items-end justify-between gap-x-2.5 gap-y-0.5 min-w-[80px]">
+                  <div className="flex flex-wrap items-end justify-between gap-x-2.5 gap-y-0.5 min-w-[min(80px,100%)] max-w-full">
                     {m.message_type === 'capsule' && !m.deleted && m.message_type !== 'deleted' && (
                       <div className="w-full mb-1">
                         <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-black ${
@@ -993,7 +993,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                         </button>
                       </div>
                     ) : hasText ? (
-                      <div className="text-[14.5px] sm:text-[14px] leading-[1.45] break-words select-none md:select-text">
+                      <div className="text-[14.5px] sm:text-[14px] leading-[1.45] min-w-0 max-w-full break-words [overflow-wrap:anywhere] select-none md:select-text">
                         {renderHighlightedMessageText(
                           m.message,
                           activeSearchQuery,

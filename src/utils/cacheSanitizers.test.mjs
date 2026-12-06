@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  isTeamSystemIdentity,
   sanitizeCachedConversation,
   sanitizeCachedFriend,
   sanitizeCachedMessage,
@@ -108,4 +109,16 @@ test('Issue 4: sanitizeCachedFriend allows only safe friend profile fields', () 
     profile_image: '/uploads/a.png',
     is_online: 1,
   })
+})
+
+test('Team system account entries are excluded from friend and conversation caches', () => {
+  assert.equal(isTeamSystemIdentity({ id: 'jdlx-team', room_type: 'team_updates' }), true)
+  assert.equal(isTeamSystemIdentity({ username: '@jdlx_team' }), true)
+  assert.equal(isTeamSystemIdentity({ other_user: { id: 1, role: 'team_system' } }), true)
+  assert.equal(isTeamSystemIdentity({ id: 5, username: 'alice', role: 'customer' }), false)
+
+  assert.equal(sanitizeCachedConversation({ id: 10, contact_username: 'jdlx_team' }), null)
+  assert.equal(sanitizeCachedConversation({ id: 'jdlx-team', room_type: 'team_updates' }), null)
+  assert.equal(sanitizeCachedFriend({ friend_id: 1, username: 'jdlx_team' }), null)
+  assert.equal(sanitizeCachedFriend({ friend_id: 1, role: 'team_system' }), null)
 })

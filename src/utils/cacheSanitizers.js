@@ -5,6 +5,21 @@
  * must NEVER be persisted to disk.
  */
 
+export function isTeamSystemIdentity(entry) {
+  if (!entry || typeof entry !== 'object') return false
+  const role = String(entry.role || entry.other_user?.role || '').trim().toLowerCase()
+  const username = String(entry.contact_username || entry.other_user?.username || entry.username || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^@/, '')
+  return (
+    entry.id === 'jdlx-team' ||
+    entry.room_type === 'team_updates' ||
+    role === 'team_system' ||
+    username === 'jdlx_team'
+  )
+}
+
 export function isCachedCiphertext(value) {
   if (typeof value !== 'string') return false
   const text = value.trim()
@@ -54,7 +69,7 @@ export function sanitizeCachedMessage(m) {
 }
 
 export function sanitizeCachedConversation(c) {
-  if (!c || typeof c !== 'object' || c.id == null) return null
+  if (!c || typeof c !== 'object' || c.id == null || isTeamSystemIdentity(c)) return null
 
   const cleanOtherUser = c.other_user && typeof c.other_user === 'object'
     ? {
@@ -111,7 +126,7 @@ export function sanitizeCachedConversation(c) {
 }
 
 export function sanitizeCachedFriend(f) {
-  if (!f || typeof f !== 'object') return null
+  if (!f || typeof f !== 'object' || isTeamSystemIdentity(f)) return null
   return {
     request_id: f.request_id ?? null,
     friend_id: f.friend_id ?? null,

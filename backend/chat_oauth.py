@@ -163,6 +163,8 @@ def _chat_signup_ticket(email, name, picture, google_sub):
 
 def _chat_handoff(frontend_url, native, challenge, google_sub, email, name, picture):
     """Find/create the chat identity and return the frontend to the app."""
+    if email.lower() == "team@jdlxchat.in":
+        return _error_redirect(frontend_url, native, "account_locked")
     conn = get_db()
     try:
         cursor = conn.cursor()
@@ -189,7 +191,7 @@ def _chat_handoff(frontend_url, native, challenge, google_sub, email, name, pict
             )
 
         user = dict(user)
-        if not user.get("is_active", 1):
+        if user.get("role") == "team_system" or not user.get("is_active", 1):
             return _error_redirect(frontend_url, native, "account_locked")
         if google_sub and not user.get("google_sub"):
             cursor.execute(

@@ -28,6 +28,7 @@ from database import (
 )
 from jwt_config import get_jwt_secret
 from media_signing import signed_media_url
+from notifications.notification_service import send_chat_device_push, send_chat_push
 from utils.response_utils import success_response, error_response
 from auth.oauth_handoff import consume_handoff_code, delete_handoff_code
 
@@ -58,29 +59,21 @@ def get_chat_team_user_id(cursor=None):
     broadcast notices so notices always appear to come from "JDLX Chat Team"
     rather than an admin's personal account.
     """
-    own_conn = False
-    if cursor is None:
-        conn = get_db()
-        cursor = conn.cursor()
-        own_conn = True
+    if cursor is not None:
+        return _db_module.ensure_chat_team_user(cursor)
+    conn = get_db()
     try:
-        row = cursor.execute("SELECT id FROM chat_users WHERE username = 'jdlx_team' LIMIT 1").fetchone()
-        if row:
-            return row['id']
-        # Defensive: seed the team user if it was not created by init_db.
-        cursor.execute(
-            "INSERT OR IGNORE INTO chat_users (name, username, phone, email, password_hash, role, is_active, bio) "
-            "VALUES (?, ?, ?, ?, ?, 'team_system', 1, ?)",
-            ("JDLX Chat Team", "jdlx_team", "", "team@jdlxchat.in", "", "Official JDLX Chat team account."),
-        )
-        cursor.execute("SELECT id FROM chat_users WHERE username = 'jdlx_team' LIMIT 1")
-        row = cursor.fetchone()
-        if row and own_conn:
-            conn.commit()
-        return row['id'] if row else None
+        team_id = _db_module.ensure_chat_team_user(conn.cursor())
+        conn.commit()
+        return team_id
     finally:
-        if own_conn:
-            conn.close()
+        conn.close()
+
+
+# A broadcast addressed to a support room keeps its existing room and navigation.
+# Team updates live in each recipient's notification history, without creating a DM.
+_TEAM_UPDATE = """room_id IS NULL AND broadcast_type = 'broadcast'
+    AND sender_id = (SELECT id FROM chat_users WHERE username = 'jdlx_team' AND role = 'team_system')"""
 
 
 class _EventWaitEntry:
@@ -1091,7 +1084,7 @@ def chat_token_required(f):
                     conn = get_db()
                     try:
                         row = conn.execute(
-                            "SELECT is_active, min_token_iat, created_at FROM chat_users WHERE id = ?",
+                            "SELECT is_active, min_token_iat, created_at FROM chat_users WHERE id = ? AND COALESCE(role, '') != 'team_system'",
                             (user_id,)
                         ).fetchone()
                     finally:
@@ -1205,6 +1198,8 @@ def clean_and_validate_chat_username(raw_username):
     if re.search(r'(gmail|yahoo|hotmail|outlook|icloud|proton|rediff)', u, re.I):
         return None, "Username cannot contain email service names (e.g. gmail, yahoo)."
 
+    if u == 'jdlx_team':
+        return None, "This username is reserved for JDLX Chat Team."
     return u, None
 
 
@@ -1279,6 +1274,8 @@ def create_chat_identity(full_name='', username='', phone='', email='', password
 
     if not cleaned_phone:
         return error_response("Please enter a valid 10-digit mobile number.", 400)
+    if email == 'team@jdlxchat.in':
+        return error_response("This email is reserved for JDLX Chat Team.", 400)
     if email and not is_valid_chat_email(email):
         return error_response("Please enter a valid email address.", 400)
 
@@ -1441,7 +1438,7 @@ def chat_auth_refresh():
             (user_id,)
         )
         user_row = cursor.fetchone()
-        if not user_row or not user_row['is_active']:
+        if not user_row or not user_row['is_active'] or user_row['role'] == 'team_system':
             return _cookie_aware_error("Chat account not found. Please sign in again.", 404)
         issued_at = payload.get('iat')
         # See chat_token_required for why this stays a strict `<`.
@@ -1574,7 +1571,7 @@ def chat_exchange_handoff():
         fresh_row = cursor.fetchone()
         if fresh_row is not None:
             fresh_user = dict(fresh_row)
-            if not fresh_user.get('is_active', 1):
+            if fresh_user.get('role') == 'team_system' or not fresh_user.get('is_active', 1):
                 conn.commit()
                 return error_response("Chat account is temporarily locked. Please contact support.", 403)
             chat_user = fresh_user
@@ -2222,6 +2219,8 @@ def chat_auth_register():
     # Email is optional if already captured elsewhere on legacy flows, while
     # a 10-digit mobile number is mandatory on new registrations so friends
     # can discover each other via contacts.
+    if email == 'team@jdlxchat.in':
+        return error_response("This email is reserved for JDLX Chat Team.", 400)
     if email and not is_valid_chat_email(email):
         return error_response("Please enter a valid email address.", 400)
 
@@ -2350,6 +2349,8 @@ def chat_google_complete_signup():
     email = (payload.get('email') or '').strip().lower()
     picture = (payload.get('picture') or '').strip() or None
     existing_user_id = payload.get('existing_user_id')
+    if email == 'team@jdlxchat.in':
+        return error_response("This email is reserved for JDLX Chat Team.", 403)
     if not google_sub or not is_valid_chat_email(email):
         return error_response("Google account details are incomplete. Please sign in with Google again.", 400)
 
@@ -2541,7 +2542,7 @@ def chat_auth_login():
             )
             user_row = cursor.fetchone()
 
-        if not user_row or not dict(user_row).get('password_hash'):
+        if not user_row or user_row['role'] == 'team_system' or not dict(user_row).get('password_hash'):
             # Constant-cost verification prevents timing-based account enumeration.
             check_password_hash(_DUMMY_PASSWORD_HASH, password)
             _record_failed_login_attempt(acct_key)
@@ -2855,7 +2856,12 @@ def get_chat_room_for_user(cursor, room_id, user_id):
     authorised ONLY through official_chat_group_members, which also means a
     removed member loses access immediately without touching the room row.
     """
-    cursor.execute("SELECT * FROM official_chat_rooms WHERE id = ? LIMIT 1", (room_id,))
+    cursor.execute(
+        """SELECT r.* FROM official_chat_rooms r WHERE r.id = ?
+           AND (r.user_two_id IS NULL OR NOT EXISTS (
+               SELECT 1 FROM chat_users WHERE role = 'team_system' AND id IN (r.user_id, r.user_two_id)))""",
+        (room_id,),
+    )
     row = cursor.fetchone()
     if not row:
         return None, False
@@ -3542,6 +3548,8 @@ def unblock_chat_user(target_id):
     conn = get_db()
     try:
         cursor = conn.cursor()
+        if cursor.execute("SELECT 1 FROM chat_users WHERE id = ? AND role = 'team_system'", (target_id,)).fetchone():
+            return error_response("The JDLX Chat Team account cannot be blocked.", 403)
         cursor.execute(
             "DELETE FROM chat_blocks WHERE blocker_id = ? AND blocked_id = ?",
             (my_id, target_id)
@@ -3562,7 +3570,7 @@ def list_blocked_chat_users():
         cursor.execute(
             """SELECT b.blocked_id AS id, b.created_at, u.name, u.username, u.profile_image
                FROM chat_blocks b JOIN chat_users u ON u.id = b.blocked_id
-               WHERE b.blocker_id = ?
+               WHERE b.blocker_id = ? AND COALESCE(u.role, '') != 'team_system'
                ORDER BY b.created_at DESC""",
             (my_id,)
         )
@@ -3597,7 +3605,7 @@ def report_chat_user():
     conn = get_db()
     try:
         cursor = conn.cursor()
-        cursor.execute("SELECT id FROM chat_users WHERE id = ?", (reported_id,))
+        cursor.execute("SELECT id FROM chat_users WHERE id = ? AND COALESCE(role, '') != 'team_system'", (reported_id,))
         if not cursor.fetchone():
             return error_response("User not found", 404)
 
@@ -3666,7 +3674,7 @@ _DISCOVERY_USER_SELECT = """
         fr.sender_id AS fr_sender_id,
         fr.status AS fr_status,
         r.id AS room_id
-    FROM chat_users u
+    FROM (SELECT * FROM chat_users WHERE COALESCE(role, '') != 'team_system') u
     LEFT JOIN official_chat_friend_requests fr ON fr.id = (
         SELECT id FROM official_chat_friend_requests
         WHERE (sender_id = ? AND receiver_id = u.id) OR (sender_id = u.id AND receiver_id = ?)
@@ -4006,7 +4014,7 @@ def get_chat_conversations():
                      AND id NOT IN (SELECT message_id FROM chat_message_hides WHERE user_id = ?)
                    ORDER BY id DESC LIMIT 1
                )
-               WHERE r.user_two_id IS NOT NULL 
+               WHERE r.user_two_id IS NOT NULL AND COALESCE(u.role, '') != 'team_system'
                  AND (r.user_id = ? OR r.user_two_id = ?)
                ORDER BY COALESCE(last_msg.created_at, r.created_at) DESC""",
             (my_id, my_id, my_id, my_id, my_id, my_id, my_id, my_id)
@@ -4095,6 +4103,35 @@ def get_chat_conversations():
         if group_needs_commit:
             needs_commit = True
 
+        if request.args.get('include_team_updates') == '1':
+            latest = cursor.execute(
+                f"""SELECT id, title, message, created_at,
+                           (SELECT COUNT(*) FROM official_chat_notifications
+                            WHERE user_id = ? AND is_read = 0 AND {_TEAM_UPDATE}) AS unread_count
+                    FROM official_chat_notifications WHERE user_id = ? AND {_TEAM_UPDATE}
+                    ORDER BY id DESC LIMIT 1""", (my_id, my_id),
+            ).fetchone()
+            if latest:
+                team_avatar = _db_module.resolve_official_chat_logo(cursor)
+                team_row = cursor.execute(
+                    "SELECT bio FROM chat_users WHERE username = 'jdlx_team' AND role = 'team_system' LIMIT 1"
+                ).fetchone()
+                conversations.append({
+                    'id': 'jdlx-team',
+                    'room_type': 'team_updates',
+                    'is_system': True,
+                    'is_official': True,
+                    'contact_name': 'JDLX Chat Team',
+                    'contact_username': 'jdlx_team',
+                    'contact_avatar': team_avatar,
+                    'contact_bio': (team_row['bio'] if team_row and team_row['bio'] else 'Official JDLX Chat team updates.'),
+                    'last_message_id': latest['id'],
+                    'last_message_title': latest['title'],
+                    'last_message': latest['message'],
+                    'last_message_at': format_utc_iso(latest['created_at']),
+                    'unread_count': latest['unread_count'],
+                })
+
         conversations.sort(
             key=lambda c: c.get('last_message_at') or c.get('contact_joined_at') or '',
             reverse=True
@@ -4121,7 +4158,7 @@ def open_direct_chat(target_user_id):
     conn = get_db()
     try:
         cursor = conn.cursor()
-        cursor.execute("SELECT id, name, username, profile_image, public_key FROM chat_users WHERE id = ?", (target_user_id,))
+        cursor.execute("SELECT id, name, username, profile_image, public_key FROM chat_users WHERE id = ? AND COALESCE(role, '') != 'team_system'", (target_user_id,))
         target_user = cursor.fetchone()
         if not target_user:
             return error_response("User not found", 404)
@@ -4186,7 +4223,7 @@ def _validate_group_friends(cursor, actor_id, member_ids):
         return None
     placeholders = ','.join('?' for _ in member_ids)
     cursor.execute(
-        f"SELECT id, name, username FROM chat_users WHERE id IN ({placeholders})",
+        f"SELECT id, name, username FROM chat_users WHERE id IN ({placeholders}) AND COALESCE(role, '') != 'team_system'",
         member_ids
     )
     found = {int(row['id']): dict(row) for row in cursor.fetchall()}
@@ -5246,7 +5283,9 @@ def _chat_social_state(cursor, my_id):
                   u.name, u.username, u.profile_image
            FROM official_chat_friend_requests fr
            JOIN chat_users u ON u.id = CASE WHEN fr.sender_id = ? THEN fr.receiver_id ELSE fr.sender_id END
-           WHERE (fr.sender_id = ? OR fr.receiver_id = ?) AND fr.status = 'accepted'
+           WHERE (fr.sender_id = ? OR fr.receiver_id = ?)
+             AND fr.status = 'accepted'
+             AND COALESCE(u.role, '') != 'team_system'
            ORDER BY fr.updated_at DESC""",
         (my_id, my_id, my_id, my_id)
     )
@@ -5256,7 +5295,9 @@ def _chat_social_state(cursor, my_id):
         """SELECT fr.id AS request_id, fr.created_at, u.id AS user_id, u.name, u.username, u.profile_image
            FROM official_chat_friend_requests fr
            JOIN chat_users u ON u.id = fr.sender_id
-           WHERE fr.receiver_id = ? AND fr.status = 'pending'
+           WHERE fr.receiver_id = ?
+             AND fr.status = 'pending'
+             AND COALESCE(u.role, '') != 'team_system'
            ORDER BY fr.created_at DESC""",
         (my_id,)
     )
@@ -5266,7 +5307,9 @@ def _chat_social_state(cursor, my_id):
         """SELECT fr.id AS request_id, fr.created_at, u.id AS user_id, u.name, u.username, u.profile_image
            FROM official_chat_friend_requests fr
            JOIN chat_users u ON u.id = fr.receiver_id
-           WHERE fr.sender_id = ? AND fr.status = 'pending'
+           WHERE fr.sender_id = ?
+             AND fr.status = 'pending'
+             AND COALESCE(u.role, '') != 'team_system'
            ORDER BY fr.created_at DESC""",
         (my_id,)
     )
@@ -5373,7 +5416,7 @@ def get_chat_friends_and_requests():
                       CASE WHEN u.last_seen_at >= datetime('now', '-90 seconds') THEN 1 ELSE 0 END AS is_online
                FROM official_chat_friend_requests fr
                JOIN chat_users u ON u.id = CASE WHEN fr.sender_id = ? THEN fr.receiver_id ELSE fr.sender_id END
-               WHERE (fr.sender_id = ? OR fr.receiver_id = ?) AND fr.status = 'accepted'
+               WHERE (fr.sender_id = ? OR fr.receiver_id = ?) AND fr.status = 'accepted' AND COALESCE(u.role, '') != 'team_system'
                ORDER BY fr.updated_at DESC""",
             (my_id, my_id, my_id, my_id)
         )
@@ -5391,7 +5434,7 @@ def get_chat_friends_and_requests():
             """SELECT fr.id AS request_id, fr.created_at, u.id AS user_id, u.name, u.username, u.profile_image
                FROM official_chat_friend_requests fr
                JOIN chat_users u ON u.id = fr.sender_id
-               WHERE fr.receiver_id = ? AND fr.status = 'pending'
+               WHERE fr.receiver_id = ? AND fr.status = 'pending' AND COALESCE(u.role, '') != 'team_system'
                ORDER BY fr.created_at DESC""",
             (my_id,)
         )
@@ -5402,7 +5445,7 @@ def get_chat_friends_and_requests():
             """SELECT fr.id AS request_id, fr.created_at, u.id AS user_id, u.name, u.username, u.profile_image
                FROM official_chat_friend_requests fr
                JOIN chat_users u ON u.id = fr.receiver_id
-               WHERE fr.sender_id = ? AND fr.status = 'pending'
+               WHERE fr.sender_id = ? AND fr.status = 'pending' AND COALESCE(u.role, '') != 'team_system'
                ORDER BY fr.created_at DESC""",
             (my_id,)
         )
@@ -5434,9 +5477,9 @@ def send_chat_friend_request():
     try:
         cursor = conn.cursor()
         if target_user_id:
-            cursor.execute("SELECT id, name, username FROM chat_users WHERE id = ?", (target_user_id,))
+            cursor.execute("SELECT id, name, username FROM chat_users WHERE COALESCE(role, '') != 'team_system' AND id = ?", (target_user_id,))
         elif target_username:
-            cursor.execute("SELECT id, name, username FROM chat_users WHERE LOWER(username) = ?", (target_username,))
+            cursor.execute("SELECT id, name, username FROM chat_users WHERE COALESCE(role, '') != 'team_system' AND LOWER(username) = ?", (target_username,))
         else:
             return error_response("Target user or username required", 400)
 
@@ -5558,7 +5601,7 @@ def respond_chat_friend_request():
     conn = get_db()
     try:
         cursor = conn.cursor()
-        cursor.execute("SELECT * FROM official_chat_friend_requests WHERE id = ? AND receiver_id = ?", (request_id, my_id))
+        cursor.execute("SELECT * FROM official_chat_friend_requests WHERE id = ? AND receiver_id = ? AND sender_id NOT IN (SELECT id FROM chat_users WHERE role = 'team_system')", (request_id, my_id))
         fr = cursor.fetchone()
         if not fr:
             return error_response("Friend request not found", 404)
@@ -5619,10 +5662,11 @@ def remove_chat_friend(target_id):
         cursor.execute(
             """DELETE FROM official_chat_friend_requests
                WHERE status = 'accepted'
+                 AND ? NOT IN (SELECT id FROM chat_users WHERE role = 'team_system')
                  AND ((sender_id = ? AND receiver_id = ?)
                    OR (sender_id = ? AND receiver_id = ?))
                RETURNING id""",
-            (my_id, target_id, target_id, my_id),
+            (target_id, my_id, target_id, target_id, my_id),
         )
         removed = cursor.fetchone()
         if not removed:
@@ -6239,6 +6283,48 @@ def upload_chat_media():
 # ISOLATED CHAT NOTIFICATIONS ENDPOINTS
 # -----------------------------------------------------------------------------
 
+@chat_bp.get('/team-updates')
+@chat_token_required
+def get_team_updates():
+    before = request.args.get('before_id', type=int)
+    if 'before_id' in request.args and (before is None or not 0 < before < 2**63):
+        return error_response("Invalid update cursor", 400)
+    user_id = request.chat_user['user_id']
+    conn = get_db()
+    try:
+        rows = conn.execute(
+            f"""SELECT id, title, message, is_read, created_at FROM official_chat_notifications
+                WHERE user_id = ? AND {_TEAM_UPDATE} {"AND id < ?" if before else ""}
+                ORDER BY id DESC LIMIT 41""", (user_id, before) if before else (user_id,),
+        ).fetchall()
+        updates = [{**dict(row), 'created_at': format_utc_iso(row['created_at'])} for row in rows[:40]]
+        return success_response({'updates': updates, 'has_more': len(rows) > 40})
+    finally:
+        conn.close()
+
+
+@chat_bp.post('/team-updates/read')
+@chat_token_required
+def mark_team_updates_read():
+    data = request.get_json(silent=True)
+    through = data.get('through_id') if isinstance(data, dict) else None
+    if type(through) is not int or not 0 < through < 2**63:
+        return error_response("Invalid last update", 400)
+    user_id = request.chat_user['user_id']
+    conn = get_db()
+    try:
+        conn.execute(
+            f"""UPDATE official_chat_notifications SET is_read = 1
+                WHERE user_id = ? AND id <= ? AND is_read = 0 AND {_TEAM_UPDATE}""",
+            (user_id, through),
+        )
+        conn.commit()
+        _notify_user_social_event(user_id)
+        return success_response(None, "Team updates marked as read")
+    finally:
+        conn.close()
+
+
 @chat_bp.route('/notifications', methods=['GET'])
 @chat_token_required
 def get_chat_notifications():
@@ -6248,7 +6334,8 @@ def get_chat_notifications():
     try:
         cursor = conn.cursor()
         cursor.execute(
-            """SELECT id, user_id, room_id, title, message, is_read, created_at
+            f"""SELECT id, user_id, room_id, title, message, is_read, created_at,
+                      CASE WHEN {_TEAM_UPDATE} THEN 1 ELSE 0 END AS is_team_update
                FROM official_chat_notifications
                WHERE user_id = ?
                ORDER BY created_at DESC LIMIT 50""",
@@ -6291,9 +6378,14 @@ def delete_chat_notification(nid):
     try:
         cursor = conn.cursor()
         cursor.execute(
-            "DELETE FROM official_chat_notifications WHERE id = ? AND user_id = ?",
+            f"DELETE FROM official_chat_notifications WHERE id = ? AND user_id = ? AND NOT COALESCE(({_TEAM_UPDATE}), 0)",
             (nid, user_id)
         )
+        if not cursor.rowcount and cursor.execute(
+            f"SELECT 1 FROM official_chat_notifications WHERE id = ? AND user_id = ? AND {_TEAM_UPDATE}",
+            (nid, user_id),
+        ).fetchone():
+            return error_response("Official team updates are read-only.", 403)
         conn.commit()
         _notify_user_social_event(user_id)
         return success_response(None, "Notification deleted")
@@ -6422,7 +6514,7 @@ def admin_send_broadcast():
             exclude_ids = (team_id,) if admin_id is None else (admin_id, team_id)
             placeholders = ', '.join('?' for _ in exclude_ids)
             rows = c.execute(
-                f"SELECT id FROM chat_users WHERE COALESCE(is_active, 1) = 1 AND id NOT IN ({placeholders})",
+                f"SELECT id FROM chat_users WHERE COALESCE(is_active, 1) = 1 AND COALESCE(role, '') != 'team_system' AND id NOT IN ({placeholders})",
                 exclude_ids,
             ).fetchall()
             target_ids = [r['id'] for r in rows]
@@ -6447,7 +6539,6 @@ def admin_send_broadcast():
         if not target_ids:
             return success_response({'delivered': 0, 'broadcast_id': None}, "No eligible target users")
 
-        now = int(time.time())
         # Insert a broadcast record per target user so each user can mark their
         # own copy read independently (same pattern as other notifications).
         # sender_id is always the JDLX Chat Team system user, not the admin.
@@ -6459,24 +6550,29 @@ def admin_send_broadcast():
         )
         conn.commit()
 
-        # Fire-and-forget push notifications (best effort, never fails the request).
+        # Only registered recipients need a provider call. In-app delivery is
+        # already committed even if a push provider is unavailable.
         push_sent = 0
-        for uid in target_ids[:100]:
+        recipients = set(target_ids)
+        for table, dispatch in (('chat_push_subscriptions', send_chat_push),
+                                ('chat_push_tokens', send_chat_device_push)):
             try:
-                push_sent += int(send_chat_push(uid, title, message[:160], url="/chat", tag="admin-broadcast") or 0)
+                devices = c.execute(f"SELECT DISTINCT chat_user_id FROM {table}").fetchall()
+                for device in devices:
+                    uid = device['chat_user_id']
+                    if uid in recipients:
+                        push_sent += dispatch(uid, title, message[:160], url="/chat?open=team", tag="admin-broadcast") or 0
             except Exception:
-                pass
-            try:
-                push_sent += int(send_chat_device_push(uid, title, message[:160], url="/chat", tag="admin-broadcast") or 0)
-            except Exception:
-                pass
+                logger.warning("Team broadcast push dispatch failed for %s", table, exc_info=True)
 
         # Realtime alert to online users.
+        _notify_user_social_event(*target_ids)
         try:
-            chat_routes.broadcast_supabase_chat_event([
-                (f"chat_user_{uid}", "friend_event", {"action": "admin_broadcast", "title": title, "message": message[:140]})
-                for uid in target_ids[:200]
-            ])
+            for start in range(0, len(target_ids), 100):
+                broadcast_supabase_chat_event([
+                    (f"chat_user_{uid}", "friend_event", {"action": "admin_broadcast"})
+                    for uid in target_ids[start:start + 100]
+                ])
         except Exception:
             pass
 
@@ -6595,7 +6691,11 @@ def clear_chat_history():
         if room:
             room_id = room['id']
             cursor.execute("DELETE FROM official_chat_messages WHERE room_id = ?", (room_id,))
-            cursor.execute("DELETE FROM official_chat_notifications WHERE user_id = ?", (user_id,))
+            # Preserve official JDLX Chat Team broadcast updates (read-only history).
+            cursor.execute(
+                f"DELETE FROM official_chat_notifications WHERE user_id = ? AND NOT COALESCE(({_TEAM_UPDATE}), 0)",
+                (user_id,),
+            )
             
             # Re-seed welcome message
             cursor.execute("SELECT name FROM chat_users WHERE id = ?", (user_id,))
@@ -7475,6 +7575,7 @@ def update_chat_admin_settings():
                    ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
                 (logo_val,)
             )
+            _db_module.ensure_chat_team_user(cursor)
         if 'official_chat_name' in data:
             name_val = str(data.get('official_chat_name') or 'JDLX Chat').strip()[:120]
             cursor.execute(
@@ -7566,6 +7667,7 @@ def upload_chat_logo():
                ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
             (media_url,)
         )
+        _db_module.ensure_chat_team_user(cursor)
         _log_chat_admin_audit(
             conn,
             'CHAT_LOGO_UPLOAD',
@@ -7592,6 +7694,7 @@ def upload_chat_logo():
                ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
             (media_url,)
         )
+        _db_module.ensure_chat_team_user(cursor)
         _log_chat_admin_audit(
             conn,
             'CHAT_LOGO_UPLOAD',
@@ -7614,11 +7717,13 @@ def upload_chat_logo():
             media_url = cloud_url
             try:
                 c2 = get_db()
-                c2.cursor().execute(
+                c2_cursor = c2.cursor()
+                c2_cursor.execute(
                     """INSERT INTO system_settings (key, value) VALUES ('official_chat_logo', ?)
                        ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
                     (cloud_url,)
                 )
+                _db_module.ensure_chat_team_user(c2_cursor)
                 c2.commit()
                 c2.close()
             except Exception as ce2:
@@ -7988,14 +8093,8 @@ _CALL_RATE_LIMIT = {"max_requests": 30, "window_seconds": 60}
 def _call_peer_ids(cursor, room_id, my_id):
     """Return (caller_is_user_id, other_id) for a direct room, or None if not a
     participant / not a direct room."""
-    cursor.execute(
-        "SELECT user_id, user_two_id, room_type FROM official_chat_rooms WHERE id = ?",
-        (room_id,)
-    )
-    room = cursor.fetchone()
-    if not room:
-        return None
-    if room['room_type'] != 'direct':
+    room, allowed = get_chat_room_for_user(cursor, room_id, my_id)
+    if not allowed or room['room_type'] != 'direct':
         return None
     if my_id != room['user_id'] and my_id != room['user_two_id']:
         return None
@@ -8144,6 +8243,7 @@ def chat_incoming_call():
                FROM official_chat_calls c
                LEFT JOIN chat_users u ON u.id = c.caller_id
                WHERE c.callee_id = ? AND c.state = 'ringing'
+                 AND COALESCE(u.role, '') != 'team_system'
                  AND c.started_at IS NOT NULL AND ? - c.started_at <= 90
                ORDER BY c.id DESC LIMIT 1""",
             (my_id, now)
@@ -8314,6 +8414,7 @@ def chat_call_history():
                LEFT JOIN chat_users u
                  ON u.id = CASE WHEN c.caller_id = ? THEN c.callee_id ELSE c.caller_id END
                WHERE (c.caller_id = ? OR c.callee_id = ?)
+                 AND COALESCE(u.role, '') != 'team_system'
                  AND c.state != 'ringing'
                ORDER BY c.id DESC LIMIT ?""",
             (my_id, my_id, my_id, limit)
@@ -8556,6 +8657,9 @@ def chat_call_answer(room_id):
                WHERE c.room_id = ? AND c.state = 'ringing'
                  AND r.room_type = 'direct'
                  AND (r.user_id = ? OR r.user_two_id = ?)
+                 AND NOT EXISTS (
+                     SELECT 1 FROM chat_users WHERE role = 'team_system' AND id IN (r.user_id, r.user_two_id)
+                 )
                AND c.id = COALESCE(?, c.id)
                ORDER BY c.id DESC LIMIT 1""",
             (room_id, my_id, my_id, str(call_id) if call_id is not None else None)
@@ -8668,6 +8772,9 @@ def chat_call_ice_candidate(room_id):
                WHERE c.room_id = ? AND c.state IN ('ringing','active')
                  AND r.room_type = 'direct'
                  AND (r.user_id = ? OR r.user_two_id = ?)
+                 AND NOT EXISTS (
+                     SELECT 1 FROM chat_users WHERE role = 'team_system' AND id IN (r.user_id, r.user_two_id)
+                 )
                AND c.id = COALESCE(?, c.id)
                ORDER BY c.id DESC LIMIT 1""",
             (my_id, room_id, my_id, my_id, str(call_id) if call_id is not None else None)
@@ -8808,6 +8915,9 @@ def chat_call_state(room_id):
                            JOIN official_chat_rooms r ON r.id = c.room_id
                            WHERE c.room_id = ? AND r.room_type = 'direct'
                              AND (r.user_id = ? OR r.user_two_id = ?)
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM chat_users WHERE role = 'team_system' AND id IN (r.user_id, r.user_two_id)
+                             )
                            AND c.id = COALESCE(?, c.id)
                            ORDER BY c.id DESC LIMIT 1"""
         cursor.execute(call_state_sql, (room_id, my_id, my_id, request.args.get("call_id")))

@@ -295,7 +295,9 @@ def _accepted_friend_ids(cursor, user_id):
         """SELECT CASE WHEN fr.sender_id = ? THEN fr.receiver_id ELSE fr.sender_id END AS fid
            FROM official_chat_friend_requests fr
            WHERE (fr.sender_id = ? OR fr.receiver_id = ?)
-             AND fr.status = 'accepted'""",
+             AND fr.status = 'accepted'
+             AND NOT EXISTS (SELECT 1 FROM chat_users WHERE role = 'team_system'
+                             AND id IN (fr.sender_id, fr.receiver_id))""",
         (user_id, user_id, user_id),
     )
     return {int(row["fid"]) for row in cursor.fetchall()}
@@ -307,7 +309,9 @@ def _are_friends_unblocked(cursor, user_a, user_b):
              EXISTS(SELECT 1 FROM official_chat_friend_requests
                     WHERE ((sender_id = ? AND receiver_id = ?)
                         OR (sender_id = ? AND receiver_id = ?))
-                      AND status = 'accepted') AS friends,
+                      AND status = 'accepted'
+                      AND NOT EXISTS (SELECT 1 FROM chat_users WHERE role = 'team_system'
+                                      AND id IN (sender_id, receiver_id))) AS friends,
              EXISTS(SELECT 1 FROM chat_blocks
                     WHERE (blocker_id = ? AND blocked_id = ?)
                        OR (blocker_id = ? AND blocked_id = ?)) AS blocked""",
@@ -486,7 +490,7 @@ def get_friends_moods():
                   OR (fr.receiver_id = ? AND fr.sender_id = m.user_id))
                 AND fr.status = 'accepted'
                WHERE m.user_id != ?
-                 AND u.is_active = 1
+                 AND u.is_active = 1 AND COALESCE(u.role, '') != 'team_system'
                  AND m.visibility != 'hidden'
                  AND NOT EXISTS(
                      SELECT 1 FROM chat_blocks b
@@ -1011,7 +1015,7 @@ def evaluate_reconnect_candidates(cursor, user_id, *, now_utc=None, include_all_
            WHERE r.user_two_id IS NOT NULL
              AND COALESCE(NULLIF(r.room_type, ''), 'direct') = 'direct'
              AND (r.user_id = ? OR r.user_two_id = ?)
-             AND u.is_active = 1
+             AND u.is_active = 1 AND COALESCE(u.role, '') != 'team_system'
              AND NOT EXISTS(
                  SELECT 1 FROM chat_blocks b
                  WHERE (b.blocker_id = ? AND b.blocked_id = u.id)

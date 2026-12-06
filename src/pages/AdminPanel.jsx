@@ -1129,7 +1129,7 @@ export default function AdminPanel() {
             <>
               <div className="mb-6">
                 <h2 className="text-2xl font-black text-white mb-2">Broadcast Notice</h2>
-                <p className="text-slate-400 text-sm">Send announcements to all chat users</p>
+                <p className="text-slate-400 text-sm">Send an update to every user’s JDLX Chat Team conversation</p>
               </div>
 
               <div className="bg-[#0f1114] border border-white/10 rounded-2xl p-6 mb-8">

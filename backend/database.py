@@ -1419,6 +1419,36 @@ def ist_now_str():
     ).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def resolve_official_chat_logo(cursor):
+    """Return the configured app logo URL or the bundled app logo path."""
+    row = cursor.execute(
+        "SELECT NULLIF(TRIM(value), '') AS val FROM system_settings WHERE key = 'official_chat_logo' LIMIT 1"
+    ).fetchone()
+    return row['val'] if row and row['val'] else '/logo192.png'
+
+
+def ensure_chat_team_user(cursor):
+    """Resolve the official sender by both its reserved handle and system role."""
+    app_logo = resolve_official_chat_logo(cursor)
+    lookup = "SELECT id, profile_image FROM chat_users WHERE username = 'jdlx_team' AND role = 'team_system'"
+    row = cursor.execute(lookup).fetchone()
+    if not row:
+        cursor.execute(
+            """INSERT OR IGNORE INTO chat_users
+               (name, username, email, password_hash, role, is_active, bio, profile_image)
+               VALUES ('JDLX Chat Team', 'jdlx_team', 'team@jdlxchat.in', '', 'team_system', 1,
+                       'Official JDLX Chat team updates.', ?)""",
+            (app_logo,),
+        )
+        row = cursor.execute(lookup).fetchone()
+    elif (row['profile_image'] or '').strip() != app_logo:
+        cursor.execute(
+            "UPDATE chat_users SET profile_image = ? WHERE id = ?",
+            (app_logo, row['id']),
+        )
+    return row['id'] if row else None
+
+
 def init_db():
     conn = get_db()
     cursor = conn.cursor()
@@ -4255,24 +4285,13 @@ def init_db():
     # A dedicated system identity (role='team_system') that the admin panel uses
     # to send broadcast notices/updates to users. It has the app logo as its
     # profile picture and CANNOT be blocked by any user.
-    cursor.execute(
-        "INSERT OR IGNORE INTO chat_users (name, username, phone, email, password_hash, role, is_active, bio) "
-        "VALUES (?, ?, ?, ?, ?, 'team_system', 1, ?)",
-        ("JDLX Chat Team", "jdlx_team", "", "team@jdlxchat.in", "", "Official JDLX Chat team account. Receives team updates and notices.")
-    )
+    team_id = ensure_chat_team_user(cursor)
+    if team_id is not None:
+        cursor.execute(
+            "DELETE FROM chat_blocks WHERE blocked_id = ? OR blocker_id = ?",
+            (team_id, team_id),
+        )
     conn.commit()
-    # Resolve the team user id (works on both fresh and existing databases).
-    team_row = cursor.execute("SELECT id FROM chat_users WHERE username = 'jdlx_team' LIMIT 1").fetchone()
-    if team_row:
-        team_id = team_row['id']
-        # Set profile image to the official chat logo if configured, else default.
-        logo_row = cursor.execute("SELECT value FROM system_settings WHERE key = 'official_chat_logo' LIMIT 1").fetchone()
-        logo_val = (logo_row['value'] if logo_row and logo_row['value'] else '')
-        if logo_val:
-            cursor.execute("UPDATE chat_users SET profile_image = ? WHERE id = ? AND (profile_image IS NULL OR profile_image = '')", (logo_val, team_id))
-        else:
-            cursor.execute("UPDATE chat_users SET profile_image = ? WHERE id = ? AND (profile_image IS NULL OR profile_image = '')", ('/static/uploads/jdlx-team-logo.png', team_id))
-        conn.commit()
 
     # Seed innovation feature flags (instant staged rollout & rollback)
     cursor.execute(
