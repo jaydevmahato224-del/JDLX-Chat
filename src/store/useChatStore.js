@@ -30,10 +30,14 @@ import { inspectUrlLocally } from '../utils/privacyShield'
 import { normalizeUploadFilename } from '../utils/uploadHelpers'
 import {
   isTeamSystemIdentity,
+  parseClearWatermarkHeader,
+  pruneMessagesByClearWatermark,
   sanitizeCachedConversation,
   sanitizeCachedFriend,
   sanitizeCachedMessage,
 } from '../utils/cacheSanitizers'
+import { clearAccountPrefKeys } from '../utils/accountPrefsStorage'
+import { readMutedRoomsFromStorage } from '../utils/liveNotificationContext'
 import { clearUserLocalVault, scrubLegacyLocalVaultStorage } from '../utils/localVault'
 import { subscribeToChatPush, unsubscribeFromChatPush } from '../utils/push'
 import { disableChatNativePush, enableChatNativePush } from '../utils/nativePush'
@@ -145,14 +149,11 @@ const CALL_ROUTES_MISSING_ERROR = 'Voice calling is not available on this server
 
 // A muted conversation must stay silent even for a message that arrives while
 // another chat is open: that chime is produced here, not by the chat screen.
-// Mute entries live in the same localStorage map the mute UI writes
-// ({ until: 'always' | timestamp }), so this needs no extra state.
-const isRoomSoundMuted = (roomId) => {
+// Mute entries live in account-scoped localStorage ({ until: 'always' | timestamp }).
+const isRoomSoundMuted = (roomId, userId = undefined) => {
   if (!roomId || typeof window === 'undefined') return false
   try {
-    const raw = window.localStorage.getItem('jdlx_chat_muted_rooms_v2')
-    if (!raw) return false
-    const entry = JSON.parse(raw)?.[String(roomId)]
+    const entry = readMutedRoomsFromStorage(userId)?.[String(roomId)]
     if (!entry) return false
     if (entry.until === 'always') return true
     if (typeof entry.until === 'number') return Date.now() < entry.until
@@ -805,10 +806,63 @@ const clearUserChatCaches = (userId) => {
       }
     }
     keys.forEach((key) => localStorage.removeItem(key))
+    clearAccountPrefKeys(localStorage, userId)
   } catch {
     /* ignore storage errors */
   }
   clearUserLocalVault(uid).catch(() => {})
+}
+
+function reconcileRoomClearWatermark(uid, roomId, incomingWatermark, get, set) {
+  if (!roomId) return 0
+  const roomKey = String(roomId)
+  const prevWatermark = Number(get().clearedUptoByRoom?.[roomKey] || 0)
+  const effective = Math.max(prevWatermark, Number(incomingWatermark) || 0)
+  if (effective <= 0) return 0
+
+  if (effective > prevWatermark) {
+    set((state) => ({
+      clearedUptoByRoom: { ...(state.clearedUptoByRoom || {}), [roomKey]: effective },
+    }))
+  }
+
+  if (uid) {
+    const cached = getCachedMessages(uid, roomId)
+    if (cached.length > 0) {
+      const prunedCache = pruneMessagesByClearWatermark(cached, effective)
+      if (prunedCache.length !== cached.length) {
+        setCachedMessages(uid, roomId, prunedCache)
+      }
+    }
+  }
+
+  if (sameId(get().activeRoomId, roomId)) {
+    const live = get().messages || []
+    const prunedLive = pruneMessagesByClearWatermark(live, effective)
+    if (prunedLive.length !== live.length) {
+      olderMessagesRequestVersion++
+      set((state) => ({
+        messages: prunedLive,
+        messagesHasMore: prunedLive.length >= 35,
+        ...(prunedLive.length === 0
+          ? {
+              conversations: (state.conversations || []).map((c) =>
+                sameId(c.id, roomId)
+                  ? { ...c, last_message: '', last_message_user_id: null, last_message_type: 'text', last_message_is_read: false }
+                  : c
+              ),
+              activeConversation:
+                state.activeConversation && sameId(state.activeConversation.id, roomId)
+                  ? { ...state.activeConversation, last_message: '', last_message_user_id: null, last_message_type: 'text', last_message_is_read: false }
+                  : state.activeConversation,
+            }
+          : {}),
+      }))
+      if (uid) setCachedMessages(uid, roomId, prunedLive)
+    }
+  }
+
+  return effective
 }
 
 function getStoredDeliveredId(uid, roomId) {
@@ -1213,6 +1267,7 @@ export const useChatStore = create((set, get) => ({
   notifications: [],
   broadcastHistory: [],
   unreadCount: 0,
+  clearedUptoByRoom: {},
   loading: false,
   sending: false,
   conversationsLoading: false,
@@ -1764,6 +1819,7 @@ export const useChatStore = create((set, get) => ({
       peerLastReadId: 0,
       peerLastDeliveredId: 0,
       eventsCursor: 0,
+      clearedUptoByRoom: {},
       socialRealtimeRevision: '',
       notifications: [],
       unreadCount: 0,
@@ -2508,8 +2564,22 @@ export const useChatStore = create((set, get) => ({
         }
 
         const uid = get().chatUser?.id
-        if (uid && decryptedConvs.length > 0) {
+        if (uid) {
           setCachedConversations(uid, decryptedConvs)
+          let activeClearedAdvance = false
+          decryptedConvs.forEach((conv) => {
+            const roomCleared = Number(conv?.cleared_upto_id) || 0
+            if (roomCleared > 0) {
+              const prevKnown = Number(get().clearedUptoByRoom?.[String(conv.id)] || 0)
+              reconcileRoomClearWatermark(uid, conv.id, roomCleared, get, set)
+              if (roomCleared > prevKnown && sameId(conv.id, activeRoomId)) {
+                activeClearedAdvance = true
+              }
+            }
+          })
+          if (activeClearedAdvance && activeRoomId) {
+            get().fetchRoomCalls(activeRoomId).catch(() => {})
+          }
         }
 
         // Auto-select the first conversation on desktop ONLY. On a phone the
@@ -2997,6 +3067,17 @@ export const useChatStore = create((set, get) => ({
           const identity = await identityPromise
           if (identity) get().initE2EE().catch(() => {})
           const activeConv = get().activeConversation || get().conversations.find((c) => sameId(c.id, targetRoomId))
+          const prevKnownCleared = Number(get().clearedUptoByRoom?.[roomKey] || 0)
+          const serverClearedUpto = reconcileRoomClearWatermark(
+            accountId,
+            targetRoomId,
+            Math.max(parseClearWatermarkHeader(res.headers), Number(activeConv?.cleared_upto_id) || 0),
+            get,
+            set
+          )
+          if (newestId && serverClearedUpto > prevKnownCleared) {
+            get().fetchRoomCalls(targetRoomId).catch(() => {})
+          }
           const currentKeySig = buildRoomDecryptKeySignature({
             roomId: targetRoomId,
             myPublicKey: identity?.publicKeyB64 || get().identityPublicKey || '',
@@ -3033,14 +3114,14 @@ export const useChatStore = create((set, get) => ({
           let merged = []
           if (!newestId) {
             const knownIds = new Set(existing.map((m) => m.id))
-            const fresh = get().messages
+            const fresh = pruneMessagesByClearWatermark(get().messages, serverClearedUpto)
             const optimistic = fresh.filter((m) => typeof m.id === 'number' && m.id < 0)
             const arrivedDuringFetch = fresh.filter(
               (m) => typeof m.id === 'number' && m.id > 0 && !knownIds.has(m.id)
             )
             const byId = new Map()
             for (const m of [...decryptedMsgs, ...arrivedDuringFetch]) byId.set(m.id, m)
-            const confirmed = [...byId.values()]
+            const confirmed = pruneMessagesByClearWatermark([...byId.values()], serverClearedUpto)
             merged = [
               ...confirmed,
               ...unreconciledOptimistic(confirmed, optimistic)
@@ -3049,8 +3130,9 @@ export const useChatStore = create((set, get) => ({
             set({ messages: merged, messagesHasMore: rawMsgs.length >= SMART_LIMIT, messagesLoading: false, messagesError: null })
           } else {
             // Re-decrypt only previously locked messages that have not failed under currentKeySig
+            const baseExisting = pruneMessagesByClearWatermark(get().messages, serverClearedUpto)
             const redecryptedExisting = await Promise.all(
-              get().messages.map(async (m) => {
+              baseExisting.map(async (m) => {
                 if (isMessageLockedPlaceholder(m) && m._attemptedKeySig !== currentKeySig && (m.raw_message || isEncryptedMessage(m.message))) {
                   return stampMessageKeySignature(
                     await decryptStoredMessage(m, targetRoomId, activeConv, identity),
@@ -3073,7 +3155,7 @@ export const useChatStore = create((set, get) => ({
             const cleanedExisting = redecryptedExisting.filter((m) => (
               isOptimisticMessage(m) ? remainingOptimisticIds.has(m.id) : !serverIds.has(m.id)
             ))
-            merged = [...cleanedExisting, ...decryptedMsgs]
+            merged = pruneMessagesByClearWatermark([...cleanedExisting, ...decryptedMsgs], serverClearedUpto)
             merged.sort(sortChatMessages)
             set({ messages: merged, messagesLoading: false, messagesError: null })
           }
@@ -3770,6 +3852,17 @@ export const useChatStore = create((set, get) => ({
             }
             return patch
           })
+
+          const eventClearedUpto = Number(data.cleared_upto_id) || 0
+          if (eventClearedUpto > 0 && sameId(get().activeRoomId, roomId)) {
+            const prevPollCleared = Number(get().clearedUptoByRoom?.[String(roomId)] || 0)
+            reconcileRoomClearWatermark(get().chatUser?.id, roomId, eventClearedUpto, get, set)
+            if (eventClearedUpto > prevPollCleared) {
+              get().fetchRoomCalls(roomId).catch(() => {})
+              scheduleConversationsRefresh(get, 150)
+              get().fetchUnreadCount().catch(() => {})
+            }
+          }
 
           const incoming = Array.isArray(data.messages) ? data.messages : []
           if (incoming.length) {
@@ -4870,7 +4963,7 @@ export const useChatStore = create((set, get) => ({
             }
             if (roomId && String(get().activeRoomId) === String(roomId)) {
               get().fetchRoomMessages(roomId)
-            } else if (!isRoomSoundMuted(roomId)) {
+            } else if (!isRoomSoundMuted(roomId, myId)) {
               // Message for a room that is not on screen: the open-room chime
               // cannot fire, so cue it here — softer when the app is backgrounded.
               playSound(
@@ -5398,7 +5491,7 @@ export const useChatStore = create((set, get) => ({
       })
       const json = await res.json()
       if (res.ok && json.success) {
-        set({ notifications: json.data || [] })
+        set({ notifications: Array.isArray(json.data) ? json.data : [] })
       }
     } catch (e) {
       console.warn('Fetch chat notifications error:', e)
@@ -6757,7 +6850,7 @@ export const useChatStore = create((set, get) => ({
   // Clears ONLY the conversation the user is actually looking at. There is no
   // legacy /chat/clear fallback any more: that endpoint could resolve a DM
   // room from user_id and delete the history for both participants.
-  clearChatHistory: async (targetRoomId) => {
+  clearChatHistory: async (targetRoomId, { clearMemories = false } = {}) => {
     const token = get().chatToken
     // Resolve the room once: explicit id from the caller, or the conversation
     // currently open (the profile-drawer "Clear Messages" button calls this
@@ -6769,10 +6862,16 @@ export const useChatStore = create((set, get) => ({
     try {
       const res = await apiFetch(`/chat/rooms/${roomId}/clear`, {
         method: 'POST',
-        headers: { Authorization: `Bearer ${token}` }
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ clear_memories: Boolean(clearMemories) }),
       })
+      const json = await res.json().catch(() => null)
       if (!res.ok || !sameId(get().chatUser?.id, uid)) return false
 
+      const serverClearedUpto = Number(json?.data?.cleared_upto_id) || 0
       const key = String(roomId)
       roomMessagesInFlightByRoom.delete(key)
       roomMessagesQueuedByRoom.delete(key)
@@ -6781,22 +6880,73 @@ export const useChatStore = create((set, get) => ({
 
       if (sameId(get().activeRoomId, roomId)) {
         olderMessagesRequestVersion++
-        set({ messages: [], messagesHasMore: false, messagesLoading: false, loadingOlderMessages: false, messagesError: null, roomCalls: [] })
+        set({ messages: [], messagesHasMore: false, messagesLoading: false, loadingOlderMessages: false, messagesError: null, roomCalls: [], peerLastReadId: 0, peerLastDeliveredId: 0 })
       }
-      if (uid && roomId) setCachedMessages(uid, roomId, [])
+      if (uid && roomId) {
+        setCachedMessages(uid, roomId, [])
+        try {
+          localStorage.removeItem(`jdlx_chat_delivered_${uid}_${roomId}`)
+        } catch {
+          /* ignore storage failure */
+        }
+      }
       set((state) => ({
-        conversations: state.conversations.map((c) =>
+        clearedUptoByRoom: serverClearedUpto > 0
+          ? { ...(state.clearedUptoByRoom || {}), [key]: Math.max(Number(state.clearedUptoByRoom?.[key] || 0), serverClearedUpto) }
+          : state.clearedUptoByRoom,
+        conversations: (Array.isArray(state.conversations) ? state.conversations : []).map((c) =>
           sameId(c.id, roomId)
-            ? { ...c, last_message: '', last_message_user_id: null, last_message_type: 'text', last_message_is_read: false }
+            ? {
+                ...c,
+                last_message: '',
+                last_message_user_id: null,
+                last_message_type: 'text',
+                last_message_is_read: false,
+                unread_count: 0,
+                cleared_upto_id: Math.max(Number(c.cleared_upto_id || 0), serverClearedUpto),
+              }
             : c
         ),
         activeConversation: state.activeConversation && sameId(state.activeConversation.id, roomId)
-          ? { ...state.activeConversation, last_message: '', last_message_user_id: null, last_message_type: 'text', last_message_is_read: false }
-          : state.activeConversation
+          ? {
+              ...state.activeConversation,
+              last_message: '',
+              last_message_user_id: null,
+              last_message_type: 'text',
+              last_message_is_read: false,
+              unread_count: 0,
+              cleared_upto_id: Math.max(Number(state.activeConversation.cleared_upto_id || 0), serverClearedUpto),
+            }
+          : state.activeConversation,
+        notifications: (Array.isArray(state.notifications) ? state.notifications : []).filter(
+          (n) => !(sameId(n?.room_id, roomId) && !n?.is_team_update)
+        ),
+        callHistory: (Array.isArray(state.callHistory) ? state.callHistory : []).filter(
+          (entry) => !sameId(entry?.room_id, roomId)
+        ),
+        callHistoryFetchedAt: 0,
+        ...(clearMemories
+          ? {
+              memories: (Array.isArray(state.memories) ? state.memories : []).filter(
+                (mem) => !sameId(mem?.room_id, roomId)
+              ),
+            }
+          : {}),
       }))
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('jdlx:chat-room-cleared', {
+          detail: { roomId, uid, clearMemories: Boolean(clearMemories) },
+        }))
+      }
       get().fetchConversations()
       get().fetchNotifications()
       get().fetchUnreadCount()
+      if (get().callHistoryOpen) {
+        get().fetchCallHistory({ force: true })
+      }
+      if (clearMemories) {
+        get().fetchMemories()
+      }
       return true
     } catch (e) {
       console.warn('Clear chat error:', e)

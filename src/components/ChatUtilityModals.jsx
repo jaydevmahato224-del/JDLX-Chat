@@ -1,4 +1,4 @@
-import { memo } from 'react'
+import { memo, useState } from 'react'
 import {
   AlertTriangle,
   Ban,
@@ -313,6 +313,27 @@ export const ConfirmActionDialog = memo(function ConfirmActionDialog({
   if (!presence?.mounted || !active) return null
 
   return (
+    <ConfirmActionDialogContent
+      key={`${active.title || ''}|${active.message || ''}|${active.checkboxLabel || ''}|${Boolean(active.checkboxDefaultChecked)}`}
+      presence={presence}
+      active={active}
+      confirmDialogRef={confirmDialogRef}
+      isLight={isLight}
+      onClose={onClose}
+    />
+  )
+})
+
+const ConfirmActionDialogContent = memo(function ConfirmActionDialogContent({
+  presence,
+  active,
+  confirmDialogRef,
+  isLight,
+  onClose,
+}) {
+  const [checkboxChecked, setCheckboxChecked] = useState(Boolean(active.checkboxDefaultChecked))
+
+  return (
     <div
       role="presentation"
       onClick={onClose}
@@ -376,6 +397,22 @@ export const ConfirmActionDialog = memo(function ConfirmActionDialog({
           </div>
         </div>
 
+        {active.checkboxLabel && (
+          <label className={`flex items-start gap-2.5 rounded-xl border px-3 py-2.5 text-xs cursor-pointer select-none ${
+            isLight
+              ? 'bg-slate-50 border-slate-200 text-slate-700'
+              : 'bg-white/[0.03] border-white/10 text-zinc-300'
+          }`}>
+            <input
+              type="checkbox"
+              checked={checkboxChecked}
+              onChange={(e) => setCheckboxChecked(e.target.checked)}
+              className="mt-0.5 h-3.5 w-3.5 rounded accent-rose-500 cursor-pointer shrink-0"
+            />
+            <span className="leading-snug font-medium">{active.checkboxLabel}</span>
+          </label>
+        )}
+
         <div className="flex items-center gap-2.5 pt-1">
           <button
             type="button"
@@ -393,9 +430,10 @@ export const ConfirmActionDialog = memo(function ConfirmActionDialog({
             type="button"
             onClick={() => {
               const action = active.onConfirm
+              const selected = checkboxChecked
               onClose()
               if (action) {
-                Promise.resolve().then(action).catch((err) => {
+                Promise.resolve().then(() => action({ checkboxChecked: selected })).catch((err) => {
                   console.warn('Confirm action failed:', err)
                   toast.error('Something went wrong. Please try again.')
                 })

@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   isTeamSystemIdentity,
+  parseClearWatermarkHeader,
+  pruneMessagesByClearWatermark,
   sanitizeCachedConversation,
   sanitizeCachedFriend,
   sanitizeCachedMessage,
@@ -121,4 +123,23 @@ test('Team system account entries are excluded from friend and conversation cach
   assert.equal(sanitizeCachedConversation({ id: 'jdlx-team', room_type: 'team_updates' }), null)
   assert.equal(sanitizeCachedFriend({ friend_id: 1, username: 'jdlx_team' }), null)
   assert.equal(sanitizeCachedFriend({ friend_id: 1, role: 'team_system' }), null)
+})
+
+test('Clear watermark helpers prune confirmed pre-clear messages while keeping newer and optimistic bubbles', () => {
+  const headersMock = { get: (k) => (k === 'X-Chat-Cleared-Upto' ? '42' : null) }
+  assert.equal(parseClearWatermarkHeader(headersMock), 42)
+  assert.equal(parseClearWatermarkHeader(null), 0)
+  assert.equal(parseClearWatermarkHeader('invalid'), 0)
+
+  const list = [
+    { id: 10, message: 'old' },
+    { id: 42, message: 'boundary' },
+    { id: 43, message: 'new' },
+    { id: -1700001, message: 'pending upload' },
+  ]
+  assert.deepEqual(
+    pruneMessagesByClearWatermark(list, 42).map((m) => m.id),
+    [43, -1700001]
+  )
+  assert.equal(sanitizeCachedConversation({ id: 7, cleared_upto_id: 42 }).cleared_upto_id, 42)
 })

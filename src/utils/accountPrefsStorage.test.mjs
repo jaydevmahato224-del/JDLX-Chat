@@ -1,0 +1,51 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {
+  ACCOUNT_SCOPED_PREF_BASES,
+  clearAccountPrefKeys,
+  readAccountPrefJson,
+  readMutedRoomsPref,
+  writeAccountPrefJson,
+  writeMutedRoomsPref,
+} from './accountPrefsStorage.js'
+
+function createMemStorage(initial = {}) {
+  const map = new Map(Object.entries(initial))
+  return {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+    removeItem: (k) => map.delete(k),
+    dump: () => Object.fromEntries(map.entries()),
+  }
+}
+
+test('accountPrefsStorage migrates legacy keys into per-user keys and prevents cross-account leakage', () => {
+  const storage = createMemStorage({
+    jdlx_chat_pinned_rooms: JSON.stringify([11, 22]),
+    jdlx_chat_muted_rooms: JSON.stringify([33]),
+    jdlx_chat_hidden_rooms: JSON.stringify([99]),
+  })
+
+  // Account 1 reads legacy pinned + v1 muted arrays once and migrates them
+  assert.deepEqual(readAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.pinnedRooms, 1, []), [11, 22])
+  const muted1 = readMutedRoomsPref(storage, 1)
+  assert.equal(muted1['33'].until, 'always')
+
+  // Legacy global keys were scrubbed so Account 2 never inherits Account 1 prefs
+  assert.equal(storage.getItem('jdlx_chat_pinned_rooms'), null)
+  assert.equal(storage.getItem('jdlx_chat_muted_rooms'), null)
+  assert.deepEqual(readAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.pinnedRooms, 2, []), [])
+  assert.deepEqual(readMutedRoomsPref(storage, 2), {})
+
+  // Writing Account 2 does not affect Account 1
+  writeAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.pinnedRooms, 2, [44])
+  writeMutedRoomsPref(storage, 2, { 55: { until: 'always' } })
+  assert.deepEqual(readAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.pinnedRooms, 1, []), [11, 22])
+  assert.deepEqual(readAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.pinnedRooms, 2, []), [44])
+
+  // Logout cleanup wipes Account 1 prefs without touching Account 2 or jdlx_chat_hidden_rooms
+  clearAccountPrefKeys(storage, 1)
+  assert.deepEqual(readAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.pinnedRooms, 1, []), [])
+  assert.deepEqual(readAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.pinnedRooms, 2, []), [44])
+  assert.equal(storage.getItem('jdlx_chat_hidden_rooms'), JSON.stringify([99]))
+})

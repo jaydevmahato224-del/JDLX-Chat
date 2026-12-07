@@ -104,6 +104,7 @@ export function sanitizeCachedConversation(c) {
     last_message_type: c.last_message_type || 'text',
     last_message_is_read: Boolean(c.last_message_is_read),
     unread_count: Number(c.unread_count) || 0,
+    cleared_upto_id: Number(c.cleared_upto_id) > 0 ? Number(c.cleared_upto_id) : 0,
     blocked_by_me: Boolean(c.blocked_by_me),
     blocked_me: Boolean(c.blocked_me),
   }
@@ -135,4 +136,26 @@ export function sanitizeCachedFriend(f) {
     profile_image: f.profile_image ?? null,
     is_online: Number(f.is_online) ? 1 : 0,
   }
+}
+
+export function parseClearWatermarkHeader(headersOrValue) {
+  if (headersOrValue == null) return 0
+  const raw = typeof headersOrValue?.get === 'function'
+    ? headersOrValue.get('X-Chat-Cleared-Upto')
+    : headersOrValue
+  const parsed = Number.parseInt(String(raw ?? ''), 10)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0
+}
+
+export function pruneMessagesByClearWatermark(messages, clearedUptoId) {
+  if (!Array.isArray(messages)) return []
+  const limit = Number(clearedUptoId) || 0
+  if (limit <= 0) return messages
+  return messages.filter((m) => {
+    if (!m || typeof m !== 'object') return false
+    const idNum = Number(m.id)
+    // Preserve optimistic / unsent local bubbles (`id <= 0` or non-numeric)
+    if (!Number.isFinite(idNum) || idNum <= 0) return true
+    return idNum > limit
+  })
 }

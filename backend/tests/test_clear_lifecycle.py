@@ -1,0 +1,186 @@
+"""Regression tests for chat data add/clear/delete/calls/unread lifecycle."""
+
+import time
+import uuid
+
+
+def _register(client, name, username, phone):
+    res = client.post(
+        "/api/chat/auth/register",
+        json={
+            "full_name": name,
+            "username": username,
+            "phone": phone,
+            "password": "LifecyclePass123",
+        },
+    )
+    assert res.status_code == 201, res.get_json()
+    return res.get_json()["data"]
+
+
+def _befriend_and_room(client, user_a, user_b):
+    auth_a = {"Authorization": f"Bearer {user_a['chat_token']}"}
+    auth_b = {"Authorization": f"Bearer {user_b['chat_token']}"}
+    req = client.post(
+        "/api/chat/friends/request",
+        headers=auth_a,
+        json={"target_user_id": user_b["user"]["id"]},
+    )
+    assert req.status_code == 200
+    req_id = req.get_json()["data"]["request_id"]
+    acc = client.post(
+        "/api/chat/friends/respond",
+        headers=auth_b,
+        json={"request_id": req_id, "action": "accept"},
+    )
+    assert acc.status_code == 200
+    return acc.get_json()["data"]["room_id"]
+
+
+def test_single_vs_dual_side_clear_purges_db_and_keeps_watermark_monotonic(client, db):
+    alice = _register(client, "Life Alice", f"life_a_{uuid.uuid4().hex[:6]}", "9866000101")
+    bob = _register(client, "Life Bob", f"life_b_{uuid.uuid4().hex[:6]}", "9866000102")
+    auth_a = {"Authorization": f"Bearer {alice['chat_token']}"}
+    auth_b = {"Authorization": f"Bearer {bob['chat_token']}"}
+    room_id = _befriend_and_room(client, alice, bob)
+
+    # Plant an image blob in uploaded_media referenced by message 1
+    fname = f"chat_{uuid.uuid4().hex[:8]}_photo.png"
+    db.execute("INSERT INTO uploaded_media (filename, mime_type, data) VALUES (?, 'image/png', ?)", (fname, b"\x89PNG\r\n\x1a\n"))
+    db.commit()
+
+    m1 = client.post(
+        f"/api/chat/rooms/{room_id}/messages",
+        headers=auth_a,
+        json={"message": "img caption", "media_url": f"/static/uploads/{fname}"},
+    ).get_json()["data"][0]
+    m2 = client.post(
+        f"/api/chat/rooms/{room_id}/messages",
+        headers=auth_a,
+        json={"message": "second msg"},
+    ).get_json()["data"][0]
+
+    # Single-side clear (Bob): Bob gets cleared header/state, Alice's copy & DB rows stay intact
+    c_bob = client.post(f"/api/chat/rooms/{room_id}/clear", headers=auth_b)
+    assert c_bob.status_code == 200
+    assert c_bob.get_json()["data"]["purged_messages"] == 0
+
+    bob_msgs_res = client.get(f"/api/chat/rooms/{room_id}/messages", headers=auth_b)
+    assert bob_msgs_res.status_code == 200
+    assert bob_msgs_res.get_json()["data"] == []
+    assert int(bob_msgs_res.headers["X-Chat-Cleared-Upto"]) == m2["id"]
+
+    bob_convs = client.get("/api/chat/conversations", headers=auth_b).get_json()["data"]
+    assert bob_convs[0]["cleared_upto_id"] == m2["id"]
+    assert bob_convs[0]["last_message"] == ""
+
+    open_dm_bob = client.post(f"/api/chat/direct-chat/{alice['user']['id']}", headers=auth_b).get_json()["data"]["conversation"]
+    assert open_dm_bob["last_message"] == ""
+    assert open_dm_bob["cleared_upto_id"] == m2["id"]
+
+    assert db.execute("SELECT COUNT(*) FROM official_chat_messages WHERE room_id = ?", (room_id,)).fetchone()[0] == 2
+    assert db.execute("SELECT 1 FROM uploaded_media WHERE filename = ?", (fname,)).fetchone() is not None
+
+    # Both sides now cleared (Alice clears too) -> physical DB rows & orphaned upload purge!
+    c_alice = client.post(f"/api/chat/rooms/{room_id}/clear", headers=auth_a)
+    assert c_alice.status_code == 200
+    assert c_alice.get_json()["data"]["purged_messages"] == 2
+    assert db.execute("SELECT COUNT(*) FROM official_chat_messages WHERE room_id = ?", (room_id,)).fetchone()[0] == 0
+    assert db.execute("SELECT 1 FROM uploaded_media WHERE filename = ?", (fname,)).fetchone() is None
+
+    # Repeating clear when message table is empty keeps watermark monotonic (never resets to 0)
+    c_bob_again = client.post(f"/api/chat/rooms/{room_id}/clear", headers=auth_b)
+    assert c_bob_again.status_code == 200
+    assert c_bob_again.get_json()["data"]["cleared_upto_id"] == m2["id"]
+
+
+def test_dm_unread_count_excludes_delete_for_me_and_global_call_history_respects_clear(client, db):
+    alice = _register(client, "Call Alice", f"call_a_{uuid.uuid4().hex[:6]}", "9866000201")
+    bob = _register(client, "Call Bob", f"call_b_{uuid.uuid4().hex[:6]}", "9866000202")
+    auth_a = {"Authorization": f"Bearer {alice['chat_token']}"}
+    auth_b = {"Authorization": f"Bearer {bob['chat_token']}"}
+    room_id = _befriend_and_room(client, alice, bob)
+
+    m1 = client.post(f"/api/chat/rooms/{room_id}/messages", headers=auth_a, json={"message": "one"}).get_json()["data"][0]
+    client.post(f"/api/chat/rooms/{room_id}/messages", headers=auth_a, json={"message": "two"})
+
+    # Delete-for-me on m1 reduces DM unread_count from 2 to 1 in /conversations
+    assert client.delete(f"/api/chat/messages/{m1['id']}?scope=me", headers=auth_b).status_code == 200
+    bob_convs = client.get("/api/chat/conversations", headers=auth_b).get_json()["data"]
+    assert bob_convs[0]["unread_count"] == 1
+
+    # Insert 2 completed calls in the room
+    now = int(time.time())
+    for offset in (120, 60):
+        db.execute(
+            """INSERT INTO official_chat_calls
+               (room_id, caller_id, callee_id, call_type, state, offer_sdp, answer_sdp,
+                started_at, answered_at, ended_at, last_seen, end_reason)
+               VALUES (?, ?, ?, 'voice', 'ended', 'v=0', 'v=0', ?, ?, ?, ?, 'completed')""",
+            (room_id, alice["user"]["id"], bob["user"]["id"], now - offset, now - offset + 5, now - offset + 25, now - offset + 25),
+        )
+    db.commit()
+
+    assert len(client.get("/api/chat/calls/history", headers=auth_a).get_json()["data"]["calls"]) == 2
+    assert len(client.get("/api/chat/calls/history", headers=auth_b).get_json()["data"]["calls"]) == 2
+
+    # Alice clears room -> global /calls/history empties for Alice only; Bob retains both calls
+    assert client.post(f"/api/chat/rooms/{room_id}/clear", headers=auth_a).status_code == 200
+    assert client.get("/api/chat/calls/history", headers=auth_a).get_json()["data"]["calls"] == []
+    assert len(client.get("/api/chat/calls/history", headers=auth_b).get_json()["data"]["calls"]) == 2
+
+    # Bob also clears -> both sides cleared so official_chat_calls rows purge from DB
+    assert client.post(f"/api/chat/rooms/{room_id}/clear", headers=auth_b).status_code == 200
+    assert db.execute("SELECT COUNT(*) FROM official_chat_calls WHERE room_id = ?", (room_id,)).fetchone()[0] == 0
+
+
+def test_clear_respects_ghost_receipts_removes_room_notifs_and_supports_optional_memories_delete(client, db):
+    alice = _register(client, "Mem Alice", f"mem_a_{uuid.uuid4().hex[:6]}", "9866000301")
+    bob = _register(client, "Mem Bob", f"mem_b_{uuid.uuid4().hex[:6]}", "9866000302")
+    auth_a = {"Authorization": f"Bearer {alice['chat_token']}"}
+    auth_b = {"Authorization": f"Bearer {bob['chat_token']}"}
+    room_id = _befriend_and_room(client, alice, bob)
+
+    # Bob enables Ghost Mode hide_read_receipts
+    assert client.put(
+        "/api/chat/ghost-mode",
+        headers=auth_b,
+        json={"hide_read_receipts": True},
+    ).status_code == 200
+
+    msg = client.post(f"/api/chat/rooms/{room_id}/messages", headers=auth_a, json={"message": "remember this"}).get_json()["data"][0]
+
+    # Seed one room notification + one saved memory + one Team Update notification
+    team_id = db.execute("SELECT id FROM chat_users WHERE username = 'jdlx_team' AND role = 'team_system'").fetchone()[0]
+    db.execute(
+        "INSERT INTO official_chat_notifications (user_id, room_id, title, message, is_read) VALUES (?, ?, 'New message', 'remember this', 0)",
+        (bob["user"]["id"], room_id),
+    )
+    db.execute(
+        "INSERT INTO official_chat_notifications (user_id, room_id, sender_id, broadcast_type, title, message, is_read) VALUES (?, NULL, ?, 'broadcast', 'Release Notes', 'New version out', 0)",
+        (bob["user"]["id"], team_id),
+    )
+    db.execute(
+        """INSERT INTO chat_memories (user_id, room_id, source_message_id, label, encrypted_snapshot, event_date)
+           VALUES (?, ?, ?, 'moment', 'enc-snap', '2026-12-07')""",
+        (bob["user"]["id"], room_id, msg["id"]),
+    )
+    db.commit()
+
+    # Clear without clear_memories preserves memory, deletes room notif (keeps team update), sets receipt_hidden = 1
+    res1 = client.post(f"/api/chat/rooms/{room_id}/clear", headers=auth_b)
+    assert res1.status_code == 200
+    assert res1.get_json()["data"]["deleted_memories"] == 0
+
+    msg_row = db.execute("SELECT is_read, receipt_hidden FROM official_chat_messages WHERE id = ?", (msg["id"],)).fetchone()
+    assert msg_row["is_read"] == 1
+    assert msg_row["receipt_hidden"] == 1
+    assert db.execute("SELECT COUNT(*) FROM official_chat_notifications WHERE user_id = ? AND room_id = ?", (bob["user"]["id"], room_id)).fetchone()[0] == 0
+    assert db.execute("SELECT COUNT(*) FROM official_chat_notifications WHERE user_id = ? AND broadcast_type = 'broadcast'", (bob["user"]["id"],)).fetchone()[0] == 1
+    assert db.execute("SELECT COUNT(*) FROM chat_memories WHERE user_id = ? AND room_id = ?", (bob["user"]["id"], room_id)).fetchone()[0] == 1
+
+    # Clear with clear_memories=true removes room memories cleanly
+    res2 = client.post(f"/api/chat/rooms/{room_id}/clear", headers=auth_b, json={"clear_memories": True})
+    assert res2.status_code == 200
+    assert res2.get_json()["data"]["deleted_memories"] == 1
+    assert db.execute("SELECT COUNT(*) FROM chat_memories WHERE user_id = ? AND room_id = ?", (bob["user"]["id"], room_id)).fetchone()[0] == 0

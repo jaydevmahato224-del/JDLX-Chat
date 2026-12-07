@@ -142,6 +142,13 @@ import {
   consumePendingChatPushNav
 } from '../utils/nativePush'
 import { setLiveNotificationTarget } from '../utils/liveNotificationContext'
+import {
+  ACCOUNT_SCOPED_PREF_BASES,
+  readAccountPrefJson,
+  readMutedRoomsPref,
+  writeAccountPrefJson,
+  writeMutedRoomsPref,
+} from '../utils/accountPrefsStorage'
 import { registerNativeBackHandler } from '../utils/nativeBackHandler'
 import { useDialogA11y } from '../hooks/useDialogA11y'
 import {
@@ -249,6 +256,23 @@ const shortDateFormatter = new Intl.DateTimeFormat(undefined, {
   month: 'short',
   day: 'numeric'
 })
+
+const readSanitizedDisappearingSettings = (storage, userId) => {
+  const parsed = readAccountPrefJson(
+    storage,
+    ACCOUNT_SCOPED_PREF_BASES.disappearingSettings,
+    userId,
+    {}
+  )
+  const rawObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+  const cleaned = Object.fromEntries(
+    Object.entries(rawObj).filter(([, mode]) => mode !== 'seen')
+  )
+  if (parsed && Object.keys(cleaned).length !== Object.keys(rawObj).length) {
+    writeAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.disappearingSettings, userId, cleaned)
+  }
+  return cleaned
+}
 
 export default function ChatConversation() {
   const navigate = useNavigate()
@@ -852,12 +876,13 @@ export default function ChatConversation() {
   const [safetyNumberBlocks, setSafetyNumberBlocks] = useState([])
   const [activePeerKeyHash, setActivePeerKeyHash] = useState('')
   const [verifiedContacts, setVerifiedContacts] = useState(() => {
-    try {
-      const saved = localStorage.getItem('jdlx_chat_verified_contacts')
-      return saved ? JSON.parse(saved) : {}
-    } catch {
-      return {}
-    }
+    const saved = readAccountPrefJson(
+      typeof localStorage !== 'undefined' ? localStorage : null,
+      ACCOUNT_SCOPED_PREF_BASES.verifiedContacts,
+      chatUser?.id,
+      {}
+    )
+    return saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {}
   })
 
   useEffect(() => {
@@ -910,12 +935,15 @@ export default function ChatConversation() {
         }
         toast.success('Security code verified & pinned! 🛡️')
       }
-      try {
-        localStorage.setItem('jdlx_chat_verified_contacts', JSON.stringify(next))
-      } catch {}
+      writeAccountPrefJson(
+        typeof localStorage !== 'undefined' ? localStorage : null,
+        ACCOUNT_SCOPED_PREF_BASES.verifiedContacts,
+        chatUser?.id,
+        next
+      )
       return next
     })
-  }, [activePeerKeyHash])
+  }, [activePeerKeyHash, chatUser?.id])
 
   // Generate scannable QR Code & 60-digit deterministic safety numbers (Signal/WhatsApp Standard)
   useEffect(() => {
@@ -982,33 +1010,20 @@ export default function ChatConversation() {
   // Disappearing Messages (timers) & per-friend auto-delete state
   const [showDisappearingModal, setShowDisappearingModal] = useState(false)
   const [disappearingModalContact, setDisappearingModalContact] = useState(null)
-  const [disappearingSettings, setDisappearingSettings] = useState(() => {
-    try {
-      const saved = localStorage.getItem('jdlx_chat_disappearing_settings')
-      const parsed = saved ? JSON.parse(saved) : {}
-      // The "delete after seen" mode was removed. Drop any value saved before
-      // that so it can never linger as a mode the engine no longer supports.
-      const cleaned = Object.fromEntries(
-        Object.entries(parsed || {}).filter(([, mode]) => mode !== 'seen')
-      )
-      if (saved && Object.keys(cleaned).length !== Object.keys(parsed || {}).length) {
-        localStorage.setItem('jdlx_chat_disappearing_settings', JSON.stringify(cleaned))
-      }
-      return cleaned
-    } catch {
-      return {}
-    }
-  })
+  const [disappearingSettings, setDisappearingSettings] = useState(() =>
+    readSanitizedDisappearingSettings(typeof localStorage !== 'undefined' ? localStorage : null, chatUser?.id)
+  )
   // Baselines: WHEN each disappearing mode was enabled (per contact key).
   // The auto-delete engine only reaps messages created after this timestamp —
   // turning a mode on must never retroactively destroy the existing history.
   const [disappearingBaselines, setDisappearingBaselines] = useState(() => {
-    try {
-      const saved = localStorage.getItem('jdlx_chat_disappearing_baselines')
-      return saved ? JSON.parse(saved) : {}
-    } catch {
-      return {}
-    }
+    const saved = readAccountPrefJson(
+      typeof localStorage !== 'undefined' ? localStorage : null,
+      ACCOUNT_SCOPED_PREF_BASES.disappearingBaselines,
+      chatUser?.id,
+      {}
+    )
+    return saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {}
   })
 
   // Per-friend disappearing mode resolver (checks room id, friend_id, user id, and username)
@@ -1116,9 +1131,12 @@ export default function ChatConversation() {
           next[k] = mode
         }
       }
-      try {
-        localStorage.setItem('jdlx_chat_disappearing_settings', JSON.stringify(next))
-      } catch {}
+      writeAccountPrefJson(
+        typeof localStorage !== 'undefined' ? localStorage : null,
+        ACCOUNT_SCOPED_PREF_BASES.disappearingSettings,
+        chatUser?.id,
+        next
+      )
       return next
     })
 
@@ -1134,16 +1152,19 @@ export default function ChatConversation() {
           next[k] = { mode, at: nowMs }
         }
       }
-      try {
-        localStorage.setItem('jdlx_chat_disappearing_baselines', JSON.stringify(next))
-      } catch {}
+      writeAccountPrefJson(
+        typeof localStorage !== 'undefined' ? localStorage : null,
+        ACCOUNT_SCOPED_PREF_BASES.disappearingBaselines,
+        chatUser?.id,
+        next
+      )
       return next
     })
 
     const opt = DISAPPEARING_OPTIONS.find((o) => o.id === mode)
     const targetName = conv ? getContactDisplayName(conv) : 'this chat'
     toast.success(`Auto-delete for ${targetName}: ${opt ? opt.label : mode}`)
-  }, [activeConversation, activeRoomId, getContactKeys, getContactDisplayName])
+  }, [activeConversation, activeRoomId, chatUser?.id, getContactKeys, getContactDisplayName])
 
   // Friends Bar Custom Settings & Sorting State
   const [friendsSortMode, setFriendsSortMode] = useState('online')
@@ -1348,9 +1369,12 @@ export default function ChatConversation() {
           for (const k of keys) {
             if (!next[k]) next[k] = { mode: currentDisappearingMode, at: legacyBaselineMs }
           }
-          try {
-            localStorage.setItem('jdlx_chat_disappearing_baselines', JSON.stringify(next))
-          } catch {}
+          writeAccountPrefJson(
+            typeof localStorage !== 'undefined' ? localStorage : null,
+            ACCOUNT_SCOPED_PREF_BASES.disappearingBaselines,
+            chatUser?.id,
+            next
+          )
           return next
         })
       }
@@ -1503,26 +1527,9 @@ export default function ChatConversation() {
   // ── MUTE NOTIFICATIONS STATE & DURATION ENGINE (Item 2.6) ──
   const [showMuteModal, setShowMuteModal] = useState(false)
   const [selectedMuteDuration, setSelectedMuteDuration] = useState('8h')
-  const [mutedRooms, setMutedRooms] = useState(() => {
-    try {
-      const savedV2 = localStorage.getItem('jdlx_chat_muted_rooms_v2')
-      if (savedV2) return JSON.parse(savedV2)
-      const savedV1 = localStorage.getItem('jdlx_chat_muted_rooms')
-      if (savedV1) {
-        const arr = JSON.parse(savedV1)
-        if (Array.isArray(arr)) {
-          const migrated = {}
-          arr.forEach((id) => {
-            migrated[id] = { until: 'always', label: 'Always', durationId: 'always', mutedAt: new Date().toISOString() }
-          })
-          return migrated
-        }
-      }
-      return {}
-    } catch {
-      return {}
-    }
-  })
+  const [mutedRooms, setMutedRooms] = useState(() =>
+    readMutedRoomsPref(typeof localStorage !== 'undefined' ? localStorage : null, chatUser?.id)
+  )
 
   const isRoomMuted = useCallback((roomId) => {
     if (!roomId) return false
@@ -1568,16 +1575,14 @@ export default function ChatConversation() {
           mutedAt: new Date().toISOString()
         }
       }
-      try {
-        localStorage.setItem('jdlx_chat_muted_rooms_v2', JSON.stringify(next))
-      } catch {}
+      writeMutedRoomsPref(typeof localStorage !== 'undefined' ? localStorage : null, chatUser?.id, next)
       return next
     })
 
     toast.success(`Notifications muted: ${opt.label}`, {
       icon: '🔕'
     })
-  }, [])
+  }, [chatUser?.id])
 
   const unmuteRoom = useCallback((roomId) => {
     if (!roomId) return
@@ -1585,15 +1590,13 @@ export default function ChatConversation() {
     setMutedRooms((prev) => {
       const next = { ...prev }
       delete next[roomId]
-      try {
-        localStorage.setItem('jdlx_chat_muted_rooms_v2', JSON.stringify(next))
-      } catch {}
+      writeMutedRoomsPref(typeof localStorage !== 'undefined' ? localStorage : null, chatUser?.id, next)
       return next
     })
     toast.success('Notifications unmuted for this chat', {
       icon: '🔔'
     })
-  }, [])
+  }, [chatUser?.id])
 
   const toggleMuteRoom = useCallback((roomId) => {
     if (!roomId) return
@@ -1618,11 +1621,9 @@ export default function ChatConversation() {
     })
     if (hasExpired) {
       setMutedRooms(cleaned)
-      try {
-        localStorage.setItem('jdlx_chat_muted_rooms_v2', JSON.stringify(cleaned))
-      } catch {}
+      writeMutedRoomsPref(typeof localStorage !== 'undefined' ? localStorage : null, chatUser?.id, cleaned)
     }
-  }, [mutedRooms])
+  }, [mutedRooms, chatUser?.id])
   const [deferredPrompt, setDeferredPrompt] = useState(null)
   const [showPwaInstallModal, setShowPwaInstallModal] = useState(false)
   const [isPwaInstalled, setIsPwaInstalled] = useState(false)
@@ -2210,14 +2211,80 @@ export default function ChatConversation() {
     }
   }, [chatUser?.id, identityKeypair])
 
-  // Pinned conversation IDs in sidebar (persisted in localStorage)
+  // Pinned conversation IDs in sidebar (account-scoped localStorage)
   const [pinnedRoomIds, setPinnedRoomIds] = useState(() => {
-    try {
-      return JSON.parse(localStorage.getItem('jdlx_chat_pinned_rooms') || '[]')
-    } catch {
-      return []
-    }
+    const saved = readAccountPrefJson(
+      typeof localStorage !== 'undefined' ? localStorage : null,
+      ACCOUNT_SCOPED_PREF_BASES.pinnedRooms,
+      chatUser?.id,
+      []
+    )
+    return Array.isArray(saved) ? saved : []
   })
+
+  // Reload per-account UI preferences when the signed-in user switches accounts.
+  useEffect(() => {
+    const uid = chatUser?.id
+    const storage = typeof localStorage !== 'undefined' ? localStorage : null
+    if (!uid || !storage) return
+    const nextPinned = readAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.pinnedRooms, uid, [])
+    const nextMuted = readMutedRoomsPref(storage, uid)
+    const nextDisSettings = readSanitizedDisappearingSettings(storage, uid)
+    const nextDisBaselines = readAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.disappearingBaselines, uid, {})
+    const nextVerified = readAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.verifiedContacts, uid, {})
+    Promise.resolve().then(() => {
+      setPinnedRoomIds(Array.isArray(nextPinned) ? nextPinned : [])
+      setMutedRooms(nextMuted)
+      setDisappearingSettings(nextDisSettings)
+      setDisappearingBaselines(nextDisBaselines && typeof nextDisBaselines === 'object' && !Array.isArray(nextDisBaselines) ? nextDisBaselines : {})
+      setVerifiedContacts(nextVerified && typeof nextVerified === 'object' && !Array.isArray(nextVerified) ? nextVerified : {})
+    })
+  }, [chatUser?.id])
+
+  // Sync local drafts, starred messages, and seen timers whenever a room is cleared.
+  useEffect(() => {
+    const handleRoomCleared = (event) => {
+      const { roomId: clearedRoomId, uid: eventUid } = event?.detail || {}
+      if (!clearedRoomId || (eventUid && chatUser?.id && !sameId(eventUid, chatUser.id))) return
+      if (sameId(useChatStore.getState().activeRoomId, clearedRoomId)) {
+        seenTimestampsRef.current.clear()
+      }
+      setDrafts((prev) => {
+        if (!prev || !(clearedRoomId in prev)) return prev
+        const next = { ...prev }
+        delete next[clearedRoomId]
+        delete localVaultEditsRef.current.drafts.set[clearedRoomId]
+        localVaultEditsRef.current.drafts.deleted.add(String(clearedRoomId))
+        const { uid, identity } = activeVaultRef.current
+        if (uid && identity?.privateKey) {
+          writeEncryptedVaultEntry(uid, identity, 'drafts', next).catch(() => {})
+        }
+        return next
+      })
+      setStarredMessages((prev) => {
+        if (!prev) return prev
+        let removedAny = false
+        const next = { ...prev }
+        const editLog = localVaultEditsRef.current.starred
+        Object.entries(prev).forEach(([msgId, entry]) => {
+          if (sameId(entry?.roomId, clearedRoomId)) {
+            removedAny = true
+            delete next[msgId]
+            delete editLog.set[msgId]
+            editLog.deleted.add(String(msgId))
+          }
+        })
+        if (!removedAny) return prev
+        const { uid, identity } = activeVaultRef.current
+        if (uid && identity?.privateKey) {
+          writeEncryptedVaultEntry(uid, identity, 'starred', next).catch(() => {})
+        }
+        return next
+      })
+    }
+    window.addEventListener('jdlx:chat-room-cleared', handleRoomCleared)
+    return () => window.removeEventListener('jdlx:chat-room-cleared', handleRoomCleared)
+  }, [chatUser?.id])
 
   // Hidden conversation IDs removed from chat list (persisted in localStorage).
   // Completely independent of friend / unfriend flow.
@@ -2241,14 +2308,17 @@ export default function ChatConversation() {
       : [...pinnedRoomIdsRef.current, roomId]
     pinnedRoomIdsRef.current = next
     setPinnedRoomIds(next)
-    try {
-      localStorage.setItem('jdlx_chat_pinned_rooms', JSON.stringify(next))
-    } catch {}
+    writeAccountPrefJson(
+      typeof localStorage !== 'undefined' ? localStorage : null,
+      ACCOUNT_SCOPED_PREF_BASES.pinnedRooms,
+      chatUser?.id,
+      next
+    )
     toast.success(wasPinned ? 'Chat unpinned' : 'Chat pinned to top', {
       icon: wasPinned ? '📌' : '⭐',
       duration: 2000
     })
-  }, [])
+  }, [chatUser?.id])
 
   // Hide a conversation from the chat list. Does NOT delete messages, does NOT
   // touch the friend / unfriend relationship. Completely standalone option.
@@ -2521,23 +2591,36 @@ export default function ChatConversation() {
   const disappearingDialogRef = useDialogA11y(showDisappearingModal, () => setShowDisappearingModal(false))
   const pwaDialogRef = useDialogA11y(showPwaInstallModal, () => setShowPwaInstallModal(false))
 
+  const openClearConversationConfirm = useCallback((roomId, displayName, { onSuccess, errorMessage = 'Could not clear conversation' } = {}) => {
+    if (!roomId || roomId === 'jdlx-team') return
+    requestConfirm({
+      title: 'Clear conversation?',
+      message: displayName
+        ? `Clear all messages in chat with ${displayName}? This cannot be undone.`
+        : 'Clear all messages in this conversation? This cannot be undone.',
+      confirmLabel: 'Clear',
+      destructive: true,
+      icon: 'trash',
+      checkboxLabel: 'Also delete saved Memories from this chat',
+      checkboxDefaultChecked: false,
+      onConfirm: async ({ checkboxChecked } = {}) => {
+        const ok = await clearChatHistory(roomId, { clearMemories: Boolean(checkboxChecked) })
+        if (ok) {
+          onSuccess?.()
+          toast.success('Conversation cleared')
+        } else {
+          toast.error(errorMessage)
+        }
+      },
+    })
+  }, [clearChatHistory, requestConfirm])
+
   const handleSwipeClear = useCallback((conv) => {
     if (!conv || isTeamSystemIdentity(conv)) return
     triggerHaptic('medium')
     const displayName = getContactDisplayName(conv) || (conv.contact_username ? `@${conv.contact_username}` : 'this user')
-    requestConfirm({
-      title: 'Clear conversation?',
-      message: `Clear all messages in chat with ${displayName}? This cannot be undone.`,
-      confirmLabel: 'Clear',
-      destructive: true,
-      icon: 'trash',
-      onConfirm: async () => {
-        const ok = await clearChatHistory(conv.id)
-        if (ok) toast.success('Conversation cleared')
-        else toast.error('Could not clear conversation')
-      },
-    })
-  }, [clearChatHistory, getContactDisplayName, requestConfirm])
+    openClearConversationConfirm(conv.id, displayName)
+  }, [getContactDisplayName, openClearConversationConfirm])
 
   // Pull-to-Refresh on Conversation List (Mobile touch)
   const [pullY, setPullY] = useState(0)
@@ -3711,6 +3794,7 @@ export default function ChatConversation() {
         isVisible: Boolean(isVisible && isPaneVisible),
         activeChatRoomId: liveRoomId,
         isViewingTeamUpdates: viewingTeam,
+        userId: chatUser?.id,
       })
       syncNativeActiveRoom({ roomId: liveRoomId, isTeamUpdates: viewingTeam })
 
@@ -3736,10 +3820,10 @@ export default function ChatConversation() {
       if (typeof window !== 'undefined') {
         window.removeEventListener('resize', syncLiveRoomNotificationTarget)
       }
-      setLiveNotificationTarget({ isVisible: false, activeChatRoomId: null, isViewingTeamUpdates: false })
+      setLiveNotificationTarget({ isVisible: false, activeChatRoomId: null, isViewingTeamUpdates: false, userId: chatUser?.id })
       syncNativeActiveRoom({ roomId: null, isTeamUpdates: false })
     }
-  }, [activeRoomId, activeConversation, mobileView, teamUpdatesOpen])
+  }, [activeRoomId, activeConversation, mobileView, teamUpdatesOpen, chatUser?.id])
 
   // Disengage bottom-pinning on the very first touch, pointer, or wheel input
   // so mobile scrolling never fights initial hydration or resize anchoring.
@@ -11964,19 +12048,9 @@ export default function ChatConversation() {
                         {/* Clear Active Chat */}
                         <button
                           type="button"
-                          onClick={() => {
-                            requestConfirm({
-                              title: 'Clear conversation?',
-                              message: 'Clear all messages in this conversation? This cannot be undone.',
-                              confirmLabel: 'Clear',
-                              destructive: true,
-                              onConfirm: async () => {
-                                const cleared = await clearChatHistory(activeRoomId)
-                                if (cleared) toast.success('Conversation cleared')
-                                else toast.error('Could not clear this conversation')
-                              },
-                            })
-                          }}
+                          onClick={() => openClearConversationConfirm(activeRoomId, null, {
+                            errorMessage: 'Could not clear this conversation',
+                          })}
                           className={`p-3 rounded-2xl border flex items-center gap-2.5 text-left transition-all cursor-pointer ${
                             isLight ? 'bg-slate-50 border-slate-200 hover:bg-slate-100 text-slate-800' : 'bg-[#18181b] border-white/[0.07] hover:bg-[#202025] text-zinc-300'
                           }`}
@@ -15136,21 +15210,8 @@ export default function ChatConversation() {
                   type="button"
                   onClick={() => {
                     triggerHaptic('medium')
-                    requestConfirm({
-                      title: 'Clear conversation?',
-                      message: `Clear all messages in chat with ${getContactDisplayName(activeConversation)}? This cannot be undone.`,
-                      confirmLabel: 'Clear',
-                      destructive: true,
-                      icon: 'trash',
-                      onConfirm: async () => {
-                        const ok = await clearChatHistory(activeRoomId)
-                        if (ok) {
-                          setShowContactInfoModal(false)
-                          toast.success('Conversation cleared')
-                        } else {
-                          toast.error('Could not clear conversation')
-                        }
-                      },
+                    openClearConversationConfirm(activeRoomId, getContactDisplayName(activeConversation), {
+                      onSuccess: () => setShowContactInfoModal(false),
                     })
                   }}
                   className={`w-full px-4 py-3 text-left text-xs font-bold flex items-center justify-between transition-colors cursor-pointer ${

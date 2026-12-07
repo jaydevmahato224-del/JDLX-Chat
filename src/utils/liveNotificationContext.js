@@ -4,26 +4,33 @@
  * active conversation stay suppressed without circular store dependencies.
  */
 
+import { readMutedRoomsPref } from './accountPrefsStorage.js'
+
 let liveTarget = {
   isVisible: false,
   activeChatRoomId: null,
   isViewingTeamUpdates: false,
+  activeUserId: null,
 }
 
 export function setLiveNotificationTarget({
   isVisible = false,
   activeChatRoomId = null,
   isViewingTeamUpdates = false,
+  userId = undefined,
 } = {}) {
   const normalizedRoom =
     isVisible && !isViewingTeamUpdates && activeChatRoomId != null && String(activeChatRoomId).trim() !== ''
       ? String(activeChatRoomId).trim()
       : null
 
+  const nextUserId = userId !== undefined ? (userId ?? null) : liveTarget.activeUserId
+
   liveTarget = {
     isVisible: Boolean(isVisible),
     activeChatRoomId: normalizedRoom,
     isViewingTeamUpdates: Boolean(isVisible && isViewingTeamUpdates && !normalizedRoom),
+    activeUserId: nextUserId,
   }
   return liveTarget
 }
@@ -32,16 +39,8 @@ export function getLiveNotificationTarget() {
   return liveTarget
 }
 
-export function readMutedRoomsFromStorage() {
+export function readMutedRoomsFromStorage(userId = undefined) {
   if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return {}
-  try {
-    const savedV2 = window.localStorage.getItem('jdlx_chat_muted_rooms_v2')
-    if (savedV2) {
-      const parsed = JSON.parse(savedV2)
-      return parsed && typeof parsed === 'object' ? parsed : {}
-    }
-  } catch {
-    /* ignore storage / parse failure */
-  }
-  return {}
+  const targetUid = userId !== undefined ? userId : liveTarget.activeUserId
+  return readMutedRoomsPref(window.localStorage, targetUid)
 }

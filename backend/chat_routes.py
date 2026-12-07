@@ -12,7 +12,7 @@ import re
 import threading
 import urllib.request
 from functools import wraps
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 from flask import Blueprint, request, jsonify, current_app, send_file, redirect, g, make_response
 from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -2944,6 +2944,7 @@ def _format_group_conversation(
     unread_count,
     e2e_secret,
     last_message_is_read,
+    cleared_upto_id=0,
 ):
     member_count = len(member_ids)
     last_time = last_msg['created_at'] if last_msg else room.get('created_at')
@@ -2978,6 +2979,7 @@ def _format_group_conversation(
         'is_creator': same_id_check(room.get('user_id'), user_id),
         'my_role': my_role or 'member',
         'last_read_id': last_read_id,
+        'cleared_upto_id': cleared_upto_id,
     }
 
 
@@ -3058,6 +3060,7 @@ def _build_group_conversation(cursor, room_id, user_id):
         unread_count,
         e2e_secret,
         last_message_is_read,
+        cleared_upto_id=cleared_upto,
     )
 
 
@@ -3076,6 +3079,7 @@ def _build_group_conversations_batch(cursor, user_id):
 
     members_by_room = {}
     read_state_by_room = {}
+    cleared_by_room = {}
     unread_by_room = {}
     last_msg_by_room = {}
     min_read_by_room = {}
@@ -3085,6 +3089,15 @@ def _build_group_conversations_batch(cursor, user_id):
     for start in range(0, len(all_room_ids), chunk_size):
         chunk_ids = all_room_ids[start:start + chunk_size]
         ph = ",".join("?" for _ in chunk_ids)
+
+        cursor.execute(
+            """SELECT room_id, cleared_upto_id
+               FROM official_chat_room_clears
+               WHERE user_id = ? AND room_id IN ({ph})""".format(ph=ph),
+            (user_id, *chunk_ids),
+        )
+        for row in cursor.fetchall():
+            cleared_by_room[row['room_id']] = int(row['cleared_upto_id'] or 0)
 
         cursor.execute(
             f"""SELECT room_id, user_id
@@ -3187,6 +3200,7 @@ def _build_group_conversations_batch(cursor, user_id):
                 unread_by_room.get(rid, 0),
                 e2e_secret,
                 last_message_is_read,
+                cleared_upto_id=cleared_by_room.get(rid, 0),
             )
         )
     return conversations, needs_commit
@@ -3392,7 +3406,7 @@ def delete_chat_message(message_id):
     try:
         cursor = conn.cursor()
         cursor.execute(
-            "SELECT id, room_id, user_id, sender_type FROM official_chat_messages WHERE id = ?",
+            "SELECT id, room_id, user_id, sender_type, media_url FROM official_chat_messages WHERE id = ?",
             (message_id,)
         )
         msg = cursor.fetchone()
@@ -3409,6 +3423,7 @@ def delete_chat_message(message_id):
                 (message_id, my_id)
             )
             conn.commit()
+            _notify_user_social_event(my_id)
             return success_response({'message_id': message_id, 'scope': 'me'}, "Message deleted for you")
 
         if (msg['sender_type'] or 'user') != 'user':
@@ -3419,6 +3434,7 @@ def delete_chat_message(message_id):
         if msg['user_id'] != my_id:
             return error_response("You can only delete your own message for everyone", 403)
 
+        old_media_filename = _extract_chat_upload_filename(msg['media_url'])
         cursor.execute(
             """UPDATE official_chat_messages
                SET message = '', media_url = NULL, message_type = 'deleted',
@@ -3436,6 +3452,11 @@ def delete_chat_message(message_id):
                 "UPDATE official_chat_rooms SET last_message = ? WHERE id = ?",
                 ("This message was deleted", msg['room_id'])
             )
+        if old_media_filename:
+            upload_folder = current_app.config.get(
+                'UPLOAD_FOLDER', os.path.join(os.path.dirname(__file__), 'static', 'uploads')
+            )
+            _delete_unreferenced_chat_media_files(cursor, [old_media_filename], upload_folder)
         conn.commit()
         _notify_room_event(msg['room_id'])
         return success_response({'message_id': message_id, 'scope': 'everyone'}, "Message deleted")
@@ -3984,6 +4005,7 @@ def get_chat_conversations():
                    CASE WHEN b_me.blocker_id IS NOT NULL THEN 1 ELSE 0 END AS blocked_by_me,
                    CASE WHEN b_them.blocker_id IS NOT NULL THEN 1 ELSE 0 END AS blocked_me,
                    COALESCE(unread.cnt, 0) AS unread_count,
+                   COALESCE(c_clear.cleared_upto_id, 0) AS cleared_upto_id,
                    last_msg.id AS last_msg_id,
                    last_msg.message AS last_msg_text,
                    last_msg.created_at AS last_msg_created_at,
@@ -4002,10 +4024,15 @@ def get_chat_conversations():
                LEFT JOIN chat_blocks b_them ON b_them.blocker_id = u.id AND b_them.blocked_id = ?
                LEFT JOIN official_chat_room_clears c_clear ON c_clear.room_id = r.id AND c_clear.user_id = ?
                LEFT JOIN (
-                   SELECT room_id, COUNT(*) AS cnt
-                   FROM official_chat_messages
-                   WHERE (user_id != ? OR sender_type != 'user') AND is_read = 0
-                   GROUP BY room_id
+                   SELECT m.room_id, COUNT(*) AS cnt
+                   FROM official_chat_messages m
+                   LEFT JOIN official_chat_room_clears cc
+                     ON cc.room_id = m.room_id AND cc.user_id = ?
+                   WHERE (m.user_id != ? OR m.sender_type != 'user')
+                     AND m.is_read = 0
+                     AND m.id > COALESCE(cc.cleared_upto_id, 0)
+                     AND m.id NOT IN (SELECT message_id FROM chat_message_hides WHERE user_id = ?)
+                   GROUP BY m.room_id
                ) unread ON unread.room_id = r.id
                LEFT JOIN official_chat_messages last_msg ON last_msg.id = (
                    SELECT id FROM official_chat_messages
@@ -4017,7 +4044,7 @@ def get_chat_conversations():
                WHERE r.user_two_id IS NOT NULL AND COALESCE(u.role, '') != 'team_system'
                  AND (r.user_id = ? OR r.user_two_id = ?)
                ORDER BY COALESCE(last_msg.created_at, r.created_at) DESC""",
-            (my_id, my_id, my_id, my_id, my_id, my_id, my_id, my_id)
+            (my_id, my_id, my_id, my_id, my_id, my_id, my_id, my_id, my_id, my_id)
         )
         rows = cursor.fetchall()
         ghost_map = get_ghost_settings_map(
@@ -4093,6 +4120,7 @@ def get_chat_conversations():
                 'last_message_type': (r['last_msg_type'] or 'text') if has_last_msg else 'text',
                 'last_message_is_read': last_msg_seen,
                 'unread_count': int(r['unread_count']),
+                'cleared_upto_id': int(r['cleared_upto_id'] or 0),
                 'member_count': 2,
                 'member_ids': [other_id] if other_id else []
             })
@@ -4180,9 +4208,31 @@ def open_direct_chat(target_user_id):
             return error_response("You can't start a chat with this user.", 403)
 
         room = get_or_create_direct_room(conn, my_id, target_user_id)
+        cursor.execute(
+            "SELECT cleared_upto_id FROM official_chat_room_clears WHERE room_id = ? AND user_id = ?",
+            (room['id'], my_id),
+        )
+        clear_row = cursor.fetchone()
+        cleared_upto = int(clear_row['cleared_upto_id'] or 0) if clear_row else 0
+        cursor.execute(
+            """SELECT message, created_at
+               FROM official_chat_messages
+               WHERE room_id = ? AND id > ?
+                 AND id NOT IN (SELECT message_id FROM chat_message_hides WHERE user_id = ?)
+               ORDER BY id DESC LIMIT 1""",
+            (room['id'], cleared_upto, my_id),
+        )
+        visible_last = cursor.fetchone()
         target_dict = dict(target_user)
         conn.commit()
 
+        fallback_last_msg = '' if cleared_upto > 0 else 'Conversation opened'
+        last_msg_text = (visible_last['message'] if visible_last else '') or fallback_last_msg
+        last_msg_at = (
+            visible_last['created_at']
+            if visible_last
+            else (room.get('created_at') if cleared_upto > 0 else (room.get('last_message_at') or room.get('created_at')))
+        )
         conversation = {
             'id': room['id'],
             'room_key': room['room_key'],
@@ -4196,9 +4246,10 @@ def open_direct_chat(target_user_id):
             'contact_public_key': target_dict.get('public_key'),
             'contact_bio': target_dict.get('bio') or 'Hey there! I am using JDLX Chat',
             'contact_joined_at': format_utc_iso(target_dict.get('created_at')) if target_dict.get('created_at') else None,
-            'last_message': room.get('last_message') or 'Conversation opened',
-            'last_message_at': format_utc_iso(room.get('last_message_at') or room.get('created_at')),
-            'unread_count': 0
+            'last_message': last_msg_text,
+            'last_message_at': format_utc_iso(last_msg_at),
+            'unread_count': 0,
+            'cleared_upto_id': cleared_upto,
         }
 
         return success_response({
@@ -4799,7 +4850,9 @@ def get_room_messages(room_id):
                 # Already committed above when e2e_secret was backfilled.
                 pass
 
-        return success_response(messages, "Messages retrieved")
+        resp = make_response(success_response(messages, "Messages retrieved"))
+        resp.headers['X-Chat-Cleared-Upto'] = str(int(cleared_upto or 0))
+        return resp
     finally:
         conn.close()
 
@@ -5249,6 +5302,8 @@ def _chat_social_revision(cursor, my_id):
         """SELECT MAX(m.id) AS max_id, COUNT(m.id) AS unread
            FROM official_chat_messages m
            JOIN official_chat_rooms r ON m.room_id = r.id
+           LEFT JOIN official_chat_room_clears cc
+             ON cc.room_id = m.room_id AND cc.user_id = ?
            WHERE (
                    (COALESCE(r.room_type, 'direct') != 'group' AND (r.user_id = ? OR r.user_two_id = ?))
                    OR (r.room_type = 'group' AND EXISTS (
@@ -5256,13 +5311,27 @@ def _chat_social_revision(cursor, my_id):
                          WHERE gm.room_id = r.id AND gm.user_id = ?
                        ))
                  )
-             AND (m.user_id != ? OR m.sender_type != 'user') AND m.is_read = 0""",
-        (my_id, my_id, my_id, my_id)
+             AND (m.user_id != ? OR m.sender_type != 'user')
+             AND m.is_read = 0
+             AND m.id > COALESCE(cc.cleared_upto_id, 0)
+             AND m.id NOT IN (SELECT message_id FROM chat_message_hides WHERE user_id = ?)""",
+        (my_id, my_id, my_id, my_id, my_id, my_id)
     )
     msg_state = cursor.fetchone()
     max_msg_id = (msg_state['max_id'] if msg_state else 0) or 0
     unread_msgs = (msg_state['unread'] if msg_state else 0) or 0
     signature += f"|msg:{max_msg_id}:{unread_msgs}"
+
+    cursor.execute(
+        """SELECT
+               (SELECT COUNT(*) || ':' || COALESCE(SUM(cleared_upto_id), 0)
+                FROM official_chat_room_clears WHERE user_id = ?) AS clr_sig,
+               (SELECT COUNT(*) FROM chat_message_hides WHERE user_id = ?) AS hide_cnt""",
+        (my_id, my_id),
+    )
+    clear_sig_row = cursor.fetchone()
+    if clear_sig_row:
+        signature += f"|clr:{clear_sig_row['clr_sig']}:{clear_sig_row['hide_cnt']}"
 
     cursor.execute(
         """SELECT COALESCE(MAX(id), 0) AS max_notif_id,
@@ -6028,18 +6097,8 @@ _CHAT_UPLOAD_SWEEP_LOCK = threading.Lock()
 _chat_upload_sweep = {"last": 0.0, "running": False}
 
 
-def _run_orphaned_chat_uploads_sweep(upload_folder):
-    conn = None
-    try:
-        conn = get_db()
-        cursor = conn.cursor()
-        cursor.execute(
-            """SELECT filename FROM uploaded_media
-               WHERE filename LIKE 'chat_%'
-                 AND filename NOT LIKE 'chat_logo_%'
-                 AND filename NOT LIKE 'chat_avatar_%'
-                 AND filename NOT LIKE 'avatar_%'
-                 AND created_at < datetime('now', '-7 days')
+_CHAT_UPLOAD_FILENAME_RE = re.compile(r'^[A-Za-z0-9._-]+$')
+_MEDIA_UNREFERENCED_CONDITIONS = """
                  AND NOT EXISTS (
                      SELECT 1 FROM official_chat_messages m
                      WHERE m.media_url IS NOT NULL
@@ -6074,7 +6133,91 @@ def _run_orphaned_chat_uploads_sweep(upload_folder):
                      SELECT 1 FROM system_settings ss
                      WHERE ss.value IS NOT NULL
                        AND ss.value LIKE '%' || uploaded_media.filename || '%'
-                 )
+                 )"""
+
+
+def _extract_chat_upload_filename(media_url):
+    """Extract a managed `chat_*` upload filename from a message media_url, or None."""
+    if not media_url or not isinstance(media_url, str):
+        return None
+    raw = media_url.strip()
+    if not raw:
+        return None
+    try:
+        parsed = urlparse(raw)
+        path = parsed.path or ''
+        if path.endswith('/media-proxy') or path == '/api/media-proxy':
+            qs_path = (parse_qs(parsed.query).get('path') or [None])[0]
+            if qs_path:
+                path = qs_path
+        name = os.path.basename(path)
+    except Exception:
+        return None
+    if (
+        not name
+        or not name.startswith('chat_')
+        or name.startswith(('chat_logo_', 'chat_avatar_', 'avatar_'))
+        or not _CHAT_UPLOAD_FILENAME_RE.match(name)
+    ):
+        return None
+    return name
+
+
+def _delete_unreferenced_chat_media_files(cursor, candidate_filenames, upload_folder):
+    """Delete DB blobs and disk caches for unreferenced `chat_` upload filenames."""
+    clean_names = []
+    seen = set()
+    for fname in candidate_filenames or ():
+        if not fname or fname in seen or not _CHAT_UPLOAD_FILENAME_RE.match(fname):
+            continue
+        if not fname.startswith('chat_') or fname.startswith(('chat_logo_', 'chat_avatar_', 'avatar_')):
+            continue
+        seen.add(fname)
+        clean_names.append(fname)
+    if not clean_names:
+        return 0
+
+    deleted_count = 0
+    for start in range(0, len(clean_names), 100):
+        chunk = clean_names[start:start + 100]
+        ph = ','.join('?' for _ in chunk)
+        cursor.execute(
+            f"""SELECT filename FROM uploaded_media
+                WHERE filename IN ({ph})
+                  AND filename LIKE 'chat_%'
+                  AND filename NOT LIKE 'chat_logo_%'
+                  AND filename NOT LIKE 'chat_avatar_%'
+                  AND filename NOT LIKE 'avatar_%'
+                  {_MEDIA_UNREFERENCED_CONDITIONS}""",
+            chunk,
+        )
+        orphans = [row['filename'] for row in cursor.fetchall()]
+        for name in orphans:
+            cursor.execute("DELETE FROM uploaded_media WHERE filename = ?", (name,))
+            deleted_count += 1
+            if upload_folder:
+                try:
+                    disk_path = os.path.join(upload_folder, name)
+                    if os.path.isfile(disk_path):
+                        os.remove(disk_path)
+                except OSError:
+                    pass
+    return deleted_count
+
+
+def _run_orphaned_chat_uploads_sweep(upload_folder):
+    conn = None
+    try:
+        conn = get_db()
+        cursor = conn.cursor()
+        cursor.execute(
+            f"""SELECT filename FROM uploaded_media
+               WHERE filename LIKE 'chat_%'
+                 AND filename NOT LIKE 'chat_logo_%'
+                 AND filename NOT LIKE 'chat_avatar_%'
+                 AND filename NOT LIKE 'avatar_%'
+                 AND created_at < datetime('now', '-7 days')
+                 {_MEDIA_UNREFERENCED_CONDITIONS}
                LIMIT 200"""
         )
         stale = [row['filename'] for row in cursor.fetchall()]
@@ -6999,6 +7142,7 @@ def poll_room_events(room_id):
                     'peer_typing_user_id': peer_typing_user_id,
                     'peer_online': peer_online,
                     'peer_last_seen': peer_last_seen,
+                    'cleared_upto_id': cleared_upto,
                     'server_time': now
                 }, "Events retrieved")
 
@@ -7010,6 +7154,7 @@ def poll_room_events(room_id):
                     'peer_typing_user_id': peer_typing_user_id,
                     'peer_online': peer_online,
                     'peer_last_seen': peer_last_seen,
+                    'cleared_upto_id': cleared_upto,
                     'server_time': now
                 }, "No new events")
 
@@ -7028,6 +7173,7 @@ def poll_room_events(room_id):
                         'peer_typing_user_id': peer_typing_user_id,
                         'peer_online': peer_online,
                         'peer_last_seen': peer_last_seen,
+                        'cleared_upto_id': cleared_upto,
                         'server_time': int(time.time())
                     }, "No new events")
             else:
@@ -7041,17 +7187,117 @@ def poll_room_events(room_id):
         conn.close()
 
 
+def _purge_mutually_cleared_room_data(cursor, room_id, room, upload_folder):
+    """Physically purge messages/calls/media only once EVERY participant cleared them.
+
+    Single-side clear hides history behind the caller's per-user watermark while
+    keeping the other participant's copy intact. Once every participant in a DM
+    or group has cleared up to a common message/call ID, those rows are no
+    longer visible to anyone and can be safely removed from the database.
+    """
+    is_group = room.get('room_type') == 'group'
+    participant_ids = []
+    if is_group:
+        cursor.execute(
+            "SELECT user_id FROM official_chat_group_members WHERE room_id = ?",
+            (room_id,),
+        )
+        participant_ids = [int(r['user_id']) for r in cursor.fetchall()]
+    elif room.get('user_two_id') is not None:
+        u1 = room.get('user_id')
+        u2 = room.get('user_two_id')
+        if u1 is not None and u2 is not None:
+            participant_ids = [int(u1), int(u2)] if int(u1) != int(u2) else [int(u1)]
+    else:
+        # Legacy single-user support rooms retain server logs for admin review.
+        return 0, 0
+
+    if not participant_ids:
+        return 0, 0
+
+    ph = ','.join('?' for _ in participant_ids)
+    cursor.execute(
+        f"""SELECT user_id, COALESCE(cleared_upto_id, 0) AS cleared_upto_id,
+                   COALESCE(cleared_upto_call_id, 0) AS cleared_upto_call_id
+            FROM official_chat_room_clears
+            WHERE room_id = ? AND user_id IN ({ph})""",
+        (room_id, *participant_ids),
+    )
+    clear_rows = {int(r['user_id']): dict(r) for r in cursor.fetchall()}
+    if len(clear_rows) < len(set(participant_ids)):
+        return 0, 0
+
+    purge_msg_id = min(clear_rows[uid]['cleared_upto_id'] for uid in set(participant_ids))
+    purge_call_id = 0 if is_group else min(clear_rows[uid]['cleared_upto_call_id'] for uid in set(participant_ids))
+
+    purged_msgs = 0
+    if purge_msg_id > 0:
+        cursor.execute(
+            """SELECT media_url FROM official_chat_messages
+               WHERE room_id = ? AND id <= ? AND media_url IS NOT NULL""",
+            (room_id, purge_msg_id),
+        )
+        media_candidates = [
+            fname
+            for fname in (_extract_chat_upload_filename(r['media_url']) for r in cursor.fetchall())
+            if fname
+        ]
+        cursor.execute(
+            """DELETE FROM chat_message_reactions
+               WHERE message_id IN (
+                   SELECT id FROM official_chat_messages WHERE room_id = ? AND id <= ?
+               )""",
+            (room_id, purge_msg_id),
+        )
+        cursor.execute(
+            """DELETE FROM chat_message_hides
+               WHERE message_id IN (
+                   SELECT id FROM official_chat_messages WHERE room_id = ? AND id <= ?
+               )""",
+            (room_id, purge_msg_id),
+        )
+        cursor.execute(
+            "DELETE FROM official_chat_messages WHERE room_id = ? AND id <= ?",
+            (room_id, purge_msg_id),
+        )
+        purged_msgs = max(0, int(cursor.rowcount or 0))
+        if purged_msgs > 0:
+            has_newer = cursor.execute(
+                "SELECT 1 FROM official_chat_messages WHERE room_id = ? LIMIT 1",
+                (room_id,),
+            ).fetchone()
+            if not has_newer:
+                cursor.execute(
+                    "UPDATE official_chat_rooms SET last_message = '' WHERE id = ?",
+                    (room_id,),
+                )
+        if media_candidates:
+            try:
+                _delete_unreferenced_chat_media_files(cursor, media_candidates, upload_folder)
+            except Exception as media_err:
+                logger.warning("Post-purge media cleanup skipped for room %s: %s", room_id, media_err)
+
+    purged_calls = 0
+    if purge_call_id > 0:
+        cursor.execute(
+            """DELETE FROM official_chat_calls
+               WHERE room_id = ? AND id <= ?
+                 AND COALESCE(state, '') NOT IN ('ringing', 'active')""",
+            (room_id, purge_call_id),
+        )
+        purged_calls = max(0, int(cursor.rowcount or 0))
+
+    return purged_msgs, purged_calls
+
+
 @chat_bp.route('/rooms/<int:room_id>/clear', methods=['POST'])
 @chat_token_required
 def clear_room_history(room_id):
-    """Clear a conversation for the CALLER only.
-
-    The old global /chat/clear wiped whichever legacy support room happened to
-    be active (regardless of what the user was actually looking at) and deleted
-    rows for BOTH sides. This endpoint is room-scoped, membership-checked, and
-    hides history behind a per-user watermark.
-    """
+    """Clear a conversation for the CALLER only, purging mutually cleared data."""
     my_id = request.chat_user['user_id']
+    data = request.get_json(silent=True) or {}
+    clear_memories = bool(data.get('clear_memories')) if isinstance(data, dict) else False
+
     conn = get_db()
     try:
         cursor = conn.cursor()
@@ -7062,32 +7308,85 @@ def clear_room_history(room_id):
             return error_response("Access denied to this chat room", 403)
 
         cursor.execute(
+            """SELECT COALESCE(cleared_upto_id, 0) AS prev_msg_id,
+                      COALESCE(cleared_upto_call_id, 0) AS prev_call_id
+               FROM official_chat_room_clears
+               WHERE room_id = ? AND user_id = ?""",
+            (room_id, my_id),
+        )
+        prev_clear = cursor.fetchone()
+        prev_msg_id = int(prev_clear['prev_msg_id'] or 0) if prev_clear else 0
+        prev_call_id = int(prev_clear['prev_call_id'] or 0) if prev_clear else 0
+
+        cursor.execute(
             "SELECT COALESCE(MAX(id), 0) AS max_id FROM official_chat_messages WHERE room_id = ?",
             (room_id,)
         )
-        max_id = cursor.fetchone()['max_id'] or 0
+        max_id = max(prev_msg_id, int(cursor.fetchone()['max_id'] or 0))
         cursor.execute(
             "SELECT COALESCE(MAX(id), 0) AS max_call_id FROM official_chat_calls WHERE room_id = ?",
             (room_id,)
         )
-        max_call_id = cursor.fetchone()['max_call_id'] or 0
+        max_call_id = max(prev_call_id, int(cursor.fetchone()['max_call_id'] or 0))
         cursor.execute(
-            """INSERT OR REPLACE INTO official_chat_room_clears
+            """INSERT INTO official_chat_room_clears
                (room_id, user_id, cleared_upto_id, cleared_upto_call_id, cleared_at)
-               VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)""",
+               VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+               ON CONFLICT(room_id, user_id) DO UPDATE SET
+                   cleared_upto_id = MAX(official_chat_room_clears.cleared_upto_id, excluded.cleared_upto_id),
+                   cleared_upto_call_id = MAX(COALESCE(official_chat_room_clears.cleared_upto_call_id, 0), excluded.cleared_upto_call_id),
+                   cleared_at = excluded.cleared_at""",
             (room_id, my_id, max_id, max_call_id)
         )
-        # Clearing also resolves the caller's unread state for this room.
+
+        # Resolve unread state while respecting caller's Ghost Mode receipt privacy.
+        my_ghost = get_ghost_settings_for_user(cursor, my_id)
+        hide_receipts = bool(my_ghost.get('hide_read_receipts'))
         cursor.execute(
-            """UPDATE official_chat_messages SET is_read = 1
+            """UPDATE official_chat_messages
+               SET is_read = 1, receipt_hidden = ?
                WHERE room_id = ? AND is_read = 0
                  AND (user_id != ? OR sender_type != 'user')""",
-            (room_id, my_id)
+            (1 if hide_receipts else 0, room_id, my_id)
         )
+        if max_id > 0:
+            _record_room_read_progress(
+                cursor, room_id, my_id, max_id, int(time.time()), hide_receipt=hide_receipts
+            )
+
+        # Clear room-scoped message/call notifications while keeping read-only Team Updates intact.
+        cursor.execute(
+            f"""DELETE FROM official_chat_notifications
+                WHERE user_id = ? AND room_id = ? AND NOT COALESCE(({_TEAM_UPDATE}), 0)""",
+            (my_id, room_id),
+        )
+
+        deleted_memories = 0
+        if clear_memories:
+            cursor.execute(
+                "DELETE FROM chat_memories WHERE user_id = ? AND room_id = ?",
+                (my_id, room_id),
+            )
+            deleted_memories = max(0, int(cursor.rowcount or 0))
+
+        upload_folder = current_app.config.get(
+            'UPLOAD_FOLDER', os.path.join(os.path.dirname(__file__), 'static', 'uploads')
+        )
+        purged_msgs, purged_calls = _purge_mutually_cleared_room_data(
+            cursor, room_id, room, upload_folder
+        )
+
         conn.commit()
         _notify_user_social_event(my_id)
         return success_response(
-            {'room_id': room_id, 'cleared_upto_id': max_id},
+            {
+                'room_id': room_id,
+                'cleared_upto_id': max_id,
+                'cleared_upto_call_id': max_call_id,
+                'deleted_memories': deleted_memories,
+                'purged_messages': purged_msgs,
+                'purged_calls': purged_calls,
+            },
             "Conversation cleared"
         )
     finally:
@@ -8385,11 +8684,23 @@ def _format_call_entry(row, viewer_id, now_ts=None, include_peer=False):
     return entry
 
 
+def _resolve_call_clear_watermark(clear_row, id_key='cleared_upto_id', call_key='cleared_upto_call_id', at_key='cleared_at'):
+    """Return `(cleared_upto_call_id, legacy_cleared_at_epoch)` for a clear row."""
+    if not clear_row:
+        return 0, 0
+    raw_call_id = clear_row[call_key]
+    if raw_call_id is not None:
+        return int(raw_call_id or 0), 0
+    if int(clear_row[id_key] or 0) > 0 and clear_row[at_key]:
+        return 0, _parse_epoch_seconds(clear_row[at_key])
+    return 0, 0
+
+
 @chat_bp.route('/calls/history', methods=['GET'])
 @chat_token_required
 @db_retry_on_transient
 def chat_call_history():
-    """Recent calls for the signed-in user, newest first.
+    """Recent calls for the signed-in user, newest first, respecting clear watermarks.
 
     Powers the in-app call history: direction, outcome and the REAL talk time
     (answered_at -> ended_at) rather than ring + talk, which is what started_at
@@ -8405,6 +8716,7 @@ def chat_call_history():
     conn = get_db()
     try:
         cursor = conn.cursor()
+        fetch_limit = min(limit * 2, 200)
         cursor.execute(
             """SELECT c.id, c.room_id, c.caller_id, c.callee_id, c.call_type,
                       c.state, c.started_at, c.answered_at, c.ended_at, c.last_seen,
@@ -8412,22 +8724,41 @@ def chat_call_history():
                       CASE WHEN c.answer_sdp IS NOT NULL AND c.answer_sdp != ''
                            THEN 1 ELSE 0 END AS has_sdp,
                       u.id AS peer_id, u.name AS peer_name,
-                      u.username AS peer_username, u.profile_image AS peer_avatar
+                      u.username AS peer_username, u.profile_image AS peer_avatar,
+                      cc.cleared_upto_id AS room_cleared_upto_id,
+                      cc.cleared_upto_call_id AS room_cleared_upto_call_id,
+                      cc.cleared_at AS room_cleared_at
                FROM official_chat_calls c
                LEFT JOIN chat_users u
                  ON u.id = CASE WHEN c.caller_id = ? THEN c.callee_id ELSE c.caller_id END
+               LEFT JOIN official_chat_room_clears cc
+                 ON cc.room_id = c.room_id AND cc.user_id = ?
                WHERE (c.caller_id = ? OR c.callee_id = ?)
                  AND COALESCE(u.role, '') != 'team_system'
                  AND c.state != 'ringing'
+                 AND (cc.cleared_upto_call_id IS NULL OR c.id > cc.cleared_upto_call_id)
                ORDER BY c.id DESC LIMIT ?""",
-            (my_id, my_id, my_id, limit)
+            (my_id, my_id, my_id, my_id, fetch_limit)
         )
         rows = cursor.fetchall()
     finally:
         conn.close()
 
     now_ts = int(time.time())
-    calls = [_format_call_entry(row, my_id, now_ts=now_ts, include_peer=True) for row in rows]
+    calls = []
+    for row in rows:
+        _, legacy_cleared_epoch = _resolve_call_clear_watermark(
+            row,
+            id_key='room_cleared_upto_id',
+            call_key='room_cleared_upto_call_id',
+            at_key='room_cleared_at',
+        )
+        entry = _format_call_entry(row, my_id, now_ts=now_ts, include_peer=True)
+        if legacy_cleared_epoch and (entry['started_at'] or 0) <= legacy_cleared_epoch:
+            continue
+        calls.append(entry)
+        if len(calls) >= limit:
+            break
     return success_response({'calls': calls}, 'Call history')
 
 
@@ -8461,13 +8792,7 @@ def chat_room_calls(room_id):
             (room_id, my_id)
         )
         clear_row = cursor.fetchone()
-        cleared_upto_call_id = 0
-        cleared_at_epoch = 0
-        if clear_row:
-            if clear_row['cleared_upto_call_id'] is not None:
-                cleared_upto_call_id = int(clear_row['cleared_upto_call_id'] or 0)
-            elif int(clear_row['cleared_upto_id'] or 0) > 0 and clear_row['cleared_at']:
-                cleared_at_epoch = _parse_epoch_seconds(clear_row['cleared_at'])
+        cleared_upto_call_id, cleared_at_epoch = _resolve_call_clear_watermark(clear_row)
 
         cursor.execute(
             """SELECT c.id, c.room_id, c.caller_id, c.callee_id, c.call_type,
