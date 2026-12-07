@@ -1,0 +1,42 @@
+{
+  "appId": "in.jdlxmobile.chat",
+  "versionName": "1.2.2",
+  "versionCode": 5,
+  "channel": "production",
+  "releaseTitle": "APK Login Fix, Live Update Alerts & Session Stability",
+  "releasedAt": "2026-12-07T01:52:39Z",
+  "sizeBytes": 3810674,
+  "sha256": "870e48d9190a009bb370e9407a82b30e957715ff5530fd312d5b4bbc6f2d3e4c",
+  "minSupportedVersionCode": 1,
+  "forceUpdate": false,
+  "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
+  "fallbackDownloadUrl": "https://chat.jdlxmobile.in/downloads/official-chat.apk",
+  "summary": "Fixes Android APK sign-in/API routing, adds live in-app APK update detection with clickable What's New notes, and hardens offline session recovery.",
+  "highlights": [
+    {
+      "category": "Authentication & Network",
+      "title": "Fixed Android APK Sign-In & API Routing",
+      "description": "Resolved a Capacitor virtual-host collision that intercepted backend /api calls locally, restoring reliable password sign-in, sign-up, and session calls inside the APK."
+    },
+    {
+      "category": "Updates",
+      "title": "In-App APK Update Detector & What's New Sheet",
+      "description": "Automatically detects new APK releases on launch, resume, and in About App, letting you tap the update banner to review full improvements before downloading."
+    },
+    {
+      "category": "Session & Reliability",
+      "title": "Persistent Signed-In Sessions",
+      "description": "Stores rotated session credentials securely in Android KeyStore with synchronous cookie flush and non-destructive offline reconnect recovery so flaky networks never log you out unexpectedly."
+    },
+    {
+      "category": "Chat & Navigation",
+      "title": "Instant Swipe-to-Reply Keyboard & Back Navigation",
+      "description": "Swiping to reply opens the Android keyboard automatically, mobile swipe actions expose Pin/Clear/Hide cleanly, and the hardware Back button works across all screens."
+    },
+    {
+      "category": "Notifications",
+      "title": "Smart Live-Room Notification Suppression",
+      "description": "Suppresses duplicate push alerts and clears stale notifications while you are actively viewing that chat room."
+    }
+  ]
+}

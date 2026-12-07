@@ -1,12 +1,19 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useNavigate, Link } from 'react-router-dom'
 import { useShallow } from 'zustand/react/shallow'
 import { useChatStore } from '../store/useChatStore'
 import { isCapacitorNative } from '../config'
-import { ArrowLeft, Info, ShieldCheck, Smartphone, Code } from 'lucide-react'
+import { ArrowLeft, Info, ShieldCheck, Smartphone, Code, RefreshCw, Sparkles } from 'lucide-react'
 import toast from 'react-hot-toast'
+import {
+  BUNDLED_APK_FALLBACK,
+  checkForApkUpdate,
+  getApkUpdateSnapshot,
+  getInstalledApkInfo,
+  openApkUpdateDetails,
+  subscribeApkUpdate,
+} from '../utils/apkUpdateHelper'
 
-const APP_VERSION = '1.0.0'
 const APP_NAME = 'JDLX Chat'
 const APP_ID = 'in.jdlxmobile.chat'
 const DEVELOPER = 'JDLX Mobile'
@@ -22,8 +29,43 @@ export default function AboutApp() {
 
   const isLight = resolvedChatTheme === 'light'
   const chatBrandName = officialChatName || APP_NAME
+  const isNativeApk = isCapacitorNative()
 
   const [copied, setCopied] = useState('')
+  const [installedInfo, setInstalledInfo] = useState(() => ({
+    versionName: BUNDLED_APK_FALLBACK.versionName,
+    versionCode: BUNDLED_APK_FALLBACK.versionCode,
+  }))
+  const [apkUpdate, setApkUpdate] = useState(() => getApkUpdateSnapshot())
+
+  useEffect(() => {
+    let active = true
+    const unsubscribe = subscribeApkUpdate(setApkUpdate)
+    getInstalledApkInfo().then((info) => {
+      if (active && info) setInstalledInfo(info)
+    })
+    return () => {
+      active = false
+      unsubscribe()
+    }
+  }, [])
+
+  const handleManualUpdateCheck = async () => {
+    if (apkUpdate.available && apkUpdate.release) {
+      openApkUpdateDetails()
+      return
+    }
+    const next = await checkForApkUpdate({ force: true, allowWebCheck: true })
+    if (next.available && next.release) {
+      openApkUpdateDetails()
+      return
+    }
+    if (next.error) {
+      toast.error(next.error)
+      return
+    }
+    toast.success(`You are on the latest version (v${next.installed?.versionName || installedInfo.versionName})`)
+  }
 
   const handleCopy = async (text) => {
     try {
@@ -103,15 +145,46 @@ export default function AboutApp() {
                   <div className="flex justify-between items-center text-[11px]">
                     <span className={`${isLight ? 'text-slate-500' : 'text-zinc-500'}`}>Version</span>
                     <span className={`font-mono font-medium ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
-                      v{APP_VERSION}
+                      v{installedInfo.versionName}{isNativeApk && installedInfo.versionCode ? ` (Build ${installedInfo.versionCode})` : ''}
                     </span>
                   </div>
                   <div className="flex justify-between items-center mt-1 text-[11px]">
                     <span className={`${isLight ? 'text-slate-500' : 'text-zinc-500'}`}>Platform</span>
                     <span className={`font-medium ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
-                      {isCapacitorNative() ? 'Android (Capacitor)' : 'Web / PWA'}
+                      {isNativeApk ? 'Android (Capacitor)' : 'Web / PWA'}
                     </span>
                   </div>
+                  {isNativeApk && (
+                    <div className={`flex justify-between items-center mt-2 pt-2 border-t border-dashed text-[11px] ${
+                      isLight ? 'border-slate-200/80' : 'border-white/[0.06]'
+                    }`}>
+                      <span className={`${isLight ? 'text-slate-500' : 'text-zinc-500'}`}>APK Updates</span>
+                      <button
+                        type="button"
+                        disabled={apkUpdate.checking}
+                        onClick={handleManualUpdateCheck}
+                        className={`inline-flex items-center gap-1.5 font-semibold cursor-pointer transition disabled:opacity-60 ${
+                          apkUpdate.available
+                            ? 'text-amber-500 hover:text-amber-400'
+                            : isLight
+                              ? 'text-slate-700 hover:text-amber-700'
+                              : 'text-zinc-300 hover:text-amber-400'
+                        }`}
+                      >
+                        {apkUpdate.available ? (
+                          <>
+                            <Sparkles className="h-3 w-3 shrink-0" />
+                            <span>v{apkUpdate.release?.versionName} Ready · View What&apos;s New</span>
+                          </>
+                        ) : (
+                          <>
+                            <RefreshCw className={`h-3 w-3 shrink-0 ${apkUpdate.checking ? 'animate-spin' : ''}`} />
+                            <span>{apkUpdate.checking ? 'Checking…' : 'Check for updates'}</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
             </section>

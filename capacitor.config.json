@@ -4,7 +4,7 @@
   "webDir": "dist",
   "server": {
     "androidScheme": "https",
-    "hostname": "jdlx-chat-production.up.railway.app",
+    "hostname": "localhost",
     "cleartext": false
   },
   "plugins": {

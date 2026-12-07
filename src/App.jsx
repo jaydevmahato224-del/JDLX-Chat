@@ -19,11 +19,17 @@ import {
   registerUpdateSafetyReader,
   subscribeSwUpdate,
 } from './utils/pwaUpdateHelper'
+import {
+  checkForApkUpdate,
+  getApkUpdateSnapshot,
+  subscribeApkUpdate,
+} from './utils/apkUpdateHelper'
 import { API_BASE_URL, isCapacitorNative } from './config'
 import {
   decideNativeBackAction,
   dispatchRegisteredNativeBackHandlers,
 } from './utils/nativeBackHandler'
+import ApkUpdatePrompt from './components/ApkUpdatePrompt'
 
 // Route-level code splitting: the login screen no longer downloads the ~10k-line
 // chat screen (and QRCode/emoji/lightbox code) before the user is authenticated.
@@ -130,6 +136,7 @@ function App() {
     sending,
   } = useChatStore(useShallow((state) => state))
   const [swUpdate, setSwUpdate] = useState({ available: false, applying: false })
+  const [apkUpdate, setApkUpdate] = useState(() => getApkUpdateSnapshot())
   const [retryingSession, setRetryingSession] = useState(false)
 
   useEffect(() => {
@@ -141,9 +148,55 @@ function App() {
       }
     })
     const unsubscribeSw = subscribeSwUpdate(setSwUpdate)
+    const unsubscribeApk = subscribeApkUpdate(setApkUpdate)
     return () => {
       unsubscribeSw()
+      unsubscribeApk()
       unregisterSafety()
+    }
+  }, [])
+
+  // Check for native Android APK updates on startup, resume, and reconnect
+  // without blocking initial render or interrupting calls.
+  useEffect(() => {
+    if (!isCapacitorNative()) return undefined
+    const startupTimer = setTimeout(() => {
+      checkForApkUpdate().catch(() => {})
+    }, 1800)
+
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        checkForApkUpdate().catch(() => {})
+      }
+    }
+    const onOnline = () => {
+      checkForApkUpdate().catch(() => {})
+    }
+
+    document.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('online', onOnline)
+
+    let appStateHandle = null
+    let mounted = true
+    ;(async () => {
+      try {
+        const { App } = await import('@capacitor/app')
+        const handle = await App.addListener('appStateChange', ({ isActive }) => {
+          if (isActive) checkForApkUpdate().catch(() => {})
+        })
+        if (mounted) appStateHandle = handle
+        else handle.remove().catch(() => {})
+      } catch {
+        /* ignore if plugin unavailable */
+      }
+    })()
+
+    return () => {
+      mounted = false
+      clearTimeout(startupTimer)
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('online', onOnline)
+      if (appStateHandle) appStateHandle.remove().catch(() => {})
     }
   }, [])
 
@@ -461,6 +514,9 @@ function App() {
 
       {/* PIN-encrypted E2EE key backup: setup on this device, unlock on a new one. */}
       <RecoveryPinModal />
+
+      {/* Native Android APK update notification banner & changelog modal */}
+      <ApkUpdatePrompt apkState={apkUpdate} activeCall={activeCall} isDark={isDark} />
 
       {/* Explicit, non-disruptive PWA update prompt (never interrupts calls, sends, or forms) */}
       {swUpdate.available && !activeCall && (
