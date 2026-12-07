@@ -5,6 +5,7 @@ import { useShallow } from 'zustand/react/shallow'
 import { isCapacitorNative } from '../config'
 import { useDialogA11y } from '../hooks/useDialogA11y'
 import { useChatStore } from '../store/useChatStore'
+import { SheetGrabHandle } from './SwipeableConversationRow'
 
 const MILESTONE_CHOICES = [
   { days: 7, label: '7 days (MVP)' },
@@ -110,9 +111,7 @@ export default function ReconnectModal({
             : 'bg-[#111216] border-white/10 text-white'
         }`}
       >
-        <div className="sm:hidden flex justify-center pt-2.5 pb-0.5 shrink-0">
-          <div className="w-11 h-1 rounded-full bg-zinc-500/35" />
-        </div>
+        <SheetGrabHandle onDismiss={onClose} />
 
         <div className={`px-4 sm:px-5 py-3.5 sm:py-4 border-b flex items-start justify-between gap-3 shrink-0 ${
           isLight ? 'border-slate-200' : 'border-white/[0.08]'

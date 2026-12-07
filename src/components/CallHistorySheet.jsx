@@ -5,6 +5,7 @@ import { useChatStore } from '../store/useChatStore'
 import { useDialogA11y } from '../hooks/useDialogA11y'
 import { backdropMotionClass, sheetModalMotionClass, useAnimatedPresence } from '../hooks/useAnimatedPresence'
 import AvatarImage from './AvatarImage'
+import { SheetGrabHandle } from './SwipeableConversationRow'
 
 function formatDuration(seconds) {
   const total = Math.max(0, Math.round(Number(seconds) || 0))
@@ -120,9 +121,7 @@ export default function CallHistorySheet({ getCallNickname }) {
         aria-modal="true"
         aria-label="Call history"
       >
-        <div className="flex justify-center pt-2.5 pb-1 sm:hidden" aria-hidden="true">
-          <div className="h-1 w-10 rounded-full bg-zinc-400/35" />
-        </div>
+        <SheetGrabHandle onDismiss={closeCallHistory} />
         <div className={`flex items-center justify-between border-b px-4 py-3 ${
           isLight ? 'border-slate-200' : 'border-[#222228]'
         }`}>

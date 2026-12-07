@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   CHAT_UPLOAD_LIMITS_MB,
+  MAX_IMAGE_BATCH_COUNT,
   classifyRetryStrategy,
   normalizeUploadFilename,
   validateChatUploadFile,
@@ -107,4 +108,9 @@ test('Audit #12: validateChatUploadFile rejects spoofed executables, markup, arc
     ),
     { ok: true, kind: 'document' }
   )
+})
+
+test('MAX_IMAGE_BATCH_COUNT defines a bounded multi-photo cap', () => {
+  assert.equal(MAX_IMAGE_BATCH_COUNT, 20)
+  assert.equal(CHAT_UPLOAD_LIMITS_MB.image, 15)
 })

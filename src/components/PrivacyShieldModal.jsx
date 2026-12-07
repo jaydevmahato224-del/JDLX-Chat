@@ -5,6 +5,7 @@ import { useDialogA11y } from '../hooks/useDialogA11y'
 import { inspectUrlLocally } from '../utils/privacyShield'
 import { openSafeExternalUrl } from '../utils/platformCapabilities'
 import { useChatStore } from '../store/useChatStore'
+import { SheetGrabHandle } from './SwipeableConversationRow'
 
 /**
  * Privacy Shield warning & confirmation modal shown before opening external links.
@@ -124,9 +125,7 @@ export default function PrivacyShieldModal({
             : 'bg-[#121318] border-white/10 text-white'
         }`}
       >
-        <div className="sm:hidden flex justify-center pt-2.5 pb-0.5 shrink-0">
-          <div className="w-11 h-1 rounded-full bg-zinc-500/35" />
-        </div>
+        <SheetGrabHandle onDismiss={handleCancel} />
         <div className="relative flex-1 min-h-0 overflow-y-auto overscroll-contain p-5 pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] sm:pb-5 space-y-4">
         <button
           type="button"

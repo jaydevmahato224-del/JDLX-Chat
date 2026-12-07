@@ -1,42 +1,37 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.3",
-  "versionCode": 6,
+  "versionName": "1.2.4",
+  "versionCode": 7,
   "channel": "production",
-  "releaseTitle": "Clean Chat Lifecycle, Call & Unread Fixes & Reliable Storage",
-  "releasedAt": "2026-12-07T03:27:35Z",
-  "sizeBytes": 3812853,
-  "sha256": "63ebb8fcedb5bc659ac177b4fdeceefc0c611de82efd26d7dc3f3129644c832e",
+  "releaseTitle": "Swipe-Down Sheets, Reliable Multi-Photo Preview & HD Send",
+  "releasedAt": "2026-12-07T10:14:25Z",
+  "sizeBytes": 3818615,
+  "sha256": "39818d676173d7b5a8da08b30d5523242ca3ff24bcd648b5b9fe933df266fe02",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
   "fallbackDownloadUrl": "https://chat.jdlxmobile.in/downloads/official-chat.apk",
-  "summary": "Fixes Clear Conversation persistence across reinstalls and recovery PIN restores, syncs per-user call history and unread counts, adds optional Memories deletion on clear, and isolates per-account settings.",
+  "summary": "Adds smooth drag-to-dismiss swipe-down gestures across sheets, fixes failed message bubble wrapping, and upgrades the photo preview & multi-photo upload pipeline with HD toggle, ordered delivery, and crash-safe state guards.",
   "highlights": [
     {
-      "category": "Storage & Privacy",
-      "title": "Persistent Clear Conversation & Mutual Purge",
-      "description": "Cleared chats now stay cleared across app reinstalls and Recovery PIN restores, automatically purging mutually cleared messages, calls, and unreferenced media from storage."
+      "category": "Multi-Photo Preview & HD",
+      "title": "True HD Toggle, Accurate Stats & Safe Rotation",
+      "description": "Added Standard vs HD compression mode, truthful prepared output resolution/size telemetry, unclipped rotation with white transparency fill, and a 20-photo non-blocking batch loader."
     },
     {
-      "category": "Calls & Notifications",
-      "title": "Accurate Unread Counts, Call History & Ghost Mode",
-      "description": "Clearing or deleting messages now clears room unread badges, notification items (excluding Team Updates), and global call history while honoring Ghost Mode read receipt privacy."
+      "category": "Delivery Reliability",
+      "title": "Ordered Album Commits & Instant Optimistic Send",
+      "description": "Multi-photo sends now show instant optimistic bubbles, never silently block follow-up batches, and serialize commits in exact selection order so <=60s albums never scramble."
     },
     {
-      "category": "Memories & Controls",
-      "title": "Optional Memory Deletion During Clear",
-      "description": "All Clear Conversation dialogs now preserve saved Our Memories by default while offering an optional toggle to remove room Memories when desired."
+      "category": "Captions & Navigation",
+      "title": "Back-Gesture Support, Per-Photo Captions & Discard Guard",
+      "description": "Supports Android hardware back button, privacy blur shield, safe-area insets, clear per-photo caption indicators, and discard confirmation whenever typed captions exist."
     },
     {
-      "category": "Accounts & Security",
-      "title": "Account-Scoped Chat Preferences",
-      "description": "Pinned chats, muted alerts, disappearing timers, and verified E2EE fingerprints are now isolated per account so logging out or switching accounts never leaks preferences."
-    },
-    {
-      "category": "Updates & Auth",
-      "title": "APK Auto-Update Detector & Reliable Sign-In",
-      "description": "Includes live in-app APK update detection with clickable What's New release details and reliable native API routing for login and KeyStore session recovery."
+      "category": "UI & Gestures",
+      "title": "Swipe-Down Sheet Dismiss & Message Bubble Polish",
+      "description": "Sheets across chat, settings, calls, and lightbox now dismiss smoothly on downward swipe without breaking scrollable content, and failed message bubbles fit cleanly inside mobile screens."
     }
   ]
 }

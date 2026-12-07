@@ -238,6 +238,42 @@ const ImageLightboxModal = memo(function ImageLightboxModal({
       {/* Centered Image Canvas */}
       <div
         onClick={(e) => e.stopPropagation()}
+        onTouchStart={(e) => {
+          if (e.target instanceof Element && e.target.closest('button')) return
+          if (e.touches.length === 1 && previewZoom === 1) {
+            swipeTouchStartRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY, active: true }
+          } else if (e.touches.length === 2) {
+            swipeTouchStartRef.current = { x: 0, y: 0, active: false }
+            const dist = Math.hypot(
+              e.touches[0].clientX - e.touches[1].clientX,
+              e.touches[0].clientY - e.touches[1].clientY
+            )
+            touchDistRef.current = dist
+          }
+        }}
+        onTouchEnd={(e) => {
+          const start = swipeTouchStartRef.current
+          const wasPinch = Boolean(touchDistRef.current)
+          touchDistRef.current = null
+          if (!wasPinch && start?.active && e.changedTouches.length === 1 && previewZoom === 1) {
+            swipeTouchStartRef.current = { x: 0, y: 0, active: false }
+            const diffX = e.changedTouches[0].clientX - start.x
+            const diffY = e.changedTouches[0].clientY - start.y
+            if (diffY > 70 && Math.abs(diffY) > Math.abs(diffX) * 1.5) {
+              handleClosePreview()
+              return
+            }
+            if (Math.abs(diffX) > 40 && Math.abs(diffX) > Math.abs(diffY) * 1.5) {
+              if (diffX < 0) {
+                handleNextPreview()
+              } else {
+                handlePrevPreview()
+              }
+            }
+          } else {
+            swipeTouchStartRef.current = { x: 0, y: 0, active: false }
+          }
+        }}
         className="flex-1 w-full flex items-center justify-center overflow-hidden p-2 sm:p-4 my-auto relative"
       >
         {previewImages.length > 1 && (
@@ -342,18 +378,6 @@ const ImageLightboxModal = memo(function ImageLightboxModal({
                   setPreviewZoom(2)
                 }
               }}
-              onTouchStart={(e) => {
-                if (e.touches.length === 1 && previewZoom === 1) {
-                  swipeTouchStartRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY }
-                }
-                if (e.touches.length === 2) {
-                  const dist = Math.hypot(
-                    e.touches[0].clientX - e.touches[1].clientX,
-                    e.touches[0].clientY - e.touches[1].clientY
-                  )
-                  touchDistRef.current = dist
-                }
-              }}
               onTouchMove={(e) => {
                 if (e.touches.length === 2 && touchDistRef.current) {
                   const dist = Math.hypot(
@@ -368,24 +392,6 @@ const ImageLightboxModal = memo(function ImageLightboxModal({
                       return next
                     })
                     touchDistRef.current = dist
-                  }
-                }
-              }}
-              onTouchEnd={(e) => {
-                touchDistRef.current = null
-                if (e.changedTouches.length === 1 && previewZoom === 1) {
-                  const diffX = e.changedTouches[0].clientX - swipeTouchStartRef.current.x
-                  const diffY = e.changedTouches[0].clientY - swipeTouchStartRef.current.y
-                  if (diffY > 70 && Math.abs(diffY) > Math.abs(diffX) * 1.5) {
-                    handleClosePreview()
-                    return
-                  }
-                  if (Math.abs(diffX) > 40 && Math.abs(diffX) > Math.abs(diffY) * 1.5) {
-                    if (diffX < 0) {
-                      handleNextPreview()
-                    } else {
-                      handlePrevPreview()
-                    }
                   }
                 }
               }}

@@ -24,6 +24,8 @@ const KIND_DEFAULT_EXT = {
   document: 'pdf',
 }
 
+export const MAX_IMAGE_BATCH_COUNT = 20
+
 export const CHAT_UPLOAD_LIMITS_MB = {
   image: 15,
   avatar: 15,

@@ -21,6 +21,7 @@ import { compressImageForChat } from '../utils/imageCompression'
 import { normalizeUploadFilename } from '../utils/uploadHelpers'
 import { pauseBlurShield } from '../utils/screenProtection'
 import { triggerHaptic } from '../utils/haptics'
+import { SheetGrabHandle } from './SwipeableConversationRow'
 import {
   getStatusFontClass,
   getStatusGradientClass,
@@ -192,9 +193,7 @@ export default function StatusComposerModal({
           isLight ? 'bg-white border-slate-200 text-slate-900' : 'bg-[#121318] border-white/10 text-white'
         }`}
       >
-        <div className="sm:hidden flex justify-center pt-2.5 pb-0.5 shrink-0">
-          <div className="w-11 h-1 rounded-full bg-zinc-500/35" />
-        </div>
+        <SheetGrabHandle onDismiss={onClose} />
 
         {/* Header */}
         <div

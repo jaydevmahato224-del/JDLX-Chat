@@ -1,34 +1,33 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import { Pin, Trash2, X } from 'lucide-react'
 import { triggerHaptic } from '../utils/haptics'
+import { useSheetSwipeDismiss } from '../hooks/useSheetSwipeDismiss'
 
 const ACTIONS_PANEL_WIDTH = 210
 const SWIPE_OPEN_THRESHOLD = -75
 const SWIPE_CLOSE_THRESHOLD = -145
 const HAPTIC_THRESHOLD = -75
 
-export const SheetGrabHandle = memo(function SheetGrabHandle({ onDismiss }) {
-  const touchStartY = useRef(0)
+export const SheetGrabHandle = memo(function SheetGrabHandle({
+  onDismiss,
+  breakpoint = 'sm',
+  className = '',
+}) {
+  const handleRef = useRef(null)
 
-  const handleTouchStart = (e) => {
-    if (e.touches.length !== 1) return
-    touchStartY.current = e.touches[0].clientY
-  }
+  useSheetSwipeDismiss({
+    handleRef,
+    onDismiss,
+    breakpoint,
+  })
 
-  const handleTouchEnd = (e) => {
-    if (e.changedTouches.length !== 1) return
-    const deltaY = e.changedTouches[0].clientY - touchStartY.current
-    if (deltaY > 45) {
-      triggerHaptic('light')
-      onDismiss?.()
-    }
-  }
+  const hiddenAtClass = breakpoint === 'md' ? 'md:hidden' : 'sm:hidden'
 
   return (
     <div
-      onTouchStart={handleTouchStart}
-      onTouchEnd={handleTouchEnd}
-      className="w-full pt-2.5 pb-2 flex items-center justify-center cursor-grab active:cursor-grabbing sm:hidden [@media(hover:hover)]:hidden shrink-0 touch-none select-none"
+      ref={handleRef}
+      aria-hidden="true"
+      className={`w-full pt-2.5 pb-2 flex items-center justify-center cursor-grab active:cursor-grabbing ${hiddenAtClass} shrink-0 touch-none select-none ${className}`}
       title="Swipe down to dismiss"
     >
       <div className="w-12 h-1.5 rounded-full bg-zinc-500/40 dark:bg-zinc-400/40" />

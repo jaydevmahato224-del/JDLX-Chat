@@ -877,7 +877,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                       </>
                     ) : (
                       <>
-                        <span className="text-rose-700 dark:text-rose-300 truncate">
+                        <span className={`${isUser ? 'text-rose-950' : 'text-rose-700 dark:text-rose-300'} min-w-0 truncate`}>
                           {m._uploadFailed ? 'Upload failed' : 'Send failed'}
                         </span>
                         <div className="flex items-center gap-1.5 shrink-0">
@@ -942,8 +942,14 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   </div>
                 )}
 
-                {(!isImage || hasText) && (
-                  <div className="flex flex-wrap items-end justify-between gap-x-2.5 gap-y-0.5 min-w-[min(80px,100%)] max-w-full">
+                {(!isImage || hasText) && (() => {
+                  const hasFailReason = Boolean(isUser && m._failed && m._failReason)
+                  return (
+                  <div className={`${
+                    hasFailReason
+                      ? 'flex flex-col items-stretch gap-1'
+                      : 'flex flex-wrap items-end justify-between gap-x-2.5 gap-y-0.5'
+                  } min-w-[min(80px,100%)] max-w-full`}>
                     {m.message_type === 'capsule' && !m.deleted && m.message_type !== 'deleted' && (
                       <div className="w-full mb-1">
                         <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-black ${
@@ -1033,8 +1039,19 @@ const ChatMessageRow = memo(function ChatMessageRow({
                       </div>
                     )}
 
+                    {hasFailReason && (
+                      <div
+                        data-testid="failed-message-reason"
+                        className="w-full min-w-0 mt-0.5 rounded-lg bg-rose-950/10 border border-rose-900/15 px-2 py-1 text-[10px] leading-snug font-semibold text-rose-950 flex items-start gap-1.5 break-words [overflow-wrap:anywhere]"
+                        title={m._failReason}
+                      >
+                        <AlertCircle className="w-3 h-3 text-rose-700 shrink-0 mt-[1px]" />
+                        <span className="min-w-0 flex-1">{m._failReason}</span>
+                      </div>
+                    )}
+
                     <div
-                      className={`flex items-center justify-end gap-1 text-[10px] select-none ml-auto shrink-0 self-end pb-0.5 ${
+                      className={`flex flex-wrap items-center justify-end gap-1 text-[10px] select-none ml-auto max-w-full min-w-0 self-end pb-0.5 ${
                         isUser
                           ? 'text-[#09090b]/80 font-semibold'
                           : isLight
@@ -1042,14 +1059,6 @@ const ChatMessageRow = memo(function ChatMessageRow({
                             : 'text-zinc-400 font-medium'
                       }`}
                     >
-                      {isUser && m._failed && m._failReason && (
-                        <span
-                          className="text-[9px] font-bold text-rose-700/90 truncate max-w-[190px]"
-                          title={m._failReason}
-                        >
-                          {m._failReason}
-                        </span>
-                      )}
                       {m._downgraded || m._e2eeTampered ? (
                         <span title="Could not verify message authenticity" className="inline-flex items-center text-rose-500">
                           <ShieldAlert className="w-2.5 h-2.5" />
@@ -1067,7 +1076,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                           <Lock className="w-2.5 h-2.5" />
                         </span>
                       )}
-                      <span className="tracking-tight">{formatMessageTime(m.created_at)}</span>
+                      <span className="tracking-tight shrink-0 whitespace-nowrap">{formatMessageTime(m.created_at)}</span>
                       {isMessageStarredFlag && (
                         <span title="Starred message" className="inline-flex items-center text-amber-500 fill-amber-500">
                           <Star className="w-2.5 h-2.5 fill-current" />
@@ -1093,7 +1102,8 @@ const ChatMessageRow = memo(function ChatMessageRow({
                       {isUser && renderMessageStatusTicks(m, { isFloatingDark: false, onRetry: handleRetryAnyMessage })}
                     </div>
                   </div>
-                )}
+                  )
+                })()}
               </>
             )}
           </div>

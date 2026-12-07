@@ -95,11 +95,23 @@ import {
 import QRCode from 'qrcode'
 import { useChatStore } from '../store/useChatStore'
 import { apiFetch, getMemoryChatToken, refreshChatAccessToken } from '../utils/apiFetch'
-import { compressImageForChat, compressAvatarImage } from '../utils/imageCompression'
+import {
+  compressImageForChat,
+  compressAvatarImage,
+  getImageCompressionOptions,
+  computeScaledImageDimensions,
+  formatMediaByteSize,
+  readImageDimensionsFromFile,
+} from '../utils/imageCompression'
 import { resolveMediaUrl, mediaProxyUrl, getUploadProxyFallbackUrl, API_BASE_URL, isCapacitorNative } from '../config'
 import { downloadMediaUrl } from '../utils/fileDownload'
 import { buildDownloadFetchCandidates, isValidDownloadedBlob } from '../utils/fileDownloadHelpers'
-import { normalizeUploadFilename, classifyRetryStrategy, validateChatUploadFile } from '../utils/uploadHelpers'
+import {
+  MAX_IMAGE_BATCH_COUNT,
+  normalizeUploadFilename,
+  classifyRetryStrategy,
+  validateChatUploadFile,
+} from '../utils/uploadHelpers'
 import { sameId } from '../utils/ids'
 import { fingerprintPublicKey, getPeerPublicKeyFromConv, getRoomSecretFromConv, isLegacyV1Room, resolveRoomEncryptionState } from '../utils/chatCrypto'
 import { readEncryptedVaultEntry, writeEncryptedVaultEntry } from '../utils/localVault'
@@ -1436,7 +1448,7 @@ export default function ChatConversation() {
             key="failed-retry"
             type="button"
             onClick={(e) => { e.stopPropagation(); onRetry(targetMsg); }}
-            className={`inline-flex items-center gap-1 text-[9.5px] font-black px-2 py-0.5 rounded-full hover:scale-105 active:scale-95 transition cursor-pointer shadow-xs ml-0.5 ${
+            className={`inline-flex items-center gap-1 text-[9.5px] font-black px-2 py-0.5 rounded-full hover:scale-105 active:scale-95 transition cursor-pointer shadow-xs ml-0.5 shrink-0 whitespace-nowrap ${
               isFloatingDark
                 ? 'text-white bg-rose-500 hover:bg-rose-400'
                 : 'text-rose-950 bg-rose-200/95 hover:bg-rose-300'
@@ -1645,6 +1657,44 @@ export default function ChatConversation() {
   // ── PRE-SEND IMAGE PREVIEW & CAPTION MODAL STATE (WhatsApp Standard) ──
   const [imageSendModal, setImageSendModal] = useState(null)
   const addMoreImagesInputRef = useRef(null)
+  const imageSendUrlsRef = useRef(new Set())
+  const imageSendPendingRevokeRef = useRef(new Set())
+  const imageSendRevokeTimersRef = useRef(new Set())
+  const isConversationMountedRef = useRef(true)
+  const imageSendEpochRef = useRef(0)
+  const imageSendConfirmEpochRef = useRef(-1)
+  const previewThumbStripRef = useRef(null)
+  const imageSendModalRef = useRef(imageSendModal)
+  imageSendModalRef.current = imageSendModal
+  const activeRoomIdRef = useRef(activeRoomId)
+  activeRoomIdRef.current = activeRoomId
+  const mobileViewRef = useRef(mobileView)
+  mobileViewRef.current = mobileView
+
+  useEffect(() => {
+    isConversationMountedRef.current = true
+    const activeUrls = imageSendUrlsRef.current
+    const pendingRevokeUrls = imageSendPendingRevokeRef.current
+    const revokeTimers = imageSendRevokeTimersRef.current
+    return () => {
+      isConversationMountedRef.current = false
+      imageSendEpochRef.current += 1
+      revokeTimers.forEach((timerId) => clearTimeout(timerId))
+      revokeTimers.clear()
+      activeUrls.forEach((url) => {
+        try { URL.revokeObjectURL(url) } catch {}
+      })
+      activeUrls.clear()
+      pendingRevokeUrls.forEach((url) => {
+        try { URL.revokeObjectURL(url) } catch {}
+      })
+      pendingRevokeUrls.clear()
+    }
+  }, [])
+
+  useEffect(() => {
+    imageSendEpochRef.current += 1
+  }, [activeRoomId])
 
   // ── DESKTOP DRAG & DROP AND CLIPBOARD PASTE STATE (Item 4) ──
   const [isDraggingOver, setIsDraggingOver] = useState(false)
@@ -2585,7 +2635,11 @@ export default function ChatConversation() {
   const profileDialogRef = useDialogA11y(showProfileDrawer, () => setShowProfileDrawer(false))
   const notificationsDialogRef = useDialogA11y(showNotificationsDrawer, () => setShowNotificationsDrawer(false))
   const reportDialogRef = useDialogA11y(showReportModal, () => setShowReportModal(false))
-  const imageSendDialogRef = useDialogA11y(Boolean(imageSendModal?.items?.length), () => handleCloseImageSendModal())
+  const imageSendDialogRef = useDialogA11y(
+    Boolean(imageSendModal?.items?.length),
+    () => handleRequestCloseImageSendModal(),
+    'input[data-image-caption-input="true"], input[placeholder="Add a caption..."]'
+  )
   const lightboxDialogRef = useDialogA11y(Boolean(selectedPreviewImage), () => handleClosePreview())
   const safetyDialogRef = useDialogA11y(showSafetyVerificationModal, () => setShowSafetyVerificationModal(false))
   const disappearingDialogRef = useDialogA11y(showDisappearingModal, () => setShowDisappearingModal(false))
@@ -3965,6 +4019,8 @@ export default function ChatConversation() {
       showMoodModal,
       showReconnectModal,
       confirmDialog,
+      imageSendModal,
+      handleRequestCloseImageSendModal,
       selectedPreviewImage,
       friendQuickActionsTarget,
       showFriendsMenu,
@@ -4022,6 +4078,10 @@ export default function ChatConversation() {
       if (s.showMoodModal) { setShowMoodModal(false); return true }
       if (s.showReconnectModal) { setShowReconnectModal(false); return true }
       if (s.confirmDialog) { setConfirmDialog(null); return true }
+      if (s.imageSendModal?.items?.length) {
+        s.handleRequestCloseImageSendModal?.()
+        return true
+      }
       if (s.selectedPreviewImage) { handleClosePreview(); return true }
       if (s.friendQuickActionsTarget) { setFriendQuickActionsTarget(null); return true }
       if (s.showFriendsMenu) { setShowFriendsMenu(false); return true }
@@ -4148,7 +4208,6 @@ export default function ChatConversation() {
   }
 
   // 6. Send message in active room
-  const isSendingRef = useRef(false)
 
   const submitReport = async () => {
     const targetId = activeConversation?.other_user?.id
@@ -4246,31 +4305,30 @@ export default function ChatConversation() {
   }, [activeRoomId, sendRoomMessage])
 
   // 7. Image attachment upload & rotation helper
-  // WhatsApp-grade client-side adaptive compression (1280px max, quality 0.74,
-  // 320KB target) - drops multi-megabyte photos to ~150KB for fast transfer.
-  const compressImageFile = async (file) => {
-    return compressImageForChat(file, {
-      maxDimension: 1280,
-      initialQuality: 0.74,
-      secondaryQuality: 0.65,
-      maxByteThreshold: 320 * 1024,
-    })
-  }
+  // WhatsApp-grade client-side adaptive compression (Standard: 1280px / 320KB,
+  // HD: 2560px / 2MB) - drops multi-megabyte photos cleanly for fast transfer.
+  const compressImageFile = useCallback(async (file, { hd = false } = {}) => {
+    return compressImageForChat(file, getImageCompressionOptions(hd))
+  }, [])
 
-  const applyRotationToFile = async (file, degrees) => {
-    if (!degrees || degrees % 360 === 0) return file
+  const applyRotationToFile = useCallback(async (file, degrees) => {
+    const normalized = ((Number(degrees) || 0) % 360 + 360) % 360
+    if (!normalized || !file || file.type === 'image/gif') return file
     return new Promise((resolve) => {
       const img = new Image()
       const url = URL.createObjectURL(file)
       img.onload = () => {
         URL.revokeObjectURL(url)
-        const rad = (degrees * Math.PI) / 180
-        const is90or270 = degrees % 180 !== 0
+        const rad = (normalized * Math.PI) / 180
+        const is90or270 = normalized % 180 !== 0
         const canvas = document.createElement('canvas')
         canvas.width = is90or270 ? img.naturalHeight : img.naturalWidth
         canvas.height = is90or270 ? img.naturalWidth : img.naturalHeight
-        const ctx = canvas.getContext('2d')
+        const ctx = canvas.getContext('2d', { alpha: false })
         if (!ctx) return resolve(file)
+        // Fill white background so transparent PNG/WebP images never turn black in JPEG
+        ctx.fillStyle = '#ffffff'
+        ctx.fillRect(0, 0, canvas.width, canvas.height)
         ctx.translate(canvas.width / 2, canvas.height / 2)
         ctx.rotate(rad)
         ctx.drawImage(img, -img.naturalWidth / 2, -img.naturalHeight / 2)
@@ -4286,7 +4344,23 @@ export default function ChatConversation() {
       }
       img.src = url
     })
-  }
+  }, [])
+
+  const prepareImageForSend = useCallback(async (file, { rotation = 0, hd = false } = {}) => {
+    let fileToProcess = file
+    const normalizedRotation = ((Number(rotation) || 0) % 360 + 360) % 360
+    if (normalizedRotation !== 0) {
+      fileToProcess = await applyRotationToFile(fileToProcess, normalizedRotation)
+    }
+    const compressedFile = await compressImageFile(fileToProcess, { hd })
+    const dims = await readImageDimensionsFromFile(compressedFile)
+    return {
+      file: compressedFile,
+      width: dims.width,
+      height: dims.height,
+      size: compressedFile?.size || 0,
+    }
+  }, [applyRotationToFile, compressImageFile])
 
   // Pass the room explicitly for batch uploads so switching conversations
   // mid-upload cannot redirect later files into the new room.
@@ -4296,199 +4370,238 @@ export default function ChatConversation() {
     Math.max(60 * 1000, Math.ceil(((file && file.size) || 0) / (64 * 1024)) * 1000 + 30000)
   )
 
-  const uploadSingleMediaWithProgress = useCallback(async (optimisticMsg) => {
-    if (!optimisticMsg) return
-    const { id: tempId, _rawFile: file, _kind: kind, _caption: customCaption, room_id: targetRoomId } = optimisticMsg
-
-    const markFailed = (message) => {
-      if (cancelledUploadsRef.current.has(tempId)) {
-        cancelledUploadsRef.current.delete(tempId)
-        return
-      }
-      updateMessageUploadState(tempId, {
-        _uploading: false,
-        _uploadFailed: true,
-        _pending: false,
-        _failReason: message
-      })
-      toast.error(message)
-    }
-
-    const storeState = useChatStore.getState()
-    const targetConv = (storeState.conversations || []).find((c) => sameId(c.id, targetRoomId)) || activeConversation
-    const targetBlocked = Boolean(targetConv?.blocked_by_me || targetConv?.blocked_me)
-    if (targetBlocked) {
-      markFailed('Unblock this user to send attachments')
-      return
-    }
-    if (!file || !targetRoomId) {
-      markFailed('Attachment unavailable. Please re-select the file.')
-      return
-    }
-    if (activeUploadsRef.current[tempId]) return
-
-    // Defense-in-depth validation right before XHR send so spoofed headers or
-    // oversized files can never bypass selection handlers.
-    activeUploadsRef.current[tempId] = { abort: () => {} }
-    const validation = await validateChatUploadFile(file, {
-      allowedKinds: kind ? [kind] : ['image', 'audio', 'video', 'document']
-    })
-    delete activeUploadsRef.current[tempId]
-    if (cancelledUploadsRef.current.has(tempId)) {
-      cancelledUploadsRef.current.delete(tempId)
-      return
-    }
-    if (!validation.ok) {
-      markFailed(validation.error || 'Unsupported attachment type.')
-      return
-    }
-
-    const formData = new FormData()
-    formData.append('file', file, normalizeUploadFilename(file, kind || 'image'))
-    formData.append('room_id', String(targetRoomId))
-    formData.append('kind', kind || 'image')
-
-    const startUpload = (initialToken, isRetry = false) => {
-      if (cancelledUploadsRef.current.has(tempId)) return
-
-      let authToken = initialToken || getMemoryChatToken() || useChatStore.getState().chatToken || chatToken
-      if (!authToken) {
-        markFailed('Session expired while uploading. Tap Retry to send again.')
-        return
-      }
-
-      updateMessageUploadState(tempId, {
-        _uploading: true,
-        _pending: true,
-        _uploadProgress: 0,
-        _uploadFailed: false,
-        _failed: false,
-        _failReason: null
-      })
-
-      const xhr = new XMLHttpRequest()
-      xhr.withCredentials = true
-      activeUploadsRef.current[tempId] = xhr
-
-      // Hard deadline per upload attempt. Without it a stalled connection left
-      // the bubble "uploading" forever (the only way out was manual cancel).
-      xhr.timeout = getUploadTimeoutMs(file)
-
-      xhr.upload.onprogress = (event) => {
-        if (event.lengthComputable) {
-          const percent = Math.min(98, Math.round((event.loaded / event.total) * 100))
-          updateMessageUploadState(tempId, { _uploadProgress: percent })
+  const uploadSingleMediaWithProgress = useCallback((optimisticMsg, { beforeCommitSend = null } = {}) => {
+    return new Promise((resolve) => {
+      let settled = false
+      const finish = (result) => {
+        if (!settled) {
+          settled = true
+          resolve(result)
         }
       }
 
-      xhr.onload = async () => {
-        delete activeUploadsRef.current[tempId]
+      if (!optimisticMsg) {
+        finish({ success: false })
+        return
+      }
+      const { id: tempId, _rawFile: file, _kind: kind, _caption: customCaption, room_id: targetRoomId } = optimisticMsg
 
-        // The direct XHR bypasses apiFetch, so it must participate in the
-        // same token rotation. On an expired access token, refresh once and
-        // retry the same upload/bubble instead of failing.
-        if (xhr.status === 401 && !isRetry) {
-          let latestToken = getMemoryChatToken() || useChatStore.getState().chatToken
-
-          if (!latestToken || latestToken === authToken) {
-            const refreshResult = await refreshChatAccessToken()
-            latestToken = refreshResult?.token || null
-          }
-
-          if (cancelledUploadsRef.current.has(tempId)) {
-            cancelledUploadsRef.current.delete(tempId)
-            return
-          }
-          if (latestToken && latestToken !== authToken) {
-            startUpload(latestToken, true)
-            return
-          }
-          markFailed('Session expired while uploading. Tap Retry to send again.')
+      const markFailed = (message) => {
+        if (cancelledUploadsRef.current.has(tempId)) {
+          cancelledUploadsRef.current.delete(tempId)
+          finish({ success: false, cancelled: true })
           return
         }
+        updateMessageUploadState(tempId, {
+          _uploading: false,
+          _uploadFailed: true,
+          _pending: false,
+          _failReason: message
+        })
+        toast.error(message)
+        finish({ success: false, error: message })
+      }
 
-        if (xhr.status >= 200 && xhr.status < 300) {
-          try {
-            const json = JSON.parse(xhr.responseText)
-            if (json.success && json.data?.url) {
-              if (cancelledUploadsRef.current.has(tempId)) {
-                cancelledUploadsRef.current.delete(tempId)
-                return
-              }
-              updateMessageUploadState(tempId, {
-                _uploadProgress: 100,
-                _uploading: false,
-                _uploadFailed: false,
-                media_url: json.data.url
-              })
-              const defaultCaptions = {
-                image: '',
-                audio: 'Sent an audio attachment',
-                video: 'Sent a video attachment',
-                document: 'Sent a document attachment'
-              }
-              const finalMessage = (customCaption && customCaption.trim())
-                ? customCaption.trim()
-                : (defaultCaptions[json.data.media_kind || kind] ?? '')
+      ;(async () => {
+        try {
+          const storeState = useChatStore.getState()
+          const targetConv = (storeState.conversations || []).find((c) => sameId(c.id, targetRoomId)) || activeConversation
+          const targetBlocked = Boolean(targetConv?.blocked_by_me || targetConv?.blocked_me)
+          if (targetBlocked) {
+            markFailed('Unblock this user to send attachments')
+            return
+          }
+          if (!file || !targetRoomId) {
+            markFailed('Attachment unavailable. Please re-select the file.')
+            return
+          }
+          if (activeUploadsRef.current[tempId]) {
+            finish({ success: false, duplicate: true })
+            return
+          }
 
-              const sendRes = await sendRoomMessage(
-                targetRoomId,
-                finalMessage,
-                json.data.url,
-                json.data.media_kind || kind,
-                null,
-                tempId,
-                optimisticMsg?._clientId || null,
-                true
-              )
-              if (sendRes?.success) {
-                scrollToBottom(true)
-              } else if (sendRes?.error) {
-                toast.error(sendRes.error)
-              }
+          // Defense-in-depth validation right before XHR send so spoofed headers or
+          // oversized files can never bypass selection handlers.
+          activeUploadsRef.current[tempId] = { abort: () => {} }
+          const validation = await validateChatUploadFile(file, {
+            allowedKinds: kind ? [kind] : ['image', 'audio', 'video', 'document']
+          })
+          delete activeUploadsRef.current[tempId]
+          if (cancelledUploadsRef.current.has(tempId)) {
+            cancelledUploadsRef.current.delete(tempId)
+            finish({ success: false, cancelled: true })
+            return
+          }
+          if (!validation.ok) {
+            markFailed(validation.error || 'Unsupported attachment type.')
+            return
+          }
+
+          const formData = new FormData()
+          formData.append('file', file, normalizeUploadFilename(file, kind || 'image'))
+          formData.append('room_id', String(targetRoomId))
+          formData.append('kind', kind || 'image')
+
+          const startUpload = (initialToken, isRetry = false) => {
+            if (cancelledUploadsRef.current.has(tempId)) {
+              cancelledUploadsRef.current.delete(tempId)
+              finish({ success: false, cancelled: true })
               return
             }
-          } catch (err) {
-            console.warn('Upload parse error:', err)
+
+            let authToken = initialToken || getMemoryChatToken() || useChatStore.getState().chatToken || chatToken
+            if (!authToken) {
+              markFailed('Session expired while uploading. Tap Retry to send again.')
+              return
+            }
+
+            updateMessageUploadState(tempId, {
+              _uploading: true,
+              _pending: true,
+              _uploadProgress: 0,
+              _uploadFailed: false,
+              _failed: false,
+              _failReason: null
+            })
+
+            const xhr = new XMLHttpRequest()
+            xhr.withCredentials = true
+            activeUploadsRef.current[tempId] = xhr
+
+            // Hard deadline per upload attempt. Without it a stalled connection left
+            // the bubble "uploading" forever (the only way out was manual cancel).
+            xhr.timeout = getUploadTimeoutMs(file)
+
+            xhr.upload.onprogress = (event) => {
+              if (event.lengthComputable) {
+                const percent = Math.min(98, Math.round((event.loaded / event.total) * 100))
+                updateMessageUploadState(tempId, { _uploadProgress: percent })
+              }
+            }
+
+            xhr.onload = async () => {
+              delete activeUploadsRef.current[tempId]
+
+              // The direct XHR bypasses apiFetch, so it must participate in the
+              // same token rotation. On an expired access token, refresh once and
+              // retry the same upload/bubble instead of failing.
+              if (xhr.status === 401 && !isRetry) {
+                let latestToken = getMemoryChatToken() || useChatStore.getState().chatToken
+
+                if (!latestToken || latestToken === authToken) {
+                  const refreshResult = await refreshChatAccessToken()
+                  latestToken = refreshResult?.token || null
+                }
+
+                if (cancelledUploadsRef.current.has(tempId)) {
+                  cancelledUploadsRef.current.delete(tempId)
+                  finish({ success: false, cancelled: true })
+                  return
+                }
+                if (latestToken && latestToken !== authToken) {
+                  startUpload(latestToken, true)
+                  return
+                }
+                markFailed('Session expired while uploading. Tap Retry to send again.')
+                return
+              }
+
+              if (xhr.status >= 200 && xhr.status < 300) {
+                try {
+                  const json = JSON.parse(xhr.responseText)
+                  if (json.success && json.data?.url) {
+                    if (typeof beforeCommitSend === 'function') {
+                      try {
+                        await beforeCommitSend()
+                      } catch { /* never block subsequent commit */ }
+                    }
+                    if (cancelledUploadsRef.current.has(tempId)) {
+                      cancelledUploadsRef.current.delete(tempId)
+                      finish({ success: false, cancelled: true })
+                      return
+                    }
+                    updateMessageUploadState(tempId, {
+                      _uploadProgress: 100,
+                      _uploading: false,
+                      _uploadFailed: false,
+                      media_url: json.data.url
+                    })
+                    const defaultCaptions = {
+                      image: '',
+                      audio: 'Sent an audio attachment',
+                      video: 'Sent a video attachment',
+                      document: 'Sent a document attachment'
+                    }
+                    const finalMessage = (customCaption && customCaption.trim())
+                      ? customCaption.trim()
+                      : (defaultCaptions[json.data.media_kind || kind] ?? '')
+
+                    const sendRes = await sendRoomMessage(
+                      targetRoomId,
+                      finalMessage,
+                      json.data.url,
+                      json.data.media_kind || kind,
+                      null,
+                      tempId,
+                      optimisticMsg?._clientId || null,
+                      true
+                    )
+                    if (sendRes?.success) {
+                      scrollToBottom(true)
+                    } else if (sendRes?.error) {
+                      toast.error(sendRes.error)
+                    }
+                    finish(sendRes || { success: true })
+                    return
+                  }
+                } catch (err) {
+                  console.warn('Upload parse error:', err)
+                }
+              }
+
+              let serverErrorMsg = null
+              try {
+                const errJson = JSON.parse(xhr.responseText || '{}')
+                serverErrorMsg = [errJson?.message, errJson?.error].find(
+                  (v) => typeof v === 'string' && v.trim()
+                ) || null
+              } catch { /* non-JSON body */ }
+
+              const kindLabel = kind === 'image' ? 'photo' : (kind || 'file')
+              markFailed(
+                xhr.status === 401
+                  ? 'Session expired while uploading. Tap Retry to send again.'
+                  : (serverErrorMsg || `Upload failed. Tap Retry on ${kindLabel}.`)
+              )
+            }
+
+            xhr.onerror = () => {
+              delete activeUploadsRef.current[tempId]
+              markFailed('Network error during upload. Tap Retry.')
+            }
+
+            xhr.ontimeout = () => {
+              delete activeUploadsRef.current[tempId]
+              markFailed('Upload timed out. Tap Retry to send again.')
+            }
+
+            xhr.onabort = () => {
+              delete activeUploadsRef.current[tempId]
+              finish({ success: false, aborted: true })
+            }
+
+            xhr.open('POST', `${API_BASE_URL}/chat/upload`)
+            xhr.setRequestHeader('Authorization', `Bearer ${authToken}`)
+            xhr.send(formData)
           }
+
+          startUpload(useChatStore.getState().chatToken || chatToken)
+        } catch (err) {
+          console.warn('Upload setup failed:', err)
+          markFailed('Failed to upload attachment. Tap Retry.')
         }
-
-        let serverErrorMsg = null
-        try {
-          const errJson = JSON.parse(xhr.responseText || '{}')
-          serverErrorMsg = [errJson?.message, errJson?.error].find(
-            (v) => typeof v === 'string' && v.trim()
-          ) || null
-        } catch { /* non-JSON body */ }
-
-        const kindLabel = kind === 'image' ? 'photo' : (kind || 'file')
-        markFailed(
-          xhr.status === 401
-            ? 'Session expired while uploading. Tap Retry to send again.'
-            : (serverErrorMsg || `Upload failed. Tap Retry on ${kindLabel}.`)
-        )
-      }
-
-      xhr.onerror = () => {
-        delete activeUploadsRef.current[tempId]
-        markFailed('Network error during upload. Tap Retry.')
-      }
-
-      xhr.ontimeout = () => {
-        delete activeUploadsRef.current[tempId]
-        markFailed('Upload timed out. Tap Retry to send again.')
-      }
-
-      xhr.onabort = () => {
-        delete activeUploadsRef.current[tempId]
-      }
-
-      xhr.open('POST', `${API_BASE_URL}/chat/upload`)
-      xhr.setRequestHeader('Authorization', `Bearer ${authToken}`)
-      xhr.send(formData)
-    }
-
-    startUpload(useChatStore.getState().chatToken || chatToken)
+      })()
+    })
   }, [API_BASE_URL, chatToken, activeConversation, sendRoomMessage, scrollToBottom, updateMessageUploadState])
 
   const uploadChatMedia = useCallback((file, kind, customCaption = null, targetRoomId = null) => {
@@ -4585,80 +4698,183 @@ export default function ChatConversation() {
   }, [removeOptimisticMessage])
 
   // ── PRE-SEND IMAGE PREVIEW & CAPTION MODAL HANDLERS ──
-  const openImageSendPreview = async (files) => {
+  const openImageSendPreview = async (
+    files,
+    {
+      appendOnly = false,
+      expectedEpoch = null,
+      targetRoomId = activeRoomIdRef.current,
+    } = {}
+  ) => {
     if (isBlockedConversation) {
       toast.error('Unblock this user to send attachments')
       return
     }
     if (e2eeSendBlock) {
       toast.error(e2eeSendBlock.warning)
+      if (e2eeSendBlock.reason === 'pin_required') {
+        openRecoverySetup()
+      }
       return
     }
-    const fileList = Array.isArray(files) ? files : [files]
-    if (!fileList.length) return
-    const newItems = await Promise.all(
-      fileList.map(async (file, idx) => {
-        const url = URL.createObjectURL(file)
-        const dims = await new Promise((res) => {
-          const img = new Image()
-          img.onload = () => res({ width: img.naturalWidth, height: img.naturalHeight })
-          img.onerror = () => res({ width: 0, height: 0 })
-          img.src = url
-        })
-        return {
-          id: `img-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
-          file,
-          url,
-          rotation: 0,
-          caption: '',
-          width: dims.width,
-          height: dims.height,
-          size: file.size,
-        }
-      })
-    )
+    const rawList = Array.isArray(files) ? files : [files]
+    if (!rawList.length) return
 
+    const opEpoch = expectedEpoch ?? imageSendEpochRef.current
+    const existingCount = appendOnly ? (imageSendModalRef.current?.items?.length || 0) : 0
+    const remainingSlots = Math.max(0, MAX_IMAGE_BATCH_COUNT - existingCount)
+    if (remainingSlots <= 0) {
+      toast.error(`You can send up to ${MAX_IMAGE_BATCH_COUNT} photos at once`)
+      return
+    }
+    const fileList = rawList.length > remainingSlots ? rawList.slice(0, remainingSlots) : rawList
+    if (rawList.length > remainingSlots) {
+      toast(
+        appendOnly
+          ? `Only ${remainingSlots} more photo${remainingSlots === 1 ? '' : 's'} added (max ${MAX_IMAGE_BATCH_COUNT} per batch)`
+          : `Only the first ${MAX_IMAGE_BATCH_COUNT} photos were added (max ${MAX_IMAGE_BATCH_COUNT} per batch)`,
+        { icon: 'ℹ️' }
+      )
+    }
+
+    const wasMobileChat =
+      mobileViewRef.current === 'chat' &&
+      typeof window !== 'undefined' &&
+      window.innerWidth < 768
+    const roomChanged =
+      Boolean(targetRoomId) &&
+      String(targetRoomId) !== String(activeRoomIdRef.current || '')
+    const epochCancelled = opEpoch !== imageSendEpochRef.current
+    const missingAppendTarget = appendOnly && !imageSendModalRef.current?.items?.length
+    const leftMobileChat = !appendOnly && wasMobileChat && mobileViewRef.current !== 'chat'
+
+    if (
+      !isConversationMountedRef.current ||
+      roomChanged ||
+      epochCancelled ||
+      missingAppendTarget ||
+      leftMobileChat
+    ) {
+      return
+    }
+
+    const baseNow = Date.now()
+    const newItems = fileList.map((file, idx) => {
+      const url = URL.createObjectURL(file)
+      imageSendUrlsRef.current.add(url)
+      return {
+        id: `img-${baseNow}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
+        file,
+        url,
+        rotation: 0,
+        caption: '',
+        width: 0,
+        height: 0,
+        size: file.size,
+        preparedKey: null,
+        preparedFile: null,
+        preparedWidth: 0,
+        preparedHeight: 0,
+        preparedSize: 0,
+      }
+    })
+
+    // Open or append immediately (0ms wait) so large multi-photo batches never freeze UI.
     setImageSendModal((prev) => {
       if (prev && prev.items) {
-        return {
+        const combinedItems = [...prev.items, ...newItems]
+        const nextState = {
           ...prev,
-          items: [...prev.items, ...newItems],
+          qualityMode: prev.qualityMode || 'standard',
+          items: combinedItems,
+          activeIndex: combinedItems.length - 1,
         }
+        imageSendModalRef.current = nextState
+        return nextState
       }
-      return {
+      if (appendOnly) {
+        return prev
+      }
+      const nextState = {
         items: newItems,
         activeIndex: 0,
         showEmoji: false,
+        qualityMode: 'standard',
       }
+      imageSendModalRef.current = nextState
+      return nextState
+    })
+
+    // Hydrate natural dimensions asynchronously without blocking preview display.
+    newItems.forEach((created) => {
+      readImageDimensionsFromFile(created.file)
+        .then((dims) => {
+          if (!dims.width || !dims.height) return
+          if (!isConversationMountedRef.current || opEpoch !== imageSendEpochRef.current) return
+          setImageSendModal((prev) => {
+            if (!prev?.items?.length) return prev
+            let changed = false
+            const updatedItems = prev.items.map((it) => {
+              if (it.id !== created.id || (it.width && it.height)) return it
+              changed = true
+              return { ...it, width: dims.width, height: dims.height }
+            })
+            return changed ? { ...prev, items: updatedItems } : prev
+          })
+        })
+        .catch(() => {})
     })
   }
 
   const handleCloseImageSendModal = useCallback(() => {
-    const urlsToRevoke = []
-    setImageSendModal((prev) => {
-      if (prev?.items) {
-        prev.items.forEach((item) => {
-          if (item?.url) urlsToRevoke.push(item.url)
-        })
-      }
-      return null
-    })
+    imageSendEpochRef.current += 1
+    imageSendModalRef.current = null
+    const urlsToRevoke = Array.from(imageSendUrlsRef.current)
+    imageSendUrlsRef.current.clear()
+    setImageSendModal(null)
     if (urlsToRevoke.length > 0) {
-      setTimeout(() => {
+      urlsToRevoke.forEach((url) => imageSendPendingRevokeRef.current.add(url))
+      const timerId = setTimeout(() => {
+        imageSendRevokeTimersRef.current.delete(timerId)
         urlsToRevoke.forEach((url) => {
+          imageSendPendingRevokeRef.current.delete(url)
           try { URL.revokeObjectURL(url) } catch {}
         })
       }, 260)
+      imageSendRevokeTimersRef.current.add(timerId)
     }
     if (fileInputRef.current) fileInputRef.current.value = ''
     if (addMoreImagesInputRef.current) addMoreImagesInputRef.current.value = ''
   }, [])
 
+  const handleRequestCloseImageSendModal = useCallback(() => {
+    const current = imageSendModalRef.current
+    const items = current?.items || []
+    const hasTypedCaption = items.some((it) => Boolean(it?.caption && it.caption.trim()))
+    if (!hasTypedCaption) {
+      handleCloseImageSendModal()
+      return
+    }
+    triggerHaptic('light')
+    requestConfirm({
+      title: items.length > 1 ? 'Discard photo captions?' : 'Discard photo caption?',
+      message: items.length > 1
+        ? 'Your typed captions and selected photos will be discarded.'
+        : 'Your typed caption will be discarded.',
+      confirmLabel: 'Discard',
+      cancelLabel: 'Keep editing',
+      destructive: true,
+      icon: 'trash',
+      onConfirm: () => handleCloseImageSendModal(),
+    })
+  }, [handleCloseImageSendModal, requestConfirm])
+
   const handleRotateActiveImage = useCallback(() => {
     setImageSendModal((prev) => {
       if (!prev || !prev.items[prev.activeIndex]) return prev
+      const cur = prev.items[prev.activeIndex]
+      if (cur.file?.type === 'image/gif') return prev
       const nextItems = [...prev.items]
-      const cur = nextItems[prev.activeIndex]
       nextItems[prev.activeIndex] = {
         ...cur,
         rotation: (cur.rotation + 90) % 360,
@@ -4667,19 +4883,84 @@ export default function ChatConversation() {
     })
   }, [])
 
+  const activeImagePreviewItem = imageSendModal?.items?.[imageSendModal?.activeIndex] || imageSendModal?.items?.[0] || null
+  const activeImagePreviewId = activeImagePreviewItem?.id || null
+  const activeImagePreviewRotation = activeImagePreviewItem?.rotation || 0
+  const activeImagePreviewQualityMode = imageSendModal?.qualityMode === 'hd' ? 'hd' : 'standard'
+
+  // Pre-compute actual output resolution & byte size for the active preview item
+  // so header stats truthfully reflect what will be sent (Standard vs HD).
+  useEffect(() => {
+    if (!activeImagePreviewItem?.file || !activeImagePreviewId) return undefined
+    const normalizedRotation = ((Number(activeImagePreviewRotation) || 0) % 360 + 360) % 360
+    const targetKey = `${activeImagePreviewQualityMode}:${normalizedRotation}`
+    if (activeImagePreviewItem.preparedKey === targetKey && activeImagePreviewItem.preparedFile) {
+      return undefined
+    }
+
+    let cancelled = false
+    prepareImageForSend(activeImagePreviewItem.file, {
+      rotation: normalizedRotation,
+      hd: activeImagePreviewQualityMode === 'hd',
+    }).then((prepared) => {
+      if (cancelled) return
+      setImageSendModal((prev) => {
+        if (!prev?.items?.length) return prev
+        const currentQuality = prev.qualityMode === 'hd' ? 'hd' : 'standard'
+        if (currentQuality !== activeImagePreviewQualityMode) return prev
+        let changed = false
+        const nextItems = prev.items.map((item) => {
+          if (item.id !== activeImagePreviewId) return item
+          const itemRot = ((Number(item.rotation) || 0) % 360 + 360) % 360
+          if (itemRot !== normalizedRotation) return item
+          changed = true
+          return {
+            ...item,
+            preparedKey: targetKey,
+            preparedFile: prepared.file,
+            preparedWidth: prepared.width,
+            preparedHeight: prepared.height,
+            preparedSize: prepared.size,
+          }
+        })
+        return changed ? { ...prev, items: nextItems } : prev
+      })
+    }).catch(() => {})
+
+    return () => {
+      cancelled = true
+    }
+  }, [
+    activeImagePreviewId,
+    activeImagePreviewItem,
+    activeImagePreviewQualityMode,
+    activeImagePreviewRotation,
+    prepareImageForSend,
+  ])
+
   // Pre-Send Image Preview keyboard controls: ESC to dismiss, R to rotate
   useEffect(() => {
     if (!imageSendModal) return undefined
     const handleKeyDown = (e) => {
       if (e.key === 'Escape') {
-        handleCloseImageSendModal()
+        if (!confirmDialog) handleRequestCloseImageSendModal()
       } else if ((e.key === 'r' || e.key === 'R') && document.activeElement?.tagName !== 'INPUT' && document.activeElement?.tagName !== 'TEXTAREA') {
         handleRotateActiveImage()
       }
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [imageSendModal, handleCloseImageSendModal, handleRotateActiveImage])
+  }, [imageSendModal, confirmDialog, handleRequestCloseImageSendModal, handleRotateActiveImage])
+
+  useEffect(() => {
+    if (!imageSendModal?.items?.length) return
+    const strip = previewThumbStripRef.current
+    if (!strip) return
+    const activeThumb = strip.querySelector(`[data-preview-thumb-idx="${imageSendModal.activeIndex}"]`)
+    if (activeThumb && typeof activeThumb.scrollIntoView === 'function') {
+      activeThumb.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' })
+    }
+  }, [imageSendModal?.activeIndex, imageSendModal?.items?.length])
 
   const handleCaptionChange = (val) => {
     setImageSendModal((prev) => {
@@ -4694,10 +4975,22 @@ export default function ChatConversation() {
   }
 
   const handleRemovePreviewImage = (indexToRemove) => {
+    const targetUrl = imageSendModal?.items?.[indexToRemove]?.url
+    if (targetUrl && imageSendUrlsRef.current.has(targetUrl)) {
+      imageSendUrlsRef.current.delete(targetUrl)
+      try { URL.revokeObjectURL(targetUrl) } catch {}
+    }
+    if (imageSendModal?.items && imageSendModal.items.length <= 1) {
+      imageSendEpochRef.current += 1
+      imageSendModalRef.current = null
+      if (fileInputRef.current) fileInputRef.current.value = ''
+      if (addMoreImagesInputRef.current) addMoreImagesInputRef.current.value = ''
+    }
     setImageSendModal((prev) => {
       if (!prev) return null
       const target = prev.items[indexToRemove]
-      if (target) {
+      if (target?.url && imageSendUrlsRef.current.has(target.url)) {
+        imageSendUrlsRef.current.delete(target.url)
         try { URL.revokeObjectURL(target.url) } catch {}
       }
       const nextItems = prev.items.filter((_, i) => i !== indexToRemove)
@@ -4728,21 +5021,41 @@ export default function ChatConversation() {
     }
     if (e2eeSendBlock) {
       toast.error(e2eeSendBlock.warning)
+      if (e2eeSendBlock.reason === 'pin_required') {
+        openRecoverySetup()
+      }
       return
     }
     const files = Array.from(e.target.files || [])
     if (addMoreImagesInputRef.current) addMoreImagesInputRef.current.value = ''
     if (!files.length) return
+    const existingCount = imageSendModalRef.current?.items?.length || 0
+    if (existingCount >= MAX_IMAGE_BATCH_COUNT) {
+      toast.error(`You can send up to ${MAX_IMAGE_BATCH_COUNT} photos at once`)
+      return
+    }
+    const startEpoch = imageSendEpochRef.current
+    const targetRoomId = activeRoomIdRef.current
     const imageFiles = []
     let firstError = ''
     for (const f of files) {
+      if (!isConversationMountedRef.current || startEpoch !== imageSendEpochRef.current || !imageSendModalRef.current?.items?.length) {
+        return
+      }
       const check = await validateChatUploadFile(f, { allowedKinds: ['image'] })
       if (check.ok) imageFiles.push(f)
       else if (!firstError) firstError = check.error
     }
+    if (!isConversationMountedRef.current || startEpoch !== imageSendEpochRef.current || !imageSendModalRef.current?.items?.length) {
+      return
+    }
     if (firstError) toast.error(firstError)
     if (imageFiles.length) {
-      await openImageSendPreview(imageFiles)
+      await openImageSendPreview(imageFiles, {
+        appendOnly: true,
+        expectedEpoch: startEpoch,
+        targetRoomId,
+      })
     }
   }
 
@@ -4754,64 +5067,132 @@ export default function ChatConversation() {
     }
     if (e2eeSendBlock) {
       toast.error(e2eeSendBlock.warning)
+      if (e2eeSendBlock.reason === 'pin_required') {
+        openRecoverySetup()
+      }
       handleCloseImageSendModal()
       return
     }
-    if (!imageSendModal || !activeRoomId) return
-    if (isSendingRef.current) return
-    isSendingRef.current = true
+    const activeModal = imageSendModalRef.current || imageSendModal
+    if (!activeModal?.items?.length || !activeRoomId) return
+    const currentEpoch = imageSendEpochRef.current
+    if (imageSendConfirmEpochRef.current === currentEpoch) return
+    imageSendConfirmEpochRef.current = currentEpoch
 
-    try {
-      const itemsToSend = [...imageSendModal.items]
-      const currentTargetRoomId = activeRoomId
-      handleCloseImageSendModal()
+    const qualityMode = activeModal.qualityMode === 'hd' ? 'hd' : 'standard'
+    const isHd = qualityMode === 'hd'
+    const itemsToSend = [...activeModal.items]
+    const currentTargetRoomId = activeRoomId
+    const baseNow = Date.now()
 
-      for (const item of itemsToSend) {
-      try {
-        let fileToProcess = item.file
-        if (item.rotation % 360 !== 0) {
-          fileToProcess = await applyRotationToFile(fileToProcess, item.rotation)
-        }
-        const compressedFile = await compressImageFile(fileToProcess)
-        const localBlobUrl = URL.createObjectURL(compressedFile)
-        const tempId = -Date.now() - Math.floor(Math.random() * 100000)
-
-        const optimisticMsg = {
-          id: tempId,
-          room_id: currentTargetRoomId,
-          user_id: chatUser?.id,
-          sender_type: 'user',
-          sender_name: chatUser?.name || 'You',
-          username: chatUser?.username,
-          message: item.caption?.trim() || '',
-          media_url: localBlobUrl,
-          _previewUrl: localBlobUrl,
-          message_type: 'image',
-          created_at: new Date().toISOString(),
-          is_read: 0,
-          _pending: true,
-          _uploading: true,
-          _uploadProgress: 0,
-          _uploadFailed: false,
-          _failed: false,
-          _rawFile: compressedFile,
-          _caption: item.caption?.trim() || '',
-          _kind: 'image',
-        }
-
-        addOptimisticMediaMessage(optimisticMsg)
-        scrollToBottom(true)
-
-        // Upload in background with circular progress ring
-        uploadSingleMediaWithProgress(optimisticMsg)
-      } catch (err) {
-        console.warn('Error processing image:', err)
-        toast.error('Failed to prepare image for sending')
-        }
+    // Create optimistic bubbles synchronously in exact selection order so users
+    // get immediate feedback and subsequent batches/texts never get blocked or reordered.
+    const batchEntries = itemsToSend.map((item, idx) => {
+      const normalizedRotation = ((Number(item.rotation) || 0) % 360 + 360) % 360
+      const expectedKey = `${qualityMode}:${normalizedRotation}`
+      const cachedFile =
+        item.preparedKey === expectedKey && item.preparedFile ? item.preparedFile : null
+      const previewSource = cachedFile || item.file
+      const previewUrl = URL.createObjectURL(previewSource)
+      const tempId = -(baseNow + idx * 1000 + Math.floor(Math.random() * 900))
+      const clientId = `c_${baseNow}_${idx}_${Math.random().toString(36).slice(2, 9)}`
+      const optimisticMsg = {
+        id: tempId,
+        _clientId: clientId,
+        _sentAt: baseNow + idx,
+        room_id: currentTargetRoomId,
+        user_id: chatUser?.id,
+        sender_type: 'user',
+        sender_name: chatUser?.name || 'You',
+        username: chatUser?.username,
+        message: item.caption?.trim() || '',
+        media_url: previewUrl,
+        _previewUrl: previewUrl,
+        message_type: 'image',
+        created_at: new Date(baseNow + idx).toISOString(),
+        is_read: 0,
+        _pending: true,
+        _uploading: true,
+        _uploadProgress: 0,
+        _uploadFailed: false,
+        _failed: false,
+        _rawFile: cachedFile || item.file,
+        _caption: item.caption?.trim() || '',
+        _kind: 'image',
       }
-    } finally {
-      isSendingRef.current = false
-    }
+      addOptimisticMediaMessage(optimisticMsg)
+      return {
+        item,
+        normalizedRotation,
+        cachedFile,
+        previewUrl,
+        tempId,
+        optimisticMsg,
+      }
+    })
+
+    handleCloseImageSendModal()
+    scrollToBottom(true)
+
+    // Upload concurrently for speed, while strictly serializing server commits
+    // (0 -> 1 -> ... -> N-1) so album order and <=60s grouping stay intact.
+    let prevCommitPromise = Promise.resolve()
+    batchEntries.forEach((entry) => {
+      const waitForPrevCommit = prevCommitPromise
+      const taskPromise = (async () => {
+        try {
+          if (cancelledUploadsRef.current.has(entry.tempId)) {
+            cancelledUploadsRef.current.delete(entry.tempId)
+            return
+          }
+          let finalMsg = entry.optimisticMsg
+          if (!entry.cachedFile) {
+            const prepared = await prepareImageForSend(entry.item.file, {
+              rotation: entry.normalizedRotation,
+              hd: isHd,
+            })
+            if (cancelledUploadsRef.current.has(entry.tempId)) {
+              cancelledUploadsRef.current.delete(entry.tempId)
+              return
+            }
+            const compressedFile = prepared.file
+            if (compressedFile && compressedFile !== entry.item.file) {
+              const nextPreviewUrl = URL.createObjectURL(compressedFile)
+              const oldUrl = entry.previewUrl
+              updateMessageUploadState(entry.tempId, {
+                _rawFile: compressedFile,
+                _previewUrl: nextPreviewUrl,
+                media_url: nextPreviewUrl,
+              })
+              finalMsg = {
+                ...entry.optimisticMsg,
+                _rawFile: compressedFile,
+                _previewUrl: nextPreviewUrl,
+                media_url: nextPreviewUrl,
+              }
+              if (oldUrl && oldUrl.startsWith('blob:')) {
+                setTimeout(() => {
+                  try { URL.revokeObjectURL(oldUrl) } catch {}
+                }, 120)
+              }
+            }
+          }
+          await uploadSingleMediaWithProgress(finalMsg, {
+            beforeCommitSend: () => waitForPrevCommit,
+          })
+        } catch (err) {
+          console.warn('Error processing image:', err)
+          toast.error('Failed to prepare image for sending')
+          updateMessageUploadState(entry.tempId, {
+            _uploading: false,
+            _uploadFailed: true,
+            _pending: false,
+            _failReason: 'Failed to prepare image for sending',
+          })
+        }
+      })()
+      prevCommitPromise = taskPromise
+    })
   }
 
   // Shared by the file picker and drag-drop: validates extension, MIME, size,
@@ -4838,11 +5219,19 @@ export default function ChatConversation() {
 
     // Anchor the whole batch to the conversation that was open on selection.
     const targetRoomId = activeRoomId
+    const startEpoch = imageSendEpochRef.current
+    const wasMobileChat =
+      mobileViewRef.current === 'chat' &&
+      typeof window !== 'undefined' &&
+      window.innerWidth < 768
     const imageFiles = []
     const mediaFiles = []
     const rejected = []
 
     for (const file of list) {
+      if (!isConversationMountedRef.current || String(targetRoomId) !== String(activeRoomIdRef.current || '')) {
+        return
+      }
       const check = await validateChatUploadFile(file)
       if (!check.ok) {
         rejected.push(check.error)
@@ -4853,6 +5242,15 @@ export default function ChatConversation() {
       } else {
         mediaFiles.push({ file, kind: check.kind })
       }
+    }
+
+    if (
+      !isConversationMountedRef.current ||
+      String(targetRoomId) !== String(activeRoomIdRef.current || '') ||
+      startEpoch !== imageSendEpochRef.current ||
+      (wasMobileChat && mobileViewRef.current !== 'chat')
+    ) {
+      return
     }
 
     if (!imageFiles.length && !mediaFiles.length) {
@@ -4866,7 +5264,10 @@ export default function ChatConversation() {
     }
 
     if (imageFiles.length) {
-      await openImageSendPreview(imageFiles)
+      await openImageSendPreview(imageFiles, {
+        expectedEpoch: startEpoch,
+        targetRoomId,
+      })
     }
 
     for (const { file, kind } of mediaFiles) {
@@ -4901,14 +5302,21 @@ export default function ChatConversation() {
     }
     if (rawImages.length > 0) {
       e.preventDefault()
+      const startEpoch = imageSendEpochRef.current
+      const targetRoomId = activeRoomIdRef.current
       const validImages = []
       for (const img of rawImages) {
         const check = await validateChatUploadFile(img, { allowedKinds: ['image'] })
         if (check.ok) validImages.push(img)
         else toast.error(check.error)
       }
-      if (validImages.length > 0) {
-        await openImageSendPreview(validImages)
+      if (
+        validImages.length > 0 &&
+        isConversationMountedRef.current &&
+        startEpoch === imageSendEpochRef.current &&
+        String(targetRoomId || '') === String(activeRoomIdRef.current || '')
+      ) {
+        await openImageSendPreview(validImages, { expectedEpoch: startEpoch, targetRoomId })
       }
     }
   }, [activeRoomId, isComposerSendDisabled, uploadingImage, imageSendModal, openImageSendPreview])
@@ -4947,14 +5355,21 @@ export default function ChatConversation() {
 
       if (rawImages.length > 0) {
         e.preventDefault()
+        const startEpoch = imageSendEpochRef.current
+        const targetRoomId = activeRoomIdRef.current
         const validImages = []
         for (const img of rawImages) {
           const check = await validateChatUploadFile(img, { allowedKinds: ['image'] })
           if (check.ok) validImages.push(img)
           else toast.error(check.error)
         }
-        if (validImages.length > 0) {
-          await openImageSendPreview(validImages)
+        if (
+          validImages.length > 0 &&
+          isConversationMountedRef.current &&
+          startEpoch === imageSendEpochRef.current &&
+          String(targetRoomId || '') === String(activeRoomIdRef.current || '')
+        ) {
+          await openImageSendPreview(validImages, { expectedEpoch: startEpoch, targetRoomId })
         }
       }
     }
@@ -13204,9 +13619,26 @@ export default function ChatConversation() {
       {imageSendPresence.mounted && ((imageSendModal) => {
         if (!imageSendModal?.items?.length) return null
         const activeItem = imageSendModal.items[imageSendModal.activeIndex] || imageSendModal.items[0]
+        const isHd = imageSendModal.qualityMode === 'hd'
+        const isGif = activeItem.file?.type === 'image/gif'
+        const normalizedRotation = ((Number(activeItem.rotation) || 0) % 360 + 360) % 360
+        const expectedKey = `${isHd ? 'hd' : 'standard'}:${normalizedRotation}`
+        const isPrepared = activeItem.preparedKey === expectedKey && Boolean(activeItem.preparedFile)
+        const estimatedDims = computeScaledImageDimensions(activeItem.width, activeItem.height, {
+          rotation: normalizedRotation,
+          maxDimension: isGif ? 0 : getImageCompressionOptions(isHd).maxDimension,
+        })
+        const displayWidth = isPrepared && activeItem.preparedWidth ? activeItem.preparedWidth : estimatedDims.width
+        const displayHeight = isPrepared && activeItem.preparedHeight ? activeItem.preparedHeight : estimatedDims.height
+        const displaySizeLabel = isGif
+          ? formatMediaByteSize(activeItem.size)
+          : isPrepared
+            ? formatMediaByteSize(activeItem.preparedSize)
+            : 'Preparing…'
+        const qualityLabel = isGif ? 'GIF' : (isHd ? 'HD' : 'Standard')
         return (
           <div
-            className={`fixed inset-0 z-[60] bg-black/95 flex flex-col justify-between text-white backdrop-blur-2xl select-none overflow-hidden ${
+            className={`fixed inset-0 z-[60] bg-black/95 flex flex-col justify-between text-white backdrop-blur-2xl select-none overflow-hidden jdlx-privacy-sensitive ${
               imageSendPresence.isClosing ? 'animate-viewer-backdrop-exit pointer-events-none' : 'animate-viewer-backdrop'
             }`}
             role="dialog"
@@ -13216,13 +13648,13 @@ export default function ChatConversation() {
             tabIndex={-1}
           >
             {/* Top Toolbar */}
-            <div className={`w-full flex items-center justify-between px-3 sm:px-6 py-3 border-b border-white/10 bg-black/40 backdrop-blur-md z-10 ${
+            <div className={`w-full flex items-center justify-between gap-2 pl-[max(0.75rem,env(safe-area-inset-left,0px))] pr-[max(0.75rem,env(safe-area-inset-right,0px))] sm:px-6 pt-[max(0.75rem,env(safe-area-inset-top,0px))] pb-3 border-b border-white/10 bg-black/40 backdrop-blur-md z-10 ${
               imageSendPresence.isClosing ? 'animate-viewer-header-exit' : 'animate-viewer-header'
             }`}>
               <button
                 type="button"
-                onClick={handleCloseImageSendModal}
-                className="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 active:scale-95 text-white flex items-center justify-center transition border border-white/15 backdrop-blur-md cursor-pointer shrink-0 shadow-md"
+                onClick={handleRequestCloseImageSendModal}
+                className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-white/10 hover:bg-white/20 active:scale-95 text-white flex items-center justify-center transition border border-white/15 backdrop-blur-md cursor-pointer shrink-0 shadow-md"
                 title="Back / Discard"
                 aria-label="Back"
               >
@@ -13230,20 +13662,22 @@ export default function ChatConversation() {
               </button>
 
               {/* Center Details */}
-              <div className="flex flex-col items-center max-w-[50%] truncate text-center">
-                <span className="text-xs sm:text-sm font-bold text-white truncate">
-                  {activeConversation?.name || 'Send Photo'}
+              <div className="flex-1 flex flex-col items-center min-w-0 px-1 text-center">
+                <span className="text-xs sm:text-sm font-bold text-white truncate max-w-full">
+                  {getContactDisplayName(activeConversation) || 'Send Photo'}
                 </span>
-                <span className="text-[10px] text-zinc-400 font-mono flex items-center gap-1.5 truncate">
-                  {activeItem.width && activeItem.height ? `${activeItem.width}×${activeItem.height}` : ''}
-                  {activeItem.size ? ` • ${(activeItem.size / (1024 * 1024)).toFixed(1)}MB` : ''}
-                  <span className="text-[#facc15] font-semibold"> • HD Preview</span>
+                <span className="text-[10px] text-zinc-400 font-mono block truncate max-w-full">
+                  {displayWidth && displayHeight ? `${displayWidth}×${displayHeight}` : ''}
+                  {displaySizeLabel ? ` • ${displaySizeLabel}` : ''}
+                  <span className={isHd && !isGif ? 'text-[#facc15] font-semibold' : 'text-zinc-300 font-semibold'}>
+                    {` • ${qualityLabel}`}
+                  </span>
                 </span>
               </div>
 
-              {/* Right Tools: Rotate 90° & Top-Right Close Button */}
-              <div className="flex items-center gap-2 shrink-0">
-                {activeItem.rotation !== 0 && (
+              {/* Right Tools: Reset, HD Toggle, Rotate 90° & Close */}
+              <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+                {!isGif && activeItem.rotation !== 0 && (
                   <button
                     type="button"
                     onClick={() => {
@@ -13255,23 +13689,48 @@ export default function ChatConversation() {
                       })
                     }}
                     title="Reset rotation"
-                    className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 text-zinc-300 hover:text-white flex items-center justify-center transition border border-white/10 backdrop-blur-md cursor-pointer"
+                    aria-label="Reset rotation"
+                    className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-white/10 hover:bg-white/20 text-zinc-300 hover:text-white flex items-center justify-center transition border border-white/10 backdrop-blur-md cursor-pointer"
                   >
                     <RotateCcw className="w-4 h-4" />
                   </button>
                 )}
+                {!isGif && (
+                  <button
+                    type="button"
+                    aria-pressed={isHd}
+                    onClick={() => {
+                      triggerHaptic('light')
+                      setImageSendModal((prev) =>
+                        prev ? { ...prev, qualityMode: prev.qualityMode === 'hd' ? 'standard' : 'hd' } : prev
+                      )
+                    }}
+                    className={`h-9 sm:h-10 px-2.5 rounded-full text-[11px] font-black tracking-wide flex items-center justify-center transition border backdrop-blur-md cursor-pointer active:scale-95 ${
+                      isHd
+                        ? 'bg-[#facc15]/20 border-[#facc15] text-[#facc15] shadow-sm shadow-yellow-500/20'
+                        : 'bg-white/10 hover:bg-white/20 border-white/15 text-zinc-200'
+                    }`}
+                    title={isHd ? 'HD quality enabled (up to 2560px). Tap for Standard' : 'Standard quality (up to 1280px). Tap for HD'}
+                    aria-label={isHd ? 'HD quality enabled, switch to Standard' : 'Switch to HD quality'}
+                  >
+                    HD
+                  </button>
+                )}
+                {!isGif && (
+                  <button
+                    type="button"
+                    onClick={handleRotateActiveImage}
+                    className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-white/10 hover:bg-white/20 active:scale-95 text-white hover:text-[#facc15] flex items-center justify-center transition border border-white/10 backdrop-blur-md cursor-pointer"
+                    title="Rotate 90° (R)"
+                    aria-label="Rotate 90 degrees"
+                  >
+                    <RotateCw className="w-4 h-4 sm:w-5 sm:h-5" />
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={handleRotateActiveImage}
-                  className="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 active:scale-95 text-white hover:text-[#facc15] flex items-center justify-center transition border border-white/10 backdrop-blur-md cursor-pointer"
-                  title="Rotate 90° (R)"
-                >
-                  <RotateCw className="w-4 h-4 sm:w-5 sm:h-5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={handleCloseImageSendModal}
-                  className="w-10 h-10 rounded-full bg-white/10 hover:bg-rose-500/80 active:scale-95 text-white flex items-center justify-center transition border border-white/15 backdrop-blur-md cursor-pointer shadow-md hover:rotate-90"
+                  onClick={handleRequestCloseImageSendModal}
+                  className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-white/10 hover:bg-rose-500/80 active:scale-95 text-white flex items-center justify-center transition border border-white/15 backdrop-blur-md cursor-pointer shadow-md hover:rotate-90"
                   title="Close (Esc)"
                   aria-label="Close"
                 >
@@ -13282,29 +13741,58 @@ export default function ChatConversation() {
 
             {/* Center Active Image Preview Viewport with Smooth Pop-In */}
             <div className="flex-1 min-h-0 flex items-center justify-center p-4 relative overflow-hidden">
-              <img
+              <div
                 key={activeItem.id || activeItem.url}
-                src={activeItem.url}
-                alt="Selected"
-                style={{
-                  transform: `rotate(${activeItem.rotation}deg)`,
-                  transition: 'transform 0.2s cubic-bezier(0.16, 1, 0.3, 1)'
-                }}
-                className={`max-h-[55vh] sm:max-h-[62vh] max-w-[92vw] sm:max-w-[80vw] object-contain rounded-2xl shadow-2xl drop-shadow-2xl ${
+                className={`flex items-center justify-center ${
                   imageSendPresence.isClosing ? 'animate-viewer-image-exit' : 'animate-viewer-image'
                 }`}
-              />
+              >
+                <img
+                  src={activeItem.url}
+                  alt="Selected"
+                  style={{
+                    transform: `rotate(${activeItem.rotation}deg)`,
+                    transition: 'transform 0.2s cubic-bezier(0.16, 1, 0.3, 1)',
+                  }}
+                  className={`object-contain rounded-2xl shadow-2xl drop-shadow-2xl ${
+                    normalizedRotation % 180 !== 0
+                      ? 'max-w-[55dvh] sm:max-w-[62dvh] max-h-[92vw] sm:max-h-[80vw]'
+                      : 'max-h-[min(55dvh,100%)] sm:max-h-[min(62dvh,100%)] max-w-[92vw] sm:max-w-[80vw]'
+                  }`}
+                />
+              </div>
             </div>
 
             {/* Bottom Controls Area */}
-            <div className={`w-full bg-gradient-to-t from-black via-black/80 to-transparent pt-3 pb-3 sm:pb-6 z-10 flex flex-col gap-2.5 ${
+            <div className={`w-full bg-gradient-to-t from-black via-black/80 to-transparent pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom,0px))] sm:pb-[max(1.5rem,env(safe-area-inset-bottom,0px))] pl-[max(0rem,env(safe-area-inset-left,0px))] pr-[max(0rem,env(safe-area-inset-right,0px))] z-10 flex flex-col gap-2.5 ${
               imageSendPresence.isClosing ? 'animate-viewer-footer-exit' : 'animate-viewer-footer'
             }`}>
+              {/* Per-photo index & caption status indicator when sending multiple photos */}
+              {imageSendModal.items.length > 1 && (() => {
+                const captionedCount = imageSendModal.items.filter((it) => Boolean(it.caption?.trim())).length
+                return (
+                  <div className="flex items-center justify-center gap-2 px-4 text-[10.5px] font-semibold text-zinc-400">
+                    <span className="px-2 py-0.5 rounded-full bg-white/10 text-zinc-200 border border-white/10">
+                      Photo {imageSendModal.activeIndex + 1} of {imageSendModal.items.length}
+                    </span>
+                    {captionedCount > 0 && (
+                      <span className="text-[#facc15]">
+                        {captionedCount} {captionedCount === 1 ? 'caption' : 'captions'} added
+                      </span>
+                    )}
+                  </div>
+                )
+              })()}
+
               {/* Thumbnail Strip (if multiple photos, or add more) */}
-              <div className="flex items-center justify-center gap-2 px-4 overflow-x-auto max-w-xl mx-auto scrollbar-none py-1">
+              <div
+                ref={previewThumbStripRef}
+                className="flex items-center gap-2 px-4 overflow-x-auto w-fit max-w-full sm:max-w-xl mx-auto scrollbar-none py-1"
+              >
                 {imageSendModal.items.map((item, idx) => (
                   <div
                     key={item.id}
+                    data-preview-thumb-idx={idx}
                     onClick={() => setImageSendModal((prev) => ({ ...prev, activeIndex: idx }))}
                     className={`relative w-12 h-12 rounded-xl overflow-hidden cursor-pointer shrink-0 transition-all ${
                       idx === imageSendModal.activeIndex
@@ -13318,6 +13806,12 @@ export default function ChatConversation() {
                       style={{ transform: `rotate(${item.rotation}deg)` }}
                       className="w-full h-full object-cover"
                     />
+                    {Boolean(item.caption?.trim()) && (
+                      <span
+                        title="Caption added"
+                        className="absolute bottom-1 left-1 w-2 h-2 rounded-full bg-[#facc15] ring-1 ring-black/80 shadow-xs"
+                      />
+                    )}
                     {imageSendModal.items.length > 1 && (
                       <button
                         type="button"
@@ -13335,12 +13829,17 @@ export default function ChatConversation() {
                 ))}
                 <button
                   type="button"
+                  disabled={imageSendModal.items.length >= MAX_IMAGE_BATCH_COUNT}
                   onClick={() => {
                     pauseBlurShield(8000)
                     addMoreImagesInputRef.current?.click()
                   }}
-                  className="w-12 h-12 rounded-xl border border-dashed border-white/25 hover:border-yellow-400/60 hover:bg-white/5 text-zinc-400 hover:text-[#facc15] flex flex-col items-center justify-center gap-0.5 shrink-0 transition cursor-pointer disabled:opacity-30"
-                  title="Add more photos"
+                  className="w-12 h-12 rounded-xl border border-dashed border-white/25 hover:border-yellow-400/60 hover:bg-white/5 text-zinc-400 hover:text-[#facc15] flex flex-col items-center justify-center gap-0.5 shrink-0 transition cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+                  title={
+                    imageSendModal.items.length >= MAX_IMAGE_BATCH_COUNT
+                      ? `Maximum ${MAX_IMAGE_BATCH_COUNT} photos per batch`
+                      : 'Add more photos'
+                  }
                 >
                   <Plus className="w-4 h-4" />
                   <span className="text-[9px] font-bold">Add</span>
@@ -13378,7 +13877,12 @@ export default function ChatConversation() {
                   </button>
                   <input
                     type="text"
-                    placeholder="Add a caption..."
+                    data-image-caption-input="true"
+                    placeholder={
+                      imageSendModal.items.length > 1
+                        ? `Caption for photo ${imageSendModal.activeIndex + 1} of ${imageSendModal.items.length}...`
+                        : 'Add a caption...'
+                    }
                     value={activeItem.caption || ''}
                     onChange={(e) => handleCaptionChange(e.target.value)}
                     onKeyDown={(e) => {
@@ -13387,7 +13891,6 @@ export default function ChatConversation() {
                         handleConfirmSendImages()
                       }
                     }}
-                    autoFocus
                     maxLength={1000}
                     className="flex-1 bg-transparent text-sm text-white placeholder:text-zinc-500 focus:outline-none focus-visible:outline-none focus:ring-0 focus-visible:ring-0 no-focus-outline"
                   />
@@ -13465,7 +13968,7 @@ export default function ChatConversation() {
             tabIndex={-1}
             className={`flex max-h-[92dvh] w-full max-w-md flex-col overflow-hidden rounded-t-[24px] border-t shadow-2xl ${sheetModalMotionClass(contactInfoPresence.isClosing, 'md')} md:rounded-2xl md:border ${isLight ? 'border-slate-200 bg-white text-slate-900' : 'border-white/[0.07] bg-[#0f1114] text-white'}`}
           >
-            <SheetGrabHandle onDismiss={() => setShowContactInfoModal(false)} />
+            <SheetGrabHandle breakpoint="md" onDismiss={() => setShowContactInfoModal(false)} />
             <div className={`flex shrink-0 items-center justify-between border-b px-4 py-3 ${isLight ? 'border-slate-200' : 'border-white/[0.07]'}`}>
               <div className="flex items-center gap-2">
                 <Users className="h-4 w-4 text-amber-500" />
@@ -13693,7 +14196,7 @@ export default function ChatConversation() {
             tabIndex={-1}
             className={`flex max-h-[88dvh] w-full max-w-md flex-col overflow-hidden rounded-t-[24px] border p-4 pb-[max(1rem,env(safe-area-inset-bottom,0px))] md:pb-4 shadow-2xl ${sheetModalMotionClass(addGroupMembersPresence.isClosing, 'md')} md:rounded-2xl ${isLight ? 'border-slate-200 bg-white text-slate-900' : 'border-white/[0.07] bg-[#0f1114] text-white'}`}
           >
-            <SheetGrabHandle onDismiss={() => setShowAddGroupMembers(false)} />
+            <SheetGrabHandle breakpoint="md" onDismiss={() => setShowAddGroupMembers(false)} />
             <div className={`mb-3 flex items-center justify-between border-b pb-2 ${isLight ? 'border-slate-200' : 'border-white/[0.07]'}`}>
               <h3 className="flex items-center gap-2 text-sm font-bold"><UserPlus className="h-4 w-4 text-amber-500" /> Add members</h3>
               <button type="button" onClick={() => setShowAddGroupMembers(false)} aria-label="Close add members" className="ui-icon-btn h-8 w-8"><X className="h-4 w-4" /></button>
@@ -13759,7 +14262,7 @@ export default function ChatConversation() {
             tabIndex={-1}
             className={`flex max-h-[88dvh] w-full max-w-md flex-col overflow-hidden rounded-t-[24px] border p-4 pb-[max(1rem,env(safe-area-inset-bottom,0px))] md:pb-4 shadow-2xl ${sheetModalMotionClass(createGroupPresence.isClosing, 'md')} md:rounded-2xl ${isLight ? 'border-slate-200 bg-white text-slate-900' : 'border-white/[0.07] bg-[#0f1114] text-white'}`}
           >
-            <SheetGrabHandle onDismiss={() => setShowCreateGroupModal(false)} />
+            <SheetGrabHandle breakpoint="md" onDismiss={() => setShowCreateGroupModal(false)} />
             <div className={`mb-3 flex items-center justify-between border-b pb-2 ${isLight ? 'border-slate-200' : 'border-white/[0.07]'}`}>
               <h3 className="flex items-center gap-2 text-sm font-bold"><Users className="h-4 w-4 text-amber-500" /> New group</h3>
               <button type="button" onClick={() => setShowCreateGroupModal(false)} aria-label="Close create group" className="ui-icon-btn h-8 w-8"><X className="h-4 w-4" /></button>
@@ -13840,7 +14343,7 @@ export default function ChatConversation() {
           >
             {/* Top Sheet Grab Handle & Header */}
             <div className="relative pt-3 pb-2 px-5 sm:px-6 bg-gradient-to-b from-amber-500/10 via-yellow-500/5 to-transparent shrink-0">
-              <SheetGrabHandle onDismiss={() => setShowContactInfoModal(false)} />
+              <SheetGrabHandle breakpoint="md" onDismiss={() => setShowContactInfoModal(false)} />
               <div className="flex items-center justify-between mt-1">
                 <div className="flex items-center gap-2">
                   <span className="text-[11px] font-black uppercase tracking-wider text-amber-500 flex items-center gap-1.5">

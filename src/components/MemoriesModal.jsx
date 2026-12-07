@@ -20,6 +20,7 @@ import { useDialogA11y } from '../hooks/useDialogA11y'
 import { useChatStore } from '../store/useChatStore'
 import { getCapabilityStatus } from '../utils/platformCapabilities'
 import { saveBlobCrossPlatform } from '../utils/fileDownload'
+import { SheetGrabHandle } from './SwipeableConversationRow'
 
 const MEMORY_LABELS = [
   { key: 'all', label: 'All' },
@@ -236,9 +237,7 @@ export default function MemoriesModal({
           isLight ? 'bg-white border-slate-200 text-slate-900' : 'bg-[#121216] border-white/10 text-white'
         }`}
       >
-        <div className="sm:hidden flex justify-center pt-2.5 pb-0.5 shrink-0">
-          <div className="w-11 h-1 rounded-full bg-zinc-500/35" />
-        </div>
+        <SheetGrabHandle onDismiss={onClose} />
         {/* Header */}
         <div className={`px-4 sm:px-5 py-3.5 sm:py-4 border-b flex items-center justify-between gap-3 shrink-0 ${
           isLight ? 'border-slate-100 bg-slate-50/70' : 'border-white/10 bg-[#18181f]'

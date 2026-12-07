@@ -12,6 +12,81 @@
  * - Animated GIFs are safely bypassed to preserve animation frames.
  */
 
+export function getImageCompressionOptions(hd = false) {
+  if (hd) {
+    return {
+      maxDimension: 2560,
+      secondaryDimension: 1920,
+      initialQuality: 0.88,
+      secondaryQuality: 0.80,
+      maxByteThreshold: 2 * 1024 * 1024,
+    }
+  }
+  return {
+    maxDimension: 1280,
+    secondaryDimension: 1080,
+    initialQuality: 0.74,
+    secondaryQuality: 0.65,
+    maxByteThreshold: 320 * 1024,
+  }
+}
+
+export function computeScaledImageDimensions(width, height, { rotation = 0, maxDimension = 1280 } = {}) {
+  const w0 = Number(width) || 0
+  const h0 = Number(height) || 0
+  if (w0 <= 0 || h0 <= 0) return { width: 0, height: 0 }
+  const swapped = Math.abs(Number(rotation) || 0) % 180 !== 0
+  const rw = swapped ? h0 : w0
+  const rh = swapped ? w0 : h0
+  const longest = Math.max(rw, rh)
+  const scale = maxDimension > 0 && longest > maxDimension ? maxDimension / longest : 1
+  return {
+    width: Math.max(1, Math.round(rw * scale)),
+    height: Math.max(1, Math.round(rh * scale)),
+  }
+}
+
+export function formatMediaByteSize(bytes) {
+  const n = Number(bytes)
+  if (!Number.isFinite(n) || n <= 0) return ''
+  if (n < 1024) return `${Math.round(n)} B`
+  if (n < 1024 * 1024) return `${Math.max(1, Math.round(n / 1024))} KB`
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`
+}
+
+export async function readImageDimensionsFromFile(file) {
+  if (!file) return { width: 0, height: 0 }
+  if (typeof createImageBitmap === 'function') {
+    let bmp = null
+    try {
+      bmp = await createImageBitmap(file, { imageOrientation: 'from-image' })
+      return { width: bmp.width || 0, height: bmp.height || 0 }
+    } catch {
+      // fall through to Image()
+    } finally {
+      if (bmp && typeof bmp.close === 'function') {
+        try { bmp.close() } catch {}
+      }
+    }
+  }
+  if (typeof Image === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+    return { width: 0, height: 0 }
+  }
+  return new Promise((resolve) => {
+    const img = new Image()
+    const url = URL.createObjectURL(file)
+    img.onload = () => {
+      try { URL.revokeObjectURL(url) } catch {}
+      resolve({ width: img.naturalWidth || 0, height: img.naturalHeight || 0 })
+    }
+    img.onerror = () => {
+      try { URL.revokeObjectURL(url) } catch {}
+      resolve({ width: 0, height: 0 })
+    }
+    img.src = url
+  })
+}
+
 export async function compressImageForChat(file, options = {}) {
   if (!file || !file.type || !file.type.startsWith('image/')) {
     return file
@@ -24,6 +99,7 @@ export async function compressImageForChat(file, options = {}) {
 
   const {
     maxDimension = 1280,
+    secondaryDimension = 1080,
     initialQuality = 0.74,
     secondaryQuality = 0.65,
     maxByteThreshold = 320 * 1024, // 320KB cap for chat bubbles
@@ -105,9 +181,9 @@ export async function compressImageForChat(file, options = {}) {
       // Pass 1: Standard WhatsApp compression (1280px @ 74% quality)
       let blob = await renderToBlob(img, maxDimension, initialQuality)
 
-      // Pass 2: If still heavy (> 320KB), apply secondary WhatsApp aggressive pass (1080px @ 65% quality)
-      if (blob && blob.size > maxByteThreshold && maxDimension > 1080) {
-        const pass2Blob = await renderToBlob(img, 1080, secondaryQuality)
+      // Pass 2: If still heavy (> threshold), apply secondary adaptive pass
+      if (blob && blob.size > maxByteThreshold && maxDimension > secondaryDimension) {
+        const pass2Blob = await renderToBlob(img, secondaryDimension, secondaryQuality)
         if (pass2Blob && pass2Blob.size < blob.size) {
           blob = pass2Blob
         }
