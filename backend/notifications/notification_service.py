@@ -398,6 +398,23 @@ def is_chat_fcm_configured():
         return False
 
 
+def get_chat_fcm_project_id():
+    """Firebase project the FCM service account belongs to, or None.
+
+    Must match the ``project_id`` baked into the APK's google-services.json:
+    a service account from another project returns 404 for every device token,
+    so the send loop prunes it and the phone silently stops receiving pushes.
+    """
+    try:
+        account = _load_fcm_service_account()
+    except Exception:
+        return None
+    if not account:
+        return None
+    project_id = str(account.get('project_id') or '').strip()
+    return project_id or None
+
+
 def _get_fcm_access_token(service_account):
     global _fcm_credentials, _fcm_credentials_key
 

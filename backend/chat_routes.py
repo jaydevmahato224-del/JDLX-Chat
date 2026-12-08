@@ -1930,6 +1930,7 @@ def chat_push_public_key():
     notifications are active: nothing would ever arrive while it is closed.
     """
     from notifications.notification_service import (
+        get_chat_fcm_project_id,
         get_chat_vapid_public_key,
         is_chat_fcm_configured,
         is_chat_vapid_enabled,
@@ -1939,6 +1940,9 @@ def chat_push_public_key():
         'public_key': key,
         'enabled': bool(key and is_chat_vapid_enabled()),
         'native_enabled': bool(is_chat_fcm_configured()),
+        # Public Firebase project ids are safe to expose; a mismatch with the
+        # APK's google-services.json project makes every device push fail.
+        'native_project': get_chat_fcm_project_id(),
     }, "Chat push configuration")
 
 
@@ -6960,7 +6964,12 @@ def get_chat_unread_count():
         return success_response({
             'unread_messages': unread_msgs,
             'unread_notifications': unread_notifs,
-            'total_unread': unread_msgs + unread_notifs
+            # The bell badge opens the notification centre, so it must match the
+            # unread rows listed there. Every chat message ALSO writes a mirror
+            # row into official_chat_notifications for its recipient (DM, group,
+            # specialist), so adding unread_msgs here double-counted each unread
+            # chat: one unread message made the badge show "2" forever.
+            'total_unread': unread_notifs
         }, "Unread count retrieved")
     finally:
         conn.close()

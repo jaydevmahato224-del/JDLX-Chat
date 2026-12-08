@@ -1549,6 +1549,9 @@ def test_chat_push_subscription_and_friend_request_delivery(client, db, monkeypa
     key_data = key_res.get_json()['data']
     assert 'enabled' in key_data
     assert isinstance(key_data.get('native_enabled'), bool)
+    # FCM project id is only reported when a service account is configured.
+    assert 'native_project' in key_data
+    assert key_data['native_project'] is None or isinstance(key_data['native_project'], str)
 
     # 2. Subscription is stored against the CHAT user (not a storefront id).
     endpoint = 'https://push.example.test/sub/abc123'
@@ -2207,3 +2210,55 @@ def test_mark_room_read_marks_room_notifications_read_preserves_team_updates(cli
 
 
 
+
+
+def test_unread_badge_counts_each_notification_once(client, db):
+    """One unread chat must not make the bell badge show 2.
+
+    Every message writes both an official_chat_messages row and a mirror row in
+    official_chat_notifications, so the badge total used to add the same chat
+    twice and stayed stuck on an even number.
+    """
+    sender = client.post('/api/chat/auth/register', json={
+        'full_name': 'Badge Sender',
+        'username': 'badge_sender',
+        'phone': '9876500411',
+        'password': 'Password123',
+    }).get_json()['data']
+    receiver = client.post('/api/chat/auth/register', json={
+        'full_name': 'Badge Receiver',
+        'username': 'badge_receiver',
+        'phone': '9876500412',
+        'password': 'Password123',
+    }).get_json()['data']
+
+    sender_auth = {'Authorization': f"Bearer {sender['chat_token']}"}
+    recv_auth = {'Authorization': f"Bearer {receiver['chat_token']}"}
+
+    req = client.post('/api/chat/friends/request', headers=sender_auth, json={
+        'target_user_id': receiver['user']['id'],
+    })
+    req_id = req.get_json()['data']['request_id']
+    room_id = client.post('/api/chat/friends/respond', headers=recv_auth, json={
+        'request_id': req_id, 'action': 'accept',
+    }).get_json()['data']['room_id']
+
+    # Start from a clean badge (the friend-request notice is still unread).
+    client.post('/api/chat/notifications/read-all', headers=recv_auth)
+    assert client.get('/api/chat/unread-count', headers=recv_auth).get_json()['data']['total_unread'] == 0
+
+    client.post(f'/api/chat/rooms/{room_id}/messages', headers=sender_auth, json={'message': 'hello'})
+    counts = client.get('/api/chat/unread-count', headers=recv_auth).get_json()['data']
+    assert counts['unread_messages'] == 1
+    assert counts['unread_notifications'] == 1
+    assert counts['total_unread'] == 1
+
+    # Opening the room clears both the message and its notification.
+    client.post(f'/api/chat/rooms/{room_id}/read', headers=recv_auth, json={})
+    assert client.get('/api/chat/unread-count', headers=recv_auth).get_json()['data']['total_unread'] == 0
+
+    # Marking the notification centre read also clears the bell badge.
+    client.post(f'/api/chat/rooms/{room_id}/messages', headers=sender_auth, json={'message': 'again'})
+    assert client.get('/api/chat/unread-count', headers=recv_auth).get_json()['data']['total_unread'] == 1
+    client.post('/api/chat/notifications/read-all', headers=recv_auth)
+    assert client.get('/api/chat/unread-count', headers=recv_auth).get_json()['data']['total_unread'] == 0

@@ -98,10 +98,15 @@
             android:name="com.capacitorjs.plugins.pushnotifications.MessagingService"
             tools:node="remove" />
 
+        <!-- Priority must beat firebase-messaging's own stub service
+             (com.google.firebase.messaging.FirebaseMessagingService, priority
+             -500 in the library manifest). If that stub wins dispatch, a
+             data-only chat message reaches a service that does nothing and the
+             phone shows no notification at all. -->
         <service
             android:name=".CallMessagingService"
             android:exported="false">
-            <intent-filter>
+            <intent-filter android:priority="500">
                 <action android:name="com.google.firebase.MESSAGING_EVENT" />
             </intent-filter>
         </service>
