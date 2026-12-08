@@ -1,32 +1,32 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.7",
-  "versionCode": 10,
+  "versionName": "1.2.8",
+  "versionCode": 11,
   "channel": "production",
-  "releaseTitle": "90-Day Persistent Sessions, Logout Guards & Notification Polish",
-  "releasedAt": "2026-12-08T17:00:31Z",
-  "sizeBytes": 3834013,
-  "sha256": "4f014ec942fbcfd7c39f4a31694ac97884808ca6e67d4c585c735eeb3fe73ed8",
+  "releaseTitle": "Accurate Unread Badge, Reliable Background Push & Admin Flow Health",
+  "releasedAt": "2026-12-08T17:24:18Z",
+  "sizeBytes": 3835716,
+  "sha256": "04f4e5efc68887c94eea278426a637347953d7cd2a86ba4ddd8ba0d53fcd0d8c",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
   "fallbackDownloadUrl": "https://chat.jdlxmobile.in/downloads/official-chat.apk",
-  "summary": "Simplifies notifications and preferences, replaces raw handles with saved contact names and 'Sent you a chat', adds toggleable E2EE message previews with inline/lock-screen quick reply, and prompts for full-screen call alert access on startup.",
+  "summary": "The notification bell now counts every unread chat once instead of twice and clears completely after 'Mark all read', background alerts keep arriving when the app is closed or another tab is focused, and chat settings state honestly when server push is not configured.",
   "highlights": [
     {
-      "category": "Smart Notifications",
-      "title": "Contact Names, 'Sent you a chat' & Simplified Drawer",
-      "description": "Push alerts and notification cards now display saved nicknames or display names instead of raw @usernames, with a cleaner drawer and settings sheet."
+      "category": "Unread Badge",
+      "title": "Bell Counts Each Unread Chat Once",
+      "description": "The badge no longer adds a message to its own notification mirror, so one unread DM shows '1' instead of '2', and 'Mark all read' finally settles the badge to zero."
     },
     {
-      "category": "E2EE Preview & Direct Reply",
-      "title": "Toggleable Message Previews & Lock-Screen Quick Reply",
-      "description": "Synced toggle in Profile and Notification Settings decrypts chat previews locally on-device with native lock-screen Reply on Android APK and inline quick reply in foreground banners."
+      "category": "Background Push",
+      "title": "Alerts Outside the App & With Another Tab Focused",
+      "description": "The web service worker stops suppressing alerts just because another tab is focused, and the Android messaging service now outranks Firebase's stub service so data-only chat pushes can never be swallowed before they reach the notification helper."
     },
     {
-      "category": "Full-Screen Call Alerts",
-      "title": "Startup Permission Check & Persistent Alert Nudge",
-      "description": "Requests full-screen incoming call alert access after startup permissions and nudges users on Android APK and PWA whenever full-screen call alerts or background push are disabled."
+      "category": "Push Readiness",
+      "title": "Honest Status When Server Push Is Missing",
+      "description": "Chat notification settings now show 'Server push not configured' instead of claiming alerts are active, and the push config endpoint reports which Firebase project the server pushes from so a mismatched project is obvious."
     }
   ]
 }

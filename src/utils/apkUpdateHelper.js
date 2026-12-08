@@ -3,8 +3,8 @@ export const DEFAULT_APK_RELEASE_URL = 'https://jdlx-chat.vercel.app/downloads/a
 export const DEFAULT_APK_DOWNLOAD_URL = 'https://jdlx-chat.vercel.app/downloads/official-chat.apk'
 export const APK_CHECK_COOLDOWN_MS = 30 * 60 * 1000
 export const BUNDLED_APK_FALLBACK = Object.freeze({
-  versionName: '1.2.7',
-  versionCode: 10,
+  versionName: '1.2.8',
+  versionCode: 11,
 })
 
 const TRUSTED_APK_HOSTS = new Set([
