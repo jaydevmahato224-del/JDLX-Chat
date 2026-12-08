@@ -149,6 +149,7 @@ import {
 } from '../utils/callUiPreference'
 import {
   clearDeliveredNotificationsForTarget,
+  getNativePushStatus,
   initChatNativePush,
   syncChatPushToken,
   consumePendingChatPushNav
@@ -158,9 +159,12 @@ import {
   ACCOUNT_SCOPED_PREF_BASES,
   readAccountPrefJson,
   readMutedRoomsPref,
+  readPushPausedPref,
   writeAccountPrefJson,
   writeMutedRoomsPref,
 } from '../utils/accountPrefsStorage'
+import { getChatPushSubscriptionState, isChatPushSupported } from '../utils/push'
+import { resolvePushUiState } from '../utils/notificationCenterHelpers'
 import { registerNativeBackHandler } from '../utils/nativeBackHandler'
 import { useDialogA11y } from '../hooks/useDialogA11y'
 import {
@@ -205,6 +209,10 @@ import TeamUpdatesChat, { TeamAvatar } from '../components/TeamUpdatesChat'
 import SwipeableConversationRow, { SheetGrabHandle } from '../components/SwipeableConversationRow'
 import ImageLightboxModal from '../components/ImageLightboxModal'
 import StarredMessagesModal from '../components/StarredMessagesModal'
+import PushOptInBanner from '../components/PushOptInBanner'
+import NotificationsCenterDrawer from '../components/NotificationsCenterDrawer'
+import NotificationSettingsSheet from '../components/NotificationSettingsSheet'
+import { showForegroundPushToast } from '../utils/foregroundPushToast'
 import {
   ConfirmActionDialog,
   PrivacyShieldOverlay,
@@ -363,6 +371,7 @@ export default function ChatConversation() {
     clearChatHistory, 
     chatLogout,
     enablePushNotifications,
+    disablePushNotifications,
     startRealtime,
     stopRealtime,
     startSocialRealtime,
@@ -528,6 +537,19 @@ export default function ChatConversation() {
   const [showPushPrompt, setShowPushPrompt] = useState(false)
   const [showProfileDrawer, setShowProfileDrawer] = useState(false)
   const [showNotificationsDrawer, setShowNotificationsDrawer] = useState(false)
+  const [showNotificationSettings, setShowNotificationSettings] = useState(false)
+  const [pushPausedByUser, setPushPausedByUser] = useState(() =>
+    readPushPausedPref(typeof localStorage !== 'undefined' ? localStorage : null, chatUser?.id)
+  )
+  const [pushRuntimeState, setPushRuntimeState] = useState(() => ({
+    supported: isCapacitorNative() ? true : isChatPushSupported(),
+    permission: isCapacitorNative()
+      ? 'prompt'
+      : (typeof Notification !== 'undefined' ? Notification.permission : 'unsupported'),
+    hasSubscription: null,
+    serverConfigured: null,
+    hasCachedNativeToken: false,
+  }))
   const [showBroadcastComposer, setShowBroadcastComposer] = useState(false)
   const [broadcastTitle, setBroadcastTitle] = useState('')
   const [broadcastMessage, setBroadcastMessage] = useState('')
@@ -2634,6 +2656,7 @@ export default function ChatConversation() {
   }, 'input[type="search"], input[placeholder^="Search by @username"]')
   const profileDialogRef = useDialogA11y(showProfileDrawer, () => setShowProfileDrawer(false))
   const notificationsDialogRef = useDialogA11y(showNotificationsDrawer, () => setShowNotificationsDrawer(false))
+  const notificationSettingsDialogRef = useDialogA11y(showNotificationSettings, () => setShowNotificationSettings(false))
   const reportDialogRef = useDialogA11y(showReportModal, () => setShowReportModal(false))
   const imageSendDialogRef = useDialogA11y(
     Boolean(imageSendModal?.items?.length),
@@ -2881,6 +2904,7 @@ export default function ChatConversation() {
   const addFriendModalPresence = useAnimatedPresence(showAddFriendModal, 290)
   const profileDrawerPresence = useAnimatedPresence(showProfileDrawer, 290)
   const notificationsDrawerPresence = useAnimatedPresence(showNotificationsDrawer, 290)
+  const notificationSettingsPresence = useAnimatedPresence(showNotificationSettings, 290)
   const reportModalPresence = useAnimatedPresence(showReportModal, 290)
   const imageSendPresence = useAnimatedPresence(imageSendModal?.items?.length ? imageSendModal : null, 250)
   const contactInfoPresence = useAnimatedPresence(
@@ -3494,6 +3518,55 @@ export default function ChatConversation() {
     return () => clearInterval(timer)
   }, [chatToken, activeRoomId, activeScheduledCapsules, featureFlags?.secret_capsule, fetchRoomCapsules])
 
+  const refreshPushRuntimeState = useCallback(async () => {
+    const paused = readPushPausedPref(
+      typeof localStorage !== 'undefined' ? localStorage : null,
+      chatUser?.id
+    )
+    setPushPausedByUser(paused)
+    if (isCapacitorNative()) {
+      const status = await getNativePushStatus()
+      setPushRuntimeState({
+        supported: true,
+        permission: status.permission,
+        hasSubscription: status.synced,
+        serverConfigured: true,
+        hasCachedNativeToken: status.hasCachedToken,
+      })
+      return
+    }
+    const webState = await getChatPushSubscriptionState()
+    setPushRuntimeState({
+      supported: webState.supported,
+      permission: webState.permission,
+      hasSubscription: webState.hasSubscription,
+      serverConfigured: webState.serverConfigured,
+      hasCachedNativeToken: false,
+    })
+  }, [chatUser?.id])
+
+  const pushUiState = useMemo(() => resolvePushUiState({
+    isNative: isCapacitorNative(),
+    isIOS,
+    supported: pushRuntimeState.supported,
+    permission: isCapacitorNative()
+      ? (appPermissions?.notifications || pushRuntimeState.permission)
+      : pushRuntimeState.permission,
+    hasSubscription: pushRuntimeState.hasSubscription,
+    serverConfigured: pushRuntimeState.serverConfigured,
+    pausedByUser: pushPausedByUser,
+    hasCachedNativeToken: pushRuntimeState.hasCachedNativeToken,
+  }), [isIOS, pushRuntimeState, appPermissions?.notifications, pushPausedByUser])
+
+  useEffect(() => {
+    refreshPushRuntimeState().catch(() => {})
+  }, [refreshPushRuntimeState, showNotificationSettings, showProfileDrawer, showNotificationsDrawer])
+
+  const isLightRef = useRef(isLight)
+  isLightRef.current = isLight
+  const chatSoundsRef = useRef(chatSounds)
+  chatSoundsRef.current = chatSounds
+
   // 2a-contacts. Sync device contacts & load permission status after startup prompt.
   useEffect(() => {
     if (!chatToken || !chatUser?.id) return undefined
@@ -3514,16 +3587,23 @@ export default function ChatConversation() {
     hydratePermissionsAndContacts().catch(() => {})
 
     const onVisibility = () => {
-      if (document.visibilityState !== 'visible' || !isCapacitorNative()) return
+      if (document.visibilityState !== 'visible') return
+      refreshPushRuntimeState().catch(() => {})
+      if (!isCapacitorNative()) return
       getAppPermissionsStatus().then((status) => {
         if (cancelled) return
         setAppPermissions(status)
         if (status?.contacts === 'granted') {
           syncDeviceContacts({ requestPermission: false }).catch(() => {})
         }
-        if (status?.notifications === 'granted') {
+        const paused = readPushPausedPref(
+          typeof localStorage !== 'undefined' ? localStorage : null,
+          chatUser?.id
+        )
+        if (status?.notifications === 'granted' && !paused) {
           initChatNativePush({ userId: chatUser?.id })
             .then(() => syncChatPushToken({ userId: chatUser?.id }))
+            .then(() => refreshPushRuntimeState())
             .catch(() => {})
         }
       }).catch(() => {})
@@ -3533,7 +3613,7 @@ export default function ChatConversation() {
       cancelled = true
       document.removeEventListener('visibilitychange', onVisibility)
     }
-  }, [chatToken, chatUser?.id, syncDeviceContacts, fetchContactSuggestions])
+  }, [chatToken, chatUser?.id, syncDeviceContacts, fetchContactSuggestions, refreshPushRuntimeState])
 
   // 2-invite. Open the inviter's chat after login/registration when the user
   // arrived through a ?ref=@username invite link.
@@ -3651,34 +3731,18 @@ export default function ChatConversation() {
     const label = first.username ? `@${first.username}` : (first.name || 'Someone')
     const extra = fresh.length > 1 ? ` (+${fresh.length - 1} more)` : ''
 
-    toast.custom((t) => (
-      <button
-        type="button"
-        onClick={() => {
-          toast.dismiss(t.id)
-          setShowAddFriendModal(true)
-          setFriendModalTab('requests')
-        }}
-        className={`flex items-center gap-3 px-4 py-3 rounded-2xl border shadow-2xl text-left max-w-sm cursor-pointer active:scale-[0.98] transition-transform ${
-          isLight
-            ? 'bg-white border-slate-200 text-slate-900'
-            : 'bg-[#18181b] border-white/[0.07] text-white'
-        }`}
-        style={{ pointerEvents: 'auto' }}
-      >
-        <span className="w-9 h-9 rounded-xl bg-emerald-500/15 text-emerald-500 flex items-center justify-center shrink-0">
-          <UserPlus className="w-5 h-5" />
-        </span>
-        <span className="min-w-0">
-          <span className="block text-xs font-black truncate">New friend request</span>
-          <span className={`block text-[11px] font-medium truncate ${
-            isLight ? 'text-slate-600' : 'text-zinc-300'
-          }`}>
-            {label}{extra} wants to connect. Tap to review.
-          </span>
-        </span>
-      </button>
-    ), { duration: 7000 })
+    if (chatSoundsRef.current) playSound('notification')
+    showForegroundPushToast({
+      title: 'New friend request',
+      body: `${label}${extra} wants to connect. Tap to review.`,
+      notificationLike: { title: 'New friend request' },
+      isLight: isLightRef.current,
+      duration: 7000,
+      onOpen: () => {
+        setShowAddFriendModal(true)
+        setFriendModalTab('requests')
+      },
+    })
   }, [incomingRequests])
 
   // 2e. Web Push: re-register silently when permission was already granted,
@@ -3690,73 +3754,100 @@ export default function ChatConversation() {
     // not exist in the WebView and would only produce a server-config error.
     if (isCapacitorNative()) return
     if (!('Notification' in window) || !('PushManager' in window) || !('serviceWorker' in navigator)) return
-    if (Notification.permission === 'granted') {
-      enablePushNotifications({ silent: true })
+    const paused = readPushPausedPref(
+      typeof localStorage !== 'undefined' ? localStorage : null,
+      chatUser?.id
+    )
+    if (Notification.permission === 'granted' && !paused) {
+      enablePushNotifications({ silent: true }).finally(() => {
+        refreshPushRuntimeState().catch(() => {})
+      })
     } else if (Notification.permission === 'default') {
       setShowPushPrompt(true)
     }
-  }, [enablePushNotifications])
+  }, [enablePushNotifications, chatUser?.id, refreshPushRuntimeState])
 
   // 2f/2g. Notification + deep-link routing for web push, native FCM and a
   // cold-start URL. A message notification opens that exact chat; a friend
   // request opens the Requests tab.
-  useEffect(() => {
-    const openTarget = async (targetUrl) => {
-      let parsed
-      try {
-        parsed = new URL(targetUrl, window.location.origin)
-      } catch {
-        return
-      }
-      if (parsed.origin !== window.location.origin) return
-      if (parsed.searchParams.get('open') === 'team') {
-        selectConversation({ id: 'jdlx-team', room_type: 'team_updates' })
-        setMobileView('chat')
-        fetchConversations().catch(() => {})
-        return
-      }
-      if (parsed.searchParams.get('open') === 'requests') {
-        setShowAddFriendModal(true)
-        setFriendModalTab('requests')
-        return
-      }
-      if (parsed.searchParams.get('open') === 'suggestions') {
-        setShowAddFriendModal(true)
-        setFriendModalTab('contacts')
-        fetchContactSuggestions()
-        return
-      }
-      // Web Push / native FCM call notification: ring the in-app modal for the
-      // call that woke us, even if the watcher has not polled yet. Answering
-      // stays a manual tap in IncomingCallModal.
-      const incomingCallId = parsed.searchParams.get('incoming_call')
-      if (incomingCallId) {
-        handleCallDeepLink(incomingCallId, 'ring').catch(() => {})
-      }
-      const roomId = parsed.searchParams.get('room')
-      if (!roomId) return
-      if (parsed.searchParams.get('reconnect') === '1') {
-        useChatStore.getState().trackInnovationEvent('reconnect_mvp', 'opened')
-      }
-      await fetchConversations()
-      const conv = useChatStore.getState().conversations
-        .find((c) => sameId(c.id, roomId))
-      if (conv) {
-        await selectConversation(conv)
-        setMobileView('chat')
-        scrollToBottom(false)
-      }
+  const openNotificationTargetUrl = useCallback(async (targetUrl) => {
+    let parsed
+    try {
+      parsed = new URL(targetUrl, window.location.origin)
+    } catch {
+      return
     }
+    if (parsed.origin !== window.location.origin) return
+    if (parsed.searchParams.get('open') === 'team') {
+      selectConversation({ id: 'jdlx-team', room_type: 'team_updates' })
+      setMobileView('chat')
+      fetchConversations().catch(() => {})
+      return
+    }
+    if (parsed.searchParams.get('open') === 'requests') {
+      setShowAddFriendModal(true)
+      setFriendModalTab('requests')
+      return
+    }
+    if (parsed.searchParams.get('open') === 'suggestions') {
+      setShowAddFriendModal(true)
+      setFriendModalTab('contacts')
+      fetchContactSuggestions()
+      return
+    }
+    // Web Push / native FCM call notification: ring the in-app modal for the
+    // call that woke us, even if the watcher has not polled yet. Answering
+    // stays a manual tap in IncomingCallModal.
+    const incomingCallId = parsed.searchParams.get('incoming_call')
+    if (incomingCallId) {
+      handleCallDeepLink(incomingCallId, 'ring').catch(() => {})
+    }
+    const roomId = parsed.searchParams.get('room')
+    if (!roomId) return
+    if (parsed.searchParams.get('reconnect') === '1') {
+      useChatStore.getState().trackInnovationEvent('reconnect_mvp', 'opened')
+    }
+    await fetchConversations()
+    const conv = useChatStore.getState().conversations
+      .find((c) => sameId(c.id, roomId))
+    if (conv) {
+      await selectConversation(conv)
+      setMobileView('chat')
+      scrollToBottom(false)
+    }
+  }, [fetchConversations, selectConversation, scrollToBottom, handleCallDeepLink, fetchContactSuggestions])
 
+  useEffect(() => {
     const onServiceWorkerMessage = (event) => {
       if (event.data?.type === 'JDLX_CHAT_OPEN_REQUESTS') {
         setShowAddFriendModal(true)
         setFriendModalTab('requests')
       } else if (event.data?.type === 'JDLX_CHAT_OPEN_URL') {
-        openTarget(event.data.url)
+        openNotificationTargetUrl(event.data.url)
       }
     }
-    const onNativePush = (event) => openTarget(event.detail?.url)
+    const onNativePush = (event) => openNotificationTargetUrl(event.detail?.url)
+    const onForegroundPush = (event) => {
+      const detail = event?.detail || {}
+      if (!detail.body && !detail.title) return
+      event.preventDefault()
+      if (chatSoundsRef.current) playSound('notification')
+      showForegroundPushToast({
+        title: detail.title || 'JDLX Chat',
+        body: detail.body || '',
+        notificationLike: detail,
+        isLight: isLightRef.current,
+        duration: 5500,
+        onOpen: () => {
+          if (detail.url) {
+            openNotificationTargetUrl(detail.url)
+          } else {
+            setShowNotificationsDrawer(true)
+            fetchNotifications()
+          }
+        },
+      })
+    }
     const onIncomingCallPush = (event) => {
       const data = event?.detail || {}
       useChatStore.getState().wakeIncomingCallWatcher?.()
@@ -3772,12 +3863,13 @@ export default function ChatConversation() {
       navigator.serviceWorker.addEventListener('message', onServiceWorkerMessage)
     }
     window.addEventListener('jdlx:chat-push-nav', onNativePush)
+    window.addEventListener('jdlx:foreground-push', onForegroundPush)
     window.addEventListener('jdlx:incoming-call-push', onIncomingCallPush)
     window.addEventListener('jdlx:call-ended-push', onCallEndedPush)
 
     const pendingPushUrl = consumePendingChatPushNav()
     if (pendingPushUrl) {
-      openTarget(pendingPushUrl)
+      openNotificationTargetUrl(pendingPushUrl)
     }
 
     try {
@@ -3785,7 +3877,7 @@ export default function ChatConversation() {
       if (['requests', 'suggestions', 'team'].includes(params.get('open')) || params.get('room') || params.get('incoming_call')) {
         const target = window.location.href
         window.history.replaceState({}, document.title, window.location.pathname)
-        openTarget(target)
+        openNotificationTargetUrl(target)
       }
     } catch {
       /* ignore malformed URL */
@@ -3796,10 +3888,11 @@ export default function ChatConversation() {
         navigator.serviceWorker.removeEventListener('message', onServiceWorkerMessage)
       }
       window.removeEventListener('jdlx:chat-push-nav', onNativePush)
+      window.removeEventListener('jdlx:foreground-push', onForegroundPush)
       window.removeEventListener('jdlx:incoming-call-push', onIncomingCallPush)
       window.removeEventListener('jdlx:call-ended-push', onCallEndedPush)
     }
-  }, [fetchConversations, selectConversation, scrollToBottom, handleCallDeepLink, fetchContactSuggestions])
+  }, [openNotificationTargetUrl, handleCallDeepLink, fetchNotifications])
 
   // 3. Synchronously position a freshly opened chat at the bottom before paint,
   // and immediately disengage pinning the moment the user touches/wheels/scrolls.
@@ -4034,6 +4127,7 @@ export default function ChatConversation() {
       showStarredModal,
       showPwaInstallModal,
       showReportModal,
+      showNotificationSettings,
       showNotificationsDrawer,
       showBroadcastComposer,
       showProfileDrawer,
@@ -4098,6 +4192,7 @@ export default function ChatConversation() {
       if (s.showPwaInstallModal) { setShowPwaInstallModal(false); return true }
       if (s.showReportModal) { setShowReportModal(false); return true }
       if (s.showBroadcastComposer) { setShowBroadcastComposer(false); return true }
+      if (s.showNotificationSettings) { setShowNotificationSettings(false); return true }
       if (s.showNotificationsDrawer) { setShowNotificationsDrawer(false); return true }
       if (s.showProfileDrawer) { setShowProfileDrawer(false); return true }
       if (s.showAddFriendModal) { setShowAddFriendModal(false); return true }
@@ -6196,6 +6291,7 @@ export default function ChatConversation() {
         } else if (alias === 'notifications') {
           initChatNativePush({ userId: chatUser?.id })
             .then(() => syncChatPushToken({ force: true, userId: chatUser?.id }))
+            .then(() => refreshPushRuntimeState())
             .catch(() => {})
         }
       } else if (Date.now() - startedAt < 200) {
@@ -6212,12 +6308,69 @@ export default function ChatConversation() {
 
   const handleEnablePush = async () => {
     const res = await enablePushNotifications()
+    if (isCapacitorNative()) {
+      getAppPermissionsStatus().then(setAppPermissions).catch(() => {})
+    }
+    await refreshPushRuntimeState().catch(() => {})
     if (res?.success) {
       setShowPushPrompt(false)
-      toast.success('Notifications enabled for friend requests')
+      toast.success('Push notifications enabled!')
+    } else if (res?.denied && isCapacitorNative()) {
+      toast('Opening Android App Settings to allow notifications…', { icon: '⚙️' })
+      await openNativeAppSettings()
     } else {
       toast.error(res?.error || 'Could not enable notifications')
     }
+  }
+
+  const handleDisablePush = async () => {
+    const res = await disablePushNotifications()
+    await refreshPushRuntimeState().catch(() => {})
+    if (res?.success) {
+      toast.success('Push notifications paused on this device')
+    } else {
+      toast.error(res?.error || 'Could not pause notifications')
+    }
+  }
+
+  const handleRefreshPushSync = async () => {
+    if (isCapacitorNative()) {
+      const status = await getAppPermissionsStatus().catch(() => null)
+      if (status) setAppPermissions(status)
+      if (status?.notifications === 'granted' && !pushPausedByUser) {
+        await initChatNativePush({ userId: chatUser?.id })
+        await syncChatPushToken({ force: true, userId: chatUser?.id })
+        toast.success('Android FCM push synced')
+      } else {
+        toast('Notification status refreshed', { icon: '🔔' })
+      }
+    } else {
+      if (typeof Notification !== 'undefined' && Notification.permission === 'granted' && !pushPausedByUser) {
+        const res = await enablePushNotifications({ silent: false })
+        if (res?.success) toast.success('Web Push subscription synced')
+        else toast.error(res?.error || 'Could not sync push subscription')
+      } else {
+        toast('Notification status refreshed', { icon: '🔔' })
+      }
+    }
+    await refreshPushRuntimeState().catch(() => {})
+  }
+
+  const handleTestPushPreview = () => {
+    if (chatSounds) playSound('notification')
+    showForegroundPushToast({
+      title: chatBrandName,
+      body: 'Instant push alerts & sound cues are ready. Tap to open Notifications.',
+      notificationLike: { title: 'New message preview', room_id: activeRoomId || 1 },
+      isLight,
+      duration: 5000,
+      id: 'jdlx-test-push-preview',
+      onOpen: () => {
+        setShowNotificationSettings(false)
+        setShowNotificationsDrawer(true)
+        fetchNotifications()
+      },
+    })
   }
 
   const handleLogout = () => {
@@ -6997,9 +7150,9 @@ export default function ChatConversation() {
             aria-label={unreadCount > 0 ? `Chat notifications, ${unreadCount} unread` : 'Chat notifications'}
             className="ui-icon-btn relative h-9 w-9"
           >
-            <Bell className="w-[19px] h-[19px] stroke-[1.85]" />
+            <Bell className={`w-[19px] h-[19px] stroke-[1.85] ${unreadCount > 0 ? (isLight ? 'text-amber-600' : 'text-[#facc15]') : ''}`} />
             {unreadCount > 0 && (
-              <span className={`absolute top-1 right-1 min-w-[15px] h-[15px] px-1 rounded-full text-[9px] font-black flex items-center justify-center shadow-xs ${
+              <span className={`absolute top-1 right-1 min-w-[15px] h-[15px] px-1 rounded-full text-[9px] font-black flex items-center justify-center shadow-xs animate-badge-bounce ${
                 isLight ? 'bg-amber-500 text-white' : 'bg-[#facc15] text-[#09090b]'
               }`}>
                 {unreadCount > 9 ? '9+' : unreadCount}
@@ -7369,6 +7522,7 @@ export default function ChatConversation() {
           {/* Notifications Bell */}
           <button type="button"
             onClick={() => {
+              triggerHaptic('light')
               setShowNotificationsDrawer(true)
               fetchNotifications()
             }}
@@ -7376,9 +7530,9 @@ export default function ChatConversation() {
             aria-label={unreadCount > 0 ? `Chat notifications, ${unreadCount} unread` : 'Chat notifications'}
             className="ui-icon-btn relative"
           >
-            <Bell className="w-5 h-5 stroke-[1.85]" />
+            <Bell className={`w-5 h-5 stroke-[1.85] ${unreadCount > 0 ? (isLight ? 'text-amber-600' : 'text-[#facc15]') : ''}`} />
             {unreadCount > 0 && (
-              <span className={`absolute top-1.5 right-1.5 w-4 h-4 rounded-full text-[9px] font-black flex items-center justify-center shadow-sm ${
+              <span className={`absolute top-1.5 right-1.5 min-w-[16px] h-4 px-1 rounded-full text-[9px] font-black flex items-center justify-center shadow-sm animate-badge-bounce ${
                 isLight ? 'bg-amber-500 text-white' : 'bg-[#facc15] text-[#09090b]'
               }`}>
                 {unreadCount > 9 ? '9+' : unreadCount}
@@ -7548,40 +7702,14 @@ export default function ChatConversation() {
             </div>
           </div>
 
-          {/* One-time prompt for OS notifications (friend requests while the
-              app is closed). Hidden when permission is already granted/denied. */}
+          {/* One-time prompt for OS notifications (hidden when permission is already granted/denied). */}
           {showPushPrompt && (
-            <div className={`p-3 border-b ${
-              isLight ? 'border-slate-200 bg-emerald-50/70' : 'border-white/[0.07] bg-emerald-500/5'
-            }`}>
-              <div className="flex items-start gap-2">
-                <Bell className={`w-4 h-4 shrink-0 mt-0.5 ${isLight ? 'text-emerald-700' : 'text-emerald-400'}`} />
-                <div className="min-w-0 flex-1">
-                  <p className={`text-[11px] font-bold leading-snug ${
-                    isLight ? 'text-emerald-900' : 'text-emerald-200'
-                  }`}>
-                    Get friend requests even when Chat is closed
-                  </p>
-                  <button
-                    type="button"
-                    onClick={handleEnablePush}
-                    className="mt-1.5 px-3 py-1 rounded-lg bg-emerald-600 text-white text-[10px] font-black active:scale-95 transition-all cursor-pointer"
-                  >
-                    Enable notifications
-                  </button>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setShowPushPrompt(false)}
-                  title="Not now"
-                  className={`p-1 rounded-lg shrink-0 ${
-                    isLight ? 'text-slate-400 hover:text-slate-600' : 'text-zinc-500 hover:text-zinc-300'
-                  }`}
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            </div>
+            <PushOptInBanner
+              isLight={isLight}
+              onEnable={handleEnablePush}
+              onDismiss={() => setShowPushPrompt(false)}
+              onOpenSettings={() => setShowNotificationSettings(true)}
+            />
           )}
 
           {/* Pending Requests Notification Banner */}
@@ -12293,38 +12421,64 @@ export default function ChatConversation() {
                       )}
                     </div>
 
-                    <div className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
+                    <div className={`p-3.5 rounded-2xl border ${
                       isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
                     }`}>
-                      <div className="min-w-0">
-                        <div className={`text-xs font-black flex items-center gap-1.5 ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                          <Bell className="w-3.5 h-3.5 text-amber-500" />
-                          <span>Push Notifications</span>
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className={`text-xs font-black flex items-center gap-1.5 flex-wrap ${isLight ? 'text-slate-900' : 'text-white'}`}>
+                            <Bell className="w-3.5 h-3.5 text-amber-500" />
+                            <span>Push Notifications</span>
+                            <span className={`px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider border ${
+                              pushUiState.status === 'active'
+                                ? isLight
+                                  ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                                  : 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                                : pushUiState.status === 'denied'
+                                  ? isLight
+                                    ? 'bg-rose-50 border-rose-200 text-rose-700'
+                                    : 'bg-rose-500/15 border-rose-500/30 text-rose-300'
+                                  : isLight
+                                    ? 'bg-amber-50 border-amber-200 text-amber-800'
+                                    : 'bg-amber-500/15 border-amber-500/30 text-amber-300'
+                            }`}>
+                              {pushUiState.shortLabel}
+                            </span>
+                          </div>
+                          <div className={`text-[10px] font-medium mt-0.5 leading-snug ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                            {pushUiState.headline}
+                          </div>
                         </div>
-                        <div className={`text-[10px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                          Receive instant alerts on your lock screen when offline
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {pushUiState.canQuickEnable && pushUiState.status !== 'paused' && (
+                            <button
+                              type="button"
+                              onClick={handleEnablePush}
+                              className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-black text-xs font-black cursor-pointer active:scale-95 transition-all shadow-sm"
+                            >
+                              {pushUiState.needsNativeSettings ? 'Allow' : 'Enable'}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              triggerHaptic('light')
+                              setShowProfileDrawer(false)
+                              setShowNotificationSettings(true)
+                            }}
+                            className={`px-3 py-1.5 rounded-xl text-xs font-black cursor-pointer active:scale-95 transition-all border ${
+                              pushUiState.canQuickEnable && pushUiState.status !== 'paused'
+                                ? isLight
+                                  ? 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                                  : 'bg-[#27272a] border-white/10 text-zinc-200 hover:bg-white/10'
+                                : 'bg-gradient-to-r from-[#facc15] to-[#eab308] text-black border-transparent shadow-sm'
+                            }`}
+                          >
+                            Manage
+                          </button>
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          const res = await enablePushNotifications()
-                          if (isCapacitorNative()) {
-                            getAppPermissionsStatus().then(setAppPermissions).catch(() => {})
-                          }
-                          if (res.success) {
-                            toast.success('Push notifications enabled!')
-                          } else if (res.denied && isCapacitorNative()) {
-                            toast('Opening Android App Settings to allow notifications…', { icon: '⚙️' })
-                            await openNativeAppSettings()
-                          } else {
-                            toast.error(res.error || 'Notifications permission denied')
-                          }
-                        }}
-                        className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-black text-xs font-black cursor-pointer active:scale-95 transition-all shadow-sm shrink-0"
-                      >
-                        {isCapacitorNative() && appPermissions?.notifications === 'granted' ? 'Enabled' : 'Enable'}
-                      </button>
                     </div>
 
                     {isCapacitorNative() && (
@@ -12998,217 +13152,55 @@ export default function ChatConversation() {
         </div>
       )}
 
-      {/* ── NOTIFICATIONS DRAWER ── */}
-      {notificationsDrawerPresence.mounted && (
-        <div 
-          onClick={() => setShowNotificationsDrawer(false)}
-          className={`fixed inset-0 z-50 flex items-end sm:items-stretch sm:justify-end bg-black/60 backdrop-blur-sm ${backdropMotionClass(notificationsDrawerPresence.isClosing)}`}
-        >
-          <div 
-            onClick={(e) => e.stopPropagation()}
-            ref={notificationsDialogRef}
-            role="dialog"
-            aria-modal="true"
-            aria-label="Notifications"
-            tabIndex={-1}
-            className={`w-full sm:max-w-sm max-h-[85dvh] sm:max-h-full rounded-t-[24px] sm:rounded-none border-t sm:border-t-0 sm:border-l flex flex-col shadow-2xl ${drawerMotionClass(notificationsDrawerPresence.isClosing, 'sm')} transition-colors pb-[max(0.75rem,env(safe-area-inset-bottom,0px))] sm:pb-0 ${
-              isLight ? 'bg-white border-slate-200 text-slate-900' : 'bg-[#0f1114] border-white/[0.07] text-white'
-            }`}
-          >
-            <SheetGrabHandle onDismiss={() => setShowNotificationsDrawer(false)} />
+      {/* ── NOTIFICATIONS CENTER DRAWER ── */}
+      <NotificationsCenterDrawer
+        presence={notificationsDrawerPresence}
+        dialogRef={notificationsDialogRef}
+        isLight={isLight}
+        notifications={notifications || []}
+        teamUpdatesAvatar={teamUpdatesSummary?.contact_avatar}
+        officialChatLogo={officialChatLogo}
+        pushUiState={pushUiState}
+        onClose={() => setShowNotificationsDrawer(false)}
+        onRefresh={fetchNotifications}
+        onNotificationClick={handleNotificationClick}
+        onMarkRead={markNotificationRead}
+        onMarkAllRead={markAllNotificationsRead}
+        onDeleteNotification={deleteNotification}
+        onQuickEnablePush={handleEnablePush}
+        onOpenPushSettings={() => {
+          setShowNotificationsDrawer(false)
+          setShowNotificationSettings(true)
+        }}
+      />
 
-            <div className={`p-4 border-b flex items-center justify-between ${
-              isLight ? 'border-slate-200' : 'border-white/[0.07]'
-            }`}>
-              <div className="flex items-center gap-2">
-                <Bell className={`w-5 h-5 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
-                <h3 className={`font-semibold text-sm ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                  Chat Notifications
-                </h3>
-                {notifications && notifications.filter(n => !n.is_read).length > 0 && (
-                  <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-rose-500 text-white">
-                    {notifications.filter(n => !n.is_read).length} new
-                  </span>
-                )}
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  triggerHaptic('light')
-                  setShowNotificationsDrawer(false)
-                }}
-                title="Close notifications"
-                aria-label="Close notifications"
-                className={`cursor-pointer rounded-xl p-1.5 transition-colors ${
-                  isLight ? 'text-slate-500 hover:bg-slate-100' : 'text-zinc-400 hover:bg-[#18181b] hover:text-white'
-                }`}
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
-              {(!notifications || notifications.length === 0) ? (
-                <div className={`py-12 text-center text-xs ${isLight ? 'text-slate-400' : 'text-zinc-400'}`}>
-                  <Bell className="w-8 h-8 mx-auto mb-2 opacity-30" />
-                  No chat notifications yet.
-                </div>
-              ) : (
-                notifications.map((n) => {
-                  const isUnread = !n.is_read
-                  const lowerTitle = (n.title || '').toLowerCase()
-                  const lowerMsg = (n.message || '').toLowerCase()
-                  const isFriendReq = lowerTitle.includes('friend request') || lowerMsg.includes('friend request')
-                  const isContactSugg = lowerTitle.includes('contact on jdlx') || lowerMsg.includes('using jdlx chat') || lowerMsg.includes('now on jdlx chat')
-                  const isMsg = Boolean(n.room_id || lowerTitle.includes('message') || lowerTitle.includes('reply'))
-
-                  return (
-                    <div
-                      key={n.id}
-                      onClick={() => handleNotificationClick(n)}
-                      onKeyDown={(e) => {
-                        if (e.target !== e.currentTarget) return
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault()
-                          handleNotificationClick(n)
-                        }
-                      }}
-                      role="button"
-                      tabIndex={0}
-                      aria-label={`${n.is_read ? '' : 'Unread: '}${n.title}. ${n.message || ''}`.trim()}
-                      className={`group relative p-3.5 rounded-2xl border transition-all duration-150 cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 focus-visible:ring-offset-2 active:scale-[0.99] dark:focus-visible:ring-offset-[#0f1114] ${
-                        isUnread
-                          ? isLight
-                            ? 'border-amber-300 bg-amber-50/80 shadow-xs hover:bg-amber-100/70 hover:border-amber-400'
-                            : 'border-yellow-500/40 bg-yellow-500/10 hover:bg-yellow-500/15 hover:border-yellow-500/60'
-                          : isLight
-                            ? 'border-slate-200 bg-slate-50/70 hover:bg-slate-100/80 opacity-80 hover:opacity-100'
-                            : 'border-white/[0.07] bg-[#18181b]/70 hover:bg-[#18181b] opacity-75 hover:opacity-100'
-                      }`}
-                    >
-                      <div className="flex items-start gap-2.5">
-                        {/* Type Icon Badge */}
-                        {n.is_team_update ? (
-                          <div className="shrink-0 mt-0.5">
-                            <TeamAvatar logo={teamUpdatesSummary?.contact_avatar || officialChatLogo} isLight={isLight} size="sm" />
-                          </div>
-                        ) : (
-                          <div className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 mt-0.5 ${
-                            (isFriendReq || isContactSugg)
-                              ? 'bg-emerald-500/15 text-emerald-500'
-                              : isMsg
-                                ? isLight ? 'bg-amber-500/15 text-amber-600' : 'bg-yellow-500/15 text-yellow-400'
-                                : isLight ? 'bg-slate-200 text-slate-700' : 'bg-zinc-800 text-zinc-300'
-                          }`}>
-                            {isFriendReq ? (
-                              <UserPlus className="w-4 h-4" />
-                            ) : isContactSugg ? (
-                              <Users className="w-4 h-4" />
-                            ) : isMsg ? (
-                              <MessageCircle className="w-4 h-4" />
-                            ) : (
-                              <Bell className="w-4 h-4" />
-                            )}
-                          </div>
-                        )}
-
-                        {/* Content */}
-                        <div className="flex-1 min-w-0">
-                          <div className="flex items-center justify-between gap-1 mb-0.5">
-                            <span className={`text-xs font-black truncate ${
-                              isLight ? 'text-slate-900' : 'text-white'
-                            }`}>
-                              {n.title}
-                            </span>
-                            <span className={`text-[10px] shrink-0 font-medium ${
-                              isLight ? 'text-slate-400' : 'text-zinc-500'
-                            }`}>
-                              {formatTime(n.created_at)}
-                            </span>
-                          </div>
-
-                          <p className={`text-xs leading-relaxed line-clamp-2 ${
-                            isLight ? 'text-slate-600' : 'text-zinc-300'
-                          }`}>
-                            {n.message}
-                          </p>
-
-                          {/* Action hints & Delete action */}
-                          <div className="mt-2 flex items-center justify-between pt-1 border-t border-black/5 dark:border-white/5">
-                            <span className={`text-[10px] font-bold inline-flex items-center gap-1 ${
-                              isLight ? 'text-amber-700' : 'text-[#facc15]'
-                            }`}>
-                              {n.is_team_update ? 'Open team chat' : n.room_id ? 'Open chat' : isFriendReq ? 'View friend requests' : isContactSugg ? 'View contact suggestions' : 'View'}
-                              <ChevronRight className="w-3 h-3 group-hover:translate-x-0.5 transition-transform" />
-                            </span>
-
-                            <div className="flex items-center gap-1">
-                              {isUnread && (
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation()
-                                    markNotificationRead(n.id)
-                                  }}
-                                  title="Mark as read"
-                                  className={`p-1 rounded-lg text-[10px] font-semibold transition-colors cursor-pointer ${
-                                    isLight
-                                      ? 'hover:bg-slate-200 text-slate-500'
-                                      : 'hover:bg-zinc-700 text-zinc-400 hover:text-zinc-200'
-                                  }`}
-                                >
-                                  <Check className="w-3 h-3" />
-                                </button>
-                              )}
-                              {!n.is_team_update && <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation()
-                                  deleteNotification(n.id)
-                                }}
-                                title="Dismiss notification"
-                                className={`p-1 rounded-lg text-[10px] transition-colors cursor-pointer ${
-                                  isLight
-                                    ? 'hover:bg-rose-100 text-slate-400 hover:text-rose-600'
-                                    : 'hover:bg-rose-950/40 text-zinc-500 hover:text-rose-400'
-                                }`}
-                              >
-                                <Trash2 className="w-3 h-3" />
-                              </button>}
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                  )
-                })
-              )}
-            </div>
-
-            {notifications && notifications.length > 0 && (
-              <div className={`p-3 border-t flex items-center justify-between text-center ${
-                isLight ? 'border-slate-200 bg-slate-50/50' : 'border-white/[0.07] bg-[#0e0e11]'
-              }`}>
-                <span className={`text-[11px] ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                  {notifications.length} notification{notifications.length > 1 ? 's' : ''}
-                </span>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await markAllNotificationsRead()
-                    toast.success('Marked all as read')
-                  }}
-                  className={`text-xs font-bold hover:underline cursor-pointer ${
-                    isLight ? 'text-amber-700' : 'text-[#facc15]'
-                  }`}
-                >
-                  Mark all as read
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
+      {/* ── PUSH & NOTIFICATION PREFERENCES SHEET ── */}
+      <NotificationSettingsSheet
+        presence={notificationSettingsPresence}
+        dialogRef={notificationSettingsDialogRef}
+        isLight={isLight}
+        isNative={isCapacitorNative()}
+        isIOS={isIOS}
+        pushUiState={pushUiState}
+        chatSounds={chatSounds}
+        fullScreenCallUi={fullScreenCallUi}
+        appPermissions={appPermissions}
+        mutedRooms={mutedRooms}
+        conversations={conversations}
+        getContactDisplayName={getContactDisplayName}
+        onClose={() => setShowNotificationSettings(false)}
+        onEnablePush={handleEnablePush}
+        onDisablePush={handleDisablePush}
+        onRefreshPushState={handleRefreshPushSync}
+        onToggleChatSounds={handleToggleChatSounds}
+        onToggleFullScreenCallUi={handleToggleFullScreenCallUi}
+        onTestPreview={handleTestPushPreview}
+        onUnmuteRoom={unmuteRoom}
+        onOpenNativeAppSettings={openNativeAppSettings}
+        onOpenNativeFullScreenIntentSettings={openNativeFullScreenIntentSettings}
+        onOpenReconnectModal={() => setShowReconnectModal(true)}
+        onOpenGhostModal={() => setShowGhostModal(true)}
+      />
 
       {/* ── FLOATING MESSAGE ACTIONS POPUP (WhatsApp Style Floating Popover) ── */}
       {actionMenuPresence.mounted && ((actionMessage, actionMessageAnchor) => {
@@ -16538,8 +16530,8 @@ export default function ChatConversation() {
                 <h3 className="text-base font-black tracking-tight pt-1">
                   Mute Chat Notifications
                 </h3>
-                <p className="text-xs text-zinc-400 leading-relaxed max-w-xs mx-auto">
-                  Silence sound alerts for messages from <span className="font-bold text-amber-400">{getContactDisplayName(activeConversation)}</span>. Other participants won't see that you muted them.
+                <p className={`text-xs leading-relaxed max-w-xs mx-auto ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                  Silence sound alerts for messages from <span className={`font-bold ${isLight ? 'text-amber-700' : 'text-amber-400'}`}>{getContactDisplayName(activeConversation)}</span>. Other participants won't see that you muted them.
                 </p>
               </div>
 

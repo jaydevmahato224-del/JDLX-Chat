@@ -5,6 +5,7 @@ import { useShallow } from 'zustand/react/shallow'
 import { useChatStore } from './store/useChatStore'
 import { hasChatSessionHint } from './utils/apiFetch'
 import { initChatNativePush, syncChatPushToken } from './utils/nativePush'
+import { readPushPausedPref } from './utils/accountPrefsStorage'
 import { configureNativeCalls, clearNativeCalls, syncNativeFullScreenCallUi } from './utils/callNative'
 import { isFullScreenCallUiEnabled } from './utils/callUiPreference'
 import { ensureStartupPermissions } from './utils/appPermissions'
@@ -308,11 +309,15 @@ function App() {
     if (!chatToken || !chatUser?.id) return undefined
     let cancelled = false
     const uid = chatUser.id
-    initChatNativePush({ userId: uid }).then(() => {
-      if (!cancelled) syncChatPushToken({ userId: uid })
-    })
+    const isPaused = () =>
+      readPushPausedPref(typeof localStorage !== 'undefined' ? localStorage : null, uid)
+    if (!isPaused()) {
+      initChatNativePush({ userId: uid }).then(() => {
+        if (!cancelled) syncChatPushToken({ userId: uid })
+      })
+    }
     const onOnline = () => {
-      if (!cancelled) {
+      if (!cancelled && !isPaused()) {
         initChatNativePush({ userId: uid }).then(() => {
           if (!cancelled) syncChatPushToken({ userId: uid })
         })

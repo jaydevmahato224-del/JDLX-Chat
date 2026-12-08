@@ -170,6 +170,31 @@ export async function clearDeliveredNotificationsForTarget({ roomId = null, isTe
   }
 }
 
+/** Read-only snapshot of native push permission & cached token state. */
+export async function getNativePushStatus() {
+  if (!isCapacitorNative()) {
+    return {
+      supported: false,
+      permission: 'unsupported',
+      hasCachedToken: false,
+      synced: false,
+    }
+  }
+  let permission = 'prompt'
+  try {
+    permission = (await PushNotifications.checkPermissions()).receive || 'prompt'
+  } catch {
+    permission = 'prompt'
+  }
+  const cached = readCachedToken()
+  return {
+    supported: true,
+    permission,
+    hasCachedToken: Boolean(cached),
+    synced: Boolean(cached && syncedUserToken === `${activeUserId}:${cached}`),
+  }
+}
+
 /**
  * Explicit "Enable" action from settings.
  *
@@ -177,7 +202,7 @@ export async function clearDeliveredNotificationsForTarget({ roomId = null, isTe
  * request the OS notification permission and register with FCM instead. This
  * is what the settings button calls on native; it never touches VAPID.
  */
-export async function enableChatNativePush() {
+export async function enableChatNativePush({ userId = null } = {}) {
   if (!isCapacitorNative()) {
     return { success: false, error: 'Device notifications are only available in the app.' }
   }
@@ -195,10 +220,10 @@ export async function enableChatNativePush() {
         error: 'Notification permission denied. Allow notifications for JDLX Chat in Android settings.'
       }
     }
-    await initChatNativePush()
+    await initChatNativePush({ userId })
     const cached = readCachedToken()
     if (cached) {
-      await syncChatPushToken({ force: true })
+      await syncChatPushToken({ force: true, userId })
     } else {
       await PushNotifications.register()
     }
@@ -285,7 +310,23 @@ export async function initChatNativePush({ userId = null } = {}) {
         }
         const title = notification?.title || 'JDLX Chat'
         const body = notification?.body || ''
-        if (body) toast(`${title}: ${body}`, { duration: 5000 })
+        if (body) {
+          const event = new CustomEvent('jdlx:foreground-push', {
+            cancelable: true,
+            detail: {
+              title,
+              body,
+              url: typeof data.url === 'string' ? data.url : '',
+              type: typeof data.type === 'string' ? data.type : '',
+              room_id: data.room_id ?? null,
+              open: typeof data.open === 'string' ? data.open : '',
+            },
+          })
+          const notHandled = window.dispatchEvent(event)
+          if (notHandled) {
+            toast(`${title}: ${body}`, { duration: 5000 })
+          }
+        }
       }),
       await PushNotifications.addListener('pushNotificationActionPerformed', (action) => {
         const url = action?.notification?.data?.url

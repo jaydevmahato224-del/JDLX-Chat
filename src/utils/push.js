@@ -44,6 +44,45 @@ export function getChatPushPermission() {
   return Notification.permission
 }
 
+/**
+ * Non-intrusive inspection of current Web Push subscription & server VAPID readiness.
+ * Never prompts for permission.
+ */
+export async function getChatPushSubscriptionState() {
+  if (!isChatPushSupported()) {
+    return {
+      supported: false,
+      permission: 'unsupported',
+      hasSubscription: false,
+      serverConfigured: false,
+    }
+  }
+  const permission = Notification.permission
+  let hasSubscription = false
+  let serverConfigured = null
+  try {
+    const registration =
+      (await navigator.serviceWorker.getRegistration('/'))
+      || (await navigator.serviceWorker.getRegistration())
+    const subscription = await registration?.pushManager?.getSubscription()
+    hasSubscription = Boolean(subscription)
+  } catch {
+    hasSubscription = false
+  }
+  try {
+    const key = await getVapidPublicKey()
+    serverConfigured = Boolean(key)
+  } catch {
+    serverConfigured = null
+  }
+  return {
+    supported: true,
+    permission,
+    hasSubscription,
+    serverConfigured,
+  }
+}
+
 async function getVapidPublicKey() {
   if (cachedPublicKey !== null) return cachedPublicKey
   try {
@@ -74,7 +113,13 @@ export async function subscribeToChatPush({ requestPermission = true } = {}) {
       permission = await withBlurShieldPaused(() => Notification.requestPermission(), 15000)
     }
     if (permission !== 'granted') {
-      return { success: false, error: 'Notification permission was not granted.' }
+      return {
+        success: false,
+        denied: permission === 'denied',
+        error: permission === 'denied'
+          ? 'Notifications are blocked in your browser site settings.'
+          : 'Notification permission was not granted.',
+      }
     }
 
     const publicKey = await getVapidPublicKey()

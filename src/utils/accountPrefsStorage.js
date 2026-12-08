@@ -12,6 +12,7 @@ export const ACCOUNT_SCOPED_PREF_BASES = Object.freeze({
   disappearingSettings: 'jdlx_chat_disappearing_settings',
   disappearingBaselines: 'jdlx_chat_disappearing_baselines',
   verifiedContacts: 'jdlx_chat_verified_contacts',
+  pushPaused: 'jdlx_chat_push_paused',
 })
 
 export function buildAccountPrefKey(baseKey, userId) {
@@ -127,5 +128,15 @@ export function writeMutedRoomsPref(storage, userId, value) {
     value,
     { legacyKeys: [ACCOUNT_SCOPED_PREF_BASES.mutedRoomsV1] }
   )
+}
+
+export function readPushPausedPref(storage, userId) {
+  return Boolean(
+    readAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.pushPaused, userId, false)
+  )
+}
+
+export function writePushPausedPref(storage, userId, paused) {
+  return writeAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.pushPaused, userId, Boolean(paused))
 }
 

@@ -5,8 +5,10 @@ import {
   clearAccountPrefKeys,
   readAccountPrefJson,
   readMutedRoomsPref,
+  readPushPausedPref,
   writeAccountPrefJson,
   writeMutedRoomsPref,
+  writePushPausedPref,
 } from './accountPrefsStorage.js'
 
 function createMemStorage(initial = {}) {
@@ -40,11 +42,15 @@ test('accountPrefsStorage migrates legacy keys into per-user keys and prevents c
   // Writing Account 2 does not affect Account 1
   writeAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.pinnedRooms, 2, [44])
   writeMutedRoomsPref(storage, 2, { 55: { until: 'always' } })
+  writePushPausedPref(storage, 1, true)
+  assert.equal(readPushPausedPref(storage, 1), true)
+  assert.equal(readPushPausedPref(storage, 2), false)
   assert.deepEqual(readAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.pinnedRooms, 1, []), [11, 22])
   assert.deepEqual(readAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.pinnedRooms, 2, []), [44])
 
   // Logout cleanup wipes Account 1 prefs without touching Account 2 or jdlx_chat_hidden_rooms
   clearAccountPrefKeys(storage, 1)
+  assert.equal(readPushPausedPref(storage, 1), false)
   assert.deepEqual(readAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.pinnedRooms, 1, []), [])
   assert.deepEqual(readAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.pinnedRooms, 2, []), [44])
   assert.equal(storage.getItem('jdlx_chat_hidden_rooms'), JSON.stringify([99]))

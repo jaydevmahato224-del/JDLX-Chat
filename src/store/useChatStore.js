@@ -36,7 +36,7 @@ import {
   sanitizeCachedFriend,
   sanitizeCachedMessage,
 } from '../utils/cacheSanitizers'
-import { clearAccountPrefKeys } from '../utils/accountPrefsStorage'
+import { clearAccountPrefKeys, writePushPausedPref } from '../utils/accountPrefsStorage'
 import { readMutedRoomsFromStorage } from '../utils/liveNotificationContext'
 import { clearUserLocalVault, scrubLegacyLocalVaultStorage } from '../utils/localVault'
 import { subscribeToChatPush, unsubscribeFromChatPush } from '../utils/push'
@@ -5464,20 +5464,32 @@ export const useChatStore = create((set, get) => ({
   // has no Push API, so routing the APK through VAPID used to fail with
   // "Push notifications are not configured on the server yet."
   enablePushNotifications: async ({ silent = false } = {}) => {
+    const uid = get().chatUser?.id
     if (!get().chatToken) return { success: false, error: 'Not authenticated' }
-    if (isCapacitorNative()) return enableChatNativePush()
+    if (!silent) {
+      writePushPausedPref(typeof localStorage !== 'undefined' ? localStorage : null, uid, false)
+    }
+    if (isCapacitorNative()) return enableChatNativePush({ userId: uid })
     return subscribeToChatPush({ requestPermission: !silent })
   },
 
   disablePushNotifications: async () => {
+    const uid = get().chatUser?.id
     if (!get().chatToken) return { success: false, error: 'Not authenticated' }
     if (isCapacitorNative()) {
       const disabled = await disableChatNativePush()
+      if (disabled) {
+        writePushPausedPref(typeof localStorage !== 'undefined' ? localStorage : null, uid, true)
+      }
       return disabled
         ? { success: true }
         : { success: false, error: 'Could not disable device notifications.' }
     }
-    return unsubscribeFromChatPush()
+    const res = await unsubscribeFromChatPush()
+    if (res?.success) {
+      writePushPausedPref(typeof localStorage !== 'undefined' ? localStorage : null, uid, true)
+    }
+    return res
   },
 
   // Notifications
