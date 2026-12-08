@@ -39,6 +39,7 @@ public class CallBridgePlugin extends Plugin {
         String token = call.getString("token", "");
         String apiBaseUrl = call.getString("apiBaseUrl", "");
         Boolean fullScreenCallUi = call.getBoolean("fullScreenCallUi");
+        Boolean notificationPreview = call.getBoolean("notificationPreview");
         SharedPreferences.Editor editor = CallNotificationHelper.prefs(getContext()).edit();
         editor.putString(CallNotificationHelper.PREF_TOKEN, token == null ? "" : token);
         editor.putString(CallNicknames.PREF_USER, call.getString("userId", ""));
@@ -47,6 +48,9 @@ public class CallBridgePlugin extends Plugin {
         }
         if (fullScreenCallUi != null) {
             editor.putBoolean(CallNotificationHelper.PREF_FULLSCREEN_CALL_UI, fullScreenCallUi);
+        }
+        if (notificationPreview != null) {
+            editor.putBoolean(RoomCryptoKeys.PREF_NOTIFICATION_PREVIEW, notificationPreview);
         }
         editor.apply();
         call.resolve();
@@ -59,6 +63,41 @@ public class CallBridgePlugin extends Plugin {
             call.resolve();
         } catch (Exception e) {
             call.reject("Could not save call nicknames", e);
+        }
+    }
+
+    @PluginMethod
+    public void setNotificationPreview(PluginCall call) {
+        boolean enabled = Boolean.TRUE.equals(call.getBoolean("enabled", true));
+        RoomCryptoKeys.setNotificationPreviewEnabled(getContext(), enabled);
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void setNotificationDisplayNames(PluginCall call) {
+        try {
+            RoomCryptoKeys.saveDisplayNames(
+                getContext(),
+                call.getString("userId", ""),
+                call.getString("displayNames", "{}")
+            );
+            call.resolve();
+        } catch (Exception e) {
+            call.reject("Could not save display names", e);
+        }
+    }
+
+    @PluginMethod
+    public void setRoomCryptoKeys(PluginCall call) {
+        try {
+            RoomCryptoKeys.saveRoomKeys(
+                getContext(),
+                call.getString("userId", ""),
+                call.getString("roomKeys", "{}")
+            );
+            call.resolve();
+        } catch (Exception e) {
+            call.reject("Could not save room crypto keys", e);
         }
     }
 
@@ -79,6 +118,8 @@ public class CallBridgePlugin extends Plugin {
         editor.remove(CallNicknames.PREF_USER);
         if (!Boolean.TRUE.equals(call.getBoolean("keepNicknameSnapshot", false))) {
             editor.remove(CallNicknames.PREF_DATA);
+            editor.remove(RoomCryptoKeys.PREF_DISPLAY_NAMES_DATA);
+            editor.remove(RoomCryptoKeys.PREF_ROOM_KEYS_DATA);
         }
         editor.apply();
         call.resolve();
@@ -104,7 +145,16 @@ public class CallBridgePlugin extends Plugin {
             );
         }
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        getContext().startActivity(intent);
+        try {
+            getContext().startActivity(intent);
+        } catch (Exception ignored) {
+            Intent fallback = new Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:" + getContext().getPackageName())
+            );
+            fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(fallback);
+        }
         call.resolve();
     }
 
@@ -182,6 +232,21 @@ public class CallBridgePlugin extends Plugin {
         } catch (Exception ignored) {
             /* ignore */
         }
+    }
+
+    static String readStoredRefreshToken(android.content.Context context) {
+        if (context == null) return null;
+        String stored = CallNotificationHelper.prefs(context).getString(PREF_REFRESH_TOKEN, null);
+        return decryptRefreshToken(stored);
+    }
+
+    static void saveStoredRefreshToken(android.content.Context context, String token) {
+        if (context == null || token == null || token.trim().isEmpty()) return;
+        String encoded = encryptRefreshToken(token.trim());
+        CallNotificationHelper.prefs(context)
+            .edit()
+            .putString(PREF_REFRESH_TOKEN, encoded)
+            .commit();
     }
 
     @PluginMethod

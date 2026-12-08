@@ -39,6 +39,7 @@ import {
 import { clearAccountPrefKeys, writePushPausedPref } from '../utils/accountPrefsStorage'
 import { readMutedRoomsFromStorage } from '../utils/liveNotificationContext'
 import { clearUserLocalVault, scrubLegacyLocalVaultStorage } from '../utils/localVault'
+import { clearSwNotificationMeta } from '../utils/swNotificationMeta'
 import { subscribeToChatPush, unsubscribeFromChatPush } from '../utils/push'
 import { disableChatNativePush, enableChatNativePush } from '../utils/nativePush'
 import {
@@ -1742,6 +1743,7 @@ export const useChatStore = create((set, get) => ({
       clearUserChatCaches(uid)
       clearIdentity(uid).catch(() => {})
     }
+    clearSwNotificationMeta().catch(() => {})
     if (isManual) {
       // Server-side revocation: only when the user explicitly clicks logout,
       // bumping chat_users.min_token_iat revokes this session on the server and
@@ -4963,14 +4965,38 @@ export const useChatStore = create((set, get) => ({
             }
             if (roomId && String(get().activeRoomId) === String(roomId)) {
               get().fetchRoomMessages(roomId)
-            } else if (!isRoomSoundMuted(roomId, myId)) {
+            } else if (roomId && !isRoomSoundMuted(roomId, myId)) {
               // Message for a room that is not on screen: the open-room chime
               // cannot fire, so cue it here — softer when the app is backgrounded.
-              playSound(
-                typeof document !== 'undefined' && document.visibilityState === 'visible'
-                  ? 'receive'
-                  : 'notification'
-              )
+              const isVisible = typeof document !== 'undefined' && document.visibilityState === 'visible'
+              playSound(isVisible ? 'receive' : 'notification')
+              if (!isCapacitorNative() && isVisible && typeof window !== 'undefined') {
+                get().fetchConversations().then(() => {
+                  if (String(get().activeRoomId || '') === String(roomId)) return
+                  const conv = get().conversations.find((c) => sameId(c.id, roomId))
+                  if (!conv) return
+                  const senderName = conv.is_group
+                    ? (conv.last_message_sender_name || conv.contact_name || 'Someone')
+                    : (conv.contact_name || 'Friend')
+                  window.dispatchEvent(new CustomEvent('jdlx:foreground-push', {
+                    cancelable: true,
+                    detail: {
+                      type: 'chat_message',
+                      room_id: String(roomId),
+                      message_id: msgId > 0 ? String(msgId) : null,
+                      sender_id: senderId != null ? String(senderId) : null,
+                      sender_name: senderName,
+                      room_title: conv.is_group ? (conv.contact_name || 'Group') : '',
+                      is_group: Boolean(conv.is_group),
+                      title: conv.is_group ? (conv.contact_name || 'Group') : senderName,
+                      body: conv.last_message || 'Sent you a chat',
+                      message_type: conv.last_message_type || 'text',
+                      has_media: Boolean(conv.last_message_type && conv.last_message_type !== 'text'),
+                      url: `/chat?room=${roomId}`,
+                    },
+                  }))
+                }).catch(() => {})
+              }
             }
           })
           .on('broadcast', { event: 'delivery_receipt' }, ({ payload }) => {
@@ -5529,8 +5555,11 @@ export const useChatStore = create((set, get) => ({
 
   markNotificationRead: async (notifId) => {
     const token = get().chatToken
-    if (!token || !notifId) return
+    if (!token || !notifId) return { success: false, error: 'Not authenticated' }
 
+    const prevNotifications = get().notifications
+    const prevUnreadCount = get().unreadCount
+    const prevTeamUpdatesSummary = get().teamUpdatesSummary
     const target = get().notifications.find((n) => sameId(n.id, notifId))
     const wasUnread = Boolean(target && !target.is_read)
 
@@ -5546,23 +5575,35 @@ export const useChatStore = create((set, get) => ({
     }))
 
     try {
-      await apiFetch(`/chat/notifications/${notifId}/read`, {
+      const res = await apiFetch(`/chat/notifications/${notifId}/read`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` }
       })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
       get().fetchUnreadCount()
       if (target?.is_team_update) {
         get().fetchConversations()
       }
+      return { success: true }
     } catch (e) {
+      // Roll back the optimistic update so the row does not stay falsely read.
+      set({
+        notifications: prevNotifications,
+        unreadCount: prevUnreadCount,
+        teamUpdatesSummary: prevTeamUpdatesSummary
+      })
       console.warn('markNotificationRead error:', e)
+      return { success: false, error: 'Could not mark notification as read' }
     }
   },
 
   markAllNotificationsRead: async () => {
     const token = get().chatToken
-    if (!token) return
+    if (!token) return { success: false, error: 'Not authenticated' }
 
+    const prevNotifications = get().notifications
+    const prevUnreadCount = get().unreadCount
+    const prevTeamUpdatesSummary = get().teamUpdatesSummary
     const hadTeamUpdates = Boolean(get().teamUpdatesSummary?.unread_count > 0 || get().notifications.some((n) => n.is_team_update && !n.is_read))
 
     // Optimistically mark all as read
@@ -5575,16 +5616,25 @@ export const useChatStore = create((set, get) => ({
     }))
 
     try {
-      await apiFetch('/chat/notifications/read-all', {
+      const res = await apiFetch('/chat/notifications/read-all', {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` }
       })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
       get().fetchUnreadCount()
       if (hadTeamUpdates) {
         get().fetchConversations()
       }
+      return { success: true }
     } catch (e) {
+      // Restore the previous unread state instead of silently losing it.
+      set({
+        notifications: prevNotifications,
+        unreadCount: prevUnreadCount,
+        teamUpdatesSummary: prevTeamUpdatesSummary
+      })
       console.warn('markAllNotificationsRead error:', e)
+      return { success: false, error: 'Could not mark all notifications as read' }
     }
   },
 

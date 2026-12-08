@@ -852,6 +852,61 @@ export async function encryptMessageForRoom(
 }
 
 /**
+ * Derives the raw 256-bit AES-GCM key bytes for a room so native APK background
+ * notification services (AndroidKeyStore-encrypted) can decrypt previews and
+ * encrypt Direct Replies without ever exporting the user's ECDH identity key.
+ */
+export async function exportRoomAesKeyBytes(
+  roomId,
+  conv,
+  identity,
+  { identityNeedsPassphrase = false } = {}
+) {
+  const cryptoObj = getCrypto()
+  if (!cryptoObj || roomId == null || !conv) return null
+  const policy = resolveRoomEncryptionState(conv, identity, { identityNeedsPassphrase })
+  if (!policy.canSend) return null
+
+  try {
+    if (policy.mode === 'v2_ready') {
+      const peerCryptoKey = await cryptoObj.subtle.importKey(
+        'spki',
+        base64ToBytes(policy.peerKey),
+        { name: 'ECDH', namedCurve: 'P-256' },
+        false,
+        []
+      )
+      const sharedBits = await cryptoObj.subtle.deriveBits(
+        { name: 'ECDH', public: peerCryptoKey },
+        identity.privateKey,
+        256
+      )
+      const hkdfKey = await cryptoObj.subtle.importKey('raw', sharedBits, 'HKDF', false, ['deriveBits'])
+      const enc = new TextEncoder()
+      const aesBits = await cryptoObj.subtle.deriveBits(
+        {
+          name: 'HKDF',
+          hash: 'SHA-256',
+          salt: enc.encode('JDLX-E2EE-v2'),
+          info: enc.encode(`room:${roomId}`),
+        },
+        hkdfKey,
+        256
+      )
+      return { m: 'v2', k: bytesToBase64(new Uint8Array(aesBits)) }
+    }
+    if (policy.mode === 'legacy_v1') {
+      const rawSeed = `JDLX-E2EE-v1:${roomId}:${policy.roomSecret}`
+      const hashBuffer = await cryptoObj.subtle.digest('SHA-256', new TextEncoder().encode(rawSeed))
+      return { m: 'v1', k: bytesToBase64(new Uint8Array(hashBuffer)) }
+    }
+  } catch (err) {
+    console.warn('Could not derive native room AES key:', err)
+  }
+  return null
+}
+
+/**
  * Decrypts inbound/stored payloads strictly according to envelope version:
  * - `enc:v2:` ONLY attempts ECDH v2 (NEVER coerces/downgrades to v1 room secret).
  * - `enc:v1:` ONLY decrypts when `allowLegacyV1` or `isLegacyV1Room(conv)` is true;

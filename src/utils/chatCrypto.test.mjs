@@ -12,6 +12,7 @@ import {
   encryptMessageForRoom,
   encryptPersonalMemory,
   encryptRoomMessageV2,
+  exportRoomAesKeyBytes,
   fingerprintPublicKey,
   getOrCreateIdentityKeypair,
   hardenIdentityNonExtractable,
@@ -374,4 +375,39 @@ test('Issue 3: blocks missing peer key on send and blocks enc:v2->v1 downgrade o
 
   await clearIdentity('dg_alice')
   await clearIdentity('dg_bob')
+})
+
+test('exportRoomAesKeyBytes derives identical AES-256-GCM room key bytes even with non-extractable identity', async () => {
+  installMockStorageAndIdb()
+  const alice = await getOrCreateIdentityKeypair('nk_alice', null, { extractable: false })
+  const bob = await getOrCreateIdentityKeypair('nk_bob', null, { extractable: false })
+  assert.equal(alice.privateKey.extractable, false)
+
+  const convForAlice = { id: 501, room_type: 'direct', is_group: false, contact_public_key: bob.publicKeyB64 }
+  const convForBob = { id: 501, room_type: 'direct', is_group: false, contact_public_key: alice.publicKeyB64 }
+
+  const keyA = await exportRoomAesKeyBytes(501, convForAlice, alice)
+  const keyB = await exportRoomAesKeyBytes(501, convForBob, bob)
+  assert.equal(keyA?.m, 'v2')
+  assert.equal(keyA?.k, keyB?.k)
+
+  const ciphertext = await encryptMessageForRoom('Hello from lockscreen!', 501, convForAlice, alice)
+  const rawKeyBytes = Uint8Array.from(Buffer.from(keyB.k, 'base64'))
+  const aesKey = await globalThis.crypto.subtle.importKey('raw', rawKeyBytes, { name: 'AES-GCM' }, false, ['decrypt'])
+  const parts = ciphertext.split(':')
+  const iv = Uint8Array.from(Buffer.from(parts[3], 'hex'))
+  const data = Uint8Array.from(Buffer.from(parts[4], 'hex'))
+  const plainBuf = await globalThis.crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv, additionalData: new TextEncoder().encode('JDLX-CHAT|v2|room:501') },
+    aesKey,
+    data
+  )
+  assert.equal(new TextDecoder().decode(plainBuf), 'Hello from lockscreen!')
+
+  const groupKey = await exportRoomAesKeyBytes(901, { id: 901, is_group: true, e2e_secret: 'grp-secret-123' }, alice)
+  assert.equal(groupKey?.m, 'v1')
+  assert.ok(groupKey?.k)
+
+  await clearIdentity('nk_alice')
+  await clearIdentity('nk_bob')
 })

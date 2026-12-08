@@ -22,8 +22,8 @@ export function extractPushTarget(notification) {
     : ''
 
   if (rawUrl) {
-    // Handle native custom-scheme deep links like jdlxchat://reconnect/42 or jdlxchat://capsule/42
-    const schemeMatch = rawUrl.match(/^jdlxchat:\/\/(?:reconnect|capsule)\/([^/?#]+)/i)
+    // Handle native custom-scheme deep links like jdlxchat://room/42, jdlxchat://reconnect/42 or jdlxchat://capsule/42
+    const schemeMatch = rawUrl.match(/^jdlxchat:\/\/(?:room|reconnect|capsule)\/([^/?#]+)/i)
     if (!roomId && schemeMatch?.[1]) {
       roomId = decodeURIComponent(schemeMatch[1]).trim() || null
     }

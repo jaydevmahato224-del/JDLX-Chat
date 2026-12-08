@@ -113,7 +113,15 @@ import {
   validateChatUploadFile,
 } from '../utils/uploadHelpers'
 import { sameId } from '../utils/ids'
-import { fingerprintPublicKey, getPeerPublicKeyFromConv, getRoomSecretFromConv, isLegacyV1Room, resolveRoomEncryptionState } from '../utils/chatCrypto'
+import {
+  decryptMessageForRoom,
+  exportRoomAesKeyBytes,
+  fingerprintPublicKey,
+  getPeerPublicKeyFromConv,
+  getRoomSecretFromConv,
+  isLegacyV1Room,
+  resolveRoomEncryptionState,
+} from '../utils/chatCrypto'
 import { readEncryptedVaultEntry, writeEncryptedVaultEntry } from '../utils/localVault'
 import { isTeamSystemIdentity } from '../utils/cacheSanitizers'
 import { triggerHaptic } from '../utils/haptics'
@@ -139,7 +147,11 @@ import {
   syncNativeActiveRoom,
   syncNativeCallNicknames,
   syncNativeFullScreenCallUi,
+  syncNativeNotificationDisplayNames,
+  syncNativeNotificationPreview,
+  syncNativeRoomCryptoKeys,
 } from '../utils/callNative'
+import { syncSwNotificationMeta } from '../utils/swNotificationMeta'
 import { createNicknameLookup, getContactKeys, getNicknameKeys, nicknamesByCallRoom } from '../utils/contactNicknames'
 import {
   isFullScreenCallUiEnabled,
@@ -157,11 +169,15 @@ import {
 import { setLiveNotificationTarget } from '../utils/liveNotificationContext'
 import {
   ACCOUNT_SCOPED_PREF_BASES,
+  markFullScreenPromptShown,
   readAccountPrefJson,
   readMutedRoomsPref,
+  readNotificationPreviewPref,
   readPushPausedPref,
+  shouldShowFullScreenPrompt,
   writeAccountPrefJson,
   writeMutedRoomsPref,
+  writeNotificationPreviewPref,
 } from '../utils/accountPrefsStorage'
 import { getChatPushSubscriptionState, isChatPushSupported } from '../utils/push'
 import { resolvePushUiState } from '../utils/notificationCenterHelpers'
@@ -212,6 +228,10 @@ import StarredMessagesModal from '../components/StarredMessagesModal'
 import PushOptInBanner from '../components/PushOptInBanner'
 import NotificationsCenterDrawer from '../components/NotificationsCenterDrawer'
 import NotificationSettingsSheet from '../components/NotificationSettingsSheet'
+import {
+  FullScreenAlertNudgeBanner,
+  FullScreenAlertStartupModal,
+} from '../components/FullScreenAlertPrompt'
 import { showForegroundPushToast } from '../utils/foregroundPushToast'
 import {
   ConfirmActionDialog,
@@ -533,8 +553,12 @@ export default function ChatConversation() {
   const [friendModalTab, setFriendModalTab] = useState('search') // 'search' | 'contacts' | 'requests' | 'invite'
   const [contactsTabFilter, setContactsTabFilter] = useState('')
   const [appPermissions, setAppPermissions] = useState(null)
+  const appPermissionsRef = useRef(null)
+  appPermissionsRef.current = appPermissions
   const [requestingPermAlias, setRequestingPermAlias] = useState('')
   const [showPushPrompt, setShowPushPrompt] = useState(false)
+  const [showFullScreenPromptModal, setShowFullScreenPromptModal] = useState(false)
+  const [alertNudgeDismissed, setAlertNudgeDismissed] = useState(false)
   const [showProfileDrawer, setShowProfileDrawer] = useState(false)
   const [showNotificationsDrawer, setShowNotificationsDrawer] = useState(false)
   const [showNotificationSettings, setShowNotificationSettings] = useState(false)
@@ -677,6 +701,89 @@ export default function ChatConversation() {
     if (custom) return custom
     return conv.contact_name || conv.name || (conv.contact_username ? conv.contact_username : 'Contact')
   }, [getContactCustomNickname])
+
+  // Sync saved display names, notification preview toggle, and room keys to
+  // Service Worker IndexedDB (for Web/iOS PWA) and AndroidKeyStore (for APK).
+  useEffect(() => {
+    if (!chatToken || !chatUser?.id || !conversationsLoaded || conversationsError) return
+    if (loadedContactOwner && !sameId(loadedContactOwner, chatUser.id)) return
+
+    let cancelled = false
+    const uid = String(chatUser.id)
+    const nicknamesByRoom = {}
+    const nicknamesByUser = {}
+    const roomSecretsByRoom = {}
+    const nativeDisplayNames = {}
+
+    for (const c of conversations || []) {
+      if (!c?.id || c.is_system) continue
+      if (!c.is_group) {
+        const displayName = getContactDisplayName(c)
+        if (displayName) {
+          nicknamesByRoom[String(c.id)] = displayName
+          nativeDisplayNames[`r:${c.id}`] = displayName
+          const peerId = c.other_user?.id || c.contact_id
+          if (peerId != null) {
+            nicknamesByUser[String(peerId)] = displayName
+            nativeDisplayNames[`u:${peerId}`] = displayName
+          }
+        }
+      }
+      if (isLegacyV1Room(c) && c.e2e_secret) {
+        roomSecretsByRoom[String(c.id)] = c.e2e_secret
+      }
+    }
+
+    for (const fr of friends || []) {
+      if (!fr?.friend_id) continue
+      const displayName = getContactDisplayName(fr)
+      if (displayName) {
+        if (!nicknamesByUser[String(fr.friend_id)]) nicknamesByUser[String(fr.friend_id)] = displayName
+        if (!nativeDisplayNames[`u:${fr.friend_id}`]) nativeDisplayNames[`u:${fr.friend_id}`] = displayName
+      }
+    }
+
+    syncSwNotificationMeta({
+      userId: uid,
+      showPreview: showNotificationPreview,
+      nicknamesByRoom,
+      nicknamesByUser,
+      roomSecretsByRoom,
+    }).catch(() => {})
+
+    if (isCapacitorNative()) {
+      syncNativeNotificationPreview(showNotificationPreview).catch(() => {})
+      syncNativeNotificationDisplayNames(uid, JSON.stringify(nativeDisplayNames)).catch(() => {})
+      ;(async () => {
+        const roomKeys = {}
+        for (const c of conversations || []) {
+          if (!c?.id || c.is_system) continue
+          const derived = await exportRoomAesKeyBytes(c.id, c, identityKeypair, { identityNeedsPassphrase })
+          if (cancelled) return
+          if (derived) roomKeys[String(c.id)] = derived
+        }
+        if (!cancelled) {
+          await syncNativeRoomCryptoKeys(uid, JSON.stringify(roomKeys))
+        }
+      })().catch(() => {})
+    }
+
+    return () => {
+      cancelled = true
+    }
+  }, [
+    chatToken,
+    chatUser?.id,
+    conversations,
+    friends,
+    conversationsLoaded,
+    conversationsError,
+    loadedContactOwner,
+    showNotificationPreview,
+    identityKeypair,
+    identityNeedsPassphrase,
+    getContactDisplayName,
+  ])
 
   const timelineItems = useMemo(
     () => mergeRoomCallsWithMessages(messages, roomCalls, {
@@ -1752,6 +1859,14 @@ export default function ChatConversation() {
   })
   const [fullScreenCallUi, setFullScreenCallUi] = useState(() => isFullScreenCallUiEnabled())
   useEffect(() => subscribeFullScreenCallUi(setFullScreenCallUi), [])
+  const [showNotificationPreview, setShowNotificationPreview] = useState(() =>
+    readNotificationPreviewPref(typeof localStorage !== 'undefined' ? localStorage : null, chatUser?.id)
+  )
+  useEffect(() => {
+    setShowNotificationPreview(
+      readNotificationPreviewPref(typeof localStorage !== 'undefined' ? localStorage : null, chatUser?.id)
+    )
+  }, [chatUser?.id])
   const [showDoodle, setShowDoodle] = useState(() => {
     try {
       const val = localStorage.getItem('jdlx_chat_doodle')
@@ -1819,6 +1934,15 @@ export default function ChatConversation() {
     try { localStorage.setItem('jdlx_chat_sound', String(enabled)) } catch {}
     // Preview the chime on enable (also unlocks the AudioContext on iOS).
     if (enabled) playSound('receive')
+  }
+
+  const handleToggleNotificationPreview = (enabled) => {
+    const next = Boolean(enabled)
+    setShowNotificationPreview(next)
+    writeNotificationPreviewPref(typeof localStorage !== 'undefined' ? localStorage : null, chatUser?.id, next)
+    if (isCapacitorNative()) {
+      syncNativeNotificationPreview(next).catch(() => {})
+    }
   }
 
   const handleToggleFullScreenCallUi = (enabled) => {
@@ -2657,6 +2781,7 @@ export default function ChatConversation() {
   const profileDialogRef = useDialogA11y(showProfileDrawer, () => setShowProfileDrawer(false))
   const notificationsDialogRef = useDialogA11y(showNotificationsDrawer, () => setShowNotificationsDrawer(false))
   const notificationSettingsDialogRef = useDialogA11y(showNotificationSettings, () => setShowNotificationSettings(false))
+  const fullScreenPromptDialogRef = useDialogA11y(showFullScreenPromptModal, () => setShowFullScreenPromptModal(false))
   const reportDialogRef = useDialogA11y(showReportModal, () => setShowReportModal(false))
   const imageSendDialogRef = useDialogA11y(
     Boolean(imageSendModal?.items?.length),
@@ -2905,6 +3030,7 @@ export default function ChatConversation() {
   const profileDrawerPresence = useAnimatedPresence(showProfileDrawer, 290)
   const notificationsDrawerPresence = useAnimatedPresence(showNotificationsDrawer, 290)
   const notificationSettingsPresence = useAnimatedPresence(showNotificationSettings, 290)
+  const fullScreenPromptPresence = useAnimatedPresence(showFullScreenPromptModal, 290)
   const reportModalPresence = useAnimatedPresence(showReportModal, 290)
   const imageSendPresence = useAnimatedPresence(imageSendModal?.items?.length ? imageSendModal : null, 250)
   const contactInfoPresence = useAnimatedPresence(
@@ -3558,6 +3684,32 @@ export default function ChatConversation() {
     hasCachedNativeToken: pushRuntimeState.hasCachedNativeToken,
   }), [isIOS, pushRuntimeState, appPermissions?.notifications, pushPausedByUser])
 
+  const alertNudgeMode = useMemo(() => {
+    if (showPushPrompt || alertNudgeDismissed) return null
+    if (isCapacitorNative()) {
+      if (pushPausedByUser || pushUiState.status === 'paused') return 'push_paused'
+      if (appPermissions?.notifications === 'denied' || pushUiState.status === 'denied') {
+        return 'push_denied'
+      }
+      if (appPermissions && appPermissions.fullScreenIntent === false) {
+        return 'native_fullscreen'
+      }
+      if (!fullScreenCallUi) return 'fullscreen_off'
+      return null
+    }
+    if (pushPausedByUser || pushUiState.status === 'paused') return 'push_paused'
+    if (pushUiState.status === 'denied') return 'push_denied'
+    if (!fullScreenCallUi) return 'fullscreen_off'
+    return null
+  }, [
+    showPushPrompt,
+    alertNudgeDismissed,
+    pushPausedByUser,
+    pushUiState.status,
+    appPermissions,
+    fullScreenCallUi,
+  ])
+
   useEffect(() => {
     refreshPushRuntimeState().catch(() => {})
   }, [refreshPushRuntimeState, showNotificationSettings, showProfileDrawer, showNotificationsDrawer])
@@ -3566,18 +3718,52 @@ export default function ChatConversation() {
   isLightRef.current = isLight
   const chatSoundsRef = useRef(chatSounds)
   chatSoundsRef.current = chatSounds
+  const showNotificationPreviewRef = useRef(showNotificationPreview)
+  showNotificationPreviewRef.current = showNotificationPreview
+  const fullScreenCallUiRef = useRef(fullScreenCallUi)
+  fullScreenCallUiRef.current = fullScreenCallUi
+  const conversationsRef = useRef(conversations)
+  conversationsRef.current = conversations
+  const friendsRef = useRef(friends)
+  friendsRef.current = friends
+  const getContactDisplayNameRef = useRef(getContactDisplayName)
+  getContactDisplayNameRef.current = getContactDisplayName
+  const isRoomMutedRef = useRef(isRoomMuted)
+  isRoomMutedRef.current = isRoomMuted
+  const identityKeypairRef = useRef(identityKeypair)
+  identityKeypairRef.current = identityKeypair
+  const identityNeedsPassphraseRef = useRef(identityNeedsPassphrase)
+  identityNeedsPassphraseRef.current = identityNeedsPassphrase
 
   // 2a-contacts. Sync device contacts & load permission status after startup prompt.
   useEffect(() => {
     if (!chatToken || !chatUser?.id) return undefined
     let cancelled = false
+    setAlertNudgeDismissed(false)
+    setShowFullScreenPromptModal(false)
 
     const hydratePermissionsAndContacts = async () => {
       await waitForStartupPermissions()
       if (cancelled) return
       if (isCapacitorNative()) {
         const status = await getAppPermissionsStatus()
-        if (!cancelled) setAppPermissions(status)
+        if (!cancelled) {
+          setAppPermissions(status)
+          appPermissionsRef.current = status
+          if (
+            (status?.fullScreenIntent === false || !fullScreenCallUiRef.current)
+            && shouldShowFullScreenPrompt(
+              typeof localStorage !== 'undefined' ? localStorage : null,
+              chatUser?.id
+            )
+          ) {
+            markFullScreenPromptShown(
+              typeof localStorage !== 'undefined' ? localStorage : null,
+              chatUser?.id
+            )
+            setShowFullScreenPromptModal(true)
+          }
+        }
         await syncDeviceContacts({ requestPermission: false })
       } else {
         await fetchContactSuggestions()
@@ -3592,7 +3778,18 @@ export default function ChatConversation() {
       if (!isCapacitorNative()) return
       getAppPermissionsStatus().then((status) => {
         if (cancelled) return
+        const prevFullScreen = appPermissionsRef.current?.fullScreenIntent
         setAppPermissions(status)
+        appPermissionsRef.current = status
+        if (prevFullScreen === false && status?.fullScreenIntent === true) {
+          setShowFullScreenPromptModal(false)
+          if (!fullScreenCallUiRef.current) {
+            const enabled = setFullScreenCallUiEnabled(true)
+            setFullScreenCallUi(enabled)
+            syncNativeFullScreenCallUi(enabled)
+          }
+          toast.success('Full-screen call alerts enabled!')
+        }
         if (status?.contacts === 'granted') {
           syncDeviceContacts({ requestPermission: false }).catch(() => {})
         }
@@ -3728,7 +3925,11 @@ export default function ChatConversation() {
     if (!fresh.length) return
 
     const first = fresh[0]
-    const label = first.username ? `@${first.username}` : (first.name || 'Someone')
+    const label = getContactDisplayNameRef.current({
+      friend_id: first.sender_id || first.user_id,
+      name: first.name,
+      username: first.username,
+    }) || first.name || (first.username ? `@${first.username}` : 'Someone')
     const extra = fresh.length > 1 ? ` (+${fresh.length - 1} more)` : ''
 
     if (chatSoundsRef.current) playSound('notification')
@@ -3827,17 +4028,108 @@ export default function ChatConversation() {
       }
     }
     const onNativePush = (event) => openNotificationTargetUrl(event.detail?.url)
-    const onForegroundPush = (event) => {
+    const onForegroundPush = async (event) => {
       const detail = event?.detail || {}
-      if (!detail.body && !detail.title) return
+      if (!detail.body && !detail.title && !detail.cipher_message && !detail.has_media) return
       event.preventDefault()
+
+      const roomId = detail.room_id != null && String(detail.room_id).trim() !== ''
+        ? String(detail.room_id).trim()
+        : null
+      if (roomId && sameId(activeRoomIdRef.current, roomId)) return
+      if (roomId && isRoomMutedRef.current(roomId)) return
+
+      const isChatMessage = detail.type === 'chat_message' || Boolean(detail.cipher_message)
+      const isGroup = Boolean(detail.is_group)
+      const conv = roomId
+        ? (conversationsRef.current || []).find((c) => sameId(c.id, roomId))
+        : null
+
+      let senderLabel = detail.sender_name || detail.title || 'Friend'
+      if (!isGroup && conv) {
+        senderLabel = getContactDisplayNameRef.current(conv) || senderLabel
+      } else if (isGroup && detail.sender_id != null) {
+        const friendMatch = (friendsRef.current || []).find((f) => sameId(f.friend_id, detail.sender_id))
+        if (friendMatch) {
+          senderLabel = getContactDisplayNameRef.current(friendMatch) || senderLabel
+        }
+      }
+
+      const displayTitle = isGroup
+        ? (detail.room_title || conv?.contact_name || detail.title || 'Group')
+        : senderLabel
+
+      const formatMediaLabel = (messageType) => {
+        const t = String(messageType || '').toLowerCase()
+        if (t === 'image' || t === 'photo') return '📷 Photo'
+        if (t === 'voice' || t === 'audio') return '🎤 Voice message'
+        if (t === 'video') return '🎥 Video'
+        if (t === 'document' || t === 'file') return '📄 Document'
+        return '📎 Attachment'
+      }
+
+      let displayBody = detail.body || ''
+      if (isChatMessage) {
+        if (!showNotificationPreviewRef.current) {
+          displayBody = isGroup ? `${senderLabel}: Sent you a chat` : 'Sent you a chat'
+        } else {
+          let previewText = ''
+          if (detail.cipher_message && roomId) {
+            try {
+              const dec = await decryptMessageForRoom(detail.cipher_message, {
+                roomId,
+                conv,
+                identity: identityKeypairRef.current,
+                peerKeys: detail.sender_public_key ? [detail.sender_public_key] : [],
+              })
+              if (dec && !dec.locked && dec.text) {
+                previewText = dec.text
+              }
+            } catch {
+              /* fallback cleanly below */
+            }
+          } else if (detail.body && detail.body !== 'Sent you a chat' && detail.body !== 'Sent an encrypted message') {
+            previewText = detail.body
+          }
+
+          if (previewText) {
+            displayBody = (isGroup && !previewText.startsWith(`${senderLabel}:`))
+              ? `${senderLabel}: ${previewText}`
+              : previewText
+          } else if (detail.has_media) {
+            const mediaLabel = formatMediaLabel(detail.message_type)
+            displayBody = isGroup ? `${senderLabel}: ${mediaLabel}` : mediaLabel
+          } else {
+            displayBody = isGroup ? `${senderLabel}: Sent you a chat` : 'Sent you a chat'
+          }
+        }
+      } else if (displayBody === 'Sent an encrypted message') {
+        displayBody = 'Sent you a chat'
+      }
+
       if (chatSoundsRef.current) playSound('notification')
+
+      const canReplyInline = Boolean(
+        isChatMessage && roomId && showNotificationPreviewRef.current && !identityNeedsPassphraseRef.current
+      )
       showForegroundPushToast({
-        title: detail.title || 'JDLX Chat',
-        body: detail.body || '',
-        notificationLike: detail,
+        id: detail.message_id ? `chat-msg-${detail.message_id}` : undefined,
+        title: displayTitle || 'JDLX Chat',
+        body: displayBody,
+        notificationLike: { ...detail, title: displayTitle, message: displayBody },
         isLight: isLightRef.current,
         duration: 5500,
+        canQuickReply: canReplyInline,
+        onQuickReply: canReplyInline
+          ? async (replyText) => {
+              const res = await useChatStore.getState().sendRoomMessage(roomId, replyText)
+              if (!res?.success) {
+                toast.error(res?.error || 'Could not send reply')
+                return false
+              }
+              return true
+            }
+          : undefined,
         onOpen: () => {
           if (detail.url) {
             openNotificationTargetUrl(detail.url)
@@ -4127,6 +4419,7 @@ export default function ChatConversation() {
       showStarredModal,
       showPwaInstallModal,
       showReportModal,
+      showFullScreenPromptModal,
       showNotificationSettings,
       showNotificationsDrawer,
       showBroadcastComposer,
@@ -4192,6 +4485,7 @@ export default function ChatConversation() {
       if (s.showPwaInstallModal) { setShowPwaInstallModal(false); return true }
       if (s.showReportModal) { setShowReportModal(false); return true }
       if (s.showBroadcastComposer) { setShowBroadcastComposer(false); return true }
+      if (s.showFullScreenPromptModal) { setShowFullScreenPromptModal(false); return true }
       if (s.showNotificationSettings) { setShowNotificationSettings(false); return true }
       if (s.showNotificationsDrawer) { setShowNotificationsDrawer(false); return true }
       if (s.showProfileDrawer) { setShowProfileDrawer(false); return true }
@@ -4218,13 +4512,13 @@ export default function ChatConversation() {
       try {
         const parsed = new URL(rawUrl)
         if (parsed.protocol !== 'jdlxchat:') return
-        if (parsed.hostname === 'reconnect' || parsed.hostname === 'capsule') {
+        if (parsed.hostname === 'reconnect' || parsed.hostname === 'capsule' || parsed.hostname === 'room') {
           const roomId = parsed.pathname.replace(/^\/+/, '')
           if (roomId) {
             const store = useChatStore.getState()
             if (parsed.hostname === 'reconnect') {
               store.trackInnovationEvent('reconnect_mvp', 'opened')
-            } else {
+            } else if (parsed.hostname === 'capsule') {
               store.trackInnovationEvent('secret_capsule', 'opened')
             }
             await store.fetchConversations()
@@ -6323,6 +6617,47 @@ export default function ChatConversation() {
     }
   }
 
+  const handleAllowFullScreenAlerts = async () => {
+    setShowFullScreenPromptModal(false)
+    markFullScreenPromptShown(
+      typeof localStorage !== 'undefined' ? localStorage : null,
+      chatUser?.id
+    )
+    if (!fullScreenCallUi) {
+      const next = setFullScreenCallUiEnabled(true)
+      setFullScreenCallUi(next)
+      if (isCapacitorNative()) syncNativeFullScreenCallUi(next)
+    }
+    if (isCapacitorNative() && appPermissions?.fullScreenIntent === false) {
+      await openNativeFullScreenIntentSettings()
+    } else {
+      toast.success('Full-screen incoming call UI enabled')
+    }
+  }
+
+  const handleAlertNudgeAction = async () => {
+    if (alertNudgeMode === 'native_fullscreen') {
+      await handleAllowFullScreenAlerts()
+      return
+    }
+    if (alertNudgeMode === 'fullscreen_off') {
+      handleToggleFullScreenCallUi(true)
+      return
+    }
+    if (alertNudgeMode === 'push_paused') {
+      await handleEnablePush()
+      return
+    }
+    if (alertNudgeMode === 'push_denied') {
+      if (isCapacitorNative()) {
+        toast('Opening Android App Settings to allow alerts…', { icon: '⚙️' })
+        await openNativeAppSettings()
+      } else {
+        setShowNotificationSettings(true)
+      }
+    }
+  }
+
   const handleDisablePush = async () => {
     const res = await disablePushNotifications()
     await refreshPushRuntimeState().catch(() => {})
@@ -6340,37 +6675,20 @@ export default function ChatConversation() {
       if (status?.notifications === 'granted' && !pushPausedByUser) {
         await initChatNativePush({ userId: chatUser?.id })
         await syncChatPushToken({ force: true, userId: chatUser?.id })
-        toast.success('Android FCM push synced')
+        toast.success('Notifications enabled')
       } else {
         toast('Notification status refreshed', { icon: '🔔' })
       }
     } else {
       if (typeof Notification !== 'undefined' && Notification.permission === 'granted' && !pushPausedByUser) {
         const res = await enablePushNotifications({ silent: false })
-        if (res?.success) toast.success('Web Push subscription synced')
-        else toast.error(res?.error || 'Could not sync push subscription')
+        if (res?.success) toast.success('Notifications enabled')
+        else toast.error(res?.error || 'Could not enable notifications')
       } else {
         toast('Notification status refreshed', { icon: '🔔' })
       }
     }
     await refreshPushRuntimeState().catch(() => {})
-  }
-
-  const handleTestPushPreview = () => {
-    if (chatSounds) playSound('notification')
-    showForegroundPushToast({
-      title: chatBrandName,
-      body: 'Instant push alerts & sound cues are ready. Tap to open Notifications.',
-      notificationLike: { title: 'New message preview', room_id: activeRoomId || 1 },
-      isLight,
-      duration: 5000,
-      id: 'jdlx-test-push-preview',
-      onOpen: () => {
-        setShowNotificationSettings(false)
-        setShowNotificationsDrawer(true)
-        fetchNotifications()
-      },
-    })
   }
 
   const handleLogout = () => {
@@ -7708,7 +8026,16 @@ export default function ChatConversation() {
               isLight={isLight}
               onEnable={handleEnablePush}
               onDismiss={() => setShowPushPrompt(false)}
-              onOpenSettings={() => setShowNotificationSettings(true)}
+            />
+          )}
+
+          {/* Persistent alert nudge when full-screen call alerts or background push need attention */}
+          {alertNudgeMode && (
+            <FullScreenAlertNudgeBanner
+              isLight={isLight}
+              mode={alertNudgeMode}
+              onAction={handleAlertNudgeAction}
+              onDismiss={() => setAlertNudgeDismissed(true)}
             />
           )}
 
@@ -12421,6 +12748,38 @@ export default function ChatConversation() {
                       )}
                     </div>
 
+                    <div className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
+                      isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
+                    }`}>
+                      <div className="min-w-0">
+                        <div className={`text-xs font-black ${isLight ? 'text-slate-900' : 'text-white'}`}>
+                          Message Preview &amp; Quick Reply
+                        </div>
+                        <div className={`text-[10px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                          {showNotificationPreview
+                            ? 'Show message text in notifications with direct reply'
+                            : 'Hide message text and show "Sent you a chat"'}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={showNotificationPreview}
+                        aria-label="Message preview and quick reply in notifications"
+                        onClick={() => {
+                          triggerHaptic('light')
+                          handleToggleNotificationPreview(!showNotificationPreview)
+                        }}
+                        className={`relative h-6 w-12 shrink-0 cursor-pointer rounded-full transition-colors ${
+                          showNotificationPreview ? 'bg-amber-400' : 'bg-zinc-700'
+                        }`}
+                      >
+                        <span className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-black transition-transform ${
+                          showNotificationPreview ? 'translate-x-6' : 'translate-x-0'
+                        }`} />
+                      </button>
+                    </div>
+
                     <div className={`p-3.5 rounded-2xl border ${
                       isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
                     }`}>
@@ -13158,11 +13517,12 @@ export default function ChatConversation() {
         dialogRef={notificationsDialogRef}
         isLight={isLight}
         notifications={notifications || []}
+        conversations={conversations || []}
+        getContactDisplayName={getContactDisplayName}
         teamUpdatesAvatar={teamUpdatesSummary?.contact_avatar}
         officialChatLogo={officialChatLogo}
         pushUiState={pushUiState}
         onClose={() => setShowNotificationsDrawer(false)}
-        onRefresh={fetchNotifications}
         onNotificationClick={handleNotificationClick}
         onMarkRead={markNotificationRead}
         onMarkAllRead={markAllNotificationsRead}
@@ -13183,6 +13543,7 @@ export default function ChatConversation() {
         isIOS={isIOS}
         pushUiState={pushUiState}
         chatSounds={chatSounds}
+        showNotificationPreview={showNotificationPreview}
         fullScreenCallUi={fullScreenCallUi}
         appPermissions={appPermissions}
         mutedRooms={mutedRooms}
@@ -13193,13 +13554,26 @@ export default function ChatConversation() {
         onDisablePush={handleDisablePush}
         onRefreshPushState={handleRefreshPushSync}
         onToggleChatSounds={handleToggleChatSounds}
+        onToggleNotificationPreview={handleToggleNotificationPreview}
         onToggleFullScreenCallUi={handleToggleFullScreenCallUi}
-        onTestPreview={handleTestPushPreview}
         onUnmuteRoom={unmuteRoom}
         onOpenNativeAppSettings={openNativeAppSettings}
         onOpenNativeFullScreenIntentSettings={openNativeFullScreenIntentSettings}
-        onOpenReconnectModal={() => setShowReconnectModal(true)}
-        onOpenGhostModal={() => setShowGhostModal(true)}
+      />
+
+      {/* ── FULL-SCREEN CALL ALERTS PERMISSION MODAL (ANDROID APK) ── */}
+      <FullScreenAlertStartupModal
+        presence={fullScreenPromptPresence}
+        dialogRef={fullScreenPromptDialogRef}
+        isLight={isLight}
+        onAllow={handleAllowFullScreenAlerts}
+        onLater={() => {
+          markFullScreenPromptShown(
+            typeof localStorage !== 'undefined' ? localStorage : null,
+            chatUser?.id
+          )
+          setShowFullScreenPromptModal(false)
+        }}
       />
 
       {/* ── FLOATING MESSAGE ACTIONS POPUP (WhatsApp Style Floating Popover) ── */}

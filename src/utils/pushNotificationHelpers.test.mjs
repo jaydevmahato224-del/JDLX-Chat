@@ -27,6 +27,9 @@ test('extractPushTarget reads room_id from data and fallback URL params', () => 
   const fromDeepLink = extractPushTarget({ data: { url: 'jdlxchat://capsule/55' } })
   assert.equal(fromDeepLink.roomId, '55')
 
+  const fromRoomDeepLink = extractPushTarget({ data: { url: 'jdlxchat://room/66' } })
+  assert.equal(fromRoomDeepLink.roomId, '66')
+
   const fromTeam = extractPushTarget({ data: { url: '/chat?open=team' } })
   assert.equal(fromTeam.isTeamUpdate, true)
   assert.equal(fromTeam.roomId, null)

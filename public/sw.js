@@ -148,10 +148,168 @@ function resolveSafeNotificationUrl(rawUrl, baseOrigin) {
   }
 }
 
+function openSwDb(name, version) {
+  return new Promise((resolve) => {
+    if (typeof indexedDB === 'undefined') return resolve(null);
+    try {
+      const req = indexedDB.open(name, version);
+      req.onupgradeneeded = () => {};
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+function readIdbRecord(db, storeName, key) {
+  if (!db) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      if (!db.objectStoreNames || !db.objectStoreNames.contains(storeName)) {
+        try { db.close(); } catch {}
+        return resolve(null);
+      }
+      const tx = db.transaction(storeName, 'readonly');
+      const req = tx.objectStore(storeName).get(key);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+      tx.oncomplete = () => { try { db.close(); } catch {} };
+      tx.onabort = () => { try { db.close(); } catch {} };
+    } catch {
+      try { db.close(); } catch {}
+      resolve(null);
+    }
+  });
+}
+
+async function readSwNotificationMeta() {
+  const db = await openSwDb('jdlx-chat-sw-meta', 1);
+  return readIdbRecord(db, 'meta', 'current');
+}
+
+async function readSwIdentity(userId) {
+  if (!userId) return null;
+  const db = await openSwDb('jdlx-chat-e2ee', 1);
+  return readIdbRecord(db, 'identity', String(userId));
+}
+
+function hexToBytesSw(hex) {
+  if (!hex || hex.length % 2 !== 0) return new Uint8Array(0);
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < hex.length; i += 2) {
+    out[i / 2] = parseInt(hex.substr(i, 2), 16);
+  }
+  return out;
+}
+
+function base64ToBytesSw(value) {
+  const binary = atob(value);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+function formatMediaPreviewSw(messageType) {
+  const t = String(messageType || '').toLowerCase();
+  if (t === 'image' || t === 'photo') return '📷 Photo';
+  if (t === 'voice' || t === 'audio') return '🎤 Voice message';
+  if (t === 'video') return '🎥 Video';
+  if (t === 'document' || t === 'file') return '📄 Document';
+  return '📎 Attachment';
+}
+
+async function decryptChatPayloadSw(payload, meta) {
+  const cipher = typeof payload?.cipher_message === 'string' ? payload.cipher_message : '';
+  if (!cipher || typeof crypto === 'undefined' || !crypto?.subtle) return null;
+  const roomId = String(payload?.room_id ?? '');
+  if (!roomId) return null;
+
+  try {
+    const parts = cipher.split(':');
+    let ivHex = '';
+    let cipherHex = '';
+    let aadVersion = null;
+    if (parts.length === 5 && parts[2] === 'aad') {
+      ivHex = parts[3];
+      cipherHex = parts[4];
+      aadVersion = parts[1];
+    } else if (parts.length === 4) {
+      ivHex = parts[2];
+      cipherHex = parts[3];
+    } else {
+      return null;
+    }
+
+    const iv = hexToBytesSw(ivHex);
+    const cipherBytes = hexToBytesSw(cipherHex);
+    if (!iv.length || !cipherBytes.length) return null;
+
+    let aesKey = null;
+    const enc = new TextEncoder();
+
+    if (cipher.startsWith('enc:v2:')) {
+      if (!meta?.userId || !payload.sender_public_key) return null;
+      const identity = await readSwIdentity(meta.userId);
+      if (!identity?.privateKey) return null;
+      const peerKey = await crypto.subtle.importKey(
+        'spki',
+        base64ToBytesSw(String(payload.sender_public_key).trim()),
+        { name: 'ECDH', namedCurve: 'P-256' },
+        false,
+        []
+      );
+      const sharedBits = await crypto.subtle.deriveBits(
+        { name: 'ECDH', public: peerKey },
+        identity.privateKey,
+        256
+      );
+      const hkdfKey = await crypto.subtle.importKey('raw', sharedBits, 'HKDF', false, ['deriveKey']);
+      aesKey = await crypto.subtle.deriveKey(
+        {
+          name: 'HKDF',
+          hash: 'SHA-256',
+          salt: enc.encode('JDLX-E2EE-v2'),
+          info: enc.encode(`room:${roomId}`),
+        },
+        hkdfKey,
+        { name: 'AES-GCM', length: 256 },
+        false,
+        ['decrypt']
+      );
+    } else if (cipher.startsWith('enc:v1:')) {
+      const roomSecret = meta?.roomSecretsByRoom?.[roomId];
+      if (!roomSecret) return null;
+      const rawSeed = `JDLX-E2EE-v1:${roomId}:${roomSecret}`;
+      const hashBuffer = await crypto.subtle.digest('SHA-256', enc.encode(rawSeed));
+      aesKey = await crypto.subtle.importKey(
+        'raw',
+        hashBuffer,
+        { name: 'AES-GCM', length: 256 },
+        false,
+        ['decrypt']
+      );
+    }
+
+    if (!aesKey) return null;
+    const algo = aadVersion
+      ? { name: 'AES-GCM', iv, additionalData: enc.encode(`JDLX-CHAT|${aadVersion}|room:${roomId}`) }
+      : { name: 'AES-GCM', iv };
+    const plainBuffer = await crypto.subtle.decrypt(algo, aesKey, cipherBytes);
+    const decoded = new TextDecoder().decode(plainBuffer).trim();
+    if (!decoded) return null;
+    return decoded.length > 220 ? `${decoded.slice(0, 217)}…` : decoded;
+  } catch {
+    return null;
+  }
+}
+
 // ─── Web Push (VAPID) ──────────────────────────────────────────────────────
-// The backend delivers friend-request pushes with pywebpush. When a visible
-// Chat tab exists the in-app toast already informs the user, so we skip the OS
-// notification instead of showing it twice.
+// The backend delivers pushes with pywebpush. When a visible Chat tab exists
+// the in-app toast already informs the user, so we skip the OS notification
+// instead of showing it twice.
 self.addEventListener('push', (event) => {
   let payload = {};
   try {
@@ -160,20 +318,8 @@ self.addEventListener('push', (event) => {
     payload = { body: event.data ? event.data.text() : '' };
   }
 
-  const title = payload.title || 'JDLX Chat';
   const targetUrl = resolveSafeNotificationUrl(payload.url, self.location.origin);
   const isCall = payload.type === 'incoming_call';
-  const options = {
-    body: payload.body || 'You have a new notification',
-    icon: payload.icon || '/logo192.png',
-    badge: '/logo192.png',
-    tag: payload.tag || 'jdlx-chat',
-    renotify: true,
-    // Incoming calls must not silently fade away like a chat message.
-    requireInteraction: isCall,
-    vibrate: Array.isArray(payload.vibrate) ? payload.vibrate : undefined,
-    data: { url: targetUrl, type: isCall ? 'incoming_call' : 'chat' },
-  };
 
   event.waitUntil((async () => {
     const windowClients = await self.clients.matchAll({
@@ -182,6 +328,67 @@ self.addEventListener('push', (event) => {
     });
     const appIsVisible = windowClients.some((client) => client.visibilityState === 'visible');
     if (appIsVisible) return;
+
+    let title = payload.title || 'JDLX Chat';
+    let body = payload.body || 'You have a new notification';
+    let tag = payload.tag || 'jdlx-chat';
+
+    if (payload.type === 'chat_message') {
+      let meta = await readSwNotificationMeta().catch(() => null);
+      if (meta?.userId && payload.recipient_id && String(meta.userId) !== String(payload.recipient_id)) {
+        meta = null;
+      }
+
+      const roomId = payload.room_id != null ? String(payload.room_id) : '';
+      const senderId = payload.sender_id != null ? String(payload.sender_id) : '';
+      const isGroup = payload.is_group === '1' || payload.is_group === true;
+      const senderName = (
+        isGroup
+          ? meta?.nicknamesByUser?.[senderId]
+          : (meta?.nicknamesByRoom?.[roomId] || meta?.nicknamesByUser?.[senderId])
+      ) || payload.sender_name || payload.title || 'Friend';
+
+      title = isGroup
+        ? (payload.room_title || payload.title || 'Group')
+        : senderName;
+
+      const showPreview = meta && typeof meta.showPreview === 'boolean' ? meta.showPreview : true;
+      if (!showPreview) {
+        body = isGroup ? `${senderName}: Sent you a chat` : 'Sent you a chat';
+      } else {
+        const plain = await decryptChatPayloadSw(payload, meta);
+        if (plain) {
+          body = isGroup ? `${senderName}: ${plain}` : plain;
+        } else if (payload.has_media === '1' || payload.has_media === true) {
+          const mediaText = formatMediaPreviewSw(payload.message_type);
+          body = isGroup ? `${senderName}: ${mediaText}` : mediaText;
+        } else if (!payload.cipher_message && payload.body && payload.body !== 'Sent you a chat') {
+          body = payload.body;
+        } else {
+          body = isGroup ? `${senderName}: Sent you a chat` : 'Sent you a chat';
+        }
+      }
+      if (roomId) {
+        tag = `chat-room-${roomId}`;
+      }
+    }
+
+    const options = {
+      body,
+      icon: payload.icon || '/logo192.png',
+      badge: '/logo192.png',
+      tag,
+      renotify: true,
+      // Incoming calls must not silently fade away like a chat message.
+      requireInteraction: isCall,
+      vibrate: Array.isArray(payload.vibrate) ? payload.vibrate : undefined,
+      data: {
+        url: targetUrl,
+        type: isCall ? 'incoming_call' : (payload.type || 'chat'),
+        roomId: payload.room_id != null ? String(payload.room_id) : undefined,
+      },
+    };
+
     await self.registration.showNotification(title, options);
   })());
 });

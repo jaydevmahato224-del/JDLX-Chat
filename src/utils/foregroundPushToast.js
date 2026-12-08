@@ -9,6 +9,8 @@ export function showForegroundPushToast({
   notificationLike = {},
   isLight = false,
   duration = 5500,
+  canQuickReply = false,
+  onQuickReply,
   onOpen,
   id,
 } = {}) {
@@ -18,20 +20,28 @@ export function showForegroundPushToast({
     ...notificationLike,
   })
 
-  return toast.custom(
-    (t) =>
-      createElement(ForegroundPushBanner, {
-        toastInstance: t,
-        title,
-        body,
-        meta,
-        isLight,
-        onDismiss: () => toast.dismiss(t.id),
-        onOpen,
-      }),
-    {
-      id,
-      duration,
-    }
-  )
+  const renderBanner = (t) =>
+    createElement(ForegroundPushBanner, {
+      toastInstance: t,
+      title,
+      body,
+      meta,
+      isLight,
+      canQuickReply,
+      onQuickReply,
+      onHoldToast: () => {
+        // Keep the floating banner open while the user is typing a quick reply.
+        toast.custom((held) => renderBanner(held), {
+          id: t.id,
+          duration: 60000,
+        })
+      },
+      onDismiss: () => toast.dismiss(t.id),
+      onOpen,
+    })
+
+  return toast.custom(renderBanner, {
+    id,
+    duration,
+  })
 }

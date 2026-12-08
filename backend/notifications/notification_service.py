@@ -571,7 +571,8 @@ def _load_chat_push_tokens(chat_user_id, limit=10):
     try:
         cursor = conn.cursor()
         cursor.execute(
-            """SELECT id, fcm_token, device_type
+            """SELECT id, fcm_token, device_type,
+                      COALESCE(supports_rich_chat_push, 0) AS supports_rich_chat_push
                FROM chat_push_tokens
                WHERE chat_user_id = ?
                ORDER BY updated_at DESC, id DESC
@@ -606,6 +607,7 @@ def send_chat_device_push(
     notification_visibility='PUBLIC',
     tag=None,
     include_notification=True,
+    respect_rich_capability=False,
 ):
     """Send an FCM push to every device registered by ``chat_user_id``.
 
@@ -635,6 +637,9 @@ def send_chat_device_push(
 
     sent = 0
     for row in tokens:
+        use_notification = include_notification
+        if respect_rich_capability and int(row.get('supports_rich_chat_push') or 0) == 1:
+            use_notification = False
         try:
             if _send_fcm_message(
                 service_account,
@@ -649,7 +654,7 @@ def send_chat_device_push(
                 notification_priority=notification_priority,
                 notification_visibility=notification_visibility,
                 tag=tag,
-                include_notification=include_notification,
+                include_notification=use_notification,
             ):
                 sent += 1
         except FcmTokenInvalid:

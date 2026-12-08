@@ -3,11 +3,15 @@ import test from 'node:test'
 import {
   ACCOUNT_SCOPED_PREF_BASES,
   clearAccountPrefKeys,
+  markFullScreenPromptShown,
   readAccountPrefJson,
   readMutedRoomsPref,
+  readNotificationPreviewPref,
   readPushPausedPref,
+  shouldShowFullScreenPrompt,
   writeAccountPrefJson,
   writeMutedRoomsPref,
+  writeNotificationPreviewPref,
   writePushPausedPref,
 } from './accountPrefsStorage.js'
 
@@ -43,15 +47,27 @@ test('accountPrefsStorage migrates legacy keys into per-user keys and prevents c
   writeAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.pinnedRooms, 2, [44])
   writeMutedRoomsPref(storage, 2, { 55: { until: 'always' } })
   writePushPausedPref(storage, 1, true)
+  writeNotificationPreviewPref(storage, 1, false)
   assert.equal(readPushPausedPref(storage, 1), true)
   assert.equal(readPushPausedPref(storage, 2), false)
+  assert.equal(readNotificationPreviewPref(storage, 1), false)
+  assert.equal(readNotificationPreviewPref(storage, 2), true)
   assert.deepEqual(readAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.pinnedRooms, 1, []), [11, 22])
   assert.deepEqual(readAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.pinnedRooms, 2, []), [44])
 
   // Logout cleanup wipes Account 1 prefs without touching Account 2 or jdlx_chat_hidden_rooms
   clearAccountPrefKeys(storage, 1)
   assert.equal(readPushPausedPref(storage, 1), false)
+  assert.equal(readNotificationPreviewPref(storage, 1), true)
   assert.deepEqual(readAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.pinnedRooms, 1, []), [])
   assert.deepEqual(readAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.pinnedRooms, 2, []), [44])
   assert.equal(storage.getItem('jdlx_chat_hidden_rooms'), JSON.stringify([99]))
+
+  // Full-screen alert prompt cooldown is per-account
+  const t0 = 1_700_000_000_000
+  assert.equal(shouldShowFullScreenPrompt(storage, 1, t0), true)
+  markFullScreenPromptShown(storage, 1, t0)
+  assert.equal(shouldShowFullScreenPrompt(storage, 1, t0 + 1000), false)
+  assert.equal(shouldShowFullScreenPrompt(storage, 1, t0 + 25 * 3600 * 1000), true)
+  assert.equal(shouldShowFullScreenPrompt(storage, 2, t0 + 1000), true)
 })

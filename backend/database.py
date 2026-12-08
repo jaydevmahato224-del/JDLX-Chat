@@ -1346,6 +1346,7 @@ def chat_schema_is_current():
             "ended_by", "end_reason",
         },
         "official_chat_notifications": {"is_read", "sender_id", "broadcast_type"},
+        "chat_push_tokens": {"supports_rich_chat_push"},
         "chat_users": {
             "password_hash", "public_key", "identity_backup", "min_token_iat",
             "gender", "bio", "profile_image", "last_seen_at",
@@ -3155,9 +3156,13 @@ def init_db():
         fcm_token TEXT UNIQUE NOT NULL,
         device_type TEXT,
         device_model TEXT,
+        supports_rich_chat_push INTEGER DEFAULT 0,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )''')
+    ensure_columns('chat_push_tokens', [
+        ('supports_rich_chat_push', 'INTEGER DEFAULT 0'),
+    ])
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_chat_push_tokens_user ON chat_push_tokens(chat_user_id)")
 
     # Web Push VAPID keypair. Generated once and persisted here when the

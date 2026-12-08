@@ -76,8 +76,9 @@ def test_e2ee_message_storage_and_secrecy(client):
     assert "Alice" not in room_preview and "Hey" not in room_preview
 
     # Verify Bob's notification does not leak plaintext
-    c2.execute("SELECT message FROM official_chat_notifications WHERE room_id = ? AND user_id = ?", (room_id, bob_id))
-    notif = c2.fetchone()['message']
-    assert notif == "Sent an encrypted message"
+    c2.execute("SELECT title, message FROM official_chat_notifications WHERE room_id = ? AND user_id = ?", (room_id, bob_id))
+    notif_row = c2.fetchone()
+    assert notif_row['title'] == "Alice E2E"
+    assert notif_row['message'] == "Sent you a chat"
 
     conn2.close()

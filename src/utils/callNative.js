@@ -6,12 +6,15 @@ const CallBridge = registerPlugin('CallBridge')
 const isNative = () => typeof window !== 'undefined' && Capacitor?.isNativePlatform?.() === true
 
 /** Keep the native decline/answer path and call UI preference usable while the WebView is dead. */
-export async function configureNativeCalls({ token, userId, apiBaseUrl, fullScreenCallUi }) {
+export async function configureNativeCalls({ token, userId, apiBaseUrl, fullScreenCallUi, notificationPreview }) {
   if (!isNative() || !token) return
   try {
     const payload = { token, userId: String(userId ?? ''), apiBaseUrl: apiBaseUrl || '' }
     if (typeof fullScreenCallUi === 'boolean') {
       payload.fullScreenCallUi = fullScreenCallUi
+    }
+    if (typeof notificationPreview === 'boolean') {
+      payload.notificationPreview = notificationPreview
     }
     await CallBridge.configure(payload)
   } catch (e) {
@@ -25,6 +28,34 @@ export async function syncNativeCallNicknames(userId, nicknames) {
     await CallBridge.setCallNicknames({ userId: String(userId), nicknames })
   } catch (e) {
     console.warn('native call nickname sync failed:', e)
+  }
+}
+
+export async function syncNativeNotificationPreview(enabled) {
+  if (!isNative()) return false
+  try {
+    await CallBridge.setNotificationPreview({ enabled: Boolean(enabled) })
+    return true
+  } catch {
+    return false
+  }
+}
+
+export async function syncNativeNotificationDisplayNames(userId, displayNames) {
+  if (!isNative() || !userId) return
+  try {
+    await CallBridge.setNotificationDisplayNames({ userId: String(userId), displayNames })
+  } catch {
+    /* ignore older native shell */
+  }
+}
+
+export async function syncNativeRoomCryptoKeys(userId, roomKeys) {
+  if (!isNative() || !userId) return
+  try {
+    await CallBridge.setRoomCryptoKeys({ userId: String(userId), roomKeys })
+  } catch {
+    /* ignore older native shell */
   }
 }
 

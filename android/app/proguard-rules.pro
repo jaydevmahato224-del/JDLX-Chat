@@ -9,9 +9,12 @@
 -keep public class in.jdlxmobile.chat.IncomingCallActivity { *; }
 -keep public class in.jdlxmobile.chat.CallActionReceiver { *; }
 -keep public class in.jdlxmobile.chat.ReconnectActionReceiver { *; }
+-keep public class in.jdlxmobile.chat.ChatReplyReceiver { *; }
 -keep public class in.jdlxmobile.chat.CallMessagingService { *; }
 -keepclassmembers class in.jdlxmobile.chat.CallNotificationHelper { *; }
+-keepclassmembers class in.jdlxmobile.chat.ChatNotificationHelper { *; }
 -keepclassmembers class in.jdlxmobile.chat.ReconnectNotificationHelper { *; }
+-keepclassmembers class in.jdlxmobile.chat.RoomCryptoKeys { *; }
 -keepclassmembers class in.jdlxmobile.chat.AppVisibility { *; }
 
 # Keep custom Capacitor plugins and reflection-invoked methods/callbacks

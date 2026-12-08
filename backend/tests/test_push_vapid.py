@@ -243,3 +243,45 @@ def test_send_chat_call_push_and_call_ended_push_are_data_only(monkeypatch):
     assert ended_msg["android"]["ttl"] == "30s"
     assert ended_msg["data"]["type"] == "call_ended"
     assert ended_msg["data"]["call_id"] == "42"
+
+
+def test_send_chat_device_push_respects_rich_capability_per_token(monkeypatch):
+    from notifications import notification_service as ns
+
+    monkeypatch.setattr(ns, "_load_fcm_service_account", lambda: {"project_id": "test-proj"})
+    monkeypatch.setattr(ns, "_get_fcm_access_token", lambda sa: "fake-access-token")
+    monkeypatch.setattr(
+        ns,
+        "_load_chat_push_tokens",
+        lambda uid, limit=10: [
+            {"id": 1, "fcm_token": "rich-apk-token", "device_type": "android", "supports_rich_chat_push": 1},
+            {"id": 2, "fcm_token": "legacy-apk-token", "device_type": "android", "supports_rich_chat_push": 0},
+        ],
+    )
+
+    sent = []
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        sent.append(json["message"])
+        return _FakeFcmResponse(200, {"name": "ok"})
+
+    monkeypatch.setattr(ns.requests, "post", fake_post)
+
+    count = ns.send_chat_device_push(
+        7,
+        "Jaydev",
+        "Sent you a chat",
+        url="/chat?room=42",
+        data={"type": "chat_message", "room_id": "42", "cipher_message": "enc:v2:aad:abc:def"},
+        respect_rich_capability=True,
+    )
+    assert count == 2
+    assert len(sent) == 2
+
+    rich_msg, legacy_msg = sent
+    assert rich_msg["token"] == "rich-apk-token"
+    assert "notification" not in rich_msg
+    assert rich_msg["data"]["cipher_message"] == "enc:v2:aad:abc:def"
+
+    assert legacy_msg["token"] == "legacy-apk-token"
+    assert legacy_msg["notification"] == {"title": "Jaydev", "body": "Sent you a chat"}

@@ -59,6 +59,12 @@ public class MainActivity extends BridgeActivity {
         if (intent == null) return;
         Uri data = intent.getData();
         if (data == null || !"jdlxchat".equals(data.getScheme())) return;
+        if ("room".equals(data.getHost())) {
+            String path = data.getPath();
+            String roomId = path != null ? path.replaceFirst("^/+", "") : "";
+            ChatNotificationHelper.cancelForRoom(this, roomId);
+            return;
+        }
         if ("reconnect".equals(data.getHost())) {
             String path = data.getPath();
             String roomId = path != null ? path.replaceFirst("^/+", "") : "";

@@ -1,37 +1,32 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.4",
-  "versionCode": 7,
+  "versionName": "1.2.5",
+  "versionCode": 8,
   "channel": "production",
-  "releaseTitle": "Swipe-Down Sheets, Reliable Multi-Photo Preview & HD Send",
-  "releasedAt": "2026-12-07T10:14:25Z",
-  "sizeBytes": 3818615,
-  "sha256": "39818d676173d7b5a8da08b30d5523242ca3ff24bcd648b5b9fe933df266fe02",
+  "releaseTitle": "Clean Notification Alerts, E2EE Quick Reply & Full-Screen Call Prompts",
+  "releasedAt": "2026-12-08T09:49:59Z",
+  "sizeBytes": 3832643,
+  "sha256": "8b48f4ebc8c9f98962f5ed70ce0545c72b62d37f156f2ef4603ad5187143b60c",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
   "fallbackDownloadUrl": "https://chat.jdlxmobile.in/downloads/official-chat.apk",
-  "summary": "Adds smooth drag-to-dismiss swipe-down gestures across sheets, fixes failed message bubble wrapping, and upgrades the photo preview & multi-photo upload pipeline with HD toggle, ordered delivery, and crash-safe state guards.",
+  "summary": "Simplifies notifications and preferences, replaces raw handles with saved contact names and 'Sent you a chat', adds toggleable E2EE message previews with inline/lock-screen quick reply, and prompts for full-screen call alert access on startup.",
   "highlights": [
     {
-      "category": "Multi-Photo Preview & HD",
-      "title": "True HD Toggle, Accurate Stats & Safe Rotation",
-      "description": "Added Standard vs HD compression mode, truthful prepared output resolution/size telemetry, unclipped rotation with white transparency fill, and a 20-photo non-blocking batch loader."
+      "category": "Smart Notifications",
+      "title": "Contact Names, 'Sent you a chat' & Simplified Drawer",
+      "description": "Push alerts and notification cards now display saved nicknames or display names instead of raw @usernames, with a cleaner drawer and settings sheet."
     },
     {
-      "category": "Delivery Reliability",
-      "title": "Ordered Album Commits & Instant Optimistic Send",
-      "description": "Multi-photo sends now show instant optimistic bubbles, never silently block follow-up batches, and serialize commits in exact selection order so <=60s albums never scramble."
+      "category": "E2EE Preview & Direct Reply",
+      "title": "Toggleable Message Previews & Lock-Screen Quick Reply",
+      "description": "Synced toggle in Profile and Notification Settings decrypts chat previews locally on-device with native lock-screen Reply on Android APK and inline quick reply in foreground banners."
     },
     {
-      "category": "Captions & Navigation",
-      "title": "Back-Gesture Support, Per-Photo Captions & Discard Guard",
-      "description": "Supports Android hardware back button, privacy blur shield, safe-area insets, clear per-photo caption indicators, and discard confirmation whenever typed captions exist."
-    },
-    {
-      "category": "UI & Gestures",
-      "title": "Swipe-Down Sheet Dismiss & Message Bubble Polish",
-      "description": "Sheets across chat, settings, calls, and lightbox now dismiss smoothly on downward swipe without breaking scrollable content, and failed message bubbles fit cleanly inside mobile screens."
+      "category": "Full-Screen Call Alerts",
+      "title": "Startup Permission Check & Persistent Alert Nudge",
+      "description": "Requests full-screen incoming call alert access after startup permissions and nudges users on Android APK and PWA whenever full-screen call alerts or background push are disabled."
     }
   ]
 }

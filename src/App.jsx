@@ -5,7 +5,7 @@ import { useShallow } from 'zustand/react/shallow'
 import { useChatStore } from './store/useChatStore'
 import { hasChatSessionHint } from './utils/apiFetch'
 import { initChatNativePush, syncChatPushToken } from './utils/nativePush'
-import { readPushPausedPref } from './utils/accountPrefsStorage'
+import { readNotificationPreviewPref, readPushPausedPref } from './utils/accountPrefsStorage'
 import { configureNativeCalls, clearNativeCalls, syncNativeFullScreenCallUi } from './utils/callNative'
 import { isFullScreenCallUiEnabled } from './utils/callUiPreference'
 import { ensureStartupPermissions } from './utils/appPermissions'
@@ -335,9 +335,19 @@ function App() {
   useEffect(() => {
     if (!isCapacitorNative()) return
     const fullScreenCallUi = isFullScreenCallUiEnabled()
+    const notificationPreview = readNotificationPreviewPref(
+      typeof localStorage !== 'undefined' ? localStorage : null,
+      chatUser?.id
+    )
     syncNativeFullScreenCallUi(fullScreenCallUi)
     if (chatToken) {
-      configureNativeCalls({ token: chatToken, userId: chatUser?.id, apiBaseUrl: API_BASE_URL, fullScreenCallUi })
+      configureNativeCalls({
+        token: chatToken,
+        userId: chatUser?.id,
+        apiBaseUrl: API_BASE_URL,
+        fullScreenCallUi,
+        notificationPreview,
+      })
     } else {
       clearNativeCalls({ keepNicknameSnapshot: authHydrating })
     }

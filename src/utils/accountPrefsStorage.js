@@ -13,6 +13,8 @@ export const ACCOUNT_SCOPED_PREF_BASES = Object.freeze({
   disappearingBaselines: 'jdlx_chat_disappearing_baselines',
   verifiedContacts: 'jdlx_chat_verified_contacts',
   pushPaused: 'jdlx_chat_push_paused',
+  notificationPreview: 'jdlx_chat_notification_preview',
+  fullScreenPromptAt: 'jdlx_chat_fs_prompt_at',
 })
 
 export function buildAccountPrefKey(baseKey, userId) {
@@ -138,5 +140,42 @@ export function readPushPausedPref(storage, userId) {
 
 export function writePushPausedPref(storage, userId, paused) {
   return writeAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.pushPaused, userId, Boolean(paused))
+}
+
+export function readNotificationPreviewPref(storage, userId) {
+  return Boolean(
+    readAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.notificationPreview, userId, true)
+  )
+}
+
+export function writeNotificationPreviewPref(storage, userId, enabled) {
+  return writeAccountPrefJson(
+    storage,
+    ACCOUNT_SCOPED_PREF_BASES.notificationPreview,
+    userId,
+    Boolean(enabled)
+  )
+}
+
+export function shouldShowFullScreenPrompt(
+  storage,
+  userId,
+  nowMs = Date.now(),
+  cooldownMs = 24 * 60 * 60 * 1000
+) {
+  const lastAt = Number(
+    readAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.fullScreenPromptAt, userId, 0)
+  )
+  if (!Number.isFinite(lastAt) || lastAt <= 0) return true
+  return nowMs - lastAt >= cooldownMs
+}
+
+export function markFullScreenPromptShown(storage, userId, nowMs = Date.now()) {
+  return writeAccountPrefJson(
+    storage,
+    ACCOUNT_SCOPED_PREF_BASES.fullScreenPromptAt,
+    userId,
+    Number(nowMs) || Date.now()
+  )
 }
 

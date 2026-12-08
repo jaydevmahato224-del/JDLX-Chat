@@ -2,14 +2,56 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
+import {
+  clearIdentity,
+  encryptMessageForRoom,
+  getOrCreateIdentityKeypair,
+} from './chatCrypto.js'
 
-function loadServiceWorkerHarness(origin = 'https://jdlx-chat.vercel.app') {
+function loadServiceWorkerHarness(origin = 'https://jdlx-chat.vercel.app', idbTables = {}) {
   const swSource = readFileSync(new URL('../../public/sw.js', import.meta.url), 'utf8')
   const handlers = new Map()
   const shownNotifications = []
   const openedWindows = []
   const postedMessages = []
   let existingClients = []
+
+  const indexedDBMock = {
+    open: (dbName) => {
+      const req = {}
+      queueMicrotask(() => {
+        const dbData = idbTables[dbName] || {}
+        const db = {
+          objectStoreNames: {
+            contains: (storeName) => Object.prototype.hasOwnProperty.call(dbData, storeName),
+          },
+          close: () => {},
+          transaction: (storeName) => {
+            const tx = {
+              oncomplete: null,
+              onabort: null,
+              objectStore: () => ({
+                get: (key) => {
+                  const getReq = {}
+                  queueMicrotask(() => {
+                    const storeMap = dbData[storeName] || {}
+                    getReq.result = storeMap[String(key)] || null
+                    getReq.onsuccess?.()
+                    tx.oncomplete?.()
+                  })
+                  return getReq
+                },
+              }),
+            }
+            return tx
+          },
+        }
+        req.result = db
+        req.onsuccess?.()
+      })
+      return req
+    },
+  }
 
   const selfMock = {
     location: { origin },
@@ -36,6 +78,11 @@ function loadServiceWorkerHarness(origin = 'https://jdlx-chat.vercel.app') {
     clearTimeout,
     AbortController,
     Response,
+    TextEncoder,
+    TextDecoder,
+    atob,
+    crypto: globalThis.crypto,
+    indexedDB: indexedDBMock,
     fetch: async () => new Response('ok'),
     caches: { open: async () => ({ match: async () => null, put: async () => {} }), keys: async () => [], delete: async () => {} },
   }
@@ -99,4 +146,147 @@ test('Issue 7: sw.js notificationclick rejects external/arbitrary URLs and allow
   }])
   await sw.dispatchNotificationClick('https://evil.example/phish')
   assert.equal(clientMessages.at(-1).url, `${origin}/chat`)
+})
+
+test('sw.js resolves saved nickname, hides preview when OFF ("Sent you a chat"), and decrypts E2EE message when ON', async () => {
+  const store = new Map()
+  globalThis.localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k),
+  }
+  const idbMem = new Map()
+  globalThis.indexedDB = {
+    open: () => {
+      const req = {}
+      queueMicrotask(() => {
+        req.result = {
+          objectStoreNames: { contains: () => true },
+          close: () => {},
+          transaction: () => {
+            const tx = {
+              oncomplete: null,
+              onerror: null,
+              onabort: null,
+              objectStore: () => ({
+                get: (k) => {
+                  const r = {}
+                  queueMicrotask(() => {
+                    r.result = idbMem.get(String(k)) || null
+                    r.onsuccess?.()
+                    tx.oncomplete?.()
+                  })
+                  return r
+                },
+                put: (val) => {
+                  const r = {}
+                  queueMicrotask(() => {
+                    idbMem.set(String(val.userId), val)
+                    r.onsuccess?.()
+                    tx.oncomplete?.()
+                  })
+                  return r
+                },
+                delete: (k) => {
+                  const r = {}
+                  queueMicrotask(() => {
+                    idbMem.delete(String(k))
+                    r.onsuccess?.()
+                    tx.oncomplete?.()
+                  })
+                  return r
+                },
+              }),
+            }
+            return tx
+          },
+        }
+        req.onupgradeneeded?.()
+        req.onsuccess?.()
+      })
+      return req
+    },
+  }
+
+  const alice = await getOrCreateIdentityKeypair('sw_alice_1')
+  const bob = await getOrCreateIdentityKeypair('sw_bob_2')
+  const cipher = await encryptMessageForRoom(
+    'Meet me at 6 PM!',
+    303,
+    { id: 303, room_type: 'direct', is_group: false, contact_public_key: bob.publicKeyB64 },
+    alice
+  )
+
+  const idbTables = {
+    'jdlx-chat-e2ee': {
+      identity: {
+        sw_bob_2: bob,
+      },
+    },
+    'jdlx-chat-sw-meta': {
+      meta: {
+        current: {
+          key: 'current',
+          userId: 'sw_bob_2',
+          showPreview: true,
+          nicknamesByRoom: { 303: 'Jaydev Bhai' },
+          nicknamesByUser: {},
+          roomSecretsByRoom: {},
+        },
+      },
+    },
+  }
+
+  // 1. Preview ON: uses saved custom nickname ("Jaydev Bhai") + decrypted plaintext
+  const swOn = loadServiceWorkerHarness('https://jdlx-chat.vercel.app', idbTables)
+  await swOn.dispatchPush({
+    type: 'chat_message',
+    title: 'Jaydev Kumar',
+    body: 'Sent you a chat',
+    sender_name: 'Jaydev Kumar',
+    sender_id: 'sw_alice_1',
+    recipient_id: 'sw_bob_2',
+    room_id: '303',
+    cipher_message: cipher,
+    sender_public_key: alice.publicKeyB64,
+    url: '/chat?room=303',
+  })
+  assert.equal(swOn.shownNotifications.at(-1).title, 'Jaydev Bhai')
+  assert.equal(swOn.shownNotifications.at(-1).options.body, 'Meet me at 6 PM!')
+
+  // 2. Preview OFF: keeps custom nickname ("Jaydev Bhai") and shows "Sent you a chat"
+  idbTables['jdlx-chat-sw-meta'].meta.current.showPreview = false
+  await swOn.dispatchPush({
+    type: 'chat_message',
+    title: 'Jaydev Kumar',
+    body: 'Sent you a chat',
+    sender_name: 'Jaydev Kumar',
+    sender_id: 'sw_alice_1',
+    recipient_id: 'sw_bob_2',
+    room_id: '303',
+    cipher_message: cipher,
+    sender_public_key: alice.publicKeyB64,
+    url: '/chat?room=303',
+  })
+  assert.equal(swOn.shownNotifications.at(-1).title, 'Jaydev Bhai')
+  assert.equal(swOn.shownNotifications.at(-1).options.body, 'Sent you a chat')
+
+  // 3. Stale meta belonging to a different recipient_id must not leak nicknames
+  await swOn.dispatchPush({
+    type: 'chat_message',
+    title: 'Jaydev Kumar',
+    body: 'Sent you a chat',
+    sender_name: 'Jaydev Kumar',
+    sender_id: 'sw_alice_1',
+    recipient_id: 'different_user_99',
+    room_id: '303',
+    cipher_message: cipher,
+    sender_public_key: alice.publicKeyB64,
+    url: '/chat?room=303',
+  })
+  assert.equal(swOn.shownNotifications.at(-1).title, 'Jaydev Kumar')
+  assert.equal(swOn.shownNotifications.at(-1).options.body, 'Sent you a chat')
+
+  await clearIdentity('sw_alice_1')
+  await clearIdentity('sw_bob_2')
 })

@@ -81,7 +81,8 @@ async function reportToken(token, { force = false } = {}) {
         body: JSON.stringify({
           token,
           device_type: Capacitor.getPlatform(),
-          device_model: (navigator.userAgent || '').slice(0, 120)
+          device_model: (navigator.userAgent || '').slice(0, 120),
+          supports_rich_chat_push: true,
         }),
         timeoutMs: 15000
       })
@@ -308,23 +309,32 @@ export async function initChatNativePush({ userId = null } = {}) {
           })
           return
         }
-        const title = notification?.title || 'JDLX Chat'
-        const body = notification?.body || ''
-        if (body) {
+        const title = notification?.title || data.title || data.sender_name || 'JDLX Chat'
+        const body = notification?.body || data.body || ''
+        if (body || data.cipher_message || data.has_media === '1') {
           const event = new CustomEvent('jdlx:foreground-push', {
             cancelable: true,
             detail: {
               title,
-              body,
+              body: body || 'Sent you a chat',
               url: typeof data.url === 'string' ? data.url : '',
               type: typeof data.type === 'string' ? data.type : '',
               room_id: data.room_id ?? null,
+              message_id: data.message_id ?? null,
+              sender_id: data.sender_id ?? null,
+              sender_name: typeof data.sender_name === 'string' ? data.sender_name : '',
+              sender_public_key: typeof data.sender_public_key === 'string' ? data.sender_public_key : '',
+              cipher_message: typeof data.cipher_message === 'string' ? data.cipher_message : '',
+              room_title: typeof data.room_title === 'string' ? data.room_title : '',
+              is_group: data.is_group === '1' || data.is_group === true,
+              message_type: typeof data.message_type === 'string' ? data.message_type : 'text',
+              has_media: data.has_media === '1' || data.has_media === true,
               open: typeof data.open === 'string' ? data.open : '',
             },
           })
           const notHandled = window.dispatchEvent(event)
           if (notHandled) {
-            toast(`${title}: ${body}`, { duration: 5000 })
+            toast(`${title}: ${body || 'Sent you a chat'}`, { duration: 5000 })
           }
         }
       }),

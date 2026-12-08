@@ -42,6 +42,14 @@
                 <data android:scheme="jdlxchat" android:host="call" />
             </intent-filter>
 
+            <!-- Open specific chat room from native chat notification. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="jdlxchat" android:host="room" />
+            </intent-filter>
+
             <!-- Open specific friend chat from JDLX Reconnect notification action. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
@@ -77,6 +85,10 @@
 
         <receiver
             android:name=".ReconnectActionReceiver"
+            android:exported="false" />
+
+        <receiver
+            android:name=".ChatReplyReceiver"
             android:exported="false" />
 
         <!-- Capacitor's messaging service is replaced by our subclass so call

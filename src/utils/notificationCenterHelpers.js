@@ -1,13 +1,3 @@
-import { parseUtcDate } from './chatUiHelpers.js'
-
-export const NOTIFICATION_FILTER_TABS = Object.freeze([
-  { id: 'all', label: 'All' },
-  { id: 'unread', label: 'Unread' },
-  { id: 'messages', label: 'Chats' },
-  { id: 'social', label: 'Social' },
-  { id: 'team', label: 'Team' },
-])
-
 const TONE_MAP_DARK = {
   gold: {
     iconWrap: 'bg-amber-400/15 text-[#facc15] border-amber-400/30',
@@ -230,92 +220,6 @@ export function classifyChatNotification(notification) {
   }
 }
 
-export function matchesNotificationFilter(notification, filterId = 'all') {
-  if (!notification) return false
-  if (filterId === 'all') return true
-  if (filterId === 'unread') return !notification.is_read
-
-  const { category } = classifyChatNotification(notification)
-  if (filterId === 'messages') {
-    return category === 'message' || category === 'capsule' || category === 'call' || category === 'reconnect'
-  }
-  if (filterId === 'social') {
-    return category === 'social'
-  }
-  if (filterId === 'team') {
-    return category === 'team' || category === 'system'
-  }
-  return true
-}
-
-export function filterChatNotifications(notifications, filterId = 'all', searchQuery = '') {
-  const list = Array.isArray(notifications) ? notifications : []
-  const needle = String(searchQuery || '').trim().toLowerCase()
-
-  return list.filter((item) => {
-    if (!matchesNotificationFilter(item, filterId)) return false
-    if (!needle) return true
-    const meta = classifyChatNotification(item)
-    const haystack = `${item?.title || ''} ${item?.message || ''} ${meta.badge}`.toLowerCase()
-    return haystack.includes(needle)
-  })
-}
-
-export function countNotificationCategories(notifications) {
-  const list = Array.isArray(notifications) ? notifications : []
-  const counts = { all: 0, unread: 0, messages: 0, social: 0, team: 0 }
-
-  for (const item of list) {
-    if (!item) continue
-    counts.all += 1
-    if (!item.is_read) counts.unread += 1
-    const { category } = classifyChatNotification(item)
-    if (category === 'message' || category === 'capsule' || category === 'call' || category === 'reconnect') {
-      counts.messages += 1
-    } else if (category === 'social') {
-      counts.social += 1
-    } else if (category === 'team' || category === 'system') {
-      counts.team += 1
-    }
-  }
-  return counts
-}
-
-export function groupNotificationsByRecency(notifications, nowMs = Date.now()) {
-  const list = Array.isArray(notifications) ? notifications : []
-  if (list.length === 0) return []
-
-  const now = new Date(nowMs)
-  const todayKey = now.toDateString()
-  const yesterday = new Date(now)
-  yesterday.setDate(now.getDate() - 1)
-  const yesterdayKey = yesterday.toDateString()
-
-  const buckets = {
-    today: [],
-    yesterday: [],
-    earlier: [],
-  }
-
-  for (const item of list) {
-    const parsed = parseUtcDate(item?.created_at)
-    if (!parsed) {
-      buckets.earlier.push(item)
-      continue
-    }
-    const key = parsed.toDateString()
-    if (key === todayKey) buckets.today.push(item)
-    else if (key === yesterdayKey) buckets.yesterday.push(item)
-    else buckets.earlier.push(item)
-  }
-
-  const sections = []
-  if (buckets.today.length) sections.push({ id: 'today', label: 'Today', items: buckets.today })
-  if (buckets.yesterday.length) sections.push({ id: 'yesterday', label: 'Yesterday', items: buckets.yesterday })
-  if (buckets.earlier.length) sections.push({ id: 'earlier', label: 'Earlier', items: buckets.earlier })
-  return sections
-}
-
 export function formatMuteExpiryLabel(entry, nowMs = Date.now()) {
   if (!entry) return null
   if (entry.until === 'always') return 'Always'
@@ -371,8 +275,8 @@ export function resolvePushUiState({
       return {
         status: 'paused',
         shortLabel: 'Paused',
-        headline: 'Device notifications paused',
-        detail: 'You paused alerts on this Android device. Turn them back on to receive lock-screen messages & calls.',
+        headline: 'Notifications paused',
+        detail: 'Turn back on to get alerts for messages and calls.',
         canQuickEnable: true,
         canDisable: false,
         needsBrowserUnblock: false,
@@ -383,8 +287,8 @@ export function resolvePushUiState({
       return {
         status: 'active',
         shortLabel: 'Active',
-        headline: hasCachedNativeToken ? 'Android FCM push active' : 'Notifications allowed (syncing token)',
-        detail: 'Lock-screen messages, incoming calls, Secret Capsules & Reconnect alerts are delivered via Firebase Cloud Messaging.',
+        headline: hasCachedNativeToken ? 'Push notifications active' : 'Activating notifications…',
+        detail: 'You will get alerts for messages, calls, and friend requests.',
         canQuickEnable: false,
         canDisable: true,
         needsBrowserUnblock: false,
@@ -395,8 +299,8 @@ export function resolvePushUiState({
       return {
         status: 'denied',
         shortLabel: 'Blocked',
-        headline: 'Notifications blocked in Android',
-        detail: 'Open Android App Settings and allow Notifications so incoming calls & messages can alert you when closed.',
+        headline: 'Notifications blocked',
+        detail: 'Allow notifications in Android Settings to receive alerts when closed.',
         canQuickEnable: true,
         canDisable: false,
         needsBrowserUnblock: false,
@@ -406,8 +310,8 @@ export function resolvePushUiState({
     return {
       status: 'prompt',
       shortLabel: 'Off',
-      headline: 'Enable Android push alerts',
-      detail: 'Allow notification permission to wake your device for incoming calls, messages, and friend requests.',
+      headline: 'Notifications are off',
+      detail: 'Allow notifications for incoming calls, messages, and friend requests.',
       canQuickEnable: true,
       canDisable: false,
       needsBrowserUnblock: false,
@@ -420,10 +324,10 @@ export function resolvePushUiState({
     return {
       status: 'unsupported',
       shortLabel: 'Unavailable',
-      headline: isIOS ? 'Install PWA for iOS notifications' : 'Push unsupported in this browser',
+      headline: isIOS ? 'Add to Home Screen for alerts' : 'Not supported in this browser',
       detail: isIOS
-        ? 'On iPhone & iPad, tap Share → Add to Home Screen, then open JDLX Chat from your home screen to enable push alerts.'
-        : 'This browser does not expose Web Push / Service Worker notifications. In-app alerts still work while Chat is open.',
+        ? 'Tap Share → Add to Home Screen, then open JDLX Chat from your home screen.'
+        : 'In-app alerts still work while Chat is open.',
       canQuickEnable: false,
       canDisable: false,
       needsBrowserUnblock: false,
@@ -435,8 +339,8 @@ export function resolvePushUiState({
     return {
       status: 'denied',
       shortLabel: 'Blocked',
-      headline: 'Notifications blocked in browser',
-      detail: 'Browser permission is set to Block. Allow notifications in your browser site settings to receive alerts when closed.',
+      headline: 'Notifications blocked',
+      detail: 'Allow notifications in your browser site settings to receive alerts when closed.',
       canQuickEnable: false,
       canDisable: false,
       needsBrowserUnblock: true,
@@ -448,8 +352,8 @@ export function resolvePushUiState({
     return {
       status: 'paused',
       shortLabel: 'Paused',
-      headline: 'Browser push alerts paused',
-      detail: 'You paused push notifications on this browser. Turn them back on anytime to receive background alerts.',
+      headline: 'Notifications paused',
+      detail: 'Turn back on anytime to receive background alerts.',
       canQuickEnable: true,
       canDisable: false,
       needsBrowserUnblock: false,
@@ -461,9 +365,9 @@ export function resolvePushUiState({
     if (serverConfigured === false) {
       return {
         status: 'server_unconfigured',
-        shortLabel: 'Server Off',
-        headline: 'Web Push awaiting server configuration',
-        detail: 'Browser permission is granted, but the server VAPID push key is unavailable right now.',
+        shortLabel: 'Unavailable',
+        headline: 'Push service unavailable',
+        detail: 'Browser permission is allowed, but push delivery is temporarily unavailable.',
         canQuickEnable: true,
         canDisable: false,
         needsBrowserUnblock: false,
@@ -473,9 +377,9 @@ export function resolvePushUiState({
     if (hasSubscription === false) {
       return {
         status: 'prompt',
-        shortLabel: 'Sync Needed',
-        headline: 'Complete browser push registration',
-        detail: 'Permission is granted — tap Enable or Re-sync to register this browser with the push server.',
+        shortLabel: 'Off',
+        headline: 'Finish notification setup',
+        detail: 'Tap to finish enabling background alerts on this browser.',
         canQuickEnable: true,
         canDisable: false,
         needsBrowserUnblock: false,
@@ -485,8 +389,8 @@ export function resolvePushUiState({
     return {
       status: 'active',
       shortLabel: 'Active',
-      headline: 'Web Push active on this browser',
-      detail: 'Instant alerts for new messages, incoming calls, friend requests, and Secret Capsules even when Chat is closed.',
+      headline: 'Push notifications active',
+      detail: 'You will get alerts for new messages, calls, and requests even when Chat is closed.',
       canQuickEnable: false,
       canDisable: true,
       needsBrowserUnblock: false,
@@ -497,8 +401,8 @@ export function resolvePushUiState({
   return {
     status: 'prompt',
     shortLabel: 'Off',
-    headline: 'Turn on background alerts',
-    detail: 'Receive instant desktop & mobile notifications for messages, calls, friend requests & Secret Capsules.',
+    headline: 'Notifications are off',
+    detail: 'Turn on to get alerts for new messages, calls, and friend requests.',
     canQuickEnable: true,
     canDisable: false,
     needsBrowserUnblock: false,

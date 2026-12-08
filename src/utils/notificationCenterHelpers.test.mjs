@@ -2,11 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   classifyChatNotification,
-  countNotificationCategories,
-  filterChatNotifications,
   formatMuteExpiryLabel,
   getActiveMutedRoomEntries,
-  groupNotificationsByRecency,
   resolvePushUiState,
 } from './notificationCenterHelpers.js'
 
@@ -43,47 +40,6 @@ test('classifyChatNotification categorizes team, social, capsule, reconnect, cal
     classifyChatNotification({ id: 8, title: 'Security notice', message: 'Password updated' }).category,
     'system'
   )
-})
-
-test('filterChatNotifications and countNotificationCategories work across tabs and search queries', () => {
-  const sample = [
-    { id: 1, room_id: 10, title: 'New message from @maya', message: 'Let us meet', is_read: 0 },
-    { id: 2, title: 'New friend request', message: 'From @rohan', is_read: 0 },
-    { id: 3, is_team_update: 1, title: 'JDLX Team', message: 'v2.4 released', is_read: 1 },
-    { id: 4, room_id: 22, title: 'Secret Capsule from @sam', message: 'Unlocked', is_read: 1 },
-  ]
-
-  assert.deepEqual(countNotificationCategories(sample), {
-    all: 4,
-    unread: 2,
-    messages: 2,
-    social: 1,
-    team: 1,
-  })
-
-  assert.deepEqual(filterChatNotifications(sample, 'unread').map((n) => n.id), [1, 2])
-  assert.deepEqual(filterChatNotifications(sample, 'social').map((n) => n.id), [2])
-  assert.deepEqual(filterChatNotifications(sample, 'messages').map((n) => n.id), [1, 4])
-  assert.deepEqual(filterChatNotifications(sample, 'team').map((n) => n.id), [3])
-  assert.deepEqual(filterChatNotifications(sample, 'all', 'rohan').map((n) => n.id), [2])
-  assert.deepEqual(filterChatNotifications(sample, 'all', 'capsule').map((n) => n.id), [4])
-})
-
-test('groupNotificationsByRecency groups Today, Yesterday, and Earlier preserving order', () => {
-  const now = new Date(2026, 11, 8, 12, 0, 0).getTime()
-  const items = [
-    { id: 1, created_at: new Date(2026, 11, 8, 10, 0, 0).toISOString() },
-    { id: 2, created_at: new Date(2026, 11, 7, 12, 0, 0).toISOString() },
-    { id: 3, created_at: new Date(2026, 11, 1, 9, 0, 0).toISOString() },
-    { id: 4, created_at: '' },
-  ]
-
-  const grouped = groupNotificationsByRecency(items, now)
-  assert.deepEqual(grouped.map((g) => [g.id, g.items.map((i) => i.id)]), [
-    ['today', [1]],
-    ['yesterday', [2]],
-    ['earlier', [3, 4]],
-  ])
 })
 
 test('getActiveMutedRoomEntries filters expired entries and resolves labels cleanly', () => {

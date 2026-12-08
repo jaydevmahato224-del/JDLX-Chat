@@ -118,6 +118,10 @@ public class CallMessagingService extends MessagingService {
             }
             return;
         }
+        if ("chat_message".equals(msgType) && !AppVisibility.isForeground()) {
+            ChatNotificationHelper.showChatMessageNotification(getApplicationContext(), data);
+            return;
+        }
         CallNotificationHelper.ensureDefaultChatChannel(getApplicationContext());
         super.onMessageReceived(remoteMessage);
     }

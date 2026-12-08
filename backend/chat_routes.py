@@ -1960,6 +1960,7 @@ def chat_push_device_register():
     token = str(data.get('token') or '').strip()
     device_type = str(data.get('device_type') or 'android').strip().lower()[:20]
     device_model = str(data.get('device_model') or '').strip()[:120] or None
+    supports_rich_chat_push = 1 if data.get('supports_rich_chat_push') else 0
 
     if not token or len(token) > 4096:
         return error_response("Invalid device token", 400)
@@ -1972,14 +1973,15 @@ def chat_push_device_register():
         # A token belongs to exactly one chat account. Re-registering after an
         # account switch moves it instead of leaking the old account's pushes.
         cursor.execute(
-            """INSERT INTO chat_push_tokens (chat_user_id, fcm_token, device_type, device_model)
-               VALUES (?, ?, ?, ?)
+            """INSERT INTO chat_push_tokens (chat_user_id, fcm_token, device_type, device_model, supports_rich_chat_push)
+               VALUES (?, ?, ?, ?, ?)
                ON CONFLICT(fcm_token) DO UPDATE SET
                  chat_user_id = excluded.chat_user_id,
                  device_type = excluded.device_type,
                  device_model = excluded.device_model,
+                 supports_rich_chat_push = excluded.supports_rich_chat_push,
                  updated_at = CURRENT_TIMESTAMP""",
-            (my_id, token, device_type, device_model)
+            (my_id, token, device_type, device_model, supports_rich_chat_push)
         )
         # Keep at most 10 devices per account.
         cursor.execute(
@@ -3264,7 +3266,7 @@ def _insert_group_notifications(cursor, room_id, member_ids, title, message):
         )
 
 
-def _dispatch_chat_pushes(user_ids, title, body, url, tag=None):
+def _dispatch_chat_pushes(user_ids, title, body, url, tag=None, extra_data=None, respect_rich_capability=False):
     """Best-effort Web Push + FCM to chat users, off the request thread.
 
     Used for group fan-out (messages, creation, new members) where a single
@@ -3289,14 +3291,22 @@ def _dispatch_chat_pushes(user_ids, title, body, url, tag=None):
         return
     for uid in ids:
         try:
+            per_user_extra = dict(extra_data) if isinstance(extra_data, dict) else None
+            if per_user_extra is not None:
+                per_user_extra['recipient_id'] = str(uid)
             threading.Thread(
                 target=send_chat_push,
                 args=(uid, title, body, url, tag),
+                kwargs={'extra': per_user_extra} if per_user_extra else {},
                 daemon=True,
             ).start()
             threading.Thread(
                 target=send_chat_device_push,
                 args=(uid, title, body, url),
+                kwargs={
+                    'data': per_user_extra,
+                    'respect_rich_capability': respect_rich_capability,
+                } if per_user_extra else {},
                 daemon=True,
             ).start()
         except Exception as push_err:
@@ -5085,15 +5095,16 @@ def _send_room_message_impl(room_id):
                 conn = get_db()
                 cursor = conn.cursor()
 
+        sender_display = (my_name or my_username or 'Friend').strip()
         is_encrypted = message_text.startswith(('enc:v1:', 'enc:v2:'))
         if is_encrypted:
             # Keep the ciphertext as the inbox preview. The server still cannot
             # read it, while the two clients can decrypt it for a real preview.
             preview = message_text
-            notif_text = "Sent an encrypted message"
+            notif_text = "Sent you a chat"
         else:
             preview = (message_text[:60] + '...') if len(message_text) > 60 else message_text
-            notif_text = message_text or "Sent an attachment"
+            notif_text = message_text or "Sent you a chat"
 
         # Group members are read before the write transaction so membership
         # lookups never sit inside the write lock either.
@@ -5101,8 +5112,8 @@ def _send_room_message_impl(room_id):
         group_push_title = ''
         group_push_body = ''
         if is_group_room:
-            group_push_title = f"New message in {room_dict.get('title') or 'Group'}"
-            group_push_body = f"@{my_username}: {notif_text}"
+            group_push_title = room_dict.get('title') or 'Group'
+            group_push_body = f"{sender_display}: {notif_text}"
             group_member_ids = [
                 member_id for member_id in _group_member_ids(cursor, room_id)
                 if not same_id_check(member_id, my_id)
@@ -5161,7 +5172,7 @@ def _send_room_message_impl(room_id):
             cursor.execute(
                 """INSERT INTO official_chat_notifications (user_id, room_id, title, message)
                    VALUES (?, ?, ?, ?)""",
-                (recipient_id, room_id, f"New message from @{my_username}", notif_text)
+                (recipient_id, room_id, sender_display, notif_text)
             )
 
         # Group rooms have no single recipient: every other member gets an
@@ -5192,32 +5203,68 @@ def _send_room_message_impl(room_id):
         # OS notifications while the recipient's app is closed: Web Push for
         # browsers and FCM for the packaged Android app. Best-effort and off the
         # request thread so slow push HTTP never delays the message.
+        chat_push_extra = {
+            'type': 'chat_message',
+            'room_id': str(room_id),
+            'message_id': str(new_msg_id),
+            'sender_id': str(my_id),
+            'sender_name': sender_display,
+            'is_group': '1' if is_group_room else '0',
+            'message_type': str(message_type or 'text'),
+            'has_media': '1' if media_url else '0',
+        }
+        if is_group_room:
+            chat_push_extra['room_title'] = group_push_title
+        if is_encrypted and len(message_text) <= 1400:
+            chat_push_extra['cipher_message'] = message_text
+            if not is_group_room and my_pubkey:
+                chat_push_extra['sender_public_key'] = my_pubkey
+
         if recipient_id:
             try:
                 import threading
                 from notifications.notification_service import send_chat_push, send_chat_device_push
-                push_title = f"New message from @{my_username}"
+                push_title = sender_display
                 push_url = f"/chat?room={room_id}"
+                dm_extra = {
+                    **chat_push_extra,
+                    'recipient_id': str(recipient_id),
+                    'title': push_title,
+                    'body': notif_text,
+                }
                 threading.Thread(
                     target=send_chat_push,
-                    args=(recipient_id, push_title, notif_text, push_url, f"chat-message-{new_msg_id}"),
+                    args=(recipient_id, push_title, notif_text, push_url, f"chat-room-{room_id}"),
+                    kwargs={'extra': dm_extra},
                     daemon=True,
                 ).start()
                 threading.Thread(
                     target=send_chat_device_push,
                     args=(recipient_id, push_title, notif_text, push_url),
+                    kwargs={
+                        'data': dm_extra,
+                        'tag': f"chat-room-{room_id}",
+                        'respect_rich_capability': True,
+                    },
                     daemon=True,
                 ).start()
             except Exception as push_err:
                 logger.warning("Chat message push skipped: %s", push_err)
 
         if group_member_ids:
+            group_extra = {
+                **chat_push_extra,
+                'title': group_push_title,
+                'body': group_push_body,
+            }
             _dispatch_chat_pushes(
                 group_member_ids,
                 group_push_title,
                 group_push_body,
                 f"/chat?room={room_id}",
-                f"chat-message-{new_msg_id}",
+                f"chat-room-{room_id}",
+                extra_data=group_extra,
+                respect_rich_capability=True,
             )
 
         # Return ONLY the message just created. Sending used to reply with the
@@ -5622,10 +5669,11 @@ def send_chat_friend_request():
 
         # Notify recipient
         my_uname = request.chat_user.get('username') or f"user_{my_id}"
+        my_sender_label = (request.chat_user.get('name') or my_uname).strip()
         cursor.execute(
             """INSERT INTO official_chat_notifications (user_id, title, message)
                VALUES (?, 'New Friend Request', ?)""",
-            (target_id, f"@{my_uname} sent you a friend request on Official Chat!")
+            (target_id, f"{my_sender_label} sent you a friend request on Official Chat!")
         )
         conn.commit()
         _notify_user_social_event(my_id, target_id)
@@ -5645,7 +5693,7 @@ def send_chat_friend_request():
             push_args = (
                 target_id,
                 "New friend request",
-                f"@{my_uname} wants to connect on JDLX Chat",
+                f"{my_sender_label} wants to connect on JDLX Chat",
                 "/chat?open=requests",
             )
             threading.Thread(
