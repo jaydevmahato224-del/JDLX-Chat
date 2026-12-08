@@ -3656,7 +3656,7 @@ export default function ChatConversation() {
         supported: true,
         permission: status.permission,
         hasSubscription: status.synced,
-        serverConfigured: true,
+        serverConfigured: status.serverConfigured,
         hasCachedNativeToken: status.hasCachedToken,
       })
       return

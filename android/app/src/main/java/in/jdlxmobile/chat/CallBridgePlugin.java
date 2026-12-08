@@ -234,19 +234,25 @@ public class CallBridgePlugin extends Plugin {
         }
     }
 
+    static final Object NATIVE_REFRESH_LOCK = new Object();
+
     static String readStoredRefreshToken(android.content.Context context) {
         if (context == null) return null;
-        String stored = CallNotificationHelper.prefs(context).getString(PREF_REFRESH_TOKEN, null);
-        return decryptRefreshToken(stored);
+        synchronized (NATIVE_REFRESH_LOCK) {
+            String stored = CallNotificationHelper.prefs(context).getString(PREF_REFRESH_TOKEN, null);
+            return decryptRefreshToken(stored);
+        }
     }
 
     static void saveStoredRefreshToken(android.content.Context context, String token) {
         if (context == null || token == null || token.trim().isEmpty()) return;
-        String encoded = encryptRefreshToken(token.trim());
-        CallNotificationHelper.prefs(context)
-            .edit()
-            .putString(PREF_REFRESH_TOKEN, encoded)
-            .commit();
+        synchronized (NATIVE_REFRESH_LOCK) {
+            String encoded = encryptRefreshToken(token.trim());
+            CallNotificationHelper.prefs(context)
+                .edit()
+                .putString(PREF_REFRESH_TOKEN, encoded)
+                .commit();
+        }
     }
 
     @PluginMethod
@@ -256,12 +262,14 @@ public class CallBridgePlugin extends Plugin {
             call.reject("Refresh token is empty");
             return;
         }
-        String encoded = encryptRefreshToken(token.trim());
-        CallNotificationHelper.prefs(getContext())
-            .edit()
-            .putString(PREF_REFRESH_TOKEN, encoded)
-            .commit();
-        flushWebViewCookies();
+        synchronized (NATIVE_REFRESH_LOCK) {
+            String encoded = encryptRefreshToken(token.trim());
+            CallNotificationHelper.prefs(getContext())
+                .edit()
+                .putString(PREF_REFRESH_TOKEN, encoded)
+                .commit();
+            flushWebViewCookies();
+        }
         JSObject result = new JSObject();
         result.put("saved", true);
         call.resolve(result);
@@ -269,8 +277,11 @@ public class CallBridgePlugin extends Plugin {
 
     @PluginMethod
     public void getRefreshToken(PluginCall call) {
-        String stored = CallNotificationHelper.prefs(getContext()).getString(PREF_REFRESH_TOKEN, null);
-        String token = decryptRefreshToken(stored);
+        String token;
+        synchronized (NATIVE_REFRESH_LOCK) {
+            String stored = CallNotificationHelper.prefs(getContext()).getString(PREF_REFRESH_TOKEN, null);
+            token = decryptRefreshToken(stored);
+        }
         JSObject result = new JSObject();
         result.put("token", token);
         call.resolve(result);
@@ -278,11 +289,13 @@ public class CallBridgePlugin extends Plugin {
 
     @PluginMethod
     public void clearRefreshToken(PluginCall call) {
-        CallNotificationHelper.prefs(getContext())
-            .edit()
-            .remove(PREF_REFRESH_TOKEN)
-            .commit();
-        flushWebViewCookies();
+        synchronized (NATIVE_REFRESH_LOCK) {
+            CallNotificationHelper.prefs(getContext())
+                .edit()
+                .remove(PREF_REFRESH_TOKEN)
+                .commit();
+            flushWebViewCookies();
+        }
         call.resolve();
     }
 

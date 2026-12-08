@@ -91,3 +91,36 @@ test('resolvePushUiState models web, iOS, denied, paused, and native APK states 
     true
   )
 })
+
+test('resolvePushUiState never reports native push active when the server cannot send FCM', () => {
+  const unconfigured = resolvePushUiState({
+    isNative: true,
+    permission: 'granted',
+    hasCachedNativeToken: true,
+    serverConfigured: false,
+  })
+  assert.equal(unconfigured.status, 'server_unconfigured')
+  assert.equal(unconfigured.canQuickEnable, false)
+  assert.equal(unconfigured.canDisable, false)
+
+  assert.equal(
+    resolvePushUiState({
+      isNative: true,
+      permission: 'granted',
+      hasCachedNativeToken: true,
+      serverConfigured: true,
+    }).status,
+    'active'
+  )
+
+  // Unknown server state (probe failed) must not block the normal active UI.
+  assert.equal(
+    resolvePushUiState({
+      isNative: true,
+      permission: 'granted',
+      hasCachedNativeToken: true,
+      serverConfigured: null,
+    }).status,
+    'active'
+  )
+})

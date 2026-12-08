@@ -48,53 +48,60 @@ public class ChatReplyReceiver extends BroadcastReceiver {
         }
     }
 
-    private static String refreshAccessToken(Context appContext, String base) {
-        String refreshToken = CallBridgePlugin.readStoredRefreshToken(appContext);
-        if (refreshToken == null || refreshToken.isEmpty()) return null;
-        HttpURLConnection connection = null;
-        try {
-            URL url = new URL(base + "/chat/auth/refresh");
-            connection = (HttpURLConnection) url.openConnection();
-            connection.setRequestMethod("POST");
-            connection.setConnectTimeout(10000);
-            connection.setReadTimeout(10000);
-            connection.setDoOutput(true);
-            connection.setRequestProperty("Content-Type", "application/json");
-            connection.setRequestProperty("X-JDLX-Platform", "apk");
-            JSONObject payload = new JSONObject();
-            payload.put("refresh_token", refreshToken);
-            try (OutputStream out = connection.getOutputStream()) {
-                out.write(payload.toString().getBytes(StandardCharsets.UTF_8));
+    private static String refreshAccessToken(Context appContext, String base, String failedToken) {
+        synchronized (CallBridgePlugin.NATIVE_REFRESH_LOCK) {
+            String currentToken = CallNotificationHelper.prefs(appContext)
+                .getString(CallNotificationHelper.PREF_TOKEN, "");
+            if (currentToken != null && !currentToken.isEmpty() && !currentToken.equals(failedToken)) {
+                return currentToken;
             }
-            int code = connection.getResponseCode();
-            if (code < 200 || code >= 300) return null;
+            String refreshToken = CallBridgePlugin.readStoredRefreshToken(appContext);
+            if (refreshToken == null || refreshToken.isEmpty()) return null;
+            HttpURLConnection connection = null;
+            try {
+                URL url = new URL(base + "/chat/auth/refresh");
+                connection = (HttpURLConnection) url.openConnection();
+                connection.setRequestMethod("POST");
+                connection.setConnectTimeout(10000);
+                connection.setReadTimeout(10000);
+                connection.setDoOutput(true);
+                connection.setRequestProperty("Content-Type", "application/json");
+                connection.setRequestProperty("X-JDLX-Platform", "apk");
+                JSONObject payload = new JSONObject();
+                payload.put("refresh_token", refreshToken);
+                try (OutputStream out = connection.getOutputStream()) {
+                    out.write(payload.toString().getBytes(StandardCharsets.UTF_8));
+                }
+                int code = connection.getResponseCode();
+                if (code < 200 || code >= 300) return null;
 
-            StringBuilder sb = new StringBuilder();
-            try (InputStream is = connection.getInputStream();
-                 BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = br.readLine()) != null) sb.append(line);
+                StringBuilder sb = new StringBuilder();
+                try (InputStream is = connection.getInputStream();
+                     BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) sb.append(line);
+                }
+                JSONObject json = new JSONObject(sb.toString());
+                JSONObject data = json.optJSONObject("data");
+                if (data == null) return null;
+                String newAccess = data.optString("chat_token", "");
+                String newRefresh = data.optString("refresh_token", "");
+                if (!newRefresh.isEmpty()) {
+                    CallBridgePlugin.saveStoredRefreshToken(appContext, newRefresh);
+                }
+                if (!newAccess.isEmpty()) {
+                    CallNotificationHelper.prefs(appContext)
+                        .edit()
+                        .putString(CallNotificationHelper.PREF_TOKEN, newAccess)
+                        .commit();
+                    return newAccess;
+                }
+                return null;
+            } catch (Exception ignored) {
+                return null;
+            } finally {
+                if (connection != null) connection.disconnect();
             }
-            JSONObject json = new JSONObject(sb.toString());
-            JSONObject data = json.optJSONObject("data");
-            if (data == null) return null;
-            String newAccess = data.optString("chat_token", "");
-            String newRefresh = data.optString("refresh_token", "");
-            if (!newRefresh.isEmpty()) {
-                CallBridgePlugin.saveStoredRefreshToken(appContext, newRefresh);
-            }
-            if (!newAccess.isEmpty()) {
-                CallNotificationHelper.prefs(appContext)
-                    .edit()
-                    .putString(CallNotificationHelper.PREF_TOKEN, newAccess)
-                    .apply();
-                return newAccess;
-            }
-            return null;
-        } catch (Exception ignored) {
-            return null;
-        } finally {
-            if (connection != null) connection.disconnect();
         }
     }
 
@@ -140,7 +147,7 @@ public class ChatReplyReceiver extends BroadcastReceiver {
 
                     int code = token.isEmpty() ? 401 : postEncryptedMessage(base, token, cleanRoomId, bodyJson);
                     if (code == 401) {
-                        String freshToken = refreshAccessToken(appContext, base);
+                        String freshToken = refreshAccessToken(appContext, base, token);
                         if (freshToken != null && !freshToken.isEmpty()) {
                             code = postEncryptedMessage(base, freshToken, cleanRoomId, bodyJson);
                         }

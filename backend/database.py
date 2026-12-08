@@ -1322,6 +1322,7 @@ def chat_schema_is_current():
         "chat_statuses",
         "chat_status_views",
         "system_settings",
+        "chat_system_config",
         "oauth_handoff_codes",
     )
     required_columns = {
@@ -1347,6 +1348,7 @@ def chat_schema_is_current():
         },
         "official_chat_notifications": {"is_read", "sender_id", "broadcast_type"},
         "chat_push_tokens": {"supports_rich_chat_push"},
+        "chat_refresh_tokens": {"last_active_at"},
         "chat_users": {
             "password_hash", "public_key", "identity_backup", "min_token_iat",
             "gender", "bio", "profile_image", "last_seen_at",
@@ -3195,10 +3197,20 @@ def init_db():
         replaced_by_jti TEXT,
         revoked INTEGER DEFAULT 0,
         expires_at INTEGER NOT NULL,
-        created_at INTEGER NOT NULL
+        created_at INTEGER NOT NULL,
+        last_active_at INTEGER
     )''')
+    ensure_columns('chat_refresh_tokens', [
+        ('last_active_at', 'INTEGER'),
+    ])
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_refresh_user ON chat_refresh_tokens(user_id, revoked)')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_refresh_family ON chat_refresh_tokens(family_id)')
+
+    cursor.execute('''CREATE TABLE IF NOT EXISTS chat_system_config (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )''')
 
     # --- JDLX Innovation Foundation & Phase 1 (Order 1) Tables ---
     # Strictly isolated to chat_users / official_chat_*; never touches storefront tables.

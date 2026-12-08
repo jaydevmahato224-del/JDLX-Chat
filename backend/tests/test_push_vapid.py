@@ -285,3 +285,27 @@ def test_send_chat_device_push_respects_rich_capability_per_token(monkeypatch):
 
     assert legacy_msg["token"] == "legacy-apk-token"
     assert legacy_msg["notification"] == {"title": "Jaydev", "body": "Sent you a chat"}
+
+
+def test_fcm_readiness_flag_tracks_service_account_config(monkeypatch):
+    """The app must be able to see that native pushes cannot be delivered."""
+    from notifications import notification_service as ns
+
+    for name in (
+        "FCM_SERVICE_ACCOUNT_JSON",
+        "FIREBASE_SERVICE_ACCOUNT_JSON",
+        "GOOGLE_SERVICE_ACCOUNT_JSON",
+        "GOOGLE_SERVICE_ACCOUNT",
+        "FCM_SERVICE_ACCOUNT_FILE",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    assert ns.is_chat_fcm_configured() is False
+
+    monkeypatch.setenv("FCM_SERVICE_ACCOUNT_JSON", '{"project_id": "test-proj"}')
+    assert ns.is_chat_fcm_configured() is True
+
+    # A malformed value must read as "not configured", never crash the probe.
+    monkeypatch.setenv("FCM_SERVICE_ACCOUNT_JSON", "not-json")
+    assert ns.is_chat_fcm_configured() is False

@@ -33,6 +33,7 @@ import {
  */
 
 let memoryAccessToken = null
+let lastTokenSyncAt = 0
 
 export function getMemoryChatToken() {
   return memoryAccessToken
@@ -40,10 +41,14 @@ export function getMemoryChatToken() {
 
 export function setMemoryChatToken(token) {
   memoryAccessToken = token || null
+  if (token) {
+    lastTokenSyncAt = Date.now()
+  }
 }
 
 export function clearMemoryChatToken() {
   memoryAccessToken = null
+  lastTokenSyncAt = 0
 }
 
 function getLocalStorageSafe() {
@@ -107,21 +112,34 @@ export async function persistNativeRefreshSession(data) {
 export const DEFAULT_API_TIMEOUT_MS = 20000
 const TOKEN_REFRESH_TIMEOUT_MS = 18000
 const REFRESH_TRANSIENT_RETRY_DELAY_MS = 800
+const SESSION_KEEPALIVE_INTERVAL_MS = 12 * 3600 * 1000
 
 // Single-flight: concurrent 401s share ONE refresh call, otherwise a rotating
 // refresh token would race against itself and log the user out.
 let refreshInFlight = null
 let bootstrapInFlight = null
 
+async function withCrossTabRefreshLock(work) {
+  if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
+    try {
+      return await navigator.locks.request('jdlx_chat_refresh_lock', work)
+    } catch {
+      return work()
+    }
+  }
+  return work()
+}
+
 async function refreshChatToken(explicitRefreshToken = null) {
   if (refreshInFlight) return refreshInFlight
 
-  refreshInFlight = (async () => {
+  refreshInFlight = withCrossTabRefreshLock(async () => {
     const isNative = isCapacitorNative()
-    const nativeRefresh = !explicitRefreshToken && isNative
+    const initialNativeRefresh = !explicitRefreshToken && isNative
       ? await getNativeRefreshToken()
       : null
-    const refreshToSend = explicitRefreshToken || nativeRefresh || null
+    let refreshToSend = explicitRefreshToken || initialNativeRefresh || null
+    let nativeSwappedRetryUsed = false
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const controller = new AbortController()
@@ -143,6 +161,18 @@ async function refreshChatToken(explicitRefreshToken = null) {
         })
 
         if (classifyRefreshFailureStatus(res.status)) {
+          // If a background native receiver (e.g. Android lock-screen reply)
+          // rotated the stored refresh token while this request was in flight,
+          // adopt the newer token once instead of forcing a false logout.
+          if (isNative && !explicitRefreshToken && !nativeSwappedRetryUsed) {
+            const latestNative = await getNativeRefreshToken()
+            if (latestNative && latestNative !== refreshToSend) {
+              refreshToSend = latestNative
+              nativeSwappedRetryUsed = true
+              attempt = -1
+              continue
+            }
+          }
           clearMemoryChatToken()
           setChatSessionHint(false)
           scrubLegacyAuthStorage()
@@ -187,11 +217,27 @@ async function refreshChatToken(explicitRefreshToken = null) {
       }
     }
     return { token: null, user: null, isExplicitAuthFailure: false }
-  })().finally(() => {
+  }).finally(() => {
     refreshInFlight = null
   })
 
   return refreshInFlight
+}
+
+/**
+ * Silently slide the 3-month refresh session forward while the user actively
+ * opens or keeps the app open, avoiding 24h access expiries and keeping active
+ * accounts continuously signed in without touching offline/transient errors.
+ */
+export async function maybeKeepChatSessionAlive() {
+  if (!memoryAccessToken) return false
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return false
+  if (Date.now() - lastTokenSyncAt < SESSION_KEEPALIVE_INTERVAL_MS) return false
+  const result = await refreshChatToken()
+  if (!result?.token && result?.isExplicitAuthFailure && typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('jdlx:chat-session-expired'))
+  }
+  return Boolean(result?.token)
 }
 
 async function verifyLegacyAccessToken(legacyToken) {

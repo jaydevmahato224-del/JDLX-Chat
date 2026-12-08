@@ -20,6 +20,68 @@ logger = logging.getLogger(__name__)
 _SECRET_FILE = Path(__file__).resolve().parent / ".jwt_secret"
 
 
+def sync_jwt_secret_with_db(conn, secret_file: Path | None = None) -> str:
+    """Persist fallback JWT signing secret in DB across ephemeral container rebuilds.
+
+    Only used when JWT_SECRET env var is unset; if JWT_SECRET is set, returns it
+    immediately without reading or writing DB state.
+    """
+    env_secret = os.environ.get("JWT_SECRET")
+    if env_secret and env_secret.strip():
+        return env_secret
+
+    target_file = secret_file or _SECRET_FILE
+    row = conn.execute(
+        "SELECT value FROM chat_system_config WHERE key = 'jwt_fallback_secret' LIMIT 1"
+    ).fetchone()
+    db_secret = (row["value"] if hasattr(row, "keys") else row[0]) if row else None
+    if db_secret and str(db_secret).strip():
+        clean = str(db_secret).strip()
+        try:
+            target_file.write_text(clean)
+            try:
+                target_file.chmod(0o600)
+            except OSError:
+                pass
+        except OSError:
+            pass
+        return clean
+
+    local_secret = None
+    try:
+        if target_file.exists():
+            stored = target_file.read_text().strip()
+            if stored:
+                local_secret = stored
+    except OSError:
+        pass
+
+    final_secret = local_secret or secrets.token_hex(32)
+    conn.execute(
+        """INSERT INTO chat_system_config (key, value) VALUES ('jwt_fallback_secret', ?)
+           ON CONFLICT(key) DO NOTHING""",
+        (final_secret,),
+    )
+    conn.commit()
+    reread = conn.execute(
+        "SELECT value FROM chat_system_config WHERE key = 'jwt_fallback_secret' LIMIT 1"
+    ).fetchone()
+    if reread:
+        reread_val = (reread["value"] if hasattr(reread, "keys") else reread[0])
+        if reread_val and str(reread_val).strip():
+            final_secret = str(reread_val).strip()
+    if final_secret != local_secret:
+        try:
+            target_file.write_text(final_secret)
+            try:
+                target_file.chmod(0o600)
+            except OSError:
+                pass
+        except OSError:
+            pass
+    return final_secret
+
+
 def get_jwt_secret() -> str:
     # 1. Explicit env var wins (most predictable, deploy-time controlled).
     secret = os.environ.get("JWT_SECRET")

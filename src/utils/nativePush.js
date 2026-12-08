@@ -171,6 +171,22 @@ export async function clearDeliveredNotificationsForTarget({ roomId = null, isTe
   }
 }
 
+/**
+ * Ask the backend whether it can send native (FCM) pushes at all.
+ * Returns true/false, or null when the check itself could not run.
+ */
+async function getServerNativePushConfigured() {
+  try {
+    const res = await apiFetch('/chat/push/public-key', { timeoutMs: 10000 })
+    const json = await res.json().catch(() => null)
+    if (!res.ok || !json?.success) return null
+    const flag = json?.data?.native_enabled
+    return typeof flag === 'boolean' ? flag : null
+  } catch {
+    return null
+  }
+}
+
 /** Read-only snapshot of native push permission & cached token state. */
 export async function getNativePushStatus() {
   if (!isCapacitorNative()) {
@@ -179,6 +195,7 @@ export async function getNativePushStatus() {
       permission: 'unsupported',
       hasCachedToken: false,
       synced: false,
+      serverConfigured: false,
     }
   }
   let permission = 'prompt'
@@ -188,11 +205,13 @@ export async function getNativePushStatus() {
     permission = 'prompt'
   }
   const cached = readCachedToken()
+  const serverConfigured = await getServerNativePushConfigured()
   return {
     supported: true,
     permission,
     hasCachedToken: Boolean(cached),
     synced: Boolean(cached && syncedUserToken === `${activeUserId}:${cached}`),
+    serverConfigured,
   }
 }
 

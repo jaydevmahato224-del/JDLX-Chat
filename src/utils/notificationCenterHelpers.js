@@ -283,6 +283,18 @@ export function resolvePushUiState({
         needsNativeSettings: false,
       }
     }
+    if (serverConfigured === false) {
+      return {
+        status: 'server_unconfigured',
+        shortLabel: 'Unavailable',
+        headline: 'Server push not configured',
+        detail: 'This server cannot send app notifications right now. Alerts will stay off until it is fixed.',
+        canQuickEnable: false,
+        canDisable: false,
+        needsBrowserUnblock: false,
+        needsNativeSettings: false,
+      }
+    }
     if (permission === 'granted') {
       return {
         status: 'active',

@@ -1456,13 +1456,15 @@ export const useChatStore = create((set, get) => ({
             const res = await apiFetch('/chat/auth/session', {
               headers: { Authorization: `Bearer ${result.token}` }
             })
-            if (res.status === 401 || res.status === 403 || res.status === 404) {
+            const json = await res.json().catch(() => null)
+            if (
+              res.status === 401 ||
+              res.status === 403 ||
+              (res.status === 404 && json?.success === false)
+            ) {
               userLookupExplicitFailure = true
-            } else {
-              const json = await res.json().catch(() => null)
-              if (res.ok && json?.success && json.data?.user) {
-                resolvedUser = json.data.user
-              }
+            } else if (res.ok && json?.success && json.data?.user) {
+              resolvedUser = json.data.user
             }
           } catch {
             /* keep null */

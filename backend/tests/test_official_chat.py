@@ -1542,10 +1542,13 @@ def test_chat_push_subscription_and_friend_request_delivery(client, db, monkeypa
     auth_receiver = {'Authorization': f"Bearer {receiver['chat_token']}"}
     auth_sender = {'Authorization': f"Bearer {sender['chat_token']}"}
 
-    # 1. Public key endpoint always answers; enabled depends on VAPID config.
+    # 1. Public key endpoint always answers; enabled depends on VAPID config,
+    #    and native_enabled tells the APK whether FCM can deliver at all.
     key_res = client.get('/api/chat/push/public-key')
     assert key_res.status_code == 200
-    assert 'enabled' in key_res.get_json()['data']
+    key_data = key_res.get_json()['data']
+    assert 'enabled' in key_data
+    assert isinstance(key_data.get('native_enabled'), bool)
 
     # 2. Subscription is stored against the CHAT user (not a storefront id).
     endpoint = 'https://push.example.test/sub/abc123'

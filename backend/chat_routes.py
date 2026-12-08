@@ -838,11 +838,15 @@ def log_chat_security_event(conn, user_id, event_type, details=None, *, commit=T
 
 
 CHAT_ACCESS_TTL_SECONDS = 24 * 3600
-CHAT_REFRESH_TTL_SECONDS = 90 * 24 * 3600
+CHAT_INACTIVITY_LOGOUT_SECONDS = 90 * 24 * 3600  # 3 months continuous inactivity limit
+CHAT_REFRESH_TTL_SECONDS = CHAT_INACTIVITY_LOGOUT_SECONDS
 CHAT_REFRESH_COOKIE_NAME = "chat_refresh_token"
 _REFRESH_ROTATION_GRACE_S = 60
 _REFRESH_SWEEP_LOCK = threading.Lock()
 _refresh_sweep = {"last": 0.0}
+_SESSION_TOUCH_LOCK = threading.Lock()
+_session_touch_ts = {}
+_SESSION_TOUCH_INTERVAL_S = 900
 
 
 def _chat_refresh_cookie_settings():
@@ -948,11 +952,13 @@ def _record_refresh_token(
     cursor=None,
     rotated_at=None,
     replaced_by_jti=None,
+    last_active_at=None,
 ):
-    params = (jti, family_id, user_id, rotated_at, replaced_by_jti, expires_at, now_ts)
+    active_ts = int(last_active_at if last_active_at is not None else now_ts)
+    params = (jti, family_id, user_id, rotated_at, replaced_by_jti, expires_at, now_ts, active_ts)
     sql = """INSERT OR REPLACE INTO chat_refresh_tokens
-             (jti, family_id, user_id, rotated_at, replaced_by_jti, revoked, expires_at, created_at)
-             VALUES (?, ?, ?, ?, ?, 0, ?, ?)"""
+             (jti, family_id, user_id, rotated_at, replaced_by_jti, revoked, expires_at, created_at, last_active_at)
+             VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)"""
     do_sweep = False
     mono = time.monotonic()
     with _REFRESH_SWEEP_LOCK:
@@ -985,6 +991,40 @@ def _record_refresh_token(
         conn.commit()
     except Exception as exc:
         logger.debug("Refresh token persistence skipped: %s", exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _touch_user_session_activity(user_id, now_ts=None):
+    """Best-effort sliding activity heartbeat so active sessions never hit 90d inactivity."""
+    if not user_id or get_db is not _ORIGINAL_GET_DB:
+        return
+    now = int(now_ts if now_ts is not None else time.time())
+    key = (_db_namespace(), str(user_id))
+    with _SESSION_TOUCH_LOCK:
+        prev = _session_touch_ts.get(key, 0)
+        if now - prev < _SESSION_TOUCH_INTERVAL_S:
+            return
+        _session_touch_ts[key] = now
+
+    new_exp = now + CHAT_INACTIVITY_LOGOUT_SECONDS
+    conn = None
+    try:
+        conn = get_db()
+        conn.execute(
+            """UPDATE chat_refresh_tokens
+               SET last_active_at = ?,
+                   expires_at = CASE WHEN expires_at < ? THEN ? ELSE expires_at END
+               WHERE user_id = ? AND revoked = 0 AND expires_at >= ?""",
+            (now, new_exp, new_exp, user_id, now),
+        )
+        conn.commit()
+    except Exception:
+        pass
     finally:
         if conn is not None:
             try:
@@ -1110,6 +1150,8 @@ def chat_token_required(f):
         # rows explicitly (see chat_change_password).
         if row['min_token_iat'] and issued_at and issued_at < row['min_token_iat']:
             return error_response("Session signed out. Please log in again.", 401)
+
+        _touch_user_session_activity(user_id, int(time.time()))
 
         request.chat_user = {
             'user_id': user_id,
@@ -1418,7 +1460,7 @@ def chat_auth_refresh():
     try:
         payload = jwt.decode(refresh_token, secret, algorithms=["HS256"])
     except jwt.ExpiredSignatureError:
-        return _cookie_aware_error("Refresh token has expired. Please sign in again.", 401)
+        return _cookie_aware_error("Session expired after 3 months of inactivity. Please sign in again.", 401)
     except Exception:
         return _cookie_aware_error("Invalid refresh token", 401)
 
@@ -1447,7 +1489,8 @@ def chat_auth_refresh():
 
         token_jti = payload.get('jti') or f"legacy_{hashlib.sha256(str(refresh_token).encode('utf-8')).hexdigest()[:24]}"
         tok_row = cursor.execute(
-            "SELECT jti, family_id, user_id, rotated_at, revoked FROM chat_refresh_tokens WHERE jti = ? LIMIT 1",
+            """SELECT jti, family_id, user_id, rotated_at, revoked, expires_at, created_at, last_active_at
+               FROM chat_refresh_tokens WHERE jti = ? LIMIT 1""",
             (token_jti,),
         ).fetchone()
 
@@ -1455,6 +1498,24 @@ def chat_auth_refresh():
         new_jti = secrets.token_hex(16)
         if tok_row:
             family_id = tok_row['family_id']
+            db_active = int(tok_row['last_active_at'] or 0) if 'last_active_at' in tok_row.keys() else 0
+            if db_active > 0:
+                last_active_ts = db_active
+            else:
+                last_active_ts = max(
+                    int(tok_row['created_at'] or 0) if 'created_at' in tok_row.keys() else 0,
+                    int(issued_at or 0),
+                )
+            if last_active_ts and (now_ts - last_active_ts) >= CHAT_INACTIVITY_LOGOUT_SECONDS:
+                cursor.execute(
+                    "UPDATE chat_refresh_tokens SET revoked = 1 WHERE family_id = ?",
+                    (family_id,),
+                )
+                conn.commit()
+                return _cookie_aware_error(
+                    "Session expired after 3 months of inactivity. Please sign in again.",
+                    401,
+                )
             if tok_row['revoked'] or tok_row['user_id'] != user_id:
                 cursor.execute(
                     "UPDATE chat_refresh_tokens SET revoked = 1 WHERE family_id = ?",
@@ -1863,13 +1924,21 @@ def chat_push_public_key():
     """VAPID public key used to create Web Push subscriptions.
 
     Public by design (it is the browser's subscribe key); `enabled` tells the
-    app whether the server has a usable VAPID private key at all.
+    app whether the server has a usable VAPID private key at all, and
+    `native_enabled` whether native (FCM) device pushes can be delivered from
+    this deployment. Without FCM credentials the Android app must not claim
+    notifications are active: nothing would ever arrive while it is closed.
     """
-    from notifications.notification_service import get_chat_vapid_public_key, is_chat_vapid_enabled
+    from notifications.notification_service import (
+        get_chat_vapid_public_key,
+        is_chat_fcm_configured,
+        is_chat_vapid_enabled,
+    )
     key = get_chat_vapid_public_key()
     return success_response({
         'public_key': key,
         'enabled': bool(key and is_chat_vapid_enabled()),
+        'native_enabled': bool(is_chat_fcm_configured()),
     }, "Chat push configuration")
 
 
@@ -6284,13 +6353,15 @@ def _run_orphaned_chat_uploads_sweep(upload_folder):
     except Exception as e:
         logger.warning("Chat upload sweep skipped: %s", e)
     finally:
+        # Always clear the in-flight flag, otherwise the first successful sweep
+        # would leave "running" set and no later sweep would ever start.
+        with _CHAT_UPLOAD_SWEEP_LOCK:
+            _chat_upload_sweep["running"] = False
         if conn is not None:
             try:
                 conn.close()
             except Exception:
                 pass
-        with _CHAT_UPLOAD_SWEEP_LOCK:
-            _chat_upload_sweep["running"] = False
 
 
 def _sweep_orphaned_chat_uploads(conn=None):

@@ -326,8 +326,14 @@ self.addEventListener('push', (event) => {
       type: 'window',
       includeUncontrolled: true,
     });
-    const appIsVisible = windowClients.some((client) => client.visibilityState === 'visible');
-    if (appIsVisible) return;
+    // Only suppress the OS notification when the user is actually looking at
+    // the app. `visibilityState === 'visible'` is not reliable here: a tab in
+    // an unfocused window, an installed PWA that Android/Chrome kept in the
+    // "visible" state, and Safari/iOS PWAs all report "visible" while the
+    // screen is off or another app is on top. That made background pushes
+    // silently disappear. `focused` is true only for the foreground window.
+    const appIsFocused = windowClients.some((client) => client.focused === true);
+    if (appIsFocused) return;
 
     let title = payload.title || 'JDLX Chat';
     let body = payload.body || 'You have a new notification';

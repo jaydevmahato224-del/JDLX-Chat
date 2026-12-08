@@ -3,7 +3,7 @@ import { BrowserRouter as Router, Routes, Route, Navigate, useLocation, useNavig
 import toast, { Toaster } from 'react-hot-toast'
 import { useShallow } from 'zustand/react/shallow'
 import { useChatStore } from './store/useChatStore'
-import { hasChatSessionHint } from './utils/apiFetch'
+import { hasChatSessionHint, maybeKeepChatSessionAlive } from './utils/apiFetch'
 import { initChatNativePush, syncChatPushToken } from './utils/nativePush'
 import { readNotificationPreviewPref, readPushPausedPref } from './utils/accountPrefsStorage'
 import { configureNativeCalls, clearNativeCalls, syncNativeFullScreenCallUi } from './utils/callNative'
@@ -139,6 +139,7 @@ function App() {
   const [swUpdate, setSwUpdate] = useState({ available: false, applying: false })
   const [apkUpdate, setApkUpdate] = useState(() => getApkUpdateSnapshot())
   const [retryingSession, setRetryingSession] = useState(false)
+  const [confirmReconnectSignOut, setConfirmReconnectSignOut] = useState(false)
 
   useEffect(() => {
     const unregisterSafety = registerUpdateSafetyReader(() => {
@@ -215,18 +216,30 @@ function App() {
       const st = useChatStore.getState()
       if (!st.chatToken && (hasChatSessionHint() || isCapacitorNative())) {
         st.hydrateChatSession()
+      } else if (st.chatToken) {
+        maybeKeepChatSessionAlive().catch(() => {})
       }
     }
     const handleVisibility = () => {
       if (typeof document !== 'undefined' && !document.hidden) tryRecover()
     }
+    const keepAliveTimer = setInterval(() => {
+      if (typeof document === 'undefined' || !document.hidden) {
+        maybeKeepChatSessionAlive().catch(() => {})
+      }
+    }, 60 * 60 * 1000)
     window.addEventListener('online', tryRecover)
     document.addEventListener('visibilitychange', handleVisibility)
     return () => {
+      clearInterval(keepAliveTimer)
       window.removeEventListener('online', tryRecover)
       document.removeEventListener('visibilitychange', handleVisibility)
     }
   }, [])
+
+  useEffect(() => {
+    if (!sessionReconnectPending) setConfirmReconnectSignOut(false)
+  }, [sessionReconnectPending])
 
   useEffect(() => {
     if (!sessionReconnectPending || chatToken) return undefined
@@ -438,13 +451,26 @@ function App() {
         >
           {retryingSession ? 'Connecting…' : 'Retry now'}
         </button>
-        <button
-          type="button"
-          onClick={() => chatLogout(false)}
-          className="ui-btn ui-btn-secondary text-xs px-4 py-2 min-h-[38px]"
-        >
-          Sign in again
-        </button>
+        {!confirmReconnectSignOut ? (
+          <button
+            type="button"
+            onClick={() => setConfirmReconnectSignOut(true)}
+            className="ui-btn ui-btn-secondary text-xs px-4 py-2 min-h-[38px]"
+          >
+            Sign in again
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => {
+              setConfirmReconnectSignOut(false)
+              chatLogout(false)
+            }}
+            className="ui-btn text-xs px-4 py-2 min-h-[38px] bg-rose-500 text-white hover:bg-rose-600"
+          >
+            Confirm Sign Out
+          </button>
+        )}
       </div>
     </div>
   )

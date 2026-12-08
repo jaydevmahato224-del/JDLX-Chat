@@ -53,7 +53,13 @@ async function clearStaleShellCaches() {
 export class ChatErrorBoundary extends React.Component {
   constructor(props) {
     super(props)
-    this.state = { hasError: false, error: null, safeCode: 'ERR-UI', isRecovering: false }
+    this.state = {
+      hasError: false,
+      error: null,
+      safeCode: 'ERR-UI',
+      isRecovering: false,
+      confirmReset: false,
+    }
   }
 
   static getDerivedStateFromError(error) {
@@ -127,14 +133,35 @@ export class ChatErrorBoundary extends React.Component {
             >
               {this.state.isRecovering ? 'Reloading…' : 'Reload Chat'}
             </button>
-            <button
-              type="button"
-              onClick={this.handleReset}
-              disabled={this.state.isRecovering}
-              className="ui-btn ui-btn-secondary flex-1 border-white/15 bg-white/5 text-zinc-300 hover:bg-white/10 disabled:opacity-60"
-            >
-              Reset Session
-            </button>
+            {!this.state.confirmReset ? (
+              <button
+                type="button"
+                onClick={() => this.setState({ confirmReset: true })}
+                disabled={this.state.isRecovering}
+                className="ui-btn ui-btn-secondary flex-1 border-white/15 bg-white/5 text-zinc-300 hover:bg-white/10 disabled:opacity-60"
+              >
+                Sign Out
+              </button>
+            ) : (
+              <div className="flex flex-1 gap-2">
+                <button
+                  type="button"
+                  onClick={() => this.setState({ confirmReset: false })}
+                  disabled={this.state.isRecovering}
+                  className="ui-btn ui-btn-secondary flex-1 border-white/15 bg-white/5 text-zinc-300 hover:bg-white/10 disabled:opacity-60 text-xs"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={this.handleReset}
+                  disabled={this.state.isRecovering}
+                  className="ui-btn flex-1 bg-rose-500 text-white hover:bg-rose-600 disabled:opacity-60 text-xs"
+                >
+                  Confirm
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )

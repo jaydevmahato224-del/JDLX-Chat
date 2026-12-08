@@ -194,3 +194,56 @@ def test_recovery_pin_attempt_server_lockout_blocks_backup_fetch(client):
 
     restored_get = client.get("/api/chat/keys/backup", headers=auth)
     assert restored_get.status_code == 200
+
+
+def test_session_persists_within_3_months_and_expires_after_3_months_inactivity(client, db):
+    import chat_routes
+
+    reg = _register(client, "Long Session", f"long_{uuid.uuid4().hex[:6]}", "9867100041")
+    r1 = reg["refresh_token"]
+    claims = jwt.decode(r1, get_jwt_secret(), algorithms=["HS256"])
+
+    # Active at 89 days -> refresh succeeds and issues fresh 90-day session.
+    now = int(time.time())
+    db.execute(
+        "UPDATE chat_refresh_tokens SET created_at = ?, last_active_at = ? WHERE jti = ?",
+        (now - 89 * 86400, now - 89 * 86400, claims["jti"]),
+    )
+    db.commit()
+
+    ok_ref = client.post("/api/chat/auth/refresh", json={"refresh_token": r1})
+    assert ok_ref.status_code == 200, ok_ref.get_json()
+    r2 = ok_ref.get_json()["data"]["refresh_token"]
+    r2_claims = jwt.decode(r2, get_jwt_secret(), algorithms=["HS256"])
+    row2 = db.execute(
+        "SELECT last_active_at, expires_at FROM chat_refresh_tokens WHERE jti = ?",
+        (r2_claims["jti"],),
+    ).fetchone()
+    assert row2["last_active_at"] >= now
+    assert row2["expires_at"] >= now + chat_routes.CHAT_INACTIVITY_LOGOUT_SECONDS - 5
+
+    # Inactive for >= 90 days (3 months) -> refresh rejects cleanly and revokes family.
+    db.execute(
+        "UPDATE chat_refresh_tokens SET created_at = ?, last_active_at = ? WHERE jti = ?",
+        (now - 91 * 86400, now - 90 * 86400, r2_claims["jti"]),
+    )
+    db.commit()
+    expired_ref = client.post("/api/chat/auth/refresh", json={"refresh_token": r2})
+    assert expired_ref.status_code == 401
+    assert "3 months" in (expired_ref.get_json().get("error") or "")
+
+
+def test_sync_jwt_secret_with_db_survives_ephemeral_file_loss(db, tmp_path, monkeypatch):
+    from jwt_config import sync_jwt_secret_with_db
+
+    monkeypatch.delenv("JWT_SECRET", raising=False)
+    secret_file = tmp_path / ".jwt_secret"
+    first_secret = sync_jwt_secret_with_db(db, secret_file=secret_file)
+    assert first_secret and len(first_secret) >= 32
+    assert secret_file.read_text().strip() == first_secret
+
+    # Simulate ephemeral container rebuild wiping .jwt_secret on disk.
+    secret_file.unlink()
+    restored = sync_jwt_secret_with_db(db, secret_file=secret_file)
+    assert restored == first_secret
+    assert secret_file.read_text().strip() == first_secret

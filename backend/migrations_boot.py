@@ -23,13 +23,22 @@ def main() -> int:
     # One-shot CLI boot check: never spawn background pool-warmer threads that
     # open extra Turso connections only to exit seconds later.
     os.environ.setdefault("DB_POOL_WARM_MIN", "0")
-    from database import chat_schema_is_current, init_db  # imported late so env vars are already read
+    from database import USE_TURSO, _open_connection, chat_schema_is_current, init_db  # imported late so env vars are already read
+    from jwt_config import sync_jwt_secret_with_db
 
     if chat_schema_is_current():
         logger.info("chat schema is up to date (fast probe)")
-        return 0
-    init_db()
-    logger.info("chat schema initialized/updated")
+    else:
+        init_db()
+        logger.info("chat schema initialized/updated")
+
+    if USE_TURSO and not (os.environ.get("JWT_SECRET") or "").strip():
+        conn = _open_connection()
+        try:
+            sync_jwt_secret_with_db(conn)
+            logger.info("verified persisted JWT fallback secret in database")
+        finally:
+            conn.close()
     return 0
 
 

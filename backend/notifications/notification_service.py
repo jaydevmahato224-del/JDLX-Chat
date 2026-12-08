@@ -384,6 +384,20 @@ def _load_fcm_service_account():
     return data
 
 
+def is_chat_fcm_configured():
+    """True when this deployment can actually send native (FCM) pushes.
+
+    The Android app has no fallback: without a service account every device
+    push is dropped (``send_chat_device_push`` just returns 0). Exposing this
+    lets the app report "server push not configured" instead of claiming
+    notifications are active while nothing can ever arrive.
+    """
+    try:
+        return bool(_load_fcm_service_account())
+    except Exception:
+        return False
+
+
 def _get_fcm_access_token(service_account):
     global _fcm_credentials, _fcm_credentials_key
 
