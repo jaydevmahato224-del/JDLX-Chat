@@ -45,6 +45,9 @@ import {
   unblockUser,
   resolveSecurityEvent,
   isAdminAuthenticated,
+  getAdminFeatureFlags,
+  postAdminFeatureFlag,
+  getAdminInnovationAnalytics,
 } from '../utils/adminApi'
 import { isCapacitorNative } from '../config'
 import { registerNativeBackHandler } from '../utils/nativeBackHandler'
@@ -54,6 +57,7 @@ const SECTIONS = [
   { id: 'rooms', label: 'Chats', icon: MessageCircle },
   { id: 'security', label: 'Security', icon: Shield },
   { id: 'broadcast', label: 'Broadcast', icon: Activity },
+  { id: 'flows', label: 'Flow Health', icon: Activity },
   { id: 'settings', label: 'Settings', icon: Settings },
 ]
 
@@ -62,10 +66,12 @@ const SECTIONS = [
 // Showing those sections to other roles only produced 403s after they typed.
 const SETTINGS_ROLES = new Set(['super_admin', 'admin', 'manager'])
 const BROADCAST_ROLES = new Set(['super_admin', 'admin', 'team_admin'])
+const FLOWS_ROLES = new Set(['super_admin', 'admin', 'manager', 'team_admin', 'support_admin'])
 
 const canUseSection = (sectionId, role) => {
   if (sectionId === 'settings') return SETTINGS_ROLES.has(role)
   if (sectionId === 'broadcast') return BROADCAST_ROLES.has(role)
+  if (sectionId === 'flows') return FLOWS_ROLES.has(role)
   return true
 }
 
@@ -116,6 +122,13 @@ export default function AdminPanel() {
   const [settingsLoading, setSettingsLoading] = useState(false)
   const [settingsLogo, setSettingsLogo] = useState('')
   const [settingsName, setSettingsName] = useState('JDLX Chat')
+
+  // Flow Health state
+  const [featureFlags, setFeatureFlags] = useState({})
+  const [featureFlagsLoading, setFeatureFlagsLoading] = useState(false)
+  const [innovationAnalytics, setInnovationAnalytics] = useState([])
+  const [analyticsLoading, setAnalyticsLoading] = useState(false)
+  const [flowHealth, setFlowHealth] = useState(null)
 
   const [activeSection, setActiveSection] = useState('dashboard')
   const [adminRole, setAdminRole] = useState(() => getAdminRole())
@@ -464,9 +477,102 @@ export default function AdminPanel() {
     }
   }
 
+  // ── Flow Health ──
+
+  const loadFeatureFlags = async () => {
+    setFeatureFlagsLoading(true)
+    try {
+      const result = await getAdminFeatureFlags()
+      if (result.success) setFeatureFlags(result.data || {})
+      else setError(result.error || 'Failed to load feature flags')
+    } catch (err) {
+      setError(err.message || 'Failed to load feature flags')
+    } finally {
+      setFeatureFlagsLoading(false)
+    }
+  }
+
+  const loadInnovationAnalytics = async () => {
+    setAnalyticsLoading(true)
+    try {
+      const result = await getAdminInnovationAnalytics()
+      if (result.success) setInnovationAnalytics(result.data || [])
+      else setError(result.error || 'Failed to load analytics')
+    } catch (err) {
+      setError(err.message || 'Failed to load analytics')
+    } finally {
+      setAnalyticsLoading(false)
+    }
+  }
+
+  const computeFlowHealth = useCallback(() => {
+    const flags = featureFlags || {}
+    const metrics = innovationAnalytics || []
+
+    const flowList = [
+      { key: 'reconnect_mvp', label: 'JDLX Reconnect', category: 'Connection' },
+      { key: 'mood_connect', label: 'Mood Connect', category: 'Social' },
+      { key: 'privacy_shield', label: 'Privacy Shield', category: 'Safety' },
+      { key: 'secret_capsule', label: 'Secret Capsule', category: 'Messaging' },
+      { key: 'our_memories', label: 'Our Memories', category: 'Media' },
+      { key: 'ghost_mode', label: 'Ghost Mode', category: 'Privacy' },
+      { key: 'status_stories', label: 'Status Stories', category: 'Social' },
+      { key: 'platform_gate', label: 'Platform Gate', category: 'Access' },
+    ]
+
+    const flows = flowList.map((f) => {
+      const enabled = Boolean(flags[f.key])
+      const hits = metrics
+        .filter((m) => m.feature_key === f.key)
+        .reduce((sum, m) => sum + Number(m.total_count || 0), 0)
+      let status = 'working'
+      if (!enabled) status = 'disabled'
+      else if (hits === 0) status = 'idle'
+      else if (hits < 5) status = 'low_activity'
+      return { ...f, enabled, hits, status }
+    })
+
+    const workingCount = flows.filter((f) => f.status === 'working').length
+    const disabledCount = flows.filter((f) => !f.enabled).length
+    const idleCount = flows.filter((f) => f.status === 'idle').length
+    const lowCount = flows.filter((f) => f.status === 'low_activity').length
+
+    let overall = 'healthy'
+    if (disabledCount > 0) overall = 'degraded'
+    if (disabledCount >= 4) overall = 'critical'
+
+    return { flows, overall, totals: { workingCount, disabledCount, idleCount, lowCount } }
+  }, [featureFlags, innovationAnalytics])
+
+  const toggleFeatureFlag = async (flagKey, currentEnabled) => {
+    clearMessages()
+    try {
+      const result = await postAdminFeatureFlag({ flagKey, enabled: !currentEnabled })
+      if (result.success) {
+        setSuccess(`Feature "${flagKey}" ${!currentEnabled ? 'enabled' : 'disabled'}`)
+        loadFeatureFlags()
+      } else {
+        setError(result.error || 'Failed to update feature flag')
+      }
+    } catch (err) {
+      setError(err.message || 'Failed to update feature flag')
+    }
+  }
+
   useEffect(() => {
     if (activeSection === 'settings') loadSettings()
   }, [activeSection])
+
+  useEffect(() => {
+    if (activeSection === 'flows') {
+      loadFeatureFlags()
+      loadInnovationAnalytics()
+    }
+  }, [activeSection])
+
+  useEffect(() => {
+    setFlowHealth(computeFlowHealth())
+  }, [computeFlowHealth])
 
   // ── Helpers ──
 
@@ -1257,6 +1363,207 @@ export default function AdminPanel() {
                     {settingsLoading ? 'Saving…' : 'Save Settings'}
                   </button>
                 </form>
+              </div>
+            </>
+          )}
+
+          {/* ── Flow Health ── */}
+          {activeSection === 'flows' && (
+            <>
+              <div className="mb-6">
+                <h2 className="text-2xl font-black text-white mb-2">Flow Health Monitor</h2>
+                <p className="text-slate-400 text-sm">
+                  See which JDLX Chat flows are enabled, active, or broken — so you can tell
+                  whether a user is facing a problem in any specific flow.
+                </p>
+              </div>
+
+              {/* Overall health banner */}
+              {flowHealth && (
+                <div className="mb-8 p-4 rounded-2xl border flex items-center gap-4">
+                  <div className={`w-2 h-2 rounded-full ${flowHealth.overall === 'healthy' ? 'bg-emerald-500' : flowHealth.overall === 'degraded' ? 'bg-amber-500' : 'bg-rose-500'}`} />
+                  <div>
+                    <p className="font-bold text-white text-sm">System Flows: {flowHealth.overall}</p>
+                    <p className="text-xs text-slate-300">
+                      {flowHealth.totals.workingCount} working ·
+                      {flowHealth.totals.idleCount} idle ·
+                      {flowHealth.totals.lowCount} low activity ·
+                      {flowHealth.totals.disabledCount} disabled
+                    </p>
+                  </div>
+                  <button
+                    onClick={() => { loadFeatureFlags(); loadInnovationAnalytics() }}
+                    className="ml-auto text-xs font-bold text-amber-400 hover:text-amber-300"
+                  >
+                    Refresh
+                  </button>
+                </div>
+              )}
+
+              {/* Flow cards */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-8">
+                {flowHealth ? flowHealth.flows.map((f) => {
+                  const statusConfig = {
+                    working: { label: 'Working', color: 'text-emerald-600', bg: 'bg-emerald-500/10 border-emerald-500/30' },
+                    disabled: { label: 'Disabled', color: 'text-slate-600', bg: 'bg-slate-500/10 border-slate-500/30' },
+                    idle: { label: 'Idle (no usage)', color: 'text-amber-600', bg: 'bg-amber-500/10 border-amber-500/30' },
+                    low_activity: { label: 'Low Activity', color: 'text-amber-600', bg: 'bg-amber-500/10 border-amber-500/30' },
+                  }
+                  const cfg = statusConfig[f.status]
+                  const iconByCategory = {
+                    Connection: '🔌', Social: '👥', Safety: '🛡️', Messaging: '💬',
+                    Media: '📁', Privacy: '👻', Access: '🚪',
+                  }
+                  return (
+                    <div key={f.key} className={`bg-[#0f1114] border border-white/10 rounded-2xl p-6 ${f.enabled ? '' : 'opacity-60'}`}>
+                      <div className="flex items-center justify-between mb-4">
+                        <div className="w-10 h-10 rounded-xl flex items-center justify-center bg-white/5 border border-white/10">
+                          <span className="text-lg">{iconByCategory[f.category] || '⚡'}</span>
+                        </div>
+                        <button
+                          onClick={() => toggleFeatureFlag(f.key, f.enabled)}
+                          className={`px-2 py-1 rounded text-xs font-bold transition-colors ${f.enabled ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 hover:bg-emerald-500/40' : 'bg-rose-500/20 text-rose-400 border border-rose-500/30 hover:bg-rose-500/40'}`}
+                          disabled={featureFlagsLoading}
+                        >
+                          {f.enabled ? 'ON' : 'OFF'}
+                        </button>
+                      </div>
+                      <div className="mb-2">
+                        <p className="text-sm font-bold text-white">{f.label}</p>
+                        <p className="text-xs text-slate-500">{f.category}</p>
+                      </div>
+                      <div className={`px-2.5 py-1 rounded-full text-xs font-bold mb-4 ${cfg.bg}`}>
+                        {cfg.label}
+                      </div>
+                      <div className="flex items-center justify-between text-xs text-slate-400 mb-2">
+                        <span>Usage events</span>
+                        <span className="font-mono font-bold text-white">{f.hits}</span>
+                      </div>
+                      <div className="w-full bg-slate-700/30 h-1.5 rounded-full overflow-hidden">
+                        <div
+                          className="h-full"
+                          style={{
+                            width: f.enabled ? Math.min(100, Math.max(0, (f.hits / 50) * 100)) : 0,
+                            backgroundColor: f.enabled ? (f.status === 'working' ? '#22c55e' : '#f59e0b') : '#64748b',
+                          }}
+                        />
+                      </div>
+                      {!f.enabled && (
+                        <p className="text-xs text-rose-500 mt-2">Flow is turned off — users cannot use this feature.</p>
+                      )}
+                      {f.enabled && f.status === 'idle' && (
+                        <p className="text-xs text-amber-500 mt-2">Flow is on but no user activity recorded recently.</p>
+                      )}
+                      {f.enabled && f.status === 'low_activity' && (
+                        <p className="text-xs text-amber-500 mt-2">Flow is on but usage is very low.</p>
+                      )}
+                    </div>
+                  )
+                }) : (
+                  Array.from({ length: 8 }).map((_, i) => (
+                    <div key={i} className="bg-[#0f1114] border border-white/10 rounded-2xl p-6 animate-pulse">
+                      <div className="h-4 bg-slate-700/30 rounded mb-4"></div>
+                      <div className="h-3 bg-slate-700/30 rounded w-3/4 mb-2"></div>
+                      <div className="h-3 bg-slate-700/30 rounded w-1/2"></div>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              {/* Analytics detail table */}
+              <div className="bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden">
+                <div className="p-4 border-b border-white/10 flex items-center justify-between">
+                  <h3 className="text-sm font-bold text-white">Feature Usage Analytics</h3>
+                  <span className="text-xs text-slate-500">
+                    {innovationAnalytics.length} metric rows · aggregated per feature / event / platform
+                  </span>
+                </div>
+                {analyticsLoading ? (
+                  <div className="h-64 flex items-center justify-center text-slate-500">Loading analytics…</div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left">
+                      <thead>
+                        <tr className="border-b border-white/10 bg-[#0a0c0f]/50">
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Feature</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Event</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Platform</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase text-right">Count</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase text-right">Enabled</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/10">
+                         {innovationAnalytics.map((m) => {
+                           const enabled = !!featureFlags[m.feature_key]
+                           return (
+                           <tr key={`${m.feature_key}-${m.event_name}-${m.platform}`} className="hover:bg-white/5 transition-colors">
+                             <td className="px-6 py-3">
+                               <span className="text-sm text-slate-300">{m.feature_key}</span>
+                               <div className="text-xs text-slate-500">{enabled ? 'Enabled' : 'Disabled'}</div>
+                             </td>
+                             <td className="px-6 py-3 text-sm text-slate-300">{m.event_name}</td>
+                             <td className="px-6 py-3 text-sm text-slate-300 font-mono">{m.platform}</td>
+                             <td className="px-6 py-3 text-right">
+                               <span className={`font-mono text-xs ${Number(m.total_count || 0) > 0 ? 'text-emerald-400' : 'text-slate-500'}`}>
+                                 {m.total_count || 0}
+                               </span>
+                             </td>
+                             <td className="px-6 py-3 text-right">
+                               <span className={`px-2 py-0.5 rounded text-xs font-bold ${enabled ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30' : 'bg-rose-500/20 text-rose-400 border border-rose-500/30'}`}>
+                                 {enabled ? 'ON' : 'OFF'}
+                               </span>
+                             </td>
+                           </tr>
+                           )
+                         })}
+                        {innovationAnalytics.length === 0 && (
+                          <tr>
+                            <td colSpan="5" className="px-6 py-12 text-center text-slate-500">
+                              No analytics data yet
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              {/* User problem indicators */}
+              <div className="mt-8 bg-[#0f1114] border border-white/10 rounded-2xl p-6">
+                <h3 className="text-sm font-bold text-white mb-4">User Problem Detection</h3>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+                  <div className="p-4 rounded-xl border border-white/10">
+                    <p className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Unresolved Security Events</p>
+                    <p className="text-2xl font-black text-white">{securityStats?.unresolved_alerts ?? '--'}</p>
+                    <p className="text-xs text-slate-500 mt-1">Alerts that need admin attention</p>
+                  </div>
+                  <div className="p-4 rounded-xl border border-white/10">
+                    <p className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Failed Logins (24h)</p>
+                    <p className="text-2xl font-black text-white">{securityStats?.failed_logins_today ?? '--'}</p>
+                    <p className="text-xs text-slate-500 mt-1">Possible brute force or user lockout</p>
+                  </div>
+                  <div className="p-4 rounded-xl border border-white/10">
+                    <p className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Blocked Users</p>
+                    <p className="text-2xl font-black text-white">{securityStats?.blocked_users ?? '--'}</p>
+                    <p className="text-xs text-slate-500 mt-1">Users currently blocked from chat</p>
+                  </div>
+                  <div className="p-4 rounded-xl border border-white/10">
+                    <p className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Rate Limit Keys</p>
+                    <p className="text-2xl font-black text-white">{rateLimits.length}</p>
+                    <p className="text-xs text-slate-500 mt-1">Users/API hitting rate limits</p>
+                  </div>
+                  <div className="p-4 rounded-xl border border-white/10">
+                    <p className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Disabled Flows</p>
+                    <p className="text-2xl font-black text-white">{flowHealth ? flowHealth.totals.disabledCount : '--'}</p>
+                    <p className="text-xs text-slate-500 mt-1">Feature flags turned off</p>
+                  </div>
+                  <div className="p-4 rounded-xl border border-white/10">
+                    <p className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Idle Flows</p>
+                    <p className="text-2xl font-black text-white">{flowHealth ? flowHealth.totals.idleCount : '--'}</p>
+                    <p className="text-xs text-slate-500 mt-1">Enabled but no usage</p>
+                  </div>
+                </div>
               </div>
             </>
           )}

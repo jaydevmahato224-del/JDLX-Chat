@@ -264,3 +264,32 @@ export async function resolveSecurityEvent(eventId) {
 export function isAdminAuthenticated() {
   return Boolean(getMemoryAdminToken())
 }
+
+// ── Flow Health: Feature Flags & Innovation Analytics ──
+// These surface which JDLX Chat flows are enabled and how users are actually
+// interacting with them, so the admin can tell at a glance whether a flow is
+// working or broken without touching any business logic.
+
+export async function getAdminFeatureFlags() {
+  const res = await adminFetch('/features')
+  const json = await res.json().catch(() => null)
+  if (!res.ok) return { success: false, error: json?.message || 'Failed to fetch feature flags' }
+  return { success: true, data: json?.flags || json?.data || {} }
+}
+
+export async function postAdminFeatureFlag({ flagKey, enabled }) {
+  const res = await adminFetch('/admin/features', {
+    method: 'POST',
+    body: JSON.stringify({ flag_key: flagKey, enabled }),
+  })
+  const json = await res.json().catch(() => null)
+  if (!res.ok) return { success: false, error: json?.message || 'Failed to update feature flag' }
+  return { success: true, data: json?.data || json }
+}
+
+export async function getAdminInnovationAnalytics() {
+  const res = await adminFetch('/admin/innovation-analytics')
+  const json = await res.json().catch(() => null)
+  if (!res.ok) return { success: false, error: json?.message || 'Failed to fetch innovation analytics' }
+  return { success: true, data: json?.metrics || json?.data || [] }
+}
