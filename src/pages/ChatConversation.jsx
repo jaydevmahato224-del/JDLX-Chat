@@ -565,6 +565,14 @@ export default function ChatConversation() {
   const [pushPausedByUser, setPushPausedByUser] = useState(() =>
     readPushPausedPref(typeof localStorage !== 'undefined' ? localStorage : null, chatUser?.id)
   )
+  const [showNotificationPreview, setShowNotificationPreview] = useState(() =>
+    readNotificationPreviewPref(typeof localStorage !== 'undefined' ? localStorage : null, chatUser?.id)
+  )
+  useEffect(() => {
+    setShowNotificationPreview(
+      readNotificationPreviewPref(typeof localStorage !== 'undefined' ? localStorage : null, chatUser?.id)
+    )
+  }, [chatUser?.id])
   const [pushRuntimeState, setPushRuntimeState] = useState(() => ({
     supported: isCapacitorNative() ? true : isChatPushSupported(),
     permission: isCapacitorNative()
@@ -1859,14 +1867,6 @@ export default function ChatConversation() {
   })
   const [fullScreenCallUi, setFullScreenCallUi] = useState(() => isFullScreenCallUiEnabled())
   useEffect(() => subscribeFullScreenCallUi(setFullScreenCallUi), [])
-  const [showNotificationPreview, setShowNotificationPreview] = useState(() =>
-    readNotificationPreviewPref(typeof localStorage !== 'undefined' ? localStorage : null, chatUser?.id)
-  )
-  useEffect(() => {
-    setShowNotificationPreview(
-      readNotificationPreviewPref(typeof localStorage !== 'undefined' ? localStorage : null, chatUser?.id)
-    )
-  }, [chatUser?.id])
   const [showDoodle, setShowDoodle] = useState(() => {
     try {
       const val = localStorage.getItem('jdlx_chat_doodle')
