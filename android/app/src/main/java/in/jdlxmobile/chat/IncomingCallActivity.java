@@ -8,6 +8,8 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -35,6 +37,13 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import androidx.core.content.ContextCompat;
+import androidx.core.graphics.drawable.RoundedBitmapDrawable;
+import androidx.core.graphics.drawable.RoundedBitmapDrawableFactory;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 
 /**
  * WhatsApp-style native full-screen incoming call UI. Shown over the lock
@@ -52,6 +61,7 @@ public class IncomingCallActivity extends Activity {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private BroadcastReceiver dismissReceiver;
     private AnimatorSet pulseAnimator;
+    private ImageView avatarImageView;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -74,6 +84,7 @@ public class IncomingCallActivity extends Activity {
         setVolumeControlStream(AudioManager.STREAM_RING);
 
         setContentView(buildContentView());
+        loadCallerAvatar();
         startRingtone();
         startVibration();
         registerDismissReceiver();
@@ -96,6 +107,105 @@ public class IncomingCallActivity extends Activity {
         String trimmed = callerName.trim();
         if (trimmed.isEmpty()) return "?";
         return String.valueOf(Character.toUpperCase(trimmed.charAt(0)));
+    }
+
+    private void loadCallerAvatar() {
+        if (avatarImageView == null) return;
+        final String url = resolveAvatarUrl(
+            extras.getString(CallNotificationHelper.EXTRA_CALLER_AVATAR, "")
+        );
+        if (url == null) return;
+
+        final int targetSizePx = dp(124);
+        new Thread(() -> {
+            final Bitmap bitmap = downloadAvatarBitmap(url, targetSizePx);
+            if (bitmap == null) return;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed() || avatarImageView == null) return;
+                RoundedBitmapDrawable rounded =
+                    RoundedBitmapDrawableFactory.create(getResources(), bitmap);
+                rounded.setCircular(true);
+                avatarImageView.setImageDrawable(rounded);
+                avatarImageView.setVisibility(View.VISIBLE);
+            });
+        }, "jdlx-caller-avatar").start();
+    }
+
+    private String resolveAvatarUrl(String raw) {
+        String value = raw == null ? "" : raw.trim();
+        if (value.isEmpty()) return null;
+        if (value.startsWith("http://") || value.startsWith("https://")) return value;
+        if (value.startsWith("//")) return "https:" + value;
+
+        String apiBase = CallNotificationHelper.prefs(this).getString(
+            CallNotificationHelper.PREF_API_BASE,
+            CallNotificationHelper.DEFAULT_API_BASE
+        );
+        String origin = backendOrigin(apiBase);
+        if (origin == null) origin = backendOrigin(CallNotificationHelper.DEFAULT_API_BASE);
+        if (origin == null) return null;
+        return value.startsWith("/") ? origin + value : origin + "/" + value;
+    }
+
+    private static String backendOrigin(String apiBase) {
+        try {
+            Uri uri = Uri.parse(apiBase == null ? "" : apiBase);
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (scheme == null || host == null) return null;
+            int port = uri.getPort();
+            return scheme + "://" + host + (port > 0 ? ":" + port : "");
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private Bitmap downloadAvatarBitmap(String url, int targetSizePx) {
+        HttpURLConnection connection = null;
+        try {
+            connection = (HttpURLConnection) new URL(url).openConnection();
+            connection.setConnectTimeout(5000);
+            connection.setReadTimeout(5000);
+            connection.setInstanceFollowRedirects(true);
+            connection.setRequestProperty("Accept", "image/*");
+            int code = connection.getResponseCode();
+            if (code < 200 || code >= 300) return null;
+
+            try (InputStream input = connection.getInputStream()) {
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] chunk = new byte[16 * 1024];
+                int read;
+                int total = 0;
+                while ((read = input.read(chunk)) != -1) {
+                    total += read;
+                    if (total > 8 * 1024 * 1024) return null;
+                    out.write(chunk, 0, read);
+                }
+
+                byte[] bytes = out.toByteArray();
+                BitmapFactory.Options bounds = new BitmapFactory.Options();
+                bounds.inJustDecodeBounds = true;
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+
+                BitmapFactory.Options options = new BitmapFactory.Options();
+                options.inSampleSize = avatarSampleSize(
+                    bounds.outWidth, bounds.outHeight, Math.max(1, targetSizePx)
+                );
+                return BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
+            }
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            if (connection != null) connection.disconnect();
+        }
+    }
+
+    private static int avatarSampleSize(int width, int height, int target) {
+        int sample = 1;
+        int longest = Math.max(width, height);
+        while (longest / (sample * 2) >= target) sample *= 2;
+        return sample;
     }
 
     private View buildContentView() {
@@ -184,6 +294,14 @@ public class IncomingCallActivity extends Activity {
         initialView.setTypeface(Typeface.DEFAULT_BOLD);
         initialView.setGravity(Gravity.CENTER);
         avatarCircle.addView(initialView, new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        // Caller DP loaded from the push payload; the initial letter above stays
+        // as the fallback until (or unless) the image arrives.
+        avatarImageView = new ImageView(this);
+        avatarImageView.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        avatarImageView.setVisibility(View.GONE);
+        avatarCircle.addView(avatarImageView, new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
         TextView nameView = new TextView(this);

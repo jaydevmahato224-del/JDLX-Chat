@@ -10765,7 +10765,14 @@ def chat_call_offer(room_id):
 
             threading.Thread(
                 target=send_chat_call_push,
-                args=(other_id, call_id, room_id, call_type, caller_name or 'Someone'),
+                kwargs={
+                    'chat_user_id': other_id,
+                    'call_id': call_id,
+                    'room_id': room_id,
+                    'call_type': call_type,
+                    'caller_name': caller_name or 'Someone',
+                    'caller_id': my_id,
+                },
                 daemon=True,
             ).start()
         except Exception as push_err:

@@ -112,6 +112,16 @@ public class CallBridgePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void setCallLockScreenMode(PluginCall call) {
+        boolean enabled = Boolean.TRUE.equals(call.getBoolean("enabled", false));
+        android.app.Activity activity = getActivity();
+        if (activity instanceof MainActivity) {
+            ((MainActivity) activity).setCallLockScreenMode(enabled);
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
     public void clear(PluginCall call) {
         SharedPreferences.Editor editor = CallNotificationHelper.prefs(getContext()).edit();
         editor.remove(CallNotificationHelper.PREF_TOKEN);

@@ -16,6 +16,7 @@ import {
 import {
   clearNativeRefreshToken,
   getNativeRefreshToken,
+  setNativeCallLockScreenMode,
 } from '../utils/callNative'
 import {
   AUTH_REQUEST_TIMEOUT_MS,
@@ -5784,6 +5785,8 @@ export const useChatStore = create((set, get) => ({
     // Invalidate any initiateCall still in flight (mic prompt, ICE fetch,
     // offer POST) so a cancel cannot be undone by a late resolution.
     callStartGeneration += 1
+    // The call is over: let the keyguard take the app back over.
+    setNativeCallLockScreenMode(false)
     stopNativeCallAudio()
     stopRemoteCallAudio()
     stopAllCallSounds()
@@ -6586,6 +6589,9 @@ export const useChatStore = create((set, get) => ({
         callHistoryFetchedAt: 0
       })
       get().startCallTimer()
+      // Answered from the native lock-screen UI: keep the call screen above
+      // the keyguard until cleanupCallResources() runs at hang-up.
+      setNativeCallLockScreenMode(true)
       if (sameId(get().activeRoomId, roomId)) {
         get().fetchRoomCalls(roomId).catch(() => {})
       }
@@ -6712,7 +6718,10 @@ export const useChatStore = create((set, get) => ({
   // so fetch the ringing offer fresh instead of relying on in-memory state.
   handleCallDeepLink: async (callId, action = 'answer') => {
     const token = get().chatToken
-    if (!token) return { success: false, error: 'Not signed in' }
+    if (!token) {
+      setNativeCallLockScreenMode(false)
+      return { success: false, error: 'Not signed in' }
+    }
 
     const actionKey = `${callId || 'latest'}:${action}`
     if (get().callDeepLinkHandled === actionKey) return { success: true }
@@ -6729,10 +6738,12 @@ export const useChatStore = create((set, get) => ({
       const call = json?.data
       if (!res.ok || !json.success || call?.state !== 'ringing') {
         set({ callDeepLinkHandled: null })
+        setNativeCallLockScreenMode(false)
         return { success: false, error: 'This call is no longer ringing.' }
       }
       if (callId && String(call.call_id) !== String(callId)) {
         set({ callDeepLinkHandled: null })
+        setNativeCallLockScreenMode(false)
         return { success: false, error: 'This call is no longer available.' }
       }
 
@@ -6762,6 +6773,7 @@ export const useChatStore = create((set, get) => ({
           console.warn('decline call deep link error:', e)
         }
         if (sameId(get().activeCall?.callId, call.call_id)) get().cleanupCallResources()
+        setNativeCallLockScreenMode(false)
         if (sameId(get().activeRoomId, call.room_id)) {
           get().fetchRoomCalls(call.room_id).catch(() => {})
         }
@@ -6775,11 +6787,15 @@ export const useChatStore = create((set, get) => ({
       }
 
       const result = await get().answerCall()
-      if (!result?.success) set({ callDeepLinkHandled: null })
+      if (!result?.success) {
+        set({ callDeepLinkHandled: null })
+        setNativeCallLockScreenMode(false)
+      }
       return result
     } catch (e) {
       console.warn('call deep link error:', e)
       set({ callDeepLinkHandled: null })
+      setNativeCallLockScreenMode(false)
       return { success: false, error: 'Could not open the call.' }
     }
   },

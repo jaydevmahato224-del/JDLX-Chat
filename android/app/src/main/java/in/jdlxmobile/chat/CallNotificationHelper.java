@@ -42,6 +42,7 @@ public final class CallNotificationHelper {
     public static final String EXTRA_ROOM_ID = "room_id";
     public static final String EXTRA_CALL_TYPE = "call_type";
     public static final String EXTRA_CALLER_NAME = "caller_name";
+    public static final String EXTRA_CALLER_AVATAR = "caller_avatar";
     public static final String EXTRA_TITLE = "title";
     public static final String EXTRA_BODY = "body";
 

@@ -70,6 +70,20 @@ export async function syncNativeFullScreenCallUi(enabled) {
   }
 }
 
+/**
+ * Keep the WebView call UI above the lock screen while a call is answered from
+ * the native lock-screen call screen. MainActivity enables it from the call
+ * deep link; JS releases it when the call ends.
+ */
+export async function setNativeCallLockScreenMode(enabled) {
+  if (!isNative()) return
+  try {
+    await CallBridge.setCallLockScreenMode({ enabled: Boolean(enabled) })
+  } catch {
+    /* older native shell without lock-screen control ignores cleanly */
+  }
+}
+
 export async function clearNativeCalls({ keepNicknameSnapshot = false } = {}) {
   if (!isNative()) return
   try {

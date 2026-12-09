@@ -271,7 +271,12 @@ def test_send_chat_call_push_and_call_ended_push_are_data_only(monkeypatch):
 
     monkeypatch.setattr(ns.requests, "post", fake_post)
 
-    assert ns.send_chat_call_push(7, 42, 9, call_type="video", caller_name="Riya") == 1
+    assert ns.send_chat_call_push(
+        7, 42, 9,
+        call_type="video",
+        caller_name="Riya",
+        caller_avatar="https://cdn.example.com/riya.jpg",
+    ) == 1
     assert ns.send_chat_call_ended_push(7, 42, 9) == 1
     assert len(sent_payloads) == 2
 
@@ -282,11 +287,45 @@ def test_send_chat_call_push_and_call_ended_push_are_data_only(monkeypatch):
     assert incoming_msg["data"]["type"] == "incoming_call"
     assert incoming_msg["data"]["call_id"] == "42"
     assert incoming_msg["data"]["room_id"] == "9"
+    assert incoming_msg["data"]["caller_avatar"] == "https://cdn.example.com/riya.jpg"
 
     assert "notification" not in ended_msg
     assert ended_msg["android"]["ttl"] == "30s"
     assert ended_msg["data"]["type"] == "call_ended"
     assert ended_msg["data"]["call_id"] == "42"
+
+
+def test_send_chat_call_push_resolves_caller_avatar_from_caller_id(db, monkeypatch):
+    from notifications import notification_service as ns
+
+    db.execute(
+        "INSERT INTO chat_users (email, name, username, profile_image) VALUES (?, ?, ?, ?)",
+        ("caller@example.com", "Riya", "riya", "/static/uploads/avatar_riya.png"),
+    )
+    caller_id = db.execute(
+        "SELECT id FROM chat_users WHERE email = ?", ("caller@example.com",)
+    ).fetchone()[0]
+    db.commit()
+
+    monkeypatch.setattr(ns, "_load_fcm_service_account", lambda: {"project_id": "test-proj"})
+    monkeypatch.setattr(ns, "_get_fcm_access_token", lambda sa: "fake-access-token")
+    monkeypatch.setattr(
+        ns,
+        "_load_chat_push_tokens",
+        lambda uid, limit=10: [{"id": 5, "fcm_token": "call-token", "device_type": "android"}],
+    )
+    monkeypatch.setattr(ns, "send_chat_push", lambda *a, **kw: 0)
+
+    sent_payloads = []
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        sent_payloads.append(json["message"])
+        return _FakeFcmResponse(200, {"name": "ok"})
+
+    monkeypatch.setattr(ns.requests, "post", fake_post)
+
+    assert ns.send_chat_call_push(7, 42, 9, caller_id=caller_id) == 1
+    assert sent_payloads[0]["data"]["caller_avatar"] == "/static/uploads/avatar_riya.png"
 
 
 def test_send_chat_device_push_respects_rich_capability_per_token(monkeypatch):

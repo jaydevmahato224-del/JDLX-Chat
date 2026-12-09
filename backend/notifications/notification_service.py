@@ -658,6 +658,36 @@ def _delete_chat_push_token(token_id):
         conn.close()
 
 
+def _load_chat_user_avatar(chat_user_id):
+    """Best-effort caller avatar for the native full-screen call UI.
+
+    Runs on the push thread (never the request thread) so a slow DB read can
+    never delay ringing. Failures simply leave the initial-letter avatar.
+    """
+    try:
+        from database import get_db
+
+        conn = get_db()
+        try:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT profile_image FROM chat_users WHERE id = ? LIMIT 1",
+                (chat_user_id,)
+            )
+            row = cursor.fetchone()
+            if not row:
+                return ''
+            try:
+                return str(row['profile_image'] or '').strip()
+            except (TypeError, IndexError, KeyError):
+                return str(row[0] or '').strip()
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.debug('Call push avatar lookup failed for %s: %s', chat_user_id, exc)
+        return ''
+
+
 def send_chat_device_push(
     chat_user_id,
     title,
@@ -730,7 +760,7 @@ def send_chat_device_push(
     return sent
 
 
-def send_chat_call_push(chat_user_id, call_id, room_id, call_type='voice', caller_name='Someone'):
+def send_chat_call_push(chat_user_id, call_id, room_id, call_type='voice', caller_name='Someone', caller_avatar=None, caller_id=None):
     """Wake the callee's phone for a ringing call.
 
     The push carries only identifiers; the app fetches the SDP offer from
@@ -738,6 +768,8 @@ def send_chat_call_push(chat_user_id, call_id, room_id, call_type='voice', calle
     foreground). High priority + a short TTL keeps a stale ring from arriving
     long after the call already ended.
     """
+    if not caller_avatar and caller_id is not None:
+        caller_avatar = _load_chat_user_avatar(caller_id)
     is_video = str(call_type).lower() == 'video'
     title = 'Incoming video call' if is_video else 'Incoming voice call'
     body = f"{caller_name or 'Someone'} is calling…"
@@ -776,6 +808,7 @@ def send_chat_call_push(chat_user_id, call_id, room_id, call_type='voice', calle
             'room_id': room_id,
             'call_type': 'video' if is_video else 'voice',
             'caller_name': caller_name or 'Someone',
+            'caller_avatar': caller_avatar or '',
             'title': title,
             'body': body,
         },

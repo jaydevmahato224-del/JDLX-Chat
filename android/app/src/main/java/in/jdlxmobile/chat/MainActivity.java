@@ -2,13 +2,17 @@ package in.jdlxmobile.chat;
 
 import android.content.Intent;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.view.Window;
+import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.WebView;
 import android.widget.Toast;
 import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
+
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(ScreenProtectionPlugin.class);
@@ -18,6 +22,11 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(ContactsPlugin.class);
         registerPlugin(FileDownloadPlugin.class);
         super.onCreate(savedInstanceState);
+        if (isCallDeepLink(getIntent())) {
+            // Answering from the lock-screen call UI must show the call screen
+            // immediately, without waiting for the user to unlock the device.
+            applyCallLockScreenMode(true);
+        }
         CallNotificationHelper.ensureDefaultChatChannel(this);
         configureWebViewDownloads();
         dismissCallNotification(getIntent());
@@ -51,7 +60,55 @@ public class MainActivity extends BridgeActivity {
     public void onNewIntent(Intent intent) {
         setIntent(intent);
         super.onNewIntent(intent);
+        if (isCallDeepLink(intent)) {
+            // The native call screen launched us over the keyguard; keep the
+            // call UI visible on the lock screen while it connects.
+            applyCallLockScreenMode(true);
+        }
         dismissCallNotification(intent);
+    }
+
+    private static boolean isCallDeepLink(Intent intent) {
+        if (intent == null) return false;
+        Uri data = intent.getData();
+        return data != null
+            && "jdlxchat".equals(data.getScheme())
+            && "call".equals(data.getHost());
+    }
+
+    /**
+     * Keeps the WebView call UI above the keyguard after answering from the
+     * lock-screen incoming-call screen, so the call connects without the user
+     * having to unlock first. Released by JS (CallBridge.setCallLockScreenMode)
+     * once the call ends so the app does not stay exposed over the lock screen.
+     */
+    public void setCallLockScreenMode(boolean enabled) {
+        if (isFinishing() || isDestroyed()) return;
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            applyCallLockScreenMode(enabled);
+        });
+    }
+
+    private void applyCallLockScreenMode(boolean enabled) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(enabled);
+            setTurnScreenOn(enabled);
+            return;
+        }
+        Window window = getWindow();
+        if (window == null) return;
+        if (enabled) {
+            window.addFlags(
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
+                    | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            );
+        } else {
+            window.clearFlags(
+                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
+                    | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            );
+        }
     }
 
     /** Answering/declining via the notification opens this activity directly. */
