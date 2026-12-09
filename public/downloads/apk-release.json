@@ -1,32 +1,37 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.8",
-  "versionCode": 11,
+  "versionName": "1.2.9",
+  "versionCode": 12,
   "channel": "production",
-  "releaseTitle": "Accurate Unread Badge, Reliable Background Push & Admin Flow Health",
-  "releasedAt": "2026-12-08T17:24:18Z",
-  "sizeBytes": 3835716,
-  "sha256": "04f4e5efc68887c94eea278426a637347953d7cd2a86ba4ddd8ba0d53fcd0d8c",
+  "releaseTitle": "Help & Support, Account Deletion & Device Sessions",
+  "releasedAt": "2026-12-09T02:12:17Z",
+  "sizeBytes": 3864919,
+  "sha256": "3a99051c220e14f959b821666fc23105c7cc406baac1d84224d161ccd305674e",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
   "fallbackDownloadUrl": "https://chat.jdlxmobile.in/downloads/official-chat.apk",
-  "summary": "The notification bell now counts every unread chat once instead of twice and clears completely after 'Mark all read', background alerts keep arriving when the app is closed or another tab is focused, and chat settings state honestly when server push is not configured.",
+  "summary": "This update adds in-app Help & Support with grievance tickets, replies and appeals, a public grievance and account-deletion page for people who cannot open the app, and a Security & Data tab that lists every signed-in device and signs out any of them instantly.",
   "highlights": [
     {
-      "category": "Unread Badge",
-      "title": "Bell Counts Each Unread Chat Once",
-      "description": "The badge no longer adds a message to its own notification mirror, so one unread DM shows '1' instead of '2', and 'Mark all read' finally settles the badge to zero."
+      "category": "Help & Support",
+      "title": "File a Complaint Without Leaving the App",
+      "description": "Profile now opens Help & Support, where you can raise a ticket with a category, optional evidence attachment and an urgent flag, then follow every support reply, resolution and appeal in one thread."
     },
     {
-      "category": "Background Push",
-      "title": "Alerts Outside the App & With Another Tab Focused",
-      "description": "The web service worker stops suppressing alerts just because another tab is focused, and the Android messaging service now outranks Firebase's stub service so data-only chat pushes can never be swallowed before they reach the notification helper."
+      "category": "Account Deletion",
+      "title": "Delete Your Account From Web or App",
+      "description": "The new Delete Account page removes an account and its data using the username, email or mobile number plus password, while the in-app flow uses the session you are already signed in with."
     },
     {
-      "category": "Push Readiness",
-      "title": "Honest Status When Server Push Is Missing",
-      "description": "Chat notification settings now show 'Server push not configured' instead of claiming alerts are active, and the push config endpoint reports which Firebase project the server pushes from so a mismatched project is obvious."
+      "category": "Security & Data",
+      "title": "See and Sign Out Your Devices",
+      "description": "The Security tab lists active sessions with device, IP and last-seen time, and can sign out a single device or every other device immediately instead of waiting for the token to expire."
+    },
+    {
+      "category": "Compliance Pages",
+      "title": "Grievance, Child Safety & Data Deletion Policies",
+      "description": "Grievance redressal, child safety and the account and data deletion policy are now reachable from the login, About and profile screens."
     }
   ]
 }
