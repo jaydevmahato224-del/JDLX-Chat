@@ -7,7 +7,7 @@ import { hasChatSessionHint, maybeKeepChatSessionAlive } from './utils/apiFetch'
 import { initChatNativePush, syncChatPushToken } from './utils/nativePush'
 import { readNotificationPreviewPref, readPushPausedPref } from './utils/accountPrefsStorage'
 import { configureNativeCalls, clearNativeCalls, syncNativeFullScreenCallUi } from './utils/callNative'
-import { isFullScreenCallUiEnabled } from './utils/callUiPreference'
+import { isFullScreenCallUiEnabled, isLockScreenCallEnabled } from './utils/callUiPreference'
 import { ensureStartupPermissions } from './utils/appPermissions'
 import { installGlobalMobileKeyboardViewportFix } from './utils/mobileKeyboardHelper'
 import { initNativePlugins } from './utils/nativePlugins'
@@ -353,6 +353,7 @@ function App() {
   useEffect(() => {
     if (!isCapacitorNative()) return
     const fullScreenCallUi = isFullScreenCallUiEnabled()
+    const lockScreenCall = isLockScreenCallEnabled()
     const notificationPreview = readNotificationPreviewPref(
       typeof localStorage !== 'undefined' ? localStorage : null,
       chatUser?.id
@@ -364,6 +365,7 @@ function App() {
         userId: chatUser?.id,
         apiBaseUrl: API_BASE_URL,
         fullScreenCallUi,
+        lockScreenCall,
         notificationPreview,
       })
     } else {

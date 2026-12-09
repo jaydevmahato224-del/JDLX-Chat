@@ -76,6 +76,8 @@ import {
   Tag,
   StickyNote,
   BellOff,
+  Eye,
+  EyeOff,
   Calendar,
   Star,
   AlertTriangle,
@@ -147,17 +149,19 @@ import {
   openNativeFullScreenIntentSettings,
   syncNativeActiveRoom,
   syncNativeCallNicknames,
+  setNativeCallLockScreenMode,
   syncNativeFullScreenCallUi,
   syncNativeNotificationDisplayNames,
   syncNativeNotificationPreview,
   syncNativeRoomCryptoKeys,
 } from '../utils/callNative'
-import { syncSwNotificationMeta } from '../utils/swNotificationMeta'
-import { createNicknameLookup, getContactKeys, getNicknameKeys, nicknamesByCallRoom } from '../utils/contactNicknames'
 import {
   isFullScreenCallUiEnabled,
   setFullScreenCallUiEnabled,
   subscribeFullScreenCallUi,
+  isLockScreenCallEnabled,
+  setLockScreenCallEnabled,
+  subscribeLockScreenCall,
   getFullScreenCallUiPlatformHint
 } from '../utils/callUiPreference'
 import {
@@ -172,6 +176,8 @@ import {
   ACCOUNT_SCOPED_PREF_BASES,
   markFullScreenPromptShown,
   readAccountPrefJson,
+  readHiddenRoomsPref,
+  writeHiddenRoomsPref,
   readMutedRoomsPref,
   readNotificationPreviewPref,
   readPushPausedPref,
@@ -202,6 +208,9 @@ import {
   isStealthModeEnabled,
   setStealthModeEnabled,
   toggleStealthMode,
+  isQuitModeEnabled,
+  setQuitModeEnabled,
+  subscribeQuitMode,
   protectedMediaProps 
 } from '../utils/screenProtection'
 import toast from 'react-hot-toast'
@@ -1869,6 +1878,8 @@ export default function ChatConversation() {
   })
   const [fullScreenCallUi, setFullScreenCallUi] = useState(() => isFullScreenCallUiEnabled())
   useEffect(() => subscribeFullScreenCallUi(setFullScreenCallUi), [])
+  const [lockScreenCall, setLockScreenCall] = useState(() => isLockScreenCallEnabled())
+  useEffect(() => subscribeLockScreenCall(setLockScreenCall), [])
   const [showDoodle, setShowDoodle] = useState(() => {
     try {
       const val = localStorage.getItem('jdlx_chat_doodle')
@@ -1879,6 +1890,16 @@ export default function ChatConversation() {
   })
   const [screenSecurity, setScreenSecurity] = useState(() => isScreenSecurityEnabled())
   const [stealthMode, setStealthMode] = useState(() => isStealthModeEnabled())
+  const [quitMode, setQuitMode] = useState(() => isQuitModeEnabled())
+  useEffect(() => {
+    const cleanup = subscribeQuitMode(setQuitMode)
+    if (quitMode) {
+      document.documentElement.classList.add('jdlx-quit-mode-active')
+    } else {
+      document.documentElement.classList.remove('jdlx-quit-mode-active')
+    }
+    return cleanup
+  }, [quitMode])
   const { showShield } = useScreenProtectionState()
 
   // Active device sessions (Security & Data tab). Backed by the server-side
@@ -2040,6 +2061,19 @@ export default function ChatConversation() {
     )
   }
 
+  const handleToggleLockScreenCall = (enabled) => {
+    const next = setLockScreenCallEnabled(enabled)
+    setLockScreenCall(next)
+    if (isCapacitorNative()) {
+      setNativeCallLockScreenMode(next)
+    }
+    toast.success(
+      next
+        ? 'Lock-screen incoming calls enabled'
+        : 'Lock-screen incoming calls disabled'
+    )
+  }
+
   const handleToggleDoodle = (enabled) => {
     setShowDoodle(enabled)
     try { localStorage.setItem('jdlx_chat_doodle', String(enabled)) } catch {}
@@ -2051,15 +2085,35 @@ export default function ChatConversation() {
     triggerHaptic('light')
     toast(enabled ? '🔒 Screenshot Protection Active' : '🔓 Screenshot Protection Disabled', {
       icon: enabled ? '🛡️' : '⚠️',
-      duration: 2500,
-      style: {
-        background: '#18181b',
-        color: '#facc15',
-        border: '1px solid rgba(250, 204, 21, 0.4)',
-        fontWeight: '600',
-        fontSize: '12px',
+    duration: 2500,
+    style: {
+      background: '#18181b',
+      color: '#facc15',
+      border: '1px solid rgba(250, 204, 21, 0.4)',
+      fontWeight: '600',
+      fontSize: '12px',
+    }
+  })
+  }
+
+  const handleToggleQuitMode = (enabled) => {
+    const next = setQuitModeEnabled(enabled)
+    setQuitMode(next)
+    triggerHaptic('light')
+    toast(
+      next ? '🚪 Quit Mode Enabled' : 'Quit Mode Disabled',
+      {
+        icon: next ? '🚪' : '🔙',
+        duration: 2500,
+        style: {
+          background: '#18181b',
+          color: '#facc15',
+          border: '1px solid rgba(250, 204, 21, 0.4)',
+          fontWeight: '600',
+          fontSize: '12px',
+        }
       }
-    })
+    )
   }
 
   // Screenshot & Screen Capture Protection across sensitive areas:
@@ -2510,12 +2564,15 @@ export default function ChatConversation() {
     const nextDisSettings = readSanitizedDisappearingSettings(storage, uid)
     const nextDisBaselines = readAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.disappearingBaselines, uid, {})
     const nextVerified = readAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.verifiedContacts, uid, {})
+    const nextHidden = readHiddenRoomsPref(storage, uid)
     Promise.resolve().then(() => {
       setPinnedRoomIds(Array.isArray(nextPinned) ? nextPinned : [])
       setMutedRooms(nextMuted)
       setDisappearingSettings(nextDisSettings)
       setDisappearingBaselines(nextDisBaselines && typeof nextDisBaselines === 'object' && !Array.isArray(nextDisBaselines) ? nextDisBaselines : {})
       setVerifiedContacts(nextVerified && typeof nextVerified === 'object' && !Array.isArray(nextVerified) ? nextVerified : {})
+      hiddenRoomIdsRef.current = Array.isArray(nextHidden) ? nextHidden : []
+      setHiddenRoomIds(Array.isArray(nextHidden) ? nextHidden : [])
     })
   }, [chatUser?.id])
 
@@ -2567,12 +2624,48 @@ export default function ChatConversation() {
   // Hidden conversation IDs removed from chat list (persisted in localStorage).
   // Completely independent of friend / unfriend flow.
   const [hiddenRoomIds, setHiddenRoomIds] = useState(() => {
-    try {
-      return JSON.parse(localStorage.getItem('jdlx_chat_hidden_rooms') || '[]')
-    } catch {
-      return []
-    }
+    const storage = typeof localStorage !== 'undefined' ? localStorage : null
+    return readHiddenRoomsPref(storage, chatUser?.id)
   })
+
+  const hiddenRoomIdsRef = useRef(hiddenRoomIds)
+  hiddenRoomIdsRef.current = hiddenRoomIds
+
+  const persistHiddenRoomIds = useCallback((next) => {
+    const storage = typeof localStorage !== 'undefined' ? localStorage : null
+    writeHiddenRoomsPref(storage, chatUser?.id, next)
+  }, [chatUser?.id])
+
+  const restoreHiddenRoom = useCallback((roomId) => {
+    if (!roomId || roomId === 'jdlx-team') return false
+    if (!hiddenRoomIdsRef.current.some((id) => sameId(id, roomId))) return false
+    const next = hiddenRoomIdsRef.current.filter((id) => !sameId(id, roomId))
+    hiddenRoomIdsRef.current = next
+    setHiddenRoomIds(next)
+    persistHiddenRoomIds(next)
+    if (conversationTabFilter === 'hidden' && next.length === 0) {
+      setConversationTabFilter('all')
+    }
+    const conv = (conversations || []).find((c) => sameId(c.id, roomId))
+    const displayName = conv ? getContactDisplayName(conv) : 'Chat'
+    toast.success(`${displayName} restored to chat list`, { icon: '📥', duration: 2200 })
+    return true
+  }, [conversations, getContactDisplayName, persistHiddenRoomIds, conversationTabFilter])
+
+  const unhideAllHiddenConversations = useCallback(() => {
+    const hiddenCount = hiddenRoomIdsRef.current.length
+    if (hiddenCount === 0) return
+    hiddenRoomIdsRef.current = []
+    setHiddenRoomIds([])
+    persistHiddenRoomIds([])
+    setConversationTabFilter('all')
+    toast.success(`${hiddenCount} chat${hiddenCount === 1 ? '' : 's'} restored to chat list`, { icon: '📥', duration: 2200 })
+  }, [persistHiddenRoomIds])
+
+  const hiddenConversations = useMemo(() => {
+    const hiddenIds = hiddenRoomIdsRef.current
+    return (conversations || []).filter((c) => !isTeamSystemIdentity(c) && hiddenIds.some((id) => sameId(id, c.id)))
+  }, [conversations, hiddenRoomIds])
 
   const pinnedRoomIdsRef = useRef(pinnedRoomIds)
   pinnedRoomIdsRef.current = pinnedRoomIds
@@ -2603,21 +2696,18 @@ export default function ChatConversation() {
   const toggleHideConversationFromList = useCallback((e, roomId) => {
     if (e && typeof e.stopPropagation === 'function') e.stopPropagation()
     if (!roomId || roomId === 'jdlx-team') return
-    setHiddenRoomIds((prev) => {
-      const isHidden = prev.some((id) => sameId(id, roomId))
-      const next = isHidden ? prev.filter((id) => !sameId(id, roomId)) : [...prev, roomId]
-      try {
-        localStorage.setItem('jdlx_chat_hidden_rooms', JSON.stringify(next))
-      } catch {}
-      const conv = (conversations || []).find((c) => sameId(c.id, roomId))
-      const displayName = conv ? getContactDisplayName(conv) : 'this chat'
-      toast.success(isHidden ? 'Restored to chat list' : `Hidden from chat list: ${displayName}`, {
-        icon: isHidden ? '📥' : '📤',
-        duration: 2000
-      })
-      return next
+    const isHidden = hiddenRoomIdsRef.current.some((id) => sameId(id, roomId))
+    const next = isHidden ? hiddenRoomIdsRef.current.filter((id) => !sameId(id, roomId)) : [...hiddenRoomIdsRef.current, roomId]
+    hiddenRoomIdsRef.current = next
+    setHiddenRoomIds(next)
+    persistHiddenRoomIds(next)
+    const conv = (conversations || []).find((c) => sameId(c.id, roomId))
+    const displayName = conv ? getContactDisplayName(conv) : 'this chat'
+    toast.success(isHidden ? 'Restored to chat list' : `Hidden from chat list: ${displayName}`, {
+      icon: isHidden ? '📥' : '📤',
+      duration: 2000
     })
-  }, [conversations, getContactDisplayName])
+  }, [conversations, getContactDisplayName, persistHiddenRoomIds])
 
   // Pinned ids can arrive as strings (localStorage / notification payloads), so
   // compare with sameId like the rest of the inbox instead of strict ===.
@@ -6779,8 +6869,40 @@ export default function ChatConversation() {
     toast.success(`Logged out from ${chatBrandName}`)
   }
 
+  // Search-match predicate shared by the All/Hidden tab filters.
+  const matchesConversationQuery = useCallback((c, rawQuery = conversationFilter) => {
+    const q = rawQuery.trim().toLowerCase()
+    if (!q) return true
+    const isTeam = isTeamSystemIdentity(c)
+    const customNick = isTeam ? '' : getContactCustomNickname(c)
+    return (
+      (c.contact_name && c.contact_name.toLowerCase().includes(q)) ||
+      (customNick && customNick.toLowerCase().includes(q)) ||
+      (c.contact_username && c.contact_username.toLowerCase().includes(q)) ||
+      (c.last_message_title && c.last_message_title.toLowerCase().includes(q)) ||
+      (c.last_message && c.last_message.toLowerCase().includes(q))
+    )
+  }, [conversationFilter, getContactCustomNickname])
+
+  const sortByPinned = useCallback((a, b) => {
+    const aPinned = !isTeamSystemIdentity(a) && pinnedRoomIds.some((id) => sameId(id, a.id))
+    const bPinned = !isTeamSystemIdentity(b) && pinnedRoomIds.some((id) => sameId(id, b.id))
+    if (aPinned && !bPinned) return -1
+    if (!aPinned && bPinned) return 1
+    return 0
+  }, [pinnedRoomIds])
+
   // Filter & sort conversations in left pane (pinned chats on top + tab filter)
   const filteredConversations = useMemo(() => {
+    const hiddenTab = conversationTabFilter === 'hidden'
+
+    if (hiddenTab) {
+      return hiddenConversations
+        .filter((c) => matchesConversationQuery(c))
+        .slice()
+        .sort(sortByPinned)
+    }
+
     const inbox = [...(conversations || [])]
     if (teamUpdatesSummary) {
       const teamTs = teamUpdatesSummary.last_message_at || ''
@@ -6790,16 +6912,7 @@ export default function ChatConversation() {
     let list = inbox.filter((c) => {
       const isTeam = isTeamSystemIdentity(c)
       if (!isTeam && hiddenRoomIds.some((id) => sameId(id, c.id))) return false
-      if (!conversationFilter.trim()) return true
-      const q = conversationFilter.toLowerCase()
-      const customNick = isTeam ? '' : getContactCustomNickname(c)
-      return (
-        (c.contact_name && c.contact_name.toLowerCase().includes(q)) ||
-        (customNick && customNick.toLowerCase().includes(q)) ||
-        (c.contact_username && c.contact_username.toLowerCase().includes(q)) ||
-        (c.last_message_title && c.last_message_title.toLowerCase().includes(q)) ||
-        (c.last_message && c.last_message.toLowerCase().includes(q))
-      )
+      return matchesConversationQuery(c)
     })
 
     if (conversationTabFilter === 'unread') {
@@ -6808,22 +6921,29 @@ export default function ChatConversation() {
       list = list.filter((c) => !isTeamSystemIdentity(c) && pinnedRoomIds.some((id) => sameId(id, c.id)))
     }
 
-    return list.slice().sort((a, b) => {
-      const aPinned = !isTeamSystemIdentity(a) && pinnedRoomIds.some((id) => sameId(id, a.id))
-      const bPinned = !isTeamSystemIdentity(b) && pinnedRoomIds.some((id) => sameId(id, b.id))
-      if (aPinned && !bPinned) return -1
-      if (!aPinned && bPinned) return 1
-      return 0
-    })
-  }, [conversations, teamUpdatesSummary, conversationFilter, conversationTabFilter, pinnedRoomIds, hiddenRoomIds, getContactCustomNickname])
+    return list.slice().sort(sortByPinned)
+  }, [conversations, teamUpdatesSummary, conversationTabFilter, pinnedRoomIds, hiddenRoomIds, hiddenConversations, matchesConversationQuery, sortByPinned])
+
+  const visibleConversationsCount = useMemo(() => {
+    return (conversations || []).filter((c) => !hiddenRoomIds.some((id) => sameId(id, c.id))).length
+  }, [conversations, hiddenRoomIds])
 
   const unreadConversationsCount = useMemo(() => {
-    return (conversations || []).filter((c) => (c.unread_count || 0) > 0).length + (teamUpdatesSummary?.unread_count > 0 ? 1 : 0)
-  }, [conversations, teamUpdatesSummary])
+    return (conversations || []).filter((c) => (c.unread_count || 0) > 0 && !hiddenRoomIds.some((id) => sameId(id, c.id))).length + (teamUpdatesSummary?.unread_count > 0 ? 1 : 0)
+  }, [conversations, teamUpdatesSummary, hiddenRoomIds])
 
   const pinnedConversationsCount = useMemo(() => {
     return (conversations || []).filter((c) => pinnedRoomIds.some((id) => sameId(id, c.id))).length
   }, [conversations, pinnedRoomIds])
+
+  const hiddenUnreadConversationsCount = useMemo(() => {
+    return hiddenConversations.filter((c) => (c.unread_count || 0) > 0).length
+  }, [hiddenConversations])
+
+  const hiddenSearchMatchesCount = useMemo(() => {
+    if (!conversationFilter.trim()) return 0
+    return hiddenConversations.filter((c) => matchesConversationQuery(c)).length
+  }, [hiddenConversations, conversationFilter, matchesConversationQuery])
 
   // Helper: Detect whether a message is a valid photo/image attachment
   const isChatImageMessage = useCallback((m) => {
@@ -7942,8 +8062,44 @@ export default function ChatConversation() {
         </div>
       </header>
 
+      {/* ── QUIT MODE BANNER (dismissible, only when active) ── */}
+      {quitMode && (
+        <div className={`fixed inset-x-0 top-[var(--mobile-vv-top,0px)] z-[120] flex items-center justify-center px-4 sm:px-6 pb-2 transition-opacity duration-300 ${
+          isLight ? 'bg-amber-50 border-b border-amber-200/60' : 'bg-[#b45309]/20 border-b border-amber-500/40'
+        }`}>
+          <div className="flex w-full max-w-[620px] items-center gap-3 sm:gap-4 rounded-xl border px-3 sm:px-4 py-2.5 sm:py-3 ${
+            isLight ? 'bg-white border-amber-200/50 text-amber-900' : 'bg-amber-950/60 border-amber-500/30 text-amber-100'
+          } shadow-xl">
+            <div className="w-7 h-7 rounded-full bg-amber-500/20 text-amber-600 dark:bg-amber-500 dark:text-[#09090b] flex items-center justify-center shrink-0">
+              <LogOut className="w-3.5 h-3.5" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className={`text-xs font-black tracking-tight ${isLight ? 'text-amber-900' : 'text-amber-100'}`}>
+                Quit Mode Active
+              </div>
+              <div className={`text-[10px] leading-snug mt-0.5 ${isLight ? 'text-amber-700' : 'text-amber-300/90'}`}>
+                Your chat screen is hidden. Nothing is deleted — chats, friends, and messages are safe.
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation()
+                triggerHaptic('light')
+                handleToggleQuitMode(false)
+              }}
+              className={`ml-2 sm:ml-3 shrink-0 rounded-xl px-3 sm:px-4 py-1.5 text-xs font-black transition-colors active:scale-95 ${
+                isLight ? 'bg-amber-500 text-[#09090b] hover:bg-amber-600' : 'bg-amber-500 text-[#09090b] hover:bg-[#f59e0b]'
+              }`}
+            >
+              Resume Chat
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* ── MAIN WHATSAPP-STYLE DUAL-PANE BODY ── */}
-      <div className="flex-1 flex min-h-0 min-w-0 overflow-hidden relative">
+      <div className={`flex-1 flex min-h-0 min-w-0 overflow-hidden relative ${quitMode ? 'jdlx-quit-dim' : ''}`}>
         {/* ══════════════════════════════════════════════════════════════ */}
         {/* LEFT PANE: CONVERSATIONS & CHATS LIST (WhatsApp Sidebar)     */}
         {/* ══════════════════════════════════════════════════════════════ */}
@@ -8007,9 +8163,42 @@ export default function ChatConversation() {
                     ? isLight ? 'bg-white/20 text-white' : 'bg-white/15 text-white'
                     : isLight ? 'bg-slate-200 text-slate-600' : 'bg-white/[0.08] text-zinc-400'
                 }`}>
-                  {conversations.length + (teamUpdatesSummary ? 1 : 0)}
+                  {visibleConversationsCount + (teamUpdatesSummary ? 1 : 0)}
                 </span>
               </button>
+
+              {hiddenConversations.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    triggerHaptic('light')
+                    setConversationTabFilter('hidden')
+                  }}
+                  aria-pressed={conversationTabFilter === 'hidden'}
+                  className={`flex min-h-[32px] shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3 py-1 text-xs sm:text-[11px] font-semibold transition-colors ${
+                    conversationTabFilter === 'hidden'
+                      ? isLight
+                        ? 'bg-[#101828] text-white shadow-sm'
+                        : 'bg-white/[0.12] text-white shadow-sm'
+                      : isLight
+                        ? 'bg-slate-100/80 text-slate-600 hover:bg-slate-200/70'
+                        : 'bg-white/[0.04] text-zinc-400 hover:bg-white/[0.08]'
+                  }`}
+                >
+                  <EyeOff className="w-3 h-3 shrink-0" />
+                  <span>Hidden</span>
+                  <span className={`rounded-full px-1.5 py-0.2 text-[10px] font-semibold tabular-nums ${
+                    conversationTabFilter === 'hidden'
+                      ? isLight ? 'bg-white/20 text-white' : 'bg-white/15 text-white'
+                      : hiddenUnreadConversationsCount > 0 ? 'bg-amber-500 text-white' : (isLight ? 'bg-slate-200 text-slate-600' : 'bg-white/[0.08] text-zinc-400')
+                  }`}>
+                    {hiddenConversations.length}
+                    {hiddenUnreadConversationsCount > 0 && (
+                      <span className="ml-1 h-1.5 w-1.5 rounded-full bg-amber-500 shrink-0" />
+                    )}
+                  </span>
+                </button>
+              )}
 
               <button
                 type="button"
@@ -8852,6 +9041,8 @@ export default function ChatConversation() {
                 }`}>
                   {conversationsError ? (
                     <AlertCircle className="w-6 h-6" />
+                  ) : conversationTabFilter === 'hidden' ? (
+                    <EyeOff className="w-6 h-6 text-zinc-400" />
                   ) : conversationTabFilter === 'pinned' ? (
                     <Pin className="w-6 h-6 text-amber-500" />
                   ) : (
@@ -8862,24 +9053,36 @@ export default function ChatConversation() {
                   <h4 className={`text-sm font-bold ${isLight ? 'text-slate-900' : 'text-white'}`}>
                     {conversationsError && conversations.length === 0
                       ? 'Could not load chats'
-                      : conversationFilter.trim() && (conversations.length > 0 || Boolean(teamUpdatesSummary))
-                        ? `No chats matching "${conversationFilter.trim()}"`
-                        : conversationTabFilter === 'unread'
-                          ? 'No unread messages'
-                          : conversationTabFilter === 'pinned'
-                            ? 'No pinned chats'
-                            : 'No chats yet'}
+                      : conversationTabFilter === 'hidden'
+                        ? conversationFilter.trim()
+                          ? `No hidden chats matching "${conversationFilter.trim()}"`
+                          : 'No hidden chats'
+                        : conversationFilter.trim() && (conversations.length > 0 || Boolean(teamUpdatesSummary))
+                          ? `No chats matching "${conversationFilter.trim()}"`
+                          : conversationTabFilter === 'unread'
+                            ? 'No unread messages'
+                            : conversationTabFilter === 'pinned'
+                              ? 'No pinned chats'
+                              : conversationTabFilter === 'all' && hiddenConversations.length > 0 && conversations.length === hiddenConversations.length
+                                ? 'All chats are hidden'
+                                : 'No chats yet'}
                   </h4>
                   <p className={`text-xs ${isLight ? 'text-slate-600' : 'text-zinc-300'}`}>
                     {conversationsError && conversations.length === 0
                       ? conversationsError
-                      : conversationFilter.trim() && (conversations.length > 0 || Boolean(teamUpdatesSummary))
-                        ? 'You can search across all JDLX Chat users to start a new chat.'
-                        : conversationTabFilter === 'unread'
-                          ? 'You are all caught up on all your conversations!'
-                          : conversationTabFilter === 'pinned'
-                            ? 'Swipe left on any conversation or tap the pin icon to keep it at the top.'
-                            : 'Add a friend by @username or email, then start chatting!'}
+                      : conversationTabFilter === 'hidden'
+                        ? conversationFilter.trim()
+                          ? 'Try a different keyword, or clear the search below.'
+                          : 'Messages and friendships stay safe here — nothing is deleted. Use Restore below to bring a chat back.'
+                        : conversationFilter.trim() && (conversations.length > 0 || Boolean(teamUpdatesSummary))
+                          ? 'You can search across all JDLX Chat users to start a new chat.'
+                          : conversationTabFilter === 'unread'
+                            ? 'You are all caught up on all your conversations!'
+                            : conversationTabFilter === 'pinned'
+                              ? 'Swipe left on any conversation or tap the pin icon to keep it at the top.'
+                              : conversationTabFilter === 'all' && hiddenConversations.length > 0 && conversations.length === hiddenConversations.length
+                                ? 'Your hidden chats are safe. Nothing was deleted. Tap below to view and restore them.'
+                                : 'Add a friend by @username or email, then start chatting!'}
                   </p>
                 </div>
                 {conversationsError && conversations.length === 0 ? (
@@ -8898,6 +9101,64 @@ export default function ChatConversation() {
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${conversationsLoading ? 'animate-spin' : ''}`} />
                     <span>{conversationsLoading ? 'Retrying…' : 'Retry'}</span>
+                  </button>
+                ) : conversationTabFilter === 'hidden' ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      triggerHaptic('light')
+                      if (conversationFilter.trim()) setConversationFilter('')
+                      else setConversationTabFilter('all')
+                    }}
+                    className={`mt-2 px-4 py-2 rounded-xl text-xs font-black inline-flex items-center gap-1.5 cursor-pointer transition-transform active:scale-95 ${
+                      isLight
+                        ? 'bg-amber-500 text-white hover:bg-amber-600'
+                        : 'bg-[#facc15] text-[#09090b] hover:bg-[#eab308]'
+                    }`}
+                  >
+                    {conversationFilter.trim() ? (
+                      <>
+                        <X className="w-3 h-3" />
+                        <span>Clear hidden search</span>
+                      </>
+                    ) : (
+                      <>
+                        <EyeOff className="w-3 h-3" />
+                        <span>Back to all chats</span>
+                      </>
+                    )}
+                  </button>
+                ) : conversationTabFilter === 'all' && !conversationFilter.trim() && hiddenConversations.length > 0 && conversations.length === hiddenConversations.length ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      triggerHaptic('light')
+                      setConversationTabFilter('hidden')
+                    }}
+                    className={`mt-2 px-4 py-2 rounded-xl text-xs font-black inline-flex items-center gap-1.5 cursor-pointer transition-transform active:scale-95 ${
+                      isLight
+                        ? 'bg-amber-500 text-white hover:bg-amber-600'
+                        : 'bg-[#facc15] text-[#09090b] hover:bg-[#eab308]'
+                    }`}
+                  >
+                    <EyeOff className="w-3 h-3" />
+                    <span>View hidden chats</span>
+                  </button>
+                ) : conversationTabFilter === 'all' && conversationFilter.trim() && hiddenSearchMatchesCount > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      triggerHaptic('light')
+                      setConversationTabFilter('hidden')
+                    }}
+                    className={`mt-2 px-4 py-2 rounded-xl text-xs font-black inline-flex items-center gap-1.5 cursor-pointer transition-transform active:scale-95 ${
+                      isLight
+                        ? 'bg-amber-500 text-white hover:bg-amber-600'
+                        : 'bg-[#facc15] text-[#09090b] hover:bg-[#eab308]'
+                    }`}
+                  >
+                    <EyeOff className="w-3 h-3" />
+                    <span>View {hiddenSearchMatchesCount} hidden match{hiddenSearchMatchesCount === 1 ? '' : 'es'}</span>
                   </button>
                 ) : conversationTabFilter !== 'all' && !conversationFilter.trim() ? (
                   <button
@@ -8949,6 +9210,34 @@ export default function ChatConversation() {
               </div>
             ) : (
               <>
+                {conversationTabFilter === 'hidden' && (
+                  <div className={`sticky top-0 z-10 flex items-center justify-between gap-2 border-b px-3.5 py-2.5 ${isLight ? 'bg-slate-50/90 border-slate-200/60 backdrop-blur' : 'bg-[#0f1114]/90 border-white/[0.07] backdrop-blur'}`}>
+                    <div className="flex items-center gap-2 min-w-0">
+                      <div className="w-7 h-7 rounded-lg bg-zinc-500/15 text-zinc-400 flex items-center justify-center shrink-0">
+                        <EyeOff className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-[11px] font-black uppercase tracking-wider text-zinc-600 dark:text-zinc-300">
+                          Hidden chats ({hiddenConversations.length})
+                        </div>
+                        <div className={`text-[10px] truncate ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                          Tap Restore on any chat to bring it back. Nothing is deleted.
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={unhideAllHiddenConversations}
+                      className={`rounded-xl px-3 py-1.5 text-xs font-black transition-colors active:scale-95 cursor-pointer ${
+                        isLight
+                          ? 'bg-amber-500 text-[#09090b] hover:bg-amber-600'
+                          : 'bg-[#facc15] text-[#09090b] hover:bg-[#eab308]'
+                      }`}
+                    >
+                      Unhide all
+                    </button>
+                  </div>
+                )}
                 {filteredConversations.map((conv) => {
                   if (conv.room_type === 'team_updates') {
                     const isTeamSelected = Boolean(teamUpdatesOpen && !activeRoomId)
@@ -9035,6 +9324,7 @@ export default function ChatConversation() {
                       onTogglePin={togglePinConversation}
                       onClear={handleSwipeClear}
                       onHide={toggleHideConversationFromList}
+                      isHidden={conversationTabFilter === 'hidden'}
                       onSelect={handleSelectConversation}
                       onLongPress={friendTarget ? () => setFriendQuickActionsTarget(friendTarget) : null}
                       onContextMenu={friendTarget ? (e) => {
@@ -9242,6 +9532,23 @@ export default function ChatConversation() {
                                 }`}>
                                   {conv.unread_count > 99 ? '99+' : conv.unread_count}
                                 </span>
+                              )}
+
+                              {conversationTabFilter === 'hidden' && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    triggerHaptic('light')
+                                    restoreHiddenRoom(conv.id)
+                                  }}
+                                  title="Restore to chat list"
+                                  aria-label={`Restore ${getContactDisplayName(conv)} to chat list`}
+                                  className="inline-flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[10px] font-bold text-amber-600 dark:text-amber-400 hover:bg-amber-500/20"
+                                >
+                                  <Eye className="w-3 h-3" />
+                                  <span className="hidden sm:inline">Restore</span>
+                                </button>
                               )}
 
                               {/* Friend 3-Dot Quick Actions Trigger */}
@@ -13415,6 +13722,49 @@ export default function ChatConversation() {
                     )}
                   </div>
 
+                  {/* Quit Mode (hide chat UI — off by default) */}
+                  <div className={`p-3.5 rounded-2xl border transition-all ${
+                    isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
+                  }`}>
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <div className={`text-xs font-black uppercase tracking-wider flex items-center gap-1.5 ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
+                          <LogOut className="w-3.5 h-3.5 text-amber-500" />
+                          <span>Quit Mode</span>
+                          <span className={`text-[9px] px-1.5 py-0.2 rounded-full font-bold uppercase tracking-wider ${
+                            quitMode
+                              ? 'bg-amber-500/15 text-amber-500 border border-amber-500/30'
+                              : 'bg-zinc-700/50 text-zinc-400 border border-zinc-600/30'
+                          }`}>
+                            {quitMode ? 'Active' : 'Off'}
+                          </span>
+                        </div>
+                        <p className={`text-[10.5px] font-medium mt-1 leading-relaxed ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                          When ON, the chat interface is dimmed and a Quit Mode banner shows so no one can read your screen at a glance. Tap the banner or this toggle to resume. Your chats, friends, and messages are untouched.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={quitMode}
+                        aria-label="Quit Mode"
+                        onClick={() => {
+                          triggerHaptic('light')
+                          handleToggleQuitMode(!quitMode)
+                        }}
+                        className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus-visible:ring-2 focus-visible:ring-amber-500 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-[#0f1114] ${
+                          quitMode ? 'bg-amber-500' : isLight ? 'bg-slate-300' : 'bg-zinc-700'
+                        }`}
+                      >
+                        <span
+                          className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-lg ring-0 transition duration-200 ease-in-out ${
+                            quitMode ? 'translate-x-5' : 'translate-x-0'
+                          }`}
+                        />
+                      </button>
+                    </div>
+                  </div>
+
                   {/* Public Key Fingerprint */}
                   <div className={`p-3.5 rounded-2xl border space-y-2 ${
                     isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
@@ -13760,6 +14110,7 @@ export default function ChatConversation() {
         chatSounds={chatSounds}
         showNotificationPreview={showNotificationPreview}
         fullScreenCallUi={fullScreenCallUi}
+        lockScreenCall={lockScreenCall}
         appPermissions={appPermissions}
         mutedRooms={mutedRooms}
         conversations={conversations}
@@ -13771,6 +14122,7 @@ export default function ChatConversation() {
         onToggleChatSounds={handleToggleChatSounds}
         onToggleNotificationPreview={handleToggleNotificationPreview}
         onToggleFullScreenCallUi={handleToggleFullScreenCallUi}
+        onToggleLockScreenCall={handleToggleLockScreenCall}
         onUnmuteRoom={unmuteRoom}
         onOpenNativeAppSettings={openNativeAppSettings}
         onOpenNativeFullScreenIntentSettings={openNativeFullScreenIntentSettings}
@@ -16923,6 +17275,41 @@ export default function ChatConversation() {
                       <div className="flex items-center gap-2.5">
                         <Pin className={`w-4 h-4 text-amber-500 ${isConvPinned ? 'fill-amber-500' : ''}`} />
                         <span>{isConvPinned ? 'Unpin Chat' : 'Pin Chat to Top'}</span>
+                      </div>
+                      <ChevronRight className="w-4 h-4 opacity-40" />
+                    </button>
+                  )
+                })()}
+
+                {/* Hide / Restore Chat from List */}
+                {(() => {
+                  const matchingConv = getConversationForFriend(friendQuickActionsTarget)
+                  if (!matchingConv || matchingConv.id === 'jdlx-team') return null
+                  const isConvHidden = hiddenRoomIds.some((id) => sameId(id, matchingConv.id))
+                  return (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        triggerHaptic('medium')
+                        toggleHideConversationFromList(e, matchingConv.id)
+                        setFriendQuickActionsTarget(null)
+                      }}
+                      className={`w-full px-3.5 py-2.5 text-left text-xs font-bold flex items-center justify-between cursor-pointer transition-colors ${
+                        isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-[#202026] text-zinc-200'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5">
+                        {isConvHidden ? (
+                          <>
+                            <Eye className="w-4 h-4 text-amber-500" />
+                            <span>Restore to Chat List</span>
+                          </>
+                        ) : (
+                          <>
+                            <EyeOff className="w-4 h-4 text-amber-500" />
+                            <span>Hide from Chat List</span>
+                          </>
+                        )}
                       </div>
                       <ChevronRight className="w-4 h-4 opacity-40" />
                     </button>

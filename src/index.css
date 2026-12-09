@@ -2708,6 +2708,13 @@ html.jdlx-blank-capture #jdlx-blank-overlay {
   opacity: 1 !important;
 }
 
+/* Quit Mode: dims the chat interface so no one can read your screen at a glance.
+   No business logic or flow is affected — purely a visual privacy affordance. */
+html.jdlx-quit-mode-active .jdlx-quit-dim {
+  filter: grayscale(0.45) brightness(0.55);
+  transition: filter 0.2s ease, brightness 0.2s ease;
+}
+
 .jdlx-security-watermark {
   background-image: repeating-linear-gradient(
     -35deg,

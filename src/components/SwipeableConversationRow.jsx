@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react'
-import { Pin, Trash2, X } from 'lucide-react'
+import { Pin, Trash2, X, Eye, EyeOff } from 'lucide-react'
 import { triggerHaptic } from '../utils/haptics'
 import { useSheetSwipeDismiss } from '../hooks/useSheetSwipeDismiss'
 
@@ -49,6 +49,7 @@ const SwipeableConversationRow = memo(function SwipeableConversationRow({
   onLongPress,
   onContextMenu,
   isLight,
+  isHidden = false,
 }) {
   const [offsetX, setOffsetX] = useState(0)
   const [isAnimating, setIsAnimating] = useState(false)
@@ -311,10 +312,19 @@ const SwipeableConversationRow = memo(function SwipeableConversationRow({
             onHide?.(e, conv.id)
           }}
           className="flex w-[70px] cursor-pointer select-none flex-col items-center justify-center gap-1 bg-zinc-700 text-[11px] font-semibold text-white transition-all hover:bg-zinc-600 active:scale-95"
-          title="Hide from chat list"
+          title={isHidden ? 'Restore to chat list' : 'Hide from chat list'}
         >
-          <X className="w-4 h-4" />
-          <span>Hide</span>
+          {isHidden ? (
+            <>
+              <Eye className="w-4 h-4" />
+              <span>Restore</span>
+            </>
+          ) : (
+            <>
+              <X className="w-4 h-4" />
+              <span>Hide</span>
+            </>
+          )}
         </button>
       </div>
 

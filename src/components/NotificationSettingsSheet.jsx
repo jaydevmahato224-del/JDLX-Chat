@@ -5,6 +5,7 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  Lock,
   Loader2,
   Maximize2,
   RefreshCw,
@@ -29,6 +30,7 @@ const NotificationSettingsSheet = memo(function NotificationSettingsSheet({
   chatSounds,
   showNotificationPreview = true,
   fullScreenCallUi,
+  lockScreenCall,
   appPermissions,
   mutedRooms,
   conversations,
@@ -40,6 +42,7 @@ const NotificationSettingsSheet = memo(function NotificationSettingsSheet({
   onToggleChatSounds,
   onToggleNotificationPreview,
   onToggleFullScreenCallUi,
+  onToggleLockScreenCall,
   onUnmuteRoom,
   onOpenNativeAppSettings,
   onOpenNativeFullScreenIntentSettings,
@@ -384,6 +387,54 @@ const NotificationSettingsSheet = memo(function NotificationSettingsSheet({
               </button>
             )}
           </div>
+
+          {/* 4. Lock-Screen Incoming Calls (off by default) */}
+          {isNative && (
+            <div
+              className={`p-3.5 rounded-2xl border space-y-2.5 ${
+                isLight ? 'bg-slate-50/90 border-slate-200' : 'bg-[#17191f] border-white/[0.07]'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <div className="w-8 h-8 rounded-xl bg-amber-500/15 text-amber-500 flex items-center justify-center shrink-0">
+                    <Lock className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold">Lock-Screen Calls</div>
+                    <div className={`text-[11px] leading-snug ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                      {lockScreenCall
+                        ? 'Incoming calls can show a full-screen call screen on the lock screen.'
+                        : 'Incoming calls stay in-app and in notifications only; they will not take over the lock screen.'}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={lockScreenCall}
+                  aria-label="Toggle lock-screen incoming calls"
+                  onClick={() => {
+                    triggerHaptic('light')
+                    onToggleLockScreenCall?.(!lockScreenCall)
+                  }}
+                  className={`relative h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors ${
+                    lockScreenCall
+                      ? isLight ? 'bg-amber-500' : 'bg-[#facc15]'
+                      : isLight ? 'bg-slate-300' : 'bg-zinc-700'
+                  }`}
+                >
+                  <span
+                    className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full transition-transform ${
+                      lockScreenCall
+                        ? isLight ? 'translate-x-5 bg-white' : 'translate-x-5 bg-[#171204]'
+                        : 'translate-x-0 bg-white'
+                    }`}
+                  />
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* 4. Android System Notification Settings Link (Native APK only) */}
           {isNative && (

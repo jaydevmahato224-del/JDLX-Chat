@@ -8,6 +8,17 @@
 export const FULLSCREEN_CALL_UI_KEY = 'jdlx_chat_fullscreen_call_ui'
 export const FULLSCREEN_CALL_UI_EVENT = 'jdlx:fullscreen-call-ui-changed'
 
+/**
+ * Lock-screen incoming calls.
+ *
+ * Defaults to OFF. When OFF, incoming calls do not take over the lock screen
+ * (they arrive as in-app / notification alerts only). When ON, calls may show
+ * a full-screen call screen on the lock screen, subject to the native
+ * full-screen-intent permission and the full-screen call UI preference.
+ */
+export const LOCK_SCREEN_CALL_KEY = 'jdlx_chat_lock_screen_call'
+export const LOCK_SCREEN_CALL_EVENT = 'jdlx:lock-screen-call-changed'
+
 function resolveStorage(explicitStorage) {
   if (explicitStorage !== undefined) return explicitStorage
   try {
@@ -76,6 +87,69 @@ export function subscribeFullScreenCallUi(listener, explicitWin) {
   targetWin.addEventListener('storage', onStorage)
   return () => {
     targetWin.removeEventListener(FULLSCREEN_CALL_UI_EVENT, onCustom)
+    targetWin.removeEventListener('storage', onStorage)
+  }
+}
+
+export function isLockScreenCallEnabled(explicitStorage) {
+  const storage = resolveStorage(explicitStorage)
+  if (!storage) return false
+  try {
+    const raw = storage.getItem(LOCK_SCREEN_CALL_KEY)
+    if (raw === null || raw === undefined || raw === '') return false
+    return raw === 'true' || raw === '1'
+  } catch {
+    return false
+  }
+}
+
+export function setLockScreenCallEnabled(enabled, { storage: explicitStorage, win: explicitWin } = {}) {
+  const next = Boolean(enabled)
+  const storage = resolveStorage(explicitStorage)
+  if (storage) {
+    try {
+      storage.setItem(LOCK_SCREEN_CALL_KEY, next ? 'true' : 'false')
+    } catch {
+      /* ignore quota/private-mode errors */
+    }
+  }
+  const targetWin = explicitWin !== undefined
+    ? explicitWin
+    : (typeof window !== 'undefined' ? window : null)
+  if (targetWin && typeof targetWin.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+    try {
+      targetWin.dispatchEvent(new CustomEvent(LOCK_SCREEN_CALL_EVENT, { detail: { enabled: next } }))
+    } catch {
+      /* ignore */
+    }
+  }
+  return next
+}
+
+export function subscribeLockScreenCall(listener, explicitWin) {
+  if (typeof listener !== 'function') return () => {}
+  const targetWin = explicitWin !== undefined
+    ? explicitWin
+    : (typeof window !== 'undefined' ? window : null)
+  if (!targetWin || typeof targetWin.addEventListener !== 'function') return () => {}
+
+  const onCustom = (event) => {
+    if (typeof event?.detail?.enabled === 'boolean') {
+      listener(event.detail.enabled)
+    } else {
+      listener(isLockScreenCallEnabled())
+    }
+  }
+  const onStorage = (event) => {
+    if (!event?.key || event.key === LOCK_SCREEN_CALL_KEY) {
+      listener(isLockScreenCallEnabled())
+    }
+  }
+
+  targetWin.addEventListener(LOCK_SCREEN_CALL_EVENT, onCustom)
+  targetWin.addEventListener('storage', onStorage)
+  return () => {
+    targetWin.removeEventListener(LOCK_SCREEN_CALL_EVENT, onCustom)
     targetWin.removeEventListener('storage', onStorage)
   }
 }

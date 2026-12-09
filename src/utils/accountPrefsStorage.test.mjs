@@ -8,8 +8,10 @@ import {
   readMutedRoomsPref,
   readNotificationPreviewPref,
   readPushPausedPref,
+  readHiddenRoomsPref,
   shouldShowFullScreenPrompt,
   writeAccountPrefJson,
+  writeHiddenRoomsPref,
   writeMutedRoomsPref,
   writeNotificationPreviewPref,
   writePushPausedPref,
@@ -55,13 +57,26 @@ test('accountPrefsStorage migrates legacy keys into per-user keys and prevents c
   assert.deepEqual(readAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.pinnedRooms, 1, []), [11, 22])
   assert.deepEqual(readAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.pinnedRooms, 2, []), [44])
 
-  // Logout cleanup wipes Account 1 prefs without touching Account 2 or jdlx_chat_hidden_rooms
+  // Hidden rooms are now account-scoped: legacy global key migrates once per account.
+  assert.deepEqual(readHiddenRoomsPref(storage, 1), [99])
+  assert.deepEqual(readHiddenRoomsPref(storage, 2), [])
+  assert.equal(storage.getItem('jdlx_chat_hidden_rooms'), null)
+
+  // Writing Account 2 hidden rooms does not affect Account 1.
+  writeHiddenRoomsPref(storage, 2, [77])
+  assert.deepEqual(readHiddenRoomsPref(storage, 2), [77])
+  assert.deepEqual(readHiddenRoomsPref(storage, 1), [99])
+
+  // Logout cleanup wipes Account 1 prefs (incl. hidden rooms) without touching Account 2.
   clearAccountPrefKeys(storage, 1)
   assert.equal(readPushPausedPref(storage, 1), false)
   assert.equal(readNotificationPreviewPref(storage, 1), true)
   assert.deepEqual(readAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.pinnedRooms, 1, []), [])
   assert.deepEqual(readAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.pinnedRooms, 2, []), [44])
-  assert.equal(storage.getItem('jdlx_chat_hidden_rooms'), JSON.stringify([99]))
+  assert.equal(storage.getItem('jdlx_chat_hidden_rooms'), null)
+  assert.equal(storage.getItem('jdlx_chat_hidden_rooms_1'), null)
+  assert.deepEqual(readHiddenRoomsPref(storage, 1), [])
+  assert.deepEqual(readHiddenRoomsPref(storage, 2), [77])
 
   // Full-screen alert prompt cooldown is per-account
   const t0 = 1_700_000_000_000

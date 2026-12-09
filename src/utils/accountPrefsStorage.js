@@ -15,6 +15,7 @@ export const ACCOUNT_SCOPED_PREF_BASES = Object.freeze({
   pushPaused: 'jdlx_chat_push_paused',
   notificationPreview: 'jdlx_chat_notification_preview',
   fullScreenPromptAt: 'jdlx_chat_fs_prompt_at',
+  hiddenRooms: 'jdlx_chat_hidden_rooms',
 })
 
 export function buildAccountPrefKey(baseKey, userId) {
@@ -140,6 +141,20 @@ export function readPushPausedPref(storage, userId) {
 
 export function writePushPausedPref(storage, userId, paused) {
   return writeAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.pushPaused, userId, Boolean(paused))
+}
+
+export function readHiddenRoomsPref(storage, userId) {
+  const saved = readAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.hiddenRooms, userId, [])
+  return Array.isArray(saved) ? saved : []
+}
+
+export function writeHiddenRoomsPref(storage, userId, value) {
+  return writeAccountPrefJson(
+    storage,
+    ACCOUNT_SCOPED_PREF_BASES.hiddenRooms,
+    userId,
+    Array.isArray(value) ? value : []
+  )
 }
 
 export function readNotificationPreviewPref(storage, userId) {

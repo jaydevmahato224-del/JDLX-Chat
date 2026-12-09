@@ -68,6 +68,63 @@ export function toggleStealthMode() {
 }
 
 /**
+ * Quit Mode — a privacy hide mode. Off by default.
+ *
+ * When ON, the app signals a "quit" state via the `jdlx-quit-mode-active`
+ * class on <html> and shows a dismissible banner so the user can always
+ * turn it back off. No chat, friend, message, or call business logic is
+ * touched; this is purely a visual privacy affordance.
+ */
+const QUIT_MODE_STORAGE_KEY = 'jdlx_chat_quit_mode'
+
+export function isQuitModeEnabled() {
+  if (typeof window === 'undefined') return false
+  try {
+    const val = localStorage.getItem(QUIT_MODE_STORAGE_KEY)
+    return val === 'true'
+  } catch {
+    return false
+  }
+}
+
+export function setQuitModeEnabled(enabled) {
+  if (typeof window === 'undefined') return
+  try {
+    localStorage.setItem(QUIT_MODE_STORAGE_KEY, String(Boolean(enabled)))
+  } catch {}
+  if (enabled) {
+    document.documentElement.classList.add('jdlx-quit-mode-active')
+  } else {
+    document.documentElement.classList.remove('jdlx-quit-mode-active')
+  }
+  notifyQuitModeSubscribers()
+  window.dispatchEvent(new CustomEvent('jdlx_quit_mode_changed', { detail: { enabled: Boolean(enabled) } }))
+}
+
+export function toggleQuitMode() {
+  const current = isQuitModeEnabled()
+  setQuitModeEnabled(!current)
+  return !current
+}
+
+const quitSubscribers = new Set()
+function notifyQuitModeSubscribers() {
+  const state = isQuitModeEnabled()
+  quitSubscribers.forEach((cb) => {
+    try { cb(state) } catch {}
+  })
+}
+
+export function subscribeQuitMode(listener) {
+  if (typeof listener !== 'function') return () => {}
+  quitSubscribers.add(listener)
+  listener(isQuitModeEnabled())
+  return () => {
+    quitSubscribers.delete(listener)
+  }
+}
+
+/**
  * Sets Screenshot Protection preference and synchronizes active protection.
  */
 export function setScreenSecurityEnabled(enabled) {
