@@ -80,7 +80,8 @@ export default function DeleteAccount() {
   }
 
   return (
-    <div className={`min-h-[100dvh] w-full font-sans select-text transition-colors duration-200 ${
+    // The app shell locks document scrolling, so this page scrolls itself.
+    <div className={`h-[100dvh] max-h-[100dvh] w-full overflow-x-hidden overflow-y-auto overscroll-contain font-sans select-text transition-colors duration-200 ${
       isLight ? 'bg-[#f6f7f9] text-slate-900' : 'official-chat-dark dark bg-[#090a0c] text-white'
     }`}>
       <header className={`sticky top-0 z-30 w-full border-b px-3.5 pt-[max(0.85rem,env(safe-area-inset-top))] pb-2.5 transition-colors duration-200 sm:px-6 ${

@@ -266,17 +266,21 @@ export default function ReconnectModal({
             <button
               type="button"
               onClick={() => onOpenAppOnlyNotice?.('Native Lock-Screen Notification Actions')}
-              className={`w-full py-2 px-3 rounded-xl border text-[11px] font-bold flex items-center justify-between gap-2 transition cursor-pointer ${
+              className={`w-full py-2 px-3 rounded-xl border text-[11px] font-bold flex items-center justify-between gap-2 text-left transition cursor-pointer ${
                 isLight
                   ? 'bg-amber-50 border-amber-200 text-amber-900 hover:bg-amber-100'
                   : 'bg-amber-500/10 border-amber-500/25 text-amber-300 hover:bg-amber-500/15'
               }`}
             >
-              <span className="flex items-center gap-1.5">
+              <span className="flex min-w-0 items-center gap-1.5">
                 <Smartphone className="w-3.5 h-3.5 shrink-0" />
-                <span>Lock-screen Message / Later / Dismiss actions</span>
+                <span className="min-w-0 leading-snug">
+                  Lock-screen Message / Later / Dismiss actions
+                </span>
               </span>
-              <span className="text-[10px] font-black uppercase">App Only</span>
+              <span className="shrink-0 whitespace-nowrap rounded-full border border-amber-500/25 bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-black uppercase tracking-wide">
+                App Only
+              </span>
             </button>
           )}
         </div>
