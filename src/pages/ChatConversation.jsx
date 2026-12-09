@@ -155,6 +155,7 @@ import {
   syncNativeNotificationPreview,
   syncNativeRoomCryptoKeys,
 } from '../utils/callNative'
+import { syncSwNotificationMeta } from '../utils/swNotificationMeta'
 import {
   isFullScreenCallUiEnabled,
   setFullScreenCallUiEnabled,
