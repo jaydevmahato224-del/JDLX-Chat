@@ -2642,6 +2642,9 @@ export default function ChatConversation() {
     writeHiddenRoomsPref(storage, chatUser?.id, next)
   }, [chatUser?.id])
 
+  // Thumb filter tabs for sidebar ('all' | 'unread' | 'pinned' | 'hidden')
+  const [conversationTabFilter, setConversationTabFilter] = useState('all')
+
   const restoreHiddenRoom = useCallback((roomId) => {
     if (!roomId || roomId === 'jdlx-team') return false
     if (!hiddenRoomIdsRef.current.some((id) => sameId(id, roomId))) return false
@@ -2724,9 +2727,6 @@ export default function ChatConversation() {
 
   // Swiped-open conversation row ID (mobile swipe to reveal Pin/Clear)
   const [openSwipeId, setOpenSwipeId] = useState(null)
-
-  // Thumb filter tabs for sidebar ('all' | 'unread' | 'pinned')
-  const [conversationTabFilter, setConversationTabFilter] = useState('all')
 
   // In-app confirmation sheet. window.confirm() blocks the JS thread, looks
   // broken in the installed PWA/TWA, and ignores dark mode + safe areas.
