@@ -321,7 +321,30 @@ self.addEventListener('push', (event) => {
   const targetUrl = resolveSafeNotificationUrl(payload.url, self.location.origin);
   const isCall = payload.type === 'incoming_call';
 
+  // Stale call guard: the backend stamps each incoming_call push with an
+  // expires_at (epoch ms, send + 60s — the same window as the FCM TTL and
+  // the caller's ring timeout). If the push service delivers it late (e.g.
+  // the phone was offline and reconnects after the caller gave up), the
+  // call is already over, so never start ringing for it. Payloads without
+  // expires_at (older backend) fall through to the previous behaviour.
+  if (isCall) {
+    const expiresAt = Number(payload.expires_at);
+    if (Number.isFinite(expiresAt) && expiresAt > 0 && Date.now() > expiresAt) return;
+  }
+
   event.waitUntil((async () => {
+    // Call-ended (Web Push twin of the APK dismissal): close the ringing
+    // notification for this call instead of leaving it stuck on screen.
+    // Runs before the focused-app suppression below — a notification shown
+    // while unfocused must still be dismissed if the app is focused now.
+    if (payload.type === 'call_ended') {
+      const tag = payload.tag || (payload.call_id != null ? `call_${payload.call_id}` : null);
+      if (tag && typeof self.registration.getNotifications === 'function') {
+        const existing = await self.registration.getNotifications({ tag });
+        for (const notification of existing) notification.close();
+      }
+      return;
+    }
     const windowClients = await self.clients.matchAll({
       type: 'window',
       includeUncontrolled: true,

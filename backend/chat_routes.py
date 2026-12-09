@@ -10643,6 +10643,64 @@ def chat_room_calls(room_id):
     return success_response({'calls': calls}, 'Room calls retrieved')
 
 
+@chat_bp.route('/rooms/<int:room_id>/call/busy', methods=['GET'])
+@chat_token_required
+@db_retry_on_transient
+def chat_call_busy(room_id):
+    """Advisory busy preflight for outgoing calls.
+
+    Mirrors the offer route's live-call checks (same-room call, caller busy
+    elsewhere, callee busy elsewhere) so the client can say "on another
+    call" immediately — before showing a ringing screen, playing ringback
+    or prompting for the mic. Advisory only: the offer endpoint re-checks
+    authoritatively, so a call that starts during this round-trip still
+    ends in the existing 409 path. Anything inconclusive (non-direct room,
+    rate limit) reports not-busy and lets the offer decide.
+    """
+    my_id = request.chat_user['user_id']
+    if not check_chat_rate_limit("call_busy", f"user_{my_id}", **_CALL_RATE_LIMIT):
+        return success_response({"busy": False, "reason": "rate_limited"}, "Busy check unavailable")
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        other_id = _call_peer_ids(cursor, room_id, my_id)
+        if other_id is None:
+            return success_response({"busy": False, "reason": "unavailable"}, "Busy check unavailable")
+
+        now_ts = int(time.time())
+        cursor.execute(
+            """SELECT id, room_id, caller_id, callee_id, state, answer_sdp, answered_at,
+                      COALESCE(started_at, 0) AS started_at,
+                      COALESCE(last_seen, started_at, 0) AS last_seen
+               FROM official_chat_calls
+               WHERE state IN ('ringing','active')
+                 AND (room_id = ? OR caller_id IN (?, ?) OR callee_id IN (?, ?))
+               ORDER BY id DESC""",
+            (room_id, my_id, other_id, my_id, other_id)
+        )
+        rows = cursor.fetchall()
+        live_rows = [row for row in rows if not _call_is_stale(row, now_ts)]
+        if any(int(row['room_id']) == room_id for row in live_rows):
+            return success_response(
+                {"busy": True, "reason": "room_busy", "message": "A call is already in progress in this room"},
+                "Room busy",
+            )
+        for row in live_rows:
+            if my_id in (row['caller_id'], row['callee_id']):
+                return success_response(
+                    {"busy": True, "reason": "self_busy", "message": "You are already in another call"},
+                    "Caller busy",
+                )
+            return success_response(
+                {"busy": True, "reason": "callee_busy", "message": "This person is on another call right now"},
+                "Callee busy",
+            )
+        return success_response({"busy": False, "reason": "free"}, "Free")
+    finally:
+        conn.close()
+
+
 @chat_bp.route('/rooms/<int:room_id>/call/offer', methods=['POST'])
 @chat_token_required
 def chat_call_offer(room_id):

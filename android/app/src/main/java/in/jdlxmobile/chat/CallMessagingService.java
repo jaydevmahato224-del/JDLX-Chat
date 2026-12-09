@@ -73,6 +73,23 @@ public class CallMessagingService extends MessagingService {
                 super.onMessageReceived(remoteMessage);
                 return;
             }
+            // Stale call guard: the backend stamps each incoming_call push
+            // with expires_at (epoch ms, send + 60s — the same window as the
+            // FCM TTL and the caller's ring timeout). A push delivered late
+            // (e.g. the phone was offline and reconnects after the caller
+            // gave up) must never start ringing for a finished call. Missing
+            // or malformed values fall through to the previous behaviour.
+            String expiresAtRaw = data.get("expires_at");
+            if (expiresAtRaw != null) {
+                try {
+                    long expiresAt = Long.parseLong(expiresAtRaw.trim());
+                    if (expiresAt > 0 && System.currentTimeMillis() > expiresAt) {
+                        return;
+                    }
+                } catch (NumberFormatException ignored) {
+                    /* malformed expiry: show the call exactly as before */
+                }
+            }
             CallNotificationHelper.showIncomingCall(getApplicationContext(), data);
             return;
         }

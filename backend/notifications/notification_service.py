@@ -31,6 +31,7 @@ import json
 import logging
 import os
 import threading
+import time
 
 import requests
 
@@ -264,11 +265,16 @@ def _is_vapid_key_mismatch(exc):
     return any(marker in text for marker in _VAPID_MISMATCH_MARKERS)
 
 
-def send_chat_push(chat_user_id, title, body, url='/chat', tag=None, extra=None):
+def send_chat_push(chat_user_id, title, body, url='/chat', tag=None, extra=None, ttl=None):
     """Send a Web Push to every browser registered by ``chat_user_id``.
 
     ``extra`` adds fields to the notification payload (e.g. ``requireInteraction``
     for an incoming call) that public/sw.js knows how to read.
+
+    ``ttl`` (seconds) bounds how long the push service may hold the message
+    for an unreachable device. ``None`` keeps the pywebpush default (0) so
+    ordinary chat messages behave exactly as before; call pushes pass a
+    short TTL so a ring can never be delivered long after the call ended.
 
     Returns the number of subscriptions the push provider accepted.
     """
@@ -310,6 +316,7 @@ def send_chat_push(chat_user_id, title, body, url='/chat', tag=None, extra=None)
                 vapid_private_key=private_key,
                 vapid_claims={'sub': VAPID_SUBJECT},
                 timeout=REQUEST_TIMEOUT_SECONDS,
+                ttl=ttl or 0,
             )
             sent += 1
         except WebPushException as exc:
@@ -774,6 +781,11 @@ def send_chat_call_push(chat_user_id, call_id, room_id, call_type='voice', calle
     title = 'Incoming video call' if is_video else 'Incoming voice call'
     body = f"{caller_name or 'Someone'} is calling…"
     url = f'/chat?room={room_id}&incoming_call={call_id}'
+    # Ring window shared with the FCM TTL (60s) and the caller's own ring
+    # timeout. Clients drop an incoming_call push that arrives after this
+    # instant (e.g. delivered late when mobile data comes back on), so a
+    # finished call can never start ringing again on reconnect.
+    expires_at = int(time.time() * 1000) + 60_000
 
     # Browsers/PWAs have no FCM service: without a Web Push the call rings
     # nowhere once the tab is hidden or the phone is locked. sw.js shows this
@@ -790,9 +802,11 @@ def send_chat_call_push(chat_user_id, call_id, room_id, call_type='voice', calle
                 'type': 'incoming_call',
                 'call_id': call_id,
                 'room_id': room_id,
+                'expires_at': expires_at,
                 'requireInteraction': True,
                 'vibrate': [800, 600, 800, 600, 800],
             },
+            ttl=60,
         )
     except Exception as exc:
         logger.warning('Call web push failed for %s: %s', chat_user_id, exc)
@@ -811,6 +825,7 @@ def send_chat_call_push(chat_user_id, call_id, room_id, call_type='voice', calle
             'caller_avatar': caller_avatar or '',
             'title': title,
             'body': body,
+            'expires_at': str(expires_at),
         },
         channel_id='incoming_call',
         ttl='60s',
@@ -821,7 +836,30 @@ def send_chat_call_push(chat_user_id, call_id, room_id, call_type='voice', calle
 
 
 def send_chat_call_ended_push(chat_user_id, call_id, room_id):
-    """Dismiss a ringing incoming-call notification on the peer's APK."""
+    """Dismiss a ringing incoming-call notification on the peer's APK and PWA.
+
+    The Web Push twin lets public/sw.js close the ``call_{id}`` notification
+    for browser/PWA callees too (previously only the APK dismissed its native
+    full-screen UI). Best-effort: a web failure must never block the FCM
+    dismissal that follows.
+    """
+    try:
+        send_chat_push(
+            chat_user_id,
+            'Call ended',
+            'Call ended',
+            url=f'/chat?room={room_id}',
+            tag=f'call_{call_id}',
+            extra={
+                'type': 'call_ended',
+                'call_id': call_id,
+                'room_id': room_id,
+            },
+            ttl=30,
+        )
+    except Exception as exc:
+        logger.warning('Call-ended web push failed for %s: %s', chat_user_id, exc)
+
     return send_chat_device_push(
         chat_user_id,
         'Call ended',

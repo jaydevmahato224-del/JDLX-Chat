@@ -6258,6 +6258,34 @@ export const useChatStore = create((set, get) => ({
       if (sameId(existingCall.roomId, roomId)) return { success: true }
       return { success: false, error: 'You are already in a call' }
     }
+    // Offline fast-fail: with no connectivity the offer POST can only fail,
+    // so skip the optimistic ringing screen and media entirely and say so
+    // plainly. navigator.onLine === false is a reliable "definitely offline"
+    // signal (airplane mode / mobile data off); when it is true we proceed
+    // exactly as before and the existing request-error path handles the rest.
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return { success: false, error: 'You are offline. Turn on mobile data or Wi-Fi to make a call.' }
+    }
+    // Busy preflight (advisory): if either side is already in a live call,
+    // fail right here with the server's message instead of showing the
+    // ringing screen, playing ringback and prompting for the mic — the
+    // sequence the offer POST would otherwise reject with 409 a few seconds
+    // later. The offer itself re-checks authoritatively (a call can start
+    // during this round-trip), and any preflight failure (older backend
+    // without the route, slow network) falls through to the flow below.
+    try {
+      const busyRes = await apiFetch(`/chat/rooms/${roomId}/call/busy`, {
+        headers: { Authorization: `Bearer ${chatToken}` },
+        timeoutMs: 2500,
+      })
+      if (busyRes.ok) {
+        const busyJson = await busyRes.json().catch(() => null)
+        const busyData = busyJson?.data
+        if (busyData?.busy) {
+          return { success: false, error: busyData.message || 'User is on another call' }
+        }
+      }
+    } catch {}
     // Unlock the audio context inside this tap, otherwise the ringback and the
     // connect tone are blocked by the autoplay policy.
     unlockSounds()

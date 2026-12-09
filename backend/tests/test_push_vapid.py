@@ -328,6 +328,87 @@ def test_send_chat_call_push_resolves_caller_avatar_from_caller_id(db, monkeypat
     assert sent_payloads[0]["data"]["caller_avatar"] == "/static/uploads/avatar_riya.png"
 
 
+def test_send_chat_call_push_includes_expiry_and_web_ttl(monkeypatch):
+    import time
+
+    from notifications import notification_service as ns
+
+    monkeypatch.setattr(ns, "_load_fcm_service_account", lambda: {"project_id": "test-proj"})
+    monkeypatch.setattr(ns, "_get_fcm_access_token", lambda sa: "fake-access-token")
+    monkeypatch.setattr(
+        ns,
+        "_load_chat_push_tokens",
+        lambda uid, limit=10: [{"id": 5, "fcm_token": "call-token", "device_type": "android"}],
+    )
+
+    web_calls = []
+
+    def fake_send_chat_push(*args, **kwargs):
+        web_calls.append((args, kwargs))
+        return 0
+
+    monkeypatch.setattr(ns, "send_chat_push", fake_send_chat_push)
+
+    sent_payloads = []
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        sent_payloads.append(json["message"])
+        return _FakeFcmResponse(200, {"name": "ok"})
+
+    monkeypatch.setattr(ns.requests, "post", fake_post)
+
+    before_ms = int(time.time() * 1000)
+    assert ns.send_chat_call_push(7, 42, 9, caller_name="Riya") == 1
+    after_ms = int(time.time() * 1000)
+
+    # Web Push (PWA): short TTL so the push service drops the ring instead of
+    # delivering it late, plus an expires_at the service worker can enforce.
+    assert len(web_calls) == 1
+    _, web_kwargs = web_calls[0]
+    assert web_kwargs["ttl"] == 60
+    assert web_kwargs["extra"]["type"] == "incoming_call"
+    web_expires = web_kwargs["extra"]["expires_at"]
+    assert before_ms + 60_000 <= web_expires <= after_ms + 60_000
+
+    # FCM (APK): same expiry instant, as a string data field.
+    assert len(sent_payloads) == 1
+    assert sent_payloads[0]["data"]["expires_at"] == str(web_expires)
+
+
+def test_send_chat_call_ended_push_also_sends_web_push(monkeypatch):
+    from notifications import notification_service as ns
+
+    monkeypatch.setattr(ns, "_load_fcm_service_account", lambda: {"project_id": "test-proj"})
+    monkeypatch.setattr(ns, "_get_fcm_access_token", lambda sa: "fake-access-token")
+    monkeypatch.setattr(
+        ns,
+        "_load_chat_push_tokens",
+        lambda uid, limit=10: [{"id": 5, "fcm_token": "call-token", "device_type": "android"}],
+    )
+
+    web_calls = []
+
+    def fake_send_chat_push(*args, **kwargs):
+        web_calls.append((args, kwargs))
+        return 0
+
+    monkeypatch.setattr(ns, "send_chat_push", fake_send_chat_push)
+    monkeypatch.setattr(
+        ns.requests, "post", lambda *a, **kw: _FakeFcmResponse(200, {"name": "ok"})
+    )
+
+    # Return value stays the FCM delivery count (existing contract).
+    assert ns.send_chat_call_ended_push(7, 42, 9) == 1
+
+    # The PWA twin lets sw.js dismiss the ringing call_{id} notification.
+    assert len(web_calls) == 1
+    _, web_kwargs = web_calls[0]
+    assert web_kwargs["ttl"] == 30
+    assert web_kwargs["tag"] == "call_42"
+    assert web_kwargs["extra"]["type"] == "call_ended"
+    assert web_kwargs["extra"]["call_id"] == 42
+
+
 def test_send_chat_device_push_respects_rich_capability_per_token(monkeypatch):
     from notifications import notification_service as ns
 

@@ -57,6 +57,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Reply,
+  Forward,
   Loader2,
   Smile,
   FileText,
@@ -2465,6 +2466,12 @@ export default function ChatConversation() {
   const [actionMessageAnchor, setActionMessageAnchor] = useState(null)
   const [editingId, setEditingId] = useState(null)
   const [editDraft, setEditDraft] = useState('')
+  // Forward message: target-chat picker for text messages. The picked message
+  // is re-sent as a fresh message via sendRoomMessage (which re-encrypts for
+  // the target room), so no existing send/reply flow is touched.
+  const [forwardMessage, setForwardMessage] = useState(null)
+  const [forwardSearch, setForwardSearch] = useState('')
+  const [forwardingToId, setForwardingToId] = useState(null)
 
   const handleOpenActionMenu = useCallback((msg, rect = null) => {
     setActionMessage(msg)
@@ -2962,6 +2969,10 @@ export default function ChatConversation() {
   const notificationSettingsDialogRef = useDialogA11y(showNotificationSettings, () => setShowNotificationSettings(false))
   const fullScreenPromptDialogRef = useDialogA11y(showFullScreenPromptModal, () => setShowFullScreenPromptModal(false))
   const reportDialogRef = useDialogA11y(showReportModal, () => setShowReportModal(false))
+  const forwardDialogRef = useDialogA11y(Boolean(forwardMessage), () => {
+    setForwardMessage(null)
+    setForwardSearch('')
+  })
   const imageSendDialogRef = useDialogA11y(
     Boolean(imageSendModal?.items?.length),
     () => handleRequestCloseImageSendModal(),
@@ -3211,6 +3222,7 @@ export default function ChatConversation() {
   const notificationSettingsPresence = useAnimatedPresence(showNotificationSettings, 290)
   const fullScreenPromptPresence = useAnimatedPresence(showFullScreenPromptModal, 290)
   const reportModalPresence = useAnimatedPresence(showReportModal, 290)
+  const forwardPresence = useAnimatedPresence(forwardMessage, 290)
   const imageSendPresence = useAnimatedPresence(imageSendModal?.items?.length ? imageSendModal : null, 250)
   const contactInfoPresence = useAnimatedPresence(
     showContactInfoModal && activeConversation ? activeConversation : null,
@@ -4584,6 +4596,7 @@ export default function ChatConversation() {
       showReconnectModal,
       confirmDialog,
       imageSendModal,
+      forwardMessage,
       handleRequestCloseImageSendModal,
       selectedPreviewImage,
       friendQuickActionsTarget,
@@ -4671,6 +4684,7 @@ export default function ChatConversation() {
       if (s.showAddFriendModal) { setShowAddFriendModal(false); return true }
       if (s.showAttachmentTray) { setShowAttachmentTray(false); return true }
       if (s.showEmojiPicker) { setShowEmojiPicker(false); return true }
+      if (s.forwardMessage) { setForwardMessage(null); setForwardSearch(''); return true }
       if (s.actionMessage) { setActionMessage(null); return true }
       if (s.editingId) { setEditingId(null); setEditDraft(''); return true }
       if (s.showMenu) { setShowMenu(false); return true }
@@ -6571,6 +6585,36 @@ export default function ChatConversation() {
     trackInnovationEvent('status_stories', 'status_replied')
     return true
   }, [getConversationForFriend, openDirectChat, sendRoomMessage, trackInnovationEvent])
+
+  // Forward a text message to another chat. Uses the same cross-room send
+  // path as status replies: sendRoomMessage re-encrypts for the target room
+  // and only shows an optimistic bubble when that room is on screen, so
+  // forwarding never pollutes the current chat. Media/deleted/locked
+  // messages are not forwardable (there is no plaintext text to re-send).
+  const handleForwardMessage = async (targetConv) => {
+    if (!forwardMessage || !targetConv?.id || forwardingToId) return
+    const text = getMeaningfulMessageText(forwardMessage)
+    if (!text) {
+      toast.error('This message cannot be forwarded')
+      return
+    }
+    setForwardingToId(targetConv.id)
+    try {
+      const sent = await sendRoomMessage(targetConv.id, text, null, 'text')
+      if (sent?.success === false) {
+        toast.error(sent.error || 'Could not forward message')
+        return
+      }
+      triggerHaptic('light')
+      toast.success(`Forwarded to ${getContactDisplayName(targetConv)}`)
+      setForwardMessage(null)
+      setForwardSearch('')
+    } catch {
+      toast.error('Could not forward message')
+    } finally {
+      setForwardingToId(null)
+    }
+  }
 
   // 12. Handle clicking a notification in the Notifications Drawer
   const handleNotificationClick = async (n) => {
@@ -14299,6 +14343,27 @@ export default function ChatConversation() {
                 </button>
               )}
 
+              {/* Action 1b: Forward Text (text messages only; media/deleted/locked excluded) */}
+              {!isUnsentOptimistic && !actionMessage._locked && !actionMessage.deleted && actionMessage.message_type !== 'deleted' && !actionMessage.media_url && Boolean(getMeaningfulMessageText(actionMessage)) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    triggerHaptic('light')
+                    setForwardMessage(actionMessage)
+                    setForwardSearch('')
+                    handleCloseActionMenu()
+                  }}
+                  className={`w-full text-left px-3.5 py-2.5 rounded-xl text-xs font-bold flex items-center justify-between transition-colors cursor-pointer ${
+                    isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-[#25252e] text-zinc-100'
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5">
+                    <Forward className="w-4 h-4 text-violet-400 shrink-0" />
+                    <span>Forward</span>
+                  </div>
+                </button>
+              )}
+
               {/* Action 2: Copy Text */}
               {Boolean(getMeaningfulMessageText(actionMessage)) && !actionMessage._locked && (
                 <button
@@ -14474,6 +14539,120 @@ export default function ChatConversation() {
           </div>
         )
       })(actionMenuPresence.data?.msg || actionMessage, actionMenuPresence.data?.anchor || actionMessageAnchor)}
+
+      {/* ── FORWARD MESSAGE PICKER (text messages) ── */}
+      {forwardPresence.mounted && forwardPresence.data && (() => {
+        const msg = forwardPresence.data
+        const closePicker = () => {
+          if (forwardingToId) return
+          setForwardMessage(null)
+          setForwardSearch('')
+        }
+        const q = forwardSearch.trim().toLowerCase()
+        const targets = (conversations || []).filter((c) => {
+          if (!c?.id || c.is_system || isTeamSystemIdentity(c)) return false
+          if ((hiddenRoomIds || []).some((id) => sameId(id, c.id))) return false
+          if (!q) return true
+          const name = getContactDisplayName(c).toLowerCase()
+          const uname = (c.contact_username || c.other_user?.username || '').toLowerCase()
+          return name.includes(q) || uname.includes(q)
+        })
+        return (
+          <div
+            onClick={closePicker}
+            className={`fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 p-0 sm:p-4 backdrop-blur-sm ${backdropMotionClass(forwardPresence.isClosing)}`}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              ref={forwardDialogRef}
+              role="dialog"
+              aria-modal="true"
+              aria-label="Forward message"
+              tabIndex={-1}
+              className={`w-full max-w-sm max-h-[85dvh] overflow-hidden rounded-t-[24px] sm:rounded-2xl border border-b-0 sm:border-b flex flex-col p-5 sm:p-6 pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] sm:pb-6 space-y-3 ${sheetModalMotionClass(forwardPresence.isClosing, 'sm')} ${
+                isLight ? 'bg-white border-slate-200' : 'bg-[#121214] border-white/[0.07]'
+              }`}
+            >
+              <SheetGrabHandle onDismiss={closePicker} />
+
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg ${isLight ? 'bg-violet-100 text-violet-600' : 'bg-violet-500/15 text-violet-300'}`}>
+                    <Forward className="w-4 h-4" />
+                  </span>
+                  <h3 className={`text-sm font-black ${isLight ? 'text-slate-900' : 'text-white'}`}>
+                    Forward message
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={closePicker}
+                  aria-label="Close"
+                  className={`shrink-0 rounded-full p-1.5 transition-colors cursor-pointer ${isLight ? 'hover:bg-slate-100 text-slate-500' : 'hover:bg-white/10 text-zinc-400'}`}
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className={`rounded-xl border px-3.5 py-2.5 text-[13px] leading-relaxed line-clamp-3 ${isLight ? 'border-slate-200 bg-slate-50 text-slate-700' : 'border-white/10 bg-white/5 text-zinc-300'}`}>
+                {getMeaningfulMessageText(msg)}
+              </div>
+
+              <div className="relative shrink-0">
+                <Search className={`absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 pointer-events-none ${isLight ? 'text-slate-400' : 'text-zinc-500'}`} />
+                <input
+                  type="text"
+                  value={forwardSearch}
+                  onChange={(event) => setForwardSearch(event.target.value)}
+                  placeholder="Search chats…"
+                  aria-label="Search chats to forward to"
+                  className={`w-full rounded-xl border pl-9 pr-3.5 py-2.5 text-sm outline-none transition-colors ${isLight ? 'border-slate-200 bg-slate-50 text-slate-800 placeholder:text-slate-400 focus:border-violet-300' : 'border-white/10 bg-white/5 text-zinc-100 placeholder:text-zinc-500 focus:border-violet-400/40'}`}
+                />
+              </div>
+
+              <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain custom-scrollbar space-y-0.5 -mx-1 px-1">
+                {targets.length === 0 ? (
+                  <div className={`py-8 text-center text-sm ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>
+                    {q ? 'No chats match your search' : 'No conversations to forward to yet'}
+                  </div>
+                ) : (
+                  targets.map((c) => {
+                    const displayName = getContactDisplayName(c) || 'Chat'
+                    const avatarSrc = c.is_group ? (c.avatar || '') : (c.contact_avatar || c.other_user?.profile_image || '')
+                    const subLabel = c.is_group ? 'Group chat' : (c.contact_username || c.other_user?.username ? `@${c.contact_username || c.other_user?.username}` : 'Chat')
+                    const isSending = sameId(forwardingToId, c.id)
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        disabled={Boolean(forwardingToId)}
+                        onClick={() => handleForwardMessage(c)}
+                        className={`w-full flex items-center gap-3 text-left px-2.5 py-2.5 rounded-xl transition-colors disabled:opacity-60 ${isLight ? 'hover:bg-slate-100' : 'hover:bg-white/5'}`}
+                      >
+                        <span className={`w-10 h-10 rounded-full shrink-0 overflow-hidden flex items-center justify-center text-sm font-bold ${isLight ? 'bg-slate-100 text-slate-700' : 'bg-white/10 text-zinc-200'}`}>
+                          <AvatarImage
+                            src={avatarSrc}
+                            alt={displayName}
+                            className="w-full h-full object-cover"
+                            fallback={(displayName[0] || 'U').toUpperCase()}
+                          />
+                        </span>
+                        <span className="flex-1 min-w-0">
+                          <span className={`block truncate text-sm font-bold ${isLight ? 'text-slate-900' : 'text-zinc-100'}`}>{displayName}</span>
+                          <span className={`block truncate text-xs ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>{subLabel}</span>
+                        </span>
+                        {isSending
+                          ? <Loader2 className="w-4 h-4 shrink-0 animate-spin text-violet-400" />
+                          : <Forward className={`w-4 h-4 shrink-0 ${isLight ? 'text-slate-300' : 'text-zinc-600'}`} />}
+                      </button>
+                    )
+                  })
+                )}
+              </div>
+            </div>
+          </div>
+        )
+      })()}
 
       {/* ── REPORT USER MODAL ── */}
       {reportModalPresence.mounted && (
