@@ -4,6 +4,7 @@ import toast from 'react-hot-toast'
 import { SheetGrabHandle } from './SwipeableConversationRow'
 import { backdropMotionClass, sheetModalMotionClass } from '../hooks/useAnimatedPresence'
 import { resolveMediaUrl } from '../config'
+import RetryableChatImage from './RetryableChatImage'
 import { formatMessageTime, getMeaningfulMessageText } from '../utils/chatUiHelpers'
 import { triggerHaptic } from '../utils/haptics'
 import { copyTextToClipboard } from '../utils/clipboard'
@@ -134,7 +135,7 @@ const StarredMessagesModal = memo(function StarredMessagesModal({
                   {sMsg.media_url ? (
                     <div className="space-y-2">
                       <div className="rounded-xl overflow-hidden max-h-48 border border-black/10 bg-black/20 flex items-center justify-center">
-                        <img
+                        <RetryableChatImage
                           src={resolveMediaUrl(sMsg.media_url)}
                           alt="Starred media"
                           className="max-h-48 w-full object-cover rounded-xl"

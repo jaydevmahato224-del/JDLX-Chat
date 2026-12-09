@@ -3,6 +3,7 @@
 // The backend lives on Railway; chat identity (chat_users) and chat data are
 // fully separate from the JDLX storefront. Chat has NO links back to the store.
 import {
+  buildChatPhotoFallbackCandidates,
   buildImageFallbackCandidates,
   buildMediaProxyUrl,
   buildUploadProxyFallbackUrl,
@@ -95,6 +96,10 @@ export function mediaProxyUrl(value) {
 
 export function getUploadProxyFallbackUrl(value) {
   return buildUploadProxyFallbackUrl(value, BACKEND_ORIGIN, API_BASE_URL)
+}
+
+export function getChatPhotoCandidates(value) {
+  return buildChatPhotoFallbackCandidates(value, BACKEND_ORIGIN, API_BASE_URL)
 }
 
 export function getAvatarCandidates(value) {

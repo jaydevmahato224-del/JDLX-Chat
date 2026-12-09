@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   AVATAR_RECOVERY_DELAYS_MS,
+  buildChatPhotoFallbackCandidates,
   buildImageFallbackCandidates,
   buildMediaProxyUrl,
   buildUploadProxyFallbackUrl,
@@ -77,6 +78,39 @@ test('buildImageFallbackCandidates retries uploads via media-proxy without break
     buildMediaProxyUrl('/static/uploads/chat_abc.jpg?m=sig3', ORIGIN, API_BASE),
     `${API_BASE}/media-proxy/chat_abc.jpg?m=sig3`
   )
+})
+
+test('buildChatPhotoFallbackCandidates retries chat photos without an expired signature and via media-proxy', () => {
+  const signed = `${ORIGIN}/static/uploads/chat_ab12_photo.jpg?m=1700000000%3Aabc123`
+  assert.deepEqual(
+    buildChatPhotoFallbackCandidates(signed, ORIGIN, API_BASE),
+    [
+      signed,
+      `${ORIGIN}/static/uploads/chat_ab12_photo.jpg`,
+      `${API_BASE}/media-proxy/chat_ab12_photo.jpg?m=1700000000%3Aabc123`,
+      `${API_BASE}/media-proxy/chat_ab12_photo.jpg`,
+    ]
+  )
+
+  // Unsigned chat media keeps a working proxy fallback
+  assert.deepEqual(
+    buildChatPhotoFallbackCandidates('/static/uploads/chat_cd34_photo.jpg', ORIGIN, API_BASE),
+    [
+      `${ORIGIN}/static/uploads/chat_cd34_photo.jpg`,
+      `${API_BASE}/media-proxy/chat_cd34_photo.jpg`,
+    ]
+  )
+
+  // Optimistic local previews and external media never gain bogus fallbacks
+  assert.deepEqual(
+    buildChatPhotoFallbackCandidates('blob:https://jdlx-chat.vercel.app/xyz', ORIGIN, API_BASE),
+    ['blob:https://jdlx-chat.vercel.app/xyz']
+  )
+  assert.deepEqual(
+    buildChatPhotoFallbackCandidates('https://cdn.example.com/photo.jpg', ORIGIN, API_BASE),
+    ['https://cdn.example.com/photo.jpg']
+  )
+  assert.deepEqual(buildChatPhotoFallbackCandidates('', ORIGIN, API_BASE), [])
 })
 
 test('shouldUseSameOriginMediaProxy adds /api/media-proxy fallback on web PWA origins only', () => {

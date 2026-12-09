@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useState } from 'react'
 import {
   AlertCircle,
   AlertTriangle,
@@ -11,6 +11,7 @@ import {
   Download,
   FileText,
   Hourglass,
+  ImageOff,
   Lock,
   MoreVertical,
   Phone,
@@ -41,6 +42,55 @@ import {
 } from '../utils/chatUiHelpers'
 import SwipeableMessageBubble from './SwipeableMessageBubble'
 import VoiceNotePlayer from './VoiceNotePlayer'
+import RetryableChatImage from './RetryableChatImage'
+
+/**
+ * Chat photos are served by the backend with a signed `?m=` token, and the
+ * browser never retries a failed <img>. A single transient failure (a rolling
+ * deploy, a 502, a weak mobile connection) or an aged-out signature used to
+ * leave the photo permanently broken — users saw images disappear on their own.
+ * The shared retry component tries the media through the unsigned and
+ * DB-backed proxy URLs, gives the whole chain one delayed retry, then we offer
+ * a manual reload.
+ */
+const ChatPhoto = memo(function ChatPhoto({ src, alt, className, onClick, ...rest }) {
+  const [failed, setFailed] = useState(false)
+  const [reloadToken, setReloadToken] = useState(0)
+
+  useEffect(() => {
+    setFailed(false)
+  }, [src])
+
+  if (!src) return null
+
+  return (
+    <>
+      <RetryableChatImage
+        {...rest}
+        src={src}
+        alt={alt}
+        className={className}
+        onClick={onClick}
+        reloadToken={reloadToken}
+        onFailed={() => setFailed(true)}
+      />
+      {failed && (
+        <button
+          type="button"
+          onClick={(event) => {
+            event.stopPropagation()
+            setFailed(false)
+            setReloadToken((token) => token + 1)
+          }}
+          className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-1 bg-[#0b0d10]/90 px-2 text-center text-[11px] font-bold text-white"
+        >
+          <ImageOff className="h-4 w-4" />
+          <span>Tap to reload photo</span>
+        </button>
+      )}
+    </>
+  )
+})
 
 function CellUploadOverlay({ pm, onRetryAnyMessage, onCancelUpload }) {
   if (pm._uploading) {
@@ -569,7 +619,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                     <div className="grid grid-cols-2 gap-1 rounded-xl overflow-hidden bg-black/20">
                       {album.slice(0, 2).map((pm, pIdx) => (
                         <div key={pm.id} className="relative aspect-square overflow-hidden group/cell bg-zinc-900/60">
-                          <img
+                          <ChatPhoto
                             src={pm._previewUrl || resolveMediaUrl(pm.media_url)}
                             alt={`Photo ${pIdx + 1}`}
                             loading="lazy"
@@ -591,7 +641,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   {album.length === 3 && (
                     <div className="grid grid-cols-2 gap-1 rounded-xl overflow-hidden bg-black/20">
                       <div className="col-span-2 relative aspect-[16/10] overflow-hidden group/cell bg-zinc-900/60">
-                        <img
+                        <ChatPhoto
                           src={album[0]._previewUrl || resolveMediaUrl(album[0].media_url)}
                           alt="Photo 1"
                           loading="lazy"
@@ -610,7 +660,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                         const pIdx = idx + 1
                         return (
                           <div key={pm.id} className="col-span-1 relative aspect-square overflow-hidden group/cell bg-zinc-900/60">
-                            <img
+                            <ChatPhoto
                               src={pm._previewUrl || resolveMediaUrl(pm.media_url)}
                               alt={`Photo ${pIdx + 1}`}
                               loading="lazy"
@@ -634,7 +684,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                     <div className="grid grid-cols-2 gap-1 rounded-xl overflow-hidden bg-black/20">
                       {album.slice(0, 4).map((pm, pIdx) => (
                         <div key={pm.id} className="col-span-1 relative aspect-square overflow-hidden group/cell bg-zinc-900/60">
-                          <img
+                          <ChatPhoto
                             src={pm._previewUrl || resolveMediaUrl(pm.media_url)}
                             alt={`Photo ${pIdx + 1}`}
                             loading="lazy"
@@ -657,7 +707,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                     <div className="grid grid-cols-2 gap-1 rounded-xl overflow-hidden bg-black/20">
                       {album.slice(0, 3).map((pm, pIdx) => (
                         <div key={pm.id} className="col-span-1 relative aspect-square overflow-hidden group/cell bg-zinc-900/60">
-                          <img
+                          <ChatPhoto
                             src={pm._previewUrl || resolveMediaUrl(pm.media_url)}
                             alt={`Photo ${pIdx + 1}`}
                             loading="lazy"
@@ -681,7 +731,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                           openLightbox(resolveMediaUrl(pm.media_url), albumImages, 3)
                         }}
                       >
-                        <img
+                        <ChatPhoto
                           src={album[3]._previewUrl || resolveMediaUrl(album[3].media_url)}
                           alt="Photo 4"
                           loading="lazy"
@@ -911,7 +961,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
 
                 {isImage && (
                   <div className="relative mb-1 overflow-hidden rounded-xl cursor-pointer group/single select-none">
-                    <img
+                    <ChatPhoto
                       src={m._previewUrl || resolveMediaUrl(m.media_url)}
                       alt="Attachment"
                       loading="lazy"

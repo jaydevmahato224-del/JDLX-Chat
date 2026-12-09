@@ -123,10 +123,25 @@ export function buildForcedDownloadUrl(rawUrl, filename = '') {
   }
 }
 
+function stripMediaSignature(rawUrl) {
+  const str = String(rawUrl || '').trim()
+  if (!str || !isBackendMediaPathUrl(str)) return ''
+  try {
+    const isAbsolute = /^https?:\/\//i.test(str)
+    const parsed = isAbsolute ? new URL(str) : new URL(str, 'https://placeholder.local')
+    if (!parsed.searchParams.has('m')) return ''
+    parsed.searchParams.delete('m')
+    if (isAbsolute) return parsed.toString()
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`
+  } catch {
+    return ''
+  }
+}
+
 export function buildDownloadFetchCandidates(resolvedUrl, proxyUrl = '') {
   const seen = new Set()
   const out = []
-  for (const item of [resolvedUrl, proxyUrl]) {
+  for (const item of [resolvedUrl, stripMediaSignature(resolvedUrl), proxyUrl, stripMediaSignature(proxyUrl)]) {
     const clean = String(item || '').trim()
     if (!clean || seen.has(clean)) continue
     seen.add(clean)

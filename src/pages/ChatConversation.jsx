@@ -104,7 +104,7 @@ import {
   formatMediaByteSize,
   readImageDimensionsFromFile,
 } from '../utils/imageCompression'
-import { resolveMediaUrl, mediaProxyUrl, getUploadProxyFallbackUrl, API_BASE_URL, isCapacitorNative } from '../config'
+import { resolveMediaUrl, mediaProxyUrl, API_BASE_URL, isCapacitorNative } from '../config'
 import { downloadMediaUrl } from '../utils/fileDownload'
 import { buildDownloadFetchCandidates, isValidDownloadedBlob } from '../utils/fileDownloadHelpers'
 import {
@@ -225,6 +225,7 @@ import ChatMessageList from '../components/ChatMessageList'
 import TeamUpdatesChat, { TeamAvatar } from '../components/TeamUpdatesChat'
 import SwipeableConversationRow, { SheetGrabHandle } from '../components/SwipeableConversationRow'
 import ImageLightboxModal from '../components/ImageLightboxModal'
+import RetryableChatImage from '../components/RetryableChatImage'
 import StarredMessagesModal from '../components/StarredMessagesModal'
 import PushOptInBanner from '../components/PushOptInBanner'
 import NotificationsCenterDrawer from '../components/NotificationsCenterDrawer'
@@ -15974,7 +15975,7 @@ export default function ChatConversation() {
                                   <Music className="w-6 h-6" />
                                 </div>
                               ) : (
-                                <img
+                                <RetryableChatImage
                                   src={mItem.url}
                                   alt=""
                                   className="w-full h-full object-cover group-hover/item:brightness-110 transition-all"

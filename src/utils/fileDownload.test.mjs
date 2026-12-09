@@ -59,6 +59,22 @@ test('sanitizeDownloadFilename, candidates, mime map, and blob validation handle
     buildDownloadFetchCandidates('https://a.test/x.png', 'https://a.test/x.png'),
     ['https://a.test/x.png']
   )
+  assert.deepEqual(
+    buildDownloadFetchCandidates(
+      'https://a.test/static/uploads/x.jpg?m=expired',
+      'https://a.test/api/media-proxy/x.jpg?m=expired'
+    ),
+    [
+      'https://a.test/static/uploads/x.jpg?m=expired',
+      'https://a.test/static/uploads/x.jpg',
+      'https://a.test/api/media-proxy/x.jpg?m=expired',
+      'https://a.test/api/media-proxy/x.jpg',
+    ]
+  )
+  assert.deepEqual(
+    buildDownloadFetchCandidates('https://cdn.test/x.jpg?m=keepme'),
+    ['https://cdn.test/x.jpg?m=keepme']
+  )
   assert.equal(isValidDownloadedBlob({ size: 256, type: 'text/html' }, 'text/html'), false)
   assert.equal(isValidDownloadedBlob({ size: 256, type: 'image/png' }, 'image/png'), true)
   assert.equal(isValidDownloadedBlob({ size: 0, type: 'image/png' }, 'image/png'), false)

@@ -14,9 +14,10 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react'
-import { getAvatarCandidates, resolveMediaUrl } from '../config'
+import { getAvatarCandidates, getChatPhotoCandidates, resolveMediaUrl } from '../config'
 import { formatMessageTime } from '../utils/chatUiHelpers'
 import { protectedMediaProps } from '../utils/screenProtection'
+import RetryableChatImage from './RetryableChatImage'
 
 const ImageLightboxModal = memo(function ImageLightboxModal({
   selectedPreviewImage,
@@ -332,7 +333,10 @@ const ImageLightboxModal = memo(function ImageLightboxModal({
               alt={isAvatarPreview ? 'Profile Photo' : 'Enlarged Attachment'}
               referrerPolicy="no-referrer"
               onError={() => {
-                const candidates = getAvatarCandidates(currentPreview?.url || selectedPreviewImage)
+                const source = currentPreview?.url || selectedPreviewImage
+                const candidates = isAvatarPreview
+                  ? getAvatarCandidates(source)
+                  : getChatPhotoCandidates(source)
                 const currentIdx = candidates.indexOf(selectedPreviewImage)
                 const nextCandidate = currentIdx >= 0
                   ? candidates[currentIdx + 1]
@@ -443,7 +447,7 @@ const ImageLightboxModal = memo(function ImageLightboxModal({
                   : 'opacity-40 hover:opacity-85'
               }`}
             >
-              <img src={pImg.url} alt="" className="w-full h-full object-cover" />
+              <RetryableChatImage src={pImg.url} alt="" className="w-full h-full object-cover" />
             </div>
           ))}
         </div>
