@@ -165,6 +165,12 @@ import {
   getFullScreenCallUiPlatformHint
 } from '../utils/callUiPreference'
 import {
+  getContactKeys,
+  getNicknameKeys,
+  createNicknameLookup,
+  nicknamesByCallRoom
+} from '../utils/contactNicknames'
+import {
   clearDeliveredNotificationsForTarget,
   getNativePushStatus,
   initChatNativePush,
