@@ -258,6 +258,7 @@ import {
   WallpaperPickerModal,
 } from '../components/ChatUtilityModals'
 import { splitTextWithUrls } from '../utils/privacyShield'
+import { syncSwNotificationMeta } from '../utils/swNotificationMeta'
 import { CHAT_BADGE_REFRESH_MS, refreshChatFeatures } from '../utils/chatFeatureRefresh'
 import { getCapabilityStatus, openSafeExternalUrl } from '../utils/platformCapabilities'
 import {
