@@ -1,37 +1,27 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.9",
-  "versionCode": 12,
+  "versionName": "1.2.10",
+  "versionCode": 13,
   "channel": "production",
-  "releaseTitle": "Help & Support, Account Deletion & Device Sessions",
-  "releasedAt": "2026-12-09T02:12:17Z",
-  "sizeBytes": 3864919,
-  "sha256": "3a99051c220e14f959b821666fc23105c7cc406baac1d84224d161ccd305674e",
+  "releaseTitle": "Chat Notification Delivery Fix",
+  "releasedAt": "2026-12-09T03:55:00Z",
+  "sizeBytes": 3865012,
+  "sha256": "7c4a77596afdffafd8cc75fa0dc2d28cb2d9bcdaeb5e6efc542baf60fa3d9454",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
   "fallbackDownloadUrl": "https://chat.jdlxmobile.in/downloads/official-chat.apk",
-  "summary": "This update adds in-app Help & Support with grievance tickets, replies and appeals, a public grievance and account-deletion page for people who cannot open the app, and a Security & Data tab that lists every signed-in device and signs out any of them instantly.",
+  "summary": "This update restores chat message notifications in the Android app. The push provider was rejecting the message payload, so the app stayed silent while the website kept working; the payload is now valid and notifications arrive again.",
   "highlights": [
     {
-      "category": "Help & Support",
-      "title": "File a Complaint Without Leaving the App",
-      "description": "Profile now opens Help & Support, where you can raise a ticket with a category, optional evidence attachment and an urgent flag, then follow every support reply, resolution and appeal in one thread."
+      "category": "Notifications",
+      "title": "Chat Alerts Work Again",
+      "description": "New message pushes now reach the app again for background and locked-screen alerts, with the same preview settings and quick reply as before."
     },
     {
-      "category": "Account Deletion",
-      "title": "Delete Your Account From Web or App",
-      "description": "The new Delete Account page removes an account and its data using the username, email or mobile number plus password, while the in-app flow uses the session you are already signed in with."
-    },
-    {
-      "category": "Security & Data",
-      "title": "See and Sign Out Your Devices",
-      "description": "The Security tab lists active sessions with device, IP and last-seen time, and can sign out a single device or every other device immediately instead of waiting for the token to expire."
-    },
-    {
-      "category": "Compliance Pages",
-      "title": "Grievance, Child Safety & Data Deletion Policies",
-      "description": "Grievance redressal, child safety and the account and data deletion policy are now reachable from the login, About and profile screens."
+      "category": "Privacy",
+      "title": "Message Privacy Unchanged",
+      "description": "End-to-end encryption, preview toggles and in-chat suppression behave exactly as earlier; only the push payload key used by the notification service changed."
     }
   ]
 }
