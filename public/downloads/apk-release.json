@@ -1,27 +1,32 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.10",
-  "versionCode": 13,
+  "versionName": "1.2.11",
+  "versionCode": 14,
   "channel": "production",
-  "releaseTitle": "Chat Notification Delivery Fix",
-  "releasedAt": "2026-12-09T03:55:00Z",
-  "sizeBytes": 3865012,
-  "sha256": "7c4a77596afdffafd8cc75fa0dc2d28cb2d9bcdaeb5e6efc542baf60fa3d9454",
+  "releaseTitle": "Lock-Screen Calls & Chat Media Recovery",
+  "releasedAt": "2026-12-09T05:25:14Z",
+  "sizeBytes": 3865841,
+  "sha256": "7158f718a242e62e1e55529a7ef50becdb9a7200b6caae245cbeb7a6bde78dce",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
   "fallbackDownloadUrl": "https://chat.jdlxmobile.in/downloads/official-chat.apk",
-  "summary": "This update restores chat message notifications in the Android app. The push provider was rejecting the message payload, so the app stayed silent while the website kept working; the payload is now valid and notifications arrive again.",
+  "summary": "This update shows the caller's profile photo on the native lock-screen incoming-call screen and lets you answer without unlocking first. Chat photos now recover automatically when a signed media link expires instead of disappearing.",
   "highlights": [
     {
-      "category": "Notifications",
-      "title": "Chat Alerts Work Again",
-      "description": "New message pushes now reach the app again for background and locked-screen alerts, with the same preview settings and quick reply as before."
+      "category": "Calls",
+      "title": "Caller Photo on the Lock Screen",
+      "description": "The full-screen incoming-call screen now loads the caller's profile photo over the letter avatar, so you can see who is calling before you pick up."
     },
     {
-      "category": "Privacy",
-      "title": "Message Privacy Unchanged",
-      "description": "End-to-end encryption, preview toggles and in-chat suppression behave exactly as earlier; only the push payload key used by the notification service changed."
+      "category": "Calls",
+      "title": "Answer Without Unlocking",
+      "description": "Tapping Answer on the lock-screen call screen now opens the call immediately instead of silently waiting for the device to unlock first."
+    },
+    {
+      "category": "Media",
+      "title": "Chat Photos Stay Visible",
+      "description": "Photos retry through unsigned and proxied media URLs, so older images no longer vanish after their signed link expires; the photo viewer, gallery, starred messages and downloads recover the same way."
     }
   ]
 }
