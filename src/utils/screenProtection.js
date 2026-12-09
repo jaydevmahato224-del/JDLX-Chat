@@ -88,17 +88,19 @@ export function isQuitModeEnabled() {
 }
 
 export function setQuitModeEnabled(enabled) {
-  if (typeof window === 'undefined') return
+  if (typeof window === 'undefined') return false
+  const next = Boolean(enabled)
   try {
-    localStorage.setItem(QUIT_MODE_STORAGE_KEY, String(Boolean(enabled)))
+    localStorage.setItem(QUIT_MODE_STORAGE_KEY, String(next))
   } catch {}
-  if (enabled) {
+  if (next) {
     document.documentElement.classList.add('jdlx-quit-mode-active')
   } else {
     document.documentElement.classList.remove('jdlx-quit-mode-active')
   }
   notifyQuitModeSubscribers()
-  window.dispatchEvent(new CustomEvent('jdlx_quit_mode_changed', { detail: { enabled: Boolean(enabled) } }))
+  window.dispatchEvent(new CustomEvent('jdlx_quit_mode_changed', { detail: { enabled: next } }))
+  return next
 }
 
 export function toggleQuitMode() {
