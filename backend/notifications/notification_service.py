@@ -440,6 +440,31 @@ class FcmTokenInvalid(Exception):
 
 _fcm_unconfigured_warned = False
 
+# FCM HTTP v1 rejects the entire message (400 INVALID_ARGUMENT) when the data
+# payload uses a reserved key, so a chat push carrying `message_type` never
+# reached the APK while the identical Web Push payload (no reserved keys) kept
+# working in the PWA. `message_type` is the one reserved key this backend
+# genuinely needs (media labels), so it is renamed instead of dropped.
+_FCM_RESERVED_DATA_KEYS = frozenset({'from', 'message_type'})
+_FCM_RESERVED_DATA_PREFIXES = ('google.', 'gcm.notification.')
+_FCM_DATA_KEY_ALIASES = {'message_type': 'chat_message_type'}
+
+
+def _sanitize_fcm_data_key(key):
+    """Return a data key FCM will accept, or None when it must be dropped."""
+    normalized = str(key or '').strip()
+    if not normalized:
+        return None
+    alias = _FCM_DATA_KEY_ALIASES.get(normalized)
+    if alias:
+        return alias
+    lowered = normalized.lower()
+    if lowered in _FCM_RESERVED_DATA_KEYS:
+        return None
+    if lowered.startswith(_FCM_RESERVED_DATA_PREFIXES):
+        return None
+    return normalized
+
 
 def _normalize_fcm_notification_priority(value):
     """Map shorthand priority labels to FCM HTTP v1 NotificationPriority enums."""
@@ -539,8 +564,15 @@ def _send_fcm_message(
     except Exception:
         pass
     for key, value in (data or {}).items():
-        if value is not None:
-            payload_data[str(key)] = str(value)
+        if value is None:
+            continue
+        safe_key = _sanitize_fcm_data_key(key)
+        if not safe_key:
+            # Dropping the key keeps the rest of the message deliverable;
+            # sending it would make FCM reject the whole push.
+            logger.debug('Chat FCM: dropped reserved data key %r', key)
+            continue
+        payload_data[safe_key] = str(value)
 
     android = {'priority': 'high'}
     if ttl:

@@ -130,6 +130,50 @@ def test_fcm_message_uses_valid_v1_notification_schema(monkeypatch):
     assert msg["data"]["url"] == "/chat?room=7"
 
 
+def test_fcm_data_never_contains_reserved_keys(monkeypatch):
+    """FCM rejects the whole message for a reserved data key.
+
+    Chat pushes used to send `message_type`, so every APK message push failed
+    with 400 INVALID_ARGUMENT while the same Web Push payload kept working in
+    the PWA. The value must travel under a non-reserved key instead.
+    """
+    from notifications import notification_service as ns
+
+    captured = []
+    monkeypatch.setattr(ns, "_get_fcm_access_token", lambda sa: "fake-access-token")
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        captured.append(json["message"])
+        return _FakeFcmResponse(200, {"name": "ok"})
+
+    monkeypatch.setattr(ns.requests, "post", fake_post)
+
+    assert ns._send_fcm_message(
+        {"project_id": "test-proj"},
+        "test-proj",
+        "fcm-token-1",
+        "Jaydev",
+        "Sent you a chat",
+        url="/chat?room=42",
+        data={
+            "type": "chat_message",
+            "room_id": "42",
+            "message_type": "image",
+            "from": "spoofed-sender",
+            "google.some_field": "x",
+        },
+        include_notification=False,
+    ) is True
+
+    payload_data = captured[0]["data"]
+    assert "message_type" not in payload_data
+    assert "from" not in payload_data
+    assert "google.some_field" not in payload_data
+    assert payload_data["chat_message_type"] == "image"
+    assert payload_data["type"] == "chat_message"
+    assert payload_data["room_id"] == "42"
+
+
 def test_fcm_payload_400_does_not_delete_device_token(monkeypatch):
     from notifications import notification_service as ns
 

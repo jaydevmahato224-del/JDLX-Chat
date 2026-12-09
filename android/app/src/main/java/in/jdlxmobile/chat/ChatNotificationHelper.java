@@ -85,7 +85,12 @@ public final class ChatNotificationHelper {
         boolean previewEnabled = RoomCryptoKeys.isNotificationPreviewEnabled(context);
         String cipherMessage = data.get("cipher_message");
         boolean hasMedia = "1".equals(data.get("has_media")) || "true".equalsIgnoreCase(data.get("has_media"));
-        String messageType = data.get("message_type");
+        // FCM reserves the data key `message_type`, so the server sends it as
+        // `chat_message_type`; the old key is still read for safety.
+        String messageType = data.get("chat_message_type");
+        if (messageType == null || messageType.trim().isEmpty()) {
+            messageType = data.get("message_type");
+        }
 
         String body;
         if (!previewEnabled) {

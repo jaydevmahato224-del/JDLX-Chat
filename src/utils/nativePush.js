@@ -330,6 +330,11 @@ export async function initChatNativePush({ userId = null } = {}) {
         }
         const title = notification?.title || data.title || data.sender_name || 'JDLX Chat'
         const body = notification?.body || data.body || ''
+        // FCM reserves the `message_type` data key, so the server sends it as
+        // `chat_message_type`; fall back to the old key for older payloads.
+        const messageType = typeof data.chat_message_type === 'string' && data.chat_message_type
+          ? data.chat_message_type
+          : (typeof data.message_type === 'string' ? data.message_type : 'text')
         if (body || data.cipher_message || data.has_media === '1') {
           const event = new CustomEvent('jdlx:foreground-push', {
             cancelable: true,
@@ -346,7 +351,7 @@ export async function initChatNativePush({ userId = null } = {}) {
               cipher_message: typeof data.cipher_message === 'string' ? data.cipher_message : '',
               room_title: typeof data.room_title === 'string' ? data.room_title : '',
               is_group: data.is_group === '1' || data.is_group === true,
-              message_type: typeof data.message_type === 'string' ? data.message_type : 'text',
+              message_type: messageType,
               has_media: data.has_media === '1' || data.has_media === true,
               open: typeof data.open === 'string' ? data.open : '',
             },
