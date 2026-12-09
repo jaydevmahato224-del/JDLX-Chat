@@ -1308,6 +1308,7 @@ def chat_schema_is_current():
         "chat_vapid_keys",
         "chat_rate_limits",
         "chat_refresh_tokens",
+        "chat_session_revocations",
         "chat_feature_flags",
         "chat_feature_analytics",
         "chat_user_moods",
@@ -1321,6 +1322,8 @@ def chat_schema_is_current():
         "chat_ghost_settings",
         "chat_statuses",
         "chat_status_views",
+        "chat_support_tickets",
+        "chat_support_ticket_messages",
         "system_settings",
         "chat_system_config",
         "oauth_handoff_codes",
@@ -1348,10 +1351,18 @@ def chat_schema_is_current():
         },
         "official_chat_notifications": {"is_read", "sender_id", "broadcast_type"},
         "chat_push_tokens": {"supports_rich_chat_push"},
-        "chat_refresh_tokens": {"last_active_at"},
+        "chat_refresh_tokens": {
+            "last_active_at", "device_fp", "device_label", "user_agent", "ip_address",
+        },
         "chat_users": {
             "password_hash", "public_key", "identity_backup", "min_token_iat",
             "gender", "bio", "profile_image", "last_seen_at",
+        },
+        "chat_support_tickets": {
+            "ticket_number", "user_id", "contact_name", "contact_email",
+            "contact_phone", "category", "subject", "description", "evidence_url",
+            "priority", "status", "resolution_note", "appeal_status",
+            "appeal_message", "escalated", "escalated_at", "updated_at",
         },
     }
     required_indexes = (
@@ -1371,6 +1382,11 @@ def chat_schema_is_current():
         "idx_chat_memories_user_src",
         "idx_chat_statuses_user_exp",
         "idx_chat_statuses_exp",
+        "idx_chat_support_tickets_user",
+        "idx_chat_support_tickets_status",
+        "idx_chat_support_tickets_number",
+        "idx_chat_support_ticket_messages",
+        "idx_chat_session_revocations_user",
     )
     conn = _open_connection()
     try:
@@ -1514,6 +1530,11 @@ def init_db():
     if not USE_TURSO:
         try: cursor.execute('PRAGMA journal_mode=WAL;')
         except Exception: pass
+        # Local SQLite holds password hashes, refresh sessions and private
+        # messages. Restrict the file to the service user (best effort: some
+        # filesystems such as mounted volumes do not support chmod).
+        try: os.chmod(DATABASE_PATH, 0o600)
+        except OSError: pass
 
     # --- Core Tables ---
     cursor.execute('''CREATE TABLE IF NOT EXISTS uploaded_media (
@@ -3043,6 +3064,57 @@ def init_db():
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_notif_user_read ON official_chat_notifications(user_id, is_read, id)')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_notif_user_created ON official_chat_notifications(user_id, created_at DESC)')
 
+    # Isolated Official Chat Help & Support tickets. Chat users get a ticket
+    # history here; public (non-user) grievances have user_id NULL and are
+    # tracked by ticket_number + contact_email. Kept separate from the
+    # storefront `support_tickets` table so the two products never mix data.
+    cursor.execute('''CREATE TABLE IF NOT EXISTS chat_support_tickets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ticket_number TEXT UNIQUE NOT NULL,
+        user_id INTEGER,
+        contact_name TEXT,
+        contact_email TEXT,
+        contact_phone TEXT,
+        category TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        description TEXT NOT NULL,
+        evidence_url TEXT,
+        priority TEXT DEFAULT 'normal',
+        status TEXT DEFAULT 'open',
+        resolution_note TEXT,
+        appeal_status TEXT,
+        appeal_message TEXT,
+        escalated INTEGER DEFAULT 0,
+        escalated_at TIMESTAMP,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )''')
+    ensure_columns('chat_support_tickets', [
+        ('priority', "TEXT DEFAULT 'normal'"),
+        ('status', "TEXT DEFAULT 'open'"),
+        ('resolution_note', 'TEXT'),
+        ('appeal_status', 'TEXT'),
+        ('appeal_message', 'TEXT'),
+        ('escalated', 'INTEGER DEFAULT 0'),
+        ('escalated_at', 'TIMESTAMP'),
+        ('updated_at', 'TIMESTAMP'),
+    ])
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_support_tickets_user ON chat_support_tickets(user_id, created_at DESC)')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_support_tickets_status ON chat_support_tickets(status, priority, created_at DESC)')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_support_tickets_number ON chat_support_tickets(ticket_number)')
+
+    cursor.execute('''CREATE TABLE IF NOT EXISTS chat_support_ticket_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ticket_id INTEGER NOT NULL,
+        sender_type TEXT NOT NULL DEFAULT 'user',
+        sender_id INTEGER,
+        sender_name TEXT,
+        message TEXT NOT NULL,
+        media_url TEXT,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )''')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_support_ticket_messages ON chat_support_ticket_messages(ticket_id, id)')
+
     # Isolated Official Chat Security Audit & Handshake Tables
     cursor.execute('''CREATE TABLE IF NOT EXISTS official_chat_security_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -3202,9 +3274,28 @@ def init_db():
     )''')
     ensure_columns('chat_refresh_tokens', [
         ('last_active_at', 'INTEGER'),
+        # Device/session metadata for the user-facing "Active sessions" list.
+        # Kept alongside the rotating JTIs so every refresh records where the
+        # session was last used without a second table.
+        ('device_fp', 'TEXT'),
+        ('device_label', 'TEXT'),
+        ('user_agent', 'TEXT'),
+        ('ip_address', 'TEXT'),
     ])
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_refresh_user ON chat_refresh_tokens(user_id, revoked)')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_refresh_family ON chat_refresh_tokens(family_id)')
+
+    # Per-session-family revocation list. Logout/password-change keeps using
+    # chat_users.min_token_iat (global); this table lets a user sign out ONE
+    # device while its already-issued 24h access token is still live.
+    cursor.execute('''CREATE TABLE IF NOT EXISTS chat_session_revocations (
+        family_id TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        reason TEXT,
+        revoked_by TEXT,
+        created_at INTEGER NOT NULL
+    )''')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_session_revocations_user ON chat_session_revocations(user_id)')
 
     cursor.execute('''CREATE TABLE IF NOT EXISTS chat_system_config (
         key TEXT PRIMARY KEY,

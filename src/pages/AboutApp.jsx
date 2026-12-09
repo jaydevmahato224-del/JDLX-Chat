@@ -272,19 +272,48 @@ export default function AboutApp() {
               <p className={`text-[11px] ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>
                 {chatBrandName} · Private standalone messenger
               </p>
-              <div className="flex items-center justify-between gap-2 text-[10px]">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-[10px]">
                 <Link
                   to="/terms"
                   className={`underline underline-offset-2 hover:underline transition-colors ${isLight ? 'text-slate-500 hover:text-slate-900' : 'text-zinc-500 hover:text-white'}`}
                 >
                   Terms
                 </Link>
-                <span className={`h-3 w-px ${isLight ? 'bg-slate-200' : 'bg-white/[0.1]'}`} />
                 <Link
                   to="/privacy"
                   className={`underline underline-offset-2 hover:underline transition-colors ${isLight ? 'text-slate-500 hover:text-slate-900' : 'text-zinc-500 hover:text-white'}`}
                 >
                   Privacy
+                </Link>
+                <Link
+                  to="/support"
+                  className={`underline underline-offset-2 hover:underline transition-colors ${isLight ? 'text-slate-500 hover:text-slate-900' : 'text-zinc-500 hover:text-white'}`}
+                >
+                  Help &amp; Support
+                </Link>
+                <Link
+                  to="/grievance"
+                  className={`underline underline-offset-2 hover:underline transition-colors ${isLight ? 'text-slate-500 hover:text-slate-900' : 'text-zinc-500 hover:text-white'}`}
+                >
+                  Grievance
+                </Link>
+                <Link
+                  to="/child-safety"
+                  className={`underline underline-offset-2 hover:underline transition-colors ${isLight ? 'text-slate-500 hover:text-slate-900' : 'text-zinc-500 hover:text-white'}`}
+                >
+                  Child Safety
+                </Link>
+                <Link
+                  to="/account-deletion-policy"
+                  className={`underline underline-offset-2 hover:underline transition-colors ${isLight ? 'text-slate-500 hover:text-slate-900' : 'text-zinc-500 hover:text-white'}`}
+                >
+                  Data Deletion
+                </Link>
+                <Link
+                  to="/delete-account"
+                  className={`underline underline-offset-2 hover:underline transition-colors ${isLight ? 'text-rose-500 hover:text-rose-700' : 'text-rose-400 hover:text-rose-300'}`}
+                >
+                  Delete Account
                 </Link>
               </div>
             </section>

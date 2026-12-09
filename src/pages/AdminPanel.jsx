@@ -22,6 +22,11 @@ import {
   Ban,
   Unlock,
   RefreshCw,
+  LifeBuoy,
+  Paperclip,
+  Smartphone,
+  KeyRound,
+  Database,
 } from 'lucide-react'
 import {
   setMemoryAdminToken,
@@ -44,10 +49,16 @@ import {
   getRateLimits,
   unblockUser,
   resolveSecurityEvent,
+  getSecurityRetention,
+  runSecurityRetention,
   isAdminAuthenticated,
   getAdminFeatureFlags,
   postAdminFeatureFlag,
   getAdminInnovationAnalytics,
+  getAdminSupportTickets,
+  getAdminSupportTicket,
+  postAdminSupportReply,
+  updateAdminSupportTicket,
 } from '../utils/adminApi'
 import { isCapacitorNative } from '../config'
 import { registerNativeBackHandler } from '../utils/nativeBackHandler'
@@ -57,6 +68,7 @@ const SECTIONS = [
   { id: 'rooms', label: 'Chats', icon: MessageCircle },
   { id: 'security', label: 'Security', icon: Shield },
   { id: 'broadcast', label: 'Broadcast', icon: Activity },
+  { id: 'support', label: 'Support', icon: LifeBuoy },
   { id: 'flows', label: 'Flow Health', icon: Activity },
   { id: 'settings', label: 'Settings', icon: Settings },
 ]
@@ -67,11 +79,13 @@ const SECTIONS = [
 const SETTINGS_ROLES = new Set(['super_admin', 'admin', 'manager'])
 const BROADCAST_ROLES = new Set(['super_admin', 'admin', 'team_admin'])
 const FLOWS_ROLES = new Set(['super_admin', 'admin', 'manager', 'team_admin', 'support_admin'])
+const SUPPORT_ROLES = new Set(['super_admin', 'admin', 'manager', 'support_admin'])
 
 const canUseSection = (sectionId, role) => {
   if (sectionId === 'settings') return SETTINGS_ROLES.has(role)
   if (sectionId === 'broadcast') return BROADCAST_ROLES.has(role)
   if (sectionId === 'flows') return FLOWS_ROLES.has(role)
+  if (sectionId === 'support') return SUPPORT_ROLES.has(role)
   return true
 }
 
@@ -109,6 +123,8 @@ export default function AdminPanel() {
   const [rateLimits, setRateLimits] = useState([])
   const [securityLoading, setSecurityLoading] = useState(false)
   const [securityTab, setSecurityTab] = useState('events')
+  const [securityRetention, setSecurityRetention] = useState(null)
+  const [retentionRunning, setRetentionRunning] = useState(false)
 
   // Broadcast state
   const [broadcastTitle, setBroadcastTitle] = useState('')
@@ -122,6 +138,19 @@ export default function AdminPanel() {
   const [settingsLoading, setSettingsLoading] = useState(false)
   const [settingsLogo, setSettingsLogo] = useState('')
   const [settingsName, setSettingsName] = useState('JDLX Chat')
+
+  // Support tickets state
+  const [supportTickets, setSupportTickets] = useState([])
+  const [supportSummary, setSupportSummary] = useState({ counts: {}, urgent_open: 0, pending_appeals: 0 })
+  const [supportLoading, setSupportLoading] = useState(false)
+  const [supportStatus, setSupportStatus] = useState('open')
+  const [supportPriority, setSupportPriority] = useState('')
+  const [supportSearch, setSupportSearch] = useState('')
+  const [supportTicket, setSupportTicket] = useState(null)
+  const [supportTicketLoading, setSupportTicketLoading] = useState(false)
+  const [supportReply, setSupportReply] = useState('')
+  const [supportResolutionNote, setSupportResolutionNote] = useState('')
+  const [supportSaving, setSupportSaving] = useState(false)
 
   // Flow Health state
   const [featureFlags, setFeatureFlags] = useState({})
@@ -357,6 +386,33 @@ export default function AdminPanel() {
     }
   }
 
+  const loadSecurityRetention = async () => {
+    try {
+      const result = await getSecurityRetention()
+      if (result.success) setSecurityRetention(result.data || null)
+    } catch {
+      /* retention status is informational only */
+    }
+  }
+
+  const handleRunRetention = async () => {
+    if (retentionRunning) return
+    setRetentionRunning(true)
+    try {
+      const result = await runSecurityRetention()
+      if (result.success) {
+        await loadSecurityRetention()
+        await loadSecurityStats()
+      } else {
+        setError(result.error || 'Failed to run retention sweep')
+      }
+    } catch (err) {
+      setError(err.message || 'Failed to run retention sweep')
+    } finally {
+      setRetentionRunning(false)
+    }
+  }
+
   const handleUnblock = async (userId) => {
     clearMessages()
     try {
@@ -393,6 +449,7 @@ export default function AdminPanel() {
       if (securityTab === 'events') loadSecurityEvents()
       else if (securityTab === 'blocked') loadBlockedUsers()
       else if (securityTab === 'rate-limits') loadRateLimits()
+      loadSecurityRetention()
     }
   }, [activeSection, securityTab])
 
@@ -573,6 +630,105 @@ export default function AdminPanel() {
   useEffect(() => {
     setFlowHealth(computeFlowHealth())
   }, [computeFlowHealth])
+
+  // ── Support tickets ──
+
+  const loadSupportTickets = useCallback(async () => {
+    setSupportLoading(true)
+    try {
+      const result = await getAdminSupportTickets({
+        status: supportStatus,
+        priority: supportPriority,
+        q: supportSearch.trim(),
+      })
+      if (result.success) {
+        const data = result.data || {}
+        setSupportTickets(data.tickets || [])
+        setSupportSummary({
+          counts: data.counts || {},
+          urgent_open: data.urgent_open || 0,
+          pending_appeals: data.pending_appeals || 0,
+        })
+      } else {
+        setError(result.error || 'Failed to load support tickets')
+      }
+    } catch (err) {
+      setError(err.message || 'Failed to load support tickets')
+    } finally {
+      setSupportLoading(false)
+    }
+  }, [supportStatus, supportPriority, supportSearch])
+
+  const openSupportTicket = useCallback(async (ticketId) => {
+    setSupportTicketLoading(true)
+    try {
+      const result = await getAdminSupportTicket(ticketId)
+      if (result.success) {
+        setSupportTicket(result.data)
+        setSupportResolutionNote(result.data?.resolution_note || '')
+      } else {
+        setError(result.error || 'Failed to load support ticket')
+      }
+    } catch (err) {
+      setError(err.message || 'Failed to load support ticket')
+    } finally {
+      setSupportTicketLoading(false)
+    }
+  }, [])
+
+  const handleSupportReply = async () => {
+    if (!supportTicket || !supportReply.trim()) return
+    clearMessages()
+    setSupportSaving(true)
+    try {
+      const result = await postAdminSupportReply(supportTicket.id, { message: supportReply.trim() })
+      if (!result.success) {
+        setError(result.error || 'Failed to send reply')
+        return
+      }
+      setSupportReply('')
+      setSuccess('Support reply sent')
+      await openSupportTicket(supportTicket.id)
+      loadSupportTickets()
+    } catch (err) {
+      setError(err.message || 'Failed to send reply')
+    } finally {
+      setSupportSaving(false)
+    }
+  }
+
+  const handleSupportUpdate = async (payload) => {
+    if (!supportTicket) return
+    clearMessages()
+    setSupportSaving(true)
+    try {
+      const result = await updateAdminSupportTicket(supportTicket.id, payload)
+      if (!result.success) {
+        setError(result.error || 'Failed to update ticket')
+        return
+      }
+      setSupportTicket(result.data)
+      setSupportResolutionNote(result.data?.resolution_note || '')
+      setSuccess('Ticket updated')
+      loadSupportTickets()
+    } catch (err) {
+      setError(err.message || 'Failed to update ticket')
+    } finally {
+      setSupportSaving(false)
+    }
+  }
+
+  useEffect(() => {
+    if (activeSection === 'support') loadSupportTickets()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSection, supportStatus, supportPriority])
+
+  useEffect(() => {
+    if (activeSection !== 'support') {
+      setSupportTicket(null)
+      setSupportReply('')
+    }
+  }, [activeSection])
 
   // ── Helpers ──
 
@@ -1055,6 +1211,10 @@ export default function AdminPanel() {
                   { label: 'Unresolved Alerts', value: securityStats?.unresolved_alerts ?? '--', icon: Lock, color: 'text-amber-400' },
                   { label: 'Blocked Users', value: securityStats?.blocked_users ?? '--', icon: Ban, color: 'text-rose-400' },
                   { label: 'Failed Logins (24h)', value: securityStats?.failed_logins_today ?? '--', icon: Clock, color: 'text-amber-400' },
+                  { label: 'Active Sessions', value: securityStats?.active_sessions ?? '--', icon: Smartphone, color: 'text-emerald-400' },
+                  { label: 'New Device Alerts (30d)', value: securityStats?.new_device_logins_30d ?? '--', icon: Shield, color: 'text-amber-400' },
+                  { label: 'E2EE Identities', value: securityStats?.e2ee_enabled_users ?? '--', icon: KeyRound, color: 'text-indigo-400' },
+                  { label: 'Encrypted Backups', value: securityStats?.e2ee_backed_up_identities ?? '--', icon: Database, color: 'text-indigo-400' },
                 ].map((card) => (
                   <div key={card.label} className="bg-[#0f1114] border border-white/10 rounded-2xl p-6">
                     <div className="flex items-center justify-between">
@@ -1239,10 +1399,56 @@ export default function AdminPanel() {
                   </div>
                 </div>
               )}
+
+              {/* Data Retention & Cleanup */}
+              <div className="mt-8 bg-[#0f1114] border border-white/10 rounded-2xl p-6">
+                <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+                  <div>
+                    <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                      <Database className="w-4 h-4 text-emerald-400" />
+                      Data Retention &amp; Cleanup
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-1 max-w-xl">
+                      Deletes only expired or resolved data: old read notifications, resolved alerts,
+                      expired sessions and closed support tickets. Runs automatically once a day.
+                    </p>
+                  </div>
+                  <button
+                    onClick={handleRunRetention}
+                    disabled={retentionRunning}
+                    className="flex items-center gap-2 px-4 py-2.5 text-xs font-bold rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 hover:bg-emerald-500/20 transition-all disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-4 h-4 ${retentionRunning ? 'animate-spin' : ''}`} />
+                    {retentionRunning ? 'Running cleanup…' : 'Run cleanup now'}
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
+                  {[
+                    ['Expired refresh tokens', securityRetention?.eligible?.expired_refresh_tokens],
+                    ['Revoked refresh tokens', securityRetention?.eligible?.revoked_refresh_tokens],
+                    ['Session revocations', securityRetention?.eligible?.session_revocations],
+                    ['Resolved security events', securityRetention?.eligible?.resolved_security_events],
+                    ['Read notifications', securityRetention?.eligible?.read_notifications],
+                    ['Closed support tickets', securityRetention?.eligible?.closed_support_tickets],
+                  ].map(([label, value]) => (
+                    <div key={label} className="rounded-xl bg-white/5 border border-white/10 px-4 py-3">
+                      <p className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">{label}</p>
+                      <p className="text-xl font-black text-white mt-0.5">{value ?? '--'}</p>
+                    </div>
+                  ))}
+                </div>
+                <p className="text-[11px] text-slate-500 mt-3 leading-relaxed">
+                  Policy: resolved security events {securityRetention?.policy?.security_events_days ?? 180}d ·
+                  read notifications {securityRetention?.policy?.notifications_days ?? 90}d ·
+                  closed support tickets {securityRetention?.policy?.support_tickets_days ?? 365}d ·
+                  revoked sessions {securityRetention?.policy?.revoked_refresh_tokens_days ?? 30}d.
+                  {' '}Last run: {securityRetention?.last_run?.ran_at
+                    ? new Date(securityRetention.last_run.ran_at).toLocaleString()
+                    : 'Never'}
+                </p>
+              </div>
             </>
           )}
-
-          {/* ── Broadcast ── */}
           {activeSection === 'broadcast' && (
             <>
               <div className="mb-6">
@@ -1363,6 +1569,316 @@ export default function AdminPanel() {
                     {settingsLoading ? 'Saving…' : 'Save Settings'}
                   </button>
                 </form>
+              </div>
+            </>
+          )}
+
+          {/* ── Help & Support tickets ── */}
+          {activeSection === 'support' && (
+            <>
+              <div className="mb-6 flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-2xl font-black text-white mb-2">Help &amp; Support</h2>
+                  <p className="text-slate-400 text-sm">
+                    Grievances, urgent escalations, support replies, resolutions and appeals.
+                  </p>
+                </div>
+                <button
+                  onClick={loadSupportTickets}
+                  disabled={supportLoading}
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-white/10 bg-white/5 text-xs font-bold text-slate-300 hover:text-white disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${supportLoading ? 'animate-spin' : ''}`} /> Refresh
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">
+                {[
+                  { label: 'Open', value: supportSummary.counts?.open ?? 0, icon: LifeBuoy, color: 'text-sky-400' },
+                  { label: 'In Progress', value: supportSummary.counts?.in_progress ?? 0, icon: Clock, color: 'text-amber-400' },
+                  { label: 'Urgent Open', value: supportSummary.urgent_open ?? 0, icon: AlertTriangle, color: 'text-rose-400' },
+                  { label: 'Pending Appeals', value: supportSummary.pending_appeals ?? 0, icon: RefreshCw, color: 'text-violet-400' },
+                ].map((card) => (
+                  <div key={card.label} className="bg-[#0f1114] border border-white/10 rounded-2xl p-5">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <p className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">{card.label}</p>
+                        <p className="text-2xl font-black text-white mt-1">{card.value}</p>
+                      </div>
+                      <div className="w-9 h-9 rounded-xl flex items-center justify-center bg-white/5 border border-white/10">
+                        <card.icon className={`w-4 h-4 ${card.color}`} />
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap gap-2 mb-4">
+                {[
+                  { id: 'all', label: 'All' },
+                  { id: 'open', label: 'Open' },
+                  { id: 'in_progress', label: 'In progress' },
+                  { id: 'resolved', label: 'Resolved' },
+                  { id: 'closed', label: 'Closed' },
+                  { id: 'appeals', label: 'Appeals' },
+                ].map((tab) => (
+                  <button
+                    key={tab.id}
+                    onClick={() => setSupportStatus(tab.id)}
+                    className={`px-3.5 py-2 text-xs font-bold rounded-xl border transition-all ${
+                      supportStatus === tab.id
+                        ? 'bg-amber-500/10 border-amber-500/30 text-amber-400'
+                        : 'border-transparent text-slate-400 hover:text-white hover:bg-white/5'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 mb-5">
+                <div className="flex items-center gap-2 flex-1 min-w-[220px] px-3 py-2 rounded-xl bg-[#0f1114] border border-white/10">
+                  <Search className="w-3.5 h-3.5 text-slate-500" />
+                  <input
+                    value={supportSearch}
+                    onChange={(e) => setSupportSearch(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === 'Enter') loadSupportTickets() }}
+                    placeholder="Search ticket ID, subject, email or username"
+                    className="w-full bg-transparent text-sm text-white placeholder-slate-600 outline-none"
+                  />
+                </div>
+                <select
+                  value={supportPriority}
+                  onChange={(e) => setSupportPriority(e.target.value)}
+                  className="px-3 py-2 rounded-xl bg-[#0f1114] border border-white/10 text-xs font-bold text-slate-300 outline-none"
+                >
+                  <option value="">All priorities</option>
+                  <option value="urgent">Urgent</option>
+                  <option value="normal">Normal</option>
+                </select>
+                <button
+                  onClick={loadSupportTickets}
+                  className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-black text-xs font-bold"
+                >
+                  Search
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 xl:grid-cols-5 gap-5">
+                <div className="xl:col-span-2 bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden">
+                  <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between">
+                    <span className="text-xs font-bold text-white uppercase tracking-wider">Tickets</span>
+                    <span className="text-[10px] font-bold text-slate-500">{supportTickets.length} shown</span>
+                  </div>
+                  <div className="divide-y divide-white/5 max-h-[560px] overflow-y-auto">
+                    {supportLoading && supportTickets.length === 0 ? (
+                      <p className="px-4 py-8 text-center text-xs text-slate-500">Loading tickets…</p>
+                    ) : supportTickets.length === 0 ? (
+                      <p className="px-4 py-8 text-center text-xs text-slate-500">No tickets match these filters.</p>
+                    ) : (
+                      supportTickets.map((ticket) => (
+                        <button
+                          key={ticket.id}
+                          onClick={() => openSupportTicket(ticket.id)}
+                          className={`w-full text-left px-4 py-3 transition-colors ${
+                            supportTicket?.id === ticket.id ? 'bg-amber-500/[0.07]' : 'hover:bg-white/[0.03]'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono text-[10px] text-slate-500">{ticket.ticket_number}</span>
+                            <div className="flex items-center gap-1.5">
+                              {ticket.priority === 'urgent' && (
+                                <span className="px-1.5 py-0.5 rounded-full border border-rose-500/30 bg-rose-500/10 text-[9px] font-bold uppercase text-rose-400">Urgent</span>
+                              )}
+                              <span className={`px-1.5 py-0.5 rounded-full border text-[9px] font-bold uppercase ${
+                                ticket.status === 'open'
+                                  ? 'border-sky-500/30 bg-sky-500/10 text-sky-400'
+                                  : ticket.status === 'in_progress'
+                                    ? 'border-amber-500/30 bg-amber-500/10 text-amber-400'
+                                    : ticket.status === 'resolved'
+                                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400'
+                                      : 'border-slate-500/30 bg-slate-500/10 text-slate-400'
+                              }`}>
+                                {ticket.status.replace('_', ' ')}
+                              </span>
+                            </div>
+                          </div>
+                          <p className="mt-1 text-sm font-semibold text-white truncate">{ticket.subject}</p>
+                          <p className="mt-0.5 text-[10px] text-slate-500 truncate">
+                            {ticket.user_username ? `@${ticket.user_username}` : ticket.contact_name || 'Public grievance'}
+                            {' · '}{ticket.category.replace('_', ' ')}
+                            {' · '}{formatDate(ticket.updated_at)}
+                          </p>
+                          {ticket.appeal_status === 'pending' && (
+                            <p className="mt-1 text-[10px] font-bold text-violet-400">Appeal pending review</p>
+                          )}
+                        </button>
+                      ))
+                    )}
+                  </div>
+                </div>
+
+                <div className="xl:col-span-3 bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden">
+                  {!supportTicket ? (
+                    <div className="h-full min-h-[280px] flex flex-col items-center justify-center gap-2 p-8 text-center">
+                      <LifeBuoy className="w-8 h-8 text-slate-600" />
+                      <p className="text-sm font-bold text-slate-400">Select a ticket</p>
+                      <p className="text-xs text-slate-500">Open a complaint to reply, resolve, or decide an appeal.</p>
+                    </div>
+                  ) : supportTicketLoading ? (
+                    <p className="px-4 py-10 text-center text-xs text-slate-500">Loading ticket…</p>
+                  ) : (
+                    <>
+                      <div className="px-5 py-4 border-b border-white/10">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-[10px] text-slate-500">{supportTicket.ticket_number}</span>
+                          <span className="text-[10px] font-bold text-slate-400 uppercase">{supportTicket.status.replace('_', ' ')}</span>
+                          {supportTicket.priority === 'urgent' && (
+                            <span className="px-1.5 py-0.5 rounded-full border border-rose-500/30 bg-rose-500/10 text-[9px] font-bold uppercase text-rose-400">Urgent</span>
+                          )}
+                          {supportTicket.appeal_status && (
+                            <span className="px-1.5 py-0.5 rounded-full border border-violet-500/30 bg-violet-500/10 text-[9px] font-bold uppercase text-violet-400">
+                              Appeal {supportTicket.appeal_status}
+                            </span>
+                          )}
+                        </div>
+                        <h3 className="mt-1.5 text-base font-bold text-white">{supportTicket.subject}</h3>
+                        <p className="mt-0.5 text-[11px] text-slate-500">
+                          {supportTicket.user_username
+                            ? `@${supportTicket.user_username}${supportTicket.user_name ? ` · ${supportTicket.user_name}` : ''}`
+                            : `${supportTicket.contact_name || 'Public user'}${supportTicket.contact_email ? ` · ${supportTicket.contact_email}` : ''}`}
+                          {supportTicket.contact_phone ? ` · ${supportTicket.contact_phone}` : ''}
+                          {' · '}{supportTicket.category.replace('_', ' ')}
+                          {' · '}{formatDate(supportTicket.created_at)}
+                        </p>
+                        {supportTicket.evidence_url && (
+                          <a
+                            href={supportTicket.evidence_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="mt-2 inline-flex items-center gap-1.5 text-[11px] font-bold text-amber-400 hover:text-amber-300"
+                          >
+                            <Paperclip className="w-3.5 h-3.5" /> View evidence
+                          </a>
+                        )}
+                      </div>
+
+                      <div className="px-5 py-4 space-y-2.5 max-h-[300px] overflow-y-auto">
+                        {(supportTicket.messages || []).map((message) => {
+                          if (message.sender_type === 'system') {
+                            return (
+                              <p key={message.id} className="text-center text-[10px] text-slate-500">
+                                {message.message}
+                              </p>
+                            )
+                          }
+                          const isSupport = message.sender_type === 'support'
+                          return (
+                            <div
+                              key={message.id}
+                              className={`rounded-xl border px-3 py-2 ${
+                                isSupport
+                                  ? 'border-emerald-500/20 bg-emerald-500/[0.06]'
+                                  : 'border-white/10 bg-white/[0.03]'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className={`text-[9.5px] font-bold uppercase tracking-wide ${isSupport ? 'text-emerald-400' : 'text-slate-400'}`}>
+                                  {isSupport ? 'JDLX Support' : message.sender_name || 'User'}
+                                </span>
+                                <span className="text-[9px] text-slate-500">{formatDate(message.created_at)}</span>
+                              </div>
+                              <p className="mt-1 whitespace-pre-wrap text-xs text-slate-200 leading-relaxed">{message.message}</p>
+                            </div>
+                          )
+                        })}
+                      </div>
+
+                      {supportTicket.resolution_note && (
+                        <div className="mx-5 mb-3 rounded-xl border border-emerald-500/20 bg-emerald-500/[0.06] px-3 py-2">
+                          <p className="text-[9.5px] font-bold uppercase text-emerald-400">Resolution</p>
+                          <p className="mt-0.5 text-xs text-slate-200 whitespace-pre-wrap">{supportTicket.resolution_note}</p>
+                        </div>
+                      )}
+
+                      <div className="px-5 py-4 border-t border-white/10 space-y-3">
+                        <textarea
+                          value={supportReply}
+                          onChange={(e) => setSupportReply(e.target.value)}
+                          rows={2}
+                          maxLength={4000}
+                          placeholder="Reply to the user…"
+                          className="w-full rounded-xl bg-[#14171b] border border-white/10 px-3 py-2 text-xs text-white placeholder-slate-600 outline-none focus:border-amber-500/50"
+                        />
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            onClick={handleSupportReply}
+                            disabled={supportSaving || !supportReply.trim()}
+                            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-black text-xs font-bold disabled:opacity-50"
+                          >
+                            <Send className="w-3.5 h-3.5" /> Send reply
+                          </button>
+                          {supportTicket.status !== 'in_progress' && (
+                            <button
+                              onClick={() => handleSupportUpdate({ status: 'in_progress' })}
+                              disabled={supportSaving}
+                              className="px-3 py-2 rounded-xl border border-white/10 bg-white/5 text-xs font-bold text-slate-300 hover:text-white disabled:opacity-50"
+                            >
+                              Mark in progress
+                            </button>
+                          )}
+                          <button
+                            onClick={() => handleSupportUpdate({ status: 'resolved', resolution_note: supportResolutionNote.trim() || undefined })}
+                            disabled={supportSaving}
+                            className="px-3 py-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-xs font-bold text-emerald-400 hover:bg-emerald-500/20 disabled:opacity-50"
+                          >
+                            Resolve
+                          </button>
+                          <button
+                            onClick={() => handleSupportUpdate({ status: 'closed' })}
+                            disabled={supportSaving}
+                            className="px-3 py-2 rounded-xl border border-rose-500/30 bg-rose-500/10 text-xs font-bold text-rose-400 hover:bg-rose-500/20 disabled:opacity-50"
+                          >
+                            Close
+                          </button>
+                          <button
+                            onClick={() => handleSupportUpdate({ priority: supportTicket.priority === 'urgent' ? 'normal' : 'urgent' })}
+                            disabled={supportSaving}
+                            className="px-3 py-2 rounded-xl border border-white/10 bg-white/5 text-xs font-bold text-slate-300 hover:text-white disabled:opacity-50"
+                          >
+                            {supportTicket.priority === 'urgent' ? 'Remove urgent' : 'Mark urgent'}
+                          </button>
+                        </div>
+                        <input
+                          value={supportResolutionNote}
+                          onChange={(e) => setSupportResolutionNote(e.target.value)}
+                          maxLength={2000}
+                          placeholder="Resolution note shown to the user (optional)"
+                          className="w-full rounded-xl bg-[#14171b] border border-white/10 px-3 py-2 text-xs text-white placeholder-slate-600 outline-none focus:border-emerald-500/50"
+                        />
+                        {supportTicket.appeal_status === 'pending' && (
+                          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-violet-500/20 bg-violet-500/[0.06] px-3 py-2.5">
+                            <span className="text-[11px] font-bold text-violet-300">Appeal pending</span>
+                            <button
+                              onClick={() => handleSupportUpdate({ appeal_decision: 'accepted' })}
+                              disabled={supportSaving}
+                              className="px-3 py-1.5 rounded-lg bg-violet-500/20 text-[11px] font-bold text-violet-300 hover:bg-violet-500/30 disabled:opacity-50"
+                            >
+                              Accept appeal
+                            </button>
+                            <button
+                              onClick={() => handleSupportUpdate({ appeal_decision: 'rejected' })}
+                              disabled={supportSaving}
+                              className="px-3 py-1.5 rounded-lg bg-white/5 text-[11px] font-bold text-slate-300 hover:text-white disabled:opacity-50"
+                            >
+                              Reject appeal
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
               </div>
             </>
           )}

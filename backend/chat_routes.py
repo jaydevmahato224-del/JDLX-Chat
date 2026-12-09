@@ -781,6 +781,40 @@ def _clear_failed_login_attempts(acct_key, conn=None):
             pass
 
 
+def _parse_chat_login_identifier(identifier):
+    """Resolve a login identifier (email / 10-digit mobile / username handle).
+
+    Mirrors the disambiguation rules used by /auth/login without altering that
+    route, so the public account-deletion endpoint accepts exactly the same
+    identifiers users already type to sign in.
+    """
+    identifier = (identifier or '').strip()
+    digits_only = re.sub(r'\D', '', identifier)
+    if is_valid_chat_email(identifier):
+        clean_email = identifier.lower()
+        return {'kind': 'email', 'value': clean_email, 'acct_key': f"email:{clean_email}"}
+    if len(digits_only) == 10:
+        return {'kind': 'phone', 'value': digits_only, 'acct_key': f"phone:{digits_only}"}
+    if len(digits_only) == 12 and digits_only.startswith('91'):
+        clean_phone = digits_only[2:]
+        return {'kind': 'phone', 'value': clean_phone, 'acct_key': f"phone:{clean_phone}"}
+    clean_username = identifier.lstrip('@').lower().strip()
+    if '@' in clean_username:
+        clean_username = clean_username.split('@')[0]
+    clean_username = re.sub(
+        r'(?:gmail|yahoo|hotmail|outlook|icloud|proton|rediff|zoho|aol)(?:com|in|net|org)?$',
+        '',
+        clean_username,
+        flags=re.I,
+    )
+    clean_username = re.sub(r'[^a-z0-9_]', '', clean_username)
+    return {
+        'kind': 'username',
+        'value': clean_username,
+        'acct_key': f"user:{clean_username or identifier.lower()[:40]}",
+    }
+
+
 def _is_new_chat_account(raw_created_at):
     """True while a chat account is younger than 24h (stricter send budget)."""
     try:
@@ -955,10 +989,15 @@ def _record_refresh_token(
     last_active_at=None,
 ):
     active_ts = int(last_active_at if last_active_at is not None else now_ts)
-    params = (jti, family_id, user_id, rotated_at, replaced_by_jti, expires_at, now_ts, active_ts)
+    meta = _current_chat_device_meta()
+    params = (
+        jti, family_id, user_id, rotated_at, replaced_by_jti, expires_at, now_ts, active_ts,
+        meta.get('device_fp'), meta.get('device_label'), meta.get('user_agent'), meta.get('ip_address'),
+    )
     sql = """INSERT OR REPLACE INTO chat_refresh_tokens
-             (jti, family_id, user_id, rotated_at, replaced_by_jti, revoked, expires_at, created_at, last_active_at)
-             VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)"""
+             (jti, family_id, user_id, rotated_at, replaced_by_jti, revoked, expires_at, created_at,
+              last_active_at, device_fp, device_label, user_agent, ip_address)
+             VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)"""
     do_sweep = False
     mono = time.monotonic()
     with _REFRESH_SWEEP_LOCK:
@@ -1033,6 +1072,277 @@ def _touch_user_session_activity(user_id, now_ts=None):
                 pass
 
 
+def _describe_chat_device(user_agent):
+    """Human-friendly device label derived from the User-Agent header."""
+    ua = str(user_agent or '').strip()
+    if not ua:
+        return 'Unknown device'
+    lower = ua.lower()
+    if 'jdlxchat' in lower or 'capacitor' in lower:
+        if 'android' in lower:
+            os_name = 'Android'
+        elif 'iphone' in lower or 'ipad' in lower:
+            os_name = 'iOS'
+        else:
+            os_name = 'Mobile'
+        return f'JDLX Chat App ({os_name})'
+    if 'android' in lower:
+        os_name = 'Android'
+    elif 'iphone' in lower:
+        os_name = 'iPhone'
+    elif 'ipad' in lower:
+        os_name = 'iPad'
+    elif 'windows' in lower:
+        os_name = 'Windows'
+    elif 'macintosh' in lower or 'mac os' in lower:
+        os_name = 'macOS'
+    elif 'cros' in lower:
+        os_name = 'ChromeOS'
+    elif 'linux' in lower:
+        os_name = 'Linux'
+    else:
+        os_name = 'Unknown OS'
+    browser = 'Browser'
+    for token, label in (
+        ('edg/', 'Edge'),
+        ('opr/', 'Opera'),
+        ('opera', 'Opera'),
+        ('crios/', 'Chrome'),
+        ('chrome/', 'Chrome'),
+        ('fxios/', 'Firefox'),
+        ('firefox/', 'Firefox'),
+        ('safari/', 'Safari'),
+    ):
+        if token in lower:
+            browser = label
+            break
+    return f'{browser} on {os_name}'
+
+
+def _current_chat_device_meta():
+    """Device metadata for the current request (safe outside request context)."""
+    try:
+        ua = request.headers.get('User-Agent', '')[:200]
+        return {
+            'device_fp': get_client_fingerprint(),
+            'device_label': _describe_chat_device(ua)[:80],
+            'user_agent': ua,
+            'ip_address': get_client_ip_address()[:64],
+        }
+    except Exception:
+        return {'device_fp': None, 'device_label': None, 'user_agent': None, 'ip_address': None}
+
+
+_SESSION_REVOCATION_LOCK = threading.Lock()
+_session_revocation_cache = {}
+_SESSION_REVOCATION_CACHE_TTL_S = 30
+
+
+def _invalidate_chat_session_revocation_cache(family_id=None):
+    with _SESSION_REVOCATION_LOCK:
+        if family_id is None:
+            _session_revocation_cache.clear()
+        else:
+            _session_revocation_cache.pop(str(family_id), None)
+
+
+def _is_chat_session_revoked(family_id):
+    """True when this refresh-session family was explicitly signed out.
+
+    Cached for 30s per family so the hot auth path costs one indexed lookup
+    at most every half minute per session. Fails open on DB errors: the
+    global min_token_iat revocation and refresh-token rotation still apply.
+    """
+    fid = str(family_id or '').strip()
+    if not fid:
+        return False
+    now_mono = time.monotonic()
+    with _SESSION_REVOCATION_LOCK:
+        cached = _session_revocation_cache.get(fid)
+        if cached and cached[0] > now_mono:
+            return cached[1]
+    revoked = False
+    conn = None
+    try:
+        conn = get_db()
+        row = conn.execute(
+            "SELECT 1 FROM chat_session_revocations WHERE family_id = ? LIMIT 1",
+            (fid,),
+        ).fetchone()
+        revoked = row is not None
+    except Exception as exc:
+        logger.debug("Session revocation check skipped: %s", exc)
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    with _SESSION_REVOCATION_LOCK:
+        if len(_session_revocation_cache) > 10000:
+            _session_revocation_cache.clear()
+        _session_revocation_cache[fid] = (now_mono + _SESSION_REVOCATION_CACHE_TTL_S, revoked)
+    return revoked
+
+
+def _detect_chat_new_device_login(cursor, user_id, device_fp, device_label):
+    """Alert (never block) when a login comes from an unseen device fingerprint."""
+    if not user_id or not device_fp:
+        return False
+    try:
+        prior = cursor.execute(
+            """SELECT COUNT(DISTINCT family_id) AS cnt FROM chat_refresh_tokens
+               WHERE user_id = ? AND revoked = 0 AND expires_at >= ?
+                 AND device_fp IS NOT NULL""",
+            (user_id, int(time.time())),
+        ).fetchone()
+        prior_count = int(prior[0] or 0) if prior else 0
+        if prior_count <= 0:
+            return False
+        seen = cursor.execute(
+            "SELECT 1 FROM chat_refresh_tokens WHERE user_id = ? AND device_fp = ? LIMIT 1",
+            (user_id, device_fp),
+        ).fetchone()
+        if seen:
+            return False
+        try:
+            ip = get_client_ip_address()
+            ua = request.headers.get('User-Agent', '')[:120]
+        except Exception:
+            ip, ua = 'unknown', ''
+        label = (device_label or 'Unknown device')[:80]
+        cursor.execute(
+            """INSERT INTO official_chat_security_events
+               (user_id, event_type, details, ip_address, user_agent)
+               VALUES (?, 'NEW_DEVICE_LOGIN', ?, ?, ?)""",
+            (user_id, f"New device sign-in: {label}", ip, ua),
+        )
+        cursor.execute(
+            "INSERT INTO official_chat_notifications (user_id, title, message) VALUES (?, ?, ?)",
+            (
+                user_id,
+                'New device sign-in',
+                f"We noticed a sign-in to your account from a new device ({label}). "
+                "If this wasn't you, change your password and sign out all devices from "
+                "Security & Data.",
+            ),
+        )
+        return True
+    except Exception as exc:
+        if is_transient_db_error(exc):
+            raise
+        logger.debug("New-device login detection skipped: %s", exc)
+        return False
+
+
+CHAT_SECURITY_EVENT_RETENTION_DAYS = 180
+CHAT_NOTIFICATION_RETENTION_DAYS = 90
+CHAT_SUPPORT_TICKET_RETENTION_DAYS = 365
+CHAT_REVOKED_REFRESH_RETENTION_DAYS = 30
+CHAT_SESSION_REVOCATION_RETENTION_DAYS = 90
+_CHAT_RETENTION_LOCK = threading.Lock()
+_chat_retention = {"last": 0.0}
+_CHAT_RETENTION_INTERVAL_S = 24 * 3600
+
+
+def _run_chat_retention_sweep(*, force=False, conn=None):
+    """Delete data older than the published retention windows.
+
+    Runs at most once per 24h opportunistically on authenticated traffic, and
+    can be forced from the admin Security Center. Only resolved/read/expired
+    rows are removed so active conversations, unresolved alerts and open
+    support tickets are never touched.
+    """
+    mono = time.monotonic()
+    with _CHAT_RETENTION_LOCK:
+        if not force and (mono - _chat_retention["last"]) < _CHAT_RETENTION_INTERVAL_S:
+            return None
+        _chat_retention["last"] = mono
+
+    own_conn = conn is None
+    if own_conn:
+        conn = get_db()
+    now_ts = int(time.time())
+    counts = {}
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "DELETE FROM chat_refresh_tokens WHERE expires_at < ? OR (revoked = 1 AND created_at < ?)",
+            (now_ts, now_ts - CHAT_REVOKED_REFRESH_RETENTION_DAYS * 86400),
+        )
+        counts['refresh_tokens'] = max(cursor.rowcount, 0)
+        cursor.execute(
+            "DELETE FROM chat_session_revocations WHERE created_at < ?",
+            (now_ts - CHAT_SESSION_REVOCATION_RETENTION_DAYS * 86400,),
+        )
+        counts['session_revocations'] = max(cursor.rowcount, 0)
+        cursor.execute(
+            """DELETE FROM official_chat_security_events
+               WHERE COALESCE(resolved, 0) = 1
+                 AND datetime(created_at) < datetime('now', ?)""",
+            (f'-{CHAT_SECURITY_EVENT_RETENTION_DAYS} days',),
+        )
+        counts['security_events'] = max(cursor.rowcount, 0)
+        cursor.execute(
+            """DELETE FROM official_chat_notifications
+               WHERE is_read = 1
+                 AND datetime(created_at) < datetime('now', ?)""",
+            (f'-{CHAT_NOTIFICATION_RETENTION_DAYS} days',),
+        )
+        counts['notifications'] = max(cursor.rowcount, 0)
+        ticket_cutoff = f'-{CHAT_SUPPORT_TICKET_RETENTION_DAYS} days'
+        cursor.execute(
+            """DELETE FROM chat_support_ticket_messages
+               WHERE ticket_id IN (
+                   SELECT id FROM chat_support_tickets
+                   WHERE status IN ('resolved', 'closed')
+                     AND COALESCE(appeal_status, 'none') != 'pending'
+                     AND datetime(updated_at) < datetime('now', ?)
+               )""",
+            (ticket_cutoff,),
+        )
+        counts['support_ticket_messages'] = max(cursor.rowcount, 0)
+        cursor.execute(
+            """DELETE FROM chat_support_tickets
+               WHERE status IN ('resolved', 'closed')
+                 AND COALESCE(appeal_status, 'none') != 'pending'
+                 AND datetime(updated_at) < datetime('now', ?)""",
+            (ticket_cutoff,),
+        )
+        counts['support_tickets'] = max(cursor.rowcount, 0)
+
+        summary = {key: int(value) for key, value in counts.items()}
+        summary['ran_at'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now_ts))
+        cursor.execute(
+            "INSERT OR REPLACE INTO chat_system_config (key, value) VALUES ('chat_retention_last_run', ?)",
+            (json.dumps(summary),),
+        )
+        conn.commit()
+        return summary
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        logger.warning("Chat retention sweep failed: %s", exc)
+        return None
+    finally:
+        if own_conn and conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _maybe_run_chat_retention_sweep():
+    mono = time.monotonic()
+    with _CHAT_RETENTION_LOCK:
+        if (mono - _chat_retention["last"]) < _CHAT_RETENTION_INTERVAL_S:
+            return
+    _run_chat_retention_sweep()
+
+
 def issue_chat_token(
     user_id,
     email,
@@ -1060,6 +1370,9 @@ def issue_chat_token(
         'role': role or 'user',
         'type': 'official_chat',
         'fp': fp,
+        # Session family: lets one device be signed out without waiting for
+        # this 24h access token to expire (see chat_session_revocations).
+        'fid': fid,
         'iat': now,
         'exp': now + CHAT_ACCESS_TTL_SECONDS
     }
@@ -1073,6 +1386,14 @@ def issue_chat_token(
         'iat': now,
         'exp': refresh_exp
     }
+    # A fresh family_id means a brand-new sign-in (not a rotation), so this is
+    # the only place a new-device alert can be raised. Detection runs before
+    # the session row is inserted so it cannot count itself as "seen".
+    if family_id is None and cursor is not None:
+        meta = _current_chat_device_meta()
+        _detect_chat_new_device_login(
+            cursor, user_id, meta.get('device_fp'), meta.get('device_label')
+        )
     _record_refresh_token(jti, fid, user_id, refresh_exp, now, cursor=cursor)
     access_token = jwt.encode(access_payload, secret, algorithm='HS256')
     refresh_token = jwt.encode(refresh_payload, secret, algorithm='HS256')
@@ -1114,6 +1435,13 @@ def chat_token_required(f):
         if not user_id:
             return error_response("Invalid session payload", 401)
 
+        # Per-device sign-out: the session family is revoked immediately while
+        # the account keeps its other devices signed in. Access tokens minted
+        # before this claim existed have no `fid` and simply expire normally.
+        session_fid = payload.get("fid")
+        if session_fid and _is_chat_session_revoked(session_fid):
+            return error_response("Session signed out. Please log in again.", 401)
+
         # Revocation check: logout bumps chat_users.min_token_iat, so every
         # token issued before it (access AND refresh) dies immediately instead
         # of living out its full 1h / 14d lifetime.
@@ -1152,6 +1480,7 @@ def chat_token_required(f):
             return error_response("Session signed out. Please log in again.", 401)
 
         _touch_user_session_activity(user_id, int(time.time()))
+        _maybe_run_chat_retention_sweep()
 
         request.chat_user = {
             'user_id': user_id,
@@ -1160,6 +1489,7 @@ def chat_token_required(f):
             'username': payload.get('username', ''),
             'role': payload.get('role', 'user'),
             'type': payload.get('type', 'official_chat'),
+            'session_id': session_fid,
             # Account age drives the stricter new-account send budget. Carried
             # from the auth row so hot routes never spend an extra query on it.
             'created_at': row['created_at']
@@ -1584,6 +1914,156 @@ def chat_auth_refresh():
         conn.close()
 
 
+_CHAT_SESSION_ID_RE = re.compile(r'^[a-f0-9]{12,64}$')
+
+
+def _revoke_chat_session_rows(cursor, user_id, family_ids, *, reason, revoked_by, now_ts):
+    """Mark refresh rows revoked AND record the family so live access tokens die."""
+    for fid in family_ids:
+        cursor.execute(
+            """INSERT OR REPLACE INTO chat_session_revocations
+               (family_id, user_id, reason, revoked_by, created_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            (fid, user_id, reason, revoked_by, now_ts),
+        )
+        cursor.execute(
+            "UPDATE chat_refresh_tokens SET revoked = 1 WHERE family_id = ? AND user_id = ?",
+            (fid, user_id),
+        )
+        _invalidate_chat_session_revocation_cache(fid)
+    return len(family_ids)
+
+
+@chat_bp.route('/auth/sessions', methods=['GET'])
+@chat_token_required
+def chat_list_sessions():
+    """List this account's active device sessions (refresh-session families)."""
+    user_id = request.chat_user['user_id']
+    if not check_chat_rate_limit("session_list", f"user_{user_id}", max_requests=60, window_seconds=60):
+        return error_response("Too many session checks. Please try again shortly.", 429)
+    current_fid = request.chat_user.get('session_id')
+    now_ts = int(time.time())
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        rows = cursor.execute(
+            """SELECT family_id, MAX(last_active_at) AS last_active_at,
+                      MAX(expires_at) AS expires_at
+               FROM chat_refresh_tokens
+               WHERE user_id = ? AND revoked = 0 AND expires_at >= ?
+               GROUP BY family_id
+               ORDER BY last_active_at DESC""",
+            (user_id, now_ts),
+        ).fetchall()
+        sessions = []
+        for row in rows:
+            fid = row['family_id']
+            meta = cursor.execute(
+                """SELECT device_label, user_agent, ip_address, created_at
+                   FROM chat_refresh_tokens
+                   WHERE family_id = ? AND user_id = ?
+                   ORDER BY created_at ASC LIMIT 1""",
+                (fid, user_id),
+            ).fetchone()
+            first_seen = meta['created_at'] if meta else None
+            sessions.append({
+                'session_id': fid,
+                'current': bool(current_fid and fid == current_fid),
+                'device_label': (meta['device_label'] if meta else None) or 'Unknown device',
+                'user_agent': meta['user_agent'] if meta else None,
+                'ip_address': meta['ip_address'] if meta else None,
+                'first_seen_at': int(first_seen) if first_seen else None,
+                'last_active_at': int(row['last_active_at'] or 0) or None,
+                'expires_at': int(row['expires_at'] or 0) or None,
+            })
+        return success_response(
+            {'sessions': sessions, 'total': len(sessions)},
+            "Sessions retrieved",
+        )
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/auth/sessions/<family_id>/revoke', methods=['POST'])
+@chat_token_required
+def chat_revoke_session(family_id):
+    """Sign out one device immediately without disturbing the other sessions."""
+    user_id = request.chat_user['user_id']
+    if not check_chat_rate_limit("session_revoke", f"user_{user_id}", max_requests=30, window_seconds=300):
+        return error_response("Too many session changes. Please try again shortly.", 429)
+    current_fid = request.chat_user.get('session_id')
+    fid = str(family_id or '').strip().lower()
+    if not _CHAT_SESSION_ID_RE.match(fid):
+        return error_response("Invalid session identifier", 400)
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        owned = cursor.execute(
+            "SELECT 1 FROM chat_refresh_tokens WHERE family_id = ? AND user_id = ? LIMIT 1",
+            (fid, user_id),
+        ).fetchone()
+        if not owned:
+            return error_response("Session not found", 404)
+        _revoke_chat_session_rows(
+            cursor, user_id, [fid],
+            reason='user_revoked', revoked_by='user', now_ts=int(time.time()),
+        )
+        log_chat_security_event(
+            conn, user_id, 'SESSION_REVOKED',
+            f"Signed out session {fid[:8]}… from device management",
+            commit=False,
+        )
+        conn.commit()
+        return success_response(
+            {'session_id': fid, 'current': bool(current_fid and fid == current_fid)},
+            "Session revoked",
+        )
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/auth/sessions/revoke-others', methods=['POST'])
+@chat_token_required
+def chat_revoke_other_sessions():
+    """Sign out every other device, keeping the caller's session active."""
+    user_id = request.chat_user['user_id']
+    if not check_chat_rate_limit("session_revoke_others", f"user_{user_id}", max_requests=10, window_seconds=300):
+        return error_response("Too many session changes. Please try again shortly.", 429)
+    current_fid = request.chat_user.get('session_id')
+    if not current_fid:
+        return error_response(
+            "Please sign in again before managing your devices.", 400
+        )
+    now_ts = int(time.time())
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        rows = cursor.execute(
+            """SELECT DISTINCT family_id FROM chat_refresh_tokens
+               WHERE user_id = ? AND revoked = 0 AND expires_at >= ?
+                 AND family_id != ?""",
+            (user_id, now_ts, current_fid),
+        ).fetchall()
+        family_ids = [row['family_id'] for row in rows]
+        if family_ids:
+            _revoke_chat_session_rows(
+                cursor, user_id, family_ids,
+                reason='revoke_others', revoked_by='user', now_ts=now_ts,
+            )
+            log_chat_security_event(
+                conn, user_id, 'SESSION_REVOKED',
+                f"Signed out {len(family_ids)} other device session(s)",
+                commit=False,
+            )
+        conn.commit()
+        return success_response(
+            {'revoked_count': len(family_ids), 'current_session_id': current_fid},
+            "Other sessions revoked",
+        )
+    finally:
+        conn.close()
+
+
 @chat_bp.route('/auth/exchange-handoff', methods=['POST'])
 def chat_exchange_handoff():
     """Redeem the one-time code returned to the Android app after Google OAuth.
@@ -1715,6 +2195,74 @@ def chat_auth_logout():
         resp = make_response(success_response(None, "Logged out of Official Chat"))
         _clear_chat_refresh_cookie(resp)
         return resp
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/auth/delete-account', methods=['POST'])
+def chat_auth_delete_account():
+    """Public website account deletion (identifier + password).
+
+    Powers the /delete-account page for users who cannot open the app. The
+    in-app flow uses DELETE /profile with the signed-in session instead.
+    """
+    client_ip = get_client_ip_address()
+    if not check_chat_rate_limit("chat_account_delete_web", client_ip, max_requests=10, window_seconds=900):
+        return error_response("Too many deletion attempts. Please try again later.", 429)
+
+    data = request.get_json(silent=True) or {}
+    identifier = (data.get('identifier') or '').strip()
+    password = str(data.get('password') or '')
+    if not identifier or not password:
+        return error_response("Enter your username/email/mobile number and password.", 400)
+    if str(data.get('confirm') or '').strip().upper() != 'DELETE':
+        return error_response("Type DELETE to confirm account deletion.", 400)
+
+    parsed = _parse_chat_login_identifier(identifier)
+    generic_error = "Invalid account details or password."
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        if parsed['kind'] == 'email':
+            cursor.execute(
+                "SELECT id, email, phone, username, role, password_hash FROM chat_users WHERE LOWER(email) = ? LIMIT 1",
+                (parsed['value'],),
+            )
+        elif parsed['kind'] == 'phone':
+            cursor.execute(
+                "SELECT id, email, phone, username, role, password_hash FROM chat_users WHERE phone = ? LIMIT 1",
+                (parsed['value'],),
+            )
+        else:
+            cursor.execute(
+                "SELECT id, email, phone, username, role, password_hash FROM chat_users WHERE LOWER(username) = ? LIMIT 1",
+                (parsed['value'],),
+            )
+        row = cursor.fetchone()
+
+        if not row or (row['role'] or '') == 'team_system' or not row['password_hash']:
+            # Constant-cost verification prevents account enumeration.
+            check_password_hash(_DUMMY_PASSWORD_HASH, password)
+            _record_failed_login_attempt(parsed['acct_key'])
+            return error_response(generic_error, 401)
+
+        user_row = dict(row)
+        if not _verify_chat_account_deletion_password(user_row, password):
+            _record_failed_login_attempt(parsed['acct_key'])
+            return error_response(generic_error, 401)
+
+        delete_chat_account_data(cursor, user_row['id'])
+        log_chat_security_event(
+            conn,
+            None,
+            'CHAT_ACCOUNT_DELETED',
+            f"Chat account #{user_row['id']} self-deleted from the website",
+            commit=False,
+        )
+        conn.commit()
+        invalidate_chat_auth_cache(user_row['id'])
+        return success_response(None, "Your account and associated data have been deleted.")
     finally:
         conn.close()
 
@@ -6025,6 +6573,229 @@ def chat_user_profile():
         conn.close()
 
 
+def _delete_chat_room_scope(cursor, room_id):
+    """Delete a room and every row scoped to it (messages, calls, settings)."""
+    cursor.execute("SELECT id FROM official_chat_messages WHERE room_id = ?", (room_id,))
+    message_ids = [int(row['id']) for row in cursor.fetchall()]
+    if message_ids:
+        marks = ','.join('?' for _ in message_ids)
+        cursor.execute(f"DELETE FROM chat_message_hides WHERE message_id IN ({marks})", message_ids)
+        cursor.execute(f"DELETE FROM chat_message_reactions WHERE message_id IN ({marks})", message_ids)
+    cursor.execute("DELETE FROM official_chat_messages WHERE room_id = ?", (room_id,))
+    for table in (
+        "official_chat_room_clears",
+        "official_chat_read_state",
+        "chat_typing",
+        "official_chat_calls",
+        "chat_message_capsules",
+        "chat_reconnect_room_state",
+        "chat_reconnect_deliveries",
+        "official_chat_notifications",
+        "chat_safety_domain_reports",
+    ):
+        cursor.execute(f"DELETE FROM {table} WHERE room_id = ?", (room_id,))
+    cursor.execute("DELETE FROM official_chat_group_members WHERE room_id = ?", (room_id,))
+    cursor.execute("DELETE FROM official_chat_rooms WHERE id = ?", (room_id,))
+
+
+def delete_chat_account_data(cursor, user_id):
+    """Permanently remove a chat account and all of its personal data.
+
+    Runs on the caller's connection so the whole deletion is one transaction.
+    Shared group rooms survive: ownership passes to the earliest remaining
+    member. Direct rooms, the user's messages and every user-scoped row are
+    deleted. Returns the deleted user row (dict) or None when already gone.
+    """
+    user_id = int(user_id)
+    cursor.execute(
+        "SELECT id, email, phone, username, role FROM chat_users WHERE id = ?",
+        (user_id,),
+    )
+    user_row = cursor.fetchone()
+    if not user_row:
+        return None
+    user_row = dict(user_row)
+    if (user_row.get('role') or '') == 'team_system':
+        raise PermissionError('The JDLX Chat Team system account cannot be deleted.')
+
+    # Direct rooms disappear with the account. Group rooms are handled below:
+    # they survive as long as another member remains.
+    cursor.execute(
+        """SELECT id FROM official_chat_rooms
+           WHERE COALESCE(room_type, 'direct') != 'group'
+             AND (user_id = ? OR user_two_id = ?)""",
+        (user_id, user_id),
+    )
+    rooms_to_delete = {int(row['id']) for row in cursor.fetchall()}
+
+    cursor.execute(
+        "SELECT room_id, role FROM official_chat_group_members WHERE user_id = ?",
+        (user_id,),
+    )
+    group_memberships = [dict(row) for row in cursor.fetchall()]
+    for membership in group_memberships:
+        room_id = int(membership['room_id'])
+        cursor.execute(
+            """SELECT user_id FROM official_chat_group_members
+               WHERE room_id = ? AND user_id != ?
+               ORDER BY joined_at ASC, user_id ASC LIMIT 1""",
+            (room_id, user_id),
+        )
+        successor = cursor.fetchone()
+        if not successor:
+            rooms_to_delete.add(room_id)
+            continue
+        if (membership.get('role') or '') == 'admin':
+            cursor.execute(
+                "UPDATE official_chat_group_members SET role = 'admin' WHERE room_id = ? AND user_id = ?",
+                (room_id, successor['user_id']),
+            )
+        cursor.execute(
+            "UPDATE official_chat_rooms SET user_id = ? WHERE id = ? AND user_id = ?",
+            (successor['user_id'], room_id, user_id),
+        )
+    cursor.execute(
+        "UPDATE official_chat_group_members SET added_by = NULL WHERE added_by = ?",
+        (user_id,),
+    )
+
+    for room_id in rooms_to_delete:
+        _delete_chat_room_scope(cursor, room_id)
+
+    # Messages authored by the user in surviving shared group rooms.
+    cursor.execute("SELECT id FROM official_chat_messages WHERE user_id = ?", (user_id,))
+    authored_ids = [int(row['id']) for row in cursor.fetchall()]
+    if authored_ids:
+        marks = ','.join('?' for _ in authored_ids)
+        cursor.execute(f"DELETE FROM chat_message_hides WHERE message_id IN ({marks})", authored_ids)
+        cursor.execute(f"DELETE FROM chat_message_reactions WHERE message_id IN ({marks})", authored_ids)
+    cursor.execute("DELETE FROM official_chat_messages WHERE user_id = ?", (user_id,))
+
+    # Room participation state.
+    cursor.execute("DELETE FROM official_chat_room_clears WHERE user_id = ?", (user_id,))
+    cursor.execute("DELETE FROM official_chat_read_state WHERE user_id = ?", (user_id,))
+    cursor.execute("DELETE FROM chat_typing WHERE user_id = ?", (user_id,))
+    cursor.execute("DELETE FROM official_chat_calls WHERE caller_id = ? OR callee_id = ?", (user_id, user_id))
+    cursor.execute("DELETE FROM chat_message_capsules WHERE sender_id = ? OR recipient_id = ?", (user_id, user_id))
+    cursor.execute("DELETE FROM chat_reconnect_room_state WHERE user_id = ?", (user_id,))
+    cursor.execute("DELETE FROM chat_reconnect_deliveries WHERE user_id = ?", (user_id,))
+    cursor.execute("DELETE FROM official_chat_group_members WHERE user_id = ?", (user_id,))
+
+    # User-scoped profile, safety, social, notification and key material.
+    cursor.execute("DELETE FROM chat_message_hides WHERE user_id = ?", (user_id,))
+    cursor.execute("DELETE FROM chat_message_reactions WHERE user_id = ?", (user_id,))
+    cursor.execute("DELETE FROM chat_blocks WHERE blocker_id = ? OR blocked_id = ?", (user_id, user_id))
+    cursor.execute("DELETE FROM chat_reports WHERE reporter_id = ? OR reported_id = ?", (user_id, user_id))
+    cursor.execute("DELETE FROM chat_safety_domain_reports WHERE reporter_id = ?", (user_id,))
+    cursor.execute("DELETE FROM official_chat_friend_requests WHERE sender_id = ? OR receiver_id = ?", (user_id, user_id))
+    cursor.execute("DELETE FROM official_chat_notifications WHERE user_id = ?", (user_id,))
+    cursor.execute("UPDATE official_chat_notifications SET sender_id = NULL WHERE sender_id = ?", (user_id,))
+    cursor.execute("DELETE FROM chat_push_subscriptions WHERE chat_user_id = ?", (user_id,))
+    cursor.execute("DELETE FROM chat_push_tokens WHERE chat_user_id = ?", (user_id,))
+    cursor.execute("DELETE FROM chat_refresh_tokens WHERE user_id = ?", (user_id,))
+    cursor.execute("DELETE FROM chat_user_contacts WHERE user_id = ?", (user_id,))
+    cursor.execute(
+        "DELETE FROM chat_contact_suggestion_alerts WHERE user_id = ? OR suggested_user_id = ?",
+        (user_id, user_id),
+    )
+    cursor.execute("DELETE FROM chat_user_moods WHERE user_id = ?", (user_id,))
+    cursor.execute(
+        "DELETE FROM chat_user_mood_responses WHERE sender_id = ? OR target_user_id = ?",
+        (user_id, user_id),
+    )
+    cursor.execute("DELETE FROM chat_reconnect_settings WHERE user_id = ?", (user_id,))
+    cursor.execute("DELETE FROM chat_memories WHERE user_id = ?", (user_id,))
+    cursor.execute("DELETE FROM chat_ghost_settings WHERE user_id = ?", (user_id,))
+    cursor.execute(
+        "DELETE FROM chat_status_views WHERE viewer_id = ? OR status_id IN (SELECT id FROM chat_statuses WHERE user_id = ?)",
+        (user_id, user_id),
+    )
+    cursor.execute("DELETE FROM chat_statuses WHERE user_id = ?", (user_id,))
+    cursor.execute("DELETE FROM official_chat_security_events WHERE user_id = ?", (user_id,))
+    cursor.execute("DELETE FROM official_chat_sso_codes WHERE user_id = ?", (user_id,))
+
+    # Support ticket history contains the user's complaints and contact data.
+    cursor.execute("SELECT id FROM chat_support_tickets WHERE user_id = ?", (user_id,))
+    support_ticket_ids = [int(row['id']) for row in cursor.fetchall()]
+    if support_ticket_ids:
+        marks = ','.join('?' for _ in support_ticket_ids)
+        cursor.execute(
+            f"DELETE FROM chat_support_ticket_messages WHERE ticket_id IN ({marks})",
+            support_ticket_ids,
+        )
+    cursor.execute("DELETE FROM chat_support_tickets WHERE user_id = ?", (user_id,))
+
+    # Clear per-identifier login lockout counters so no email/phone/handle
+    # reference survives the deletion.
+    acct_keys = []
+    if user_row.get('email'):
+        acct_keys.append(f"email:{str(user_row['email']).lower()}")
+    if user_row.get('phone'):
+        acct_keys.append(f"phone:{re.sub(r'[^0-9]', '', str(user_row['phone']))}")
+    if user_row.get('username'):
+        acct_keys.append(f"user:{str(user_row['username']).lower()}")
+    for acct_key in acct_keys:
+        cursor.execute("DELETE FROM chat_rate_limits WHERE key = ?", (f"chat_login_acct:{acct_key}",))
+
+    cursor.execute("DELETE FROM chat_users WHERE id = ?", (user_id,))
+    return user_row
+
+
+def _verify_chat_account_deletion_password(user_row, password):
+    """Verify the deletion password; passwordless (Google) accounts pass."""
+    stored_hash = (user_row or {}).get('password_hash')
+    if not stored_hash:
+        return True
+    try:
+        return bool(check_password_hash(stored_hash, password or ''))
+    except ValueError:
+        return False
+
+
+@chat_bp.route('/profile', methods=['DELETE'])
+@chat_token_required
+def delete_chat_user_profile():
+    """Delete the signed-in user's chat account and all associated data."""
+    user_id = request.chat_user['user_id']
+    if not check_chat_rate_limit("chat_account_delete", f"user_{user_id}", max_requests=5, window_seconds=900):
+        return error_response("Too many deletion attempts. Please try again later.", 429)
+    data = request.get_json(silent=True) or {}
+    if str(data.get('confirm') or '').strip().upper() != 'DELETE':
+        return error_response("Type DELETE to confirm account deletion.", 400)
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT id, email, phone, username, role, password_hash FROM chat_users WHERE id = ?",
+            (user_id,),
+        )
+        row = cursor.fetchone()
+        if not row:
+            return error_response("Chat account not found. Please sign in again.", 401)
+        user_row = dict(row)
+        if (user_row.get('role') or '') == 'team_system':
+            return error_response("This system account cannot be deleted.", 403)
+        if not _verify_chat_account_deletion_password(user_row, str(data.get('password') or '')):
+            return error_response("Password is incorrect. Account was not deleted.", 403)
+
+        delete_chat_account_data(cursor, user_id)
+        log_chat_security_event(
+            conn,
+            None,
+            'CHAT_ACCOUNT_DELETED',
+            f"Chat account #{user_id} self-deleted from the app",
+            commit=False,
+        )
+        conn.commit()
+        invalidate_chat_auth_cache(user_id)
+        resp = make_response(success_response(None, "Your account and associated data have been deleted."))
+        _clear_chat_refresh_cookie(resp)
+        return resp
+    finally:
+        conn.close()
+
+
 # -----------------------------------------------------------------------------
 # CHAT ROOM & MESSAGING ENDPOINTS
 # -----------------------------------------------------------------------------
@@ -6251,6 +7022,11 @@ _MEDIA_UNREFERENCED_CONDITIONS = """
                        AND cc.media_url LIKE '%' || uploaded_media.filename || '%'
                  )
                  AND NOT EXISTS (
+                     SELECT 1 FROM chat_support_tickets st
+                     WHERE st.evidence_url IS NOT NULL
+                       AND st.evidence_url LIKE '%' || uploaded_media.filename || '%'
+                 )
+                 AND NOT EXISTS (
                      SELECT 1 FROM system_settings ss
                      WHERE ss.value IS NOT NULL
                        AND ss.value LIKE '%' || uploaded_media.filename || '%'
@@ -6463,7 +7239,11 @@ def upload_chat_media():
 
     room_row = None
     upload_scope = (request.form.get('scope') or request.args.get('scope') or '').strip().lower()
-    if declared_kind in ('avatar', 'profile') or (upload_scope == 'status' and declared_kind in ('image', 'video')):
+    if (
+        declared_kind in ('avatar', 'profile')
+        or (upload_scope == 'status' and declared_kind in ('image', 'video'))
+        or (upload_scope == 'support' and declared_kind in ('image', 'document'))
+    ):
         room_id = None
     else:
         raw_room_id = request.form.get('room_id') or request.args.get('room_id')
@@ -7522,6 +8302,467 @@ def clear_room_history(room_id):
 
 
 # -----------------------------------------------------------------------------
+# HELP & SUPPORT TICKETS (chat users + public non-user grievances)
+# -----------------------------------------------------------------------------
+
+_CHAT_SUPPORT_CATEGORIES = (
+    'account', 'security', 'harassment', 'messaging', 'calls', 'bug', 'other',
+)
+_CHAT_SUPPORT_STATUSES = ('open', 'in_progress', 'resolved', 'closed')
+_CHAT_SUPPORT_PRIORITIES = ('normal', 'urgent')
+_CHAT_SUPPORT_STATUS_LABELS = {
+    'open': 'Open',
+    'in_progress': 'In progress',
+    'resolved': 'Resolved',
+    'closed': 'Closed',
+}
+
+
+def _require_chat_support_admin():
+    admin_user = getattr(request, 'admin_user', None) or {}
+    role = str(admin_user.get('role') or '').strip().lower()
+    if role not in ('super_admin', 'admin', 'manager', 'support_admin'):
+        return error_response("Insufficient admin privileges for this action", 403)
+    return None
+
+
+def _generate_chat_support_ticket_number(cursor):
+    prefix = datetime.datetime.now(datetime.timezone.utc).strftime('JDLX-%y%m%d-')
+    for _ in range(12):
+        candidate = prefix + secrets.token_hex(3).upper()
+        cursor.execute(
+            "SELECT 1 FROM chat_support_tickets WHERE ticket_number = ? LIMIT 1",
+            (candidate,),
+        )
+        if not cursor.fetchone():
+            return candidate
+    return prefix + secrets.token_hex(6).upper()
+
+
+def _normalize_chat_support_evidence(raw_url):
+    value = str(raw_url or '').strip()
+    if not value:
+        return None, None
+    path = value.split('?', 1)[0].strip()
+    if not path.startswith('/static/uploads/'):
+        return None, "Invalid evidence attachment"
+    filename = path.rsplit('/', 1)[-1]
+    if not _CHAT_UPLOAD_FILENAME_RE.match(filename) or not filename.startswith('chat_'):
+        return None, "Invalid evidence attachment"
+    return path, None
+
+
+def _serialize_chat_support_ticket(row):
+    ticket = dict(row)
+    evidence = ticket.get('evidence_url')
+    ticket['evidence_url'] = signed_media_url(evidence) if evidence else None
+    for key in ('created_at', 'updated_at', 'escalated_at'):
+        if ticket.get(key):
+            ticket[key] = format_utc_iso(ticket[key])
+    ticket['escalated'] = bool(ticket.get('escalated'))
+    return ticket
+
+
+def _serialize_chat_support_message(row):
+    message = dict(row)
+    if message.get('created_at'):
+        message['created_at'] = format_utc_iso(message['created_at'])
+    return message
+
+
+def _insert_chat_support_message(
+    cursor, ticket_id, sender_type, message, *, sender_id=None, sender_name=None
+):
+    cursor.execute(
+        """INSERT INTO chat_support_ticket_messages
+           (ticket_id, sender_type, sender_id, sender_name, message)
+           VALUES (?, ?, ?, ?, ?)""",
+        (ticket_id, sender_type, sender_id, sender_name, message[:5000]),
+    )
+    cursor.execute(
+        "UPDATE chat_support_tickets SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        (ticket_id,),
+    )
+    return cursor.lastrowid
+
+
+def _insert_chat_support_notification(cursor, user_id, title, message):
+    if not user_id:
+        return False
+    cursor.execute(
+        "INSERT INTO official_chat_notifications (user_id, title, message) VALUES (?, ?, ?)",
+        (int(user_id), title[:120], message[:500]),
+    )
+    return True
+
+
+def _validate_chat_support_payload(data, *, require_contact=False):
+    category = str(data.get('category') or '').strip().lower()
+    if category not in _CHAT_SUPPORT_CATEGORIES:
+        return None, "Please select a valid complaint category."
+    subject = str(data.get('subject') or '').strip()
+    description = str(data.get('description') or '').strip()
+    if len(subject) < 3 or len(subject) > 140:
+        return None, "Subject must be between 3 and 140 characters."
+    if len(description) < 10 or len(description) > 5000:
+        return None, "Description must be between 10 and 5000 characters."
+    payload = {
+        'category': category,
+        'subject': subject,
+        'description': description,
+    }
+    if require_contact:
+        name = str(data.get('name') or data.get('contact_name') or '').strip()
+        email = str(data.get('email') or data.get('contact_email') or '').strip().lower()
+        phone = str(data.get('phone') or data.get('contact_phone') or '').strip()
+        if len(name) < 2 or len(name) > 100:
+            return None, "Please enter your name (2-100 characters)."
+        if not is_valid_chat_email(email):
+            return None, "Please enter a valid email address."
+        if phone and (len(phone) < 6 or len(phone) > 30):
+            return None, "Please enter a valid phone number."
+        payload.update({'contact_name': name, 'contact_email': email, 'contact_phone': phone})
+    return payload, None
+
+
+@chat_bp.route('/support/tickets', methods=['POST'])
+@chat_token_required
+@db_retry_on_transient
+def create_chat_support_ticket():
+    """Create a Help & Support complaint ticket for the signed-in chat user."""
+    my_id = request.chat_user['user_id']
+    if not check_chat_rate_limit("support_ticket_create", f"user_{my_id}", max_requests=5, window_seconds=3600):
+        return error_response("Too many support requests. Please try again later.", 429)
+    data = request.get_json(silent=True) or {}
+    payload, err = _validate_chat_support_payload(data)
+    if err:
+        return error_response(err, 400)
+    evidence_url, evidence_err = _normalize_chat_support_evidence(data.get('evidence_url'))
+    if evidence_err:
+        return error_response(evidence_err, 400)
+    priority = 'urgent' if data.get('urgent') else 'normal'
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        ticket_number = _generate_chat_support_ticket_number(cursor)
+        cursor.execute(
+            """INSERT INTO chat_support_tickets
+               (ticket_number, user_id, category, subject, description, evidence_url,
+                priority, status, escalated, escalated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, CASE WHEN ? = 'urgent' THEN CURRENT_TIMESTAMP ELSE NULL END)""",
+            (
+                ticket_number, my_id, payload['category'], payload['subject'],
+                payload['description'], evidence_url, priority,
+                1 if priority == 'urgent' else 0, priority,
+            ),
+        )
+        ticket_id = cursor.lastrowid
+        _insert_chat_support_message(
+            cursor, ticket_id, 'user', payload['description'],
+            sender_id=my_id, sender_name=request.chat_user.get('name') or request.chat_user.get('username'),
+        )
+        _insert_chat_support_notification(
+            cursor, my_id, f"Support request received · {ticket_number}",
+            "We have received your complaint. Our support team will review it shortly.",
+        )
+        log_chat_security_event(
+            conn, my_id, 'SUPPORT_TICKET_CREATED',
+            f"Ticket {ticket_number} ({payload['category']})", commit=False,
+        )
+        conn.commit()
+        cursor.execute("SELECT * FROM chat_support_tickets WHERE id = ?", (ticket_id,))
+        ticket = _serialize_chat_support_ticket(cursor.fetchone())
+        _dispatch_chat_pushes(
+            [my_id], f"Support request received · {ticket_number}",
+            "Our support team will review your complaint shortly.",
+            f"/support?ticket={ticket_id}", tag=f"support-{ticket_id}",
+        )
+        return success_response(ticket, "Support request submitted successfully")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/support/tickets', methods=['GET'])
+@chat_token_required
+def list_chat_support_tickets():
+    """List the signed-in chat user's support tickets (active first)."""
+    my_id = request.chat_user['user_id']
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            """SELECT * FROM chat_support_tickets
+               WHERE user_id = ?
+               ORDER BY
+                 CASE status WHEN 'open' THEN 0 WHEN 'in_progress' THEN 1 WHEN 'resolved' THEN 2 ELSE 3 END,
+                 updated_at DESC, id DESC
+               LIMIT 100""",
+            (my_id,),
+        )
+        tickets = [_serialize_chat_support_ticket(row) for row in cursor.fetchall()]
+        return success_response(tickets, "Support tickets fetched")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/support/tickets/<int:ticket_id>', methods=['GET'])
+@chat_token_required
+def get_chat_support_ticket(ticket_id):
+    """Ticket detail + full conversation for the owning chat user."""
+    my_id = request.chat_user['user_id']
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT * FROM chat_support_tickets WHERE id = ? AND user_id = ?",
+            (ticket_id, my_id),
+        )
+        row = cursor.fetchone()
+        if not row:
+            return error_response("Support ticket not found", 404)
+        cursor.execute(
+            """SELECT * FROM chat_support_ticket_messages
+               WHERE ticket_id = ? ORDER BY id ASC LIMIT 500""",
+            (ticket_id,),
+        )
+        ticket = _serialize_chat_support_ticket(row)
+        ticket['messages'] = [_serialize_chat_support_message(m) for m in cursor.fetchall()]
+        return success_response(ticket, "Support ticket fetched")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/support/tickets/<int:ticket_id>/messages', methods=['POST'])
+@chat_token_required
+def reply_chat_support_ticket(ticket_id):
+    """Add a user reply to an open/in-progress ticket."""
+    my_id = request.chat_user['user_id']
+    if not check_chat_rate_limit("support_ticket_reply", f"user_{my_id}", max_requests=30, window_seconds=3600):
+        return error_response("Too many replies. Please try again later.", 429)
+    data = request.get_json(silent=True) or {}
+    message = str(data.get('message') or '').strip()
+    if not message or len(message) > 4000:
+        return error_response("Please enter a reply (1-4000 characters).", 400)
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT * FROM chat_support_tickets WHERE id = ? AND user_id = ?",
+            (ticket_id, my_id),
+        )
+        row = cursor.fetchone()
+        if not row:
+            return error_response("Support ticket not found", 404)
+        if row['status'] == 'closed':
+            return error_response("This ticket is closed. Please submit a new support request.", 400)
+        if row['status'] == 'resolved':
+            return error_response("This ticket is resolved. Submit an appeal if you need it reopened.", 400)
+        _insert_chat_support_message(
+            cursor, ticket_id, 'user', message,
+            sender_id=my_id, sender_name=request.chat_user.get('name') or request.chat_user.get('username'),
+        )
+        if row['status'] == 'open':
+            cursor.execute(
+                "UPDATE chat_support_tickets SET status = 'in_progress', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (ticket_id,),
+            )
+        conn.commit()
+        cursor.execute(
+            "SELECT * FROM chat_support_ticket_messages WHERE ticket_id = ? ORDER BY id ASC LIMIT 500",
+            (ticket_id,),
+        )
+        return success_response(
+            [_serialize_chat_support_message(m) for m in cursor.fetchall()],
+            "Reply sent",
+        )
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/support/tickets/<int:ticket_id>/escalate', methods=['POST'])
+@chat_token_required
+def escalate_chat_support_ticket(ticket_id):
+    """Mark an active ticket urgent so the support team prioritises it."""
+    my_id = request.chat_user['user_id']
+    if not check_chat_rate_limit("support_ticket_escalate", f"user_{my_id}", max_requests=10, window_seconds=3600):
+        return error_response("Too many escalation requests. Please try again later.", 429)
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT * FROM chat_support_tickets WHERE id = ? AND user_id = ?",
+            (ticket_id, my_id),
+        )
+        row = cursor.fetchone()
+        if not row:
+            return error_response("Support ticket not found", 404)
+        if row['status'] not in ('open', 'in_progress'):
+            return error_response("Only open or in-progress tickets can be escalated.", 400)
+        if row['escalated']:
+            return success_response(_serialize_chat_support_ticket(row), "Ticket is already marked urgent")
+        cursor.execute(
+            """UPDATE chat_support_tickets
+               SET priority = 'urgent', escalated = 1, escalated_at = CURRENT_TIMESTAMP,
+                   updated_at = CURRENT_TIMESTAMP
+               WHERE id = ?""",
+            (ticket_id,),
+        )
+        _insert_chat_support_message(
+            cursor, ticket_id, 'system',
+            "User marked this complaint as urgent. Support has been notified.",
+        )
+        _insert_chat_support_notification(
+            cursor, my_id, f"Complaint escalated · {row['ticket_number']}",
+            "Your complaint is now marked urgent. Our support team will prioritise it.",
+        )
+        log_chat_security_event(
+            conn, my_id, 'SUPPORT_TICKET_ESCALATED', f"Ticket {row['ticket_number']}", commit=False,
+        )
+        conn.commit()
+        cursor.execute("SELECT * FROM chat_support_tickets WHERE id = ?", (ticket_id,))
+        ticket = _serialize_chat_support_ticket(cursor.fetchone())
+        _dispatch_chat_pushes(
+            [my_id], f"Complaint escalated · {row['ticket_number']}",
+            "Your complaint is now marked urgent.",
+            f"/support?ticket={ticket_id}", tag=f"support-{ticket_id}",
+        )
+        return success_response(ticket, "Complaint escalated")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/support/tickets/<int:ticket_id>/appeal', methods=['POST'])
+@chat_token_required
+def appeal_chat_support_ticket(ticket_id):
+    """Appeal a resolved ticket; reopens it for a second review."""
+    my_id = request.chat_user['user_id']
+    if not check_chat_rate_limit("support_ticket_appeal", f"user_{my_id}", max_requests=10, window_seconds=3600):
+        return error_response("Too many appeal requests. Please try again later.", 429)
+    data = request.get_json(silent=True) or {}
+    message = str(data.get('message') or '').strip()
+    if len(message) < 10 or len(message) > 2000:
+        return error_response("Please explain your appeal (10-2000 characters).", 400)
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT * FROM chat_support_tickets WHERE id = ? AND user_id = ?",
+            (ticket_id, my_id),
+        )
+        row = cursor.fetchone()
+        if not row:
+            return error_response("Support ticket not found", 404)
+        if row['status'] != 'resolved':
+            return error_response("Only resolved tickets can be appealed.", 400)
+        if row['appeal_status']:
+            return error_response("An appeal has already been submitted for this ticket.", 400)
+        cursor.execute(
+            """UPDATE chat_support_tickets
+               SET status = 'open', appeal_status = 'pending', appeal_message = ?,
+                   updated_at = CURRENT_TIMESTAMP
+               WHERE id = ?""",
+            (message, ticket_id),
+        )
+        _insert_chat_support_message(
+            cursor, ticket_id, 'user', message,
+            sender_id=my_id, sender_name=request.chat_user.get('name') or request.chat_user.get('username'),
+        )
+        _insert_chat_support_message(
+            cursor, ticket_id, 'system',
+            "Appeal submitted. The ticket has been reopened for review.",
+        )
+        _insert_chat_support_notification(
+            cursor, my_id, f"Appeal received · {row['ticket_number']}",
+            "Your appeal has been received. The ticket is reopened for review.",
+        )
+        log_chat_security_event(
+            conn, my_id, 'SUPPORT_TICKET_APPEALED', f"Ticket {row['ticket_number']}", commit=False,
+        )
+        conn.commit()
+        cursor.execute("SELECT * FROM chat_support_tickets WHERE id = ?", (ticket_id,))
+        ticket = _serialize_chat_support_ticket(cursor.fetchone())
+        return success_response(ticket, "Appeal submitted")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/support/public-tickets', methods=['POST'])
+def create_public_chat_support_ticket():
+    """Public grievance form for people who are not chat users."""
+    client_ip = get_client_ip_address()
+    if not check_chat_rate_limit("support_public_create", client_ip, max_requests=5, window_seconds=3600):
+        return error_response("Too many support requests. Please try again later.", 429)
+    data = request.get_json(silent=True) or {}
+    payload, err = _validate_chat_support_payload(data, require_contact=True)
+    if err:
+        return error_response(err, 400)
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        ticket_number = _generate_chat_support_ticket_number(cursor)
+        cursor.execute(
+            """INSERT INTO chat_support_tickets
+               (ticket_number, user_id, contact_name, contact_email, contact_phone,
+                category, subject, description, priority, status)
+               VALUES (?, NULL, ?, ?, ?, ?, ?, ?, 'normal', 'open')""",
+            (
+                ticket_number, payload['contact_name'], payload['contact_email'],
+                payload['contact_phone'] or None, payload['category'],
+                payload['subject'], payload['description'],
+            ),
+        )
+        ticket_id = cursor.lastrowid
+        _insert_chat_support_message(
+            cursor, ticket_id, 'user', payload['description'],
+            sender_name=payload['contact_name'],
+        )
+        conn.commit()
+        cursor.execute("SELECT * FROM chat_support_tickets WHERE id = ?", (ticket_id,))
+        ticket = _serialize_chat_support_ticket(cursor.fetchone())
+        ticket.pop('contact_email', None)
+        ticket.pop('contact_phone', None)
+        return success_response(
+            {'ticket_number': ticket_number, 'ticket': ticket},
+            "Grievance submitted successfully",
+        )
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/support/public-tickets/<string:ticket_number>', methods=['GET'])
+def get_public_chat_support_ticket(ticket_number):
+    """Track a public grievance using ticket number + the email it was filed with."""
+    email = str(request.args.get('email') or '').strip().lower()
+    if not email:
+        return error_response("Email is required to track a public grievance.", 400)
+    client_ip = get_client_ip_address()
+    if not check_chat_rate_limit("support_public_track", client_ip, max_requests=30, window_seconds=3600):
+        return error_response("Too many tracking requests. Please try again later.", 429)
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT * FROM chat_support_tickets WHERE UPPER(ticket_number) = ? AND user_id IS NULL",
+            (ticket_number.strip().upper(),),
+        )
+        row = cursor.fetchone()
+        if not row or str(row['contact_email'] or '').strip().lower() != email:
+            return error_response("Ticket not found. Check the ticket ID and email address.", 404)
+        cursor.execute(
+            """SELECT * FROM chat_support_ticket_messages
+               WHERE ticket_id = ? ORDER BY id ASC LIMIT 500""",
+            (row['id'],),
+        )
+        ticket = _serialize_chat_support_ticket(row)
+        ticket.pop('contact_email', None)
+        ticket.pop('contact_phone', None)
+        ticket['messages'] = [_serialize_chat_support_message(m) for m in cursor.fetchall()]
+        return success_response(ticket, "Ticket fetched")
+    finally:
+        conn.close()
+
+
+# -----------------------------------------------------------------------------
 # ADMIN OFFICIAL CHAT CONTROLS ENDPOINTS
 # -----------------------------------------------------------------------------
 
@@ -7680,6 +8921,323 @@ def admin_token_required(f):
         request.admin_user = payload
         return f(*args, **kwargs)
     return decorated
+
+
+@chat_bp.route('/admin/support/tickets', methods=['GET'])
+@admin_token_required
+def admin_list_chat_support_tickets():
+    """Admin inbox: filterable list of chat + public support tickets."""
+    err = _require_chat_support_admin()
+    if err:
+        return err
+    status = (request.args.get('status') or 'all').strip().lower()
+    category = (request.args.get('category') or '').strip().lower()
+    priority = (request.args.get('priority') or '').strip().lower()
+    q = (request.args.get('q') or '').strip()
+    try:
+        limit = min(max(int(request.args.get('limit', 50)), 1), 100)
+    except (TypeError, ValueError):
+        limit = 50
+    try:
+        offset = max(int(request.args.get('offset', 0)), 0)
+    except (TypeError, ValueError):
+        offset = 0
+    where, params = [], []
+    if status in _CHAT_SUPPORT_STATUSES:
+        where.append("t.status = ?")
+        params.append(status)
+    elif status == 'appeals':
+        where.append("t.appeal_status = 'pending'")
+    if category in _CHAT_SUPPORT_CATEGORIES:
+        where.append("t.category = ?")
+        params.append(category)
+    if priority in _CHAT_SUPPORT_PRIORITIES:
+        where.append("t.priority = ?")
+        params.append(priority)
+    if q:
+        like = f"%{q}%"
+        where.append(
+            "(t.ticket_number LIKE ? OR t.subject LIKE ? OR t.contact_email LIKE ? "
+            "OR u.username LIKE ? OR u.name LIKE ?)"
+        )
+        params.extend([like] * 5)
+    where_sql = (" WHERE " + " AND ".join(where)) if where else ""
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            f"""SELECT t.*, u.username AS user_username, u.name AS user_name
+                FROM chat_support_tickets t
+                LEFT JOIN chat_users u ON u.id = t.user_id
+                {where_sql}
+                ORDER BY
+                  CASE WHEN t.priority = 'urgent' AND t.status IN ('open', 'in_progress') THEN 0 ELSE 1 END,
+                  CASE t.status WHEN 'open' THEN 0 WHEN 'in_progress' THEN 1 WHEN 'resolved' THEN 2 ELSE 3 END,
+                  t.updated_at DESC, t.id DESC
+                LIMIT ? OFFSET ?""",
+            (*params, limit, offset),
+        )
+        tickets = [_serialize_chat_support_ticket(row) for row in cursor.fetchall()]
+        cursor.execute("SELECT status, COUNT(*) AS count FROM chat_support_tickets GROUP BY status")
+        counts = {row['status']: row['count'] for row in cursor.fetchall()}
+        cursor.execute(
+            """SELECT COUNT(*) AS count FROM chat_support_tickets
+               WHERE priority = 'urgent' AND status IN ('open', 'in_progress')"""
+        )
+        urgent_open = cursor.fetchone()['count']
+        cursor.execute(
+            "SELECT COUNT(*) AS count FROM chat_support_tickets WHERE appeal_status = 'pending'"
+        )
+        pending_appeals = cursor.fetchone()['count']
+        return success_response({
+            'tickets': tickets,
+            'counts': counts,
+            'urgent_open': urgent_open,
+            'pending_appeals': pending_appeals,
+            'limit': limit,
+            'offset': offset,
+        }, "Support tickets fetched")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/admin/support/tickets/<int:ticket_id>', methods=['GET'])
+@admin_token_required
+def admin_get_chat_support_ticket(ticket_id):
+    """Admin ticket detail with the complete user/support conversation."""
+    err = _require_chat_support_admin()
+    if err:
+        return err
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            """SELECT t.*, u.username AS user_username, u.name AS user_name,
+                      u.email AS user_email, u.phone AS user_phone
+               FROM chat_support_tickets t
+               LEFT JOIN chat_users u ON u.id = t.user_id
+               WHERE t.id = ?""",
+            (ticket_id,),
+        )
+        row = cursor.fetchone()
+        if not row:
+            return error_response("Support ticket not found", 404)
+        cursor.execute(
+            """SELECT * FROM chat_support_ticket_messages
+               WHERE ticket_id = ? ORDER BY id ASC LIMIT 500""",
+            (ticket_id,),
+        )
+        ticket = _serialize_chat_support_ticket(row)
+        ticket['messages'] = [_serialize_chat_support_message(m) for m in cursor.fetchall()]
+        return success_response(ticket, "Support ticket fetched")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/admin/support/tickets/<int:ticket_id>/reply', methods=['POST'])
+@admin_token_required
+def admin_reply_chat_support_ticket(ticket_id):
+    """Support team reply; notifies the user and moves open tickets forward."""
+    err = _require_chat_support_admin()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    message = str(data.get('message') or '').strip()
+    if not message or len(message) > 4000:
+        return error_response("Please enter a reply (1-4000 characters).", 400)
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM chat_support_tickets WHERE id = ?", (ticket_id,))
+        row = cursor.fetchone()
+        if not row:
+            return error_response("Support ticket not found", 404)
+        if row['status'] == 'closed':
+            return error_response("This ticket is closed. Reopen it before replying.", 400)
+        _insert_chat_support_message(
+            cursor, ticket_id, 'support', message, sender_name='JDLX Support Team',
+        )
+        if row['status'] == 'open':
+            cursor.execute(
+                "UPDATE chat_support_tickets SET status = 'in_progress', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (ticket_id,),
+            )
+        _insert_chat_support_notification(
+            cursor, row['user_id'], f"Support reply · {row['ticket_number']}",
+            message,
+        )
+        _log_chat_admin_audit(
+            conn, 'SUPPORT_TICKET_REPLY', 'chat_support_ticket', ticket_id,
+            f"Replied to {row['ticket_number']}",
+        )
+        conn.commit()
+        if row['user_id']:
+            _dispatch_chat_pushes(
+                [row['user_id']], f"Support reply · {row['ticket_number']}", message,
+                f"/support?ticket={ticket_id}", tag=f"support-{ticket_id}",
+            )
+        cursor.execute(
+            """SELECT * FROM chat_support_ticket_messages
+               WHERE ticket_id = ? ORDER BY id ASC LIMIT 500""",
+            (ticket_id,),
+        )
+        return success_response(
+            [_serialize_chat_support_message(m) for m in cursor.fetchall()],
+            "Reply sent",
+        )
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/admin/support/tickets/<int:ticket_id>', methods=['PATCH'])
+@admin_token_required
+def admin_update_chat_support_ticket(ticket_id):
+    """Update status/priority/resolution or decide a pending appeal."""
+    err = _require_chat_support_admin()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    new_status = str(data.get('status') or '').strip().lower()
+    new_priority = str(data.get('priority') or '').strip().lower()
+    resolution_note = data.get('resolution_note')
+    resolution_note = str(resolution_note).strip() if resolution_note is not None else None
+    appeal_decision = str(data.get('appeal_decision') or '').strip().lower()
+    if new_status and new_status not in _CHAT_SUPPORT_STATUSES:
+        return error_response("Invalid ticket status.", 400)
+    if new_priority and new_priority not in _CHAT_SUPPORT_PRIORITIES:
+        return error_response("Invalid ticket priority.", 400)
+    if appeal_decision and appeal_decision not in ('accepted', 'rejected'):
+        return error_response("Invalid appeal decision.", 400)
+    if resolution_note is not None and len(resolution_note) > 2000:
+        return error_response("Resolution note must be under 2000 characters.", 400)
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM chat_support_tickets WHERE id = ?", (ticket_id,))
+        row = cursor.fetchone()
+        if not row:
+            return error_response("Support ticket not found", 404)
+        notifications = []
+        status_handled = False
+        if appeal_decision:
+            if row['appeal_status'] != 'pending':
+                return error_response("This ticket has no pending appeal.", 400)
+            status_handled = True
+            if appeal_decision == 'accepted':
+                new_status = 'open'
+                cursor.execute(
+                    """UPDATE chat_support_tickets
+                       SET appeal_status = 'accepted', status = 'open',
+                           updated_at = CURRENT_TIMESTAMP
+                       WHERE id = ?""",
+                    (ticket_id,),
+                )
+                _insert_chat_support_message(
+                    cursor, ticket_id, 'system',
+                    "Appeal accepted. The ticket has been reopened for another review.",
+                )
+                notifications.append((
+                    f"Appeal accepted · {row['ticket_number']}",
+                    "Your appeal was accepted and the ticket is reopened for review.",
+                ))
+            else:
+                new_status = 'closed'
+                cursor.execute(
+                    """UPDATE chat_support_tickets
+                       SET appeal_status = 'rejected', status = 'closed',
+                           updated_at = CURRENT_TIMESTAMP
+                       WHERE id = ?""",
+                    (ticket_id,),
+                )
+                _insert_chat_support_message(
+                    cursor, ticket_id, 'system',
+                    "Appeal rejected. The ticket has been closed.",
+                )
+                notifications.append((
+                    f"Appeal decision · {row['ticket_number']}",
+                    "Your appeal was reviewed and the ticket remains closed.",
+                ))
+        if new_status and new_status != row['status'] and not status_handled:
+            cursor.execute(
+                "UPDATE chat_support_tickets SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (new_status, ticket_id),
+            )
+            _insert_chat_support_message(
+                cursor, ticket_id, 'system',
+                f"Ticket status changed to {_CHAT_SUPPORT_STATUS_LABELS.get(new_status, new_status)}.",
+            )
+            if new_status == 'resolved':
+                notifications.append((
+                    f"Ticket resolved · {row['ticket_number']}",
+                    "Your support ticket has been resolved. You can appeal if you disagree with the resolution.",
+                ))
+            elif new_status == 'closed':
+                notifications.append((
+                    f"Ticket closed · {row['ticket_number']}",
+                    "Your support ticket has been closed.",
+                ))
+            elif new_status == 'open':
+                notifications.append((
+                    f"Ticket reopened · {row['ticket_number']}",
+                    "Your support ticket has been reopened.",
+                ))
+        if resolution_note is not None and resolution_note:
+            cursor.execute(
+                "UPDATE chat_support_tickets SET resolution_note = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (resolution_note, ticket_id),
+            )
+            _insert_chat_support_message(
+                cursor, ticket_id, 'support',
+                f"Resolution: {resolution_note}", sender_name='JDLX Support Team',
+            )
+            notifications.append((
+                f"Resolution update · {row['ticket_number']}",
+                resolution_note,
+            ))
+        if new_priority and new_priority != row['priority']:
+            cursor.execute(
+                """UPDATE chat_support_tickets
+                   SET priority = ?, escalated = CASE WHEN ? = 'urgent' THEN 1 ELSE escalated END,
+                       escalated_at = CASE WHEN ? = 'urgent' THEN COALESCE(escalated_at, CURRENT_TIMESTAMP) ELSE escalated_at END,
+                       updated_at = CURRENT_TIMESTAMP
+                   WHERE id = ?""",
+                (new_priority, new_priority, new_priority, ticket_id),
+            )
+            _insert_chat_support_message(
+                cursor, ticket_id, 'system',
+                f"Priority changed to {new_priority}.",
+            )
+        for title, body in notifications:
+            _insert_chat_support_notification(cursor, row['user_id'], title, body)
+        _log_chat_admin_audit(
+            conn, 'SUPPORT_TICKET_UPDATE', 'chat_support_ticket', ticket_id,
+            f"Status={new_status or row['status']} Priority={new_priority or row['priority']}"
+            + (f" Appeal={appeal_decision}" if appeal_decision else ""),
+        )
+        conn.commit()
+        if row['user_id'] and notifications:
+            title, body = notifications[-1]
+            _dispatch_chat_pushes(
+                [row['user_id']], title, body,
+                f"/support?ticket={ticket_id}", tag=f"support-{ticket_id}",
+            )
+        cursor.execute(
+            """SELECT t.*, u.username AS user_username, u.name AS user_name
+               FROM chat_support_tickets t
+               LEFT JOIN chat_users u ON u.id = t.user_id
+               WHERE t.id = ?""",
+            (ticket_id,),
+        )
+        ticket = _serialize_chat_support_ticket(cursor.fetchone())
+        cursor.execute(
+            """SELECT * FROM chat_support_ticket_messages
+               WHERE ticket_id = ? ORDER BY id ASC LIMIT 500""",
+            (ticket_id,),
+        )
+        ticket['messages'] = [_serialize_chat_support_message(m) for m in cursor.fetchall()]
+        return success_response(ticket, "Support ticket updated")
+    finally:
+        conn.close()
 
 
 @chat_bp.route('/admin/stats', methods=['GET'])
@@ -7976,13 +9534,20 @@ def get_chat_branding():
         cursor = conn.cursor()
         cursor.execute(
             "SELECT key, value FROM system_settings WHERE key IN "
-            "('official_chat_logo', 'official_chat_name', 'official_chat_terms_text', 'official_chat_privacy_text')"
+            "('official_chat_logo', 'official_chat_name', 'official_chat_terms_text', "
+            "'official_chat_privacy_text', 'official_chat_grievance_text', "
+            "'official_chat_child_safety_text', 'official_chat_account_deletion_text', "
+            "'official_chat_grievance_officer')"
         )
         branding = {
             'official_chat_logo': '',
             'official_chat_name': 'JDLX Chat',
             'official_chat_terms_text': '',
             'official_chat_privacy_text': '',
+            'official_chat_grievance_text': '',
+            'official_chat_child_safety_text': '',
+            'official_chat_account_deletion_text': '',
+            'official_chat_grievance_officer': '',
         }
         for row in cursor.fetchall():
             branding[row['key']] = row['value']
@@ -8321,15 +9886,145 @@ def get_chat_admin_security_stats():
         cursor.execute("SELECT COUNT(*) AS rate_limit_hits FROM chat_rate_limits")
         rate_limit_hits = cursor.fetchone()['rate_limit_hits'] or 0
 
+        cursor.execute(
+            """SELECT COUNT(DISTINCT family_id) AS active_sessions
+               FROM chat_refresh_tokens
+               WHERE revoked = 0 AND expires_at >= ?""",
+            (int(time.time()),),
+        )
+        active_sessions = cursor.fetchone()['active_sessions'] or 0
+
+        cursor.execute(
+            """SELECT COUNT(*) AS e2ee_enabled_users FROM chat_users
+               WHERE public_key IS NOT NULL AND TRIM(public_key) != ''"""
+        )
+        e2ee_enabled_users = cursor.fetchone()['e2ee_enabled_users'] or 0
+
+        cursor.execute(
+            """SELECT COUNT(*) AS e2ee_backed_up_identities FROM chat_users
+               WHERE identity_backup IS NOT NULL AND TRIM(identity_backup) != ''"""
+        )
+        e2ee_backed_up_identities = cursor.fetchone()['e2ee_backed_up_identities'] or 0
+
+        cursor.execute(
+            """SELECT COUNT(*) AS new_device_logins_30d
+               FROM official_chat_security_events
+               WHERE event_type = 'NEW_DEVICE_LOGIN'
+                 AND datetime(created_at) >= datetime('now', '-30 days')"""
+        )
+        new_device_logins_30d = cursor.fetchone()['new_device_logins_30d'] or 0
+
         return success_response({
             'total_events': total_events,
             'unresolved_alerts': unresolved_alerts,
             'blocked_users': blocked_users,
             'failed_logins_today': failed_logins_today,
             'rate_limit_hits': rate_limit_hits,
+            'active_sessions': active_sessions,
+            'e2ee_enabled_users': e2ee_enabled_users,
+            'e2ee_backed_up_identities': e2ee_backed_up_identities,
+            'new_device_logins_30d': new_device_logins_30d,
         }, "Security stats retrieved")
     finally:
         conn.close()
+
+
+def _chat_retention_policy():
+    return {
+        'security_events_days': CHAT_SECURITY_EVENT_RETENTION_DAYS,
+        'notifications_days': CHAT_NOTIFICATION_RETENTION_DAYS,
+        'support_tickets_days': CHAT_SUPPORT_TICKET_RETENTION_DAYS,
+        'revoked_refresh_tokens_days': CHAT_REVOKED_REFRESH_RETENTION_DAYS,
+        'session_revocations_days': CHAT_SESSION_REVOCATION_RETENTION_DAYS,
+    }
+
+
+@chat_bp.route('/admin/security/retention', methods=['GET'])
+@admin_token_required
+def get_chat_admin_retention_status():
+    """Preview how much data the retention policy would remove right now."""
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        now_ts = int(time.time())
+
+        def _count(sql, params=()):
+            row = cursor.execute(sql, params).fetchone()
+            return int(row[0] or 0) if row else 0
+
+        status = {
+            'eligible': {
+                'expired_refresh_tokens': _count(
+                    "SELECT COUNT(*) FROM chat_refresh_tokens WHERE expires_at < ?",
+                    (now_ts,),
+                ),
+                'revoked_refresh_tokens': _count(
+                    "SELECT COUNT(*) FROM chat_refresh_tokens WHERE revoked = 1 AND created_at < ?",
+                    (now_ts - CHAT_REVOKED_REFRESH_RETENTION_DAYS * 86400,),
+                ),
+                'session_revocations': _count(
+                    "SELECT COUNT(*) FROM chat_session_revocations WHERE created_at < ?",
+                    (now_ts - CHAT_SESSION_REVOCATION_RETENTION_DAYS * 86400,),
+                ),
+                'resolved_security_events': _count(
+                    """SELECT COUNT(*) FROM official_chat_security_events
+                       WHERE COALESCE(resolved, 0) = 1
+                         AND datetime(created_at) < datetime('now', ?)""",
+                    (f'-{CHAT_SECURITY_EVENT_RETENTION_DAYS} days',),
+                ),
+                'read_notifications': _count(
+                    """SELECT COUNT(*) FROM official_chat_notifications
+                       WHERE is_read = 1
+                         AND datetime(created_at) < datetime('now', ?)""",
+                    (f'-{CHAT_NOTIFICATION_RETENTION_DAYS} days',),
+                ),
+                'closed_support_tickets': _count(
+                    """SELECT COUNT(*) FROM chat_support_tickets
+                       WHERE status IN ('resolved', 'closed')
+                         AND COALESCE(appeal_status, 'none') != 'pending'
+                         AND datetime(updated_at) < datetime('now', ?)""",
+                    (f'-{CHAT_SUPPORT_TICKET_RETENTION_DAYS} days',),
+                ),
+            },
+            'policy': _chat_retention_policy(),
+            'last_run': None,
+        }
+        row = cursor.execute(
+            "SELECT value FROM chat_system_config WHERE key = 'chat_retention_last_run'"
+        ).fetchone()
+        if row and row[0]:
+            try:
+                status['last_run'] = json.loads(row[0])
+            except Exception:
+                status['last_run'] = None
+        return success_response(status, "Retention status retrieved")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/admin/security/retention/run', methods=['POST'])
+@admin_token_required
+def run_chat_admin_retention():
+    """Force the retention sweep now (same policy the daily auto-sweep uses)."""
+    summary = _run_chat_retention_sweep(force=True)
+    if summary is None:
+        return error_response("Retention sweep could not be completed", 500)
+    conn = get_db()
+    try:
+        deleted_total = sum(
+            value for key, value in summary.items() if key != 'ran_at' and isinstance(value, int)
+        )
+        _log_chat_admin_audit(
+            conn,
+            'RETENTION_SWEEP_RUN',
+            'system',
+            None,
+            f"Retention sweep deleted {deleted_total} row(s)",
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return success_response(summary, "Retention sweep completed")
 
 
 def _admin_pagination(default_limit=50, max_limit=200):

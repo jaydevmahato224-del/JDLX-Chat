@@ -15,6 +15,8 @@ def test_branding_is_public_and_only_exposes_display_fields(client):
     assert set(body['data']) == {
         'official_chat_name', 'official_chat_logo',
         'official_chat_terms_text', 'official_chat_privacy_text',
+        'official_chat_grievance_text', 'official_chat_child_safety_text',
+        'official_chat_account_deletion_text', 'official_chat_grievance_officer',
     }
     assert body['data']['official_chat_name']
 

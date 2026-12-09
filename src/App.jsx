@@ -40,6 +40,11 @@ const RecoveryPinModal = lazy(() => import('./components/RecoveryPinModal'))
 const TermsAndConditions = lazy(() => import('./pages/TermsAndConditions'))
 const AboutApp = lazy(() => import('./pages/AboutApp'))
 const PrivacyPolicy = lazy(() => import('./pages/PrivacyPolicy'))
+const GrievanceRedressal = lazy(() => import('./pages/GrievanceRedressal'))
+const ChildSafety = lazy(() => import('./pages/ChildSafety'))
+const AccountDeletionPolicy = lazy(() => import('./pages/AccountDeletionPolicy'))
+const DeleteAccount = lazy(() => import('./pages/DeleteAccount'))
+const SupportCenter = lazy(() => import('./pages/SupportCenter'))
 const AdminPanel = lazy(() => import('./pages/AdminPanel'))
 
 // Handles Android hardware Back across all routes while honoring screen-level
@@ -527,6 +532,11 @@ function App() {
         <Route path="/terms" element={<TermsAndConditions />} />
         <Route path="/about" element={<AboutApp />} />
         <Route path="/privacy" element={<PrivacyPolicy />} />
+        <Route path="/grievance" element={<GrievanceRedressal />} />
+        <Route path="/child-safety" element={<ChildSafety />} />
+        <Route path="/account-deletion-policy" element={<AccountDeletionPolicy />} />
+        <Route path="/delete-account" element={<DeleteAccount />} />
+        <Route path="/support" element={<SupportCenter />} />
 
         <Route
           path="/chat"

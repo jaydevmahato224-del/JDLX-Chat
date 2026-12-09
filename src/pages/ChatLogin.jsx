@@ -1569,7 +1569,7 @@ export default function ChatLogin() {
       <footer className={`py-3 pb-[max(0.9rem,env(safe-area-inset-bottom,0px))] text-center text-[10px] font-medium ${
         isLight ? 'text-slate-500' : 'text-zinc-500'
       }`}>
-        <div className="flex items-center justify-center gap-1.5">
+        <div className="flex flex-wrap items-center justify-center gap-1.5">
           <Link
             to="/terms"
             className={`underline underline-offset-2 hover:underline transition-colors ${
@@ -1595,6 +1595,33 @@ export default function ChatLogin() {
             }`}
           >
             Privacy
+          </Link>
+          <span className="text-zinc-300">·</span>
+          <Link
+            to="/support"
+            className={`underline underline-offset-2 hover:underline transition-colors ${
+              isLight ? 'text-slate-600 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
+            }`}
+          >
+            Support
+          </Link>
+          <span className="text-zinc-300">·</span>
+          <Link
+            to="/grievance"
+            className={`underline underline-offset-2 hover:underline transition-colors ${
+              isLight ? 'text-slate-600 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
+            }`}
+          >
+            Grievance
+          </Link>
+          <span className="text-zinc-300">·</span>
+          <Link
+            to="/delete-account"
+            className={`underline underline-offset-2 hover:underline transition-colors ${
+              isLight ? 'text-slate-600 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
+            }`}
+          >
+            Delete Account
           </Link>
         </div>
         <div className="mt-1">{chatBrandName} · Private standalone messenger</div>

@@ -97,7 +97,18 @@ export function decideNativeBackAction({
     return { type: 'back' }
   }
 
-  if (route === '/about' || route === '/privacy' || route === '/terms') {
+  // Standalone informational / legal subpages: Back from a direct open with no
+  // history returns to the app home instead of exiting the APK.
+  if (
+    route === '/about' ||
+    route === '/privacy' ||
+    route === '/terms' ||
+    route === '/grievance' ||
+    route === '/child-safety' ||
+    route === '/account-deletion-policy' ||
+    route === '/delete-account' ||
+    route === '/support'
+  ) {
     if (isChatAuthed && termsAccepted) {
       return { type: 'replace', to: '/chat' }
     }

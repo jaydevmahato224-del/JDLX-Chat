@@ -147,4 +147,22 @@ test('decideNativeBackAction handles /login, /about, /privacy, /terms, /chat, an
     }),
     { type: 'replace', to: '/chat' }
   )
+
+  // Compliance subpages behave like /privacy when opened directly on the APK
+  for (const pathname of ['/grievance', '/child-safety', '/account-deletion-policy', '/delete-account', '/support']) {
+    assert.deepEqual(
+      decideNativeBackAction({ pathname, historyIdx: 0, canGoBack: false, isChatAuthed: false }),
+      { type: 'replace', to: '/login' }
+    )
+    assert.deepEqual(
+      decideNativeBackAction({
+        pathname,
+        historyIdx: 0,
+        canGoBack: false,
+        isChatAuthed: true,
+        termsAccepted: true,
+      }),
+      { type: 'replace', to: '/chat' }
+    )
+  }
 })

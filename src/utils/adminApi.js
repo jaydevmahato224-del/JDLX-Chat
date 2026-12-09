@@ -261,6 +261,20 @@ export async function resolveSecurityEvent(eventId) {
   return { success: true, data: json?.data || json }
 }
 
+export async function getSecurityRetention() {
+  const res = await adminFetch('/admin/security/retention')
+  const json = await res.json().catch(() => null)
+  if (!res.ok) return { success: false, error: json?.message || 'Failed to fetch retention status' }
+  return { success: true, data: json?.data || json }
+}
+
+export async function runSecurityRetention() {
+  const res = await adminFetch('/admin/security/retention/run', { method: 'POST' })
+  const json = await res.json().catch(() => null)
+  if (!res.ok) return { success: false, error: json?.message || 'Failed to run retention sweep' }
+  return { success: true, data: json?.data || json }
+}
+
 export function isAdminAuthenticated() {
   return Boolean(getMemoryAdminToken())
 }
@@ -292,4 +306,46 @@ export async function getAdminInnovationAnalytics() {
   const json = await res.json().catch(() => null)
   if (!res.ok) return { success: false, error: json?.message || 'Failed to fetch innovation analytics' }
   return { success: true, data: json?.metrics || json?.data || [] }
+}
+
+// ── Help & Support ticket inbox ──
+
+export async function getAdminSupportTickets({ status = 'all', category = '', priority = '', q = '' } = {}) {
+  const params = new URLSearchParams()
+  if (status && status !== 'all') params.set('status', status)
+  if (category) params.set('category', category)
+  if (priority) params.set('priority', priority)
+  if (q) params.set('q', q)
+  const qs = params.toString() ? `?${params.toString()}` : ''
+  const res = await adminFetch(`/admin/support/tickets${qs}`)
+  const json = await res.json().catch(() => null)
+  if (!res.ok) return { success: false, error: json?.message || 'Failed to fetch support tickets' }
+  return { success: true, data: json?.data || json }
+}
+
+export async function getAdminSupportTicket(ticketId) {
+  const res = await adminFetch(`/admin/support/tickets/${ticketId}`)
+  const json = await res.json().catch(() => null)
+  if (!res.ok) return { success: false, error: json?.message || 'Failed to fetch support ticket' }
+  return { success: true, data: json?.data || json }
+}
+
+export async function postAdminSupportReply(ticketId, { message }) {
+  const res = await adminFetch(`/admin/support/tickets/${ticketId}/reply`, {
+    method: 'POST',
+    body: JSON.stringify({ message }),
+  })
+  const json = await res.json().catch(() => null)
+  if (!res.ok) return { success: false, error: json?.message || 'Failed to send support reply' }
+  return { success: true, data: json?.data || json }
+}
+
+export async function updateAdminSupportTicket(ticketId, payload) {
+  const res = await adminFetch(`/admin/support/tickets/${ticketId}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  })
+  const json = await res.json().catch(() => null)
+  if (!res.ok) return { success: false, error: json?.message || 'Failed to update support ticket' }
+  return { success: true, data: json?.data || json }
 }

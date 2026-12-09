@@ -90,7 +90,8 @@ import {
   PenLine,
   CircleOff,
   Info,
-  Megaphone
+  Megaphone,
+  LifeBuoy
 } from 'lucide-react'
 import QRCode from 'qrcode'
 import { useChatStore } from '../store/useChatStore'
@@ -1878,6 +1879,86 @@ export default function ChatConversation() {
   const [screenSecurity, setScreenSecurity] = useState(() => isScreenSecurityEnabled())
   const [stealthMode, setStealthMode] = useState(() => isStealthModeEnabled())
   const { showShield } = useScreenProtectionState()
+
+  // Active device sessions (Security & Data tab). Backed by the server-side
+  // refresh-session families so a stolen device can be signed out instantly.
+  const [chatSessions, setChatSessions] = useState([])
+  const [sessionsLoading, setSessionsLoading] = useState(false)
+  const [sessionActionBusy, setSessionActionBusy] = useState('')
+
+  const loadChatSessions = useCallback(async () => {
+    setSessionsLoading(true)
+    try {
+      const res = await apiFetch('/chat/auth/sessions', { timeoutMs: 15000 })
+      const json = await res.json().catch(() => ({}))
+      if (res.ok && json?.success) setChatSessions(json?.data?.sessions || [])
+    } catch {
+      /* device list is non-critical; keep the last known list */
+    } finally {
+      setSessionsLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (profileTab === 'security') loadChatSessions()
+  }, [profileTab, loadChatSessions])
+
+  const revokeChatSession = useCallback(async (sessionId) => {
+    if (!sessionId || sessionActionBusy) return
+    setSessionActionBusy(sessionId)
+    try {
+      const res = await apiFetch(`/chat/auth/sessions/${sessionId}/revoke`, {
+        method: 'POST',
+        timeoutMs: 15000,
+      })
+      const json = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(json?.error || json?.message || 'Could not sign out this device.')
+      if (json?.data?.current) {
+        chatLogout(true)
+        navigate('/chat/login', { replace: true })
+        return
+      }
+      setChatSessions((prev) => prev.filter((session) => session.session_id !== sessionId))
+      toast.success('Device signed out')
+    } catch (err) {
+      toast.error(err?.message || 'Could not sign out this device.')
+    } finally {
+      setSessionActionBusy('')
+    }
+  }, [sessionActionBusy, chatLogout, navigate])
+
+  const revokeOtherChatSessions = useCallback(async () => {
+    if (sessionActionBusy) return
+    setSessionActionBusy('others')
+    try {
+      const res = await apiFetch('/chat/auth/sessions/revoke-others', {
+        method: 'POST',
+        timeoutMs: 15000,
+      })
+      const json = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(json?.error || json?.message || 'Could not sign out other devices.')
+      setChatSessions((prev) => prev.filter((session) => session.current))
+      toast.success('Other devices signed out')
+    } catch (err) {
+      toast.error(err?.message || 'Could not sign out other devices.')
+    } finally {
+      setSessionActionBusy('')
+    }
+  }, [sessionActionBusy])
+
+  const formatSessionTime = useCallback((epochSeconds) => {
+    if (!epochSeconds) return 'Unknown'
+    try {
+      const date = new Date(Number(epochSeconds) * 1000)
+      const diffMinutes = Math.max(0, Math.round((Date.now() - date.getTime()) / 60000))
+      if (diffMinutes < 1) return 'Just now'
+      if (diffMinutes < 60) return `${diffMinutes}m ago`
+      if (diffMinutes < 1440) return `${Math.round(diffMinutes / 60)}h ago`
+      return date.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })
+    } catch {
+      return 'Unknown'
+    }
+  }, [])
 
   useEffect(() => {
     const handleStealthChange = (e) => {
@@ -13122,6 +13203,21 @@ export default function ChatConversation() {
                     <button
                       type="button"
                       onClick={() => {
+                        setShowProfileDrawer(false)
+                        navigate('/support')
+                      }}
+                      className={`w-full mb-2 py-2.5 rounded-2xl border text-xs font-bold flex items-center justify-center gap-2 cursor-pointer transition-all active:scale-98 ${
+                        isLight
+                          ? 'border-amber-200 bg-amber-50 text-amber-700 hover:bg-amber-100'
+                          : 'border-amber-500/20 bg-amber-500/10 text-amber-400 hover:bg-amber-500/15'
+                      }`}
+                    >
+                      <LifeBuoy className="w-4 h-4" />
+                      <span>Help &amp; Support</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
                         requestConfirm({
                           title: 'Log out?',
                           message: 'Are you sure you want to log out of JDLX Chat?',
@@ -13138,6 +13234,21 @@ export default function ChatConversation() {
                     >
                       <LogOut className="w-4 h-4" />
                       <span>Log Out of JDLX Chat</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowProfileDrawer(false)
+                        navigate('/delete-account')
+                      }}
+                      className={`w-full mt-2 py-2 rounded-2xl border text-[10.5px] font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-all active:scale-98 ${
+                        isLight
+                          ? 'border-rose-200 bg-rose-50 text-rose-600 hover:bg-rose-100'
+                          : 'border-rose-500/20 bg-transparent text-rose-400/90 hover:text-rose-300 hover:bg-rose-500/10'
+                      }`}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Delete Account &amp; Data</span>
                     </button>
                   </div>
                 </div>
@@ -13361,6 +13472,79 @@ export default function ChatConversation() {
                     </div>
                   </div>
 
+                  {/* Active Devices & Sessions */}
+                  <div className={`p-3.5 rounded-2xl border ${
+                    isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
+                  }`}>
+                    <div className="flex items-center justify-between gap-2 mb-2">
+                      <div className={`text-xs font-black uppercase tracking-wider flex items-center gap-1.5 ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
+                        <Smartphone className="w-3.5 h-3.5 text-amber-500" />
+                        <span>Active Devices &amp; Sessions</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={loadChatSessions}
+                        disabled={sessionsLoading}
+                        className={`text-[10px] font-black flex items-center gap-1 px-2 py-0.5 rounded-lg border transition-all cursor-pointer ${
+                          isLight ? 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100' : 'bg-[#27272a] border-[#3f3f46] text-zinc-300 hover:text-white'
+                        } ${sessionsLoading ? 'opacity-60' : ''}`}
+                      >
+                        <RefreshCw className={`w-3 h-3 ${sessionsLoading ? 'animate-spin' : ''}`} />
+                        <span>Refresh</span>
+                      </button>
+                    </div>
+                    {sessionsLoading && chatSessions.length === 0 ? (
+                      <p className={`text-[11px] ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>Loading devices…</p>
+                    ) : chatSessions.length === 0 ? (
+                      <p className={`text-[11px] ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>No active device sessions found.</p>
+                    ) : (
+                      <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1 custom-scrollbar">
+                        {chatSessions.map((session) => (
+                          <div
+                            key={session.session_id}
+                            className={`p-2 rounded-xl flex items-center justify-between gap-2 text-xs border ${
+                              isLight ? 'bg-white border-slate-200' : 'bg-[#0f1114] border-white/[0.07]'
+                            }`}
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className={`font-bold truncate flex items-center gap-1.5 ${isLight ? 'text-slate-800' : 'text-zinc-200'}`}>
+                                <span className="truncate">{session.device_label || 'Unknown device'}</span>
+                                {session.current && (
+                                  <span className="text-[8.5px] px-1.5 py-0.2 rounded-full font-black uppercase tracking-wider bg-emerald-500/15 text-emerald-500 border border-emerald-500/30 shrink-0">This device</span>
+                                )}
+                              </div>
+                              <div className={`text-[9.5px] font-medium truncate ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>
+                                {session.ip_address ? `${session.ip_address} · ` : ''}Active {formatSessionTime(session.last_active_at)}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => revokeChatSession(session.session_id)}
+                              disabled={Boolean(sessionActionBusy)}
+                              className={`px-2 py-1 rounded-lg text-[10px] font-black border transition-all cursor-pointer shrink-0 ${
+                                sessionActionBusy === session.session_id
+                                  ? 'opacity-50'
+                                  : 'bg-rose-500/10 text-rose-500 border-rose-500/30 hover:bg-rose-500/20'
+                              }`}
+                            >
+                              {sessionActionBusy === session.session_id ? 'Signing out…' : session.current ? 'Sign out' : 'Revoke'}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {chatSessions.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={revokeOtherChatSessions}
+                        disabled={Boolean(sessionActionBusy)}
+                        className="mt-2 w-full py-1.5 rounded-xl bg-rose-500/10 text-rose-500 border border-rose-500/30 text-[10.5px] font-black uppercase tracking-wider hover:bg-rose-500/20 transition-all cursor-pointer disabled:opacity-50"
+                      >
+                        {sessionActionBusy === 'others' ? 'Signing out other devices…' : 'Sign out all other devices'}
+                      </button>
+                    )}
+                  </div>
+
                   {/* Change Password */}
                   <div className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
                     isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
@@ -13469,6 +13653,21 @@ export default function ChatConversation() {
                     <button
                       type="button"
                       onClick={() => {
+                        setShowProfileDrawer(false)
+                        navigate('/support')
+                      }}
+                      className={`w-full mb-2 py-2.5 rounded-2xl border text-xs font-bold flex items-center justify-center gap-2 cursor-pointer transition-all active:scale-98 ${
+                        isLight
+                          ? 'border-amber-200 bg-amber-50 text-amber-700 hover:bg-amber-100'
+                          : 'border-amber-500/20 bg-amber-500/10 text-amber-400 hover:bg-amber-500/15'
+                      }`}
+                    >
+                      <LifeBuoy className="w-4 h-4" />
+                      <span>Help &amp; Support</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
                         requestConfirm({
                           title: 'Log out?',
                           message: 'Are you sure you want to log out of JDLX Chat?',
@@ -13485,6 +13684,21 @@ export default function ChatConversation() {
                     >
                       <LogOut className="w-4 h-4" />
                       <span>Log Out of JDLX Chat</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowProfileDrawer(false)
+                        navigate('/delete-account')
+                      }}
+                      className={`w-full mt-2 py-2 rounded-2xl border text-[10.5px] font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-all active:scale-98 ${
+                        isLight
+                          ? 'border-rose-200 bg-rose-50 text-rose-600 hover:bg-rose-100'
+                          : 'border-rose-500/20 bg-transparent text-rose-400/90 hover:text-rose-300 hover:bg-rose-500/10'
+                      }`}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Delete Account &amp; Data</span>
                     </button>
                   </div>
                 </div>

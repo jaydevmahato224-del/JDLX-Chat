@@ -27,10 +27,16 @@ The App is provided "as is" without warranties of any kind. We do not guarantee 
 ## 8. Limitation of Liability
 To the fullest extent permitted by law, we are not liable for any indirect, incidental, or consequential damages arising out of your use of the App.
 
-## 9. Governing Law
+## 9. Account Deletion
+You may permanently delete your account and personal data at any time from the App (Profile → Delete Account) or from the website Delete Account page. Deletion is immediate on our active systems and covers the data described in our Account & Data Deletion Policy. Some records may be retained where required by law or for safety and moderation purposes.
+
+## 10. Grievance Redressal & IT Rules Compliance
+We comply with the Information Technology Act, 2000 and the Information Technology (Intermediary Guidelines and Digital Media Ethics Code) Rules, 2021. A Grievance Officer is appointed and their contact details are published in our Grievance Redressal Policy. Complaints are acknowledged within 24 hours and resolved within 15 days. We remove or disable access to unlawful content upon a court order or a direction from a competent government authority, prohibit unlawful and harmful content (including child sexual abuse material), and cooperate with law enforcement agencies. You can report users or content in the App or email support@jdlxmobile.in.
+
+## 11. Governing Law
 These Terms are governed by the laws of India. Any disputes will be subject to the jurisdiction of the appropriate courts in India.
 
-## 10. Changes to Terms
+## 12. Changes to Terms
 We may update these Terms from time to time. Continued use of the App after changes are posted constitutes acceptance of the revised Terms.
 `
 

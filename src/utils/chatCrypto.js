@@ -17,7 +17,9 @@
  *
  * Limitation worth knowing: the server distributes public keys, so without an
  * out-of-band fingerprint comparison a malicious server could substitute a
- * key (MITM). Key verification UI is not implemented yet.
+ * key (MITM). The Security & Data tab provides the safety-number comparison
+ * (verifiedContacts) and warns when a peer's key changes, but users must
+ * actually compare fingerprints out of band to close that gap.
  */
 
 const KEY_CACHE = new Map()

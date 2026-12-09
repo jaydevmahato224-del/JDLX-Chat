@@ -33,11 +33,34 @@ We use industry-standard encryption and security measures to protect your data. 
 ## 9. Children's Privacy
 The App is not intended for children under 13. We do not knowingly collect personal information from children under 13. If you believe a child has provided us with personal information, please contact us.
 
-## 10. Changes to This Policy
+## 10. Permissions We Request
+The App asks for device permissions only when a feature needs them, and you can deny any permission and still use the rest of the App:
+- Microphone: record voice notes and make voice or video calls. Audio is captured only while you are recording or on a call.
+- Camera: make video calls and take photos you choose to send. The camera is active only while you are using it.
+- Contacts (optional): match your address book on your device to suggest friends who already use the App. Contact data is used for matching and is not sold or shared for advertising.
+- Notifications (Android 13+): show new message, call, and update alerts. You can turn notifications off at any time in App settings or system settings.
+- Full-screen call alerts (Android 14+): show the incoming-call screen over the lock screen. This can be disabled in system settings.
+- Photos, files, and media: upload images, voice notes, videos, or files you explicitly pick. We only receive the items you choose to send.
+
+## 11. Data Collection & Permission Disclosure
+We collect the minimum data needed to run the App:
+- Account data: name, username, email or phone number, password hash, and optional profile details (bio, gender, avatar).
+- Message metadata: sender, recipient, timestamps, delivery and read state. Message content is end-to-end encrypted and not readable by us.
+- Device and usage data: app version, device model, operating system, crash logs, and feature usage counters. These are used for compatibility, security, and product improvement, and are never sold.
+- Safety data: blocks, reports, and suspicious-link domain hashes used to keep users safe.
+We do not sell personal data and do not use message content for advertising.
+
+## 12. Account & Data Deletion
+You can permanently delete your account and personal data at any time:
+- In the App: Profile → Delete Account.
+- On the website: open the Delete Account page and confirm with your username/email/mobile number and password.
+Deletion removes your profile, credentials, contacts, blocks, reports you filed, statuses, memories, settings, push tokens, and your messages in direct chats. See the Account & Data Deletion Policy for full details, including limited records that may be retained for legal and safety obligations.
+
+## 13. Changes to This Policy
 We may update this Privacy Policy from time to time. Continued use of the App after changes are posted constitutes acceptance of the revised policy.
 
-## 11. Contact Us
-If you have questions about this Privacy Policy or your data, contact us at support@jdlxmobile.in.
+## 14. Contact Us
+If you have questions about this Privacy Policy or your data, contact us at support@jdlxmobile.in. Grievance Officer details are published in our Grievance Redressal Policy.
 `
 
 export default function PrivacyPolicy() {
