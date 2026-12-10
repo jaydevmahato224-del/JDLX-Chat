@@ -8,9 +8,11 @@ import {
   readMutedRoomsPref,
   readNotificationPreviewPref,
   readPushPausedPref,
+  readDeletedRoomsPref,
   readHiddenRoomsPref,
   shouldShowFullScreenPrompt,
   writeAccountPrefJson,
+  writeDeletedRoomsPref,
   writeHiddenRoomsPref,
   writeMutedRoomsPref,
   writeNotificationPreviewPref,
@@ -85,4 +87,19 @@ test('accountPrefsStorage migrates legacy keys into per-user keys and prevents c
   assert.equal(shouldShowFullScreenPrompt(storage, 1, t0 + 1000), false)
   assert.equal(shouldShowFullScreenPrompt(storage, 1, t0 + 25 * 3600 * 1000), true)
   assert.equal(shouldShowFullScreenPrompt(storage, 2, t0 + 1000), true)
+})
+
+test('deleted rooms pref round-trips per account and rejects non-object shapes', () => {
+  const storage = createMemStorage()
+  assert.deepEqual(readDeletedRoomsPref(storage, 1), {})
+
+  writeDeletedRoomsPref(storage, 1, { '42': 1700000000000 })
+  assert.deepEqual(readDeletedRoomsPref(storage, 1), { '42': 1700000000000 })
+  assert.deepEqual(readDeletedRoomsPref(storage, 2), {}, 'account 2 must not see account 1 deletions')
+
+  writeDeletedRoomsPref(storage, 1, [1, 2, 3])
+  assert.deepEqual(readDeletedRoomsPref(storage, 1), {}, 'array shapes normalize to empty map')
+
+  writeDeletedRoomsPref(storage, 1, null)
+  assert.deepEqual(readDeletedRoomsPref(storage, 1), {})
 })

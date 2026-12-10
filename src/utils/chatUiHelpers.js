@@ -143,6 +143,30 @@ export function getMeaningfulMessageText(m) {
   return raw
 }
 
+/**
+ * Instant (after-viewing) auto-delete partition: split a room's seen
+ * messages into own vs peer ids for deletion when the room is left.
+ * Eligibility mirrors the timer engine: confirmed (id > 0), not deleted,
+ * created at/after the mode baseline, and present in the seen set.
+ * `seenIds` may be a Set or a Map (the engine's seen-timestamps map works).
+ */
+export function partitionInstantDeleteIds(messages, seenIds, baselineMs, isOwnMessage) {
+  const ownIds = []
+  const peerIds = []
+  if (!Array.isArray(messages) || !seenIds || typeof seenIds.has !== 'function') {
+    return { ownIds, peerIds }
+  }
+  for (const m of messages) {
+    if (!m || typeof m.id !== 'number' || m.id <= 0 || m.deleted || m.message_type === 'deleted' || !m.created_at) continue
+    if (!seenIds.has(m.id)) continue
+    const createdMs = new Date(m.created_at).getTime()
+    if (!createdMs || (baselineMs > 0 && createdMs < baselineMs)) continue
+    if (isOwnMessage(m)) ownIds.push(m.id)
+    else peerIds.push(m.id)
+  }
+  return { ownIds, peerIds }
+}
+
 export function findChatSearchMatches(messages, query) {
   const needle = query.trim().toLowerCase()
   if (!needle) return []
@@ -171,6 +195,7 @@ export function sanitizeSafeUrl(url, fallback = '#') {
 }
 
 export const DISAPPEARING_OPTIONS = [
+  { id: 'instant', label: 'Instant — after viewing', subtitle: 'Seen messages disappear the next time you leave and reopen this chat', icon: 'zap' },
   { id: '5m', label: '5 Minutes', subtitle: 'Disappears 5 minutes after sending (great for testing)', icon: 'timer', ms: 5 * 60 * 1000 },
   { id: '1h', label: '1 Hour', subtitle: 'Disappears 1 hour after sending', icon: 'timer', ms: 60 * 60 * 1000 },
   { id: '24h', label: '24 Hours', subtitle: 'Disappears 24 hours after sending', icon: 'timer', ms: 24 * 60 * 60 * 1000 },

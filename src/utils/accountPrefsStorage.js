@@ -16,6 +16,7 @@ export const ACCOUNT_SCOPED_PREF_BASES = Object.freeze({
   notificationPreview: 'jdlx_chat_notification_preview',
   fullScreenPromptAt: 'jdlx_chat_fs_prompt_at',
   hiddenRooms: 'jdlx_chat_hidden_rooms',
+  deletedRooms: 'jdlx_chat_deleted_rooms',
 })
 
 export function buildAccountPrefKey(baseKey, userId) {
@@ -154,6 +155,25 @@ export function writeHiddenRoomsPref(storage, userId, value) {
     ACCOUNT_SCOPED_PREF_BASES.hiddenRooms,
     userId,
     Array.isArray(value) ? value : []
+  )
+}
+
+/**
+ * Deleted chats (WhatsApp-style): map of roomId -> deletion epoch ms.
+ * Unlike hidden rooms these stay out of every list tab until a message
+ * newer than the deletion timestamp resurrects the conversation.
+ */
+export function readDeletedRoomsPref(storage, userId) {
+  const saved = readAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.deletedRooms, userId, {})
+  return saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {}
+}
+
+export function writeDeletedRoomsPref(storage, userId, value) {
+  return writeAccountPrefJson(
+    storage,
+    ACCOUNT_SCOPED_PREF_BASES.deletedRooms,
+    userId,
+    value && typeof value === 'object' && !Array.isArray(value) ? value : {}
   )
 }
 

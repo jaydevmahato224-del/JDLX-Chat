@@ -1133,7 +1133,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                         </span>
                       )}
                       {disappearingMode !== 'off' && (
-                        <span title={`Expires in ${disappearingMode}`} className="inline-flex items-center ml-0.5">
+                        <span title={disappearingMode === 'instant' ? 'Instant auto-delete after viewing' : `Expires in ${disappearingMode}`} className="inline-flex items-center ml-0.5">
                           <Timer className="w-2.5 h-2.5 text-amber-400" />
                         </span>
                       )}

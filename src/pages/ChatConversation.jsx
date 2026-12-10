@@ -59,6 +59,7 @@ import {
   Reply,
   Forward,
   CameraOff,
+  Zap,
   Loader2,
   Smile,
   FileText,
@@ -187,6 +188,8 @@ import {
   readAccountPrefJson,
   readHiddenRoomsPref,
   writeHiddenRoomsPref,
+  readDeletedRoomsPref,
+  writeDeletedRoomsPref,
   readMutedRoomsPref,
   readNotificationPreviewPref,
   readPushPausedPref,
@@ -289,6 +292,7 @@ import {
   formatTime,
   getChatAttachmentKind,
   getMeaningfulMessageText,
+  partitionInstantDeleteIds,
   getMediaFileName,
   getMessageMediaFallbackLabel,
   isWideChatViewport,
@@ -1596,6 +1600,40 @@ export default function ChatConversation() {
     return () => clearInterval(interval)
   }, [activeRoomId, currentDisappearingMode, currentDisappearingBaseline, messages, chatUser?.id, chatUser?.username, deleteMessage, activeConversation, getContactKeys])
 
+  // Instant auto-delete (after viewing): messages stay visible for the
+  // whole viewing session; when the room is left (switch chat or mobile
+  // back to list), everything seen during that visit is reaped — own
+  // messages for everyone, peer messages delete-for-me — so reopening the
+  // room never shows them again. Declaration order matters: the sweep
+  // runs before the snapshot capture in the same commit after a switch.
+  const instantSeenSnapshotRef = useRef({ roomId: null, ownIds: [], peerIds: [] })
+  const instantPrevRoomRef = useRef({ roomId: null, mobileView: null })
+  useEffect(() => {
+    const prev = instantPrevRoomRef.current
+    const leftRoom = Boolean(prev.roomId) && !sameId(prev.roomId, activeRoomId)
+    const leftViaMobileBack = Boolean(prev.roomId) && sameId(prev.roomId, activeRoomId) && prev.mobileView === 'chat' && mobileView !== 'chat'
+    if ((leftRoom || leftViaMobileBack) && getDisappearingMode(prev.roomId) === 'instant') {
+      const snap = instantSeenSnapshotRef.current
+      if (snap.roomId && sameId(snap.roomId, prev.roomId)) {
+        snap.peerIds.forEach((id) => deleteMessage(id, 'me'))
+        snap.ownIds.forEach((id) => deleteMessage(id, 'everyone'))
+        instantSeenSnapshotRef.current = { roomId: null, ownIds: [], peerIds: [] }
+      }
+    }
+    instantPrevRoomRef.current = { roomId: activeRoomId, mobileView }
+  }, [activeRoomId, mobileView, getDisappearingMode, deleteMessage])
+
+  useEffect(() => {
+    if (!activeRoomId || currentDisappearingMode !== 'instant') return
+    const { ownIds, peerIds } = partitionInstantDeleteIds(
+      messages,
+      seenTimestampsRef.current,
+      currentDisappearingBaseline,
+      (m) => sameId(m.user_id, chatUser?.id) || (m.sender_type === 'user' && m.username === chatUser?.username)
+    )
+    instantSeenSnapshotRef.current = { roomId: activeRoomId, ownIds, peerIds }
+  }, [messages, activeRoomId, currentDisappearingMode, currentDisappearingBaseline, chatUser?.id, chatUser?.username])
+
   // ── SEND & RECEIVE STATUS TICKS (Single tick = Sent, Double tick = Delivered, Highlighted = Seen) ──
   const renderMessageStatusTicks = useCallback((targetMsg, { isFloatingDark = false, isAlbum = false, albumMessages = [], onRetry = null } = {}) => {
     if (!targetMsg) return null
@@ -2726,6 +2764,7 @@ export default function ChatConversation() {
     const nextDisBaselines = readAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.disappearingBaselines, uid, {})
     const nextVerified = readAccountPrefJson(storage, ACCOUNT_SCOPED_PREF_BASES.verifiedContacts, uid, {})
     const nextHidden = readHiddenRoomsPref(storage, uid)
+    const nextDeleted = readDeletedRoomsPref(storage, uid)
     Promise.resolve().then(() => {
       setPinnedRoomIds(Array.isArray(nextPinned) ? nextPinned : [])
       setMutedRooms(nextMuted)
@@ -2734,6 +2773,8 @@ export default function ChatConversation() {
       setVerifiedContacts(nextVerified && typeof nextVerified === 'object' && !Array.isArray(nextVerified) ? nextVerified : {})
       hiddenRoomIdsRef.current = Array.isArray(nextHidden) ? nextHidden : []
       setHiddenRoomIds(Array.isArray(nextHidden) ? nextHidden : [])
+      deletedRoomsRef.current = nextDeleted && typeof nextDeleted === 'object' && !Array.isArray(nextDeleted) ? nextDeleted : {}
+      setDeletedRooms(deletedRoomsRef.current)
     })
   }, [chatUser?.id])
 
@@ -2797,6 +2838,56 @@ export default function ChatConversation() {
     writeHiddenRoomsPref(storage, chatUser?.id, next)
   }, [chatUser?.id])
 
+  // Deleted chats (WhatsApp-style Delete Chat): roomId -> deletion time.
+  // Excluded from every list tab until a message newer than the deletion
+  // resurrects the conversation (pruned in the effect below).
+  const [deletedRooms, setDeletedRooms] = useState(() => {
+    const storage = typeof localStorage !== 'undefined' ? localStorage : null
+    return readDeletedRoomsPref(storage, chatUser?.id)
+  })
+
+  const deletedRoomsRef = useRef(deletedRooms)
+  deletedRoomsRef.current = deletedRooms
+
+  const persistDeletedRooms = useCallback((next) => {
+    const storage = typeof localStorage !== 'undefined' ? localStorage : null
+    writeDeletedRoomsPref(storage, chatUser?.id, next)
+  }, [chatUser?.id])
+
+  const isConversationDeleted = useCallback((c) => {
+    if (!c?.id || isTeamSystemIdentity(c)) return false
+    const at = deletedRoomsRef.current[String(c.id)]
+    if (!at) return false
+    const lastMs = new Date(c.last_message_at || c.last_message_created_at || 0).getTime()
+    return !(lastMs && lastMs > at)
+  }, [])
+
+  const markRoomDeleted = useCallback((roomId) => {
+    if (!roomId || roomId === 'jdlx-team') return
+    const next = { ...deletedRoomsRef.current, [String(roomId)]: Date.now() }
+    deletedRoomsRef.current = next
+    setDeletedRooms(next)
+    persistDeletedRooms(next)
+  }, [persistDeletedRooms])
+
+  // Resurrect deleted chats when a newer message arrives in them.
+  useEffect(() => {
+    const entries = Object.entries(deletedRooms)
+    if (entries.length === 0) return
+    const staleRoomIds = entries.filter(([roomId, at]) => {
+      const conv = (conversations || []).find((c) => sameId(c.id, roomId))
+      if (!conv) return false
+      const lastMs = new Date(conv.last_message_at || conv.last_message_created_at || 0).getTime()
+      return lastMs && lastMs > at
+    }).map(([roomId]) => roomId)
+    if (staleRoomIds.length === 0) return
+    const next = { ...deletedRooms }
+    staleRoomIds.forEach((roomId) => { delete next[roomId] })
+    deletedRoomsRef.current = next
+    setDeletedRooms(next)
+    persistDeletedRooms(next)
+  }, [conversations, deletedRooms, persistDeletedRooms])
+
   // Thumb filter tabs for sidebar ('all' | 'unread' | 'pinned' | 'hidden')
   const [conversationTabFilter, setConversationTabFilter] = useState('all')
 
@@ -2828,8 +2919,8 @@ export default function ChatConversation() {
 
   const hiddenConversations = useMemo(() => {
     const hiddenIds = hiddenRoomIdsRef.current
-    return (conversations || []).filter((c) => !isTeamSystemIdentity(c) && hiddenIds.some((id) => sameId(id, c.id)))
-  }, [conversations, hiddenRoomIds])
+    return (conversations || []).filter((c) => !isTeamSystemIdentity(c) && hiddenIds.some((id) => sameId(id, c.id)) && !isConversationDeleted(c))
+  }, [conversations, hiddenRoomIds, isConversationDeleted])
 
   const pinnedRoomIdsRef = useRef(pinnedRoomIds)
   pinnedRoomIdsRef.current = pinnedRoomIds
@@ -2872,13 +2963,6 @@ export default function ChatConversation() {
       duration: 2000
     })
   }, [conversations, getContactDisplayName, persistHiddenRoomIds])
-
-  // Pinned ids can arrive as strings (localStorage / notification payloads), so
-  // compare with sameId like the rest of the inbox instead of strict ===.
-  const isActiveRoomPinned = useMemo(
-    () => Boolean(activeRoomId) && pinnedRoomIds.some((id) => sameId(id, activeRoomId)),
-    [pinnedRoomIds, activeRoomId]
-  )
 
   // Swiped-open conversation row ID (mobile swipe to reveal Pin/Clear)
   const [openSwipeId, setOpenSwipeId] = useState(null)
@@ -3130,14 +3214,14 @@ export default function ChatConversation() {
   const disappearingDialogRef = useDialogA11y(showDisappearingModal, () => setShowDisappearingModal(false))
   const pwaDialogRef = useDialogA11y(showPwaInstallModal, () => setShowPwaInstallModal(false))
 
-  const openClearConversationConfirm = useCallback((roomId, displayName, { onSuccess, errorMessage = 'Could not clear conversation' } = {}) => {
+  const openClearConversationConfirm = useCallback((roomId, displayName, { onSuccess, errorMessage = 'Could not clear conversation', title = 'Clear conversation?', message, confirmLabel = 'Clear', successMessage = 'Conversation cleared' } = {}) => {
     if (!roomId || roomId === 'jdlx-team') return
     requestConfirm({
-      title: 'Clear conversation?',
-      message: displayName
+      title,
+      message: message || (displayName
         ? `Clear all messages in chat with ${displayName}? This cannot be undone.`
-        : 'Clear all messages in this conversation? This cannot be undone.',
-      confirmLabel: 'Clear',
+        : 'Clear all messages in this conversation? This cannot be undone.'),
+      confirmLabel,
       destructive: true,
       icon: 'trash',
       checkboxLabel: 'Also delete saved Memories from this chat',
@@ -3146,7 +3230,7 @@ export default function ChatConversation() {
         const ok = await clearChatHistory(roomId, { clearMemories: Boolean(checkboxChecked) })
         if (ok) {
           onSuccess?.()
-          toast.success('Conversation cleared')
+          toast.success(successMessage)
         } else {
           toast.error(errorMessage)
         }
@@ -3160,6 +3244,29 @@ export default function ChatConversation() {
     const displayName = getContactDisplayName(conv) || (conv.contact_username ? `@${conv.contact_username}` : 'this user')
     openClearConversationConfirm(conv.id, displayName)
   }, [getContactDisplayName, openClearConversationConfirm])
+
+  // WhatsApp-style Delete Chat: clear the conversation (existing watermark
+  // flow) and drop it from every list tab until a newer message resurrects
+  // it. The friendship itself is untouched.
+  const handleDeleteChat = useCallback((conv) => {
+    if (!conv?.id || conv.id === 'jdlx-team' || isTeamSystemIdentity(conv)) return
+    const displayName = getContactDisplayName(conv) || (conv.contact_username ? `@${conv.contact_username}` : 'this user')
+    openClearConversationConfirm(conv.id, displayName, {
+      title: 'Delete this chat?',
+      message: `Delete the entire conversation with ${displayName}? It will be removed from your chat list and its messages will be cleared on this device. If either of you messages again, the chat will reappear (empty).`,
+      confirmLabel: 'Delete Chat',
+      errorMessage: 'Could not delete this chat',
+      successMessage: 'Chat deleted',
+      onSuccess: () => {
+        markRoomDeleted(conv.id)
+        setFriendQuickActionsTarget(null)
+        if (sameId(activeRoomId, conv.id)) {
+          setMobileView('list')
+          useChatStore.setState({ activeRoomId: null, activeConversation: null, messages: [] })
+        }
+      },
+    })
+  }, [activeRoomId, getContactDisplayName, markRoomDeleted, openClearConversationConfirm])
 
   // Pull-to-Refresh on Conversation List (Mobile touch)
   const [pullY, setPullY] = useState(0)
@@ -7110,6 +7217,7 @@ export default function ChatConversation() {
     let list = inbox.filter((c) => {
       const isTeam = isTeamSystemIdentity(c)
       if (!isTeam && hiddenRoomIds.some((id) => sameId(id, c.id))) return false
+      if (!isTeam && isConversationDeleted(c)) return false
       return matchesConversationQuery(c)
     })
 
@@ -7120,19 +7228,19 @@ export default function ChatConversation() {
     }
 
     return list.slice().sort(sortByPinned)
-  }, [conversations, teamUpdatesSummary, conversationTabFilter, pinnedRoomIds, hiddenRoomIds, hiddenConversations, matchesConversationQuery, sortByPinned])
+  }, [conversations, teamUpdatesSummary, conversationTabFilter, pinnedRoomIds, hiddenRoomIds, hiddenConversations, matchesConversationQuery, sortByPinned, isConversationDeleted])
 
   const visibleConversationsCount = useMemo(() => {
-    return (conversations || []).filter((c) => !hiddenRoomIds.some((id) => sameId(id, c.id))).length
-  }, [conversations, hiddenRoomIds])
+    return (conversations || []).filter((c) => !hiddenRoomIds.some((id) => sameId(id, c.id)) && !isConversationDeleted(c)).length
+  }, [conversations, hiddenRoomIds, isConversationDeleted])
 
   const unreadConversationsCount = useMemo(() => {
-    return (conversations || []).filter((c) => (c.unread_count || 0) > 0 && !hiddenRoomIds.some((id) => sameId(id, c.id))).length + (teamUpdatesSummary?.unread_count > 0 ? 1 : 0)
-  }, [conversations, teamUpdatesSummary, hiddenRoomIds])
+    return (conversations || []).filter((c) => (c.unread_count || 0) > 0 && !hiddenRoomIds.some((id) => sameId(id, c.id)) && !isConversationDeleted(c)).length + (teamUpdatesSummary?.unread_count > 0 ? 1 : 0)
+  }, [conversations, teamUpdatesSummary, hiddenRoomIds, isConversationDeleted])
 
   const pinnedConversationsCount = useMemo(() => {
-    return (conversations || []).filter((c) => pinnedRoomIds.some((id) => sameId(id, c.id))).length
-  }, [conversations, pinnedRoomIds])
+    return (conversations || []).filter((c) => pinnedRoomIds.some((id) => sameId(id, c.id)) && !isConversationDeleted(c)).length
+  }, [conversations, pinnedRoomIds, isConversationDeleted])
 
   const hiddenUnreadConversationsCount = useMemo(() => {
     return hiddenConversations.filter((c) => (c.unread_count || 0) > 0).length
@@ -7813,7 +7921,7 @@ export default function ChatConversation() {
         </div>
 
         {/* Right (Mobile < sm): Streamlined 4-Icon Classic Action Cluster + Quick Menu */}
-        <div className="flex sm:hidden items-center gap-0.5 shrink-0">
+        <div className="flex md:hidden items-center gap-0.5 shrink-0">
           {featureFlags?.mood_connect !== false && (
             <button
               type="button"
@@ -7842,6 +7950,7 @@ export default function ChatConversation() {
             type="button"
             onClick={() => {
               triggerHaptic('light')
+              setFriendModalTab('search')
               setShowAddFriendModal(true)
               fetchFriendsAndRequests()
             }}
@@ -8117,7 +8226,7 @@ export default function ChatConversation() {
         </div>
 
         {/* Right (Desktop & Tablet sm+): Full Quick Actions */}
-        <div className="hidden sm:flex items-center gap-1.5 sm:gap-2 shrink-0">
+        <div className="hidden md:flex items-center gap-1.5 sm:gap-2 shrink-0">
           {featureFlags?.mood_connect !== false && (
             <button
               type="button"
@@ -8151,6 +8260,7 @@ export default function ChatConversation() {
           {/* Add Friend Button (+👤) */}
           <button type="button"
             onClick={() => {
+              setFriendModalTab('search')
               setShowAddFriendModal(true)
               fetchFriendsAndRequests()
             }}
@@ -8902,27 +9012,6 @@ export default function ChatConversation() {
                             )}
                           </button>
 
-                          <button
-                            type="button"
-                            onClick={() => {
-                              triggerHaptic('light')
-                              setShowFriendsMenu(false)
-                              setDisappearingModalContact(activeConversation)
-                              setShowDisappearingModal(true)
-                            }}
-                            className={`w-full px-2.5 py-1.5 text-left rounded-xl text-xs font-bold flex items-center justify-between transition-colors cursor-pointer ${
-                              isLight ? 'hover:bg-amber-50 text-slate-800' : 'hover:bg-yellow-500/10 text-zinc-200'
-                            }`}
-                          >
-                            <div className="flex items-center gap-2.5">
-                              <Timer className="w-3.5 h-3.5 text-amber-500" />
-                              <span>Auto-Delete Messages</span>
-                            </div>
-                            <span className="text-[9px] font-mono font-bold px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-400">
-                              {currentDisappearingMode === 'off' ? 'Off' : currentDisappearingMode}
-                            </span>
-                          </button>
-
                           <div className="pt-1 mt-1 border-t border-amber-500/10 space-y-0.5">
                             <span className="px-2.5 py-1 text-[9px] font-black uppercase tracking-wider opacity-50 block">
                               Sort Friends By
@@ -8932,6 +9021,7 @@ export default function ChatConversation() {
                               onClick={() => {
                                 triggerHaptic('light')
                                 setFriendsSortMode('online')
+                                setShowFriendsMenu(false)
                               }}
                               className={`w-full px-2.5 py-1 text-left rounded-lg text-[11px] font-bold flex items-center justify-between cursor-pointer ${
                                 friendsSortMode === 'online'
@@ -8950,6 +9040,7 @@ export default function ChatConversation() {
                               onClick={() => {
                                 triggerHaptic('light')
                                 setFriendsSortMode('alphabetical')
+                                setShowFriendsMenu(false)
                               }}
                               className={`w-full px-2.5 py-1 text-left rounded-lg text-[11px] font-bold flex items-center justify-between cursor-pointer ${
                                 friendsSortMode === 'alphabetical'
@@ -10008,10 +10099,10 @@ export default function ChatConversation() {
                               setShowDisappearingModal(true)
                             }}
                             className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9.5px] font-mono font-bold bg-amber-500/15 text-amber-500 dark:text-[#facc15] border border-amber-500/30 hover:bg-amber-500/25 transition-all cursor-pointer shrink-0"
-                            title={`Disappearing messages: ${currentDisappearingMode}`}
+                            title={currentDisappearingMode === 'instant' ? 'Instant auto-delete: seen messages disappear after you leave this chat' : `Disappearing messages: ${currentDisappearingMode}`}
                           >
-                            <Timer className="w-2.5 h-2.5" />
-                            <span>{currentDisappearingMode}</span>
+                            {currentDisappearingMode === 'instant' ? <Zap className="w-2.5 h-2.5" /> : <Timer className="w-2.5 h-2.5" />}
+                            <span>{currentDisappearingMode === 'instant' ? 'Instant' : currentDisappearingMode}</span>
                           </button>
                         )}
                         {featureFlags?.mood_connect !== false && activeFriendMood && (
@@ -10144,7 +10235,7 @@ export default function ChatConversation() {
                     }}
                     title="Call history"
                     aria-label="Call history"
-                    className="hidden sm:inline-flex ui-icon-btn h-9 w-9"
+                    className="hidden md:inline-flex ui-icon-btn h-9 w-9"
                   >
                     <History className="w-4 h-4 stroke-[1.85]" />
                   </button>}
@@ -10161,7 +10252,7 @@ export default function ChatConversation() {
                     }}
                     title={isSearchingChat ? "Close search" : "Search in conversation"}
                     aria-label={isSearchingChat ? "Close search" : "Search in conversation"}
-                    className={`hidden sm:inline-flex ui-icon-btn h-9 w-9 ${isSearchingChat ? 'bg-amber-500/15 text-amber-500 dark:text-[#facc15]' : ''}`}
+                    className={`hidden md:inline-flex ui-icon-btn h-9 w-9 ${isSearchingChat ? 'bg-amber-500/15 text-amber-500 dark:text-[#facc15]' : ''}`}
                   >
                     <Search className="w-4 h-4 stroke-[1.85]" />
                   </button>
@@ -10175,13 +10266,13 @@ export default function ChatConversation() {
                     }}
                     title="Contact info & settings"
                     aria-label="Contact info & settings"
-                    className="hidden sm:inline-flex ui-icon-btn h-9 w-9"
+                    className="hidden md:inline-flex ui-icon-btn h-9 w-9"
                   >
-                    <MoreVertical className="w-4 h-4 stroke-[1.85]" />
+                    <Info className="w-4 h-4 stroke-[1.85]" />
                   </button>
 
                   {/* Mobile Chat Overflow Menu (Contact Info, Search, History, Capsule, Timer, Mute, Wallpaper, Starred) */}
-                  <div className="relative sm:hidden" ref={mobileChatMenuRef}>
+                  <div className="relative md:hidden" ref={mobileChatMenuRef}>
                     <button
                       type="button"
                       onClick={() => {
@@ -10293,7 +10384,7 @@ export default function ChatConversation() {
                           </span>
                           {currentDisappearingMode !== 'off' && (
                             <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-500 dark:text-[#facc15]">
-                              {currentDisappearingMode}
+                              {currentDisappearingMode === 'instant' ? 'Instant' : currentDisappearingMode}
                             </span>
                           )}
                         </button>
@@ -12668,45 +12759,6 @@ export default function ChatConversation() {
                     </p>
                   </div>
 
-                  {/* Prominent Settings Button inside Profile Page */}
-                  <div className="pt-1">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        triggerHaptic('light')
-                        setProfileTab('settings')
-                      }}
-                      className={`w-full p-3.5 rounded-2xl border flex items-center justify-between transition-all cursor-pointer group active:scale-[0.99] ${
-                        isLight
-                          ? 'bg-gradient-to-r from-amber-50 to-amber-100/60 hover:from-amber-100 hover:to-amber-200/70 border-amber-200 text-slate-900 shadow-xs'
-                          : 'bg-gradient-to-r from-[#18181b] to-[#202025] hover:from-[#202025] hover:to-[#27272a] border-[#facc15]/30 hover:border-[#facc15]/60 text-white shadow-md shadow-yellow-500/5'
-                      }`}
-                    >
-                      <div className="flex items-center gap-3">
-                        <div className={`w-10 h-10 rounded-xl flex items-center justify-center font-black transition-transform group-hover:rotate-45 duration-300 ${
-                          isLight ? 'bg-amber-500 text-white shadow-md shadow-amber-500/20' : 'bg-gradient-to-tr from-[#facc15] to-[#eab308] text-black shadow-md shadow-yellow-500/20'
-                        }`}>
-                          <Settings className="w-5 h-5" />
-                        </div>
-                        <div className="text-left">
-                          <div className="text-xs font-black flex items-center gap-1.5">
-                            <span>App Settings</span>
-                            <span className="px-1.5 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider bg-yellow-500/20 text-[#facc15] border border-yellow-500/30">
-                              All Settings
-                            </span>
-                          </div>
-                          <div className={`text-[10.5px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                            Themes, notifications, sounds, wallpaper &amp; security
-                          </div>
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1 text-xs font-bold text-amber-600 dark:text-[#facc15]">
-                        <span>Open</span>
-                        <ChevronRight className="w-4 h-4 transition-transform group-hover:translate-x-1" />
-                      </div>
-                    </button>
-                  </div>
-
                   {/* Display Name */}
                   <div className="space-y-1.5">
                     <label className={`block text-xs font-black uppercase tracking-wider ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
@@ -12924,6 +12976,45 @@ export default function ChatConversation() {
                   </button>
                 </form>
               )}
+
+                  {/* App Settings shortcut — below the form, out of the field flow (Profile tab only) */}
+                  {profileTab === 'profile' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      triggerHaptic('light')
+                      setProfileTab('settings')
+                    }}
+                    className={`w-full p-3.5 rounded-2xl border flex items-center justify-between transition-all cursor-pointer group active:scale-[0.99] ${
+                      isLight
+                        ? 'bg-gradient-to-r from-amber-50 to-amber-100/60 hover:from-amber-100 hover:to-amber-200/70 border-amber-200 text-slate-900 shadow-xs'
+                        : 'bg-gradient-to-r from-[#18181b] to-[#202025] hover:from-[#202025] hover:to-[#27272a] border-[#facc15]/30 hover:border-[#facc15]/60 text-white shadow-md shadow-yellow-500/5'
+                    }`}
+                  >
+                    <span className="flex items-center gap-3">
+                      <span className={`flex w-10 h-10 rounded-xl items-center justify-center font-black transition-transform group-hover:rotate-45 duration-300 ${
+                        isLight ? 'bg-amber-500 text-white shadow-md shadow-amber-500/20' : 'bg-gradient-to-tr from-[#facc15] to-[#eab308] text-black shadow-md shadow-yellow-500/20'
+                      }`}>
+                        <Settings className="w-5 h-5" />
+                      </span>
+                      <span className="text-left">
+                        <span className="text-xs font-black flex items-center gap-1.5">
+                          <span>App Settings</span>
+                          <span className="px-1.5 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider bg-yellow-500/20 text-[#facc15] border border-yellow-500/30">
+                            All Settings
+                          </span>
+                        </span>
+                        <span className={`block text-[10.5px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                          Themes, notifications, sounds, wallpaper &amp; security
+                        </span>
+                      </span>
+                    </span>
+                    <span className="flex items-center gap-1 text-xs font-bold text-amber-600 dark:text-[#facc15]">
+                      <span>Open</span>
+                      <ChevronRight className="w-4 h-4 transition-transform group-hover:translate-x-1" />
+                    </span>
+                  </button>
+                  )}
 
               {/* TAB 2: COMPREHENSIVE SETTINGS HUB */}
               {(profileTab === 'settings') && (
@@ -13532,144 +13623,6 @@ export default function ChatConversation() {
                     </div>
                   )}
 
-                  {/* 5. Active Chat Actions (If user has an active chat open) */}
-                  {activeRoomId && activeConversation && (
-                    <div className="space-y-3 pt-2 border-t border-inherit">
-                      <div className="flex items-center gap-1.5">
-                        <Sparkles className={`w-4 h-4 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
-                        <h4 className={`text-xs font-black uppercase tracking-wider ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                          Active Chat: {getContactDisplayName(activeConversation)}
-                        </h4>
-                      </div>
-
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        {/* Pin Active Chat */}
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            togglePinConversation(e, activeRoomId)
-                          }}
-                          className={`p-3 rounded-2xl border flex items-center gap-2.5 text-left transition-all cursor-pointer ${
-                            isLight ? 'bg-slate-50 border-slate-200 hover:bg-slate-100 text-slate-800' : 'bg-[#18181b] border-white/[0.07] hover:bg-[#202025] text-zinc-300'
-                          }`}
-                        >
-                          <Pin className={`w-4 h-4 shrink-0 ${isActiveRoomPinned ? 'text-[#facc15] fill-[#facc15]' : 'text-amber-500'}`} />
-                          <div className="min-w-0">
-                            <div className="text-xs font-black">{isActiveRoomPinned ? 'Unpin Conversation' : 'Pin to Top'}</div>
-                            <div className="text-[10px] text-zinc-400 truncate">{isActiveRoomPinned ? 'Pinned chat' : 'Keep at top'}</div>
-                          </div>
-                        </button>
-
-                        {/* Clear Active Chat */}
-                        <button
-                          type="button"
-                          onClick={() => openClearConversationConfirm(activeRoomId, null, {
-                            errorMessage: 'Could not clear this conversation',
-                          })}
-                          className={`p-3 rounded-2xl border flex items-center gap-2.5 text-left transition-all cursor-pointer ${
-                            isLight ? 'bg-slate-50 border-slate-200 hover:bg-slate-100 text-slate-800' : 'bg-[#18181b] border-white/[0.07] hover:bg-[#202025] text-zinc-300'
-                          }`}
-                        >
-                          <RotateCcw className="w-4 h-4 text-amber-500 shrink-0" />
-                          <div className="min-w-0">
-                            <div className="text-xs font-black">Clear Messages</div>
-                            <div className="text-[10px] text-zinc-400 truncate">Delete chat history</div>
-                          </div>
-                        </button>
-
-                        {/* Block / Unblock Contact */}
-                        {activeConversation?.other_user?.id && (
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              const targetId = activeConversation.other_user.id
-                              const wasBlocked = Boolean(activeConversation.blocked_by_me)
-                              triggerHaptic('medium')
-                              const ok = wasBlocked ? await unblockUser(targetId) : await blockUser(targetId)
-                              if (ok) toast.success(wasBlocked ? 'User unblocked' : 'User blocked')
-                              else toast.error(wasBlocked ? 'Could not unblock user' : 'Could not block user')
-                            }}
-                            className={`p-3 rounded-2xl border flex items-center gap-2.5 text-left transition-all cursor-pointer ${
-                              isLight ? 'bg-slate-50 border-slate-200 hover:bg-slate-100 text-slate-800' : 'bg-[#18181b] border-white/[0.07] hover:bg-[#202025] text-zinc-300'
-                            }`}
-                          >
-                            <Ban className="w-4 h-4 text-rose-500 shrink-0" />
-                            <div className="min-w-0">
-                              <div className="text-xs font-black">{activeConversation.blocked_by_me ? 'Unblock User' : 'Block User'}</div>
-                              <div className="text-[10px] text-zinc-400 truncate">{activeConversation.blocked_by_me ? 'Restore messaging' : 'Block messages'}</div>
-                            </div>
-                          </button>
-                        )}
-
-                        {/* Report User */}
-                        {activeConversation?.other_user?.id && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setShowProfileDrawer(false)
-                              setShowReportModal(true)
-                            }}
-                            className={`p-3 rounded-2xl border flex items-center gap-2.5 text-left transition-all cursor-pointer ${
-                              isLight ? 'bg-slate-50 border-slate-200 hover:bg-slate-100 text-slate-800' : 'bg-[#18181b] border-white/[0.07] hover:bg-[#202025] text-zinc-300'
-                            }`}
-                          >
-                            <Flag className="w-4 h-4 text-rose-500 shrink-0" />
-                            <div className="min-w-0">
-                              <div className="text-xs font-black">Report User</div>
-                              <div className="text-[10px] text-zinc-400 truncate">Flag abuse or spam</div>
-                            </div>
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  )}
-
-                  {/* 6. Security, Encryption & Recovery PIN Shortcut */}
-                  <div className="space-y-3 pt-2 border-t border-inherit">
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-1.5">
-                        <ShieldCheck className="w-4 h-4 text-emerald-500" />
-                        <h4 className={`text-xs font-black uppercase tracking-wider ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                          Security &amp; Encryption
-                        </h4>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          triggerHaptic('light')
-                          setProfileTab('security')
-                        }}
-                        className="text-[10px] font-black text-amber-500 hover:underline cursor-pointer"
-                      >
-                        View Full Details →
-                      </button>
-                    </div>
-
-                    <div className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
-                      isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
-                    }`}>
-                      <div className="min-w-0">
-                        <div className={`text-xs font-black flex items-center gap-1.5 ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
-                          <Key className="w-3.5 h-3.5 text-amber-500" />
-                          <span>Encrypted Key Recovery PIN</span>
-                        </div>
-                        <div className={`text-[10px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                          Restore your encrypted chats securely on any device
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setShowProfileDrawer(false)
-                          openRecoverySetup()
-                        }}
-                        className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-black text-xs font-black cursor-pointer active:scale-95 transition-all shadow-sm shrink-0"
-                      >
-                        Set PIN
-                      </button>
-                    </div>
-                  </div>
-
                   {/* 7. Storage & Maintenance */}
                   <div className="space-y-3 pt-2 border-t border-inherit">
                     <div className="flex items-center gap-1.5">
@@ -14254,85 +14207,6 @@ export default function ChatConversation() {
                     )}
                   </div>
 
-                  {/* Cache & Maintenance */}
-                  <div className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
-                    isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
-                  }`}>
-                    <div>
-                      <div className={`text-xs font-black flex items-center gap-1.5 ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                        <Database className="w-3.5 h-3.5 text-blue-500" />
-                        <span>Clear App &amp; Media Cache</span>
-                      </div>
-                      <div className={`text-[10px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                        Free up device storage &amp; refresh cached service worker bundles
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={handleClearCache}
-                      className={`px-3 py-1.5 rounded-xl border text-xs font-bold transition-all cursor-pointer shrink-0 active:scale-95 ${
-                        isLight
-                          ? 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100'
-                          : 'bg-[#27272a] border-[#3f3f46] text-zinc-300 hover:text-white'
-                      }`}
-                    >
-                      Clear Cache
-                    </button>
-                  </div>
-
-                  {/* Sign Out Section */}
-                  <div className="pt-2 border-t border-inherit">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowProfileDrawer(false)
-                        navigate('/support')
-                      }}
-                      className={`w-full mb-2 py-2.5 rounded-2xl border text-xs font-bold flex items-center justify-center gap-2 cursor-pointer transition-all active:scale-98 ${
-                        isLight
-                          ? 'border-amber-200 bg-amber-50 text-amber-700 hover:bg-amber-100'
-                          : 'border-amber-500/20 bg-amber-500/10 text-amber-400 hover:bg-amber-500/15'
-                      }`}
-                    >
-                      <LifeBuoy className="w-4 h-4" />
-                      <span>Help &amp; Support</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        requestConfirm({
-                          title: 'Log out?',
-                          message: 'Are you sure you want to log out of JDLX Chat?',
-                          confirmLabel: 'Log out',
-                          destructive: true,
-                          icon: 'logout',
-                          onConfirm: () => {
-                            chatLogout(true)
-                            setShowProfileDrawer(false)
-                          },
-                        })
-                      }}
-                      className="w-full py-2.5 rounded-2xl border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-rose-500 text-xs font-black flex items-center justify-center gap-2 cursor-pointer transition-all active:scale-98"
-                    >
-                      <LogOut className="w-4 h-4" />
-                      <span>Log Out of JDLX Chat</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowProfileDrawer(false)
-                        navigate('/delete-account')
-                      }}
-                      className={`w-full mt-2 py-2 rounded-2xl border text-[10.5px] font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-all active:scale-98 ${
-                        isLight
-                          ? 'border-rose-200 bg-rose-50 text-rose-600 hover:bg-rose-100'
-                          : 'border-rose-500/20 bg-transparent text-rose-400/90 hover:text-rose-300 hover:bg-rose-500/10'
-                      }`}
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      <span>Delete Account &amp; Data</span>
-                    </button>
-                  </div>
                 </div>
               )}
             </div>
@@ -14638,6 +14512,26 @@ export default function ChatConversation() {
                 </button>
               )}
 
+              {/* Action 2b: Download Media (media messages; hidden in protected chats) */}
+              {!isUnsentOptimistic && actionMessage.media_url && !actionMessage.deleted && !roomScreenshotProtected && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    triggerHaptic('light')
+                    handleCloseActionMenu()
+                    handleDownloadMedia(sanitizeSafeUrl(actionMessage.media_url), actionMessage.media_name || actionMessage.file_name || '', 'JDLX_Download')
+                  }}
+                  className={`w-full text-left px-3.5 py-2.5 rounded-xl text-xs font-bold flex items-center justify-between transition-colors cursor-pointer ${
+                    isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-[#25252e] text-zinc-100'
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5">
+                    <Download className="w-4 h-4 text-emerald-400 shrink-0" />
+                    <span>Download</span>
+                  </div>
+                </button>
+              )}
+
               {/* Action 3: Edit Message (Own text messages only) */}
               {!isUnsentOptimistic && sameId(actionMessage.user_id, chatUser?.id) && !actionMessage.deleted && (
                 <button
@@ -14730,7 +14624,8 @@ export default function ChatConversation() {
               {/* Divider */}
               <div className={`h-px my-1 ${isLight ? 'bg-slate-100' : 'bg-white/5'}`} />
 
-              {/* Action 4: Delete for me / Remove unsent message */}
+              {/* Action 4: Delete for me / Remove unsent message (hidden once already deleted) */}
+              {(isUnsentOptimistic || !actionMessage.deleted) && (
               <button
                 type="button"
                 onClick={() => {
@@ -14757,6 +14652,7 @@ export default function ChatConversation() {
                   <span>{isUnsentOptimistic ? 'Delete message' : 'Delete for me'}</span>
                 </div>
               </button>
+              )}
 
               {/* Action 5: Delete for everyone (Confirmed own messages only) */}
               {!isUnsentOptimistic && sameId(actionMessage.user_id, chatUser?.id) && !actionMessage.deleted && (
@@ -16517,7 +16413,9 @@ export default function ChatConversation() {
                         <span className="text-[11px] opacity-70 block truncate">
                           {currentDisappearingMode === 'off'
                             ? 'Off (Messages kept indefinitely)'
-                            : `Expires in ${currentDisappearingMode}`}
+                            : currentDisappearingMode === 'instant'
+                              ? 'Disappears after viewing, on next visit'
+                              : `Expires in ${currentDisappearingMode}`}
                         </span>
                       </div>
                     </div>
@@ -16527,16 +16425,17 @@ export default function ChatConversation() {
                           ? 'bg-yellow-500/20 text-[#facc15] border-yellow-500/30'
                           : 'bg-zinc-500/10 text-zinc-400 border-zinc-500/20'
                       }`}>
-                        {currentDisappearingMode === 'off' ? 'Off' : currentDisappearingMode}
+                        {currentDisappearingMode === 'off' ? 'Off' : currentDisappearingMode === 'instant' ? 'Instant' : currentDisappearingMode}
                       </span>
                       <ChevronRight className="w-4 h-4 opacity-50 group-hover:translate-x-0.5 transition-transform" />
                     </div>
                   </div>
 
                   {/* 4 One-Tap Direct Selectors */}
-                  <div className="grid grid-cols-4 gap-1.5 pt-1 border-t border-amber-500/10">
+                  <div className="grid grid-cols-5 gap-1.5 pt-1 border-t border-amber-500/10">
                     {[
                       { id: 'off', label: 'Off', Icon: CircleOff },
+                      { id: 'instant', label: 'Instant', Icon: Zap },
                       { id: '5m', label: '5 Min', Icon: Timer },
                       { id: '1h', label: '1 Hour', Icon: Clock },
                       { id: '24h', label: '24 Hours', Icon: Hourglass },
@@ -16661,56 +16560,6 @@ export default function ChatConversation() {
                     }`}>
                       {isRoomMuted(activeRoomId) ? getMuteRemainingLabel(activeRoomId) : 'Unmuted'}
                     </span>
-                    <ChevronRight className="w-4 h-4 opacity-50" />
-                  </div>
-                </div>
-
-                {/* ── STARRED / SAVED MESSAGES CARD (Item 2.8) ── */}
-                <div 
-                  onClick={() => {
-                    triggerHaptic('light')
-                    setShowStarredModal(true)
-                  }}
-                  className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 cursor-pointer hover:scale-[1.01] active:scale-[0.99] transition-all shadow-xs ${
-                    activeRoomStarredMessages.length > 0
-                      ? isLight 
-                        ? 'bg-amber-50/90 border-amber-300 text-amber-950 shadow-amber-500/10' 
-                        : 'bg-yellow-500/10 border-yellow-500/30 text-amber-200 shadow-yellow-500/10'
-                      : isLight
-                        ? 'bg-slate-50 hover:bg-slate-100 border-slate-200 text-slate-800'
-                        : 'bg-[#18181b] hover:bg-[#202026] border-white/[0.07] text-zinc-200'
-                  }`}
-                  title="View starred / saved messages"
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border ${
-                      activeRoomStarredMessages.length > 0
-                        ? 'bg-amber-500/20 text-[#facc15] border-yellow-500/40 shadow-xs'
-                        : isLight ? 'bg-slate-200/80 text-slate-600 border-slate-300' : 'bg-white/10 text-zinc-400 border-white/10'
-                    }`}>
-                      <Star className={`w-4.5 h-4.5 ${activeRoomStarredMessages.length > 0 ? 'text-amber-400 fill-amber-400' : 'text-amber-500'}`} />
-                    </div>
-                    <div className="min-w-0">
-                      <span className="text-xs font-bold block truncate">
-                        Starred Messages
-                      </span>
-                      <span className="text-[11px] opacity-70 block truncate">
-                        {activeRoomStarredMessages.length === 0 
-                          ? 'No starred messages' 
-                          : `${activeRoomStarredMessages.length} saved message${activeRoomStarredMessages.length === 1 ? '' : 's'}`}
-                      </span>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    {activeRoomStarredMessages.length > 0 && (
-                      <span className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-full border ${
-                        isLight 
-                          ? 'bg-amber-100 text-amber-800 border-amber-300' 
-                          : 'bg-yellow-500/20 text-[#facc15] border-yellow-500/30'
-                      }`}>
-                        {activeRoomStarredMessages.length}
-                      </span>
-                    )}
                     <ChevronRight className="w-4 h-4 opacity-50" />
                   </div>
                 </div>
@@ -17529,6 +17378,8 @@ export default function ChatConversation() {
                           }`}>
                             {opt.id === 'off' ? (
                               <X className="w-4 h-4" />
+                            ) : opt.id === 'instant' ? (
+                              <Zap className="w-4 h-4" />
                             ) : (
                               <Timer className="w-4 h-4" />
                             )}
@@ -17647,7 +17498,9 @@ export default function ChatConversation() {
                   }`}>
                     {getDisappearingMode(friendQuickActionsTarget) === 'off'
                       ? 'Auto-delete: Off'
-                      : `Expires ${getDisappearingMode(friendQuickActionsTarget)}`}
+                      : getDisappearingMode(friendQuickActionsTarget) === 'instant'
+                        ? 'Auto-delete: Instant'
+                        : `Expires ${getDisappearingMode(friendQuickActionsTarget)}`}
                   </span>
                 </div>
               </div>
@@ -17702,9 +17555,10 @@ export default function ChatConversation() {
                 </div>
 
                 {/* 4 Quick Chips */}
-                <div className="grid grid-cols-4 gap-1.5 pt-1">
+                <div className="grid grid-cols-5 gap-1.5 pt-1">
                   {[
                     { id: 'off', label: 'Off', Icon: CircleOff },
+                    { id: 'instant', label: 'Instant', Icon: Zap },
                     { id: '5m', label: '5 Min', Icon: Timer },
                     { id: '1h', label: '1 Hour', Icon: Clock },
                     { id: '24h', label: '24 Hours', Icon: Hourglass },
@@ -17961,6 +17815,23 @@ export default function ChatConversation() {
                   </div>
                   <ChevronRight className="w-4 h-4 opacity-40" />
                 </button>
+                {getConversationForFriend(friendQuickActionsTarget) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const conv = getConversationForFriend(friendQuickActionsTarget)
+                      setFriendQuickActionsTarget(null)
+                      if (conv) handleDeleteChat(conv)
+                    }}
+                    className={`w-full px-3.5 py-2.5 text-left text-xs font-bold flex items-center justify-between cursor-pointer transition-colors text-rose-500 ${isLight ? 'hover:bg-rose-50' : 'hover:bg-rose-500/10'}`}
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Trash2 className="w-4 h-4 text-rose-500" />
+                      <span>Delete Chat</span>
+                    </span>
+                    <ChevronRight className="w-4 h-4 opacity-40" />
+                  </button>
+                )}
               </div>
             </div>
           </div>
