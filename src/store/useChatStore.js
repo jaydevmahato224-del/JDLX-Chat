@@ -41,6 +41,16 @@ import { clearAccountPrefKeys, writePushPausedPref } from '../utils/accountPrefs
 import { readMutedRoomsFromStorage } from '../utils/liveNotificationContext'
 import { clearUserLocalVault, scrubLegacyLocalVaultStorage } from '../utils/localVault'
 import { clearSwNotificationMeta } from '../utils/swNotificationMeta'
+import {
+  clearAppLockPin as clearPersistedAppLockPin,
+  hasAppLockPin as loadHasAppLockPin,
+  isAppLockEnabled as loadAppLockEnabled,
+  isAppUnlocked as loadAppUnlocked,
+  setAppLockEnabled as persistAppLockEnabled,
+  setAppLockPin as persistAppLockPin,
+  setBiometricUnlockEnabled as persistBiometricUnlock,
+  unlockAppLock as unlockPersistedAppLock,
+} from '../utils/appLock'
 import { subscribeToChatPush, unsubscribeFromChatPush } from '../utils/push'
 import { disableChatNativePush, enableChatNativePush } from '../utils/nativePush'
 import {
@@ -1200,9 +1210,13 @@ async function ensureLocalIdentity(get, set) {
 export const useChatStore = create((set, get) => ({
   chatToken: null,
   chatUser: null,
-  appLockEnabled: false,
-  appLockPin: null,
-  appLockUnlocked: false,
+  // Hydrated from utils/appLock persistence at creation so a cold load
+  // with the lock on renders locked on the very first frame (no unlocked
+  // flash). appLockPin is a boolean marker only — the PIN itself is never
+  // kept in state (only its salted hash is persisted by the util).
+  appLockEnabled: loadAppLockEnabled(),
+  appLockPin: loadHasAppLockPin(),
+  appLockUnlocked: loadAppUnlocked(),
   authHydrating: hasChatSessionHint(),
   sessionReconnectPending: false,
   chatTheme: INITIAL_CHAT_THEME,
@@ -1683,24 +1697,45 @@ export const useChatStore = create((set, get) => ({
     }
   },
 
-  // App Lock (PIN / biometric) — persists to localStorage so the lock survives
-  // app restarts. Unlocked state is in-memory only and resets on reload.
-  setAppLockEnabled: (enabled) => {
-    set({ appLockEnabled: enabled })
-    if (typeof window !== 'undefined') {
-      try {
-        localStorage.setItem('jdlx_app_lock_enabled', String(enabled))
-      } catch {}
-    }
+  // App Lock (PIN / biometric) — persistence lives in utils/appLock (salted
+  // PIN hash + enabled/biometric flags in localStorage, device-level so it
+  // survives logout and restarts). This slice mirrors that persistence for
+  // reactivity; the unlocked flag is in-memory only and resets on reload.
+  hydrateAppLock: () => {
+    set({
+      appLockEnabled: loadAppLockEnabled(),
+      appLockPin: loadHasAppLockPin(),
+      appLockUnlocked: loadAppUnlocked(),
+    })
   },
-  setAppLockPin: (pin) => {
-    set({ appLockPin: pin })
-    if (typeof window !== 'undefined') {
-      try {
-        if (pin) localStorage.setItem('jdlx_app_lock_pin', pin)
-        else localStorage.removeItem('jdlx_app_lock_pin')
-      } catch {}
+  setAppLockEnabled: (enabled) => {
+    persistAppLockEnabled(enabled)
+    set({ appLockEnabled: Boolean(enabled) })
+  },
+  setAppLockPin: async (pin) => {
+    if (!pin) {
+      clearPersistedAppLockPin()
+      set({ appLockPin: false })
+      return true
     }
+    const ok = await persistAppLockPin(pin)
+    if (ok) set({ appLockPin: true })
+    return ok
+  },
+  enableAppLockWithPin: async (pin) => {
+    const ok = await persistAppLockPin(pin)
+    if (!ok) return false
+    persistAppLockEnabled(true)
+    unlockPersistedAppLock()
+    set({ appLockEnabled: true, appLockPin: true, appLockUnlocked: true })
+    return true
+  },
+  disableAppLock: () => {
+    clearPersistedAppLockPin()
+    persistAppLockEnabled(false)
+    persistBiometricUnlock(false)
+    unlockPersistedAppLock()
+    set({ appLockEnabled: false, appLockPin: false, appLockUnlocked: true })
   },
   setAppLockUnlocked: (unlocked) => {
     set({ appLockUnlocked: unlocked })
@@ -4925,6 +4960,32 @@ export const useChatStore = create((set, get) => ({
               get().fetchRoomCalls(targetRoomId).catch(() => {})
             }
           })
+          .on('broadcast', { event: 'screenshot_protection_changed' }, (ev) => {
+            const payload = ev?.payload || {}
+            if (!payload.room_id) return
+            const flag = Boolean(payload.enabled)
+            set((s) => ({
+              conversations: (s.conversations || []).map((c) => (
+                sameId(c.id, payload.room_id) ? { ...c, screenshot_protection: flag } : c
+              )),
+              activeConversation: sameId(s.activeConversation?.id, payload.room_id)
+                ? { ...s.activeConversation, screenshot_protection: flag }
+                : s.activeConversation,
+            }))
+            if (sameId(get().activeRoomId, payload.room_id)) {
+              toast(
+                flag
+                  ? 'Screenshot protection is ON in this chat'
+                  : 'Screenshot protection is OFF in this chat',
+                { icon: '🛡️' }
+              )
+            }
+          })
+          .on('broadcast', { event: 'screenshot_taken' }, (ev) => {
+            const payload = ev?.payload || {}
+            const who = payload.by_name || 'The other person'
+            toast(`${who} tried to take a screenshot in your protected chat`, { icon: '🛡️' })
+          })
           .on('broadcast', { event: 'call_answered' }, (ev) => {
             const payload = ev?.payload || {}
             if (payload.room_id && sameId(get().activeRoomId, payload.room_id)) {
@@ -5888,6 +5949,47 @@ export const useChatStore = create((set, get) => ({
       set({ callHistoryLoading: false, callHistoryError: 'Could not load call history. Check your connection.' })
       return []
     }
+  },
+
+  // Per-chat screenshot protection (direct rooms): flips the room flag on
+  // the server and mirrors it into local conversation state. The peer gets
+  // the change over the realtime user channel and enforces it locally.
+  setRoomScreenshotProtection: async (roomId, enabled) => {
+    const token = get().chatToken
+    if (!token || !roomId) return { success: false, error: 'Not signed in' }
+    const res = await apiFetch(`/chat/rooms/${roomId}/screenshot-protection`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ enabled: Boolean(enabled) }),
+    })
+    const json = await res.json().catch(() => ({}))
+    if (!res.ok || !json.success) {
+      return { success: false, error: json.error || 'Could not update screenshot protection' }
+    }
+    const flag = Boolean(json.data?.screenshot_protection)
+    set((s) => ({
+      conversations: (s.conversations || []).map((c) => (
+        sameId(c.id, roomId) ? { ...c, screenshot_protection: flag } : c
+      )),
+      activeConversation: sameId(s.activeConversation?.id, roomId)
+        ? { ...s.activeConversation, screenshot_protection: flag }
+        : s.activeConversation,
+    }))
+    return { success: true }
+  },
+
+  // Fire-and-forget: tell the other participant a screenshot attempt was
+  // detected in this protected chat (Android 14+ capture callback).
+  reportScreenshotAttempt: async (roomId) => {
+    const token = get().chatToken
+    if (!token || !roomId) return
+    try {
+      await apiFetch(`/chat/rooms/${roomId}/screenshot-alert`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({}),
+      })
+    } catch {}
   },
 
   fetchRoomCalls: async (roomId) => {

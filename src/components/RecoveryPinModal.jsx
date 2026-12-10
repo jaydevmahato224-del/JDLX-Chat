@@ -345,21 +345,23 @@ export default function RecoveryPinModal() {
             <input
               className={fieldClass}
               type="password"
+              inputMode="numeric"
               autoComplete="new-password"
-              aria-label="Recovery PIN, at least 8 characters with letters and numbers"
-              placeholder={requiresCurrentPin ? 'New Recovery PIN (min 8 chars, letters + numbers)' : 'Recovery PIN (min 8 chars, letters + numbers)'}
+              aria-label="Recovery PIN, at least 6 digits, numbers only"
+              placeholder={requiresCurrentPin ? 'New Recovery PIN (min 6 digits)' : 'Recovery PIN (min 6 digits)'}
               value={pin}
-              onChange={(e) => setPin(e.target.value)}
+              onChange={(e) => setPin(e.target.value.replace(/\D/g, ''))}
               disabled={busy}
             />
             <input
               className={fieldClass}
               type="password"
+              inputMode="numeric"
               autoComplete="new-password"
               aria-label="Confirm Recovery PIN"
               placeholder="Confirm Recovery PIN"
               value={confirmPin}
-              onChange={(e) => setConfirmPin(e.target.value)}
+              onChange={(e) => setConfirmPin(e.target.value.replace(/\D/g, ''))}
               disabled={busy}
             />
             {error && <p role="alert" className="text-xs font-medium text-rose-500">{error}</p>}

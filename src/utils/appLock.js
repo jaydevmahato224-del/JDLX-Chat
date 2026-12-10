@@ -1,68 +1,157 @@
-import { Capacitor } from '@capacitor/core'
+/**
+ * App Lock — device-level PIN gate (+ optional biometric unlock) for JDLX Chat.
+ *
+ * Storage (localStorage, device-level by design — survives logout and
+ * restarts so the lock protects whoever sits down at this device):
+ *  - jdlx_app_lock_enabled:   'true' when the lock is on
+ *  - jdlx_app_lock_pin_hash:  SHA-256 hex of `${salt}:${pin}` (never plaintext)
+ *  - jdlx_app_lock_salt:      random per-PIN-set salt (hex)
+ *  - jdlx_app_lock_biometric: 'true' when fingerprint/face unlock is allowed
+ *  - jdlx_app_lock_last_active: epoch ms of the last active moment
+ *
+ * The unlocked flag is in-memory only: a fresh app load starts locked when
+ * the lock is enabled. This is a privacy lock for a shared/glanced-at
+ * device, not encryption — it does not protect chat data at rest, and
+ * anyone who can clear this device's localStorage can bypass it.
+ *
+ * Biometric support comes from @aparajita/capacitor-biometric-auth loaded
+ * lazily (native only); on web/PWA it simply reports unavailable and the
+ * PIN remains the only credential. The previous plaintext key
+ * `jdlx_app_lock_pin` is intentionally no longer read.
+ */
 
 const APP_LOCK_ENABLED_KEY = 'jdlx_app_lock_enabled'
-const APP_LOCK_PIN_KEY = 'jdlx_app_lock_pin'
+const APP_LOCK_PIN_HASH_KEY = 'jdlx_app_lock_pin_hash'
+const APP_LOCK_SALT_KEY = 'jdlx_app_lock_salt'
+const APP_LOCK_BIOMETRIC_KEY = 'jdlx_app_lock_biometric'
 const APP_LOCK_LAST_ACTIVE_KEY = 'jdlx_app_lock_last_active'
 const APP_LOCK_TIMEOUT_MS = 30000 // 30 seconds before re-lock
 
 let isUnlocked = false
 let unlockListeners = []
 
-export function isAppLockEnabled() {
-  if (typeof window === 'undefined') return false
-  try {
-    return localStorage.getItem(APP_LOCK_ENABLED_KEY) === 'true'
-  } catch {
-    return false
-  }
-}
-
-export function setAppLockEnabled(enabled) {
-  if (typeof window === 'undefined') return
-  try {
-    localStorage.setItem(APP_LOCK_ENABLED_KEY, String(enabled))
-  } catch {}
-}
-
-export function setAppLockPin(pin) {
-  if (typeof window === 'undefined') return
-  try {
-    localStorage.setItem(APP_LOCK_PIN_KEY, pin)
-  } catch {}
-}
-
-export function getAppLockPin() {
+function storageGet(key) {
   if (typeof window === 'undefined') return null
   try {
-    return localStorage.getItem(APP_LOCK_PIN_KEY)
+    return window.localStorage.getItem(key)
   } catch {
     return null
   }
+}
+
+function storageSet(key, value) {
+  if (typeof window === 'undefined') return
+  try {
+    if (value == null) window.localStorage.removeItem(key)
+    else window.localStorage.setItem(key, String(value))
+  } catch {}
+}
+
+export function isAppLockEnabled() {
+  return storageGet(APP_LOCK_ENABLED_KEY) === 'true'
+}
+
+export function setAppLockEnabled(enabled) {
+  storageSet(APP_LOCK_ENABLED_KEY, enabled ? 'true' : 'false')
+}
+
+// ─── PIN (salted SHA-256; the plaintext PIN is never persisted) ─────────────
+
+function getCrypto() {
+  const c = typeof globalThis !== 'undefined' ? globalThis.crypto : null
+  return c && c.subtle ? c : null
+}
+
+function randomSaltHex() {
+  const c = getCrypto()
+  const bytes = new Uint8Array(16)
+  if (c && typeof c.getRandomValues === 'function') {
+    c.getRandomValues(bytes)
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256)
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+async function hashPin(pin, salt) {
+  const c = getCrypto()
+  if (!c) throw new Error('Secure crypto is unavailable in this browser context')
+  const data = new TextEncoder().encode(`${salt}:${pin}`)
+  const digest = await c.subtle.digest('SHA-256', data)
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+/**
+ * Store a new PIN (4–6 digits). Regenerates the salt every time, so changing
+ * the PIN also changes the stored hash even for the same digits.
+ * Returns true on success, false for an invalid PIN format.
+ */
+export async function setAppLockPin(pin) {
+  const clean = String(pin || '')
+  if (!/^\d{4,6}$/.test(clean)) return false
+  const salt = randomSaltHex()
+  const hash = await hashPin(clean, salt)
+  storageSet(APP_LOCK_SALT_KEY, salt)
+  storageSet(APP_LOCK_PIN_HASH_KEY, hash)
+  return true
+}
+
+/**
+ * The stored PIN hash (hex), or null when no PIN is set. Kept under its
+ * original name for compatibility — it never returns a plaintext PIN.
+ */
+export function getAppLockPin() {
+  return storageGet(APP_LOCK_PIN_HASH_KEY)
 }
 
 export function hasAppLockPin() {
   return Boolean(getAppLockPin())
 }
 
-export function verifyAppLockPin(pin) {
-  const stored = getAppLockPin()
-  return Boolean(stored && stored === pin)
+/** Remove the PIN, its salt, and the biometric preference (lock fully off). */
+export function clearAppLockPin() {
+  storageSet(APP_LOCK_PIN_HASH_KEY, null)
+  storageSet(APP_LOCK_SALT_KEY, null)
+  storageSet(APP_LOCK_BIOMETRIC_KEY, null)
 }
 
-export function getLastActiveTime() {
-  if (typeof window === 'undefined') return 0
+export async function verifyAppLockPin(pin) {
+  const storedHash = getAppLockPin()
+  const salt = storageGet(APP_LOCK_SALT_KEY)
+  if (!storedHash || !salt) return false
+  let candidate
   try {
-    return parseInt(localStorage.getItem(APP_LOCK_LAST_ACTIVE_KEY) || '0', 10)
+    candidate = await hashPin(String(pin || ''), salt)
   } catch {
-    return 0
+    return false
   }
+  if (candidate.length !== storedHash.length) return false
+  let diff = 0
+  for (let i = 0; i < candidate.length; i += 1) {
+    diff |= candidate.charCodeAt(i) ^ storedHash.charCodeAt(i)
+  }
+  return diff === 0
+}
+
+// ─── Biometric preference ────────────────────────────────────────────────────
+
+export function isBiometricUnlockEnabled() {
+  return storageGet(APP_LOCK_BIOMETRIC_KEY) === 'true'
+}
+
+export function setBiometricUnlockEnabled(enabled) {
+  storageSet(APP_LOCK_BIOMETRIC_KEY, enabled ? 'true' : 'false')
+}
+
+// ─── Lock state ──────────────────────────────────────────────────────────────
+
+export function getLastActiveTime() {
+  const parsed = parseInt(storageGet(APP_LOCK_LAST_ACTIVE_KEY) || '0', 10)
+  return Number.isFinite(parsed) ? parsed : 0
 }
 
 export function setLastActiveTime(time) {
-  if (typeof window === 'undefined') return
-  try {
-    localStorage.setItem(APP_LOCK_LAST_ACTIVE_KEY, String(time))
-  } catch {}
+  storageSet(APP_LOCK_LAST_ACTIVE_KEY, String(time))
 }
 
 export function shouldShowAppLock() {
@@ -123,21 +212,64 @@ export function markAppActive() {
   }
 }
 
+// ─── Biometric (native only, lazy-loaded plugin) ─────────────────────────────
+
+let biometricModulePromise = null
+
+async function loadBiometricAuth() {
+  if (!biometricModulePromise) {
+    biometricModulePromise = (async () => {
+      const { Capacitor } = await import('@capacitor/core')
+      if (!Capacitor.isNativePlatform()) return null
+      const mod = await import('@aparajita/capacitor-biometric-auth')
+      return mod.BiometricAuth || null
+    })().catch(() => null)
+  }
+  return biometricModulePromise
+}
+
 /**
- * Biometric check placeholder — works on native via Capacitor if a biometric
- * plugin is available; otherwise falls back to PIN.
+ * Whether this device can offer fingerprint/face unlock right now.
+ * Always false on web/PWA, where the plugin is never loaded.
  */
-export async function checkBiometric() {
-  if (!Capacitor.isNativePlatform()) return false
+export async function checkBiometricAvailable() {
+  const BiometricAuth = await loadBiometricAuth()
+  if (!BiometricAuth || typeof BiometricAuth.checkBiometry !== 'function') {
+    return { available: false, biometryType: null }
+  }
   try {
-    // Attempt to use a biometric plugin if registered
-    const Biometric = Capacitor.Plugins && Capacitor.Plugins.Biometric
-    if (Biometric) {
-      const result = await Biometric.verify()
-      return Boolean(result && result.verified)
+    const result = await BiometricAuth.checkBiometry()
+    return {
+      available: Boolean(result && result.isAvailable),
+      biometryType: result?.biometryType || null,
     }
   } catch {
-    /* biometric not available */
+    return { available: false, biometryType: null }
   }
-  return false
+}
+
+/**
+ * Prompt for fingerprint/face unlock. Resolves true only when the OS
+ * confirms a match; cancel/failure/unavailable all resolve false so the
+ * caller can fall back to PIN entry. The device credential (system PIN)
+ * is deliberately NOT an accepted fallback — the app PIN is the credential.
+ */
+export async function verifyBiometric(reason) {
+  const BiometricAuth = await loadBiometricAuth()
+  if (!BiometricAuth || typeof BiometricAuth.authenticate !== 'function') return false
+  try {
+    await BiometricAuth.authenticate({
+      reason: reason || 'Unlock JDLX Chat',
+      androidTitle: 'JDLX Chat',
+      androidSubtitle: reason || 'Unlock JDLX Chat',
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Legacy name kept for compatibility: same promise as verifyBiometric. */
+export async function checkBiometric(reason) {
+  return verifyBiometric(reason)
 }

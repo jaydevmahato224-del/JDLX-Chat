@@ -1078,20 +1078,26 @@ const _COMMON_WEAK_PINS = new Set([
 ])
 
 /**
- * Validate new recovery PIN strength (setup only — never blocks legacy unlocks).
- * Requires at least 8 characters containing both letters and numbers.
+ * Validate new recovery PIN strength (setup/change only — never blocks legacy unlocks).
+ * Numeric-only PIN of at least 6 digits, so it is easy to remember and type
+ * on a phone keypad. Obvious repeats/sequences are still rejected. Existing
+ * alphanumeric PINs keep working for unlock: this validator is only called
+ * when a PIN is saved (setup or change), never when one is verified.
  */
 export function validateRecoveryPinStrength(passphrase) {
   const clean = typeof passphrase === 'string' ? passphrase.trim() : ''
-  if (clean.length < 8) {
-    return 'Recovery PIN must be at least 8 characters and include letters and numbers.'
+  if (!clean) {
+    return 'Recovery PIN must be at least 6 digits.'
   }
-  if (!/[a-zA-Z]/.test(clean) || !/[0-9]/.test(clean)) {
-    return 'Recovery PIN must include both letters and numbers (e.g., Jdlx8429).'
+  if (!/^\d+$/.test(clean)) {
+    return 'Recovery PIN must contain only numbers (e.g., 482915).'
+  }
+  if (clean.length < 6) {
+    return 'Recovery PIN must be at least 6 digits.'
   }
   const lower = clean.toLowerCase()
   if (/^(.)\1+$/.test(lower)) {
-    return 'Choose a stronger Recovery PIN (avoid repeated characters).'
+    return 'Choose a stronger Recovery PIN (avoid repeated digits).'
   }
   if (_COMMON_WEAK_PINS.has(lower) || /^(?:password|qwerty|12345678|abcd1234)/i.test(lower)) {
     return 'Choose a stronger Recovery PIN (avoid common patterns).'

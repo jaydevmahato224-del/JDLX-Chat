@@ -142,6 +142,13 @@ export function setScreenSecurityEnabled(enabled) {
 // Active protection registry (tracks components requiring protection: 'chat_app', 'chat', 'profile', 'contact_profile', 'avatar_lightbox')
 const activeReasons = new Set(['chat_app'])
 
+// Per-chat forced protection: reasons like `room-<id>` for chats where the
+// other participant (or this user) switched screenshot protection ON for
+// that conversation. Room-forced protection applies regardless of the
+// global Screenshot & Screen Security preference, because it represents
+// the privacy expectation of the chat itself, not a device preference.
+const roomForcedReasons = new Set()
+
 let isNativeProtectionActive = false
 let isWebListenersAttached = false
 let isCaptureTriggered = false
@@ -372,6 +379,16 @@ function triggerCaptureProtection(source = 'unknown', holdKind = null) {
     } catch {}
   }
 
+  // 3b) Native capture attempt (Android ScreenCaptureCallback) is an
+  // unambiguous signal: let the chat screen know so a protected chat can
+  // alert the other participant. Web-side capture signals (PrintScreen
+  // keydown etc.) deliberately do not dispatch — they are local-only.
+  if (source === 'android_system_capture') {
+    try {
+      window.dispatchEvent(new CustomEvent('jdlx_screenshot_attempt', { detail: { at: Date.now() } }))
+    } catch {}
+  }
+
   // 4) Release blank page when appropriate
   if (!holdKind) {
     scheduleBlankRelease(1200)
@@ -548,7 +565,7 @@ function detachWebListeners() {
 export function syncProtection() {
   if (typeof window === 'undefined') return
   const enabled = isScreenSecurityEnabled()
-  const shouldProtect = enabled && activeReasons.size > 0
+  const shouldProtect = (enabled && activeReasons.size > 0) || roomForcedReasons.size > 0
 
   if (shouldProtect) {
     document.documentElement.classList.add('jdlx-screen-protected-window')
@@ -595,6 +612,23 @@ export function unprotectScreen(reason) {
  */
 export function getActiveProtectionReasons() {
   return Array.from(activeReasons)
+}
+
+/**
+ * Force (or release) screenshot protection for a specific chat room,
+ * independent of the global Screenshot & Screen Security preference.
+ * While any room is forced, the same native FLAG_SECURE + web shield
+ * machinery engages exactly as for the global preference.
+ */
+export function setRoomProtectionForced(reason, forced) {
+  if (!reason) return
+  if (forced) roomForcedReasons.add(reason)
+  else roomForcedReasons.delete(reason)
+  syncProtection()
+}
+
+export function getRoomForcedReasons() {
+  return Array.from(roomForcedReasons)
 }
 
 /**

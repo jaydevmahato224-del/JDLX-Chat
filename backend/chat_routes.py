@@ -4623,6 +4623,7 @@ def get_chat_conversations():
                    r.id AS room_id,
                    r.room_key,
                    r.e2e_secret,
+                   r.screenshot_protection,
                    r.created_at,
                    u.id AS other_id,
                    u.name AS contact_name,
@@ -4724,6 +4725,7 @@ def get_chat_conversations():
                 'is_group': False,
                 'is_direct': True,
                 'is_system': False,
+                'screenshot_protection': bool(r['screenshot_protection']),
                 'other_user': {
                     'id': other_id,
                     'name': r['contact_name'],
@@ -10699,6 +10701,118 @@ def chat_call_busy(room_id):
         return success_response({"busy": False, "reason": "free"}, "Free")
     finally:
         conn.close()
+
+
+def _room_screenshot_protection_peer(cursor, room_id, my_id):
+    """(other_id, enabled) for a direct room the user participates in.
+
+    Returns (None, False) for non-participants and non-direct rooms, so
+    callers fail closed with 403 and no state leaks.
+    """
+    other_id = _call_peer_ids(cursor, room_id, my_id)
+    if other_id is None:
+        return None, False
+    cursor.execute(
+        "SELECT screenshot_protection FROM official_chat_rooms WHERE id = ?",
+        (room_id,),
+    )
+    row = cursor.fetchone()
+    enabled = bool(row['screenshot_protection']) if row else False
+    return other_id, enabled
+
+
+@chat_bp.route('/rooms/<int:room_id>/screenshot-protection', methods=['PUT'])
+@chat_token_required
+def chat_room_screenshot_protection(room_id):
+    """Toggle per-chat screenshot protection for a direct room.
+
+    Either participant may flip it; the flag is room-level (like
+    disappearing messages), so both apps enforce it while the chat is open:
+    FLAG_SECURE capture blocking on Android, privacy-shield behaviours and
+    no in-app download/copy affordances on web. The other participant is
+    notified instantly over the realtime user channel; offline clients pick
+    the flag up from the conversations payload on their next load.
+    """
+    my_id = request.chat_user['user_id']
+    if not check_chat_rate_limit("screenshot_protection", f"user_{my_id}", **_CALL_RATE_LIMIT):
+        return error_response("Too many attempts. Please try again later.", 429)
+
+    data = request.get_json(silent=True) or {}
+    enabled = bool(data.get('enabled'))
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        other_id, _current = _room_screenshot_protection_peer(cursor, room_id, my_id)
+        if other_id is None:
+            return error_response("Access denied to this chat room", 403)
+        cursor.execute(
+            "UPDATE official_chat_rooms SET screenshot_protection = ? WHERE id = ?",
+            (1 if enabled else 0, room_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    try:
+        broadcast_supabase_chat_event([(
+            f"chat_user_{other_id}",
+            "screenshot_protection_changed",
+            {"room_id": room_id, "enabled": enabled, "by": my_id},
+        )])
+    except Exception as bcast_err:
+        logger.debug("Screenshot protection broadcast dispatch failed for %s: %s", other_id, bcast_err)
+
+    return success_response(
+        {"screenshot_protection": enabled},
+        "Screenshot protection updated",
+    )
+
+
+@chat_bp.route('/rooms/<int:room_id>/screenshot-alert', methods=['POST'])
+@chat_token_required
+def chat_room_screenshot_alert(room_id):
+    """Tell the other participant a screenshot attempt was detected.
+
+    Fired by the Android app (ScreenCaptureCallback, Android 14+) when the
+    user tries to capture a protected chat. Ephemeral by design: an
+    online peer gets an instant toast; nothing is stored. Alerts for
+    rooms without protection on — or from non-participants — are dropped
+    silently. Strictly rate-limited so the endpoint cannot be used to
+    spam the peer with fake alerts.
+    """
+    my_id = request.chat_user['user_id']
+    if not check_chat_rate_limit(
+        "screenshot_alert", f"user_{my_id}", max_requests=6, window_seconds=60
+    ):
+        return success_response({}, "Alert rate limited")
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        other_id, enabled = _room_screenshot_protection_peer(cursor, room_id, my_id)
+        if other_id is None or not enabled:
+            return success_response({}, "Ignored")
+        cursor.execute(
+            "SELECT name, username FROM chat_users WHERE id = ?", (my_id,)
+        )
+        me = cursor.fetchone()
+        by_name = "The other person"
+        if me:
+            by_name = me['name'] or me['username'] or by_name
+    finally:
+        conn.close()
+
+    try:
+        broadcast_supabase_chat_event([(
+            f"chat_user_{other_id}",
+            "screenshot_taken",
+            {"room_id": room_id, "by": my_id, "by_name": by_name, "at": int(time.time())},
+        )])
+    except Exception as bcast_err:
+        logger.debug("Screenshot alert broadcast dispatch failed for %s: %s", other_id, bcast_err)
+
+    return success_response({}, "Alert sent")
 
 
 @chat_bp.route('/rooms/<int:room_id>/call/offer', methods=['POST'])

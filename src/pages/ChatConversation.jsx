@@ -58,6 +58,7 @@ import {
   ChevronRight,
   Reply,
   Forward,
+  CameraOff,
   Loader2,
   Smile,
   FileText,
@@ -219,11 +220,24 @@ import {
   isQuitModeEnabled,
   setQuitModeEnabled,
   subscribeQuitMode,
-  protectedMediaProps 
+  protectedMediaProps,
+  setRoomProtectionForced
 } from '../utils/screenProtection'
+import {
+  checkAppLockOnResume,
+  checkBiometricAvailable,
+  hasAppLockPin,
+  isBiometricUnlockEnabled,
+  onAppLockChange,
+  setBiometricUnlockEnabled,
+  setLastActiveTime,
+  verifyBiometric,
+} from '../utils/appLock'
 import toast from 'react-hot-toast'
 import { isIOSDevice, IOS_THEME_LOCK_NOTICE } from '../utils/platformCapabilities'
 import { showNativeKeyboard } from '../utils/nativePlugins'
+import AppLockScreen from '../components/AppLockScreen'
+import AppLockPinModal from '../components/AppLockPinModal'
 import IncomingCallModal from '../components/IncomingCallModal'
 import { playSound, setSoundEnabled } from '../utils/sounds'
 import CallScreen from '../components/CallScreen'
@@ -463,6 +477,13 @@ export default function ChatConversation() {
     fetchGhostSettings,
     myStatuses,
     friendStatuses,
+    appLockEnabled,
+    appLockUnlocked,
+    hydrateAppLock,
+    setAppLockEnabled,
+    setAppLockUnlocked,
+    setRoomScreenshotProtection,
+    reportScreenshotAttempt,
   // Shallow selector: the 3s realtime long-poll writes to the store even when
   // nothing changed, and subscribing without an equality check re-rendered
   // this whole screen (and every bubble) on each cycle.
@@ -1908,6 +1929,77 @@ export default function ChatConversation() {
     }
     return cleanup
   }, [quitMode])
+  const [appLockPinModalMode, setAppLockPinModalMode] = useState(null)
+  const [appLockBiometricAvailable, setAppLockBiometricAvailable] = useState(false)
+  const [appLockBiometricEnabled, setAppLockBiometricEnabled] = useState(() => isBiometricUnlockEnabled())
+
+  // App Lock: hydrate persisted state, bridge util lock changes into the
+  // store, and re-lock after 30s away (tab hidden / app backgrounded). The
+  // gate itself is a pure overlay (see render), so chat/call watchers keep
+  // running underneath and incoming calls stay answerable while locked.
+  useEffect(() => {
+    hydrateAppLock()
+    const unsubscribe = onAppLockChange((unlocked) => setAppLockUnlocked(unlocked))
+    let cancelled = false
+    checkBiometricAvailable()
+      .then((result) => {
+        if (!cancelled) setAppLockBiometricAvailable(Boolean(result?.available))
+      })
+      .catch(() => {})
+    const recordLeave = () => setLastActiveTime(Date.now())
+    const checkResume = () => { checkAppLockOnResume() }
+    const onVisibilityChange = () => {
+      if (document.hidden) recordLeave()
+      else checkResume()
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    window.addEventListener('focus', checkResume)
+    window.addEventListener('blur', recordLeave)
+    let capHandle = null
+    ;(async () => {
+      try {
+        if (!isCapacitorNative()) return
+        const { App } = await import('@capacitor/app')
+        capHandle = await App.addListener('appStateChange', ({ isActive }) => {
+          if (isActive) checkResume()
+          else recordLeave()
+        })
+      } catch {}
+    })()
+    return () => {
+      cancelled = true
+      unsubscribe()
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      window.removeEventListener('focus', checkResume)
+      window.removeEventListener('blur', recordLeave)
+      if (capHandle) capHandle.remove().catch(() => {})
+    }
+  }, [hydrateAppLock, setAppLockUnlocked])
+
+  // Per-chat screenshot protection (room-level flag, both participants):
+  // while a protected chat is open, force the same capture protection the
+  // global preference uses — FLAG_SECURE on Android, shield on web — on
+  // this device too, and alert the peer on a native screenshot attempt.
+  const roomScreenshotProtected = Boolean(activeConversation?.screenshot_protection) && !activeConversation?.is_group
+  const roomScreenshotProtectedRef = useRef(false)
+  roomScreenshotProtectedRef.current = roomScreenshotProtected
+  const [roomProtectionBusy, setRoomProtectionBusy] = useState(false)
+
+  useEffect(() => {
+    if (!activeRoomId || !roomScreenshotProtected) return undefined
+    setRoomProtectionForced(`room-${activeRoomId}`, true)
+    return () => setRoomProtectionForced(`room-${activeRoomId}`, false)
+  }, [activeRoomId, roomScreenshotProtected])
+
+  useEffect(() => {
+    const onAttempt = () => {
+      if (!activeRoomId || !roomScreenshotProtected) return
+      reportScreenshotAttempt(activeRoomId)
+      toast('Screenshot attempt detected — the other person has been notified.', { icon: '🛡️' })
+    }
+    window.addEventListener('jdlx_screenshot_attempt', onAttempt)
+    return () => window.removeEventListener('jdlx_screenshot_attempt', onAttempt)
+  }, [activeRoomId, roomScreenshotProtected, reportScreenshotAttempt])
   const { showShield } = useScreenProtectionState()
 
   // Active device sessions (Security & Data tab). Backed by the server-side
@@ -2124,6 +2216,57 @@ export default function ChatConversation() {
     )
   }
 
+  // App Lock settings flows. Enabling with no PIN yet opens the setup
+  // modal; disabling always requires the current PIN (disable modal).
+  const handleToggleAppLock = (enabled) => {
+    triggerHaptic('light')
+    if (enabled) {
+      if (!hasAppLockPin()) {
+        setAppLockPinModalMode('setup')
+        return
+      }
+      setAppLockEnabled(true)
+      toast.success('App Lock enabled')
+      return
+    }
+    setAppLockPinModalMode('disable')
+  }
+
+  const handleToggleAppLockBiometric = async (enabled) => {
+    triggerHaptic('light')
+    if (!enabled) {
+      setBiometricUnlockEnabled(false)
+      setAppLockBiometricEnabled(false)
+      toast.success('Fingerprint unlock disabled')
+      return
+    }
+    const ok = await verifyBiometric('Enable fingerprint unlock for JDLX Chat')
+    if (!ok) {
+      toast.error('Fingerprint verification failed')
+      return
+    }
+    setBiometricUnlockEnabled(true)
+    setAppLockBiometricEnabled(true)
+    toast.success('Fingerprint unlock enabled')
+  }
+
+  const handleToggleRoomScreenshotProtection = async (enabled) => {
+    if (!activeRoomId || roomProtectionBusy) return
+    triggerHaptic('light')
+    setRoomProtectionBusy(true)
+    const res = await setRoomScreenshotProtection(activeRoomId, enabled)
+    setRoomProtectionBusy(false)
+    if (res?.success === false) {
+      toast.error(res.error || 'Could not update screenshot protection')
+    } else {
+      toast.success(
+        enabled
+          ? 'Screenshot protection ON for this chat — applies to both of you'
+          : 'Screenshot protection OFF for this chat'
+      )
+    }
+  }
+
   // Screenshot & Screen Capture Protection across sensitive areas:
   // 1. Entire Chat workspace on Desktop & Mobile
   useScreenProtection('chat_app', Boolean(screenSecurity))
@@ -2334,6 +2477,10 @@ export default function ChatConversation() {
   }, [showPreviewAt])
 
   const handleDownloadMedia = useCallback(async (url, customName = '', fallbackPrefix = 'JDLX_Photo') => {
+    if (roomScreenshotProtectedRef.current) {
+      toast.error('Downloads are disabled in this protected chat')
+      return
+    }
     if (!url) return
     setDownloadingPreview(true)
     const isGenericPhoto = !customName && fallbackPrefix === 'JDLX_Photo'
@@ -13816,6 +13963,89 @@ export default function ChatConversation() {
                     </div>
                   </div>
 
+                  {/* App Lock (PIN + biometric) */}
+                  <div className={`p-3.5 rounded-2xl border transition-all ${
+                    isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
+                  }`}>
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <div className={`text-xs font-black uppercase tracking-wider flex items-center gap-1.5 ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
+                          <Lock className="w-3.5 h-3.5 text-amber-500" />
+                          <span>App Lock</span>
+                          <span className={`text-[9px] px-1.5 py-0.2 rounded-full font-bold uppercase tracking-wider ${
+                            appLockEnabled
+                              ? 'bg-emerald-500/15 text-emerald-500 border border-emerald-500/30'
+                              : 'bg-zinc-700/50 text-zinc-400 border border-zinc-600/30'
+                          }`}>
+                            {appLockEnabled ? 'Active' : 'Off'}
+                          </span>
+                        </div>
+                        <p className={`text-[10.5px] font-medium mt-1 leading-relaxed ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                          Require your PIN when you open JDLX Chat and after 30 seconds away. Applies on this device only; your chats and messages are untouched.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={appLockEnabled}
+                        aria-label="App Lock"
+                        onClick={() => handleToggleAppLock(!appLockEnabled)}
+                        className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus-visible:ring-2 focus-visible:ring-amber-500 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-[#0f1114] ${
+                          appLockEnabled ? 'bg-amber-500' : isLight ? 'bg-slate-300' : 'bg-zinc-700'
+                        }`}
+                      >
+                        <span
+                          className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-lg ring-0 transition duration-200 ease-in-out ${
+                            appLockEnabled ? 'translate-x-5' : 'translate-x-0'
+                          }`}
+                        />
+                      </button>
+                    </div>
+
+                    {appLockEnabled && (
+                      <div className={`mt-3 pt-3 border-t space-y-3 ${
+                        isLight ? 'border-slate-200/80' : 'border-white/[0.08]'
+                      }`}>
+                        <button
+                          type="button"
+                          onClick={() => setAppLockPinModalMode('change')}
+                          className="text-[11px] font-black uppercase tracking-wider text-amber-500 hover:underline cursor-pointer"
+                        >
+                          Change PIN
+                        </button>
+                        {appLockBiometricAvailable && (
+                          <div className="flex items-center justify-between gap-3">
+                            <div className="min-w-0 flex-1">
+                              <div className={`text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 ${isLight ? 'text-slate-700' : 'text-zinc-200'}`}>
+                                <Key className="w-3 h-3 text-amber-500" />
+                                <span>Fingerprint Unlock</span>
+                              </div>
+                              <p className={`text-[10px] font-medium mt-0.5 leading-snug ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                                Unlock with fingerprint or face instead of typing your PIN. PIN works as fallback.
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={appLockBiometricEnabled}
+                              aria-label="Fingerprint Unlock"
+                              onClick={() => handleToggleAppLockBiometric(!appLockBiometricEnabled)}
+                              className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out ${
+                                appLockBiometricEnabled ? 'bg-amber-500' : isLight ? 'bg-slate-300' : 'bg-zinc-700'
+                              }`}
+                            >
+                              <span
+                                className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                                  appLockBiometricEnabled ? 'translate-x-4' : 'translate-x-0'
+                                }`}
+                              />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
                   {/* Public Key Fingerprint */}
                   <div className={`p-3.5 rounded-2xl border space-y-2 ${
                     isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
@@ -14365,7 +14595,7 @@ export default function ChatConversation() {
               )}
 
               {/* Action 2: Copy Text */}
-              {Boolean(getMeaningfulMessageText(actionMessage)) && !actionMessage._locked && (
+              {Boolean(getMeaningfulMessageText(actionMessage)) && !actionMessage._locked && !roomScreenshotProtected && (
                 <button
                   type="button"
                   onClick={async () => {
@@ -14653,6 +14883,28 @@ export default function ChatConversation() {
           </div>
         )
       })()}
+
+      {/* ── APP LOCK GATE (above chat UI, below call surfaces) ── */}
+      {appLockEnabled && !appLockUnlocked && <AppLockScreen />}
+
+      {appLockPinModalMode && (
+        <AppLockPinModal
+          mode={appLockPinModalMode}
+          isLight={isLight}
+          onClose={() => setAppLockPinModalMode(null)}
+          onSuccess={(kind) => {
+            setAppLockPinModalMode(null)
+            if (kind === 'disabled') {
+              setAppLockBiometricEnabled(false)
+              toast.success('App Lock disabled')
+            } else if (kind === 'changed') {
+              toast.success('App Lock PIN updated')
+            } else {
+              toast.success('App Lock enabled')
+            }
+          }}
+        />
+      )}
 
       {/* ── REPORT USER MODAL ── */}
       {reportModalPresence.mounted && (
@@ -16149,6 +16401,63 @@ export default function ChatConversation() {
                   </span>
                   <span className="text-[9.5px] font-mono opacity-50">Saved for this friend</span>
                 </div>
+
+                {/* ── SCREENSHOT PROTECTION CARD (per-chat, both participants) ── */}
+                {!activeConversation?.is_group && (
+                  <div
+                    className={`p-3.5 rounded-2xl border transition-all shadow-xs ${
+                      roomScreenshotProtected
+                        ? isLight
+                          ? 'bg-amber-50/90 border-amber-300 text-amber-950 shadow-amber-500/10'
+                          : 'bg-yellow-500/10 border-yellow-500/30 text-amber-200 shadow-yellow-500/10'
+                        : isLight
+                          ? 'bg-slate-50 border-slate-200 text-slate-800'
+                          : 'bg-[#18181b] border-white/[0.07] text-zinc-200'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border ${
+                          roomScreenshotProtected
+                            ? 'bg-yellow-500/20 text-[#facc15] border-yellow-500/40'
+                            : isLight ? 'bg-slate-200/80 text-slate-600 border-slate-300' : 'bg-white/10 text-zinc-400 border-white/10'
+                        }`}>
+                          <CameraOff className="w-4.5 h-4.5" />
+                        </div>
+                        <div className="min-w-0">
+                          <span className="text-xs font-bold block truncate">
+                            Screenshot Protection
+                          </span>
+                          <span className="text-[11px] opacity-70 block">
+                            {roomScreenshotProtected
+                              ? 'On — blocked for both of you in this chat'
+                              : 'Off — screenshots allowed in this chat'}
+                          </span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={roomScreenshotProtected}
+                        aria-label="Screenshot protection for this chat"
+                        disabled={roomProtectionBusy}
+                        onClick={() => handleToggleRoomScreenshotProtection(!roomScreenshotProtected)}
+                        className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out disabled:opacity-50 ${
+                          roomScreenshotProtected ? 'bg-amber-500' : isLight ? 'bg-slate-300' : 'bg-zinc-700'
+                        }`}
+                      >
+                        <span
+                          className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-lg ring-0 transition duration-200 ease-in-out ${
+                            roomScreenshotProtected ? 'translate-x-5' : 'translate-x-0'
+                          }`}
+                        />
+                      </button>
+                    </div>
+                    <p className="text-[10px] opacity-60 leading-snug pt-2">
+                      When ON, screenshots are blocked inside this chat for both of you and download buttons are hidden. On Android 14+, the other person also gets alerted if a screenshot is attempted. A photo of the screen from another device can still be taken.
+                    </p>
+                  </div>
+                )}
 
                 {/* ── DISAPPEARING MESSAGES CARD (Timers) ── */}
                 <div 

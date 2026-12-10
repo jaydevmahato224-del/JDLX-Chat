@@ -2855,6 +2855,10 @@ def init_db():
         ('e2e_secret', 'TEXT'),
         # Group profile picture (uploaded via /chat/upload kind=avatar).
         ('avatar', 'TEXT'),
+        # Per-chat screenshot protection (direct rooms): when 1, both
+        # participants' apps force capture protection while viewing the
+        # chat. Set via PUT /chat/rooms/<id>/screenshot-protection.
+        ('screenshot_protection', "INTEGER DEFAULT 0"),
     ])
 
     cursor.execute('''CREATE TABLE IF NOT EXISTS official_chat_friend_requests (

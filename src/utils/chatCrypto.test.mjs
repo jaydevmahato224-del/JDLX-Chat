@@ -199,17 +199,19 @@ test('Group C: encryptRoomMessageV2 and encryptChatMessage fail closed when cryp
   await clearIdentity('fail_303')
 })
 
-test('Group C: PIN strength rules require min 8 alphanumeric chars and deterministic key fingerprinting', async () => {
-  assert.ok(validateRecoveryPinStrength('12345'))
-  assert.ok(validateRecoveryPinStrength('123456'))
-  assert.ok(validateRecoveryPinStrength('654321'))
-  assert.ok(validateRecoveryPinStrength('000000'))
-  assert.ok(validateRecoveryPinStrength('aaaaaa'))
-  assert.ok(validateRecoveryPinStrength('482915')) // too short for new setup (6 digits)
-  assert.ok(validateRecoveryPinStrength('12345678')) // digits only rejected
+test('Group C: PIN strength rules require min 6 numeric digits and deterministic key fingerprinting', async () => {
+  assert.ok(validateRecoveryPinStrength('12345')) // too short (< 6 digits)
+  assert.ok(validateRecoveryPinStrength('123456')) // common weak PIN
+  assert.ok(validateRecoveryPinStrength('654321')) // common weak PIN
+  assert.ok(validateRecoveryPinStrength('000000')) // repeated digit
+  assert.ok(validateRecoveryPinStrength('aaaaaa')) // letters rejected (numbers only)
+  assert.ok(validateRecoveryPinStrength('48291a')) // letters rejected (numbers only)
+  assert.ok(validateRecoveryPinStrength('12345678')) // common weak PIN
   assert.ok(validateRecoveryPinStrength('abcdefgh')) // letters only rejected
-  assert.equal(validateRecoveryPinStrength('jdlx2026'), null)
-  assert.equal(validateRecoveryPinStrength('Jdlx#2026Pin'), null)
+  assert.ok(validateRecoveryPinStrength('jdlx2026')) // letters rejected (numbers only)
+  assert.ok(validateRecoveryPinStrength('Jdlx#2026Pin')) // symbols/letters rejected
+  assert.equal(validateRecoveryPinStrength('482915'), null) // 6-digit numeric accepted
+  assert.equal(validateRecoveryPinStrength('7392018465'), null) // longer numeric accepted
 
   const h1 = await fingerprintPublicKey('abc-pub-key-1')
   const h2 = await fingerprintPublicKey('abc-pub-key-1')
