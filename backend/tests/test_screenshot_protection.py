@@ -63,6 +63,25 @@ def _capture_broadcasts(monkeypatch):
     return sent
 
 
+def test_schema_probe_detects_missing_screenshot_protection_column(db):
+    """Regression: the boot probe must know about the column, otherwise
+    migrations_boot skips init_db on existing databases and the
+    conversations SELECT (which references the column) 500s in prod."""
+    import database
+
+    assert database.chat_schema_is_current() is True
+
+    db.execute("ALTER TABLE official_chat_rooms DROP COLUMN screenshot_protection")
+    db.commit()
+    assert database.chat_schema_is_current() is False
+
+    database.init_db()
+
+    cols = [row[1] for row in db.execute("PRAGMA table_info(official_chat_rooms)").fetchall()]
+    assert "screenshot_protection" in cols
+    assert database.chat_schema_is_current() is True
+
+
 def test_participant_can_enable_and_peer_is_notified(client, db, monkeypatch):
     alice = _chat_user(db, "Alice")
     bob = _chat_user(db, "Bob")

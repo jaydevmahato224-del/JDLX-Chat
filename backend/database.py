@@ -1332,6 +1332,10 @@ def chat_schema_is_current():
         "official_chat_rooms": {
             "status", "assigned_specialist", "last_message", "last_message_at",
             "username", "user_two_id", "room_type", "e2e_secret", "avatar",
+            "screenshot_protection",
+        },
+        "official_chat_security_events": {
+            "resolved", "resolved_at", "resolved_by",
         },
         "official_chat_messages": {
             "media_url", "message_type", "is_read", "receipt_hidden", "username",
