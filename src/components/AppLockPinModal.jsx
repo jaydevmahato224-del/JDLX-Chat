@@ -191,7 +191,7 @@ export default function AppLockPinModal({ mode, isLight = false, onClose, onSucc
         aria-modal="true"
         aria-label={copy.title}
         tabIndex={-1}
-        className={`w-full max-w-sm rounded-t-[24px] sm:rounded-2xl border border-b-0 sm:border-b flex flex-col items-center px-5 sm:px-6 pt-2 pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] sm:pb-6 ${sheetModalMotionClass(presence.isClosing, 'sm')} ${isLight ? 'bg-white border-slate-200' : 'bg-[#121214] border-white/[0.07]'}`}
+        className={`w-full max-w-sm max-h-[92dvh] overflow-y-auto custom-scrollbar rounded-t-[24px] sm:rounded-2xl border border-b-0 sm:border-b flex flex-col items-center px-5 sm:px-6 pt-2 pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] sm:pb-6 ${sheetModalMotionClass(presence.isClosing, 'sm')} ${isLight ? 'bg-white border-slate-200' : 'bg-[#121214] border-white/[0.07]'}`}
       >
         <SheetGrabHandle onDismiss={() => { if (!busy) onClose?.() }} />
 

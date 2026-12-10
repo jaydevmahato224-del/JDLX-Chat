@@ -10943,7 +10943,7 @@ export default function ChatConversation() {
                       className={`fixed inset-0 z-30 ${emojiPickerPresence.isClosing ? 'pointer-events-none' : ''}`}
                       onClick={() => setShowEmojiPicker(false)}
                     />
-                    <div className={`absolute bottom-full inset-x-2 sm:inset-x-auto sm:left-4 sm:w-[360px] mb-3 p-3 rounded-3xl border shadow-2xl z-40 origin-bottom sm:origin-bottom-left backdrop-blur-2xl ${popoverMotionClass(emojiPickerPresence.isClosing)} ${
+                    <div className={`absolute bottom-full inset-x-2 sm:inset-x-auto sm:left-4 sm:w-[360px] max-h-[min(440px,55dvh)] overflow-y-auto custom-scrollbar mb-3 p-3 rounded-3xl border shadow-2xl z-40 origin-bottom sm:origin-bottom-left backdrop-blur-2xl ${popoverMotionClass(emojiPickerPresence.isClosing)} ${
                       isLight
                         ? 'bg-white/95 border-slate-200 shadow-slate-300/70'
                         : 'bg-[#18181b]/95 border-white/10 shadow-black/80'
@@ -14471,6 +14471,34 @@ export default function ChatConversation() {
               right: 'auto',
             }
 
+        // Available vertical room for the action menu in each placement
+        // branch. The menu content (~340px with all actions) is taller
+        // than the old fixed 170px assumption, so a below-bubble menu
+        // could extend past the viewport bottom and its lower actions
+        // became unreachable. Clamp maxHeight to the real available
+        // space instead — the menu already scrolls internally, so every
+        // action stays reachable within the viewport.
+        const menuBelowTop = bubbleBottom + 8
+        const menuBelowMaxHeight = Math.max(120, vh - footerSafeBottom - menuBelowTop - 12)
+        const menuDropTop = Math.max(headerSafeTop + 60, bubbleBottom + 58)
+        const menuDropMaxHeight = Math.max(120, vh - footerSafeBottom - menuDropTop - 12)
+        const menuAboveBottom = Math.max(footerSafeBottom + 120, vh - bubbleTop + 62)
+        const menuAboveMaxHeight = Math.max(120, vh - headerSafeTop - menuAboveBottom - 8)
+        // Short-viewport fallback (e.g. landscape phones): when neither
+        // side fits a usable menu, anchor it to the full safe band instead
+        // of letting the fixed offsets push it off-screen.
+        const chosenMenuMaxHeight = placeAbove
+          ? (spaceBelow >= 170 ? menuBelowMaxHeight : menuAboveMaxHeight)
+          : menuDropMaxHeight
+        const useMenuFallback = chosenMenuMaxHeight < 160
+        const menuPlacementStyle = useMenuFallback
+          ? { top: `${headerSafeTop + 8}px`, maxHeight: `${Math.max(96, vh - headerSafeTop - footerSafeBottom - 16)}px` }
+          : placeAbove
+            ? (spaceBelow >= 170
+                ? { top: `${menuBelowTop}px`, maxHeight: `${menuBelowMaxHeight}px` }
+                : { bottom: `${menuAboveBottom}px`, maxHeight: `${menuAboveMaxHeight}px` })
+            : { top: `${menuDropTop}px`, maxHeight: `${menuDropMaxHeight}px` }
+
         return (
           <div
             onClick={handleCloseActionMenu}
@@ -14516,13 +14544,7 @@ export default function ChatConversation() {
               onClick={(e) => e.stopPropagation()}
               style={{
                 position: 'fixed',
-                ...(placeAbove
-                  ? (spaceBelow >= 170
-                      ? { top: `${Math.min(vh - footerSafeBottom - 170, bubbleBottom + 8)}px` }
-                      : { bottom: `${Math.max(footerSafeBottom + 120, vh - bubbleTop + 62)}px` }
-                    )
-                  : { top: `${Math.max(headerSafeTop + 60, bubbleBottom + 58)}px` }
-                ),
+                ...menuPlacementStyle,
                 ...horizontalStyle,
               }}
               className={`z-50 w-52 sm:w-56 max-h-[calc(100dvh-140px)] overflow-y-auto p-1.5 rounded-2xl border shadow-2xl backdrop-blur-2xl transition-colors ${popoverMotionClass(actionMenuPresence.isClosing)} space-y-0.5 custom-scrollbar ${
