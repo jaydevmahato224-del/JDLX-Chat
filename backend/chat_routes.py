@@ -4624,6 +4624,7 @@ def get_chat_conversations():
                    r.room_key,
                    r.e2e_secret,
                    r.screenshot_protection,
+                   r.profile_screenshot_protection,
                    r.created_at,
                    u.id AS other_id,
                    u.name AS contact_name,
@@ -4726,6 +4727,7 @@ def get_chat_conversations():
                 'is_direct': True,
                 'is_system': False,
                 'screenshot_protection': bool(r['screenshot_protection']),
+                'profile_screenshot_protection': bool(r['profile_screenshot_protection']),
                 'other_user': {
                     'id': other_id,
                     'name': r['contact_name'],
@@ -5482,6 +5484,14 @@ def get_room_messages(room_id):
             elif e2e_sec and not room_dict.get('e2e_secret'):
                 # Already committed above when e2e_secret was backfilled.
                 pass
+
+        # Mailbox delivery ack: this fetch handed these confirmed messages
+        # to the caller's device; purge server copies once every room
+        # participant has fetched them (local-first model).
+        _ack_room_delivery_best_effort(
+            cursor, conn, room_dict, room_id, my_id,
+            [m['id'] for m in raw_messages],
+        )
 
         resp = make_response(success_response(messages, "Messages retrieved"))
         resp.headers['X-Chat-Cleared-Upto'] = str(int(cleared_upto or 0))
@@ -8045,6 +8055,12 @@ def poll_room_events(room_id):
                         if not is_transient_db_error(commit_err):
                             raise
                         logger.warning("Long-poll read-state commit failed: %s", commit_err)
+
+                # Mailbox delivery ack for messages handed out above.
+                _ack_room_delivery_best_effort(
+                    cursor, conn, room, room_id, my_id,
+                    [m['id'] for m in messages],
+                )
 
                 return success_response({
                     'messages': messages,
@@ -10703,22 +10719,164 @@ def chat_call_busy(room_id):
         conn.close()
 
 
-def _room_screenshot_protection_peer(cursor, room_id, my_id):
-    """(other_id, enabled) for a direct room the user participates in.
+def _room_participant_ids(cursor, room_row, room_id):
+    """All current participant user ids for a room (DM pair or group members)."""
+    if room_row and room_row.get('room_type') == 'group':
+        cursor.execute(
+            "SELECT user_id FROM official_chat_group_members WHERE room_id = ?",
+            (room_id,),
+        )
+        return [int(r['user_id']) for r in cursor.fetchall()]
+    if room_row:
+        return [int(i) for i in (room_row.get('user_id'), room_row.get('user_two_id')) if i is not None]
+    return []
 
-    Returns (None, False) for non-participants and non-direct rooms, so
-    callers fail closed with 403 and no state leaks.
+
+def _advance_room_delivery(cursor, room_id, user_id, ret_min, ret_max):
+    """Record that a fetch handed the window [ret_min, ret_max] to this device.
+
+    ack_min only extends downward when the new window is contiguous with
+    what was already acked, so a windowed fetch can never claim ids it was
+    not actually handed (which would purge mail the owner never received).
+    """
+    cursor.execute(
+        "SELECT ack_min_id, ack_max_id FROM official_chat_room_deliveries "
+        "WHERE room_id = ? AND user_id = ?",
+        (room_id, user_id),
+    )
+    row = cursor.fetchone()
+    if not row:
+        cursor.execute(
+            "INSERT INTO official_chat_room_deliveries (room_id, user_id, ack_min_id, ack_max_id) "
+            "VALUES (?, ?, ?, ?)",
+            (room_id, user_id, ret_min, ret_max),
+        )
+        return
+    cur_min = int(row['ack_min_id'] or ret_min)
+    cur_max = int(row['ack_max_id'] or 0)
+    new_min = ret_min if (ret_min < cur_min and ret_max >= cur_min - 1) else cur_min
+    new_max = max(cur_max, ret_max)
+    if new_min != cur_min or new_max != cur_max:
+        cursor.execute(
+            "UPDATE official_chat_room_deliveries SET ack_min_id = ?, ack_max_id = ? "
+            "WHERE room_id = ? AND user_id = ?",
+            (new_min, new_max, room_id, user_id),
+        )
+
+
+# Delivered mail is kept this long after every participant fetched it, so
+# edit / delete-for-everyone / reactions keep working shortly after
+# delivery; after that the server copy is purged and devices are the only
+# archive. Undelivered mail never expires by age alone (recipients may be
+# offline for days) — only the intersection-of-acks rule can purge it.
+_MAILBOX_RETENTION_SECONDS = 24 * 60 * 60
+
+
+def _purge_delivered_room_messages(cursor, conn, room_row, room_id):
+    """Delete server copies of messages every participant has fetched.
+
+    Local-first mailbox model: the server only holds undelivered mail —
+    devices are the archive. Purge range is the intersection of all
+    participants' acked windows, further bounded by the retention window
+    above. Media blobs for purged rows go through the existing
+    unreferenced-upload cleanup (avatars/profile/status media are
+    preserved by its reference checks).
+    """
+    participants = _room_participant_ids(cursor, room_row, room_id)
+    if not participants:
+        return
+    ph = ",".join("?" for _ in participants)
+    cursor.execute(
+        f"SELECT user_id, ack_min_id, ack_max_id FROM official_chat_room_deliveries "
+        f"WHERE room_id = ? AND user_id IN ({ph})",
+        (room_id, *participants),
+    )
+    acks = {int(r['user_id']): r for r in cursor.fetchall()}
+    if any(p not in acks for p in participants):
+        return
+    low = max(int(acks[p]['ack_min_id'] or 0) for p in participants)
+    high = min(int(acks[p]['ack_max_id'] or 0) for p in participants)
+    if high < low:
+        return
+    retention_cutoff = int(time.time()) - _MAILBOX_RETENTION_SECONDS
+    cursor.execute(
+        "SELECT id, media_url FROM official_chat_messages "
+        "WHERE room_id = ? AND id BETWEEN ? AND ? "
+        "AND unixepoch(created_at) < ?",
+        (room_id, low, high, retention_cutoff),
+    )
+    doomed = cursor.fetchall()
+    if not doomed:
+        return
+    doomed_ids = [int(r['id']) for r in doomed]
+    media_names = []
+    for r in doomed:
+        media_url = r['media_url'] if 'media_url' in r.keys() else None
+        fname = _extract_chat_upload_filename(media_url) if media_url else None
+        if fname:
+            media_names.append(fname)
+    for start in range(0, len(doomed_ids), 500):
+        chunk = doomed_ids[start:start + 500]
+        cph = ",".join("?" for _ in chunk)
+        cursor.execute(f"DELETE FROM chat_message_reactions WHERE message_id IN ({cph})", chunk)
+        cursor.execute(f"DELETE FROM chat_message_hides WHERE message_id IN ({cph})", chunk)
+    cursor.execute(
+        "DELETE FROM official_chat_messages WHERE room_id = ? AND id BETWEEN ? AND ? "
+        "AND unixepoch(created_at) < ?",
+        (room_id, low, high, retention_cutoff),
+    )
+    conn.commit()
+    if media_names:
+        upload_folder = None
+        try:
+            upload_folder = current_app.config.get('UPLOAD_FOLDER')
+        except Exception:
+            upload_folder = None
+        _delete_unreferenced_chat_media_files(cursor, media_names, upload_folder)
+        conn.commit()
+
+
+def _ack_room_delivery_best_effort(cursor, conn, room_row, room_id, user_id, returned_ids):
+    """Advance this user's delivery window and purge fully-delivered rows.
+
+    Best-effort by design: delivery bookkeeping must never fail a fetch
+    that already succeeded (mirrors the read-receipt commit pattern).
+    """
+    ids = [int(i) for i in (returned_ids or []) if isinstance(i, int) and i > 0]
+    if not ids:
+        return
+    try:
+        _advance_room_delivery(cursor, room_id, user_id, min(ids), max(ids))
+        conn.commit()
+        _purge_delivered_room_messages(cursor, conn, room_row, room_id)
+    except Exception as ack_err:
+        if not is_transient_db_error(ack_err):
+            raise
+        logger.warning("Room delivery ack skipped: %s", ack_err)
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+
+
+def _room_screenshot_protection_peer(cursor, room_id, my_id):
+    """(other_id, chat_enabled, profile_enabled) for a direct room.
+
+    Returns (None, False, False) for non-participants and non-direct
+    rooms, so callers fail closed with 403 and no state leaks.
     """
     other_id = _call_peer_ids(cursor, room_id, my_id)
     if other_id is None:
-        return None, False
+        return None, False, False
     cursor.execute(
-        "SELECT screenshot_protection FROM official_chat_rooms WHERE id = ?",
+        "SELECT screenshot_protection, profile_screenshot_protection "
+        "FROM official_chat_rooms WHERE id = ?",
         (room_id,),
     )
     row = cursor.fetchone()
-    enabled = bool(row['screenshot_protection']) if row else False
-    return other_id, enabled
+    chat_enabled = bool(row['screenshot_protection']) if row else False
+    profile_enabled = bool(row['profile_screenshot_protection']) if row else False
+    return other_id, chat_enabled, profile_enabled
 
 
 @chat_bp.route('/rooms/<int:room_id>/screenshot-protection', methods=['PUT'])
@@ -10738,17 +10896,26 @@ def chat_room_screenshot_protection(room_id):
         return error_response("Too many attempts. Please try again later.", 429)
 
     data = request.get_json(silent=True) or {}
-    enabled = bool(data.get('enabled'))
+    # Legacy clients send {enabled} for the chat flag; newer clients send
+    # chat_enabled / profile_enabled independently. Absent fields keep
+    # their current values.
+    has_chat = 'chat_enabled' in data or 'enabled' in data
+    has_profile = 'profile_enabled' in data
+    next_chat = bool(data.get('chat_enabled', data.get('enabled')))
+    next_profile = bool(data.get('profile_enabled'))
 
     conn = get_db()
     try:
         cursor = conn.cursor()
-        other_id, _current = _room_screenshot_protection_peer(cursor, room_id, my_id)
+        other_id, cur_chat, cur_profile = _room_screenshot_protection_peer(cursor, room_id, my_id)
         if other_id is None:
             return error_response("Access denied to this chat room", 403)
+        final_chat = next_chat if has_chat else cur_chat
+        final_profile = next_profile if has_profile else cur_profile
         cursor.execute(
-            "UPDATE official_chat_rooms SET screenshot_protection = ? WHERE id = ?",
-            (1 if enabled else 0, room_id),
+            "UPDATE official_chat_rooms "
+            "SET screenshot_protection = ?, profile_screenshot_protection = ? WHERE id = ?",
+            (1 if final_chat else 0, 1 if final_profile else 0, room_id),
         )
         conn.commit()
     finally:
@@ -10758,13 +10925,22 @@ def chat_room_screenshot_protection(room_id):
         broadcast_supabase_chat_event([(
             f"chat_user_{other_id}",
             "screenshot_protection_changed",
-            {"room_id": room_id, "enabled": enabled, "by": my_id},
+            {
+                "room_id": room_id,
+                "enabled": final_chat,
+                "chat_enabled": final_chat,
+                "profile_enabled": final_profile,
+                "by": my_id,
+            },
         )])
     except Exception as bcast_err:
         logger.debug("Screenshot protection broadcast dispatch failed for %s: %s", other_id, bcast_err)
 
     return success_response(
-        {"screenshot_protection": enabled},
+        {
+            "screenshot_protection": final_chat,
+            "profile_screenshot_protection": final_profile,
+        },
         "Screenshot protection updated",
     )
 
@@ -10787,11 +10963,15 @@ def chat_room_screenshot_alert(room_id):
     ):
         return success_response({}, "Alert rate limited")
 
+    data = request.get_json(silent=True) or {}
+    kind = 'profile' if str(data.get('kind') or '') == 'profile' else 'chat'
+
     conn = get_db()
     try:
         cursor = conn.cursor()
-        other_id, enabled = _room_screenshot_protection_peer(cursor, room_id, my_id)
-        if other_id is None or not enabled:
+        other_id, chat_enabled, profile_enabled = _room_screenshot_protection_peer(cursor, room_id, my_id)
+        required = profile_enabled if kind == 'profile' else chat_enabled
+        if other_id is None or not required:
             return success_response({}, "Ignored")
         cursor.execute(
             "SELECT name, username FROM chat_users WHERE id = ?", (my_id,)
@@ -10807,7 +10987,7 @@ def chat_room_screenshot_alert(room_id):
         broadcast_supabase_chat_event([(
             f"chat_user_{other_id}",
             "screenshot_taken",
-            {"room_id": room_id, "by": my_id, "by_name": by_name, "at": int(time.time())},
+            {"room_id": room_id, "kind": kind, "by": my_id, "by_name": by_name, "at": int(time.time())},
         )])
     except Exception as bcast_err:
         logger.debug("Screenshot alert broadcast dispatch failed for %s: %s", other_id, bcast_err)

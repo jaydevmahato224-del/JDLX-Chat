@@ -1291,6 +1291,7 @@ def chat_schema_is_current():
         "chat_message_hides",
         "chat_message_reactions",
         "official_chat_room_clears",
+        "official_chat_room_deliveries",
         "chat_typing",
         "official_chat_read_state",
         "official_chat_calls",
@@ -1332,7 +1333,7 @@ def chat_schema_is_current():
         "official_chat_rooms": {
             "status", "assigned_specialist", "last_message", "last_message_at",
             "username", "user_two_id", "room_type", "e2e_secret", "avatar",
-            "screenshot_protection",
+            "screenshot_protection", "profile_screenshot_protection",
         },
         "official_chat_security_events": {
             "resolved", "resolved_at", "resolved_by",
@@ -1352,6 +1353,9 @@ def chat_schema_is_current():
             "candidates", "callee_id", "call_type", "state", "offer_sdp",
             "answer_sdp", "ended_at", "last_seen", "answered_at",
             "ended_by", "end_reason",
+        },
+        "official_chat_room_deliveries": {
+            "ack_min_id", "ack_max_id",
         },
         "official_chat_notifications": {"is_read", "sender_id", "broadcast_type"},
         "chat_push_tokens": {"supports_rich_chat_push"},
@@ -2863,6 +2867,9 @@ def init_db():
         # participants' apps force capture protection while viewing the
         # chat. Set via PUT /chat/rooms/<id>/screenshot-protection.
         ('screenshot_protection', "INTEGER DEFAULT 0"),
+        # Per-profile screenshot protection (direct rooms): same idea for
+        # the contact profile view. Independent toggle from the chat flag.
+        ('profile_screenshot_protection', "INTEGER DEFAULT 0"),
     ])
 
     cursor.execute('''CREATE TABLE IF NOT EXISTS official_chat_friend_requests (
@@ -2876,6 +2883,18 @@ def init_db():
     )''')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_fr_recv ON official_chat_friend_requests(receiver_id, status)')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_fr_send ON official_chat_friend_requests(sender_id, status)')
+
+    # Mailbox delivery watermarks (local-first model): per (room, user) the
+    # contiguous fetched window [ack_min_id, ack_max_id]. A message row is
+    # purged from the server once EVERY room participant has fetched it, so
+    # the server only ever holds undelivered mail — devices are the archive.
+    cursor.execute('''CREATE TABLE IF NOT EXISTS official_chat_room_deliveries (
+        room_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        ack_min_id INTEGER NOT NULL DEFAULT 0,
+        ack_max_id INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(room_id, user_id)
+    )''')
 
     cursor.execute('''CREATE TABLE IF NOT EXISTS official_chat_messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
