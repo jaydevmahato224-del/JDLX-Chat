@@ -66,6 +66,11 @@ dependencies {
     // Direct dependency needed because CallMessagingService extends the
     // Capacitor push service and implements FirebaseMessagingService itself.
     implementation "com.google.firebase:firebase-messaging:25.0.1"
+    // Start.io (formerly StartApp) Ads SDK — pinned exact version for
+    // reproducible builds; 5.5.2 is the latest stable (Nov 2026 changelog).
+    // Only the Banner + Native formats are used, via StartAdsPlugin; no
+    // splash, return, autostitial or exit interstitial is ever enabled.
+    implementation "com.startapp:inapp-sdk:5.5.2"
     implementation project(':capacitor-android')
     testImplementation "junit:junit:$junitVersion"
     androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"

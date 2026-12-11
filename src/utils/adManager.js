@@ -1,0 +1,350 @@
+import { Capacitor, registerPlugin } from '@capacitor/core'
+import { API_BASE_URL, isCapacitorNative } from '../config.js'
+import {
+  ADS_CONFIG_CACHE_KEY,
+  ADS_CONFIG_TTL_MS,
+  ADS_OPT_OUT_KEY,
+  isAdsConfigFresh,
+  isEligibleAdsRoute,
+  isValidAdsPlacement,
+  parseAdsConfig,
+  resolveAdsFallbackFormat,
+  resolveAdsFormat,
+  spacerPxForFormat,
+} from './adPolicy.js'
+
+// Native counterpart: android/.../StartAdsPlugin.java (Start.io SDK 5.5.2).
+// The bridge surface is intentionally tiny — placement tag + theme flag only.
+// There is deliberately NO way to pass a user id, message text, room id,
+// contact, or key material to the advertising SDK through this module.
+const StartAds = registerPlugin('StartAds')
+
+const isNativePlatform = () =>
+  typeof window !== 'undefined' && Capacitor?.isNativePlatform?.() === true
+
+// Mobile single-pane only (mirrors chatUiHelpers.isWideChatViewport's 768px
+// breakpoint): on wide layouts the conversation pane is visible next to the
+// list, and a full-width bottom ad would overlay private chat content.
+const MOBILE_ADS_QUERY = '(max-width: 767px)'
+
+function isMobileAdsViewport() {
+  return (
+    typeof window !== 'undefined'
+    && typeof window.matchMedia === 'function'
+    && window.matchMedia(MOBILE_ADS_QUERY).matches
+  )
+}
+
+function readStorageJson(key) {
+  try {
+    const raw = localStorage.getItem(key)
+    return raw ? JSON.parse(raw) : null
+  } catch {
+    return null
+  }
+}
+
+function writeStorageJson(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value))
+  } catch {
+    /* storage unavailable (private mode/quota): memory cache still applies */
+  }
+}
+
+function readAdsOptOut() {
+  try {
+    return localStorage.getItem(ADS_OPT_OUT_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+/** Persist the user's advertising opt-out (honored fail-closed on read). */
+export function setAdsOptOut(optedOut) {
+  try {
+    if (optedOut) localStorage.setItem(ADS_OPT_OUT_KEY, '1')
+    else localStorage.removeItem(ADS_OPT_OUT_KEY)
+  } catch {
+    /* storage unavailable: opt-out simply cannot persist */
+  }
+  evaluateAds()
+}
+
+// ── Module state ─────────────────────────────────────────────────────────────
+let adsConfigEntry = null // { config, fetchedAt } | null (null = never fetched)
+let adsConfigInFlight = null
+let nativeInitPromise = null
+let evalToken = 0
+let initialized = false
+
+const state = {
+  route: '/',
+  context: null, // { placement, eligible, dark, formats }
+  shownFormat: null,
+  shownPlacement: null,
+  snapshot: { visibleFormat: null, spacerPx: 0 },
+}
+
+const listeners = new Set()
+
+function emitSnapshot() {
+  const next = {
+    visibleFormat: state.shownFormat,
+    spacerPx: spacerPxForFormat(state.shownFormat),
+  }
+  if (
+    next.visibleFormat === state.snapshot.visibleFormat
+    && next.spacerPx === state.snapshot.spacerPx
+  ) {
+    return
+  }
+  state.snapshot = next
+  listeners.forEach((listener) => listener())
+}
+
+export function subscribeAds(listener) {
+  listeners.add(listener)
+  return () => listeners.delete(listener)
+}
+
+export function getAdsSnapshot() {
+  return state.snapshot
+}
+
+// ── Remote config (fail-closed, fetched lazily on first eligible screen) ────
+async function fetchAdsConfig() {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+  const timer = controller ? setTimeout(() => controller.abort(), 5000) : null
+  try {
+    const res = await fetch(`${API_BASE_URL}/chat/ads-config`, {
+      headers: { Accept: 'application/json' },
+      signal: controller ? controller.signal : undefined,
+    })
+    if (!res.ok) return null
+    const json = await res.json().catch(() => null)
+    return parseAdsConfig(json?.data)
+  } catch {
+    return null
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+function ensureAdsConfig() {
+  const now = Date.now()
+  if (!adsConfigEntry) {
+    const stored = readStorageJson(ADS_CONFIG_CACHE_KEY)
+    if (stored && stored.config && typeof stored.fetchedAt === 'number') {
+      adsConfigEntry = { config: parseAdsConfig(stored.config), fetchedAt: stored.fetchedAt }
+    }
+  }
+  if (isAdsConfigFresh(adsConfigEntry, now)) {
+    return Promise.resolve(adsConfigEntry.config)
+  }
+  if (!adsConfigInFlight) {
+    adsConfigInFlight = fetchAdsConfig()
+      .then((config) => {
+        if (config) {
+          adsConfigEntry = { config, fetchedAt: Date.now() }
+          writeStorageJson(ADS_CONFIG_CACHE_KEY, adsConfigEntry)
+        }
+        // On fetch failure keep any prior (stale) entry; with none, the
+        // caller sees null and stays ad-free (fail-closed).
+        return adsConfigEntry ? adsConfigEntry.config : null
+      })
+      .finally(() => {
+        adsConfigInFlight = null
+      })
+  }
+  return adsConfigInFlight
+}
+
+// ── Native bridge (no-op-safe on web / older shells) ─────────────────────────
+async function ensureNativeReady() {
+  if (!isNativePlatform()) return false
+  if (!nativeInitPromise) {
+    nativeInitPromise = StartAds.initialize({})
+      .then((res) => res?.ready === true)
+      .catch(() => false)
+    // Keep a failed init retryable on the next eligibility evaluation
+    // instead of caching the failure for the whole session.
+    nativeInitPromise.then((ready) => {
+      if (!ready) nativeInitPromise = null
+    })
+  }
+  return nativeInitPromise
+}
+
+async function nativeShow(format, placement, dark) {
+  try {
+    const res = format === 'native'
+      ? await StartAds.showNative({ placement, dark: Boolean(dark) })
+      : await StartAds.showBanner({ placement })
+    return res?.shown === true
+  } catch {
+    return false
+  }
+}
+
+async function nativeHideAll() {
+  if (state.shownFormat === null && state.shownPlacement === null) return
+  state.shownFormat = null
+  state.shownPlacement = null
+  emitSnapshot()
+  try {
+    await StartAds.hideAll({})
+  } catch {
+    /* older shell without the ads plugin: nothing to hide */
+  }
+}
+
+// ── Eligibility + evaluation ─────────────────────────────────────────────────
+function computeEligibility() {
+  const ctx = state.context
+  if (!isNativePlatform()) return { eligible: false }
+  if (!isEligibleAdsRoute(state.route)) return { eligible: false }
+  if (!ctx || ctx.eligible !== true) return { eligible: false }
+  if (!isValidAdsPlacement(ctx.placement)) return { eligible: false }
+  if (readAdsOptOut()) return { eligible: false }
+  if (!isMobileAdsViewport()) return { eligible: false }
+  return { eligible: true, placement: ctx.placement, dark: ctx.dark === true, formats: ctx.formats }
+}
+
+/**
+ * Re-evaluate whether an ad may be on screen right now. Called on route
+ * changes, host-screen context changes, viewport changes, and resume.
+ * Every path that ends ineligible hides any visible ad first.
+ */
+export async function evaluateAds() {
+  const token = ++evalToken
+  const gate = computeEligibility()
+  if (!gate.eligible) {
+    await nativeHideAll()
+    return
+  }
+
+  const config = await ensureAdsConfig()
+  // The world may have changed while the config loaded (user opened a chat,
+  // a call started, route changed): re-check with a fresh token comparison.
+  if (token !== evalToken) return
+  const gateAfterConfig = computeEligibility()
+  if (!gateAfterConfig.eligible) {
+    await nativeHideAll()
+    return
+  }
+
+  const format = resolveAdsFormat({ config, formats: gateAfterConfig.formats })
+  if (!format) {
+    await nativeHideAll()
+    return
+  }
+  if (state.shownFormat === format && state.shownPlacement === gateAfterConfig.placement) {
+    return // already showing exactly this — no reload, no flicker
+  }
+
+  const ready = await ensureNativeReady()
+  if (!ready || token !== evalToken) {
+    if (token === evalToken && !computeEligibility().eligible) await nativeHideAll()
+    return
+  }
+  const gateReady = computeEligibility()
+  if (!gateReady.eligible) {
+    await nativeHideAll()
+    return
+  }
+
+  // Preferred format first; one banner fallback after a native no-fill.
+  let shownFormat = null
+  if (await nativeShow(format, gateReady.placement, gateReady.dark)) {
+    shownFormat = format
+  } else if (token === evalToken) {
+    const fallback = resolveAdsFallbackFormat({
+      config,
+      formats: gateReady.formats,
+      failedFormat: format,
+    })
+    if (fallback && (await nativeShow(fallback, gateReady.placement, gateReady.dark))) {
+      shownFormat = fallback
+    }
+  }
+
+  if (token !== evalToken) return
+  if (shownFormat && computeEligibility().eligible) {
+    state.shownFormat = shownFormat
+    state.shownPlacement = gateReady.placement
+    emitSnapshot()
+  } else {
+    await nativeHideAll()
+  }
+}
+
+/** Called by the router sync effect on every navigation. */
+export function setAdsRoute(pathname) {
+  const next = String(pathname || '/')
+  if (next === state.route) return
+  state.route = next
+  evaluateAds().catch(() => {})
+}
+
+/**
+ * Called by host screens (chat list / about) to register their ad context:
+ * { placement, eligible, dark, formats: { banner, native } } or null on
+ * unmount. `eligible` must already account for private-content state
+ * (open conversation, active call, blocking sheet) — the manager treats any
+ * doubt as ineligible.
+ */
+export function setAdsContext(context) {
+  state.context = context
+    ? {
+        placement: context.placement,
+        eligible: context.eligible === true,
+        dark: context.dark === true,
+        formats: {
+          banner: context.formats?.banner === true,
+          native: context.formats?.native === true,
+        },
+      }
+    : null
+  evaluateAds().catch(() => {})
+}
+
+/**
+ * One-time wiring from the app shell: viewport + resume re-evaluation.
+ * Deliberately does NOT fetch config or init the SDK here — that happens
+ * lazily on the first eligible screen so cold start stays ad-free and fast.
+ */
+export function initAds() {
+  if (initialized) return
+  initialized = true
+  if (!isNativePlatform() || typeof window === 'undefined') return
+
+  const onVisibility = () => {
+    if (typeof document !== 'undefined' && !document.hidden) {
+      evaluateAds().catch(() => {})
+    }
+  }
+  document.addEventListener('visibilitychange', onVisibility)
+
+  if (typeof window.matchMedia === 'function') {
+    const query = window.matchMedia(MOBILE_ADS_QUERY)
+    const onViewportChange = () => evaluateAds().catch(() => {})
+    if (typeof query.addEventListener === 'function') {
+      query.addEventListener('change', onViewportChange)
+    } else if (typeof query.addListener === 'function') {
+      query.addListener(onViewportChange)
+    }
+  }
+}
+
+// Exported for tests/diagnostics; not used by product flows.
+export const __adsTesting = {
+  getState: () => state,
+  resetConfigCacheForTests: () => {
+    adsConfigEntry = null
+    adsConfigInFlight = null
+    nativeInitPromise = null
+  },
+  ADS_CONFIG_TTL_MS,
+  isCapacitorNative,
+}

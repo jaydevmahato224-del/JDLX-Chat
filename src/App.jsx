@@ -31,6 +31,18 @@ import {
   dispatchRegisteredNativeBackHandlers,
 } from './utils/nativeBackHandler'
 import ApkUpdatePrompt from './components/ApkUpdatePrompt'
+import { initAds, setAdsRoute } from './utils/adManager'
+
+// Keeps the centralized ad manager's route in sync so ads can only ever
+// appear on allowlisted routes (chat list / about) and are hidden
+// immediately on navigation to login, chats, calls, or any other screen.
+function AdsRouteSync() {
+  const location = useLocation()
+  useEffect(() => {
+    setAdsRoute(location.pathname)
+  }, [location.pathname])
+  return null
+}
 
 // Route-level code splitting: the login screen no longer downloads the ~10k-line
 // chat screen (and QRCode/emoji/lightbox code) before the user is authenticated.
@@ -297,6 +309,13 @@ function App() {
     initNativePlugins().catch(() => {})
   }, [])
 
+  // Wire the Start.io ad manager's viewport/resume listeners. This does NOT
+  // fetch the remote ads config or initialize the SDK — both happen lazily
+  // on the first eligible screen (chat list / about), never at app start.
+  useEffect(() => {
+    initAds()
+  }, [])
+
   // Initialize deep link handler (jdlxchat:// URLs).
   useEffect(() => {
     if (!isCapacitorNative()) return
@@ -367,11 +386,14 @@ function App() {
         fullScreenCallUi,
         lockScreenCall,
         notificationPreview,
+        // Keep the native incoming-call activity on the same theme as the
+        // WebView (synced pref; the native screen defaults to dark).
+        chatTheme: resolvedChatTheme === 'light' ? 'light' : 'dark',
       })
     } else {
       clearNativeCalls({ keepNicknameSnapshot: authHydrating })
     }
-  }, [chatToken, chatUser?.id, authHydrating])
+  }, [chatToken, chatUser?.id, authHydrating, resolvedChatTheme])
 
   // Follow the OS appearance while the saved preference is "system".
   useEffect(() => {
@@ -484,6 +506,7 @@ function App() {
 
   return (
     <Router>
+      <AdsRouteSync />
       <NativeBackHandler isChatAuthed={isChatAuthed} termsAccepted={termsAccepted} />
       {/* Chat-styled toast notifications */}
       <Toaster

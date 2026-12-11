@@ -115,6 +115,35 @@
             android:name="com.google.firebase.messaging.default_notification_channel_id"
             android:value="chat" />
 
+        <!-- Start.io Ads SDK: lazy code-init only (see StartAdsPlugin).
+             Removing the auto-init provider prevents the SDK from initializing
+             (collecting the advertising ID, showing its consent disclosure)
+             at process start — in particular never on login/registration.
+             Splash and return ads are additionally disabled by meta-data;
+             autostitial/exit interstitials are never enabled in code. -->
+        <provider
+            android:name="com.startapp.sdk.adsbase.StartAppInitProvider"
+            android:authorities="${applicationId}.startappinitprovider"
+            tools:node="remove" />
+
+        <!-- No boot wake-ups for advertising: the SDK's BOOT_COMPLETED
+             remote-config refresh is unnecessary (config comes from the JDLX
+             backend), and waking the process at boot costs battery. -->
+        <receiver
+            android:name="com.startapp.sdk.adsbase.remoteconfig.BootCompleteListener"
+            tools:node="remove" />
+
+        <meta-data
+            android:name="com.startapp.sdk.SPLASH_ENABLED"
+            android:value="false" />
+        <meta-data
+            android:name="com.startapp.sdk.RETURN_ADS_ENABLED"
+            android:value="false" />
+        <!-- Account-gated 13+ messenger; not directed at children/families. -->
+        <meta-data
+            android:name="com.startapp.sdk.MIXED_AUDIENCE"
+            android:value="false" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"
@@ -129,6 +158,18 @@
     <!-- Permissions -->
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Start.io SDK requirements (normal permissions, no runtime prompt).
+         ACCESS_WIFI_STATE merged by the SDK is removed to minimize device
+         fingerprinting surface; RECEIVE_BOOT_COMPLETED is removed with the
+         boot receiver above so ads never wake the app at boot. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.AD_ID" />
+    <uses-permission
+        android:name="android.permission.ACCESS_WIFI_STATE"
+        tools:node="remove" />
+    <uses-permission
+        android:name="android.permission.RECEIVE_BOOT_COMPLETED"
+        tools:node="remove" />
     <!-- Voice notes + voice calls: WebView getUserMedia() needs the native
          capture permission, and video calls additionally need the camera. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />

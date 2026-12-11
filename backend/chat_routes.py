@@ -432,6 +432,25 @@ CHAT_FRONTEND_URL = os.environ.get('CHAT_FRONTEND_URL', '').rstrip('/')
 DEFAULT_CHAT_FRONTEND_URL = 'https://jdlx-chat.vercel.app'
 
 
+# Exact hosts the chat frontend is served from. NEVER widen this to a
+# prefix/suffix pattern (e.g. ``jdlx-chat*.vercel.app``): anyone can register
+# a lookalike Vercel project (jdlx-chat-evil.vercel.app), and with
+# credentialed CORS plus a SameSite=None refresh cookie that is a full
+# account-takeover chain (attacker origin -> POST /auth/refresh -> fresh
+# access token in the response body). Preview deployments that must call
+# this backend are added explicitly via the CHAT_CORS_ORIGINS env var.
+_ALLOWED_CHAT_HOSTS = frozenset({
+    'localhost',
+    '127.0.0.1',
+    'jdlx-chat.vercel.app',
+    'chat.jdlxmobile.in',
+})
+try:
+    _CONFIGURED_FRONTEND_HOST = (urlparse(CHAT_FRONTEND_URL).hostname or '').lower()
+except Exception:
+    _CONFIGURED_FRONTEND_HOST = ''
+
+
 def _is_allowed_chat_origin(origin):
     """True only for origins the Official Chat frontend is really served from."""
     try:
@@ -441,14 +460,9 @@ def _is_allowed_chat_origin(origin):
     if parsed.scheme not in ('http', 'https') or not parsed.hostname:
         return False
     host = parsed.hostname.lower()
-    if host in ('localhost', '127.0.0.1'):
+    if host in _ALLOWED_CHAT_HOSTS:
         return True
-    if host in ('jdlx-chat.vercel.app', 'chat.jdlxmobile.in'):
-        return True
-    # Vercel preview deployments of this project only (jdlx-chat-<hash>...).
-    # A generic *.vercel.app allowlist would accept attacker-hosted sites.
-    first_label = host.split('.')[0]
-    return host.endswith('.vercel.app') and first_label.startswith('jdlx-chat')
+    return bool(_CONFIGURED_FRONTEND_HOST) and host == _CONFIGURED_FRONTEND_HOST
 
 
 def get_public_chat_origin():
@@ -9584,6 +9598,61 @@ def get_chat_branding():
         conn.close()
 
 
+# -----------------------------------------------------------------------------
+# START.IO ADVERTISING REMOTE TOGGLES (fail-closed)
+# -----------------------------------------------------------------------------
+# Ads are OFF unless an admin explicitly turns them on here. The public route
+# exposes only the three boolean toggles — never the Start.io App ID (that is
+# a client-side identifier carried by the Android manifest/plugin) and never
+# any user/message data. See src/utils/adManager.js for the client contract.
+_ADS_SETTING_KEYS = ('ads_enabled', 'ads_banner_enabled', 'ads_native_enabled')
+
+
+def _ads_flag_enabled(value):
+    return str(value or '').strip().lower() == 'true'
+
+
+def _read_ads_settings(cursor):
+    cursor.execute(
+        "SELECT key, value FROM system_settings WHERE key IN "
+        "('ads_enabled', 'ads_banner_enabled', 'ads_native_enabled')"
+    )
+    settings = {key: 'false' for key in _ADS_SETTING_KEYS}
+    for row in cursor.fetchall():
+        settings[row['key']] = row['value']
+    return settings
+
+
+@chat_bp.route('/ads-config', methods=['GET'])
+def get_chat_ads_config():
+    """Public Start.io ads toggles for the Android shell (booleans only).
+
+    Fail-closed: a missing row, an unreadable DB, or any unexpected value
+    means "no ads". Cached briefly (300s) like /branding so the flag check
+    does not hit the DB on every eligible-screen render, while an admin
+    kill-switch still takes effect within minutes rather than app releases.
+    """
+    config = {
+        'ads_enabled': False,
+        'ads_banner_enabled': False,
+        'ads_native_enabled': False,
+    }
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        settings = _read_ads_settings(cursor)
+        for key in _ADS_SETTING_KEYS:
+            config[key] = _ads_flag_enabled(settings.get(key))
+    except Exception:
+        # Fail closed: never let a config-read failure enable ads.
+        config = {key: False for key in _ADS_SETTING_KEYS}
+    finally:
+        conn.close()
+    body, status = success_response(config, 'Chat ads config')
+    body.headers['Cache-Control'] = 'public, max-age=300'
+    return body, status
+
+
 @chat_bp.route('/admin/settings', methods=['GET'])
 @admin_token_required
 def get_chat_admin_settings():
@@ -9599,6 +9668,9 @@ def get_chat_admin_settings():
         }
         for row in rows:
             settings[row['key']] = row['value']
+        # Ads toggles ride along for the admin panel; missing rows read as
+        # 'false' (fail-closed) exactly like the public /ads-config route.
+        settings.update(_read_ads_settings(cursor))
         return success_response(settings, "Chat settings retrieved")
     finally:
         conn.close()
@@ -9615,6 +9687,19 @@ def update_chat_admin_settings():
         logo_val = str(data.get('official_chat_logo') or '').strip()
         if logo_val and not _is_safe_media_or_avatar_url(logo_val):
             return error_response("Invalid logo URL", 400)
+    # Ads toggles: only strict booleans / 'true'|'false' strings are accepted,
+    # so a stray form value can never silently turn advertising on.
+    ads_updates = {}
+    for ads_key in _ADS_SETTING_KEYS:
+        if ads_key not in data:
+            continue
+        raw_ads_val = data.get(ads_key)
+        if isinstance(raw_ads_val, bool):
+            ads_updates[ads_key] = 'true' if raw_ads_val else 'false'
+        elif isinstance(raw_ads_val, str) and raw_ads_val.strip().lower() in ('true', 'false'):
+            ads_updates[ads_key] = raw_ads_val.strip().lower()
+        else:
+            return error_response(f"Invalid value for {ads_key}", 400)
     conn = get_db()
     try:
         cursor = conn.cursor()
@@ -9633,12 +9718,18 @@ def update_chat_admin_settings():
                    ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
                 (name_val,)
             )
+        for ads_key, ads_val in ads_updates.items():
+            cursor.execute(
+                """INSERT INTO system_settings (key, value) VALUES (?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                (ads_key, ads_val)
+            )
         _log_chat_admin_audit(
             conn,
             'CHAT_SETTINGS_UPDATE',
             'system_settings',
             None,
-            f"Updated keys: {', '.join(k for k in ('official_chat_logo', 'official_chat_name') if k in data)}",
+            f"Updated keys: {', '.join(k for k in ('official_chat_logo', 'official_chat_name', *_ADS_SETTING_KEYS) if k in data)}",
         )
         conn.commit()
     finally:

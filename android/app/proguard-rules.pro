@@ -29,3 +29,15 @@
 -keepclassmembers class com.getcapacitor.** {
     @android.webkit.JavascriptInterface <methods>;
 }
+
+# Start.io (StartApp) Ads SDK — official obfuscation guidance. The SDK ships
+# pre-obfuscated; these keeps prevent R8 from stripping its WebView/reflection
+# entry points in release builds.
+-keep class com.startapp.** { *; }
+-keep class com.truenet.** { *; }
+-keepattributes Exceptions, InnerClasses, Signature, Deprecated, SourceFile,
+    LineNumberTable, *Annotation*, EnclosingMethod
+-dontwarn android.webkit.JavascriptInterface
+-dontwarn com.startapp.**
+-dontwarn com.truenet.**
+-dontwarn org.jetbrains.annotations.**

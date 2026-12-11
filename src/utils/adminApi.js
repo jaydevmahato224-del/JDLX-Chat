@@ -205,10 +205,17 @@ export async function getAdminSettings() {
   return { success: true, data: json?.data || json }
 }
 
-export async function updateAdminSettings({ officialChatLogo, officialChatName }) {
+export async function updateAdminSettings({ officialChatLogo, officialChatName, adsEnabled, adsBannerEnabled, adsNativeEnabled }) {
+  const payload = { official_chat_logo: officialChatLogo, official_chat_name: officialChatName }
+  // Ads toggles are only sent when the caller manages them, so branding-only
+  // saves can never silently flip advertising state. Booleans map to the
+  // backend's strict 'true'/'false' contract (super-admin only, fail-closed).
+  if (typeof adsEnabled === 'boolean') payload.ads_enabled = adsEnabled
+  if (typeof adsBannerEnabled === 'boolean') payload.ads_banner_enabled = adsBannerEnabled
+  if (typeof adsNativeEnabled === 'boolean') payload.ads_native_enabled = adsNativeEnabled
   const res = await adminFetch('/admin/settings', {
     method: 'POST',
-    body: JSON.stringify({ official_chat_logo: officialChatLogo, official_chat_name: officialChatName }),
+    body: JSON.stringify(payload),
   })
   const json = await res.json().catch(() => null)
   if (!res.ok) return { success: false, error: json?.message || 'Failed to update settings' }

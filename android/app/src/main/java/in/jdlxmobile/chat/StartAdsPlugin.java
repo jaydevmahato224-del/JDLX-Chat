@@ -1,0 +1,582 @@
+package in.jdlxmobile.chat;
+
+import android.app.Activity;
+import android.content.Context;
+import android.content.pm.ApplicationInfo;
+import android.graphics.Bitmap;
+import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.TextUtils;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+import com.startapp.sdk.ads.banner.Banner;
+import com.startapp.sdk.ads.banner.BannerListener;
+import com.startapp.sdk.ads.nativead.NativeAdDetails;
+import com.startapp.sdk.ads.nativead.NativeAdPreferences;
+import com.startapp.sdk.ads.nativead.StartAppNativeAd;
+import com.startapp.sdk.adsbase.Ad;
+import com.startapp.sdk.adsbase.StartAppSDK;
+import com.startapp.sdk.adsbase.adlisteners.AdEventListener;
+import com.startapp.sdk.adsbase.model.AdPreferences;
+
+import java.util.ArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
+
+/**
+ * Start.io (formerly StartApp) Ads bridge — Banner + Native formats ONLY.
+ *
+ * Privacy / policy invariants enforced here (not just in JS):
+ * - This plugin deliberately never imports StartAppAd / SplashConfig, never
+ *   calls enableAutoInterstitial(), showSplash(), showAd() or onBackPressed(),
+ *   so splash, return, autostitial and exit ads cannot occur.
+ * - The bridge API accepts exactly two inputs from the WebView: a placement
+ *   tag validated against a strict allowlist pattern, and a theme boolean.
+ *   There is no parameter that could carry a user id, username, phone,
+ *   message text, room id, contact, or any encryption key material — by
+ *   construction, the WebView cannot leak private chat data to the ad SDK
+ *   through this plugin even if a future JS change tried to.
+ * - No age/gender demographic signal is sent (the chat collects no date of
+ *   birth; gender is account data and stays out of the ad SDK).
+ * - Test ads are enabled only for debuggable builds
+ *   (ApplicationInfo.FLAG_DEBUGGABLE), never in release.
+ * - The SDK is initialized lazily by JS (after the remote ads-config check
+ *   and only from eligible screens); the StartAppInitProvider auto-init
+ *   provider is removed in the manifest so nothing runs at process start.
+ */
+@CapacitorPlugin(name = "StartAds")
+public class StartAdsPlugin extends Plugin {
+
+    // Public client identifier (visible in the shipped manifest/SDK calls);
+    // not a secret. The real kill-switch is the backend ads-config toggle.
+    private static final String STARTIO_APP_ID = "211283103";
+
+    // Placement tags double as Start.io ad tags (letters/digits/underscore).
+    private static final Pattern PLACEMENT_PATTERN = Pattern.compile("^[a-z][a-z0-9_]{2,63}$");
+
+    private static final long AD_LOAD_TIMEOUT_MS = 12000L;
+
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+
+    private volatile boolean initialized = false;
+    private volatile boolean initializing = false;
+    private PluginCall pendingInitCall;
+
+    private FrameLayout adContainer;
+    private Banner currentBanner;
+    private StartAppNativeAd currentNativeAd;
+    private NativeAdDetails currentNativeDetails;
+
+    private static boolean isDebuggable(Context context) {
+        try {
+            return (context.getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static String validatedPlacement(PluginCall call) {
+        String placement = call.getString("placement", "");
+        if (placement == null) return null;
+        String trimmed = placement.trim();
+        return PLACEMENT_PATTERN.matcher(trimmed).matches() ? trimmed : null;
+    }
+
+    private void resolveOnce(PluginCall call, AtomicBoolean guard, boolean shown) {
+        if (call == null) return;
+        if (guard != null && !guard.compareAndSet(false, true)) return;
+        JSObject ret = new JSObject();
+        ret.put("shown", shown);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void initialize(PluginCall call) {
+        if (initialized) {
+            JSObject ret = new JSObject();
+            ret.put("ready", true);
+            call.resolve(ret);
+            return;
+        }
+        if (initializing) {
+            // A second eligible-screen call while the first init is in
+            // flight: queue onto the same completion instead of re-init.
+            pendingInitCall = call;
+            return;
+        }
+        Activity activity = getActivity();
+        if (activity == null) {
+            call.reject("Activity is null");
+            return;
+        }
+        initializing = true;
+        pendingInitCall = call;
+        activity.runOnUiThread(() -> {
+            try {
+                Context ctx = activity.getApplicationContext();
+                // CCPA: this audience is outside California scope by default,
+                // so report "no sale restriction applies" (IAB string 1---).
+                // We never sell personal data; this only stops the SDK from
+                // assuming an opt-out/share state we have not communicated.
+                try {
+                    StartAppSDK.getExtras(ctx).edit()
+                        .putString("IABUSPrivacy_String", "1---")
+                        .apply();
+                } catch (Exception ignored) {
+                    /* extras are best-effort */
+                }
+                StartAppSDK.initParams(ctx, STARTIO_APP_ID)
+                    .setReturnAdsEnabled(false)
+                    .setCallback(() -> {
+                        initialized = true;
+                        initializing = false;
+                        // Test ads in debug builds only — release builds must
+                        // never serve test inventory (and must never be able
+                        // to click real ads while developing).
+                        try {
+                            StartAppSDK.setTestAdsEnabled(isDebuggable(ctx));
+                        } catch (Exception ignored) {
+                            /* test-mode toggle is best-effort */
+                        }
+                        PluginCall pending = pendingInitCall;
+                        pendingInitCall = null;
+                        if (pending != null) {
+                            JSObject ret = new JSObject();
+                            ret.put("ready", true);
+                            pending.resolve(ret);
+                        }
+                    })
+                    .init();
+                // The init callback drives resolution above; also arm a
+                // generous watchdog so a hung SDK init cannot strand JS.
+                mainHandler.postDelayed(() -> {
+                    if (!initialized && pendingInitCall != null) {
+                        PluginCall pending = pendingInitCall;
+                        pendingInitCall = null;
+                        initializing = false;
+                        JSObject ret = new JSObject();
+                        ret.put("ready", false);
+                        pending.resolve(ret);
+                    }
+                }, 10000L);
+            } catch (Exception e) {
+                initializing = false;
+                PluginCall pending = pendingInitCall;
+                pendingInitCall = null;
+                if (pending != null) pending.reject("Start.io init failed: " + e.getMessage());
+            }
+        });
+    }
+
+    @PluginMethod
+    public void showBanner(PluginCall call) {
+        String placement = validatedPlacement(call);
+        if (placement == null) {
+            call.reject("Invalid placement");
+            return;
+        }
+        if (!initialized) {
+            JSObject ret = new JSObject();
+            ret.put("shown", false);
+            call.resolve(ret);
+            return;
+        }
+        Activity activity = getActivity();
+        if (activity == null) {
+            JSObject ret = new JSObject();
+            ret.put("shown", false);
+            call.resolve(ret);
+            return;
+        }
+        activity.runOnUiThread(() -> showBannerOnUi(activity, placement, call));
+    }
+
+    private void showBannerOnUi(Activity activity, String placement, PluginCall call) {
+        try {
+            hideAllOnUi();
+            FrameLayout container = ensureContainer(activity);
+            Context ctx = activity;
+
+            AdPreferences prefs = new AdPreferences();
+            prefs.setAdTag(placement);
+            prefs.setTestMode(isDebuggable(ctx));
+
+            AtomicBoolean resolved = new AtomicBoolean(false);
+            // Holder so the listener can refer to the banner being built
+            // (a local assigned in its own initializer cannot).
+            final Banner[] bannerRef = new Banner[1];
+            Banner banner = new Banner(ctx, prefs, new BannerListener() {
+                @Override
+                public void onReceiveAd(View view) {
+                    mainHandler.post(() -> resolveOnce(call, resolved, true));
+                }
+
+                @Override
+                public void onFailedToReceiveAd(View view) {
+                    mainHandler.post(() -> {
+                        // No fill: remove the empty banner slot so it cannot
+                        // linger as a blank strip or keep refreshing.
+                        runOnUiThreadSafe(() -> {
+                            if (currentBanner == bannerRef[0]) {
+                                hideAllOnUi();
+                            }
+                        });
+                        resolveOnce(call, resolved, false);
+                    });
+                }
+
+                @Override
+                public void onImpression(View view) {
+                    /* impression accounting is handled by the SDK internally */
+                }
+
+                @Override
+                public void onClick(View view) {
+                    /* click handling (landing activity) is handled by the SDK */
+                }
+            });
+            bannerRef[0] = banner;
+            currentBanner = banner;
+
+            FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            );
+            params.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+            params.bottomMargin = navigationBarHeightPx(ctx);
+            container.addView(banner, params);
+            container.setVisibility(View.VISIBLE);
+            banner.loadAd();
+
+            // Watchdog: never leave JS (and the reserved spacer) waiting.
+            mainHandler.postDelayed(() -> {
+                if (!resolved.get() && currentBanner == banner) {
+                    hideAllOnUi();
+                    resolveOnce(call, resolved, false);
+                }
+            }, AD_LOAD_TIMEOUT_MS);
+        } catch (Exception e) {
+            resolveOnce(call, null, false);
+        }
+    }
+
+    @PluginMethod
+    public void showNative(PluginCall call) {
+        String placement = validatedPlacement(call);
+        if (placement == null) {
+            call.reject("Invalid placement");
+            return;
+        }
+        boolean dark = Boolean.TRUE.equals(call.getBoolean("dark", true));
+        if (!initialized) {
+            JSObject ret = new JSObject();
+            ret.put("shown", false);
+            call.resolve(ret);
+            return;
+        }
+        Activity activity = getActivity();
+        if (activity == null) {
+            JSObject ret = new JSObject();
+            ret.put("shown", false);
+            call.resolve(ret);
+            return;
+        }
+        activity.runOnUiThread(() -> showNativeOnUi(activity, placement, dark, call));
+    }
+
+    private void showNativeOnUi(Activity activity, String placement, boolean dark, PluginCall call) {
+        try {
+            hideAllOnUi();
+            Context ctx = activity;
+            AtomicBoolean resolved = new AtomicBoolean(false);
+
+            StartAppNativeAd nativeAd = new StartAppNativeAd(ctx);
+            currentNativeAd = nativeAd;
+
+            NativeAdPreferences prefs = new NativeAdPreferences();
+            prefs.setAdsNumber(1);
+            prefs.setAutoBitmapDownload(true);
+            prefs.setPrimaryImageSize(2);
+            prefs.setAdTag(placement);
+            prefs.setTestMode(isDebuggable(ctx));
+
+            nativeAd.loadAd(prefs, new AdEventListener() {
+                @Override
+                public void onReceiveAd(Ad ad) {
+                    mainHandler.post(() -> {
+                        try {
+                            ArrayList<NativeAdDetails> ads = nativeAd.getNativeAds();
+                            if (ads == null || ads.isEmpty() || ads.get(0) == null) {
+                                resolveOnce(call, resolved, false);
+                                return;
+                            }
+                            NativeAdDetails details = ads.get(0);
+                            currentNativeDetails = details;
+                            View card = buildNativeCard(ctx, details, dark);
+                            // Registers impression + click handling on the
+                            // whole card with the SDK (IAB impression rules).
+                            details.registerViewForInteraction(card);
+
+                            FrameLayout container = ensureContainer(activity);
+                            FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT
+                            );
+                            params.gravity = Gravity.BOTTOM;
+                            params.leftMargin = dpToPx(ctx, 12);
+                            params.rightMargin = dpToPx(ctx, 12);
+                            params.bottomMargin = navigationBarHeightPx(ctx) + dpToPx(ctx, 8);
+                            container.addView(card, params);
+                            container.setVisibility(View.VISIBLE);
+                            resolveOnce(call, resolved, true);
+                        } catch (Exception e) {
+                            resolveOnce(call, resolved, false);
+                        }
+                    });
+                }
+
+                @Override
+                public void onFailedToReceiveAd(Ad ad) {
+                    resolveOnce(call, resolved, false);
+                }
+            });
+
+            mainHandler.postDelayed(() -> {
+                if (!resolved.get() && currentNativeAd == nativeAd) {
+                    resolveOnce(call, resolved, false);
+                }
+            }, AD_LOAD_TIMEOUT_MS);
+        } catch (Exception e) {
+            resolveOnce(call, null, false);
+        }
+    }
+
+    /**
+     * Builds the native card in the JDLX yellow/white/black theme. Layout is
+     * fully programmatic (no layout XML to keep in sync with the WebView):
+     * [image 72dp] [title / description / amber CTA] with a small "Ad" label.
+     */
+    private View buildNativeCard(Context ctx, NativeAdDetails details, boolean dark) {
+        float density = ctx.getResources().getDisplayMetrics().density;
+
+        int bg = dark ? Color.parseColor("#14171B") : Color.parseColor("#FFFFFF");
+        int border = dark ? Color.parseColor("#26292F") : Color.parseColor("#E4E7EC");
+        int titleColor = dark ? Color.parseColor("#F5F5F5") : Color.parseColor("#101828");
+        int descColor = dark ? Color.parseColor("#C9CDD4") : Color.parseColor("#475467");
+        int amber = Color.parseColor("#F0B429");
+        int onAmber = Color.parseColor("#171204");
+
+        LinearLayout card = new LinearLayout(ctx);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        int pad = (int) (10 * density);
+        card.setPadding(pad, pad, pad, pad);
+        GradientDrawable bgDrawable = new GradientDrawable();
+        bgDrawable.setColor(bg);
+        bgDrawable.setStroke((int) (1 * density), border);
+        bgDrawable.setCornerRadius(16 * density);
+        card.setBackground(bgDrawable);
+        card.setClipToOutline(true);
+        card.setElevation(6 * density);
+
+        // Creative image (pre-cached bitmap requested via setAutoBitmapDownload).
+        ImageView image = new ImageView(ctx);
+        int imgSize = (int) (72 * density);
+        LinearLayout.LayoutParams imgParams = new LinearLayout.LayoutParams(imgSize, imgSize);
+        imgParams.rightMargin = (int) (12 * density);
+        image.setLayoutParams(imgParams);
+        image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        Bitmap bitmap = null;
+        try {
+            bitmap = details.getImageBitmap();
+        } catch (Exception ignored) {
+            bitmap = null;
+        }
+        if (bitmap != null) {
+            image.setImageBitmap(bitmap);
+        } else {
+            GradientDrawable placeholder = new GradientDrawable();
+            placeholder.setColor(dark ? Color.parseColor("#1E2229") : Color.parseColor("#F2F4F7"));
+            placeholder.setCornerRadius(12 * density);
+            image.setBackground(placeholder);
+        }
+
+        LinearLayout textColumn = new LinearLayout(ctx);
+        textColumn.setOrientation(LinearLayout.VERTICAL);
+        textColumn.setLayoutParams(new LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+        ));
+
+        TextView title = new TextView(ctx);
+        title.setText(details.getTitle());
+        title.setTextColor(titleColor);
+        title.setTextSize(14);
+        title.setTypeface(title.getTypeface(), android.graphics.Typeface.BOLD);
+        title.setMaxLines(1);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+
+        TextView description = new TextView(ctx);
+        description.setText(details.getDescription());
+        description.setTextColor(descColor);
+        description.setTextSize(12);
+        description.setMaxLines(2);
+        description.setEllipsize(TextUtils.TruncateAt.END);
+
+        TextView cta = new TextView(ctx);
+        String ctaText = details.getCallToAction();
+        cta.setText(TextUtils.isEmpty(ctaText) ? "Learn more" : ctaText);
+        cta.setTextColor(onAmber);
+        cta.setTextSize(12);
+        cta.setTypeface(cta.getTypeface(), android.graphics.Typeface.BOLD);
+        cta.setGravity(Gravity.CENTER);
+        GradientDrawable ctaBg = new GradientDrawable();
+        ctaBg.setColor(amber);
+        ctaBg.setCornerRadius(999 * density);
+        cta.setBackground(ctaBg);
+        int ctaPadH = (int) (14 * density);
+        int ctaPadV = (int) (6 * density);
+        cta.setPadding(ctaPadH, ctaPadV, ctaPadH, ctaPadV);
+        LinearLayout.LayoutParams ctaParams = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        ctaParams.topMargin = (int) (8 * density);
+        cta.setLayoutParams(ctaParams);
+
+        textColumn.addView(title);
+        textColumn.addView(description);
+        textColumn.addView(cta);
+
+        // Small disclosure label so sponsored content is identifiable as an ad.
+        TextView adLabel = new TextView(ctx);
+        adLabel.setText("Ad");
+        adLabel.setTextSize(9);
+        adLabel.setTextColor(descColor);
+        adLabel.setPadding((int) (6 * density), (int) (2 * density), (int) (6 * density), (int) (2 * density));
+        GradientDrawable labelBg = new GradientDrawable();
+        labelBg.setColor(dark ? Color.parseColor("#1E2229") : Color.parseColor("#F2F4F7"));
+        labelBg.setCornerRadius(6 * density);
+        adLabel.setBackground(labelBg);
+
+        FrameLayout rightSide = new FrameLayout(ctx);
+        rightSide.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        rightSide.addView(textColumn);
+        FrameLayout.LayoutParams labelParams = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        labelParams.gravity = Gravity.TOP | Gravity.END;
+        rightSide.addView(adLabel, labelParams);
+
+        card.addView(image);
+        card.addView(rightSide);
+        return card;
+    }
+
+    @PluginMethod
+    public void hideAll(PluginCall call) {
+        Activity activity = getActivity();
+        if (activity != null) {
+            activity.runOnUiThread(this::hideAllOnUi);
+        }
+        JSObject ret = new JSObject();
+        ret.put("hidden", true);
+        call.resolve(ret);
+    }
+
+    private void hideAllOnUi() {
+        try {
+            if (currentNativeDetails != null) {
+                try {
+                    currentNativeDetails.unregisterView();
+                } catch (Exception ignored) {
+                    /* unregister is best-effort */
+                }
+                currentNativeDetails = null;
+            }
+            currentNativeAd = null;
+            if (currentBanner != null) {
+                try {
+                    currentBanner.hideBanner();
+                } catch (Exception ignored) {
+                    /* hide is best-effort; removal below is authoritative */
+                }
+                currentBanner = null;
+            }
+            if (adContainer != null) {
+                adContainer.removeAllViews();
+                adContainer.setVisibility(View.GONE);
+            }
+        } catch (Exception ignored) {
+            /* cleanup must never crash the host activity */
+        }
+    }
+
+    private FrameLayout ensureContainer(Activity activity) {
+        if (adContainer != null && adContainer.getParent() != null) {
+            return adContainer;
+        }
+        FrameLayout container = new FrameLayout(activity);
+        container.setClickable(false);
+        container.setFocusable(false);
+        container.setVisibility(View.GONE);
+        ViewGroup decor = (ViewGroup) activity.getWindow().getDecorView();
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        params.gravity = Gravity.BOTTOM;
+        decor.addView(container, params);
+        adContainer = container;
+        return container;
+    }
+
+    private void runOnUiThreadSafe(Runnable runnable) {
+        Activity activity = getActivity();
+        if (activity != null) {
+            activity.runOnUiThread(runnable);
+        } else {
+            mainHandler.post(runnable);
+        }
+    }
+
+    private static int navigationBarHeightPx(Context ctx) {
+        try {
+            int resId = ctx.getResources().getIdentifier("navigation_bar_height", "dimen", "android");
+            if (resId > 0) return ctx.getResources().getDimensionPixelSize(resId);
+        } catch (Exception ignored) {
+            /* fall through to zero inset */
+        }
+        return 0;
+    }
+
+    private static int dpToPx(Context ctx, int dp) {
+        return (int) (dp * ctx.getResources().getDisplayMetrics().density + 0.5f);
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        super.handleOnDestroy();
+        try {
+            hideAllOnUi();
+            if (adContainer != null) {
+                ViewGroup parent = (ViewGroup) adContainer.getParent();
+                if (parent != null) parent.removeView(adContainer);
+                adContainer = null;
+            }
+        } catch (Exception ignored) {
+            /* destroy cleanup is best-effort */
+        }
+    }
+}

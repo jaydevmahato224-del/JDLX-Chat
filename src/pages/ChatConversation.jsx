@@ -1,4 +1,4 @@
-import { useState, useEffect, useEffectEvent, useLayoutEffect, useRef, useCallback, useMemo } from 'react'
+import { useState, useEffect, useEffectEvent, useLayoutEffect, useRef, useCallback, useMemo, useSyncExternalStore } from 'react'
 import { useNavigate, Link } from 'react-router-dom'
 import { useShallow } from 'zustand/react/shallow'
 import { 
@@ -131,6 +131,8 @@ import {
 import { readEncryptedVaultEntry, writeEncryptedVaultEntry } from '../utils/localVault'
 import { isTeamSystemIdentity } from '../utils/cacheSanitizers'
 import { triggerHaptic } from '../utils/haptics'
+import ChatAdSlot, { useChatAds } from '../components/ChatAdSlot'
+import { getAdsSnapshot, subscribeAds } from '../utils/adManager'
 import { copyTextToClipboard } from '../utils/clipboard'
 import {
   extractSearchablePhone,
@@ -4678,6 +4680,39 @@ export default function ChatConversation() {
       }
     }
   }, [activeRoomId, mobileView])
+
+  // ── Start.io ads (chat LIST only — never inside a conversation) ──
+  // Eligible solely on the mobile conversation list with no call active and
+  // no blocking sheet/modal open. Opening any chat (private or group),
+  // starting a call, or opening a drawer immediately hides the ad via the
+  // ad manager. The remote killed-switch, route allowlist, mobile-viewport
+  // gate, and opt-out are enforced centrally in adManager/ads-config.
+  const adsSnapshot = useSyncExternalStore(subscribeAds, getAdsSnapshot, getAdsSnapshot)
+  const adsBlockingSheetOpen = Boolean(
+    showProfileDrawer
+    || showNotificationsDrawer
+    || showAddFriendModal
+    || showPushPrompt
+    || showFullScreenPromptModal
+    || showBroadcastComposer
+    || showCreateGroupModal
+    || showStatusComposer
+    || showViewedStatuses
+    || showMoodModal
+    || showReconnectModal
+    || showCapsuleModal
+    || showMemoriesModal
+    || showGhostModal
+    || showNotificationSettings
+    || statusViewerState
+  )
+  useChatAds({
+    placement: 'chat_list',
+    eligible: mobileView === 'list' && !activeCall && !adsBlockingSheetOpen,
+    dark: !isLight,
+    banner: true,
+    native: true,
+  })
 
   // Track which conversation is actively live on screen so APK foreground
   // push alerts & notification tray badges stay suppressed for the open chat.
@@ -9960,8 +9995,15 @@ export default function ChatConversation() {
           )}
           </div>
 
+          {/* Start.io ad reservation (Android app only; 0 height when no ad
+              is eligible/visible, so web layout is untouched). */}
+          <ChatAdSlot />
+
           {/* Floating Action Button (FAB) for Mobile Chat List (WhatsApp / Telegram style New Chat FAB) */}
-          <div className="md:hidden fixed right-5 bottom-[max(1.5rem,env(safe-area-inset-bottom,1.5rem))] z-40">
+          <div
+            className="md:hidden fixed right-5 bottom-[max(1.5rem,env(safe-area-inset-bottom,1.5rem))] z-40"
+            style={adsSnapshot?.spacerPx ? { bottom: `calc(max(1.5rem, env(safe-area-inset-bottom, 1.5rem)) + ${adsSnapshot.spacerPx}px)` } : undefined}
+          >
             <button
               type="button"
               onClick={() => {

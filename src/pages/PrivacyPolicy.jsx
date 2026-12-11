@@ -50,6 +50,13 @@ We collect the minimum data needed to run the App:
 - Safety data: blocks, reports, and suspicious-link domain hashes used to keep users safe.
 We do not sell personal data and do not use message content for advertising.
 
+## 11A. Advertising in the Android App (Start.io)
+The JDLX Chat Android app may show ads from Start.io (formerly StartApp) on the conversation list screen and the About page only. Ads never appear inside private or group conversations, during calls, or on login/registration screens, and there are no splash, return, or full-screen interstitial ads.
+- Data shared with Start.io is limited to what the advertising SDK needs to serve an ad: device and app information, the Android advertising ID, and ad interaction data (such as impressions and clicks).
+- Message content, your contacts, encryption keys, username, phone number, age, and gender are never sent to the advertising SDK and are never used for advertising.
+- Ads are off by default and are controlled remotely by JDLX; they can be disabled at any time. You can also limit ad personalization in Android Settings > Privacy > Ads, and Start.io provides its own privacy disclosure in the app where the law requires it.
+- The web/PWA version of JDLX Chat does not load the Start.io SDK and shows no Start.io ads.
+
 ## 12. Account & Data Deletion
 You can permanently delete your account and personal data at any time:
 - In the App: Profile → Delete Account.

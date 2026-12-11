@@ -21,6 +21,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(AppPermissionsPlugin.class);
         registerPlugin(ContactsPlugin.class);
         registerPlugin(FileDownloadPlugin.class);
+        registerPlugin(StartAdsPlugin.class);
         super.onCreate(savedInstanceState);
         if (isCallDeepLink(getIntent())) {
             // Answering from the lock-screen call UI must show the call screen

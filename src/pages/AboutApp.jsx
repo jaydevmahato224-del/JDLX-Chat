@@ -5,6 +5,7 @@ import { useChatStore } from '../store/useChatStore'
 import { isCapacitorNative } from '../config'
 import { ArrowLeft, Info, ShieldCheck, Smartphone, Code, RefreshCw, Sparkles } from 'lucide-react'
 import toast from 'react-hot-toast'
+import ChatAdSlot, { useChatAds } from '../components/ChatAdSlot'
 import {
   BUNDLED_APK_FALLBACK,
   checkForApkUpdate,
@@ -30,6 +31,12 @@ export default function AboutApp() {
   const isLight = resolvedChatTheme === 'light'
   const chatBrandName = officialChatName || APP_NAME
   const isNativeApk = isCapacitorNative()
+
+  // Start.io banner on this public info page only (Android app, mobile
+  // viewport, remote kill-switch — all enforced by the ad manager). The
+  // reserved spacer at the end of the scroll content keeps the last
+  // sections from sitting under the anchored banner.
+  useChatAds({ placement: 'about_page', eligible: true, dark: !isLight, banner: true, native: false })
 
   const [copied, setCopied] = useState('')
   const [installedInfo, setInstalledInfo] = useState(() => ({
@@ -318,6 +325,8 @@ export default function AboutApp() {
                 </Link>
               </div>
             </section>
+
+            <ChatAdSlot />
           </div>
         </main>
       </div>

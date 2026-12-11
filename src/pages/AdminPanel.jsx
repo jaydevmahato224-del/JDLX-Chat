@@ -138,6 +138,11 @@ export default function AdminPanel() {
   const [settingsLoading, setSettingsLoading] = useState(false)
   const [settingsLogo, setSettingsLogo] = useState('')
   const [settingsName, setSettingsName] = useState('JDLX Chat')
+  // Start.io ads toggles (default OFF/fail-closed; enabling requires a
+  // super-admin — the backend rejects config writes from other roles).
+  const [settingsAdsEnabled, setSettingsAdsEnabled] = useState(false)
+  const [settingsAdsBannerEnabled, setSettingsAdsBannerEnabled] = useState(false)
+  const [settingsAdsNativeEnabled, setSettingsAdsNativeEnabled] = useState(false)
 
   // Support tickets state
   const [supportTickets, setSupportTickets] = useState([])
@@ -505,6 +510,9 @@ export default function AdminPanel() {
         setSettings(s)
         setSettingsLogo(s.official_chat_logo || '')
         setSettingsName(s.official_chat_name || 'JDLX Chat')
+        setSettingsAdsEnabled(s.ads_enabled === 'true')
+        setSettingsAdsBannerEnabled(s.ads_banner_enabled === 'true')
+        setSettingsAdsNativeEnabled(s.ads_native_enabled === 'true')
       } else {
         setError(result.error || 'Failed to load settings')
       }
@@ -520,10 +528,22 @@ export default function AdminPanel() {
     setSettingsLoading(true)
     clearMessages()
     try {
-      const result = await updateAdminSettings({ officialChatLogo: settingsLogo, officialChatName: settingsName })
+      const result = await updateAdminSettings({
+        officialChatLogo: settingsLogo,
+        officialChatName: settingsName,
+        adsEnabled: settingsAdsEnabled,
+        adsBannerEnabled: settingsAdsBannerEnabled,
+        adsNativeEnabled: settingsAdsNativeEnabled,
+      })
       if (result.success) {
         setSuccess('Settings saved')
-        setSettings({ official_chat_logo: settingsLogo, official_chat_name: settingsName })
+        setSettings({
+          official_chat_logo: settingsLogo,
+          official_chat_name: settingsName,
+          ads_enabled: settingsAdsEnabled ? 'true' : 'false',
+          ads_banner_enabled: settingsAdsBannerEnabled ? 'true' : 'false',
+          ads_native_enabled: settingsAdsNativeEnabled ? 'true' : 'false',
+        })
       } else {
         setError(result.error || 'Failed to save settings')
       }
@@ -1560,6 +1580,36 @@ export default function AdminPanel() {
                       className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
                       placeholder="https://example.com/logo.png"
                     />
+                  </div>
+                  <div className="border-t border-white/10 pt-5 space-y-4">
+                    <div>
+                      <p className="text-xs font-bold text-slate-400 uppercase tracking-wider">Start.io Advertising (Android app)</p>
+                      <p className="text-xs text-slate-500 mt-1">
+                        Off by default. When enabled, banner/native ads appear only on the chat list and About page —
+                        never inside conversations, calls, or login. Changes take effect within minutes (no app
+                        release needed). Super-admin only.
+                      </p>
+                    </div>
+                    {[
+                      { label: 'Enable ads (master switch)', hint: 'Kill-switch: off hides every ad immediately.', value: settingsAdsEnabled, setter: setSettingsAdsEnabled },
+                      { label: 'Banner ads', hint: 'Bottom banner on the chat list and About page.', value: settingsAdsBannerEnabled, setter: setSettingsAdsBannerEnabled },
+                      { label: 'Native ads', hint: 'Themed sponsored card on the chat list (preferred format).', value: settingsAdsNativeEnabled, setter: setSettingsAdsNativeEnabled },
+                    ].map((toggle) => (
+                      <label key={toggle.label} className="flex items-start justify-between gap-4 cursor-pointer">
+                        <span>
+                          <span className="block text-sm font-semibold text-slate-200">{toggle.label}</span>
+                          <span className="block text-xs text-slate-500 mt-0.5">{toggle.hint}</span>
+                        </span>
+                        <input
+                          type="checkbox"
+                          checked={toggle.value}
+                          onChange={(e) => toggle.setter(e.target.checked)}
+                          disabled={settingsLoading}
+                          className="mt-0.5 h-5 w-5 shrink-0 accent-amber-500 cursor-pointer"
+                          aria-label={toggle.label}
+                        />
+                      </label>
+                    ))}
                   </div>
                   <button
                     type="submit"
