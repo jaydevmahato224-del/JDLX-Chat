@@ -210,6 +210,14 @@ export const MUTE_DURATIONS = [
   { id: 'always', label: 'Always', subtitle: 'Silence notifications indefinitely until unmuted', durationMs: null },
 ]
 
+export function animateReactionTap(button) {
+  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+  button.firstElementChild?.animate?.(
+    [{ transform: 'scale(1)' }, { transform: 'scale(1.22)' }, { transform: 'scale(1)' }],
+    { duration: 200, easing: 'ease-out' }
+  )
+}
+
 export const CHAT_WALLPAPER_PRESETS = [
   { id: 'default', label: 'Default Theme', subtitle: 'Standard app wallpaper', className: '', previewClass: 'bg-zinc-800' },
   { id: 'doodle', label: 'Starlight Doodle', subtitle: 'Geometric star pattern', className: 'chat-wallpaper-doodle', previewClass: 'bg-[#09090b]' },

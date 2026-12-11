@@ -255,6 +255,7 @@ import CapsuleComposerModal from '../components/CapsuleComposerModal'
 import GhostModeModal from '../components/GhostModeModal'
 import StatusViewerModal from '../components/StatusViewerModal'
 import AvatarImage from '../components/AvatarImage'
+import MessageRetryButton from '../components/MessageRetryButton'
 import ChatMessageList from '../components/ChatMessageList'
 import TeamUpdatesChat, { TeamAvatar } from '../components/TeamUpdatesChat'
 import SwipeableConversationRow, { SheetGrabHandle } from '../components/SwipeableConversationRow'
@@ -282,6 +283,7 @@ import { getCapabilityStatus, openSafeExternalUrl } from '../utils/platformCapab
 import {
   ATTACHMENT_PLACEHOLDER_CAPTIONS,
   CHAT_WALLPAPER_PRESETS,
+  animateReactionTap,
   DISAPPEARING_OPTIONS,
   MUTE_DURATIONS,
   QUICK_EMOJI_CATEGORIES,
@@ -657,6 +659,7 @@ export default function ChatConversation() {
   const [showMemoriesModal, setShowMemoriesModal] = useState(false)
   const [showGhostModal, setShowGhostModal] = useState(false)
   const [showStatusComposer, setShowStatusComposer] = useState(false)
+  const [showViewedStatuses, setShowViewedStatuses] = useState(false)
   const [statusViewerState, setStatusViewerState] = useState(null)
   const [privacyShieldTarget, setPrivacyShieldTarget] = useState(null)
   const [isRefreshingKeys, setIsRefreshingKeys] = useState(false)
@@ -1659,20 +1662,10 @@ export default function ChatConversation() {
     if (isFailed) {
       if (onRetry) {
         return (
-          <button
-            key="failed-retry"
-            type="button"
-            onClick={(e) => { e.stopPropagation(); onRetry(targetMsg); }}
-            className={`inline-flex items-center gap-1 text-[9.5px] font-black px-2 py-0.5 rounded-full hover:scale-105 active:scale-95 transition cursor-pointer shadow-xs ml-0.5 shrink-0 whitespace-nowrap ${
-              isFloatingDark
-                ? 'text-white bg-rose-500 hover:bg-rose-400'
-                : 'text-rose-950 bg-rose-200/95 hover:bg-rose-300'
-            }`}
-            title="Send failed. Tap to retry."
-          >
-            <span>Retry</span>
-            <RotateCcw className="w-2.5 h-2.5" />
-          </button>
+          <MessageRetryButton
+            onRetry={() => onRetry(targetMsg)}
+            label={isAlbum ? 'Retry failed photos' : 'Retry message'}
+          />
         )
       }
       return (
@@ -3404,7 +3397,7 @@ export default function ChatConversation() {
   const [isVoiceLocked, setIsVoiceLocked] = useState(false)
   const [voiceSlideX, setVoiceSlideX] = useState(0)
   const [voiceSlideY, setVoiceSlideY] = useState(0)
-  const voiceTouchStartRef = useRef({ x: 0, y: 0, time: 0 })
+  const voiceTouchStartRef = useRef(null)
   const isTouchRecordingRef = useRef(false)
   const [showAttachmentTray, setShowAttachmentTray] = useState(false)
   const [showEmojiPicker, setShowEmojiPicker] = useState(false)
@@ -3592,6 +3585,23 @@ export default function ChatConversation() {
   const prevWindowMetaRef = useRef({ roomId: null, total: 0, headId: null, tailId: null })
   const scrollAnchorRef = useRef(null)
   const searchPageAnchorRef = useRef(null)
+  const [quoteJump, setQuoteJump] = useState(null)
+  const [replyReturnId, setReplyReturnId] = useState(null)
+  const quoteRequestRef = useRef(null)
+
+  useLayoutEffect(() => {
+    setQuoteJump(null)
+    setReplyReturnId(null)
+    return () => { quoteRequestRef.current = null }
+  }, [activeRoomId, chatUser?.id, mobileView])
+
+  const jumpToQuote = useCallback((targetId, replyId = null) => {
+    disengagePinOnUserIntent(pinStateRef.current)
+    const request = { targetId, replyId }
+    quoteRequestRef.current = request
+    setQuoteJump(request)
+  }, [])
+
   const isAutoLoadingOlderRef = useRef(false)
 
   const handleSmartLoadOlder = useCallback(async () => {
@@ -3656,6 +3666,7 @@ export default function ChatConversation() {
       setUnreadBelowCount(0)
     }
 
+    if (quoteRequestRef.current) return
     if (scrollTop < 140) {
       if (messageWindowRef.current.start > 0) {
         handleExpandWindowUp()
@@ -3669,6 +3680,9 @@ export default function ChatConversation() {
   }
 
   const handleJumpToBottom = () => {
+    quoteRequestRef.current = null
+    setQuoteJump(null)
+    setReplyReturnId(null)
     pinStateRef.current.userInteracted = false
     const total = groupedMessagesRef.current.length
     if (messageWindowRef.current.end < total) {
@@ -6331,6 +6345,11 @@ export default function ChatConversation() {
     recordingStartInFlightRef.current = true
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      if (!isConversationMountedRef.current || !sameId(voiceRecordingRoomRef.current, activeRoomId) ||
+          !sameId(activeRoomIdRef.current, activeRoomId)) {
+        stream.getTracks().forEach((track) => track.stop())
+        return
+      }
       activeRecordingStreamRef.current = stream
       // Prefer audio/mp4 (AAC) for universal playback on iOS Safari, Android, and Desktop,
       // falling back to audio/webm or audio/ogg if unsupported.
@@ -6441,6 +6460,7 @@ export default function ChatConversation() {
   }
 
   const stopVoiceRecording = () => {
+    if (!mediaRecorderRef.current) voiceRecordingRoomRef.current = null
     triggerHaptic('light')
     isReviewingRef.current = false
     setIsVoiceLocked(false)
@@ -6460,6 +6480,7 @@ export default function ChatConversation() {
   }
 
   const cancelVoiceRecording = () => {
+    voiceRecordingRoomRef.current = null
     triggerHaptic('error')
     isCancelledRecordingRef.current = true
     isReviewingRef.current = false
@@ -6481,10 +6502,12 @@ export default function ChatConversation() {
   }
 
   // Mobile Voice Gestures: Hold-to-speak, Slide-to-cancel, Slide-up Lock
-  const handleMicTouchStart = (e) => {
-    if (uploadingImage || isBlockedConversation) return
-    const touch = e.touches[0]
-    voiceTouchStartRef.current = { x: touch.clientX, y: touch.clientY, time: Date.now() }
+  const handleMicPointerDown = (event) => {
+    if (event.pointerType === 'mouse' || !event.isPrimary || uploadingImage || isComposerSendDisabled) return
+    // The mic becomes a send button while recording. Capture on the persistent
+    // form so a held finger can still move or lift after the button changes.
+    event.currentTarget.form.setPointerCapture(event.pointerId)
+    voiceTouchStartRef.current = { id: event.pointerId, x: event.clientX, y: event.clientY, time: Date.now() }
     isTouchRecordingRef.current = true
     setIsVoiceLocked(false)
     setVoiceSlideX(0)
@@ -6492,11 +6515,11 @@ export default function ChatConversation() {
     startVoiceRecording()
   }
 
-  const handleMicTouchMove = (e) => {
-    if (!isTouchRecordingRef.current || isVoiceLocked || e.touches.length !== 1) return
-    const touch = e.touches[0]
-    const deltaX = touch.clientX - voiceTouchStartRef.current.x
-    const deltaY = touch.clientY - voiceTouchStartRef.current.y
+  const handleMicPointerMove = (event) => {
+    const gesture = voiceTouchStartRef.current
+    if (!isTouchRecordingRef.current || gesture?.id !== event.pointerId || gesture.locked) return
+    const deltaX = event.clientX - gesture.x
+    const deltaY = event.clientY - gesture.y
 
     // Left slide to cancel:
     if (deltaX < 0) {
@@ -6517,6 +6540,7 @@ export default function ChatConversation() {
     if (deltaY < 0) {
       setVoiceSlideY(deltaY)
       if (deltaY <= -55) {
+        voiceTouchStartRef.current.locked = true
         setIsVoiceLocked(true)
         triggerHaptic('medium')
         setVoiceSlideX(0)
@@ -6528,20 +6552,22 @@ export default function ChatConversation() {
     }
   }
 
-  const handleMicTouchEnd = () => {
+  const handleMicPointerEnd = (event) => {
+    const gesture = voiceTouchStartRef.current
+    if (gesture?.id !== event.pointerId) return
+    voiceTouchStartRef.current = null
+    if (event.cancelable) event.preventDefault()
+    lastVoiceTouchEndAtRef.current = Date.now()
     if (!isTouchRecordingRef.current) return
     isTouchRecordingRef.current = false
-    // Stamp the gesture end: the browser fires a synthetic click on the mic
-    // button right after this, which must not start a new recording.
-    lastVoiceTouchEndAtRef.current = Date.now()
     setVoiceSlideX(0)
     setVoiceSlideY(0)
-
-    if (isVoiceLocked) {
+    if (gesture.locked) return
+    if (event.type === 'pointercancel' || event.type === 'lostpointercapture') {
+      cancelVoiceRecording()
       return
     }
-
-    const duration = Date.now() - voiceTouchStartRef.current.time
+    const duration = Date.now() - gesture.time
     if (duration < 380) {
       // Tap: keep hands-free recording active
       setIsVoiceLocked(true)
@@ -6597,6 +6623,9 @@ export default function ChatConversation() {
       cancelVoiceRecording()
     }
     voiceRecordingRoomRef.current = null
+    voiceTouchStartRef.current = null
+    isTouchRecordingRef.current = false
+    setIsVoiceLocked(false)
   }, [activeRoomId])
 
   const sendReviewedVoiceNote = async () => {
@@ -7287,10 +7316,10 @@ export default function ChatConversation() {
       let j = i + 1
       while (j < timelineItems.length) {
         const nextM = timelineItems[j]
-        if (!isChatImageMessage(nextM)) break
+        if (!isChatImageMessage(nextM) || (nextM.reply_to_id ?? null) !== (m.reply_to_id ?? null)) break
         const sameSender =
           sameId(nextM.user_id, m.user_id) ||
-          (nextM.sender_type === 'user' && nextM.username === m.username)
+          (nextM.sender_type === 'user' && nextM.username && nextM.username === m.username)
         if (!sameSender) break
 
         const tPrev = new Date(timelineItems[j - 1].created_at).getTime()
@@ -7611,7 +7640,7 @@ export default function ChatConversation() {
     }
   }
 
-  const scrollToMessageId = useCallback((msgId, { ringHighlight = false } = {}) => {
+  const scrollToMessageId = useCallback((msgId, { ringHighlight = false, instant = false } = {}) => {
     if (!msgId) return
     const groups = groupedMessagesRef.current || []
     const targetIdx = groups.findIndex((g) => (
@@ -7622,7 +7651,8 @@ export default function ChatConversation() {
       const targetId = ringHighlight ? `msg-${rowId}` : `chat-msg-${rowId}`
       const el = document.getElementById(targetId) || document.getElementById(`chat-msg-${rowId}`)
       if (el) {
-        el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' })
+        const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+        el.scrollIntoView({ behavior: instant || reduceMotion ? 'instant' : 'smooth', block: 'center', inline: 'nearest' })
         if (messagesContainerRef.current && messagesContainerRef.current.scrollLeft !== 0) {
           messagesContainerRef.current.scrollLeft = 0
         }
@@ -7661,6 +7691,50 @@ export default function ChatConversation() {
       toast('Message is further up in history')
     }
   }, [])
+
+  // Resolve quotes against the same paginated, decrypted timeline used for reading.
+  // Keep the reply visible until the target's window has actually mounted.
+  useEffect(() => {
+    if (!quoteJump || quoteRequestRef.current !== quoteJump) return
+    const { targetId, replyId } = quoteJump
+    const groupIndex = groupedMessages.findIndex((group) => group.messages.some((m) => sameId(m.id, targetId)))
+    const finish = (error) => {
+      if (quoteRequestRef.current !== quoteJump) return
+      quoteRequestRef.current = null
+      setQuoteJump(null)
+      if (error) toast.error(error)
+      else setReplyReturnId(replyId)
+      if (!replyId) setReplyReturnId(null)
+    }
+
+    if (groupIndex >= 0) {
+      if (groupIndex < messageWindow.start || groupIndex >= messageWindow.end) {
+        setMessageWindow((prev) => ensureMessageIndexInWindow(prev, groupIndex, groupedMessages.length))
+        return
+      }
+      scrollToMessageId(targetId, { ringHighlight: true, instant: true })
+      if (replyId && groupedMessages[groupIndex].type === 'album') {
+        const index = allChatImages.findIndex((img) => sameId(img.id, targetId))
+        if (index >= 0) openLightbox(allChatImages[index].url, allChatImages, index)
+      }
+      finish()
+      return
+    }
+
+    if (loadingOlderMessages || useChatStore.getState().loadingOlderMessages) return
+    const oldestId = messages.reduce((oldest, m) => Number(m.id) > 0 ? Math.min(oldest, Number(m.id)) : oldest, Infinity)
+    if (!messagesHasMore || !Number.isFinite(oldestId) || !(Number(targetId) > 0 && Number(targetId) < oldestId)) {
+      finish(replyId ? 'Original message is no longer available.' : 'Reply is no longer available.')
+      return
+    }
+    searchPageAnchorRef.current = groupedMessages[messageWindow.start]?.message.id
+    loadOlderMessages().then((page) => {
+      if (quoteRequestRef.current !== quoteJump) return
+      if (!Array.isArray(page)) finish('Could not load chat history. Tap the quote to retry.')
+      else if (!page.some((m) => Number(m.id) < oldestId)) finish('Original message is no longer available.')
+    })
+  }, [quoteJump, groupedMessages, messageWindow, messages, messagesHasMore, loadingOlderMessages,
+    loadOlderMessages, allChatImages, openLightbox, scrollToMessageId])
 
   const handleRetryDecryptRoom = useCallback(() => {
     if (activeRoomId) fetchRoomMessages(activeRoomId)
@@ -7817,6 +7891,12 @@ export default function ChatConversation() {
   const activeWallpaperClass = activeContactWallpaper !== 'default'
     ? (activeWallpaperPreset?.className || '')
     : (showDoodle ? 'chat-wallpaper-doodle' : '')
+
+  const unseenStatusCount = (friendStatuses || []).reduce((total, friend) => total + (friend.unseen_count || 0), 0)
+  const hasStatuses = Boolean(myStatuses?.length || friendStatuses?.length)
+  const showStatusRings = hasStatuses && (unseenStatusCount > 0 || showViewedStatuses)
+  const showFirstFriendAction = conversationsLoaded && !conversationsLoading && !conversationsError &&
+    conversationTabFilter === 'all' && !conversationFilter.trim() && !friends.length && !conversations.length
 
   return (
     <div
@@ -8419,32 +8499,48 @@ export default function ChatConversation() {
         } ${mobileView === 'chat' ? 'max-md:-translate-x-4 max-md:opacity-90 max-md:pointer-events-none' : 'max-md:translate-x-0 max-md:opacity-100'}`}>
           {/* Search Contacts / Filter Bar */}
           <div className={`border-b px-3 pt-2.5 pb-2.5 ${isLight ? 'border-[#e4e7ec] bg-white' : 'border-white/[0.07] bg-[#0f1114]'}`}>
-            <div className="relative flex items-center">
-              <Search className={`pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 ${isLight ? 'text-slate-400' : 'text-zinc-500'}`} />
-              <input
-                type="text"
-                placeholder="Search chats or friends"
-                value={conversationFilter}
-                onChange={(e) => setConversationFilter(e.target.value)}
-                aria-label="Search chats or friends"
-                role="searchbox"
-                className={`h-10 w-full rounded-xl border py-0 pl-9 pr-9 text-sm sm:text-xs font-medium transition-colors focus:outline-none ${
-                  isLight
-                    ? 'border-transparent bg-[#f2f4f7] text-slate-900 placeholder:text-slate-500 hover:bg-[#eef0f4] focus:border-amber-500/50 focus:bg-white'
-                    : 'border-transparent bg-[#16191e] text-white placeholder:text-zinc-500 hover:bg-[#1a1e24] focus:border-amber-500/40 focus:bg-[#16191e]'
-                }`}
-              />
-              {conversationFilter && (
+            <div className="flex items-center gap-1">
+              <div className="relative flex min-w-0 flex-1 items-center">
+                <Search className={`pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 ${isLight ? 'text-slate-400' : 'text-zinc-500'}`} />
+                <input
+                  type="text"
+                  placeholder="Search chats or friends"
+                  value={conversationFilter}
+                  onChange={(e) => setConversationFilter(e.target.value)}
+                  aria-label="Search chats or friends"
+                  role="searchbox"
+                  className={`h-10 w-full rounded-xl border py-0 pl-9 pr-9 text-sm sm:text-xs font-medium transition-colors focus:outline-none ${
+                    isLight
+                      ? 'border-transparent bg-[#f2f4f7] text-slate-900 placeholder:text-slate-500 hover:bg-[#eef0f4] focus:border-amber-500/50 focus:bg-white'
+                      : 'border-transparent bg-[#16191e] text-white placeholder:text-zinc-500 hover:bg-[#1a1e24] focus:border-amber-500/40 focus:bg-[#16191e]'
+                  }`}
+                />
+                {conversationFilter && (
+                  <button
+                    type="button"
+                    onClick={() => setConversationFilter('')}
+                    title="Clear search"
+                    aria-label="Clear search"
+                    className={`absolute right-2 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full transition-colors ${
+                      isLight ? 'text-slate-400 hover:bg-slate-200 hover:text-slate-600' : 'text-zinc-500 hover:bg-white/10 hover:text-zinc-200'
+                    }`}
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+              {featureFlags?.status_stories !== false && (
                 <button
                   type="button"
-                  onClick={() => setConversationFilter('')}
-                  title="Clear search"
-                  aria-label="Clear search"
-                  className={`absolute right-2 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full transition-colors ${
-                    isLight ? 'text-slate-400 hover:bg-slate-200 hover:text-slate-600' : 'text-zinc-500 hover:bg-white/10 hover:text-zinc-200'
-                  }`}
+                  onClick={() => {
+                    triggerHaptic('light')
+                    setShowStatusComposer(true)
+                  }}
+                  className="inline-flex min-h-10 shrink-0 cursor-pointer items-center gap-1 rounded-full px-2.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 dark:text-zinc-300 dark:hover:bg-white/5"
+                  aria-label="Add status"
                 >
-                  <X className="h-3.5 w-3.5" />
+                  <Plus className="size-3.5" />
+                  <span>Status</span>
                 </button>
               )}
             </div>
@@ -8646,199 +8742,155 @@ export default function ChatConversation() {
             </div>
           )}
 
-          {/* WhatsApp / Instagram Style 24h Status (Stories) Strip */}
-          {featureFlags?.status_stories !== false && (
-            <div className={`px-3 py-2.5 border-b ${isLight ? 'border-slate-200 bg-white' : 'border-white/[0.07] bg-[#0f1114]'}`}>
-              <div className="flex items-center justify-between mb-2">
-                <div className="flex items-center gap-1.5">
-                  <span className={`text-[10.5px] font-black uppercase tracking-wider ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                    Status
-                  </span>
-                  {(() => {
-                    const unseenUpdates = (friendStatuses || []).reduce((acc, fb) => acc + (fb.unseen_count || 0), 0)
-                    return unseenUpdates > 0 ? (
-                      <span className="px-1.5 py-0.2 rounded-full bg-amber-500/15 text-amber-500 text-[9.5px] font-bold tabular-nums">
-                        {unseenUpdates} new
-                      </span>
-                    ) : null
-                  })()}
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    triggerHaptic('light')
-                    setShowStatusComposer(true)
-                  }}
-                  className={`text-[10.5px] font-bold px-2.5 py-1 rounded-full border transition-all active:scale-95 cursor-pointer flex items-center gap-1 ${
-                    isLight
-                      ? 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-200'
-                      : 'bg-amber-500/10 hover:bg-amber-500/20 text-[#facc15] border-amber-500/30'
-                  }`}
-                >
-                  <Plus className="w-3 h-3 stroke-[2.4]" />
-                  <span>Add Status</span>
-                </button>
-              </div>
-
-              <div className="flex items-center gap-2 overflow-x-auto pb-0.5 scrollbar-none overscroll-x-contain touch-scroll">
-                {/* My Status Ring */}
-                <div className="relative shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      triggerHaptic('light')
-                      if (myStatuses && myStatuses.length > 0) {
-                        setStatusViewerState({ bundleIndex: 0, statusIndex: 0 })
-                      } else {
-                        setShowStatusComposer(true)
-                      }
-                    }}
-                    title={myStatuses?.length > 0 ? `View my status (${myStatuses.length})` : 'Add a 24h status update'}
-                    className={`w-[68px] py-1 px-1 rounded-2xl flex flex-col items-center gap-1.5 active:scale-95 transition-all cursor-pointer select-none ${
-                      isLight ? 'hover:bg-slate-100/80' : 'hover:bg-white/[0.04]'
-                    }`}
-                  >
-                    <div className="relative shrink-0">
-                      <div
-                        className={`rounded-full transition-all ${
-                          myStatuses && myStatuses.length > 0
-                            ? 'p-[2.5px] bg-gradient-to-tr from-amber-400 via-yellow-500 to-rose-500 shadow-xs'
-                            : isLight
-                              ? 'p-[1.5px] border border-dashed border-slate-300'
-                              : 'p-[1.5px] border border-dashed border-zinc-600'
-                        }`}
-                      >
-                        <div className={`w-11 h-11 rounded-full flex items-center justify-center font-semibold text-sm overflow-hidden border-2 ${
-                          isLight
-                            ? 'border-white bg-amber-50 text-amber-800'
-                            : 'border-[#0f1114] bg-[#1a1d22] text-amber-300'
-                        }`}>
-                          <AvatarImage
-                            src={chatUser?.profile_image || chatUser?.avatar}
-                            className="w-full h-full object-cover pointer-events-none"
-                            fallback={(chatUser?.name?.[0] || chatUser?.username?.[0] || 'U').toUpperCase()}
-                          />
-                        </div>
-                      </div>
-                      <span
-                        role="button"
-                        tabIndex={0}
-                        aria-label="Create new status"
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          triggerHaptic('light')
-                          setShowStatusComposer(true)
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault()
-                            e.stopPropagation()
-                            setShowStatusComposer(true)
-                          }
-                        }}
-                        className="absolute -bottom-0.5 -right-0.5 flex h-5 w-5 items-center justify-center rounded-full bg-amber-400 text-[#171204] border-2 border-white dark:border-[#0f1114] shadow-xs hover:scale-110 transition-transform"
-                        title="Post a new status"
-                      >
-                        <Plus className="w-3 h-3 stroke-[2.8]" />
-                      </span>
-                    </div>
-                    <span className={`text-[11px] font-semibold truncate w-full text-center leading-tight ${isLight ? 'text-slate-700' : 'text-zinc-200'}`}>
-                      {myStatuses?.length > 0 ? `My Status (${myStatuses.length})` : 'My Status'}
-                    </span>
-                  </button>
-                </div>
-
-                {/* Empty Callout Beside My Status When No Friends Posted Yet */}
-                {(!myStatuses || myStatuses.length === 0) && (!friendStatuses || friendStatuses.length === 0) && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      triggerHaptic('light')
-                      setShowStatusComposer(true)
-                    }}
-                    className={`flex-1 min-w-[175px] rounded-2xl border border-dashed px-3 py-2 text-left transition-colors cursor-pointer ${
-                      isLight
-                        ? 'border-slate-200 bg-slate-50/70 hover:bg-slate-100 text-slate-600'
-                        : 'border-white/10 bg-white/[0.02] hover:bg-white/[0.05] text-zinc-400'
-                    }`}
-                  >
-                    <p className={`text-[11.5px] font-bold ${isLight ? 'text-slate-800' : 'text-zinc-200'}`}>
-                      Share a 24h Status
-                    </p>
-                    <p className="text-[10.5px] opacity-75 truncate">
-                      Post text, photo or video for friends
-                    </p>
+          {featureFlags?.status_stories !== false && hasStatuses && (
+            <div className={`border-b px-3 ${showStatusRings ? 'py-2' : 'py-1'} ${isLight ? 'border-slate-200 bg-white' : 'border-white/[0.07] bg-[#0f1114]'}`}>
+              <div className={showStatusRings ? 'mb-2' : ''}>
+                {unseenStatusCount > 0 ? (
+                  <span className="text-xs font-semibold">Status <span className="text-amber-700 dark:text-amber-400">· {unseenStatusCount} new</span></span>
+                ) : (
+                  <button type="button" aria-expanded={showStatusRings} onClick={() => setShowViewedStatuses(!showViewedStatuses)}
+                    className="inline-flex min-h-8 items-center gap-1 rounded-lg text-xs font-semibold">
+                    View status <ChevronDown className={`size-3.5 ${showStatusRings ? 'rotate-180' : ''}`} />
                   </button>
                 )}
-
-                {/* Friends' Active Status Rings */}
-                {(friendStatuses || []).map((fb) => {
-                  const hasUnseen = (fb.unseen_count || 0) > 0
-                  const displayName =
-                    getContactDisplayName({ friend_id: fb.user_id, name: fb.name, username: fb.username }) ||
-                    fb.name ||
-                    (fb.username ? `@${fb.username}` : 'Friend')
-
-                  return (
-                    <div key={fb.user_id} className="relative shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          triggerHaptic('light')
-                          const bIdx = statusBundles.findIndex((b) => !b.isMe && sameId(b.user_id, fb.user_id))
-                          if (bIdx < 0) return
-                          const firstUnseen = (fb.statuses || []).findIndex((st) => !st.viewed_by_me)
-                          setStatusViewerState({
-                            bundleIndex: bIdx,
-                            statusIndex: firstUnseen >= 0 ? firstUnseen : 0,
-                          })
-                        }}
-                        title={`View ${displayName}'s status (${fb.total_count})`}
-                        className={`w-[68px] py-1 px-1 rounded-2xl flex flex-col items-center gap-1.5 active:scale-95 tap-bounce transition-all cursor-pointer select-none ${
-                          isLight ? 'hover:bg-slate-100/80' : 'hover:bg-white/[0.04]'
-                        }`}
-                      >
-                        <div className="relative shrink-0">
-                          <div
-                            className={`rounded-full transition-all ${
-                              hasUnseen
-                                ? 'p-[2.5px] bg-gradient-to-tr from-amber-400 via-yellow-500 to-rose-500 shadow-xs'
-                                : isLight
-                                  ? 'p-[2px] bg-slate-300'
-                                  : 'p-[2px] bg-white/20'
-                            }`}
-                          >
-                            <div className={`w-11 h-11 rounded-full flex items-center justify-center font-semibold text-sm overflow-hidden border-2 ${
-                              isLight
-                                ? 'border-white bg-slate-100 text-slate-700'
-                                : 'border-[#0f1114] bg-[#1a1d22] text-zinc-200'
-                            }`}>
-                              <AvatarImage
-                                src={fb.avatar}
-                                className="w-full h-full object-cover pointer-events-none"
-                                fallback={(displayName[0] || 'U').toUpperCase()}
-                              />
-                            </div>
-                          </div>
-                          {fb.unseen_count > 1 && (
-                            <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-amber-400 text-[#171204] text-[9px] font-black flex items-center justify-center border-2 border-white dark:border-[#0f1114]">
-                              {fb.unseen_count}
-                            </span>
-                          )}
-                        </div>
-                        <span className={`text-[11px] truncate w-full text-center leading-tight ${
-                          hasUnseen
-                            ? isLight ? 'font-bold text-slate-900' : 'font-bold text-white'
-                            : isLight ? 'font-medium text-slate-500' : 'font-medium text-zinc-400'
-                        }`}>
-                          {displayName}
-                        </span>
-                      </button>
-                    </div>
-                  )
-                })}
               </div>
+              {showStatusRings && (
+                <div className="flex items-center gap-2 overflow-x-auto pb-0.5 scrollbar-none overscroll-x-contain touch-scroll">
+                  {/* My Status Ring */}
+                  <div className="relative shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        triggerHaptic('light')
+                        if (myStatuses && myStatuses.length > 0) {
+                          setStatusViewerState({ bundleIndex: 0, statusIndex: 0 })
+                        } else {
+                          setShowStatusComposer(true)
+                        }
+                      }}
+                      title={myStatuses?.length > 0 ? `View my status (${myStatuses.length})` : 'Add a 24h status update'}
+                      className={`w-[68px] py-1 px-1 rounded-2xl flex flex-col items-center gap-1.5 active:scale-95 transition-all cursor-pointer select-none ${
+                        isLight ? 'hover:bg-slate-100/80' : 'hover:bg-white/[0.04]'
+                      }`}
+                    >
+                      <div className="relative shrink-0">
+                        <div
+                          className={`rounded-full transition-all ${
+                            myStatuses && myStatuses.length > 0
+                              ? 'p-[2.5px] bg-gradient-to-tr from-amber-400 via-yellow-500 to-rose-500 shadow-xs'
+                              : isLight
+                                ? 'p-[1.5px] border border-dashed border-slate-300'
+                                : 'p-[1.5px] border border-dashed border-zinc-600'
+                          }`}
+                        >
+                          <div className={`w-11 h-11 rounded-full flex items-center justify-center font-semibold text-sm overflow-hidden border-2 ${
+                            isLight
+                              ? 'border-white bg-amber-50 text-amber-800'
+                              : 'border-[#0f1114] bg-[#1a1d22] text-amber-300'
+                          }`}>
+                            <AvatarImage
+                              src={chatUser?.profile_image || chatUser?.avatar}
+                              className="w-full h-full object-cover pointer-events-none"
+                              fallback={(chatUser?.name?.[0] || chatUser?.username?.[0] || 'U').toUpperCase()}
+                            />
+                          </div>
+                        </div>
+                        <span
+                          role="button"
+                          tabIndex={0}
+                          aria-label="Create new status"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            triggerHaptic('light')
+                            setShowStatusComposer(true)
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault()
+                              e.stopPropagation()
+                              setShowStatusComposer(true)
+                            }
+                          }}
+                          className="absolute -bottom-0.5 -right-0.5 flex h-5 w-5 items-center justify-center rounded-full bg-amber-400 text-[#171204] border-2 border-white dark:border-[#0f1114] shadow-xs hover:scale-110 transition-transform"
+                          title="Post a new status"
+                        >
+                          <Plus className="w-3 h-3 stroke-[2.8]" />
+                        </span>
+                      </div>
+                      <span className={`text-[11px] font-semibold truncate w-full text-center leading-tight ${isLight ? 'text-slate-700' : 'text-zinc-200'}`}>
+                        {myStatuses?.length > 0 ? `My Status (${myStatuses.length})` : 'My Status'}
+                      </span>
+                    </button>
+                  </div>
+
+                  {/* Friends' Active Status Rings */}
+                  {(friendStatuses || []).map((fb) => {
+                    const hasUnseen = (fb.unseen_count || 0) > 0
+                    const displayName =
+                      getContactDisplayName({ friend_id: fb.user_id, name: fb.name, username: fb.username }) ||
+                      fb.name ||
+                      (fb.username ? `@${fb.username}` : 'Friend')
+
+                    return (
+                      <div key={fb.user_id} className="relative shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            triggerHaptic('light')
+                            const bIdx = statusBundles.findIndex((b) => !b.isMe && sameId(b.user_id, fb.user_id))
+                            if (bIdx < 0) return
+                            const firstUnseen = (fb.statuses || []).findIndex((st) => !st.viewed_by_me)
+                            setStatusViewerState({
+                              bundleIndex: bIdx,
+                              statusIndex: firstUnseen >= 0 ? firstUnseen : 0,
+                            })
+                          }}
+                          title={`View ${displayName}'s status (${fb.total_count})`}
+                          className={`w-[68px] py-1 px-1 rounded-2xl flex flex-col items-center gap-1.5 active:scale-95 tap-bounce transition-all cursor-pointer select-none ${
+                            isLight ? 'hover:bg-slate-100/80' : 'hover:bg-white/[0.04]'
+                          }`}
+                        >
+                          <div className="relative shrink-0">
+                            <div
+                              className={`rounded-full transition-all ${
+                                hasUnseen
+                                  ? 'p-[2.5px] bg-gradient-to-tr from-amber-400 via-yellow-500 to-rose-500 shadow-xs'
+                                  : isLight
+                                    ? 'p-[2px] bg-slate-300'
+                                    : 'p-[2px] bg-white/20'
+                              }`}
+                            >
+                              <div className={`w-11 h-11 rounded-full flex items-center justify-center font-semibold text-sm overflow-hidden border-2 ${
+                                isLight
+                                  ? 'border-white bg-slate-100 text-slate-700'
+                                  : 'border-[#0f1114] bg-[#1a1d22] text-zinc-200'
+                              }`}>
+                                <AvatarImage
+                                  src={fb.avatar}
+                                  className="w-full h-full object-cover pointer-events-none"
+                                  fallback={(displayName[0] || 'U').toUpperCase()}
+                                />
+                              </div>
+                            </div>
+                            {fb.unseen_count > 1 && (
+                              <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-amber-400 text-[#171204] text-[9px] font-black flex items-center justify-center border-2 border-white dark:border-[#0f1114]">
+                                {fb.unseen_count}
+                              </span>
+                            )}
+                          </div>
+                          <span className={`text-[11px] truncate w-full text-center leading-tight ${
+                            hasUnseen
+                              ? isLight ? 'font-bold text-slate-900' : 'font-bold text-white'
+                              : isLight ? 'font-medium text-slate-500' : 'font-medium text-zinc-400'
+                          }`}>
+                            {displayName}
+                          </span>
+                        </button>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
             </div>
           )}
 
@@ -8903,6 +8955,25 @@ export default function ChatConversation() {
                     {isPullRefreshing ? 'Refreshing chats…' : pullY >= 52 ? 'Release to refresh' : 'Pull down to sync'}
                   </span>
                 </div>
+              </div>
+            )}
+            {showFirstFriendAction && (
+              <div className="mx-auto flex max-w-sm flex-col items-center gap-2 px-5 py-6 text-center">
+                <p className="text-base font-semibold">Start your first chat</p>
+                <p className="text-sm text-slate-600 dark:text-zinc-300">Find a friend by username or email.</p>
+                <button type="button" onClick={() => {
+                  setGlobalSearchQuery('')
+                  setFriendModalTab('search')
+                  setShowAddFriendModal(true)
+                }} className="mt-1 inline-flex min-h-11 items-center gap-2 rounded-xl bg-amber-400 px-5 text-sm font-semibold text-[#171204] hover:bg-amber-300">
+                  <UserPlus className="size-4" /> Add your first friend
+                </button>
+                <button type="button" onClick={() => {
+                  setFriendModalTab('invite')
+                  setShowAddFriendModal(true)
+                }} className="min-h-9 rounded-lg px-3 text-xs font-semibold text-slate-600 hover:underline dark:text-zinc-300">
+                  Invite by link
+                </button>
               </div>
             )}
             {conversationTabFilter === 'friends' ? (
@@ -9324,7 +9395,7 @@ export default function ChatConversation() {
                   </div>
                 ))}
               </div>
-            ) : filteredConversations.length === 0 ? (
+            ) : showFirstFriendAction && !filteredConversations.length ? null : filteredConversations.length === 0 ? (
               <div className="p-8 text-center space-y-3">
                 <div className={`w-12 h-12 mx-auto rounded-2xl flex items-center justify-center ${
                   conversationsError && conversations.length === 0
@@ -9555,37 +9626,37 @@ export default function ChatConversation() {
                         <TeamAvatar logo={conv.contact_avatar || officialChatLogo} isLight={isLight} size="lg" />
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center justify-between gap-2 mb-1">
-                            <span className={`flex min-w-0 items-center gap-1.5 truncate text-[14.5px] sm:text-[13.5px] font-semibold ${
+                            <span className={`flex min-w-0 items-center gap-1.5 truncate text-[15px] font-semibold ${
                               isLight ? 'text-slate-900' : 'text-zinc-100'
                             }`}>
                               <span className="truncate">{conv.contact_name}</span>
                               <ShieldCheck className="h-4 w-4 shrink-0 text-amber-500" aria-label="Official account" />
                             </span>
-                            {conv.last_message_at && (
-                              <span className={`shrink-0 text-[11px] sm:text-[10px] font-normal tabular-nums ${
-                                conv.unread_count > 0
-                                  ? isLight ? 'font-semibold text-amber-700' : 'font-semibold text-amber-400'
-                                  : isLight ? 'text-slate-500' : 'text-zinc-400'
-                              }`}>
-                                {formatTime(conv.last_message_at)}
-                              </span>
-                            )}
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              {conv.last_message_at && (
+                                <span className={`shrink-0 text-[11px] sm:text-[10px] font-normal tabular-nums ${
+                                  conv.unread_count > 0
+                                    ? isLight ? 'font-semibold text-amber-700' : 'font-semibold text-amber-400'
+                                    : isLight ? 'text-slate-500' : 'text-zinc-400'
+                                }`}>
+                                  {formatTime(conv.last_message_at)}
+                                </span>
+                              )}
+                              {conv.unread_count > 0 && (
+                                <span className="flex h-5 min-w-[20px] shrink-0 items-center justify-center rounded-full px-1.5 text-[10.5px] font-bold tabular-nums bg-amber-400 text-[#171204]">
+                                  {conv.unread_count > 99 ? '99+' : conv.unread_count}
+                                </span>
+                              )}
+                            </div>
                           </div>
                           <div className="flex items-center justify-between gap-1.5">
-                            <p className={`min-w-0 flex-1 truncate text-[13px] sm:text-xs font-medium ${
+                            <p className={`min-w-0 flex-1 truncate text-[13.5px] font-medium ${
                               conv.unread_count > 0
                                 ? isLight ? 'text-slate-900 font-semibold' : 'text-white font-semibold'
                                 : isLight ? 'text-slate-500' : 'text-zinc-400'
                             }`}>
                               {conv.last_message}
                             </p>
-                            {conv.unread_count > 0 && (
-                              <span className={`flex h-5 min-w-[20px] shrink-0 items-center justify-center rounded-full px-1.5 text-[10.5px] font-bold tabular-nums ${
-                                isLight ? 'bg-amber-500 text-white' : 'bg-amber-400 text-[#171204]'
-                              }`}>
-                                {conv.unread_count > 99 ? '99+' : conv.unread_count}
-                              </span>
-                            )}
                           </div>
                         </div>
                       </button>
@@ -9667,7 +9738,7 @@ export default function ChatConversation() {
                         {/* Chat Details */}
                         <div className="flex-1 min-w-0">
                           <div className="flex items-center justify-between mb-1">
-                            <h4 className={`flex min-w-0 items-center gap-1.5 truncate text-[14.5px] sm:text-[13.5px] font-semibold transition-colors ${
+                            <h4 className={`flex min-w-0 items-center gap-1.5 truncate text-[15px] font-semibold transition-colors ${
                               isLight ? 'text-slate-900' : 'text-zinc-100'
                             }`}>
                               <span className="truncate">{getContactDisplayName(conv)}</span>
@@ -9701,13 +9772,19 @@ export default function ChatConversation() {
                               }`}>
                                 {conv.last_message ? formatTime(conv.last_message_at) : ''}
                               </span>
+                              {/* Unread badge pill */}
+                              {conv.unread_count > 0 && (
+                                <span className="flex h-5 min-w-[20px] items-center justify-center rounded-full px-1.5 text-[10.5px] font-bold tabular-nums bg-amber-400 text-[#171204]">
+                                  {conv.unread_count > 99 ? '99+' : conv.unread_count}
+                                </span>
+                              )}
                             </div>
                           </div>
 
                           {/* Message preview snippet or live typing */}
                           <div className="flex items-center justify-between gap-1.5">
                             {isPeerTypingThisRoom ? (
-                              <div className={`flex items-center gap-1.5 h-4 text-[13px] sm:text-xs font-semibold min-w-0 ${
+                              <div className={`flex items-center gap-1.5 h-4 text-[13.5px] font-semibold min-w-0 ${
                                 isLight ? 'text-amber-600' : 'text-[#facc15]'
                               }`}>
                                 <span className="flex items-center gap-0.5 shrink-0 pt-0.5">
@@ -9722,9 +9799,9 @@ export default function ChatConversation() {
                                 </span>
                               </div>
                             ) : hasDraft ? (
-                              <p className="text-[13px] sm:text-xs truncate font-medium flex items-center gap-1 min-w-0">
+                              <p className="text-[13.5px] truncate font-medium flex items-center gap-1 min-w-0">
                                 <span className="text-rose-500 font-bold shrink-0 text-xs sm:text-[11px]">Draft:</span>
-                                <span className={`truncate text-[13px] sm:text-xs ${isLight ? 'text-slate-600' : 'text-zinc-300'}`}>
+                                <span className={`truncate text-[13.5px] ${isLight ? 'text-slate-600' : 'text-zinc-300'}`}>
                                   {roomDraft}
                                 </span>
                               </p>
@@ -9749,47 +9826,47 @@ export default function ChatConversation() {
 
                                 {/* Rich media snippet indicator */}
                                 {conv.last_message_type === 'audio' ? (
-                                  <span className="inline-flex items-center gap-1 text-[13px] sm:text-xs truncate">
+                                  <span className="inline-flex items-center gap-1 text-[13.5px] truncate">
                                     <Mic className={`w-3.5 h-3.5 shrink-0 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
                                     <span className={conv.unread_count > 0 ? (isLight ? 'text-slate-900 font-bold' : 'text-white font-bold') : (isLight ? 'text-slate-600' : 'text-zinc-300')}>
                                       Voice note
                                     </span>
                                   </span>
                                 ) : conv.last_message_type === 'image' ? (
-                                  <span className="inline-flex items-center gap-1 text-[13px] sm:text-xs truncate">
+                                  <span className="inline-flex items-center gap-1 text-[13.5px] truncate">
                                     <Camera className={`w-3.5 h-3.5 shrink-0 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
                                     <span className={conv.unread_count > 0 ? (isLight ? 'text-slate-900 font-bold' : 'text-white font-bold') : (isLight ? 'text-slate-600' : 'text-zinc-300')}>
                                       Photo
                                     </span>
                                   </span>
                                 ) : conv.last_message_type === 'document' || (conv.last_message && conv.last_message.toLowerCase().includes('document')) ? (
-                                  <span className="inline-flex items-center gap-1 text-[13px] sm:text-xs truncate">
+                                  <span className="inline-flex items-center gap-1 text-[13.5px] truncate">
                                     <FileText className={`w-3.5 h-3.5 shrink-0 ${isLight ? 'text-blue-600' : 'text-blue-400'}`} />
                                     <span className={conv.unread_count > 0 ? (isLight ? 'text-slate-900 font-bold' : 'text-white font-bold') : (isLight ? 'text-slate-600' : 'text-zinc-300')}>
                                       Document
                                     </span>
                                   </span>
                                 ) : conv.last_message_type === 'video' ? (
-                                  <span className="inline-flex items-center gap-1 text-[13px] sm:text-xs truncate">
+                                  <span className="inline-flex items-center gap-1 text-[13.5px] truncate">
                                     <Video className={`w-3.5 h-3.5 shrink-0 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
                                     <span className={conv.unread_count > 0 ? (isLight ? 'text-slate-900 font-bold' : 'text-white font-bold') : (isLight ? 'text-slate-600' : 'text-zinc-300')}>
                                       Video
                                     </span>
                                   </span>
                                 ) : conv.last_message_type === 'deleted' ? (
-                                  <span className="inline-flex items-center gap-1 text-[13px] sm:text-xs italic opacity-70 truncate">
+                                  <span className="inline-flex items-center gap-1 text-[13.5px] italic opacity-70 truncate">
                                     <Ban className="w-3 h-3 shrink-0" />
                                     <span>This message was deleted</span>
                                   </span>
                                 ) : conv.last_message && ATTACHMENT_PLACEHOLDER_CAPTIONS.has(conv.last_message.trim()) ? (
-                                  <span className="inline-flex items-center gap-1 text-[13px] sm:text-xs truncate">
+                                  <span className="inline-flex items-center gap-1 text-[13.5px] truncate">
                                     <Paperclip className={`w-3.5 h-3.5 shrink-0 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
                                     <span className={conv.unread_count > 0 ? (isLight ? 'text-slate-900 font-bold' : 'text-white font-bold') : (isLight ? 'text-slate-600' : 'text-zinc-300')}>
                                       Attachment
                                     </span>
                                   </span>
                                 ) : conv.last_message ? (
-                                  <p className={`text-[13px] sm:text-xs truncate font-medium ${
+                                  <p className={`text-[13.5px] truncate font-medium ${
                                     conv.unread_count > 0
                                       ? (isLight ? 'text-slate-900 font-semibold' : 'text-white font-semibold')
                                       : (isLight ? 'text-slate-500' : 'text-zinc-400')
@@ -9797,7 +9874,7 @@ export default function ChatConversation() {
                                     {conv.last_message}
                                   </p>
                                 ) : (
-                                  <p className={`text-[13px] sm:text-xs truncate italic ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>
+                                  <p className={`text-[13.5px] truncate italic ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>
                                     No messages yet
                                   </p>
                                 )}
@@ -9816,15 +9893,6 @@ export default function ChatConversation() {
                               >
                                 <Pin className={`w-3.5 h-3.5 ${isPinned ? 'fill-[#facc15]' : ''}`} />
                               </button>
-
-                              {/* Unread badge pill */}
-                              {conv.unread_count > 0 && (
-                                <span className={`flex h-5 min-w-[20px] animate-badge-bounce items-center justify-center rounded-full px-1.5 text-[10.5px] font-bold tabular-nums ${
-                                  isLight ? 'bg-amber-500 text-white' : 'bg-amber-400 text-[#171204]'
-                                }`}>
-                                  {conv.unread_count > 99 ? '99+' : conv.unread_count}
-                                </span>
-                              )}
 
                               {conversationTabFilter === 'hidden' && (
                                 <button
@@ -10860,6 +10928,7 @@ export default function ChatConversation() {
                     handleDoubleTapReaction={handleDoubleTapReaction}
                     handleLongPressMessage={handleLongPressMessage}
                     toggleReaction={toggleReaction}
+                    onJumpToQuote={jumpToQuote}
                     onRetryDecryptRoom={handleRetryDecryptRoom}
                     onCallBack={startCall}
                   />
@@ -10912,6 +10981,17 @@ export default function ChatConversation() {
                     : 'border-white/[0.07] bg-[#0f1114]'
                 }`}
               >
+                {(quoteJump || replyReturnId != null) && (
+                  <button type="button" onClick={() => {
+                    if (quoteJump) {
+                      quoteRequestRef.current = null
+                      setQuoteJump(null)
+                    } else jumpToQuote(replyReturnId)
+                  }} className="absolute bottom-full left-3 z-20 mb-3 inline-flex min-h-10 items-center gap-2 rounded-full border border-black/10 bg-white px-3 text-xs font-semibold text-slate-800 shadow-md dark:border-white/10 dark:bg-zinc-800 dark:text-white">
+                    {quoteJump ? <X className="size-4" /> : <Reply className="size-4" />}
+                    {quoteJump ? 'Cancel jump' : 'Back to reply'}
+                  </button>
+                )}
                 {/* Jump to latest message Floating Action Button (FAB) - dynamically anchored above footer */}
                 {showScrollBottomFab && (
                   <button
@@ -11230,7 +11310,12 @@ export default function ChatConversation() {
                     )}
                   </div>
                 )}
-                <form onSubmit={handleSendMessage} className="w-full max-w-4xl min-w-0 mx-auto flex items-end gap-1.5 sm:gap-2 relative">
+                <form onSubmit={handleSendMessage}
+                  onPointerMove={handleMicPointerMove}
+                  onPointerUp={handleMicPointerEnd}
+                  onPointerCancel={handleMicPointerEnd}
+                  onLostPointerCapture={handleMicPointerEnd}
+                  className="w-full max-w-4xl min-w-0 mx-auto flex items-end gap-1.5 sm:gap-2 relative">
                   <input
                     type="file"
                     ref={fileInputRef}
@@ -11358,20 +11443,6 @@ export default function ChatConversation() {
                           ))}
                         </div>
                       </div>
-
-                      {/* Center: Slide-to-Cancel Guide (When holding touch & not locked) */}
-                      {!isVoiceLocked && (
-                        <div 
-                          style={{
-                            transform: `translateX(${voiceSlideX * 0.4}px)`,
-                            opacity: Math.max(0.2, 1 - Math.abs(voiceSlideX) / 80)
-                          }}
-                          className="flex min-w-0 items-center gap-0.5 text-zinc-400 text-xs font-semibold animate-pulse transition-transform"
-                        >
-                          <ChevronLeft className="w-3.5 h-3.5 shrink-0 text-zinc-400" />
-                          <span className="truncate text-[11px] sm:text-xs">Slide to cancel</span>
-                        </div>
-                      )}
 
                       {/* Right: Stop & Review button + Discard button */}
                       <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
@@ -11524,18 +11595,14 @@ export default function ChatConversation() {
                     </div>
                   )}
 
-                  {/* Floating Slide-up Lock indicator */}
                   {isRecording && !isVoiceLocked && (
-                    <div 
-                      style={{
-                        transform: `translateY(${Math.min(voiceSlideY * 0.8, 0)}px)`,
-                      }}
-                      className="absolute bottom-full mb-3 right-1 sm:right-2 z-30 flex flex-col items-center gap-1 animate-bounce pointer-events-none select-none"
-                    >
-                      <div className="w-9 h-9 rounded-full bg-[#18181b] border border-yellow-500/50 text-[#facc15] flex items-center justify-center shadow-xl shadow-yellow-500/25">
-                        <Lock className="w-4 h-4 stroke-[2.2]" />
-                      </div>
-                      <ChevronUp className="w-4 h-4 text-[#facc15]" />
+                    <div role="group" aria-label="Recording gestures" className="pointer-events-none absolute bottom-full right-0 z-30 mb-3 flex select-none items-center gap-1 rounded-full border border-black/10 bg-white p-1 text-xs font-semibold text-slate-600 shadow-md dark:border-white/10 dark:bg-zinc-800 dark:text-zinc-200">
+                      <span className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1.5 ${voiceSlideX < -8 && -voiceSlideX / 80 >= -voiceSlideY / 55 ? 'bg-rose-100 text-rose-800 dark:bg-rose-900 dark:text-rose-100' : ''}`}>
+                        <ChevronLeft className="size-4" /> Cancel
+                      </span>
+                      <span className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1.5 ${voiceSlideY < -8 && -voiceSlideY / 55 > -voiceSlideX / 80 ? 'bg-amber-200 text-amber-950' : ''}`}>
+                        <ChevronUp className="size-4" /> Lock
+                      </span>
                     </div>
                   )}
 
@@ -11553,7 +11620,9 @@ export default function ChatConversation() {
                   ) : isRecording ? (
                     <button
                       type="button"
-                      onClick={stopVoiceRecording}
+                      onClick={() => {
+                        if (!voiceTouchStartRef.current) stopVoiceRecording()
+                      }}
                       title="Send immediately"
                       aria-label="Send voice note immediately"
                       className="flex h-11 w-11 shrink-0 animate-in cursor-pointer items-center justify-center rounded-full bg-emerald-600 text-white shadow-md shadow-emerald-600/25 transition-all zoom-in-90 fade-in duration-150 hover:bg-emerald-500 active:scale-95"
@@ -11573,15 +11642,16 @@ export default function ChatConversation() {
                   ) : (
                     <button
                       type="button"
-                      onClick={startVoiceRecording}
-                      onTouchStart={handleMicTouchStart}
-                      onTouchMove={handleMicTouchMove}
-                      onTouchEnd={handleMicTouchEnd}
-                      onTouchCancel={handleMicTouchEnd}
+                      onClick={() => {
+                        if (Date.now() - lastVoiceTouchEndAtRef.current < 600) return
+                        setIsVoiceLocked(true)
+                        startVoiceRecording()
+                      }}
+                      onPointerDown={handleMicPointerDown}
                       disabled={uploadingImage || isComposerSendDisabled}
                       title={e2eeSendBlock ? e2eeSendBlock.warning : 'Record voice note (Hold to speak, slide left to cancel, slide up to lock)'}
                       aria-label="Record voice note"
-                      className={`flex h-11 w-11 shrink-0 animate-in cursor-pointer items-center justify-center rounded-full border transition-colors zoom-in-90 fade-in duration-150 active:scale-95 ${
+                      className={`touch-none flex h-11 w-11 shrink-0 animate-in cursor-pointer items-center justify-center rounded-full border transition-colors zoom-in-90 fade-in duration-150 active:scale-95 ${
                         isLight
                           ? 'border-slate-200/90 bg-white text-slate-600 shadow-xs hover:border-amber-300 hover:bg-amber-50 hover:text-amber-700'
                           : 'border-white/[0.08] bg-[#16191e] text-zinc-300 hover:border-amber-500/30 hover:text-amber-300'
@@ -13241,7 +13311,7 @@ export default function ChatConversation() {
                           <span>Chat Wallpapers</span>
                         </div>
                         <div className={`text-[10px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                          {activeConversation ? `Active Chat: ${activeWallpaperPreset?.name || 'Default'}` : 'Customize background presets per conversation'}
+                          {activeConversation ? `Active Chat: ${activeWallpaperPreset?.label || 'Default'}` : 'Customize background presets per conversation'}
                         </div>
                       </div>
                       <button
@@ -14351,14 +14421,16 @@ export default function ChatConversation() {
                   <button
                     key={emoji}
                     type="button"
-                    onClick={async () => {
+                    aria-label={`React with ${emoji}`}
+                    onClick={async (event) => {
+                      animateReactionTap(event.currentTarget)
                       triggerHaptic('medium')
                       await toggleReaction(actionMessage.id, emoji)
                       handleCloseActionMenu()
                     }}
                     className="w-9 h-9 sm:w-10 sm:h-10 shrink-0 rounded-full flex items-center justify-center text-xl sm:text-2xl hover:scale-130 active:scale-95 transition-all duration-150 cursor-pointer hover:bg-amber-500/15"
                   >
-                    {emoji}
+                    <span>{emoji}</span>
                   </button>
                 ))}
               </div>
@@ -18021,7 +18093,9 @@ export default function ChatConversation() {
         </div>
       ))(activeConversation || muteModalPresence.data)}
 
-      <WallpaperPickerModal
+      {wallpaperModalPresence.mounted && <WallpaperPickerModal
+        key={`${chatUser?.id}-${activeRoomId}`}
+        showDoodle={showDoodle}
         presence={wallpaperModalPresence}
         activeConversation={activeConversation}
         isLight={isLight}
@@ -18029,7 +18103,7 @@ export default function ChatConversation() {
         getContactWallpaper={getContactWallpaper}
         setContactWallpaper={setContactWallpaper}
         onClose={handleCloseWallpaperModal}
-      />
+      />}
 
       <StarredMessagesModal
         presence={starredModalPresence}

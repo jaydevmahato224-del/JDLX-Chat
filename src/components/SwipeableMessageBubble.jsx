@@ -67,6 +67,7 @@ const SwipeableMessageBubble = memo(function SwipeableMessageBubble({
     }
 
     const handleTouchStart = (e) => {
+      if (e.target.closest?.('button, a, input')) return
       if (e.touches.length !== 1) return
       const touch = e.touches[0]
       const screenW = typeof window !== 'undefined' ? window.innerWidth : 400

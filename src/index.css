@@ -2201,6 +2201,11 @@ html, body {
   will-change: transform, opacity;
 }
 
+/* Message rows handle their own spacing within each sender group. */
+.chat-message-row:has(+ .chat-message-row) {
+  margin-block-end: 0;
+}
+
 /* 9. Modern 3-Dot Wave Typing Indicator (negative phase offset prevents mount flash) */
 @keyframes typingWaveDot {
   0%, 100% {

@@ -20,7 +20,6 @@ import {
   PhoneMissed,
   PhoneOff,
   PhoneOutgoing,
-  RotateCw,
   ShieldAlert,
   Star,
   Timer,
@@ -33,6 +32,7 @@ import { triggerHaptic } from '../utils/haptics'
 import { sameId } from '../utils/ids'
 import { buildCallPresentation } from '../utils/callTimelineHelpers'
 import {
+  animateReactionTap,
   formatMessageDateDivider,
   formatMessageTime,
   getChatAttachmentKind,
@@ -41,6 +41,7 @@ import {
   sanitizeSafeUrl,
 } from '../utils/chatUiHelpers'
 import SwipeableMessageBubble from './SwipeableMessageBubble'
+import MessageRetryButton from './MessageRetryButton'
 import VoiceNotePlayer from './VoiceNotePlayer'
 import RetryableChatImage from './RetryableChatImage'
 
@@ -142,17 +143,7 @@ function CellUploadOverlay({ pm, onRetryAnyMessage, onCancelUpload }) {
           {pm._uploadFailed ? 'Upload failed' : 'Send failed'}
         </p>
         <div className="flex items-center gap-1.5 mt-0.5">
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation()
-              onRetryAnyMessage(pm)
-            }}
-            className="px-2.5 py-1 rounded-full bg-[#facc15] text-[#09090b] text-[10.5px] font-black flex items-center gap-1 shadow-md hover:bg-yellow-400 active:scale-95 transition cursor-pointer"
-          >
-            <RotateCw className="w-3 h-3" />
-            <span>Retry</span>
-          </button>
+          <MessageRetryButton onRetry={() => onRetryAnyMessage(pm)} label="Retry attachment" />
           <button
             type="button"
             onClick={(e) => {
@@ -437,6 +428,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
   handleDoubleTapReaction,
   handleLongPressMessage,
   toggleReaction,
+  onJumpToQuote,
   onRetryDecryptRoom,
   onCallBack,
 }) {
@@ -475,7 +467,10 @@ const ChatMessageRow = memo(function ChatMessageRow({
           map[r.emoji] = { emoji: r.emoji, count: 0, mine: false, targetId: pm.id }
         }
         map[r.emoji].count += r.count || 1
-        if (r.mine) map[r.emoji].mine = true
+        if (r.mine) {
+          map[r.emoji].mine = true
+          map[r.emoji].targetId = pm.id
+        }
       })
     })
     return Object.values(map)
@@ -530,7 +525,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
         style={bubbleAnim?.delayMs ? { animationDelay: `${bubbleAnim.delayMs}ms` } : undefined}
         className={`flex flex-col min-w-0 ${isUser ? 'items-end' : 'items-start'} max-w-[85%] sm:max-w-[70%] ${
           isUser ? 'ml-auto' : 'mr-auto'
-        } ${isFirstInGroup ? 'mt-2.5 sm:mt-3' : 'mt-1'} ${isLastInGroup ? 'mb-2' : 'mb-0.5'} ${
+        } ${isFirstInGroup ? 'mt-3 sm:mt-3.5' : 'mt-0.5'} ${
           bubbleAnim?.className || ''
         }`}
       >
@@ -545,7 +540,9 @@ const ChatMessageRow = memo(function ChatMessageRow({
             id={`msg-${m.id}`}
             data-message-id={m.id}
             data-message-bubble="true"
-            onDoubleClick={() => handleDoubleTapReaction(m)}
+            onDoubleClick={(event) => {
+              if (!event.target.closest('button, a, input')) handleDoubleTapReaction(m)
+            }}
             style={{ WebkitTouchCallout: 'none' }}
             className={`group relative min-w-0 max-w-full jdlx-stealth-msg ${
               isAlbum
@@ -592,24 +589,30 @@ const ChatMessageRow = memo(function ChatMessageRow({
             )}
 
             {m.reply_to_id && (
-              <div className={`mb-1.5 px-2.5 py-1.5 rounded-lg border-l-2 text-[11px] ${
+              <button type="button"
+                aria-label="Go to original message"
+                onClick={(event) => {
+                  event.stopPropagation()
+                  onJumpToQuote(m.reply_to_id, m.id)
+                }}
+                className={`block w-full max-w-full cursor-pointer text-left focus-visible:outline-2 mb-1.5 px-2.5 py-1.5 rounded-lg border-l-2 text-[11px] ${
                 isUser
                   ? 'bg-black/10 border-[#09090b]/50 text-[#09090b]'
                   : isLight
                     ? 'bg-slate-50 border-amber-400 text-slate-700'
                     : 'bg-[#09090b]/80 border-[#facc15] text-zinc-300'
               } ${isAlbum || (isImage && !hasText) ? 'mx-1 mt-1 mb-1.5' : ''}`}>
-                <p className="font-black truncate">
+                <span className="block font-black truncate">
                   {quotedMessage ? (quotedMessage.sender_name || 'Message') : 'Message'}
-                </p>
-                <p className="truncate opacity-80">
+                </span>
+                <span className="block truncate opacity-80">
                   {quotedMessage
                     ? (quotedMessage.deleted || quotedMessage.message_type === 'deleted'
                       ? 'This message was deleted'
                       : (getMeaningfulMessageText(quotedMessage) || getMessageMediaFallbackLabel(quotedMessage)))
                     : 'Original message'}
-                </p>
-              </div>
+                </span>
+              </button>
             )}
 
             {isAlbum ? (
@@ -798,7 +801,10 @@ const ChatMessageRow = memo(function ChatMessageRow({
                         type="button"
                         aria-pressed={Boolean(r.mine)}
                         aria-label={`${r.mine ? 'Remove' : 'Add'} ${r.emoji} reaction`}
-                        onClick={() => toggleReaction(r.targetId || m.id, r.emoji)}
+                        onClick={(event) => {
+                          animateReactionTap(event.currentTarget)
+                          toggleReaction(r.targetId || m.id, r.emoji)
+                        }}
                         className={`min-h-[26px] px-2 py-0.5 rounded-full text-[11.5px] inline-flex items-center gap-1 border active:scale-95 transition ${
                           r.mine
                             ? 'bg-amber-500/20 border-amber-500/50'
@@ -931,17 +937,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                           {m._uploadFailed ? 'Upload failed' : 'Send failed'}
                         </span>
                         <div className="flex items-center gap-1.5 shrink-0">
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              handleRetryAnyMessage(m)
-                            }}
-                            className="px-2 py-0.5 rounded-full bg-[#09090b] text-[#facc15] text-[10px] font-black inline-flex items-center gap-1 hover:opacity-90 active:scale-95 transition cursor-pointer"
-                          >
-                            <RotateCw className="w-2.5 h-2.5" />
-                            <span>Retry</span>
-                          </button>
+                          <MessageRetryButton onRetry={() => handleRetryAnyMessage(m)} label="Retry attachment" />
                           <button
                             type="button"
                             onClick={(e) => {
@@ -986,7 +982,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                             <Star className="w-2.5 h-2.5 fill-current" />
                           </span>
                         )}
-                        {isUser && renderMessageStatusTicks(m, { isFloatingDark: true, onRetry: handleRetryAnyMessage })}
+                        {isUser && renderMessageStatusTicks(m, { isFloatingDark: true })}
                       </div>
                     )}
                   </div>
@@ -1049,7 +1045,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                         </button>
                       </div>
                     ) : hasText ? (
-                      <div className="text-[14.5px] sm:text-[14px] leading-[1.45] min-w-0 max-w-full break-words [overflow-wrap:anywhere] select-none md:select-text">
+                      <div className="text-[15px] leading-[1.5] min-w-0 max-w-full break-words [overflow-wrap:anywhere] select-none md:select-text">
                         {renderHighlightedMessageText(
                           m.message,
                           activeSearchQuery,
@@ -1071,8 +1067,11 @@ const ChatMessageRow = memo(function ChatMessageRow({
                             type="button"
                             aria-pressed={Boolean(r.mine)}
                             aria-label={`${r.mine ? 'Remove' : 'Add'} ${r.emoji} reaction`}
-                            onClick={() => toggleReaction(m.id, r.emoji)}
-                            className={`min-h-[26px] px-2 py-0.5 rounded-full text-[11.5px] inline-flex items-center gap-1 border active:scale-95 transition animate-reaction-pop ${
+                            onClick={(event) => {
+                              animateReactionTap(event.currentTarget)
+                              toggleReaction(m.id, r.emoji)
+                            }}
+                            className={`animate-reaction-pop min-h-[26px] px-2 py-0.5 rounded-full text-[11.5px] inline-flex items-center gap-1 border active:scale-95 transition ${
                               r.mine
                                 ? 'bg-amber-500/20 border-amber-500/50'
                                 : isUser
@@ -1149,7 +1148,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                       >
                         <MoreVertical className="w-3 h-3" />
                       </button>
-                      {isUser && renderMessageStatusTicks(m, { isFloatingDark: false, onRetry: handleRetryAnyMessage })}
+                      {isUser && renderMessageStatusTicks(m, { isFloatingDark: false, onRetry: m.media_url ? null : handleRetryAnyMessage })}
                     </div>
                   </div>
                   )
@@ -1197,6 +1196,7 @@ const ChatMessageList = memo(function ChatMessageList({
   handleDoubleTapReaction,
   handleLongPressMessage,
   toggleReaction,
+  onJumpToQuote,
   onRetryDecryptRoom,
   onCallBack,
 }) {
@@ -1292,13 +1292,13 @@ const ChatMessageList = memo(function ChatMessageList({
 
         const isFirstInGroup = isCurrentCall || isPrevCall || !(
           prevMsg &&
-          (sameId(prevMsg.user_id, m.user_id) || (prevMsg.sender_type === 'user' && prevMsg.username === m.username)) &&
+          (sameId(prevMsg.user_id, m.user_id) || (prevMsg.sender_type === 'user' && prevMsg.username && prevMsg.username === m.username)) &&
           curDateStr === prevDateStr
         )
 
         const isLastInGroup = isCurrentCall || isNextCall || !(
           nextMsg &&
-          (sameId(nextMsg.user_id, m.user_id) || (nextMsg.sender_type === 'user' && nextMsg.username === m.username)) &&
+          (sameId(nextMsg.user_id, m.user_id) || (nextMsg.sender_type === 'user' && nextMsg.username && nextMsg.username === m.username)) &&
           curDateStr === nextDateStr
         )
 
@@ -1366,6 +1366,7 @@ const ChatMessageList = memo(function ChatMessageList({
             handleDoubleTapReaction={handleDoubleTapReaction}
             handleLongPressMessage={handleLongPressMessage}
             toggleReaction={toggleReaction}
+            onJumpToQuote={onJumpToQuote}
             onRetryDecryptRoom={onRetryDecryptRoom}
             onCallBack={onCallBack}
           />
