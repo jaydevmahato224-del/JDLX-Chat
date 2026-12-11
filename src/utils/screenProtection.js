@@ -17,17 +17,15 @@ const STORAGE_KEY = 'jdlx_chat_screen_security'
 const STEALTH_STORAGE_KEY = 'jdlx_chat_stealth_mode'
 
 /**
- * Returns whether Screenshot Protection / Screen Security is enabled in settings.
- * Defaults to true for maximum privacy and safety.
+ * Global app-wide Screenshot Protection / Screen Security is RETIRED:
+ * screenshots are allowed throughout the app, and capture protection now
+ * applies only per-chat / per-profile via room-forced reasons
+ * (setRoomProtectionForced). Returning false here turns every legacy
+ * global gate off coherently; a stored legacy 'true' is intentionally
+ * ignored (one-way product migration — the settings toggle was removed).
  */
 export function isScreenSecurityEnabled() {
-  if (typeof window === 'undefined') return true
-  try {
-    const val = localStorage.getItem(STORAGE_KEY)
-    return val === null ? true : val === 'true'
-  } catch {
-    return true
-  }
+  return false
 }
 
 /**
@@ -129,14 +127,17 @@ export function subscribeQuitMode(listener) {
 /**
  * Sets Screenshot Protection preference and synchronizes active protection.
  */
-export function setScreenSecurityEnabled(enabled) {
+export function setScreenSecurityEnabled(_enabled) {
+  // Legacy setter kept for compatibility: the global preference is retired
+  // (see isScreenSecurityEnabled), so this only persists 'false' and
+  // re-syncs — room-forced protection reasons are unaffected.
   if (typeof window === 'undefined') return
   try {
-    localStorage.setItem(STORAGE_KEY, String(Boolean(enabled)))
+    localStorage.setItem(STORAGE_KEY, 'false')
   } catch {}
   syncProtection()
   notifySubscribers()
-  window.dispatchEvent(new CustomEvent('jdlx_screen_security_changed', { detail: { enabled: Boolean(enabled) } }))
+  window.dispatchEvent(new CustomEvent('jdlx_screen_security_changed', { detail: { enabled: false } }))
 }
 
 // Active protection registry (tracks components requiring protection: 'chat_app', 'chat', 'profile', 'contact_profile', 'avatar_lightbox')
@@ -148,6 +149,12 @@ const activeReasons = new Set(['chat_app'])
 // global Screenshot & Screen Security preference, because it represents
 // the privacy expectation of the chat itself, not a device preference.
 const roomForcedReasons = new Set()
+
+// Effective capture protection: global preference (retired, always off)
+// with active reasons, OR any room-forced reason (per-chat/per-profile).
+function isCaptureProtectionActive() {
+  return (isScreenSecurityEnabled() && activeReasons.size > 0) || roomForcedReasons.size > 0
+}
 
 let isNativeProtectionActive = false
 let isWebListenersAttached = false
@@ -264,7 +271,7 @@ function notifySubscribers() {
 export function getShieldState() {
   const enabled = isScreenSecurityEnabled()
   const stealthMode = isStealthModeEnabled()
-  const isProtected = enabled && activeReasons.size > 0
+  const isProtected = isCaptureProtectionActive()
   const showShield = isProtected && (isCaptureTriggered || (isWindowBlurred && !isBlurPaused))
   return {
     enabled,
@@ -428,7 +435,7 @@ function isPrintScreenEvent(e) {
 }
 
 function handleKeyDown(e) {
-  if (!isScreenSecurityEnabled() || activeReasons.size === 0) return
+  if (!isCaptureProtectionActive()) return
 
   const isPrintScreen = isPrintScreenEvent(e)
 
@@ -473,7 +480,7 @@ function handleMouseUp() {
 }
 
 function handleKeyUp(e) {
-  if (!isScreenSecurityEnabled() || activeReasons.size === 0) return
+  if (!isCaptureProtectionActive()) return
   if (!isPrintScreenEvent(e)) return
   try {
     e.preventDefault()
@@ -483,12 +490,12 @@ function handleKeyUp(e) {
 }
 
 function triggerBlurBlank(reason = 'blur') {
-  if (!isScreenSecurityEnabled() || activeReasons.size === 0 || isBlurPaused) return
+  if (!isCaptureProtectionActive() || isBlurPaused) return
   if (isWindowBlurred) return
   cancelBlurDebounce()
   blurDebounceTimer = setTimeout(() => {
     blurDebounceTimer = null
-    if (!isScreenSecurityEnabled() || activeReasons.size === 0 || isBlurPaused) return
+    if (!isCaptureProtectionActive() || isBlurPaused) return
     if (reason === 'window_blur' && typeof document !== 'undefined' && typeof document.hasFocus === 'function' && document.hasFocus()) {
       return
     }
@@ -564,8 +571,7 @@ function detachWebListeners() {
  */
 export function syncProtection() {
   if (typeof window === 'undefined') return
-  const enabled = isScreenSecurityEnabled()
-  const shouldProtect = (enabled && activeReasons.size > 0) || roomForcedReasons.size > 0
+  const shouldProtect = isCaptureProtectionActive()
 
   if (shouldProtect) {
     document.documentElement.classList.add('jdlx-screen-protected-window')

@@ -10249,7 +10249,11 @@ def _call_is_stale(row, now_ts):
     """True when a ringing/active row no longer represents a live call.
 
     A ringing row expires after 90s, an active call whose heartbeat stopped
-    60s ago is abandoned, and an active call past four hours is always dead.
+    5 minutes ago is abandoned, and an active call past four hours is always
+    dead. The 5-minute heartbeat window (not 60s) absorbs background timer
+    throttling on a live call: hidden WebViews clamp timers to ~1/min, and
+    a 60s threshold misjudged those calls as dead, letting a second caller
+    ring into an ongoing call instead of seeing "on another call".
     Legacy rows can carry a string timestamp; treat those as stale instead of
     letting the conversion raise and turn an offer into a 500.
     """
@@ -10264,7 +10268,7 @@ def _call_is_stale(row, now_ts):
     state = row['state']
     return (
         (state == 'ringing' and started_at < now_ts - 90)
-        or (state == 'active' and last_seen < now_ts - 60)
+        or         (state == 'active' and last_seen < now_ts - 300)
         or (state == 'active' and started_at < now_ts - 14400)
     )
 

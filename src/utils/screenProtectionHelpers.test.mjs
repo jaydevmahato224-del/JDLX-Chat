@@ -107,6 +107,9 @@ test('Issue 5: debounces blur blanking, preserves clipboard on blur/focus, and o
 
   try {
     const sp = await import(`./screenProtection.js?test=${Date.now()}`)
+    // Global app-wide protection is retired (isScreenSecurityEnabled is now
+    // always false); activate via a room-forced reason, the surviving path.
+    sp.setRoomProtectionForced('room-test', true)
     const fireWin = (ev, payload = {}) => {
       winListeners.get(ev)?.forEach((fn) => fn(payload))
     }
@@ -147,7 +150,7 @@ test('Issue 5: debounces blur blanking, preserves clipboard on blur/focus, and o
     assert.equal(clipboardWrites.length, 1)
 
     sp.dismissShield()
-    sp.setScreenSecurityEnabled(false)
+    sp.setRoomProtectionForced('room-test', false)
   } finally {
     globalThis.window = prevWindow
     globalThis.document = prevDocument

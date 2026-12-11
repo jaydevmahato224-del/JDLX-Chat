@@ -180,3 +180,55 @@ def test_offer_still_rejects_busy_callee_authoritatively(client, db):
         (room_with_bob,),
     ).fetchone()
     assert ringing is None
+
+
+def test_active_call_with_throttled_heartbeat_still_busy(client, db):
+    """Background timer throttling gaps heartbeats by ~60s+ on a live call;
+    the busy verdict must not flip to free mid-call (second caller would
+    ring into the ongoing call instead of seeing 'on another call')."""
+    alice = _chat_user(db, "Alice")
+    bob = _chat_user(db, "Bob")
+    carol = _chat_user(db, "Carol")
+    room_with_bob = _direct_room(db, alice, bob)
+    room_bob_carol = _direct_room(db, bob, carol)
+    now = int(time.time())
+
+    # Bob is 15 minutes into a call with Carol; his heartbeat is 3 minutes
+    # stale only because the hidden WebView's timers are throttled.
+    _insert_call(
+        db, room_bob_carol, bob, carol, "active",
+        started_at=now - 900, last_seen=now - 180,
+    )
+
+    res = _busy(client, room_with_bob, _headers(alice))
+    assert res.status_code == 200, res.get_json()
+    data = res.get_json()["data"]
+    assert data["busy"] is True
+    assert data["reason"] == "callee_busy"
+
+    res = _offer(client, room_with_bob, _headers(alice))
+    assert res.status_code == 409, res.get_json()
+    assert "another call" in res.get_json()["error"]
+
+
+def test_abandoned_active_call_is_not_busy(client, db):
+    """A heartbeat silent well past the throttling margin is a dead call:
+    it must not block new offers."""
+    alice = _chat_user(db, "Alice")
+    bob = _chat_user(db, "Bob")
+    carol = _chat_user(db, "Carol")
+    room_with_bob = _direct_room(db, alice, bob)
+    room_bob_carol = _direct_room(db, bob, carol)
+    now = int(time.time())
+
+    _insert_call(
+        db, room_bob_carol, bob, carol, "active",
+        started_at=now - 1200, last_seen=now - 600,
+    )
+
+    res = _busy(client, room_with_bob, _headers(alice))
+    assert res.status_code == 200, res.get_json()
+    assert res.get_json()["data"]["busy"] is False
+
+    res = _offer(client, room_with_bob, _headers(alice))
+    assert res.status_code == 200, res.get_json()

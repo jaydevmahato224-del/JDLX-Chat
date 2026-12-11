@@ -216,7 +216,7 @@ import {
   dismissShield,
   pauseBlurShield,
   isScreenSecurityEnabled, 
-  setScreenSecurityEnabled, 
+
   isStealthModeEnabled,
   setStealthModeEnabled,
   toggleStealthMode,
@@ -1955,7 +1955,7 @@ export default function ChatConversation() {
       return true
     }
   })
-  const [screenSecurity, setScreenSecurity] = useState(() => isScreenSecurityEnabled())
+  const [screenSecurity] = useState(() => isScreenSecurityEnabled())
   const [stealthMode, setStealthMode] = useState(() => isStealthModeEnabled())
   const [quitMode, setQuitMode] = useState(() => isQuitModeEnabled())
   useEffect(() => {
@@ -2014,13 +2014,15 @@ export default function ChatConversation() {
     }
   }, [hydrateAppLock, setAppLockUnlocked])
 
-  // Per-chat screenshot protection (room-level flag, both participants):
-  // while a protected chat is open, force the same capture protection the
-  // global preference uses — FLAG_SECURE on Android, shield on web — on
-  // this device too, and alert the peer on a native screenshot attempt.
+  // Per-chat / per-profile screenshot protection (room-level flags, both
+  // participants): while the protected surface is open, force capture
+  // protection — FLAG_SECURE on Android, shield on web — on this device
+  // too, and alert the peer on a native screenshot attempt. The retired
+  // global preference no longer forces anything app-wide.
   const roomScreenshotProtected = Boolean(activeConversation?.screenshot_protection) && !activeConversation?.is_group
+  const roomProfileProtected = Boolean(activeConversation?.profile_screenshot_protection) && !activeConversation?.is_group
   const roomScreenshotProtectedRef = useRef(false)
-  roomScreenshotProtectedRef.current = roomScreenshotProtected
+  roomScreenshotProtectedRef.current = roomScreenshotProtected || roomProfileProtected
   const [roomProtectionBusy, setRoomProtectionBusy] = useState(false)
 
   useEffect(() => {
@@ -2030,14 +2032,26 @@ export default function ChatConversation() {
   }, [activeRoomId, roomScreenshotProtected])
 
   useEffect(() => {
+    if (!activeRoomId || !roomProfileProtected) return undefined
+    setRoomProtectionForced(`profile-${activeRoomId}`, true)
+    return () => setRoomProtectionForced(`profile-${activeRoomId}`, false)
+  }, [activeRoomId, roomProfileProtected])
+
+  useEffect(() => {
     const onAttempt = () => {
-      if (!activeRoomId || !roomScreenshotProtected) return
-      reportScreenshotAttempt(activeRoomId)
+      if (!activeRoomId) return
+      if (roomScreenshotProtected) {
+        reportScreenshotAttempt(activeRoomId, 'chat')
+      } else if (roomProfileProtected && showContactInfoModal) {
+        reportScreenshotAttempt(activeRoomId, 'profile')
+      } else {
+        return
+      }
       toast('Screenshot attempt detected — the other person has been notified.', { icon: '🛡️' })
     }
     window.addEventListener('jdlx_screenshot_attempt', onAttempt)
     return () => window.removeEventListener('jdlx_screenshot_attempt', onAttempt)
-  }, [activeRoomId, roomScreenshotProtected, reportScreenshotAttempt])
+  }, [activeRoomId, roomScreenshotProtected, roomProfileProtected, showContactInfoModal, reportScreenshotAttempt])
   const { showShield } = useScreenProtectionState()
 
   // Active device sessions (Security & Data tab). Backed by the server-side
@@ -2217,23 +2231,6 @@ export default function ChatConversation() {
     try { localStorage.setItem('jdlx_chat_doodle', String(enabled)) } catch {}
   }
 
-  const handleToggleScreenSecurity = (enabled) => {
-    setScreenSecurity(enabled)
-    setScreenSecurityEnabled(enabled)
-    triggerHaptic('light')
-    toast(enabled ? '🔒 Screenshot Protection Active' : '🔓 Screenshot Protection Disabled', {
-      icon: enabled ? '🛡️' : '⚠️',
-    duration: 2500,
-    style: {
-      background: '#18181b',
-      color: '#facc15',
-      border: '1px solid rgba(250, 204, 21, 0.4)',
-      fontWeight: '600',
-      fontSize: '12px',
-    }
-  })
-  }
-
   const handleToggleQuitMode = (enabled) => {
     const next = setQuitModeEnabled(enabled)
     setQuitMode(next)
@@ -2288,14 +2285,20 @@ export default function ChatConversation() {
     toast.success('Fingerprint unlock enabled')
   }
 
-  const handleToggleRoomScreenshotProtection = async (enabled) => {
+  const handleToggleRoomScreenshotProtection = async (enabled, field = 'chat') => {
     if (!activeRoomId || roomProtectionBusy) return
     triggerHaptic('light')
     setRoomProtectionBusy(true)
-    const res = await setRoomScreenshotProtection(activeRoomId, enabled)
+    const res = await setRoomScreenshotProtection(activeRoomId, enabled, field)
     setRoomProtectionBusy(false)
     if (res?.success === false) {
       toast.error(res.error || 'Could not update screenshot protection')
+    } else if (field === 'profile') {
+      toast.success(
+        enabled
+          ? 'Profile screenshot protection ON — applies to both of you'
+          : 'Profile screenshot protection OFF'
+      )
     } else {
       toast.success(
         enabled
@@ -10593,7 +10596,7 @@ export default function ChatConversation() {
                 }`}
               >
                 {/* Subtle End-to-End Encrypted Background Watermark (clipped inside inset-0 so rotated/scaled layers never expand scrollWidth) */}
-                {screenSecurity && (
+                {(roomScreenshotProtected || roomProfileProtected) && (
                   <div
                     aria-hidden="true"
                     className="pointer-events-none absolute inset-0 z-0 overflow-hidden select-none"
@@ -13774,103 +13777,51 @@ export default function ChatConversation() {
                     )
                   })()}
 
-                  {/* Screenshot Protection & Screen Security */}
+                  {/* Stealth Anti-Screenshot Mask (standalone — global app-wide
+                      screenshot blocking was retired; capture protection now
+                      applies only per-chat/per-profile) */}
                   <div className={`p-3.5 rounded-2xl border transition-all ${
                     isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
                   }`}>
                     <div className="flex items-center justify-between gap-3">
                       <div className="min-w-0 flex-1">
-                        <div className={`text-xs font-black uppercase tracking-wider flex items-center gap-1.5 ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
-                          <ShieldCheck className="w-3.5 h-3.5 text-amber-500" />
-                          <span>Screenshot &amp; Screen Security</span>
-                          <span className={`text-[9px] px-1.5 py-0.2 rounded-full font-bold uppercase tracking-wider ${
-                            screenSecurity 
-                              ? 'bg-emerald-500/15 text-emerald-500 border border-emerald-500/30' 
-                              : 'bg-zinc-700/50 text-zinc-400 border border-zinc-600/30'
-                          }`}>
-                            {screenSecurity ? 'Active' : 'Disabled'}
+                        <div className={`text-xs font-black uppercase tracking-wider flex items-center gap-1.5 ${isLight ? 'text-slate-700' : 'text-zinc-200'}`}>
+                          <Lock className="w-3.5 h-3.5 text-amber-500" />
+                          <span>Stealth Anti-Screenshot Mask</span>
+                          <span className="text-[8.5px] px-1.5 py-0.2 rounded-full font-bold uppercase tracking-wider bg-amber-500/15 text-amber-500 border border-amber-500/30">
+                            Desktop
                           </span>
                         </div>
-                        <p className={`text-[10.5px] font-medium mt-1 leading-relaxed ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                          Restricts screenshots, screen recordings, and recent app switcher previews on chats, profile pages, and profile photos.
+                        <p className={`text-[10px] font-medium mt-0.5 leading-snug ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                          Veils message bubbles with a frosted blur. Only the hovered message is revealed, preventing full-screen captures.
                         </p>
-                        {isCapacitorNative() ? (
-                          <p className="text-[9.5px] font-bold text-amber-500/90 mt-1 flex items-center gap-1">
-                            <span>• Hardware security active (Android FLAG_SECURE)</span>
-                          </p>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => openAppOnlyNoticeModal('Hardware Screen Capture Protection')}
-                            className="mt-1.5 inline-flex items-center gap-1 text-[10px] font-bold text-amber-500 hover:underline cursor-pointer"
-                          >
-                            <Smartphone className="w-3 h-3" />
-                            <span>Hardware OS Screen Shield (Android App Only)</span>
-                          </button>
-                        )}
                       </div>
                       <button
                         type="button"
                         role="switch"
-                        aria-checked={screenSecurity}
-                        aria-label="Screen capture protection"
-                        onClick={() => handleToggleScreenSecurity(!screenSecurity)}
-                        className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus-visible:ring-2 focus-visible:ring-amber-500 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-[#0f1114] ${
-                          screenSecurity ? 'bg-amber-500' : isLight ? 'bg-slate-300' : 'bg-zinc-700'
+                        aria-checked={stealthMode}
+                        aria-label="Stealth Anti-Screenshot Mask"
+                        onClick={() => {
+                          const next = toggleStealthMode()
+                          setStealthMode(next)
+                          triggerHaptic('light')
+                          toast(next ? '👁️ Stealth Anti-Screenshot Mask Enabled' : 'Stealth Mask Disabled', {
+                            icon: next ? '👁️' : '🛡️',
+                            duration: 2500,
+                            style: { background: '#18181b', color: '#facc15', border: '1px solid rgba(250, 204, 21, 0.4)', fontSize: '12px' }
+                          })
+                        }}
+                        className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out ${
+                          stealthMode ? 'bg-amber-500' : isLight ? 'bg-slate-300' : 'bg-zinc-700'
                         }`}
                       >
                         <span
-                          className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-lg ring-0 transition duration-200 ease-in-out ${
-                            screenSecurity ? 'translate-x-5' : 'translate-x-0'
+                          className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                            stealthMode ? 'translate-x-4' : 'translate-x-0'
                           }`}
                         />
                       </button>
                     </div>
-
-                    {/* Stealth Anti-Screenshot Mask Sub-setting (Desktop & Mobile) */}
-                    {screenSecurity && (
-                      <div className={`mt-3 pt-3 border-t flex items-center justify-between gap-3 ${
-                        isLight ? 'border-slate-200/80' : 'border-white/[0.08]'
-                      }`}>
-                        <div className="min-w-0 flex-1">
-                          <div className={`text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 ${isLight ? 'text-slate-700' : 'text-zinc-200'}`}>
-                            <Lock className="w-3 h-3 text-amber-500" />
-                            <span>Stealth Anti-Screenshot Mask</span>
-                            <span className="text-[8.5px] px-1.5 py-0.2 rounded-full font-bold uppercase tracking-wider bg-amber-500/15 text-amber-500 border border-amber-500/30">
-                              Desktop
-                            </span>
-                          </div>
-                          <p className={`text-[10px] font-medium mt-0.5 leading-snug ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                            Veils message bubbles with a frosted blur. Only the hovered message is revealed, preventing full-screen captures.
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={stealthMode}
-                          aria-label="Stealth Anti-Screenshot Mask"
-                          onClick={() => {
-                            const next = toggleStealthMode()
-                            setStealthMode(next)
-                            triggerHaptic('light')
-                            toast(next ? '👁️ Stealth Anti-Screenshot Mask Enabled' : 'Stealth Mask Disabled', {
-                              icon: next ? '👁️' : '🛡️',
-                              duration: 2500,
-                              style: { background: '#18181b', color: '#facc15', border: '1px solid rgba(250, 204, 21, 0.4)', fontSize: '12px' }
-                            })
-                          }}
-                          className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out ${
-                            stealthMode ? 'bg-amber-500' : isLight ? 'bg-slate-300' : 'bg-zinc-700'
-                          }`}
-                        >
-                          <span
-                            className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
-                              stealthMode ? 'translate-x-4' : 'translate-x-0'
-                            }`}
-                          />
-                        </button>
-                      </div>
-                    )}
                   </div>
 
                   {/* Quit Mode (hide chat UI — off by default) */}
@@ -15639,7 +15590,7 @@ export default function ChatConversation() {
                     <User className="w-3.5 h-3.5" />
                     Contact Info
                   </span>
-                  {screenSecurity && (
+                  {Boolean(activeConversation?.screenshot_protection || activeConversation?.profile_screenshot_protection) && (
                     <span className="px-1.5 py-0.2 rounded-full text-[8.5px] font-bold uppercase tracking-wider bg-emerald-500/15 border border-emerald-500/30 text-emerald-500 flex items-center gap-1">
                       <Lock className="w-2.5 h-2.5" />
                       <span>Protected</span>
@@ -16367,6 +16318,46 @@ export default function ChatConversation() {
                         <span
                           className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-lg ring-0 transition duration-200 ease-in-out ${
                             roomScreenshotProtected ? 'translate-x-5' : 'translate-x-0'
+                          }`}
+                        />
+                      </button>
+                    </div>
+                    <div className={`mt-3 pt-3 border-t flex items-center justify-between gap-3 ${
+                      isLight ? 'border-amber-500/10' : 'border-white/[0.08]'
+                    }`}>
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border ${
+                          roomProfileProtected
+                            ? 'bg-yellow-500/20 text-[#facc15] border-yellow-500/40'
+                            : isLight ? 'bg-slate-200/80 text-slate-600 border-slate-300' : 'bg-white/10 text-zinc-400 border-white/10'
+                        }`}>
+                          <User className="w-4.5 h-4.5" />
+                        </div>
+                        <div className="min-w-0">
+                          <span className="text-xs font-bold block truncate">
+                            Profile Screenshot Protection
+                          </span>
+                          <span className="text-[11px] opacity-70 block">
+                            {roomProfileProtected
+                              ? 'On — blocked for both of you on this profile'
+                              : 'Off — screenshots allowed of this profile'}
+                          </span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={roomProfileProtected}
+                        aria-label="Profile screenshot protection for this contact"
+                        disabled={roomProtectionBusy}
+                        onClick={() => handleToggleRoomScreenshotProtection(!roomProfileProtected, 'profile')}
+                        className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out disabled:opacity-50 ${
+                          roomProfileProtected ? 'bg-amber-500' : isLight ? 'bg-slate-300' : 'bg-zinc-700'
+                        }`}
+                      >
+                        <span
+                          className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-lg ring-0 transition duration-200 ease-in-out ${
+                            roomProfileProtected ? 'translate-x-5' : 'translate-x-0'
                           }`}
                         />
                       </button>

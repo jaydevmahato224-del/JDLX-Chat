@@ -4963,28 +4963,45 @@ export const useChatStore = create((set, get) => ({
           .on('broadcast', { event: 'screenshot_protection_changed' }, (ev) => {
             const payload = ev?.payload || {}
             if (!payload.room_id) return
-            const flag = Boolean(payload.enabled)
+            const prevConv = (get().conversations || []).find((c) => sameId(c.id, payload.room_id))
+            const nextChat = payload.chat_enabled !== undefined
+              ? Boolean(payload.chat_enabled)
+              : (payload.enabled !== undefined ? Boolean(payload.enabled) : Boolean(prevConv?.screenshot_protection))
+            const nextProfile = payload.profile_enabled !== undefined
+              ? Boolean(payload.profile_enabled)
+              : Boolean(prevConv?.profile_screenshot_protection)
             set((s) => ({
               conversations: (s.conversations || []).map((c) => (
-                sameId(c.id, payload.room_id) ? { ...c, screenshot_protection: flag } : c
+                sameId(c.id, payload.room_id) ? { ...c, screenshot_protection: nextChat, profile_screenshot_protection: nextProfile } : c
               )),
               activeConversation: sameId(s.activeConversation?.id, payload.room_id)
-                ? { ...s.activeConversation, screenshot_protection: flag }
+                ? { ...s.activeConversation, screenshot_protection: nextChat, profile_screenshot_protection: nextProfile }
                 : s.activeConversation,
             }))
-            if (sameId(get().activeRoomId, payload.room_id)) {
-              toast(
-                flag
-                  ? 'Screenshot protection is ON in this chat'
-                  : 'Screenshot protection is OFF in this chat',
-                { icon: '🛡️' }
-              )
+            if (sameId(get().activeRoomId, payload.room_id) && prevConv) {
+              if (Boolean(prevConv.screenshot_protection) !== nextChat) {
+                toast(
+                  nextChat ? 'Screenshot protection is ON in this chat' : 'Screenshot protection is OFF in this chat',
+                  { icon: '🛡️' }
+                )
+              }
+              if (Boolean(prevConv.profile_screenshot_protection) !== nextProfile) {
+                toast(
+                  nextProfile ? 'Profile screenshot protection is ON' : 'Profile screenshot protection is OFF',
+                  { icon: '🛡️' }
+                )
+              }
             }
           })
           .on('broadcast', { event: 'screenshot_taken' }, (ev) => {
             const payload = ev?.payload || {}
             const who = payload.by_name || 'The other person'
-            toast(`${who} tried to take a screenshot in your protected chat`, { icon: '🛡️' })
+            toast(
+              payload.kind === 'profile'
+                ? `${who} tried to take a screenshot of your profile`
+                : `${who} tried to take a screenshot in your protected chat`,
+              { icon: '🛡️' }
+            )
           })
           .on('broadcast', { event: 'call_answered' }, (ev) => {
             const payload = ev?.payload || {}
@@ -5954,40 +5971,42 @@ export const useChatStore = create((set, get) => ({
   // Per-chat screenshot protection (direct rooms): flips the room flag on
   // the server and mirrors it into local conversation state. The peer gets
   // the change over the realtime user channel and enforces it locally.
-  setRoomScreenshotProtection: async (roomId, enabled) => {
+  setRoomScreenshotProtection: async (roomId, enabled, field = 'chat') => {
     const token = get().chatToken
     if (!token || !roomId) return { success: false, error: 'Not signed in' }
+    const isProfile = field === 'profile'
     const res = await apiFetch(`/chat/rooms/${roomId}/screenshot-protection`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-      body: JSON.stringify({ enabled: Boolean(enabled) }),
+      body: JSON.stringify(isProfile ? { profile_enabled: Boolean(enabled) } : { enabled: Boolean(enabled) }),
     })
     const json = await res.json().catch(() => ({}))
     if (!res.ok || !json.success) {
       return { success: false, error: json.error || 'Could not update screenshot protection' }
     }
-    const flag = Boolean(json.data?.screenshot_protection)
+    const chatFlag = Boolean(json.data?.screenshot_protection)
+    const profileFlag = Boolean(json.data?.profile_screenshot_protection)
     set((s) => ({
       conversations: (s.conversations || []).map((c) => (
-        sameId(c.id, roomId) ? { ...c, screenshot_protection: flag } : c
+        sameId(c.id, roomId) ? { ...c, screenshot_protection: chatFlag, profile_screenshot_protection: profileFlag } : c
       )),
       activeConversation: sameId(s.activeConversation?.id, roomId)
-        ? { ...s.activeConversation, screenshot_protection: flag }
+        ? { ...s.activeConversation, screenshot_protection: chatFlag, profile_screenshot_protection: profileFlag }
         : s.activeConversation,
     }))
     return { success: true }
   },
 
   // Fire-and-forget: tell the other participant a screenshot attempt was
-  // detected in this protected chat (Android 14+ capture callback).
-  reportScreenshotAttempt: async (roomId) => {
+  // detected in this protected chat/profile (Android 14+ capture callback).
+  reportScreenshotAttempt: async (roomId, kind = 'chat') => {
     const token = get().chatToken
     if (!token || !roomId) return
     try {
       await apiFetch(`/chat/rooms/${roomId}/screenshot-alert`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({}),
+        body: JSON.stringify({ kind: kind === 'profile' ? 'profile' : 'chat' }),
       })
     } catch {}
   },
@@ -6384,7 +6403,12 @@ export const useChatStore = create((set, get) => ({
         const busyJson = await busyRes.json().catch(() => null)
         const busyData = busyJson?.data
         if (busyData?.busy) {
-          return { success: false, error: busyData.message || 'User is on another call' }
+          return {
+            success: false,
+            error: busyData.reason === 'callee_busy'
+              ? 'User is on another call. Please try again.'
+              : (busyData.message || 'User is on another call'),
+          }
         }
       }
     } catch {}
@@ -6528,11 +6552,14 @@ export const useChatStore = create((set, get) => ({
       const json = await res.json()
       if (!res.ok || !json.success) {
         if (startGeneration === callStartGeneration) get().cleanupCallResources()
+        const offerBusy = res.status === 409 && /another call/i.test(json?.error || '')
         return {
           success: false,
           error: isMissingCallRoute(res, json)
             ? CALL_ROUTES_MISSING_ERROR
-            : (json.error || 'Call offer failed')
+            : offerBusy
+              ? 'User is on another call. Please try again.'
+              : (json.error || 'Call offer failed')
         }
       }
       if (startGeneration !== callStartGeneration) {
@@ -6755,7 +6782,14 @@ export const useChatStore = create((set, get) => ({
           signal: abort.signal
         })
         const json = await res.json()
-        if (abort.signal.aborted || !res.ok || !json.success) break
+        if (abort.signal.aborted) break
+        if (!res.ok || !json.success) {
+          // Transient failures must not kill the poller: stopping ends
+          // heartbeats, the row goes stale mid-call, and busy-callers
+          // then ring into a live call. Retry like the catch path below.
+          await new Promise((r) => setTimeout(r, 2000))
+          continue
+        }
         const call = json.data || {}
         const state = call.state || 'idle'
 

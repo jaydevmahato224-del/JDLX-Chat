@@ -47,11 +47,20 @@ def _set_protection(client, room_id, headers, enabled):
     )
 
 
-def _alert(client, room_id, headers):
+def _set_profile_protection(client, room_id, headers, enabled):
+    return client.put(
+        f"/api/chat/rooms/{room_id}/screenshot-protection",
+        headers=headers,
+        json={"profile_enabled": enabled},
+    )
+
+
+def _alert(client, room_id, headers, kind=None):
+    body = {} if kind is None else {"kind": kind}
     return client.post(
         f"/api/chat/rooms/{room_id}/screenshot-alert",
         headers=headers,
-        json={},
+        json=body,
     )
 
 
@@ -81,6 +90,15 @@ def test_schema_probe_detects_missing_screenshot_protection_column(db):
     assert "screenshot_protection" in cols
     assert database.chat_schema_is_current() is True
 
+    # Same guard for the profile flag added with the split toggles.
+    db.execute("ALTER TABLE official_chat_rooms DROP COLUMN profile_screenshot_protection")
+    db.commit()
+    assert database.chat_schema_is_current() is False
+    database.init_db()
+    cols = [row[1] for row in db.execute("PRAGMA table_info(official_chat_rooms)").fetchall()]
+    assert "profile_screenshot_protection" in cols
+    assert database.chat_schema_is_current() is True
+
 
 def test_participant_can_enable_and_peer_is_notified(client, db, monkeypatch):
     alice = _chat_user(db, "Alice")
@@ -100,7 +118,13 @@ def test_participant_can_enable_and_peer_is_notified(client, db, monkeypatch):
     topic, event, payload = sent[0]
     assert topic == f"chat_user_{bob}"
     assert event == "screenshot_protection_changed"
-    assert payload == {"room_id": room, "enabled": True, "by": alice}
+    assert payload == {
+        "room_id": room,
+        "enabled": True,
+        "chat_enabled": True,
+        "profile_enabled": False,
+        "by": alice,
+    }
 
     # Disabling flips it back and notifies again.
     res = _set_protection(client, room, _headers(bob), False)
@@ -181,3 +205,72 @@ def test_alert_broadcasts_only_when_protection_is_on(client, db, monkeypatch):
     assert payload["by"] == bob
     assert payload["by_name"] == "Bob"
     assert payload["at"] > 0
+
+
+def test_profile_flag_toggles_independently(client, db, monkeypatch):
+    alice = _chat_user(db, "Alice")
+    bob = _chat_user(db, "Bob")
+    room = _direct_room(db, alice, bob)
+    sent = _capture_broadcasts(monkeypatch)
+
+    # Legacy {enabled} only flips the chat flag.
+    res = _set_protection(client, room, _headers(alice), True)
+    assert res.status_code == 200, res.get_json()
+    data = res.get_json()["data"]
+    assert data["screenshot_protection"] is True
+    assert data["profile_screenshot_protection"] is False
+
+    # Profile-only update leaves the chat flag untouched.
+    res = _set_profile_protection(client, room, _headers(bob), True)
+    assert res.status_code == 200, res.get_json()
+    data = res.get_json()["data"]
+    assert data["screenshot_protection"] is True
+    assert data["profile_screenshot_protection"] is True
+
+    row = db.execute(
+        "SELECT screenshot_protection, profile_screenshot_protection "
+        "FROM official_chat_rooms WHERE id = ?",
+        (room,),
+    ).fetchone()
+    assert (row["screenshot_protection"], row["profile_screenshot_protection"]) == (1, 1)
+
+    _topic, _event, payload = sent[-1]
+    assert payload["chat_enabled"] is True
+    assert payload["profile_enabled"] is True
+
+    # Conversations payload carries both flags for the peer.
+    res = client.get("/api/chat/conversations", headers=_headers(alice))
+    assert res.status_code == 200, res.get_json()
+    mine = [c for c in res.get_json()["data"] if c.get("id") == room]
+    assert mine and mine[0]["profile_screenshot_protection"] is True
+
+
+def test_profile_alert_requires_profile_flag(client, db, monkeypatch):
+    alice = _chat_user(db, "Alice")
+    bob = _chat_user(db, "Bob")
+    room = _direct_room(db, alice, bob)
+    sent = _capture_broadcasts(monkeypatch)
+
+    # Chat flag on, profile flag off: profile alerts are dropped.
+    assert _set_protection(client, room, _headers(alice), True).status_code == 200
+    sent.clear()
+    res = _alert(client, room, _headers(bob), kind="profile")
+    assert res.status_code == 200, res.get_json()
+    assert sent == []
+
+    # Chat alert still works (kind defaults to chat for legacy clients).
+    res = _alert(client, room, _headers(bob))
+    assert res.status_code == 200, res.get_json()
+    assert len(sent) == 1
+    assert sent[0][2]["kind"] == "chat"
+    sent.clear()
+
+    # Profile flag on: profile alert reaches Alice with kind=profile.
+    assert _set_profile_protection(client, room, _headers(alice), True).status_code == 200
+    sent.clear()
+    res = _alert(client, room, _headers(bob), kind="profile")
+    assert res.status_code == 200, res.get_json()
+    assert len(sent) == 1
+    topic, event, payload = sent[0]
+    assert topic == f"chat_user_{alice}"
+    assert payload["kind"] == "profile"
