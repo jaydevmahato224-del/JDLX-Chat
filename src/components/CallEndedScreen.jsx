@@ -32,6 +32,7 @@ export default function CallEndedScreen({ getCallNickname }) {
   const dismissCallEnded = useChatStore((s) => s.dismissCallEnded)
   const initiateCall = useChatStore((s) => s.initiateCall)
   const activeCall = useChatStore((s) => s.activeCall)
+  const isLight = useChatStore((s) => s.resolvedChatTheme === 'light')
 
   // Auto-dismiss so the summary never blocks the conversation behind it. A new
   // incoming call cancels it immediately (the modal takes over the screen).
@@ -64,26 +65,26 @@ export default function CallEndedScreen({ getCallNickname }) {
   }
 
   return (
-    <div className={`fixed inset-0 z-[95] flex items-center justify-center bg-[#0b0b0d] px-6 pt-[max(1rem,env(safe-area-inset-top,0px))] pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] ${backdropMotionClass(presence.isClosing)}`}>
+    <div className={`fixed inset-0 z-[95] flex items-center justify-center ${isLight ? 'bg-[#f6f7f9]' : 'bg-[#0b0b0d]'} px-6 pt-[max(1rem,env(safe-area-inset-top,0px))] pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] ${backdropMotionClass(presence.isClosing)}`}>
       <div className={`w-full max-w-sm text-center ${modalMotionClass(presence.isClosing)}`}>
-        <div className="mx-auto mb-5 flex h-24 w-24 items-center justify-center overflow-hidden rounded-full bg-[#1b1b20] ring-2 ring-[#2a2a31]">
+        <div className={`mx-auto mb-5 flex h-24 w-24 items-center justify-center overflow-hidden rounded-full ring-2 ${isLight ? 'bg-white ring-slate-200 shadow-sm' : 'bg-[#1b1b20] ring-[#2a2a31]'}`}>
           <AvatarImage
             src={info.peerAvatar}
             loading="eager"
             className="h-full w-full object-cover"
-            fallback={<span className="text-3xl font-black text-zinc-300">{initial}</span>}
+            fallback={<span className={`text-3xl font-black ${isLight ? 'text-slate-500' : 'text-zinc-300'}`}>{initial}</span>}
           />
         </div>
 
-        <div className="mb-1 text-xl font-black text-white">{name}</div>
-        <div className={`text-sm font-semibold ${completed ? 'text-emerald-400' : 'text-amber-400'}`}>
+        <div className={`mb-1 text-xl font-black ${isLight ? 'text-slate-900' : 'text-white'}`}>{name}</div>
+        <div className={`text-sm font-semibold ${completed ? (isLight ? 'text-emerald-600' : 'text-emerald-400') : (isLight ? 'text-amber-600' : 'text-amber-400')}`}>
           {OUTCOME_COPY[info.outcome] || 'Call ended'}
           {completed ? ` · ${formatDuration(info.durationSeconds)}` : ''}
         </div>
-        <div className="mt-1 flex items-center justify-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-zinc-500">
+        <div className={`mt-1 flex items-center justify-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide ${isLight ? 'text-slate-500' : 'text-zinc-500'}`}>
           {isVideo ? <Video className="h-3 w-3" /> : <Phone className="h-3 w-3" />}
           {isVideo ? 'Video call' : 'Voice call'}
-          <span className="text-zinc-600">·</span>
+          <span className={isLight ? 'text-slate-300' : 'text-zinc-600'}>·</span>
           {info.direction === 'outgoing' ? 'Outgoing' : 'Incoming'}
         </div>
 
@@ -98,25 +99,25 @@ export default function CallEndedScreen({ getCallNickname }) {
             >
               {isVideo ? <Video className="h-5 w-5" /> : <Phone className="h-5 w-5" />}
             </button>
-            <span className="text-[11px] font-semibold text-zinc-400">Call again</span>
+            <span className={`text-[11px] font-semibold ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>Call again</span>
           </div>
 
           <div className="flex flex-col items-center gap-2">
             <button
               type="button"
               onClick={dismissCallEnded}
-              className="flex h-14 w-14 items-center justify-center rounded-full bg-[#1e1e24] text-zinc-300 ring-1 ring-[#2c2c34] transition active:scale-95"
+              className={`flex h-14 w-14 items-center justify-center rounded-full ring-1 transition active:scale-95 ${isLight ? 'bg-white text-slate-600 ring-slate-200 shadow-sm hover:bg-slate-50' : 'bg-[#1e1e24] text-zinc-300 ring-[#2c2c34]'}`}
               aria-label="Close call summary"
               title="Close"
             >
               <X className="h-5 w-5" />
             </button>
-            <span className="text-[11px] font-semibold text-zinc-400">Done</span>
+            <span className={`text-[11px] font-semibold ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>Done</span>
           </div>
         </div>
 
         {!completed && (
-          <div className="mt-6 flex items-center justify-center gap-1.5 text-[11px] text-zinc-600">
+          <div className={`mt-6 flex items-center justify-center gap-1.5 text-[11px] ${isLight ? 'text-slate-400' : 'text-zinc-600'}`}>
             <PhoneOff className="h-3 w-3" />
             {info.direction === 'outgoing' ? 'The other side did not pick up.' : 'You missed this call.'}
           </div>

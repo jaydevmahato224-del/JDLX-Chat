@@ -35,21 +35,31 @@ import {
   formatCallTimer,
 } from '../utils/callQualityHelpers'
 
-function CallSignalBars({ quality, compact = false, showLabel = false }) {
+function CallSignalBars({ quality, compact = false, showLabel = false, tone = 'theme' }) {
   const bars = Math.max(0, Math.min(4, Number(quality?.bars) || 0))
   const tier = quality?.tier || 'connecting'
+  // tone="dark" is forced by call sites that float over live video (always
+  // dark glass); everywhere else the bars follow the app theme.
+  const isLightTheme = useChatStore((s) => s.resolvedChatTheme === 'light')
+  const darkTone = tone === 'dark' || !isLightTheme
   const activeColor =
     tier === 'reconnecting' || tier === 'poor'
       ? 'bg-rose-400'
       : tier === 'fair' || tier === 'connecting'
         ? 'bg-amber-400'
         : 'bg-emerald-400'
-  const textColor =
-    tier === 'reconnecting' || tier === 'poor'
+  const textColor = darkTone
+    ? tier === 'reconnecting' || tier === 'poor'
       ? 'text-rose-300'
       : tier === 'fair' || tier === 'connecting'
         ? 'text-amber-300'
         : 'text-emerald-300'
+    : tier === 'reconnecting' || tier === 'poor'
+      ? 'text-rose-600'
+      : tier === 'fair' || tier === 'connecting'
+        ? 'text-amber-600'
+        : 'text-emerald-600'
+  const inactiveColor = darkTone ? 'bg-white/20' : 'bg-slate-300'
   const heights = compact
     ? ['h-1.5', 'h-2', 'h-2.5', 'h-3']
     : ['h-1.5', 'h-2.5', 'h-3', 'h-4']
@@ -69,7 +79,7 @@ function CallSignalBars({ quality, compact = false, showLabel = false }) {
           <span
             key={idx}
             className={`w-[3px] rounded-full transition-colors ${hClass} ${
-              idx < bars ? activeColor : 'bg-white/20'
+              idx < bars ? activeColor : inactiveColor
             }`}
           />
         ))}
@@ -85,16 +95,17 @@ function CallSignalBars({ quality, compact = false, showLabel = false }) {
 }
 
 function PeerAvatarCircle({ avatarUrl, peerName, sizeClass = 'h-32 w-32', textClass = 'text-3xl' }) {
+  const isLight = useChatStore((s) => s.resolvedChatTheme === 'light')
   const trimmed = (peerName || '').trim()
   const initial = trimmed && trimmed !== 'Call' ? trimmed.charAt(0).toUpperCase() : ''
   const fallbackNode = initial ? (
-    <span className={`${textClass} font-black text-zinc-200`}>{initial}</span>
+    <span className={`${textClass} font-black ${isLight ? 'text-slate-700' : 'text-zinc-200'}`}>{initial}</span>
   ) : (
-    <User className="h-14 w-14 text-zinc-400" />
+    <User className={`h-14 w-14 ${isLight ? 'text-slate-400' : 'text-zinc-400'}`} />
   )
 
   return (
-    <div className={`flex ${sizeClass} items-center justify-center overflow-hidden rounded-full border-2 border-amber-500/30 bg-[#0f1114] shadow-xl shadow-amber-500/5`}>
+    <div className={`flex ${sizeClass} items-center justify-center overflow-hidden rounded-full border-2 shadow-xl shadow-amber-500/5 ${isLight ? 'border-amber-500/40 bg-white' : 'border-amber-500/30 bg-[#0f1114]'}`}>
       <AvatarImage
         src={avatarUrl}
         loading="eager"
@@ -129,7 +140,8 @@ export default function CallScreen({ nickname }) {
     switchCallCamera,
     minimizeCall,
     restoreCall,
-    endCall
+    endCall,
+    resolvedChatTheme
   } = useChatStore(useShallow((state) => state))
 
   const remoteVideoRef = useRef(null)
@@ -158,6 +170,11 @@ export default function CallScreen({ nickname }) {
   )
 
   const isVideo = activeCall?.callType === 'video'
+  // Theme for the voice-call sheet / minimized bar / PiP placeholder chrome.
+  // The fullscreen video stack intentionally stays dark: it is a video
+  // surface with glass-over-video controls in both themes.
+  const isLight = resolvedChatTheme === 'light'
+  const amberText = isLight ? 'text-[#b45309]' : 'text-[#facc15]'
 
   // The sink element is created and unlocked from the call/answer tap, so the
   // peer's audio can start even when it arrives after that gesture (iOS blocks
@@ -492,7 +509,7 @@ export default function CallScreen({ nickname }) {
             onPointerCancel={onPipPointerUp}
             role="dialog"
             aria-label={`Minimized video call with ${peerName}`}
-            className="pointer-events-auto animate-popover-spring relative flex w-[166px] sm:w-[200px] aspect-[3/4] flex-col justify-between overflow-hidden rounded-2xl border border-amber-400/40 bg-[#0b0c10] shadow-2xl shadow-black/80 select-none cursor-grab active:cursor-grabbing"
+            className={`pointer-events-auto animate-popover-spring relative flex w-[166px] sm:w-[200px] aspect-[3/4] flex-col justify-between overflow-hidden rounded-2xl border border-amber-400/40 shadow-2xl select-none cursor-grab active:cursor-grabbing ${isLight ? 'bg-slate-100 shadow-slate-900/20' : 'bg-[#0b0c10] shadow-black/80'}`}
           >
             {/* Live Video Feed */}
             {mainStream && !(mainIsLocal && callIsCameraOff) ? (
@@ -504,14 +521,14 @@ export default function CallScreen({ nickname }) {
                 className={`absolute inset-0 h-full w-full object-cover ${mainMirrored ? '-scale-x-100' : ''}`}
               />
             ) : (
-              <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-[#111318] px-2 text-center">
+              <div className={`absolute inset-0 flex flex-col items-center justify-center gap-2 px-2 text-center ${isLight ? 'bg-slate-100' : 'bg-[#111318]'}`}>
                 <PeerAvatarCircle
                   avatarUrl={peerAvatar}
                   peerName={peerName}
                   sizeClass="h-14 w-14"
                   textClass="text-lg"
                 />
-                <span className="max-w-full truncate text-[11px] font-semibold text-zinc-300">{peerName}</span>
+                <span className={`max-w-full truncate text-[11px] font-semibold ${isLight ? 'text-slate-600' : 'text-zinc-300'}`}>{peerName}</span>
               </div>
             )}
 
@@ -535,7 +552,7 @@ export default function CallScreen({ nickname }) {
                 <div className="mt-0.5 inline-flex items-center gap-1.5 rounded-full bg-black/55 px-2 py-0.5 backdrop-blur-xs">
                   <span className={`h-1.5 w-1.5 rounded-full ${statusDotColor}`} />
                   <span className="text-[11px] font-bold tabular-nums text-white">{statusLabel}</span>
-                  <CallSignalBars quality={callQuality} compact />
+                  <CallSignalBars quality={callQuality} compact tone="dark" />
                 </div>
               </div>
               <button
@@ -600,7 +617,7 @@ export default function CallScreen({ nickname }) {
 
     return (
       <div className="pointer-events-none fixed inset-x-3 top-[max(0.75rem,env(safe-area-inset-top,0px))] z-[105] flex justify-center">
-        <div className="pointer-events-auto animate-popover-spring flex w-full max-w-md flex-col gap-2 rounded-2xl border border-amber-400/30 bg-[#0c0d10]/95 px-3 py-2.5 shadow-2xl shadow-black/70 backdrop-blur-md">
+        <div className={`pointer-events-auto animate-popover-spring flex w-full max-w-md flex-col gap-2 rounded-2xl border px-3 py-2.5 shadow-2xl backdrop-blur-md ${isLight ? 'border-amber-500/30 bg-white/95 shadow-slate-900/15' : 'border-amber-400/30 bg-[#0c0d10]/95 shadow-black/70'}`}>
           <div className="flex items-center justify-between gap-2">
             <button
               type="button"
@@ -608,18 +625,18 @@ export default function CallScreen({ nickname }) {
               aria-label={`Return to call with ${peerName}`}
               className="flex min-w-0 flex-1 items-center gap-2.5 text-left cursor-pointer transition active:opacity-80"
             >
-              <div className="relative h-10 w-10 shrink-0 rounded-full bg-[#15171c]">
+              <div className={`relative h-10 w-10 shrink-0 rounded-full ${isLight ? 'bg-slate-100' : 'bg-[#15171c]'}`}>
                 <PeerAvatarCircle
                   avatarUrl={peerAvatar}
                   peerName={peerName}
                   sizeClass="h-full w-full"
                   textClass="text-sm"
                 />
-                <span className={`absolute right-0 bottom-0 h-2.5 w-2.5 rounded-full ring-2 ring-[#0c0d10] ${statusDotColor}`} />
+                <span className={`absolute right-0 bottom-0 h-2.5 w-2.5 rounded-full ring-2 ${isLight ? 'ring-white' : 'ring-[#0c0d10]'} ${statusDotColor}`} />
               </div>
               <div className="min-w-0">
-                <p className="truncate text-[13px] font-semibold text-white">{peerName}</p>
-                <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[12px] font-bold tabular-nums text-white">
+                <p className={`truncate text-[13px] font-semibold ${isLight ? 'text-slate-900' : 'text-white'}`}>{peerName}</p>
+                <div className={`mt-0.5 flex flex-wrap items-center gap-1.5 text-[12px] font-bold tabular-nums ${isLight ? 'text-slate-900' : 'text-white'}`}>
                   <span>{statusLabel}</span>
                   <CallSignalBars quality={callQuality} compact />
                   {callIsMuted && <span className="text-[11px] font-semibold text-rose-400">· Muted</span>}
@@ -631,7 +648,7 @@ export default function CallScreen({ nickname }) {
               <button
                 type="button"
                 onClick={cycleSpeakerModeForMiniBar}
-                className="inline-flex h-11 min-w-[44px] items-center justify-center gap-1 rounded-full border border-amber-400/30 bg-amber-400/15 px-3 text-xs font-semibold text-[#facc15] transition active:scale-95 cursor-pointer"
+                className={`inline-flex h-11 min-w-[44px] items-center justify-center gap-1 rounded-full border border-amber-400/30 bg-amber-400/15 px-3 text-xs font-semibold transition active:scale-95 cursor-pointer ${amberText}`}
                 aria-label={`Speaker mode: ${speakerLabel}. Tap to switch`}
                 title={`Speaker: ${speakerLabel}`}
               >
@@ -644,7 +661,9 @@ export default function CallScreen({ nickname }) {
                 className={`flex h-11 w-11 items-center justify-center rounded-full border transition active:scale-95 cursor-pointer ${
                   callIsMuted
                     ? 'border-rose-500/40 bg-rose-500/20 text-rose-400'
-                    : 'border-white/10 bg-white/5 text-white'
+                    : isLight
+                      ? 'border-slate-200 bg-white text-slate-700 shadow-sm'
+                      : 'border-white/10 bg-white/5 text-white'
                 }`}
                 aria-label={callIsMuted ? 'Unmute microphone' : 'Mute microphone'}
               >
@@ -653,7 +672,7 @@ export default function CallScreen({ nickname }) {
               <button
                 type="button"
                 onClick={restoreCall}
-                className="flex h-11 w-11 items-center justify-center rounded-full border border-white/10 bg-white/5 text-zinc-200 transition active:scale-95 cursor-pointer"
+                className={`flex h-11 w-11 items-center justify-center rounded-full border transition active:scale-95 cursor-pointer ${isLight ? 'border-slate-200 bg-white text-slate-600 shadow-sm' : 'border-white/10 bg-white/5 text-zinc-200'}`}
                 aria-label="Expand call screen"
                 title="Expand"
               >
@@ -675,7 +694,7 @@ export default function CallScreen({ nickname }) {
             <button
               type="button"
               onClick={playRemoteAudio}
-              className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-amber-400/30 bg-amber-500/15 py-2 text-xs font-semibold text-[#facc15] active:scale-[0.99] cursor-pointer"
+              className={`flex w-full items-center justify-center gap-1.5 rounded-xl border border-amber-400/30 bg-amber-500/15 py-2 text-xs font-semibold active:scale-[0.99] cursor-pointer ${amberText}`}
             >
               <Volume2 className="h-4 w-4" /> Tap to hear the call
             </button>
@@ -768,7 +787,7 @@ export default function CallScreen({ nickname }) {
                   </span>
                 </span>
                 <span className="inline-flex items-center rounded-full border border-white/15 bg-black/50 px-2.5 py-1 backdrop-blur-md">
-                  <CallSignalBars quality={callQuality} showLabel />
+                  <CallSignalBars quality={callQuality} showLabel tone="dark" />
                 </span>
                 {callIsMuted && (
                   <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/30 border border-rose-400/30 px-2.5 py-1 text-[11px] font-semibold text-rose-200 backdrop-blur-md">
@@ -924,26 +943,26 @@ export default function CallScreen({ nickname }) {
 
   return (
     <div
-      className={`fixed inset-0 z-[115] flex items-center justify-center bg-black/85 backdrop-blur-md p-3 sm:p-4 pt-[max(1rem,env(safe-area-inset-top,0px))] pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] ${backdropMotionClass(callPresence.isClosing)}`}
+      className={`fixed inset-0 z-[115] flex items-center justify-center ${isLight ? 'bg-[#101828]/45' : 'bg-black/85'} backdrop-blur-md p-3 sm:p-4 pt-[max(1rem,env(safe-area-inset-top,0px))] pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] ${backdropMotionClass(callPresence.isClosing)}`}
       role="dialog"
       aria-modal="true"
       aria-label="Active call"
     >
       <div
-        className={`w-full max-w-md max-h-[94dvh] rounded-3xl sm:rounded-[32px] border border-white/10 bg-[#090a0c] shadow-2xl overflow-hidden flex flex-col ${modalMotionClass(callPresence.isClosing)}`}
+        className={`w-full max-w-md max-h-[94dvh] rounded-3xl sm:rounded-[32px] border shadow-2xl overflow-hidden flex flex-col ${isLight ? 'border-slate-200 bg-white shadow-slate-900/20' : 'border-white/10 bg-[#090a0c]'} ${modalMotionClass(callPresence.isClosing)}`}
       >
         {/* Header */}
-        <div className="flex items-center justify-between gap-3 px-5 sm:px-6 py-4 border-b border-white/5 shrink-0">
+        <div className={`flex items-center justify-between gap-3 px-5 sm:px-6 py-4 border-b ${isLight ? 'border-slate-100' : 'border-white/5'} shrink-0`}>
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="h-10 w-10 shrink-0 rounded-2xl border border-white/10 flex items-center justify-center bg-white/5">
-              <Phone className="h-5 w-5 text-[#facc15]" />
+            <div className={`h-10 w-10 shrink-0 rounded-2xl border flex items-center justify-center ${isLight ? 'border-slate-200 bg-slate-50' : 'border-white/10 bg-white/5'}`}>
+              <Phone className={`h-5 w-5 ${amberText}`} />
             </div>
             <div className="min-w-0">
-              <p className="text-[11px] font-semibold text-zinc-400 uppercase tracking-wider truncate">
+              <p className={`text-[11px] font-semibold uppercase tracking-wider truncate ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
                 {viewIsCallerRinging ? 'Calling…' : 'Voice Call'}
               </p>
               <div className="flex items-center gap-2">
-                <p className="text-base sm:text-lg font-bold text-white truncate">{peerName}</p>
+                <p className={`text-base sm:text-lg font-bold truncate ${isLight ? 'text-slate-900' : 'text-white'}`}>{peerName}</p>
                 <CallSignalBars quality={callQuality} compact />
               </div>
             </div>
@@ -953,7 +972,7 @@ export default function CallScreen({ nickname }) {
               <button
                 type="button"
                 onClick={minimizeCall}
-                className="h-11 w-11 rounded-full border border-white/10 flex items-center justify-center text-zinc-200 hover:bg-white/10 active:scale-95 transition cursor-pointer"
+                className={`h-11 w-11 rounded-full border flex items-center justify-center active:scale-95 transition cursor-pointer ${isLight ? 'border-slate-200 text-slate-600 hover:bg-slate-100' : 'border-white/10 text-zinc-200 hover:bg-white/10'}`}
                 aria-label="Minimize call"
                 title="Minimize"
               >
@@ -963,7 +982,7 @@ export default function CallScreen({ nickname }) {
             <button
               type="button"
               onClick={endCall}
-              className="h-11 w-11 rounded-full border border-white/10 flex items-center justify-center text-white hover:bg-white/10 active:scale-95 transition cursor-pointer"
+              className={`h-11 w-11 rounded-full border flex items-center justify-center active:scale-95 transition cursor-pointer ${isLight ? 'border-slate-200 text-slate-700 hover:bg-slate-100' : 'border-white/10 text-white hover:bg-white/10'}`}
               aria-label="End call"
             >
               <X className="h-5 w-5" />
@@ -983,7 +1002,7 @@ export default function CallScreen({ nickname }) {
               textClass="text-5xl"
             />
 
-            <div className="absolute right-1 bottom-1 flex h-8 w-8 items-center justify-center rounded-full border border-white/10 bg-[#090a0c]">
+            <div className={`absolute right-1 bottom-1 flex h-8 w-8 items-center justify-center rounded-full border ${isLight ? 'border-slate-200 bg-white' : 'border-white/10 bg-[#090a0c]'}`}>
               <div className={`h-2.5 w-2.5 rounded-full animate-pulse ${statusDotColor}`} />
             </div>
           </div>
@@ -991,22 +1010,24 @@ export default function CallScreen({ nickname }) {
           <div className="text-center mb-5 sm:mb-6 flex flex-col items-center gap-2">
             <p className={`font-black tracking-tight tabular-nums ${
               timerReady
-                ? 'text-3xl sm:text-4xl text-white'
-                : 'text-2xl sm:text-3xl text-amber-300'
+                ? `text-3xl sm:text-4xl ${isLight ? 'text-slate-900' : 'text-white'}`
+                : `text-2xl sm:text-3xl ${isLight ? 'text-amber-600' : 'text-amber-300'}`
             }`}>
               {timerReady ? formattedTimer : statusLabel}
             </p>
-            <div className="inline-flex flex-wrap items-center justify-center gap-2.5 rounded-full border border-white/10 bg-white/[0.04] px-3.5 py-1.5">
+            <div className={`inline-flex flex-wrap items-center justify-center gap-2.5 rounded-full border px-3.5 py-1.5 ${isLight ? 'border-slate-200 bg-slate-50' : 'border-white/10 bg-white/[0.04]'}`}>
               <span className={`text-xs font-medium tracking-wide ${
-                viewIsReconnecting ? 'text-amber-400' : 'text-zinc-300'
+                viewIsReconnecting
+                  ? (isLight ? 'text-amber-600' : 'text-amber-400')
+                  : (isLight ? 'text-slate-600' : 'text-zinc-300')
               }`}>
                 {statusDetailText}
               </span>
-              <span className="h-3 w-px bg-white/15" aria-hidden="true" />
+              <span className={`h-3 w-px ${isLight ? 'bg-slate-200' : 'bg-white/15'}`} aria-hidden="true" />
               <CallSignalBars quality={callQuality} showLabel />
             </div>
             {callIsMuted && (
-              <span className="mt-1 inline-flex items-center gap-1 rounded-full border border-rose-500/30 bg-rose-500/15 px-3 py-1 text-xs font-semibold text-rose-300">
+              <span className={`mt-1 inline-flex items-center gap-1 rounded-full border border-rose-500/30 bg-rose-500/15 px-3 py-1 text-xs font-semibold ${isLight ? 'text-rose-600' : 'text-rose-300'}`}>
                 <MicOff className="h-3.5 w-3.5" /> Mic muted
               </span>
             )}
@@ -1014,7 +1035,7 @@ export default function CallScreen({ nickname }) {
               <button
                 type="button"
                 onClick={playRemoteAudio}
-                className="mt-2 inline-flex items-center gap-2 rounded-full border border-amber-400/40 bg-amber-500/20 px-4 py-2.5 text-[13px] font-semibold text-[#facc15] active:scale-95"
+                className={`mt-2 inline-flex items-center gap-2 rounded-full border border-amber-400/40 bg-amber-500/20 px-4 py-2.5 text-[13px] font-semibold active:scale-95 ${amberText}`}
               >
                 <Volume2 className="h-4 w-4" /> Tap to hear the call
               </button>
@@ -1037,7 +1058,9 @@ export default function CallScreen({ nickname }) {
                   className={`h-16 w-16 shrink-0 rounded-full border flex items-center justify-center transition-all cursor-pointer active:scale-95 ${
                     callIsMuted
                       ? 'bg-rose-500/20 border-rose-500/50 text-rose-400'
-                      : 'bg-white/8 border-white/15 text-white hover:bg-white/15'
+                      : isLight
+                        ? 'bg-white border-slate-200 text-slate-700 shadow-sm hover:bg-slate-100'
+                        : 'bg-white/8 border-white/15 text-white hover:bg-white/15'
                   }`}
                   title={callIsMuted ? 'Unmute microphone' : 'Mute microphone'}
                   aria-label={callIsMuted ? 'Unmute microphone' : 'Mute microphone'}
@@ -1045,10 +1068,10 @@ export default function CallScreen({ nickname }) {
                   {callIsMuted ? (
                     <MicOff className="h-6 w-6 text-rose-400" />
                   ) : (
-                    <Mic className="h-6 w-6 text-white" />
+                    <Mic className={`h-6 w-6 ${isLight ? 'text-slate-700' : 'text-white'}`} />
                   )}
                 </button>
-                <span className="text-xs font-medium text-zinc-300">
+                <span className={`text-xs font-medium ${isLight ? 'text-slate-500' : 'text-zinc-300'}`}>
                   {callIsMuted ? 'Unmute' : 'Mute'}
                 </span>
               </div>

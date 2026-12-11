@@ -6,7 +6,7 @@ const CallBridge = registerPlugin('CallBridge')
 const isNative = () => typeof window !== 'undefined' && Capacitor?.isNativePlatform?.() === true
 
 /** Keep the native decline/answer path and call UI preference usable while the WebView is dead. */
-export async function configureNativeCalls({ token, userId, apiBaseUrl, fullScreenCallUi, lockScreenCall, notificationPreview }) {
+export async function configureNativeCalls({ token, userId, apiBaseUrl, fullScreenCallUi, lockScreenCall, notificationPreview, chatTheme }) {
   if (!isNative() || !token) return
   try {
     const payload = { token, userId: String(userId ?? ''), apiBaseUrl: apiBaseUrl || '' }
@@ -18,6 +18,9 @@ export async function configureNativeCalls({ token, userId, apiBaseUrl, fullScre
     }
     if (typeof notificationPreview === 'boolean') {
       payload.notificationPreview = notificationPreview
+    }
+    if (chatTheme === 'light' || chatTheme === 'dark') {
+      payload.chatTheme = chatTheme
     }
     await CallBridge.configure(payload)
   } catch (e) {

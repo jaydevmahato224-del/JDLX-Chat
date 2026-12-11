@@ -51,6 +51,9 @@ public final class CallNotificationHelper {
     public static final String PREF_API_BASE = "api_base";
     public static final String PREF_ACTIVE_CALL_ID = "active_ringing_call_id";
     public static final String PREF_FULLSCREEN_CALL_UI = "fullscreen_call_ui";
+    // In-app chat theme ('light' | 'dark') synced from JS so the native
+    // incoming-call activity can match the WebView theme. Absent = dark.
+    public static final String PREF_CHAT_THEME = "chat_theme";
     public static final String DEFAULT_API_BASE = "https://jdlx-chat-production.up.railway.app/api";
 
     private static final long RING_TIMEOUT_MS = 60_000L;

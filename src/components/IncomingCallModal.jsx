@@ -24,7 +24,8 @@ export default function IncomingCallModal({ nickname }) {
     syncNativeAudioRoutes,
     applyNativeAudioRoutesPayload,
     answerCall,
-    endCall
+    endCall,
+    resolvedChatTheme
   } = useChatStore(useShallow((state) => state))
 
   // Answering takes a mic permission prompt plus an SDP round-trip. On a slow
@@ -137,15 +138,17 @@ export default function IncomingCallModal({ nickname }) {
   const displayCallType = activeCall?.callType || presence.data?.callType || 'voice'
   const isVideo = displayCallType === 'video'
   const callerInitial = displayName.trim() ? displayName.trim().charAt(0).toUpperCase() : ''
+  const isLight = resolvedChatTheme === 'light'
+  const amberText = isLight ? 'text-[#b45309]' : 'text-[#facc15]'
 
   const avatarFallback = callerInitial ? (
-    <span className="text-4xl font-black text-[#facc15]">{callerInitial}</span>
+    <span className={`text-4xl font-black ${amberText}`}>{callerInitial}</span>
   ) : (
-    <Phone className="h-10 w-10 text-[#facc15]" />
+    <Phone className={`h-10 w-10 ${amberText}`} />
   )
 
   const renderAvatar = (sizeClass) => (
-    <div className={`relative z-10 flex ${sizeClass} shrink-0 items-center justify-center overflow-hidden rounded-full border-2 border-[#facc15]/45 bg-[#121419] shadow-[0_0_36px_rgba(250,204,21,0.18)]`}>
+    <div className={`relative z-10 flex ${sizeClass} shrink-0 items-center justify-center overflow-hidden rounded-full border-2 border-[#facc15]/45 ${isLight ? 'bg-white shadow-[0_0_36px_rgba(217,119,6,0.15)]' : 'bg-[#121419] shadow-[0_0_36px_rgba(250,204,21,0.18)]'}`}>
       <AvatarImage
         src={rawAvatar}
         loading="eager"
@@ -159,19 +162,19 @@ export default function IncomingCallModal({ nickname }) {
     const AcceptIcon = isVideo ? Video : Phone
     return (
       <div
-        className={`fixed inset-0 z-[110] flex flex-col justify-between overflow-y-auto overscroll-contain bg-[#090a0c] bg-[radial-gradient(ellipse_at_top,_rgba(250,204,21,0.12),_transparent_55%),radial-gradient(ellipse_at_bottom,_rgba(16,185,129,0.12),_transparent_55%)] px-6 pt-[max(1.5rem,env(safe-area-inset-top,0px))] pb-[max(2.25rem,env(safe-area-inset-bottom,0px))] ${backdropMotionClass(presence.isClosing)}`}
+        className={`fixed inset-0 z-[110] flex flex-col justify-between overflow-y-auto overscroll-contain ${isLight ? 'bg-[#f6f7f9] bg-[radial-gradient(ellipse_at_top,_rgba(217,119,6,0.10),_transparent_55%),radial-gradient(ellipse_at_bottom,_rgba(5,150,105,0.08),_transparent_55%)]' : 'bg-[#090a0c] bg-[radial-gradient(ellipse_at_top,_rgba(250,204,21,0.12),_transparent_55%),radial-gradient(ellipse_at_bottom,_rgba(16,185,129,0.12),_transparent_55%)]'} px-6 pt-[max(1.5rem,env(safe-area-inset-top,0px))] pb-[max(2.25rem,env(safe-area-inset-bottom,0px))] ${backdropMotionClass(presence.isClosing)}`}
         role="dialog"
         aria-modal="true"
         aria-label="Incoming call"
       >
         {/* Top bar: E2EE pill & call type */}
         <div className="flex flex-col items-center gap-2 pt-2 text-center shrink-0">
-          <div className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/25 bg-amber-400/10 px-3.5 py-1 text-[10.5px] font-bold uppercase tracking-widest text-[#facc15]">
+          <div className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1 text-[10.5px] font-bold uppercase tracking-widest ${isLight ? 'border-amber-600/30 bg-amber-500/10 text-[#b45309]' : 'border-amber-400/25 bg-amber-400/10 text-[#facc15]'}`}>
             <Lock className="h-3 w-3" />
             <span>JDLX Chat • End-to-End Encrypted</span>
           </div>
-          <p className="inline-flex items-center gap-1.5 text-sm font-medium text-zinc-400">
-            {isVideo ? <Video className="h-4 w-4 text-emerald-400" /> : <Phone className="h-4 w-4 text-emerald-400" />}
+          <p className={`inline-flex items-center gap-1.5 text-sm font-medium ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+            {isVideo ? <Video className={`h-4 w-4 ${isLight ? 'text-emerald-600' : 'text-emerald-400'}`} /> : <Phone className={`h-4 w-4 ${isLight ? 'text-emerald-600' : 'text-emerald-400'}`} />}
             <span>{isVideo ? 'Incoming Video Call' : 'Incoming Voice Call'}</span>
           </p>
         </div>
@@ -184,14 +187,14 @@ export default function IncomingCallModal({ nickname }) {
             {renderAvatar('h-32 w-32 sm:h-36 sm:w-36')}
           </div>
 
-          <h2 className="mt-7 max-w-full truncate px-2 text-2xl sm:text-3xl font-bold tracking-tight text-white">
+          <h2 className={`mt-7 max-w-full truncate px-2 text-2xl sm:text-3xl font-bold tracking-tight ${isLight ? 'text-slate-900' : 'text-white'}`}>
             {displayName}
           </h2>
-          <p className="mt-1.5 text-sm font-medium text-emerald-300">
+          <p className={`mt-1.5 text-sm font-medium ${isLight ? 'text-emerald-600' : 'text-emerald-300'}`}>
             {answering ? 'Joining call…' : 'Ringing…'}
           </p>
           {callIsMuted && (
-            <span className="mt-3 inline-flex items-center gap-1 rounded-full border border-rose-500/35 bg-rose-500/15 px-3 py-0.5 text-[11px] font-semibold text-rose-300">
+            <span className={`mt-3 inline-flex items-center gap-1 rounded-full border border-rose-500/35 bg-rose-500/15 px-3 py-0.5 text-[11px] font-semibold ${isLight ? 'text-rose-600' : 'text-rose-300'}`}>
               <MicOff className="h-3 w-3" /> Mic muted
             </span>
           )}
@@ -211,12 +214,14 @@ export default function IncomingCallModal({ nickname }) {
               onClick={toggleMute}
               className={`inline-flex h-10 items-center gap-1.5 rounded-full border px-3.5 text-xs font-semibold transition-all cursor-pointer active:scale-95 ${
                 callIsMuted
-                  ? 'border-rose-500/40 bg-rose-500/20 text-rose-300'
-                  : 'border-white/10 bg-white/5 text-zinc-200 hover:bg-white/10'
+                  ? `border-rose-500/40 bg-rose-500/20 ${isLight ? 'text-rose-600' : 'text-rose-300'}`
+                  : isLight
+                    ? 'border-slate-200 bg-white text-slate-700 shadow-sm hover:bg-slate-100'
+                    : 'border-white/10 bg-white/5 text-zinc-200 hover:bg-white/10'
               }`}
               aria-label={callIsMuted ? 'Unmute microphone' : 'Mute microphone'}
             >
-              {callIsMuted ? <MicOff className="h-4 w-4 text-rose-400" /> : <Mic className="h-4 w-4 text-[#facc15]" />}
+              {callIsMuted ? <MicOff className="h-4 w-4 text-rose-400" /> : <Mic className={`h-4 w-4 ${amberText}`} />}
               <span>{callIsMuted ? 'Muted' : 'Mute'}</span>
             </button>
           </div>
@@ -262,30 +267,30 @@ export default function IncomingCallModal({ nickname }) {
 
   return (
     <div
-      className={`fixed inset-0 z-[110] flex items-center justify-center bg-black/80 backdrop-blur-sm p-3 sm:p-4 pt-[max(1rem,env(safe-area-inset-top,0px))] pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] ${backdropMotionClass(presence.isClosing)}`}
+      className={`fixed inset-0 z-[110] flex items-center justify-center ${isLight ? 'bg-[#101828]/40' : 'bg-black/80'} backdrop-blur-sm p-3 sm:p-4 pt-[max(1rem,env(safe-area-inset-top,0px))] pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] ${backdropMotionClass(presence.isClosing)}`}
       role="dialog"
       aria-modal="true"
       aria-label="Incoming call"
     >
       <div
-        className={`w-full max-w-md max-h-[94dvh] rounded-3xl sm:rounded-[32px] border border-white/10 bg-[#090a0c] shadow-2xl overflow-hidden flex flex-col ${modalMotionClass(presence.isClosing)}`}
+        className={`w-full max-w-md max-h-[94dvh] rounded-3xl sm:rounded-[32px] border shadow-2xl overflow-hidden flex flex-col ${isLight ? 'border-slate-200 bg-white shadow-slate-900/20' : 'border-white/10 bg-[#090a0c]'} ${modalMotionClass(presence.isClosing)}`}
       >
         {/* Header */}
-        <div className="flex items-center justify-between gap-3 px-5 sm:px-6 py-4 sm:py-5 border-b border-white/5 shrink-0">
+        <div className={`flex items-center justify-between gap-3 px-5 sm:px-6 py-4 sm:py-5 border-b ${isLight ? 'border-slate-100' : 'border-white/5'} shrink-0`}>
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="h-10 w-10 shrink-0 rounded-2xl border border-white/10 flex items-center justify-center bg-white/5">
-              <Phone className="h-5 w-5 text-[#facc15]" />
+            <div className={`h-10 w-10 shrink-0 rounded-2xl border flex items-center justify-center ${isLight ? 'border-slate-200 bg-slate-50' : 'border-white/10 bg-white/5'}`}>
+              <Phone className={`h-5 w-5 ${amberText}`} />
             </div>
             <div className="min-w-0">
-              <p className="text-xs font-medium text-zinc-400 uppercase tracking-wider">Incoming Call</p>
-              <p className="text-[18px] sm:text-[20px] font-semibold text-white truncate">{displayName}</p>
+              <p className={`text-xs font-medium uppercase tracking-wider ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>Incoming Call</p>
+              <p className={`text-[18px] sm:text-[20px] font-semibold truncate ${isLight ? 'text-slate-900' : 'text-white'}`}>{displayName}</p>
             </div>
           </div>
           <button
             type="button"
             onClick={endCall}
             disabled={answering}
-            className="h-9 w-9 shrink-0 rounded-full border border-white/10 flex items-center justify-center text-white hover:bg-white/10 active:scale-95 transition cursor-pointer disabled:cursor-not-allowed disabled:opacity-60"
+            className={`h-9 w-9 shrink-0 rounded-full border flex items-center justify-center active:scale-95 transition cursor-pointer disabled:cursor-not-allowed disabled:opacity-60 ${isLight ? 'border-slate-200 text-slate-700 hover:bg-slate-100' : 'border-white/10 text-white hover:bg-white/10'}`}
             aria-label="Decline call"
           >
             <X className="h-4 w-4" />
@@ -296,15 +301,15 @@ export default function IncomingCallModal({ nickname }) {
         <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
           <div className="flex min-h-full flex-col items-center justify-center py-6 sm:py-8 px-4 sm:px-6">
           <div className="relative">
-            <div className="absolute inset-0 rounded-full border border-white/5 bg-gradient-to-b from-white/5 to-transparent animate-pulse" />
+            <div className={`absolute inset-0 rounded-full border animate-pulse ${isLight ? 'border-slate-200/70 bg-gradient-to-b from-slate-900/5 to-transparent' : 'border-white/5 bg-gradient-to-b from-white/5 to-transparent'}`} />
             {renderAvatar('h-28 w-28 sm:h-32 sm:w-32')}
           </div>
 
           <div className="mt-5 sm:mt-6 text-center">
-            <p className="text-zinc-400 text-xs sm:text-sm font-medium">Ringing…</p>
-            <p className="text-white text-lg sm:text-xl font-bold mt-1">{isVideo ? 'Video Call' : 'Voice Call'}</p>
+            <p className={`text-xs sm:text-sm font-medium ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>Ringing…</p>
+            <p className={`text-lg sm:text-xl font-bold mt-1 ${isLight ? 'text-slate-900' : 'text-white'}`}>{isVideo ? 'Video Call' : 'Voice Call'}</p>
             {callIsMuted && (
-              <span className="mt-2 inline-flex items-center gap-1 rounded-full border border-rose-500/30 bg-rose-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-rose-300">
+              <span className={`mt-2 inline-flex items-center gap-1 rounded-full border border-rose-500/30 bg-rose-500/15 px-2.5 py-0.5 text-[11px] font-semibold ${isLight ? 'text-rose-600' : 'text-rose-300'}`}>
                 <MicOff className="h-3 w-3" /> Mic muted
               </span>
             )}
@@ -338,17 +343,19 @@ export default function IncomingCallModal({ nickname }) {
                   className={`h-14 w-14 shrink-0 rounded-full border flex items-center justify-center transition-all cursor-pointer active:scale-95 ${
                     callIsMuted
                       ? 'bg-rose-500/20 border-rose-500/40 text-rose-400'
-                      : 'bg-white/5 border-white/10 text-white hover:bg-white/10'
+                      : isLight
+                        ? 'bg-white border-slate-200 text-slate-700 shadow-sm hover:bg-slate-100'
+                        : 'bg-white/5 border-white/10 text-white hover:bg-white/10'
                   }`}
                   aria-label={callIsMuted ? 'Unmute microphone' : 'Mute microphone'}
                 >
                   {callIsMuted ? (
                     <MicOff className="h-5 w-5 text-rose-400" />
                   ) : (
-                    <Mic className="h-5 w-5 text-[#facc15]" />
+                    <Mic className={`h-5 w-5 ${amberText}`} />
                   )}
                 </button>
-                <span className="text-[11px] font-medium text-zinc-400">
+                <span className={`text-[11px] font-medium ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
                   {callIsMuted ? 'Unmute' : 'Mute'}
                 </span>
               </div>

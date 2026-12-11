@@ -40,6 +40,7 @@ public class CallBridgePlugin extends Plugin {
         String apiBaseUrl = call.getString("apiBaseUrl", "");
         Boolean fullScreenCallUi = call.getBoolean("fullScreenCallUi");
         Boolean notificationPreview = call.getBoolean("notificationPreview");
+        String chatTheme = call.getString("chatTheme");
         SharedPreferences.Editor editor = CallNotificationHelper.prefs(getContext()).edit();
         editor.putString(CallNotificationHelper.PREF_TOKEN, token == null ? "" : token);
         editor.putString(CallNicknames.PREF_USER, call.getString("userId", ""));
@@ -51,6 +52,9 @@ public class CallBridgePlugin extends Plugin {
         }
         if (notificationPreview != null) {
             editor.putBoolean(RoomCryptoKeys.PREF_NOTIFICATION_PREVIEW, notificationPreview);
+        }
+        if ("light".equals(chatTheme) || "dark".equals(chatTheme)) {
+            editor.putString(CallNotificationHelper.PREF_CHAT_THEME, chatTheme);
         }
         editor.apply();
         call.resolve();

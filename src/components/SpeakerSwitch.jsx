@@ -1,5 +1,6 @@
 import { Bluetooth, Ear, Headphones, Volume2 } from 'lucide-react'
 import { CALL_SPEAKER_MODES, normalizeSpeakerMode } from '../utils/callAudio'
+import { useChatStore } from '../store/useChatStore'
 
 const BASE_SPEAKER_OPTIONS = [
   {
@@ -29,6 +30,10 @@ export default function SpeakerSwitch({
 }) {
   const activeMode = normalizeSpeakerMode(mode)
   const isOverlay = variant === 'overlay'
+  // The overlay variant floats over live video and always stays dark glass;
+  // the card variant sits on call sheets and follows the app theme.
+  const isLight = useChatStore((s) => s.resolvedChatTheme === 'light')
+  const lightCard = isLight && !isOverlay
   const options = headsetInfo?.connected
     ? [
         ...BASE_SPEAKER_OPTIONS,
@@ -51,7 +56,9 @@ export default function SpeakerSwitch({
       className={`inline-flex max-w-full flex-wrap items-center justify-center gap-1.5 border p-1.5 ${
         isOverlay
           ? 'rounded-full border-white/15 bg-black/60 backdrop-blur-md shadow-lg'
-          : 'rounded-2xl border-white/10 bg-white/5'
+          : lightCard
+            ? 'rounded-2xl border-slate-200 bg-white shadow-sm'
+            : 'rounded-2xl border-white/10 bg-white/5'
       }`}
     >
       {options.map(({ id, label, ariaLabel, Icon }) => {
@@ -69,8 +76,10 @@ export default function SpeakerSwitch({
               isOverlay ? 'rounded-full' : 'rounded-xl'
             } ${
               selected
-                ? 'border border-amber-400/50 bg-amber-400/20 text-[#facc15] shadow-sm ring-1 ring-amber-400/25'
-                : 'border border-transparent text-zinc-300 hover:bg-white/10 hover:text-white'
+                ? `border border-amber-400/50 bg-amber-400/20 shadow-sm ring-1 ring-amber-400/25 ${lightCard ? 'text-[#b45309]' : 'text-[#facc15]'}`
+                : lightCard
+                  ? 'border border-transparent text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                  : 'border border-transparent text-zinc-300 hover:bg-white/10 hover:text-white'
             }`}
           >
             <Icon className="h-[18px] w-[18px] shrink-0" />

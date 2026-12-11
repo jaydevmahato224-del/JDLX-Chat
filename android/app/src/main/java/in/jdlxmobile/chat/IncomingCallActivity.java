@@ -62,6 +62,11 @@ public class IncomingCallActivity extends Activity {
     private BroadcastReceiver dismissReceiver;
     private AnimatorSet pulseAnimator;
     private ImageView avatarImageView;
+    // True when the in-app theme synced from JS is light; every color below
+    // branches on it (dark remains the exact previous palette). The pref is
+    // written by CallBridgePlugin.configure and may be absent on older
+    // shells / before first sync — absent means dark, as before.
+    private boolean lightTheme = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -82,6 +87,13 @@ public class IncomingCallActivity extends Activity {
                 | WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
         );
         setVolumeControlStream(AudioManager.STREAM_RING);
+
+        try {
+            lightTheme = "light".equals(CallNotificationHelper.prefs(this).getString(
+                CallNotificationHelper.PREF_CHAT_THEME, "dark"));
+        } catch (Exception ignored) {
+            lightTheme = false;
+        }
 
         setContentView(buildContentView());
         loadCallerAvatar();
@@ -215,7 +227,9 @@ public class IncomingCallActivity extends Activity {
 
         GradientDrawable rootBg = new GradientDrawable(
             GradientDrawable.Orientation.TOP_BOTTOM,
-            new int[]{Color.rgb(12, 14, 18), Color.rgb(9, 10, 12), Color.rgb(10, 18, 14)}
+            lightTheme
+                ? new int[]{Color.rgb(246, 247, 249), Color.rgb(255, 255, 255), Color.rgb(236, 253, 245)}
+                : new int[]{Color.rgb(12, 14, 18), Color.rgb(9, 10, 12), Color.rgb(10, 18, 14)}
         );
 
         LinearLayout root = new LinearLayout(this);
@@ -231,7 +245,7 @@ public class IncomingCallActivity extends Activity {
 
         TextView encryptedPill = new TextView(this);
         encryptedPill.setText("JDLX CHAT  •  END-TO-END ENCRYPTED");
-        encryptedPill.setTextColor(Color.rgb(250, 204, 21));
+        encryptedPill.setTextColor(lightTheme ? Color.rgb(180, 83, 9) : Color.rgb(250, 204, 21));
         encryptedPill.setTextSize(11);
         encryptedPill.setTypeface(Typeface.DEFAULT_BOLD);
         encryptedPill.setLetterSpacing(0.08f);
@@ -245,7 +259,7 @@ public class IncomingCallActivity extends Activity {
 
         TextView callTypeLabel = new TextView(this);
         callTypeLabel.setText(video ? "Incoming Video Call" : "Incoming Voice Call");
-        callTypeLabel.setTextColor(Color.rgb(161, 161, 170));
+        callTypeLabel.setTextColor(lightTheme ? Color.rgb(100, 116, 139) : Color.rgb(161, 161, 170));
         callTypeLabel.setTextSize(15);
         callTypeLabel.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams typeLp = new LinearLayout.LayoutParams(
@@ -281,7 +295,7 @@ public class IncomingCallActivity extends Activity {
         FrameLayout avatarCircle = new FrameLayout(this);
         GradientDrawable avatarBg = new GradientDrawable();
         avatarBg.setShape(GradientDrawable.OVAL);
-        avatarBg.setColor(Color.rgb(20, 22, 28));
+        avatarBg.setColor(lightTheme ? Color.WHITE : Color.rgb(20, 22, 28));
         avatarBg.setStroke(dp(2), Color.argb(130, 250, 204, 21));
         avatarCircle.setBackground(avatarBg);
         FrameLayout.LayoutParams circleLp = new FrameLayout.LayoutParams(dp(120), dp(120), Gravity.CENTER);
@@ -289,7 +303,7 @@ public class IncomingCallActivity extends Activity {
 
         TextView initialView = new TextView(this);
         initialView.setText(callerInitial(callerName));
-        initialView.setTextColor(Color.rgb(250, 204, 21));
+        initialView.setTextColor(lightTheme ? Color.rgb(217, 119, 6) : Color.rgb(250, 204, 21));
         initialView.setTextSize(44);
         initialView.setTypeface(Typeface.DEFAULT_BOLD);
         initialView.setGravity(Gravity.CENTER);
@@ -306,7 +320,7 @@ public class IncomingCallActivity extends Activity {
 
         TextView nameView = new TextView(this);
         nameView.setText(callerName);
-        nameView.setTextColor(Color.WHITE);
+        nameView.setTextColor(lightTheme ? Color.rgb(15, 23, 42) : Color.WHITE);
         nameView.setTextSize(30);
         nameView.setTypeface(Typeface.DEFAULT_BOLD);
         nameView.setGravity(Gravity.CENTER);
@@ -319,7 +333,7 @@ public class IncomingCallActivity extends Activity {
 
         TextView statusView = new TextView(this);
         statusView.setText("Ringing…");
-        statusView.setTextColor(Color.rgb(134, 239, 172));
+        statusView.setTextColor(lightTheme ? Color.rgb(5, 150, 105) : Color.rgb(134, 239, 172));
         statusView.setTextSize(15);
         statusView.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
@@ -339,7 +353,7 @@ public class IncomingCallActivity extends Activity {
         bottomDock.addView(buildCircleAction(
             "Decline",
             Color.rgb(220, 38, 38),
-            Color.rgb(252, 165, 165),
+            lightTheme ? Color.rgb(185, 28, 28) : Color.rgb(252, 165, 165),
             135f,
             v -> {
                 CallNotificationHelper.decline(this, extras);
@@ -350,7 +364,7 @@ public class IncomingCallActivity extends Activity {
         bottomDock.addView(buildCircleAction(
             "Answer",
             Color.rgb(22, 163, 74),
-            Color.rgb(134, 239, 172),
+            lightTheme ? Color.rgb(4, 120, 87) : Color.rgb(134, 239, 172),
             0f,
             v -> {
                 CallNotificationHelper.launchAnswer(this, extras);
@@ -376,7 +390,7 @@ public class IncomingCallActivity extends Activity {
         GradientDrawable bg = new GradientDrawable();
         bg.setShape(GradientDrawable.OVAL);
         bg.setColor(circleColor);
-        bg.setStroke(dp(1), Color.argb(90, 255, 255, 255));
+        bg.setStroke(dp(1), lightTheme ? Color.argb(40, 0, 0, 0) : Color.argb(90, 255, 255, 255));
         circleBtn.setBackground(bg);
         circleBtn.setClickable(true);
         circleBtn.setFocusable(true);
