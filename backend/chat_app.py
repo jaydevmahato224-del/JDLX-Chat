@@ -74,7 +74,11 @@ default_cors_origins = [
     r"^https?://127\.0\.0\.1(:\d+)?$",
     r"^capacitor://localhost$",
     r"^https?://jdlx-chat\.vercel\.app$",
-    r"^https?://jdlx-chat[a-z0-9-]*\.vercel\.app$",
+    # NOTE: no jdlx-chat*.vercel.app prefix pattern here on purpose. Anyone
+    # can register a lookalike Vercel project (jdlx-chat-evil.vercel.app);
+    # with supports_credentials=True below that turns the prefix list into an
+    # account-takeover chain via /auth/refresh. Preview deployments that must
+    # call this backend are added explicitly via CHAT_CORS_ORIGINS.
     r"^https?://chat\.jdlxmobile\.in$",
     r"^https?://(www\.)?jdlxmobile\.in$",
     r"^https?://jdlx-mobile-admin\.vercel\.app$",
