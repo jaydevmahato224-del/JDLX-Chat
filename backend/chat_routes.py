@@ -7582,6 +7582,60 @@ def _broadcast_actor_chat_user_id():
     return request.chat_user.get('user_id')
 
 
+def _admin_broadcast_extended(c, data, title, message, mode, team_id, send_push):
+    """Broadcast modes ported from the local admin tool: support-room messages
+    ('rooms') and single-user notice ('user'). Existing 'all'/'selected'
+    behavior in admin_send_broadcast is untouched."""
+    room_kind_sql = (
+        "CASE WHEN r.room_type = 'group' THEN 'group' "
+        "WHEN r.user_two_id IS NULL THEN 'support' ELSE 'direct' END"
+    )
+    targets = []  # list of (user_id, room_id|None)
+    if mode == 'rooms':
+        rows = c.execute(
+            f"""SELECT r.user_id, r.id AS room_id
+                FROM official_chat_rooms r
+                WHERE r.status = 'active' AND {room_kind_sql} = 'support' AND r.user_id != ?""",
+            (team_id,),
+        ).fetchall()
+        room_text = f"📢 {title}\n\n{message}"
+        for row in rows:
+            c.execute(
+                """INSERT INTO official_chat_messages
+                   (room_id, user_id, sender_type, sender_name, message, message_type, is_read)
+                   VALUES (?, ?, 'system', 'JDLX Official Announcement', ?, 'text', 0)""",
+                (row['room_id'], row['user_id'], room_text),
+            )
+            message_id = c.lastrowid
+            c.execute(
+                "UPDATE official_chat_rooms SET last_message = ?, last_message_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (room_text[:160], row['room_id']),
+            )
+            targets.append((row['user_id'], row['room_id'], message_id))
+        notice = message[:140]
+    else:  # user mode
+        raw_uid = data.get('user_id')
+        uid_str = str(raw_uid or '').strip()
+        if not re.fullmatch(r'[0-9]{1,19}', uid_str) or not (0 < int(uid_str) <= 9223372036854775807):
+            return error_response("Valid target user_id is required", 400)
+        if len(message) > 500:
+            return error_response("Broadcast message must be 500 characters or fewer", 400)
+        uid = int(uid_str)
+        if uid == team_id or not c.execute("SELECT id FROM chat_users WHERE id = ? LIMIT 1", (uid,)).fetchone():
+            return error_response("Target user not found", 404)
+        targets.append((uid, None, None))
+        notice = message
+
+    for user_id, room_id, _mid in targets:
+        c.execute(
+            """INSERT INTO official_chat_notifications
+               (user_id, room_id, title, message, sender_id, broadcast_type, is_read, created_at)
+               VALUES (?, ?, ?, ?, ?, 'broadcast', 0, datetime('now'))""",
+            (user_id, room_id, title, notice, team_id),
+        )
+    return targets
+
+
 @chat_bp.route('/admin/broadcast', methods=['POST'])
 @admin_or_chat_token_required
 @db_retry_on_transient
@@ -7600,8 +7654,12 @@ def admin_send_broadcast():
     if not message:
         return error_response("Broadcast message is required", 400)
 
-    if mode not in ('all', 'selected'):
-        return error_response("mode must be 'all' or 'selected'", 400)
+    # send_push defaults to True to preserve the pre-existing behavior for
+    # current clients; the web panel passes an explicit false to skip push.
+    send_push = data.get('send_push') is not False
+
+    if mode not in ('all', 'selected', 'rooms', 'user'):
+        return error_response("mode must be 'all', 'selected', 'rooms' or 'user'", 400)
 
     admin_id = _broadcast_actor_chat_user_id()
     conn = get_db()
@@ -7615,6 +7673,43 @@ def admin_send_broadcast():
         team_id = get_chat_team_user_id(c)
         if team_id is None:
             return error_response("Could not resolve the JDLX Chat Team sender account.", 500)
+
+        if mode in ('rooms', 'user'):
+            extended = _admin_broadcast_extended(c, data, title, message, mode, team_id, send_push)
+            if not isinstance(extended, list):
+                return extended
+            conn.commit()
+            recipient_ids = {uid for uid, _rid, _mid in extended}
+            push_web = push_fcm = 0
+            if send_push and recipient_ids:
+                push_url = '/chat' if mode == 'rooms' else '/chat?open=team'
+                for device_row in c.execute("SELECT DISTINCT chat_user_id FROM chat_push_subscriptions").fetchall():
+                    if device_row['chat_user_id'] in recipient_ids:
+                        push_web += send_chat_push(device_row['chat_user_id'], title, message[:160], url=push_url, tag="admin-broadcast") or 0
+                for device_row in c.execute("SELECT DISTINCT chat_user_id FROM chat_push_tokens").fetchall():
+                    if device_row['chat_user_id'] in recipient_ids:
+                        push_fcm += send_chat_device_push(device_row['chat_user_id'], title, message[:160], url=push_url, tag="admin-broadcast") or 0
+            try:
+                events = []
+                for uid, room_id, message_id in extended:
+                    if room_id is not None:
+                        events.append((f"chat_room_{room_id}", "new_message", {"room_id": room_id, "message_id": message_id}))
+                        events.append((f"chat_user_{uid}", "friend_event", {"action": "broadcast", "room_id": room_id}))
+                    else:
+                        events.append((f"chat_user_{uid}", "friend_event", {"action": "admin_broadcast"}))
+                for start in range(0, len(events), 100):
+                    broadcast_supabase_chat_event(events[start:start + 100])
+            except Exception:
+                pass
+            return success_response({
+                'delivered': len(extended),
+                'recipients': len(recipient_ids),
+                'push_sent': push_web + push_fcm,
+                'push': {'web': push_web, 'fcm': push_fcm},
+                'mode': mode,
+                'sender_id': team_id,
+                'sender_name': 'JDLX Chat Team',
+            }, f"Broadcast delivered to {len(extended)} target(s)")
 
         if mode == 'all':
             exclude_ids = (team_id,) if admin_id is None else (admin_id, team_id)
@@ -7660,8 +7755,11 @@ def admin_send_broadcast():
         # already committed even if a push provider is unavailable.
         push_sent = 0
         recipients = set(target_ids)
-        for table, dispatch in (('chat_push_subscriptions', send_chat_push),
-                                ('chat_push_tokens', send_chat_device_push)):
+        _push_dispatchers = (
+            ('chat_push_subscriptions', send_chat_push),
+            ('chat_push_tokens', send_chat_device_push),
+        ) if send_push else ()
+        for table, dispatch in _push_dispatchers:
             try:
                 devices = c.execute(f"SELECT DISTINCT chat_user_id FROM {table}").fetchall()
                 for device in devices:

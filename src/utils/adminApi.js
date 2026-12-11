@@ -188,10 +188,17 @@ export async function getAdminBroadcastHistory() {
   return { success: true, data: broadcasts }
 }
 
-export async function postAdminBroadcast({ title, message }) {
+export async function postAdminBroadcast({ title, message, mode, userIds, userId, sendPush }) {
+  const payload = { title, message }
+  // Optional fields are only sent when the caller manages them, so the
+  // existing title+message flow keeps its exact previous behavior.
+  if (mode) payload.mode = mode
+  if (Array.isArray(userIds)) payload.user_ids = userIds
+  if (userId != null && userId !== '') payload.user_id = String(userId)
+  if (typeof sendPush === 'boolean') payload.send_push = sendPush
   const res = await adminFetch('/admin/broadcast', {
     method: 'POST',
-    body: JSON.stringify({ title, message }),
+    body: JSON.stringify(payload),
   })
   const json = await res.json().catch(() => null)
   if (!res.ok) return { success: false, error: json?.message || 'Failed to send broadcast' }
@@ -355,4 +362,229 @@ export async function updateAdminSupportTicket(ticketId, payload) {
   const json = await res.json().catch(() => null)
   if (!res.ok) return { success: false, error: json?.message || 'Failed to update support ticket' }
   return { success: true, data: json?.data || json }
+}
+
+// ── Control Center (ported from the local_admin tool) ────────────────────────
+// Every wrapper mirrors the pattern above: adminFetch + {success,data,error}.
+
+async function adminJson(endpoint, options = {}) {
+  const res = await adminFetch(endpoint, options)
+  const json = await res.json().catch(() => null)
+  if (!res.ok) return { success: false, error: json?.message || 'Request failed' }
+  return { success: true, data: json?.data || json }
+}
+
+export async function getAdminOverview() {
+  return adminJson('/admin/overview')
+}
+
+export async function getAdminControlStatus() {
+  return adminJson('/admin/status')
+}
+
+export async function getAdminHealthProbe() {
+  return adminJson('/admin/health-probe')
+}
+
+export async function getAdminConfigStatus() {
+  return adminJson('/admin/config-status')
+}
+
+export async function postAdminMaintenance(action) {
+  return adminJson(`/admin/maintenance/${action}`, { method: 'POST' })
+}
+
+export async function getAdminChatUsers({ q = '', status = 'all', sort = 'id', dir = 'desc', limit = 50, offset = 0 } = {}) {
+  const qs = new URLSearchParams({ q, status, sort, dir, limit: String(limit), offset: String(offset) })
+  return adminJson(`/admin/users?${qs.toString()}`)
+}
+
+export async function createAdminChatUser(payload) {
+  return adminJson('/admin/users', { method: 'POST', body: JSON.stringify(payload) })
+}
+
+export async function getAdminChatUser(uid) {
+  return adminJson(`/admin/users/${uid}`)
+}
+
+export async function patchAdminChatUser(uid, payload) {
+  return adminJson(`/admin/users/${uid}`, { method: 'PATCH', body: JSON.stringify(payload) })
+}
+
+export async function forceLogoutAdminChatUser(uid) {
+  return adminJson(`/admin/users/${uid}/force-logout`, { method: 'POST' })
+}
+
+export async function resetAdminChatUserPassword(uid, password) {
+  return adminJson(`/admin/users/${uid}/reset-password`, { method: 'POST', body: JSON.stringify({ password }) })
+}
+
+export async function deleteAdminChatUser(uid) {
+  return adminJson(`/admin/users/${uid}`, { method: 'DELETE' })
+}
+
+export async function getAdminStaff() {
+  return adminJson('/admin/staff')
+}
+
+export async function createAdminStaff(payload) {
+  return adminJson('/admin/staff', { method: 'POST', body: JSON.stringify(payload) })
+}
+
+export async function patchAdminStaff(uid, payload) {
+  return adminJson(`/admin/staff/${uid}`, { method: 'PATCH', body: JSON.stringify(payload) })
+}
+
+export async function mintAdminStaffToken(uid) {
+  return adminJson(`/admin/staff/${uid}/mint-token`, { method: 'POST' })
+}
+
+export async function getAdminRoomDetail(roomId) {
+  return adminJson(`/admin/rooms/${roomId}`)
+}
+
+export async function patchAdminRoom(roomId, payload) {
+  return adminJson(`/admin/rooms/${roomId}`, { method: 'PATCH', body: JSON.stringify(payload) })
+}
+
+export async function addAdminRoomMember(roomId, payload) {
+  return adminJson(`/admin/rooms/${roomId}/members`, { method: 'POST', body: JSON.stringify(payload) })
+}
+
+export async function patchAdminRoomMember(roomId, memberId, role) {
+  return adminJson(`/admin/rooms/${roomId}/members/${memberId}`, { method: 'PATCH', body: JSON.stringify({ role }) })
+}
+
+export async function removeAdminRoomMember(roomId, memberId) {
+  return adminJson(`/admin/rooms/${roomId}/members/${memberId}`, { method: 'DELETE' })
+}
+
+export async function deleteAdminMessage(msgId, hard = false) {
+  return adminJson(`/admin/messages/${msgId}${hard ? '?hard=1' : ''}`, { method: 'DELETE' })
+}
+
+export async function deleteAdminRoom(roomId) {
+  return adminJson(`/admin/rooms/${roomId}`, { method: 'DELETE' })
+}
+
+export async function getAdminCalls({ state = 'all', limit = 100 } = {}) {
+  return adminJson(`/admin/calls?state=${encodeURIComponent(state)}&limit=${limit}`)
+}
+
+export async function forceEndAdminCall(callId) {
+  return adminJson(`/admin/calls/${callId}/force-end`, { method: 'POST' })
+}
+
+export async function getAdminReports(status = 'all') {
+  return adminJson(`/admin/reports?status=${encodeURIComponent(status)}`)
+}
+
+export async function patchAdminReport(reportId, payload) {
+  return adminJson(`/admin/reports/${reportId}`, { method: 'PATCH', body: JSON.stringify(payload) })
+}
+
+export async function getAdminBlocks() {
+  return adminJson('/admin/blocks')
+}
+
+export async function deleteAdminBlock(blockerId, blockedId) {
+  return adminJson('/admin/blocks', { method: 'DELETE', body: JSON.stringify({ blocker_id: blockerId, blocked_id: blockedId }) })
+}
+
+export async function getAdminNotifications() {
+  return adminJson('/admin/notifications')
+}
+
+export async function deleteAdminNotification(nid) {
+  return adminJson(`/admin/notifications/${nid}`, { method: 'DELETE' })
+}
+
+export async function getAdminPushDevices() {
+  return adminJson('/admin/push-devices')
+}
+
+export async function deleteAdminPushDevice(kind, deviceId) {
+  return adminJson(`/admin/push-devices/${kind}/${deviceId}`, { method: 'DELETE' })
+}
+
+export async function getAdminContacts(q = '') {
+  return adminJson(`/admin/contacts?q=${encodeURIComponent(q)}`)
+}
+
+export async function getAdminFriendRequests(status = 'all') {
+  return adminJson(`/admin/friend-requests?status=${encodeURIComponent(status)}`)
+}
+
+export async function patchAdminFriendRequest(frId, status) {
+  return adminJson(`/admin/friend-requests/${frId}`, { method: 'PATCH', body: JSON.stringify({ status }) })
+}
+
+export async function deleteAdminFriendRequest(frId) {
+  return adminJson(`/admin/friend-requests/${frId}`, { method: 'DELETE' })
+}
+
+export async function getAdminSystemSettings() {
+  return adminJson('/admin/system-settings')
+}
+
+export async function postAdminSystemSettings(payload) {
+  return adminJson('/admin/system-settings', { method: 'POST', body: JSON.stringify(payload) })
+}
+
+export async function deleteAdminSystemSetting(key) {
+  return adminJson(`/admin/system-settings/${encodeURIComponent(key)}`, { method: 'DELETE' })
+}
+
+export async function getAdminLegal(page) {
+  return adminJson(`/admin/legal/${page}`)
+}
+
+export async function postAdminLegal(page, content) {
+  return adminJson(`/admin/legal/${page}`, { method: 'POST', body: JSON.stringify({ content }) })
+}
+
+export async function getAdminMedia() {
+  return adminJson('/admin/media')
+}
+
+export async function deleteAdminMedia(filename) {
+  return adminJson(`/admin/media/${encodeURIComponent(filename)}`, { method: 'DELETE' })
+}
+
+export async function clearAdminRateLimits(key) {
+  const qs = key ? `?key=${encodeURIComponent(key)}` : ''
+  return adminJson(`/admin/security/rate-limits${qs}`, { method: 'DELETE' })
+}
+
+export async function getAdminDbTables({ counts = false, columns = false } = {}) {
+  const qs = new URLSearchParams()
+  if (counts) qs.set('counts', '1')
+  if (columns) qs.set('columns', '1')
+  const suffix = qs.toString() ? `?${qs.toString()}` : ''
+  return adminJson(`/admin/db/tables${suffix}`)
+}
+
+export async function getAdminDbTable(tableName, { limit = 50, offset = 0 } = {}) {
+  return adminJson(`/admin/db/table/${encodeURIComponent(tableName)}?limit=${limit}&offset=${offset}`)
+}
+
+export async function postAdminDbQuery({ sql, allowWrite = false }) {
+  return adminJson('/admin/db/query', { method: 'POST', body: JSON.stringify({ sql, allow_write: allowWrite }) })
+}
+
+export async function uploadAdminLogoFile(file) {
+  const base = API_BASE_URL.replace(/\/api$/, '')
+  const form = new FormData()
+  form.append('file', file)
+  const headers = {}
+  const token = getMemoryAdminToken()
+  if (token) headers.Authorization = `Bearer ${token}`
+  try {
+    const res = await fetch(`${base}/api/chat/admin/upload-logo`, { method: 'POST', headers, body: form })
+    const json = await res.json().catch(() => null)
+    if (!res.ok) return { success: false, error: json?.message || 'Logo upload failed' }
+    return { success: true, data: json?.data || json }
+  } catch (_) {
+    return { success: false, error: 'Logo upload failed' }
+  }
 }

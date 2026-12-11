@@ -1,0 +1,1880 @@
+"""Admin Control Center routes for the JDLX Chat web admin panel.
+
+Ported from the localhost-only local_admin tool (local_admin/server.py) so
+the web panel (src/pages/AdminPanel.jsx) offers the same control flows:
+chat-user management, staff admins, room moderation extras, calls monitor,
+reports/blocks, notifications & push devices, contacts/friend requests,
+legal texts, media vault, generic system settings, DB browser and
+maintenance actions.
+
+Authorization mirrors the existing web panel guards (NOT the localhost
+trust model of local_admin):
+- reads: @admin_token_required (any live admin-panel role)
+- writes: config-admin roles (super_admin/admin/manager), via
+  _require_chat_config_admin()
+- staff management, token minting and SQL writes: super_admin only
+- a non-super_admin can never modify a super_admin (or team_system) target
+Every mutation writes an admin_audit_logs row via _log_chat_admin_audit().
+"""
+
+import os
+import re
+import secrets
+import time
+
+import jwt
+from flask import Blueprint, Response, current_app, request
+from werkzeug.security import generate_password_hash
+from werkzeug.utils import secure_filename
+
+import database as _db_module
+from database import get_db
+from media_signing import signed_media_url
+from utils.response_utils import error_response, success_response
+
+from chat_routes import (
+    CHAT_ADMIN_PANEL_ROLES,
+    IMAGE_EXTENSIONS_BY_TYPE,
+    _db_namespace,
+    _emit_contact_joined_events,
+    _log_chat_admin_audit,
+    _notify_contacts_user_joined,
+    _require_chat_config_admin,
+    _save_upload_file_to_disk,
+    admin_token_required,
+    chat_password_policy_error,
+    clean_and_validate_chat_username,
+    format_utc_iso,
+    get_or_create_chat_room,
+    get_or_create_direct_room,
+    get_secret_key,
+    is_valid_chat_email,
+    log_chat_security_event,
+    normalize_chat_phone,
+    sniff_image_type,
+)
+
+admin_control_bp = Blueprint('admin_control', __name__, url_prefix='/api/chat')
+
+_ROOM_KIND_SQL = (
+    "CASE WHEN r.room_type = 'group' THEN 'group' "
+    "WHEN r.user_two_id IS NULL THEN 'support' ELSE 'direct' END"
+)
+
+_LEGAL_PAGE_KEYS = {
+    'terms': 'official_chat_terms_text',
+    'privacy': 'official_chat_privacy_text',
+    'grievance': 'official_chat_grievance_text',
+    'child_safety': 'official_chat_child_safety_text',
+    'account_deletion': 'official_chat_account_deletion_text',
+}
+
+
+# ---------------------------------------------------------------------------
+# Guards + small helpers
+# ---------------------------------------------------------------------------
+
+def _require_super_admin():
+    admin_user = getattr(request, 'admin_user', None) or {}
+    role = str(admin_user.get('role') or '').strip().lower()
+    if role != 'super_admin':
+        return error_response("This action requires a super admin", 403)
+    return None
+
+
+def _requester_role():
+    admin_user = getattr(request, 'admin_user', None) or {}
+    return str(admin_user.get('role') or '').strip().lower()
+
+
+def _target_is_protected(target_role):
+    """Non-super-admins may never modify super_admin/team_system targets."""
+    if _requester_role() == 'super_admin':
+        return False
+    return str(target_role or '').strip().lower() in ('super_admin', 'team_system')
+
+
+def _safe_int_arg(name, default, minimum, maximum):
+    try:
+        value = int(request.args.get(name, default))
+    except (TypeError, ValueError):
+        value = default
+    return max(minimum, min(maximum, value))
+
+
+def _admin_count(cursor, sql, params=()):
+    try:
+        row = cursor.execute(sql, params).fetchone()
+        return int(row[0]) if row and row[0] is not None else 0
+    except Exception:
+        return 0
+
+
+def _admin_table_exists(cursor, name):
+    try:
+        return cursor.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+            (name,),
+        ).fetchone() is not None
+    except Exception:
+        return False
+
+
+def _fmt_rows(rows, *fields):
+    for row in rows:
+        for field in fields:
+            if row.get(field):
+                row[field] = format_utc_iso(row[field])
+    return rows
+
+
+def _is_stale_call(row, now_ts):
+    state = str(row.get('state') or '')
+    def _epoch(v):
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return 0
+    started = _epoch(row.get('started_at'))
+    if state == 'ringing':
+        return started < now_ts - 90
+    if state == 'active':
+        last_seen = _epoch(row.get('last_seen'))
+        return last_seen < now_ts - 300 or started < now_ts - 14400
+    return False
+
+
+# ---------------------------------------------------------------------------
+# System status / overview / health / maintenance
+# ---------------------------------------------------------------------------
+
+@admin_control_bp.route('/admin/status', methods=['GET'])
+@admin_token_required
+def admin_control_status():
+    """Runtime status flags only (no secret values ever leave the server)."""
+    try:
+        mode, target = _db_namespace()
+    except Exception:
+        mode, target = ('turso' if getattr(_db_module, 'USE_TURSO', False) else 'sqlite', '')
+    if mode == 'local':
+        mode = 'sqlite'
+    if mode == 'turso':
+        try:
+            from urllib.parse import urlparse as _up
+            db_label = f"Turso ({_up(str(target)).hostname or 'configured'})"
+        except Exception:
+            db_label = "Turso (configured)"
+    else:
+        try:
+            db_label = os.path.relpath(str(target))
+        except Exception:
+            db_label = "SQLite (configured)"
+    try:
+        schema_current = bool(_db_module.chat_schema_is_current())
+    except Exception:
+        schema_current = False
+    fcm_configured = any(os.environ.get(k) for k in (
+        'FCM_SERVICE_ACCOUNT_JSON', 'FIREBASE_SERVICE_ACCOUNT_JSON',
+        'GOOGLE_SERVICE_ACCOUNT_JSON', 'FCM_SERVICE_ACCOUNT_FILE',
+        'GOOGLE_APPLICATION_CREDENTIALS',
+    ))
+    turn_configured = bool(
+        os.environ.get('ICE_SERVERS_JSON')
+        or ((os.environ.get('TURN_URLS') or os.environ.get('TURN_URL'))
+            and (os.environ.get('TURN_SECRET') or os.environ.get('TURN_STATIC_AUTH_SECRET')
+                 or (os.environ.get('TURN_USERNAME') and os.environ.get('TURN_CREDENTIAL'))))
+    )
+    return success_response({
+        'db_mode': mode,
+        'db_label': db_label,
+        'schema_current': schema_current,
+        'fcm_configured': bool(fcm_configured),
+        'supabase_url': os.environ.get('SUPABASE_URL') or '',
+        'supabase_private_ready': bool(os.environ.get('SUPABASE_JWT_SECRET')),
+        'turn_configured': turn_configured,
+    }, 'Admin control status')
+
+
+@admin_control_bp.route('/admin/overview', methods=['GET'])
+@admin_token_required
+def admin_control_overview():
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        now_ts = int(time.time())
+        stats = {
+            'chat_users_total': _admin_count(c, "SELECT COUNT(*) FROM chat_users"),
+            'chat_users_active': _admin_count(c, "SELECT COUNT(*) FROM chat_users WHERE COALESCE(is_active, 1) = 1"),
+            'chat_users_disabled': _admin_count(c, "SELECT COUNT(*) FROM chat_users WHERE COALESCE(is_active, 1) = 0"),
+            'chat_users_online': _admin_count(c, "SELECT COUNT(*) FROM chat_users WHERE last_seen_at >= datetime('now', '-90 seconds')"),
+            'rooms_total': _admin_count(c, "SELECT COUNT(*) FROM official_chat_rooms"),
+            'rooms_support': _admin_count(c, f"SELECT COUNT(*) FROM official_chat_rooms r WHERE {_ROOM_KIND_SQL} = 'support'"),
+            'rooms_direct': _admin_count(c, f"SELECT COUNT(*) FROM official_chat_rooms r WHERE {_ROOM_KIND_SQL} = 'direct'"),
+            'rooms_group': _admin_count(c, "SELECT COUNT(*) FROM official_chat_rooms WHERE room_type = 'group'"),
+            'messages_total': _admin_count(c, "SELECT COUNT(*) FROM official_chat_messages WHERE COALESCE(deleted, 0) = 0"),
+            'messages_unread_support': _admin_count(c, f"SELECT COUNT(*) FROM official_chat_messages m JOIN official_chat_rooms r ON r.id = m.room_id WHERE {_ROOM_KIND_SQL} = 'support' AND m.sender_type = 'user' AND COALESCE(m.is_read, 0) = 0"),
+            'calls_live': _admin_count(c, "SELECT COUNT(*) FROM official_chat_calls WHERE state IN ('ringing', 'active') AND COALESCE(started_at, 0) > ?", (now_ts - 14400,)),
+            'calls_total': _admin_count(c, "SELECT COUNT(*) FROM official_chat_calls"),
+            'reports_open': _admin_count(c, "SELECT COUNT(*) FROM chat_reports WHERE COALESCE(status, 'open') = 'open'"),
+            'reports_total': _admin_count(c, "SELECT COUNT(*) FROM chat_reports"),
+            'blocks_total': _admin_count(c, "SELECT COUNT(*) FROM chat_blocks"),
+            'contacts_synced': _admin_count(c, "SELECT COUNT(*) FROM chat_user_contacts"),
+            'friend_requests_pending': _admin_count(c, "SELECT COUNT(*) FROM official_chat_friend_requests WHERE status = 'pending'"),
+            'push_fcm_tokens': _admin_count(c, "SELECT COUNT(*) FROM chat_push_tokens"),
+            'push_web_subs': _admin_count(c, "SELECT COUNT(*) FROM chat_push_subscriptions"),
+            'notifications_total': _admin_count(c, "SELECT COUNT(*) FROM official_chat_notifications"),
+            'security_events_total': _admin_count(c, "SELECT COUNT(*) FROM official_chat_security_events"),
+            'rate_limit_keys': _admin_count(c, "SELECT COUNT(*) FROM chat_rate_limits"),
+            'media_files': _admin_count(c, "SELECT COUNT(*) FROM uploaded_media"),
+            'staff_admins': _admin_count(c, "SELECT COUNT(*) FROM users WHERE LOWER(role) IN ('super_admin', 'admin', 'manager', 'support_admin', 'inventory_admin', 'delivery_admin')"),
+        }
+        try:
+            recent_events = _fmt_rows([dict(r) for r in c.execute(
+                """SELECT e.id, e.user_id, e.event_type, e.details, e.ip_address, e.created_at,
+                          u.username, u.name
+                   FROM official_chat_security_events e
+                   LEFT JOIN chat_users u ON u.id = e.user_id
+                   ORDER BY e.id DESC LIMIT 12"""
+            ).fetchall()], 'created_at')
+        except Exception:
+            recent_events = []
+        try:
+            recent_users = _fmt_rows([dict(r) for r in c.execute(
+                """SELECT id, name, username, phone, email, is_active, created_at, last_seen_at
+                   FROM chat_users ORDER BY id DESC LIMIT 8"""
+            ).fetchall()], 'created_at', 'last_seen_at')
+        except Exception:
+            recent_users = []
+        return success_response(
+            {'stats': stats, 'recent_events': recent_events, 'recent_users': recent_users},
+            'Admin overview retrieved',
+        )
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/health-probe', methods=['GET'])
+@admin_token_required
+def admin_control_health_probe():
+    import urllib.request as _urlreq
+    db_start = time.monotonic()
+    db_ok, db_err = True, None
+    try:
+        conn = get_db()
+        try:
+            conn.execute("SELECT 1").fetchone()
+        finally:
+            conn.close()
+    except Exception as exc:  # pragma: no cover - diagnostic path
+        db_ok, db_err = False, str(exc)
+    db_ms = round((time.monotonic() - db_start) * 1000, 1)
+    try:
+        mode, target = _db_namespace()
+        db_label = mode
+    except Exception:
+        db_label = 'unknown'
+    remote = None
+    health_url = f"{request.scheme}://{request.host}/health"
+    r0 = time.monotonic()
+    try:
+        with _urlreq.urlopen(health_url, timeout=4) as resp:
+            body = resp.read().decode('utf-8', 'replace')[:500]
+            remote = {'url': health_url, 'status_code': resp.status,
+                      'latency_ms': round((time.monotonic() - r0) * 1000, 1), 'body': body}
+    except Exception as exc:
+        remote = {'url': health_url, 'error': str(exc),
+                  'latency_ms': round((time.monotonic() - r0) * 1000, 1)}
+    return success_response({
+        'db': {'ok': db_ok, 'latency_ms': db_ms, 'error': db_err, 'label': db_label},
+        'remote': remote,
+    }, 'Health probe completed')
+
+
+@admin_control_bp.route('/admin/maintenance/<action>', methods=['POST'])
+@admin_token_required
+def admin_control_maintenance(action):
+    action = str(action or '').strip().lower()
+    if action == 'init_db':
+        denied = _require_super_admin()
+        if denied:
+            return denied
+        _db_module.init_db()
+        _log_chat_admin_audit(get_db(), 'ADMIN_MAINTENANCE_INIT_DB', 'database', None, 'Schema verified & initialized')
+        try:
+            current = bool(_db_module.chat_schema_is_current())
+        except Exception:
+            current = False
+        return success_response({'schema_current': current}, 'Database schema verified & initialized')
+    denied = _require_chat_config_admin()
+    if denied:
+        return denied
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        now_ts = int(time.time())
+        if action == 'expire_stale_calls':
+            c.execute(
+                """UPDATE official_chat_calls
+                   SET state = 'ended', ended_at = ?
+                   WHERE (state = 'ringing' AND COALESCE(started_at, 0) < ?)
+                      OR (state = 'active' AND (COALESCE(last_seen, started_at, 0) < ? OR COALESCE(started_at, 0) < ?))""",
+                (now_ts, now_ts - 90, now_ts - 60, now_ts - 14400),
+            )
+            affected = c.rowcount
+            message = f"Expired {affected} stale call row(s)"
+        elif action == 'sweep_rate_limits':
+            c.execute("DELETE FROM chat_rate_limits")
+            affected = c.rowcount
+            message = f"Cleared {affected} rate-limit bucket(s)"
+        elif action == 'clear_typing':
+            c.execute("DELETE FROM chat_typing")
+            affected = c.rowcount
+            message = f"Cleared {affected} typing row(s)"
+        elif action == 'cleanup_sso_codes':
+            c.execute("DELETE FROM official_chat_sso_codes WHERE used = 1 OR expires_at < CURRENT_TIMESTAMP")
+            a1 = c.rowcount or 0
+            c.execute("DELETE FROM oauth_handoff_codes WHERE used = 1 OR expires_at < CURRENT_TIMESTAMP")
+            a2 = c.rowcount or 0
+            affected = a1 + a2
+            message = f"Removed {affected} expired/used auth code(s)"
+        else:
+            return error_response(f"Unknown maintenance action: {action}", 400)
+        _log_chat_admin_audit(conn, 'ADMIN_MAINTENANCE', 'database', None, f"{action}: {affected} row(s)")
+        conn.commit()
+        return success_response({'affected': affected}, message)
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/config-status', methods=['GET'])
+@admin_token_required
+def admin_control_config_status():
+    """Presence-only view of server configuration (no secret values)."""
+    groups = [
+        ('turso', 'Production Turso database', ['TURSO_DATABASE_URL', 'TURSO_AUTH_TOKEN']),
+        ('supabase', 'Supabase realtime', ['SUPABASE_URL', 'SUPABASE_JWT_SECRET']),
+        ('fcm', 'Firebase push (FCM)', ['FCM_SERVICE_ACCOUNT_JSON', 'FIREBASE_SERVICE_ACCOUNT_JSON',
+                                        'GOOGLE_SERVICE_ACCOUNT_JSON', 'FCM_SERVICE_ACCOUNT_FILE',
+                                        'GOOGLE_APPLICATION_CREDENTIALS']),
+        ('turn', 'TURN calling relay', ['TURN_URLS', 'TURN_URL', 'TURN_SECRET',
+                                        'TURN_STATIC_AUTH_SECRET', 'TURN_USERNAME', 'TURN_CREDENTIAL']),
+    ]
+    items = []
+    for group, label, keys in groups:
+        items.append({
+            'group': group,
+            'label': label,
+            'configured': any(bool(os.environ.get(k)) for k in keys),
+        })
+    return success_response(
+        {'items': items, 'note': 'Server environment is managed by the hosting provider; values are never exposed here.'},
+        'Admin config status',
+    )
+
+
+# ---------------------------------------------------------------------------
+# Chat users control
+# ---------------------------------------------------------------------------
+
+@admin_control_bp.route('/admin/users', methods=['GET'])
+@admin_token_required
+def admin_control_list_users():
+    q = (request.args.get('q') or '').strip().lower()
+    status = (request.args.get('status') or 'all').strip().lower()
+    limit = _safe_int_arg('limit', 50, 1, 200)
+    offset = _safe_int_arg('offset', 0, 0, 1000000)
+    sort_map = {
+        'id': 'u.id',
+        'name': "LOWER(COALESCE(u.name, ''))",
+        'username': "LOWER(COALESCE(u.username, ''))",
+        'status': 'COALESCE(u.is_active, 1)',
+        'seen': 'u.last_seen_at',
+        'created': 'u.created_at',
+    }
+    sort_key = (request.args.get('sort') or 'id').strip().lower()
+    direction = 'ASC' if (request.args.get('dir') or '').strip().lower() == 'asc' else 'DESC'
+    order_sql = f"{sort_map.get(sort_key, 'u.id')} {direction}, u.id DESC"
+
+    where = "1 = 1"
+    params = []
+    if status == 'active':
+        where += " AND COALESCE(u.is_active, 1) = 1"
+    elif status == 'disabled':
+        where += " AND COALESCE(u.is_active, 1) = 0"
+    elif status == 'online':
+        where += " AND u.last_seen_at >= datetime('now', '-90 seconds')"
+    if q:
+        clean = q.lstrip('@')
+        digits = re.sub(r'\D', '', q)
+        where += (" AND (LOWER(u.name) LIKE ? OR LOWER(COALESCE(u.username, '')) LIKE ? "
+                  "OR LOWER(COALESCE(u.email, '')) LIKE ? OR COALESCE(u.phone, '') LIKE ?)")
+        phone_q = digits or clean
+        params.extend([f"%{clean}%", f"%{clean}%", f"%{clean}%", f"%{phone_q}%"])
+
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        total = _admin_count(c, f"SELECT COUNT(*) FROM chat_users u WHERE {where}", params)
+        users = _fmt_rows([dict(r) for r in c.execute(
+            f"""SELECT u.id, u.name, u.username, u.phone, u.email, u.gender, u.bio, u.profile_image,
+                       u.role, COALESCE(u.is_active, 1) AS is_active,
+                       COALESCE(u.min_token_iat, 0) AS min_token_iat,
+                       u.created_at, u.last_seen_at,
+                       CASE WHEN u.public_key IS NOT NULL AND u.public_key != '' THEN 1 ELSE 0 END AS has_e2ee,
+                       CASE WHEN u.last_seen_at >= datetime('now', '-90 seconds') THEN 1 ELSE 0 END AS is_online,
+                       (SELECT COUNT(*) FROM chat_push_tokens t WHERE t.chat_user_id = u.id) AS fcm_count,
+                       (SELECT COUNT(*) FROM chat_push_subscriptions s WHERE s.chat_user_id = u.id) AS web_push_count,
+                       (SELECT COUNT(*) FROM chat_user_contacts cc WHERE cc.user_id = u.id) AS contacts_count
+                FROM chat_users u WHERE {where} ORDER BY {order_sql} LIMIT ? OFFSET ?""",
+            (*params, limit, offset),
+        ).fetchall()], 'created_at', 'last_seen_at')
+        return success_response({'users': users, 'total': total, 'limit': limit, 'offset': offset}, 'Chat users retrieved')
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/users', methods=['POST'])
+@admin_token_required
+def admin_control_create_user():
+    denied = _require_chat_config_admin()
+    if denied:
+        return denied
+    data = request.get_json(silent=True) or {}
+    full_name = (data.get('full_name') or data.get('name') or '').strip()
+    raw_username = (data.get('username') or '').strip()
+    phone = normalize_chat_phone(data.get('phone'))
+    email = (data.get('email') or '').strip().lower()
+    gender = (data.get('gender') or 'prefer_not_to_say').strip().lower()
+    role = (data.get('role') or 'customer').strip().lower() or 'customer'
+    password = data.get('password') or ''
+
+    if role == 'team_system':
+        return error_response("The team_system role is reserved for the verified team account", 400)
+    if not full_name or len(full_name) < 2:
+        return error_response("Full name must be at least 2 characters", 400)
+    clean_u, u_err = clean_and_validate_chat_username(raw_username)
+    if u_err or not clean_u:
+        return error_response(u_err or "Invalid username", 400)
+    if not phone:
+        return error_response("Valid 10-digit mobile number is required", 400)
+    if email and not is_valid_chat_email(email):
+        return error_response("Invalid email address", 400)
+    pw_err = chat_password_policy_error(password)
+    if pw_err:
+        return error_response(pw_err, 400)
+
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        if c.execute("SELECT id FROM chat_users WHERE LOWER(username) = ? LIMIT 1", (clean_u,)).fetchone():
+            return error_response(f"Username @{clean_u} is already taken", 409)
+        if c.execute("SELECT id FROM chat_users WHERE phone = ? LIMIT 1", (phone,)).fetchone():
+            return error_response("Mobile number is already registered", 409)
+        if email and c.execute("SELECT id FROM chat_users WHERE LOWER(email) = ? LIMIT 1", (email,)).fetchone():
+            return error_response("Email is already registered", 409)
+
+        pw_hash = generate_password_hash(password)
+        c.execute(
+            """INSERT INTO chat_users (name, username, phone, email, password_hash, gender, role, is_active)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 1)""",
+            (full_name, clean_u, phone, email or None, pw_hash, gender, role),
+        )
+        new_id = c.lastrowid
+        chat_user = dict(c.execute(
+            "SELECT id, google_sub, email, phone, name, username, gender, profile_image, role, is_active FROM chat_users WHERE id = ?",
+            (new_id,),
+        ).fetchone())
+        get_or_create_chat_room(conn, new_id, full_name, clean_u)
+        log_chat_security_event(conn, new_id, "ADMIN_CREATE_USER", f"Created @{clean_u} from admin panel")
+        _log_chat_admin_audit(conn, 'ADMIN_CREATE_USER', 'chat_users', new_id, f"Created @{clean_u}")
+        notified = _notify_contacts_user_joined(conn, chat_user)
+        conn.commit()
+        _emit_contact_joined_events(new_id, notified)
+        return success_response({'user': chat_user}, f"Created @{clean_u}", 201)
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/users/<int:uid>', methods=['GET'])
+@admin_token_required
+def admin_control_get_user(uid):
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        row = c.execute(
+            """SELECT id, google_sub, email, phone, name, username, gender, bio, profile_image, role,
+                      COALESCE(is_active, 1) AS is_active, COALESCE(min_token_iat, 0) AS min_token_iat,
+                      created_at, last_seen_at,
+                      CASE WHEN public_key IS NOT NULL AND public_key != '' THEN 1 ELSE 0 END AS has_e2ee,
+                      CASE WHEN identity_backup IS NOT NULL AND identity_backup != '' THEN 1 ELSE 0 END AS has_key_backup
+               FROM chat_users WHERE id = ?""",
+            (uid,),
+        ).fetchone()
+        if not row:
+            return error_response("Chat user not found", 404)
+        user = dict(row)
+        _fmt_rows([user], 'created_at', 'last_seen_at')
+        fcm_tokens = [dict(r) for r in c.execute(
+            "SELECT id, device_type, device_model, SUBSTR(fcm_token, 1, 24) AS token_prefix, updated_at FROM chat_push_tokens WHERE chat_user_id = ?", (uid,),
+        ).fetchall()]
+        web_subs = [dict(r) for r in c.execute(
+            "SELECT id, device_model, SUBSTR(endpoint, 1, 48) AS endpoint_prefix, updated_at FROM chat_push_subscriptions WHERE chat_user_id = ?", (uid,),
+        ).fetchall()]
+        rooms = _fmt_rows([dict(r) for r in c.execute(
+            """SELECT r.id, r.title, r.room_type, r.status, r.last_message, r.last_message_at
+               FROM official_chat_rooms r
+               WHERE r.user_id = ? OR r.user_two_id = ?
+                  OR r.id IN (SELECT room_id FROM official_chat_group_members WHERE user_id = ?)
+               ORDER BY r.last_message_at DESC LIMIT 30""",
+            (uid, uid, uid),
+        ).fetchall()], 'last_message_at')
+        events = _fmt_rows([dict(r) for r in c.execute(
+            """SELECT id, event_type, details, ip_address, created_at
+               FROM official_chat_security_events WHERE user_id = ?
+               ORDER BY id DESC LIMIT 20""",
+            (uid,),
+        ).fetchall()], 'created_at')
+        contacts_count = _admin_count(c, "SELECT COUNT(*) FROM chat_user_contacts WHERE user_id = ?", (uid,))
+        friends_count = _admin_count(
+            c,
+            "SELECT COUNT(*) FROM official_chat_friend_requests WHERE status = 'accepted' AND (sender_id = ? OR receiver_id = ?)",
+            (uid, uid),
+        )
+        return success_response({
+            'user': user,
+            'fcm_tokens': fcm_tokens,
+            'web_subs': web_subs,
+            'rooms': rooms,
+            'security_events': events,
+            'contacts_count': contacts_count,
+            'friends_count': friends_count,
+        }, 'Chat user detail retrieved')
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/users/<int:uid>', methods=['PATCH'])
+@admin_token_required
+def admin_control_patch_user(uid):
+    denied = _require_chat_config_admin()
+    if denied:
+        return denied
+    data = request.get_json(silent=True) or {}
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        row = c.execute(
+            "SELECT id, name, username, phone, email, bio, gender, role, COALESCE(is_active, 1) AS is_active, COALESCE(min_token_iat, 0) AS min_token_iat FROM chat_users WHERE id = ?",
+            (uid,),
+        ).fetchone()
+        if not row:
+            return error_response("Chat user not found", 404)
+        if _target_is_protected(row['role']):
+            return error_response("This account cannot be modified from the admin panel", 403)
+
+        name = (data.get('name') if data.get('name') is not None else row['name']) or ''
+        name = str(name).strip()[:80]
+        if len(name) < 2:
+            return error_response("Name must be at least 2 characters", 400)
+
+        username = row['username']
+        if data.get('username') is not None and str(data.get('username')).strip():
+            clean_u, u_err = clean_and_validate_chat_username(str(data.get('username')))
+            if u_err or not clean_u:
+                return error_response(u_err or "Invalid username", 400)
+            if c.execute("SELECT id FROM chat_users WHERE LOWER(username) = ? AND id != ? LIMIT 1", (clean_u, uid)).fetchone():
+                return error_response(f"Username @{clean_u} is already taken", 409)
+            username = clean_u
+
+        phone = row['phone']
+        if 'phone' in data:
+            raw_phone = str(data.get('phone') or '').strip()
+            if not raw_phone:
+                phone = None
+            else:
+                phone = normalize_chat_phone(raw_phone)
+                if not phone:
+                    return error_response("Valid 10-digit mobile number is required", 400)
+                if c.execute("SELECT id FROM chat_users WHERE phone = ? AND id != ? LIMIT 1", (phone, uid)).fetchone():
+                    return error_response("Mobile number is already registered", 409)
+
+        email = row['email']
+        if 'email' in data:
+            raw_email = str(data.get('email') or '').strip().lower()
+            if not raw_email:
+                email = None
+            else:
+                if not is_valid_chat_email(raw_email):
+                    return error_response("Invalid email address", 400)
+                if c.execute("SELECT id FROM chat_users WHERE LOWER(email) = ? AND id != ? LIMIT 1", (raw_email, uid)).fetchone():
+                    return error_response("Email is already registered", 409)
+                email = raw_email
+
+        bio = str(data.get('bio') if data.get('bio') is not None else (row['bio'] or '')).strip()[:200]
+        gender_raw = data.get('gender') if data.get('gender') is not None else row['gender']
+        gender = str(gender_raw).strip().lower() if gender_raw else None
+        role = str(data.get('role') if data.get('role') is not None else (row['role'] or 'customer')).strip().lower() or 'customer'
+        if role == 'team_system' and str(row['role'] or '').lower() != 'team_system':
+            return error_response("The team_system role is reserved for the verified team account", 400)
+        is_active = int(bool(data.get('is_active'))) if 'is_active' in data else int(row['is_active'])
+        min_token_iat = int(row['min_token_iat'] or 0)
+        if int(row['is_active']) == 1 and is_active == 0:
+            min_token_iat = int(time.time())
+
+        c.execute(
+            """UPDATE chat_users
+               SET name = ?, username = ?, phone = ?, email = ?, bio = ?, gender = ?,
+                   role = ?, is_active = ?, min_token_iat = ?
+               WHERE id = ?""",
+            (name, username, phone, email, bio, gender, role, is_active, min_token_iat, uid),
+        )
+        _log_chat_admin_audit(conn, 'ADMIN_UPDATE_USER', 'chat_users', uid, f"is_active={is_active},role={role}")
+        conn.commit()
+        user = dict(c.execute(
+            "SELECT id, name, username, phone, email, bio, gender, role, is_active, min_token_iat FROM chat_users WHERE id = ?", (uid,),
+        ).fetchone())
+        return success_response({'user': user}, 'Chat user updated')
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/users/<int:uid>/force-logout', methods=['POST'])
+@admin_token_required
+def admin_control_force_logout_user(uid):
+    denied = _require_chat_config_admin()
+    if denied:
+        return denied
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        row = c.execute("SELECT id, role FROM chat_users WHERE id = ?", (uid,)).fetchone()
+        if not row:
+            return error_response("Chat user not found", 404)
+        if _target_is_protected(row['role']):
+            return error_response("This account cannot be modified from the admin panel", 403)
+        now_ts = int(time.time())
+        c.execute("UPDATE chat_users SET min_token_iat = ? WHERE id = ?", (now_ts, uid))
+        _log_chat_admin_audit(conn, 'ADMIN_FORCE_LOGOUT', 'chat_users', uid, 'Forced logout (min_token_iat bump)')
+        conn.commit()
+        return success_response({'min_token_iat': now_ts}, 'User forced to sign out')
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/users/<int:uid>/reset-password', methods=['POST'])
+@admin_token_required
+def admin_control_reset_user_password(uid):
+    denied = _require_chat_config_admin()
+    if denied:
+        return denied
+    data = request.get_json(silent=True) or {}
+    pw_err = chat_password_policy_error(data.get('password') or '')
+    if pw_err:
+        return error_response(pw_err, 400)
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        row = c.execute("SELECT id, role FROM chat_users WHERE id = ?", (uid,)).fetchone()
+        if not row:
+            return error_response("Chat user not found", 404)
+        if _target_is_protected(row['role']):
+            return error_response("This account cannot be modified from the admin panel", 403)
+        now_ts = int(time.time())
+        c.execute(
+            "UPDATE chat_users SET password_hash = ?, min_token_iat = ? WHERE id = ?",
+            (generate_password_hash(data.get('password') or ''), now_ts, uid),
+        )
+        _log_chat_admin_audit(conn, 'ADMIN_PASSWORD_RESET', 'chat_users', uid, 'Password reset by admin')
+        conn.commit()
+        return success_response(None, 'Password reset; user must sign in again')
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/users/<int:uid>', methods=['DELETE'])
+@admin_token_required
+def admin_control_delete_user(uid):
+    denied = _require_chat_config_admin()
+    if denied:
+        return denied
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        row = c.execute("SELECT id, username, role FROM chat_users WHERE id = ?", (uid,)).fetchone()
+        if not row:
+            return error_response("Chat user not found", 404)
+        if str(row['role'] or '').strip().lower() == 'team_system':
+            return error_response("The JDLX Chat Team system account cannot be deleted", 400)
+        if _target_is_protected(row['role']):
+            return error_response("This account cannot be modified from the admin panel", 403)
+
+        room_ids = [r[0] for r in c.execute(
+            "SELECT id FROM official_chat_rooms WHERE (user_id = ? OR user_two_id = ?) AND COALESCE(room_type, 'direct') != 'group'",
+            (uid, uid),
+        ).fetchall()]
+        for rid in room_ids:
+            for tbl, col in (
+                ('official_chat_messages', 'room_id'),
+                ('official_chat_calls', 'room_id'),
+                ('official_chat_read_state', 'room_id'),
+                ('official_chat_room_clears', 'room_id'),
+            ):
+                c.execute(f"DELETE FROM {tbl} WHERE {col} = ?", (rid,))
+            c.execute("DELETE FROM official_chat_rooms WHERE id = ?", (rid,))
+        for sql, params in (
+            ("DELETE FROM official_chat_group_members WHERE user_id = ?", (uid,)),
+            ("DELETE FROM official_chat_friend_requests WHERE sender_id = ? OR receiver_id = ?", (uid, uid)),
+            ("DELETE FROM chat_blocks WHERE blocker_id = ? OR blocked_id = ?", (uid, uid)),
+            ("DELETE FROM chat_user_contacts WHERE user_id = ?", (uid,)),
+            ("DELETE FROM chat_contact_suggestion_alerts WHERE user_id = ? OR suggested_user_id = ?", (uid, uid)),
+            ("DELETE FROM chat_push_tokens WHERE chat_user_id = ?", (uid,)),
+            ("DELETE FROM chat_push_subscriptions WHERE chat_user_id = ?", (uid,)),
+            ("DELETE FROM official_chat_notifications WHERE user_id = ?", (uid,)),
+            ("DELETE FROM official_chat_sso_codes WHERE user_id = ?", (uid,)),
+            ("DELETE FROM chat_message_hides WHERE user_id = ?", (uid,)),
+            ("DELETE FROM chat_message_reactions WHERE user_id = ?", (uid,)),
+            ("DELETE FROM chat_typing WHERE user_id = ?", (uid,)),
+            ("DELETE FROM chat_users WHERE id = ?", (uid,)),
+        ):
+            try:
+                c.execute(sql, params)
+            except Exception:
+                pass
+        _log_chat_admin_audit(conn, 'ADMIN_DELETE_USER', 'chat_users', uid, f"Deleted @{row['username']}")
+        conn.commit()
+        return success_response({'deleted_user_id': uid}, 'Chat user deleted')
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Staff admins
+# ---------------------------------------------------------------------------
+
+@admin_control_bp.route('/admin/staff', methods=['GET'])
+@admin_token_required
+def admin_control_list_staff():
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        if not _admin_table_exists(c, 'users'):
+            return success_response({'admins': []}, 'Staff admins retrieved')
+        rows = [dict(r) for r in c.execute(
+            """SELECT u.id, u.name, u.email, u.role,
+                      COALESCE(u.account_status, 'active') AS account_status,
+                      u.created_at,
+                      a.status AS admin_table_status
+               FROM users u
+               LEFT JOIN admins a ON a.user_id = u.id
+               WHERE LOWER(u.role) IN ('super_admin', 'admin', 'manager', 'support_admin', 'inventory_admin', 'delivery_admin')
+                  OR a.user_id IS NOT NULL
+               ORDER BY u.id ASC"""
+        ).fetchall()]
+        return success_response({'admins': _fmt_rows(rows, 'created_at')}, 'Staff admins retrieved')
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/staff', methods=['POST'])
+@admin_token_required
+def admin_control_create_staff():
+    denied = _require_super_admin()
+    if denied:
+        return denied
+    data = request.get_json(silent=True) or {}
+    name = (data.get('name') or '').strip()
+    email = (data.get('email') or '').strip().lower()
+    role = (data.get('role') or 'admin').strip().lower()
+    password = data.get('password') or ''
+    if role not in CHAT_ADMIN_PANEL_ROLES:
+        return error_response(f"Invalid admin role. Allowed: {', '.join(sorted(CHAT_ADMIN_PANEL_ROLES))}", 400)
+    if not name or not email:
+        return error_response("Name and email are required", 400)
+
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        if not _admin_table_exists(c, 'users'):
+            return error_response("users table missing — run init_db maintenance first", 400)
+        existing = c.execute("SELECT id FROM users WHERE LOWER(email) = ? LIMIT 1", (email,)).fetchone()
+        pw_hash = generate_password_hash(password) if password else None
+        if existing:
+            uid = existing['id']
+            c.execute(
+                "UPDATE users SET name = ?, role = ?, account_status = 'active' WHERE id = ?",
+                (name, role, uid),
+            )
+            if pw_hash:
+                c.execute("UPDATE users SET password_hash = ? WHERE id = ?", (pw_hash, uid))
+        else:
+            google_id = f"web_admin_{secrets.token_hex(8)}"
+            c.execute(
+                """INSERT INTO users (google_id, name, email, role, account_status, password_hash)
+                   VALUES (?, ?, ?, ?, 'active', ?)""",
+                (google_id, name, email, role, pw_hash),
+            )
+            uid = c.lastrowid
+        if _admin_table_exists(c, 'admins') and role in ('admin', 'super_admin'):
+            c.execute(
+                """INSERT INTO admins (user_id, role, status) VALUES (?, ?, 'active')
+                   ON CONFLICT(user_id) DO UPDATE SET role = excluded.role, status = 'active'""",
+                (uid, role),
+            )
+        _log_chat_admin_audit(conn, 'ADMIN_STAFF_UPSERT', 'users', uid, f"{email} role={role}")
+        conn.commit()
+        return success_response({'user_id': uid, 'email': email, 'role': role}, 'Staff admin saved', 201)
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/staff/<int:uid>', methods=['PATCH'])
+@admin_token_required
+def admin_control_patch_staff(uid):
+    denied = _require_super_admin()
+    if denied:
+        return denied
+    data = request.get_json(silent=True) or {}
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        row = c.execute(
+            "SELECT id, role, COALESCE(account_status, 'active') AS account_status FROM users WHERE id = ?",
+            (uid,),
+        ).fetchone()
+        if not row:
+            return error_response("Staff user not found", 404)
+        role = str(data.get('role') if data.get('role') is not None else row['role']).strip().lower()
+        status = str(data.get('account_status') if data.get('account_status') is not None else row['account_status']).strip().lower()
+        if role not in (CHAT_ADMIN_PANEL_ROLES | {'user'}):
+            return error_response("Invalid role", 400)
+        if status not in ('active', 'disabled', 'suspended'):
+            return error_response("Invalid account status", 400)
+        c.execute("UPDATE users SET role = ?, account_status = ? WHERE id = ?", (role, status, uid))
+        if _admin_table_exists(c, 'admins') and role in ('admin', 'super_admin'):
+            c.execute("UPDATE admins SET role = ?, status = ? WHERE user_id = ?", (role, status, uid))
+        _log_chat_admin_audit(conn, 'ADMIN_STAFF_PATCH', 'users', uid, f"role={role},status={status}")
+        conn.commit()
+        return success_response({'id': uid, 'role': role, 'account_status': status}, 'Staff admin updated')
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/staff/<int:uid>/mint-token', methods=['POST'])
+@admin_token_required
+def admin_control_mint_staff_token(uid):
+    denied = _require_super_admin()
+    if denied:
+        return denied
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        row = c.execute(
+            "SELECT id, email, name, role, COALESCE(account_status, 'active') AS account_status FROM users WHERE id = ?",
+            (uid,),
+        ).fetchone()
+        if not row:
+            return error_response("Staff user not found", 404)
+        role = str(row['role'] or '').strip().lower()
+        if role not in CHAT_ADMIN_PANEL_ROLES or row['account_status'] != 'active':
+            return error_response("Only active staff admins can be issued a panel token", 400)
+        now_ts = int(time.time())
+        token = jwt.encode({
+            'user_id': int(row['id']),
+            'sub': str(row['id']),
+            'email': row['email'],
+            'name': row['name'],
+            'role': role,
+            'type': 'admin',
+            'iat': now_ts,
+            'exp': now_ts + 3600,
+        }, get_secret_key(), algorithm='HS256')
+        if isinstance(token, bytes):
+            token = token.decode('utf-8')
+        _log_chat_admin_audit(conn, 'ADMIN_MINT_TOKEN', 'users', uid, f"Minted 1h panel token for {row['email']}")
+        conn.commit()
+        return success_response(
+            {'token': token, 'expires_in_seconds': 3600, 'role': role},
+            'Panel token minted (valid 1 hour)',
+        )
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Rooms: detail, members, message/room deletion
+# ---------------------------------------------------------------------------
+
+@admin_control_bp.route('/admin/rooms/<int:room_id>', methods=['GET'])
+@admin_token_required
+def admin_control_room_detail(room_id):
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        row = c.execute(
+            f"""SELECT r.*, {_ROOM_KIND_SQL} AS display_room_type,
+                       u1.name AS user_name, u1.username AS user_username, u1.phone AS user_phone,
+                       u2.name AS user_two_name, u2.username AS user_two_username, u2.phone AS user_two_phone
+                FROM official_chat_rooms r
+                LEFT JOIN chat_users u1 ON u1.id = r.user_id
+                LEFT JOIN chat_users u2 ON u2.id = r.user_two_id
+                WHERE r.id = ?""",
+            (room_id,),
+        ).fetchone()
+        if not row:
+            return error_response("Room not found", 404)
+        room = dict(row)
+        room['room_type'] = room.pop('display_room_type', room.get('room_type'))
+        room.pop('e2e_secret', None)
+        _fmt_rows([room], 'created_at', 'last_message_at')
+
+        messages = _fmt_rows([dict(r) for r in c.execute(
+            """SELECT id, room_id, user_id, sender_type, sender_name, username, message,
+                      media_url, message_type, is_read, COALESCE(deleted, 0) AS deleted, created_at
+               FROM official_chat_messages WHERE room_id = ? ORDER BY id DESC LIMIT 120""",
+            (room_id,),
+        ).fetchall()], 'created_at')
+        messages.reverse()
+        for msg in messages:
+            text = msg.get('message') or ''
+            encrypted = isinstance(text, str) and (text.startswith('enc:v1:') or text.startswith('enc:v2:'))
+            msg['is_encrypted'] = encrypted
+            msg['display_message'] = '[End-to-End Encrypted Message]' if encrypted else text
+
+        members = []
+        try:
+            members = _fmt_rows([dict(r) for r in c.execute(
+                """SELECT gm.room_id, gm.user_id, gm.role, gm.joined_at,
+                          u.name, u.username, u.phone
+                   FROM official_chat_group_members gm
+                   LEFT JOIN chat_users u ON u.id = gm.user_id
+                   WHERE gm.room_id = ?
+                   ORDER BY (gm.role = 'admin') DESC, gm.joined_at ASC""",
+                (room_id,),
+            ).fetchall()], 'joined_at')
+        except Exception:
+            members = []
+        return success_response({'room': room, 'messages': messages, 'members': members}, 'Room detail retrieved')
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/rooms/<int:room_id>', methods=['PATCH'])
+@admin_token_required
+def admin_control_patch_room(room_id):
+    denied = _require_chat_config_admin()
+    if denied:
+        return denied
+    data = request.get_json(silent=True) or {}
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        if not c.execute("SELECT id FROM official_chat_rooms WHERE id = ?", (room_id,)).fetchone():
+            return error_response("Room not found", 404)
+        changed = []
+        if data.get('status') is not None:
+            status_val = str(data.get('status')).strip().lower()
+            if status_val not in ('active', 'closed', 'flagged'):
+                return error_response("Invalid room status", 400)
+            c.execute("UPDATE official_chat_rooms SET status = ? WHERE id = ?", (status_val, room_id))
+            changed.append('status')
+        if data.get('assigned_specialist') is not None:
+            c.execute(
+                "UPDATE official_chat_rooms SET assigned_specialist = ? WHERE id = ?",
+                (str(data.get('assigned_specialist') or '').strip()[:120], room_id),
+            )
+            changed.append('assigned_specialist')
+        if data.get('title') is not None and str(data.get('title') or '').strip():
+            c.execute(
+                "UPDATE official_chat_rooms SET title = ? WHERE id = ?",
+                (str(data.get('title')).strip()[:120], room_id),
+            )
+            changed.append('title')
+        _log_chat_admin_audit(conn, 'ADMIN_PATCH_ROOM', 'official_chat_rooms', room_id, f"Updated: {', '.join(changed) or 'none'}")
+        conn.commit()
+        return success_response({'updated': changed}, 'Room updated')
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/rooms/<int:room_id>/members', methods=['POST'])
+@admin_token_required
+def admin_control_add_room_member(room_id):
+    denied = _require_chat_config_admin()
+    if denied:
+        return denied
+    data = request.get_json(silent=True) or {}
+    identifier = str(data.get('identifier') or '').strip()
+    if not identifier:
+        return error_response("Member identifier is required", 400)
+    role = 'admin' if str(data.get('role') or '').strip().lower() == 'admin' else 'member'
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        room = c.execute("SELECT id, room_type FROM official_chat_rooms WHERE id = ?", (room_id,)).fetchone()
+        if not room or str(room['room_type'] or '') != 'group':
+            return error_response("Group room not found", 404)
+        ident = identifier.lstrip('@').strip().lower()
+        if ident.isdigit():
+            user = c.execute("SELECT id FROM chat_users WHERE id = ? LIMIT 1", (int(ident),)).fetchone()
+        else:
+            user = c.execute("SELECT id FROM chat_users WHERE LOWER(username) = ? LIMIT 1", (ident,)).fetchone()
+        if not user:
+            return error_response("User not found", 404)
+        uid = int(user['id'])
+        c.execute(
+            """INSERT INTO official_chat_group_members (room_id, user_id, role) VALUES (?, ?, ?)
+               ON CONFLICT(room_id, user_id) DO UPDATE SET role = excluded.role""",
+            (room_id, uid, role),
+        )
+        _log_chat_admin_audit(conn, 'ADMIN_ROOM_MEMBER_ADD', 'official_chat_rooms', room_id, f"user={uid} role={role}")
+        conn.commit()
+        return success_response({'user_id': uid, 'role': role}, 'Group member saved')
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/rooms/<int:room_id>/members/<int:member_id>', methods=['PATCH'])
+@admin_token_required
+def admin_control_patch_room_member(room_id, member_id):
+    denied = _require_chat_config_admin()
+    if denied:
+        return denied
+    data = request.get_json(silent=True) or {}
+    role = str(data.get('role') or '').strip().lower()
+    if role not in ('admin', 'member'):
+        return error_response("Invalid member role", 400)
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        c.execute(
+            "UPDATE official_chat_group_members SET role = ? WHERE room_id = ? AND user_id = ?",
+            (role, room_id, member_id),
+        )
+        if not c.rowcount:
+            return error_response("Group member not found", 404)
+        _log_chat_admin_audit(conn, 'ADMIN_ROOM_MEMBER_ROLE', 'official_chat_rooms', room_id, f"user={member_id} role={role}")
+        conn.commit()
+        return success_response({'user_id': member_id, 'role': role}, 'Group member updated')
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/rooms/<int:room_id>/members/<int:member_id>', methods=['DELETE'])
+@admin_token_required
+def admin_control_remove_room_member(room_id, member_id):
+    denied = _require_chat_config_admin()
+    if denied:
+        return denied
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        c.execute("DELETE FROM official_chat_group_members WHERE room_id = ? AND user_id = ?", (room_id, member_id))
+        _log_chat_admin_audit(conn, 'ADMIN_ROOM_MEMBER_REMOVE', 'official_chat_rooms', room_id, f"user={member_id}")
+        conn.commit()
+        return success_response(None, 'Group member removed')
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/messages/<int:msg_id>', methods=['DELETE'])
+@admin_token_required
+def admin_control_delete_message(msg_id):
+    denied = _require_chat_config_admin()
+    if denied:
+        return denied
+    hard = str(request.args.get('hard') or '').strip() == '1'
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        if not c.execute("SELECT id FROM official_chat_messages WHERE id = ? LIMIT 1", (msg_id,)).fetchone():
+            return error_response("Message not found", 404)
+        if hard:
+            c.execute("DELETE FROM chat_message_reactions WHERE message_id = ?", (msg_id,))
+            c.execute("DELETE FROM chat_message_hides WHERE message_id = ?", (msg_id,))
+            c.execute("DELETE FROM official_chat_messages WHERE id = ?", (msg_id,))
+        else:
+            c.execute(
+                "UPDATE official_chat_messages SET deleted = 1, message = '[Removed by Admin]', media_url = NULL WHERE id = ?",
+                (msg_id,),
+            )
+        _log_chat_admin_audit(conn, 'ADMIN_DELETE_MESSAGE', 'official_chat_messages', msg_id, f"hard={hard}")
+        conn.commit()
+        return success_response({'deleted': msg_id, 'hard': hard}, 'Message deleted')
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/rooms/<int:room_id>', methods=['DELETE'])
+@admin_token_required
+def admin_control_delete_room(room_id):
+    denied = _require_chat_config_admin()
+    if denied:
+        return denied
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        if not c.execute("SELECT id FROM official_chat_rooms WHERE id = ?", (room_id,)).fetchone():
+            return error_response("Room not found", 404)
+        for tbl, col in (
+            ('official_chat_messages', 'room_id'),
+            ('official_chat_group_members', 'room_id'),
+            ('official_chat_calls', 'room_id'),
+            ('official_chat_read_state', 'room_id'),
+            ('official_chat_room_clears', 'room_id'),
+            ('chat_typing', 'room_id'),
+            ('official_chat_notifications', 'room_id'),
+        ):
+            try:
+                c.execute(f"DELETE FROM {tbl} WHERE {col} = ?", (room_id,))
+            except Exception:
+                pass
+        c.execute("DELETE FROM official_chat_rooms WHERE id = ?", (room_id,))
+        _log_chat_admin_audit(conn, 'ADMIN_DELETE_ROOM', 'official_chat_rooms', room_id, 'Room deleted')
+        conn.commit()
+        return success_response({'deleted_room_id': room_id}, 'Room deleted')
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Calls monitor
+# ---------------------------------------------------------------------------
+
+@admin_control_bp.route('/admin/calls', methods=['GET'])
+@admin_token_required
+def admin_control_list_calls():
+    state_filter = (request.args.get('state') or 'all').strip().lower()
+    limit = _safe_int_arg('limit', 100, 1, 250)
+    where = "1 = 1"
+    if state_filter == 'live':
+        where += " AND c.state IN ('ringing', 'active')"
+    elif state_filter == 'ended':
+        where += " AND c.state = 'ended'"
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        calls = [dict(r) for r in c.execute(
+            f"""SELECT c.id, c.room_id, c.caller_id, c.callee_id, c.call_type, c.state,
+                       c.started_at, c.answered_at, c.ended_at, c.last_seen,
+                       u1.name AS caller_name, u1.username AS caller_username,
+                       u2.name AS callee_name, u2.username AS callee_username
+                FROM official_chat_calls c
+                LEFT JOIN chat_users u1 ON u1.id = c.caller_id
+                LEFT JOIN chat_users u2 ON u2.id = c.callee_id
+                WHERE {where} ORDER BY c.id DESC LIMIT ?""",
+            (limit,),
+        ).fetchall()]
+        now_ts = int(time.time())
+        for row in calls:
+            def _epoch(v):
+                try:
+                    return int(v)
+                except (TypeError, ValueError):
+                    return 0
+            row['started_epoch'] = _epoch(row.get('started_at'))
+            answered = _epoch(row.get('answered_at'))
+            ended = _epoch(row.get('ended_at'))
+            row['duration_seconds'] = max(0, (ended or now_ts) - answered) if answered else 0
+            row['stale'] = _is_stale_call(row, now_ts) if row.get('state') in ('ringing', 'active') else False
+        return success_response({'calls': calls}, 'Calls retrieved')
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/calls/<int:call_id>/force-end', methods=['POST'])
+@admin_token_required
+def admin_control_force_end_call(call_id):
+    denied = _require_chat_config_admin()
+    if denied:
+        return denied
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        row = c.execute(
+            "SELECT id, room_id, caller_id, callee_id FROM official_chat_calls WHERE id = ?",
+            (call_id,),
+        ).fetchone()
+        if not row:
+            return error_response("Call not found", 404)
+        now_ts = int(time.time())
+        c.execute(
+            "UPDATE official_chat_calls SET state = 'ended', ended_at = ? WHERE id = ?",
+            (now_ts, call_id),
+        )
+        _log_chat_admin_audit(conn, 'ADMIN_FORCE_END_CALL', 'official_chat_calls', call_id, f"room={row['room_id']}")
+        conn.commit()
+        return success_response({'call_id': call_id, 'ended_at': now_ts}, 'Call ended')
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Reports & blocks
+# ---------------------------------------------------------------------------
+
+@admin_control_bp.route('/admin/reports', methods=['GET'])
+@admin_token_required
+def admin_control_list_reports():
+    status = (request.args.get('status') or 'all').strip().lower()
+    where = "1 = 1"
+    params = []
+    if status != 'all':
+        where += " AND COALESCE(rep.status, 'open') = ?"
+        params.append(status)
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        reports = _fmt_rows([dict(r) for r in c.execute(
+            f"""SELECT rep.*, u1.name AS reporter_name, u1.username AS reporter_username,
+                       u2.name AS reported_name, u2.username AS reported_username,
+                       COALESCE(u2.is_active, 1) AS reported_is_active
+                FROM chat_reports rep
+                LEFT JOIN chat_users u1 ON u1.id = rep.reporter_id
+                LEFT JOIN chat_users u2 ON u2.id = rep.reported_id
+                WHERE {where} ORDER BY rep.id DESC LIMIT 150""",
+            params,
+        ).fetchall()], 'created_at')
+        return success_response({'reports': reports}, 'Reports retrieved')
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/reports/<int:report_id>', methods=['PATCH'])
+@admin_token_required
+def admin_control_patch_report(report_id):
+    denied = _require_chat_config_admin()
+    if denied:
+        return denied
+    data = request.get_json(silent=True) or {}
+    status = str(data.get('status') or 'reviewed').strip().lower()
+    if status not in ('open', 'reviewed', 'resolved', 'dismissed'):
+        return error_response("Invalid report status", 400)
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        row = c.execute("SELECT * FROM chat_reports WHERE id = ?", (report_id,)).fetchone()
+        if not row:
+            return error_response("Report not found", 404)
+        c.execute("UPDATE chat_reports SET status = ? WHERE id = ?", (status, report_id))
+        if data.get('ban_reported') and row['reported_id']:
+            now_ts = int(time.time())
+            c.execute(
+                "UPDATE chat_users SET is_active = 0, min_token_iat = ? WHERE id = ?",
+                (now_ts, row['reported_id']),
+            )
+            _log_chat_admin_audit(conn, 'ADMIN_BAN_FROM_REPORT', 'chat_users', int(row['reported_id']), f"report={report_id}")
+        if data.get('block_pair') and row['reporter_id'] and row['reported_id']:
+            c.execute(
+                "INSERT OR IGNORE INTO chat_blocks (blocker_id, blocked_id) VALUES (?, ?)",
+                (row['reporter_id'], row['reported_id']),
+            )
+        _log_chat_admin_audit(conn, 'ADMIN_PATCH_REPORT', 'chat_reports', report_id, f"status={status}")
+        conn.commit()
+        return success_response({'id': report_id, 'status': status}, 'Report updated')
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/blocks', methods=['GET'])
+@admin_token_required
+def admin_control_list_blocks():
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        blocks = _fmt_rows([dict(r) for r in c.execute(
+            """SELECT b.blocker_id, b.blocked_id, b.created_at,
+                      u1.name AS blocker_name, u1.username AS blocker_username,
+                      u2.name AS blocked_name, u2.username AS blocked_username
+               FROM chat_blocks b
+               LEFT JOIN chat_users u1 ON u1.id = b.blocker_id
+               LEFT JOIN chat_users u2 ON u2.id = b.blocked_id
+               ORDER BY b.created_at DESC LIMIT 200"""
+        ).fetchall()], 'created_at')
+        return success_response({'blocks': blocks}, 'Blocks retrieved')
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/blocks', methods=['DELETE'])
+@admin_token_required
+def admin_control_delete_block():
+    denied = _require_chat_config_admin()
+    if denied:
+        return denied
+    data = request.get_json(silent=True) or {}
+    blocker_id = data.get('blocker_id')
+    blocked_id = data.get('blocked_id')
+    if not blocker_id or not blocked_id:
+        return error_response("blocker_id and blocked_id are required", 400)
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        c.execute(
+            "DELETE FROM chat_blocks WHERE blocker_id = ? AND blocked_id = ?",
+            (blocker_id, blocked_id),
+        )
+        _log_chat_admin_audit(conn, 'ADMIN_UNBLOCK_PAIR', 'chat_blocks', None, f"{blocker_id}->{blocked_id}")
+        conn.commit()
+        return success_response(None, 'Block removed')
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Notifications & push devices
+# ---------------------------------------------------------------------------
+
+@admin_control_bp.route('/admin/notifications', methods=['GET'])
+@admin_token_required
+def admin_control_list_notifications():
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        notifications = _fmt_rows([dict(r) for r in c.execute(
+            """SELECT n.*, u.username, u.name AS user_name
+               FROM official_chat_notifications n
+               LEFT JOIN chat_users u ON u.id = n.user_id
+               ORDER BY n.id DESC LIMIT 120"""
+        ).fetchall()], 'created_at')
+        return success_response({'notifications': notifications}, 'Notifications retrieved')
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/notifications/<int:nid>', methods=['DELETE'])
+@admin_token_required
+def admin_control_delete_notification(nid):
+    denied = _require_chat_config_admin()
+    if denied:
+        return denied
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        c.execute("DELETE FROM official_chat_notifications WHERE id = ?", (nid,))
+        _log_chat_admin_audit(conn, 'ADMIN_DELETE_NOTIFICATION', 'official_chat_notifications', nid, 'Notification deleted')
+        conn.commit()
+        return success_response(None, 'Notification deleted')
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/push-devices', methods=['GET'])
+@admin_token_required
+def admin_control_list_push_devices():
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        fcm = [dict(r) for r in c.execute(
+            """SELECT t.id, t.chat_user_id, SUBSTR(t.fcm_token, 1, 28) AS token_preview,
+                      t.device_type, t.device_model, t.updated_at, u.username, u.name
+               FROM chat_push_tokens t
+               LEFT JOIN chat_users u ON u.id = t.chat_user_id
+               ORDER BY t.id DESC LIMIT 120"""
+        ).fetchall()]
+        web = [dict(r) for r in c.execute(
+            """SELECT s.id, s.chat_user_id, SUBSTR(s.endpoint, 1, 56) AS endpoint_preview,
+                      s.device_model, s.updated_at, u.username, u.name
+               FROM chat_push_subscriptions s
+               LEFT JOIN chat_users u ON u.id = s.chat_user_id
+               ORDER BY s.id DESC LIMIT 120"""
+        ).fetchall()]
+        return success_response({'fcm': fcm, 'web': web}, 'Push devices retrieved')
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/push-devices/<kind>/<int:device_id>', methods=['DELETE'])
+@admin_token_required
+def admin_control_delete_push_device(kind, device_id):
+    denied = _require_chat_config_admin()
+    if denied:
+        return denied
+    tables = {'fcm': 'chat_push_tokens', 'web': 'chat_push_subscriptions'}
+    kind = str(kind or '').strip().lower()
+    if kind not in tables:
+        return error_response("Invalid push device kind", 400)
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        c.execute(f"DELETE FROM {tables[kind]} WHERE id = ?", (device_id,))
+        _log_chat_admin_audit(conn, 'ADMIN_DELETE_PUSH_DEVICE', tables[kind], device_id, f"kind={kind}")
+        conn.commit()
+        return success_response(None, 'Push device removed')
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Contacts & friend requests
+# ---------------------------------------------------------------------------
+
+@admin_control_bp.route('/admin/contacts', methods=['GET'])
+@admin_token_required
+def admin_control_list_contacts():
+    q = (request.args.get('q') or '').strip()
+    where = "1 = 1"
+    params = []
+    if q:
+        digits = re.sub(r'\D', '', q)
+        if digits:
+            where += " AND (c.contact_phone LIKE ? OR CAST(c.user_id AS TEXT) = ? OR LOWER(COALESCE(c.contact_name, '')) LIKE ?)"
+            params.extend([f"%{digits}%", q, f"%{q.lower()}%"])
+        else:
+            clean = q.lstrip('@').lower()
+            where += " AND (LOWER(COALESCE(c.contact_name, '')) LIKE ? OR LOWER(COALESCE(owner.username, '')) LIKE ? OR LOWER(COALESCE(owner.name, '')) LIKE ?)"
+            params.extend([f"%{clean}%", f"%{clean}%", f"%{clean}%"])
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        contacts = [dict(r) for r in c.execute(
+            f"""SELECT c.id, c.user_id, c.contact_phone, c.contact_name, c.updated_at,
+                       owner.username AS owner_username, owner.name AS owner_name,
+                       matched.id AS matched_user_id, matched.username AS matched_username,
+                       matched.name AS matched_name
+                FROM chat_user_contacts c
+                LEFT JOIN chat_users owner ON owner.id = c.user_id
+                LEFT JOIN chat_users matched ON matched.phone = c.contact_phone
+                WHERE {where} ORDER BY c.id DESC LIMIT 150""",
+            params,
+        ).fetchall()]
+        return success_response({'contacts': contacts}, 'Contacts retrieved')
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/friend-requests', methods=['GET'])
+@admin_token_required
+def admin_control_list_friend_requests():
+    status = (request.args.get('status') or 'all').strip().lower()
+    where = "1 = 1"
+    params = []
+    if status != 'all':
+        where += " AND fr.status = ?"
+        params.append(status)
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        requests_list = [dict(r) for r in c.execute(
+            f"""SELECT fr.*, u1.name AS sender_name, u1.username AS sender_username,
+                       u2.name AS receiver_name, u2.username AS receiver_username
+                FROM official_chat_friend_requests fr
+                LEFT JOIN chat_users u1 ON u1.id = fr.sender_id
+                LEFT JOIN chat_users u2 ON u2.id = fr.receiver_id
+                WHERE {where} ORDER BY fr.id DESC LIMIT 150""",
+            params,
+        ).fetchall()]
+        return success_response({'requests': requests_list}, 'Friend requests retrieved')
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/friend-requests/<int:fr_id>', methods=['PATCH'])
+@admin_token_required
+def admin_control_patch_friend_request(fr_id):
+    denied = _require_chat_config_admin()
+    if denied:
+        return denied
+    data = request.get_json(silent=True) or {}
+    status = str(data.get('status') or '').strip().lower()
+    if status not in ('pending', 'accepted', 'declined'):
+        return error_response("Invalid friend request status", 400)
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        row = c.execute("SELECT * FROM official_chat_friend_requests WHERE id = ?", (fr_id,)).fetchone()
+        if not row:
+            return error_response("Friend request not found", 404)
+        c.execute(
+            "UPDATE official_chat_friend_requests SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            (status, fr_id),
+        )
+        if status == 'accepted':
+            try:
+                get_or_create_direct_room(conn, int(row['sender_id']), int(row['receiver_id']))
+            except Exception:
+                pass
+        _log_chat_admin_audit(conn, 'ADMIN_PATCH_FRIEND_REQUEST', 'official_chat_friend_requests', fr_id, f"status={status}")
+        conn.commit()
+        return success_response({'id': fr_id, 'status': status}, 'Friend request updated')
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/friend-requests/<int:fr_id>', methods=['DELETE'])
+@admin_token_required
+def admin_control_delete_friend_request(fr_id):
+    denied = _require_chat_config_admin()
+    if denied:
+        return denied
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        c.execute("DELETE FROM official_chat_friend_requests WHERE id = ?", (fr_id,))
+        _log_chat_admin_audit(conn, 'ADMIN_DELETE_FRIEND_REQUEST', 'official_chat_friend_requests', fr_id, 'Friend request deleted')
+        conn.commit()
+        return success_response(None, 'Friend request deleted')
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Generic system settings + legal texts
+# ---------------------------------------------------------------------------
+
+@admin_control_bp.route('/admin/system-settings', methods=['GET'])
+@admin_token_required
+def admin_control_list_system_settings():
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        rows = [dict(r) for r in c.execute(
+            "SELECT key, value FROM system_settings ORDER BY key ASC"
+        ).fetchall()]
+        return success_response({'settings': rows}, 'System settings retrieved')
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/system-settings', methods=['POST'])
+@admin_token_required
+def admin_control_upsert_system_settings():
+    denied = _require_chat_config_admin()
+    if denied:
+        return denied
+    data = request.get_json(silent=True) or {}
+    updates = data.get('settings')
+    if not isinstance(updates, dict):
+        if 'key' in data:
+            updates = {data.get('key'): data.get('value')}
+        else:
+            return error_response("settings object or key/value is required", 400)
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        written = []
+        for raw_key, raw_value in updates.items():
+            key = str(raw_key or '').strip()[:120]
+            if not key:
+                continue
+            c.execute(
+                """INSERT INTO system_settings (key, value) VALUES (?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                (key, str(raw_value or '')),
+            )
+            written.append(key)
+        _log_chat_admin_audit(conn, 'ADMIN_SYSTEM_SETTINGS', 'system_settings', None, f"Keys: {', '.join(written)[:400]}")
+        conn.commit()
+        return success_response({'updated_keys': written}, 'System settings saved')
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/system-settings/<path:key>', methods=['DELETE'])
+@admin_token_required
+def admin_control_delete_system_setting(key):
+    denied = _require_chat_config_admin()
+    if denied:
+        return denied
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        c.execute("DELETE FROM system_settings WHERE key = ?", (str(key),))
+        _log_chat_admin_audit(conn, 'ADMIN_DELETE_SYSTEM_SETTING', 'system_settings', None, f"key={key}")
+        conn.commit()
+        return success_response(None, 'Setting deleted (app default restored)')
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/legal/<page>', methods=['GET'])
+@admin_token_required
+def admin_control_get_legal(page):
+    key = _LEGAL_PAGE_KEYS.get(str(page or '').strip().lower())
+    if not key:
+        return error_response("Unknown legal page", 404)
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        row = c.execute("SELECT value FROM system_settings WHERE key = ?", (key,)).fetchone()
+        return success_response(
+            {'page': page, 'key': key, 'content': (row['value'] if row and row['value'] else '')},
+            'Legal text retrieved',
+        )
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/legal/<page>', methods=['POST'])
+@admin_token_required
+def admin_control_post_legal(page):
+    denied = _require_chat_config_admin()
+    if denied:
+        return denied
+    page_key = str(page or '').strip().lower()
+    key = _LEGAL_PAGE_KEYS.get(page_key)
+    if not key:
+        return error_response("Unknown legal page", 400)
+    data = request.get_json(silent=True) or {}
+    content = data.get('content')
+    if not isinstance(content, str) or not content.strip():
+        return error_response("Legal content is required", 400)
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        c.execute(
+            """INSERT INTO system_settings (key, value) VALUES (?, ?)
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+            (key, content.strip()),
+        )
+        _log_chat_admin_audit(conn, f'ADMIN_UPDATE_{page_key.upper()}', 'system_settings', None, f"key={key}")
+        conn.commit()
+        return success_response({'key': key}, 'Legal text saved')
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Media vault
+# ---------------------------------------------------------------------------
+
+def _upload_folder():
+    configured = current_app.config.get('UPLOAD_FOLDER')
+    if configured:
+        return configured
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), 'static', 'uploads')
+
+
+@admin_control_bp.route('/admin/media', methods=['GET'])
+@admin_token_required
+def admin_control_list_media():
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        if not _admin_table_exists(c, 'uploaded_media'):
+            return success_response({'media': []}, 'Media retrieved')
+        rows = [dict(r) for r in c.execute(
+            """SELECT id, filename, mime_type, LENGTH(data) AS byte_size, created_at
+               FROM uploaded_media ORDER BY id DESC LIMIT 120"""
+        ).fetchall()]
+        folder = _upload_folder()
+        for row in rows:
+            _fmt_rows([row], 'created_at')
+            on_disk = os.path.isfile(os.path.join(folder, os.path.basename(row.get('filename') or '')))
+            row['preview_url'] = signed_media_url(f"/static/uploads/{row['filename']}") if on_disk else None
+        return success_response({'media': rows}, 'Media retrieved')
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/media/<path:filename>', methods=['DELETE'])
+@admin_token_required
+def admin_control_delete_media(filename):
+    denied = _require_chat_config_admin()
+    if denied:
+        return denied
+    safe = os.path.basename(str(filename or ''))
+    if not safe:
+        return error_response("Invalid filename", 400)
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        if _admin_table_exists(c, 'uploaded_media'):
+            c.execute("DELETE FROM uploaded_media WHERE filename = ?", (safe,))
+        _log_chat_admin_audit(conn, 'ADMIN_DELETE_MEDIA', 'uploaded_media', None, f"filename={safe}")
+        conn.commit()
+    finally:
+        conn.close()
+    try:
+        disk_path = os.path.join(_upload_folder(), safe)
+        if os.path.isfile(disk_path):
+            os.unlink(disk_path)
+    except OSError:
+        pass
+    return success_response(None, 'Media deleted')
+
+
+# ---------------------------------------------------------------------------
+# Rate-limit clearing (list already exists at /admin/security/rate-limits)
+# ---------------------------------------------------------------------------
+
+@admin_control_bp.route('/admin/security/rate-limits', methods=['DELETE'])
+@admin_token_required
+def admin_control_clear_rate_limits():
+    denied = _require_chat_config_admin()
+    if denied:
+        return denied
+    key = (request.args.get('key') or '').strip()
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        if key:
+            c.execute("DELETE FROM chat_rate_limits WHERE key = ?", (key,))
+        else:
+            c.execute("DELETE FROM chat_rate_limits")
+        affected = c.rowcount or 0
+        _log_chat_admin_audit(conn, 'ADMIN_CLEAR_RATE_LIMITS', 'chat_rate_limits', None, f"key={key or 'ALL'} cleared={affected}")
+        conn.commit()
+        return success_response({'cleared': affected}, f"Cleared {affected} rate-limit bucket(s)")
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# DB browser + SQL console (super-admin writes only, always audited)
+# ---------------------------------------------------------------------------
+
+def _quote_ident(name):
+    return '"' + str(name).replace('"', '""') + '"'
+
+
+@admin_control_bp.route('/admin/db/tables', methods=['GET'])
+@admin_token_required
+def admin_control_db_tables():
+    include_counts = str(request.args.get('counts') or '').strip().lower() in ('1', 'true', 'yes')
+    include_columns = str(request.args.get('columns') or '').strip().lower() in ('1', 'true', 'yes')
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        names = [r[0] for r in c.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC"
+        ).fetchall()]
+        tables = []
+        for name in names:
+            entry = {'name': name, 'row_count': -1, 'columns': []}
+            if include_counts:
+                entry['row_count'] = _admin_count(c, f"SELECT COUNT(*) FROM {_quote_ident(name)}")
+            if include_columns:
+                try:
+                    entry['columns'] = [dict(r) for r in c.execute(f"PRAGMA table_info({_quote_ident(name)})").fetchall()]
+                except Exception:
+                    entry['columns'] = []
+            tables.append(entry)
+        return success_response({'tables': tables, 'counts_included': include_counts}, 'DB tables retrieved')
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/db/table/<table_name>', methods=['GET'])
+@admin_token_required
+def admin_control_db_table_rows(table_name):
+    limit = _safe_int_arg('limit', 50, 1, 200)
+    offset = _safe_int_arg('offset', 0, 0, 1000000)
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        if not _admin_table_exists(c, table_name):
+            return error_response("Table not found", 404)
+        columns = [r['name'] for r in c.execute(f"PRAGMA table_info({_quote_ident(table_name)})").fetchall()]
+        total = _admin_count(c, f"SELECT COUNT(*) FROM {_quote_ident(table_name)}")
+        select_cols = []
+        for col in columns:
+            if table_name == 'uploaded_media' and col == 'data':
+                select_cols.append(f"('[BLOB ' || LENGTH({_quote_ident(col)}) || ' bytes]') AS {_quote_ident(col)}")
+            else:
+                select_cols.append(_quote_ident(col))
+        rows = []
+        for r in c.execute(
+            f"SELECT {', '.join(select_cols)} FROM {_quote_ident(table_name)} ORDER BY rowid DESC LIMIT ? OFFSET ?",
+            (limit, offset),
+        ).fetchall():
+            row = {}
+            for col in columns:
+                val = r[col]
+                if isinstance(val, (bytes, bytearray)):
+                    val = f"[BINARY {len(val)} bytes]"
+                row[col] = val
+            rows.append(row)
+        return success_response(
+            {'table': table_name, 'columns': columns, 'rows': rows, 'total': total, 'limit': limit, 'offset': offset},
+            'DB table rows retrieved',
+        )
+    finally:
+        conn.close()
+
+
+_SQL_WRITE_RE = re.compile(r'\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|VACUUM|ATTACH|DETACH|REINDEX)\b', re.I)
+
+
+def _leading_sql_keyword(sql):
+    text = sql.lstrip()
+    while text:
+        if text.startswith('--'):
+            nl = text.find('\n')
+            if nl < 0:
+                return ''
+            text = text[nl + 1:].lstrip()
+            continue
+        if text.startswith('/*'):
+            end = text.find('*/')
+            if end < 0:
+                return ''
+            text = text[end + 2:].lstrip()
+            continue
+        break
+    m = re.match(r'[A-Za-z]+', text)
+    return m.group(0).upper().rstrip(';(') if m else ''
+
+
+@admin_control_bp.route('/admin/db/query', methods=['POST'])
+@admin_token_required
+def admin_control_db_query():
+    denied = _require_chat_config_admin()
+    if denied:
+        return denied
+    data = request.get_json(silent=True) or {}
+    sql = str(data.get('sql') or '').strip()
+    allow_write = data.get('allow_write') is True
+    if not sql:
+        return error_response("SQL is required", 400)
+    stripped = sql.rstrip(';').strip()
+    if ';' in stripped:
+        return error_response("Only one SQL statement is allowed", 400)
+    first_word = _leading_sql_keyword(stripped)
+    has_write_kw = bool(_SQL_WRITE_RE.search(stripped))
+    is_read = first_word in ('SELECT', 'PRAGMA', 'EXPLAIN') or (first_word == 'WITH' and not has_write_kw)
+    if not is_read:
+        if not allow_write:
+            return error_response(f"{first_word or 'Write'} query blocked — enable Allow Write SQL (super-admin only)", 403)
+        denied = _require_super_admin()
+        if denied:
+            return denied
+    conn = get_db()
+    try:
+        c = conn.cursor()
+        started = time.monotonic()
+        try:
+            cursor = c.execute(stripped)
+        except Exception as exc:
+            return error_response(f"SQL Error: {exc}", 400)
+        elapsed_ms = round((time.monotonic() - started) * 1000, 1)
+        _log_chat_admin_audit(
+            conn, 'ADMIN_DB_QUERY', 'database', None,
+            f"{'READ' if is_read else 'WRITE'}: {stripped[:160]}",
+        )
+        if is_read or cursor.description:
+            fetched = cursor.fetchmany(250)
+            columns = [d[0] for d in cursor.description] if cursor.description else []
+            rows = []
+            for r in fetched:
+                row = {}
+                for idx, col in enumerate(columns):
+                    val = r[idx]
+                    if isinstance(val, (bytes, bytearray)):
+                        val = f"[BINARY {len(val)} bytes]"
+                    row[col] = val
+                rows.append(row)
+            if not is_read:
+                conn.commit()
+            return success_response(
+                {'kind': 'rows', 'columns': columns, 'rows': rows, 'truncated': len(fetched) == 250, 'elapsed_ms': elapsed_ms},
+                'Query executed',
+            )
+        conn.commit()
+        return success_response(
+            {'kind': 'write', 'rowcount': cursor.rowcount if cursor.rowcount is not None else 0, 'elapsed_ms': elapsed_ms},
+            'Query executed',
+        )
+    finally:
+        conn.close()
+
+

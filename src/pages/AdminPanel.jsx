@@ -27,6 +27,10 @@ import {
   Smartphone,
   KeyRound,
   Database,
+  Phone,
+  Flag,
+  Server,
+  ShieldCheck,
 } from 'lucide-react'
 import {
   setMemoryAdminToken,
@@ -59,6 +63,53 @@ import {
   getAdminSupportTicket,
   postAdminSupportReply,
   updateAdminSupportTicket,
+  getAdminOverview,
+  getAdminControlStatus,
+  getAdminHealthProbe,
+  postAdminMaintenance,
+  getAdminChatUsers,
+  createAdminChatUser,
+  getAdminChatUser,
+  patchAdminChatUser,
+  forceLogoutAdminChatUser,
+  resetAdminChatUserPassword,
+  deleteAdminChatUser,
+  getAdminStaff,
+  createAdminStaff,
+  patchAdminStaff,
+  mintAdminStaffToken,
+  getAdminRoomDetail,
+  addAdminRoomMember,
+  patchAdminRoomMember,
+  removeAdminRoomMember,
+  deleteAdminMessage,
+  deleteAdminRoom,
+  getAdminCalls,
+  forceEndAdminCall,
+  getAdminReports,
+  patchAdminReport,
+  getAdminBlocks,
+  deleteAdminBlock,
+  getAdminNotifications,
+  deleteAdminNotification,
+  getAdminPushDevices,
+  deleteAdminPushDevice,
+  getAdminContacts,
+  getAdminFriendRequests,
+  patchAdminFriendRequest,
+  deleteAdminFriendRequest,
+  getAdminSystemSettings,
+  postAdminSystemSettings,
+  deleteAdminSystemSetting,
+  getAdminLegal,
+  postAdminLegal,
+  getAdminMedia,
+  deleteAdminMedia,
+  clearAdminRateLimits,
+  getAdminDbTables,
+  getAdminDbTable,
+  postAdminDbQuery,
+  uploadAdminLogoFile,
 } from '../utils/adminApi'
 import { isCapacitorNative } from '../config'
 import { registerNativeBackHandler } from '../utils/nativeBackHandler'
@@ -66,10 +117,16 @@ import { registerNativeBackHandler } from '../utils/nativeBackHandler'
 const SECTIONS = [
   { id: 'dashboard', label: 'Dashboard', icon: BarChart3 },
   { id: 'rooms', label: 'Chats', icon: MessageCircle },
+  { id: 'users', label: 'Users', icon: Users },
+  { id: 'calls', label: 'Calls', icon: Phone },
+  { id: 'reports', label: 'Reports', icon: Flag },
+  { id: 'contacts', label: 'Contacts', icon: Smartphone },
   { id: 'security', label: 'Security', icon: Shield },
   { id: 'broadcast', label: 'Broadcast', icon: Activity },
   { id: 'support', label: 'Support', icon: LifeBuoy },
   { id: 'flows', label: 'Flow Health', icon: Activity },
+  { id: 'staff', label: 'Staff', icon: ShieldCheck },
+  { id: 'system', label: 'System', icon: Server },
   { id: 'settings', label: 'Settings', icon: Settings },
 ]
 
@@ -82,10 +139,11 @@ const FLOWS_ROLES = new Set(['super_admin', 'admin', 'manager', 'team_admin', 's
 const SUPPORT_ROLES = new Set(['super_admin', 'admin', 'manager', 'support_admin'])
 
 const canUseSection = (sectionId, role) => {
-  if (sectionId === 'settings') return SETTINGS_ROLES.has(role)
+  if (sectionId === 'settings' || sectionId === 'system') return SETTINGS_ROLES.has(role)
   if (sectionId === 'broadcast') return BROADCAST_ROLES.has(role)
   if (sectionId === 'flows') return FLOWS_ROLES.has(role)
   if (sectionId === 'support') return SUPPORT_ROLES.has(role)
+  if (sectionId === 'staff') return role === 'super_admin'
   return true
 }
 
@@ -164,8 +222,81 @@ export default function AdminPanel() {
   const [analyticsLoading, setAnalyticsLoading] = useState(false)
   const [flowHealth, setFlowHealth] = useState(null)
 
+  // Control Center state (ported from the local_admin tool)
+  const [chatUsersList, setChatUsersList] = useState([])
+  const [chatUsersTotal, setChatUsersTotal] = useState(0)
+  const [chatUsersLoading, setChatUsersLoading] = useState(false)
+  const [userSearch, setUserSearch] = useState('')
+  const [userStatusFilter, setUserStatusFilter] = useState('all')
+  const [userSort, setUserSort] = useState({ key: 'id', dir: 'desc' })
+  const [userOffset, setUserOffset] = useState(0)
+  const [showCreateUser, setShowCreateUser] = useState(false)
+  const [createUserForm, setCreateUserForm] = useState({ full_name: '', username: '', phone: '', email: '', gender: 'prefer_not_to_say', role: 'customer', password: '' })
+  const [createUserLoading, setCreateUserLoading] = useState(false)
+  const [manageUser, setManageUser] = useState(null)
+  const [manageForm, setManageForm] = useState({ name: '', username: '', phone: '', email: '', bio: '', gender: '', role: 'customer' })
+  const [manageLoading, setManageLoading] = useState(false)
+  const [userActionLoading, setUserActionLoading] = useState(false)
+  const [resetPasswordValue, setResetPasswordValue] = useState('')
+
+  const [staffAdminsList, setStaffAdminsList] = useState([])
+  const [staffLoading, setStaffLoading] = useState(false)
+  const [staffForm, setStaffForm] = useState({ name: '', email: '', role: 'admin', password: '' })
+  const [mintedToken, setMintedToken] = useState('')
+
+  const [adminCalls, setAdminCalls] = useState([])
+  const [callsLoading, setCallsLoading] = useState(false)
+  const [callsStateFilter, setCallsStateFilter] = useState('all')
+  const [callsAutoRefresh, setCallsAutoRefresh] = useState(false)
+
+  const [adminReports, setAdminReports] = useState([])
+  const [reportsLoading, setReportsLoading] = useState(false)
+  const [reportStatusFilter, setReportStatusFilter] = useState('all')
+  const [adminBlocksPairs, setAdminBlocksPairs] = useState([])
+
+  const [adminContacts, setAdminContacts] = useState([])
+  const [contactsLoading, setContactsLoading] = useState(false)
+  const [contactSearch, setContactSearch] = useState('')
+  const [friendRequests, setFriendRequests] = useState([])
+  const [friendStatusFilter, setFriendStatusFilter] = useState('all')
+
+  const [sysOverview, setSysOverview] = useState(null)
+  const [sysStatus, setSysStatus] = useState(null)
+  const [sysHealth, setSysHealth] = useState(null)
+  const [sysLoading, setSysLoading] = useState(false)
+  const [sysTab, setSysTab] = useState('overview')
+  const [systemSettingsList, setSystemSettingsList] = useState([])
+  const [settingForm, setSettingForm] = useState({ key: '', value: '' })
+  const [legalTexts, setLegalTexts] = useState({ terms: '', privacy: '', grievance: '', child_safety: '', account_deletion: '' })
+  const [mediaList, setMediaList] = useState([])
+  const [mediaLoading, setMediaLoading] = useState(false)
+  const [dbTables, setDbTables] = useState([])
+  const [dbIncludeCounts, setDbIncludeCounts] = useState(true)
+  const [dbTableSearch, setDbTableSearch] = useState('')
+  const [dbSelectedTable, setDbSelectedTable] = useState('')
+  const [dbRowsData, setDbRowsData] = useState(null)
+  const [dbOffset, setDbOffset] = useState(0)
+  const [sqlText, setSqlText] = useState('SELECT COUNT(*) AS users FROM chat_users')
+  const [sqlAllowWrite, setSqlAllowWrite] = useState(false)
+  const [sqlResult, setSqlResult] = useState(null)
+  const [sqlHistory, setSqlHistory] = useState([])
+
+  const [roomDetailData, setRoomDetailData] = useState(null)
+  const [memberIdentifier, setMemberIdentifier] = useState('')
+  const [memberRoleInput, setMemberRoleInput] = useState('member')
+
+  const [broadcastMode, setBroadcastMode] = useState('all')
+  const [broadcastUserIdsText, setBroadcastUserIdsText] = useState('')
+  const [broadcastSingleUserId, setBroadcastSingleUserId] = useState('')
+  const [broadcastSendPush, setBroadcastSendPush] = useState(true)
+  const [pushDevices, setPushDevices] = useState({ fcm: [], web: [] })
+  const [adminNotifications, setAdminNotifications] = useState([])
+  const [broadcastExtrasLoading, setBroadcastExtrasLoading] = useState(false)
+
   const [activeSection, setActiveSection] = useState('dashboard')
   const [adminRole, setAdminRole] = useState(() => getAdminRole())
+  const canWriteSettings = SETTINGS_ROLES.has(adminRole)
+  const isSuperAdmin = adminRole === 'super_admin'
 
   useEffect(() => {
     if (!isCapacitorNative()) return undefined
@@ -476,15 +607,38 @@ export default function AdminPanel() {
   const sendBroadcast = async (e) => {
     e.preventDefault()
     if (!broadcastTitle.trim() || !broadcastMessage.trim()) return
+    const payload = {
+      title: broadcastTitle.trim(),
+      message: broadcastMessage.trim(),
+      mode: broadcastMode,
+      sendPush: broadcastSendPush,
+    }
+    if (broadcastMode === 'selected') {
+      const ids = broadcastUserIdsText.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean)
+      if (ids.length === 0) {
+        setError('Enter at least one user ID for Selected users mode')
+        return
+      }
+      payload.userIds = ids
+    }
+    if (broadcastMode === 'user') {
+      if (!broadcastSingleUserId.trim()) {
+        setError('Enter a target user ID')
+        return
+      }
+      payload.userId = broadcastSingleUserId.trim()
+    }
     setBroadcastLoading(true)
     clearMessages()
     try {
-      const result = await postAdminBroadcast({ title: broadcastTitle.trim(), message: broadcastMessage.trim() })
+      const result = await postAdminBroadcast(payload)
       if (result.success) {
-        setSuccess('Broadcast sent')
+        const delivered = result.data?.delivered
+        setSuccess(delivered != null ? `Broadcast delivered to ${delivered} target(s)` : 'Broadcast sent')
         setBroadcastTitle('')
         setBroadcastMessage('')
         loadBroadcastHistory()
+        loadBroadcastExtras()
       } else {
         setError(result.error || 'Failed to send broadcast')
       }
@@ -496,8 +650,747 @@ export default function AdminPanel() {
   }
 
   useEffect(() => {
-    if (activeSection === 'broadcast') loadBroadcastHistory()
+    if (activeSection === 'broadcast') {
+      loadBroadcastHistory()
+      loadBroadcastExtras()
+    }
   }, [activeSection])
+
+  // ── Control Center handlers (ported from local_admin) ──
+
+  const loadChatUsers = useCallback(async (offset = userOffset) => {
+    setChatUsersLoading(true)
+    try {
+      const result = await getAdminChatUsers({ q: userSearch, status: userStatusFilter, sort: userSort.key, dir: userSort.dir, limit: 50, offset })
+      if (result.success) {
+        setChatUsersList(result.data?.users || [])
+        setChatUsersTotal(result.data?.total || 0)
+      } else {
+        setError(result.error || 'Failed to load users')
+      }
+    } catch (err) {
+      setError(err.message || 'Failed to load users')
+    } finally {
+      setChatUsersLoading(false)
+    }
+  }, [userSearch, userStatusFilter, userSort, userOffset])
+
+  useEffect(() => {
+    if (activeSection === 'users') loadChatUsers(0)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSection, userSearch, userStatusFilter, userSort])
+
+  const handleCreateUser = async (e) => {
+    e.preventDefault()
+    setCreateUserLoading(true)
+    clearMessages()
+    try {
+      const result = await createAdminChatUser(createUserForm)
+      if (result.success) {
+        setSuccess(`User @${result.data?.user?.username || createUserForm.username} created`)
+        setShowCreateUser(false)
+        setCreateUserForm({ full_name: '', username: '', phone: '', email: '', gender: 'prefer_not_to_say', role: 'customer', password: '' })
+        loadChatUsers(0)
+      } else {
+        setError(result.error || 'Failed to create user')
+      }
+    } catch (err) {
+      setError(err.message || 'Failed to create user')
+    } finally {
+      setCreateUserLoading(false)
+    }
+  }
+
+  const openManageUser = async (uid) => {
+    setManageLoading(true)
+    clearMessages()
+    try {
+      const result = await getAdminChatUser(uid)
+      if (result.success) {
+        setManageUser(result.data)
+        const u = result.data?.user || {}
+        setManageForm({
+          name: u.name || '', username: u.username || '', phone: u.phone || '', email: u.email || '',
+          bio: u.bio || '', gender: u.gender || '', role: u.role || 'customer',
+        })
+        setResetPasswordValue('')
+      } else {
+        setError(result.error || 'Failed to load user')
+      }
+    } catch (err) {
+      setError(err.message || 'Failed to load user')
+    } finally {
+      setManageLoading(false)
+    }
+  }
+
+  const refreshManageUser = () => {
+    if (manageUser?.user?.id) openManageUser(manageUser.user.id)
+  }
+
+  const handleSaveManageUser = async (e) => {
+    e.preventDefault()
+    if (!manageUser?.user?.id) return
+    setUserActionLoading(true)
+    clearMessages()
+    try {
+      const result = await patchAdminChatUser(manageUser.user.id, manageForm)
+      if (result.success) {
+        setSuccess('User updated')
+        refreshManageUser()
+        loadChatUsers(userOffset)
+      } else {
+        setError(result.error || 'Failed to update user')
+      }
+    } catch (err) {
+      setError(err.message || 'Failed to update user')
+    } finally {
+      setUserActionLoading(false)
+    }
+  }
+
+  const handleUserToggleActive = async (user) => {
+    setUserActionLoading(true)
+    clearMessages()
+    try {
+      const result = await patchAdminChatUser(user.id, { is_active: !(user.is_active === 1 || user.is_active === true) })
+      if (result.success) {
+        setSuccess(user.is_active ? 'User disabled' : 'User enabled')
+        loadChatUsers(userOffset)
+        refreshManageUser()
+      } else {
+        setError(result.error || 'Failed to update user status')
+      }
+    } catch (err) {
+      setError(err.message || 'Failed to update user status')
+    } finally {
+      setUserActionLoading(false)
+    }
+  }
+
+  const handleForceLogoutUser = async (uid) => {
+    setUserActionLoading(true)
+    clearMessages()
+    try {
+      const result = await forceLogoutAdminChatUser(uid)
+      if (result.success) {
+        setSuccess('User signed out everywhere')
+        refreshManageUser()
+      } else {
+        setError(result.error || 'Force logout failed')
+      }
+    } catch (err) {
+      setError(err.message || 'Force logout failed')
+    } finally {
+      setUserActionLoading(false)
+    }
+  }
+
+  const handleResetUserPassword = async (e) => {
+    e.preventDefault()
+    if (!manageUser?.user?.id || !resetPasswordValue) return
+    setUserActionLoading(true)
+    clearMessages()
+    try {
+      const result = await resetAdminChatUserPassword(manageUser.user.id, resetPasswordValue)
+      if (result.success) {
+        setSuccess('Password reset — user must sign in again')
+        setResetPasswordValue('')
+        refreshManageUser()
+      } else {
+        setError(result.error || 'Password reset failed')
+      }
+    } catch (err) {
+      setError(err.message || 'Password reset failed')
+    } finally {
+      setUserActionLoading(false)
+    }
+  }
+
+  const handleDeleteChatUser = async (user) => {
+    if (!window.confirm(`Delete user @${user.username || user.id}? This permanently removes their direct chats and account. This cannot be undone.`)) return
+    setUserActionLoading(true)
+    clearMessages()
+    try {
+      const result = await deleteAdminChatUser(user.id)
+      if (result.success) {
+        setSuccess('User deleted')
+        setManageUser(null)
+        loadChatUsers(userOffset)
+      } else {
+        setError(result.error || 'Delete failed')
+      }
+    } catch (err) {
+      setError(err.message || 'Delete failed')
+    } finally {
+      setUserActionLoading(false)
+    }
+  }
+
+  const handleUserSort = (key) => {
+    setUserSort((prev) => (prev.key === key ? { key, dir: prev.dir === 'asc' ? 'desc' : 'asc' } : { key, dir: 'desc' }))
+  }
+
+  const loadStaffAdmins = async () => {
+    setStaffLoading(true)
+    try {
+      const result = await getAdminStaff()
+      if (result.success) setStaffAdminsList(result.data?.admins || [])
+      else setError(result.error || 'Failed to load staff')
+    } catch (err) {
+      setError(err.message || 'Failed to load staff')
+    } finally {
+      setStaffLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    if (activeSection === 'staff') loadStaffAdmins()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSection])
+
+  const handleStaffUpsert = async (e) => {
+    e.preventDefault()
+    clearMessages()
+    try {
+      const result = await createAdminStaff(staffForm)
+      if (result.success) {
+        setSuccess('Staff admin saved')
+        setStaffForm({ name: '', email: '', role: 'admin', password: '' })
+        loadStaffAdmins()
+      } else {
+        setError(result.error || 'Failed to save staff admin')
+      }
+    } catch (err) {
+      setError(err.message || 'Failed to save staff admin')
+    }
+  }
+
+  const handleMintStaffToken = async (uid) => {
+    clearMessages()
+    try {
+      const result = await mintAdminStaffToken(uid)
+      if (result.success) {
+        setMintedToken(result.data?.token || '')
+        setSuccess('Panel token minted (valid 1 hour)')
+      } else {
+        setError(result.error || 'Mint failed')
+      }
+    } catch (err) {
+      setError(err.message || 'Mint failed')
+    }
+  }
+
+  const handlePatchStaff = async (uid, payload) => {
+    clearMessages()
+    try {
+      const result = await patchAdminStaff(uid, payload)
+      if (result.success) {
+        setSuccess('Staff admin updated')
+        loadStaffAdmins()
+      } else {
+        setError(result.error || 'Staff update failed')
+      }
+    } catch (err) {
+      setError(err.message || 'Staff update failed')
+    }
+  }
+
+  const loadAdminCallsList = useCallback(async () => {
+    setCallsLoading(true)
+    try {
+      const result = await getAdminCalls({ state: callsStateFilter, limit: 100 })
+      if (result.success) setAdminCalls(result.data?.calls || [])
+      else setError(result.error || 'Failed to load calls')
+    } catch (err) {
+      setError(err.message || 'Failed to load calls')
+    } finally {
+      setCallsLoading(false)
+    }
+  }, [callsStateFilter])
+
+  useEffect(() => {
+    if (activeSection === 'calls') loadAdminCallsList()
+  }, [activeSection, loadAdminCallsList])
+
+  useEffect(() => {
+    if (activeSection !== 'calls' || !callsAutoRefresh) return undefined
+    const timer = setInterval(() => { loadAdminCallsList() }, 4000)
+    return () => clearInterval(timer)
+  }, [activeSection, callsAutoRefresh, loadAdminCallsList])
+
+  const handleForceEndCall = async (callId) => {
+    clearMessages()
+    try {
+      const result = await forceEndAdminCall(callId)
+      if (result.success) {
+        setSuccess('Call ended')
+        loadAdminCallsList()
+      } else {
+        setError(result.error || 'Force-end failed')
+      }
+    } catch (err) {
+      setError(err.message || 'Force-end failed')
+    }
+  }
+
+  const loadReportsAndBlocks = async () => {
+    setReportsLoading(true)
+    try {
+      const [reportsResult, blocksResult] = await Promise.all([
+        getAdminReports(reportStatusFilter),
+        getAdminBlocks(),
+      ])
+      if (reportsResult.success) setAdminReports(reportsResult.data?.reports || [])
+      else setError(reportsResult.error || 'Failed to load reports')
+      if (blocksResult.success) setAdminBlocksPairs(blocksResult.data?.blocks || [])
+    } catch (err) {
+      setError(err.message || 'Failed to load reports')
+    } finally {
+      setReportsLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    if (activeSection === 'reports') loadReportsAndBlocks()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSection, reportStatusFilter])
+
+  const handlePatchReport = async (reportId, payload) => {
+    clearMessages()
+    try {
+      const result = await patchAdminReport(reportId, payload)
+      if (result.success) {
+        setSuccess('Report updated')
+        loadReportsAndBlocks()
+      } else {
+        setError(result.error || 'Report update failed')
+      }
+    } catch (err) {
+      setError(err.message || 'Report update failed')
+    }
+  }
+
+  const handleUnblockPair = async (blockerId, blockedId) => {
+    clearMessages()
+    try {
+      const result = await deleteAdminBlock(blockerId, blockedId)
+      if (result.success) {
+        setSuccess('Block removed')
+        loadReportsAndBlocks()
+      } else {
+        setError(result.error || 'Unblock failed')
+      }
+    } catch (err) {
+      setError(err.message || 'Unblock failed')
+    }
+  }
+
+  const loadContactsAndFriends = async () => {
+    setContactsLoading(true)
+    try {
+      const [contactsResult, friendsResult] = await Promise.all([
+        getAdminContacts(contactSearch),
+        getAdminFriendRequests(friendStatusFilter),
+      ])
+      if (contactsResult.success) setAdminContacts(contactsResult.data?.contacts || [])
+      else setError(contactsResult.error || 'Failed to load contacts')
+      if (friendsResult.success) setFriendRequests(friendsResult.data?.requests || [])
+    } catch (err) {
+      setError(err.message || 'Failed to load contacts')
+    } finally {
+      setContactsLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    if (activeSection === 'contacts') loadContactsAndFriends()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSection, friendStatusFilter])
+
+  const handleFriendPatch = async (frId, status) => {
+    clearMessages()
+    try {
+      const result = await patchAdminFriendRequest(frId, status)
+      if (result.success) {
+        setSuccess('Friend request updated')
+        loadContactsAndFriends()
+      } else {
+        setError(result.error || 'Update failed')
+      }
+    } catch (err) {
+      setError(err.message || 'Update failed')
+    }
+  }
+
+  const handleFriendDelete = async (frId) => {
+    clearMessages()
+    try {
+      const result = await deleteAdminFriendRequest(frId)
+      if (result.success) {
+        setSuccess('Friend request deleted')
+        loadContactsAndFriends()
+      } else {
+        setError(result.error || 'Delete failed')
+      }
+    } catch (err) {
+      setError(err.message || 'Delete failed')
+    }
+  }
+
+  const loadBroadcastExtras = async () => {
+    setBroadcastExtrasLoading(true)
+    try {
+      const [devicesResult, notificationsResult] = await Promise.all([
+        getAdminPushDevices(),
+        getAdminNotifications(),
+      ])
+      if (devicesResult.success) setPushDevices(devicesResult.data || { fcm: [], web: [] })
+      if (notificationsResult.success) setAdminNotifications(notificationsResult.data?.notifications || [])
+    } catch (err) {
+      setError(err.message || 'Failed to load push devices')
+    } finally {
+      setBroadcastExtrasLoading(false)
+    }
+  }
+
+  const handleDeletePushDevice = async (kind, deviceId) => {
+    clearMessages()
+    try {
+      const result = await deleteAdminPushDevice(kind, deviceId)
+      if (result.success) {
+        setSuccess('Push device removed')
+        loadBroadcastExtras()
+      } else {
+        setError(result.error || 'Delete failed')
+      }
+    } catch (err) {
+      setError(err.message || 'Delete failed')
+    }
+  }
+
+  const handleDeleteNotification = async (nid) => {
+    clearMessages()
+    try {
+      const result = await deleteAdminNotification(nid)
+      if (result.success) {
+        setSuccess('Notification deleted')
+        loadBroadcastExtras()
+      } else {
+        setError(result.error || 'Delete failed')
+      }
+    } catch (err) {
+      setError(err.message || 'Delete failed')
+    }
+  }
+
+  const loadRoomDetailData = useCallback(async (roomId) => {
+    if (!roomId) {
+      setRoomDetailData(null)
+      return
+    }
+    const result = await getAdminRoomDetail(roomId)
+    if (result.success) setRoomDetailData(result.data)
+  }, [])
+
+  useEffect(() => {
+    if (activeSection === 'rooms' && selectedRoom?.id) loadRoomDetailData(selectedRoom.id)
+    if (!selectedRoom) setRoomDetailData(null)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSection, selectedRoom?.id])
+
+  const handleAddRoomMember = async (e) => {
+    e.preventDefault()
+    if (!selectedRoom?.id || !memberIdentifier.trim()) return
+    clearMessages()
+    try {
+      const result = await addAdminRoomMember(selectedRoom.id, { identifier: memberIdentifier.trim(), role: memberRoleInput })
+      if (result.success) {
+        setSuccess('Member saved')
+        setMemberIdentifier('')
+        loadRoomDetailData(selectedRoom.id)
+      } else {
+        setError(result.error || 'Add member failed')
+      }
+    } catch (err) {
+      setError(err.message || 'Add member failed')
+    }
+  }
+
+  const handlePatchRoomMember = async (memberId, role) => {
+    if (!selectedRoom?.id) return
+    clearMessages()
+    try {
+      const result = await patchAdminRoomMember(selectedRoom.id, memberId, role)
+      if (result.success) {
+        setSuccess('Member updated')
+        loadRoomDetailData(selectedRoom.id)
+      } else {
+        setError(result.error || 'Member update failed')
+      }
+    } catch (err) {
+      setError(err.message || 'Member update failed')
+    }
+  }
+
+  const handleRemoveRoomMember = async (memberId) => {
+    if (!selectedRoom?.id) return
+    clearMessages()
+    try {
+      const result = await removeAdminRoomMember(selectedRoom.id, memberId)
+      if (result.success) {
+        setSuccess('Member removed')
+        loadRoomDetailData(selectedRoom.id)
+      } else {
+        setError(result.error || 'Remove failed')
+      }
+    } catch (err) {
+      setError(err.message || 'Remove failed')
+    }
+  }
+
+  const handleDeleteRoomMessage = async (msgId, hard = false) => {
+    clearMessages()
+    try {
+      const result = await deleteAdminMessage(msgId, hard)
+      if (result.success) {
+        setSuccess('Message deleted')
+        if (selectedRoom?.id) {
+          const fresh = await getAdminRoomMessages(selectedRoom.id)
+          if (fresh.success) setRoomMessages(fresh.data?.messages || [])
+          loadRoomDetailData(selectedRoom.id)
+        }
+      } else {
+        setError(result.error || 'Delete failed')
+      }
+    } catch (err) {
+      setError(err.message || 'Delete failed')
+    }
+  }
+
+  const handleDeleteSelectedRoom = async () => {
+    if (!selectedRoom?.id) return
+    if (!window.confirm(`Delete room #${selectedRoom.id} permanently? All its messages will be removed. This cannot be undone.`)) return
+    clearMessages()
+    try {
+      const result = await deleteAdminRoom(selectedRoom.id)
+      if (result.success) {
+        setSuccess('Room deleted')
+        setSelectedRoom(null)
+        setRoomMessages([])
+        loadRooms()
+      } else {
+        setError(result.error || 'Delete room failed')
+      }
+    } catch (err) {
+      setError(err.message || 'Delete room failed')
+    }
+  }
+
+  const handleClearRateLimit = async (key) => {
+    clearMessages()
+    try {
+      const result = await clearAdminRateLimits(key || undefined)
+      if (result.success) {
+        setSuccess(`Cleared ${result.data?.cleared ?? 0} rate-limit bucket(s)`)
+        loadRateLimits()
+      } else {
+        setError(result.error || 'Clear failed')
+      }
+    } catch (err) {
+      setError(err.message || 'Clear failed')
+    }
+  }
+
+  const loadSystemAll = useCallback(async () => {
+    setSysLoading(true)
+    try {
+      const [overviewResult, statusResult, settingsResult, mediaResult] = await Promise.all([
+        getAdminOverview(),
+        getAdminControlStatus(),
+        getAdminSystemSettings(),
+        getAdminMedia(),
+      ])
+      if (overviewResult.success) setSysOverview(overviewResult.data)
+      if (statusResult.success) setSysStatus(statusResult.data)
+      if (settingsResult.success) setSystemSettingsList(settingsResult.data?.settings || [])
+      if (mediaResult.success) setMediaList(mediaResult.data?.media || [])
+    } catch (err) {
+      setError(err.message || 'Failed to load system data')
+    } finally {
+      setSysLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (activeSection === 'system') loadSystemAll()
+  }, [activeSection, loadSystemAll])
+
+  const handleHealthProbe = async () => {
+    clearMessages()
+    try {
+      const result = await getAdminHealthProbe()
+      if (result.success) setSysHealth(result.data)
+      else setError(result.error || 'Health probe failed')
+    } catch (err) {
+      setError(err.message || 'Health probe failed')
+    }
+  }
+
+  const handleMaintenance = async (action) => {
+    if (action === 'init_db' && !window.confirm('Run schema init/verify on the production database?')) return
+    clearMessages()
+    try {
+      const result = await postAdminMaintenance(action)
+      if (result.success) {
+        setSuccess(result.data?.affected != null ? `Done — ${result.data.affected} row(s)` : 'Done')
+        loadSystemAll()
+        loadAdminCallsList()
+      } else {
+        setError(result.error || 'Maintenance failed')
+      }
+    } catch (err) {
+      setError(err.message || 'Maintenance failed')
+    }
+  }
+
+  const handleSaveSystemSetting = async (e) => {
+    e.preventDefault()
+    if (!settingForm.key.trim()) return
+    clearMessages()
+    try {
+      const result = await postAdminSystemSettings({ key: settingForm.key.trim(), value: settingForm.value })
+      if (result.success) {
+        setSuccess('Setting saved')
+        setSettingForm({ key: '', value: '' })
+        loadSystemAll()
+      } else {
+        setError(result.error || 'Save failed')
+      }
+    } catch (err) {
+      setError(err.message || 'Save failed')
+    }
+  }
+
+  const handleDeleteSystemSetting = async (key) => {
+    if (!window.confirm(`Delete setting "${key}"? The app default will be restored.`)) return
+    clearMessages()
+    try {
+      const result = await deleteAdminSystemSetting(key)
+      if (result.success) {
+        setSuccess('Setting deleted')
+        loadSystemAll()
+      } else {
+        setError(result.error || 'Delete failed')
+      }
+    } catch (err) {
+      setError(err.message || 'Delete failed')
+    }
+  }
+
+  const loadLegalText = async (page) => {
+    const result = await getAdminLegal(page)
+    if (result.success) {
+      setLegalTexts((prev) => ({ ...prev, [page]: result.data?.content || '' }))
+    }
+  }
+
+  useEffect(() => {
+    if (activeSection !== 'system') return
+    ;['terms', 'privacy', 'grievance', 'child_safety', 'account_deletion'].forEach((page) => { loadLegalText(page) })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSection])
+
+  const handleSaveLegal = async (page) => {
+    const content = legalTexts[page]
+    if (!content?.trim()) {
+      setError('Legal text cannot be empty — delete the setting key to restore the app default.')
+      return
+    }
+    clearMessages()
+    try {
+      const result = await postAdminLegal(page, content)
+      if (result.success) setSuccess('Legal text saved')
+      else setError(result.error || 'Save failed')
+    } catch (err) {
+      setError(err.message || 'Save failed')
+    }
+  }
+
+  const handleDeleteMedia = async (filename) => {
+    if (!window.confirm(`Delete media file "${filename}"?`)) return
+    clearMessages()
+    try {
+      const result = await deleteAdminMedia(filename)
+      if (result.success) {
+        setSuccess('Media deleted')
+        loadSystemAll()
+      } else {
+        setError(result.error || 'Delete failed')
+      }
+    } catch (err) {
+      setError(err.message || 'Delete failed')
+    }
+  }
+
+  const handleUploadLogoFile = async (e) => {
+    const file = e.target.files?.[0]
+    if (!file) return
+    clearMessages()
+    try {
+      const result = await uploadAdminLogoFile(file)
+      if (result.success) {
+        setSuccess('Logo uploaded')
+        setSettingsLogo(result.data?.url || settingsLogo)
+        loadSystemAll()
+      } else {
+        setError(result.error || 'Upload failed')
+      }
+    } catch (err) {
+      setError(err.message || 'Upload failed')
+    } finally {
+      e.target.value = ''
+    }
+  }
+
+  const loadDbTables = useCallback(async () => {
+    const result = await getAdminDbTables({ counts: dbIncludeCounts, columns: false })
+    if (result.success) setDbTables(result.data?.tables || [])
+  }, [dbIncludeCounts])
+
+  useEffect(() => {
+    if (activeSection === 'system' && sysTab === 'db') loadDbTables()
+  }, [activeSection, sysTab, loadDbTables])
+
+  const openDbTable = async (tableName, offset = 0) => {
+    setDbSelectedTable(tableName)
+    setDbOffset(offset)
+    clearMessages()
+    try {
+      const result = await getAdminDbTable(tableName, { limit: 50, offset })
+      if (result.success) setDbRowsData(result.data)
+      else setError(result.error || 'Failed to load table rows')
+    } catch (err) {
+      setError(err.message || 'Failed to load table rows')
+    }
+  }
+
+  const handleDbQuery = async () => {
+    if (!sqlText.trim()) return
+    clearMessages()
+    try {
+      const result = await postAdminDbQuery({ sql: sqlText.trim(), allowWrite: sqlAllowWrite })
+      if (result.success) {
+        setSqlResult(result.data)
+        setSqlHistory((prev) => [sqlText.trim(), ...prev.filter((q) => q !== sqlText.trim())].slice(0, 8))
+      } else {
+        setError(result.error || 'Query failed')
+        setSqlResult(null)
+      }
+    } catch (err) {
+      setError(err.message || 'Query failed')
+    }
+  }
 
   // ── Settings ──
 
@@ -846,7 +1739,7 @@ export default function AdminPanel() {
   // ── Render: Admin Panel ──
 
   return (
-    <div className="min-h-screen bg-[#0a0c0f] text-slate-100">
+    <div className="h-[100dvh] flex flex-col overflow-hidden bg-[#0a0c0f] text-slate-100">
       {/* Top bar */}
       <header className="border-b border-white/10 bg-[#0f1114]/80 backdrop-blur sticky top-0 z-40">
         <div className="flex items-center justify-between px-6 py-4">
@@ -865,9 +1758,9 @@ export default function AdminPanel() {
         </div>
       </header>
 
-      <div className="flex flex-1 overflow-hidden">
+      <div className="flex flex-1 min-h-0 overflow-hidden">
         {/* Sidebar */}
-        <nav className="w-64 border-r border-white/10 bg-[#0f1114]/50 flex flex-col">
+        <nav className="w-64 shrink-0 overflow-y-auto border-r border-white/10 bg-[#0f1114]/50 flex flex-col">
           <div className="p-6">
             <p className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-6">Control Panel</p>
             {visibleSections.map((section) => {
@@ -900,7 +1793,7 @@ export default function AdminPanel() {
         </nav>
 
         {/* Main content */}
-        <main className="flex-1 overflow-y-auto p-8">
+        <main className="flex-1 min-w-0 min-h-0 overflow-y-auto p-8">
           {/* Alerts */}
           {error && (
             <div className="mb-6 p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-400 text-sm flex items-center gap-3">
@@ -1135,6 +2028,14 @@ export default function AdminPanel() {
                   >
                     Flag
                   </button>
+                  {canWriteSettings && (
+                    <button
+                      onClick={() => handleDeleteSelectedRoom()}
+                      className="px-3 py-2 text-xs font-bold text-rose-400 border border-rose-500/40 rounded-lg hover:bg-rose-500/10 inline-flex items-center gap-1.5"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" /> Delete Room
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -1155,9 +2056,20 @@ export default function AdminPanel() {
                               : 'bg-white/5 text-slate-200'
                           } border border-white/10`}>
                             <p className="whitespace-pre-wrap">{msg.message}</p>
-                            <p className="text-[10px] opacity-50 mt-1 text-right">
-                              {msg.sender_name || 'Specialist'} · {formatDate(msg.created_at)}
-                            </p>
+                            <div className="flex items-center justify-between gap-2 mt-1">
+                              <p className="text-[10px] opacity-50">
+                                {msg.sender_name || 'Specialist'} · {formatDate(msg.created_at)}
+                              </p>
+                              {canWriteSettings && (
+                                <button
+                                  onClick={() => handleDeleteRoomMessage(msg.id, false)}
+                                  title="Remove message"
+                                  className="opacity-60 hover:opacity-100 shrink-0 cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
                           </div>
                         </div>
                       ))}
@@ -1191,6 +2103,56 @@ export default function AdminPanel() {
                   </form>
                 </div>
               </div>
+
+              {roomDetailData?.room?.room_type === 'group' && (
+                <div className="mt-6 bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden">
+                  <div className="p-4 border-b border-white/10">
+                    <h3 className="text-sm font-bold text-white">Group Members ({roomDetailData.members?.length || 0})</h3>
+                  </div>
+                  <div className="divide-y divide-white/10">
+                    {(roomDetailData.members || []).map((m) => (
+                      <div key={m.user_id} className="px-5 py-3 flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <p className="text-sm font-bold text-slate-200 truncate">{m.name || `#${m.user_id}`} <span className="text-slate-500 font-semibold">@{m.username || m.user_id}</span></p>
+                          <p className="text-xs text-slate-500 font-mono">{m.phone || ''}</p>
+                        </div>
+                        <span className={`px-2.5 py-1 rounded-full text-[11px] font-bold border shrink-0 ${m.role === 'admin' ? 'bg-amber-500/10 border-amber-500/30 text-amber-300' : 'bg-white/5 border-white/10 text-slate-400'}`}>
+                          {m.role}
+                        </span>
+                        {canWriteSettings && (
+                          <div className="flex gap-1.5 shrink-0">
+                            {m.role === 'admin' ? (
+                              <button onClick={() => handlePatchRoomMember(m.user_id, 'member')} className="px-2.5 py-1.5 text-[11px] font-bold rounded-lg border border-white/15 text-slate-300 hover:bg-white/5">Demote</button>
+                            ) : (
+                              <button onClick={() => handlePatchRoomMember(m.user_id, 'admin')} className="px-2.5 py-1.5 text-[11px] font-bold rounded-lg border border-amber-500/30 text-amber-300 hover:bg-amber-500/10">Make Admin</button>
+                            )}
+                            <button onClick={() => handleRemoveRoomMember(m.user_id)} className="px-2.5 py-1.5 text-[11px] font-bold rounded-lg border border-rose-500/30 text-rose-300 hover:bg-rose-500/10">Remove</button>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                    {(roomDetailData.members || []).length === 0 && (
+                      <p className="px-5 py-8 text-center text-xs text-slate-500">No members loaded</p>
+                    )}
+                  </div>
+                  {canWriteSettings && (
+                    <form onSubmit={handleAddRoomMember} className="p-4 border-t border-white/10 flex flex-wrap gap-2">
+                      <input
+                        type="text"
+                        value={memberIdentifier}
+                        onChange={(e) => setMemberIdentifier(e.target.value)}
+                        placeholder="@username or user ID"
+                        className="flex-1 min-w-[180px] bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-2.5 text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+                      />
+                      <select value={memberRoleInput} onChange={(e) => setMemberRoleInput(e.target.value)} className="bg-[#0a0c0f] border border-white/10 rounded-xl px-3 py-2.5 text-sm text-slate-100 focus:border-amber-500 focus:outline-none">
+                        <option value="member">Member</option>
+                        <option value="admin">Admin</option>
+                      </select>
+                      <button type="submit" disabled={!memberIdentifier.trim()} className="px-4 py-2.5 text-xs font-bold rounded-xl bg-amber-500 hover:bg-amber-600 text-black disabled:opacity-40">Add Member</button>
+                    </form>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
@@ -1381,12 +2343,22 @@ export default function AdminPanel() {
                 <div className="bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden">
                   <div className="p-4 border-b border-white/10 flex items-center justify-between">
                     <span className="text-sm font-bold text-white">Rate Limits</span>
-                    <button
-                      onClick={loadRateLimits}
-                      className="text-xs font-bold text-amber-400 hover:text-amber-300"
-                    >
-                      <RefreshCw className="w-3 h-3 mr-1" /> Refresh
-                    </button>
+                    <div className="flex items-center gap-3">
+                      {canWriteSettings && (
+                        <button
+                          onClick={() => handleClearRateLimit(null)}
+                          className="px-3 py-1.5 text-[11px] font-bold rounded-lg border border-rose-500/30 text-rose-300 hover:bg-rose-500/10"
+                        >
+                          Clear All
+                        </button>
+                      )}
+                      <button
+                        onClick={loadRateLimits}
+                        className="text-xs font-bold text-amber-400 hover:text-amber-300"
+                      >
+                        <RefreshCw className="w-3 h-3 mr-1" /> Refresh
+                      </button>
+                    </div>
                   </div>
                   <div className="overflow-x-auto">
                     <table className="w-full text-left">
@@ -1395,6 +2367,7 @@ export default function AdminPanel() {
                           <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Key</th>
                           <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Count</th>
                           <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase text-right">Window Start</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase text-right">Action</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-white/10">
@@ -1405,11 +2378,16 @@ export default function AdminPanel() {
                             <td className="px-6 py-3 text-right">
                               <span className="text-xs text-slate-500 font-mono">{formatDate(rl.window_start)}</span>
                             </td>
+                            <td className="px-6 py-3 text-right">
+                              {canWriteSettings && (
+                                <button onClick={() => handleClearRateLimit(rl.key)} className="px-2.5 py-1.5 text-[11px] font-bold rounded-lg border border-rose-500/30 text-rose-300 hover:bg-rose-500/10">Reset</button>
+                              )}
+                            </td>
                           </tr>
                         ))}
                         {rateLimits.length === 0 && (
                           <tr>
-                            <td colSpan="3" className="px-6 py-12 text-center text-slate-500">
+                            <td colSpan="4" className="px-6 py-12 text-center text-slate-500">
                               No rate limit entries
                             </td>
                           </tr>
@@ -1500,6 +2478,59 @@ export default function AdminPanel() {
                       placeholder="Your broadcast message here…"
                     />
                   </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">Target Scope</label>
+                    <select
+                      value={broadcastMode}
+                      onChange={(e) => setBroadcastMode(e.target.value)}
+                      disabled={broadcastLoading}
+                      className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+                    >
+                      <option value="all">All active chat users</option>
+                      <option value="selected">Selected users (IDs below)</option>
+                      <option value="rooms">Support rooms (message in every open support chat)</option>
+                      <option value="user">Single user</option>
+                    </select>
+                  </div>
+                  {broadcastMode === 'selected' && (
+                    <div>
+                      <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">User IDs (comma separated)</label>
+                      <input
+                        type="text"
+                        value={broadcastUserIdsText}
+                        onChange={(e) => setBroadcastUserIdsText(e.target.value)}
+                        disabled={broadcastLoading}
+                        className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+                        placeholder="12, 45, 78"
+                      />
+                    </div>
+                  )}
+                  {broadcastMode === 'user' && (
+                    <div>
+                      <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">Target User ID</label>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        value={broadcastSingleUserId}
+                        onChange={(e) => setBroadcastSingleUserId(e.target.value)}
+                        disabled={broadcastLoading}
+                        className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+                        placeholder="e.g. 42"
+                      />
+                    </div>
+                  )}
+                  <div>
+                    <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">Dispatch OS Push (FCM / Web)</label>
+                    <select
+                      value={broadcastSendPush ? 'yes' : 'no'}
+                      onChange={(e) => setBroadcastSendPush(e.target.value === 'yes')}
+                      disabled={broadcastLoading}
+                      className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+                    >
+                      <option value="yes">Yes — send push notifications</option>
+                      <option value="no">No — in-app only</option>
+                    </select>
+                  </div>
                   <button
                     type="submit"
                     disabled={broadcastLoading || !broadcastTitle.trim() || !broadcastMessage.trim()}
@@ -1508,6 +2539,102 @@ export default function AdminPanel() {
                     {broadcastLoading ? 'Sending…' : 'Send Broadcast'}
                   </button>
                 </form>
+              </div>
+
+              <div className="bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden mb-8">
+                <div className="p-4 border-b border-white/10 flex items-center justify-between">
+                  <h3 className="text-sm font-bold text-white">Push Devices</h3>
+                  <button onClick={() => loadBroadcastExtras()} className="text-xs font-bold text-slate-400 hover:text-white flex items-center gap-1.5">
+                    <RefreshCw className="w-3.5 h-3.5" /> Refresh
+                  </button>
+                </div>
+                {broadcastExtrasLoading ? (
+                  <div className="h-32 flex items-center justify-center text-slate-500">Loading…</div>
+                ) : (
+                  <div className="overflow-x-auto max-h-[420px] overflow-y-auto">
+                    <table className="w-full text-left">
+                      <thead>
+                        <tr className="border-b border-white/10 bg-[#0a0c0f]/50">
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Kind</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">User</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Device / Endpoint</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/10">
+                        {pushDevices.fcm.map((d) => (
+                          <tr key={`fcm-${d.id}`}>
+                            <td className="px-6 py-3 text-sm text-slate-300">FCM</td>
+                            <td className="px-6 py-3 text-sm text-slate-300">@{d.username || `#${d.chat_user_id}`}</td>
+                            <td className="px-6 py-3 text-xs text-slate-500 font-mono">{d.device_model || d.device_type || ''} · {d.token_preview}…</td>
+                            <td className="px-6 py-3 text-right">
+                              {canWriteSettings && (
+                                <button onClick={() => handleDeletePushDevice('fcm', d.id)} className="text-rose-400 hover:text-rose-300 text-xs font-bold inline-flex items-center gap-1">
+                                  <Trash2 className="w-3.5 h-3.5" /> Delete
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                        {pushDevices.web.map((d) => (
+                          <tr key={`web-${d.id}`}>
+                            <td className="px-6 py-3 text-sm text-slate-300">Web</td>
+                            <td className="px-6 py-3 text-sm text-slate-300">@{d.username || `#${d.chat_user_id}`}</td>
+                            <td className="px-6 py-3 text-xs text-slate-500 font-mono">{d.device_model || ''} · {d.endpoint_preview}…</td>
+                            <td className="px-6 py-3 text-right">
+                              {canWriteSettings && (
+                                <button onClick={() => handleDeletePushDevice('web', d.id)} className="text-rose-400 hover:text-rose-300 text-xs font-bold inline-flex items-center gap-1">
+                                  <Trash2 className="w-3.5 h-3.5" /> Delete
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                        {pushDevices.fcm.length === 0 && pushDevices.web.length === 0 && (
+                          <tr><td colSpan="4" className="px-6 py-12 text-center text-slate-500">No push devices registered</td></tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              <div className="bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden mb-8">
+                <div className="p-4 border-b border-white/10">
+                  <h3 className="text-sm font-bold text-white">Recent Notifications</h3>
+                </div>
+                <div className="overflow-x-auto max-h-[420px] overflow-y-auto">
+                  <table className="w-full text-left">
+                    <thead>
+                      <tr className="border-b border-white/10 bg-[#0a0c0f]/50">
+                        <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">User</th>
+                        <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Title & Message</th>
+                        <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase text-right">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-white/10">
+                      {adminNotifications.map((n) => (
+                        <tr key={n.id}>
+                          <td className="px-6 py-3 text-sm text-slate-300">@{n.username || `#${n.user_id}`}</td>
+                          <td className="px-6 py-3 text-sm text-slate-300">
+                            <span className="font-bold text-slate-200">{n.title}</span>
+                            <span className="block text-xs text-slate-500 truncate max-w-md">{n.message}</span>
+                          </td>
+                          <td className="px-6 py-3 text-right">
+                            {canWriteSettings && (
+                              <button onClick={() => handleDeleteNotification(n.id)} className="text-rose-400 hover:text-rose-300 text-xs font-bold inline-flex items-center gap-1">
+                                <Trash2 className="w-3.5 h-3.5" /> Delete
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                      {adminNotifications.length === 0 && (
+                        <tr><td colSpan="3" className="px-6 py-12 text-center text-slate-500">No notifications</td></tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
               </div>
 
               <div className="bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden">
@@ -1546,6 +2673,1130 @@ export default function AdminPanel() {
                   )}
                 </div>
               </div>
+            </>
+          )}
+
+          {/* ── Users ── */}
+          {activeSection === 'users' && (
+            <>
+              <div className="mb-6 flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-2xl font-black text-white mb-2">Chat Users</h2>
+                  <p className="text-slate-400 text-sm">{chatUsersTotal} registered · search, inspect and moderate accounts</p>
+                </div>
+                {canWriteSettings && (
+                  <button onClick={() => setShowCreateUser(true)} className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-bold rounded-xl bg-amber-500 hover:bg-amber-600 text-black transition-all">
+                    <Plus className="w-4 h-4" /> Create Chat User
+                  </button>
+                )}
+              </div>
+
+              <div className="bg-[#0f1114] border border-white/10 rounded-2xl p-4 mb-6 flex flex-wrap items-center gap-3">
+                <div className="relative flex-1 min-w-[220px]">
+                  <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500" />
+                  <input
+                    type="text"
+                    value={userSearch}
+                    onChange={(e) => { setUserSearch(e.target.value); setUserOffset(0) }}
+                    placeholder="Search name, @username, mobile, email…"
+                    className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl pl-10 pr-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+                  />
+                </div>
+                <select
+                  value={userStatusFilter}
+                  onChange={(e) => { setUserStatusFilter(e.target.value); setUserOffset(0) }}
+                  className="bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+                >
+                  <option value="all">All users</option>
+                  <option value="active">Active</option>
+                  <option value="disabled">Disabled</option>
+                  <option value="online">Online (last 90s)</option>
+                </select>
+                <button onClick={() => loadChatUsers(userOffset)} className="inline-flex items-center gap-2 px-4 py-3 text-xs font-bold rounded-xl border border-white/10 text-slate-300 hover:bg-white/5">
+                  <RefreshCw className="w-3.5 h-3.5" /> Refresh
+                </button>
+              </div>
+
+              <div className="bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden">
+                <div className="overflow-x-auto">
+                  {chatUsersLoading ? (
+                    <div className="h-40 flex items-center justify-center text-slate-500">Loading users…</div>
+                  ) : (
+                    <table className="w-full text-left">
+                      <thead>
+                        <tr className="border-b border-white/10 bg-[#0a0c0f]/50">
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">
+                            <button onClick={() => handleUserSort('id')} className="hover:text-white">ID {userSort.key === 'id' ? (userSort.dir === 'asc' ? '↑' : '↓') : ''}</button>
+                          </th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">
+                            <button onClick={() => handleUserSort('name')} className="hover:text-white">Name & Handle {userSort.key === 'name' ? (userSort.dir === 'asc' ? '↑' : '↓') : ''}</button>
+                          </th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Mobile / Email</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Role & E2EE</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Devices / Contacts</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">
+                            <button onClick={() => handleUserSort('status')} className="hover:text-white">Status {userSort.key === 'status' ? (userSort.dir === 'asc' ? '↑' : '↓') : ''}</button>
+                          </th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase text-right">Controls</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/10">
+                        {chatUsersList.map((u) => (
+                          <tr key={u.id} className="hover:bg-white/[0.02]">
+                            <td className="px-6 py-3 text-sm text-slate-400 font-mono">#{u.id}</td>
+                            <td className="px-6 py-3">
+                              <span className="block text-sm font-bold text-slate-200">{u.name}</span>
+                              <span className="block text-xs text-slate-500">@{u.username}</span>
+                            </td>
+                            <td className="px-6 py-3 text-sm text-slate-300">
+                              <span className="block">{u.phone || '—'}</span>
+                              <span className="block text-xs text-slate-500">{u.email || ''}</span>
+                            </td>
+                            <td className="px-6 py-3">
+                              <span className="inline-block px-2.5 py-1 rounded-full text-[11px] font-bold bg-white/5 border border-white/10 text-slate-300">{u.role}</span>
+                              {u.has_e2ee === 1 && (
+                                <span className="ml-2 inline-block px-2.5 py-1 rounded-full text-[11px] font-bold bg-sky-500/10 border border-sky-500/30 text-sky-300">E2EE</span>
+                              )}
+                            </td>
+                            <td className="px-6 py-3 text-xs text-slate-400">
+                              {u.fcm_count || 0} FCM · {u.web_push_count || 0} Web
+                              <span className="block">{u.contacts_count || 0} contacts</span>
+                            </td>
+                            <td className="px-6 py-3">
+                              {u.is_active === 1 || u.is_active === true ? (
+                                <span className="inline-block px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-500/10 border border-emerald-500/30 text-emerald-300">Active</span>
+                              ) : (
+                                <span className="inline-block px-2.5 py-1 rounded-full text-[11px] font-bold bg-rose-500/10 border border-rose-500/30 text-rose-300">Disabled</span>
+                              )}
+                              {u.is_online === 1 && <span className="ml-2 text-[11px] font-bold text-emerald-400">Online</span>}
+                            </td>
+                            <td className="px-6 py-3 text-right whitespace-nowrap">
+                              <button onClick={() => openManageUser(u.id)} className="px-3 py-1.5 text-xs font-bold rounded-lg border border-white/10 text-slate-300 hover:bg-white/5 mr-2">Manage</button>
+                              {canWriteSettings && (u.is_active === 1 || u.is_active === true) && !(u.role === 'team_system') && (
+                                <button onClick={() => handleUserToggleActive(u)} disabled={userActionLoading} className="px-3 py-1.5 text-xs font-bold rounded-lg border border-rose-500/30 text-rose-300 hover:bg-rose-500/10 disabled:opacity-50">Disable</button>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                        {chatUsersList.length === 0 && (
+                          <tr><td colSpan="7" className="px-6 py-12 text-center text-slate-500">No users found</td></tr>
+                        )}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+                <div className="p-4 border-t border-white/10 flex items-center justify-between">
+                  <span className="text-xs text-slate-500">Showing {chatUsersList.length} of {chatUsersTotal}</span>
+                  <div className="flex gap-2">
+                    <button
+                      disabled={chatUsersLoading || userOffset === 0}
+                      onClick={() => { const next = Math.max(0, userOffset - 50); setUserOffset(next); loadChatUsers(next) }}
+                      className="px-3 py-1.5 text-xs font-bold rounded-lg border border-white/10 text-slate-300 hover:bg-white/5 disabled:opacity-40"
+                    >Prev</button>
+                    <button
+                      disabled={chatUsersLoading || userOffset + 50 >= chatUsersTotal}
+                      onClick={() => { const next = userOffset + 50; setUserOffset(next); loadChatUsers(next) }}
+                      className="px-3 py-1.5 text-xs font-bold rounded-lg border border-white/10 text-slate-300 hover:bg-white/5 disabled:opacity-40"
+                    >Next</button>
+                  </div>
+                </div>
+              </div>
+
+              {showCreateUser && (
+                <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
+                  <div className="w-full max-w-lg bg-[#0f1114] border border-white/10 rounded-2xl shadow-2xl max-h-[92dvh] overflow-y-auto">
+                    <div className="flex items-center justify-between px-6 py-4 border-b border-white/10">
+                      <h3 className="text-base font-black text-white">Create Chat User</h3>
+                      <button onClick={() => setShowCreateUser(false)} className="text-slate-400 hover:text-white"><X className="w-5 h-5" /></button>
+                    </div>
+                    <form onSubmit={handleCreateUser} className="p-6 space-y-4">
+                      {[
+                        ['full_name', 'Full Name *', 'e.g. Ramesh Kumar'],
+                        ['username', 'Username *', 'e.g. ramesh_01'],
+                        ['phone', '10-Digit Mobile *', '98765 43210'],
+                        ['email', 'Email (optional)', 'name@example.com'],
+                        ['password', 'Password * (8+, Aa1)', ''],
+                      ].map(([field, label, placeholder]) => (
+                        <div key={field}>
+                          <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">{label}</label>
+                          <input
+                            type={field === 'password' ? 'password' : 'text'}
+                            value={createUserForm[field]}
+                            onChange={(e) => setCreateUserForm((p) => ({ ...p, [field]: e.target.value }))}
+                            placeholder={placeholder}
+                            className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+                          />
+                        </div>
+                      ))}
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">Gender</label>
+                          <select value={createUserForm.gender} onChange={(e) => setCreateUserForm((p) => ({ ...p, gender: e.target.value }))} className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none">
+                            <option value="prefer_not_to_say">Prefer not to say</option>
+                            <option value="male">Male</option>
+                            <option value="female">Female</option>
+                            <option value="other">Other</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">Role</label>
+                          <select value={createUserForm.role} onChange={(e) => setCreateUserForm((p) => ({ ...p, role: e.target.value }))} className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none">
+                            <option value="customer">Customer</option>
+                            <option value="specialist">Specialist</option>
+                            <option value="admin">Admin</option>
+                          </select>
+                        </div>
+                      </div>
+                      <button type="submit" disabled={createUserLoading} className="w-full bg-amber-500 hover:bg-amber-600 disabled:opacity-60 text-black font-bold text-sm py-3 rounded-xl transition-all">
+                        {createUserLoading ? 'Creating…' : 'Create User'}
+                      </button>
+                    </form>
+                  </div>
+                </div>
+              )}
+
+              {manageUser && (
+                <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
+                  <div className="w-full max-w-2xl bg-[#0f1114] border border-white/10 rounded-2xl shadow-2xl max-h-[92dvh] overflow-y-auto">
+                    <div className="flex items-center justify-between px-6 py-4 border-b border-white/10 sticky top-0 bg-[#0f1114] z-10">
+                      <div>
+                        <h3 className="text-base font-black text-white">{manageUser.user?.name} <span className="text-slate-500 font-semibold">@{manageUser.user?.username} · #{manageUser.user?.id}</span></h3>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          Joined {formatDate(manageUser.user?.created_at)} · Last seen {formatDate(manageUser.user?.last_seen_at)}
+                        </p>
+                      </div>
+                      <button onClick={() => setManageUser(null)} className="text-slate-400 hover:text-white"><X className="w-5 h-5" /></button>
+                    </div>
+                    {manageLoading ? (
+                      <div className="h-40 flex items-center justify-center text-slate-500">Loading…</div>
+                    ) : (
+                      <div className="p-6 space-y-6">
+                        <div className="flex flex-wrap gap-2">
+                          <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-white/5 border border-white/10 text-slate-300">{manageUser.friends_count || 0} friends</span>
+                          <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-white/5 border border-white/10 text-slate-300">{manageUser.contacts_count || 0} contacts</span>
+                          <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-white/5 border border-white/10 text-slate-300">{manageUser.fcm_tokens?.length || 0} FCM · {manageUser.web_subs?.length || 0} Web</span>
+                          {manageUser.user?.has_e2ee === 1 && <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-sky-500/10 border border-sky-500/30 text-sky-300">E2EE key</span>}
+                          {manageUser.user?.has_key_backup === 1 && <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-sky-500/10 border border-sky-500/30 text-sky-300">Key backup</span>}
+                        </div>
+                        <form onSubmit={handleSaveManageUser} className="space-y-4">
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                            {[
+                              ['name', 'Name'], ['username', 'Username'], ['phone', 'Phone (10-digit)'], ['email', 'Email'],
+                            ].map(([field, label]) => (
+                              <div key={field}>
+                                <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">{label}</label>
+                                <input type="text" value={manageForm[field]} onChange={(e) => setManageForm((p) => ({ ...p, [field]: e.target.value }))} className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none" />
+                              </div>
+                            ))}
+                            <div>
+                              <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">Gender</label>
+                              <input type="text" value={manageForm.gender} onChange={(e) => setManageForm((p) => ({ ...p, gender: e.target.value }))} className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none" />
+                            </div>
+                            <div>
+                              <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">Role</label>
+                              <select value={manageForm.role} onChange={(e) => setManageForm((p) => ({ ...p, role: e.target.value }))} className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none">
+                                <option value="customer">Customer</option>
+                                <option value="specialist">Specialist</option>
+                                <option value="admin">Admin</option>
+                              </select>
+                            </div>
+                          </div>
+                          <div>
+                            <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">Bio</label>
+                            <textarea value={manageForm.bio} onChange={(e) => setManageForm((p) => ({ ...p, bio: e.target.value }))} rows={2} className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none" />
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            <button type="submit" disabled={userActionLoading} className="px-5 py-2.5 text-xs font-bold rounded-xl bg-amber-500 hover:bg-amber-600 text-black disabled:opacity-60">Save Changes</button>
+                            <button type="button" onClick={() => handleUserToggleActive(manageUser.user)} disabled={userActionLoading} className="px-5 py-2.5 text-xs font-bold rounded-xl border border-rose-500/30 text-rose-300 hover:bg-rose-500/10 disabled:opacity-60">
+                              {(manageUser.user?.is_active === 1 || manageUser.user?.is_active === true) ? 'Disable Account' : 'Enable Account'}
+                            </button>
+                            <button type="button" onClick={() => handleForceLogoutUser(manageUser.user.id)} disabled={userActionLoading} className="px-5 py-2.5 text-xs font-bold rounded-xl border border-white/10 text-slate-300 hover:bg-white/5 disabled:opacity-60">Force Logout</button>
+                          </div>
+                        </form>
+
+                        <form onSubmit={handleResetUserPassword} className="border-t border-white/10 pt-5">
+                          <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">Reset Password (8+ chars, Aa1)</label>
+                          <div className="flex gap-2">
+                            <input type="text" value={resetPasswordValue} onChange={(e) => setResetPasswordValue(e.target.value)} placeholder="New password" className="flex-1 bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none" />
+                            <button type="submit" disabled={userActionLoading || !resetPasswordValue} className="px-5 py-3 text-xs font-bold rounded-xl border border-amber-500/30 text-amber-300 hover:bg-amber-500/10 disabled:opacity-50">Reset</button>
+                          </div>
+                        </form>
+
+                        <div>
+                          <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3">Rooms ({manageUser.rooms?.length || 0})</h4>
+                          <div className="flex flex-wrap gap-2">
+                            {(manageUser.rooms || []).map((r) => (
+                              <span key={r.id} className="px-2.5 py-1.5 rounded-lg text-[11px] font-bold bg-white/5 border border-white/10 text-slate-300">#{r.id} {r.title || r.room_type}</span>
+                            ))}
+                            {(manageUser.rooms || []).length === 0 && <span className="text-xs text-slate-500">No rooms</span>}
+                          </div>
+                        </div>
+
+                        <div>
+                          <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3">Recent Security Events</h4>
+                          <div className="space-y-2">
+                            {(manageUser.security_events || []).slice(0, 6).map((ev) => (
+                              <div key={ev.id} className="text-xs text-slate-400 bg-white/[0.03] border border-white/5 rounded-lg px-3 py-2">
+                                <span className="font-bold text-slate-200">{ev.event_type}</span> · {formatDate(ev.created_at)}
+                                {ev.details && <span className="block text-slate-500 truncate">{ev.details}</span>}
+                              </div>
+                            ))}
+                            {(manageUser.security_events || []).length === 0 && <p className="text-xs text-slate-500">No events</p>}
+                          </div>
+                        </div>
+
+                        <div className="border-t border-rose-500/20 pt-5 flex items-center justify-between">
+                          <p className="text-xs text-slate-500 max-w-sm">Deleting removes this account, its direct chats and devices. Group rooms survive without them.</p>
+                          <button onClick={() => handleDeleteChatUser(manageUser.user)} disabled={userActionLoading} className="px-5 py-2.5 text-xs font-bold rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-300 hover:bg-rose-500/25 disabled:opacity-50">
+                            Delete User
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+
+          {/* ── Staff ── */}
+          {activeSection === 'staff' && (
+            <>
+              <div className="mb-6">
+                <h2 className="text-2xl font-black text-white mb-2">Staff Admins</h2>
+                <p className="text-slate-400 text-sm">Panel accounts and roles · super-admin only · tokens expire in 1 hour</p>
+              </div>
+
+              {mintedToken && (
+                <div className="mb-6 bg-emerald-500/10 border border-emerald-500/30 rounded-2xl p-4">
+                  <p className="text-xs font-bold text-emerald-300 uppercase tracking-wider mb-2">Minted panel token (copy now — shown once)</p>
+                  <div className="flex gap-2">
+                    <input readOnly value={mintedToken} className="flex-1 bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-2.5 text-xs text-slate-200 font-mono truncate" />
+                    <button
+                      onClick={() => { navigator.clipboard?.writeText(mintedToken); setSuccess('Token copied') }}
+                      className="px-4 py-2.5 text-xs font-bold rounded-xl bg-emerald-500/20 border border-emerald-500/40 text-emerald-200 hover:bg-emerald-500/30"
+                    >Copy</button>
+                    <button onClick={() => setMintedToken('')} className="px-3 py-2.5 text-xs font-bold rounded-xl border border-white/10 text-slate-400 hover:bg-white/5">Dismiss</button>
+                  </div>
+                </div>
+              )}
+
+              <div className="bg-[#0f1114] border border-white/10 rounded-2xl p-6 mb-6 max-w-xl">
+                <h3 className="text-sm font-bold text-white mb-4">Add / Promote Staff Admin</h3>
+                <form onSubmit={handleStaffUpsert} className="space-y-4">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">Name</label>
+                    <input type="text" value={staffForm.name} onChange={(e) => setStaffForm((p) => ({ ...p, name: e.target.value }))} className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none" placeholder="Full name" />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">Email</label>
+                    <input type="email" value={staffForm.email} onChange={(e) => setStaffForm((p) => ({ ...p, email: e.target.value }))} className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none" placeholder="name@example.com" />
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">Role</label>
+                      <select value={staffForm.role} onChange={(e) => setStaffForm((p) => ({ ...p, role: e.target.value }))} className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none">
+                        <option value="super_admin">Super Admin</option>
+                        <option value="admin">Admin</option>
+                        <option value="manager">Manager</option>
+                        <option value="support_admin">Support Admin</option>
+                        <option value="inventory_admin">Inventory Admin</option>
+                        <option value="delivery_admin">Delivery Admin</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">Password (optional)</label>
+                      <input type="text" value={staffForm.password} onChange={(e) => setStaffForm((p) => ({ ...p, password: e.target.value }))} className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none" placeholder="Leave blank to keep existing" />
+                    </div>
+                  </div>
+                  <button type="submit" className="w-full bg-amber-500 hover:bg-amber-600 text-black font-bold text-sm py-3 rounded-xl transition-all">Save Staff Admin</button>
+                </form>
+              </div>
+
+              <div className="bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden">
+                <div className="overflow-x-auto">
+                  {staffLoading ? (
+                    <div className="h-40 flex items-center justify-center text-slate-500">Loading staff…</div>
+                  ) : (
+                    <table className="w-full text-left">
+                      <thead>
+                        <tr className="border-b border-white/10 bg-[#0a0c0f]/50">
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Admin</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Role</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Status</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase text-right">Tools</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/10">
+                        {staffAdminsList.map((a) => (
+                          <tr key={a.id} className="hover:bg-white/[0.02]">
+                            <td className="px-6 py-3">
+                              <span className="block text-sm font-bold text-slate-200">{a.name}</span>
+                              <span className="block text-xs text-slate-500">{a.email}</span>
+                            </td>
+                            <td className="px-6 py-3">
+                              <select
+                                value={a.role}
+                                onChange={(e) => handlePatchStaff(a.id, { role: e.target.value })}
+                                className="bg-[#0a0c0f] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs font-bold text-slate-200 focus:border-amber-500 focus:outline-none"
+                              >
+                                {['super_admin', 'admin', 'manager', 'support_admin', 'inventory_admin', 'delivery_admin', 'user'].map((r) => (
+                                  <option key={r} value={r}>{r}</option>
+                                ))}
+                              </select>
+                            </td>
+                            <td className="px-6 py-3">
+                              <span className={`inline-block px-2.5 py-1 rounded-full text-[11px] font-bold border ${a.account_status === 'active' ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300' : 'bg-rose-500/10 border-rose-500/30 text-rose-300'}`}>
+                                {a.account_status}
+                              </span>
+                            </td>
+                            <td className="px-6 py-3 text-right whitespace-nowrap">
+                              <button onClick={() => handleMintStaffToken(a.id)} className="px-3 py-1.5 text-xs font-bold rounded-lg border border-amber-500/30 text-amber-300 hover:bg-amber-500/10 mr-2 inline-flex items-center gap-1.5">
+                                <KeyRound className="w-3.5 h-3.5" /> Mint Token
+                              </button>
+                              <button
+                                onClick={() => handlePatchStaff(a.id, { account_status: a.account_status === 'active' ? 'disabled' : 'active' })}
+                                className={`px-3 py-1.5 text-xs font-bold rounded-lg border ${a.account_status === 'active' ? 'border-rose-500/30 text-rose-300 hover:bg-rose-500/10' : 'border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/10'}`}
+                              >
+                                {a.account_status === 'active' ? 'Disable' : 'Enable'}
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                        {staffAdminsList.length === 0 && (
+                          <tr><td colSpan="4" className="px-6 py-12 text-center text-slate-500">No staff admins found</td></tr>
+                        )}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              </div>
+            </>
+          )}
+
+          {/* ── Calls ── */}
+          {activeSection === 'calls' && (
+            <>
+              <div className="mb-6 flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-2xl font-black text-white mb-2">Calls Monitor</h2>
+                  <p className="text-slate-400 text-sm">Live and recent voice/video calls · force-end stuck calls</p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={callsStateFilter}
+                    onChange={(e) => setCallsStateFilter(e.target.value)}
+                    className="bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-2.5 text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+                  >
+                    <option value="all">All Calls</option>
+                    <option value="live">Live (Ringing / Active)</option>
+                    <option value="ended">Ended</option>
+                  </select>
+                  <label className="inline-flex items-center gap-2 text-xs font-bold text-slate-300 cursor-pointer select-none">
+                    <input type="checkbox" checked={callsAutoRefresh} onChange={(e) => setCallsAutoRefresh(e.target.checked)} className="accent-amber-500 w-4 h-4" />
+                    Auto-refresh 4s
+                  </label>
+                  {canWriteSettings && (
+                    <button onClick={() => handleMaintenance('expire_stale_calls')} className="px-4 py-2.5 text-xs font-bold rounded-xl border border-amber-500/30 text-amber-300 hover:bg-amber-500/10">
+                      Expire Stale Calls
+                    </button>
+                  )}
+                  <button onClick={() => loadAdminCallsList()} className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-bold rounded-xl border border-white/10 text-slate-300 hover:bg-white/5">
+                    <RefreshCw className="w-3.5 h-3.5" /> Refresh
+                  </button>
+                </div>
+              </div>
+
+              <div className="bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden">
+                <div className="overflow-x-auto">
+                  {callsLoading ? (
+                    <div className="h-40 flex items-center justify-center text-slate-500">Loading calls…</div>
+                  ) : (
+                    <table className="w-full text-left">
+                      <thead>
+                        <tr className="border-b border-white/10 bg-[#0a0c0f]/50">
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Call</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Caller → Callee</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Type</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">State</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase text-right">Talk Time</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/10">
+                        {adminCalls.map((call) => (
+                          <tr key={call.id} className="hover:bg-white/[0.02]">
+                            <td className="px-6 py-3 text-sm text-slate-300 font-mono">#{call.id} · Room #{call.room_id}</td>
+                            <td className="px-6 py-3 text-sm text-slate-300">
+                              {call.caller_name || `#${call.caller_id}`} <span className="text-slate-500">→</span> {call.callee_name || `#${call.callee_id}`}
+                            </td>
+                            <td className="px-6 py-3 text-sm text-slate-300 capitalize">{call.call_type}</td>
+                            <td className="px-6 py-3">
+                              <span className={`inline-block px-2.5 py-1 rounded-full text-[11px] font-bold border ${call.state === 'active' ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300' : call.state === 'ringing' ? 'bg-amber-500/10 border-amber-500/30 text-amber-300' : 'bg-white/5 border-white/10 text-slate-400'}`}>
+                                {call.state}
+                              </span>
+                              {call.stale && <span className="ml-2 px-2 py-1 rounded-full text-[10px] font-black bg-rose-500/20 border border-rose-500/40 text-rose-300">STALE</span>}
+                            </td>
+                            <td className="px-6 py-3 text-sm text-slate-300 text-right font-mono">{call.duration_seconds || 0}s</td>
+                            <td className="px-6 py-3 text-right">
+                              {(call.state === 'ringing' || call.state === 'active') && canWriteSettings ? (
+                                <button onClick={() => handleForceEndCall(call.id)} className="px-3 py-1.5 text-xs font-bold rounded-lg bg-rose-500/15 border border-rose-500/40 text-rose-300 hover:bg-rose-500/25">Force End</button>
+                              ) : (
+                                <span className="text-xs text-slate-600">Ended</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                        {adminCalls.length === 0 && (
+                          <tr><td colSpan="6" className="px-6 py-12 text-center text-slate-500">No calls found</td></tr>
+                        )}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              </div>
+            </>
+          )}
+
+          {/* ── Reports ── */}
+          {activeSection === 'reports' && (
+            <>
+              <div className="mb-6 flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-2xl font-black text-white mb-2">Reports & Blocks</h2>
+                  <p className="text-slate-400 text-sm">User reports with moderation actions, and active block pairs</p>
+                </div>
+                <select
+                  value={reportStatusFilter}
+                  onChange={(e) => setReportStatusFilter(e.target.value)}
+                  className="bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-2.5 text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+                >
+                  <option value="all">All reports</option>
+                  <option value="open">Open</option>
+                  <option value="reviewed">Reviewed</option>
+                  <option value="resolved">Resolved</option>
+                  <option value="dismissed">Dismissed</option>
+                </select>
+              </div>
+
+              <div className="bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden mb-8">
+                <div className="overflow-x-auto max-h-[560px] overflow-y-auto">
+                  {reportsLoading ? (
+                    <div className="h-40 flex items-center justify-center text-slate-500">Loading reports…</div>
+                  ) : (
+                    <table className="w-full text-left">
+                      <thead>
+                        <tr className="border-b border-white/10 bg-[#0a0c0f]/50 sticky top-0 bg-[#0f1114]">
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">ID</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Reporter</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Reported User</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Reason & Details</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Status</th>
+                          <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase text-right">Moderation</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/10">
+                        {adminReports.map((r) => (
+                          <tr key={r.id} className="hover:bg-white/[0.02]">
+                            <td className="px-6 py-3 text-sm text-slate-400 font-mono">#{r.id}</td>
+                            <td className="px-6 py-3 text-sm text-slate-300">@{r.reporter_username || `#${r.reporter_id}`}</td>
+                            <td className="px-6 py-3 text-sm text-slate-300">
+                              @{r.reported_username || `#${r.reported_id}`}
+                              {r.reported_is_active === 0 && <span className="ml-2 px-2 py-0.5 rounded-full text-[10px] font-black bg-rose-500/15 border border-rose-500/40 text-rose-300">BANNED</span>}
+                            </td>
+                            <td className="px-6 py-3 text-sm text-slate-300">
+                              <span className="font-bold text-slate-200">{r.reason}</span>
+                              {r.details && <span className="block text-xs text-slate-500 truncate max-w-xs">{r.details}</span>}
+                            </td>
+                            <td className="px-6 py-3">
+                              <span className="inline-block px-2.5 py-1 rounded-full text-[11px] font-bold bg-white/5 border border-white/10 text-slate-300 capitalize">{r.status || 'open'}</span>
+                            </td>
+                            <td className="px-6 py-3 text-right whitespace-nowrap">
+                              {canWriteSettings ? (
+                                <>
+                                  <button onClick={() => handlePatchReport(r.id, { status: 'resolved' })} className="px-2.5 py-1.5 text-[11px] font-bold rounded-lg border border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/10 mr-1.5">Resolve</button>
+                                  <button onClick={() => handlePatchReport(r.id, { status: 'dismissed' })} className="px-2.5 py-1.5 text-[11px] font-bold rounded-lg border border-white/15 text-slate-300 hover:bg-white/5 mr-1.5">Dismiss</button>
+                                  <button onClick={() => handlePatchReport(r.id, { status: 'resolved', ban_reported: true, block_pair: true })} className="px-2.5 py-1.5 text-[11px] font-bold rounded-lg bg-rose-500/15 border border-rose-500/40 text-rose-300 hover:bg-rose-500/25">Ban & Block</button>
+                                </>
+                              ) : (
+                                <span className="text-xs text-slate-600">—</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                        {adminReports.length === 0 && (
+                          <tr><td colSpan="6" className="px-6 py-12 text-center text-slate-500">No reports found</td></tr>
+                        )}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              </div>
+
+              <div className="bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden">
+                <div className="p-4 border-b border-white/10">
+                  <h3 className="text-sm font-bold text-white">Active Blocks</h3>
+                </div>
+                <div className="overflow-x-auto max-h-[420px] overflow-y-auto">
+                  <table className="w-full text-left">
+                    <thead>
+                      <tr className="border-b border-white/10 bg-[#0a0c0f]/50">
+                        <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Blocker</th>
+                        <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Blocked User</th>
+                        <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Created</th>
+                        <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase text-right">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-white/10">
+                      {adminBlocksPairs.map((b, idx) => (
+                        <tr key={`${b.blocker_id}-${b.blocked_id}-${idx}`} className="hover:bg-white/[0.02]">
+                          <td className="px-6 py-3 text-sm text-slate-300">@{b.blocker_username || `#${b.blocker_id}`}</td>
+                          <td className="px-6 py-3 text-sm text-slate-300">@{b.blocked_username || `#${b.blocked_id}`}</td>
+                          <td className="px-6 py-3 text-xs text-slate-500 font-mono">{formatDate(b.created_at)}</td>
+                          <td className="px-6 py-3 text-right">
+                            {canWriteSettings && (
+                              <button onClick={() => handleUnblockPair(b.blocker_id, b.blocked_id)} className="px-3 py-1.5 text-xs font-bold rounded-lg border border-amber-500/30 text-amber-300 hover:bg-amber-500/10">Unblock</button>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                      {adminBlocksPairs.length === 0 && (
+                        <tr><td colSpan="4" className="px-6 py-12 text-center text-slate-500">No active blocks</td></tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </>
+          )}
+
+          {/* ── Contacts ── */}
+          {activeSection === 'contacts' && (
+            <>
+              <div className="mb-6">
+                <h2 className="text-2xl font-black text-white mb-2">Contacts & Friends</h2>
+                <p className="text-slate-400 text-sm">Synced phonebooks and friend requests across the app</p>
+              </div>
+
+              <div className="bg-[#0f1114] border border-white/10 rounded-2xl p-4 mb-6 flex flex-wrap items-center gap-3">
+                <div className="relative flex-1 min-w-[220px]">
+                  <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500" />
+                  <input
+                    type="text"
+                    value={contactSearch}
+                    onChange={(e) => setContactSearch(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === 'Enter') loadContactsAndFriends() }}
+                    placeholder="Phone, owner or contact name…"
+                    className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl pl-10 pr-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+                  />
+                </div>
+                <button onClick={() => loadContactsAndFriends()} className="inline-flex items-center gap-2 px-4 py-3 text-xs font-bold rounded-xl bg-amber-500 hover:bg-amber-600 text-black">
+                  <Search className="w-3.5 h-3.5" /> Search
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+                <div className="bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden">
+                  <div className="p-4 border-b border-white/10 flex items-center justify-between">
+                    <h3 className="text-sm font-bold text-white">Synced Contacts</h3>
+                    <span className="text-xs text-slate-500">{adminContacts.length} shown</span>
+                  </div>
+                  <div className="overflow-x-auto max-h-[560px] overflow-y-auto">
+                    {contactsLoading ? (
+                      <div className="h-32 flex items-center justify-center text-slate-500">Loading…</div>
+                    ) : (
+                      <table className="w-full text-left">
+                        <thead>
+                          <tr className="border-b border-white/10 bg-[#0a0c0f]/50">
+                            <th className="px-5 py-3 text-xs font-bold text-slate-400 uppercase">Owner</th>
+                            <th className="px-5 py-3 text-xs font-bold text-slate-400 uppercase">Saved Contact</th>
+                            <th className="px-5 py-3 text-xs font-bold text-slate-400 uppercase">Registered Match</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/10">
+                          {adminContacts.map((ct) => (
+                            <tr key={ct.id} className="hover:bg-white/[0.02]">
+                              <td className="px-5 py-3 text-sm text-slate-300">@{ct.owner_username || `#${ct.user_id}`}</td>
+                              <td className="px-5 py-3 text-sm text-slate-300">
+                                <span className="font-bold text-slate-200">{ct.contact_name || '—'}</span>
+                                <span className="block text-xs text-slate-500 font-mono">{ct.contact_phone}</span>
+                              </td>
+                              <td className="px-5 py-3 text-sm">
+                                {ct.matched_user_id ? (
+                                  <span className="text-emerald-300 font-bold">@{ct.matched_username}</span>
+                                ) : (
+                                  <span className="text-slate-500">Not joined</span>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                          {adminContacts.length === 0 && (
+                            <tr><td colSpan="3" className="px-5 py-10 text-center text-slate-500">No contacts found</td></tr>
+                          )}
+                        </tbody>
+                      </table>
+                    )}
+                  </div>
+                </div>
+
+                <div className="bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden">
+                  <div className="p-4 border-b border-white/10 flex items-center justify-between">
+                    <h3 className="text-sm font-bold text-white">Friend Requests</h3>
+                    <select
+                      value={friendStatusFilter}
+                      onChange={(e) => setFriendStatusFilter(e.target.value)}
+                      className="bg-[#0a0c0f] border border-white/10 rounded-lg px-3 py-2 text-xs font-bold text-slate-200 focus:border-amber-500 focus:outline-none"
+                    >
+                      <option value="all">All</option>
+                      <option value="pending">Pending</option>
+                      <option value="accepted">Accepted</option>
+                      <option value="declined">Declined</option>
+                    </select>
+                  </div>
+                  <div className="overflow-x-auto max-h-[560px] overflow-y-auto">
+                    {contactsLoading ? (
+                      <div className="h-32 flex items-center justify-center text-slate-500">Loading…</div>
+                    ) : (
+                      <table className="w-full text-left">
+                        <thead>
+                          <tr className="border-b border-white/10 bg-[#0a0c0f]/50">
+                            <th className="px-5 py-3 text-xs font-bold text-slate-400 uppercase">Sender → Receiver</th>
+                            <th className="px-5 py-3 text-xs font-bold text-slate-400 uppercase">Status</th>
+                            <th className="px-5 py-3 text-xs font-bold text-slate-400 uppercase text-right">Controls</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/10">
+                          {friendRequests.map((fr) => (
+                            <tr key={fr.id} className="hover:bg-white/[0.02]">
+                              <td className="px-5 py-3 text-sm text-slate-300">
+                                @{fr.sender_username || `#${fr.sender_id}`} <span className="text-slate-500">→</span> @{fr.receiver_username || `#${fr.receiver_id}`}
+                              </td>
+                              <td className="px-5 py-3">
+                                <span className={`inline-block px-2.5 py-1 rounded-full text-[11px] font-bold border capitalize ${fr.status === 'accepted' ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300' : fr.status === 'declined' ? 'bg-rose-500/10 border-rose-500/30 text-rose-300' : 'bg-amber-500/10 border-amber-500/30 text-amber-300'}`}>
+                                  {fr.status}
+                                </span>
+                              </td>
+                              <td className="px-5 py-3 text-right whitespace-nowrap">
+                                {canWriteSettings && fr.status === 'pending' && (
+                                  <button onClick={() => handleFriendPatch(fr.id, 'accepted')} className="px-2.5 py-1.5 text-[11px] font-bold rounded-lg border border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/10 mr-1.5">Accept</button>
+                                )}
+                                {canWriteSettings && fr.status === 'pending' && (
+                                  <button onClick={() => handleFriendPatch(fr.id, 'declined')} className="px-2.5 py-1.5 text-[11px] font-bold rounded-lg border border-white/15 text-slate-300 hover:bg-white/5 mr-1.5">Decline</button>
+                                )}
+                                {canWriteSettings && (
+                                  <button onClick={() => handleFriendDelete(fr.id)} className="px-2.5 py-1.5 text-[11px] font-bold rounded-lg border border-rose-500/30 text-rose-300 hover:bg-rose-500/10">Delete</button>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                          {friendRequests.length === 0 && (
+                            <tr><td colSpan="3" className="px-5 py-10 text-center text-slate-500">No friend requests</td></tr>
+                          )}
+                        </tbody>
+                      </table>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </>
+          )}
+
+          {/* ── System ── */}
+          {activeSection === 'system' && (
+            <>
+              <div className="mb-6">
+                <h2 className="text-2xl font-black text-white mb-2">System Control</h2>
+                <p className="text-slate-400 text-sm">
+                  Overview & health · settings & legal texts · media vault · database browser
+                  {sysStatus?.db_label && <span className="block mt-1 text-xs text-amber-300/90">{sysStatus.db_label} · {sysStatus.db_mode}</span>}
+                </p>
+              </div>
+
+              <div className="flex flex-wrap gap-2 mb-6">
+                {[
+                  ['overview', 'Overview & Health'],
+                  ['settings', 'Settings & Legal'],
+                  ['media', 'Media Vault'],
+                  ['db', 'Database'],
+                ].map(([tabId, tabLabel]) => (
+                  <button
+                    key={tabId}
+                    onClick={() => setSysTab(tabId)}
+                    className={`px-4 py-2.5 text-xs font-bold rounded-xl border transition-all ${sysTab === tabId ? 'bg-amber-500/15 border-amber-500/40 text-amber-300' : 'border-white/10 text-slate-400 hover:bg-white/5 hover:text-white'}`}
+                  >
+                    {tabLabel}
+                  </button>
+                ))}
+                <button onClick={() => loadSystemAll()} className="ml-auto inline-flex items-center gap-2 px-4 py-2.5 text-xs font-bold rounded-xl border border-white/10 text-slate-300 hover:bg-white/5">
+                  <RefreshCw className="w-3.5 h-3.5" /> Refresh
+                </button>
+              </div>
+
+              {sysTab === 'overview' && (
+                <>
+                  {sysStatus && (
+                    <div className="flex flex-wrap gap-2 mb-6">
+                      <span className={`px-3 py-1.5 rounded-full text-[11px] font-bold border ${sysStatus.schema_current ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300' : 'bg-rose-500/10 border-rose-500/30 text-rose-300'}`}>
+                        Schema {sysStatus.schema_current ? 'Current' : 'Needs Init'}
+                      </span>
+                      <span className={`px-3 py-1.5 rounded-full text-[11px] font-bold border ${sysStatus.fcm_configured ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300' : 'bg-white/5 border-white/10 text-slate-400'}`}>
+                        FCM {sysStatus.fcm_configured ? 'Ready' : 'Unset'}
+                      </span>
+                      <span className={`px-3 py-1.5 rounded-full text-[11px] font-bold border ${sysStatus.supabase_private_ready ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300' : 'bg-white/5 border-white/10 text-slate-400'}`}>
+                        Supabase Private {sysStatus.supabase_private_ready ? 'Ready' : 'Public'}
+                      </span>
+                      <span className={`px-3 py-1.5 rounded-full text-[11px] font-bold border ${sysStatus.turn_configured ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300' : 'bg-white/5 border-white/10 text-slate-400'}`}>
+                        TURN {sysStatus.turn_configured ? 'Ready' : 'STUN Only'}
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-4 mb-8">
+                    {[
+                      ['Chat Users', sysOverview?.stats?.chat_users_total ?? '--', `${sysOverview?.stats?.chat_users_online ?? 0} online · ${sysOverview?.stats?.chat_users_disabled ?? 0} disabled`],
+                      ['Chat Rooms', sysOverview?.stats?.rooms_total ?? '--', `${sysOverview?.stats?.rooms_support ?? 0} support · ${sysOverview?.stats?.rooms_direct ?? 0} DM · ${sysOverview?.stats?.rooms_group ?? 0} groups`],
+                      ['Messages', sysOverview?.stats?.messages_total ?? '--', `${sysOverview?.stats?.messages_unread_support ?? 0} unread in support`],
+                      ['Live Calls', sysOverview?.stats?.calls_live ?? '--', `${sysOverview?.stats?.calls_total ?? 0} total`],
+                      ['Open Reports', sysOverview?.stats?.reports_open ?? '--', `${sysOverview?.stats?.reports_total ?? 0} total · ${sysOverview?.stats?.blocks_total ?? 0} blocks`],
+                      ['Push Devices', ((sysOverview?.stats?.push_fcm_tokens || 0) + (sysOverview?.stats?.push_web_subs || 0)) || '--', `${sysOverview?.stats?.push_fcm_tokens ?? 0} FCM · ${sysOverview?.stats?.push_web_subs ?? 0} Web`],
+                      ['Synced Contacts', sysOverview?.stats?.contacts_synced ?? '--', `${sysOverview?.stats?.friend_requests_pending ?? 0} pending requests`],
+                      ['Rate Limit Keys', sysOverview?.stats?.rate_limit_keys ?? '--', `${sysOverview?.stats?.security_events_total ?? 0} audit events · ${sysOverview?.stats?.staff_admins ?? 0} staff`],
+                    ].map(([label, value, sub]) => (
+                      <div key={label} className="bg-[#0f1114] border border-white/10 rounded-2xl p-5">
+                        <p className="text-xs font-bold text-slate-500 uppercase tracking-wider">{label}</p>
+                        <p className="text-2xl font-black text-white mt-2">{value}</p>
+                        <p className="text-xs text-slate-500 mt-1">{sub}</p>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="bg-[#0f1114] border border-white/10 rounded-2xl p-6 mb-8">
+                    <div className="flex flex-wrap items-center gap-2 mb-4">
+                      <h3 className="text-sm font-bold text-white mr-2">Health & Maintenance</h3>
+                      <button onClick={() => handleHealthProbe()} className="px-4 py-2.5 text-xs font-bold rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/20">
+                        Probe Health
+                      </button>
+                      {isSuperAdmin && (
+                        <button onClick={() => handleMaintenance('init_db')} className="px-4 py-2.5 text-xs font-bold rounded-xl border border-amber-500/30 text-amber-300 hover:bg-amber-500/10">Init / Verify Schema</button>
+                      )}
+                      <button onClick={() => handleMaintenance('expire_stale_calls')} className="px-4 py-2.5 text-xs font-bold rounded-xl border border-white/10 text-slate-300 hover:bg-white/5">Expire Stale Calls</button>
+                      <button onClick={() => handleMaintenance('sweep_rate_limits')} className="px-4 py-2.5 text-xs font-bold rounded-xl border border-white/10 text-slate-300 hover:bg-white/5">Clear Rate Limits</button>
+                      <button onClick={() => handleMaintenance('clear_typing')} className="px-4 py-2.5 text-xs font-bold rounded-xl border border-white/10 text-slate-300 hover:bg-white/5">Clear Typing</button>
+                      <button onClick={() => handleMaintenance('cleanup_sso_codes')} className="px-4 py-2.5 text-xs font-bold rounded-xl border border-white/10 text-slate-300 hover:bg-white/5">Purge Auth Codes</button>
+                    </div>
+                    {sysHealth && (
+                      <div className="text-xs text-slate-400 bg-[#0a0c0f] border border-white/10 rounded-xl p-4 font-mono whitespace-pre-wrap">
+                        {`DB: ${sysHealth.db?.ok ? 'OK' : 'FAIL'} · ${sysHealth.db?.latency_ms ?? '--'}ms · ${sysHealth.db?.label || ''}${sysHealth.db?.error ? `\nError: ${sysHealth.db.error}` : ''}${sysHealth.remote ? `\nRemote: ${sysHealth.remote.url} → ${sysHealth.remote.status_code || sysHealth.remote.error || '--'} · ${sysHealth.remote.latency_ms ?? '--'}ms` : ''}`}
+                      </div>
+                    )}
+                    {sysLoading && <p className="text-xs text-slate-500 mt-3">Loading system data…</p>}
+                  </div>
+
+                  <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+                    <div className="bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden">
+                      <div className="p-4 border-b border-white/10"><h3 className="text-sm font-bold text-white">Newest Registered Users</h3></div>
+                      <div className="divide-y divide-white/10">
+                        {(sysOverview?.recent_users || []).map((u) => (
+                          <div key={u.id} className="px-5 py-3 flex items-center justify-between gap-3">
+                            <div className="min-w-0">
+                              <p className="text-sm font-bold text-slate-200 truncate">{u.name} <span className="text-slate-500 font-semibold">@{u.username} · #{u.id}</span></p>
+                              <p className="text-xs text-slate-500">{u.phone || ''} · {u.email || ''}</p>
+                            </div>
+                            <button onClick={() => { setActiveSection('users'); openManageUser(u.id) }} className="px-3 py-1.5 text-xs font-bold rounded-lg border border-amber-500/30 text-amber-300 hover:bg-amber-500/10 shrink-0">Inspect</button>
+                          </div>
+                        ))}
+                        {(sysOverview?.recent_users || []).length === 0 && <p className="px-5 py-8 text-center text-xs text-slate-500">No users yet</p>}
+                      </div>
+                    </div>
+                    <div className="bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden">
+                      <div className="p-4 border-b border-white/10"><h3 className="text-sm font-bold text-white">Latest Security & Auth Events</h3></div>
+                      <div className="divide-y divide-white/10 max-h-[420px] overflow-y-auto">
+                        {(sysOverview?.recent_events || []).map((ev) => (
+                          <div key={ev.id} className="px-5 py-3">
+                            <p className="text-sm font-bold text-slate-200">{ev.event_type} <span className="text-xs text-slate-500 font-semibold">· {formatDate(ev.created_at)}</span></p>
+                            <p className="text-xs text-slate-400">@{ev.username || `#${ev.user_id}`} {ev.details ? `· ${ev.details}` : ''}</p>
+                          </div>
+                        ))}
+                        {(sysOverview?.recent_events || []).length === 0 && <p className="px-5 py-8 text-center text-xs text-slate-500">No recent events</p>}
+                      </div>
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {sysTab === 'settings' && (
+                <>
+                  <div className="bg-[#0f1114] border border-white/10 rounded-2xl p-6 mb-8">
+                    <h3 className="text-sm font-bold text-white mb-1">Legal & Compliance Pages</h3>
+                    <p className="text-xs text-slate-500 mb-5">Empty text = the app&apos;s built-in default shows. Grievance Officer details live in the generic settings table below (key <span className="font-mono text-slate-300">official_chat_grievance_officer</span>).</p>
+                    <div className="space-y-6">
+                      {[
+                        ['terms', 'Terms & Conditions'],
+                        ['privacy', 'Privacy Policy'],
+                        ['grievance', 'Grievance Redressal Policy'],
+                        ['child_safety', 'Child Safety Policy'],
+                        ['account_deletion', 'Account & Data Deletion Policy'],
+                      ].map(([page, label]) => (
+                        <div key={page}>
+                          <div className="flex items-center justify-between mb-2">
+                            <label className="text-xs font-bold text-slate-400 uppercase tracking-wider">{label}</label>
+                            <button onClick={() => handleSaveLegal(page)} disabled={legalTexts[page] === ''} className="px-3 py-1.5 text-[11px] font-bold rounded-lg bg-amber-500 hover:bg-amber-600 text-black disabled:opacity-40">Save {label.split(' ')[0]}</button>
+                          </div>
+                          <textarea
+                            value={legalTexts[page] || ''}
+                            onChange={(e) => setLegalTexts((p) => ({ ...p, [page]: e.target.value }))}
+                            rows={5}
+                            placeholder="Using app default text (empty)…"
+                            className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none font-mono"
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="bg-[#0f1114] border border-white/10 rounded-2xl p-6 mb-8">
+                    <h3 className="text-sm font-bold text-white mb-4">Add / Update Setting</h3>
+                    <form onSubmit={handleSaveSystemSetting} className="grid grid-cols-1 md:grid-cols-[1fr_2fr_auto] gap-3">
+                      <input type="text" value={settingForm.key} onChange={(e) => setSettingForm((p) => ({ ...p, key: e.target.value }))} placeholder="Setting key (e.g. official_chat_name)" className="bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none font-mono" />
+                      <input type="text" value={settingForm.value} onChange={(e) => setSettingForm((p) => ({ ...p, value: e.target.value }))} placeholder="Value" className="bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none font-mono" />
+                      <button type="submit" disabled={!settingForm.key.trim()} className="px-5 py-3 text-xs font-bold rounded-xl bg-amber-500 hover:bg-amber-600 text-black disabled:opacity-40">Save Key</button>
+                    </form>
+                  </div>
+
+                  <div className="bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden">
+                    <div className="p-4 border-b border-white/10 flex items-center justify-between">
+                      <h3 className="text-sm font-bold text-white">All System Settings</h3>
+                      <span className="text-xs text-slate-500">{systemSettingsList.length} keys</span>
+                    </div>
+                    <div className="overflow-x-auto max-h-[560px] overflow-y-auto">
+                      <table className="w-full text-left">
+                        <thead>
+                          <tr className="border-b border-white/10 bg-[#0a0c0f]/50 sticky top-0 bg-[#0f1114]">
+                            <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Key</th>
+                            <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Value</th>
+                            <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase text-right">Actions</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/10">
+                          {systemSettingsList.map((s) => (
+                            <tr key={s.key} className="hover:bg-white/[0.02]">
+                              <td className="px-6 py-3 text-sm text-amber-300 font-mono whitespace-nowrap">{s.key}</td>
+                              <td className="px-6 py-3 text-sm text-slate-300 font-mono">
+                                <span className="block truncate max-w-xl" title={s.value}>{String(s.value || '').slice(0, 180)}</span>
+                              </td>
+                              <td className="px-6 py-3 text-right whitespace-nowrap">
+                                <button onClick={() => setSettingForm({ key: s.key, value: s.value || '' })} className="px-2.5 py-1.5 text-[11px] font-bold rounded-lg border border-white/15 text-slate-300 hover:bg-white/5 mr-1.5">Edit</button>
+                                {canWriteSettings && (
+                                  <button onClick={() => handleDeleteSystemSetting(s.key)} className="px-2.5 py-1.5 text-[11px] font-bold rounded-lg border border-rose-500/30 text-rose-300 hover:bg-rose-500/10">Delete</button>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                          {systemSettingsList.length === 0 && (
+                            <tr><td colSpan="3" className="px-6 py-12 text-center text-slate-500">No settings stored yet</td></tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {sysTab === 'media' && (
+                <>
+                  <div className="bg-[#0f1114] border border-white/10 rounded-2xl p-6 mb-8">
+                    <h3 className="text-sm font-bold text-white mb-1">Upload Official Logo</h3>
+                    <p className="text-xs text-slate-500 mb-4">Uploading also updates the Chat Settings logo URL above.</p>
+                    <input type="file" accept="image/png,image/jpeg,image/gif,image/webp" onChange={handleUploadLogoFile} className="block text-sm text-slate-300 file:mr-4 file:py-2.5 file:px-4 file:rounded-xl file:border-0 file:text-xs file:font-bold file:bg-amber-500 file:text-black hover:file:bg-amber-600 cursor-pointer" />
+                  </div>
+                  <div className="bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden">
+                    <div className="p-4 border-b border-white/10 flex items-center justify-between">
+                      <h3 className="text-sm font-bold text-white">Uploaded Media Vault</h3>
+                      <span className="text-xs text-slate-500">{mediaList.length} files</span>
+                    </div>
+                    <div className="overflow-x-auto max-h-[560px] overflow-y-auto">
+                      {mediaLoading ? (
+                        <div className="h-32 flex items-center justify-center text-slate-500">Loading media…</div>
+                      ) : (
+                        <table className="w-full text-left">
+                          <thead>
+                            <tr className="border-b border-white/10 bg-[#0a0c0f]/50">
+                              <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Preview</th>
+                              <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Filename</th>
+                              <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase">Size</th>
+                              <th className="px-6 py-3 text-xs font-bold text-slate-400 uppercase text-right">Action</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-white/10">
+                            {mediaList.map((m) => (
+                              <tr key={m.id} className="hover:bg-white/[0.02]">
+                                <td className="px-6 py-3">
+                                  {m.preview_url ? (
+                                    <img src={m.preview_url} alt="" className="h-10 w-10 rounded-lg object-cover border border-white/10 bg-white/5" />
+                                  ) : (
+                                    <span className="text-xs text-slate-600">DB only</span>
+                                  )}
+                                </td>
+                                <td className="px-6 py-3 text-sm text-slate-300 font-mono">
+                                  {m.filename}
+                                  <span className="block text-[11px] text-slate-500">{m.mime_type}</span>
+                                </td>
+                                <td className="px-6 py-3 text-sm text-slate-400">{m.byte_size != null ? `${(m.byte_size / 1024).toFixed(1)} KB` : '--'}</td>
+                                <td className="px-6 py-3 text-right">
+                                  {canWriteSettings && (
+                                    <button onClick={() => handleDeleteMedia(m.filename)} className="px-3 py-1.5 text-xs font-bold rounded-lg border border-rose-500/30 text-rose-300 hover:bg-rose-500/10 inline-flex items-center gap-1.5">
+                                      <Trash2 className="w-3.5 h-3.5" /> Delete
+                                    </button>
+                                  )}
+                                </td>
+                              </tr>
+                            ))}
+                            {mediaList.length === 0 && (
+                              <tr><td colSpan="4" className="px-6 py-12 text-center text-slate-500">No uploaded media</td></tr>
+                            )}
+                          </tbody>
+                        </table>
+                      )}
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {sysTab === 'db' && (
+                <>
+                  <div className="grid grid-cols-1 xl:grid-cols-3 gap-6 mb-8">
+                    <div className="bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden">
+                      <div className="p-4 border-b border-white/10 space-y-3">
+                        <div className="relative">
+                          <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500" />
+                          <input type="text" value={dbTableSearch} onChange={(e) => setDbTableSearch(e.target.value)} placeholder="Filter tables by name…" className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl pl-10 pr-4 py-2.5 text-sm text-slate-100 focus:border-amber-500 focus:outline-none" />
+                        </div>
+                        <label className="inline-flex items-center gap-2 text-xs font-bold text-slate-300 cursor-pointer select-none">
+                          <input type="checkbox" checked={dbIncludeCounts} onChange={(e) => setDbIncludeCounts(e.target.checked)} className="accent-amber-500 w-4 h-4" />
+                          Include row counts
+                        </label>
+                      </div>
+                      <div className="max-h-[480px] overflow-y-auto p-2 space-y-1">
+                        {dbTables.filter((t) => t.name.toLowerCase().includes(dbTableSearch.trim().toLowerCase())).map((t) => (
+                          <button
+                            key={t.name}
+                            onClick={() => openDbTable(t.name, 0)}
+                            className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-left text-xs font-mono transition-colors ${dbSelectedTable === t.name ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30' : 'text-slate-300 hover:bg-white/5 border border-transparent'}`}
+                          >
+                            <span className="truncate">{t.name}</span>
+                            {t.row_count >= 0 && <span className="text-slate-500 shrink-0">{t.row_count}</span>}
+                          </button>
+                        ))}
+                        {dbTables.length === 0 && <p className="px-3 py-8 text-center text-xs text-slate-500">No tables loaded</p>}
+                      </div>
+                    </div>
+
+                    <div className="xl:col-span-2 bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden">
+                      <div className="p-4 border-b border-white/10 flex flex-wrap items-center justify-between gap-2">
+                        <h3 className="text-sm font-bold text-white font-mono">{dbSelectedTable || 'Select a table'}</h3>
+                        {dbRowsData && (
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs text-slate-500">{dbRowsData.total} rows</span>
+                            <button disabled={dbOffset === 0} onClick={() => openDbTable(dbSelectedTable, Math.max(0, dbOffset - 50))} className="px-3 py-1.5 text-xs font-bold rounded-lg border border-white/10 text-slate-300 hover:bg-white/5 disabled:opacity-40">Prev</button>
+                            <button disabled={dbOffset + 50 >= (dbRowsData.total || 0)} onClick={() => openDbTable(dbSelectedTable, dbOffset + 50)} className="px-3 py-1.5 text-xs font-bold rounded-lg border border-white/10 text-slate-300 hover:bg-white/5 disabled:opacity-40">Next</button>
+                          </div>
+                        )}
+                      </div>
+                      <div className="overflow-auto max-h-[520px]">
+                        {dbRowsData ? (
+                          <table className="w-full text-left">
+                            <thead>
+                              <tr className="border-b border-white/10 bg-[#0a0c0f]/50 sticky top-0 bg-[#0f1114]">
+                                {dbRowsData.columns.map((col) => (
+                                  <th key={col} className="px-4 py-2.5 text-[11px] font-bold text-slate-400 uppercase whitespace-nowrap">{col}</th>
+                                ))}
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-white/10">
+                              {dbRowsData.rows.map((row, idx) => (
+                                <tr key={idx} className="hover:bg-white/[0.02]">
+                                  {dbRowsData.columns.map((col) => (
+                                    <td key={col} className="px-4 py-2 text-xs text-slate-300 font-mono whitespace-nowrap max-w-[260px] truncate" title={String(row[col] ?? '')}>
+                                      {row[col] == null ? <span className="text-slate-600">NULL</span> : String(row[col])}
+                                    </td>
+                                  ))}
+                                </tr>
+                              ))}
+                              {dbRowsData.rows.length === 0 && (
+                                <tr><td colSpan={Math.max(1, dbRowsData.columns.length)} className="px-4 py-10 text-center text-slate-500 text-sm">No rows</td></tr>
+                              )}
+                            </tbody>
+                          </table>
+                        ) : (
+                          <p className="px-6 py-16 text-center text-sm text-slate-500">Pick a table on the left to browse its rows.</p>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="bg-[#0f1114] border border-white/10 rounded-2xl p-6">
+                    <div className="flex flex-wrap items-center gap-3 mb-4">
+                      <h3 className="text-sm font-bold text-white flex items-center gap-2"><Database className="w-4 h-4 text-amber-400" /> SQL Console</h3>
+                      {sqlHistory.length > 0 && (
+                        <select onChange={(e) => { if (e.target.value) setSqlText(e.target.value) }} className="bg-[#0a0c0f] border border-white/10 rounded-lg px-3 py-2 text-xs text-slate-300 focus:border-amber-500 focus:outline-none" defaultValue="">
+                          <option value="">Recent queries…</option>
+                          {sqlHistory.map((q, i) => <option key={i} value={q}>{q.slice(0, 60)}</option>)}
+                        </select>
+                      )}
+                      <label className="inline-flex items-center gap-2 text-xs font-bold text-rose-300 cursor-pointer select-none ml-auto">
+                        <input type="checkbox" checked={sqlAllowWrite} onChange={(e) => setSqlAllowWrite(e.target.checked)} className="accent-rose-500 w-4 h-4" />
+                        Allow Write SQL {isSuperAdmin ? '' : '(super-admin only)'}
+                      </label>
+                    </div>
+                    <textarea
+                      value={sqlText}
+                      onChange={(e) => setSqlText(e.target.value)}
+                      rows={4}
+                      spellCheck={false}
+                      placeholder="SELECT * FROM chat_users ORDER BY id DESC LIMIT 20"
+                      className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-amber-100 focus:border-amber-500 focus:outline-none font-mono"
+                    />
+                    <div className="flex gap-2 mt-3">
+                      <button onClick={() => handleDbQuery()} className="px-5 py-2.5 text-xs font-bold rounded-xl bg-amber-500 hover:bg-amber-600 text-black">Execute SQL</button>
+                      <button onClick={() => { setSqlText(''); setSqlResult(null) }} className="px-4 py-2.5 text-xs font-bold rounded-xl border border-white/10 text-slate-300 hover:bg-white/5">Clear</button>
+                      <span className="text-[11px] text-slate-500 self-center">One statement · max 250 rows · writes need checkbox + super-admin · sab kuch audit log me jata hai</span>
+                    </div>
+                    {sqlResult && (
+                      <div className="mt-5">
+                        {sqlResult.kind === 'write' ? (
+                          <p className="text-sm text-emerald-300 font-bold">Write executed — {sqlResult.rowcount} row(s) affected · {sqlResult.elapsed_ms}ms</p>
+                        ) : (
+                          <div className="overflow-auto max-h-[420px] border border-white/10 rounded-xl">
+                            <table className="w-full text-left">
+                              <thead>
+                                <tr className="border-b border-white/10 bg-[#0a0c0f]/80 sticky top-0">
+                                  {(sqlResult.columns || []).map((col) => (
+                                    <th key={col} className="px-4 py-2.5 text-[11px] font-bold text-slate-400 uppercase whitespace-nowrap">{col}</th>
+                                  ))}
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-white/10">
+                                {(sqlResult.rows || []).map((row, idx) => (
+                                  <tr key={idx} className="hover:bg-white/[0.02]">
+                                    {(sqlResult.columns || []).map((col) => (
+                                      <td key={col} className="px-4 py-2 text-xs text-slate-300 font-mono whitespace-nowrap max-w-[260px] truncate" title={String(row[col] ?? '')}>
+                                        {row[col] == null ? <span className="text-slate-600">NULL</span> : String(row[col])}
+                                      </td>
+                                    ))}
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                            <p className="px-4 py-2 text-[11px] text-slate-500 border-t border-white/10">
+                              {(sqlResult.rows || []).length} row(s){sqlResult.truncated ? ' (capped at 250)' : ''} · {sqlResult.elapsed_ms}ms
+                            </p>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
             </>
           )}
 

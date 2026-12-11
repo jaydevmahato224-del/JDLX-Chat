@@ -28,6 +28,7 @@ from flask import Flask, Response, abort, jsonify, request, send_from_directory
 from flask_cors import CORS
 from werkzeug.middleware.proxy_fix import ProxyFix
 
+from admin_control_routes import admin_control_bp
 from chat_oauth import chat_oauth_bp
 from chat_routes import chat_bp
 from chat_innovation_routes import chat_innovation_bp, start_reconnect_scheduler_if_needed
@@ -114,6 +115,7 @@ CORS(
 app.register_blueprint(chat_bp)
 app.register_blueprint(chat_oauth_bp)
 app.register_blueprint(chat_innovation_bp)
+app.register_blueprint(admin_control_bp)
 start_reconnect_scheduler_if_needed(app)
 
 _ALLOWED_EXTENSIONS = {
