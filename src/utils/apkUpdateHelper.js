@@ -5,8 +5,8 @@ export const DEFAULT_APK_RELEASE_URL = `${CHAT_WEBSITE}/downloads/apk-release.js
 export const DEFAULT_APK_DOWNLOAD_URL = `${CHAT_WEBSITE}/downloads/official-chat.apk`
 export const APK_CHECK_COOLDOWN_MS = 30 * 60 * 1000
 export const BUNDLED_APK_FALLBACK = Object.freeze({
-  versionName: '1.2.17',
-  versionCode: 20,
+  versionName: '1.2.18',
+  versionCode: 21,
 })
 
 const TRUSTED_APK_HOSTS = new Set([
@@ -424,15 +424,20 @@ export async function triggerApkDownload(release = updateState.release) {
       if (typeof Capacitor?.isPluginAvailable === 'function' && Capacitor.isPluginAvailable('FileDownload')) {
         try {
           const FileDownload = registerPlugin('FileDownload')
-          await FileDownload.downloadUrl({
-            url: targetUrl,
-            filename,
-            mimeType: 'application/vnd.android.package-archive',
-          })
+          // Bound the native call: if the plugin stalls, fall through to the
+          // anchor path instead of leaving the spinner hanging forever.
+          await Promise.race([
+            FileDownload.downloadUrl({
+              url: targetUrl,
+              filename,
+              mimeType: 'application/vnd.android.package-archive',
+            }),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('download-timeout')), 20000)),
+          ])
           setState({ downloading: false, downloadStarted: true })
           return { started: true, method: 'native_download_manager', filename }
         } catch (err) {
-          console.warn('FileDownload.downloadUrl failed for APK update, trying Browser:', err)
+          console.warn('FileDownload.downloadUrl failed for APK update, trying anchor download:', err)
         }
       }
 
@@ -453,18 +458,14 @@ export async function triggerApkDownload(release = updateState.release) {
           setState({ downloading: false, downloadStarted: true })
           return { started: true, method: 'anchor', filename }
         } catch (anchorErr) {
-          console.warn('Anchor APK download failed, trying Browser:', anchorErr)
+          console.warn('Anchor APK download failed:', anchorErr)
         }
       }
-
-      try {
-        const { Browser } = await import('@capacitor/browser')
-        await Browser.open({ url: targetUrl })
-        setState({ downloading: false, downloadStarted: true })
-        return { started: true, method: 'native_browser', filename }
-      } catch (err) {
-        console.warn('Browser.open failed for APK update:', err)
-      }
+      // NOTE: no Browser/Custom-Tab hand-off here on purpose — opening an
+      // external browser activity from the update tap has crashed the app
+      // on some OEM builds. FileDownload + the WebView anchor listener
+      // (both DownloadManager-backed) cover the flow; if both fail we
+      // surface the manual URL below instead of handing off.
     }
 
     if (typeof document !== 'undefined') {
@@ -480,8 +481,9 @@ export async function triggerApkDownload(release = updateState.release) {
       return { started: true, method: 'anchor', filename }
     }
 
-    setState({ downloading: false, error: 'Download is not available in this environment.' })
-    return { started: false, method: 'none' }
+    const manualError = `Could not start the download automatically. Please open ${targetUrl} in your browser to update.`
+    setState({ downloading: false, error: manualError })
+    return { started: false, error: manualError, method: 'none' }
   } catch (err) {
     setState({ downloading: false, error: err?.message || 'Could not start APK download.' })
     return { started: false, error: err?.message }

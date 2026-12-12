@@ -61,7 +61,7 @@ public class MainActivity extends BridgeActivity {
                     this, url, null, mimetype, userAgent, contentDisposition
                 );
                 Toast.makeText(this, "Downloading " + savedName, Toast.LENGTH_SHORT).show();
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 Toast.makeText(this, "Could not start download", Toast.LENGTH_SHORT).show();
             }
         });

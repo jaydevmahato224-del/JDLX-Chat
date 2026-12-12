@@ -384,6 +384,10 @@ public class FileDownloadPlugin extends Plugin {
             return;
         }
 
+        // Outer guard: nothing in this method may escape as an uncaught
+        // Throwable (some OEM runtimes turn plugin exceptions into process
+        // death). Any failure rejects the call and JS falls back safely.
+        try {
         String destination = DESTINATION_GALLERY;
         try {
             String destinationParam = call.getString("destination", "");
@@ -441,6 +445,9 @@ public class FileDownloadPlugin extends Plugin {
             call.resolve(ret);
         } catch (Exception e) {
             call.reject("Download failed: " + e.getMessage());
+        }
+        } catch (Throwable t) {
+            try { call.reject("Download failed: " + t.getMessage()); } catch (Throwable ignored) {}
         }
     }
 
@@ -600,8 +607,8 @@ public class FileDownloadPlugin extends Plugin {
                 ret.put("filename", safeName);
                 ret.put("savedTo", "shared");
                 call.resolve(ret);
-            } catch (Exception e) {
-                call.reject("Could not save file: " + e.getMessage());
+            } catch (Throwable e) {
+                try { call.reject("Could not save file: " + e.getMessage()); } catch (Throwable ignored) {}
             }
         });
     }

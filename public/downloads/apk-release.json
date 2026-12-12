@@ -1,17 +1,22 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.17",
-  "versionCode": 20,
+  "versionName": "1.2.18",
+  "versionCode": 21,
   "channel": "production",
   "releaseTitle": "Official JDLX Chat Website",
-  "releasedAt": "2026-12-12T08:33:31Z",
-  "sizeBytes": 5202292,
-  "sha256": "7f9751c5577c8e20ef572ae8f58c61eb61ea6ef400d74d88ccd6b0fa4700a2c6",
+  "releasedAt": "2026-12-12T10:24:25Z",
+  "sizeBytes": 5202298,
+  "sha256": "85cf1f9a3315de4e7957e67a5b3a56123f94f5b076840d333856a45be297eb1d",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
   "summary": "Website links and shared invitations now open jdlx-chat.vercel.app.",
   "highlights": [
+    {
+      "category": "Updates",
+      "title": "More Reliable App Updates",
+      "description": "Fixed an issue where tapping Update Now could close the app instead of downloading. Updates now download inside JDLX Chat with a clear fallback link if anything goes wrong."
+    },
     {
       "category": "Links",
       "title": "JDLX Chat website and invites",
