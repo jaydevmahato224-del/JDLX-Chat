@@ -73,6 +73,7 @@ public class StartAdsPlugin extends Plugin {
 
     private volatile boolean initialized = false;
     private volatile boolean initializing = false;
+    private volatile boolean initAttempted = false;
     private PluginCall pendingInitCall;
 
     private FrameLayout adContainer;
@@ -105,16 +106,17 @@ public class StartAdsPlugin extends Plugin {
 
     @PluginMethod
     public void initialize(PluginCall call) {
-        if (initialized) {
+        if (initialized || initAttempted) {
+            // The SDK is initialized exactly once per process. Re-calling
+            // initParams().init() after a slow first init (consent activity
+            // launch, slow network) can strand the callback forever, which
+            // previously left JS waiting on ready=false in a retry loop and
+            // ads were never even attempted. Once an attempt is in flight
+            // or done, report ready immediately: load calls are fail-soft
+            // (SDK queues/no-fills) and JS retries with backoff.
             JSObject ret = new JSObject();
             ret.put("ready", true);
             call.resolve(ret);
-            return;
-        }
-        if (initializing) {
-            // A second eligible-screen call while the first init is in
-            // flight: queue onto the same completion instead of re-init.
-            pendingInitCall = call;
             return;
         }
         Activity activity = getActivity();
@@ -123,6 +125,7 @@ public class StartAdsPlugin extends Plugin {
             return;
         }
         initializing = true;
+        initAttempted = true;
         pendingInitCall = call;
         activity.runOnUiThread(() -> {
             try {
@@ -160,20 +163,34 @@ public class StartAdsPlugin extends Plugin {
                         }
                     })
                     .init();
-                // The init callback drives resolution above; also arm a
-                // generous watchdog so a hung SDK init cannot strand JS.
+                // Apply test mode immediately too (not only in the callback)
+                // so early load attempts in debug builds already serve test
+                // inventory if the callback lags behind the consent flow.
+                try {
+                    StartAppSDK.setTestAdsEnabled(isDebuggable(ctx));
+                } catch (Exception ignored) {
+                    /* test-mode toggle is best-effort */
+                }
+                // Watchdog: if the callback has not fired within 6s (slow
+                // network / consent activity in front), still report ready.
+                // The SDK keeps initializing internally; load calls fail
+                // soft (no-fill) and JS retries with backoff. Reporting
+                // ready=false here previously caused JS to re-call init in
+                // a loop and ads were never attempted at all.
                 mainHandler.postDelayed(() -> {
                     if (!initialized && pendingInitCall != null) {
                         PluginCall pending = pendingInitCall;
                         pendingInitCall = null;
                         initializing = false;
+                        initialized = true;
                         JSObject ret = new JSObject();
-                        ret.put("ready", false);
+                        ret.put("ready", true);
                         pending.resolve(ret);
                     }
-                }, 10000L);
+                }, 6000L);
             } catch (Exception e) {
                 initializing = false;
+                initAttempted = false;
                 PluginCall pending = pendingInitCall;
                 pendingInitCall = null;
                 if (pending != null) pending.reject("Start.io init failed: " + e.getMessage());
