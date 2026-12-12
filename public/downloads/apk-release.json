@@ -1,12 +1,12 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.19",
-  "versionCode": 22,
+  "versionName": "1.2.20",
+  "versionCode": 23,
   "channel": "production",
   "releaseTitle": "Official JDLX Chat Website",
-  "releasedAt": "2026-12-12T14:10:34Z",
-  "sizeBytes": 5202283,
-  "sha256": "025896a4aefa89a0cfd63072b20a1197973f96094a35afa4a36286f7b8cc95d1",
+  "releasedAt": "2026-12-12T14:37:51Z",
+  "sizeBytes": 5202299,
+  "sha256": "f45703be0c54af7f0d007e6fb8bc6d38ffbf22a76fe343b32aadc3f32cb853de",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
@@ -15,7 +15,7 @@
     {
       "category": "Reliability",
       "title": "Sponsored Cards Load More Reliably",
-      "description": "Fixed a startup timing issue that could prevent sponsored cards from appearing on the chat list for some users. Cards now load and retry automatically while you stay on the screen."
+      "description": "Improved startup timing so sponsored cards on the chat list load consistently, including after the privacy choice screen."
     },
     {
       "category": "Updates",

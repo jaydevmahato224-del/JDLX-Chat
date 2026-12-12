@@ -205,7 +205,7 @@ public class StartAdsPlugin extends Plugin {
             call.reject("Invalid placement");
             return;
         }
-        if (!initialized) {
+        if (!initAttempted) {
             JSObject ret = new JSObject();
             ret.put("shown", false);
             call.resolve(ret);
@@ -271,7 +271,15 @@ public class StartAdsPlugin extends Plugin {
             params.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
             params.bottomMargin = navigationBarHeightPx(ctx);
             container.setVisibility(View.VISIBLE);
-            container.addView(banner, params); // SDK loads when attached
+            container.addView(banner, params);
+            // Explicit load trigger as well as attach-trigger: harmless if
+            // the attached banner already started loading, and guarantees
+            // the request fires on builds where attach alone does not.
+            try {
+                banner.loadAd();
+            } catch (Throwable ignored) {
+                /* attach-triggered load still applies */
+            }
 
             // Watchdog: never leave JS (and the reserved spacer) waiting.
             mainHandler.postDelayed(() -> {
@@ -292,7 +300,7 @@ public class StartAdsPlugin extends Plugin {
             return;
         }
         boolean dark = Boolean.TRUE.equals(call.getBoolean("dark", true));
-        if (!initialized) {
+        if (!initAttempted) {
             JSObject ret = new JSObject();
             ret.put("shown", false);
             call.resolve(ret);
