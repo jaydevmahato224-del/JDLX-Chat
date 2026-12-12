@@ -431,6 +431,8 @@ const ChatMessageRow = memo(function ChatMessageRow({
   onJumpToQuote,
   onRetryDecryptRoom,
   onCallBack,
+  expandedMessageIds,
+  onToggleMessageExpanded,
 }) {
   const isAlbum = item.type === 'album'
   const m = item.message
@@ -778,16 +780,23 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   <div className="px-2 pt-2 pb-0.5 space-y-1">
                     {albumCaptions.map((cap, cIdx) => (
                       <p key={cIdx} className="text-[13px] sm:text-[14px] leading-relaxed select-none md:select-text break-words">
-                        {renderHighlightedMessageText(
-                          cap,
-                          activeSearchQuery,
-                          isCurrentSearchMatch,
-                          {
-                            roomId: activeRoomId,
-                            senderId: !isUser ? (m.user_id || otherUserId || null) : null,
-                            senderName: !isUser ? contactDisplayName : '',
-                          }
-                        )}
+                        <CollapsibleMessageText
+                          text={typeof cap === 'string' ? cap : String(cap || '')}
+                          expanded={expandedMessageIds.has(`cap-${m.id}-${cIdx}`)}
+                          onToggle={() => onToggleMessageExpanded(`cap-${m.id}-${cIdx}`)}
+                          buttonClassName={isUser ? 'text-[#171204]/70 hover:text-[#171204]' : isLight ? 'text-amber-700 hover:text-amber-800' : 'text-amber-400 hover:text-amber-300'}
+                        >
+                          {renderHighlightedMessageText(
+                            cap,
+                            activeSearchQuery,
+                            isCurrentSearchMatch,
+                            {
+                              roomId: activeRoomId,
+                              senderId: !isUser ? (m.user_id || otherUserId || null) : null,
+                              senderName: !isUser ? contactDisplayName : '',
+                            }
+                          )}
+                        </CollapsibleMessageText>
                       </p>
                     ))}
                   </div>
@@ -1046,16 +1055,23 @@ const ChatMessageRow = memo(function ChatMessageRow({
                       </div>
                     ) : hasText ? (
                       <div className="text-[15px] leading-[1.5] min-w-0 max-w-full break-words [overflow-wrap:anywhere] select-none md:select-text">
-                        {renderHighlightedMessageText(
-                          m.message,
-                          activeSearchQuery,
-                          isCurrentSearchMatch,
-                          {
-                            roomId: activeRoomId,
-                            senderId: !isUser ? (m.user_id || otherUserId || null) : null,
-                            senderName: !isUser ? contactDisplayName : '',
-                          }
-                        )}
+                        <CollapsibleMessageText
+                          text={m.message}
+                          expanded={expandedMessageIds.has(String(m.id))}
+                          onToggle={() => onToggleMessageExpanded(m.id)}
+                          buttonClassName={isUser ? 'text-[#171204]/70 hover:text-[#171204]' : isLight ? 'text-amber-700 hover:text-amber-800' : 'text-amber-400 hover:text-amber-300'}
+                        >
+                          {renderHighlightedMessageText(
+                            m.message,
+                            activeSearchQuery,
+                            isCurrentSearchMatch,
+                            {
+                              roomId: activeRoomId,
+                              senderId: !isUser ? (m.user_id || otherUserId || null) : null,
+                              senderName: !isUser ? contactDisplayName : '',
+                            }
+                          )}
+                        </CollapsibleMessageText>
                       </div>
                     ) : null}
 
@@ -1162,6 +1178,48 @@ const ChatMessageRow = memo(function ChatMessageRow({
   )
 })
 
+/**
+ * Smart long-text handling for message bubbles: very long texts render
+ * collapsed to ~10 lines with a Read more toggle instead of forcing the
+ * reader to scroll through the whole chat for one message. Display-only —
+ * the full text remains in the message data (copy/reply/forward/search are
+ * unaffected). The toggle stops propagation so bubble tap/long-press/swipe
+ * handlers are never triggered by expanding.
+ */
+const LONG_TEXT_CHAR_THRESHOLD = 700
+const LONG_TEXT_LINE_THRESHOLD = 12
+
+function CollapsibleMessageText({ text, expanded, onToggle, buttonClassName = '', children }) {
+  const value = typeof text === 'string' ? text : ''
+  const lineCount = value ? value.split('\n').length : 0
+  const isLong = value.length > LONG_TEXT_CHAR_THRESHOLD || lineCount > LONG_TEXT_LINE_THRESHOLD
+  if (!isLong) return children
+  return (
+    <span className="block">
+      <span className={expanded ? 'block' : 'block line-clamp-[10]'}>{children}</span>
+      <button
+        type="button"
+        aria-expanded={expanded}
+        onClick={(e) => {
+          e.stopPropagation()
+          onToggle()
+        }}
+        className={`mt-1.5 inline-flex items-center gap-1 text-[12px] font-bold cursor-pointer transition-colors active:scale-95 ${buttonClassName}`}
+      >
+        {expanded ? (
+          <>
+            Show less <ChevronUp className="h-3.5 w-3.5" />
+          </>
+        ) : (
+          <>
+            Read more <ChevronDown className="h-3.5 w-3.5" />
+          </>
+        )}
+      </button>
+    </span>
+  )
+}
+
 const ChatMessageList = memo(function ChatMessageList({
   groupedMessages,
   windowRange,
@@ -1207,6 +1265,22 @@ const ChatMessageList = memo(function ChatMessageList({
     () => (groupedMessages || []).slice(start, end),
     [groupedMessages, start, end]
   )
+
+  // Long-message expansion state — reset per room so a message expanded in
+  // one conversation never leaks expansion into another.
+  const [expandedMessageIds, setExpandedMessageIds] = useState(() => new Set())
+  useEffect(() => {
+    setExpandedMessageIds(new Set())
+  }, [activeRoomId])
+  const toggleMessageExpanded = useCallback((id) => {
+    setExpandedMessageIds((prev) => {
+      const next = new Set(prev)
+      const key = String(id)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
+  }, [])
 
   const messagesByIdMap = useMemo(() => {
     const map = new Map()
@@ -1369,6 +1443,8 @@ const ChatMessageList = memo(function ChatMessageList({
             onJumpToQuote={onJumpToQuote}
             onRetryDecryptRoom={onRetryDecryptRoom}
             onCallBack={onCallBack}
+            expandedMessageIds={expandedMessageIds}
+            onToggleMessageExpanded={toggleMessageExpanded}
           />
         )
       })}
