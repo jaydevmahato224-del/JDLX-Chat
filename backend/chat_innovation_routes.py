@@ -31,6 +31,7 @@ import requests
 from flask import Blueprint, request
 
 from chat_routes import (
+    DEFAULT_CHAT_FRONTEND_URL,
     _group_member_ids,
     _insert_group_notifications,
     _is_safe_media_or_avatar_url,
@@ -705,10 +706,14 @@ def _evaluate_url_rules(raw_url):
     if tld in RISKY_TLDS:
         risk_score += 2 if has_lure_word else 1
         reasons.append(f"Domain uses a higher-abuse '.{tld}' top-level domain.")
-    if has_lure_word and any(sep in domain for sep in ("-", ".")) and not domain.endswith("jdlxmobile.in"):
+    known_brand_host = (
+        raw_host == urlparse(DEFAULT_CHAT_FRONTEND_URL).hostname
+        or domain == "jdlxmobile.in" or domain.endswith(".jdlxmobile.in")
+    )
+    if has_lure_word and any(sep in domain for sep in ("-", ".")) and not known_brand_host:
         if "jdlx" in domain:
             risk_score += 3
-            reasons.append("Domain contains 'jdlx' outside official jdlxmobile.in domains.")
+            reasons.append("This website uses the JDLX name on an unrecognized domain.")
         elif any(w in domain for w in ("kyc", "verify", "otp", "prize", "lottery")):
             risk_score += 2
             reasons.append("Link contains common account-verification or reward lure keywords.")

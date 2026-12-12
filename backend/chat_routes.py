@@ -453,8 +453,7 @@ logger = logging.getLogger('chat_routes')
 # backend hands out (invites) points there.
 CHAT_FRONTEND_URL = os.environ.get('CHAT_FRONTEND_URL', '').rstrip('/')
 
-# Canonical public origin: the custom chat domain has no DNS yet, so the Vercel
-# deployment is the live app until chat.jdlxmobile.in is configured.
+# Canonical public origin for JDLX Chat.
 DEFAULT_CHAT_FRONTEND_URL = 'https://jdlx-chat.vercel.app'
 
 
@@ -489,22 +488,6 @@ def _is_allowed_chat_origin(origin):
     if host in _ALLOWED_CHAT_HOSTS:
         return True
     return bool(_CONFIGURED_FRONTEND_HOST) and host == _CONFIGURED_FRONTEND_HOST
-
-
-def get_public_chat_origin():
-    """Canonical origin for invite/share links.
-
-    Never trust a raw Origin/Referer header: an attacker could point it at
-    their own site and hand out a phishing 'invite' that impersonates JDLX.
-    Explicit config wins, known origins are honoured, everything else falls
-    back to the canonical deployment.
-    """
-    if CHAT_FRONTEND_URL:
-        return CHAT_FRONTEND_URL
-    origin = (request.headers.get('Origin') or '').rstrip('/')
-    if origin and _is_allowed_chat_origin(origin):
-        return origin
-    return DEFAULT_CHAT_FRONTEND_URL
 
 
 def _dispatch_supabase_broadcast_worker(messages_payload):
@@ -6489,9 +6472,9 @@ def remove_chat_friend(target_id):
 def get_chat_invite_info():
     """Generates a shareable invite link & pre-filled text to invite contacts."""
     username = request.chat_user.get('username') or f"user_{request.chat_user['user_id']}"
-    origin = get_public_chat_origin()
+    origin = CHAT_FRONTEND_URL or DEFAULT_CHAT_FRONTEND_URL
     invite_url = f"{origin}/chat/login?ref=@{username}"
-    share_text = f"Hey! Chat with me on Official Chat – secure, encrypted messaging. Connect with my @{username} handle here: {invite_url}"
+    share_text = f"Hey! Chat with me on JDLX Chat – secure, encrypted messaging. Connect with my @{username} handle here: {invite_url}"
     return success_response({
         'username': username,
         'invite_url': invite_url,

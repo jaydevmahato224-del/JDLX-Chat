@@ -162,6 +162,13 @@ def test_privacy_shield_checks_shorteners_and_community_reports(client, db):
     assert short_data["risk_level"] in ("caution", "high")
     assert "100% safe" in short_data["caution_notice"]
 
+    official = client.post(
+        "/api/chat/safety/check-url",
+        headers={"Authorization": f"Bearer {tok_a}"},
+        json={"url": "https://jdlx-chat.vercel.app/chat/login"},
+    )
+    assert official.get_json()["data"]["risk_level"] == "unverified"
+
     # Flags lookalike/lure URLs as high risk.
     lure = client.post(
         "/api/chat/safety/check-url",

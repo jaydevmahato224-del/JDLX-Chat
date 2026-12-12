@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto'
 import { readFileSync, statSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { CHAT_WEBSITE } from '../src/utils/chatWebsite.js'
 
 const apkPath = resolve(process.argv[2] || 'android/app/build/outputs/apk/release/app-release.apk')
 const gradlePath = resolve('android/app/build.gradle')
@@ -35,8 +36,7 @@ const updated = {
   releasedAt: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
   sizeBytes,
   sha256,
-  downloadUrl: current.downloadUrl || 'https://jdlx-chat.vercel.app/downloads/official-chat.apk',
-  fallbackDownloadUrl: current.fallbackDownloadUrl || 'https://chat.jdlxmobile.in/downloads/official-chat.apk',
+  downloadUrl: current.downloadUrl || `${CHAT_WEBSITE}/downloads/official-chat.apk`,
 }
 
 writeFileSync(releaseMetaPath, `${JSON.stringify(updated, null, 2)}\n`, 'utf8')

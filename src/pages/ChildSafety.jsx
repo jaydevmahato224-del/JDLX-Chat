@@ -23,7 +23,7 @@ The following is strictly prohibited on JDLX Chat:
 - Confirmed CSAM is removed immediately, the offending account is permanently banned, and the material is reported to law enforcement and relevant child safety organisations.
 
 ## 5. Cooperation with Authorities
-JDLX Mobile cooperates fully with law enforcement and child protection authorities, including the National Center for Missing & Exploited Children (NCMEC) and Indian authorities. We preserve and disclose relevant account and safety records when required by law or when necessary to protect a child.
+We cooperate fully with law enforcement and child protection authorities, including the National Center for Missing & Exploited Children (NCMEC) and Indian authorities. We preserve and disclose relevant account and safety records when required by law or when necessary to protect a child.
 
 ## 6. Prevention and Awareness
 We provide in-app reporting and blocking tools, limit contact requests, and review abuse patterns to keep the platform safe for younger users. Parents and guardians are encouraged to monitor device usage and report concerns.

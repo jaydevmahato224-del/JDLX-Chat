@@ -1,3 +1,5 @@
+import { CHAT_WEBSITE_HOST } from './chatWebsite.js'
+
 /**
  * Privacy Shield client-side URL parsing & local heuristic rules.
  *
@@ -132,10 +134,12 @@ export function inspectUrlLocally(rawUrl) {
     score += hasLure ? 2 : 1
     reasons.push(`Uses a higher-abuse ".${tld}" domain extension.`)
   }
-  if (hasLure && !domain.endsWith('jdlxmobile.in')) {
+  const knownBrandHost = rawHost.replace(/\.+$/, '') === CHAT_WEBSITE_HOST
+    || domain === 'jdlxmobile.in' || domain.endsWith('.jdlxmobile.in')
+  if (hasLure && !knownBrandHost) {
     if (domain.includes('jdlx')) {
       score += 3
-      reasons.push('Contains "jdlx" outside official jdlxmobile.in domains.')
+      reasons.push('This website uses the JDLX name on an unrecognized domain.')
     } else if (['kyc', 'verify', 'otp', 'prize', 'lottery'].some((w) => domain.includes(w))) {
       score += 2
       reasons.push('Domain contains common verification or reward-scam keywords.')

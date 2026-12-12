@@ -3,9 +3,10 @@ import { useNavigate, Link } from 'react-router-dom'
 import { useShallow } from 'zustand/react/shallow'
 import { useChatStore } from '../store/useChatStore'
 import { isCapacitorNative } from '../config'
-import { ArrowLeft, Info, ShieldCheck, Smartphone, Code, RefreshCw, Sparkles } from 'lucide-react'
+import { ArrowLeft, Info, ShieldCheck, Smartphone, RefreshCw, Sparkles } from 'lucide-react'
 import toast from 'react-hot-toast'
 import ChatAdSlot, { useChatAds } from '../components/ChatAdSlot'
+import { CHAT_WEBSITE, CHAT_WEBSITE_HOST } from '../utils/chatWebsite'
 import {
   BUNDLED_APK_FALLBACK,
   checkForApkUpdate,
@@ -17,9 +18,6 @@ import {
 
 const APP_NAME = 'JDLX Chat'
 const APP_ID = 'in.jdlxmobile.chat'
-const DEVELOPER = 'JDLX Mobile'
-const WEBSITE = 'https://jdlxmobile.in'
-const SUPPORT_EMAIL = 'support@jdlxmobile.in'
 
 export default function AboutApp() {
   const navigate = useNavigate()
@@ -38,7 +36,6 @@ export default function AboutApp() {
   // sections from sitting under the anchored banner.
   useChatAds({ placement: 'about_page', eligible: true, dark: !isLight, banner: true, native: false })
 
-  const [copied, setCopied] = useState('')
   const [installedInfo, setInstalledInfo] = useState(() => ({
     versionName: BUNDLED_APK_FALLBACK.versionName,
     versionCode: BUNDLED_APK_FALLBACK.versionCode,
@@ -72,17 +69,6 @@ export default function AboutApp() {
       return
     }
     toast.success(`You are on the latest version (v${next.installed?.versionName || installedInfo.versionName})`)
-  }
-
-  const handleCopy = async (text) => {
-    try {
-      await navigator.clipboard?.writeText?.(text)
-      setCopied(text)
-      toast.success('Copied to clipboard')
-      setTimeout(() => setCopied(''), 2000)
-    } catch {
-      toast.error('Could not copy automatically')
-    }
   }
 
   return (
@@ -159,7 +145,7 @@ export default function AboutApp() {
                   <div className="flex justify-between items-center mt-1 text-[11px]">
                     <span className={`${isLight ? 'text-slate-500' : 'text-zinc-500'}`}>Platform</span>
                     <span className={`font-medium ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
-                      {isNativeApk ? 'Android (Capacitor)' : 'Web / PWA'}
+                      {isNativeApk ? 'Android' : 'Web / PWA'}
                     </span>
                   </div>
                   {isNativeApk && (
@@ -206,8 +192,7 @@ export default function AboutApp() {
               </p>
               <p className={`text-[12.5px] leading-relaxed ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
                 {chatBrandName} is a private, standalone messenger built for secure one-to-one conversations.
-                Messages are end-to-end encrypted so only you and the recipient can read them. Your identity and
-                chat data are completely separate from the JDLX storefront.
+                Messages are end-to-end encrypted so only you and the recipient can read them.
               </p>
             </section>
 
@@ -218,62 +203,30 @@ export default function AboutApp() {
                 <Smartphone className="h-3.5 w-3.5 shrink-0" />
                 <span>Developer</span>
               </p>
-              <div className="space-y-1.5">
-                <div className={`flex items-center gap-2 text-[12.5px] leading-relaxed ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
-                  <span className="font-medium">Developer</span>
-                  <span className="ml-auto">{DEVELOPER}</span>
+              <dl className={`space-y-1.5 text-[12.5px] leading-relaxed ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
+                <div className="flex items-center justify-between gap-2">
+                  <dt className="font-medium">Developer</dt>
+                  <dd>JDLX Official</dd>
                 </div>
-                <div className={`flex items-center gap-2 text-[12.5px] leading-relaxed ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
-                  <span className="font-medium">Website</span>
-                  <a
-                    href={WEBSITE}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className={`underline underline-offset-2 hover:underline transition-colors text-amber-500 hover:text-amber-400`}
-                  >
-                    {WEBSITE}
-                  </a>
+                <div className="flex items-center justify-between gap-2">
+                  <dt className="font-medium">Website</dt>
+                  <dd>
+                    <a href={CHAT_WEBSITE} target="_blank" rel="noopener noreferrer"
+                      className="text-amber-500 underline underline-offset-2 hover:text-amber-400">
+                      {CHAT_WEBSITE}
+                    </a>
+                  </dd>
                 </div>
-                <div className={`flex items-center gap-2 text-[12.5px] leading-relaxed ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
-                  <span className="font-medium">Support</span>
-                  <button
-                    type="button"
-                    onClick={() => handleCopy(SUPPORT_EMAIL)}
-                    className={`flex items-center gap-1 underline underline-offset-2 hover:underline transition-colors text-amber-500 hover:text-amber-400`}
-                  >
-                    {SUPPORT_EMAIL}
-                    {copied === SUPPORT_EMAIL && (
-                      <span className="text-[10px] text-emerald-500 ml-1">Copied</span>
-                    )}
-                  </button>
+                <div className="flex items-center justify-between gap-2">
+                  <dt className="font-medium">Support</dt>
+                  <dd>
+                    <a href={`${CHAT_WEBSITE}/support`} target="_blank" rel="noopener noreferrer"
+                      className="text-amber-500 underline underline-offset-2 hover:text-amber-400">
+                      {CHAT_WEBSITE_HOST}
+                    </a>
+                  </dd>
                 </div>
-              </div>
-            </section>
-
-            <section className="space-y-3">
-              <p className={`flex items-center gap-1.5 text-[12px] font-semibold uppercase tracking-[0.14em] ${
-                isLight ? 'text-amber-700' : 'text-amber-400'
-              }`}>
-                <Code className="h-3.5 w-3.5 shrink-0" />
-                <span>Built With</span>
-              </p>
-              <div className="flex flex-wrap gap-2 text-[11px]">
-                <span className={`px-2 py-1 rounded border ${isLight ? 'border-slate-200 bg-slate-100 text-slate-600' : 'border-white/[0.1] bg-white/[0.05] text-zinc-400'}`}>
-                  React 19
-                </span>
-                <span className={`px-2 py-1 rounded border ${isLight ? 'border-slate-200 bg-slate-100 text-slate-600' : 'border-white/[0.1] bg-white/[0.05] text-zinc-400'}`}>
-                  Capacitor 8
-                </span>
-                <span className={`px-2 py-1 rounded border ${isLight ? 'border-slate-200 bg-slate-100 text-slate-600' : 'border-white/[0.1] bg-white/[0.05] text-zinc-400'}`}>
-                  Vite 7
-                </span>
-                <span className={`px-2 py-1 rounded border ${isLight ? 'border-slate-200 bg-slate-100 text-slate-600' : 'border-white/[0.1] bg-white/[0.05] text-zinc-400'}`}>
-                  Zustand
-                </span>
-                <span className={`px-2 py-1 rounded border ${isLight ? 'border-slate-200 bg-slate-100 text-slate-600' : 'border-white/[0.1] bg-white/[0.05] text-zinc-400'}`}>
-                  Tailwind 4
-                </span>
-              </div>
+              </dl>
             </section>
 
             <section className={`pt-4 border-t space-y-2 ${isLight ? 'border-slate-100' : 'border-white/[0.05]'}`}>

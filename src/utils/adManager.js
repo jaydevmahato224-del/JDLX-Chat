@@ -26,6 +26,7 @@ const isNativePlatform = () =>
 // breakpoint): on wide layouts the conversation pane is visible next to the
 // list, and a full-width bottom ad would overlay private chat content.
 const MOBILE_ADS_QUERY = '(max-width: 767px)'
+const AD_RETRY_DELAY_MS = 60_000
 
 function isMobileAdsViewport() {
   return (
@@ -75,6 +76,8 @@ export function setAdsOptOut(optedOut) {
 let adsConfigEntry = null // { config, fetchedAt } | null (null = never fetched)
 let adsConfigInFlight = null
 let nativeInitPromise = null
+let nativeRequestActive = false
+let evaluationTimer = null
 let evalToken = 0
 let initialized = false
 
@@ -149,9 +152,7 @@ function ensureAdsConfig() {
           adsConfigEntry = { config, fetchedAt: Date.now() }
           writeStorageJson(ADS_CONFIG_CACHE_KEY, adsConfigEntry)
         }
-        // On fetch failure keep any prior (stale) entry; with none, the
-        // caller sees null and stays ad-free (fail-closed).
-        return adsConfigEntry ? adsConfigEntry.config : null
+        return config
       })
       .finally(() => {
         adsConfigInFlight = null
@@ -177,6 +178,7 @@ async function ensureNativeReady() {
 }
 
 async function nativeShow(format, placement, dark) {
+  nativeRequestActive = true
   try {
     const res = format === 'native'
       ? await StartAds.showNative({ placement, dark: Boolean(dark) })
@@ -188,7 +190,8 @@ async function nativeShow(format, placement, dark) {
 }
 
 async function nativeHideAll() {
-  if (state.shownFormat === null && state.shownPlacement === null) return
+  if (!nativeRequestActive) return
+  nativeRequestActive = false
   state.shownFormat = null
   state.shownPlacement = null
   emitSnapshot()
@@ -203,6 +206,7 @@ async function nativeHideAll() {
 function computeEligibility() {
   const ctx = state.context
   if (!isNativePlatform()) return { eligible: false }
+  if (document.hidden) return { eligible: false }
   if (!isEligibleAdsRoute(state.route)) return { eligible: false }
   if (!ctx || ctx.eligible !== true) return { eligible: false }
   if (!isValidAdsPlacement(ctx.placement)) return { eligible: false }
@@ -211,12 +215,22 @@ function computeEligibility() {
   return { eligible: true, placement: ctx.placement, dark: ctx.dark === true, formats: ctx.formats }
 }
 
+function scheduleEvaluation(delay) {
+  evaluationTimer = setTimeout(() => evaluateAds().catch(() => {}), delay)
+}
+
+function timeUntilConfigExpires() {
+  return Math.max(0, adsConfigEntry.fetchedAt + ADS_CONFIG_TTL_MS - Date.now())
+}
+
 /**
  * Re-evaluate whether an ad may be on screen right now. Called on route
  * changes, host-screen context changes, viewport changes, and resume.
  * Every path that ends ineligible hides any visible ad first.
  */
 export async function evaluateAds() {
+  clearTimeout(evaluationTimer)
+  evaluationTimer = null
   const token = ++evalToken
   const gate = computeEligibility()
   if (!gate.eligible) {
@@ -236,21 +250,28 @@ export async function evaluateAds() {
 
   const format = resolveAdsFormat({ config, formats: gateAfterConfig.formats })
   if (!format) {
+    scheduleEvaluation(config ? timeUntilConfigExpires() : AD_RETRY_DELAY_MS)
     await nativeHideAll()
     return
   }
-  if (state.shownFormat === format && state.shownPlacement === gateAfterConfig.placement) {
-    return // already showing exactly this — no reload, no flicker
+  const fallback = resolveAdsFallbackFormat({
+    config, formats: gateAfterConfig.formats, failedFormat: format,
+  })
+  if (state.shownFormat && state.shownPlacement === gateAfterConfig.placement
+      && (state.shownFormat === format || state.shownFormat === fallback)) {
+    scheduleEvaluation(timeUntilConfigExpires())
+    return
   }
 
   const ready = await ensureNativeReady()
-  if (!ready || token !== evalToken) {
-    if (token === evalToken && !computeEligibility().eligible) await nativeHideAll()
-    return
-  }
+  if (token !== evalToken) return
   const gateReady = computeEligibility()
   if (!gateReady.eligible) {
     await nativeHideAll()
+    return
+  }
+  if (!ready) {
+    scheduleEvaluation(AD_RETRY_DELAY_MS)
     return
   }
 
@@ -258,23 +279,23 @@ export async function evaluateAds() {
   let shownFormat = null
   if (await nativeShow(format, gateReady.placement, gateReady.dark)) {
     shownFormat = format
-  } else if (token === evalToken) {
-    const fallback = resolveAdsFallbackFormat({
-      config,
-      formats: gateReady.formats,
-      failedFormat: format,
-    })
-    if (fallback && (await nativeShow(fallback, gateReady.placement, gateReady.dark))) {
-      shownFormat = fallback
-    }
+  } else if (token === evalToken && fallback && computeEligibility().eligible
+      && await nativeShow(fallback, gateReady.placement, gateReady.dark)) {
+    shownFormat = fallback
   }
 
   if (token !== evalToken) return
-  if (shownFormat && computeEligibility().eligible) {
+  if (!computeEligibility().eligible) {
+    await nativeHideAll()
+    return
+  }
+  if (shownFormat) {
     state.shownFormat = shownFormat
     state.shownPlacement = gateReady.placement
     emitSnapshot()
+    scheduleEvaluation(timeUntilConfigExpires())
   } else {
+    scheduleEvaluation(AD_RETRY_DELAY_MS)
     await nativeHideAll()
   }
 }
@@ -319,12 +340,10 @@ export function initAds() {
   initialized = true
   if (!isNativePlatform() || typeof window === 'undefined') return
 
-  const onVisibility = () => {
-    if (typeof document !== 'undefined' && !document.hidden) {
-      evaluateAds().catch(() => {})
-    }
-  }
-  document.addEventListener('visibilitychange', onVisibility)
+  document.addEventListener('visibilitychange', () => evaluateAds().catch(() => {}))
+  window.addEventListener('online', () => {
+    if (evaluationTimer !== null && !state.shownFormat) evaluateAds().catch(() => {})
+  })
 
   if (typeof window.matchMedia === 'function') {
     const query = window.matchMedia(MOBILE_ADS_QUERY)

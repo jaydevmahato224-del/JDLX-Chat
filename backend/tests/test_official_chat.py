@@ -565,6 +565,8 @@ def test_invite_link_ignores_spoofed_origin(client, db):
     # A spoofed Origin must not change what we hand out.
     assert evil_url == trusted_url
     assert evil_url.endswith('/chat/login?ref=@invite_user')
+    apk = client.get('/api/chat/invite-info', headers={**auth, 'Origin': 'https://localhost'})
+    assert apk.get_json()['data']['invite_url'] == trusted_url
 
 
 def test_chat_upload_validates_content_and_room(client, db):

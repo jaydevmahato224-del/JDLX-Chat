@@ -1,14 +1,16 @@
+import { CHAT_WEBSITE, CHAT_WEBSITE_HOST } from './chatWebsite.js'
+
 export const APK_DISMISSED_VERSION_KEY = 'jdlx_apk_dismissed_version_code'
-export const DEFAULT_APK_RELEASE_URL = 'https://jdlx-chat.vercel.app/downloads/apk-release.json'
-export const DEFAULT_APK_DOWNLOAD_URL = 'https://jdlx-chat.vercel.app/downloads/official-chat.apk'
+export const DEFAULT_APK_RELEASE_URL = `${CHAT_WEBSITE}/downloads/apk-release.json`
+export const DEFAULT_APK_DOWNLOAD_URL = `${CHAT_WEBSITE}/downloads/official-chat.apk`
 export const APK_CHECK_COOLDOWN_MS = 30 * 60 * 1000
 export const BUNDLED_APK_FALLBACK = Object.freeze({
-  versionName: '1.2.15',
-  versionCode: 18,
+  versionName: '1.2.17',
+  versionCode: 20,
 })
 
 const TRUSTED_APK_HOSTS = new Set([
-  'jdlx-chat.vercel.app',
+  CHAT_WEBSITE_HOST,
   'chat.jdlxmobile.in',
   'www.chat.jdlxmobile.in',
   'jdlx-chat-production.up.railway.app',

@@ -1,67 +1,26 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.15",
-  "versionCode": 18,
+  "versionName": "1.2.17",
+  "versionCode": 20,
   "channel": "production",
-  "releaseTitle": "Safer Settings & About in One Tap",
-  "releasedAt": "2026-12-12T04:07:47Z",
-  "sizeBytes": 5202723,
-  "sha256": "14f087d9738dbe55f6d77e2b895ad61d4fb1f03b146a4f211d6032bab9f4e5f2",
+  "releaseTitle": "Official JDLX Chat Website",
+  "releasedAt": "2026-12-12T08:33:31Z",
+  "sizeBytes": 5202292,
+  "sha256": "7f9751c5577c8e20ef572ae8f58c61eb61ea6ef400d74d88ccd6b0fa4700a2c6",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
-  "fallbackDownloadUrl": "https://chat.jdlxmobile.in/downloads/official-chat.apk",
-  "summary": "This update makes calls float outside the app with Android picture-in-picture (with mute/end actions), saves downloaded photos and videos straight into your Gallery JDLX Chat folder (with a Gallery / JDLX-only choice in Settings), supports HEIC, AVIF and MOV media with clearer size limits, refreshes the incoming-call screens, and collapses very long messages behind a Read more toggle. Screenshot protection still blocks captures - saving media through the app now works in protected chats too.",
+  "summary": "Website links and shared invitations now open jdlx-chat.vercel.app.",
   "highlights": [
     {
-      "category": "Media",
-      "title": "Send up to 30 Photos at Once",
-      "description": "You can now attach up to 30 photos (or 5 videos) in a single message. Size limits were replaced with simple count limits per send, so normal photos and videos are no longer rejected for being a few megabytes too large."
-    },
-    {
-      "category": "Settings",
-      "title": "About in One Tap",
-      "description": "Profile & Settings now has an About JDLX Chat row with the app version, features and what is new - no need to go back to the login screen."
-    },
-    {
-      "category": "Safety",
-      "title": "Local Data Protected",
-      "description": "The Clear App Cache option has been removed from Settings. Your chats and media stay safely stored on this device - nothing you tap by mistake can wipe them."
-    },
-    {
-      "category": "Calls",
-      "title": "Floating Call Outside the App",
-      "description": "Video and voice calls now continue in a floating picture-in-picture window when you leave JDLX Chat, with mute and end-call actions right on the floating window. Your call never stops when you switch apps."
-    },
-    {
-      "category": "Downloads",
-      "title": "Photos Save Straight to Gallery",
-      "description": "Downloaded photos and videos now save into a JDLX Chat folder in your system Gallery / Photos app. A new setting lets you choose Gallery or JDLX Chat-only private storage instead. Screenshot protection still blocks screen captures, but no longer blocks saving media through the app."
-    },
-    {
-      "category": "Media",
-      "title": "HEIC, AVIF and MOV Support",
-      "description": "iPhone HEIC photos, AVIF images and MOV videos can now be sent and received. Animated GIFs and small PNGs keep their original quality, and size limits (15MB images, 30MB videos) now show a clear message before upload instead of failing mid-send."
-    },
-    {
-      "category": "Chat",
-      "title": "Long Messages, Tidier Reading",
-      "description": "Very long messages collapse to the first lines with a Read more button, so one huge text no longer swallows the whole screen."
+      "category": "Links",
+      "title": "JDLX Chat website and invites",
+      "description": "The login screen, About page, and contact invitations link to the official JDLX Chat website."
     },
     {
       "category": "Ads",
-      "title": "Sponsored Cards on the Chat List",
-      "description": "The Android app may now show a Start.io banner or native sponsored card at the bottom of the chat list and on the About page. Ads never appear inside private or group chats, during calls, or on login screens, and can be switched off remotely at any time."
-    },
-    {
-      "category": "Calls",
-      "title": "Call Screens Follow Your Theme",
-      "description": "Incoming-call, voice-call and call-ended screens now adapt to your selected light or dark theme instead of always being dark. Video calls keep their dark video surface for correct playback."
-    },
-    {
-      "category": "Security",
-      "title": "Tighter Trusted-Origin Checks",
-      "description": "Login and session refresh now accept only the exact official app and website origins, closing a lookalike-domain session risk."
+      "title": "Automatic ad retries",
+      "description": "If an ad fails to load, the app tries again while the chat list or About page is open. You can stay on the same screen."
     }
   ]
 }

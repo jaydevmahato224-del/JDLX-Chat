@@ -23,12 +23,13 @@ import {
   Users,
   LogIn,
   Loader2,
-  ShoppingBag,
+  Globe,
   Download
 } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
 import { useChatStore } from '../store/useChatStore'
 import { API_BASE_URL, resolveMediaUrl, isCapacitorNative } from '../config'
+import { CHAT_WEBSITE } from '../utils/chatWebsite'
 import { apiFetch, persistNativeRefreshSession } from '../utils/apiFetch'
 import {
   executeAuthSubmission,
@@ -770,19 +771,19 @@ export default function ChatLogin() {
 
         <div className="flex shrink-0 items-center gap-1.5">
           <a
-            href="https://jdlxmobile.in"
+            href={CHAT_WEBSITE}
             target="_blank"
             rel="noopener noreferrer"
-            title="Open the JDLX store"
-            aria-label="Open the JDLX store in a new tab"
+            title="Open the JDLX Chat website"
+            aria-label="Open the JDLX Chat website in a new tab"
             className={`inline-flex h-9 w-9 sm:w-auto sm:px-2.5 items-center justify-center gap-1.5 rounded-full border text-[11px] font-semibold transition-colors ${
               isLight
                 ? 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 hover:text-slate-900 shadow-xs'
                 : 'border-white/10 bg-[#14171b] text-zinc-300 hover:bg-white/5 hover:text-white'
             }`}
           >
-            <ShoppingBag className="h-4 w-4 shrink-0 stroke-[1.85]" />
-            <span className="hidden sm:inline">Store</span>
+            <Globe className="h-4 w-4 shrink-0 stroke-[1.85]" />
+            <span className="hidden sm:inline">Website</span>
           </a>
 
           {!isCapacitorNative() && (

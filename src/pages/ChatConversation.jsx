@@ -110,6 +110,7 @@ import {
   readImageDimensionsFromFile,
 } from '../utils/imageCompression'
 import { resolveMediaUrl, mediaProxyUrl, API_BASE_URL, isCapacitorNative } from '../config'
+import { CHAT_WEBSITE, getChatInviteUrl } from '../utils/chatWebsite'
 import { downloadMediaUrl, getDownloadDestination, setDownloadDestination } from '../utils/fileDownload'
 import { buildDownloadFetchCandidates, isValidDownloadedBlob } from '../utils/fileDownloadHelpers'
 import {
@@ -936,7 +937,7 @@ export default function ChatConversation() {
     triggerHaptic('light')
     const contactName = getContactDisplayName(activeConversation)
     const contactHandle = activeConversation.contact_username ? `@${activeConversation.contact_username}` : ''
-    const shareUrl = typeof window !== 'undefined' ? `${window.location.origin}/chat?user=${activeConversation.contact_username || ''}` : ''
+    const shareUrl = `${CHAT_WEBSITE}/chat?user=${encodeURIComponent(activeConversation.contact_username || '')}`
     const shareText = `Connect with ${contactName} (${contactHandle}) on JDLX Chat: ${shareUrl}`
 
     if (typeof navigator !== 'undefined' && navigator.share && typeof navigator.share === 'function') {
@@ -7068,9 +7069,9 @@ export default function ChatConversation() {
     )
   }, [unregisteredContacts, contactsTabFilter])
 
+  const inviteLink = getChatInviteUrl(inviteInfo?.username || chatUser?.username)
   const handleCopyInviteLink = async () => {
-    const link = inviteInfo?.invite_url || `${window.location.origin}/chat/login?ref=@${chatUser?.username || 'member'}`
-    const copied = await copyTextToClipboard(link)
+    const copied = await copyTextToClipboard(inviteLink)
     if (copied) toast.success('Invite link copied to clipboard!', { icon: '📋' })
     else toast.error('Could not copy invite link')
   }
@@ -12620,7 +12621,7 @@ export default function ChatConversation() {
                   isLight ? 'bg-slate-50 border-slate-200 text-slate-800' : 'bg-[#18181b] border-white/[0.07] text-white'
                 }`}>
                   <span className="truncate">
-                    {inviteInfo?.invite_url || `${window.location.origin}/chat/login?ref=@${chatUser?.username || 'member'}`}
+                    {inviteLink}
                   </span>
                   <button
                     type="button"

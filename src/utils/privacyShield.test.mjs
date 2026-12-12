@@ -26,4 +26,7 @@ test('inspectUrlLocally flags shorteners, IP URLs, and spoofed brand links witho
   const normalRes = inspectUrlLocally('https://developer.mozilla.org/en-US/')
   assert.equal(normalRes.risk_level, 'unverified')
   assert.match(normalRes.caution_notice, /100% safe/i)
+
+  assert.equal(inspectUrlLocally('https://jdlx-chat.vercel.app/chat/login').risk_level, 'unverified')
+  assert.equal(inspectUrlLocally('https://another-jdlx-chat.vercel.app/chat/login').risk_level, 'high')
 })

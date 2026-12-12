@@ -6952,8 +6952,18 @@ export const useChatStore = create((set, get) => ({
 
       const result = await get().answerCall()
       if (!result?.success) {
-        set({ callDeepLinkHandled: null })
-        setNativeCallLockScreenMode(false)
+        // Lock-screen cold start can fail the deep-link answer without a
+        // user gesture (media permission prompt over the keyguard). When
+        // the call is STILL ringing, keep the ringing state, the dedupe
+        // key and lock-screen mode so the in-app ringing modal stays up
+        // for a manual Accept tap (a real gesture, permission succeeds).
+        // Only a call that is genuinely gone resets the deep-link state.
+        const stillRinging = get().activeCall?.state === 'ringing'
+          && sameId(get().activeCall?.callId, call.call_id)
+        if (!stillRinging) {
+          set({ callDeepLinkHandled: null })
+          setNativeCallLockScreenMode(false)
+        }
       }
       return result
     } catch (e) {

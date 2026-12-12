@@ -221,19 +221,15 @@ public class StartAdsPlugin extends Plugin {
             Banner banner = new Banner(ctx, prefs, new BannerListener() {
                 @Override
                 public void onReceiveAd(View view) {
-                    mainHandler.post(() -> resolveOnce(call, resolved, true));
+                    mainHandler.post(() -> resolveOnce(call, resolved, currentBanner == bannerRef[0]));
                 }
 
                 @Override
                 public void onFailedToReceiveAd(View view) {
                     mainHandler.post(() -> {
-                        // No fill: remove the empty banner slot so it cannot
-                        // linger as a blank strip or keep refreshing.
-                        runOnUiThreadSafe(() -> {
-                            if (currentBanner == bannerRef[0]) {
-                                hideAllOnUi();
-                            }
-                        });
+                        // After the initial fill, the attached SDK view owns its refreshes.
+                        if (resolved.get()) return;
+                        if (currentBanner == bannerRef[0]) hideAllOnUi();
                         resolveOnce(call, resolved, false);
                     });
                 }
@@ -257,16 +253,14 @@ public class StartAdsPlugin extends Plugin {
             );
             params.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
             params.bottomMargin = navigationBarHeightPx(ctx);
-            container.addView(banner, params);
             container.setVisibility(View.VISIBLE);
-            banner.loadAd();
+            container.addView(banner, params); // SDK loads when attached
 
             // Watchdog: never leave JS (and the reserved spacer) waiting.
             mainHandler.postDelayed(() -> {
-                if (!resolved.get() && currentBanner == banner) {
-                    hideAllOnUi();
-                    resolveOnce(call, resolved, false);
-                }
+                if (resolved.get()) return;
+                if (currentBanner == banner) hideAllOnUi();
+                resolveOnce(call, resolved, false);
             }, AD_LOAD_TIMEOUT_MS);
         } catch (Exception e) {
             resolveOnce(call, null, false);
@@ -317,8 +311,12 @@ public class StartAdsPlugin extends Plugin {
                 @Override
                 public void onReceiveAd(Ad ad) {
                     mainHandler.post(() -> {
+                        if (currentNativeAd != nativeAd || resolved.get()) {
+                            resolveOnce(call, resolved, false);
+                            return;
+                        }
                         try {
-                            ArrayList<NativeAdDetails> ads = nativeAd.getNativeAds();
+                            ArrayList<NativeAdDetails> ads = nativeAd.getNativeAds(placement);
                             if (ads == null || ads.isEmpty() || ads.get(0) == null) {
                                 resolveOnce(call, resolved, false);
                                 return;
@@ -355,9 +353,7 @@ public class StartAdsPlugin extends Plugin {
             });
 
             mainHandler.postDelayed(() -> {
-                if (!resolved.get() && currentNativeAd == nativeAd) {
-                    resolveOnce(call, resolved, false);
-                }
+                resolveOnce(call, resolved, false);
             }, AD_LOAD_TIMEOUT_MS);
         } catch (Exception e) {
             resolveOnce(call, null, false);
@@ -540,15 +536,6 @@ public class StartAdsPlugin extends Plugin {
         decor.addView(container, params);
         adContainer = container;
         return container;
-    }
-
-    private void runOnUiThreadSafe(Runnable runnable) {
-        Activity activity = getActivity();
-        if (activity != null) {
-            activity.runOnUiThread(runnable);
-        } else {
-            mainHandler.post(runnable);
-        }
     }
 
     private static int navigationBarHeightPx(Context ctx) {

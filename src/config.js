@@ -1,5 +1,5 @@
 // Official Chat — API configuration.
-// The chat frontend is deployed on its OWN origin (e.g. chat.jdlxmobile.in).
+// The public chat frontend is hosted at jdlx-chat.vercel.app.
 // The backend lives on Railway; chat identity (chat_users) and chat data are
 // fully separate from the JDLX storefront. Chat has NO links back to the store.
 import {

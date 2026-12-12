@@ -1,5 +1,6 @@
 import { Capacitor, registerPlugin } from '@capacitor/core'
 import { withBlurShieldPaused } from './screenProtection'
+import { getChatInviteUrl } from './chatWebsite'
 
 // Native counterpart: android/.../ContactsPlugin.java.
 const Contacts = registerPlugin('Contacts')
@@ -127,12 +128,9 @@ export async function pickWebContacts() {
 }
 
 export function buildInviteMessage({ recipientName = '', inviteInfo = null, chatUser = null, brandName = 'JDLX Chat' } = {}) {
-  const origin = typeof window !== 'undefined' ? window.location.origin : ''
-  const handle = chatUser?.username || 'member'
-  const fallbackUrl = origin ? `${origin}/chat/login?ref=@${handle}` : ''
-  const inviteUrl = inviteInfo?.invite_url || fallbackUrl
-  const baseShareText = inviteInfo?.share_text
-    || `Hey! Chat with me on ${brandName} – secure, encrypted messaging. Join using my invite link (@${handle}): ${inviteUrl}`.trim()
+  const handle = inviteInfo?.username || chatUser?.username || 'member'
+  const inviteUrl = getChatInviteUrl(handle)
+  const baseShareText = `Hey! Chat with me on ${brandName} – secure, encrypted messaging. Join using my invite link (@${handle}): ${inviteUrl}`
 
   const cleanRecipient = String(recipientName || '').trim()
   if (cleanRecipient && !normalizeIndianPhone(cleanRecipient)) {

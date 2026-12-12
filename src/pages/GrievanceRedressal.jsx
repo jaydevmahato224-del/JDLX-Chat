@@ -1,8 +1,9 @@
 import { Scale, LifeBuoy, ChevronRight } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import LegalDocumentPage from '../components/LegalDocumentPage'
+import { CHAT_WEBSITE } from '../utils/chatWebsite'
 
-const DEFAULT_OFFICER = 'Grievance Officer, JDLX Mobile | support@jdlxmobile.in | www.jdlxmobile.in'
+const DEFAULT_OFFICER = `Grievance Officer for JDLX Chat | support@jdlxmobile.in | ${CHAT_WEBSITE}`
 const GRIEVANCE_EXTRA_KEYS = ['official_chat_grievance_officer']
 
 const DEFAULT_GRIEVANCE = `# Grievance Redressal Policy
@@ -25,7 +26,7 @@ A Grievance Officer is appointed as required by the Information Technology (Inte
 - Complaints involving content that is unlawful or prohibited under applicable law are actioned on an expedited basis, in line with directions from courts or competent authorities.
 
 ## 5. Escalation
-If you are not satisfied with the resolution, reply to the resolution email with "ESCALATION" in the subject. Escalated complaints are reviewed by a senior member of the JDLX Mobile team.
+If you are not satisfied with the resolution, reply to the resolution email with "ESCALATION" in the subject. Escalated complaints are reviewed by a senior member of the JDLX Chat team.
 
 ## 6. Information Technology Rules Compliance
 JDLX Chat operates as an intermediary under Section 2(1)(w) of the Information Technology Act, 2000, and complies with the Information Technology (Intermediary Guidelines and Digital Media Ethics Code) Rules, 2021, including:
