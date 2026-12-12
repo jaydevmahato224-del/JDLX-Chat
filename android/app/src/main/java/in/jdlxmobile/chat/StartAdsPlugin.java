@@ -17,6 +17,9 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
+
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -78,9 +81,9 @@ public class StartAdsPlugin extends Plugin {
 
     // Debug-build diagnostics (surfaced only via getAdDebugState; the JS
     // badge renders exclusively in debuggable builds).
-    static volatile String dbgInit = "not-started";
-    static volatile String dbgNative = "idle";
-    static volatile String dbgBanner = "idle";
+    private volatile String dbgInit = "not-started";
+    private volatile String dbgNative = "idle";
+    private volatile String dbgBanner = "idle";
 
     private FrameLayout adContainer;
     private Banner currentBanner;
@@ -200,6 +203,7 @@ public class StartAdsPlugin extends Plugin {
             } catch (Exception e) {
                 initializing = false;
                 initAttempted = false;
+                dbgInit = "error";
                 PluginCall pending = pendingInitCall;
                 pendingInitCall = null;
                 if (pending != null) pending.reject("Start.io init failed: " + e.getMessage());
@@ -249,8 +253,9 @@ public class StartAdsPlugin extends Plugin {
                 @Override
                 public void onReceiveAd(View view) {
                     mainHandler.post(() -> {
-                        dbgBanner = currentBanner == bannerRef[0] ? "filled" : "stale";
-                        resolveOnce(call, resolved, currentBanner == bannerRef[0]);
+                        boolean current = currentBanner == bannerRef[0];
+                        if (current) dbgBanner = "filled";
+                        resolveOnce(call, resolved, current);
                     });
                 }
 
@@ -259,8 +264,10 @@ public class StartAdsPlugin extends Plugin {
                     mainHandler.post(() -> {
                         // After the initial fill, the attached SDK view owns its refreshes.
                         if (resolved.get()) return;
-                        dbgBanner = "no-fill";
-                        if (currentBanner == bannerRef[0]) hideAllOnUi();
+                        if (currentBanner == bannerRef[0]) {
+                            dbgBanner = loadFailure(bannerRef[0].getErrorMessage());
+                            hideAllOnUi();
+                        }
                         resolveOnce(call, resolved, false);
                     });
                 }
@@ -283,7 +290,6 @@ public class StartAdsPlugin extends Plugin {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             );
             params.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-            params.bottomMargin = navigationBarHeightPx(ctx);
             container.setVisibility(View.VISIBLE);
             container.addView(banner, params);
             // Explicit load trigger as well as attach-trigger: harmless if
@@ -298,13 +304,27 @@ public class StartAdsPlugin extends Plugin {
             // Watchdog: never leave JS (and the reserved spacer) waiting.
             mainHandler.postDelayed(() -> {
                 if (resolved.get()) return;
-                dbgBanner = "timeout";
-                if (currentBanner == banner) hideAllOnUi();
+                if (currentBanner == banner) {
+                    dbgBanner = "timeout";
+                    hideAllOnUi();
+                }
                 resolveOnce(call, resolved, false);
             }, AD_LOAD_TIMEOUT_MS);
         } catch (Exception e) {
+            dbgBanner = "error";
             resolveOnce(call, null, false);
         }
+    }
+
+    // Keep diagnostics limited to categories, never SDK URLs or identifiers.
+    private static String loadFailure(String message) {
+        String error = message == null ? "" : message.toLowerCase(java.util.Locale.ROOT);
+        if (error.contains("no fill") || error.contains("no_fill")) return "no-fill";
+        if (error.contains("network") || error.contains("connection")) return "network";
+        if (error.contains("not enough room")) return "size";
+        if (error.contains("app id") || error.contains("app_id")) return "app-id";
+        if (error.contains("disabled")) return "disabled";
+        return "failed";
     }
 
     @PluginMethod
@@ -348,12 +368,11 @@ public class StartAdsPlugin extends Plugin {
             prefs.setTestMode(isDebuggable(ctx));
 
             dbgNative = "loading";
-            nativeAd.loadAd(prefs, new AdEventListener() {
+            boolean started = nativeAd.loadAd(prefs, new AdEventListener() {
                 @Override
                 public void onReceiveAd(Ad ad) {
                     mainHandler.post(() -> {
                         if (currentNativeAd != nativeAd || resolved.get()) {
-                            dbgNative = "stale";
                             resolveOnce(call, resolved, false);
                             return;
                         }
@@ -379,7 +398,7 @@ public class StartAdsPlugin extends Plugin {
                             params.gravity = Gravity.BOTTOM;
                             params.leftMargin = dpToPx(ctx, 12);
                             params.rightMargin = dpToPx(ctx, 12);
-                            params.bottomMargin = navigationBarHeightPx(ctx) + dpToPx(ctx, 8);
+                            params.bottomMargin = dpToPx(ctx, 8);
                             container.addView(card, params);
                             container.setVisibility(View.VISIBLE);
                             dbgNative = "filled";
@@ -393,16 +412,28 @@ public class StartAdsPlugin extends Plugin {
 
                 @Override
                 public void onFailedToReceiveAd(Ad ad) {
-                    dbgNative = "no-fill";
-                    resolveOnce(call, resolved, false);
+                    mainHandler.post(() -> {
+                        if (resolved.get()) return;
+                        if (currentNativeAd == nativeAd) {
+                            dbgNative = loadFailure(ad == null ? null : ad.getErrorMessage());
+                        }
+                        resolveOnce(call, resolved, false);
+                    });
                 }
             });
 
+            if (!started) {
+                dbgNative = loadFailure(nativeAd.getErrorMessage());
+                resolveOnce(call, resolved, false);
+                return;
+            }
             mainHandler.postDelayed(() -> {
-                dbgNative = "timeout";
+                if (resolved.get()) return;
+                if (currentNativeAd == nativeAd) dbgNative = "timeout";
                 resolveOnce(call, resolved, false);
             }, AD_LOAD_TIMEOUT_MS);
         } catch (Exception e) {
+            dbgNative = "error";
             resolveOnce(call, null, false);
         }
     }
@@ -459,9 +490,12 @@ public class StartAdsPlugin extends Plugin {
 
         LinearLayout textColumn = new LinearLayout(ctx);
         textColumn.setOrientation(LinearLayout.VERTICAL);
-        textColumn.setLayoutParams(new LinearLayout.LayoutParams(
-            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-        ));
+        // The parent is a FrameLayout. Only the outer row honors layout_weight.
+        FrameLayout.LayoutParams textParams = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        textParams.setMarginEnd(dpToPx(ctx, 28));
+        textColumn.setLayoutParams(textParams);
 
         TextView title = new TextView(ctx);
         title.setText(details.getTitle());
@@ -575,24 +609,23 @@ public class StartAdsPlugin extends Plugin {
         container.setFocusable(false);
         container.setVisibility(View.GONE);
         ViewGroup decor = (ViewGroup) activity.getWindow().getDecorView();
+        // Capacitor pads the decor on older WebViews and passes the insets
+        // through on newer ones. Reserve only what the parent hasn't consumed.
+        ViewCompat.setOnApplyWindowInsetsListener(container, (view, insets) -> {
+            int bottom = insets.getInsets(WindowInsetsCompat.Type.navigationBars()
+                | WindowInsetsCompat.Type.displayCutout()).bottom;
+            view.setPadding(0, 0, 0, bottom);
+            return insets;
+        });
         FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         );
         params.gravity = Gravity.BOTTOM;
         decor.addView(container, params);
+        ViewCompat.requestApplyInsets(container);
         adContainer = container;
         return container;
-    }
-
-    private static int navigationBarHeightPx(Context ctx) {
-        try {
-            int resId = ctx.getResources().getIdentifier("navigation_bar_height", "dimen", "android");
-            if (resId > 0) return ctx.getResources().getDimensionPixelSize(resId);
-        } catch (Exception ignored) {
-            /* fall through to zero inset */
-        }
-        return 0;
     }
 
     /**
@@ -602,6 +635,10 @@ public class StartAdsPlugin extends Plugin {
      */
     @PluginMethod
     public void getAdDebugState(PluginCall call) {
+        mainHandler.post(() -> resolveDebugState(call));
+    }
+
+    private void resolveDebugState(PluginCall call) {
         JSObject ret = new JSObject();
         ret.put("isDebugBuild", isDebuggable(getContext()));
         ret.put("initialized", initialized);

@@ -8,6 +8,7 @@ import { backdropMotionClass, modalMotionClass, useAnimatedPresence } from '../h
 import { validateRecoveryPinStrength } from '../utils/chatCrypto'
 import { isCapacitorNative } from '../config'
 import { registerNativeBackHandler } from '../utils/nativeBackHandler'
+import { pauseAdsForDialog } from '../utils/adManager'
 
 const SETUP_SNOOZE_MS = 7 * 24 * 60 * 60 * 1000
 
@@ -117,6 +118,7 @@ export default function RecoveryPinModal() {
   }, [uid, chatToken, identityKeypair, identityNeedsPassphrase, recoveryPromptNonce])
 
   const presence = useAnimatedPresence(mode, 250)
+  useEffect(() => presence.mounted ? pauseAdsForDialog() : undefined, [presence.mounted])
 
   const resetInputs = () => {
     setCurrentPin('')

@@ -5,6 +5,7 @@ android
 .vercel
 .pytest_cache
 *.apk
+!public/downloads/official-chat.apk
 .env
 .env.*
 backend/.env

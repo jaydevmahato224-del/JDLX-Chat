@@ -4679,6 +4679,8 @@ export default function ChatConversation() {
   const adsSnapshot = useSyncExternalStore(subscribeAds, getAdsSnapshot, getAdsSnapshot)
   const adsBlockingSheetOpen = Boolean(
     showProfileDrawer
+    || (appLockEnabled && !appLockUnlocked)
+    || appLockPinModalMode
     || showNotificationsDrawer
     || showAddFriendModal
     || showPushPrompt

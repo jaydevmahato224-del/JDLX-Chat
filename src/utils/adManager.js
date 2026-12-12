@@ -26,6 +26,8 @@ const isNativePlatform = () =>
 // breakpoint): on wide layouts the conversation pane is visible next to the
 // list, and a full-width bottom ad would overlay private chat content.
 const MOBILE_ADS_QUERY = '(max-width: 767px)'
+const CONFIG_TIMEOUT_MS = 15_000
+const CONFIG_RETRY_DELAYS_MS = [3_000, 12_000]
 const AD_RETRY_DELAY_MS = 60_000
 
 function isMobileAdsViewport() {
@@ -75,6 +77,7 @@ export function setAdsOptOut(optedOut) {
 // ── Module state ─────────────────────────────────────────────────────────────
 let adsConfigEntry = null // { config, fetchedAt } | null (null = never fetched)
 let adsConfigInFlight = null
+let configFailures = 0
 let nativeInitPromise = null
 let nativeRequestActive = false
 let evaluationTimer = null
@@ -90,6 +93,17 @@ const state = {
 }
 
 const listeners = new Set()
+const blockingDialogs = new Set()
+
+/** Global dialogs can cover either eligible screen. Resume after the last one closes. */
+export function pauseAdsForDialog() {
+  const dialog = Symbol()
+  blockingDialogs.add(dialog)
+  if (blockingDialogs.size === 1) evaluateAds().catch(() => {})
+  return () => {
+    if (blockingDialogs.delete(dialog) && !blockingDialogs.size) evaluateAds().catch(() => {})
+  }
+}
 
 function emitSnapshot() {
   const next = {
@@ -118,15 +132,21 @@ export function getAdsSnapshot() {
 // ── Remote config (fail-closed, fetched lazily on first eligible screen) ────
 async function fetchAdsConfig() {
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
-  const timer = controller ? setTimeout(() => controller.abort(), 5000) : null
+  const timer = controller ? setTimeout(() => controller.abort(), CONFIG_TIMEOUT_MS) : null
   try {
     const res = await fetch(`${API_BASE_URL}/chat/ads-config`, {
       headers: { Accept: 'application/json' },
       signal: controller ? controller.signal : undefined,
     })
     if (!res.ok) return null
-    const json = await res.json().catch(() => null)
-    return parseAdsConfig(json?.data)
+    const json = await res.json()
+    // A proxy error or partial response isn't an admin decision. Keep ads
+    // off and retry instead of caching an invalid payload for five minutes.
+    const data = json?.data
+    if (typeof data?.ads_enabled !== 'boolean'
+      || typeof data.ads_banner_enabled !== 'boolean'
+      || typeof data.ads_native_enabled !== 'boolean') return null
+    return parseAdsConfig(data)
   } catch {
     return null
   } finally {
@@ -149,8 +169,11 @@ function ensureAdsConfig() {
     adsConfigInFlight = fetchAdsConfig()
       .then((config) => {
         if (config) {
+          configFailures = 0
           adsConfigEntry = { config, fetchedAt: Date.now() }
           writeStorageJson(ADS_CONFIG_CACHE_KEY, adsConfigEntry)
+        } else {
+          configFailures += 1
         }
         return config
       })
@@ -206,7 +229,7 @@ async function nativeHideAll() {
 function computeEligibility() {
   const ctx = state.context
   if (!isNativePlatform()) return { eligible: false }
-  if (document.hidden) return { eligible: false }
+  if (document.hidden || blockingDialogs.size) return { eligible: false }
   if (!isEligibleAdsRoute(state.route)) return { eligible: false }
   if (!ctx || ctx.eligible !== true) return { eligible: false }
   if (!isValidAdsPlacement(ctx.placement)) return { eligible: false }
@@ -250,7 +273,10 @@ export async function evaluateAds() {
 
   const format = resolveAdsFormat({ config, formats: gateAfterConfig.formats })
   if (!format) {
-    scheduleEvaluation(config ? timeUntilConfigExpires() : AD_RETRY_DELAY_MS)
+    // Allow slow cold starts to recover while the screen is still open.
+    // Only config requests retry early. SDK failures keep the 60s delay.
+    const retryDelay = CONFIG_RETRY_DELAYS_MS[configFailures - 1] ?? AD_RETRY_DELAY_MS
+    scheduleEvaluation(config ? timeUntilConfigExpires() : retryDelay)
     await nativeHideAll()
     return
   }
@@ -358,14 +384,15 @@ export function initAds() {
 
 /** Current remote ads-config snapshot (null until first successful fetch). */
 export function getAdsConfigSnapshot() {
-  return adsConfigEntry?.config || null
+  return isAdsConfigFresh(adsConfigEntry) ? adsConfigEntry.config : null
 }
 
 /** Native debug diagnostics (debug builds only surface it in the UI badge). */
 export async function fetchAdDebugState() {
   if (!isNativePlatform()) return null
   try {
-    return await StartAds.getAdDebugState({})
+    const debug = await StartAds.getAdDebugState({})
+    return { ...debug, configPending: !!adsConfigInFlight, configFailures }
   } catch {
     return null
   }
@@ -377,6 +404,7 @@ export const __adsTesting = {
   resetConfigCacheForTests: () => {
     adsConfigEntry = null
     adsConfigInFlight = null
+    configFailures = 0
     nativeInitPromise = null
   },
   ADS_CONFIG_TTL_MS,

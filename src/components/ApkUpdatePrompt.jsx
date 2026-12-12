@@ -16,6 +16,7 @@ import {
   useAnimatedPresence,
 } from '../hooks/useAnimatedPresence'
 import { registerNativeBackHandler } from '../utils/nativeBackHandler'
+import { pauseAdsForDialog } from '../utils/adManager'
 import {
   closeApkUpdateDetails,
   dismissApkUpdateBanner,
@@ -45,6 +46,7 @@ export default function ApkUpdatePrompt({ apkState, activeCall, isDark }) {
   const showBanner = Boolean(isAvailable && !apkState?.bannerDismissed && !activeCall && !detailsOpen)
 
   const presence = useAnimatedPresence(detailsOpen, 220)
+  useEffect(() => presence.mounted ? pauseAdsForDialog() : undefined, [presence.mounted])
   const dialogRef = useDialogA11y(detailsOpen, closeApkUpdateDetails)
 
   useEffect(() => {

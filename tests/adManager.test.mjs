@@ -3,7 +3,7 @@ import { registerHooks } from 'node:module'
 import test from 'node:test'
 import { setImmediate as flush } from 'node:timers/promises'
 
-test('ads recover on the same screen and stop when the placement becomes ineligible', async t => {
+async function setupAds(t) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })
   const windowEvents = new EventTarget()
   globalThis.window = Object.assign(windowEvents, {
@@ -11,7 +11,7 @@ test('ads recover on the same screen and stop when the placement becomes ineligi
   })
   globalThis.document = Object.assign(new EventTarget(), { hidden: false })
   const calls = []
-  let fillBanner = false
+  const inventory = { fillBanner: false }
   globalThis.testAds = {
     initialize: async () => ({ ready: true }),
     showNative: async () => {
@@ -20,7 +20,7 @@ test('ads recover on the same screen and stop when the placement becomes ineligi
     },
     showBanner: async () => {
       calls.push('banner')
-      return { shown: fillBanner }
+      return { shown: inventory.fillBanner }
     },
     hideAll: async () => { calls.push('hide') },
   }
@@ -30,7 +30,7 @@ test('ads recover on the same screen and stop when the placement becomes ineligi
         '@capacitor/core': 'export const Capacitor = {isNativePlatform: () => true}; export const registerPlugin = () => globalThis.testAds',
         '../config.js': 'export const API_BASE_URL = "/api"; export const isCapacitorNative = () => true',
       }
-      if (context.parentURL?.endsWith('/adManager.js') && Object.hasOwn(sources, name)) {
+      if (context.parentURL?.split('?')[0].endsWith('/adManager.js') && Object.hasOwn(sources, name)) {
         return { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(sources[name]) }
       }
       return next(name, context)
@@ -42,14 +42,99 @@ test('ads recover on the same screen and stop when the placement becomes ineligi
     delete globalThis.document
     delete globalThis.testAds
   })
+  const ads = await import('../src/utils/adManager.js?' + encodeURIComponent(t.name))
+  ads.initAds()
+  return { ads, calls, inventory, windowEvents }
+}
+
+test('slow config and transient failures recover on About without a reload', async t => {
+  const { ads, calls, inventory } = await setupAds(t)
+  inventory.fillBanner = true
+  const fetchConfig = t.mock.method(globalThis, 'fetch', async (_url, { signal }) => {
+    return new Promise((resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      setTimeout(() => resolve(Response.json({
+        data: { ads_enabled: true, ads_banner_enabled: true, ads_native_enabled: false },
+      })), 8000)
+    })
+  })
+  fetchConfig.mock.mockImplementationOnce(async () => Response.json({ data: {} }))
+  ads.setAdsRoute('/about')
+  ads.setAdsContext({ placement: 'about_page', eligible: true, formats: { banner: true } })
+  await flush()
+  assert.equal(ads.getAdsConfigSnapshot(), null)
+  assert.deepEqual(calls, [])
+  t.mock.timers.tick(3000)
+  await flush()
+  assert.equal(fetchConfig.mock.callCount(), 2)
+  t.mock.timers.tick(6000)
+  await flush()
+  assert.equal(fetchConfig.mock.calls[1].arguments[1].signal.aborted, false)
+  assert.deepEqual(calls, [])
+  t.mock.timers.tick(2000)
+  await flush()
+  assert.equal(ads.getAdsSnapshot().visibleFormat, 'banner')
+  assert.deepEqual(calls, ['banner'])
+})
+
+test('config timeouts back off and a pending retry cannot open an ad inside a chat', async t => {
+  const { ads, calls } = await setupAds(t)
+  const fetchConfig = t.mock.method(globalThis, 'fetch', (_url, { signal }) =>
+    new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true })))
+  ads.setAdsRoute('/chat')
+  ads.setAdsContext({ placement: 'chat_list', eligible: true, formats: { native: true, banner: true } })
+  for (const [index, delay] of [3000, 12000, 60000].entries()) {
+    t.mock.timers.tick(15000)
+    await flush()
+    assert.equal(fetchConfig.mock.calls[index].arguments[1].signal.aborted, true)
+    t.mock.timers.tick(delay - 1)
+    assert.equal(fetchConfig.mock.callCount(), index + 1)
+    t.mock.timers.tick(1)
+    await flush()
+    assert.equal(fetchConfig.mock.callCount(), index + 2)
+  }
+  t.mock.timers.tick(15000)
+  await flush()
+  ads.setAdsContext(null)
+  t.mock.timers.tick(90000)
+  await flush()
+  assert.equal(fetchConfig.mock.callCount(), 4)
+  assert.deepEqual(calls, [])
+})
+
+test('a native card stays hidden until all blocking dialogs have closed', async t => {
+  const { ads, calls } = await setupAds(t)
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
+    data: { ads_enabled: true, ads_banner_enabled: true, ads_native_enabled: true },
+  }))
+  globalThis.testAds.showNative = async () => {
+    calls.push('native')
+    return { shown: true }
+  }
+  ads.setAdsRoute('/chat')
+  ads.setAdsContext({ placement: 'chat_list', eligible: true, formats: { native: true, banner: true } })
+  await flush()
+  assert.equal(ads.getAdsSnapshot().visibleFormat, 'native')
+  const closeRecovery = ads.pauseAdsForDialog()
+  const closeUpdate = ads.pauseAdsForDialog()
+  assert.equal(ads.getAdsSnapshot().visibleFormat, null)
+  closeRecovery()
+  await flush()
+  assert.deepEqual(calls, ['native', 'hide'])
+  closeUpdate()
+  await flush()
+  assert.equal(ads.getAdsSnapshot().visibleFormat, 'native')
+  assert.deepEqual(calls, ['native', 'hide', 'native'])
+})
+
+test('ads recover on the same screen and stop when the placement becomes ineligible', async t => {
+  const { ads, calls, inventory, windowEvents } = await setupAds(t)
   let configAvailable = false
   let enabled = true
   const fetchConfig = t.mock.method(globalThis, 'fetch', async () => {
     if (!configAvailable) throw new Error('offline')
     return Response.json({ data: { ads_enabled: enabled, ads_banner_enabled: true, ads_native_enabled: true } })
   })
-  const ads = await import('../src/utils/adManager.js')
-  ads.initAds()
   ads.setAdsRoute('/chat')
   const list = { placement: 'chat_list', eligible: true, formats: { banner: true, native: true } }
   ads.setAdsContext(list)
@@ -60,7 +145,7 @@ test('ads recover on the same screen and stop when the placement becomes ineligi
   await flush()
   assert.deepEqual(calls, ['native', 'banner', 'hide'])
 
-  fillBanner = true
+  inventory.fillBanner = true
   t.mock.timers.tick(60_000)
   await flush()
   assert.equal(ads.getAdsSnapshot().visibleFormat, 'banner')
@@ -81,13 +166,13 @@ test('ads recover on the same screen and stop when the placement becomes ineligi
   assert.equal(ads.getAdsSnapshot().visibleFormat, 'banner')
   assert.deepEqual(calls.slice(whenDisabled), ['native', 'banner'])
 
-  fillBanner = false
+  inventory.fillBanner = false
   ads.setAdsContext(null)
   ads.setAdsRoute('/about')
   ads.setAdsContext({ placement: 'about_page', eligible: true, formats: { banner: true } })
   await flush()
   assert.deepEqual(calls.slice(-2), ['banner', 'hide'])
-  fillBanner = true
+  inventory.fillBanner = true
   t.mock.timers.tick(60_000)
   await flush()
   assert.equal(ads.getAdsSnapshot().visibleFormat, 'banner')
@@ -95,7 +180,7 @@ test('ads recover on the same screen and stop when the placement becomes ineligi
   document.dispatchEvent(new Event('visibilitychange'))
   await flush()
   assert.equal(ads.getAdsSnapshot().visibleFormat, null)
-  fillBanner = false
+  inventory.fillBanner = false
   document.hidden = false
   document.dispatchEvent(new Event('visibilitychange'))
   await flush()

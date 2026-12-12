@@ -5,7 +5,7 @@ import { useChatStore } from '../store/useChatStore'
 import { isCapacitorNative } from '../config'
 import { ArrowLeft, Info, ShieldCheck, Smartphone, RefreshCw, Sparkles } from 'lucide-react'
 import toast from 'react-hot-toast'
-import ChatAdSlot, { useChatAds } from '../components/ChatAdSlot'
+import ChatAdSlot, { AdDebugBadge, useChatAds } from '../components/ChatAdSlot'
 import { CHAT_WEBSITE, CHAT_WEBSITE_HOST } from '../utils/chatWebsite'
 import {
   BUNDLED_APK_FALLBACK,
@@ -21,8 +21,9 @@ const APP_ID = 'in.jdlxmobile.chat'
 
 export default function AboutApp() {
   const navigate = useNavigate()
-  const { officialChatName, resolvedChatTheme } = useChatStore(useShallow((state) => ({
+  const { officialChatName, resolvedChatTheme, inCall } = useChatStore(useShallow((state) => ({
     officialChatName: state.officialChatName,
+    inCall: Boolean(state.activeCall),
     resolvedChatTheme: state.resolvedChatTheme
   })))
 
@@ -34,7 +35,7 @@ export default function AboutApp() {
   // viewport, remote kill-switch — all enforced by the ad manager). The
   // reserved spacer at the end of the scroll content keeps the last
   // sections from sitting under the anchored banner.
-  useChatAds({ placement: 'about_page', eligible: true, dark: !isLight, banner: true, native: false })
+  useChatAds({ placement: 'about_page', eligible: !inCall, dark: !isLight, banner: true, native: false })
 
   const [installedInfo, setInstalledInfo] = useState(() => ({
     versionName: BUNDLED_APK_FALLBACK.versionName,
@@ -283,6 +284,7 @@ export default function AboutApp() {
           </div>
         </main>
       </div>
+      {isNativeApk && <AdDebugBadge />}
     </div>
   )
 }

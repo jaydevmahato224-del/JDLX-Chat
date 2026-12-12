@@ -53,12 +53,20 @@ export function AdDebugBadge() {
   useEffect(() => {
     let alive = true
     let timer = null
+    let attempts = 0
     const poll = async () => {
       const state = await fetchAdDebugState()
       if (!alive) return
-      if (!state?.isDebugBuild) return
-      setDbg(state)
-      timer = setTimeout(poll, 2000)
+      if (state?.isDebugBuild) {
+        setDbg(state)
+        timer = setTimeout(poll, 2000)
+        return
+      }
+      if (state && state.isDebugBuild === false) return // release build: never show, stop polling
+      // Transient null (bridge/plugin not ready on first polls): retry a
+      // few times before giving up so a late bridge cannot hide the badge.
+      attempts += 1
+      if (attempts <= 10) timer = setTimeout(poll, 1000)
     }
     poll()
     return () => {
@@ -69,10 +77,12 @@ export function AdDebugBadge() {
 
   if (!dbg?.isDebugBuild) return null
   const cfg = getAdsConfigSnapshot()
-  const cfgText = cfg ? (cfg.ads_enabled ? 'ON' : 'OFF') : '…'
+  const cfgText = cfg ? (cfg.ads_enabled ? 'ON' : 'OFF')
+    : dbg.configPending ? 'loading' : dbg.configFailures ? 'retry' : 'idle'
   return (
     <div
       aria-hidden="true"
+      style={{ bottom: `calc(${getAdsSnapshot().spacerPx + 8}px + env(safe-area-inset-bottom, 0px))` }}
       className="fixed left-2 bottom-2 z-[9999998] pointer-events-none rounded-lg bg-black/75 border border-emerald-400/40 px-2.5 py-1.5 font-mono text-[9px] leading-relaxed text-emerald-300 shadow-xl"
     >
       <div>ADS cfg:{cfgText} init:{dbg.init || '?'} att:{dbg.initAttempted ? 1 : 0}</div>

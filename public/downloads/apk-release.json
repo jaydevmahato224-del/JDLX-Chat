@@ -1,41 +1,26 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.21",
-  "versionCode": 24,
+  "versionName": "1.2.22",
+  "versionCode": 25,
   "channel": "production",
-  "releaseTitle": "Official JDLX Chat Website",
-  "releasedAt": "2026-12-12T15:03:04Z",
-  "sizeBytes": 5202798,
-  "sha256": "f69447ad7a9d596426709e7977db0c9b967a7604a962075090670b80e4619484",
+  "releaseTitle": "Chat list and About page fixes",
+  "releasedAt": "2026-12-12T16:19:09Z",
+  "sizeBytes": 5203176,
+  "sha256": "7f64f26117a93e2b101b98d9c5b56c90cad2701bafcbc5e2a48a342ca0e93fed",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
-  "summary": "Website links and shared invitations now open jdlx-chat.vercel.app.",
+  "summary": "Sponsored cards have more time to load on slow connections and stay clear of PIN and update dialogs.",
   "highlights": [
     {
-      "category": "Reliability",
-      "title": "Ads Appear Consistently",
-      "description": "Fixed a startup timing issue that could prevent sponsored cards from appearing on the chat list. Cards now load reliably after the privacy choice and retry automatically."
-    },
-    {
-      "category": "Reliability",
-      "title": "Sponsored Cards Load More Reliably",
-      "description": "Improved startup timing so sponsored cards on the chat list load consistently, including after the privacy choice screen."
-    },
-    {
-      "category": "Updates",
-      "title": "More Reliable App Updates",
-      "description": "Fixed an issue where tapping Update Now could close the app instead of downloading. Updates now download inside JDLX Chat with a clear fallback link if anything goes wrong."
-    },
-    {
-      "category": "Links",
-      "title": "JDLX Chat website and invites",
-      "description": "The login screen, About page, and contact invitations link to the official JDLX Chat website."
-    },
-    {
       "category": "Ads",
-      "title": "Automatic ad retries",
-      "description": "If an ad fails to load, the app tries again while the chat list or About page is open. You can stay on the same screen."
+      "title": "Faster recovery on slow connections",
+      "description": "The chat list and About page retry sooner if the app cannot fetch ad settings."
+    },
+    {
+      "category": "Layout",
+      "title": "Readable sponsored cards",
+      "description": "The title and button fit beside the image. Cards stay above the navigation bar and hide while you enter a recovery PIN."
     }
   ]
 }
