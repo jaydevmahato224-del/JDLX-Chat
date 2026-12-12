@@ -2406,25 +2406,6 @@ export default function ChatConversation() {
     }
   }, [isRefreshingKeys, refreshEncryptionKeys, activeConversation?.id, activeRoomId, openRecoverySetup])
 
-  const handleClearCache = async () => {
-    try {
-      if ('caches' in window) {
-        const keys = await caches.keys()
-        await Promise.all(keys.map((k) => caches.delete(k)))
-      }
-      // Stay signed in. Sending the user to /login while the chat session is
-      // still alive only bounced them straight back to /chat, so the cache
-      // delete never took effect until the next natural reload. Reload the
-      // workspace instead so the fresh service-worker bundles are fetched.
-      toast.success('Local cache cleared! Refreshing app...')
-      setTimeout(() => {
-        window.location.reload()
-      }, 300)
-    } catch (err) {
-      toast.error('Failed to clear local cache')
-    }
-  }
-
   const toggleFullscreen = useCallback(() => {
     try {
       if (!document.fullscreenElement) {
@@ -13744,38 +13725,35 @@ export default function ChatConversation() {
                     </div>
                   )}
 
-                  {/* 7. Storage & Maintenance */}
+                  {/* 7. About */}
                   <div className="space-y-3 pt-2 border-t border-inherit">
                     <div className="flex items-center gap-1.5">
-                      <Database className="w-4 h-4 text-blue-500" />
+                      <Info className="w-4 h-4 text-blue-500" />
                       <h4 className={`text-xs font-black uppercase tracking-wider ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                        Storage &amp; Data
+                        About
                       </h4>
                     </div>
 
-                    <div className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
-                      isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
-                    }`}>
-                      <div>
-                        <div className={`text-xs font-black flex items-center gap-1.5 ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                          <span>Clear App Cache</span>
-                        </div>
-                        <div className={`text-[10px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                          Free up device storage and refresh chat media cache
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={handleClearCache}
-                        className={`px-3 py-1.5 rounded-xl border text-xs font-bold transition-all cursor-pointer shrink-0 active:scale-95 ${
-                          isLight
-                            ? 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100'
-                            : 'bg-[#27272a] border-[#3f3f46] text-zinc-300 hover:text-white'
-                        }`}
-                      >
-                        Clear Cache
-                      </button>
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowProfileDrawer(false)
+                        navigate('/about')
+                      }}
+                      className={`w-full p-3.5 rounded-2xl border flex items-center justify-between gap-3 text-left cursor-pointer transition-all active:scale-[0.99] ${
+                        isLight ? 'bg-slate-50 border-slate-200 hover:bg-slate-100' : 'bg-[#18181b] border-white/[0.07] hover:bg-white/[0.04]'
+                      }`}
+                    >
+                      <span className="min-w-0">
+                        <span className={`block text-xs font-black ${isLight ? 'text-slate-900' : 'text-white'}`}>
+                          About JDLX Chat
+                        </span>
+                        <span className={`block text-[10px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                          App info, version &amp; what&apos;s new
+                        </span>
+                      </span>
+                      <ChevronRight className={`w-4 h-4 shrink-0 ${isLight ? 'text-slate-400' : 'text-zinc-500'}`} />
+                    </button>
                   </div>
 
                   {/* 8. Sign Out Section */}

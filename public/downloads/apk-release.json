@@ -1,18 +1,28 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.13",
-  "versionCode": 16,
+  "versionName": "1.2.14",
+  "versionCode": 17,
   "channel": "production",
-  "releaseTitle": "Floating Calls, Gallery Downloads & More Formats",
-  "releasedAt": "2026-12-12T02:52:06Z",
-  "sizeBytes": 5202131,
-  "sha256": "a49538a1f75b771ac6601b579a3a0f56fe5515ab4d2ea6bba01d0fd772b330dd",
+  "releaseTitle": "Safer Settings & About in One Tap",
+  "releasedAt": "2026-12-12T03:17:00Z",
+  "sizeBytes": 5201976,
+  "sha256": "c8f4fc7127db9b62a683389a6a1c5a0e2735609cccd40417b675483c5a91fbf6",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
   "fallbackDownloadUrl": "https://chat.jdlxmobile.in/downloads/official-chat.apk",
   "summary": "This update makes calls float outside the app with Android picture-in-picture (with mute/end actions), saves downloaded photos and videos straight into your Gallery JDLX Chat folder (with a Gallery / JDLX-only choice in Settings), supports HEIC, AVIF and MOV media with clearer size limits, refreshes the incoming-call screens, and collapses very long messages behind a Read more toggle. Screenshot protection still blocks captures - saving media through the app now works in protected chats too.",
   "highlights": [
+    {
+      "category": "Settings",
+      "title": "About in One Tap",
+      "description": "Profile & Settings now has an About JDLX Chat row with the app version, features and what is new - no need to go back to the login screen."
+    },
+    {
+      "category": "Safety",
+      "title": "Local Data Protected",
+      "description": "The Clear App Cache option has been removed from Settings. Your chats and media stay safely stored on this device - nothing you tap by mistake can wipe them."
+    },
     {
       "category": "Calls",
       "title": "Floating Call Outside the App",
