@@ -4,8 +4,12 @@ const MIME_EXT_MAP = {
   'image/png': 'png',
   'image/webp': 'webp',
   'image/gif': 'gif',
+  'image/avif': 'avif',
+  'image/heic': 'heic',
+  'image/heif': 'heic',
   'video/mp4': 'mp4',
   'video/webm': 'webm',
+  'video/quicktime': 'mov',
   'audio/mpeg': 'mp3',
   'audio/mp3': 'mp3',
   'audio/mp4': 'm4a',
@@ -35,9 +39,13 @@ export const CHAT_UPLOAD_LIMITS_MB = {
 }
 
 const VALID_UPLOAD_EXTENSIONS = new Set([
-  'jpg', 'jpeg', 'png', 'webp', 'gif',
-  'mp4', 'webm', 'm4a', 'mp3', 'ogg', 'aac',
+  'jpg', 'jpeg', 'png', 'webp', 'gif', 'avif', 'heic', 'heif',
+  'mp4', 'webm', 'mov', 'm4a', 'mp3', 'ogg', 'aac',
   'pdf',
+])
+
+const HEIC_FTYP_BRANDS = new Set([
+  'heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'hevm', 'hevs', 'mif1', 'msf1',
 ])
 
 const EXT_KIND_MAP = {
@@ -46,6 +54,9 @@ const EXT_KIND_MAP = {
   png: 'image',
   webp: 'image',
   gif: 'image',
+  avif: 'image',
+  heic: 'image',
+  heif: 'image',
   mp3: 'audio',
   m4a: 'audio',
   ogg: 'audio',
@@ -64,6 +75,9 @@ const MIME_KIND_MAP = {
   'image/png': 'image',
   'image/webp': 'image',
   'image/gif': 'image',
+  'image/avif': 'image',
+  'image/heic': 'image',
+  'image/heif': 'image',
   'audio/mpeg': 'audio',
   'audio/mp3': 'audio',
   'audio/mp4': 'audio',
@@ -176,6 +190,15 @@ export function sniffChatFileHeader(bytes, expectedKind = null) {
     return expectedKind === 'audio' ? 'audio' : 'video'
   }
 
+  // ISO Base Media File still images first: AVIF and HEIC/HEIF share the
+  // ftyp box with MP4/MOV, so the major brand must be checked before the
+  // generic video branch below would claim them.
+  if (asciiAt(bytes, 4, 4) === 'ftyp') {
+    const brand = asciiAt(bytes, 8, 4)
+    if (brand === 'avif' || brand === 'avis' || HEIC_FTYP_BRANDS.has(brand)) return 'image'
+    if (brand === 'qt  ') return 'video'
+  }
+
   // ISO Base Media File (`ftyp` at offset 4) — MP4 / M4V / MOV / M4A
   if (asciiAt(bytes, 4, 4) === 'ftyp' || asciiAt(bytes, 4, 4) === 'moov' || asciiAt(bytes, 4, 4) === 'wide') {
     const majorBrand = asciiAt(bytes, 8, 4)
@@ -215,7 +238,7 @@ export async function validateChatUploadFile(file, { allowedKinds = null } = {})
     : (kindFromExt || kindFromMime)
 
   if (!declaredKind) {
-    return { ok: false, error: 'Only JPG, PNG, WebP, GIF, MP4, WebM, audio, or PDF files are allowed.' }
+    return { ok: false, error: 'Only JPG, PNG, WebP, GIF, AVIF, HEIC, MP4, MOV, WebM, audio, or PDF files are allowed.' }
   }
   if (kindFromMime && kindFromExt && kindFromMime !== kindFromExt && !(ext === 'webm' && (kindFromMime === 'audio' || kindFromMime === 'video'))) {
     return { ok: false, error: 'File type does not match its filename extension.' }

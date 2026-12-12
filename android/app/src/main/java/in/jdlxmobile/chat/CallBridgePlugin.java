@@ -1,10 +1,21 @@
 package in.jdlxmobile.chat;
 
+import android.app.Activity;
+import android.app.PendingIntent;
+import android.app.PictureInPictureParams;
+import android.app.RemoteAction;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.graphics.drawable.Icon;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.Settings;
+import android.util.Rational;
+
+import androidx.core.content.ContextCompat;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
@@ -33,6 +44,149 @@ import javax.crypto.spec.GCMParameterSpec;
  */
 @CapacitorPlugin(name = "CallBridge")
 public class CallBridgePlugin extends Plugin {
+
+    // ── System PiP (floating call outside the app) ──────────────────────────
+    // JS keeps these in sync via syncCallPip while a call is on screen;
+    // MainActivity reads them in onUserLeaveHint to enter PiP when the user
+    // leaves the app (Home / recents) mid-call.
+    static volatile boolean pipCallActive = false;
+    static volatile boolean pipIsVideo = false;
+    static volatile boolean pipMuted = false;
+
+    static final String ACTION_PIP_TOGGLE_MUTE = "in.jdlxmobile.chat.PIP_TOGGLE_MUTE";
+    static final String ACTION_PIP_END_CALL = "in.jdlxmobile.chat.PIP_END_CALL";
+
+    private BroadcastReceiver pipActionReceiver;
+    private boolean pipReceiverRegistered = false;
+
+    // Live instance for MainActivity's PiP-mode forwarding (Capacitor 8 has
+    // no stable PluginHandle accessor for this from the activity side).
+    static volatile CallBridgePlugin instance;
+
+    public static boolean isPipCallActive() {
+        return pipCallActive;
+    }
+
+    public static PictureInPictureParams buildCallPipParams(Context context) {
+        PictureInPictureParams.Builder builder = new PictureInPictureParams.Builder();
+        builder.setAspectRatio(pipIsVideo ? new Rational(9, 16) : new Rational(16, 9));
+        builder.setSourceRectHint(null);
+        String muteTitle = pipMuted ? "Unmute" : "Mute";
+        RemoteAction muteAction = buildPipAction(
+            context, ACTION_PIP_TOGGLE_MUTE, muteTitle, android.R.drawable.ic_lock_silent_mode_off, 7101);
+        RemoteAction endAction = buildPipAction(
+            context, ACTION_PIP_END_CALL, "End call", android.R.drawable.ic_menu_call, 7102);
+        builder.setActions(java.util.Arrays.asList(muteAction, endAction));
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // Auto-enter on the Home gesture (Android 12+); manual entry in
+            // MainActivity covers the Home button and pre-12 fallbacks.
+            builder.setAutoEnterEnabled(pipCallActive);
+            builder.setSeamlessResizeEnabled(true);
+        }
+        return builder.build();
+    }
+
+    private static RemoteAction buildPipAction(Context context, String action, String title, int iconRes, int requestCode) {
+        Intent intent = new Intent(action).setPackage(context.getPackageName());
+        PendingIntent pendingIntent = PendingIntent.getBroadcast(
+            context,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
+        Icon icon = Icon.createWithResource(context, iconRes);
+        return new RemoteAction(icon, title, title, pendingIntent);
+    }
+
+    private synchronized void registerPipReceiver() {
+        if (pipReceiverRegistered || getContext() == null) return;
+        pipActionReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                if (intent == null) return;
+                String action = intent.getAction();
+                if (ACTION_PIP_TOGGLE_MUTE.equals(action)) {
+                    publishPipAction("mute");
+                } else if (ACTION_PIP_END_CALL.equals(action)) {
+                    publishPipAction("end");
+                }
+            }
+        };
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(ACTION_PIP_TOGGLE_MUTE);
+        filter.addAction(ACTION_PIP_END_CALL);
+        try {
+            ContextCompat.registerReceiver(
+                getContext(), pipActionReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED);
+            pipReceiverRegistered = true;
+        } catch (Exception ignored) {
+            pipReceiverRegistered = false;
+        }
+    }
+
+    private synchronized void unregisterPipReceiver() {
+        if (!pipReceiverRegistered || pipActionReceiver == null || getContext() == null) return;
+        try {
+            getContext().unregisterReceiver(pipActionReceiver);
+        } catch (Exception ignored) {
+            /* already unregistered */
+        }
+        pipReceiverRegistered = false;
+        pipActionReceiver = null;
+    }
+
+    public void publishPipModeChanged(boolean inPip) {
+        JSObject data = new JSObject();
+        data.put("inPip", inPip);
+        notifyListeners("pipModeChanged", data);
+    }
+
+    private void publishPipAction(String action) {
+        JSObject data = new JSObject();
+        data.put("action", action);
+        notifyListeners("pipAction", data);
+    }
+
+    @Override
+    public void load() {
+        super.load();
+        instance = this;
+        registerPipReceiver();
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        if (instance == this) instance = null;
+        unregisterPipReceiver();
+        super.handleOnDestroy();
+    }
+
+    /**
+     * JS -> native call state for system PiP. Updates the params the system
+     * uses when the user leaves the app mid-call: aspect ratio follows the
+     * call type, actions follow the mic state. Safe to call frequently;
+     * no-ops below Android 8 (PiP) and when the WebView is gone.
+     */
+    @PluginMethod
+    public void syncCallPip(PluginCall call) {
+        pipCallActive = Boolean.TRUE.equals(call.getBoolean("active", false));
+        pipIsVideo = Boolean.TRUE.equals(call.getBoolean("isVideo", false));
+        pipMuted = Boolean.TRUE.equals(call.getBoolean("muted", false));
+        Activity activity = getActivity();
+        if (activity != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                if (pipCallActive) {
+                    activity.setPictureInPictureParams(buildCallPipParams(activity));
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    activity.setPictureInPictureParams(
+                        new PictureInPictureParams.Builder().setAutoEnterEnabled(false).build());
+                }
+            } catch (Exception ignored) {
+                /* PiP params are best-effort; in-app call continues regardless */
+            }
+        }
+        call.resolve();
+    }
 
     @PluginMethod
     public void configure(PluginCall call) {

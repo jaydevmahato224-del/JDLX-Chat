@@ -97,6 +97,12 @@ export async function compressImageForChat(file, options = {}) {
     return file
   }
 
+  // Preserve small PNGs losslessly (transparency, charts, screenshots);
+  // larger PNGs fall through to the JPEG compression passes below.
+  if (file.type === 'image/png' && file.size <= 2 * 1024 * 1024) {
+    return file
+  }
+
   const {
     maxDimension = 1280,
     secondaryDimension = 1080,

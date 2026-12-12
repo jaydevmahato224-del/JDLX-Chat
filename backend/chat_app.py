@@ -59,7 +59,10 @@ app.secret_key = SECRET_KEY
 app.config.update(
     JWT_SECRET=SECRET_KEY,
     UPLOAD_FOLDER=UPLOAD_FOLDER,
-    MAX_CONTENT_LENGTH=30 * 1024 * 1024,
+    # 32MB global body cap: leaves multipart headroom above the 30MB video
+    # per-kind cap so a max-size video upload is not rejected with a bare
+    # 413 before the friendly per-kind check can respond.
+    MAX_CONTENT_LENGTH=32 * 1024 * 1024,
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=(

@@ -262,7 +262,7 @@ export default function StatusComposerModal({
           <input
             ref={fileInputRef}
             type="file"
-            accept="image/*,video/mp4,video/webm"
+            accept="image/*,video/mp4,video/webm,video/quicktime"
             className="hidden"
             onChange={handleFilePicked}
           />

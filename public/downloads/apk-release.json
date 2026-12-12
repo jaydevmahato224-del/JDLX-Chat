@@ -1,18 +1,38 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.12",
-  "versionCode": 15,
+  "versionName": "1.2.13",
+  "versionCode": 16,
   "channel": "production",
-  "releaseTitle": "Ads, Theme-flexible Calls & Admin Control Center",
-  "releasedAt": "2026-12-11T19:35:33Z",
-  "sizeBytes": 5183840,
-  "sha256": "885e793fbb19a7ca872b95f4939240683fa17c1f6cef7d7bfa3be03673553418",
+  "releaseTitle": "Floating Calls, Gallery Downloads & More Formats",
+  "releasedAt": "2026-12-12T02:52:06Z",
+  "sizeBytes": 5202131,
+  "sha256": "a49538a1f75b771ac6601b579a3a0f56fe5515ab4d2ea6bba01d0fd772b330dd",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
   "fallbackDownloadUrl": "https://chat.jdlxmobile.in/downloads/official-chat.apk",
-  "summary": "This update adds Start.io banner and native ads on the chat list and About page in the Android app (controlled remotely, and never inside conversations, calls, or login), makes incoming and voice-call screens follow your light or dark theme, and brings the full admin control center - users, staff, calls, reports, contacts and system tools - into the web admin panel. Security hardening: only exact trusted app origins are accepted now.",
+  "summary": "This update makes calls float outside the app with Android picture-in-picture (with mute/end actions), saves downloaded photos and videos straight into your Gallery JDLX Chat folder (with a Gallery / JDLX-only choice in Settings), supports HEIC, AVIF and MOV media with clearer size limits, refreshes the incoming-call screens, and collapses very long messages behind a Read more toggle. Screenshot protection still blocks captures - saving media through the app now works in protected chats too.",
   "highlights": [
+    {
+      "category": "Calls",
+      "title": "Floating Call Outside the App",
+      "description": "Video and voice calls now continue in a floating picture-in-picture window when you leave JDLX Chat, with mute and end-call actions right on the floating window. Your call never stops when you switch apps."
+    },
+    {
+      "category": "Downloads",
+      "title": "Photos Save Straight to Gallery",
+      "description": "Downloaded photos and videos now save into a JDLX Chat folder in your system Gallery / Photos app. A new setting lets you choose Gallery or JDLX Chat-only private storage instead. Screenshot protection still blocks screen captures, but no longer blocks saving media through the app."
+    },
+    {
+      "category": "Media",
+      "title": "HEIC, AVIF and MOV Support",
+      "description": "iPhone HEIC photos, AVIF images and MOV videos can now be sent and received. Animated GIFs and small PNGs keep their original quality, and size limits (15MB images, 30MB videos) now show a clear message before upload instead of failing mid-send."
+    },
+    {
+      "category": "Chat",
+      "title": "Long Messages, Tidier Reading",
+      "description": "Very long messages collapse to the first lines with a Read more button, so one huge text no longer swallows the whole screen."
+    },
     {
       "category": "Ads",
       "title": "Sponsored Cards on the Chat List",

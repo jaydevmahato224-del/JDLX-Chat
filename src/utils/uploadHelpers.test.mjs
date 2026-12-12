@@ -110,6 +110,34 @@ test('Audit #12: validateChatUploadFile rejects spoofed executables, markup, arc
   )
 })
 
+test('AVIF, HEIC and MOV uploads validate by ftyp brand (not just JPG/PNG)', async () => {
+  const ftyp = (brand) => {
+    const head = [0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70] // size + 'ftyp'
+    return [...head, ...Array.from(Buffer.from(brand)), 0, 0, 0, 0]
+  }
+  assert.deepEqual(
+    await validateChatUploadFile(mockUploadFile('photo.avif', 'image/avif', ftyp('avif')), { allowedKinds: ['image'] }),
+    { ok: true, kind: 'image' }
+  )
+  assert.deepEqual(
+    await validateChatUploadFile(mockUploadFile('IMG_0001.HEIC', 'image/heic', ftyp('heic')), { allowedKinds: ['image'] }),
+    { ok: true, kind: 'image' }
+  )
+  assert.deepEqual(
+    await validateChatUploadFile(mockUploadFile('clip.mov', 'video/quicktime', ftyp('qt  ')), { allowedKinds: ['video'] }),
+    { ok: true, kind: 'video' }
+  )
+  // A HEIC payload renamed to .mp4 must still be rejected by content sniff.
+  const spoofed = await validateChatUploadFile(mockUploadFile('fake.mp4', 'video/mp4', ftyp('heic')), { allowedKinds: ['video'] })
+  assert.equal(spoofed.ok, false)
+  // Oversized video gets the friendly pre-upload size error.
+  const bigVideo = mockUploadFile('long.mov', 'video/quicktime', ftyp('qt  '), (CHAT_UPLOAD_LIMITS_MB.video + 1) * 1024 * 1024)
+  const bigVideoRes = await validateChatUploadFile(bigVideo, { allowedKinds: ['video'] })
+  assert.equal(bigVideoRes.ok, false)
+  assert.equal(bigVideoRes.oversized, true)
+  assert.match(bigVideoRes.error, /under 30MB/)
+})
+
 test('MAX_IMAGE_BATCH_COUNT defines a bounded multi-photo cap', () => {
   assert.equal(MAX_IMAGE_BATCH_COUNT, 20)
   assert.equal(CHAT_UPLOAD_LIMITS_MB.image, 15)

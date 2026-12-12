@@ -254,17 +254,17 @@ ALLOWED_IMAGE_EXTENSIONS = {'png', 'jpg', 'jpeg', 'webp', 'gif'}
 
 # Media kinds the chat accepts, their upload size caps and extensions.
 CHAT_MEDIA_LIMITS = {
-    'image': 10 * 1024 * 1024,
+    'image': 15 * 1024 * 1024,
     'avatar': 5 * 1024 * 1024,
     'audio': 15 * 1024 * 1024,
     'video': 30 * 1024 * 1024,
     'document': 20 * 1024 * 1024,
 }
 CHAT_MEDIA_EXTENSIONS = {
-    'image': {'png', 'jpg', 'jpeg', 'webp', 'gif'},
-    'avatar': {'png', 'jpg', 'jpeg', 'webp'},
+    'image': {'png', 'jpg', 'jpeg', 'webp', 'gif', 'avif', 'heic', 'heif'},
+    'avatar': {'png', 'jpg', 'jpeg', 'webp', 'avif'},
     'audio': {'webm', 'ogg', 'mp3', 'm4a', 'mp4', 'aac'},
-    'video': {'mp4', 'webm'},
+    'video': {'mp4', 'webm', 'mov'},
     'document': {'pdf'},
 }
 
@@ -276,6 +276,9 @@ CHAT_CONTENT_EXTENSIONS_BY_MIME = {
     'image/jpeg': {'jpg', 'jpeg'},
     'image/gif': {'gif'},
     'image/webp': {'webp'},
+    'image/avif': {'avif'},
+    'image/heic': {'heic', 'heif'},
+    'video/quicktime': {'mov'},
     'audio/ogg': {'ogg'},
     'audio/mpeg': {'mp3'},
     'audio/mp4': {'m4a', 'mp4', 'aac'},
@@ -301,6 +304,15 @@ def sniff_chat_media(data):
 
     if len(data) >= 12 and data[4:8] == b'ftyp':
         brand = data[8:12]
+        # AVIF still images (major or compatible brand)
+        if brand in (b'avif', b'avis') or b'avif' in data[8:min(len(data), 64)]:
+            return 'image', 'image/avif', {'avif'}
+        # HEIC/HEIF still images (iPhone photos)
+        if brand in (b'heic', b'heix', b'hevc', b'hevx', b'heim', b'heis', b'hevm', b'hevs', b'mif1', b'msf1'):
+            return 'image', 'image/heic', {'heic', 'heif'}
+        # QuickTime (.mov, mostly iPhone videos)
+        if brand == b'qt  ':
+            return 'video', 'video/quicktime', {'mov'}
         # Direct audio M4A / AAC identification
         if brand in (b'M4A ', b'M4B ', b'M4P ', b'm4a ', b'm4b ') or b'M4A ' in data[8:min(len(data), 64)]:
             return 'audio', 'audio/mp4', {'m4a', 'mp4', 'aac'}
@@ -351,12 +363,16 @@ IMAGE_MIME_BY_TYPE = {
     'jpeg': 'image/jpeg',
     'gif': 'image/gif',
     'webp': 'image/webp',
+    'avif': 'image/avif',
+    'heic': 'image/heic',
 }
 IMAGE_EXTENSIONS_BY_TYPE = {
     'png': {'png'},
     'jpeg': {'jpg', 'jpeg'},
     'gif': {'gif'},
     'webp': {'webp'},
+    'avif': {'avif'},
+    'heic': {'heic', 'heif'},
 }
 
 
@@ -376,6 +392,12 @@ def sniff_image_type(data):
         return 'gif', IMAGE_MIME_BY_TYPE['gif']
     if len(data) >= 12 and data[:4] == b'RIFF' and data[8:12] == b'WEBP':
         return 'webp', IMAGE_MIME_BY_TYPE['webp']
+    if len(data) >= 12 and data[4:8] == b'ftyp':
+        brand = data[8:12]
+        if brand in (b'avif', b'avis'):
+            return 'avif', IMAGE_MIME_BY_TYPE['avif']
+        if brand in (b'heic', b'heix', b'hevc', b'hevx', b'heim', b'heis', b'hevm', b'hevs', b'mif1', b'msf1'):
+            return 'heic', IMAGE_MIME_BY_TYPE['heic']
     return None
 
 
@@ -7340,10 +7362,19 @@ def upload_chat_media():
 
     # WhatsApp-grade server-side safeguard: If image exceeds max dimension or byte cap,
     # apply lossless EXIF orientation correction and adaptive Lanczos downscaling to ~150KB.
-    if declared_kind in ('image', 'avatar') and mime_type in ('image/jpeg', 'image/png', 'image/webp'):
+    if declared_kind in ('image', 'avatar') and mime_type in ('image/jpeg', 'image/png', 'image/webp', 'image/avif', 'image/heic'):
         try:
             from PIL import Image as PILImage, ImageOps as PILImageOps
             import io as py_io
+            # HEIC/HEIF (iPhone photos) only decodes when pillow-heif is
+            # installed on the server; when it is missing the open below
+            # fails and the original bytes are stored untouched (existing
+            # fail-open safeguard), so this is strictly best-effort.
+            try:
+                from pillow_heif import register_heif_opener
+                register_heif_opener()
+            except Exception:
+                pass
             with PILImage.open(py_io.BytesIO(file_bytes)) as pil_img:
                 pil_img = PILImageOps.exif_transpose(pil_img)
                 max_edge = 512 if declared_kind == 'avatar' else 1280

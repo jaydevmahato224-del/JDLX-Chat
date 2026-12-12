@@ -6,10 +6,36 @@ import {
   inferDownloadFilename,
   isBackendMediaPathUrl,
   isValidDownloadedBlob,
+  readDownloadDestination,
   sanitizeDownloadFilename,
+  writeDownloadDestination,
 } from './fileDownloadHelpers'
 
 const NativeFileDownload = registerPlugin('FileDownload')
+
+/**
+ * Where downloaded images/videos land on Android:
+ * - 'gallery' (default): public Pictures/JDLX Chat (or Movies) via MediaStore
+ *   — visible in the system Gallery/Photos app. No runtime permission needed
+ *   on Android 10+; WRITE_EXTERNAL_STORAGE is requested only below that.
+ * - 'app': app-private files (JDLX Chat folder inside the app's own files
+ *   area) — invisible to Gallery apps.
+ * Non-media files (documents etc.) keep the legacy Downloads behaviour in
+ * both modes. The choice lives in fileDownloadHelpers (single source) and
+ * is mirrored to the native plugin so the WebView download-listener path
+ * honours it too.
+ */
+export function getDownloadDestination() {
+  return readDownloadDestination()
+}
+
+export function setDownloadDestination(destination) {
+  const dest = writeDownloadDestination(destination)
+  if (hasNativeFileDownloadPlugin()) {
+    NativeFileDownload.setDownloadDestination({ destination: dest }).catch(() => {})
+  }
+  return dest
+}
 
 function hasNativeFileDownloadPlugin() {
   return (
@@ -105,8 +131,9 @@ export async function saveBlobCrossPlatform({ blob, filename, mimeType = '' }) {
           base64,
           filename: finalName,
           mimeType: finalMime,
+          destination: getDownloadDestination(),
         })
-        return { ok: true, method: 'native_base64', filename: finalName, detail: res }
+        return { ok: true, method: 'native_base64', filename: finalName, savedTo: res?.savedTo, detail: res }
       } catch (err) {
         console.warn('Native base64 save failed:', err)
       }
@@ -179,15 +206,28 @@ export async function downloadMediaUrl({
   if (isCapacitorNative()) {
     const forcedUrl = buildForcedDownloadUrl(resolvedUrl, initialName)
     if (hasNativeFileDownloadPlugin()) {
+      const destination = getDownloadDestination()
+      if (destination === 'gallery') {
+        // Android 10+ needs no permission for MediaStore writes; older
+        // versions ask once for WRITE_EXTERNAL_STORAGE (plugin falls back
+        // to app-local storage when denied — never blocks the download).
+        try {
+          await NativeFileDownload.requestGalleryPermission()
+        } catch {
+          /* permission flow is best-effort; native falls back gracefully */
+        }
+      }
       try {
         const result = await NativeFileDownload.downloadUrl({
           url: forcedUrl,
           filename: initialName,
+          destination,
         })
         return {
           ok: true,
           method: 'native_download_manager',
           filename: result?.filename || initialName,
+          savedTo: result?.savedTo,
         }
       } catch (err) {
         console.warn('Native DownloadManager fallback to fetch:', err)

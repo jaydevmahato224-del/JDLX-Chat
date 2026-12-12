@@ -26,6 +26,7 @@ import {
   setNativeSpeakerMode,
   subscribeNativeAudioRoutes
 } from '../utils/callAudio'
+import { subscribeNativePipEvents, syncNativeCallPip } from '../utils/callNative'
 import { playSound, startOutgoingRingback, stopOutgoingRingback } from '../utils/sounds'
 import { backdropMotionClass, modalMotionClass, useAnimatedPresence } from '../hooks/useAnimatedPresence'
 import SpeakerSwitch from './SpeakerSwitch'
@@ -175,6 +176,63 @@ export default function CallScreen({ nickname }) {
   // surface with glass-over-video controls in both themes.
   const isLight = resolvedChatTheme === 'light'
   const amberText = isLight ? 'text-[#b45309]' : 'text-[#facc15]'
+
+  // ── System PiP: floating call outside the app ──
+  // Native params (aspect/actions/auto-enter) are kept in sync from here;
+  // when the system PiP window opens we show the fullscreen call inside it
+  // (instead of the in-app minimized tile shrinking twice), and restore the
+  // minimized tile when the user expands back into the app. PiP window
+  // actions (mute/end) land here and reuse the same store calls as the
+  // on-screen buttons — no call logic changes.
+  const minimizedRef = useRef(callIsMinimized)
+  minimizedRef.current = callIsMinimized
+  const wasMinimizedBeforePipRef = useRef(false)
+
+  useEffect(() => {
+    syncNativeCallPip({
+      active: Boolean(activeCall),
+      isVideo: Boolean(isVideo),
+      muted: Boolean(callIsMuted),
+    })
+  }, [Boolean(activeCall), activeCall?.state, isVideo, callIsMuted])
+
+  useEffect(() => {
+    return () => {
+      syncNativeCallPip({ active: false, isVideo: false, muted: false })
+    }
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
+    let unsubscribe = () => {}
+    subscribeNativePipEvents({
+      onModeChanged: (inPip) => {
+        if (inPip) {
+          if (minimizedRef.current) {
+            wasMinimizedBeforePipRef.current = true
+            restoreCall()
+          }
+        } else if (wasMinimizedBeforePipRef.current) {
+          wasMinimizedBeforePipRef.current = false
+          if (useChatStore.getState().activeCall) minimizeCall()
+        }
+      },
+      onAction: (action) => {
+        if (action === 'end') endCall()
+        else if (action === 'mute') toggleMute()
+      },
+    }).then((fn) => {
+      if (cancelled) {
+        try { fn?.() } catch { /* ignore */ }
+      } else {
+        unsubscribe = fn || (() => {})
+      }
+    }).catch(() => {})
+    return () => {
+      cancelled = true
+      unsubscribe()
+    }
+  }, [restoreCall, minimizeCall, endCall, toggleMute])
 
   // The sink element is created and unlocked from the call/answer tap, so the
   // peer's audio can start even when it arrives after that gesture (iOS blocks

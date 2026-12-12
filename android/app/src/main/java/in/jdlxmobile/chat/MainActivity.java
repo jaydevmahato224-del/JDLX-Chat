@@ -1,6 +1,7 @@
 package in.jdlxmobile.chat;
 
 import android.content.Intent;
+import android.content.res.Configuration;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -140,6 +141,42 @@ public class MainActivity extends BridgeActivity {
         Intent dismiss = new Intent(CallNotificationHelper.ACTION_DISMISS);
         dismiss.setPackage(getPackageName());
         sendBroadcast(dismiss);
+    }
+
+    /**
+     * System PiP (floating call outside the app): when the user leaves via
+     * Home/recents during an active call, shrink into PiP so the call window
+     * floats over other apps. On Android 12+ the auto-enter PiP params set by
+     * CallBridgePlugin.syncCallPip handle the gesture case; this manual entry
+     * covers the Home button and pre-12 devices. In-app minimized call state
+     * is synced back by JS via the pipModeChanged event.
+     */
+    @Override
+    public void onUserLeaveHint() {
+        super.onUserLeaveHint();
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S
+                && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                && CallBridgePlugin.isPipCallActive()
+                && !isInPictureInPictureMode()) {
+            try {
+                enterPictureInPictureMode(CallBridgePlugin.buildCallPipParams(this));
+            } catch (Exception ignored) {
+                /* PiP unavailable (OEM policy): the in-app call simply continues */
+            }
+        }
+    }
+
+    @Override
+    public void onPictureInPictureModeChanged(boolean isInPictureInPictureMode, Configuration newConfig) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig);
+        try {
+            CallBridgePlugin plugin = CallBridgePlugin.instance;
+            if (plugin != null) {
+                plugin.publishPipModeChanged(isInPictureInPictureMode);
+            }
+        } catch (Exception ignored) {
+            /* JS sync is best-effort; native PiP itself already happened */
+        }
     }
 
     @Override

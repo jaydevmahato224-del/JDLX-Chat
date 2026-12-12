@@ -119,6 +119,58 @@ export async function openNativeFullScreenIntentSettings() {
   }
 }
 
+/**
+ * Keep native system-PiP state in sync while a call is on screen: aspect
+ * ratio follows the call type, PiP window actions follow the mic state.
+ * No-op on web and on older shells without the PiP bridge method.
+ */
+export async function syncNativeCallPip({ active, isVideo, muted }) {
+  if (!isNative()) return
+  try {
+    await CallBridge.syncCallPip({
+      active: Boolean(active),
+      isVideo: Boolean(isVideo),
+      muted: Boolean(muted),
+    })
+  } catch {
+    /* older native shell without PiP support ignores cleanly */
+  }
+}
+
+/**
+ * Subscribe to native PiP lifecycle + window actions:
+ * - onModeChanged(inPip): system PiP entered/left (floating call outside app)
+ * - onAction('mute' | 'end'): PiP window action buttons
+ * Returns an unsubscribe function. No-op on web.
+ */
+export async function subscribeNativePipEvents({ onModeChanged, onAction } = {}) {
+  if (!isNative()) return () => {}
+  const handles = []
+  try {
+    if (typeof onModeChanged === 'function') {
+      handles.push(await CallBridge.addListener('pipModeChanged', (event) => {
+        onModeChanged(event?.inPip === true)
+      }))
+    }
+  } catch {
+    /* older shell: no PiP events */
+  }
+  try {
+    if (typeof onAction === 'function') {
+      handles.push(await CallBridge.addListener('pipAction', (event) => {
+        onAction(typeof event?.action === 'string' ? event.action : '')
+      }))
+    }
+  } catch {
+    /* older shell: no PiP actions */
+  }
+  return () => {
+    handles.forEach((handle) => {
+      try { handle?.remove?.() } catch { /* ignore */ }
+    })
+  }
+}
+
 export async function syncNativeActiveRoom({ roomId = null, isTeamUpdates = false } = {}) {
   if (!isNative()) return
   try {

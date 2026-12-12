@@ -7,7 +7,9 @@ import {
   inferDownloadFilename,
   isBackendMediaPathUrl,
   isValidDownloadedBlob,
+  readDownloadDestination,
   sanitizeDownloadFilename,
+  writeDownloadDestination,
 } from './fileDownloadHelpers.js'
 
 test('inferDownloadFilename cleans server prefixes and detects mime extensions', () => {
@@ -78,4 +80,18 @@ test('sanitizeDownloadFilename, candidates, mime map, and blob validation handle
   assert.equal(isValidDownloadedBlob({ size: 256, type: 'text/html' }, 'text/html'), false)
   assert.equal(isValidDownloadedBlob({ size: 256, type: 'image/png' }, 'image/png'), true)
   assert.equal(isValidDownloadedBlob({ size: 0, type: 'image/png' }, 'image/png'), false)
+})
+
+test('download destination defaults to gallery and only accepts app/gallery', () => {
+  const store = new Map()
+  const storage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+  }
+  assert.equal(readDownloadDestination(storage), 'gallery')
+  assert.equal(writeDownloadDestination('app', storage), 'app')
+  assert.equal(readDownloadDestination(storage), 'app')
+  assert.equal(writeDownloadDestination('bogus', storage), 'gallery')
+  assert.equal(readDownloadDestination(storage), 'gallery')
+  assert.equal(readDownloadDestination(null), 'gallery')
 })

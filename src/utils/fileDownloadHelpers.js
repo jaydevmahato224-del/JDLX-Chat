@@ -150,6 +150,40 @@ export function buildDownloadFetchCandidates(resolvedUrl, proxyUrl = '') {
   return out
 }
 
+export const DOWNLOAD_DESTINATION_KEY = 'jdlx_download_destination'
+
+function safeLocalStorage() {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Downloaded-media destination preference: 'gallery' (default, saved into
+ * the system Gallery's JDLX Chat folder on Android) or 'app' (kept inside
+ * JDLX Chat's own files). Unknown/missing values read as 'gallery' so the
+ * default experience always lands in Gallery.
+ */
+export function readDownloadDestination(storage = safeLocalStorage()) {
+  try {
+    return storage?.getItem(DOWNLOAD_DESTINATION_KEY) === 'app' ? 'app' : 'gallery'
+  } catch {
+    return 'gallery'
+  }
+}
+
+export function writeDownloadDestination(destination, storage = safeLocalStorage()) {
+  const dest = destination === 'app' ? 'app' : 'gallery'
+  try {
+    storage?.setItem(DOWNLOAD_DESTINATION_KEY, dest)
+  } catch {
+    /* storage unavailable: caller still gets the normalized value */
+  }
+  return dest
+}
+
 export function isValidDownloadedBlob(blob, contentType = '', expectedExt = '') {
   if (!blob || !(blob.size > 0)) return false
   const normalizedType = String(contentType || blob.type || '').split(';')[0].trim().toLowerCase()

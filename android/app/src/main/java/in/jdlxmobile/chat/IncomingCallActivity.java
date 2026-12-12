@@ -246,10 +246,10 @@ public class IncomingCallActivity extends Activity {
         TextView encryptedPill = new TextView(this);
         encryptedPill.setText("JDLX CHAT  •  END-TO-END ENCRYPTED");
         encryptedPill.setTextColor(lightTheme ? Color.rgb(180, 83, 9) : Color.rgb(250, 204, 21));
-        encryptedPill.setTextSize(11);
+        encryptedPill.setTextSize(12);
         encryptedPill.setTypeface(Typeface.DEFAULT_BOLD);
         encryptedPill.setLetterSpacing(0.08f);
-        encryptedPill.setPadding(dp(14), dp(6), dp(14), dp(6));
+        encryptedPill.setPadding(dp(16), dp(8), dp(16), dp(8));
         GradientDrawable pillBg = new GradientDrawable();
         pillBg.setColor(Color.argb(28, 250, 204, 21));
         pillBg.setStroke(dp(1), Color.argb(70, 250, 204, 21));
@@ -278,7 +278,7 @@ public class IncomingCallActivity extends Activity {
         root.addView(centerSection, centerLp);
 
         FrameLayout avatarContainer = new FrameLayout(this);
-        int containerSize = dp(176);
+        int containerSize = dp(196);
         LinearLayout.LayoutParams avatarContainerLp = new LinearLayout.LayoutParams(containerSize, containerSize);
         centerSection.addView(avatarContainer, avatarContainerLp);
 
@@ -288,7 +288,7 @@ public class IncomingCallActivity extends Activity {
         haloBg.setColor(Color.argb(30, 34, 197, 94));
         haloBg.setStroke(dp(1), Color.argb(90, 34, 197, 94));
         pulseHalo.setBackground(haloBg);
-        FrameLayout.LayoutParams haloLp = new FrameLayout.LayoutParams(dp(156), dp(156), Gravity.CENTER);
+        FrameLayout.LayoutParams haloLp = new FrameLayout.LayoutParams(dp(172), dp(172), Gravity.CENTER);
         avatarContainer.addView(pulseHalo, haloLp);
         startHaloPulse(pulseHalo);
 
@@ -298,13 +298,14 @@ public class IncomingCallActivity extends Activity {
         avatarBg.setColor(lightTheme ? Color.WHITE : Color.rgb(20, 22, 28));
         avatarBg.setStroke(dp(2), Color.argb(130, 250, 204, 21));
         avatarCircle.setBackground(avatarBg);
-        FrameLayout.LayoutParams circleLp = new FrameLayout.LayoutParams(dp(120), dp(120), Gravity.CENTER);
+        avatarCircle.setElevation(dp(8));
+        FrameLayout.LayoutParams circleLp = new FrameLayout.LayoutParams(dp(132), dp(132), Gravity.CENTER);
         avatarContainer.addView(avatarCircle, circleLp);
 
         TextView initialView = new TextView(this);
         initialView.setText(callerInitial(callerName));
         initialView.setTextColor(lightTheme ? Color.rgb(217, 119, 6) : Color.rgb(250, 204, 21));
-        initialView.setTextSize(44);
+        initialView.setTextSize(48);
         initialView.setTypeface(Typeface.DEFAULT_BOLD);
         initialView.setGravity(Gravity.CENTER);
         avatarCircle.addView(initialView, new FrameLayout.LayoutParams(
@@ -321,7 +322,7 @@ public class IncomingCallActivity extends Activity {
         TextView nameView = new TextView(this);
         nameView.setText(callerName);
         nameView.setTextColor(lightTheme ? Color.rgb(15, 23, 42) : Color.WHITE);
-        nameView.setTextSize(30);
+        nameView.setTextSize(32);
         nameView.setTypeface(Typeface.DEFAULT_BOLD);
         nameView.setGravity(Gravity.CENTER);
         nameView.setMaxLines(2);
@@ -334,7 +335,7 @@ public class IncomingCallActivity extends Activity {
         TextView statusView = new TextView(this);
         statusView.setText("Ringing…");
         statusView.setTextColor(lightTheme ? Color.rgb(5, 150, 105) : Color.rgb(134, 239, 172));
-        statusView.setTextSize(15);
+        statusView.setTextSize(16);
         statusView.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -392,6 +393,7 @@ public class IncomingCallActivity extends Activity {
         bg.setColor(circleColor);
         bg.setStroke(dp(1), lightTheme ? Color.argb(40, 0, 0, 0) : Color.argb(90, 255, 255, 255));
         circleBtn.setBackground(bg);
+        circleBtn.setElevation(dp(6));
         circleBtn.setClickable(true);
         circleBtn.setFocusable(true);
         circleBtn.setContentDescription(label);
@@ -401,15 +403,16 @@ public class IncomingCallActivity extends Activity {
         icon.setImageResource(android.R.drawable.ic_menu_call);
         icon.setColorFilter(Color.WHITE);
         icon.setRotation(iconRotation);
-        circleBtn.addView(icon, new FrameLayout.LayoutParams(dp(30), dp(30), Gravity.CENTER));
+        circleBtn.addView(icon, new FrameLayout.LayoutParams(dp(34), dp(34), Gravity.CENTER));
 
-        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(dp(72), dp(72));
+        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(dp(80), dp(80));
         column.addView(circleBtn, btnLp);
 
         TextView text = new TextView(this);
         text.setText(label);
         text.setTextColor(labelColor);
-        text.setTextSize(13);
+        text.setTextSize(14);
+        text.setTypeface(Typeface.DEFAULT_BOLD);
         text.setTypeface(Typeface.DEFAULT_BOLD);
         text.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(

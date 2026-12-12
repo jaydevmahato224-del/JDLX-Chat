@@ -110,7 +110,7 @@ import {
   readImageDimensionsFromFile,
 } from '../utils/imageCompression'
 import { resolveMediaUrl, mediaProxyUrl, API_BASE_URL, isCapacitorNative } from '../config'
-import { downloadMediaUrl } from '../utils/fileDownload'
+import { downloadMediaUrl, getDownloadDestination, setDownloadDestination } from '../utils/fileDownload'
 import { buildDownloadFetchCandidates, isValidDownloadedBlob } from '../utils/fileDownloadHelpers'
 import {
   MAX_IMAGE_BATCH_COUNT,
@@ -1952,6 +1952,7 @@ export default function ChatConversation() {
   })
   const [screenSecurity] = useState(() => isScreenSecurityEnabled())
   const [stealthMode, setStealthMode] = useState(() => isStealthModeEnabled())
+  const [downloadDestination, setDownloadDestinationState] = useState(() => getDownloadDestination())
   const [quitMode, setQuitMode] = useState(() => isQuitModeEnabled())
   useEffect(() => {
     const cleanup = subscribeQuitMode(setQuitMode)
@@ -2513,10 +2514,11 @@ export default function ChatConversation() {
   }, [showPreviewAt])
 
   const handleDownloadMedia = useCallback(async (url, customName = '', fallbackPrefix = 'JDLX_Photo') => {
-    if (roomScreenshotProtectedRef.current) {
-      toast.error('Downloads are disabled in this protected chat')
-      return
-    }
+    // Screenshot protection blocks screen CAPTURE (FLAG_SECURE + blank shield
+    // + attempt alerts) but never blocks saving media through the app:
+    // downloading a photo the user can already see is a legitimate action,
+    // so it stays available in protected chats too.
+    void roomScreenshotProtectedRef
     if (!url) return
     setDownloadingPreview(true)
     const isGenericPhoto = !customName && fallbackPrefix === 'JDLX_Photo'
@@ -2524,9 +2526,13 @@ export default function ChatConversation() {
     try {
       const result = await downloadMediaUrl({ url, customName, fallbackPrefix })
       if (result?.ok) {
-        const successText = isCapacitorNative()
-          ? (result.method === 'capacitor_browser' ? 'Download started!' : 'Saved to Downloads!')
-          : (isGenericPhoto ? 'Photo downloaded!' : 'File downloaded!')
+        const successText = result?.savedTo === 'gallery'
+          ? 'Saved to Gallery (JDLX Chat folder)'
+          : result?.savedTo === 'app'
+            ? 'Saved inside JDLX Chat'
+            : isCapacitorNative()
+              ? (result.method === 'capacitor_browser' ? 'Download started!' : 'Saved to Downloads!')
+              : (isGenericPhoto ? 'Photo downloaded!' : 'File downloaded!')
         toast.success(successText, { id: toastId })
       } else if (result?.cancelled) {
         toast.dismiss(toastId)
@@ -12772,7 +12778,7 @@ export default function ChatConversation() {
                       ref={avatarFileInputRef}
                       disabled={isUploadingAvatar}
                       onChange={handleAvatarSelect}
-                      accept="image/png,image/jpeg,image/webp"
+                      accept="image/png,image/jpeg,image/webp,image/avif,image/heic,image/heif"
                       className="hidden"
                     />
                     <div
@@ -13933,6 +13939,45 @@ export default function ChatConversation() {
                           }`}
                         />
                       </button>
+                    </div>
+                  </div>
+
+                  {/* Downloaded Media Destination (Gallery vs JDLX-only storage) */}
+                  <div className={`p-3.5 rounded-2xl border transition-all ${
+                    isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
+                  }`}>
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <div className={`text-xs font-black uppercase tracking-wider flex items-center gap-1.5 ${isLight ? 'text-slate-700' : 'text-zinc-200'}`}>
+                          <Download className="w-3.5 h-3.5 text-amber-500" />
+                          <span>Downloaded Media</span>
+                        </div>
+                        <p className={`text-[10px] font-medium mt-0.5 leading-snug ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                          Where photos and videos you download are saved. Gallery shows them in your Photos app (JDLX Chat folder); JDLX Chat only keeps them inside the app, hidden from Gallery.
+                        </p>
+                      </div>
+                      <select
+                        aria-label="Downloaded media destination"
+                        value={downloadDestination}
+                        onChange={(e) => {
+                          const next = setDownloadDestination(e.target.value)
+                          setDownloadDestinationState(next)
+                          triggerHaptic('light')
+                          toast(next === 'gallery' ? 'Downloads will save to Gallery' : 'Downloads will stay inside JDLX Chat', {
+                            icon: next === 'gallery' ? '🖼️' : '🔒',
+                            duration: 2500,
+                            style: { background: '#18181b', color: '#facc15', border: '1px solid rgba(250, 204, 21, 0.4)', fontSize: '12px' },
+                          })
+                        }}
+                        className={`shrink-0 rounded-xl border px-3 py-2 text-xs font-bold focus:outline-none cursor-pointer ${
+                          isLight
+                            ? 'bg-white border-slate-300 text-slate-700 focus:border-amber-500'
+                            : 'bg-[#0f1114] border-white/10 text-zinc-200 focus:border-amber-500'
+                        }`}
+                      >
+                        <option value="gallery">Gallery</option>
+                        <option value="app">JDLX Chat only</option>
+                      </select>
                     </div>
                   </div>
 
@@ -15371,7 +15416,7 @@ export default function ChatConversation() {
                   <input
                     ref={groupAvatarInputRef}
                     type="file"
-                    accept="image/png,image/jpeg,image/webp"
+                    accept="image/png,image/jpeg,image/webp,image/avif,image/heic,image/heif"
                     className="hidden"
                     onChange={handleGroupAvatarChange}
                   />

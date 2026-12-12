@@ -1,10 +1,13 @@
 package in.jdlxmobile.chat;
 
+import android.Manifest;
 import android.app.DownloadManager;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
@@ -13,25 +16,57 @@ import android.util.Base64;
 import android.webkit.CookieManager;
 import android.webkit.MimeTypeMap;
 import android.webkit.URLUtil;
+import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
 import com.getcapacitor.JSObject;
+import com.getcapacitor.PermissionState;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Native Android download handler supporting http/https URLs via DownloadManager
- * and in-memory Blob/base64 payloads via MediaStore.Downloads (API 29+) or FileProvider.
+ * Native Android download handler supporting http/https URLs and in-memory
+ * Blob/base64 payloads.
+ *
+ * Destination modes (user setting, synced from JS):
+ * - "gallery" (default): images/videos are saved into the public
+ *   Pictures/JDLX Chat (or Movies/JDLX Chat) collection via MediaStore so
+ *   they appear in the system Gallery/Photos app. Android 10+ needs no
+ *   runtime permission for this; older versions use the public directory
+ *   after WRITE_EXTERNAL_STORAGE is granted, else fall back gracefully.
+ * - "app": images/videos are saved into the app-private external files
+ *   area (JDLX Chat folder) — invisible to Gallery apps.
+ * Non-media files and any failure on the gallery path keep the legacy
+ * behavior (DownloadManager to public Downloads), so downloads never
+ * regress below what worked before.
  */
-@CapacitorPlugin(name = "FileDownload")
+@CapacitorPlugin(
+    name = "FileDownload",
+    permissions = {
+        @Permission(strings = { Manifest.permission.WRITE_EXTERNAL_STORAGE }, alias = FileDownloadPlugin.ALIAS_GALLERY_WRITE)
+    }
+)
 public class FileDownloadPlugin extends Plugin {
+
+    static final String ALIAS_GALLERY_WRITE = "galleryWrite";
+
+    private static final String PREFS_NAME = "jdlx_downloads";
+    private static final String PREF_DESTINATION = "download_destination";
+    private static final String DESTINATION_GALLERY = "gallery";
+    private static final String DESTINATION_APP = "app";
+    private static final String GALLERY_SUBDIR = "JDLX Chat";
 
     private static final ExecutorService IO_EXECUTOR = Executors.newSingleThreadExecutor();
 
@@ -75,6 +110,47 @@ public class FileDownloadPlugin extends Plugin {
         return "application/octet-stream";
     }
 
+    // ── Destination preference (shared with the WebView listener path) ──────
+
+    static String readDestination(Context context) {
+        try {
+            String value = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(PREF_DESTINATION, DESTINATION_GALLERY);
+            return DESTINATION_APP.equals(value) ? DESTINATION_APP : DESTINATION_GALLERY;
+        } catch (Throwable ignored) {
+            return DESTINATION_GALLERY;
+        }
+    }
+
+    static void writeDestination(Context context, String destination) {
+        try {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(PREF_DESTINATION, DESTINATION_APP.equals(destination) ? DESTINATION_APP : DESTINATION_GALLERY)
+                .apply();
+        } catch (Throwable ignored) {
+            /* pref persistence is best-effort */
+        }
+    }
+
+    private static boolean isMediaMime(String mime) {
+        return mime != null && (mime.startsWith("image/") || mime.startsWith("video/"));
+    }
+
+    private static boolean isVideoMime(String mime) {
+        return mime != null && mime.startsWith("video/");
+    }
+
+    private static String mediaPublicDir(String mime) {
+        return isVideoMime(mime) ? Environment.DIRECTORY_MOVIES : Environment.DIRECTORY_PICTURES;
+    }
+
+    private static boolean hasGalleryWritePermission(Context context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return true;
+        return ContextCompat.checkSelfPermission(
+            context, Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+    }
+
     public static String enqueueUrlDownload(
         Context context,
         String url,
@@ -82,6 +158,18 @@ public class FileDownloadPlugin extends Plugin {
         String mimeType,
         String userAgent,
         String contentDisposition
+    ) {
+        return enqueueUrlDownload(context, url, requestedFilename, mimeType, userAgent, contentDisposition, readDestination(context));
+    }
+
+    public static String enqueueUrlDownload(
+        Context context,
+        String url,
+        String requestedFilename,
+        String mimeType,
+        String userAgent,
+        String contentDisposition,
+        String destination
     ) {
         if (context == null || url == null) {
             throw new IllegalArgumentException("Missing download URL");
@@ -126,14 +214,163 @@ public class FileDownloadPlugin extends Plugin {
             } catch (Throwable ignored) {}
         }
 
-        try {
-            req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, safeName);
-        } catch (SecurityException se) {
-            req.setDestinationInExternalFilesDir(context, Environment.DIRECTORY_DOWNLOADS, safeName);
+        boolean media = isMediaMime(resolvedMime);
+        boolean wantsApp = DESTINATION_APP.equals(destination) && media;
+        boolean wantsGallery = DESTINATION_GALLERY.equals(destination) && media;
+        if (wantsApp) {
+            // App-private files: created by us, invisible to Gallery apps.
+            req.setDestinationInExternalFilesDir(context, mediaPublicDir(resolvedMime), GALLERY_SUBDIR + "/" + safeName);
+        } else if (wantsGallery) {
+            try {
+                req.setDestinationInExternalPublicDir(mediaPublicDir(resolvedMime), GALLERY_SUBDIR + "/" + safeName);
+            } catch (SecurityException se) {
+                req.setDestinationInExternalFilesDir(context, mediaPublicDir(resolvedMime), GALLERY_SUBDIR + "/" + safeName);
+            }
+        } else {
+            try {
+                req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, safeName);
+            } catch (SecurityException se) {
+                req.setDestinationInExternalFilesDir(context, Environment.DIRECTORY_DOWNLOADS, safeName);
+            }
         }
 
         dm.enqueue(req);
         return safeName;
+    }
+
+    /**
+     * Streams a URL straight into the public Gallery collection (API 29+
+     * MediaStore) or the public Pictures/Movies directory (pre-29, with a
+     * media scan so Gallery apps pick it up). Routing every gallery-bound
+     * image/video through here — instead of DownloadManager's Downloads
+     * folder — is what makes downloaded media actually appear in Photos.
+     * Throws on failure; callers fall back to the DownloadManager path.
+     */
+    private static String downloadToGallery(
+        Context context,
+        String url,
+        String safeName,
+        String mimeType,
+        String userAgent
+    ) throws Exception {
+        String dirName = mediaPublicDir(mimeType);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ContentResolver resolver = context.getContentResolver();
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.MediaColumns.DISPLAY_NAME, safeName);
+            values.put(MediaStore.MediaColumns.MIME_TYPE, mimeType);
+            values.put(MediaStore.MediaColumns.RELATIVE_PATH, dirName + "/" + GALLERY_SUBDIR);
+            values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+            Uri collection = isVideoMime(mimeType)
+                ? MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                : MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+            Uri itemUri = resolver.insert(collection, values);
+            if (itemUri == null) {
+                throw new IllegalStateException("Could not create gallery entry");
+            }
+            try {
+                copyUrlToStream(context, url, userAgent, resolver.openOutputStream(itemUri));
+            } catch (Exception e) {
+                try { resolver.delete(itemUri, null, null); } catch (Throwable ignored) {}
+                throw e;
+            }
+            values.clear();
+            values.put(MediaStore.MediaColumns.IS_PENDING, 0);
+            resolver.update(itemUri, values, null, null);
+            return DESTINATION_GALLERY;
+        }
+
+        @SuppressWarnings("deprecation")
+        File dir = new File(Environment.getExternalStoragePublicDirectory(dirName), GALLERY_SUBDIR);
+        if (!dir.exists()) dir.mkdirs();
+        File outFile = new File(dir, safeName);
+        try (OutputStream out = new FileOutputStream(outFile)) {
+            copyUrlToStream(context, url, userAgent, out);
+        }
+        try {
+            android.media.MediaScannerConnection.scanFile(
+                context, new String[] { outFile.getAbsolutePath() }, new String[] { mimeType }, null);
+        } catch (Throwable ignored) {
+            /* scan is best-effort; the file is saved either way */
+        }
+        return DESTINATION_GALLERY;
+    }
+
+    private static void copyUrlToStream(Context context, String url, String userAgent, OutputStream out) throws Exception {
+        if (out == null) {
+            throw new IllegalStateException("Could not open output stream");
+        }
+        HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
+        connection.setInstanceFollowRedirects(true);
+        connection.setConnectTimeout(20000);
+        connection.setReadTimeout(120000);
+        if (userAgent != null && !userAgent.isEmpty()) {
+            connection.setRequestProperty("User-Agent", userAgent);
+        }
+        try {
+            String cookies = CookieManager.getInstance().getCookie(url);
+            if (cookies != null && !cookies.isEmpty()) {
+                connection.setRequestProperty("Cookie", cookies);
+            }
+        } catch (Throwable ignored) {}
+        try {
+            int code = connection.getResponseCode();
+            if (code < 200 || code >= 300) {
+                throw new IllegalStateException("Download failed (HTTP " + code + ")");
+            }
+            try (InputStream in = connection.getInputStream()) {
+                byte[] buffer = new byte[64 * 1024];
+                int read;
+                while ((read = in.read(buffer)) != -1) {
+                    out.write(buffer, 0, read);
+                }
+                out.flush();
+            }
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+    @PluginMethod
+    public void setDownloadDestination(PluginCall call) {
+        String destination = call.getString("destination", DESTINATION_GALLERY);
+        String normalized = DESTINATION_APP.equals(destination) ? DESTINATION_APP : DESTINATION_GALLERY;
+        writeDestination(getContext(), normalized);
+        JSObject ret = new JSObject();
+        ret.put("destination", normalized);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void getDownloadDestination(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("destination", readDestination(getContext()));
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void requestGalleryPermission(PluginCall call) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            JSObject ret = new JSObject();
+            ret.put("granted", true);
+            ret.put("notNeeded", true);
+            call.resolve(ret);
+            return;
+        }
+        if (getPermissionState(ALIAS_GALLERY_WRITE) == PermissionState.GRANTED) {
+            JSObject ret = new JSObject();
+            ret.put("granted", true);
+            call.resolve(ret);
+            return;
+        }
+        requestPermissionForAlias(ALIAS_GALLERY_WRITE, call, "galleryPermissionCallback");
+    }
+
+    @PermissionCallback
+    private void galleryPermissionCallback(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("granted", getPermissionState(ALIAS_GALLERY_WRITE) == PermissionState.GRANTED);
+        call.resolve(ret);
     }
 
     @PluginMethod
@@ -147,14 +384,55 @@ public class FileDownloadPlugin extends Plugin {
             return;
         }
 
+        String destinationParam = call.getString("destination", null);
+        final String destination = destinationParam != null
+            ? (DESTINATION_APP.equals(destinationParam) ? DESTINATION_APP : DESTINATION_GALLERY)
+            : readDestination(getContext());
+        writeDestination(getContext(), destination);
+
+        String userAgent = getBridge() != null && getBridge().getWebView() != null
+            ? getBridge().getWebView().getSettings().getUserAgentString()
+            : "";
+        String guessed = URLUtil.guessFileName(url, null, mimeType);
+        String safeName = sanitizeFilename(filename, guessed);
+        String resolvedMime = resolveMimeType(mimeType, safeName);
+
+        // Gallery-bound media streams into MediaStore (guaranteed visible in
+        // Photos/Gallery). Any failure falls back to the DownloadManager
+        // path below, so behavior is never worse than before this change.
+        if (DESTINATION_GALLERY.equals(destination) && isMediaMime(resolvedMime)) {
+            final Context ctx = getContext();
+            final String finalMime = resolvedMime;
+            final String finalUrl = url;
+            final String finalName = safeName;
+            final String finalUa = userAgent;
+            IO_EXECUTOR.execute(() -> {
+                try {
+                    downloadToGallery(ctx, finalUrl, finalName, finalMime, finalUa);
+                    JSObject ret = new JSObject();
+                    ret.put("filename", finalName);
+                    ret.put("savedTo", DESTINATION_GALLERY);
+                    call.resolve(ret);
+                } catch (Exception e) {
+                    try {
+                        String savedName = enqueueUrlDownload(ctx, finalUrl, finalName, finalMime, finalUa, null, DESTINATION_GALLERY);
+                        JSObject ret = new JSObject();
+                        ret.put("filename", savedName);
+                        ret.put("savedTo", DESTINATION_GALLERY);
+                        call.resolve(ret);
+                    } catch (Exception fallbackError) {
+                        call.reject("Download failed: " + fallbackError.getMessage());
+                    }
+                }
+            });
+            return;
+        }
+
         try {
-            String userAgent = getBridge() != null && getBridge().getWebView() != null
-                ? getBridge().getWebView().getSettings().getUserAgentString()
-                : "";
-            String savedName = enqueueUrlDownload(getContext(), url, filename, mimeType, userAgent, null);
+            String savedName = enqueueUrlDownload(getContext(), url, filename, mimeType, userAgent, null, destination);
             JSObject ret = new JSObject();
             ret.put("filename", savedName);
-            ret.put("savedTo", "downloads");
+            ret.put("savedTo", DESTINATION_APP.equals(destination) && isMediaMime(resolvedMime) ? DESTINATION_APP : "downloads");
             call.resolve(ret);
         } catch (Exception e) {
             call.reject("Download failed: " + e.getMessage());
@@ -166,6 +444,7 @@ public class FileDownloadPlugin extends Plugin {
         String base64 = call.getString("base64", "");
         String rawFilename = call.getString("filename", "JDLX_File");
         String rawMime = call.getString("mimeType", "");
+        String destinationParam = call.getString("destination", null);
 
         if (base64 == null || base64.isEmpty()) {
             call.reject("File data is empty");
@@ -174,11 +453,94 @@ public class FileDownloadPlugin extends Plugin {
 
         final String safeName = sanitizeFilename(rawFilename, "JDLX_File");
         final String mimeType = resolveMimeType(rawMime, safeName);
+        final String destination = destinationParam != null
+            ? (DESTINATION_APP.equals(destinationParam) ? DESTINATION_APP : DESTINATION_GALLERY)
+            : readDestination(getContext());
+        writeDestination(getContext(), destination);
         final Context ctx = getContext();
 
         IO_EXECUTOR.execute(() -> {
             try {
                 byte[] data = Base64.decode(base64, Base64.DEFAULT);
+                boolean media = isMediaMime(mimeType);
+
+                // App-only mode: app-private external files (never indexed
+                // by Gallery apps), no permission required on any API level.
+                if (media && DESTINATION_APP.equals(destination)) {
+                    File baseDir = ctx.getExternalFilesDir(mediaPublicDir(mimeType));
+                    if (baseDir == null) baseDir = ctx.getFilesDir();
+                    File dir = new File(baseDir, GALLERY_SUBDIR);
+                    if (!dir.exists()) dir.mkdirs();
+                    File outFile = new File(dir, safeName);
+                    try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                        fos.write(data);
+                        fos.flush();
+                    }
+                    JSObject ret = new JSObject();
+                    ret.put("filename", safeName);
+                    ret.put("savedTo", DESTINATION_APP);
+                    call.resolve(ret);
+                    return;
+                }
+
+                // Gallery mode for media: public Pictures/Movies collection.
+                if (media && DESTINATION_GALLERY.equals(destination)) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        ContentResolver resolver = ctx.getContentResolver();
+                        ContentValues values = new ContentValues();
+                        values.put(MediaStore.MediaColumns.DISPLAY_NAME, safeName);
+                        values.put(MediaStore.MediaColumns.MIME_TYPE, mimeType);
+                        values.put(MediaStore.MediaColumns.RELATIVE_PATH, mediaPublicDir(mimeType) + "/" + GALLERY_SUBDIR);
+                        values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                        Uri collection = isVideoMime(mimeType)
+                            ? MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                            : MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+                        Uri itemUri = resolver.insert(collection, values);
+                        if (itemUri == null) {
+                            throw new IllegalStateException("Could not create gallery entry");
+                        }
+                        try (OutputStream out = resolver.openOutputStream(itemUri)) {
+                            if (out == null) {
+                                throw new IllegalStateException("Could not open output stream");
+                            }
+                            out.write(data);
+                            out.flush();
+                        }
+                        values.clear();
+                        values.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                        resolver.update(itemUri, values, null, null);
+
+                        JSObject ret = new JSObject();
+                        ret.put("filename", safeName);
+                        ret.put("savedTo", DESTINATION_GALLERY);
+                        call.resolve(ret);
+                        return;
+                    }
+                    if (hasGalleryWritePermission(ctx)) {
+                        @SuppressWarnings("deprecation")
+                        File dir = new File(Environment.getExternalStoragePublicDirectory(mediaPublicDir(mimeType)), GALLERY_SUBDIR);
+                        if (!dir.exists()) dir.mkdirs();
+                        File outFile = new File(dir, safeName);
+                        try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                            fos.write(data);
+                            fos.flush();
+                        }
+                        try {
+                            android.media.MediaScannerConnection.scanFile(
+                                ctx, new String[] { outFile.getAbsolutePath() }, new String[] { mimeType }, null);
+                        } catch (Throwable ignored) {
+                            /* scan is best-effort */
+                        }
+                        JSObject ret = new JSObject();
+                        ret.put("filename", safeName);
+                        ret.put("savedTo", DESTINATION_GALLERY);
+                        call.resolve(ret);
+                        return;
+                    }
+                    // No gallery permission on a pre-Android-10 device: fall
+                    // through to the legacy Downloads/share behavior below.
+                }
+
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     ContentResolver resolver = ctx.getContentResolver();
                     ContentValues values = new ContentValues();
