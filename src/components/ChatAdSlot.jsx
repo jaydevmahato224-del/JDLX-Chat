@@ -1,5 +1,11 @@
-import { useEffect, useSyncExternalStore } from 'react'
-import { getAdsSnapshot, setAdsContext, subscribeAds } from '../utils/adManager'
+import { useEffect, useState, useSyncExternalStore } from 'react'
+import {
+  fetchAdDebugState,
+  getAdsConfigSnapshot,
+  getAdsSnapshot,
+  setAdsContext,
+  subscribeAds,
+} from '../utils/adManager'
 
 /**
  * Registers the current screen's ad context with the ad manager and clears
@@ -32,4 +38,46 @@ export default function ChatAdSlot() {
   const snapshot = useSyncExternalStore(subscribeAds, getAdsSnapshot, getAdsSnapshot)
   if (!snapshot?.spacerPx) return null
   return <div aria-hidden="true" className="shrink-0" style={{ height: snapshot.spacerPx }} />
+}
+
+/**
+ * Debug-build only diagnostic badge (bottom-left, pointer-events none).
+ * Polls the native plugin state every 2s and renders ONLY when the native
+ * side reports a debuggable build — release builds never show it. Exists
+ * so ad load failures can be pinpointed from a screenshot:
+ * cfg ON/OFF · init stage · native/banner last outcomes · container kids.
+ */
+export function AdDebugBadge() {
+  const [dbg, setDbg] = useState(null)
+
+  useEffect(() => {
+    let alive = true
+    let timer = null
+    const poll = async () => {
+      const state = await fetchAdDebugState()
+      if (!alive) return
+      if (!state?.isDebugBuild) return
+      setDbg(state)
+      timer = setTimeout(poll, 2000)
+    }
+    poll()
+    return () => {
+      alive = false
+      if (timer) clearTimeout(timer)
+    }
+  }, [])
+
+  if (!dbg?.isDebugBuild) return null
+  const cfg = getAdsConfigSnapshot()
+  const cfgText = cfg ? (cfg.ads_enabled ? 'ON' : 'OFF') : '…'
+  return (
+    <div
+      aria-hidden="true"
+      className="fixed left-2 bottom-2 z-[9999998] pointer-events-none rounded-lg bg-black/75 border border-emerald-400/40 px-2.5 py-1.5 font-mono text-[9px] leading-relaxed text-emerald-300 shadow-xl"
+    >
+      <div>ADS cfg:{cfgText} init:{dbg.init || '?'} att:{dbg.initAttempted ? 1 : 0}</div>
+      <div>nat:{dbg.native} ban:{dbg.banner}</div>
+      <div>kids:{dbg.containerChildren} vis:{dbg.containerVisible ? 1 : 0} batt:{dbg.bannerAttached ? 1 : 0} natt:{dbg.nativeAttached ? 1 : 0}</div>
+    </div>
+  )
 }

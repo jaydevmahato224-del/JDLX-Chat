@@ -356,6 +356,21 @@ export function initAds() {
   }
 }
 
+/** Current remote ads-config snapshot (null until first successful fetch). */
+export function getAdsConfigSnapshot() {
+  return adsConfigEntry?.config || null
+}
+
+/** Native debug diagnostics (debug builds only surface it in the UI badge). */
+export async function fetchAdDebugState() {
+  if (!isNativePlatform()) return null
+  try {
+    return await StartAds.getAdDebugState({})
+  } catch {
+    return null
+  }
+}
+
 // Exported for tests/diagnostics; not used by product flows.
 export const __adsTesting = {
   getState: () => state,

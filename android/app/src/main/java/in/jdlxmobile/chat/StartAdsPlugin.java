@@ -76,6 +76,12 @@ public class StartAdsPlugin extends Plugin {
     private volatile boolean initAttempted = false;
     private PluginCall pendingInitCall;
 
+    // Debug-build diagnostics (surfaced only via getAdDebugState; the JS
+    // badge renders exclusively in debuggable builds).
+    static volatile String dbgInit = "not-started";
+    static volatile String dbgNative = "idle";
+    static volatile String dbgBanner = "idle";
+
     private FrameLayout adContainer;
     private Banner currentBanner;
     private StartAppNativeAd currentNativeAd;
@@ -126,6 +132,7 @@ public class StartAdsPlugin extends Plugin {
         }
         initializing = true;
         initAttempted = true;
+        dbgInit = "started";
         pendingInitCall = call;
         activity.runOnUiThread(() -> {
             try {
@@ -146,6 +153,7 @@ public class StartAdsPlugin extends Plugin {
                     .setCallback(() -> {
                         initialized = true;
                         initializing = false;
+                        dbgInit = "callback";
                         // Test ads in debug builds only — release builds must
                         // never serve test inventory (and must never be able
                         // to click real ads while developing).
@@ -183,6 +191,7 @@ public class StartAdsPlugin extends Plugin {
                         pendingInitCall = null;
                         initializing = false;
                         initialized = true;
+                        dbgInit = "watchdog-ready";
                         JSObject ret = new JSObject();
                         ret.put("ready", true);
                         pending.resolve(ret);
@@ -235,10 +244,14 @@ public class StartAdsPlugin extends Plugin {
             // Holder so the listener can refer to the banner being built
             // (a local assigned in its own initializer cannot).
             final Banner[] bannerRef = new Banner[1];
+            dbgBanner = "loading";
             Banner banner = new Banner(ctx, prefs, new BannerListener() {
                 @Override
                 public void onReceiveAd(View view) {
-                    mainHandler.post(() -> resolveOnce(call, resolved, currentBanner == bannerRef[0]));
+                    mainHandler.post(() -> {
+                        dbgBanner = currentBanner == bannerRef[0] ? "filled" : "stale";
+                        resolveOnce(call, resolved, currentBanner == bannerRef[0]);
+                    });
                 }
 
                 @Override
@@ -246,6 +259,7 @@ public class StartAdsPlugin extends Plugin {
                     mainHandler.post(() -> {
                         // After the initial fill, the attached SDK view owns its refreshes.
                         if (resolved.get()) return;
+                        dbgBanner = "no-fill";
                         if (currentBanner == bannerRef[0]) hideAllOnUi();
                         resolveOnce(call, resolved, false);
                     });
@@ -284,6 +298,7 @@ public class StartAdsPlugin extends Plugin {
             // Watchdog: never leave JS (and the reserved spacer) waiting.
             mainHandler.postDelayed(() -> {
                 if (resolved.get()) return;
+                dbgBanner = "timeout";
                 if (currentBanner == banner) hideAllOnUi();
                 resolveOnce(call, resolved, false);
             }, AD_LOAD_TIMEOUT_MS);
@@ -332,17 +347,20 @@ public class StartAdsPlugin extends Plugin {
             prefs.setAdTag(placement);
             prefs.setTestMode(isDebuggable(ctx));
 
+            dbgNative = "loading";
             nativeAd.loadAd(prefs, new AdEventListener() {
                 @Override
                 public void onReceiveAd(Ad ad) {
                     mainHandler.post(() -> {
                         if (currentNativeAd != nativeAd || resolved.get()) {
+                            dbgNative = "stale";
                             resolveOnce(call, resolved, false);
                             return;
                         }
                         try {
                             ArrayList<NativeAdDetails> ads = nativeAd.getNativeAds(placement);
                             if (ads == null || ads.isEmpty() || ads.get(0) == null) {
+                                dbgNative = "empty";
                                 resolveOnce(call, resolved, false);
                                 return;
                             }
@@ -364,8 +382,10 @@ public class StartAdsPlugin extends Plugin {
                             params.bottomMargin = navigationBarHeightPx(ctx) + dpToPx(ctx, 8);
                             container.addView(card, params);
                             container.setVisibility(View.VISIBLE);
+                            dbgNative = "filled";
                             resolveOnce(call, resolved, true);
                         } catch (Exception e) {
+                            dbgNative = "error";
                             resolveOnce(call, resolved, false);
                         }
                     });
@@ -373,11 +393,13 @@ public class StartAdsPlugin extends Plugin {
 
                 @Override
                 public void onFailedToReceiveAd(Ad ad) {
+                    dbgNative = "no-fill";
                     resolveOnce(call, resolved, false);
                 }
             });
 
             mainHandler.postDelayed(() -> {
+                dbgNative = "timeout";
                 resolveOnce(call, resolved, false);
             }, AD_LOAD_TIMEOUT_MS);
         } catch (Exception e) {
@@ -571,6 +593,27 @@ public class StartAdsPlugin extends Plugin {
             /* fall through to zero inset */
         }
         return 0;
+    }
+
+    /**
+     * Debug-build diagnostics for the on-screen badge (ChatAdSlot). The JS
+     * badge renders ONLY when isDebugBuild is true, so release builds never
+     * show it; the state itself is plain load outcomes, no user data.
+     */
+    @PluginMethod
+    public void getAdDebugState(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("isDebugBuild", isDebuggable(getContext()));
+        ret.put("initialized", initialized);
+        ret.put("initAttempted", initAttempted);
+        ret.put("init", dbgInit);
+        ret.put("native", dbgNative);
+        ret.put("banner", dbgBanner);
+        ret.put("containerChildren", adContainer != null ? adContainer.getChildCount() : -1);
+        ret.put("containerVisible", adContainer != null && adContainer.getVisibility() == View.VISIBLE);
+        ret.put("bannerAttached", currentBanner != null && currentBanner.isAttachedToWindow());
+        ret.put("nativeAttached", currentNativeDetails != null);
+        call.resolve(ret);
     }
 
     private static int dpToPx(Context ctx, int dp) {

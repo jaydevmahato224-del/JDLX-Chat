@@ -133,7 +133,7 @@ import {
 import { readEncryptedVaultEntry, writeEncryptedVaultEntry } from '../utils/localVault'
 import { isTeamSystemIdentity } from '../utils/cacheSanitizers'
 import { triggerHaptic } from '../utils/haptics'
-import ChatAdSlot, { useChatAds } from '../components/ChatAdSlot'
+import ChatAdSlot, { AdDebugBadge, useChatAds } from '../components/ChatAdSlot'
 import { getAdsSnapshot, subscribeAds } from '../utils/adManager'
 import { copyTextToClipboard } from '../utils/clipboard'
 import {
@@ -10022,6 +10022,7 @@ export default function ChatConversation() {
           {/* Start.io ad reservation (Android app only; 0 height when no ad
               is eligible/visible, so web layout is untouched). */}
           <ChatAdSlot />
+          <AdDebugBadge />
 
           {/* Floating Action Button (FAB) for Mobile Chat List (WhatsApp / Telegram style New Chat FAB) */}
           <div
