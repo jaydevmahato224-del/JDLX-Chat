@@ -384,11 +384,16 @@ public class FileDownloadPlugin extends Plugin {
             return;
         }
 
-        String destinationParam = call.getString("destination", null);
-        final String destination = destinationParam != null
-            ? (DESTINATION_APP.equals(destinationParam) ? DESTINATION_APP : DESTINATION_GALLERY)
-            : readDestination(getContext());
-        writeDestination(getContext(), destination);
+        String destination = DESTINATION_GALLERY;
+        try {
+            String destinationParam = call.getString("destination", "");
+            destination = destinationParam != null && !destinationParam.isEmpty()
+                ? (DESTINATION_APP.equals(destinationParam) ? DESTINATION_APP : DESTINATION_GALLERY)
+                : readDestination(getContext());
+            writeDestination(getContext(), destination);
+        } catch (Throwable ignored) {
+            destination = DESTINATION_GALLERY;
+        }
 
         String userAgent = getBridge() != null && getBridge().getWebView() != null
             ? getBridge().getWebView().getSettings().getUserAgentString()
@@ -444,7 +449,8 @@ public class FileDownloadPlugin extends Plugin {
         String base64 = call.getString("base64", "");
         String rawFilename = call.getString("filename", "JDLX_File");
         String rawMime = call.getString("mimeType", "");
-        String destinationParam = call.getString("destination", null);
+        String destinationParam = call.getString("destination", "");
+        if (destinationParam != null && destinationParam.isEmpty()) destinationParam = null;
 
         if (base64 == null || base64.isEmpty()) {
             call.reject("File data is empty");

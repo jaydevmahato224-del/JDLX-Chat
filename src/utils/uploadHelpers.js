@@ -28,13 +28,17 @@ const KIND_DEFAULT_EXT = {
   document: 'pdf',
 }
 
-export const MAX_IMAGE_BATCH_COUNT = 20
+// Count-based send limits: how many files of a kind one message may carry.
+// Per-file sizes stay as high safety ceilings only (see CHAT_UPLOAD_LIMITS_MB
+// and the backend caps) so normal photos/videos are never size-rejected.
+export const MAX_IMAGE_BATCH_COUNT = 30
+export const MAX_VIDEO_BATCH_COUNT = 5
 
 export const CHAT_UPLOAD_LIMITS_MB = {
-  image: 15,
+  image: 32,
   avatar: 15,
   audio: 15,
-  video: 30,
+  video: 32,
   document: 20,
 }
 

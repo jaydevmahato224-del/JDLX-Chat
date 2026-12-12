@@ -114,6 +114,7 @@ import { downloadMediaUrl, getDownloadDestination, setDownloadDestination } from
 import { buildDownloadFetchCandidates, isValidDownloadedBlob } from '../utils/fileDownloadHelpers'
 import {
   MAX_IMAGE_BATCH_COUNT,
+  MAX_VIDEO_BATCH_COUNT,
   normalizeUploadFilename,
   classifyRetryStrategy,
   validateChatUploadFile,
@@ -6138,6 +6139,20 @@ export default function ChatConversation() {
       toast.error(`${rejected[0]}${extra}`)
     }
 
+    // Count-based video limit: at most MAX_VIDEO_BATCH_COUNT videos per send.
+    const videoEntries = mediaFiles.filter((entry) => entry.kind === 'video')
+    if (videoEntries.length > MAX_VIDEO_BATCH_COUNT) {
+      const excess = videoEntries.length - MAX_VIDEO_BATCH_COUNT
+      toast.error(`You can send up to ${MAX_VIDEO_BATCH_COUNT} videos at once (${excess} skipped)`)
+      let dropped = 0
+      for (let i = mediaFiles.length - 1; i >= 0 && dropped < excess; i -= 1) {
+        if (mediaFiles[i].kind === 'video') {
+          mediaFiles.splice(i, 1)
+          dropped += 1
+        }
+      }
+    }
+
     if (imageFiles.length) {
       await openImageSendPreview(imageFiles, {
         expectedEpoch: startEpoch,
@@ -6894,21 +6909,42 @@ export default function ChatConversation() {
     return true
   }, [getConversationForFriend, openDirectChat, sendRoomMessage, trackInnovationEvent])
 
-  // Forward a text message to another chat. Uses the same cross-room send
-  // path as status replies: sendRoomMessage re-encrypts for the target room
+  // Forward a message to another chat. Uses the same cross-room send path
+  // as status replies: sendRoomMessage re-encrypts text for the target room
   // and only shows an optimistic bubble when that room is on screen, so
-  // forwarding never pollutes the current chat. Media/deleted/locked
-  // messages are not forwardable (there is no plaintext text to re-send).
+  // forwarding never pollutes the current chat. Media (photos, videos,
+  // audio, documents) forwards by re-sending the same server media URL
+  // with its caption — no re-upload, and media already lives server-side
+  // (not E2EE). Deleted/locked placeholders remain non-forwardable.
   const handleForwardMessage = async (targetConv) => {
     if (!forwardMessage || !targetConv?.id || forwardingToId) return
-    const text = getMeaningfulMessageText(forwardMessage)
-    if (!text) {
+    const source = forwardMessage
+    if (source._locked || source.deleted || source.message_type === 'deleted') {
+      toast.error('This message cannot be forwarded')
+      return
+    }
+    const caption = getMeaningfulMessageText(source)
+    const mediaUrl = source.media_url || null
+    if (!mediaUrl && !caption) {
       toast.error('This message cannot be forwarded')
       return
     }
     setForwardingToId(targetConv.id)
     try {
-      const sent = await sendRoomMessage(targetConv.id, text, null, 'text')
+      let sent
+      if (mediaUrl) {
+        const knownTypes = ['image', 'video', 'audio', 'document', 'file']
+        let type = knownTypes.includes(source.message_type) ? source.message_type : 'image'
+        if (!knownTypes.includes(source.message_type)) {
+          const ext = String(mediaUrl).split('?')[0].split('.').pop()?.toLowerCase() || ''
+          if (['mp4', 'webm', 'mov', 'm4v'].includes(ext)) type = 'video'
+          else if (['mp3', 'ogg', 'm4a', 'aac', 'wav', 'opus'].includes(ext)) type = 'audio'
+          else if (ext === 'pdf') type = 'document'
+        }
+        sent = await sendRoomMessage(targetConv.id, caption, mediaUrl, type)
+      } else {
+        sent = await sendRoomMessage(targetConv.id, caption, null, 'text')
+      }
       if (sent?.success === false) {
         toast.error(sent.error || 'Could not forward message')
         return
@@ -14557,8 +14593,8 @@ export default function ChatConversation() {
                 </button>
               )}
 
-              {/* Action 1b: Forward Text (text messages only; media/deleted/locked excluded) */}
-              {!isUnsentOptimistic && !actionMessage._locked && !actionMessage.deleted && actionMessage.message_type !== 'deleted' && !actionMessage.media_url && Boolean(getMeaningfulMessageText(actionMessage)) && (
+              {/* Action 1b: Forward (text + media; deleted/locked excluded) */}
+              {!isUnsentOptimistic && !actionMessage._locked && !actionMessage.deleted && actionMessage.message_type !== 'deleted' && (Boolean(actionMessage.media_url) || Boolean(getMeaningfulMessageText(actionMessage))) && (
                 <button
                   type="button"
                   onClick={() => {
@@ -15328,6 +15364,22 @@ export default function ChatConversation() {
         handleJumpToPreview={handleJumpToPreview}
         handleCopyMedia={handleCopyMedia}
         handleDownloadMedia={handleDownloadMedia}
+        onForwardPreviewImage={() => {
+          const current = previewImages[previewIndex]
+          const found = current?.id != null
+            ? (messages || []).find((x) => sameId(x.id, current.id))
+            : null
+          const target = found || (current ? {
+            id: current.id,
+            message: current.caption || '',
+            media_url: selectedPreviewImage,
+            message_type: 'image',
+          } : null)
+          if (target) {
+            setForwardMessage(target)
+            setForwardSearch('')
+          }
+        }}
       />
 
       {/* ── GROUP INFO SHEET (members, rename, add/remove, leave) ── */}

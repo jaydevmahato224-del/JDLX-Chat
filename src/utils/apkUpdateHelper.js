@@ -3,8 +3,8 @@ export const DEFAULT_APK_RELEASE_URL = 'https://jdlx-chat.vercel.app/downloads/a
 export const DEFAULT_APK_DOWNLOAD_URL = 'https://jdlx-chat.vercel.app/downloads/official-chat.apk'
 export const APK_CHECK_COOLDOWN_MS = 30 * 60 * 1000
 export const BUNDLED_APK_FALLBACK = Object.freeze({
-  versionName: '1.2.14',
-  versionCode: 17,
+  versionName: '1.2.15',
+  versionCode: 18,
 })
 
 const TRUSTED_APK_HOSTS = new Set([
@@ -431,6 +431,27 @@ export async function triggerApkDownload(release = updateState.release) {
           return { started: true, method: 'native_download_manager', filename }
         } catch (err) {
           console.warn('FileDownload.downloadUrl failed for APK update, trying Browser:', err)
+        }
+      }
+
+      // Anchor download next: inside the APK WebView this hits the native
+      // download listener (DownloadManager), the most reliable path here —
+      // deliberately before the external Browser/Custom Tab hand-off, which
+      // some OEM builds fail on (the update tap must never crash the app).
+      if (typeof document !== 'undefined') {
+        try {
+          const a = document.createElement('a')
+          a.href = targetUrl
+          a.download = filename
+          a.rel = 'noopener noreferrer'
+          a.style.display = 'none'
+          document.body.appendChild(a)
+          a.click()
+          setTimeout(() => a.remove(), 150)
+          setState({ downloading: false, downloadStarted: true })
+          return { started: true, method: 'anchor', filename }
+        } catch (anchorErr) {
+          console.warn('Anchor APK download failed, trying Browser:', anchorErr)
         }
       }
 

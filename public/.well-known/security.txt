@@ -1,0 +1,4 @@
+Contact: mailto:support@jdlxmobile.in
+Expires: 2027-12-31T00:00:00.000Z
+Preferred-Languages: en, hi
+Canonical: https://jdlx-chat.vercel.app/.well-known/security.txt

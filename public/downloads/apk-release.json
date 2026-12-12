@@ -1,18 +1,23 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.14",
-  "versionCode": 17,
+  "versionName": "1.2.15",
+  "versionCode": 18,
   "channel": "production",
   "releaseTitle": "Safer Settings & About in One Tap",
-  "releasedAt": "2026-12-12T03:17:00Z",
-  "sizeBytes": 5201976,
-  "sha256": "c8f4fc7127db9b62a683389a6a1c5a0e2735609cccd40417b675483c5a91fbf6",
+  "releasedAt": "2026-12-12T04:07:47Z",
+  "sizeBytes": 5202723,
+  "sha256": "14f087d9738dbe55f6d77e2b895ad61d4fb1f03b146a4f211d6032bab9f4e5f2",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
   "fallbackDownloadUrl": "https://chat.jdlxmobile.in/downloads/official-chat.apk",
   "summary": "This update makes calls float outside the app with Android picture-in-picture (with mute/end actions), saves downloaded photos and videos straight into your Gallery JDLX Chat folder (with a Gallery / JDLX-only choice in Settings), supports HEIC, AVIF and MOV media with clearer size limits, refreshes the incoming-call screens, and collapses very long messages behind a Read more toggle. Screenshot protection still blocks captures - saving media through the app now works in protected chats too.",
   "highlights": [
+    {
+      "category": "Media",
+      "title": "Send up to 30 Photos at Once",
+      "description": "You can now attach up to 30 photos (or 5 videos) in a single message. Size limits were replaced with simple count limits per send, so normal photos and videos are no longer rejected for being a few megabytes too large."
+    },
     {
       "category": "Settings",
       "title": "About in One Tap",
@@ -52,11 +57,6 @@
       "category": "Calls",
       "title": "Call Screens Follow Your Theme",
       "description": "Incoming-call, voice-call and call-ended screens now adapt to your selected light or dark theme instead of always being dark. Video calls keep their dark video surface for correct playback."
-    },
-    {
-      "category": "Admin",
-      "title": "Full Control Center in the Web Panel",
-      "description": "The web admin panel gains user management, staff admins, call monitoring, reports and blocks, contacts and friend requests, legal texts, media vault and a database browser - the same controls previously only available locally."
     },
     {
       "category": "Security",

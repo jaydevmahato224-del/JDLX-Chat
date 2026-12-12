@@ -6,6 +6,46 @@
       "destination": "https://jdlx-chat-production.up.railway.app/api/:path*"
     },
     {
+      "source": "/.env",
+      "destination": "/blocked.txt"
+    },
+    {
+      "source": "/.git/:path*",
+      "destination": "/blocked.txt"
+    },
+    {
+      "source": "/wp-admin/:path*",
+      "destination": "/blocked.txt"
+    },
+    {
+      "source": "/wp-login.php",
+      "destination": "/blocked.txt"
+    },
+    {
+      "source": "/phpmyadmin/:path*",
+      "destination": "/blocked.txt"
+    },
+    {
+      "source": "/actuator/:path*",
+      "destination": "/blocked.txt"
+    },
+    {
+      "source": "/server-status",
+      "destination": "/blocked.txt"
+    },
+    {
+      "source": "/.DS_Store",
+      "destination": "/blocked.txt"
+    },
+    {
+      "source": "/backup/:path*",
+      "destination": "/blocked.txt"
+    },
+    {
+      "source": "/config.php",
+      "destination": "/blocked.txt"
+    },
+    {
       "source": "/(.*)",
       "destination": "/index.html"
     }

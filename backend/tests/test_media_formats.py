@@ -2,8 +2,9 @@
 
 New formats must sniff correctly by magic bytes (never by extension or
 client MIME alone): AVIF and HEIC/HEIF stills, and QuickTime (.mov)
-videos. Size caps are per-kind and message-friendly: images 15MB,
-videos 30MB, avatars 5MB.
+videos. Per-file caps are high safety ceilings (images/videos 32MB,
+aligned with the global body cap); the user-facing limits are
+count-based per send (30 images / 5 videos).
 """
 
 import io
@@ -58,8 +59,8 @@ def test_sniff_new_formats_by_magic_bytes():
 
 
 def test_media_limits_are_the_documented_caps():
-    assert chat_routes.CHAT_MEDIA_LIMITS["image"] == 15 * 1024 * 1024
-    assert chat_routes.CHAT_MEDIA_LIMITS["video"] == 30 * 1024 * 1024
+    assert chat_routes.CHAT_MEDIA_LIMITS["image"] == 32 * 1024 * 1024
+    assert chat_routes.CHAT_MEDIA_LIMITS["video"] == 32 * 1024 * 1024
     assert chat_routes.CHAT_MEDIA_LIMITS["avatar"] == 5 * 1024 * 1024
     assert "avif" in chat_routes.CHAT_MEDIA_EXTENSIONS["avatar"]
     assert "heic" not in chat_routes.CHAT_MEDIA_EXTENSIONS["avatar"]

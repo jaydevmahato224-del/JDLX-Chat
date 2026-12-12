@@ -38,6 +38,15 @@ public class MainActivity extends BridgeActivity {
         if (getBridge() == null) return;
         WebView webView = getBridge().getWebView();
         if (webView == null) return;
+        // App-like fixed layout inside the APK: no pinch or double-tap page
+        // zoom (web/desktop builds keep their normal zoom behavior).
+        try {
+            webView.getSettings().setSupportZoom(false);
+            webView.getSettings().setBuiltInZoomControls(false);
+            webView.getSettings().setDisplayZoomControls(false);
+        } catch (Exception ignored) {
+            /* zoom settings are best-effort */
+        }
         // Enable first- and third-party HttpOnly cookies so the WebView persists
         // the chat_refresh_token cookie across app restarts without localStorage.
         CookieManager cookieManager = CookieManager.getInstance();

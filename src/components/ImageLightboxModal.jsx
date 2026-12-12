@@ -4,6 +4,7 @@ import {
   ChevronRight,
   Copy,
   Download,
+  Forward,
   Loader2,
   Lock,
   Maximize2,
@@ -49,6 +50,7 @@ const ImageLightboxModal = memo(function ImageLightboxModal({
   handleJumpToPreview,
   handleCopyMedia,
   handleDownloadMedia,
+  onForwardPreviewImage,
 }) {
   if (!selectedPreviewImage) return null
 
@@ -179,6 +181,18 @@ const ImageLightboxModal = memo(function ImageLightboxModal({
               >
                 <Copy className="w-4 h-4 sm:w-5 sm:h-5" />
               </button>
+
+              {onForwardPreviewImage && (
+                <button
+                  type="button"
+                  onClick={() => onForwardPreviewImage()}
+                  title="Forward photo"
+                  aria-label="Forward photo"
+                  className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-white/10 hover:bg-white/20 active:scale-95 text-white/90 hover:text-[#facc15] flex items-center justify-center transition border border-white/10 backdrop-blur-md cursor-pointer"
+                >
+                  <Forward className="w-4 h-4 sm:w-5 sm:h-5" />
+                </button>
+              )}
 
               {typeof navigator !== 'undefined' && navigator.share && (
                 <button

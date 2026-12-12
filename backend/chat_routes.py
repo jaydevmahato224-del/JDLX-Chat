@@ -254,10 +254,14 @@ ALLOWED_IMAGE_EXTENSIONS = {'png', 'jpg', 'jpeg', 'webp', 'gif'}
 
 # Media kinds the chat accepts, their upload size caps and extensions.
 CHAT_MEDIA_LIMITS = {
-    'image': 15 * 1024 * 1024,
+    # Per-file ceilings are a high safety net only (aligned with the 32MB
+    # global body cap); the user-facing limits are count-based per send
+    # (max 30 images / 5 videos per message, enforced client-side) plus
+    # the per-user upload rate limit below.
+    'image': 32 * 1024 * 1024,
     'avatar': 5 * 1024 * 1024,
     'audio': 15 * 1024 * 1024,
-    'video': 30 * 1024 * 1024,
+    'video': 32 * 1024 * 1024,
     'document': 20 * 1024 * 1024,
 }
 CHAT_MEDIA_EXTENSIONS = {
@@ -7276,7 +7280,7 @@ def _persist_uploaded_media(
 def upload_chat_media():
     """Upload an image attachment for Official Chat with database persistence."""
     uploader_id = request.chat_user['user_id']
-    if not check_chat_rate_limit("chat_upload", f"user_{uploader_id}", max_requests=20, window_seconds=60):
+    if not check_chat_rate_limit("chat_upload", f"user_{uploader_id}", max_requests=60, window_seconds=60):
         return error_response("Too many uploads. Please wait a moment.", 429)
     # Uploads are tied to a room the caller actually participates in, so an
     # authenticated account can't use chat as free unlimited file storage.

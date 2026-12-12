@@ -502,8 +502,75 @@ _GZIP_MIMETYPES = frozenset({
 })
 
 
+# ── Scanner / probe hardening ──────────────────────────────────────────────
+# This API is public by design (the app must reach it), so port scans of
+# 80/443 cannot be prevented — but automated tooling gets nothing useful:
+# known scanner user-agents and sensitive-path probes (.env, .git, wp-*,
+# phpmyadmin, actuator...) are refused with a bare 403 before any route
+# runs, and repeat probes are recorded (capped per IP) in the security
+# events log. Normal browsers and the Android app are unaffected.
+_SCANNER_UA_MARKERS = (
+    'nmap', 'sqlmap', 'nikto', 'masscan', 'zgrab', 'nuclei', 'hydra',
+    'wpscan', 'gobuster', 'ffuf', 'dirbuster', 'censys', 'shodan',
+)
+_SENSITIVE_PROBE_PREFIXES = (
+    '/.env', '/.git', '/wp-admin', '/wp-login', '/phpmyadmin', '/actuator',
+    '/server-status', '/.ds_store', '/backup', '/dump', '/config.php',
+    '/.aws/', '/credentials',
+)
+_probe_log_state = {}
+
+
+def _log_scanner_probe_best_effort():
+    try:
+        import time as _time
+        ip = (request.remote_addr or '')[:64]
+        now = int(_time.time())
+        state = _probe_log_state.get(ip)
+        window_start = state[0] if state and now - state[0] < 300 else now
+        logged = (state[1] + 1) if state and now - state[0] < 300 else 1
+        if len(_probe_log_state) > 4096:
+            _probe_log_state.clear()
+        _probe_log_state[ip] = [window_start, logged]
+        if logged > 5:
+            return
+        from database import get_db as _get_db
+        conn = _get_db()
+        try:
+            conn.execute(
+                """INSERT INTO official_chat_security_events
+                   (user_id, event_type, details, ip_address, user_agent)
+                   VALUES (NULL, 'scanner_probe', ?, ?, ?)""",
+                (
+                    f"{request.method} {request.path}"[:300],
+                    ip,
+                    (request.headers.get('User-Agent') or '')[:120],
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        pass
+
+
+@app.before_request
+def _block_scanner_probes():
+    try:
+        ua = (request.headers.get('User-Agent') or '').lower()
+        path = (request.path or '').lower()
+        if any(marker in ua for marker in _SCANNER_UA_MARKERS) or path.startswith(_SENSITIVE_PROBE_PREFIXES):
+            _log_scanner_probe_best_effort()
+            return jsonify({"success": False, "message": "Forbidden"}), 403
+    except Exception:
+        return None
+    return None
+
+
 @app.after_request
 def security_headers(response):
+    # Never advertise the server stack to scanners (gunicorn/Werkzeug banner).
+    response.headers.pop('Server', None)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")

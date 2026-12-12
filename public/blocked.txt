@@ -1,0 +1,4 @@
+403 Forbidden
+
+JDLX Chat: automated probing of this path is not allowed.
+If you reached this page by mistake, please visit https://jdlx-chat.vercel.app/
