@@ -2593,10 +2593,38 @@ export default function ChatConversation() {
     }
   }, [])
 
+  // Forward message: target-chat picker for text and media messages. The picked
+  // message is re-sent as a fresh message via sendRoomMessage (which re-encrypts
+  // text for the target room), so no existing send/reply flow is touched.
+  const [forwardMessage, setForwardMessage] = useState(null)
+  const [forwardSearch, setForwardSearch] = useState('')
+  const [forwardingToId, setForwardingToId] = useState(null)
+
   // Lightbox keyboard controls: ESC, Arrows, +, -, 0, R, F, D, C
   useEffect(() => {
-    if (!selectedPreviewImage) return undefined
+    if (!selectedPreviewImage || forwardMessage) return undefined
     const handleKeyDown = (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return
+      const target = e.target
+      if (
+        target instanceof Element &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return
+      }
+      const currentPreview = previewImagesRef.current?.[previewIndexRef.current]
+      const isAvatar = Boolean(
+        currentPreview?.is_avatar ||
+        currentPreview?.id === 'avatar' ||
+        currentPreview?.id === 'contact-avatar' ||
+        currentPreview?.id === 'my-avatar' ||
+        currentPreview?.title === 'Profile Photo' ||
+        (activeConversation?.contact_avatar && currentPreview?.url === resolveMediaUrl(activeConversation.contact_avatar)) ||
+        (chatUser?.profile_image && currentPreview?.url === resolveMediaUrl(chatUser.profile_image))
+      )
       if (e.key === 'Escape') {
         handleClosePreview()
       } else if (e.key === 'ArrowRight') {
@@ -2614,19 +2642,31 @@ export default function ChatConversation() {
       } else if (e.key === '0') {
         setPreviewZoom(1)
         setPanOffset({ x: 0, y: 0 })
+        setPreviewRotation(0)
       } else if (e.key === 'r' || e.key === 'R') {
         setPreviewRotation((r) => (r + 90) % 360)
       } else if (e.key === 'f' || e.key === 'F') {
         toggleFullscreen()
-      } else if (e.key === 'd' || e.key === 'D') {
+      } else if ((e.key === 'd' || e.key === 'D') && !isAvatar) {
         handleDownloadMedia(selectedPreviewImage)
-      } else if (e.key === 'c' || e.key === 'C') {
+      } else if ((e.key === 'c' || e.key === 'C') && !isAvatar) {
         handleCopyMedia(selectedPreviewImage)
       }
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [selectedPreviewImage, handleClosePreview, handleNextPreview, handlePrevPreview, toggleFullscreen, handleDownloadMedia, handleCopyMedia])
+  }, [
+    selectedPreviewImage,
+    forwardMessage,
+    activeConversation?.contact_avatar,
+    chatUser?.profile_image,
+    handleClosePreview,
+    handleNextPreview,
+    handlePrevPreview,
+    toggleFullscreen,
+    handleDownloadMedia,
+    handleCopyMedia,
+  ])
 
   const [showMenu, setShowMenu] = useState(false)
   const [showReportModal, setShowReportModal] = useState(false)
@@ -2638,12 +2678,6 @@ export default function ChatConversation() {
   const [actionMessageAnchor, setActionMessageAnchor] = useState(null)
   const [editingId, setEditingId] = useState(null)
   const [editDraft, setEditDraft] = useState('')
-  // Forward message: target-chat picker for text messages. The picked message
-  // is re-sent as a fresh message via sendRoomMessage (which re-encrypts for
-  // the target room), so no existing send/reply flow is touched.
-  const [forwardMessage, setForwardMessage] = useState(null)
-  const [forwardSearch, setForwardSearch] = useState('')
-  const [forwardingToId, setForwardingToId] = useState(null)
 
   const handleOpenActionMenu = useCallback((msg, rect = null) => {
     setActionMessage(msg)
@@ -4962,6 +4996,7 @@ export default function ChatConversation() {
         s.handleRequestCloseImageSendModal?.()
         return true
       }
+      if (s.forwardMessage) { setForwardMessage(null); setForwardSearch(''); return true }
       if (s.selectedPreviewImage) { handleClosePreview(); return true }
       if (s.friendQuickActionsTarget) { setFriendQuickActionsTarget(null); return true }
       if (s.showFriendsMenu) { setShowFriendsMenu(false); return true }
@@ -4985,7 +5020,6 @@ export default function ChatConversation() {
       if (s.showAddFriendModal) { setShowAddFriendModal(false); return true }
       if (s.showAttachmentTray) { setShowAttachmentTray(false); return true }
       if (s.showEmojiPicker) { setShowEmojiPicker(false); return true }
-      if (s.forwardMessage) { setForwardMessage(null); setForwardSearch(''); return true }
       if (s.actionMessage) { setActionMessage(null); return true }
       if (s.editingId) { setEditingId(null); setEditDraft(''); return true }
       if (s.showMenu) { setShowMenu(false); return true }
@@ -14839,7 +14873,7 @@ export default function ChatConversation() {
         return (
           <div
             onClick={closePicker}
-            className={`fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 p-0 sm:p-4 backdrop-blur-sm ${backdropMotionClass(forwardPresence.isClosing)}`}
+            className={`fixed inset-0 z-[65] flex items-end sm:items-center justify-center bg-black/60 p-0 sm:p-4 backdrop-blur-sm ${backdropMotionClass(forwardPresence.isClosing)}`}
           >
             <div
               onClick={(e) => e.stopPropagation()}
@@ -14874,7 +14908,7 @@ export default function ChatConversation() {
               </div>
 
               <div className={`rounded-xl border px-3.5 py-2.5 text-[13px] leading-relaxed line-clamp-3 ${isLight ? 'border-slate-200 bg-slate-50 text-slate-700' : 'border-white/10 bg-white/5 text-zinc-300'}`}>
-                {getMeaningfulMessageText(msg)}
+                {getMeaningfulMessageText(msg) || getMessageMediaFallbackLabel(msg)}
               </div>
 
               <div className="relative shrink-0">

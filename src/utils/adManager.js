@@ -86,6 +86,7 @@ export function setAdsOptOut(optedOut) {
 let adsConfigEntry = null // { config, fetchedAt } | null (null = never fetched)
 let adsConfigInFlight = null
 let configFailures = 0
+let configIssue = null
 let nativeInitPromise = null
 let nativeRequestActive = false
 let evaluationTimer = null
@@ -147,16 +148,25 @@ async function fetchAdsConfig() {
       headers: { Accept: 'application/json' },
       signal: controller ? controller.signal : undefined,
     })
-    if (!res.ok) return null
+    if (!res.ok) {
+      configIssue = `HTTP ${res.status}`
+      return null
+    }
     const json = await res.json()
     // A proxy error or partial response isn't an admin decision. Keep ads
     // off and retry instead of caching an invalid payload for five minutes.
     const data = json?.data
     if (typeof data?.ads_enabled !== 'boolean'
       || typeof data.ads_banner_enabled !== 'boolean'
-      || typeof data.ads_native_enabled !== 'boolean') return null
+      || typeof data.ads_native_enabled !== 'boolean') {
+      configIssue = 'Invalid response'
+      return null
+    }
+    configIssue = null
     return parseAdsConfig(data)
-  } catch {
+  } catch (err) {
+    configIssue = controller?.signal.aborted ? 'Timed out'
+      : err instanceof SyntaxError ? 'Invalid response' : 'Network error'
     return null
   } finally {
     if (timer) clearTimeout(timer)
@@ -427,6 +437,22 @@ export async function fetchAdDebugState() {
   }
 }
 
+/** Read the existing session only. Opening About's status panel must never request an ad. */
+export async function readAdStatus() {
+  const sdk = await fetchAdDebugState()
+  const config = getAdsConfigSnapshot()
+  let server = adsConfigInFlight ? 'Loading…' : configIssue ?? 'Not checked'
+  if (config) {
+    const formats = [config.ads_native_enabled && 'Cards', config.ads_banner_enabled && 'Banners']
+    server = config.ads_enabled ? formats.filter(Boolean).join(' + ') || 'All formats off' : 'Ads off'
+  }
+  return {
+    screen: computeEligibility().reason ?? 'Allowed',
+    server,
+    sdk,
+  }
+}
+
 // Exported for tests/diagnostics; not used by product flows.
 export const __adsTesting = {
   getState: () => state,
@@ -434,6 +460,7 @@ export const __adsTesting = {
     adsConfigEntry = null
     adsConfigInFlight = null
     configFailures = 0
+    configIssue = null
     nativeInitPromise = null
   },
   ADS_CONFIG_TTL_MS,

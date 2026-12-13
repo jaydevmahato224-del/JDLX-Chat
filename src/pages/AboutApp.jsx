@@ -6,6 +6,7 @@ import { isCapacitorNative } from '../config'
 import { ArrowLeft, Info, ShieldCheck, Smartphone, RefreshCw, Sparkles } from 'lucide-react'
 import toast from 'react-hot-toast'
 import ChatAdSlot, { AdDebugBadge, useChatAds } from '../components/ChatAdSlot'
+import AdStatus from '../components/AdStatus'
 import { CHAT_WEBSITE, CHAT_WEBSITE_HOST } from '../utils/chatWebsite'
 import { isMonetagInPageEnabledForDocument } from '../utils/monetagInPage'
 import {
@@ -186,6 +187,7 @@ export default function AboutApp() {
                       </button>
                     </div>
                   )}
+                  {isNativeApk && <AdStatus isLight={isLight} />}
                 </div>
               </div>
             </section>

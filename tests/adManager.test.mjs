@@ -186,10 +186,12 @@ test('slow config and transient failures recover on About without a reload', asy
   ads.setAdsContext({ placement: 'about_page', eligible: true, formats: { banner: true } })
   await flush()
   assert.equal(ads.getAdsConfigSnapshot(), null)
+  assert.equal((await ads.readAdStatus()).server, 'Invalid response')
   assert.deepEqual(calls, [])
   t.mock.timers.tick(3000)
   await flush()
   assert.equal(fetchConfig.mock.callCount(), 2)
+  assert.equal((await ads.readAdStatus()).server, 'Loading…')
   t.mock.timers.tick(6000)
   await flush()
   assert.equal(fetchConfig.mock.calls[1].arguments[1].signal.aborted, false)
@@ -197,7 +199,42 @@ test('slow config and transient failures recover on About without a reload', asy
   t.mock.timers.tick(2000)
   await flush()
   assert.equal(ads.getAdsSnapshot().visibleFormat, 'banner')
+  assert.equal((await ads.readAdStatus()).server, 'Banners')
   assert.deepEqual(calls, ['banner'])
+})
+
+test('About reports the last SDK results without requesting ads or changing the retry schedule', async t => {
+  const { ads, calls } = await setupAds(t)
+  const fetchConfig = t.mock.method(globalThis, 'fetch', async () => Response.json({
+    data: { ads_enabled: true, ads_banner_enabled: true, ads_native_enabled: true },
+  }))
+  const initialize = t.mock.method(globalThis.testAds, 'initialize')
+  ads.setAdsRoute('/about')
+  const resume = ads.pauseAdsForDialog()
+  ads.setAdsContext({ placement: 'about_page', eligible: true, formats: { banner: true } })
+  assert.deepEqual(await ads.readAdStatus(), { screen: 'Dialog open', server: 'Not checked', sdk: null })
+  assert.equal(fetchConfig.mock.callCount(), 0)
+  assert.equal(initialize.mock.callCount(), 0)
+  globalThis.testAds.getAdDebugState = async () => ({
+    isDebugBuild: false, init: 'callback', native: 'no-fill', listBanner: 'network', aboutBanner: 'timeout',
+  })
+  resume()
+  await flush()
+  for (let i = 0; i < 3; i++) {
+    const status = await ads.readAdStatus()
+    assert.equal(status.screen, 'Allowed')
+    assert.equal(status.server, 'Cards + Banners')
+    assert.equal(status.sdk.native, 'no-fill')
+    assert.equal(status.sdk.listBanner, 'network')
+    assert.equal(status.sdk.aboutBanner, 'timeout')
+    t.mock.timers.tick(2000)
+  }
+  assert.deepEqual(calls, ['banner', 'hide'])
+  assert.equal(initialize.mock.callCount(), 1)
+  assert.equal(fetchConfig.mock.callCount(), 1)
+  t.mock.timers.tick(54_000)
+  await flush()
+  assert.deepEqual(calls, ['banner', 'hide', 'banner', 'hide'])
 })
 
 test('config timeouts back off and a pending retry cannot open an ad inside a chat', async t => {
@@ -210,6 +247,7 @@ test('config timeouts back off and a pending retry cannot open an ad inside a ch
     t.mock.timers.tick(15000)
     await flush()
     assert.equal(fetchConfig.mock.calls[index].arguments[1].signal.aborted, true)
+    assert.equal((await ads.readAdStatus()).server, 'Timed out')
     t.mock.timers.tick(delay - 1)
     assert.equal(fetchConfig.mock.callCount(), index + 1)
     t.mock.timers.tick(1)
@@ -262,6 +300,7 @@ test('ads recover on the same screen and stop when the placement becomes ineligi
   const list = { placement: 'chat_list', eligible: true, formats: { banner: true, native: true } }
   ads.setAdsContext(list)
   await flush()
+  assert.equal((await ads.readAdStatus()).server, 'Network error')
   assert.deepEqual(calls, [])
   configAvailable = true
   windowEvents.dispatchEvent(new Event('online'))
@@ -280,6 +319,7 @@ test('ads recover on the same screen and stop when the placement becomes ineligi
   enabled = false
   t.mock.timers.tick(300_000)
   await flush()
+  assert.equal((await ads.readAdStatus()).server, 'Ads off')
   assert.equal(ads.getAdsSnapshot().visibleFormat, null)
   assert.equal(calls.at(-1), 'hide')
   const whenDisabled = calls.length
