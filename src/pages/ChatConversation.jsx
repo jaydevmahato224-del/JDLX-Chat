@@ -132,6 +132,7 @@ import {
 } from '../utils/chatCrypto'
 import { readEncryptedVaultEntry, writeEncryptedVaultEntry } from '../utils/localVault'
 import { isTeamSystemIdentity } from '../utils/cacheSanitizers'
+import { isGroupConversation, formatGroupSenderPrefix } from '../utils/groupChatHelpers'
 import { triggerHaptic } from '../utils/haptics'
 import ChatAdSlot, { AdDebugBadge, useChatAds } from '../components/ChatAdSlot'
 import { getAdsSnapshot, subscribeAds } from '../utils/adManager'
@@ -164,7 +165,9 @@ import {
 } from '../utils/callNative'
 import { syncSwNotificationMeta } from '../utils/swNotificationMeta'
 import {
+  getNativeFullScreenSettingsAction,
   isFullScreenCallUiEnabled,
+  nativeFullScreenAlertMode,
   setFullScreenCallUiEnabled,
   subscribeFullScreenCallUi,
   isLockScreenCallEnabled,
@@ -319,7 +322,7 @@ import {
   createInitialPinState,
   decideMessageUpdateScroll,
   disengagePinOnUserIntent,
-  shouldAutoPinOnResize,
+  pinOpeningRoomToBottom,
   syncPinWithScrollPosition,
 } from '../utils/chatScrollHelpers'
 import { mergeRoomCallsWithMessages } from '../utils/callTimelineHelpers'
@@ -1681,11 +1684,12 @@ export default function ChatConversation() {
 
     // 3. Sent / Delivered / Seen states
     const msgId = Number(targetMsg.id) || 0
+    const isGroupConv = isGroupConversation(activeConversation)
     const isRead = !ghostSettings?.hide_read_receipts && Boolean(
       (peerLastReadId && peerLastReadId >= msgId) || 
       targetMsg.is_read
     )
-    const isPeerOnline = !ghostSettings?.hide_online_status && Boolean(
+    const isPeerOnline = !isGroupConv && !ghostSettings?.hide_online_status && Boolean(
       isContactOnline ||
       peerOnline || 
       activeConversation?.contact_online || 
@@ -1746,7 +1750,7 @@ export default function ChatConversation() {
         )}
       </span>
     )
-  }, [peerLastReadId, peerLastDeliveredId, peerOnline, activeConversation?.contact_online, activeConversation?.other_user?.is_online, ghostSettings?.hide_read_receipts, ghostSettings?.hide_online_status])
+  }, [peerLastReadId, peerLastDeliveredId, peerOnline, activeConversation?.contact_online, activeConversation?.other_user?.is_online, activeConversation?.is_group, activeConversation?.room_type, ghostSettings?.hide_read_receipts, ghostSettings?.hide_online_status])
 
   // ── MUTE NOTIFICATIONS STATE & DURATION ENGINE (Item 2.6) ──
   const [showMuteModal, setShowMuteModal] = useState(false)
@@ -2994,6 +2998,18 @@ export default function ChatConversation() {
   const requestConfirm = useCallback((options) => setConfirmDialog(options), [])
 
   // ── Group chat state/actions (member list, rename, add/remove, leave) ──
+  const groupDetailsRef = useRef(groupDetails)
+  groupDetailsRef.current = groupDetails
+
+  useEffect(() => {
+    if (!activeRoomId && !teamUpdatesOpen && mobileView === 'chat') {
+      setMobileView('list')
+      setShowContactInfoModal(false)
+      setShowAddGroupMembers(false)
+      setGroupDetails(null)
+    }
+  }, [activeRoomId, teamUpdatesOpen, mobileView])
+
   useEffect(() => {
     if (!showContactInfoModal) {
       setGroupDetails(null)
@@ -3001,19 +3017,41 @@ export default function ChatConversation() {
       setShowAddGroupMembers(false)
       return undefined
     }
-    if (!activeConversation?.is_group) return undefined
+    if (!isGroupConversation(activeConversation)) return undefined
+    const cur = groupDetailsRef.current
+    const sameGroupLoaded = cur && sameId(cur.id, activeConversation.id)
+    const isSynced = sameGroupLoaded && (
+      (cur.title || '') === (activeConversation.contact_name || '')
+      && (cur.avatar || null) === (activeConversation.contact_avatar || null)
+      && Number(cur.member_count || 0) === Number(activeConversation.member_count || 0)
+      && (cur.my_role || 'member') === (activeConversation.my_role || 'member')
+    )
+    if (isSynced) return undefined
+
     let cancelled = false
-    setGroupDetails(null)
-    setGroupDetailsLoading(true)
+    if (!sameGroupLoaded) {
+      setGroupDetails(null)
+      setGroupDetailsLoading(true)
+    }
     fetchGroupDetails(activeConversation.id).then((res) => {
       if (cancelled) return
       if (res.success) setGroupDetails(res.group)
-      else toast.error(res.error || 'Could not load group details')
+      else if (!sameGroupLoaded) toast.error(res.error || 'Could not load group details')
     }).finally(() => {
       if (!cancelled) setGroupDetailsLoading(false)
     })
     return () => { cancelled = true }
-  }, [showContactInfoModal, activeConversation?.id, activeConversation?.is_group, fetchGroupDetails])
+  }, [
+    showContactInfoModal,
+    activeConversation?.id,
+    activeConversation?.is_group,
+    activeConversation?.room_type,
+    activeConversation?.contact_name,
+    activeConversation?.contact_avatar,
+    activeConversation?.member_count,
+    activeConversation?.my_role,
+    fetchGroupDetails,
+  ])
 
   const refreshGroupDetails = useCallback(async (roomId) => {
     const res = await fetchGroupDetails(roomId)
@@ -3565,10 +3603,12 @@ export default function ChatConversation() {
   const messagesContentRef = useRef(null)
   const messagesEndRef = useRef(null)
   const lastRenderedMessageIdRef = useRef({ roomId: null, lastId: null })
-  const prevRoomOpenMetaRef = useRef({ roomId: null, mobileView: null })
+  // Selecting an already visible desktop room changes neither its ID nor the view.
+  const [roomReselection, setRoomReselection] = useState(0)
   // Whether the view is glued to the newest message while a freshly opened
-  // room finishes loading (see effect 3b).
+  // room finishes loading (see effect 3c).
   const pinStateRef = useRef(createInitialPinState())
+  const stopOpeningPin = () => disengagePinOnUserIntent(pinStateRef.current)
   const lastSoundEventRef = useRef({ roomId: null, id: null })
   const isCancelledRecordingRef = useRef(false)
   const isReviewingRef = useRef(false)
@@ -3610,6 +3650,7 @@ export default function ChatConversation() {
   const prevWindowMetaRef = useRef({ roomId: null, total: 0, headId: null, tailId: null })
   const scrollAnchorRef = useRef(null)
   const searchPageAnchorRef = useRef(null)
+  const pendingWindowJumpRef = useRef(null)
   const [quoteJump, setQuoteJump] = useState(null)
   const [replyReturnId, setReplyReturnId] = useState(null)
   const quoteRequestRef = useRef(null)
@@ -3618,7 +3659,7 @@ export default function ChatConversation() {
     setQuoteJump(null)
     setReplyReturnId(null)
     return () => { quoteRequestRef.current = null }
-  }, [activeRoomId, chatUser?.id, mobileView])
+  }, [activeRoomId, chatUser?.id, mobileView, roomReselection])
 
   const jumpToQuote = useCallback((targetId, replyId = null) => {
     disengagePinOnUserIntent(pinStateRef.current)
@@ -3629,17 +3670,26 @@ export default function ChatConversation() {
 
   const isAutoLoadingOlderRef = useRef(false)
 
+  const captureHistoryAnchor = useCallback(() => {
+    disengagePinOnUserIntent(pinStateRef.current)
+    const el = messagesContainerRef.current
+    if (!el) return
+    // A bounded slice may trim as many rows from the end as it prepends.
+    // Follow the first mounted row, even when scrollHeight barely changes.
+    const row = el.querySelector('[id^="chat-msg-"]')
+    scrollAnchorRef.current = {
+      row,
+      top: row?.getBoundingClientRect().top,
+      scrollHeight: el.scrollHeight,
+      scrollTop: el.scrollTop,
+    }
+  }, [])
+
   const handleSmartLoadOlder = useCallback(async () => {
     if (!messagesHasMore || loadingOlderMessages || isAutoLoadingOlderRef.current) return
     isAutoLoadingOlderRef.current = true
     searchPageAnchorRef.current = null
-    const el = messagesContainerRef.current
-    if (el) {
-      scrollAnchorRef.current = {
-        scrollHeight: el.scrollHeight,
-        scrollTop: el.scrollTop
-      }
-    }
+    captureHistoryAnchor()
     try {
       await loadOlderMessages()
     } finally {
@@ -3647,22 +3697,35 @@ export default function ChatConversation() {
         isAutoLoadingOlderRef.current = false
       }, 400)
     }
-  }, [messagesHasMore, loadingOlderMessages, loadOlderMessages])
+  }, [messagesHasMore, loadingOlderMessages, loadOlderMessages, captureHistoryAnchor])
 
   const handleExpandWindowUp = useCallback(() => {
-    const el = messagesContainerRef.current
-    if (el) {
-      scrollAnchorRef.current = {
-        scrollHeight: el.scrollHeight,
-        scrollTop: el.scrollTop,
-      }
-    }
+    captureHistoryAnchor()
     setMessageWindow((prev) => shiftMessageWindowUp(prev, groupedMessagesRef.current.length))
-  }, [])
+  }, [captureHistoryAnchor])
 
   const handleExpandWindowDown = useCallback(() => {
     setMessageWindow((prev) => shiftMessageWindowDown(prev, groupedMessagesRef.current.length))
   }, [])
+
+  // Reset only for a new opening, never for background room metadata updates.
+  // Reset the window as well: after a search it may exclude the newest row.
+  const displayedRoomId = activeConversation ? activeRoomId : null
+  useLayoutEffect(() => {
+    scrollAnchorRef.current = null
+    searchPageAnchorRef.current = null
+    pendingWindowJumpRef.current = null
+    if (displayedRoomId && mobileView !== 'chat' && !isWideChatViewport()) {
+      // Keep the current slice still during the mobile slide-out.
+      pinStateRef.current.active = false
+      return
+    }
+    prevWindowMetaRef.current = { roomId: null, total: 0, headId: null, tailId: null }
+    lastRenderedMessageIdRef.current = { roomId: null, lastId: null }
+    pinStateRef.current = displayedRoomId ? beginPinForRoom(displayedRoomId) : createInitialPinState()
+    setShowScrollBottomFab(false)
+    setUnreadBelowCount(0)
+  }, [displayedRoomId, mobileView, roomReselection])
 
   // Preserve viewport anchor smoothly when older messages or earlier window slices prepend to top
   useLayoutEffect(() => {
@@ -3670,7 +3733,9 @@ export default function ChatConversation() {
     const anchor = scrollAnchorRef.current
     if (el && anchor) {
       const heightDelta = el.scrollHeight - anchor.scrollHeight
-      if (heightDelta > 0) {
+      if (anchor.row && el.contains(anchor.row)) {
+        el.scrollTop += anchor.row.getBoundingClientRect().top - anchor.top
+      } else if (heightDelta > 0) {
         el.scrollTop = anchor.scrollTop + heightDelta
       }
       scrollAnchorRef.current = null
@@ -3682,6 +3747,7 @@ export default function ChatConversation() {
       e.currentTarget.scrollLeft = 0
     }
     const { scrollTop, scrollHeight, clientHeight } = e.currentTarget
+    if (!clientHeight) return
     const { distanceToBottom, isScrolledUp } = syncPinWithScrollPosition(
       pinStateRef.current,
       { scrollTop, scrollHeight, clientHeight }
@@ -3691,7 +3757,7 @@ export default function ChatConversation() {
       setUnreadBelowCount(0)
     }
 
-    if (quoteRequestRef.current) return
+    if (quoteRequestRef.current || pendingWindowJumpRef.current || pinStateRef.current.active) return
     if (scrollTop < 140) {
       if (messageWindowRef.current.start > 0) {
         handleExpandWindowUp()
@@ -3705,6 +3771,7 @@ export default function ChatConversation() {
   }
 
   const handleJumpToBottom = () => {
+    pendingWindowJumpRef.current = null
     quoteRequestRef.current = null
     setQuoteJump(null)
     setReplyReturnId(null)
@@ -4178,11 +4245,7 @@ export default function ChatConversation() {
       if (appPermissions?.notifications === 'denied' || pushUiState.status === 'denied') {
         return 'push_denied'
       }
-      if (appPermissions && appPermissions.fullScreenIntent === false) {
-        return 'native_fullscreen'
-      }
-      if (!fullScreenCallUi) return 'fullscreen_off'
-      return null
+      return nativeFullScreenAlertMode(appPermissions, fullScreenCallUi)
     }
     if (pushPausedByUser || pushUiState.status === 'paused') return 'push_paused'
     if (pushUiState.status === 'denied') return 'push_denied'
@@ -4229,28 +4292,49 @@ export default function ChatConversation() {
     setAlertNudgeDismissed(false)
     setShowFullScreenPromptModal(false)
 
+    let statusRequest = 0
+    let startupCheckReady = false
+    let startupPromptPending = true
+    const refreshPermissions = async (startup = false) => {
+      const request = ++statusRequest
+      const evalStartup = startup || (startupCheckReady && startupPromptPending)
+      let status = await getAppPermissionsStatus()
+      if (evalStartup && status.fullScreenIntent === false) {
+        // Confirm the initial denial before prompting after a cold start.
+        await new Promise((resolve) => setTimeout(resolve, 500))
+        if (cancelled || request !== statusRequest) return null
+        status = await getAppPermissionsStatus()
+      }
+      if (cancelled) return null
+      // A concurrent resume check owns the UI, but visibilitychange still
+      // needs these results for contact sync and push registration.
+      if (request !== statusRequest) return status
+      const storage = typeof localStorage !== 'undefined' ? localStorage : null
+      const prevFullScreen = appPermissionsRef.current?.fullScreenIntent
+      appPermissionsRef.current = status
+      setAppPermissions(status)
+      if (nativeFullScreenAlertMode(status, fullScreenCallUiRef.current) !== 'native_fullscreen') {
+        setShowFullScreenPromptModal(false)
+      } else if (evalStartup && shouldShowFullScreenPrompt(storage, chatUser.id)) {
+        markFullScreenPromptShown(storage, chatUser.id)
+        setShowFullScreenPromptModal(true)
+      }
+      if (evalStartup) {
+        startupPromptPending = false
+      }
+      if (!startup && prevFullScreen === false && status.fullScreenIntent === true) {
+        toast.success('Full-screen call alerts enabled!')
+      }
+      return status
+    }
+
     const hydratePermissionsAndContacts = async () => {
       await waitForStartupPermissions()
       if (cancelled) return
       if (isCapacitorNative()) {
-        const status = await getAppPermissionsStatus()
-        if (!cancelled) {
-          setAppPermissions(status)
-          appPermissionsRef.current = status
-          if (
-            (status?.fullScreenIntent === false || !fullScreenCallUiRef.current)
-            && shouldShowFullScreenPrompt(
-              typeof localStorage !== 'undefined' ? localStorage : null,
-              chatUser?.id
-            )
-          ) {
-            markFullScreenPromptShown(
-              typeof localStorage !== 'undefined' ? localStorage : null,
-              chatUser?.id
-            )
-            setShowFullScreenPromptModal(true)
-          }
-        }
+        startupCheckReady = true
+        await refreshPermissions(true)
+        if (cancelled) return
         await syncDeviceContacts({ requestPermission: false })
       } else {
         await fetchContactSuggestions()
@@ -4263,20 +4347,8 @@ export default function ChatConversation() {
       if (document.visibilityState !== 'visible') return
       refreshPushRuntimeState().catch(() => {})
       if (!isCapacitorNative()) return
-      getAppPermissionsStatus().then((status) => {
-        if (cancelled) return
-        const prevFullScreen = appPermissionsRef.current?.fullScreenIntent
-        setAppPermissions(status)
-        appPermissionsRef.current = status
-        if (prevFullScreen === false && status?.fullScreenIntent === true) {
-          setShowFullScreenPromptModal(false)
-          if (!fullScreenCallUiRef.current) {
-            const enabled = setFullScreenCallUiEnabled(true)
-            setFullScreenCallUi(enabled)
-            syncNativeFullScreenCallUi(enabled)
-          }
-          toast.success('Full-screen call alerts enabled!')
-        }
+      refreshPermissions().then((status) => {
+        if (cancelled || !status) return
         if (status?.contacts === 'granted') {
           syncDeviceContacts({ requestPermission: false }).catch(() => {})
         }
@@ -4292,9 +4364,23 @@ export default function ChatConversation() {
         }
       }).catch(() => {})
     }
+    // Returning from Android Settings may resume the Activity without a
+    // WebView visibility event. Only recheck permissions on that path.
+    let resumeHandle
+    if (isCapacitorNative()) {
+      import('@capacitor/app')
+        .then(({ App }) => App.addListener('resume', () => {
+          if (!cancelled) refreshPermissions().catch(() => {})
+        }))
+        .then((handle) => {
+          if (cancelled) return handle.remove()
+          resumeHandle = handle
+        }).catch(() => {})
+    }
     document.addEventListener('visibilitychange', onVisibility)
     return () => {
       cancelled = true
+      resumeHandle?.remove().catch(() => {})
       document.removeEventListener('visibilitychange', onVisibility)
     }
   }, [chatToken, chatUser?.id, syncDeviceContacts, fetchContactSuggestions, refreshPushRuntimeState])
@@ -4673,37 +4759,6 @@ export default function ChatConversation() {
     }
   }, [openNotificationTargetUrl, handleCallDeepLink, fetchNotifications])
 
-  // 3. Synchronously position a freshly opened chat at the bottom before paint,
-  // and immediately disengage pinning the moment the user touches/wheels/scrolls.
-  useLayoutEffect(() => {
-    const prevOpen = prevRoomOpenMetaRef.current
-    const roomChanged = !sameId(prevOpen.roomId, activeRoomId)
-    const reopenedOnMobile = mobileView === 'chat' && prevOpen.mobileView !== 'chat'
-    prevRoomOpenMetaRef.current = { roomId: activeRoomId, mobileView }
-
-    if (!activeRoomId) {
-      pinStateRef.current = createInitialPinState()
-      lastRenderedMessageIdRef.current = { roomId: null, lastId: null }
-      setShowScrollBottomFab(false)
-      setUnreadBelowCount(0)
-      return
-    }
-
-    if (roomChanged || reopenedOnMobile) {
-      pinStateRef.current = beginPinForRoom(activeRoomId)
-      setShowScrollBottomFab(false)
-      setUnreadBelowCount(0)
-      const el = messagesContainerRef.current
-      if (el) {
-        if (el.scrollLeft !== 0) {
-          el.scrollLeft = 0
-        }
-        el.scrollTop = el.scrollHeight - el.clientHeight
-        pinStateRef.current.expectedTop = el.scrollTop
-      }
-    }
-  }, [activeRoomId, mobileView])
-
   // Advertising on the mobile chat list only. See docs/advertising.md.
   // Eligible solely on the mobile conversation list with no call active and
   // no blocking sheet/modal open. Opening any chat (private or group),
@@ -4790,22 +4845,6 @@ export default function ChatConversation() {
     }
   }, [activeRoomId, activeConversation, mobileView, teamUpdatesOpen, chatUser?.id])
 
-  // Disengage bottom-pinning on the very first touch, pointer, or wheel input
-  // so mobile scrolling never fights initial hydration or resize anchoring.
-  useEffect(() => {
-    const el = messagesContainerRef.current
-    if (!el) return undefined
-    const onUserIntent = () => disengagePinOnUserIntent(pinStateRef.current)
-    el.addEventListener('touchstart', onUserIntent, { passive: true })
-    el.addEventListener('pointerdown', onUserIntent, { passive: true })
-    el.addEventListener('wheel', onUserIntent, { passive: true })
-    return () => {
-      el.removeEventListener('touchstart', onUserIntent)
-      el.removeEventListener('pointerdown', onUserIntent)
-      el.removeEventListener('wheel', onUserIntent)
-    }
-  }, [])
-
   // 3a. Scroll on timeline updates without smooth-scrolling across rooms or yanking
   // an untouched/reading user after they already started scrolling up.
   useEffect(() => {
@@ -4843,8 +4882,9 @@ export default function ChatConversation() {
       if (el) pinStateRef.current.expectedTop = el.scrollTop
     } else if (decision.action === 'smooth') {
       if (decision.clearUserInteracted) {
+        // A fresh page replacing the cache can also end with our message.
+        // Keep any opening pin until the new rows and media have settled.
         pinStateRef.current.userInteracted = false
-        pinStateRef.current.active = false
       }
       scrollToBottom(true)
     }
@@ -4864,39 +4904,38 @@ export default function ChatConversation() {
     }
   }, [peerTyping, showScrollBottomFab, scrollToBottom])
 
-  // 3c. Re-pin via ResizeObserver (zero 60fps rAF polling) while a freshly opened
-  // chat settles (cached rows replaced, attachments/decryptions sizing in),
-  // stopping at once when the user touches/scrolls or after the settle window.
-  useEffect(() => {
-    if (!activeRoomId) return undefined
+  // 3c. The first batch can arrive long after the room opens. Start the
+  // settle window with actual rows, then follow image and viewport resizes.
+  const hasTimelineItems = timelineItems.length > 0
+  useLayoutEffect(() => {
     const el = messagesContainerRef.current
     const contentEl = messagesContentRef.current
-    if (!el || !contentEl || typeof ResizeObserver === 'undefined') return undefined
-
-    let stopTimer = null
-    const observer = new ResizeObserver(() => {
-      const state = pinStateRef.current
-      if (!sameId(state.roomId, activeRoomId) || !shouldAutoPinOnResize(state)) {
-        observer.disconnect()
-        return
-      }
-      const targetTop = Math.max(0, el.scrollHeight - el.clientHeight)
-      if (Math.abs(el.scrollTop - targetTop) > 1) {
-        el.scrollTop = targetTop
-      }
-      state.expectedTop = el.scrollTop
-    })
-    observer.observe(contentEl)
-    stopTimer = setTimeout(() => {
-      pinStateRef.current.active = false
-      observer.disconnect()
-    }, INITIAL_SETTLE_PIN_MS)
-
-    return () => {
-      if (stopTimer) clearTimeout(stopTimer)
-      observer.disconnect()
+    const state = pinStateRef.current
+    if (!displayedRoomId || !hasTimelineItems || !el || !contentEl || !state.active || state.userInteracted) return
+    state.settleUntil = Date.now() + INITIAL_SETTLE_PIN_MS
+    const pin = () => {
+      if (state === pinStateRef.current) pinOpeningRoomToBottom(state, el)
     }
-  }, [activeRoomId, mobileView])
+    pin()
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(pin)
+    observer?.observe(contentEl)
+    observer?.observe(el)
+    const stopTimer = setTimeout(() => {
+      state.active = false
+      observer?.disconnect()
+    }, INITIAL_SETTLE_PIN_MS)
+    return () => {
+      clearTimeout(stopTimer)
+      observer?.disconnect()
+    }
+  }, [displayedRoomId, mobileView, roomReselection, hasTimelineItems])
+
+  // The timeline and the slice rendered by ChatMessageList can commit in
+  // separate renders. Position the final slice before the browser paints it.
+  useLayoutEffect(() => {
+    if (!hasTimelineItems || messageWindow.end !== groupedMessagesRef.current.length) return
+    pinOpeningRoomToBottom(pinStateRef.current, messagesContainerRef.current)
+  }, [messageWindow, hasTimelineItems])
 
   // Sound Effects preference: chime once for a new incoming message in the
   // open room. Room switches and older-page merges are treated as baseline.
@@ -5117,6 +5156,9 @@ export default function ChatConversation() {
     const savedDraft = isTeamChat ? '' : (drafts[conv.id] || '')
     setInputText(savedDraft)
     setShowAttachmentTray(false)
+    if (sameId(activeRoomId, conv.id) && mobileView === 'chat') {
+      setRoomReselection((version) => version + 1)
+    }
     setMobileView('chat')
     selectConversation(conv)
     requestAnimationFrame(() => {
@@ -7211,7 +7253,10 @@ export default function ChatConversation() {
   const handleEnablePush = async () => {
     const res = await enablePushNotifications()
     if (isCapacitorNative()) {
-      getAppPermissionsStatus().then(setAppPermissions).catch(() => {})
+      getAppPermissionsStatus().then((status) => {
+        appPermissionsRef.current = status
+        setAppPermissions(status)
+      }).catch(() => {})
     }
     await refreshPushRuntimeState().catch(() => {})
     if (res?.success) {
@@ -7222,6 +7267,21 @@ export default function ChatConversation() {
       await openNativeAppSettings()
     } else {
       toast.error(res?.error || 'Could not enable notifications')
+    }
+  }
+
+  const handleFullScreenSettings = async () => {
+    // The banner or sheet may still show the status from before Settings.
+    const status = await getAppPermissionsStatus()
+    appPermissionsRef.current = status
+    setAppPermissions(status)
+    if (status.fullScreenIntent === true) {
+      setShowFullScreenPromptModal(false)
+      toast.success('Android full-screen access is enabled')
+    } else if (status.fullScreenIntent === false) {
+      if (!await openNativeFullScreenIntentSettings()) toast.error('Could not open Android settings')
+    } else {
+      toast.error('Could not check full-screen access. Please try again.')
     }
   }
 
@@ -7236,14 +7296,18 @@ export default function ChatConversation() {
       setFullScreenCallUi(next)
       if (isCapacitorNative()) syncNativeFullScreenCallUi(next)
     }
-    if (isCapacitorNative() && appPermissions?.fullScreenIntent === false) {
-      await openNativeFullScreenIntentSettings()
+    if (isCapacitorNative()) {
+      await handleFullScreenSettings()
     } else {
       toast.success('Full-screen incoming call UI enabled')
     }
   }
 
   const handleAlertNudgeAction = async () => {
+    if (alertNudgeMode === 'native_fullscreen_revoked') {
+      await handleFullScreenSettings()
+      return
+    }
     if (alertNudgeMode === 'native_fullscreen') {
       await handleAllowFullScreenAlerts()
       return
@@ -7477,10 +7541,15 @@ export default function ChatConversation() {
       anchorIndex = groupedMessages.findIndex((group) => group.messages.some((message) => sameId(message.id, anchorId)))
       searchPageAnchorRef.current = null
     }
+    const opening = pinStateRef.current.active
     setMessageWindow((prev) => {
       let next
       if (anchorIndex >= 0) {
         next = { start: anchorIndex, end: Math.min(total, anchorIndex + prev.end - prev.start) }
+      } else if (opening) {
+        // Hydrating a cached tail can look like a prepend. Only an explicit
+        // history request should switch the window to the oldest rows.
+        next = computeInitialMessageWindow(total)
       } else if (total <= DEFAULT_MESSAGE_WINDOW_SIZE) {
         next = { start: 0, end: total }
       } else if (total > prevMeta.total && !sameId(headId, prevMeta.headId) && sameId(tailId, prevMeta.tailId)) {
@@ -7499,7 +7568,7 @@ export default function ChatConversation() {
       return prev.start === next.start && prev.end === next.end ? prev : next
     })
     prevWindowMetaRef.current = { roomId: activeRoomId, total, headId, tailId }
-  }, [activeRoomId, groupedMessages])
+  }, [activeRoomId, groupedMessages, displayedRoomId, mobileView, roomReselection])
 
   // Track which bubbles have already rendered or reconciled from an optimistic
   // send so live sends/receives animate crisply without double-popping or
@@ -7725,6 +7794,7 @@ export default function ChatConversation() {
 
   const handleSearchOlder = async () => {
     if (!messagesHasMore || useChatStore.getState().loadingOlderMessages) return
+    stopOpeningPin()
     searchPageAnchorRef.current = groupedMessagesRef.current[messageWindowRef.current.start]?.message.id
     const page = await loadOlderMessages()
     const current = useChatStore.getState()
@@ -7741,17 +7811,18 @@ export default function ChatConversation() {
 
   const scrollToMessageId = useCallback((msgId, { ringHighlight = false, instant = false } = {}) => {
     if (!msgId) return
+    disengagePinOnUserIntent(pinStateRef.current)
     const groups = groupedMessagesRef.current || []
     const targetIdx = groups.findIndex((g) => (
       sameId(g.message?.id, msgId) || (g.messages || []).some((pm) => sameId(pm.id, msgId))
     ))
     const rowId = groups[targetIdx]?.message.id ?? msgId
-    const highlightAndScroll = () => {
+    const highlightAndScroll = (jumpInstantly = instant) => {
       const targetId = ringHighlight ? `msg-${rowId}` : `chat-msg-${rowId}`
       const el = document.getElementById(targetId) || document.getElementById(`chat-msg-${rowId}`)
       if (el) {
         const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
-        el.scrollIntoView({ behavior: instant || reduceMotion ? 'instant' : 'smooth', block: 'center', inline: 'nearest' })
+        el.scrollIntoView({ behavior: jumpInstantly || reduceMotion ? 'instant' : 'smooth', block: 'center', inline: 'nearest' })
         if (messagesContainerRef.current && messagesContainerRef.current.scrollLeft !== 0) {
           messagesContainerRef.current.scrollLeft = 0
         }
@@ -7778,18 +7849,22 @@ export default function ChatConversation() {
 
     const curWin = messageWindowRef.current
     if (targetIdx >= 0 && (targetIdx < curWin.start || targetIdx >= curWin.end)) {
+      // Center the target as soon as its slice mounts. Waiting two frames
+      // lets the previous bottom position advance the window past the match.
+      pendingWindowJumpRef.current = () => highlightAndScroll(true)
       setMessageWindow((prev) => ensureMessageIndexInWindow(prev, targetIdx, groups.length, DEFAULT_MESSAGE_WINDOW_SIZE))
-      requestAnimationFrame(() => {
-        requestAnimationFrame(() => {
-          highlightAndScroll()
-        })
-      })
       return
     }
     if (!highlightAndScroll() && ringHighlight) {
       toast('Message is further up in history')
     }
   }, [])
+
+  useLayoutEffect(() => {
+    const jump = pendingWindowJumpRef.current
+    pendingWindowJumpRef.current = null
+    jump?.()
+  }, [messageWindow])
 
   // Resolve quotes against the same paginated, decrypted timeline used for reading.
   // Keep the reply visible until the target's window has actually mounted.
@@ -9762,7 +9837,8 @@ export default function ChatConversation() {
                     )
                   }
                   const isSelected = sameId(activeRoomId, conv.id)
-                  const isOnline = !ghostSettings?.hide_online_status && Boolean(
+                  const isConvGroup = isGroupConversation(conv)
+                  const isOnline = !isConvGroup && !ghostSettings?.hide_online_status && Boolean(
                     (sameId(activeRoomId, conv.id) && isContactOnline) || 
                     conv.contact_online ||
                     conv.other_user?.is_online ||
@@ -9771,6 +9847,16 @@ export default function ChatConversation() {
                   const roomDraft = drafts[conv.id]?.trim()
                   const hasDraft = Boolean(roomDraft && !isSelected)
                   const isSentByMe = Boolean(chatUser?.id && sameId(conv.last_message_user_id, chatUser.id) && conv.last_message)
+                  const groupSenderPrefix = (
+                    isConvGroup &&
+                    !isSentByMe &&
+                    conv.last_message &&
+                    conv.last_message_user_id != null &&
+                    conv.last_message_type !== 'deleted' &&
+                    conv.last_message_type !== 'call'
+                  )
+                    ? formatGroupSenderPrefix(conv.last_message_sender_name)
+                    : ''
                   const isPinned = pinnedRoomIds.some((id) => sameId(id, conv.id))
                   const isPeerTypingThisRoom = !ghostSettings?.hide_typing_indicator && Boolean(sameId(activeRoomId, conv.id) && peerTyping)
                   const friendTarget = getFriendForConversation(conv)
@@ -9892,8 +9978,8 @@ export default function ChatConversation() {
                                   <span className={`w-1.5 h-1.5 rounded-full animate-typing-dot-3 ${isLight ? 'bg-amber-500' : 'bg-[#facc15]'}`} />
                                 </span>
                                 <span className="truncate tracking-tight text-xs sm:text-[11px]">
-                                  {(conv.is_group || conv.room_type === 'group') && peerTypingUser?.name
-                                    ? `${peerTypingUser.name.split(' ')[0]} typing…`
+                                  {isConvGroup && peerTypingUser?.name
+                                    ? `${formatGroupSenderPrefix(peerTypingUser.name)} typing…`
                                     : 'typing…'}
                                 </span>
                               </div>
@@ -9922,6 +10008,16 @@ export default function ChatConversation() {
                                     </span>
                                   )
                                 })()}
+
+                                {groupSenderPrefix && (
+                                  <span className={`shrink-0 text-[13.5px] font-semibold ${
+                                    conv.unread_count > 0
+                                      ? (isLight ? 'text-slate-900' : 'text-white')
+                                      : (isLight ? 'text-slate-600' : 'text-zinc-300')
+                                  }`}>
+                                    {groupSenderPrefix}:
+                                  </span>
+                                )}
 
                                 {/* Rich media snippet indicator */}
                                 {conv.last_message_type === 'audio' ? (
@@ -10323,8 +10419,8 @@ export default function ChatConversation() {
                           )}
                           <span className="truncate">
                             {(peerTyping && !ghostSettings?.hide_typing_indicator)
-                              ? ((activeConversation?.is_group || activeConversation?.room_type === 'group') && peerTypingUser?.name
-                                ? `${peerTypingUser.name.split(' ')[0]} typing…`
+                              ? (isGroupConversation(activeConversation) && peerTypingUser?.name
+                                ? `${formatGroupSenderPrefix(peerTypingUser.name)} typing…`
                                 : 'typing…')
                               : activeConversation?.is_group
                                 ? `${activeConversation?.member_count || 0} members`
@@ -10758,6 +10854,12 @@ export default function ChatConversation() {
               <div 
                 ref={messagesContainerRef}
                 onScroll={handleMessagesScroll}
+                onWheel={stopOpeningPin}
+                onTouchStart={stopOpeningPin}
+                onPointerDown={stopOpeningPin}
+                onKeyDown={(event) => {
+                  if (['ArrowUp', 'PageUp', 'Home'].includes(event.key)) stopOpeningPin()
+                }}
                 style={{
                   overflowX: 'hidden',
                   touchAction: 'pan-y',
@@ -11010,7 +11112,7 @@ export default function ChatConversation() {
                     chatUserId={chatUser?.id}
                     chatUserUsername={chatUser?.username}
                     activeRoomId={activeRoomId}
-                    isGroupRoom={activeConversation?.room_type === 'group'}
+                    isGroupRoom={isGroupConversation(activeConversation)}
                     contactDisplayName={getContactDisplayName(activeConversation)}
                     otherUserId={activeConversation?.other_user?.id || null}
                     isLight={isLight}
@@ -13589,20 +13691,24 @@ export default function ChatConversation() {
                           }`} />
                         </button>
                       </div>
-                      {isCapacitorNative() && fullScreenCallUi && appPermissions && appPermissions.fullScreenIntent === false && (
-                        <button
-                          type="button"
-                          onClick={() => openNativeFullScreenIntentSettings()}
-                          className={`w-full px-2.5 py-2 rounded-xl border text-[11px] font-bold flex items-center justify-between gap-2 transition-all cursor-pointer ${
-                            isLight
-                              ? 'bg-white border-amber-300 text-amber-800 hover:bg-amber-50'
-                              : 'bg-[#27272a] border-yellow-500/30 text-[#facc15] hover:bg-yellow-500/10'
-                          }`}
-                        >
-                          <span className="text-left">Allow Lock-Screen Full-Screen Calls (Android Settings)</span>
-                          <span className="text-[9px] font-black uppercase shrink-0">Allow</span>
-                        </button>
-                      )}
+                      {isCapacitorNative() && fullScreenCallUi && (() => {
+                        const fsAction = getNativeFullScreenSettingsAction(appPermissions)
+                        if (!fsAction) return null
+                        return (
+                          <button
+                            type="button"
+                            onClick={handleFullScreenSettings}
+                            className={`w-full px-2.5 py-2 rounded-xl border text-[11px] font-bold flex items-center justify-between gap-2 transition-all cursor-pointer ${
+                              isLight
+                                ? 'bg-white border-amber-300 text-amber-800 hover:bg-amber-50'
+                                : 'bg-[#27272a] border-yellow-500/30 text-[#facc15] hover:bg-yellow-500/10'
+                            }`}
+                          >
+                            <span className="text-left">{fsAction.buttonLabel}</span>
+                            <span className="text-[9px] font-black uppercase shrink-0">{fsAction.cta}</span>
+                          </button>
+                        )
+                      })()}
                     </div>
 
                     <div className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
@@ -13749,20 +13855,24 @@ export default function ChatConversation() {
                             )
                           })}
                         </div>
-                        {appPermissions && appPermissions.fullScreenIntent === false && (
-                          <button
-                            type="button"
-                            onClick={() => openNativeFullScreenIntentSettings()}
-                            className={`w-full px-2.5 py-2 rounded-xl border text-[11px] font-bold flex items-center justify-between gap-2 transition-all cursor-pointer ${
-                              isLight
-                                ? 'bg-white border-amber-300 text-amber-800 hover:bg-amber-50'
-                                : 'bg-[#27272a] border-yellow-500/30 text-[#facc15] hover:bg-yellow-500/10'
-                            }`}
-                          >
-                            <span className="text-left">Full-Screen Call Alerts (Lock Screen)</span>
-                            <span className="text-[9px] font-black uppercase shrink-0">Allow</span>
-                          </button>
-                        )}
+                        {(() => {
+                          const fsAction = getNativeFullScreenSettingsAction(appPermissions)
+                          if (!fsAction) return null
+                          return (
+                            <button
+                              type="button"
+                              onClick={handleFullScreenSettings}
+                              className={`w-full px-2.5 py-2 rounded-xl border text-[11px] font-bold flex items-center justify-between gap-2 transition-all cursor-pointer ${
+                                isLight
+                                  ? 'bg-white border-amber-300 text-amber-800 hover:bg-amber-50'
+                                  : 'bg-[#27272a] border-yellow-500/30 text-[#facc15] hover:bg-yellow-500/10'
+                              }`}
+                            >
+                              <span className="text-left">{fsAction.isRevoked ? 'Full-Screen Call Alerts (Settings)' : 'Full-Screen Call Alerts (Lock Screen)'}</span>
+                              <span className="text-[9px] font-black uppercase shrink-0">{fsAction.cta}</span>
+                            </button>
+                          )
+                        })()}
                       </div>
                     )}
                   </div>
@@ -14443,7 +14553,7 @@ export default function ChatConversation() {
         onToggleLockScreenCall={handleToggleLockScreenCall}
         onUnmuteRoom={unmuteRoom}
         onOpenNativeAppSettings={openNativeAppSettings}
-        onOpenNativeFullScreenIntentSettings={openNativeFullScreenIntentSettings}
+        onOpenNativeFullScreenIntentSettings={handleFullScreenSettings}
       />
 
       {/* ── FULL-SCREEN CALL ALERTS PERMISSION MODAL (ANDROID APK) ── */}
@@ -14931,8 +15041,9 @@ export default function ChatConversation() {
                 ) : (
                   targets.map((c) => {
                     const displayName = getContactDisplayName(c) || 'Chat'
-                    const avatarSrc = c.is_group ? (c.avatar || '') : (c.contact_avatar || c.other_user?.profile_image || '')
-                    const subLabel = c.is_group ? 'Group chat' : (c.contact_username || c.other_user?.username ? `@${c.contact_username || c.other_user?.username}` : 'Chat')
+                    const isTargetGroup = isGroupConversation(c)
+                    const avatarSrc = isTargetGroup ? (c.contact_avatar || c.avatar || '') : (c.contact_avatar || c.other_user?.profile_image || '')
+                    const subLabel = isTargetGroup ? 'Group chat' : (c.contact_username || c.other_user?.username ? `@${c.contact_username || c.other_user?.username}` : 'Chat')
                     const isSending = sameId(forwardingToId, c.id)
                     return (
                       <button
@@ -14947,7 +15058,7 @@ export default function ChatConversation() {
                             src={avatarSrc}
                             alt={displayName}
                             className="w-full h-full object-cover"
-                            fallback={(displayName[0] || 'U').toUpperCase()}
+                            fallback={isTargetGroup ? <Users className="w-4 h-4" /> : (displayName[0] || 'U').toUpperCase()}
                           />
                         </span>
                         <span className="flex-1 min-w-0">

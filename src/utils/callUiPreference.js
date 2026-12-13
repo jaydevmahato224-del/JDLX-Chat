@@ -19,6 +19,32 @@ export const FULLSCREEN_CALL_UI_EVENT = 'jdlx:fullscreen-call-ui-changed'
 export const LOCK_SCREEN_CALL_KEY = 'jdlx_chat_lock_screen_call'
 export const LOCK_SCREEN_CALL_EVENT = 'jdlx:lock-screen-call-changed'
 
+// Only initial Android setup should open the permission modal. A device
+// that loses access later still needs a way to repair it from Settings.
+export function nativeFullScreenAlertMode(status, fullScreenCallUi) {
+  if (!fullScreenCallUi) return 'fullscreen_off'
+  if (status?.fullScreenIntent !== false) return null
+  return status.fullScreenSetupCompleted ? 'native_fullscreen_revoked' : 'native_fullscreen'
+}
+
+export function getNativeFullScreenSettingsAction(status) {
+  if (status?.fullScreenIntent !== false) return null
+  if (status.fullScreenSetupCompleted) {
+    return {
+      isRevoked: true,
+      bannerLabel: 'Android full-screen access is off',
+      buttonLabel: 'Full-Screen Call Alerts (Settings)',
+      cta: 'Settings',
+    }
+  }
+  return {
+    isRevoked: false,
+    bannerLabel: 'Allow lock-screen call alerts',
+    buttonLabel: 'Allow Lock-Screen Full-Screen Calls (Android Settings)',
+    cta: 'Allow',
+  }
+}
+
 function resolveStorage(explicitStorage) {
   if (explicitStorage !== undefined) return explicitStorage
   try {

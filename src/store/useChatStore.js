@@ -106,6 +106,14 @@ import {
   shouldRetryLockedMessages,
   stampMessageKeySignature,
 } from '../utils/storePerformanceHelpers'
+import {
+  isGroupConversation,
+  resolveConversationPeerId,
+  isAuthorizedRoomBroadcastSender,
+  mergeIncomingReactionBroadcast,
+  resolveGroupReadBroadcastHorizon,
+  resolveTypingDisplayName,
+} from '../utils/groupChatHelpers'
 
 const CHAT_THEME_KEY = 'jdlx_chat_theme'
 const TERMS_ACCEPTED_KEY = 'jdlx_chat_terms_accepted'
@@ -501,16 +509,9 @@ async function ensureSupabaseRealtimeAuth(get, requiredTopic = null) {
 // Legacy auth keys are scrubbed at boot via bootstrapChatSession().
 scrubLegacyAuthStorage()
 
-// Resolve the other participant of a 1:1 conversation. Broadcast payloads are
-// never trusted for identity; handlers compare their user_id against this.
-function getConversationPeerId(conv, myId) {
-  if (!conv || !myId) return null
-  if (conv.other_user?.id != null) return conv.other_user.id
-  const userOne = conv.user_id ?? conv.user_one_id
-  const userTwo = conv.user_two_id
-  if (userOne == null && userTwo == null) return null
-  return sameId(userOne, myId) ? userTwo : userOne
-}
+// Resolve the other participant of a 1:1 conversation. Groups and broadcast
+// payloads are excluded; handlers verify identities against this/member_ids.
+const getConversationPeerId = resolveConversationPeerId
 
 export const sortChatMessages = (a, b) => {
   if (!a || !b) return 0
@@ -606,6 +607,34 @@ const inFlightTempSendIds = new Set()
 const resetPeerTypingState = (get, set) => {
   clearTimeout(get()._typingTimer)
   set({ peerTyping: false, peerTypingUser: null, _typingTimer: null })
+}
+
+// Cleanly exit a group conversation when the server revokes membership or retires it.
+const closeRemovedGroupSession = (get, set, roomId) => {
+  if (!roomId) return
+  const uid = get().chatUser?.id
+  if (sameId(get().activeRoomId, roomId)) {
+    get().stopTyping(roomId)
+    get().stopRealtime()
+    if (uid) setCachedActiveRoomId(uid, null)
+    set((state) => ({
+      activeRoomId: null,
+      activeConversation: null,
+      activeRoom: null,
+      messages: [],
+      messagesLoading: false,
+      loadingOlderMessages: false,
+      messagesError: null,
+      peerTyping: false,
+      peerTypingUser: null,
+      peerOnline: false,
+      conversations: state.conversations.filter((c) => !sameId(c.id, roomId)),
+    }))
+  } else {
+    set((state) => ({
+      conversations: state.conversations.filter((c) => !sameId(c.id, roomId)),
+    }))
+  }
 }
 
 // The callee learns about a ringing call by polling /calls/incoming. A Supabase
@@ -2653,6 +2682,8 @@ export const useChatStore = create((set, get) => ({
             if (next.contact_public_key) {
               get().preDeriveRoomKey(next.id, next.contact_public_key).catch(() => {})
             }
+          } else if (isGroupConversation(currentActive)) {
+            closeRemovedGroupSession(get, set, currentActive.id)
           }
         }
       } catch (e) {
@@ -2791,7 +2822,7 @@ export const useChatStore = create((set, get) => ({
         return { success: false, error: json?.message || json?.error || 'Could not add members' }
       }
       const group = json.data || null
-      if (group) get().applyGroupCount(roomId, group.member_count)
+      if (group) get().applyGroupCount(roomId, group.member_count, group)
       return { success: true, group }
     } catch (e) {
       console.warn('Add group members error:', e)
@@ -2812,7 +2843,7 @@ export const useChatStore = create((set, get) => ({
         return { success: false, error: json?.message || json?.error || 'Could not remove the member' }
       }
       const group = json.data || null
-      if (group) get().applyGroupCount(roomId, group.member_count)
+      if (group) get().applyGroupCount(roomId, group.member_count, group)
       return { success: true, group }
     } catch (e) {
       console.warn('Remove group member error:', e)
@@ -2887,16 +2918,29 @@ export const useChatStore = create((set, get) => ({
     }
   },
 
-  applyGroupCount: (roomId, memberCount) => {
+  applyGroupCount: (roomId, memberCount, groupDetails = null) => {
     const count = Number(memberCount)
     if (!Number.isFinite(count)) return
     const bio = `${count} member${count === 1 ? '' : 's'}`
+    const memberIds = Array.isArray(groupDetails?.members)
+      ? groupDetails.members.map((m) => m.id).filter((id) => id != null)
+      : null
+    const patchConv = (c) => {
+      if (!sameId(c.id, roomId)) return c
+      const next = { ...c, member_count: count, contact_bio: bio }
+      if (memberIds) next.member_ids = memberIds
+      if (groupDetails?.title) next.contact_name = groupDetails.title
+      if (groupDetails && Object.prototype.hasOwnProperty.call(groupDetails, 'avatar')) {
+        next.contact_avatar = groupDetails.avatar || null
+      }
+      if (groupDetails?.my_role) next.my_role = groupDetails.my_role
+      if (groupDetails?.creator_id !== undefined) next.creator_id = groupDetails.creator_id
+      return next
+    }
     set((state) => ({
-      conversations: state.conversations.map((c) =>
-        sameId(c.id, roomId) ? { ...c, member_count: count, contact_bio: bio } : c
-      ),
+      conversations: state.conversations.map(patchConv),
       activeConversation: state.activeConversation && sameId(state.activeConversation.id, roomId)
-        ? { ...state.activeConversation, member_count: count, contact_bio: bio }
+        ? patchConv(state.activeConversation)
         : state.activeConversation
     }))
   },
@@ -2979,7 +3023,7 @@ export const useChatStore = create((set, get) => ({
       roomCallsRoomId: conv.id,
       peerTyping: false,
       peerTypingUser: null,
-      peerOnline: get().ghostSettings?.hide_online_status
+      peerOnline: (get().ghostSettings?.hide_online_status || isGroupConversation(conv))
         ? false
         : Boolean(conv.contact_online || conv.other_user?.is_online),
       _peerPresenceKnown: false,
@@ -3319,6 +3363,11 @@ export const useChatStore = create((set, get) => ({
           }
         } else {
           if (!currentRequest()) return
+          if ((res.status === 403 || res.status === 404) && isGroupConversation(preConv || get().activeConversation)) {
+            closeRemovedGroupSession(get, set, targetRoomId)
+            get().fetchConversations().catch(() => {})
+            return
+          }
           const hasCached = get().messages.length > 0
           set({
             messagesLoading: false,
@@ -3441,6 +3490,7 @@ export const useChatStore = create((set, get) => ({
 
     get().stopRealtime()
     const controller = new AbortController()
+    const groupReadWatermarks = new Map()
     let roomWsSubscribed = false
     set({
       realtimeAbort: controller,
@@ -3592,9 +3642,8 @@ export const useChatStore = create((set, get) => ({
             if (payload.room_id != null && !sameId(payload.room_id, roomId)) return
 
             const activeConv = get().activeConversation
-            const isGroupConv = Boolean(activeConv?.is_group || activeConv?.room_type === 'group')
-            const peerId = getConversationPeerId(activeConv, currentMyId)
-            if (!isGroupConv && (!peerId || !sameId(payload.user_id, peerId))) return
+            const isGroupConv = isGroupConversation(activeConv)
+            if (!isAuthorizedRoomBroadcastSender(activeConv, currentMyId, payload.user_id)) return
 
             const isTyping = Boolean(payload.is_typing)
             if (!isTyping) {
@@ -3605,15 +3654,14 @@ export const useChatStore = create((set, get) => ({
               return
             }
 
-            let senderName = ''
-            if (isGroupConv) {
-              const knownMsg = (get().messages || []).find((m) => m && sameId(m.user_id, payload.user_id) && m.sender_name)
-              const knownFriend = (get().friends || []).find((f) => sameId(f.friend_id ?? f.id, payload.user_id))
-              const rawHint = typeof payload.user_name === 'string' ? payload.user_name.trim().slice(0, 32) : ''
-              senderName = knownMsg?.sender_name || knownFriend?.name || rawHint || ''
-            } else {
-              senderName = activeConv?.contact_name || activeConv?.other_user?.name || ''
-            }
+            const senderName = resolveTypingDisplayName({
+              isGroup: isGroupConv,
+              peerId: payload.user_id,
+              hintName: payload.user_name,
+              activeConv,
+              messages: get().messages,
+              friends: get().friends,
+            })
 
             clearTimeout(get()._typingTimer)
             const timer = setTimeout(() => {
@@ -3640,17 +3688,35 @@ export const useChatStore = create((set, get) => ({
             const maxKnownId = knownIds.length ? Math.max(...knownIds) : 0
             if (!maxKnownId || lastReadId > maxKnownId) return
 
+            const activeConv = get().activeConversation
+            if (!isAuthorizedRoomBroadcastSender(activeConv, currentMyId, payload.user_id)) return
+
             if (currentMyId && roomId) {
               setStoredDeliveredId(currentMyId, roomId, lastReadId)
             }
 
+            const { deliveredHorizon, readHorizon } = resolveGroupReadBroadcastHorizon(
+              activeConv,
+              currentMyId,
+              groupReadWatermarks,
+              payload.user_id,
+              lastReadId,
+            )
+
             set((state) => ({
-              peerLastReadId: Math.max(state.peerLastReadId || 0, lastReadId),
-              peerLastDeliveredId: Math.max(state.peerLastDeliveredId || 0, lastReadId),
-              messages: state.messages.map((m) =>
-                m.id <= lastReadId ? { ...m, is_read: 1, is_delivered: 1 } : m
-              )
+              peerLastReadId: readHorizon > 0 ? Math.max(state.peerLastReadId || 0, readHorizon) : (state.peerLastReadId || 0),
+              peerLastDeliveredId: Math.max(state.peerLastDeliveredId || 0, deliveredHorizon),
+              messages: state.messages.map((m) => {
+                const nextRead = m.is_read || (readHorizon > 0 && m.id <= readHorizon ? 1 : 0)
+                const nextDelivered = m.is_delivered || (m.id <= deliveredHorizon ? 1 : 0)
+                return (nextRead !== m.is_read || nextDelivered !== m.is_delivered)
+                  ? { ...m, is_read: nextRead, is_delivered: nextDelivered }
+                  : m
+              })
             }))
+            if (isGroupConversation(activeConv)) {
+              scheduleConversationsRefresh(get, 250)
+            }
           })
           .on('broadcast', { event: 'reaction' }, ({ payload }) => {
             const target = get().messages.find(
@@ -3658,13 +3724,16 @@ export const useChatStore = create((set, get) => ({
             )
             if (!target || !payload?.reactions) return
             const currentMyId = get().chatUser?.id
-            const peerId = getConversationPeerId(get().activeConversation, currentMyId)
-            const sender = String(payload.user_id)
-            if (!peerId) return
-            if (sender !== String(currentMyId) && sender !== String(peerId)) return
+            const activeConv = get().activeConversation
+            if (!isAuthorizedRoomBroadcastSender(activeConv, currentMyId, payload.user_id)) return
+            const nextReactions = mergeIncomingReactionBroadcast(
+              target.reactions,
+              payload.reactions,
+              sameId(payload.user_id, currentMyId)
+            )
             set((state) => ({
               messages: state.messages.map((m) =>
-                sameId(m.id, target.id) ? { ...m, reactions: payload.reactions } : m
+                sameId(m.id, target.id) ? { ...m, reactions: nextReactions } : m
               )
             }))
           })
@@ -3674,10 +3743,8 @@ export const useChatStore = create((set, get) => ({
             )
             if (!target) return
             const currentMyId = get().chatUser?.id
-            const peerId = getConversationPeerId(get().activeConversation, currentMyId)
-            const sender = String(payload.user_id)
-            if (!peerId) return
-            if (sender !== String(currentMyId) && sender !== String(peerId)) return
+            const activeConv = get().activeConversation
+            if (!isAuthorizedRoomBroadcastSender(activeConv, currentMyId, payload.user_id)) return
             set((state) => ({
               messages: state.messages.map((m) =>
                 sameId(m.id, target.id)
@@ -3685,9 +3752,13 @@ export const useChatStore = create((set, get) => ({
                   : m
               )
             }))
+            scheduleConversationsRefresh(get, 200)
+          })
+          .on('broadcast', { event: 'group_updated' }, () => {
+            scheduleConversationsRefresh(get, 100)
           })
           .on('presence', { event: 'sync' }, () => {
-            if (get().ghostSettings?.hide_online_status) {
+            if (get().ghostSettings?.hide_online_status || isGroupConversation(get().activeConversation)) {
               set({ _peerPresenceKnown: false, peerOnline: false })
               return
             }
@@ -3712,13 +3783,9 @@ export const useChatStore = create((set, get) => ({
           })
           .on('presence', { event: 'leave' }, ({ key }) => {
             const activeConv = get().activeConversation
+            if (isGroupConversation(activeConv)) return
             const currentMyId = get().chatUser?.id
-            const convUserId = activeConv?.user_id || activeConv?.user_one_id
-            const otherId = activeConv?.other_user?.id || (
-              sameId(convUserId, currentMyId)
-                ? activeConv?.user_two_id
-                : convUserId
-            )
+            const otherId = getConversationPeerId(activeConv, currentMyId)
             if (otherId && key === `user_${otherId}`) {
               const hidden = Boolean(get().ghostSettings?.hide_online_status)
               set({
@@ -3823,6 +3890,11 @@ export const useChatStore = create((set, get) => ({
 
           const json = await res.json().catch(() => null)
           if (!res.ok || !json?.success) {
+            if ((res.status === 403 || res.status === 404) && sameId(get().activeRoomId, roomId) && isGroupConversation(get().activeConversation)) {
+              closeRemovedGroupSession(get, set, roomId)
+              get().fetchConversations().catch(() => {})
+              return
+            }
             await wait(1500)
             continue
           }
@@ -3835,7 +3907,8 @@ export const useChatStore = create((set, get) => ({
           // zustand and skips notifying listeners entirely.
           // After a presence leave, the server's 90-second last_seen window
           // can still report "online"; do not resurrect a false presence.
-          const nextPeerOnline = get().ghostSettings?.hide_online_status
+          const isGroupConv = isGroupConversation(get().activeConversation)
+          const nextPeerOnline = (isGroupConv || get().ghostSettings?.hide_online_status)
             ? false
             : Boolean(
                 (get()._peerPresenceKnown && get().peerOnline) ||
@@ -3843,31 +3916,40 @@ export const useChatStore = create((set, get) => ({
                 get().activeConversation?.contact_online ||
                 get().activeConversation?.other_user?.is_online
               )
-          const nextPeerLastSeen = get().ghostSettings?.hide_last_seen ? null : (data.peer_last_seen ?? undefined)
+          const nextPeerLastSeen = (isGroupConv || get().ghostSettings?.hide_last_seen) ? null : (data.peer_last_seen ?? undefined)
           const nextPeerTyping = get().ghostSettings?.hide_typing_indicator
             ? false
             : Boolean(data.peer_typing)
           set((state) => {
             const convChanged = (
-              nextPeerLastSeen !== undefined
+              !isGroupConv
+              && nextPeerLastSeen !== undefined
               && state.activeConversation
               && sameId(state.activeConversation.id, roomId)
               && state.activeConversation.contact_last_seen !== nextPeerLastSeen
             )
+            const nextTypingId = nextPeerTyping ? (data.peer_typing_user_id ?? null) : null
+            const typingChanged = (
+              state.peerTyping !== nextPeerTyping
+              || (nextPeerTyping && !sameId(state.peerTypingUser?.id, nextTypingId))
+            )
             if (
               state.peerOnline === nextPeerOnline
-              && state.peerTyping === nextPeerTyping
+              && !typingChanged
               && !convChanged
             ) return state
             const patch = { peerOnline: nextPeerOnline, peerTyping: nextPeerTyping }
             if (nextPeerTyping && data.peer_typing_user_id) {
               const peerId = data.peer_typing_user_id
-              const knownFriend = (get().friends || []).find((f) => sameId(f.friend_id ?? f.id, peerId))
               const activeConv = get().activeConversation
-              const peerName = knownFriend?.name
-                || activeConv?.contact_name
-                || activeConv?.other_user?.name
-                || ''
+              const peerName = resolveTypingDisplayName({
+                isGroup: isGroupConversation(activeConv),
+                peerId,
+                hintName: data.peer_typing_user_name,
+                activeConv,
+                messages: get().messages,
+                friends: get().friends,
+              })
               patch.peerTypingUser = { id: peerId, name: peerName }
               clearTimeout(get()._typingTimer)
               const timer = setTimeout(() => {
@@ -4715,14 +4797,9 @@ export const useChatStore = create((set, get) => ({
           }).catch((e) => console.warn('[SUPABASE] Broadcast message error:', e))
         }
 
-        // 2. Instant notification ping to recipient's personal user channel (safe helper, no leaks)
+        // 2. Instant notification ping to recipient's personal user channel (direct rooms only; groups fan out server-side)
         const currentMyId = get().chatUser?.id
-        const convUserId = activeConv?.user_id || activeConv?.user_one_id
-        const otherUserId = activeConv?.other_user?.id || (
-          sameId(convUserId, currentMyId)
-            ? activeConv?.user_two_id
-            : convUserId
-        )
+        const otherUserId = getConversationPeerId(activeConv, currentMyId)
         if (otherUserId) {
           sendSupabaseUserAlert(otherUserId, 'incoming_chat', {
             room_id: targetRoomId,
@@ -5107,6 +5184,11 @@ export const useChatStore = create((set, get) => ({
             const lastReadId = Number(payload?.last_read_id)
             const roomId = payload?.room_id
             if (!payload || !lastReadId) return
+            const targetConv = (get().conversations || []).find((c) => sameId(c.id, roomId))
+            if (isGroupConversation(targetConv)) {
+              scheduleConversationsRefresh(get, 250)
+              return
+            }
             const uid = get().chatUser?.id
             if (uid && roomId) {
               setStoredDeliveredId(uid, roomId, lastReadId)
@@ -5125,6 +5207,11 @@ export const useChatStore = create((set, get) => ({
               )
               return patch
             })
+          })
+          .on('broadcast', { event: 'group_updated' }, () => {
+            scheduleConversationsRefresh(get, 100)
+            get().fetchNotifications()
+            get().fetchUnreadCount()
           })
           .on('broadcast', { event: 'friend_event' }, (msg) => {
             // New friend request / accepted request / contact joined JDLX Chat.

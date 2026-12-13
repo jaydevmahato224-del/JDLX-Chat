@@ -4,6 +4,8 @@ import android.Manifest;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.Settings;
@@ -42,6 +44,8 @@ public class AppPermissionsPlugin extends Plugin {
 
     private static final String PREFS_NAME = "jdlx_app_permissions";
     private static final String KEY_ASKED_PREFIX = "asked_";
+    private static final String KEY_FULL_SCREEN_SETUP = "full_screen_setup_completed";
+    private static final String KEY_FULL_SCREEN_TRACKED = "full_screen_setup_tracked";
 
     private static final String[] STARTUP_ALIASES = new String[] {
         ALIAS_CONTACTS,
@@ -52,6 +56,87 @@ public class AppPermissionsPlugin extends Plugin {
 
     private SharedPreferences prefs() {
         return getContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+    }
+
+    static boolean hasPriorAskedPermission(SharedPreferences sp) {
+        if (sp == null) return false;
+        for (String alias : STARTUP_ALIASES) {
+            if (sp.getBoolean(KEY_ASKED_PREFIX + alias, false)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean resolveFullScreenSetupCompleted(
+        boolean previouslyCompleted,
+        boolean currentlyAllowed,
+        boolean isLegacyUpgrade
+    ) {
+        return previouslyCompleted || currentlyAllowed || isLegacyUpgrade;
+    }
+
+    private static boolean isInPlacePackageUpgrade(Context context) {
+        if (context == null) return false;
+        try {
+            PackageManager pm = context.getPackageManager();
+            if (pm == null) return false;
+            PackageInfo info;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                info = pm.getPackageInfo(context.getPackageName(), PackageManager.PackageInfoFlags.of(0));
+            } else {
+                info = pm.getPackageInfo(context.getPackageName(), 0);
+            }
+            return info != null && (info.lastUpdateTime - info.firstInstallTime) > 5_000L;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    static boolean syncFullScreenSetupState(Context context, boolean currentlyAllowed, boolean allowLegacyUpgradeCheck) {
+        if (context == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            return currentlyAllowed;
+        }
+        SharedPreferences sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        boolean completed = sp.getBoolean(KEY_FULL_SCREEN_SETUP, false);
+        boolean tracked = sp.getBoolean(KEY_FULL_SCREEN_TRACKED, false);
+        boolean legacyUpgrade = allowLegacyUpgradeCheck
+            && !tracked
+            && !completed
+            && isInPlacePackageUpgrade(context)
+            && hasPriorAskedPermission(sp);
+        boolean resolved = resolveFullScreenSetupCompleted(completed, currentlyAllowed, legacyUpgrade);
+        if ((resolved && !completed) || !tracked) {
+            SharedPreferences.Editor editor = sp.edit();
+            if (resolved && !completed) {
+                editor.putBoolean(KEY_FULL_SCREEN_SETUP, true);
+            }
+            if (!tracked) {
+                editor.putBoolean(KEY_FULL_SCREEN_TRACKED, true);
+            }
+            editor.apply();
+        }
+        return resolved;
+    }
+
+    static void recordFullScreenSetupIfAllowed(Context context, boolean currentlyAllowed) {
+        if (context == null || !currentlyAllowed || Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            return;
+        }
+        SharedPreferences sp = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        if (!sp.getBoolean(KEY_FULL_SCREEN_SETUP, false) || !sp.getBoolean(KEY_FULL_SCREEN_TRACKED, false)) {
+            sp.edit()
+                .putBoolean(KEY_FULL_SCREEN_SETUP, true)
+                .putBoolean(KEY_FULL_SCREEN_TRACKED, true)
+                .apply();
+        }
+    }
+
+    @Override
+    public void load() {
+        super.load();
+        boolean allowed = CallNotificationHelper.canUseFullScreenIntent(getContext());
+        syncFullScreenSetupState(getContext(), allowed, true);
     }
 
     private String resolveAliasState(String alias) {
@@ -75,7 +160,14 @@ public class AppPermissionsPlugin extends Plugin {
         result.put(ALIAS_MICROPHONE, resolveAliasState(ALIAS_MICROPHONE));
         result.put(ALIAS_CAMERA, resolveAliasState(ALIAS_CAMERA));
         result.put(ALIAS_NOTIFICATIONS, resolveAliasState(ALIAS_NOTIFICATIONS));
-        result.put("fullScreenIntent", CallNotificationHelper.canUseFullScreenIntent(getContext()));
+        boolean allowed = CallNotificationHelper.canUseFullScreenIntent(getContext());
+        result.put("fullScreenIntent", allowed);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            // Remember completed setup across APK updates. A later revocation
+            // still takes effect immediately in CallNotificationHelper.
+            boolean setupCompleted = syncFullScreenSetupState(getContext(), allowed, false);
+            result.put("fullScreenSetupCompleted", setupCompleted);
+        }
         return result;
     }
 

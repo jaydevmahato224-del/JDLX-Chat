@@ -4,10 +4,49 @@ import {
   FULLSCREEN_CALL_UI_KEY,
   FULLSCREEN_CALL_UI_EVENT,
   getFullScreenCallUiPlatformHint,
+  getNativeFullScreenSettingsAction,
   isFullScreenCallUiEnabled,
+  nativeFullScreenAlertMode,
   setFullScreenCallUiEnabled,
   subscribeFullScreenCallUi,
 } from './callUiPreference.js'
+
+test('an APK update never needs setup again when Android still grants access', () => {
+  for (const fullScreenSetupCompleted of [undefined, false, true]) {
+    const status = { fullScreenIntent: true, fullScreenSetupCompleted }
+    assert.equal(nativeFullScreenAlertMode(status, true), null)
+    assert.equal(nativeFullScreenAlertMode(status, false), 'fullscreen_off')
+  }
+})
+
+test('a revoked grant offers settings without treating prior setup as current access', () => {
+  const denied = { fullScreenIntent: false }
+  assert.equal(nativeFullScreenAlertMode(denied, true), 'native_fullscreen')
+  assert.equal(nativeFullScreenAlertMode(denied, false), 'fullscreen_off')
+  const revoked = { ...denied, fullScreenSetupCompleted: true }
+  assert.equal(nativeFullScreenAlertMode(revoked, true), 'native_fullscreen_revoked')
+  assert.equal(nativeFullScreenAlertMode(revoked, false), 'fullscreen_off')
+  assert.equal(nativeFullScreenAlertMode({ ...revoked, fullScreenIntent: true }, true), null)
+})
+
+test('an unavailable permission check does not trigger the Android setup prompt', () => {
+  for (const status of [null, {}, { fullScreenIntent: null }]) {
+    assert.equal(nativeFullScreenAlertMode(status, true), null)
+    assert.equal(getNativeFullScreenSettingsAction(status), null)
+  }
+})
+
+test('getNativeFullScreenSettingsAction distinguishes initial setup from post-update revocation', () => {
+  assert.equal(getNativeFullScreenSettingsAction({ fullScreenIntent: true, fullScreenSetupCompleted: true }), null)
+
+  const initial = getNativeFullScreenSettingsAction({ fullScreenIntent: false, fullScreenSetupCompleted: false })
+  assert.equal(initial?.isRevoked, false)
+  assert.equal(initial?.cta, 'Allow')
+
+  const revoked = getNativeFullScreenSettingsAction({ fullScreenIntent: false, fullScreenSetupCompleted: true })
+  assert.equal(revoked?.isRevoked, true)
+  assert.equal(revoked?.cta, 'Settings')
+})
 
 function createMemoryStorage() {
   const map = new Map()

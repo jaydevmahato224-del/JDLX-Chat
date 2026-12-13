@@ -16,6 +16,9 @@ const WEB_FALLBACK_STATUS = {
   fullScreenIntent: true
 }
 
+// An unavailable Android bridge cannot confirm special access.
+const NATIVE_UNKNOWN_STATUS = { ...WEB_FALLBACK_STATUS, fullScreenIntent: null }
+
 /**
  * Request all runtime Android permissions once on app open using a single shared
  * promise so other startup hooks (e.g. FCM registration) never fire a colliding
@@ -35,7 +38,7 @@ export function ensureStartupPermissions({ force = false } = {}) {
         () => AppPermissions.requestStartupPermissions({ force }),
         15000
       )
-      return status || { ...WEB_FALLBACK_STATUS }
+      return status || { ...NATIVE_UNKNOWN_STATUS }
     } catch (err) {
       console.warn('[permissions] startup permission prompt failed:', err)
       return await getAppPermissionsStatus()
@@ -61,10 +64,10 @@ export async function waitForStartupPermissions() {
 export async function getAppPermissionsStatus() {
   if (!isNative()) return { ...WEB_FALLBACK_STATUS }
   try {
-    return (await AppPermissions.getStatus()) || { ...WEB_FALLBACK_STATUS }
+    return (await AppPermissions.getStatus()) || { ...NATIVE_UNKNOWN_STATUS }
   } catch (err) {
     console.warn('[permissions] status check failed:', err)
-    return { ...WEB_FALLBACK_STATUS }
+    return { ...NATIVE_UNKNOWN_STATUS }
   }
 }
 

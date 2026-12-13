@@ -793,7 +793,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                             {
                               roomId: activeRoomId,
                               senderId: !isUser ? (m.user_id || otherUserId || null) : null,
-                              senderName: !isUser ? contactDisplayName : '',
+                              senderName: !isUser ? (isGroupRoom ? (m.sender_name || contactDisplayName) : contactDisplayName) : '',
                             }
                           )}
                         </CollapsibleMessageText>
@@ -1068,7 +1068,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                             {
                               roomId: activeRoomId,
                               senderId: !isUser ? (m.user_id || otherUserId || null) : null,
-                              senderName: !isUser ? contactDisplayName : '',
+                              senderName: !isUser ? (isGroupRoom ? (m.sender_name || contactDisplayName) : contactDisplayName) : '',
                             }
                           )}
                         </CollapsibleMessageText>

@@ -295,8 +295,10 @@ public class CallBridgePlugin extends Plugin {
 
     @PluginMethod
     public void canUseFullScreenIntent(PluginCall call) {
+        boolean allowed = CallNotificationHelper.canUseFullScreenIntent(getContext());
+        AppPermissionsPlugin.recordFullScreenSetupIfAllowed(getContext(), allowed);
         JSObject result = new JSObject();
-        result.put("allowed", CallNotificationHelper.canUseFullScreenIntent(getContext()));
+        result.put("allowed", allowed);
         call.resolve(result);
     }
 
@@ -312,16 +314,30 @@ public class CallBridgePlugin extends Plugin {
                 Uri.parse("package:" + getContext().getPackageName())
             );
         }
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        Activity activity = getActivity();
         try {
-            getContext().startActivity(intent);
+            if (activity != null) {
+                activity.startActivity(intent);
+            } else {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                getContext().startActivity(intent);
+            }
         } catch (Exception ignored) {
             Intent fallback = new Intent(
                 Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                 Uri.parse("package:" + getContext().getPackageName())
             );
-            fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            getContext().startActivity(fallback);
+            if (activity != null) {
+                try {
+                    activity.startActivity(fallback);
+                } catch (Exception unused) {
+                    fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    getContext().startActivity(fallback);
+                }
+            } else {
+                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                getContext().startActivity(fallback);
+            }
         }
         call.resolve();
     }

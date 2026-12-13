@@ -16,7 +16,7 @@ import {
 } from 'lucide-react'
 import { backdropMotionClass, sheetModalMotionClass } from '../hooks/useAnimatedPresence'
 import { SheetGrabHandle } from './SwipeableConversationRow'
-import { getFullScreenCallUiPlatformHint } from '../utils/callUiPreference'
+import { getFullScreenCallUiPlatformHint, getNativeFullScreenSettingsAction } from '../utils/callUiPreference'
 import { getActiveMutedRoomEntries } from '../utils/notificationCenterHelpers'
 import { triggerHaptic } from '../utils/haptics'
 
@@ -372,20 +372,27 @@ const NotificationSettingsSheet = memo(function NotificationSettingsSheet({
               </button>
             </div>
 
-            {isNative && fullScreenCallUi && appPermissions && appPermissions.fullScreenIntent === false && (
-              <button
-                type="button"
-                onClick={() => onOpenNativeFullScreenIntentSettings?.()}
-                className={`w-full px-3 py-2 rounded-xl border text-xs font-semibold flex items-center justify-between gap-2 cursor-pointer transition ${
-                  isLight
-                    ? 'bg-white border-amber-300 text-amber-800 hover:bg-amber-50'
-                    : 'bg-[#22252e] border-amber-400/30 text-[#facc15] hover:bg-amber-500/10'
-                }`}
-              >
-                <span className="text-left">Allow lock-screen call alerts</span>
-                <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-              </button>
-            )}
+            {isNative && fullScreenCallUi && (() => {
+              const fsAction = getNativeFullScreenSettingsAction(appPermissions)
+              if (!fsAction) return null
+              return (
+                <button
+                  type="button"
+                  onClick={() => onOpenNativeFullScreenIntentSettings?.()}
+                  className={`w-full px-3 py-2 rounded-xl border text-xs font-semibold flex items-center justify-between gap-2 cursor-pointer transition ${
+                    isLight
+                      ? 'bg-white border-amber-300 text-amber-800 hover:bg-amber-50'
+                      : 'bg-[#22252e] border-amber-400/30 text-[#facc15] hover:bg-amber-500/10'
+                  }`}
+                >
+                  <span className="text-left">{fsAction.bannerLabel}</span>
+                  <span className="inline-flex items-center gap-1 shrink-0 text-[10px] font-black uppercase">
+                    <span>{fsAction.cta}</span>
+                    <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                  </span>
+                </button>
+              )
+            })()}
           </div>
 
           {/* 4. Lock-Screen Incoming Calls (off by default) */}

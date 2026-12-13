@@ -6,7 +6,7 @@ import { triggerHaptic } from '../utils/haptics'
 
 export const FullScreenAlertNudgeBanner = memo(function FullScreenAlertNudgeBanner({
   isLight,
-  mode, // 'native_fullscreen' | 'fullscreen_off' | 'push_paused' | 'push_denied'
+  mode, // 'native_fullscreen' | 'native_fullscreen_revoked' | 'fullscreen_off' | 'push_paused' | 'push_denied'
   onAction,
   onDismiss,
 }) {
@@ -21,6 +21,13 @@ export const FullScreenAlertNudgeBanner = memo(function FullScreenAlertNudgeBann
           cta: 'Allow',
           isDanger: false,
         }
+      : mode === 'native_fullscreen_revoked'
+        ? {
+            title: 'Android full-screen access is off',
+            subtitle: 'Calls use notifications until access is restored',
+            cta: 'Settings',
+            isDanger: false,
+          }
       : mode === 'push_denied'
         ? {
             title: 'Call & chat alerts are blocked',

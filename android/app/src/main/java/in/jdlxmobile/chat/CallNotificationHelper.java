@@ -87,6 +87,7 @@ public final class CallNotificationHelper {
     }
 
     public static boolean canUseFullScreenIntent(Context context) {
+        if (context == null) return false;
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return true;
         NotificationManager manager =
             (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);

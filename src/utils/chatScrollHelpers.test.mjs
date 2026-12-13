@@ -6,8 +6,84 @@ import {
   disengagePinOnUserIntent,
   syncPinWithScrollPosition,
   shouldAutoPinOnResize,
+  pinOpeningRoomToBottom,
   decideMessageUpdateScroll,
 } from './chatScrollHelpers.js'
+
+test('first page after a loading placeholder opens instantly even when the newest message is mine', () => {
+  const { nextMeta } = decideMessageUpdateScroll({ nextRoomId: 'room', nextLastId: null })
+  for (const isMineMessage of [true, false]) {
+    const decision = decideMessageUpdateScroll({
+      prevRoomId: nextMeta.roomId,
+      prevLastId: nextMeta.lastId,
+      nextRoomId: 'room',
+      nextLastId: 35,
+      isMineMessage,
+      distanceToBottom: 1800,
+    })
+    assert.equal(decision.action, 'instant')
+    assert.equal(decision.clearUserInteracted, false)
+  }
+})
+
+test('reading history takes precedence over initial loading and incoming messages', () => {
+  const reading = {
+    prevRoomId: 'room',
+    nextRoomId: 'room',
+    nextLastId: 35,
+    userInteracted: true,
+    distanceToBottom: 550,
+  }
+  const initial = decideMessageUpdateScroll({ ...reading, prevLastId: null })
+  assert.equal(initial.action, 'none')
+  const incoming = decideMessageUpdateScroll({
+    ...reading,
+    prevLastId: 34,
+    showScrollBottomFab: true,
+  })
+  assert.equal(incoming.action, 'unread')
+  assert.equal(incoming.clearUserInteracted, false)
+})
+
+test('the mounted tail, late attachments and a shorter viewport stay at the bottom until a gesture', () => {
+  const state = beginPinForRoom('room', 1000)
+  const el = { scrollTop: 0, scrollHeight: 400, clientHeight: 0 }
+  pinOpeningRoomToBottom(state, el, 1001)
+  assert.equal(el.scrollTop, 0)
+  el.clientHeight = 500
+  el.scrollHeight = 2000
+  pinOpeningRoomToBottom(state, el, 1002)
+  assert.equal(el.scrollTop, 1500)
+
+  el.scrollHeight += 450
+  // The browser may deliver the previous scroll before reporting the resize.
+  assert.equal(syncPinWithScrollPosition(state, el).isScrolledUp, false)
+  assert.equal(state.userInteracted, false)
+  pinOpeningRoomToBottom(state, el, 1003)
+  assert.equal(el.scrollTop, 1950)
+  el.clientHeight = 350
+  pinOpeningRoomToBottom(state, el, 1004)
+  assert.equal(el.scrollTop, 2100)
+  assert.equal(state.expectedTop, 2100)
+
+  disengagePinOnUserIntent(state)
+  el.scrollTop = 900
+  assert.equal(syncPinWithScrollPosition(state, el).isScrolledUp, true)
+  pinOpeningRoomToBottom(state, el, 1005)
+  assert.equal(el.scrollTop, 900)
+})
+
+test('a shorter layout clamping scrollTop is not a scroll into history', () => {
+  const state = beginPinForRoom('room', 1000)
+  state.expectedTop = 1400
+  const el = { scrollTop: 900, scrollHeight: 1400, clientHeight: 500 }
+  syncPinWithScrollPosition(state, el)
+  assert.equal(state.active, true)
+  el.scrollHeight += 300
+  pinOpeningRoomToBottom(state, el, 10000)
+  assert.equal(el.scrollTop, 900)
+  assert.equal(state.active, false)
+})
 
 test('beginPinForRoom starts active untouched pin with settle window', () => {
   const state = beginPinForRoom('room-1', 1000, 8000)

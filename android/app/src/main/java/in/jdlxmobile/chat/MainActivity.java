@@ -192,6 +192,10 @@ public class MainActivity extends BridgeActivity {
     public void onResume() {
         super.onResume();
         AppVisibility.setForeground(true);
+        AppPermissionsPlugin.recordFullScreenSetupIfAllowed(
+            this,
+            CallNotificationHelper.canUseFullScreenIntent(this)
+        );
     }
 
     @Override

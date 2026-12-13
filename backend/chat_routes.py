@@ -3512,15 +3512,19 @@ def get_chat_room_for_user(cursor, room_id, user_id):
     if not row:
         return None, False
     room = dict(row)
+    if room.get('room_type') == 'group':
+        if (room.get('status') or 'active') == 'deleted':
+            return None, False
+        cursor.execute(
+            "SELECT role FROM official_chat_group_members WHERE room_id = ? AND user_id = ?",
+            (room_id, user_id)
+        )
+        member = cursor.fetchone()
+        if member:
+            room['group_role'] = member['role'] or 'member'
+            return room, True
+        return room, False
     if room.get('user_id') == user_id or room.get('user_two_id') == user_id:
-        return room, True
-    cursor.execute(
-        "SELECT role FROM official_chat_group_members WHERE room_id = ? AND user_id = ?",
-        (room_id, user_id)
-    )
-    member = cursor.fetchone()
-    if member:
-        room['group_role'] = member['role'] or 'member'
         return room, True
     return room, False
 
@@ -3580,6 +3584,25 @@ def _group_unread_count(cursor, room_id, user_id):
     return int(row['cnt'] or 0) if row else 0
 
 
+def _group_min_visible_read_state(cursor, room_id, viewer_id):
+    """Return (other_member_count, min_visible_read_id) for viewer's sent group messages."""
+    cursor.execute(
+        """SELECT COUNT(*) AS other_count,
+                  MIN(CASE WHEN rs.visible_last_read_id IS NULL
+                           THEN COALESCE(rs.last_read_id, 0)
+                           ELSE rs.visible_last_read_id END) AS min_read
+           FROM official_chat_group_members gm
+           LEFT JOIN official_chat_read_state rs
+             ON rs.room_id = gm.room_id AND rs.user_id = gm.user_id
+           WHERE gm.room_id = ? AND gm.user_id != ?""",
+        (room_id, viewer_id),
+    )
+    row = cursor.fetchone()
+    other_count = int(row['other_count'] or 0) if row else 0
+    min_read = int(row['min_read'] or 0) if (row and other_count > 0) else 0
+    return other_count, min_read
+
+
 def _format_group_conversation(
     room,
     user_id,
@@ -3632,7 +3655,10 @@ def _format_group_conversation(
 def _build_group_conversation(cursor, room_id, user_id):
     """Inbox shape for a group. Mirrors direct conversations for the UI while
     keeping group-only fields (member_count, is_group) additive."""
-    cursor.execute("SELECT * FROM official_chat_rooms WHERE id = ? AND room_type = 'group'", (room_id,))
+    cursor.execute(
+        "SELECT * FROM official_chat_rooms WHERE id = ? AND room_type = 'group' AND COALESCE(status, 'active') != 'deleted'",
+        (room_id,)
+    )
     row = cursor.fetchone()
     if not row:
         return None
@@ -3684,17 +3710,8 @@ def _build_group_conversation(cursor, room_id, user_id):
         my_ghost = get_ghost_settings_for_user(cursor, user_id)
         if not my_ghost.get('hide_read_receipts'):
             # A group message counts as seen only when every other member visibly read it.
-            cursor.execute(
-                """SELECT MIN(CASE WHEN rs.visible_last_read_id IS NULL THEN COALESCE(rs.last_read_id, 0) ELSE rs.visible_last_read_id END) AS min_read
-                   FROM official_chat_group_members gm
-                   LEFT JOIN official_chat_read_state rs
-                     ON rs.room_id = gm.room_id AND rs.user_id = gm.user_id
-                   WHERE gm.room_id = ? AND gm.user_id != ?""",
-                (room_id, user_id)
-            )
-            min_row = cursor.fetchone()
-            min_read = int(min_row['min_read'] or 0) if min_row else 0
-            last_message_is_read = bool(member_count > 1 and min_read >= last_msg['id'])
+            other_count, min_read = _group_min_visible_read_state(cursor, room_id, user_id)
+            last_message_is_read = bool(other_count > 0 and min_read >= last_msg['id'])
 
     return _format_group_conversation(
         room,
@@ -3861,7 +3878,10 @@ def same_id_check(a, b):
 
 
 def _group_details(cursor, room_id, user_id):
-    cursor.execute("SELECT * FROM official_chat_rooms WHERE id = ? AND room_type = 'group'", (room_id,))
+    cursor.execute(
+        "SELECT * FROM official_chat_rooms WHERE id = ? AND room_type = 'group' AND COALESCE(status, 'active') != 'deleted'",
+        (room_id,)
+    )
     row = cursor.fetchone()
     if not row:
         return None
@@ -3908,6 +3928,28 @@ def _insert_group_notifications(cursor, room_id, member_ids, title, message):
                VALUES (?, ?, ?, ?)""",
             (member_id, room_id, title[:120], message[:500])
         )
+
+
+def _broadcast_group_metadata_update(room_id, member_ids, action='group_updated', actor_id=None):
+    """Wake single-worker social hub and emit Supabase group_updated broadcasts."""
+    unique_ids = []
+    seen = set()
+    for uid in member_ids or ():
+        try:
+            iv = int(uid)
+        except (TypeError, ValueError):
+            continue
+        if iv and iv not in seen:
+            seen.add(iv)
+            unique_ids.append(iv)
+    if unique_ids:
+        _notify_user_social_event(*unique_ids)
+    _notify_room_event(room_id)
+    payload = {'room_id': room_id, 'action': action, 'actor_id': actor_id}
+    broadcast_items = [(f"chat_room_{room_id}", "group_updated", payload)]
+    for uid in unique_ids:
+        broadcast_items.append((f"chat_user_{uid}", "group_updated", payload))
+    broadcast_supabase_chat_event(broadcast_items)
 
 
 def _dispatch_chat_pushes(user_ids, title, body, url, tag=None, extra_data=None, respect_rich_capability=False):
@@ -5009,7 +5051,7 @@ def create_chat_group():
 
         conversation = _build_group_conversation(cursor, room_id, my_id)
         conn.commit()
-        _notify_user_social_event(my_id, *member_ids)
+        _broadcast_group_metadata_update(room_id, [my_id, *member_ids], action='created', actor_id=my_id)
         _dispatch_chat_pushes(
             member_ids,
             f"Added to {name}",
@@ -5059,7 +5101,9 @@ def rename_chat_group(room_id):
             return error_response("Only group admins can rename this group", 403)
 
         cursor.execute("UPDATE official_chat_rooms SET title = ? WHERE id = ?", (name, room_id))
+        member_ids = _group_member_ids(cursor, room_id)
         conn.commit()
+        _broadcast_group_metadata_update(room_id, member_ids, action='renamed', actor_id=my_id)
         return success_response(_group_details(cursor, room_id, my_id), "Group renamed")
     finally:
         conn.close()
@@ -5094,7 +5138,9 @@ def update_chat_group_avatar(room_id):
             "UPDATE official_chat_rooms SET avatar = ? WHERE id = ?",
             (avatar or None, room_id)
         )
+        member_ids = _group_member_ids(cursor, room_id)
         conn.commit()
+        _broadcast_group_metadata_update(room_id, member_ids, action='avatar_updated', actor_id=my_id)
         return success_response(
             _group_details(cursor, room_id, my_id),
             "Group picture updated" if avatar else "Group picture removed"
@@ -5156,8 +5202,9 @@ def update_chat_group_member_role(room_id, member_id):
                VALUES (?, ?, ?, ?)""",
             (member_id, room_id, title[:120], message[:500])
         )
+        member_ids = _group_member_ids(cursor, room_id)
         conn.commit()
-        _notify_user_social_event(member_id)
+        _broadcast_group_metadata_update(room_id, member_ids, action='role_updated', actor_id=my_id)
         return success_response(_group_details(cursor, room_id, my_id), "Member role updated")
     finally:
         conn.close()
@@ -5221,8 +5268,9 @@ def add_chat_group_members(room_id):
             f"Added to {group['title']}",
             f"@{actor} added you to the group \"{group['title']}\""
         )
+        all_member_ids = _group_member_ids(cursor, room_id)
         conn.commit()
-        _notify_user_social_event(*new_ids)
+        _broadcast_group_metadata_update(room_id, all_member_ids, action='members_added', actor_id=my_id)
         _dispatch_chat_pushes(
             new_ids,
             f"Added to {group['title']}",
@@ -5270,13 +5318,22 @@ def remove_chat_group_member(room_id, member_id):
             (room_id, member_id)
         )
         cursor.execute(
+            "DELETE FROM official_chat_room_deliveries WHERE room_id = ? AND user_id = ?",
+            (room_id, member_id)
+        )
+        cursor.execute(
+            "DELETE FROM chat_typing WHERE room_id = ? AND user_id = ?",
+            (room_id, member_id)
+        )
+        cursor.execute(
             """INSERT INTO official_chat_notifications (user_id, room_id, title, message)
                VALUES (?, ?, ?, ?)""",
             (member_id, room_id, f"Removed from {group['title']}",
              f"You were removed from the group \"{group['title']}\"")
         )
+        remaining_ids = _group_member_ids(cursor, room_id)
         conn.commit()
-        _notify_user_social_event(member_id)
+        _broadcast_group_metadata_update(room_id, [*remaining_ids, member_id], action='member_removed', actor_id=my_id)
         return success_response(_group_details(cursor, room_id, my_id), "Member removed")
     finally:
         conn.close()
@@ -5310,12 +5367,22 @@ def leave_chat_group(room_id):
             "DELETE FROM official_chat_read_state WHERE room_id = ? AND user_id = ?",
             (room_id, my_id)
         )
+        cursor.execute(
+            "DELETE FROM official_chat_room_deliveries WHERE room_id = ? AND user_id = ?",
+            (room_id, my_id)
+        )
+        cursor.execute(
+            "DELETE FROM chat_typing WHERE room_id = ? AND user_id = ?",
+            (room_id, my_id)
+        )
 
         new_creator_id = None
         if same_id_check(room.get('user_id'), my_id):
             cursor.execute(
                 """SELECT user_id FROM official_chat_group_members
-                   WHERE room_id = ? ORDER BY joined_at ASC, user_id ASC LIMIT 1""",
+                   WHERE room_id = ?
+                   ORDER BY CASE WHEN role = 'admin' THEN 0 ELSE 1 END, joined_at ASC, user_id ASC
+                   LIMIT 1""",
                 (room_id,)
             )
             next_member = cursor.fetchone()
@@ -5341,9 +5408,9 @@ def leave_chat_group(room_id):
                     "UPDATE official_chat_rooms SET status = 'deleted' WHERE id = ?",
                     (room_id,)
                 )
+        remaining_ids = _group_member_ids(cursor, room_id)
         conn.commit()
-        if new_creator_id:
-            _notify_user_social_event(new_creator_id)
+        _broadcast_group_metadata_update(room_id, [*remaining_ids, my_id], action='member_left', actor_id=my_id)
         return success_response(
             {'room_id': room_id, 'new_creator_id': new_creator_id},
             "Left group"
@@ -5441,6 +5508,13 @@ def get_room_messages(room_id):
 
         messages = [dict(m) for m in raw_messages]
         _attach_message_reactions(cursor, messages, my_id)
+        group_other_count, group_min_read = 0, 0
+        if (
+            is_group_room
+            and not hide_receipts
+            and any(m.get('user_id') == my_id and (m.get('sender_type') or 'user') == 'user' for m in messages)
+        ):
+            group_other_count, group_min_read = _group_min_visible_read_state(cursor, room_id, my_id)
         for m in messages:
             msg_text = str(m.get('message') or '')
             m['e2e_secret'] = e2e_sec if msg_text.startswith('enc:v1:') else None
@@ -5448,6 +5522,8 @@ def get_room_messages(room_id):
             if m.get('user_id') == my_id:
                 m['sender_public_key'] = my_pubkey
                 m['recipient_public_key'] = peer_pubkey
+                if is_group_room and (m.get('sender_type') or 'user') == 'user':
+                    m['is_read'] = 1 if (not hide_receipts and group_other_count > 0 and m['id'] <= group_min_read) else 0
             else:
                 m['sender_public_key'] = peer_pubkey
                 m['recipient_public_key'] = my_pubkey
@@ -6007,23 +6083,41 @@ def _chat_social_revision(cursor, my_id):
            JOIN official_chat_rooms r ON m.room_id = r.id
            LEFT JOIN official_chat_room_clears cc
              ON cc.room_id = m.room_id AND cc.user_id = ?
+           LEFT JOIN official_chat_read_state grs
+             ON grs.room_id = m.room_id AND grs.user_id = ?
            WHERE (
-                   (COALESCE(r.room_type, 'direct') != 'group' AND (r.user_id = ? OR r.user_two_id = ?))
-                   OR (r.room_type = 'group' AND EXISTS (
+                   (COALESCE(r.room_type, 'direct') != 'group' AND m.is_read = 0 AND (r.user_id = ? OR r.user_two_id = ?))
+                   OR (r.room_type = 'group' AND COALESCE(r.status, 'active') != 'deleted' AND EXISTS (
                          SELECT 1 FROM official_chat_group_members gm
                          WHERE gm.room_id = r.id AND gm.user_id = ?
-                       ))
+                       ) AND m.id > COALESCE(grs.last_read_id, 0))
                  )
              AND (m.user_id != ? OR m.sender_type != 'user')
-             AND m.is_read = 0
              AND m.id > COALESCE(cc.cleared_upto_id, 0)
              AND m.id NOT IN (SELECT message_id FROM chat_message_hides WHERE user_id = ?)""",
-        (my_id, my_id, my_id, my_id, my_id, my_id)
+        (my_id, my_id, my_id, my_id, my_id, my_id, my_id)
     )
     msg_state = cursor.fetchone()
     max_msg_id = (msg_state['max_id'] if msg_state else 0) or 0
     unread_msgs = (msg_state['unread'] if msg_state else 0) or 0
     signature += f"|msg:{max_msg_id}:{unread_msgs}"
+
+    cursor.execute(
+        """SELECT r.id, COALESCE(r.title, '') AS title, COALESCE(r.avatar, '') AS avatar,
+                  COALESCE(r.status, 'active') AS status, COALESCE(gm.role, 'member') AS role,
+                  (SELECT COUNT(*) FROM official_chat_group_members gm2 WHERE gm2.room_id = r.id) AS cnt
+           FROM official_chat_group_members gm
+           JOIN official_chat_rooms r ON r.id = gm.room_id
+           WHERE gm.user_id = ? AND r.room_type = 'group'
+           ORDER BY r.id ASC""",
+        (my_id,),
+    )
+    group_rows = cursor.fetchall()
+    if group_rows:
+        signature += "|grp:" + ",".join(
+            f"{g['id']}:{g['title']}:{g['avatar']}:{g['status']}:{g['role']}:{g['cnt']}"
+            for g in group_rows
+        )
 
     cursor.execute(
         """SELECT
@@ -6673,7 +6767,8 @@ def delete_chat_account_data(cursor, user_id):
         cursor.execute(
             """SELECT user_id FROM official_chat_group_members
                WHERE room_id = ? AND user_id != ?
-               ORDER BY joined_at ASC, user_id ASC LIMIT 1""",
+               ORDER BY CASE WHEN role = 'admin' THEN 0 ELSE 1 END, joined_at ASC, user_id ASC
+               LIMIT 1""",
             (room_id, user_id),
         )
         successor = cursor.fetchone()
@@ -7865,15 +7960,18 @@ def get_chat_unread_count():
                JOIN official_chat_rooms r ON m.room_id = r.id
                LEFT JOIN official_chat_room_clears cc
                  ON cc.room_id = m.room_id AND cc.user_id = ?
-               WHERE m.is_read = 0
-                 AND (
-                   r.user_id = ? OR r.user_two_id = ?
-                   OR m.room_id IN (SELECT room_id FROM official_chat_group_members WHERE user_id = ?)
+               LEFT JOIN official_chat_read_state grs
+                 ON grs.room_id = m.room_id AND grs.user_id = ?
+               WHERE (
+                   (COALESCE(r.room_type, 'direct') != 'group' AND m.is_read = 0 AND (r.user_id = ? OR r.user_two_id = ?))
+                   OR (r.room_type = 'group' AND COALESCE(r.status, 'active') != 'deleted'
+                       AND m.room_id IN (SELECT room_id FROM official_chat_group_members WHERE user_id = ?)
+                       AND m.id > COALESCE(grs.last_read_id, 0))
                  )
                  AND (m.user_id != ? OR m.sender_type != 'user')
                  AND m.id > COALESCE(cc.cleared_upto_id, 0)
                  AND m.id NOT IN (SELECT message_id FROM chat_message_hides WHERE user_id = ?)""",
-            (user_id, user_id, user_id, user_id, user_id, user_id)
+            (user_id, user_id, user_id, user_id, user_id, user_id, user_id)
         )
         unread_msgs = cursor.fetchone()['unread_msgs'] or 0
 
@@ -8019,7 +8117,10 @@ def poll_room_events(room_id):
         if not room_allowed:
             return error_response("Access denied to this chat room", 403)
 
-        other_id = room['user_two_id'] if room['user_id'] == my_id else room['user_id']
+        is_group_room = room.get('room_type') == 'group'
+        other_id = None if is_group_room else (
+            room['user_two_id'] if room['user_id'] == my_id else room['user_id']
+        )
 
         cursor.execute(
             "SELECT cleared_upto_id FROM official_chat_room_clears WHERE room_id = ? AND user_id = ?",
@@ -8084,7 +8185,8 @@ def poll_room_events(room_id):
 
             peer_typing = False
             peer_typing_user_id = None
-            if other_id:
+            peer_typing_user_name = None
+            if other_id or is_group_room:
                 # Typing indicator: read short-lived chat_typing row for this
                 # room. A row is "active" only if updated within the last 5s so
                 # the dots disappear as soon as the peer stops typing.
@@ -8092,18 +8194,27 @@ def poll_room_events(room_id):
                 try:
                     cursor.execute(
                         """SELECT user_id FROM chat_typing
-                           WHERE room_id = ? AND updated_at >= ?
-                           LIMIT 1""",
-                        (room_id, typing_cutoff),
+                           WHERE room_id = ? AND updated_at >= ? AND user_id != ?
+                           ORDER BY updated_at DESC LIMIT 1""",
+                        (room_id, typing_cutoff, my_id),
                     )
                     typing_row = cursor.fetchone()
                     if typing_row and typing_row['user_id'] != my_id:
                         peer_typing = True
                         peer_typing_user_id = typing_row['user_id']
+                        if is_group_room:
+                            cursor.execute(
+                                "SELECT name, username FROM chat_users WHERE id = ? LIMIT 1",
+                                (peer_typing_user_id,),
+                            )
+                            typer_row = cursor.fetchone()
+                            if typer_row:
+                                peer_typing_user_name = typer_row['name'] or typer_row['username'] or None
                 except Exception:
                     # chat_typing table may not exist on older deployments;
                     # typing simply stays off instead of breaking the poll.
                     peer_typing = False
+            if other_id:
                 # The peer's online flag changes slowly; querying it every
                 # 0.75s cycle was one of the biggest remote-DB read loads.
                 if peer_online is None or now - last_online_check >= 15:
@@ -8144,6 +8255,13 @@ def poll_room_events(room_id):
                     pubkeys = {r['id']: r['public_key'] for r in cursor.fetchall()}
                     my_pubkey = pubkeys.get(my_id) or None
                     peer_pubkey = pubkeys.get(other_id) if other_id else None
+                    group_other_count, group_min_read = 0, 0
+                    if (
+                        is_group_room
+                        and not hide_receipts
+                        and any(m.get('user_id') == my_id and (m.get('sender_type') or 'user') == 'user' for m in messages)
+                    ):
+                        group_other_count, group_min_read = _group_min_visible_read_state(cursor, room_id, my_id)
 
                     for m in messages:
                         msg_text = str(m.get('message') or '')
@@ -8152,6 +8270,8 @@ def poll_room_events(room_id):
                         if m.get('user_id') == my_id:
                             m['sender_public_key'] = my_pubkey
                             m['recipient_public_key'] = peer_pubkey
+                            if is_group_room and (m.get('sender_type') or 'user') == 'user':
+                                m['is_read'] = 1 if (not hide_receipts and group_other_count > 0 and m['id'] <= group_min_read) else 0
                         else:
                             m['sender_public_key'] = peer_pubkey
                             m['recipient_public_key'] = my_pubkey
@@ -8196,6 +8316,7 @@ def poll_room_events(room_id):
                     'messages': messages,
                     'peer_typing': peer_typing,
                     'peer_typing_user_id': peer_typing_user_id,
+                    'peer_typing_user_name': peer_typing_user_name,
                     'peer_online': peer_online,
                     'peer_last_seen': peer_last_seen,
                     'cleared_upto_id': cleared_upto,
@@ -8208,6 +8329,7 @@ def poll_room_events(room_id):
                     'messages': [],
                     'peer_typing': peer_typing,
                     'peer_typing_user_id': peer_typing_user_id,
+                    'peer_typing_user_name': peer_typing_user_name,
                     'peer_online': peer_online,
                     'peer_last_seen': peer_last_seen,
                     'cleared_upto_id': cleared_upto,
@@ -8227,6 +8349,7 @@ def poll_room_events(room_id):
                         'messages': [],
                         'peer_typing': peer_typing,
                         'peer_typing_user_id': peer_typing_user_id,
+                        'peer_typing_user_name': peer_typing_user_name,
                         'peer_online': peer_online,
                         'peer_last_seen': peer_last_seen,
                         'cleared_upto_id': cleared_upto,

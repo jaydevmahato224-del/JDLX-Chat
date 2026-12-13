@@ -37,11 +37,15 @@ export function disengagePinOnUserIntent(state) {
 }
 
 export function syncPinWithScrollPosition(state, { scrollTop = 0, scrollHeight = 0, clientHeight = 0 } = {}) {
-  const distanceToBottom = Math.max(0, scrollHeight - scrollTop - clientHeight)
-  const isScrolledUp = distanceToBottom > 220
+  const maxTop = Math.max(0, scrollHeight - clientHeight)
+  const distanceToBottom = Math.max(0, maxTop - scrollTop)
+  // A queued scroll event can arrive after the next batch changes the
+  // height but before ResizeObserver runs. A growing gap alone isn't a gesture.
+  const movedUp = state && scrollTop < Math.min(state.expectedTop, maxTop) - 2
+  const isScrolledUp = distanceToBottom > 220 && (!state?.active || movedUp)
 
   if (state) {
-    if (scrollTop < state.expectedTop - 2 || isScrolledUp) {
+    if (movedUp || isScrolledUp) {
       state.active = false
       state.userInteracted = true
     } else if (distanceToBottom <= 8) {
@@ -65,6 +69,13 @@ export function shouldAutoPinOnResize(state, now = Date.now()) {
   return true
 }
 
+export function pinOpeningRoomToBottom(state, el, now = Date.now()) {
+  if (!el?.clientHeight || !shouldAutoPinOnResize(state, now)) return
+  const target = Math.max(0, el.scrollHeight - el.clientHeight)
+  if (Math.abs(el.scrollTop - target) > 1) el.scrollTop = target
+  state.expectedTop = el.scrollTop
+}
+
 export function decideMessageUpdateScroll({
   prevRoomId,
   prevLastId,
@@ -86,7 +97,9 @@ export function decideMessageUpdateScroll({
   const nextMeta = { roomId: nextRoomId, lastId: nextLastId }
   const sameRoom = hasSameId(prevRoomId, nextRoomId)
 
-  if (!sameRoom) {
+  // A loading placeholder can already have recorded this room with no
+  // last ID. Its first real page isn't a newly sent outgoing message.
+  if (!sameRoom || prevLastId == null) {
     return {
       action: userInteracted ? 'none' : 'instant',
       clearUserInteracted: false,
@@ -127,7 +140,7 @@ export function decideMessageUpdateScroll({
   }
 
   return {
-    action: prevLastId != null ? 'smooth' : 'instant',
+    action: 'smooth',
     clearUserInteracted: false,
     nextMeta,
   }
