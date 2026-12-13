@@ -1461,7 +1461,10 @@ export default function AdminPanel() {
     setFeatureFlagsLoading(true)
     try {
       const result = await getAdminFeatureFlags()
-      if (result.success) setFeatureFlags(result.data || {})
+      // Backend wraps flags as { flags: {...} }; accept both shapes so a
+      // shape/contract change can never poison this state again.
+      const rawFlags = result.success ? (result.data?.flags ?? result.data) : null
+      if (result.success) setFeatureFlags(rawFlags && typeof rawFlags === 'object' && !Array.isArray(rawFlags) ? rawFlags : {})
       else setError(result.error || 'Failed to load feature flags')
     } catch (err) {
       setError(err.message || 'Failed to load feature flags')
@@ -1474,7 +1477,11 @@ export default function AdminPanel() {
     setAnalyticsLoading(true)
     try {
       const result = await getAdminInnovationAnalytics()
-      if (result.success) setInnovationAnalytics(result.data || [])
+      // Backend wraps rows as { metrics: [...] }; normalizing here (and the
+      // Array.isArray guard in computeFlowHealth) prevents the crash where
+      // a non-array reached .filter/.map in the Flow Health render.
+      const rawMetrics = result.success ? (result.data?.metrics ?? result.data) : null
+      if (result.success) setInnovationAnalytics(Array.isArray(rawMetrics) ? rawMetrics : [])
       else setError(result.error || 'Failed to load analytics')
     } catch (err) {
       setError(err.message || 'Failed to load analytics')
@@ -1484,8 +1491,8 @@ export default function AdminPanel() {
   }
 
   const computeFlowHealth = useCallback(() => {
-    const flags = featureFlags || {}
-    const metrics = innovationAnalytics || []
+    const flags = featureFlags && typeof featureFlags === 'object' && !Array.isArray(featureFlags) ? featureFlags : {}
+    const metrics = Array.isArray(innovationAnalytics) ? innovationAnalytics : []
 
     const flowList = [
       { key: 'reconnect_mvp', label: 'JDLX Reconnect', category: 'Connection' },
