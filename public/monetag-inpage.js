@@ -19,7 +19,8 @@
   // the standalone page when deciding whether to keep space for the ad.
   // This is a layout check only. Monetag reports impressions separately.
   function hasPanel() {
-    var nodes = document.querySelectorAll('body > :not(.wrap), html > :not(head):not(body)')
+    // A fixed-position card can sit inside a zero-height provider wrapper.
+    var nodes = document.querySelectorAll('body > :not(.wrap), body > :not(.wrap) *, html > :not(head):not(body)')
     for (var i = 0; i < nodes.length; i++) {
       var node = nodes[i]
       var rect = node.getBoundingClientRect()
@@ -37,12 +38,9 @@
     var ZONE = '12481770'
     var SRC = 'https://nap5k.com/tag.min.js'
     if (window.__jdlxMonetagInPageLoaded) return
-    // Exact production origin over HTTPS only — previews/localhost never load ads.
-    // In the sandboxed (opaque-origin) frame location.host is empty, so the
-    // framed case relies on the path + signal-meta checks below instead;
-    // those metas exist only in switch-on production builds.
-    var hostOk = window.location.host === 'jdlx-chat.vercel.app' || framed
-    if (window.location.protocol !== 'https:' || !hostOk) return
+    // The frame's security origin is opaque, but its URL still has to be
+    // the exact production URL. Never bypass this check for an embed.
+    if (window.location.protocol !== 'https:' || window.location.host !== 'jdlx-chat.vercel.app') return
     // Isolated page only. If this tag were ever copied into the SPA shell,
     // these path checks refuse to run on login/chat/app routes.
     if (window.location.pathname !== '/sponsored.html' && window.location.pathname !== '/sponsored') return

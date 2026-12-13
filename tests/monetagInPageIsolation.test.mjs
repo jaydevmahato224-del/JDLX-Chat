@@ -143,3 +143,51 @@ test('CSP keeps nap5k.com off the app and scopes it to the isolated page only', 
   assert.equal(headers.split(cspOf('/sponsored.html')).length - 1, 2)
   assert.match(headers, /\/sponsored\.html[\s\S]*script-src 'self' https:\/\/nap5k\.com;/)
 })
+
+test('a framed loader enforces the production host and signals only panel layout changes', () => {
+  const messages = []
+  const scripts = []
+  const nodes = []
+  let checkLayout
+  const location = { protocol: 'https:', host: 'preview.invalid', pathname: '/sponsored.html' }
+  const context = {
+    window: {
+      location, innerWidth: 360, innerHeight: 142,
+      parent: { postMessage: (value, target) => {
+        assert.equal(target, 'https://jdlx-chat.vercel.app')
+        messages.push(value)
+      } },
+      getComputedStyle: node => node.style,
+    },
+    document: {
+      documentElement: { classList: { add() {} } },
+      querySelector: selector => selector.startsWith('meta') ? { content: selector.includes('zone') ? '12481770' : '1' } : null,
+      querySelectorAll: () => nodes,
+      createElement: () => ({ dataset: {} }),
+      head: { appendChild: script => scripts.push(script) },
+    },
+    setInterval(callback) { checkLayout = callback },
+    clearInterval() {},
+  }
+  const run = () => runInNewContext(read('public/monetag-inpage.js'), context)
+  run()
+  assert.deepEqual(scripts, [])
+  location.host = 'jdlx-chat.vercel.app'
+  run()
+  run()
+  assert.equal(scripts.length, 1)
+  const rect = { top: 0, left: 0, bottom: 1, right: 1 }
+  const style = { visibility: 'visible', opacity: '1' }
+  nodes.push({ getBoundingClientRect: () => rect, style })
+  checkLayout()
+  Object.assign(rect, { right: 320, bottom: 96 })
+  style.opacity = '0'
+  checkLayout()
+  assert.deepEqual(messages, ['jdlx:slot:ready'])
+  style.opacity = '1'
+  checkLayout()
+  checkLayout()
+  nodes.pop()
+  checkLayout()
+  assert.deepEqual(messages, ['jdlx:slot:ready', 'jdlx:slot:panel', 'jdlx:slot:empty'])
+})

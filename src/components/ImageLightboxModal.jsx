@@ -62,7 +62,7 @@ function LightboxActionButton({
       disabled={disabled}
       title={title}
       aria-label={ariaLabel || label || title}
-      className={`group flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1.5 min-w-[40px] sm:min-w-0 px-1.5 sm:px-3.5 py-1.5 sm:py-2 rounded-xl sm:rounded-full text-[10px] sm:text-xs font-semibold transition-all duration-150 cursor-pointer active:scale-95 disabled:opacity-50 disabled:cursor-wait shrink-0 ${
+      className={`group flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1.5 min-w-[40px] sm:min-w-0 px-1.5 sm:px-3.5 py-1.5 sm:py-2 rounded-xl sm:rounded-full text-[10px] sm:text-xs font-semibold transition-[color,background-color,border-color,transform] duration-150 cursor-pointer active:scale-95 disabled:opacity-50 disabled:cursor-wait shrink-0 ${
         active
           ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/35'
           : accent
@@ -752,7 +752,7 @@ function ImageLightboxContent({
           viewportBox.isCompactHeight
             ? 'pt-[max(0.5rem,env(safe-area-inset-top,0px))] pb-1.5'
             : 'pt-[max(0.75rem,env(safe-area-inset-top,0px))] pb-2.5 sm:pb-3'
-        } flex items-center justify-between gap-2 bg-gradient-to-b from-black/85 via-black/45 to-transparent transition-all duration-200 ${
+        } flex items-center justify-between gap-2 bg-gradient-to-b from-black/85 via-black/45 to-transparent transition-[opacity,transform] duration-200 ${
           isClosingPreview
             ? 'animate-viewer-header-exit'
             : !hasEntered
@@ -1062,7 +1062,7 @@ function ImageLightboxContent({
           viewportBox.isCompactHeight
             ? 'pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom,0px))] gap-1.5'
             : 'pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom,0px))] sm:pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] gap-2'
-        } bg-gradient-to-t from-black/95 via-black/75 to-transparent flex flex-col items-center transition-all duration-200 ${
+        } bg-gradient-to-t from-black/95 via-black/75 to-transparent flex flex-col items-center transition-[opacity,transform] duration-200 ${
           isClosingPreview
             ? 'animate-viewer-footer-exit'
             : !hasEntered
