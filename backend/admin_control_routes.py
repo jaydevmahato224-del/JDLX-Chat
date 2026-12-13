@@ -373,6 +373,287 @@ def admin_control_config_status():
 
 
 # ---------------------------------------------------------------------------
+# Connected-services inventory (presence + reachability only, never secrets)
+# ---------------------------------------------------------------------------
+
+def _services_probe_http(url, timeout=5):
+    """GET a public URL; report only the HTTP status and latency.
+
+    Any HTTP response (including 4xx) means the service is reachable.
+    Error detail is reduced to the exception type name so no URL query,
+    credential or upstream body can leak into the admin response.
+    """
+    import urllib.error
+    import urllib.request
+
+    started = time.monotonic()
+    try:
+        req = urllib.request.Request(url, headers={'User-Agent': 'JDLX-Chat-Admin-Status/1.0'})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp.read(2048)
+            code = resp.status
+        return {'status_code': code, 'latency_ms': round((time.monotonic() - started) * 1000), 'error': None}
+    except urllib.error.HTTPError as exc:
+        return {'status_code': exc.code, 'latency_ms': round((time.monotonic() - started) * 1000), 'error': None}
+    except Exception as exc:  # DNS, TLS, timeout, connection refusal, ...
+        return {'status_code': None, 'latency_ms': round((time.monotonic() - started) * 1000),
+                'error': type(exc).__name__}
+
+
+def _services_dns(host, timeout=3):
+    import socket
+
+    started = time.monotonic()
+    try:
+        socket.setdefaulttimeout(timeout)
+        socket.gethostbyname(host)
+        return {'ok': True, 'latency_ms': round((time.monotonic() - started) * 1000), 'error': None}
+    except Exception as exc:
+        return {'ok': False, 'latency_ms': round((time.monotonic() - started) * 1000),
+                'error': type(exc).__name__}
+    finally:
+        socket.setdefaulttimeout(None)
+
+
+def _services_fcm_configured():
+    return any(os.environ.get(k) for k in (
+        'FCM_SERVICE_ACCOUNT_JSON', 'FIREBASE_SERVICE_ACCOUNT_JSON',
+        'GOOGLE_SERVICE_ACCOUNT_JSON', 'FCM_SERVICE_ACCOUNT_FILE',
+        'GOOGLE_APPLICATION_CREDENTIALS',
+    ))
+
+
+def _services_turn_configured():
+    return bool(
+        os.environ.get('ICE_SERVERS_JSON')
+        or ((os.environ.get('TURN_URLS') or os.environ.get('TURN_URL'))
+            and (os.environ.get('TURN_SECRET') or os.environ.get('TURN_STATIC_AUTH_SECRET')
+                 or (os.environ.get('TURN_USERNAME') and os.environ.get('TURN_CREDENTIAL'))))
+    )
+
+
+def _build_services_report():
+    """One entry per connected service with live reachability where a
+    credential-free probe exists. Usage/quota numbers are never invented:
+    where the provider only exposes them behind an authenticated dashboard
+    the entry says so and links there."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    supabase_url = (os.environ.get('SUPABASE_URL') or 'https://fpsvgonupwevbnhbiqoh.supabase.co').rstrip('/')
+    probes = {
+        'vercel': ('https://jdlx-chat.vercel.app/', {200}),
+        'railway': ('https://jdlx-chat-production.up.railway.app/api/chat/ads-config', {200}),
+        'supabase': (f'{supabase_url}/rest/v1/', {200, 401, 403}),
+        'monetag': ('https://nap5k.com/tag.min.js', {200}),
+        'github': ('https://api.github.com/repos/jaydevmahato224-del/JDLX-Chat', {200}),
+    }
+    results = {}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = {key: pool.submit(_services_probe_http, url) for key, (url, _ok) in probes.items()}
+        futures['dns_vercel'] = pool.submit(_services_dns, 'jdlx-chat.vercel.app')
+        futures['dns_chat'] = pool.submit(_services_dns, 'chat.jdlxmobile.in')
+        for key, fut in futures.items():
+            try:
+                results[key] = fut.result(timeout=10)
+            except Exception:
+                results[key] = {'status_code': None, 'latency_ms': None, 'error': 'Timeout', 'ok': False}
+
+    def probe_entry(key):
+        _url, ok_codes = probes[key]
+        r = results.get(key) or {}
+        code = r.get('status_code')
+        if code in ok_codes:
+            status = 'up'
+        elif code is None:
+            status = 'down'
+        else:
+            status = 'warning'
+        detail = f"HTTP {code} reachable" if code is not None else f"Unreachable ({r.get('error') or 'no response'})"
+        return status, r.get('latency_ms'), detail
+
+    # Database (this process is already serving the admin request).
+    try:
+        mode, _target = _db_namespace()
+        if mode == 'local':
+            mode = 'sqlite'
+        db_label = 'Turso (production)' if mode == 'turso' else 'SQLite (local)'
+        schema_current = bool(_db_module.chat_schema_is_current())
+    except Exception:
+        mode, db_label, schema_current = 'unknown', 'Database', False
+
+    try:
+        from notifications.notification_service import is_chat_vapid_enabled
+        vapid_ok = bool(is_chat_vapid_enabled())
+    except Exception:
+        vapid_ok = False
+
+    google_oauth_ok = bool(
+        (os.environ.get('CHAT_GOOGLE_CLIENT_ID') or os.environ.get('GOOGLE_CLIENT_ID'))
+        and (os.environ.get('CHAT_GOOGLE_CLIENT_SECRET') or os.environ.get('GOOGLE_CLIENT_SECRET'))
+    )
+    fcm_ok = bool(_services_fcm_configured())
+    turn_ok = bool(_services_turn_configured())
+
+    v_status, v_ms, v_detail = probe_entry('vercel')
+    r_status, r_ms, r_detail = probe_entry('railway')
+    s_status, s_ms, s_detail = probe_entry('supabase')
+    m_status, m_ms, m_detail = probe_entry('monetag')
+    g_status, g_ms, g_detail = probe_entry('github')
+    dns_v = results.get('dns_vercel') or {}
+    dns_c = results.get('dns_chat') or {}
+    dns_ok_count = int(bool(dns_v.get('ok'))) + int(bool(dns_c.get('ok')))
+    dns_status = 'up' if dns_ok_count == 2 else ('warning' if dns_ok_count == 1 else 'down')
+
+    services = [
+        {
+            'id': 'vercel_frontend', 'name': 'Frontend & PWA hosting', 'provider': 'Vercel',
+            'purpose': 'Website and PWA app (jdlx-chat.vercel.app), APK downloads, monetag verification',
+            'url': 'https://jdlx-chat.vercel.app',
+            'dashboardUrl': 'https://vercel.com/jaydevmahato224-dels-projects/jdlx-chat',
+            'status': v_status, 'latencyMs': v_ms, 'detail': v_detail,
+            'limits': ['Bandwidth, build minutes and function usage are shown only in the Vercel dashboard (Usage tab); this panel has no Vercel token and never guesses quota numbers.',
+                       'Crossing a plan limit can pause deployments or serving — check Usage before upgrading.'],
+            'upgrade': 'Open the Vercel project dashboard → Usage; upgrade the project plan there if usage nears the limit.',
+        },
+        {
+            'id': 'railway_backend', 'name': 'Backend API', 'provider': 'Railway',
+            'purpose': 'Chat API, auth, admin panel data, push dispatch, ICE server credentials',
+            'url': 'https://jdlx-chat-production.up.railway.app',
+            'dashboardUrl': 'https://railway.app/dashboard',
+            'status': r_status, 'latencyMs': r_ms, 'detail': f'Ads-config: {r_detail}',
+            'limits': ['Railway usage (CPU/memory/egress) is billed from the dashboard graph; no usage API token is available to this panel.',
+                       'If this service shows down while the panel loads, check the Railway deployment logs first.'],
+            'upgrade': 'Open Railway → project → Metrics/Usage; scale replicas or memory there if saturated.',
+        },
+        {
+            'id': 'database', 'name': 'Chat database', 'provider': 'Turso' if mode == 'turso' else 'SQLite',
+            'purpose': 'Users, rooms, messages metadata, push tokens, admin settings',
+            'url': 'https://app.turso.io' if mode == 'turso' else '',
+            'dashboardUrl': 'https://app.turso.io' if mode == 'turso' else '',
+            'status': 'up' if schema_current else 'warning', 'latencyMs': None,
+            'detail': f'{db_label}; schema {"current" if schema_current else "not current/unreadable"}',
+            'limits': ['Row/storage quota is shown in the Turso dashboard; SQLite mode is bounded by the Railway volume disk.'],
+            'upgrade': 'Check Turso dashboard usage; enable maintenance cleanups (System tab) for stale media/rate-limit rows.',
+        },
+        {
+            'id': 'supabase', 'name': 'Realtime & auth support', 'provider': 'Supabase',
+            'purpose': 'Supabase Realtime channels used by the chat client (project fpsvgonupwevbnhbiqoh)',
+            'url': supabase_url,
+            'dashboardUrl': 'https://supabase.com/dashboard/project/fpsvgonupwevbnhbiqoh',
+            'status': s_status, 'latencyMs': s_ms,
+            'detail': f'{s_detail}; private channels {"ready" if os.environ.get("SUPABASE_JWT_SECRET") else "not configured (public fallback)"}',
+            'limits': ['Free-tier database size, bandwidth, monthly active users and realtime connections are enforced by Supabase; usage sits in the project dashboard (Settings → Usage).'],
+            'upgrade': 'Open the Supabase project dashboard → Settings → Usage; upgrade the project plan there.',
+        },
+        {
+            'id': 'monetag_web', 'name': 'Web advertising (Monetag)', 'provider': 'Monetag',
+            'purpose': 'Site 3619416 · Direct Link zone 12481716 · In-Page Push zone 12481770',
+            'url': 'https://jdlx-chat.vercel.app/sponsored.html',
+            'dashboardUrl': 'https://publishers.monetag.com/site/3619416/zone/12481770',
+            'status': m_status, 'latencyMs': m_ms, 'detail': f'{m_detail}; zone reachability only — fill/impressions are reported in Monetag Statistics',
+            'limits': ['No hard serving quota is exposed; no-fill (HTTP 204) is decided per request by Monetag eligibility and category settings.'],
+            'upgrade': 'No plan upgrade applies; check Statistics and category/eligibility settings in the Monetag dashboard.',
+        },
+        {
+            'id': 'startio_android', 'name': 'Android advertising (Start.io)', 'provider': 'Start.io',
+            'purpose': 'APK ads only · App ID 211283103 · Seller ID 194883441 · SDK runs inside the Android app (no web probe possible)',
+            'url': 'https://start.io',
+            'dashboardUrl': 'https://start.io',
+            'status': 'unknown', 'latencyMs': None,
+            'detail': 'Live fill is reported by the APK About → Ad status panel; the server cannot probe the in-app SDK',
+            'limits': ['Fill and revenue are account-side; limits/restrictions appear in the Start.io publisher portal.'],
+            'upgrade': 'Open the Start.io publisher portal → Active Apps/Debug Dashboard for account notices.',
+        },
+        {
+            'id': 'turn_relay', 'name': 'Voice/video TURN relay', 'provider': 'Self-hosted coturn / configured TURN',
+            'purpose': 'Relay for calls behind carrier NAT (ICE credentials are minted by this backend)',
+            'url': '', 'dashboardUrl': '',
+            'status': 'up' if turn_ok else 'down', 'latencyMs': None,
+            'detail': 'TURN configured on the backend' if turn_ok else 'No TURN credentials configured — mobile-data calls may stay silent',
+            'limits': ['Self-hosted: bounded by the TURN server bandwidth/CPU (deploy/turn runbook). Hosted TURN: provider quota applies.'],
+            'upgrade': 'Configure TURN_URLS + TURN_SECRET (or ICE_SERVERS_JSON) on Railway, or scale the coturn host.',
+        },
+        {
+            'id': 'web_push', 'name': 'Browser Web Push (VAPID)', 'provider': 'VAPID / browser push services',
+            'purpose': 'PWA notifications when the website is closed',
+            'url': '', 'dashboardUrl': '',
+            'status': 'up' if vapid_ok else 'down', 'latencyMs': None,
+            'detail': 'VAPID keypair available' if vapid_ok else 'No usable VAPID keypair found',
+            'limits': ['No quota in JDLX code; delivery is per-browser-subscription via the browser vendor push service.'],
+            'upgrade': 'Set VAPID_PUBLIC_KEY/VAPID_PRIVATE_KEY on Railway if missing (a persisted keypair is reused when present).',
+        },
+        {
+            'id': 'fcm_push', 'name': 'Android push (FCM)', 'provider': 'Firebase Cloud Messaging',
+            'purpose': 'APK notifications via device tokens',
+            'url': '', 'dashboardUrl': 'https://console.firebase.google.com',
+            'status': 'up' if fcm_ok else 'down', 'latencyMs': None,
+            'detail': 'FCM service-account credentials configured' if fcm_ok else 'No FCM credentials configured on the backend',
+            'limits': ['FCM quota is per Firebase project (dashboard → Cloud Messaging); token counts are in this panel overview.'],
+            'upgrade': 'Configure a Firebase service account on Railway (FCM_SERVICE_ACCOUNT_JSON or file) matching the APK project.',
+        },
+        {
+            'id': 'google_oauth', 'name': 'Google sign-in (OAuth)', 'provider': 'Google Identity',
+            'purpose': 'Optional Google login button on the chat login screen',
+            'url': 'https://accounts.google.com', 'dashboardUrl': 'https://console.cloud.google.com/apis',
+            'status': 'up' if google_oauth_ok else 'warning', 'latencyMs': None,
+            'detail': 'Client ID + secret configured' if google_oauth_ok else 'Google OAuth not configured (optional feature)',
+            'limits': ['Google OAuth has no JDLX-side quota; consent-screen/app limits live in Google Cloud Console.'],
+            'upgrade': 'Set CHAT_GOOGLE_CLIENT_ID/SECRET on Railway only if Google sign-in is being launched.',
+        },
+        {
+            'id': 'github', 'name': 'Source repository & deploys', 'provider': 'GitHub',
+            'purpose': 'Code hosting; pushes trigger Vercel (web) and Railway (backend) deployments',
+            'url': 'https://github.com/jaydevmahato224-del/JDLX-Chat',
+            'dashboardUrl': 'https://github.com/jaydevmahato224-del/JDLX-Chat/actions',
+            'status': g_status, 'latencyMs': g_ms, 'detail': g_detail,
+            'limits': ['Actions minutes/package storage are shown on the repository Actions and Settings → Billing pages.'],
+            'upgrade': 'Check Actions runs for failed deploys; usage/billing lives in GitHub Settings → Billing.',
+        },
+        {
+            'id': 'dns_domains', 'name': 'Domains & DNS', 'provider': 'Registrar / DNS host (see dashboard)',
+            'purpose': 'jdlx-chat.vercel.app and chat.jdlxmobile.in',
+            'url': 'https://chat.jdlxmobile.in', 'dashboardUrl': '',
+            'status': dns_status,
+            'latencyMs': dns_v.get('latency_ms'),
+            'detail': 'Both hostnames resolve' if dns_ok_count == 2 else f'{dns_ok_count}/2 hostnames resolve',
+            'limits': ['Domain renewal/expiry is registrar-side — calendar expiry is not visible from this panel.'],
+            'upgrade': 'Check expiry and DNS records at the registrar; point chat.jdlxmobile.in at the Vercel production deployment.',
+        },
+        {
+            'id': 'sentry_frontend', 'name': 'Crash reporting (Sentry)', 'provider': 'Sentry',
+            'purpose': 'Frontend crash reporting, enabled only when the build sets VITE_SENTRY_DSN',
+            'url': 'https://sentry.io', 'dashboardUrl': 'https://sentry.io',
+            'status': 'unknown', 'latencyMs': None,
+            'detail': 'Build-time flag: the server cannot see the frontend DSN; events land in the Sentry dashboard',
+            'limits': ['Event quota is enforced by the Sentry org plan (Issues → quota indicator).'],
+            'upgrade': 'Open sentry.io for the org quota; set VITE_SENTRY_DSN in Vercel and redeploy to enable reporting.',
+        },
+    ]
+    summary = {'total': len(services)}
+    for key in ('up', 'down', 'warning', 'unknown'):
+        summary[key] = sum(1 for s in services if s['status'] == key)
+    return {
+        'checkedAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+        'summary': summary,
+        'services': services,
+        'note': 'Reachability is probed live at request time (max 5s per service). Usage quotas that need a provider token are linked to their dashboards instead of guessed.',
+    }
+
+
+@admin_control_bp.route('/admin/services-status', methods=['GET'])
+@admin_token_required
+def admin_services_status():
+    """Connected-services inventory for the admin panel. Presence and
+    reachability only — no secret values ever leave the server."""
+    try:
+        report = _build_services_report()
+    except Exception:  # pragma: no cover - diagnostic path
+        report = {'checkedAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'summary': {'total': 0, 'up': 0, 'down': 0, 'warning': 0, 'unknown': 0},
+                  'services': [], 'note': 'Status collection failed; individual service dashboards remain authoritative.'}
+    return success_response(report, 'Services status')
+
+
+# ---------------------------------------------------------------------------
 # Chat users control
 # ---------------------------------------------------------------------------
 

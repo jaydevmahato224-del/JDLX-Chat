@@ -390,6 +390,10 @@ export async function getAdminConfigStatus() {
   return adminJson('/admin/config-status')
 }
 
+export async function getServicesStatus() {
+  return adminJson('/admin/services-status')
+}
+
 export async function postAdminMaintenance(action) {
   return adminJson(`/admin/maintenance/${action}`, { method: 'POST' })
 }

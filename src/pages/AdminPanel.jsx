@@ -29,6 +29,7 @@ import {
   Database,
   Phone,
   Flag,
+  Globe,
   Server,
   ShieldCheck,
 } from 'lucide-react'
@@ -64,6 +65,7 @@ import {
   postAdminSupportReply,
   updateAdminSupportTicket,
   getAdminOverview,
+  getServicesStatus,
   getAdminControlStatus,
   getAdminHealthProbe,
   postAdminMaintenance,
@@ -125,6 +127,7 @@ const SECTIONS = [
   { id: 'broadcast', label: 'Broadcast', icon: Activity },
   { id: 'support', label: 'Support', icon: LifeBuoy },
   { id: 'flows', label: 'Flow Health', icon: Activity },
+  { id: 'services', label: 'Services', icon: Globe },
   { id: 'staff', label: 'Staff', icon: ShieldCheck },
   { id: 'system', label: 'System', icon: Server },
   { id: 'settings', label: 'Settings', icon: Settings },
@@ -139,7 +142,7 @@ const FLOWS_ROLES = new Set(['super_admin', 'admin', 'manager', 'team_admin', 's
 const SUPPORT_ROLES = new Set(['super_admin', 'admin', 'manager', 'support_admin'])
 
 const canUseSection = (sectionId, role) => {
-  if (sectionId === 'settings' || sectionId === 'system') return SETTINGS_ROLES.has(role)
+  if (sectionId === 'settings' || sectionId === 'system' || sectionId === 'services') return SETTINGS_ROLES.has(role)
   if (sectionId === 'broadcast') return BROADCAST_ROLES.has(role)
   if (sectionId === 'flows') return FLOWS_ROLES.has(role)
   if (sectionId === 'support') return SUPPORT_ROLES.has(role)
@@ -221,6 +224,11 @@ export default function AdminPanel() {
   const [innovationAnalytics, setInnovationAnalytics] = useState([])
   const [analyticsLoading, setAnalyticsLoading] = useState(false)
   const [flowHealth, setFlowHealth] = useState(null)
+
+  // Connected-services inventory (presence + live reachability, no secrets)
+  const [servicesData, setServicesData] = useState(null)
+  const [servicesLoading, setServicesLoading] = useState(false)
+  const [servicesError, setServicesError] = useState('')
 
   // Control Center state (ported from the local_admin tool)
   const [chatUsersList, setChatUsersList] = useState([])
@@ -1539,6 +1547,32 @@ export default function AdminPanel() {
       loadInnovationAnalytics()
     }
   }, [activeSection])
+
+  const loadServices = useCallback(async () => {
+    setServicesLoading(true)
+    try {
+      const result = await getServicesStatus()
+      if (result.success) {
+        setServicesData(result.data || null)
+        setServicesError('')
+      } else {
+        setServicesError(result.error || 'Failed to load services status')
+      }
+    } catch (err) {
+      setServicesError(err.message || 'Failed to load services status')
+    } finally {
+      setServicesLoading(false)
+    }
+  }, [])
+
+  // Refresh the inventory on open and once a minute while it stays open, so
+  // a service going down or a recovered probe shows up without a reload.
+  useEffect(() => {
+    if (activeSection !== 'services') return undefined
+    loadServices()
+    const timer = setInterval(loadServices, 60000)
+    return () => clearInterval(timer)
+  }, [activeSection, loadServices])
 
   useEffect(() => {
     setFlowHealth(computeFlowHealth())
@@ -4382,6 +4416,112 @@ export default function AdminPanel() {
                   </div>
                 </div>
               </div>
+            </>
+          )}
+
+          {activeSection === 'services' && (
+            <>
+              <div className="mb-6">
+                <h2 className="text-2xl font-black text-white mb-2">Connected Services</h2>
+                <p className="text-slate-400 text-sm">
+                  Every service JDLX Chat depends on — frontend, backend, database, ads, push, calling and more.
+                  Status is probed live from the backend; quota and usage numbers live on each provider dashboard (linked per card).
+                </p>
+              </div>
+
+              <div className="mb-8 p-4 rounded-2xl border border-white/10 bg-[#0f1114] flex flex-wrap items-center gap-4">
+                <div className="flex items-center gap-2">
+                  <span className={`w-2 h-2 rounded-full ${servicesData && servicesData.summary?.down > 0 ? 'bg-rose-500' : servicesData && servicesData.summary?.warning > 0 ? 'bg-amber-500' : 'bg-emerald-500'}`} />
+                  <div>
+                    <p className="font-bold text-white text-sm">
+                      {servicesData
+                        ? `${servicesData.summary?.up ?? 0} up · ${servicesData.summary?.warning ?? 0} warning · ${servicesData.summary?.down ?? 0} down · ${servicesData.summary?.unknown ?? 0} unknown`
+                        : servicesLoading ? 'Checking services…' : 'Not checked yet'}
+                    </p>
+                    <p className="text-xs text-slate-500">
+                      {servicesData?.checkedAt ? `Last checked ${new Date(servicesData.checkedAt).toLocaleString()}` : 'Refreshes every minute while this tab is open'}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  onClick={loadServices}
+                  disabled={servicesLoading}
+                  className="ml-auto inline-flex items-center gap-1.5 text-xs font-bold text-amber-400 hover:text-amber-300 disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${servicesLoading ? 'animate-spin' : ''}`} /> Refresh now
+                </button>
+              </div>
+
+              {servicesError && (
+                <div className="mb-6 p-4 rounded-2xl border border-rose-500/30 bg-rose-500/10 text-sm text-rose-300">{servicesError}</div>
+              )}
+
+              {!servicesData && !servicesError ? (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                  {Array.from({ length: 6 }).map((_, i) => (
+                    <div key={i} className="bg-[#0f1114] border border-white/10 rounded-2xl p-6 animate-pulse">
+                      <div className="h-4 bg-slate-700/30 rounded mb-4"></div>
+                      <div className="h-3 bg-slate-700/30 rounded w-3/4 mb-2"></div>
+                      <div className="h-3 bg-slate-700/30 rounded w-1/2"></div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8">
+                    {(servicesData?.services || []).map((svc) => {
+                      const badge = {
+                        up: { label: 'Up', cls: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30', dot: 'bg-emerald-500' },
+                        down: { label: 'Down', cls: 'bg-rose-500/15 text-rose-400 border-rose-500/30', dot: 'bg-rose-500' },
+                        warning: { label: 'Warning', cls: 'bg-amber-500/15 text-amber-400 border-amber-500/30', dot: 'bg-amber-500' },
+                        unknown: { label: 'Unknown', cls: 'bg-slate-500/15 text-slate-400 border-slate-500/30', dot: 'bg-slate-500' },
+                      }[svc.status] || { label: svc.status, cls: 'bg-slate-500/15 text-slate-400 border-slate-500/30', dot: 'bg-slate-500' }
+                      return (
+                        <div key={svc.id} className="bg-[#0f1114] border border-white/10 rounded-2xl p-6">
+                          <div className="flex items-start justify-between gap-3 mb-3">
+                            <div className="min-w-0">
+                              <p className="text-sm font-bold text-white truncate">{svc.name}</p>
+                              <p className="text-xs text-slate-500">{svc.provider}</p>
+                            </div>
+                            <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-xs font-bold shrink-0 ${badge.cls}`}>
+                              <span className={`w-1.5 h-1.5 rounded-full ${badge.dot}`} />{badge.label}
+                            </span>
+                          </div>
+                          <p className="text-xs text-slate-400 leading-relaxed mb-3">{svc.purpose}</p>
+                          <div className="text-xs space-y-1 mb-4">
+                            <p className="text-slate-300">{svc.detail}{svc.latencyMs != null ? ` · ${svc.latencyMs} ms` : ''}</p>
+                            {svc.url && (
+                              <p className="truncate">
+                                <a href={svc.url} target="_blank" rel="noopener noreferrer" className="text-sky-400 hover:text-sky-300 underline underline-offset-2 break-all">{svc.url}</a>
+                              </p>
+                            )}
+                          </div>
+                          <div className="mb-4">
+                            <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1.5">Limits & usage</p>
+                            <ul className="space-y-1">
+                              {(svc.limits || []).map((limit, i) => (
+                                <li key={i} className="text-xs text-slate-400 leading-relaxed">• {limit}</li>
+                              ))}
+                            </ul>
+                          </div>
+                          <p className="text-xs text-amber-200/80 leading-relaxed mb-4">{svc.upgrade}</p>
+                          {svc.dashboardUrl && (
+                            <a
+                              href={svc.dashboardUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/5 border border-white/10 text-xs font-bold text-amber-400 hover:bg-white/10 transition-colors"
+                            >
+                              <Globe className="w-3.5 h-3.5" /> Open dashboard
+                            </a>
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                  <p className="text-xs text-slate-500">{servicesData?.note}</p>
+                </>
+              )}
             </>
           )}
         </main>
