@@ -196,7 +196,7 @@ export default function AdminPanel() {
   const [settingsLoading, setSettingsLoading] = useState(false)
   const [settingsLogo, setSettingsLogo] = useState('')
   const [settingsName, setSettingsName] = useState('JDLX Chat')
-  // Start.io ads toggles (default OFF/fail-closed; enabling requires a
+  // Android and website ads toggles (default OFF/fail-closed; enabling requires a
   // super-admin — the backend rejects config writes from other roles).
   const [settingsAdsEnabled, setSettingsAdsEnabled] = useState(false)
   const [settingsAdsBannerEnabled, setSettingsAdsBannerEnabled] = useState(false)
@@ -3834,16 +3834,16 @@ export default function AdminPanel() {
                   </div>
                   <div className="border-t border-white/10 pt-5 space-y-4">
                     <div>
-                      <p className="text-xs font-bold text-slate-400 uppercase tracking-wider">Start.io Advertising (Android app)</p>
+                      <p className="text-xs font-bold text-slate-400 uppercase tracking-wider">Advertising · Android and web</p>
                       <p className="text-xs text-slate-500 mt-1">
-                        Off by default. When enabled, banner/native ads appear only on the chat list and About page —
-                        never inside conversations, calls, or login. Changes take effect within minutes (no app
-                        release needed). Super-admin only.
+                        Start.io serves Android ads. The website can show a configured Monetag link.
+                        Ads are limited to the mobile chat list and About page. Changes can take up to five
+                        minutes to reach an open screen. Super-admin only.
                       </p>
                     </div>
                     {[
-                      { label: 'Enable ads (master switch)', hint: 'Kill-switch: off hides every ad immediately.', value: settingsAdsEnabled, setter: setSettingsAdsEnabled },
-                      { label: 'Banner ads', hint: 'Bottom banner on the chat list and About page.', value: settingsAdsBannerEnabled, setter: setSettingsAdsBannerEnabled },
+                      { label: 'Enable ads (master switch)', hint: 'Controls all Android and website ads.', value: settingsAdsEnabled, setter: setSettingsAdsEnabled },
+                      { label: 'Banner ads', hint: 'Android banners and the website sponsored link.', value: settingsAdsBannerEnabled, setter: setSettingsAdsBannerEnabled },
                       { label: 'Native ads', hint: 'Themed sponsored card on the chat list (preferred format).', value: settingsAdsNativeEnabled, setter: setSettingsAdsNativeEnabled },
                     ].map((toggle) => (
                       <label key={toggle.label} className="flex items-start justify-between gap-4 cursor-pointer">

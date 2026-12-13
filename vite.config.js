@@ -1,8 +1,23 @@
-import { defineConfig } from 'vite'
+import { defineConfig, loadEnv } from 'vite'
+import { monetagHeadTags } from './src/utils/websiteAds.js'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
+
+function websiteAdMetadata() {
+  let tags = []
+  return {
+    name: 'website-ad-metadata',
+    apply: 'build',
+    configResolved({ mode, envDir }) {
+      if (process.env.JDLX_ANDROID_BUILD !== '1') {
+        tags = monetagHeadTags(loadEnv(mode, envDir, 'MONETAG_'))
+      }
+    },
+    transformIndexHtml: () => tags,
+  }
+}
 
 // Official Chat — standalone frontend (separate Vercel project/domain from the
 // JDLX Mobile storefront). No Capacitor, no storefront PWA shell here.
@@ -10,6 +25,7 @@ export default defineConfig({
   plugins: [
     react(),
     tailwindcss(),
+    websiteAdMetadata(),
     {
       // Stamp the service worker cache with a per-build id so every deploy
       // invalidates the previous app shell. Falls back to a static name if the

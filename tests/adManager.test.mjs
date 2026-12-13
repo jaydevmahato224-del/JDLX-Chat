@@ -2,14 +2,19 @@ import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
 import test from 'node:test'
 import { setImmediate as flush } from 'node:timers/promises'
+import { monetagHeadTags, parseSponsoredLink } from '../src/utils/websiteAds.js'
 
-async function setupAds(t) {
+async function setupAds(t, { native = true, origin, link } = {}) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })
   const windowEvents = new EventTarget()
   globalThis.window = Object.assign(windowEvents, {
+    location: { origin },
     matchMedia: () => Object.assign(new EventTarget(), { matches: true }),
   })
-  globalThis.document = Object.assign(new EventTarget(), { hidden: false })
+  globalThis.document = Object.assign(new EventTarget(), {
+    hidden: false,
+    head: { querySelector: name => name === 'meta[name="jdlx-sponsored-link"]' && link ? { content: link } : null },
+  })
   const calls = []
   const inventory = { fillBanner: false }
   globalThis.testAds = {
@@ -27,8 +32,8 @@ async function setupAds(t) {
   const hooks = registerHooks({
     resolve(name, context, next) {
       const sources = {
-        '@capacitor/core': 'export const Capacitor = {isNativePlatform: () => true}; export const registerPlugin = () => globalThis.testAds',
-        '../config.js': 'export const API_BASE_URL = "/api"; export const isCapacitorNative = () => true',
+        '@capacitor/core': `export const Capacitor = {isNativePlatform: () => ${native}}; export const registerPlugin = () => globalThis.testAds`,
+        '../config.js': `export const API_BASE_URL = "/api"; export const isCapacitorNative = () => ${native}`,
       }
       if (context.parentURL?.split('?')[0].endsWith('/adManager.js') && Object.hasOwn(sources, name)) {
         return { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(sources[name]) }
@@ -45,6 +50,83 @@ async function setupAds(t) {
   const ads = await import('../src/utils/adManager.js?' + encodeURIComponent(t.name))
   ads.initAds()
   return { ads, calls, inventory, windowEvents }
+}
+
+const website = { native: false, origin: 'https://jdlx-chat.vercel.app', link: 'https://uplcm.com/4/1234' }
+
+test('Monetag only accepts a fixed, public Direct Link and respects an empty build override', () => {
+  assert.deepEqual(monetagHeadTags({ MONETAG_SMARTLINK: '' }), [])
+  assert.equal(monetagHeadTags({ MONETAG_SMARTLINK: website.link })[0].attrs.content, website.link)
+  for (const link of ['javascript:alert(1)', 'https://uplcm.com.evil.invalid/4/1', 'https://uplcm.com/4/1?uid=1', '<script>']) {
+    assert.equal(parseSponsoredLink(link), '')
+    assert.throws(() => monetagHeadTags({ MONETAG_SMARTLINK: link }), /MONETAG_SMARTLINK/)
+  }
+})
+
+test('website ads respect the screen, dialogs, opt-out, width and banner switch without touching Start.io', async t => {
+  const { ads, calls } = await setupAds(t, website)
+  const init = t.mock.method(globalThis.testAds, 'initialize')
+  let banner = true
+  const config = t.mock.method(globalThis, 'fetch', async () => Response.json({
+    data: { ads_enabled: true, ads_banner_enabled: banner, ads_native_enabled: true },
+  }))
+  const list = { placement: 'chat_list', eligible: true, formats: { banner: true, native: true } }
+  const about = { placement: 'about_page', eligible: true, formats: { banner: true } }
+  const link = () => ads.getAdsSnapshot().sponsoredLink
+  ads.setAdsRoute('/login')
+  ads.setAdsContext(list)
+  await flush()
+  assert.equal(config.mock.callCount(), 0)
+  ads.setAdsRoute('/chat')
+  await flush()
+  assert.equal(link(), website.link)
+  assert.equal(ads.getAdsSnapshot().spacerPx, 56)
+  ads.setAdsContext({ ...list, eligible: false })
+  assert.equal(link(), undefined)
+  window.matchMedia = () => ({ matches: false })
+  ads.setAdsContext(list)
+  await flush()
+  assert.equal(link(), undefined)
+  ads.setAdsRoute('/about')
+  ads.setAdsContext(about)
+  await flush()
+  assert.equal(link(), website.link)
+  const resume = ads.pauseAdsForDialog()
+  assert.equal(link(), undefined)
+  resume()
+  await flush()
+  assert.equal(link(), website.link)
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: () => '1' } })
+  try {
+    await ads.evaluateAds()
+    assert.equal(link(), undefined)
+  } finally {
+    if (previous) Object.defineProperty(globalThis, 'localStorage', previous)
+    else delete globalThis.localStorage
+  }
+  await ads.evaluateAds()
+  assert.equal(link(), website.link)
+  banner = false
+  t.mock.timers.tick(300_000)
+  await flush()
+  assert.equal(link(), undefined)
+  assert.equal(ads.getAdsSnapshot().spacerPx, 0)
+  assert.equal(init.mock.callCount(), 0)
+  assert.deepEqual(calls, [])
+})
+
+for (const options of [{ ...website, link: '' }, { ...website, origin: 'https://preview.invalid' }]) {
+  test('no website ad requests on ' + options.origin + ' without an authorized link', async t => {
+    const { ads, calls } = await setupAds(t, options)
+    const config = t.mock.method(globalThis, 'fetch', async () => { throw new Error('Unexpected fetch') })
+    ads.setAdsRoute('/about')
+    ads.setAdsContext({ placement: 'about_page', eligible: true, formats: { banner: true } })
+    await flush()
+    assert.equal(ads.getAdsSnapshot().visibleFormat, null)
+    assert.equal(config.mock.callCount(), 0)
+    assert.deepEqual(calls, [])
+  })
 }
 
 test('slow config and transient failures recover on About without a reload', async t => {

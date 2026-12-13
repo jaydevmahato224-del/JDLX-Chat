@@ -1,4 +1,5 @@
-import { useEffect, useState, useSyncExternalStore } from 'react'
+import { useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react'
+import { ArrowUpRight } from 'lucide-react'
 import {
   fetchAdDebugState,
   getAdsConfigSnapshot,
@@ -18,7 +19,8 @@ import {
 export function useChatAds({ placement, eligible, dark, banner = true, native = false }) {
   const eligibleFlag = eligible === true
   const darkFlag = dark === true
-  useEffect(() => {
+  // Clear the previous screen's placement before the browser paints a chat.
+  useLayoutEffect(() => {
     setAdsContext({
       placement,
       eligible: eligibleFlag,
@@ -30,13 +32,32 @@ export function useChatAds({ placement, eligible, dark, banner = true, native = 
 }
 
 /**
- * In-flow spacer that reserves exactly the on-screen ad's height (0 when no
- * ad is visible) so list content is never hidden under the native bottom
- * overlay. Renders nothing on web/PWA — the native plugin is Android-only.
+ * Android reserves space for the native bottom overlay. The website renders
+ * a plain sponsored link, with no third-party script, pixel or automatic redirect.
  */
 export default function ChatAdSlot() {
   const snapshot = useSyncExternalStore(subscribeAds, getAdsSnapshot, getAdsSnapshot)
   if (!snapshot?.spacerPx) return null
+  if (snapshot.sponsoredLink) {
+    return (
+      <aside
+        aria-label="Sponsored"
+        className="flex shrink-0 items-center justify-between gap-3 border-t border-slate-400/20 px-4 text-xs"
+        style={{ height: snapshot.spacerPx }}
+      >
+        <span className="font-medium opacity-75">Sponsored · Monetag</span>
+        <a
+          href={snapshot.sponsoredLink}
+          target="_blank"
+          rel="sponsored nofollow noopener noreferrer"
+          referrerPolicy="no-referrer"
+          className="inline-flex min-h-10 shrink-0 items-center gap-1 font-semibold underline underline-offset-4"
+        >
+          View offer <ArrowUpRight aria-hidden="true" size={14} />
+        </a>
+      </aside>
+    )
+  }
   return <div aria-hidden="true" className="shrink-0" style={{ height: snapshot.spacerPx }} />
 }
 

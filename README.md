@@ -13,6 +13,13 @@ Private, secure end-to-end encrypted messaging application. Standalone frontend 
 * **Android Native App:** Capacitor-powered native Android app project included with push notification support.
 * **Progressive Web App (PWA):** Offline capability, modern app manifest, maskable adaptive icons, and instant service worker caching.
 
+## Advertising
+
+The website uses an optional **Monetag Direct Link**. The Android APK uses
+**Start.io**. They have separate integrations and share the server switches.
+Read [Advertising setup, diagnosis and rollback](docs/advertising.md) before
+changing placements, verification, app IDs, ad settings or release files.
+
 ## 🚀 Quick Start
 
 ### 1. Install Dependencies

@@ -1,4 +1,4 @@
-// Pure Start.io ads policy — no DOM, no Capacitor, no network imports, so it
+// Shared ads policy — no DOM, no Capacitor, no network imports, so it
 // can be unit-tested in Node (see adPolicy.test.mjs) and shared verbatim by
 // the native bridge manager in adManager.js.
 //
@@ -77,6 +77,7 @@ export const AD_BANNER_SPACER_PX = 58
 export const AD_NATIVE_SPACER_PX = 132
 
 export function spacerPxForFormat(format) {
+  if (format === 'smartlink') return 56 // In-flow website row, also used to move the floating button.
   if (format === 'banner') return AD_BANNER_SPACER_PX
   if (format === 'native') return AD_NATIVE_SPACER_PX
   return 0

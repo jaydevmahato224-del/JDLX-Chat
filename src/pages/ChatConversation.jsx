@@ -4670,7 +4670,7 @@ export default function ChatConversation() {
     }
   }, [activeRoomId, mobileView])
 
-  // ── Start.io ads (chat LIST only — never inside a conversation) ──
+  // Advertising on the mobile chat list only. See docs/advertising.md.
   // Eligible solely on the mobile conversation list with no call active and
   // no blocking sheet/modal open. Opening any chat (private or group),
   // starting a call, or opening a drawer immediately hides the ad via the
@@ -10021,10 +10021,9 @@ export default function ChatConversation() {
           )}
           </div>
 
-          {/* Start.io ad reservation (Android app only; 0 height when no ad
-              is eligible/visible, so web layout is untouched). */}
+          {/* Android ad spacer or the configured website sponsored link. */}
           <ChatAdSlot />
-          <AdDebugBadge />
+          {isCapacitorNative() && <AdDebugBadge />}
 
           {/* Floating Action Button (FAB) for Mobile Chat List (WhatsApp / Telegram style New Chat FAB) */}
           <div

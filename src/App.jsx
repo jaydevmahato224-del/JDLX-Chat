@@ -309,7 +309,7 @@ function App() {
     initNativePlugins().catch(() => {})
   }, [])
 
-  // Wire the Start.io ad manager's viewport/resume listeners. This does NOT
+  // Wire the ad manager's viewport/resume listeners. This does NOT
   // fetch the remote ads config or initialize the SDK — both happen lazily
   // on the first eligible screen (chat list / about), never at app start.
   useEffect(() => {

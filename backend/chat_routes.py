@@ -9741,7 +9741,7 @@ def _read_ads_settings(cursor):
 
 @chat_bp.route('/ads-config', methods=['GET'])
 def get_chat_ads_config():
-    """Public Start.io ads toggles for the Android shell (booleans only).
+    """Shared Android and website ad switches (booleans only).
 
     Fail-closed: a missing row, an unreadable DB, or any unexpected value
     means "no ads". Cached briefly (300s) like /branding so the flag check

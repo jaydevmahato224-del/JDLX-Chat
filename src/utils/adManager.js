@@ -1,5 +1,6 @@
 import { Capacitor, registerPlugin } from '@capacitor/core'
 import { API_BASE_URL, isCapacitorNative } from '../config.js'
+import { getWebsiteAdLink } from './websiteAds.js'
 import {
   ADS_CONFIG_CACHE_KEY,
   ADS_CONFIG_TTL_MS,
@@ -21,6 +22,8 @@ const StartAds = registerPlugin('StartAds')
 
 const isNativePlatform = () =>
   typeof window !== 'undefined' && Capacitor?.isNativePlatform?.() === true
+
+const websiteLink = isNativePlatform() ? '' : getWebsiteAdLink()
 
 // Mobile single-pane only (mirrors chatUiHelpers.isWideChatViewport's 768px
 // breakpoint): on wide layouts the conversation pane is visible next to the
@@ -109,6 +112,7 @@ function emitSnapshot() {
   const next = {
     visibleFormat: state.shownFormat,
     spacerPx: spacerPxForFormat(state.shownFormat),
+    sponsoredLink: state.shownFormat === 'smartlink' ? websiteLink : undefined,
   }
   if (
     next.visibleFormat === state.snapshot.visibleFormat
@@ -212,12 +216,12 @@ async function nativeShow(format, placement, dark) {
   }
 }
 
-async function nativeHideAll() {
-  if (!nativeRequestActive) return
-  nativeRequestActive = false
+async function hideAds() {
   state.shownFormat = null
   state.shownPlacement = null
   emitSnapshot()
+  if (!nativeRequestActive) return
+  nativeRequestActive = false
   try {
     await StartAds.hideAll({})
   } catch {
@@ -228,14 +232,21 @@ async function nativeHideAll() {
 // ── Eligibility + evaluation ─────────────────────────────────────────────────
 function computeEligibility() {
   const ctx = state.context
-  if (!isNativePlatform()) return { eligible: false }
-  if (document.hidden || blockingDialogs.size) return { eligible: false }
-  if (!isEligibleAdsRoute(state.route)) return { eligible: false }
-  if (!ctx || ctx.eligible !== true) return { eligible: false }
-  if (!isValidAdsPlacement(ctx.placement)) return { eligible: false }
-  if (readAdsOptOut()) return { eligible: false }
-  if (!isMobileAdsViewport()) return { eligible: false }
-  return { eligible: true, placement: ctx.placement, dark: ctx.dark === true, formats: ctx.formats }
+  if (!isNativePlatform() && !websiteLink) return { eligible: false, reason: 'Web ads off' }
+  if (document.hidden) return { eligible: false, reason: 'In background' }
+  if (blockingDialogs.size) return { eligible: false, reason: 'Dialog open' }
+  if (!isEligibleAdsRoute(state.route)) return { eligible: false, reason: 'Ad-free page' }
+  if (!ctx || ctx.eligible !== true) return { eligible: false, reason: 'Paused by screen' }
+  if (!isValidAdsPlacement(ctx.placement)) return { eligible: false, reason: 'Invalid placement' }
+  if (ctx.placement !== (state.route === '/about' ? 'about_page' : 'chat_list')) {
+    return { eligible: false, reason: 'Changing screens' }
+  }
+  if (readAdsOptOut()) return { eligible: false, reason: 'Opted out' }
+  if (!(websiteLink && state.route === '/about') && !isMobileAdsViewport()) {
+    return { eligible: false, reason: 'Wide screen' }
+  }
+  const formats = websiteLink ? { banner: ctx.formats.banner, native: false } : ctx.formats
+  return { eligible: true, placement: ctx.placement, dark: ctx.dark === true, formats }
 }
 
 function scheduleEvaluation(delay) {
@@ -257,7 +268,7 @@ export async function evaluateAds() {
   const token = ++evalToken
   const gate = computeEligibility()
   if (!gate.eligible) {
-    await nativeHideAll()
+    await hideAds()
     return
   }
 
@@ -267,7 +278,7 @@ export async function evaluateAds() {
   if (token !== evalToken) return
   const gateAfterConfig = computeEligibility()
   if (!gateAfterConfig.eligible) {
-    await nativeHideAll()
+    await hideAds()
     return
   }
 
@@ -277,7 +288,14 @@ export async function evaluateAds() {
     // Only config requests retry early. SDK failures keep the 60s delay.
     const retryDelay = CONFIG_RETRY_DELAYS_MS[configFailures - 1] ?? AD_RETRY_DELAY_MS
     scheduleEvaluation(config ? timeUntilConfigExpires() : retryDelay)
-    await nativeHideAll()
+    await hideAds()
+    return
+  }
+  if (websiteLink) {
+    state.shownPlacement = gateAfterConfig.placement
+    state.shownFormat = 'smartlink'
+    emitSnapshot()
+    scheduleEvaluation(timeUntilConfigExpires())
     return
   }
   const fallback = resolveAdsFallbackFormat({
@@ -293,7 +311,7 @@ export async function evaluateAds() {
   if (token !== evalToken) return
   const gateReady = computeEligibility()
   if (!gateReady.eligible) {
-    await nativeHideAll()
+    await hideAds()
     return
   }
   if (!ready) {
@@ -312,7 +330,7 @@ export async function evaluateAds() {
 
   if (token !== evalToken) return
   if (!computeEligibility().eligible) {
-    await nativeHideAll()
+    await hideAds()
     return
   }
   if (shownFormat) {
@@ -322,7 +340,7 @@ export async function evaluateAds() {
     scheduleEvaluation(timeUntilConfigExpires())
   } else {
     scheduleEvaluation(AD_RETRY_DELAY_MS)
-    await nativeHideAll()
+    await hideAds()
   }
 }
 
@@ -364,7 +382,7 @@ export function setAdsContext(context) {
 export function initAds() {
   if (initialized) return
   initialized = true
-  if (!isNativePlatform() || typeof window === 'undefined') return
+  if (typeof window === 'undefined' || (!isNativePlatform() && !websiteLink)) return
 
   document.addEventListener('visibilitychange', () => evaluateAds().catch(() => {}))
   window.addEventListener('online', () => {

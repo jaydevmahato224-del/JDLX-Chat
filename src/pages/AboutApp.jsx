@@ -31,10 +31,8 @@ export default function AboutApp() {
   const chatBrandName = officialChatName || APP_NAME
   const isNativeApk = isCapacitorNative()
 
-  // Start.io banner on this public info page only (Android app, mobile
-  // viewport, remote kill-switch — all enforced by the ad manager). The
-  // reserved spacer at the end of the scroll content keeps the last
-  // sections from sitting under the anchored banner.
+  // The manager selects a mobile Android banner or a website sponsored link.
+  // Both respect the banner and master switches as well as the call state.
   useChatAds({ placement: 'about_page', eligible: !inCall, dark: !isLight, banner: true, native: false })
 
   const [installedInfo, setInstalledInfo] = useState(() => ({

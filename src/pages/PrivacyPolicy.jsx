@@ -57,6 +57,9 @@ The JDLX Chat Android app may show ads from Start.io (formerly StartApp) on the 
 - Ads are off by default and are controlled remotely by JDLX; they can be disabled at any time. You can also limit ad personalization in Android Settings > Privacy > Ads, and Start.io provides its own privacy disclosure in the app where the law requires it.
 - The web/PWA version of JDLX Chat does not load the Start.io SDK and shows no Start.io ads.
 
+## 11B. Sponsored links on the website
+JDLX Chat may show a sponsored Monetag link on the mobile chat list and the About page. The link opens an external offer in a new tab when you select it. We do not include messages, contacts, account identifiers or the page address in the link. The external site receives standard connection information such as your IP address and browser details when you visit it.
+
 ## 12. Account & Data Deletion
 You can permanently delete your account and personal data at any time:
 - In the App: Profile → Delete Account.
