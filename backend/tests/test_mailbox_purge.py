@@ -1,11 +1,6 @@
-"""Local-first mailbox: server copies are purged once every participant
-has fetched them. Devices are the archive; the server only holds
-undelivered mail. These tests pin the window-intersection purge rule:
-only the fetched range common to all participants may be deleted.
-"""
+"""Mailbox retention requires exact, versioned, per-session local saves."""
 
-import os
-import time
+import hashlib
 import uuid
 from datetime import datetime, timedelta
 
@@ -55,100 +50,104 @@ def _insert_message(db, room_id, user_id, media_url=None, offset_seconds=0):
     return cursor.lastrowid
 
 
-def _fetch_ids(client, room_id, headers, params=None):
-    res = client.get(
-        f"/api/chat/rooms/{room_id}/messages",
-        headers=headers,
-        query_string=params or {},
-    )
-    assert res.status_code == 200, res.get_json()
-    return [m["id"] for m in res.get_json()["data"]]
+def _fetch(client, room, headers, **params):
+    res = client.get(f"/api/chat/rooms/{room}/messages", headers=headers, query_string=params)
+    assert res.status_code == 200
+    return res.get_json()["data"]
 
 
-def _db_ids(db, room_id):
-    rows = db.execute(
-        "SELECT id FROM official_chat_messages WHERE room_id = ? ORDER BY id", (room_id,)
-    ).fetchall()
-    return [r["id"] for r in rows]
+def _confirm(client, room, headers, messages, digest=None, status=200):
+    saved = [{"id": m["id"], "version": m["archive_version"], "media_sha256": digest}
+             for m in messages]
+    res = client.post(f"/api/chat/rooms/{room}/saved", headers=headers, json={"saved": saved})
+    assert res.status_code == status
+    if status == 200:
+        return res.get_json()["data"]["saved"]
 
 
-def test_dm_messages_purge_after_both_participants_fetch(client, db):
-    alice = _chat_user(db, "Alice")
-    bob = _chat_user(db, "Bob")
+def _payload_ids(db, room):
+    return [r["id"] for r in db.execute(
+        "SELECT id FROM official_chat_messages WHERE room_id = ? AND message != '' ORDER BY id", (room,)
+    )]
+
+
+def test_read_and_legacy_fetch_ranges_never_authorize_purge(client, db):
+    alice, bob = _chat_user(db, "Alice"), _chat_user(db, "Bob")
     room = _direct_room(db, alice, bob)
-    ids = [
-        _insert_message(db, room, alice if i % 2 == 0 else bob, offset_seconds=EXPIRED_OFFSET + i)
-        for i in range(5)
-    ]
-
-    # Sender-side fetch alone must not purge (receiver has not got them yet).
-    assert _fetch_ids(client, room, _headers(alice)) == ids
-    assert _db_ids(db, room) == ids
-
-    # Receiver fetch hands over the same window -> all rows purged.
-    assert _fetch_ids(client, room, _headers(bob)) == ids
-    assert _db_ids(db, room) == []
-
-    # Fresh messages stay inside the retention window even after both
-    # fetch (edit/delete-for-everyone keep working shortly after delivery).
-    fresh = _insert_message(db, room, alice, offset_seconds=0)
-    assert _fetch_ids(client, room, _headers(alice)) == [fresh]
-    assert _fetch_ids(client, room, _headers(bob)) == [fresh]
-    assert _db_ids(db, room) == [fresh]
-
-
-def test_window_intersection_purges_only_common_fetched_range(client, db):
-    alice = _chat_user(db, "Alice")
-    bob = _chat_user(db, "Bob")
-    room = _direct_room(db, alice, bob)
-    ids = [
-        _insert_message(db, room, alice if i % 2 == 0 else bob, offset_seconds=EXPIRED_OFFSET + i)
-        for i in range(10)
-    ]
-
-    newest = ids[-3:]
-    assert _fetch_ids(client, room, _headers(alice), {"limit": 3}) == newest
-    assert _db_ids(db, room) == ids, "nothing purged before Bob fetches"
-
-    # Bob fetches the same newest window: only that range is common.
-    assert _fetch_ids(client, room, _headers(bob), {"limit": 3}) == newest
-    assert _db_ids(db, room) == ids[:-3], "older unfetched history must survive"
-
-    # Bob paginates older, Alice has not: still nothing more purged.
-    older = ids[-6:-3]
-    assert _fetch_ids(client, room, _headers(bob), {"before_id": newest[0], "limit": 3}) == older
-    assert _db_ids(db, room) == ids[:-3]
-
-    # Alice paginates the same older window: intersection extends, purge follows.
-    assert _fetch_ids(client, room, _headers(alice), {"before_id": newest[0], "limit": 3}) == older
-    assert _db_ids(db, room) == ids[:-6]
-
-
-def test_group_purges_only_after_every_member_fetched(client, db):
-    alice = _chat_user(db, "Alice")
-    bob = _chat_user(db, "Bob")
-    carol = _chat_user(db, "Carol")
-    cursor = db.execute(
-        """INSERT INTO official_chat_rooms (user_id, room_key, user_two_id, room_type)
-           VALUES (?, ?, ?, 'group')""",
-        (alice, f"group-mailbox-{alice}-{bob}-{carol}", bob),
-    )
-    room = cursor.lastrowid
-    for uid, role in ((alice, "admin"), (bob, "member"), (carol, "member")):
-        db.execute(
-            "INSERT INTO official_chat_group_members (room_id, user_id, role) VALUES (?, ?, ?)",
-            (room, uid, role),
-        )
+    a, b = _headers(alice), _headers(bob)
+    mid = _insert_message(db, room, alice, offset_seconds=EXPIRED_OFFSET)
+    for uid in (alice, bob):
+        db.execute("INSERT INTO official_chat_room_deliveries VALUES (?, ?, ?, ?)", (room, uid, mid, mid))
     db.commit()
+    first = _fetch(client, room, a)
+    res = client.get(f"/api/chat/rooms/{room}/events?timeout=1", headers=b)
+    assert res.get_json()["data"]["messages"][0]["id"] == mid
+    second = _fetch(client, room, b)
+    assert _payload_ids(db, room) == [mid]
+    _confirm(client, room, a, first)
+    assert _payload_ids(db, room) == [mid]
+    _confirm(client, room, b, second)
+    assert _payload_ids(db, room) == []
+    marker = _fetch(client, room, a)[0]
+    assert marker["archived"] == 1 and marker["id"] == mid
+    assert not marker["message"] and not marker["media_url"] and "archive_version" not in marker
+    assert _confirm(client, room, b, second) == []
+    # The lightweight row still supports reactions and explicit deletion.
+    assert client.delete(f"/api/chat/messages/{mid}?scope=everyone", headers=a).status_code == 200
+    assert _fetch(client, room, b)[0]["deleted"] == 1
 
-    ids = [_insert_message(db, room, alice, offset_seconds=EXPIRED_OFFSET + i) for i in range(3)]
 
-    assert _fetch_ids(client, room, _headers(alice)) == ids
-    assert _fetch_ids(client, room, _headers(bob)) == ids
-    assert _db_ids(db, room) == ids, "Carol has not fetched yet: mail must stay"
+def test_only_confirmed_rows_in_overlapping_pages_are_archived(client, db):
+    alice, bob = _chat_user(db, "Alice"), _chat_user(db, "Bob")
+    room = _direct_room(db, alice, bob)
+    a, b = _headers(alice), _headers(bob)
+    ids = [_insert_message(db, room, alice, offset_seconds=EXPIRED_OFFSET+i) for i in range(8)]
+    fresh = _insert_message(db, room, bob)
+    newest = _fetch(client, room, a, limit=3)
+    previous = _fetch(client, room, a, before_id=newest[0]["id"], limit=3)
+    all_rows = _fetch(client, room, b)
+    _confirm(client, room, a, newest + previous[::2])
+    _confirm(client, room, b, all_rows)
+    assert _payload_ids(db, room) == ids[:3] + [ids[4], fresh]
+    assert len(_fetch(client, room, a, before_id=newest[0]["id"], limit=3)) == 3
+    _confirm(client, room, a, [previous[1]])
+    assert _payload_ids(db, room) == ids[:3] + [fresh]
 
-    assert _fetch_ids(client, room, _headers(carol)) == ids
-    assert _db_ids(db, room) == []
+
+def test_group_waits_for_all_devices_and_rejects_outsiders(client, db):
+    alice, bob, carol = [_chat_user(db, n) for n in ("A", "B", "C")]
+    room = db.execute("""INSERT INTO official_chat_rooms (user_id, room_key, room_type)
+                         VALUES (?, ?, 'group')""", (alice, "group-mailbox")).lastrowid
+    for uid in (alice, bob, carol):
+        db.execute("INSERT INTO official_chat_group_members (room_id, user_id, role) VALUES (?, ?, 'member')",
+                   (room, uid))
+    db.commit()
+    mid = _insert_message(db, room, alice, offset_seconds=EXPIRED_OFFSET)
+    devices = [_headers(uid) for uid in (alice, bob, carol, bob)]
+    rows = _fetch(client, room, devices[0])
+    _confirm(client, room, _headers(_chat_user(db, "Outsider")), rows, status=403)
+    for headers in devices[:-1]:
+        assert _confirm(client, room, headers, rows) == [mid]
+        assert _payload_ids(db, room) == [mid]
+    _confirm(client, room, devices[-1], rows)
+    assert _payload_ids(db, room) == []
+
+
+def test_edit_invalidates_earlier_saves(client, db):
+    alice, bob = _chat_user(db, "Alice"), _chat_user(db, "Bob")
+    room = _direct_room(db, alice, bob)
+    a, b = _headers(alice), _headers(bob)
+    mid = _insert_message(db, room, alice, offset_seconds=EXPIRED_OFFSET)
+    old = _fetch(client, room, a)
+    _confirm(client, room, a, old)
+    db.execute("UPDATE official_chat_messages SET message = 'enc:v2:updated' WHERE id = ?", (mid,))
+    db.commit()
+    assert _confirm(client, room, b, old) == []
+    revised = _fetch(client, room, b)
+    _confirm(client, room, b, revised)
+    assert _payload_ids(db, room) == [mid]
+    _confirm(client, room, a, revised)
+    assert _payload_ids(db, room) == []
 
 
 def test_purged_media_blob_and_file_are_unlinked(client, db, tmp_path, monkeypatch):
@@ -171,12 +170,78 @@ def test_purged_media_blob_and_file_are_unlinked(client, db, tmp_path, monkeypat
         db, room, alice, media_url=f"/static/uploads/{filename}", offset_seconds=EXPIRED_OFFSET
     )
 
-    assert _fetch_ids(client, room, _headers(alice)) == [mid]
-    assert _fetch_ids(client, room, _headers(bob)) == [mid]
-
-    assert _db_ids(db, room) == []
+    a, b = _headers(alice), _headers(bob)
+    rows = _fetch(client, room, a)
+    digest = hashlib.sha256(b"fake-png-bytes").hexdigest()
+    assert _confirm(client, room, a, rows, digest) == [mid]
+    assert _confirm(client, room, b, _fetch(client, room, b)) == []
+    assert _confirm(client, room, b, rows, "0" * 64) == []
+    assert client.get(rows[0]["media_url"]).status_code == 200
+    assert _payload_ids(db, room) == [mid]
+    assert _confirm(client, room, b, rows, digest) == [mid]
+    assert _payload_ids(db, room) == []
     row = db.execute(
         "SELECT filename FROM uploaded_media WHERE filename = ?", (filename,)
     ).fetchone()
     assert row is None, "purged media blob row must be deleted"
     assert not (tmp_path / filename).exists(), "purged media disk file must be unlinked"
+
+
+def test_support_rooms_and_participants_without_sessions_keep_payload(client, db):
+    alice, bob = _chat_user(db, "A"), _chat_user(db, "B")
+    headers = _headers(alice)
+    for other in (None, bob):
+        room = _direct_room(db, alice, other)
+        mid = _insert_message(db, room, alice, offset_seconds=EXPIRED_OFFSET)
+        _confirm(client, room, headers, _fetch(client, room, headers))
+        assert _payload_ids(db, room) == [mid]
+
+
+def test_send_retry_read_save_and_reply_after_cleanup(client, db):
+    alice, bob = _chat_user(db, "A"), _chat_user(db, "B")
+    room = _direct_room(db, alice, bob)
+    db.execute("INSERT INTO official_chat_friend_requests (sender_id, receiver_id, status) VALUES (?, ?, 'accepted')",
+               (alice, bob))
+    db.commit()
+    a, b = _headers(alice), _headers(bob)
+    url = f"/api/chat/rooms/{room}/messages"
+    payload = {"message": "fixture", "client_message_id": "c_original_send"}
+    original = client.post(url, headers=a, json=payload).get_json()["data"]
+    retry = client.post(url, headers=a, json=payload).get_json()["data"]
+    received = _fetch(client, room, b)
+    mid = original[0]["id"]
+    assert [r["id"] for r in received] == [mid]
+    assert original[0]["archive_version"] == retry[0]["archive_version"] == received[0]["archive_version"]
+    assert _confirm(client, room, a, original) == [mid]
+    assert _confirm(client, room, b, received) == [mid]
+    assert _payload_ids(db, room) == [mid]
+    db.execute("UPDATE official_chat_messages SET created_at = datetime('now', '-25 hours') WHERE id = ?", (mid,))
+    db.commit()
+    _confirm(client, room, b, received)
+    assert _payload_ids(db, room) == []
+    assert not db.execute("SELECT last_message FROM official_chat_rooms WHERE id = ?", (room,)).fetchone()[0]
+    marker = client.post(url, headers=a, json=payload).get_json()["data"][0]
+    assert marker["archived"] == 1 and marker["id"] == mid
+    reply = client.post(url, headers=b, json={"message": "reply", "reply_to_id": mid})
+    assert reply.status_code == 200
+    assert [m["reply_to_id"] for m in _fetch(client, room, a, after_id=mid)] == [mid]
+
+
+def test_cleanup_preserves_forwarded_attachment(client, db):
+    alice, bob, carol = [_chat_user(db, n) for n in ("A", "B", "C")]
+    room = _direct_room(db, alice, bob)
+    other = _direct_room(db, alice, carol)
+    a, b = _headers(alice), _headers(bob)
+    data = b"fixture"
+    digest = hashlib.sha256(data).hexdigest()
+    filename = "chat_forward_test.png"
+    db.execute("INSERT INTO uploaded_media (filename, mime_type, data, content_sha256) VALUES (?, ?, ?, ?)",
+               (filename, "image/png", data, digest))
+    db.commit()
+    path = f"/static/uploads/{filename}"
+    _insert_message(db, room, alice, media_url=path, offset_seconds=EXPIRED_OFFSET)
+    _insert_message(db, other, alice, media_url=path)
+    for headers in (a, b):
+        _confirm(client, room, headers, _fetch(client, room, headers), digest)
+    assert _payload_ids(db, room) == []
+    assert db.execute("SELECT data FROM uploaded_media WHERE filename = ?", (filename,)).fetchone()[0] == data

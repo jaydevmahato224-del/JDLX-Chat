@@ -27,7 +27,7 @@ import {
   Video,
   X,
 } from 'lucide-react'
-import { resolveMediaUrl } from '../config'
+import { chatMediaSource } from '../config'
 import { triggerHaptic } from '../utils/haptics'
 import { sameId } from '../utils/ids'
 import { buildCallPresentation } from '../utils/callTimelineHelpers'
@@ -445,7 +445,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
   const albumImages = useMemo(() => {
     if (!isAlbum) return []
     return album.map((pm, pIdx) => ({
-      url: resolveMediaUrl(pm.media_url),
+      url: chatMediaSource(pm),
       id: pm.id,
       caption: getMeaningfulMessageText(pm),
       sender_name: pm.sender_name,
@@ -625,13 +625,13 @@ const ChatMessageRow = memo(function ChatMessageRow({
                       {album.slice(0, 2).map((pm, pIdx) => (
                         <div key={pm.id} className="relative aspect-square overflow-hidden group/cell bg-zinc-900/60">
                           <ChatPhoto
-                            src={pm._previewUrl || resolveMediaUrl(pm.media_url)}
+                            src={pm._previewUrl || chatMediaSource(pm)}
                             alt={`Photo ${pIdx + 1}`}
                             loading="lazy"
                             decoding="async"
                             onClick={() => {
                               if (pm._uploading || pm._uploadFailed || pm._failed || (typeof pm.id === 'number' && pm.id < 0)) return
-                              openLightbox(resolveMediaUrl(pm.media_url), albumImages, pIdx)
+                              openLightbox(chatMediaSource(pm), albumImages, pIdx)
                             }}
                             className={`w-full h-full object-cover transition-transform duration-200 ${
                               pm._uploading ? 'filter brightness-75' : 'cursor-pointer hover:scale-[1.03]'
@@ -647,13 +647,13 @@ const ChatMessageRow = memo(function ChatMessageRow({
                     <div className="grid grid-cols-2 gap-1 rounded-xl overflow-hidden bg-black/20">
                       <div className="col-span-2 relative aspect-[16/10] overflow-hidden group/cell bg-zinc-900/60">
                         <ChatPhoto
-                          src={album[0]._previewUrl || resolveMediaUrl(album[0].media_url)}
+                          src={album[0]._previewUrl || chatMediaSource(album[0])}
                           alt="Photo 1"
                           loading="lazy"
                           decoding="async"
                           onClick={() => {
                             if (album[0]._uploading || album[0]._uploadFailed || album[0]._failed || (typeof album[0].id === 'number' && album[0].id < 0)) return
-                            openLightbox(resolveMediaUrl(album[0].media_url), albumImages, 0)
+                            openLightbox(chatMediaSource(album[0]), albumImages, 0)
                           }}
                           className={`w-full h-full object-cover transition-transform duration-200 ${
                             album[0]._uploading ? 'filter brightness-75' : 'cursor-pointer hover:scale-[1.03]'
@@ -666,13 +666,13 @@ const ChatMessageRow = memo(function ChatMessageRow({
                         return (
                           <div key={pm.id} className="col-span-1 relative aspect-square overflow-hidden group/cell bg-zinc-900/60">
                             <ChatPhoto
-                              src={pm._previewUrl || resolveMediaUrl(pm.media_url)}
+                              src={pm._previewUrl || chatMediaSource(pm)}
                               alt={`Photo ${pIdx + 1}`}
                               loading="lazy"
                               decoding="async"
                               onClick={() => {
                                 if (pm._uploading || pm._uploadFailed || pm._failed || (typeof pm.id === 'number' && pm.id < 0)) return
-                                openLightbox(resolveMediaUrl(pm.media_url), albumImages, pIdx)
+                                openLightbox(chatMediaSource(pm), albumImages, pIdx)
                               }}
                               className={`w-full h-full object-cover transition-transform duration-200 ${
                                 pm._uploading ? 'filter brightness-75' : 'cursor-pointer hover:scale-[1.03]'
@@ -690,13 +690,13 @@ const ChatMessageRow = memo(function ChatMessageRow({
                       {album.slice(0, 4).map((pm, pIdx) => (
                         <div key={pm.id} className="col-span-1 relative aspect-square overflow-hidden group/cell bg-zinc-900/60">
                           <ChatPhoto
-                            src={pm._previewUrl || resolveMediaUrl(pm.media_url)}
+                            src={pm._previewUrl || chatMediaSource(pm)}
                             alt={`Photo ${pIdx + 1}`}
                             loading="lazy"
                             decoding="async"
                             onClick={() => {
                               if (pm._uploading || pm._uploadFailed || pm._failed || (typeof pm.id === 'number' && pm.id < 0)) return
-                              openLightbox(resolveMediaUrl(pm.media_url), albumImages, pIdx)
+                              openLightbox(chatMediaSource(pm), albumImages, pIdx)
                             }}
                             className={`w-full h-full object-cover transition-transform duration-200 ${
                               pm._uploading ? 'filter brightness-75' : 'cursor-pointer hover:scale-[1.03]'
@@ -713,13 +713,13 @@ const ChatMessageRow = memo(function ChatMessageRow({
                       {album.slice(0, 3).map((pm, pIdx) => (
                         <div key={pm.id} className="col-span-1 relative aspect-square overflow-hidden group/cell bg-zinc-900/60">
                           <ChatPhoto
-                            src={pm._previewUrl || resolveMediaUrl(pm.media_url)}
+                            src={pm._previewUrl || chatMediaSource(pm)}
                             alt={`Photo ${pIdx + 1}`}
                             loading="lazy"
                             decoding="async"
                             onClick={() => {
                               if (pm._uploading || pm._uploadFailed || pm._failed || (typeof pm.id === 'number' && pm.id < 0)) return
-                              openLightbox(resolveMediaUrl(pm.media_url), albumImages, pIdx)
+                              openLightbox(chatMediaSource(pm), albumImages, pIdx)
                             }}
                             className={`w-full h-full object-cover transition-transform duration-200 ${
                               pm._uploading ? 'filter brightness-75' : 'cursor-pointer hover:scale-[1.03]'
@@ -733,11 +733,11 @@ const ChatMessageRow = memo(function ChatMessageRow({
                         onClick={() => {
                           const pm = album[3]
                           if (pm._uploading || pm._uploadFailed || pm._failed || (typeof pm.id === 'number' && pm.id < 0)) return
-                          openLightbox(resolveMediaUrl(pm.media_url), albumImages, 3)
+                          openLightbox(chatMediaSource(pm), albumImages, 3)
                         }}
                       >
                         <ChatPhoto
-                          src={album[3]._previewUrl || resolveMediaUrl(album[3].media_url)}
+                          src={album[3]._previewUrl || chatMediaSource(album[3])}
                           alt="Photo 4"
                           loading="lazy"
                           decoding="async"
@@ -866,7 +866,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
               <>
                 {m.media_url && getChatAttachmentKind(m) === 'audio' && (
                   <VoiceNotePlayer
-                    audioUrl={m._previewUrl || resolveMediaUrl(m.media_url)}
+                    audioUrl={m._previewUrl || chatMediaSource(m)}
                     isUser={isUser}
                     isLight={isLight}
                     seedId={m.id}
@@ -877,14 +877,14 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   <video
                     controls
                     playsInline
-                    src={m._previewUrl || resolveMediaUrl(m.media_url)}
+                    src={m._previewUrl || chatMediaSource(m)}
                     className="max-w-full h-auto max-h-60 rounded-xl mb-1.5"
                   />
                 )}
 
                 {m.media_url && getChatAttachmentKind(m) === 'document' && (() => {
                   const isUnsentMedia = Boolean(m._uploading || m._uploadFailed || m._failed || (typeof m.id === 'number' && m.id < 0))
-                  const docUrl = isUnsentMedia ? '#' : sanitizeSafeUrl(resolveMediaUrl(m.media_url))
+                  const docUrl = isUnsentMedia ? '#' : sanitizeSafeUrl(chatMediaSource(m))
                   const docPath = String(m.media_url).split('#')[0].split('?')[0]
                   const rawFileName = docPath.slice(docPath.lastIndexOf('/') + 1) || 'Document.pdf'
                   const docName = m._rawFile?.name || rawFileName.replace(/^chat_[a-f0-9]+_/i, '')
@@ -967,13 +967,13 @@ const ChatMessageRow = memo(function ChatMessageRow({
                 {isImage && (
                   <div className="relative mb-1 overflow-hidden rounded-xl cursor-pointer group/single select-none">
                     <ChatPhoto
-                      src={m._previewUrl || resolveMediaUrl(m.media_url)}
+                      src={m._previewUrl || chatMediaSource(m)}
                       alt="Attachment"
                       loading="lazy"
                       decoding="async"
                       onClick={() => {
                         if (m._uploading || m._uploadFailed || m._failed || (typeof m.id === 'number' && m.id < 0)) return
-                        openLightbox(resolveMediaUrl(m.media_url), allChatImages, singleImageIdx >= 0 ? singleImageIdx : 0)
+                        openLightbox(chatMediaSource(m), allChatImages, singleImageIdx >= 0 ? singleImageIdx : 0)
                       }}
                       className={`max-h-72 w-full rounded-xl object-cover transition-all duration-200 ${
                         m._uploading ? 'filter brightness-75' : 'hover:scale-[1.01]'
@@ -1022,6 +1022,8 @@ const ChatMessageRow = memo(function ChatMessageRow({
                         <Ban className="w-3.5 h-3.5 shrink-0" />
                         <span>This message was deleted</span>
                       </p>
+                    ) : m._archiveUnavailable ? (
+                      <p className="italic text-[13.5px] opacity-75">History unavailable on this device</p>
                     ) : m._downgraded ? (
                       <div className={`text-[13px] leading-relaxed break-words flex flex-wrap items-center gap-1.5 py-0.5 ${
                         isUser ? 'text-rose-900 font-semibold' : 'text-rose-500 font-semibold'

@@ -3,6 +3,7 @@ import test from 'node:test'
 import {
   buildRoomDecryptKeySignature,
   getCachedPreviewDecryption,
+  newestSyncedMessageId,
   reuseDecryptedMessageIfValid,
   setCachedPreviewDecryption,
   shouldRetryLockedMessages,
@@ -20,6 +21,14 @@ import {
   parseUtcDate,
   sanitizeSafeUrl,
 } from './chatUiHelpers.js'
+
+test('an outgoing POST arriving first cannot skip simultaneous inbound messages', () => {
+  const sent = { id: 14, _awaitingSync: true }
+  assert.equal(newestSyncedMessageId([sent, { id: -4 }]), 0)
+  assert.equal(newestSyncedMessageId([{ id: 1 }, sent]), 1)
+  assert.equal(newestSyncedMessageId([{ id: 1 }, { id: 13 }, { id: 14 }]), 14)
+  assert.equal(reuseDecryptedMessageIfValid({ id: 14, archived: 1 }, new Map([[14, sent]])), null)
+})
 
 test('Section D: storePerformanceHelpers reuses clean decrypted messages and avoids stuck lock loops', () => {
   const sig1 = buildRoomDecryptKeySignature({ roomId: 10, myPublicKey: 'me1', peerPublicKey: 'peer1', roomSecret: '' })

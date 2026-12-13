@@ -27,7 +27,7 @@ export function isCachedCiphertext(value) {
 }
 
 export function sanitizeCachedMessage(m) {
-  if (!m || typeof m !== 'object') return null
+  if (!m || typeof m !== 'object' || m.deleted || m.message_type === 'deleted') return null
   const raw = isCachedCiphertext(m.raw_message)
     ? m.raw_message
     : (isCachedCiphertext(m.message) ? m.message : null)
@@ -50,7 +50,7 @@ export function sanitizeCachedMessage(m) {
     sender_type: m.sender_type || 'user',
     sender_name: m.sender_name || '',
     username: m.username || '',
-    media_url: m.media_url || null,
+    media_url: m.archive_version || /^(blob|data):/i.test(m.media_url) ? null : (m.media_url || null),
     message_type: m.message_type || 'text',
     is_read: Number(m.is_read) ? 1 : 0,
     is_delivered: Number(m.is_delivered) ? 1 : 0,

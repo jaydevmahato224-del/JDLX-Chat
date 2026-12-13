@@ -13,6 +13,9 @@ import {
 } from './fileDownloadHelpers.js'
 
 test('inferDownloadFilename cleans server prefixes and detects mime extensions', () => {
+  for (const [type, ext] of [['image/heic', 'heic'], ['image/heif', 'heif'], ['image/avif', 'avif'], ['video/quicktime', 'mov']]) {
+    assert.equal(inferDownloadFilename({ url: 'blob:local', customName: 'Download', mimeType: type }), 'Download.' + ext)
+  }
   assert.equal(
     inferDownloadFilename({
       url: 'https://jdlx-chat-production.up.railway.app/static/uploads/chat_0123456789abcdef_Report.pdf?m=sig123',

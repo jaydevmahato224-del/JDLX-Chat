@@ -66,7 +66,9 @@ def test_media_limits_are_the_documented_caps():
     assert "heic" not in chat_routes.CHAT_MEDIA_EXTENSIONS["avatar"]
 
 
-def test_upload_accepts_heic_avif_and_mov(client):
+def test_upload_accepts_heic_avif_and_mov(client, tmp_path, monkeypatch):
+    import chat_app
+    monkeypatch.setitem(chat_app.app.config, "UPLOAD_FOLDER", str(tmp_path))
     auth, room_id = _register(client)
 
     heic_res = _upload(client, auth, _ftyp(b"heic", b"\x00" * 64), "photo.HEIC", room_id=room_id)
@@ -80,6 +82,14 @@ def test_upload_accepts_heic_avif_and_mov(client):
     mov_res = _upload(client, auth, _ftyp(b"qt  ", b"\x00" * 64), "clip.mov", kind="video", room_id=room_id)
     assert mov_res.status_code == 200, mov_res.get_json()
     assert mov_res.get_json()["data"]["mime_type"] in ("video/quicktime", "video/mp4")
+
+    for result in (heic_res, avif_res, mov_res):
+        upload = result.get_json()["data"]
+        disk = client.get(upload["url"])
+        assert disk.status_code == 200 and disk.mimetype == upload["mime_type"]
+        (tmp_path / upload["filename"]).unlink()
+        proxy = client.get(upload["url"].replace("/static/uploads/", "/api/media-proxy/"))
+        assert proxy.status_code == 200 and proxy.data == disk.data
 
 
 def test_upload_rejects_extension_content_mismatch(client):

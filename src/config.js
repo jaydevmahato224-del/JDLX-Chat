@@ -109,3 +109,7 @@ export function getAvatarCandidates(value) {
     isNative: isCapacitorNative(),
   })
 }
+
+export function chatMediaSource(message) {
+  return message?._localMediaUrl || resolveMediaUrl(message?.media_url)
+}

@@ -368,6 +368,25 @@ export async function readIdentity(userId) {
   return null
 }
 
+// A session can use an in-memory key even if its IndexedDB write failed.
+// Only an identity read back from disk may authorize a mailbox confirmation.
+export async function readStoredIdentity(userId, identity) {
+  if (!userId || !identity?.publicKeyB64) return null
+  const db = await openIdentityDb()
+  if (!db) return null
+  try {
+    const record = await new Promise((resolve) => {
+      const tx = db.transaction(IDENTITY_STORE, 'readonly')
+      const req = tx.objectStore(IDENTITY_STORE).get(String(userId))
+      tx.oncomplete = () => resolve(req.result)
+      tx.onabort = tx.onerror = () => resolve(null)
+    })
+    return record?.privateKey && record.publicKeyB64 === identity.publicKeyB64 ? record : null
+  } finally {
+    db.close()
+  }
+}
+
 export async function clearIdentity(userId) {
   if (!userId) return
   const key = String(userId)

@@ -121,21 +121,21 @@ app.register_blueprint(chat_innovation_bp)
 app.register_blueprint(admin_control_bp)
 start_reconnect_scheduler_if_needed(app)
 
-_ALLOWED_EXTENSIONS = {
-    "png", "jpg", "jpeg", "gif", "webp", "svg",
-    "mp4", "webm", "ogg", "mp3", "m4a", "aac", "pdf",
-}
 _IMAGE_MIME_TYPES = {
     "png": "image/png",
     "jpg": "image/jpeg",
     "jpeg": "image/jpeg",
     "webp": "image/webp",
     "gif": "image/gif",
+    "avif": "image/avif",
+    "heic": "image/heic",
+    "heif": "image/heic",
 }
 _MEDIA_MIME_TYPES = {
     **_IMAGE_MIME_TYPES,
     "svg": "image/svg+xml",
     "mp4": "video/mp4",
+    "mov": "video/quicktime",
     "webm": "video/webm",
     "ogg": "audio/ogg",
     "mp3": "audio/mpeg",
@@ -143,6 +143,7 @@ _MEDIA_MIME_TYPES = {
     "aac": "audio/aac",
     "pdf": "application/pdf",
 }
+_ALLOWED_EXTENSIONS = set(_MEDIA_MIME_TYPES)
 _PROXY_MIME_TYPES = {k: v for k, v in _MEDIA_MIME_TYPES.items() if k != "svg"}
 
 
@@ -260,6 +261,8 @@ def _apply_media_headers(response, cache_control, source_name=None):
 
 
 def _build_media_disk_response(upload_folder, rel_path, cache_control, mimetype=None):
+    if not mimetype:
+        mimetype = _MEDIA_MIME_TYPES.get(rel_path.rsplit(".", 1)[-1].lower())
     kwargs = {"mimetype": mimetype} if mimetype else {}
     response = send_from_directory(upload_folder, rel_path, **kwargs)
     return _apply_media_headers(response, cache_control, source_name=rel_path)

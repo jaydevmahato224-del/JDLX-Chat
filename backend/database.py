@@ -1292,6 +1292,7 @@ def chat_schema_is_current():
         "chat_message_reactions",
         "official_chat_room_clears",
         "official_chat_room_deliveries",
+        "official_chat_message_saves",
         "chat_typing",
         "official_chat_read_state",
         "official_chat_calls",
@@ -1341,8 +1342,9 @@ def chat_schema_is_current():
         "official_chat_messages": {
             "media_url", "message_type", "is_read", "receipt_hidden", "username",
             "sender_type", "reply_to_id", "deleted", "edited_at", "updated_at",
-            "client_message_id",
+            "client_message_id", "archived",
         },
+        "uploaded_media": {"content_sha256"},
         "official_chat_read_state": {
             "visible_last_read_id",
         },
@@ -1552,6 +1554,7 @@ def init_db():
         data BLOB NOT NULL,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )''')
+    ensure_columns('uploaded_media', [('content_sha256', 'TEXT')])
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_uploaded_media_filename ON uploaded_media(filename)')
 
     cursor.execute('''CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, google_id TEXT UNIQUE NOT NULL, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL, profile_image TEXT, role TEXT NOT NULL DEFAULT 'user', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)''')
@@ -2884,16 +2887,23 @@ def init_db():
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_fr_recv ON official_chat_friend_requests(receiver_id, status)')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_fr_send ON official_chat_friend_requests(sender_id, status)')
 
-    # Mailbox delivery watermarks (local-first model): per (room, user) the
-    # contiguous fetched window [ack_min_id, ack_max_id]. A message row is
-    # purged from the server once EVERY room participant has fetched it, so
-    # the server only ever holds undelivered mail — devices are the archive.
+    # Legacy fetch ranges are retained for compatibility. They never qualify
+    # as durable saves, even for existing installations.
     cursor.execute('''CREATE TABLE IF NOT EXISTS official_chat_room_deliveries (
         room_id INTEGER NOT NULL,
         user_id INTEGER NOT NULL,
         ack_min_id INTEGER NOT NULL DEFAULT 0,
         ack_max_id INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY(room_id, user_id)
+    )''')
+
+    cursor.execute('''CREATE TABLE IF NOT EXISTS official_chat_message_saves (
+        room_id INTEGER NOT NULL,
+        message_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        family_id TEXT NOT NULL,
+        version TEXT NOT NULL,
+        PRIMARY KEY(room_id, message_id, user_id, family_id)
     )''')
 
     cursor.execute('''CREATE TABLE IF NOT EXISTS official_chat_messages (
@@ -2910,6 +2920,7 @@ def init_db():
         FOREIGN KEY(room_id) REFERENCES official_chat_rooms(id)
     )''')
     ensure_columns('official_chat_messages', [
+        ('archived', 'INTEGER NOT NULL DEFAULT 0'),
         ('media_url', 'TEXT'),
         ('message_type', "TEXT DEFAULT 'text'"),
         ('is_read', 'INTEGER DEFAULT 0'),
@@ -2933,6 +2944,14 @@ def init_db():
         ('receipt_hidden', 'INTEGER DEFAULT 0'),
     ])
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_msg_room_id ON official_chat_messages(room_id, id DESC)')
+    # Covers edits, delete-for-everyone, payload removal, room clears and
+    # account deletion, including paths outside the normal message routes.
+    for event, suffix in (('UPDATE OF message, media_url', 'changed'), ('DELETE', 'removed')):
+        cursor.execute(f'''CREATE TRIGGER IF NOT EXISTS chat_reset_saves_{suffix}
+            AFTER {event} ON official_chat_messages BEGIN
+              DELETE FROM official_chat_message_saves
+              WHERE room_id = OLD.room_id AND message_id = OLD.id;
+            END''')
     cursor.execute(
         'CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_msg_client_id '
         'ON official_chat_messages(room_id, user_id, client_message_id)'

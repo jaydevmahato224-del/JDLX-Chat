@@ -25,10 +25,14 @@ import {
 } from '../utils/authSessionHelpers'
 import { sameId } from '../utils/ids'
 import { supabase, setSupabaseRealtimeAuth } from '../utils/supabaseClient'
-import { SUPABASE_PRIVATE_CHANNELS, isCapacitorNative } from '../config'
+import { BACKEND_ORIGIN, getChatPhotoCandidates, SUPABASE_PRIVATE_CHANNELS, isCapacitorNative } from '../config'
 import { getClientPlatform, isIOSDevice } from '../utils/platformCapabilities'
 import { inspectUrlLocally } from '../utils/privacyShield'
+import {
+  archiveMessages, downloadHistoryFile, readHistoryMessage, readHistoryPage, removeHistory,
+} from '../utils/chatHistory'
 import { normalizeUploadFilename } from '../utils/uploadHelpers'
+import { mediaForSharing } from '../utils/historyUpload'
 import {
   isTeamSystemIdentity,
   parseClearWatermarkHeader,
@@ -101,6 +105,7 @@ import {
   buildRoomDecryptKeySignature,
   getCachedPreviewDecryption,
   isMessageLockedPlaceholder,
+  newestSyncedMessageId,
   reuseDecryptedMessageIfValid,
   setCachedPreviewDecryption,
   shouldRetryLockedMessages,
@@ -613,6 +618,10 @@ const resetPeerTypingState = (get, set) => {
 const closeRemovedGroupSession = (get, set, roomId) => {
   if (!roomId) return
   const uid = get().chatUser?.id
+  if (uid) {
+    setCachedMessages(uid, roomId, [])
+    void removeHistory(uid, roomId)
+  }
   if (sameId(get().activeRoomId, roomId)) {
     get().stopTyping(roomId)
     get().stopRealtime()
@@ -760,7 +769,7 @@ const getCachedMessages = (userId, roomId) => {
     const serialized = JSON.stringify(sanitized)
     // Scrub plaintext cached by older builds on the first read.
     if (serialized !== raw) localStorage.setItem(key, serialized)
-    return sanitized
+    return sanitized.map((m) => ({ ...m, _fromCache: true }))
   } catch {
     return []
   }
@@ -852,6 +861,7 @@ const clearUserChatCaches = (userId) => {
     /* ignore storage errors */
   }
   clearUserLocalVault(uid).catch(() => {})
+  void removeHistory(uid)
 }
 
 function reconcileRoomClearWatermark(uid, roomId, incomingWatermark, get, set) {
@@ -862,6 +872,7 @@ function reconcileRoomClearWatermark(uid, roomId, incomingWatermark, get, set) {
   if (effective <= 0) return 0
 
   if (effective > prevWatermark) {
+    if (uid) void removeHistory(uid, roomId, { through: effective })
     set((state) => ({
       clearedUptoByRoom: { ...(state.clearedUptoByRoom || {}), [roomKey]: effective },
     }))
@@ -884,6 +895,7 @@ function reconcileRoomClearWatermark(uid, roomId, incomingWatermark, get, set) {
       olderMessagesRequestVersion++
       set((state) => ({
         messages: prunedLive,
+        loadingOlderMessages: false,
         messagesHasMore: prunedLive.length >= 35,
         ...(prunedLive.length === 0
           ? {
@@ -1086,9 +1098,80 @@ const getStoredTermsAccepted = () => {
 
 const INITIAL_TERMS = getStoredTermsAccepted()
 
+// Coalesce rapid sends and album saves into small, idempotent requests.
+// Only one request per room is pending on the network. If both attempts
+// fail, the original server payload remains eligible on the next fetch.
+const saveReceipts = new Map()
+async function queueSaveReceipts(get, uid, room, saved, valid) {
+  const key = JSON.stringify([uid, room])
+  let queue = saveReceipts.get(key)
+  if (!queue) {
+    queue = new Map()
+    saveReceipts.set(key, queue)
+    queue.done = (async () => {
+      await wait(350)
+      while (queue.size) {
+        const batch = Array.from(queue.values()).slice(0, 100)
+        for (const { receipt } of batch) queue.delete(receipt.id)
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const receipts = batch.filter((item) => item.valid(item.receipt.id)).map((item) => item.receipt)
+          if (!receipts.length) break
+          const response = await apiFetch(`/chat/rooms/${room}/saved`, {
+            method: 'POST', headers: { Authorization: `Bearer ${get().chatToken}` },
+            body: JSON.stringify({ saved: receipts }),
+          }).catch(() => null)
+          if (response && response.status < 500 && response.status !== 429) break
+          if (attempt === 0) await wait(1500)
+        }
+      }
+      saveReceipts.delete(key)
+    })()
+  }
+  for (const { receipt } of saved) queue.set(receipt.id, { receipt, valid })
+  return queue.done
+}
+
+// Save independently of rendering, polling and read receipts.
+function archiveRoomPage(get, set, uid, room, messages, identity) {
+  if (!uid || !room || !messages.length || !sameId(get().chatUser?.id, uid)) return
+  const active = () => sameId(get().chatUser?.id, uid) && Boolean(get().chatToken) &&
+    get().identityKeypair?.publicKeyB64 === identity?.publicKeyB64
+  const through = Number(get().clearedUptoByRoom?.[String(room)]) || 0
+  const page = pruneMessagesByClearWatermark(messages, through)
+  for (const m of page) {
+    if (m.deleted || m.message_type === 'deleted') void removeHistory(uid, room, { id: m.id })
+  }
+  void archiveMessages({
+    uid, room, identity, messages: page, active,
+    download: (m) => downloadHistoryFile(m, getChatPhotoCandidates(m.media_url), BACKEND_ORIGIN),
+    confirm: (saved, valid) => {
+      if (!active()) return
+      const media = new Map(saved.filter(({ stored }) => stored.media_url)
+        .map(({ stored }) => [stored.id, stored]))
+      if (media.size && sameId(room, get().activeRoomId)) {
+        set((state) => ({
+          messages: state.messages.map((m) => {
+            const copy = media.get(m.id)
+            return copy && !m.deleted && m.archive_version === copy.archive_version
+              ? { ...m, _fileType: copy._fileType, _fromHistory: true } : m
+          }),
+        }))
+      }
+      return queueSaveReceipts(get, uid, room, saved, valid)
+    },
+  })
+}
+
 // Decrypt one stored message: v2 = true E2EE (ECDH identity key, server never
 // sees the key), v1 = legacy server-known room secret. Anything else is plain.
 async function decryptStoredMessage(m, roomId, activeConv, identity) {
+  if (m?.archived && !m.deleted) {
+    const uid = useChatStore.getState().chatUser?.id
+    const saved = await readHistoryMessage(uid, roomId, m.id, identity)
+    if (!saved) return { ...m, _archiveUnavailable: true, _locked: true }
+    // The server owns mutable metadata, including visibility, edits and ticks.
+    return { ...saved, ...m, message: saved.message, media_url: saved.media_url, _locked: false }
+  }
   const raw = (m?.raw_message && isEncryptedMessage(m.raw_message))
     ? m.raw_message
     : (m?.message || '')
@@ -1155,6 +1238,16 @@ async function decryptStoredMessage(m, roomId, activeConv, identity) {
     roomSecret,
     isSystemOrNonText,
   })
+
+  // Setting up a Recovery PIN can rotate ECDH keys while the server still
+  // holds the original ciphertext. Only reuse an exact, previously verified
+  // local copy for this account and message.
+  if (dec.locked && identity && !state.identityNeedsPassphrase && m.archive_version && !m.deleted) {
+    const saved = await readHistoryMessage(currentMyId, roomId, m.id, identity)
+    if (saved?.archive_version === m.archive_version && saved.raw_message === raw && saved.media_url === m.media_url) {
+      return { ...saved, ...m, message: saved.message, _locked: false }
+    }
+  }
 
   return {
     ...m,
@@ -1709,6 +1802,7 @@ export const useChatStore = create((set, get) => ({
             roomCallsRoomId: null,
             ghostSettings: { ...useChatStore.getInitialState().ghostSettings },
             ghostLoading: false,
+            clearedUptoByRoom: {},
             identityKeypair: null,
             identityPublicKey: '',
             identityUserId: null,
@@ -2561,6 +2655,10 @@ export const useChatStore = create((set, get) => ({
         const decryptedConvs = await Promise.all(
           convs.map(async (c) => {
             const rawPreview = c.last_message
+            if (!rawPreview && c.last_message_id && c.last_message_type !== 'deleted' && identity) {
+              const local = await readHistoryMessage(get().chatUser?.id, c.id, c.last_message_id, identity)
+              if (local) return { ...c, last_message: local.message }
+            }
             const isSystemPreview = Boolean(
               !rawPreview ||
               rawPreview === 'Chat started' ||
@@ -2957,6 +3055,10 @@ export const useChatStore = create((set, get) => ({
       if (!res.ok || !json?.success) {
         return { success: false, error: json?.message || json?.error || 'Could not leave the group' }
       }
+      if (get().chatUser?.id) {
+        setCachedMessages(get().chatUser.id, roomId, [])
+        void removeHistory(get().chatUser.id, roomId)
+      }
       if (sameId(get().activeRoomId, roomId)) {
         get().stopTyping(roomId)
         get().stopRealtime()
@@ -3065,7 +3167,7 @@ export const useChatStore = create((set, get) => ({
       || (get().conversations || []).find((c) => sameId(c.id, roomId))
 
     const snapshot = get().messages
-    if (!Array.isArray(snapshot) || !snapshot.some((m) => m && m.raw_message && m._locked)) return
+    if (!Array.isArray(snapshot)) return
 
     const identity = await ensureLocalIdentity(get, set)
     if (!identity) return
@@ -3078,8 +3180,17 @@ export const useChatStore = create((set, get) => ({
       roomSecret: activeConv?.e2e_secret || activeConv?.room_key || '',
     })
 
+    // Never add an offline row back to a list already reconciled by the server.
+    const livePage = snapshot.some((m) => m.id > 0 && !m._fromCache && !m._offlinePage)
+    const history = livePage ? [] : await readHistoryPage(uid, roomId, identity)
+    const watermark = Math.max(Number(activeConv?.cleared_upto_id) || 0, Number(get().clearedUptoByRoom?.[roomId]) || 0)
+    const byId = new Map(pruneMessagesByClearWatermark(history, watermark).map((m) => [m.id, { ...m, _offlinePage: true }]))
+    for (const m of snapshot) {
+      if (!m._fromCache || !byId.has(m.id)) byId.set(m.id, m)
+    }
+    const combined = pruneMessagesByClearWatermark([...byId.values()], watermark).sort(sortChatMessages)
     const decrypted = await Promise.all(
-      snapshot.map(async (m) => {
+      combined.map(async (m) => {
         if (m && m.raw_message && isMessageLockedPlaceholder(m) && m._attemptedKeySig !== currentKeySig) {
           return stampMessageKeySignature(await decryptStoredMessage(m, roomId, activeConv, identity), currentKeySig)
         }
@@ -3088,9 +3199,8 @@ export const useChatStore = create((set, get) => ({
     )
 
     // A server fetch may have replaced the list while keys were loading.
-    if (get().messages !== snapshot) return
-    set({ messages: decrypted })
-    setCachedMessages(uid, roomId, decrypted)
+    if (get().messages !== snapshot || !sameId(get().chatUser?.id, uid) || !sameId(get().activeRoomId, roomId)) return
+    if (decrypted.length) set({ messages: decrypted, messagesLoading: false, ...(!livePage && { messagesHasMore: true }) })
   },
 
   fetchRoomMessages: async (roomId) => {
@@ -3122,7 +3232,10 @@ export const useChatStore = create((set, get) => ({
       })
       const hasRetryableLocked = shouldRetryLockedMessages(existing, preKeySig)
       const confirmedIds = existing.filter((m) => m && typeof m.id === 'number' && m.id > 0).map((m) => m.id)
-      const newestId = (!hasRetryableLocked && confirmedIds.length) ? Math.max(...confirmedIds) : null
+      // A local page may have gaps (a failed attachment download, for
+      // example). Reconcile the entire latest page before incremental polling.
+      const localPage = existing.some((m) => m._fromCache || m._offlinePage)
+      const newestId = (!localPage && !hasRetryableLocked) ? newestSyncedMessageId(existing) : null
       // Smart Chat Load: 35 messages on initial load (fast & lightweight), 50 on incremental polling
       const SMART_LIMIT = newestId ? 50 : 35
       const query = newestId ? `?after_id=${newestId}&limit=${SMART_LIMIT}` : `?limit=${SMART_LIMIT}`
@@ -3149,6 +3262,7 @@ export const useChatStore = create((set, get) => ({
         if (res.ok && json?.success) {
           const rawMsgs = json.data || []
           const identity = await identityPromise
+          if (!currentRequest()) return
           if (identity) get().initE2EE().catch(() => {})
           const activeConv = get().activeConversation || get().conversations.find((c) => sameId(c.id, targetRoomId))
           const prevKnownCleared = Number(get().clearedUptoByRoom?.[roomKey] || 0)
@@ -3201,7 +3315,7 @@ export const useChatStore = create((set, get) => ({
             const fresh = pruneMessagesByClearWatermark(get().messages, serverClearedUpto)
             const optimistic = fresh.filter((m) => typeof m.id === 'number' && m.id < 0)
             const arrivedDuringFetch = fresh.filter(
-              (m) => typeof m.id === 'number' && m.id > 0 && !knownIds.has(m.id)
+              (m) => typeof m.id === 'number' && m.id > 0 && !knownIds.has(m.id) && !m._offlinePage && !m._fromCache
             )
             const byId = new Map()
             for (const m of [...decryptedMsgs, ...arrivedDuringFetch]) byId.set(m.id, m)
@@ -3293,6 +3407,7 @@ export const useChatStore = create((set, get) => ({
           if (uid) {
             setCachedMessages(uid, targetRoomId, merged)
           }
+          archiveRoomPage(get, set, accountId, targetRoomId, decryptedMsgs, identity)
           // If incremental fetch brought in a new peer message (e.g. poll fallback), clear active typing dots
           if (confirmedIds.length > 0 && get().peerTyping && sameId(get().activeRoomId, targetRoomId)) {
             const prevConfirmedSet = new Set(confirmedIds)
@@ -3419,6 +3534,15 @@ export const useChatStore = create((set, get) => ({
       sameId(get().activeRoomId, targetRoomId) && sameId(get().chatUser?.id, targetUserId)
     set({ loadingOlderMessages: true })
     const SMART_OLDER_LIMIT = 35
+    const localOlder = async () => {
+      const history = await readHistoryPage(targetUserId, targetRoomId, get().identityKeypair, oldestId, SMART_OLDER_LIMIT)
+      if (!isCurrentRequest() || !get().messages.some((m) => sameId(m.id, oldestId))) return false
+      const rows = pruneMessagesByClearWatermark(history, get().clearedUptoByRoom?.[targetRoomId])
+      if (!rows.length) return false
+      const byId = new Map([...rows, ...get().messages].map((m) => [m.id, m]))
+      set({ messages: [...byId.values()].sort(sortChatMessages), messagesHasMore: rows.length === SMART_OLDER_LIMIT })
+      return rows
+    }
     try {
       const res = await apiFetch(
         `/chat/rooms/${targetRoomId}/messages?before_id=${oldestId}&limit=${SMART_OLDER_LIMIT}`,
@@ -3426,8 +3550,8 @@ export const useChatStore = create((set, get) => ({
       )
       const json = await res.json()
       if (!isCurrentRequest()) return
-      if (!res.ok || !json.success) return false
-
+      if (!res.ok || !json.success) return res.status >= 500 ? await localOlder() : false
+      reconcileRoomClearWatermark(targetUserId, targetRoomId, parseClearWatermarkHeader(res.headers), get, set)
       const rawMsgs = json.data || []
       const activeConv = get().activeConversation || get().conversations.find((c) => sameId(c.id, targetRoomId))
       const identity = get().identityKeypair || await ensureLocalIdentity(get, set)
@@ -3471,11 +3595,11 @@ export const useChatStore = create((set, get) => ({
       }
       const merged = Array.from(mergedById.values()).sort(sortChatMessages)
       set({ messages: merged, messagesHasMore: rawMsgs.length >= SMART_OLDER_LIMIT })
+      archiveRoomPage(get, set, targetUserId, targetRoomId, decrypted, identity)
       return decrypted
-    } catch (e) {
+    } catch {
       if (!isCurrentRequest()) return
-      console.warn('Load older messages error:', e)
-      return false
+      return await localOlder()
     } finally {
       if (requestVersion === olderMessagesRequestVersion) set({ loadingOlderMessages: false })
     }
@@ -3752,6 +3876,9 @@ export const useChatStore = create((set, get) => ({
                   : m
               )
             }))
+            // Broadcasts are hints. Only an authenticated deletion response or
+            // tombstone from the server can erase the durable local copy.
+            if (currentMyId) setCachedMessages(currentMyId, roomId, get().messages)
             scheduleConversationsRefresh(get, 200)
           })
           .on('broadcast', { event: 'group_updated' }, () => {
@@ -3876,8 +4003,7 @@ export const useChatStore = create((set, get) => ({
       while (!controller.signal.aborted) {
         try {
           const msgs = get().messages
-          const realMsgs = msgs.filter((m) => m && typeof m.id === 'number' && m.id > 0)
-          const afterId = realMsgs.length ? Math.max(...realMsgs.map((m) => m.id)) : 0
+          const afterId = newestSyncedMessageId(msgs)
           // Typing, read receipts and edit/delete updates are deliberately not
           // polled: the extra DB reads every 0.75s per open chat were starving
           // the server threads. They arrive over the Supabase broadcast channel.
@@ -4040,6 +4166,7 @@ export const useChatStore = create((set, get) => ({
                 return m
               })
             )
+            if (controller.signal.aborted || !sameId(get().activeRoomId, roomId)) return
             // Replace-by-id so edits, deletions and reaction updates apply.
             const byId = new Map(redecryptedExisting.map((m) => [m.id, m]))
             decrypted.forEach((m) => byId.set(m.id, m))
@@ -4048,6 +4175,7 @@ export const useChatStore = create((set, get) => ({
             const uid = get().chatUser?.id
             if (uid) {
               setCachedMessages(uid, roomId, merged)
+              archiveRoomPage(get, set, uid, roomId, decrypted, identity)
             }
             scheduleConversationsRefresh(get, 150)
           }
@@ -4272,6 +4400,7 @@ export const useChatStore = create((set, get) => ({
   editMessage: async (messageId, text) => {
     const token = get().chatToken
     const targetRoomId = get().activeRoomId
+    const editor = get().chatUser?.id
     const trimmed = (text || '').trim()
     if (!token || !messageId || isOptimisticMessage({ id: messageId }) || !targetRoomId || !trimmed) return false
 
@@ -4299,8 +4428,12 @@ export const useChatStore = create((set, get) => ({
       const json = await res.json()
       if (!res.ok || !json.success) return false
 
+      if (!sameId(get().chatUser?.id, editor)) return true
+      const edited = { ...json.data?.[0], message: trimmed, raw_message: payload }
+      archiveRoomPage(get, set, editor, targetRoomId, [edited], identity)
+      if (!sameId(get().activeRoomId, targetRoomId)) return true
       const updatedMessages = get().messages.map((m) => sameId(m.id, messageId)
-        ? { ...m, message: trimmed, edited_at: new Date().toISOString() }
+        ? { ...m, ...edited }
         : m)
       set({ messages: updatedMessages })
       const uid = get().chatUser?.id
@@ -4314,7 +4447,7 @@ export const useChatStore = create((set, get) => ({
     }
   },
 
-  deleteMessage: async (messageId, scope = 'me') => {
+  deleteMessage: async (messageId, scope = 'me', sourceRoom = get().activeRoomId) => {
     if (!messageId) return false
     const token = get().chatToken
 
@@ -4340,6 +4473,7 @@ export const useChatStore = create((set, get) => ({
 
     if (!token) return false
 
+    const deletingUser = get().chatUser?.id
     // Apply the delete right away so the bubble reacts to the tap instead of
     // waiting a network round-trip. If the server rejects it, put the message
     // back exactly as it was.
@@ -4399,10 +4533,18 @@ export const useChatStore = create((set, get) => ({
 
       get().fetchConversations()
 
+      const deletedRoom = before?.room_id || sourceRoom
+      if (deletingUser && deletedRoom) {
+        void removeHistory(deletingUser, deletedRoom, { id: messageId })
+        if (!sameId(deletedRoom, get().activeRoomId)) {
+          const cached = getCachedMessages(deletingUser, deletedRoom)
+          setCachedMessages(deletingUser, deletedRoom, cached.filter((m) => !sameId(m.id, messageId)))
+        }
+      }
       // Instant Supabase WebSocket broadcast for deletions. The receiver
       // validates the payload against my id / the conversation peer id, so
       // user_id must ride along or the tombstone is silently dropped.
-      if (scope === 'everyone') {
+      if (scope === 'everyone' && sameId(deletedRoom, get().activeRoomId)) {
         const roomChannel = get().supabaseRoomChannel
         if (roomChannel) {
           roomChannel.send({
@@ -4566,6 +4708,7 @@ export const useChatStore = create((set, get) => ({
       return { success: false, error: 'No active chat room' }
     }
 
+    const senderId = get().chatUser?.id
     const preCheckConv = (
       (sameId(get().activeRoomId, targetRoomId) ? get().activeConversation : null) ||
       get().conversations.find((c) => sameId(c.id, targetRoomId)) ||
@@ -4744,6 +4887,8 @@ export const useChatStore = create((set, get) => ({
             m, targetRoomId, activeConv, identity
           ))
         )
+        if (!sameId(get().chatUser?.id, senderId)) return { success: true }
+        archiveRoomPage(get, set, senderId, targetRoomId, decryptedMsgs, identity)
         // The API now returns only the newly created message: replace the
         // optimistic bubble with the server copy.
         // Room-switch guard: while the request was in flight the user may have
@@ -4759,7 +4904,8 @@ export const useChatStore = create((set, get) => ({
           : (uid ? getCachedMessages(uid, targetRoomId) : [])
         ).filter((m) => !sameId(m.id, tempId))
         const seen = new Set(current.map((m) => m.id))
-        const merged = [...current, ...decryptedMsgs.filter((m) => !seen.has(m.id))]
+        const sent = decryptedMsgs.filter((m) => !seen.has(m.id)).map((m) => ({ ...m, _awaitingSync: true }))
+        const merged = [...current, ...sent]
         merged.sort(sortChatMessages)
         set((state) => ({
           sending: false,
@@ -7225,6 +7371,7 @@ export const useChatStore = create((set, get) => ({
       }
       if (uid && roomId) {
         setCachedMessages(uid, roomId, [])
+        void removeHistory(uid, roomId, { through: serverClearedUpto || Infinity })
         try {
           localStorage.removeItem(`jdlx_chat_delivered_${uid}_${roomId}`)
         } catch {
@@ -7861,6 +8008,8 @@ export const useChatStore = create((set, get) => ({
         ? new Date().toISOString().slice(0, 10)
         : createdIso.toISOString().slice(0, 10)
 
+      const mediaUrl = await mediaForSharing(message, roomId, uid, identity, token)
+      if (!sameId(get().chatUser?.id, uid)) return { success: false, error: 'Session changed' }
       const res = await apiFetch('/chat/memories', {
         method: 'POST',
         headers: {
@@ -7874,7 +8023,7 @@ export const useChatStore = create((set, get) => ({
           label,
           note: '',
           encrypted_snapshot: encryptedSnapshot,
-          media_url: message.media_url || null,
+          media_url: mediaUrl,
           message_type: message.message_type || 'text',
           event_date: eventDate,
           original_created_at: message.created_at || null,

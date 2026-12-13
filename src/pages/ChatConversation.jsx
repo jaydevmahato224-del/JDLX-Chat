@@ -109,7 +109,9 @@ import {
   formatMediaByteSize,
   readImageDimensionsFromFile,
 } from '../utils/imageCompression'
-import { resolveMediaUrl, mediaProxyUrl, API_BASE_URL, isCapacitorNative } from '../config'
+import { useHistoryMedia } from '../hooks/useHistoryMedia'
+import { mediaForSharing } from '../utils/historyUpload'
+import { chatMediaSource, resolveMediaUrl, mediaProxyUrl, API_BASE_URL, isCapacitorNative } from '../config'
 import { CHAT_WEBSITE, getChatInviteUrl } from '../utils/chatWebsite'
 import { downloadMediaUrl, getDownloadDestination, setDownloadDestination } from '../utils/fileDownload'
 import { buildDownloadFetchCandidates, isValidDownloadedBlob } from '../utils/fileDownloadHelpers'
@@ -417,7 +419,7 @@ export default function ChatConversation() {
     fetchContactSuggestions,
     syncDeviceContacts,
     searchUsers,
-    messages, 
+    messages: storedMessages,
     messagesLoading,
     messagesError,
     messagesHasMore,
@@ -520,6 +522,8 @@ export default function ChatConversation() {
     } = state
     return rest
   }))
+
+  const messages = useHistoryMedia(storedMessages, chatUser?.id, activeRoomId, identityKeypair)
 
   // One tap = one call attempt. Setting up a call needs the mic permission and
   // an offer round-trip, so on a slow link the button used to stay unresponsive
@@ -1063,10 +1067,12 @@ export default function ChatConversation() {
 
   const activeRoomStarredMessages = useMemo(() => {
     if (!activeRoomId) return []
+    const local = new Map(messages.filter((m) => m._localMediaUrl).map((m) => [m.id, m._localMediaUrl]))
     return Object.values(starredMessages)
       .filter((m) => sameId(m.roomId, activeRoomId))
+      .map((m) => local.has(m.id) ? { ...m, media_url: local.get(m.id) } : m)
       .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
-  }, [starredMessages, activeRoomId])
+  }, [starredMessages, activeRoomId, messages])
 
   const starredMessageIds = useMemo(
     () => Object.keys(starredMessages || {}),
@@ -1625,8 +1631,8 @@ export default function ChatConversation() {
     if ((leftRoom || leftViaMobileBack) && getDisappearingMode(prev.roomId) === 'instant') {
       const snap = instantSeenSnapshotRef.current
       if (snap.roomId && sameId(snap.roomId, prev.roomId)) {
-        snap.peerIds.forEach((id) => deleteMessage(id, 'me'))
-        snap.ownIds.forEach((id) => deleteMessage(id, 'everyone'))
+        snap.peerIds.forEach((id) => deleteMessage(id, 'me', snap.roomId))
+        snap.ownIds.forEach((id) => deleteMessage(id, 'everyone', snap.roomId))
         instantSeenSnapshotRef.current = { roomId: null, ownIds: [], peerIds: [] }
       }
     }
@@ -6995,10 +7001,8 @@ export default function ChatConversation() {
   // Forward a message to another chat. Uses the same cross-room send path
   // as status replies: sendRoomMessage re-encrypts text for the target room
   // and only shows an optimistic bubble when that room is on screen, so
-  // forwarding never pollutes the current chat. Media (photos, videos,
-  // audio, documents) forwards by re-sending the same server media URL
-  // with its caption — no re-upload, and media already lives server-side
-  // (not E2EE). Deleted/locked placeholders remain non-forwardable.
+  // forwarding never pollutes the current chat. Reuse the original URL if
+  // available, and upload a local-only attachment to the destination room.
   const handleForwardMessage = async (targetConv) => {
     if (!forwardMessage || !targetConv?.id || forwardingToId) return
     const source = forwardMessage
@@ -7024,7 +7028,9 @@ export default function ChatConversation() {
           else if (['mp3', 'ogg', 'm4a', 'aac', 'wav', 'opus'].includes(ext)) type = 'audio'
           else if (ext === 'pdf') type = 'document'
         }
-        sent = await sendRoomMessage(targetConv.id, caption, mediaUrl, type)
+        const shared = await mediaForSharing(source, targetConv.id, chatUser?.id, identityKeypair, chatToken)
+        if (!sameId(chatUser?.id, useChatStore.getState().chatUser?.id)) return
+        sent = await sendRoomMessage(targetConv.id, caption, shared, type)
       } else {
         sent = await sendRoomMessage(targetConv.id, caption, null, 'text')
       }
@@ -7706,7 +7712,7 @@ export default function ChatConversation() {
         && !m._failed
       ))
       .map((m, idx) => ({
-        url: resolveMediaUrl(m.media_url),
+        url: chatMediaSource(m),
         id: m.id,
         caption: getMeaningfulMessageText(m),
         sender_name: m.sender_name,
@@ -7726,7 +7732,7 @@ export default function ChatConversation() {
       .map((m, idx) => {
         const kind = getChatAttachmentKind(m)
         return {
-          url: resolveMediaUrl(m.media_url),
+          url: chatMediaSource(m),
           id: m.id,
           type: kind === 'video' ? 'video' : kind === 'audio' ? 'audio' : 'image',
           caption: getMeaningfulMessageText(m),
@@ -7747,7 +7753,7 @@ export default function ChatConversation() {
       .map((m) => {
         const fileName = getMediaFileName(m.media_url, 'Document.pdf').replace(/^chat_[a-f0-9]+_/, '')
         return {
-          url: resolveMediaUrl(m.media_url),
+          url: chatMediaSource(m),
           id: m.id,
           name: fileName,
           created_at: m.created_at,
@@ -13965,7 +13971,7 @@ export default function ChatConversation() {
                       onClick={() => {
                         requestConfirm({
                           title: 'Log out?',
-                          message: 'Are you sure you want to log out of JDLX Chat?',
+                          message: 'Logging out removes local messages and media from this device. History already removed from the server cannot be restored by your Recovery PIN.',
                           confirmLabel: 'Log out',
                           destructive: true,
                           icon: 'logout',
@@ -14794,7 +14800,7 @@ export default function ChatConversation() {
                   onClick={() => {
                     triggerHaptic('light')
                     handleCloseActionMenu()
-                    handleDownloadMedia(sanitizeSafeUrl(actionMessage.media_url), actionMessage.media_name || actionMessage.file_name || '', 'JDLX_Download')
+                    handleDownloadMedia(sanitizeSafeUrl(chatMediaSource(actionMessage)), actionMessage.media_name || actionMessage.file_name || '', 'JDLX_Download')
                   }}
                   className={`w-full text-left px-3.5 py-2.5 rounded-xl text-xs font-bold flex items-center justify-between transition-colors cursor-pointer ${
                     isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-[#25252e] text-zinc-100'

@@ -24,6 +24,16 @@ export function isMessageLockedPlaceholder(msg) {
   return Boolean(msg._locked || msg.message === '🔒 [Encrypted Message]')
 }
 
+// A POST confirms one outgoing message only. Incoming rows with smaller
+// IDs can still be in flight. Advance polling only from ordered pages/events.
+export function newestSyncedMessageId(messages) {
+  let latest = 0
+  for (const row of messages) {
+    if (Number.isSafeInteger(row?.id) && !row._awaitingSync && row.id > latest) latest = row.id
+  }
+  return latest
+}
+
 /**
  * Returns true only when the current room holds at least one locked message that
  * has NOT already failed under `currentKeySig`. When keys/secrets haven't changed,
@@ -44,7 +54,7 @@ export function shouldRetryLockedMessages(existingMessages, currentKeySig) {
  * (read/delivered flags, reactions, edits, delete state).
  */
 export function reuseDecryptedMessageIfValid(serverMsg, existingById, currentKeySig) {
-  if (!serverMsg || serverMsg.id == null || !existingById) return null
+  if (!serverMsg || serverMsg.id == null || !existingById || serverMsg.archived) return null
   const prev = existingById.get(serverMsg.id) || existingById.get(String(serverMsg.id))
   if (!prev) return null
   if (prev._locked || prev._e2eeTampered || prev._downgraded) return null

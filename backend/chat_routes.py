@@ -3372,7 +3372,7 @@ def get_or_create_direct_room(conn, user1_id, user2_id):
 CHAT_MESSAGE_COLUMNS = (
     "id, room_id, user_id, sender_type, sender_name, message, media_url, "
     "message_type, is_read, COALESCE(receipt_hidden, 0) AS receipt_hidden, "
-    "created_at, username, reply_to_id, deleted, edited_at, updated_at"
+    "created_at, username, reply_to_id, deleted, edited_at, updated_at, archived"
 )
 
 CHAT_REACTION_EMOJIS = {'👍', '❤️', '😂', '😮', '😢', '🙏'}
@@ -3384,6 +3384,8 @@ def _sanitize_chat_message(m, viewer_id=None, viewer_hide_receipts=False):
         m['message'] = ''
         m['media_url'] = None
         m['message_type'] = 'deleted'
+    elif not m.get('archived') and m.get('sender_type') == 'user':
+        m['archive_version'] = _archive_version(m)
     receipt_hidden = bool(m.pop('receipt_hidden', 0))
     if viewer_id is not None and same_id_check(m.get('user_id'), viewer_id):
         if receipt_hidden or viewer_hide_receipts:
@@ -3635,6 +3637,7 @@ def _format_group_conversation(
         'contact_joined_at': format_utc_iso(room.get('created_at')),
         'blocked_by_me': False,
         'blocked_me': False,
+        'last_message_id': last_msg['id'] if last_msg else None,
         'last_message': (last_msg['message'] if last_msg else '') or '',
         'last_message_at': format_utc_iso(last_time) if last_time else None,
         'last_message_user_id': last_msg['user_id'] if last_msg else None,
@@ -4134,7 +4137,7 @@ def delete_chat_message(message_id):
         cursor.execute(
             """UPDATE official_chat_messages
                SET message = '', media_url = NULL, message_type = 'deleted',
-                   deleted = 1, edited_at = NULL, updated_at = ?
+                   deleted = 1, archived = 0, edited_at = NULL, updated_at = ?
                WHERE id = ?""",
             (int(time.time()), message_id)
         )
@@ -4813,6 +4816,7 @@ def get_chat_conversations():
                 'contact_joined_at': format_utc_iso(r['contact_joined_at']) if r['contact_joined_at'] else None,
                 'blocked_by_me': bool(r['blocked_by_me']),
                 'blocked_me': bool(r['blocked_me']),
+                'last_message_id': r['last_msg_id'],
                 'last_message': raw_last_msg or '',
                 'last_message_at': format_utc_iso(last_msg_time) if last_msg_time else None,
                 'last_message_user_id': r['last_msg_user_id'] if has_last_msg else None,
@@ -5322,6 +5326,10 @@ def remove_chat_group_member(room_id, member_id):
             (room_id, member_id)
         )
         cursor.execute(
+            "DELETE FROM official_chat_message_saves WHERE room_id = ? AND user_id = ?",
+            (room_id, member_id)
+        )
+        cursor.execute(
             "DELETE FROM chat_typing WHERE room_id = ? AND user_id = ?",
             (room_id, member_id)
         )
@@ -5369,6 +5377,10 @@ def leave_chat_group(room_id):
         )
         cursor.execute(
             "DELETE FROM official_chat_room_deliveries WHERE room_id = ? AND user_id = ?",
+            (room_id, my_id)
+        )
+        cursor.execute(
+            "DELETE FROM official_chat_message_saves WHERE room_id = ? AND user_id = ?",
             (room_id, my_id)
         )
         cursor.execute(
@@ -5583,14 +5595,6 @@ def get_room_messages(room_id):
             elif e2e_sec and not room_dict.get('e2e_secret'):
                 # Already committed above when e2e_secret was backfilled.
                 pass
-
-        # Mailbox delivery ack: this fetch handed these confirmed messages
-        # to the caller's device; purge server copies once every room
-        # participant has fetched them (local-first model).
-        _ack_room_delivery_best_effort(
-            cursor, conn, room_dict, room_id, my_id,
-            [m['id'] for m in raw_messages],
-        )
 
         resp = make_response(success_response(messages, "Messages retrieved"))
         resp.headers['X-Chat-Cleared-Upto'] = str(int(cleared_upto or 0))
@@ -5875,7 +5879,7 @@ def _send_room_message_impl(room_id):
                 cursor.execute(
                     """SELECT id, room_id, user_id, sender_type, sender_name, message,
                               media_url, message_type, is_read, created_at, username,
-                              reply_to_id, deleted, edited_at, updated_at, client_message_id
+                              reply_to_id, deleted, edited_at, updated_at, archived, client_message_id
                        FROM official_chat_messages
                        WHERE room_id = ? AND user_id = ? AND client_message_id = ?
                        LIMIT 1""",
@@ -6802,6 +6806,7 @@ def delete_chat_account_data(cursor, user_id):
     cursor.execute("DELETE FROM official_chat_messages WHERE user_id = ?", (user_id,))
 
     # Room participation state.
+    cursor.execute("DELETE FROM official_chat_message_saves WHERE user_id = ?", (user_id,))
     cursor.execute("DELETE FROM official_chat_room_clears WHERE user_id = ?", (user_id,))
     cursor.execute("DELETE FROM official_chat_read_state WHERE user_id = ?", (user_id,))
     cursor.execute("DELETE FROM chat_typing WHERE user_id = ?", (user_id,))
@@ -7208,19 +7213,20 @@ def _delete_unreferenced_chat_media_files(cursor, candidate_filenames, upload_fo
     for start in range(0, len(clean_names), 100):
         chunk = clean_names[start:start + 100]
         ph = ','.join('?' for _ in chunk)
+        # Test references and delete in one statement. A concurrent forward
+        # or saved memory must not lose its upload between a SELECT and DELETE.
         cursor.execute(
-            f"""SELECT filename FROM uploaded_media
+            f"""DELETE FROM uploaded_media
                 WHERE filename IN ({ph})
                   AND filename LIKE 'chat_%'
                   AND filename NOT LIKE 'chat_logo_%'
                   AND filename NOT LIKE 'chat_avatar_%'
                   AND filename NOT LIKE 'avatar_%'
-                  {_MEDIA_UNREFERENCED_CONDITIONS}""",
+                  {_MEDIA_UNREFERENCED_CONDITIONS} RETURNING filename""",
             chunk,
         )
         orphans = [row['filename'] for row in cursor.fetchall()]
         for name in orphans:
-            cursor.execute("DELETE FROM uploaded_media WHERE filename = ?", (name,))
             deleted_count += 1
             if upload_folder:
                 try:
@@ -7329,9 +7335,9 @@ def _persist_uploaded_media(
         try:
             cursor = conn.cursor()
             cursor.execute(
-                """INSERT OR REPLACE INTO uploaded_media (filename, mime_type, data)
-                   VALUES (?, ?, ?)""",
-                (unique_filename, mime_type, file_bytes),
+                """INSERT OR REPLACE INTO uploaded_media (filename, mime_type, data, content_sha256)
+                   VALUES (?, ?, ?, ?)""",
+                (unique_filename, mime_type, file_bytes, hashlib.sha256(file_bytes).hexdigest()),
             )
             if after_insert is not None:
                 after_insert(cursor, conn)
@@ -8305,12 +8311,6 @@ def poll_room_events(room_id):
                         if not is_transient_db_error(commit_err):
                             raise
                         logger.warning("Long-poll read-state commit failed: %s", commit_err)
-
-                # Mailbox delivery ack for messages handed out above.
-                _ack_room_delivery_best_effort(
-                    cursor, conn, room, room_id, my_id,
-                    [m['id'] for m in messages],
-                )
 
                 return success_response({
                     'messages': messages,
@@ -11053,144 +11053,162 @@ def chat_call_busy(room_id):
         conn.close()
 
 
-def _room_participant_ids(cursor, room_row, room_id):
-    """All current participant user ids for a room (DM pair or group members)."""
-    if room_row and room_row.get('room_type') == 'group':
-        cursor.execute(
-            "SELECT user_id FROM official_chat_group_members WHERE room_id = ?",
-            (room_id,),
-        )
-        return [int(r['user_id']) for r in cursor.fetchall()]
-    if room_row:
-        return [int(i) for i in (room_row.get('user_id'), room_row.get('user_two_id')) if i is not None]
-    return []
-
-
-def _advance_room_delivery(cursor, room_id, user_id, ret_min, ret_max):
-    """Record that a fetch handed the window [ret_min, ret_max] to this device.
-
-    ack_min only extends downward when the new window is contiguous with
-    what was already acked, so a windowed fetch can never claim ids it was
-    not actually handed (which would purge mail the owner never received).
-    """
-    cursor.execute(
-        "SELECT ack_min_id, ack_max_id FROM official_chat_room_deliveries "
-        "WHERE room_id = ? AND user_id = ?",
-        (room_id, user_id),
-    )
-    row = cursor.fetchone()
-    if not row:
-        cursor.execute(
-            "INSERT INTO official_chat_room_deliveries (room_id, user_id, ack_min_id, ack_max_id) "
-            "VALUES (?, ?, ?, ?)",
-            (room_id, user_id, ret_min, ret_max),
-        )
-        return
-    cur_min = int(row['ack_min_id'] or ret_min)
-    cur_max = int(row['ack_max_id'] or 0)
-    new_min = ret_min if (ret_min < cur_min and ret_max >= cur_min - 1) else cur_min
-    new_max = max(cur_max, ret_max)
-    if new_min != cur_min or new_max != cur_max:
-        cursor.execute(
-            "UPDATE official_chat_room_deliveries SET ack_min_id = ?, ack_max_id = ? "
-            "WHERE room_id = ? AND user_id = ?",
-            (new_min, new_max, room_id, user_id),
-        )
-
-
-# Delivered mail is kept this long after every participant fetched it, so
-# edit / delete-for-everyone / reactions keep working shortly after
-# delivery; after that the server copy is purged and devices are the only
-# archive. Undelivered mail never expires by age alone (recipients may be
-# offline for days) — only the intersection-of-acks rule can purge it.
+# Keep the edit/delete window. A read receipt, a GET or a long poll is never
+# evidence that a client successfully committed the content to local storage.
 _MAILBOX_RETENTION_SECONDS = 24 * 60 * 60
 
 
-def _purge_delivered_room_messages(cursor, conn, room_row, room_id):
-    """Delete server copies of messages every participant has fetched.
+def _archive_version(message):
+    """Identify the exact payload. Read ticks, reactions and dates can change."""
+    content = json.dumps([message['room_id'], message['id'], message['message'],
+                          message.get('media_url') or ''], separators=(',', ':'))
+    return hashlib.sha256(content.encode()).hexdigest()
 
-    Local-first mailbox model: the server only holds undelivered mail —
-    devices are the archive. Purge range is the intersection of all
-    participants' acked windows, further bounded by the retention window
-    above. Media blobs for purged rows go through the existing
-    unreferenced-upload cleanup (avatars/profile/status media are
-    preserved by its reference checks).
-    """
-    participants = _room_participant_ids(cursor, room_row, room_id)
-    if not participants:
-        return
-    ph = ",".join("?" for _ in participants)
-    cursor.execute(
-        f"SELECT user_id, ack_min_id, ack_max_id FROM official_chat_room_deliveries "
-        f"WHERE room_id = ? AND user_id IN ({ph})",
-        (room_id, *participants),
+
+def _matches_saved_media(cursor, media_url, digest):
+    """Reject a failed/truncated download or a different file under the same id."""
+    filename = _extract_chat_upload_filename(media_url)
+    if not filename or not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest):
+        return False
+    row = cursor.execute(
+        "SELECT content_sha256 FROM uploaded_media WHERE filename = ?", (filename,)
+    ).fetchone()
+    if not row:
+        return False
+    expected = row['content_sha256']
+    if not expected:
+        # Pre-upgrade uploads have no digest. Compute it once, on first save.
+        row = cursor.execute("SELECT data FROM uploaded_media WHERE filename = ?", (filename,)).fetchone()
+        if not row or not row['data']:
+            return False
+        expected = hashlib.sha256(bytes(row['data'])).hexdigest()
+        cursor.execute("UPDATE uploaded_media SET content_sha256 = ? WHERE filename = ?", (expected, filename))
+    return hmac.compare_digest(expected, digest)
+
+
+# A participant with no current session still contributes a NULL family
+# through the LEFT JOIN. That row cannot match a save, so cleanup waits.
+# Single-customer support rooms have no DM pair and never enter this query.
+_CONFIRMED_PAYLOADS = """
+    WITH room AS (
+        SELECT id, user_id, user_two_id, room_type FROM official_chat_rooms WHERE id = ?
+    ), participants AS (
+        SELECT user_id FROM room WHERE room_type != 'group' AND user_two_id IS NOT NULL
+        UNION SELECT user_two_id FROM room WHERE room_type != 'group' AND user_two_id IS NOT NULL
+        UNION SELECT g.user_id FROM official_chat_group_members g JOIN room r
+              ON r.id = g.room_id AND r.room_type = 'group'
+    ), devices AS (
+        SELECT DISTINCT p.user_id, t.family_id FROM participants p
+        LEFT JOIN chat_refresh_tokens t ON t.user_id = p.user_id
+            AND t.revoked = 0 AND t.expires_at >= unixepoch()
     )
-    acks = {int(r['user_id']): r for r in cursor.fetchall()}
-    if any(p not in acks for p in participants):
-        return
-    low = max(int(acks[p]['ack_min_id'] or 0) for p in participants)
-    high = min(int(acks[p]['ack_max_id'] or 0) for p in participants)
-    if high < low:
-        return
-    retention_cutoff = int(time.time()) - _MAILBOX_RETENTION_SECONDS
-    cursor.execute(
-        "SELECT id, media_url FROM official_chat_messages "
-        "WHERE room_id = ? AND id BETWEEN ? AND ? "
-        "AND unixepoch(created_at) < ?",
-        (room_id, low, high, retention_cutoff),
-    )
-    doomed = cursor.fetchall()
-    if not doomed:
-        return
-    doomed_ids = [int(r['id']) for r in doomed]
-    media_names = []
-    for r in doomed:
-        media_url = r['media_url'] if 'media_url' in r.keys() else None
-        fname = _extract_chat_upload_filename(media_url) if media_url else None
-        if fname:
-            media_names.append(fname)
-    for start in range(0, len(doomed_ids), 500):
-        chunk = doomed_ids[start:start + 500]
-        cph = ",".join("?" for _ in chunk)
-        cursor.execute(f"DELETE FROM chat_message_reactions WHERE message_id IN ({cph})", chunk)
-        cursor.execute(f"DELETE FROM chat_message_hides WHERE message_id IN ({cph})", chunk)
-    cursor.execute(
-        "DELETE FROM official_chat_messages WHERE room_id = ? AND id BETWEEN ? AND ? "
-        "AND unixepoch(created_at) < ?",
-        (room_id, low, high, retention_cutoff),
-    )
-    conn.commit()
-    if media_names:
-        upload_folder = None
-        try:
-            upload_folder = current_app.config.get('UPLOAD_FOLDER')
-        except Exception:
-            upload_folder = None
-        _delete_unreferenced_chat_media_files(cursor, media_names, upload_folder)
-        conn.commit()
+    SELECT s.message_id, s.version FROM official_chat_message_saves s
+    JOIN devices d ON d.user_id = s.user_id AND d.family_id = s.family_id
+    JOIN official_chat_messages m ON m.id = s.message_id AND m.room_id = s.room_id
+    WHERE s.room_id = ? AND m.archived = 0 AND COALESCE(m.deleted, 0) = 0
+      AND unixepoch(m.created_at) < unixepoch() - ?
+    GROUP BY s.message_id, s.version HAVING COUNT(*) = (SELECT COUNT(*) FROM devices)
+"""
 
 
-def _ack_room_delivery_best_effort(cursor, conn, room_row, room_id, user_id, returned_ids):
-    """Advance this user's delivery window and purge fully-delivered rows.
-
-    Best-effort by design: delivery bookkeeping must never fail a fetch
-    that already succeeded (mirrors the read-receipt commit pattern).
-    """
-    ids = [int(i) for i in (returned_ids or []) if isinstance(i, int) and i > 0]
+def _archive_saved_payloads(cursor, room_id):
+    """Retain positions for pagination, replies, reactions and explicit deletes."""
+    params = (room_id, room_id, _MAILBOX_RETENTION_SECONDS)
+    candidates = cursor.execute(
+        f"""SELECT m.id, m.room_id, m.message, m.media_url, c.version
+            FROM ({_CONFIRMED_PAYLOADS} LIMIT 100) c
+            JOIN official_chat_messages m ON m.id = c.message_id""", params
+    ).fetchall()
+    saved = [row for row in candidates if _archive_version(dict(row)) == row['version']]
+    if not saved:
+        return []
+    # Recheck membership, sessions and payload versions atomically at removal.
+    # Edits invalidate all earlier receipts via the message update trigger.
+    pairs = ','.join('(?, ?)' for _ in saved)
+    versions = [v for row in saved for v in (row['id'], row['version'])]
+    removed = cursor.execute(
+        f"""UPDATE official_chat_messages SET message = '', media_url = NULL, archived = 1
+            WHERE room_id = ? AND id IN (
+                SELECT message_id FROM ({_CONFIRMED_PAYLOADS})
+                WHERE (message_id, version) IN (VALUES {pairs})
+            ) RETURNING id""",
+        (room_id, *params, *versions)
+    ).fetchall()
+    ids = {row['id'] for row in removed}
     if not ids:
-        return
+        return []
+    ph = ','.join('?' for _ in ids)
+    cursor.execute(
+        f"""UPDATE official_chat_rooms SET last_message = '' WHERE id = ? AND
+            (SELECT MAX(id) FROM official_chat_messages WHERE room_id = ?) IN ({ph})""",
+        (room_id, room_id, *ids),
+    )
+    return [_extract_chat_upload_filename(row['media_url']) for row in saved
+            if row['id'] in ids and row['media_url']]
+
+
+@chat_bp.post('/rooms/<int:room_id>/saved')
+@chat_token_required
+@db_retry_on_transient
+def confirm_room_saves(room_id):
+    """Accept per-message save confirmations from this authenticated device only."""
+    uid = request.chat_user['user_id']
+    family = request.chat_user.get('session_id')
+    data = request.get_json(silent=True)
+    items = data.get('saved') if isinstance(data, dict) else None
+    if not family or not isinstance(items, list) or not 1 <= len(items) <= 100:
+        return error_response("Invalid save confirmation", 400)
+    by_id = {}
+    for item in items:
+        if (not isinstance(item, dict) or type(item.get('id')) is not int
+                or not 0 < item['id'] < 2**63 or not isinstance(item.get('version'), str)
+                or not re.fullmatch('[0-9a-f]{64}', item['version'])):
+            return error_response("Invalid message confirmation", 400)
+        by_id[item['id']] = item
+
+    conn = get_db()
     try:
-        _advance_room_delivery(cursor, room_id, user_id, min(ids), max(ids))
-        conn.commit()
-        _purge_delivered_room_messages(cursor, conn, room_row, room_id)
-    except Exception as ack_err:
-        if not is_transient_db_error(ack_err):
-            raise
-        logger.warning("Room delivery ack skipped: %s", ack_err)
-        try:
-            conn.rollback()
-        except Exception:
-            pass
+        cursor = conn.cursor()
+        room, allowed = get_chat_room_for_user(cursor, room_id, uid)
+        if not allowed:
+            return error_response("Access denied", 403)
+        marks = ','.join('?' for _ in by_id)
+        rows = cursor.execute(
+            f"""SELECT id, room_id, message, media_url FROM official_chat_messages
+                WHERE room_id = ? AND id IN ({marks}) AND archived = 0
+                AND COALESCE(deleted, 0) = 0 AND sender_type = 'user'
+                AND id NOT IN (SELECT message_id FROM chat_message_hides WHERE user_id = ?)
+                AND id > COALESCE((SELECT cleared_upto_id FROM official_chat_room_clears
+                                   WHERE room_id = ? AND user_id = ?), 0)""",
+            (room_id, *by_id, uid, room_id, uid)
+        ).fetchall()
+        saves = []
+        for row in rows:
+            item = by_id[row['id']]
+            if item['version'] != _archive_version(dict(row)):
+                continue
+            if row['media_url'] and not _matches_saved_media(cursor, row['media_url'], item.get('media_sha256')):
+                continue
+            saves.append((room_id, row['id'], uid, family, item['version'],
+                          row['id'], room_id, row['message'], row['media_url']))
+        if saves:
+            cursor.executemany(
+                """INSERT OR REPLACE INTO official_chat_message_saves
+                   (room_id, message_id, user_id, family_id, version)
+                   SELECT ?, ?, ?, ?, ? FROM official_chat_messages WHERE id = ? AND room_id = ?
+                     AND message IS ? AND media_url IS ? AND archived = 0 AND COALESCE(deleted, 0) = 0""", saves)
+            # Release the write lock before looking for cleanup candidates. A
+            # concurrent send should not queue behind several Turso reads.
+            conn.commit()
+            names = _archive_saved_payloads(cursor, room_id)
+            conn.commit()
+            if names:
+                # The normal reference check protects forwards and saved memories.
+                _delete_unreferenced_chat_media_files(cursor, names, current_app.config.get('UPLOAD_FOLDER'))
+                conn.commit()
+        return success_response({'saved': [s[1] for s in saves]}, "Save confirmations processed")
+    finally:
+        conn.close()
 
 
 def _room_screenshot_protection_peer(cursor, room_id, my_id):
