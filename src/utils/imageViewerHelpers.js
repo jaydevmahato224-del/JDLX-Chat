@@ -128,3 +128,68 @@ export function advanceVisualRotation(currentVisual, targetModRotation) {
   }
   return (Number(currentVisual) || 0) + delta
 }
+
+export function computeStageMediaBounds({
+  stageWidth = 0,
+  stageHeight = 0,
+  rotation = 0,
+  isAvatar = false,
+} = {}) {
+  const safeW = Math.max(0, Math.floor(Number(stageWidth) || 0))
+  const safeH = Math.max(0, Math.floor(Number(stageHeight) || 0))
+  if (safeW <= 0 || safeH <= 0) {
+    return null
+  }
+  if (isAvatar) {
+    const side = Math.max(1, Math.min(safeW, safeH, 480))
+    return {
+      width: side,
+      height: side,
+      maxWidth: side,
+      maxHeight: side,
+    }
+  }
+  const normalized = ((Number(rotation) || 0) % 180 + 180) % 180
+  const isOdd = normalized !== 0
+  return {
+    maxWidth: isOdd ? safeH : safeW,
+    maxHeight: isOdd ? safeW : safeH,
+  }
+}
+
+export function computeLightboxViewportBox({
+  innerWidth = 0,
+  innerHeight = 0,
+  visualViewport = null,
+} = {}) {
+  const layoutW = Math.max(0, Math.round(Number(innerWidth) || 0))
+  const layoutH = Math.max(0, Math.round(Number(innerHeight) || 0))
+  const vvW = Number(visualViewport?.width)
+  const vvH = Number(visualViewport?.height)
+  const offsetLeft = Number(visualViewport?.offsetLeft) || 0
+  const offsetTop = Number(visualViewport?.offsetTop) || 0
+  const scale = Number(visualViewport?.scale) || 1
+
+  const hasValidVv = Number.isFinite(vvW) && vvW > 0 && Number.isFinite(vvH) && vvH > 0
+  const width = hasValidVv ? Math.max(1, Math.round(vvW)) : layoutW
+  const height = hasValidVv ? Math.max(1, Math.round(vvH)) : layoutH
+
+  const useVisualBox = Boolean(
+    hasValidVv && (
+      scale > 1.01 ||
+      Math.abs(offsetLeft) > 0.5 ||
+      Math.abs(offsetTop) > 0.5 ||
+      (layoutW > 0 && Math.abs(width - layoutW) > 1) ||
+      (layoutH > 0 && Math.abs(height - layoutH) > 1)
+    )
+  )
+
+  return {
+    useVisualBox,
+    left: useVisualBox ? Math.max(0, Math.round(offsetLeft)) : 0,
+    top: useVisualBox ? Math.max(0, Math.round(offsetTop)) : 0,
+    width,
+    height,
+    isCompactHeight: height > 0 && height <= 520,
+  }
+}

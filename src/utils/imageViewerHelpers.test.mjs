@@ -9,7 +9,9 @@ import {
   clampZoom,
   classifySwipeGesture,
   computeDismissDragVisuals,
+  computeLightboxViewportBox,
   computePinchZoom,
+  computeStageMediaBounds,
   computeTapZoomTarget,
 } from './imageViewerHelpers.js'
 
@@ -93,4 +95,89 @@ test('advanceVisualRotation completes full clockwise turn without backwards snap
 
   // Resetting from 90deg unwinds cleanly
   assert.equal(advanceVisualRotation(90, 0), 0)
+})
+
+test('computeStageMediaBounds keeps normal, rotated, and avatar media strictly inside stage', () => {
+  assert.equal(computeStageMediaBounds({ stageWidth: 0, stageHeight: 400 }), null)
+
+  assert.deepEqual(
+    computeStageMediaBounds({ stageWidth: 1200, stageHeight: 430, rotation: 0 }),
+    { maxWidth: 1200, maxHeight: 430 }
+  )
+
+  // Odd rotations swap width/height budgets so rotated image fits visually inside stage
+  assert.deepEqual(
+    computeStageMediaBounds({ stageWidth: 1200, stageHeight: 430, rotation: 90 }),
+    { maxWidth: 430, maxHeight: 1200 }
+  )
+  assert.deepEqual(
+    computeStageMediaBounds({ stageWidth: 340, stageHeight: 480, rotation: 270 }),
+    { maxWidth: 480, maxHeight: 340 }
+  )
+  assert.deepEqual(
+    computeStageMediaBounds({ stageWidth: 340, stageHeight: 480, rotation: 180 }),
+    { maxWidth: 340, maxHeight: 480 }
+  )
+
+  // Avatar always stays square and fits inside short landscape or mobile stages
+  assert.deepEqual(
+    computeStageMediaBounds({ stageWidth: 800, stageHeight: 190, isAvatar: true }),
+    { width: 190, height: 190, maxWidth: 190, maxHeight: 190 }
+  )
+  assert.deepEqual(
+    computeStageMediaBounds({ stageWidth: 1200, stageHeight: 700, isAvatar: true }),
+    { width: 480, height: 480, maxWidth: 480, maxHeight: 480 }
+  )
+})
+
+test('computeLightboxViewportBox binds to visualViewport only when zoomed, offset, or resized', () => {
+  assert.deepEqual(
+    computeLightboxViewportBox({
+      innerWidth: 1366,
+      innerHeight: 768,
+      visualViewport: { width: 1366, height: 768, offsetLeft: 0, offsetTop: 0, scale: 1 },
+    }),
+    {
+      useVisualBox: false,
+      left: 0,
+      top: 0,
+      width: 1366,
+      height: 768,
+      isCompactHeight: false,
+    }
+  )
+
+  // Pinch-zoomed or panned visual viewport keeps viewer inside visible region
+  assert.deepEqual(
+    computeLightboxViewportBox({
+      innerWidth: 1366,
+      innerHeight: 712,
+      visualViewport: { width: 1280, height: 660, offsetLeft: 59, offsetTop: 24, scale: 1.06 },
+    }),
+    {
+      useVisualBox: true,
+      left: 59,
+      top: 24,
+      width: 1280,
+      height: 660,
+      isCompactHeight: false,
+    }
+  )
+
+  // Short mobile landscape flags compact height mode
+  assert.deepEqual(
+    computeLightboxViewportBox({
+      innerWidth: 844,
+      innerHeight: 390,
+      visualViewport: { width: 844, height: 390, offsetLeft: 0, offsetTop: 0, scale: 1 },
+    }),
+    {
+      useVisualBox: false,
+      left: 0,
+      top: 0,
+      width: 844,
+      height: 390,
+      isCompactHeight: true,
+    }
+  )
 })

@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   Check,
   ChevronLeft,
@@ -28,7 +28,9 @@ import {
   clampZoom,
   classifySwipeGesture,
   computeDismissDragVisuals,
+  computeLightboxViewportBox,
   computePinchZoom,
+  computeStageMediaBounds,
   computeTapZoomTarget,
 } from '../utils/imageViewerHelpers'
 import { protectedMediaProps } from '../utils/screenProtection'
@@ -60,7 +62,7 @@ function LightboxActionButton({
       disabled={disabled}
       title={title}
       aria-label={ariaLabel || label || title}
-      className={`group flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1.5 min-w-[46px] sm:min-w-0 px-2 sm:px-3.5 py-1.5 sm:py-2 rounded-xl sm:rounded-full text-[10px] sm:text-xs font-semibold transition-all duration-150 cursor-pointer active:scale-95 disabled:opacity-50 disabled:cursor-wait shrink-0 ${
+      className={`group flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1.5 min-w-[40px] sm:min-w-0 px-1.5 sm:px-3.5 py-1.5 sm:py-2 rounded-xl sm:rounded-full text-[10px] sm:text-xs font-semibold transition-all duration-150 cursor-pointer active:scale-95 disabled:opacity-50 disabled:cursor-wait shrink-0 ${
         active
           ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/35'
           : accent
@@ -126,6 +128,17 @@ function ImageLightboxContent({
   const [isDraggingStage, setIsDraggingStage] = useState(false)
   const [isSmoothTransforming, setIsSmoothTransforming] = useState(false)
   const [retrySeed, setRetrySeed] = useState(0)
+  const [hasEntered, setHasEntered] = useState(false)
+  const [stageSize, setStageSize] = useState(null)
+  const [viewportBox, setViewportBox] = useState(() => (
+    typeof window !== 'undefined'
+      ? computeLightboxViewportBox({
+          innerWidth: window.innerWidth,
+          innerHeight: window.innerHeight,
+          visualViewport: window.visualViewport,
+        })
+      : { useVisualBox: false, left: 0, top: 0, width: 0, height: 0, isCompactHeight: false }
+  ))
 
   // Keep cumulative angle smooth across 270 -> 0 wrap without backwards snap,
   // and detect gallery navigation direction even when triggered via keyboard.
@@ -177,13 +190,23 @@ function ImageLightboxContent({
   const pinchStateRef = useRef(null)
 
   const isImageLoaded = loadedSrc === selectedPreviewImage
-  const isRotatedOdd = ((Number(previewRotation) || 0) % 180 + 180) % 180 !== 0
   const captionText = currentPreview?.caption ? String(currentPreview.caption).trim() : ''
   const captionKey = `${previewIndex}:${currentPreview?.id || selectedPreviewImage}`
   const isCaptionExpanded = expandedCaptionKey === captionKey
   const isLongCaption = captionText.length > 110 || captionText.includes('\n')
   const hasActiveTransform = previewZoom > 1.01 || ((Number(previewRotation) || 0) % 360 !== 0)
   const effectiveChromeHidden = chromeHidden && !previewImageFailed && !isClosingPreview && previewZoom <= 1.01
+  const mediaBounds = useMemo(
+    () => (stageSize
+      ? computeStageMediaBounds({
+          stageWidth: stageSize.w,
+          stageHeight: stageSize.h,
+          rotation: previewRotation,
+          isAvatar: isAvatarPreview,
+        })
+      : null),
+    [stageSize, previewRotation, isAvatarPreview]
+  )
 
   const dismissVisuals = useMemo(
     () => (previewZoom <= 1.01 && Math.abs(dragOffset.y) > 0 ? computeDismissDragVisuals(dragOffset.y) : { scale: 1, backdropOpacity: 1 }),
@@ -206,13 +229,85 @@ function ImageLightboxContent({
     if (smoothTimerRef.current) clearTimeout(smoothTimerRef.current)
   }, [])
 
-  // Auto-center active thumbnail inside the horizontal filmstrip.
+  // Clear entrance animation fill classes once entry finishes so tap-to-hide chrome transitions smoothly.
+  useEffect(() => {
+    const enterTimer = setTimeout(() => setHasEntered(true), 280)
+    return () => clearTimeout(enterTimer)
+  }, [])
+
+  // Keep viewer pinned to the live visualViewport when mobile keyboard or browser zoom/pan shifts it.
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined
+    const syncViewport = () => {
+      const next = computeLightboxViewportBox({
+        innerWidth: window.innerWidth,
+        innerHeight: window.innerHeight,
+        visualViewport: window.visualViewport,
+      })
+      setViewportBox((prev) => (
+        prev.useVisualBox === next.useVisualBox &&
+        prev.left === next.left &&
+        prev.top === next.top &&
+        prev.width === next.width &&
+        prev.height === next.height &&
+        prev.isCompactHeight === next.isCompactHeight
+          ? prev
+          : next
+      ))
+    }
+    syncViewport()
+    const vv = window.visualViewport
+    if (vv) {
+      vv.addEventListener('resize', syncViewport, { passive: true })
+      vv.addEventListener('scroll', syncViewport, { passive: true })
+    }
+    window.addEventListener('resize', syncViewport, { passive: true })
+    window.addEventListener('orientationchange', syncViewport)
+    return () => {
+      if (vv) {
+        vv.removeEventListener('resize', syncViewport)
+        vv.removeEventListener('scroll', syncViewport)
+      }
+      window.removeEventListener('resize', syncViewport)
+      window.removeEventListener('orientationchange', syncViewport)
+    }
+  }, [])
+
+  // Measure the live media stage box so photos always fit cleanly between header and footer.
+  useLayoutEffect(() => {
+    const el = stageRef.current
+    if (!el || typeof window === 'undefined') return undefined
+
+    const measureStage = () => {
+      const style = window.getComputedStyle(el)
+      const padX = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0)
+      const padY = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0)
+      const nextW = Math.max(0, Math.floor(el.clientWidth - padX - 2))
+      const nextH = Math.max(0, Math.floor(el.clientHeight - padY - 2))
+      setStageSize((prev) => (prev && prev.w === nextW && prev.h === nextH ? prev : { w: nextW, h: nextH }))
+    }
+
+    measureStage()
+    if (typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver(measureStage)
+      observer.observe(el)
+      return () => observer.disconnect()
+    }
+    window.addEventListener('resize', measureStage, { passive: true })
+    return () => window.removeEventListener('resize', measureStage)
+  }, [viewportBox.isCompactHeight])
+
+  // Auto-center active thumbnail inside the horizontal filmstrip without scrolling ancestors.
   useEffect(() => {
     const strip = filmstripRef.current
     if (!strip || previewImages.length <= 1) return
     const activeThumb = strip.querySelector(`[data-lightbox-thumb-idx="${previewIndex}"]`)
-    if (activeThumb && typeof activeThumb.scrollIntoView === 'function') {
-      activeThumb.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' })
+    if (!activeThumb) return
+    const targetLeft = Math.max(0, activeThumb.offsetLeft - (strip.clientWidth - activeThumb.offsetWidth) / 2)
+    if (typeof strip.scrollTo === 'function') {
+      strip.scrollTo({ left: targetLeft, behavior: 'smooth' })
+    } else {
+      strip.scrollLeft = targetLeft
     }
   }, [previewIndex, previewImages.length])
 
@@ -259,14 +354,14 @@ function ImageLightboxContent({
             zoom: clamped,
             mediaWidth: rect ? rect.width / Math.max(1, prev) : 0,
             mediaHeight: rect ? rect.height / Math.max(1, prev) : 0,
-            viewportWidth: typeof window !== 'undefined' ? window.innerWidth : 0,
-            viewportHeight: typeof window !== 'undefined' ? window.innerHeight : 0,
+            viewportWidth: viewportBox.width || (typeof window !== 'undefined' ? window.innerWidth : 0),
+            viewportHeight: viewportBox.height || (typeof window !== 'undefined' ? window.innerHeight : 0),
           })
         )
       }
       return clamped
     })
-  }, [setPanOffset, setPreviewZoom, triggerSmoothTransform])
+  }, [setPanOffset, setPreviewZoom, triggerSmoothTransform, viewportBox.height, viewportBox.width])
 
   const resetAllTransforms = useCallback(() => {
     triggerSmoothTransform()
@@ -315,8 +410,8 @@ function ImageLightboxContent({
             zoom: next,
             mediaWidth: rect ? rect.width / Math.max(1, prev) : 0,
             mediaHeight: rect ? rect.height / Math.max(1, prev) : 0,
-            viewportWidth: window.innerWidth,
-            viewportHeight: window.innerHeight,
+            viewportWidth: viewportBox.width || window.innerWidth,
+            viewportHeight: viewportBox.height || window.innerHeight,
           })
         )
         return next
@@ -324,7 +419,7 @@ function ImageLightboxContent({
     }
     el.addEventListener('wheel', onWheel, { passive: false })
     return () => el.removeEventListener('wheel', onWheel)
-  }, [previewImageFailed, setPanOffset, setPreviewZoom])
+  }, [previewImageFailed, setPanOffset, setPreviewZoom, viewportBox.height, viewportBox.width])
 
   const handleStageTouchStart = useCallback((e) => {
     if (e.target instanceof Element && e.target.closest('button')) return
@@ -449,8 +544,8 @@ function ImageLightboxContent({
           zoom: previewZoom,
           mediaWidth: rect ? rect.width / Math.max(1, previewZoom) : 0,
           mediaHeight: rect ? rect.height / Math.max(1, previewZoom) : 0,
-          viewportWidth: typeof window !== 'undefined' ? window.innerWidth : 0,
-          viewportHeight: typeof window !== 'undefined' ? window.innerHeight : 0,
+          viewportWidth: viewportBox.width || (typeof window !== 'undefined' ? window.innerWidth : 0),
+          viewportHeight: viewportBox.height || (typeof window !== 'undefined' ? window.innerHeight : 0),
         }
       )
       setPanOffset(clamped)
@@ -469,7 +564,7 @@ function ImageLightboxContent({
         setDragOffset({ x: dx * resistance, y: 0 })
       }
     }
-  }, [isPanningRef, panStartRef, previewImageFailed, previewImages.length, previewZoom, setPanOffset])
+  }, [isPanningRef, panStartRef, previewImageFailed, previewImages.length, previewZoom, setPanOffset, viewportBox.height, viewportBox.width])
 
   const finishStagePointer = useCallback((e, isCancel = false) => {
     activePointersRef.current.delete(e.pointerId)
@@ -544,8 +639,8 @@ function ImageLightboxContent({
         clientY: e.clientY,
         rect: imgElementRef.current?.getBoundingClientRect(),
         currentZoom: previewZoom,
-        viewportWidth: typeof window !== 'undefined' ? window.innerWidth : 0,
-        viewportHeight: typeof window !== 'undefined' ? window.innerHeight : 0,
+        viewportWidth: viewportBox.width || (typeof window !== 'undefined' ? window.innerWidth : 0),
+        viewportHeight: viewportBox.height || (typeof window !== 'undefined' ? window.innerHeight : 0),
       })
       applyZoom(target.zoom, target.panOffset)
     } else {
@@ -567,6 +662,8 @@ function ImageLightboxContent({
     previewImageFailed,
     previewImages.length,
     previewZoom,
+    viewportBox.height,
+    viewportBox.width,
   ])
 
   const imageTransformStyle = {
@@ -591,6 +688,36 @@ function ImageLightboxContent({
       ? 'animate-viewer-slide-prev'
       : ''
 
+  const imgInlineStyle = mediaBounds
+    ? isAvatarPreview
+      ? {
+          ...imageTransformStyle,
+          width: `${mediaBounds.width}px`,
+          height: `${mediaBounds.height}px`,
+          maxWidth: `${mediaBounds.maxWidth}px`,
+          maxHeight: `${mediaBounds.maxHeight}px`,
+        }
+      : {
+          ...imageTransformStyle,
+          maxWidth: `${mediaBounds.maxWidth}px`,
+          maxHeight: `${mediaBounds.maxHeight}px`,
+        }
+    : imageTransformStyle
+
+  const rootViewportStyle = viewportBox.useVisualBox
+    ? {
+        backgroundColor: `rgba(5, 5, 8, ${0.96 * dismissVisuals.backdropOpacity})`,
+        left: `${viewportBox.left}px`,
+        top: `${viewportBox.top}px`,
+        width: `${viewportBox.width}px`,
+        height: `${viewportBox.height}px`,
+        right: 'auto',
+        bottom: 'auto',
+      }
+    : {
+        backgroundColor: `rgba(5, 5, 8, ${0.96 * dismissVisuals.backdropOpacity})`,
+      }
+
   return (
     <div
       onClick={(e) => {
@@ -598,10 +725,8 @@ function ImageLightboxContent({
           handleClosePreview()
         }
       }}
-      style={{
-        backgroundColor: `rgba(5, 5, 8, ${0.96 * dismissVisuals.backdropOpacity})`,
-      }}
-      className={`fixed inset-0 z-[55] flex flex-col justify-between backdrop-blur-2xl select-none overflow-hidden jdlx-privacy-sensitive ${
+      style={rootViewportStyle}
+      className={`fixed inset-0 z-[55] flex flex-col justify-between backdrop-blur-2xl select-none overflow-hidden touch-none jdlx-privacy-sensitive ${
         isClosingPreview ? 'animate-viewer-backdrop-exit pointer-events-none' : 'animate-viewer-backdrop'
       }`}
       role="dialog"
@@ -623,14 +748,22 @@ function ImageLightboxContent({
       {/* Top Glass Header */}
       <header
         onClick={(e) => e.stopPropagation()}
-        className={`relative z-30 w-full pl-[max(0.75rem,env(safe-area-inset-left,0px))] pr-[max(0.75rem,env(safe-area-inset-right,0px))] sm:px-6 pt-[max(0.75rem,env(safe-area-inset-top,0px))] pb-4 flex items-center justify-between gap-2 bg-gradient-to-b from-black/85 via-black/45 to-transparent transition-all duration-200 ${
-          isClosingPreview ? 'animate-viewer-header-exit' : 'animate-viewer-header'
+        className={`relative z-30 w-full shrink-0 pl-[max(0.75rem,env(safe-area-inset-left,0px))] pr-[max(0.75rem,env(safe-area-inset-right,0px))] sm:pl-[max(1.5rem,env(safe-area-inset-left,0px))] sm:pr-[max(1.5rem,env(safe-area-inset-right,0px))] ${
+          viewportBox.isCompactHeight
+            ? 'pt-[max(0.5rem,env(safe-area-inset-top,0px))] pb-1.5'
+            : 'pt-[max(0.75rem,env(safe-area-inset-top,0px))] pb-2.5 sm:pb-3'
+        } flex items-center justify-between gap-2 bg-gradient-to-b from-black/85 via-black/45 to-transparent transition-all duration-200 ${
+          isClosingPreview
+            ? 'animate-viewer-header-exit'
+            : !hasEntered
+              ? 'animate-viewer-header'
+              : ''
         } ${
           effectiveChromeHidden ? 'opacity-0 -translate-y-4 pointer-events-none' : 'opacity-100 translate-y-0'
         }`}
       >
         {/* Left: Sender Avatar Chip + Info */}
-        <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+        <div className="flex flex-1 items-center gap-2 sm:gap-3 min-w-0">
           <div
             className={`w-9 h-9 sm:w-10 sm:h-10 rounded-2xl flex items-center justify-center shrink-0 border shadow-lg font-black text-sm ${
               isAvatarPreview
@@ -641,19 +774,19 @@ function ImageLightboxContent({
             {isAvatarPreview ? <Lock className="w-4 h-4" /> : senderInitial}
           </div>
 
-          <div className="min-w-0 flex flex-col">
+          <div className="min-w-0 flex-1 flex flex-col">
             <div className="flex items-center gap-1.5 sm:gap-2 min-w-0">
-              <span className="text-white text-sm sm:text-[15px] font-bold tracking-tight truncate">
+              <span className="text-white text-[13px] sm:text-[15px] font-bold tracking-tight truncate">
                 {senderDisplay}
               </span>
               {isAvatarPreview && (
-                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-[#facc15]/15 border border-[#facc15]/30 text-[#facc15] inline-flex items-center gap-1 shrink-0">
+                <span className="px-1.5 sm:px-2 py-0.5 rounded-full text-[9px] sm:text-[10px] font-bold uppercase tracking-wider bg-[#facc15]/15 border border-[#facc15]/30 text-[#facc15] inline-flex items-center gap-1 shrink-0">
                   <Lock className="w-2.5 h-2.5" />
                   <span>Protected</span>
                 </span>
               )}
               {!isAvatarPreview && previewImages.length > 1 && (
-                <span className="px-2 py-0.5 rounded-full text-[10.5px] font-mono font-bold tabular-nums bg-white/10 border border-white/12 text-zinc-200 shrink-0">
+                <span className="px-1.5 sm:px-2 py-0.5 rounded-full text-[10px] sm:text-[10.5px] font-mono font-bold tabular-nums bg-white/10 border border-white/12 text-zinc-200 shrink-0">
                   {previewIndex + 1} / {previewImages.length}
                 </span>
               )}
@@ -682,7 +815,7 @@ function ImageLightboxContent({
               onClick={resetAllTransforms}
               title="Reset zoom and rotation (0)"
               aria-label="Reset view"
-              className="h-9 px-2.5 sm:px-3 rounded-full bg-[#facc15]/15 hover:bg-[#facc15]/25 border border-[#facc15]/35 text-[#facc15] text-[11px] font-mono font-bold flex items-center gap-1.5 transition active:scale-95 cursor-pointer backdrop-blur-md"
+              className="h-8 sm:h-9 px-2 sm:px-3 rounded-full bg-[#facc15]/15 hover:bg-[#facc15]/25 border border-[#facc15]/35 text-[#facc15] text-[10.5px] sm:text-[11px] font-mono font-bold flex items-center gap-1 sm:gap-1.5 transition active:scale-95 cursor-pointer backdrop-blur-md"
             >
               <RotateCcw className="w-3.5 h-3.5" />
               <span>{previewZoom > 1.01 ? `${Math.round(previewZoom * 100)}%` : `${previewRotation}°`}</span>
@@ -754,7 +887,9 @@ function ImageLightboxContent({
         onPointerMove={handleStagePointerMove}
         onPointerUp={(e) => finishStagePointer(e, false)}
         onPointerCancel={(e) => finishStagePointer(e, true)}
-        className="relative flex-1 min-h-0 w-full flex items-center justify-center overflow-hidden px-3 sm:px-8 py-1 touch-none"
+        className={`relative flex-1 min-h-0 min-w-0 w-full flex items-center justify-center overflow-hidden px-3 sm:px-20 ${
+          viewportBox.isCompactHeight ? 'py-1' : 'py-1.5 sm:py-2'
+        } touch-none`}
       >
         {/* Previous / Next Gallery Buttons */}
         {previewImages.length > 1 && previewZoom <= 1.01 && (
@@ -767,11 +902,11 @@ function ImageLightboxContent({
               }}
               aria-label="Previous photo"
               title="Previous photo (Left Arrow)"
-              className={`absolute left-2.5 sm:left-6 top-1/2 -translate-y-1/2 z-30 w-9 h-9 sm:w-11 sm:h-11 rounded-full bg-zinc-900/70 hover:bg-zinc-800/95 text-white/90 hover:text-[#facc15] border border-white/15 backdrop-blur-xl flex items-center justify-center transition-all duration-200 hover:scale-105 active:scale-95 cursor-pointer shadow-2xl ${
+              className={`absolute left-[max(0.5rem,env(safe-area-inset-left,0px))] sm:left-[max(1.25rem,env(safe-area-inset-left,0px))] top-1/2 -translate-y-1/2 z-30 w-8 h-8 sm:w-11 sm:h-11 rounded-full bg-zinc-900/70 hover:bg-zinc-800/95 text-white/90 hover:text-[#facc15] border border-white/15 backdrop-blur-xl flex items-center justify-center transition-all duration-200 hover:scale-105 active:scale-95 cursor-pointer shadow-2xl ${
                 effectiveChromeHidden ? 'opacity-0 pointer-events-none scale-90' : 'opacity-100'
               }`}
             >
-              <ChevronLeft className="w-5 h-5 sm:w-6 sm:h-6" />
+              <ChevronLeft className="w-4 h-4 sm:w-6 sm:h-6" />
             </button>
             <button
               type="button"
@@ -781,11 +916,11 @@ function ImageLightboxContent({
               }}
               aria-label="Next photo"
               title="Next photo (Right Arrow)"
-              className={`absolute right-2.5 sm:right-6 top-1/2 -translate-y-1/2 z-30 w-9 h-9 sm:w-11 sm:h-11 rounded-full bg-zinc-900/70 hover:bg-zinc-800/95 text-white/90 hover:text-[#facc15] border border-white/15 backdrop-blur-xl flex items-center justify-center transition-all duration-200 hover:scale-105 active:scale-95 cursor-pointer shadow-2xl ${
+              className={`absolute right-[max(0.5rem,env(safe-area-inset-right,0px))] sm:right-[max(1.25rem,env(safe-area-inset-right,0px))] top-1/2 -translate-y-1/2 z-30 w-8 h-8 sm:w-11 sm:h-11 rounded-full bg-zinc-900/70 hover:bg-zinc-800/95 text-white/90 hover:text-[#facc15] border border-white/15 backdrop-blur-xl flex items-center justify-center transition-all duration-200 hover:scale-105 active:scale-95 cursor-pointer shadow-2xl ${
                 effectiveChromeHidden ? 'opacity-0 pointer-events-none scale-90' : 'opacity-100'
               }`}
             >
-              <ChevronRight className="w-5 h-5 sm:w-6 sm:h-6" />
+              <ChevronRight className="w-4 h-4 sm:w-6 sm:h-6" />
             </button>
           </>
         )}
@@ -794,7 +929,11 @@ function ImageLightboxContent({
         <div
           ref={imageWrapRef}
           className={`relative flex items-center justify-center max-w-full max-h-full ${
-            isClosingPreview ? 'animate-viewer-image-exit' : 'animate-viewer-image'
+            isClosingPreview
+              ? 'animate-viewer-image-exit'
+              : !hasEntered
+                ? 'animate-viewer-image'
+                : ''
           }`}
         >
           {isAvatarPreview && (
@@ -804,8 +943,8 @@ function ImageLightboxContent({
           {/* Subtle Loading Pill while fetching high-res image */}
           {!isImageLoaded && !previewImageFailed && (
             <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none">
-              <div className="px-4 py-2.5 rounded-full bg-zinc-900/80 border border-white/10 backdrop-blur-xl flex items-center gap-2 text-xs font-medium text-zinc-300 shadow-2xl">
-                <Loader2 className="w-4 h-4 animate-spin text-[#facc15]" />
+              <div className="px-4 py-2.5 rounded-full bg-zinc-900/80 border border-white/10 backdrop-blur-xl flex items-center gap-2 text-xs font-medium text-zinc-300 shadow-2xl whitespace-nowrap shrink-0">
+                <Loader2 className="w-4 h-4 animate-spin text-[#facc15] shrink-0" />
                 <span>Loading photo…</span>
               </div>
             </div>
@@ -813,16 +952,26 @@ function ImageLightboxContent({
 
           {previewImageFailed ? (
             <div
+              style={
+                isAvatarPreview && mediaBounds
+                  ? {
+                      width: `${mediaBounds.width}px`,
+                      height: `${mediaBounds.height}px`,
+                      maxWidth: `${mediaBounds.maxWidth}px`,
+                      maxHeight: `${mediaBounds.maxHeight}px`,
+                    }
+                  : undefined
+              }
               className={
                 isAvatarPreview
-                  ? 'w-[min(86vw,380px)] h-[min(86vw,380px)] sm:w-[min(78vw,480px)] sm:h-[min(78vw,480px)] max-h-[70dvh] aspect-square rounded-[36px] sm:rounded-[44px] bg-[#14151a] text-amber-300 flex flex-col items-center justify-center gap-3 shadow-2xl border-2 border-[#facc15]/30 ring-4 sm:ring-8 ring-black/60 select-none px-6 text-center'
-                  : 'px-8 py-10 rounded-3xl bg-[#14151a]/95 text-zinc-300 flex flex-col items-center justify-center gap-3 border border-white/12 shadow-2xl backdrop-blur-xl max-w-xs text-center'
+                  ? 'w-[min(80%,390px)] max-w-full max-h-full aspect-square rounded-[32px] sm:rounded-[44px] bg-[#14151a] text-amber-300 flex flex-col items-center justify-center gap-3 shadow-2xl border-2 border-[#facc15]/30 ring-4 sm:ring-8 ring-black/60 select-none px-5 text-center'
+                  : 'px-5 py-6 sm:px-8 sm:py-10 rounded-3xl bg-[#14151a]/95 text-zinc-300 flex flex-col items-center justify-center gap-3 border border-white/12 shadow-2xl backdrop-blur-xl max-w-[min(20rem,100%)] max-h-full overflow-y-auto text-center'
               }
             >
               {isAvatarPreview ? (
                 <span className="text-5xl font-black text-[#facc15]">{senderInitial}</span>
               ) : (
-                <div className="w-12 h-12 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center text-zinc-400">
+                <div className="w-12 h-12 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center text-zinc-400 shrink-0">
                   <ImageOff className="w-6 h-6" />
                 </div>
               )}
@@ -838,7 +987,7 @@ function ImageLightboxContent({
                 <button
                   type="button"
                   onClick={handleRetryFailedImage}
-                  className="mt-1 px-4 py-2 rounded-full bg-[#facc15] hover:bg-yellow-300 text-[#09090b] text-xs font-bold flex items-center gap-1.5 transition active:scale-95 cursor-pointer shadow-lg"
+                  className="mt-1 px-4 py-2 rounded-full bg-[#facc15] hover:bg-yellow-300 text-[#09090b] text-xs font-bold flex items-center gap-1.5 transition active:scale-95 cursor-pointer shadow-lg shrink-0"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
                   <span>Try again</span>
@@ -846,7 +995,7 @@ function ImageLightboxContent({
               )}
             </div>
           ) : (
-            <div key={selectedPreviewImage} className={slideAnimationClass}>
+            <div key={selectedPreviewImage} className={`flex items-center justify-center ${slideAnimationClass}`}>
               <img
                 ref={imgElementRef}
                 key={`${selectedPreviewImage}:${retrySeed}`}
@@ -876,19 +1025,13 @@ function ImageLightboxContent({
                   }
                   setPreviewImageFailed(true)
                 }}
-                style={imageTransformStyle}
+                style={imgInlineStyle}
                 className={
                   isAvatarPreview
-                    ? `w-[min(86vw,390px)] h-[min(86vw,390px)] sm:w-[min(78vw,480px)] sm:h-[min(78vw,480px)] max-h-[68dvh] sm:max-h-[74dvh] aspect-square rounded-[36px] sm:rounded-[44px] object-cover shadow-[0_24px_80px_rgba(0,0,0,0.8)] border-2 sm:border-4 border-[#facc15]/30 ring-4 sm:ring-8 ring-black/60 select-none touch-none jdlx-protected-image transition-opacity duration-200 ${
+                    ? `w-[min(80%,420px)] max-w-full max-h-full aspect-square rounded-[32px] sm:rounded-[44px] object-cover shadow-[0_24px_80px_rgba(0,0,0,0.8)] border-2 sm:border-4 border-[#facc15]/30 ring-4 sm:ring-8 ring-black/60 select-none touch-none jdlx-protected-image transition-opacity duration-200 ${
                         isImageLoaded ? 'opacity-100' : 'opacity-0'
                       }`
-                    : `${
-                        isRotatedOdd
-                          ? 'max-w-[66dvh] sm:max-w-[74dvh] max-h-[88vw]'
-                          : effectiveChromeHidden
-                            ? 'max-h-[90dvh] max-w-[96vw]'
-                            : 'max-h-[64dvh] sm:max-h-[70dvh] max-w-[94vw] sm:max-w-[88vw]'
-                      } w-auto h-auto rounded-2xl object-contain shadow-[0_24px_80px_rgba(0,0,0,0.85)] ring-1 ring-white/10 select-none touch-none transition-opacity duration-200 ${
+                    : `max-w-full max-h-full w-auto h-auto rounded-2xl object-contain shadow-[0_24px_80px_rgba(0,0,0,0.85)] ring-1 ring-white/10 select-none touch-none transition-opacity duration-200 ${
                         isImageLoaded ? 'opacity-100' : 'opacity-0'
                       }`
                 }
@@ -900,7 +1043,7 @@ function ImageLightboxContent({
           {/* Protective anti-context-menu / drag shield on profile photos */}
           {isAvatarPreview && !previewImageFailed && (
             <div
-              className="absolute inset-0 z-20 pointer-events-auto rounded-[36px] sm:rounded-[44px]"
+              className="absolute inset-0 z-20 pointer-events-auto rounded-[32px] sm:rounded-[44px]"
               style={{
                 WebkitTouchCallout: 'none',
                 cursor: imageTransformStyle.cursor,
@@ -915,16 +1058,32 @@ function ImageLightboxContent({
       {/* Bottom Ergonomic Floating Dock */}
       <footer
         onClick={(e) => e.stopPropagation()}
-        className={`relative z-30 w-full pl-[max(0.75rem,env(safe-area-inset-left,0px))] pr-[max(0.75rem,env(safe-area-inset-right,0px))] pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom,0px))] sm:pb-5 bg-gradient-to-t from-black/95 via-black/75 to-transparent flex flex-col items-center gap-2 transition-all duration-200 ${
-          isClosingPreview ? 'animate-viewer-footer-exit' : 'animate-viewer-footer'
+        className={`relative z-30 w-full shrink-0 pl-[max(0.75rem,env(safe-area-inset-left,0px))] pr-[max(0.75rem,env(safe-area-inset-right,0px))] sm:pl-[max(1.5rem,env(safe-area-inset-left,0px))] sm:pr-[max(1.5rem,env(safe-area-inset-right,0px))] ${
+          viewportBox.isCompactHeight
+            ? 'pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom,0px))] gap-1.5'
+            : 'pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom,0px))] sm:pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] gap-2'
+        } bg-gradient-to-t from-black/95 via-black/75 to-transparent flex flex-col items-center transition-all duration-200 ${
+          isClosingPreview
+            ? 'animate-viewer-footer-exit'
+            : !hasEntered
+              ? 'animate-viewer-footer'
+              : ''
         } ${
           effectiveChromeHidden ? 'opacity-0 translate-y-4 pointer-events-none' : 'opacity-100 translate-y-0'
         }`}
       >
         {/* Expandable Caption Pill */}
         {captionText && (
-          <div className="w-full max-w-xl px-4 py-2 rounded-2xl bg-zinc-900/80 border border-white/12 backdrop-blur-xl text-white text-xs sm:text-sm text-center shadow-xl select-text">
-            <p className={`whitespace-pre-wrap break-words leading-relaxed ${isCaptionExpanded ? 'max-h-32 overflow-y-auto custom-scrollbar' : 'line-clamp-2'}`}>
+          <div className="w-full max-w-xl px-3 sm:px-4 py-1.5 sm:py-2 rounded-2xl bg-zinc-900/80 border border-white/12 backdrop-blur-xl text-white text-xs sm:text-sm text-center shadow-xl select-text">
+            <p
+              className={`whitespace-pre-wrap break-words leading-relaxed touch-pan-y ${
+                isCaptionExpanded
+                  ? `${viewportBox.isCompactHeight ? 'max-h-16' : 'max-h-28 sm:max-h-32'} overflow-y-auto custom-scrollbar`
+                  : viewportBox.isCompactHeight
+                    ? 'line-clamp-1'
+                    : 'line-clamp-2'
+              }`}
+            >
               {captionText}
             </p>
             {isLongCaption && (
@@ -943,7 +1102,7 @@ function ImageLightboxContent({
         {previewImages.length > 1 && (
           <div
             ref={filmstripRef}
-            className="w-fit max-w-full mx-auto flex items-center gap-1.5 sm:gap-2 px-2.5 py-1.5 overflow-x-auto scrollbar-none rounded-2xl bg-zinc-900/65 border border-white/10 backdrop-blur-xl shadow-lg"
+            className="w-fit max-w-full mx-auto flex items-center gap-1.5 sm:gap-2 px-2 sm:px-2.5 py-1 sm:py-1.5 overflow-x-auto scrollbar-none touch-pan-x rounded-2xl bg-zinc-900/65 border border-white/10 backdrop-blur-xl shadow-lg"
           >
             {previewImages.map((pImg, pIdx) => {
               const isActiveThumb = pIdx === previewIndex
@@ -955,7 +1114,9 @@ function ImageLightboxContent({
                   onClick={() => handleJumpToPreview(pIdx)}
                   aria-label={`View photo ${pIdx + 1} of ${previewImages.length}`}
                   aria-current={isActiveThumb ? 'true' : undefined}
-                  className={`relative w-10 h-10 sm:w-12 sm:h-12 rounded-xl overflow-hidden cursor-pointer shrink-0 transition-all duration-150 ${
+                  className={`relative ${
+                    viewportBox.isCompactHeight ? 'w-8 h-8 rounded-lg' : 'w-10 h-10 sm:w-12 sm:h-12 rounded-xl'
+                  } overflow-hidden cursor-pointer shrink-0 transition-all duration-150 ${
                     isActiveThumb
                       ? 'ring-2 ring-[#facc15] scale-105 opacity-100 shadow-lg shadow-yellow-500/25'
                       : 'opacity-45 hover:opacity-85 hover:scale-[1.02]'
@@ -969,7 +1130,7 @@ function ImageLightboxContent({
         )}
 
         {/* Floating Frosted Action Dock */}
-        <div className="w-fit max-w-full flex items-center justify-center gap-0.5 sm:gap-1 px-2 py-1.5 rounded-2xl sm:rounded-full bg-zinc-900/80 border border-white/12 backdrop-blur-2xl shadow-2xl overflow-x-auto scrollbar-none">
+        <div className="w-fit max-w-full flex items-center justify-center gap-0.5 sm:gap-1 px-1.5 sm:px-2 py-1 sm:py-1.5 rounded-2xl sm:rounded-full bg-zinc-900/80 border border-white/12 backdrop-blur-2xl shadow-2xl overflow-x-auto scrollbar-none touch-pan-x">
           {/* Mobile quick Zoom toggle (desktop uses top stepper) */}
           <LightboxActionButton
             onClick={() => applyZoom(previewZoom > 1.01 ? VIEWER_MIN_ZOOM : 2)}
@@ -991,9 +1152,9 @@ function ImageLightboxContent({
           </LightboxActionButton>
 
           {isAvatarPreview ? (
-            <div className="flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold text-amber-300/90">
+            <div className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-[10px] sm:text-[11px] font-semibold text-amber-300/90 min-w-0">
               <Lock className="w-3.5 h-3.5 text-[#facc15] shrink-0" />
-              <span className="whitespace-nowrap">Protected • Downloads Disabled</span>
+              <span className="truncate">Protected • Downloads Disabled</span>
             </div>
           ) : (
             <>
@@ -1057,7 +1218,7 @@ function ImageLightboxContent({
 
         {/* Desktop Keyboard Shortcut Keycap Hints */}
         {!isAvatarPreview && (
-          <div className="hidden md:flex items-center justify-center flex-wrap gap-x-3 gap-y-1 text-[10.5px] text-zinc-400 select-none">
+          <div className={`${viewportBox.isCompactHeight ? 'hidden' : 'hidden md:flex'} items-center justify-center flex-wrap gap-x-3 gap-y-1 text-[10.5px] text-zinc-400 select-none`}>
             {previewImages.length > 1 && (
               <span className="inline-flex items-center gap-1">
                 <kbd className="px-1.5 py-0.5 rounded bg-white/8 border border-white/12 text-zinc-300 font-mono text-[10px]">←</kbd>
