@@ -247,7 +247,11 @@ function computeEligibility() {
     return { eligible: false, reason: 'Changing screens' }
   }
   if (readAdsOptOut()) return { eligible: false, reason: 'Opted out' }
-  if (!(websiteLink && state.route === '/about') && !isMobileAdsViewport()) {
+  // Wide screens hide ads because a conversation may be visible — except the
+  // framed In-Page Push slot, which sits in-flow at the bottom of the list
+  // pane (never overlaying the conversation pane), and the About page.
+  const wideAllowed = websiteLink && state.route === '/about'
+  if (!wideAllowed && !inpagePushEnabled && !isMobileAdsViewport()) {
     return { eligible: false, reason: 'Wide screen' }
   }
   const formats = websiteLink ? { banner: ctx.formats.banner, native: false } : ctx.formats

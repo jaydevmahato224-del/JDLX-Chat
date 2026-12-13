@@ -4699,7 +4699,11 @@ export default function ChatConversation() {
   )
   useChatAds({
     placement: 'chat_list',
-    eligible: mobileView === 'list' && !activeCall && !adsBlockingSheetOpen,
+    // On wide/desktop layouts the list pane stays visible beside the open
+    // conversation, so the bottom slot remains eligible there; on narrow
+    // screens it requires the list view exactly as before. The ad manager
+    // still enforces its own wide gate for non-framed formats.
+    eligible: (mobileView === 'list' || isWideChatViewport()) && !activeCall && !adsBlockingSheetOpen,
     dark: !isLight,
     banner: true,
     native: true,

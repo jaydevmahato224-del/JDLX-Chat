@@ -90,6 +90,20 @@ test('In-Page Push signal switches the web slot to the framed inpage format', as
   assert.deepEqual(calls, [])
 })
 
+test('framed In-Page Push shows on wide/desktop while the Direct Link stays hidden there', async t => {
+  const { ads, calls } = await setupAds(t, { ...website, inpage: true })
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
+    data: { ads_enabled: true, ads_banner_enabled: true, ads_native_enabled: true },
+  }))
+  window.matchMedia = () => ({ matches: false }) // wide viewport: mobile query does not match
+  ads.setAdsRoute('/chat')
+  ads.setAdsContext({ placement: 'chat_list', eligible: true, formats: { banner: true, native: true } })
+  await flush()
+  assert.equal(ads.getAdsSnapshot().visibleFormat, 'inpage')
+  assert.equal(ads.getAdsSnapshot().spacerPx, 164)
+  assert.deepEqual(calls, [])
+})
+
 test('website ads respect the screen, dialogs, opt-out, width and banner switch without touching Start.io', async t => {
   const { ads, calls } = await setupAds(t, website)
   const init = t.mock.method(globalThis.testAds, 'initialize')
