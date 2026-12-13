@@ -7,6 +7,7 @@ import { ArrowLeft, Info, ShieldCheck, Smartphone, RefreshCw, Sparkles } from 'l
 import toast from 'react-hot-toast'
 import ChatAdSlot, { AdDebugBadge, useChatAds } from '../components/ChatAdSlot'
 import { CHAT_WEBSITE, CHAT_WEBSITE_HOST } from '../utils/chatWebsite'
+import { isMonetagInPageEnabledForDocument } from '../utils/monetagInPage'
 import {
   BUNDLED_APK_FALLBACK,
   checkForApkUpdate,
@@ -30,6 +31,13 @@ export default function AboutApp() {
   const isLight = resolvedChatTheme === 'light'
   const chatBrandName = officialChatName || APP_NAME
   const isNativeApk = isCapacitorNative()
+
+  // Monetag In-Page Push stays on the isolated /sponsored.html page only.
+  // This build signal is absent by default (and always in the APK), so this
+  // link renders nothing unless the production switch is deliberately on.
+  const [monetagInPageEnabled] = useState(
+    () => !isNativeApk && isMonetagInPageEnabledForDocument(document, window.location?.origin),
+  )
 
   // The manager selects a mobile Android banner or a website sponsored link.
   // Both respect the banner and master switches as well as the call state.
@@ -279,6 +287,18 @@ export default function AboutApp() {
             </section>
 
             <ChatAdSlot />
+
+            {monetagInPageEnabled && (
+              <p className={`border-t pt-3 text-[11px] leading-relaxed ${isLight ? 'border-slate-100 text-slate-500' : 'border-white/[0.05] text-zinc-500'}`}>
+                <a
+                  href="/sponsored.html"
+                  className={`font-semibold underline underline-offset-2 ${isLight ? 'text-amber-700 hover:text-amber-600' : 'text-amber-400 hover:text-amber-300'}`}
+                >
+                  Sponsored offers
+                </a>
+                {' '}are shown by Monetag on a separate public page. JDLX Chat stays ad-free inside chats and sign-in screens.
+              </p>
+            )}
           </div>
         </main>
       </div>

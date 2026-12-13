@@ -1,9 +1,21 @@
 import { defineConfig, loadEnv } from 'vite'
 import { monetagHeadTags } from './src/utils/websiteAds.js'
+import {
+  applyMonetagInPagePushBlock,
+  monetagInPageHeadTags,
+  parseMonetagInPageEnabled,
+} from './src/utils/monetagInPage.js'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
-import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
+
+// Monetag In-Page Push switch (MONETAG_INPAGE_PUSH_ENABLED). Independent of
+// the Direct Link and of the server ads-config toggles; OFF unless the exact
+// value is '1'/'true'. The SPA shell only ever receives a signal <meta> —
+// the ad script itself loads solely on the isolated /sponsored.html page
+// (see monetagInPageIsolatedPagePlugin below and src/utils/monetagInPage.js).
+let monetagInPageEnabled = false
 
 function websiteAdMetadata() {
   let tags = []
@@ -12,10 +24,40 @@ function websiteAdMetadata() {
     apply: 'build',
     configResolved({ mode, envDir }) {
       if (process.env.JDLX_ANDROID_BUILD !== '1') {
-        tags = monetagHeadTags(loadEnv(mode, envDir, 'MONETAG_'))
+        const env = loadEnv(mode, envDir, 'MONETAG_')
+        tags = monetagHeadTags(env)
+        monetagInPageEnabled = parseMonetagInPageEnabled(env.MONETAG_INPAGE_PUSH_ENABLED)
+        tags = [...tags, ...monetagInPageHeadTags(env)]
       }
     },
     transformIndexHtml: () => tags,
+  }
+}
+
+// Keep or strip the Monetag loader block in the isolated public page. A
+// disabled build must ship no loader reference at all (fail-closed); an
+// enabled build with a missing/duplicated block fails loudly.
+function monetagInPageIsolatedPagePlugin() {
+  return {
+    name: 'monetag-inpage-isolated-page',
+    apply: 'build',
+    closeBundle() {
+      const pagePath = 'dist/sponsored.html'
+      let html
+      try {
+        html = readFileSync(pagePath, 'utf8')
+      } catch {
+        if (monetagInPageEnabled) {
+          throw new Error('Monetag In-Page Push enabled but dist/sponsored.html is missing')
+        }
+        return
+      }
+      const next = applyMonetagInPagePushBlock(html, monetagInPageEnabled)
+      if (next !== html) writeFileSync(pagePath, next)
+      // Disabled deployments ship no loader file at all, so there is nothing
+      // a stray page could include to reach the advertising script.
+      if (!monetagInPageEnabled) rmSync('dist/monetag-inpage.js', { force: true })
+    },
   }
 }
 
@@ -26,6 +68,7 @@ export default defineConfig({
     react(),
     tailwindcss(),
     websiteAdMetadata(),
+    monetagInPageIsolatedPagePlugin(),
     {
       // Stamp the service worker cache with a per-build id so every deploy
       // invalidates the previous app shell. Falls back to a static name if the

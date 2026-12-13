@@ -20,6 +20,13 @@ The website uses an optional **Monetag Direct Link**. The Android APK uses
 Read [Advertising setup, diagnosis and rollback](docs/advertising.md) before
 changing placements, verification, app IDs, ad settings or release files.
 
+Monetag **In-Page Push** (zone `12481770`) is integrated but **disabled by
+default**: its script may only load on the isolated public page
+`/sponsored.html`, never in the app shell, chats or sign-in screens, and only
+when the independent build switch `MONETAG_INPAGE_PUSH_ENABLED=1` is set in
+Vercel and the page has been redeployed. See the advertising guide for the
+age, consent and content-safety checklist that must pass before enabling it.
+
 ## 🚀 Quick Start
 
 ### 1. Install Dependencies
