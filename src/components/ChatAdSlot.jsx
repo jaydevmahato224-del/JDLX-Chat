@@ -32,12 +32,37 @@ export function useChatAds({ placement, eligible, dark, banner = true, native = 
 }
 
 /**
- * Android reserves space for the native bottom overlay. The website renders
- * a plain sponsored link, with no third-party script, pixel or automatic redirect.
+ * Android reserves space for the native bottom overlay. On the website the
+ * slot normally renders a plain sponsored link. When the In-Page Push build
+ * switch is on, the manager reports the 'inpage' format instead and this
+ * slot frames the isolated /sponsored.html page so a Monetag ad is directly
+ * visible (view earning). The third-party script runs only inside that
+ * frame's document — never in the chat document — and removing the frame
+ * (opening a chat/call/dialog, leaving the list) unloads it completely.
+ * All route/dialog/call/opt-out/config gating stays in adManager.
  */
 export default function ChatAdSlot() {
   const snapshot = useSyncExternalStore(subscribeAds, getAdsSnapshot, getAdsSnapshot)
   if (!snapshot?.spacerPx) return null
+  if (snapshot.visibleFormat === 'inpage') {
+    return (
+      <aside
+        aria-label="Sponsored"
+        className="shrink-0 border-t border-slate-400/20"
+        style={{ height: snapshot.spacerPx }}
+      >
+        <span className="sr-only">Sponsored · Monetag</span>
+        <iframe
+          title="Sponsored offers by Monetag"
+          src="/sponsored.html"
+          sandbox="allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox"
+          referrerPolicy="no-referrer"
+          loading="eager"
+          className="block h-full w-full border-0"
+        />
+      </aside>
+    )
+  }
   if (snapshot.sponsoredLink) {
     return (
       <aside

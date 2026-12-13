@@ -66,6 +66,17 @@ test('only About may link to the isolated page; chat and login never reference i
   }
 })
 
+test('chat-list slot frames the isolated page instead of loading Monetag in the SPA', () => {
+  const slot = read('src/components/ChatAdSlot.jsx')
+  assert.match(slot, /visibleFormat === 'inpage'/)
+  assert.match(slot, /src="\/sponsored\.html"/)
+  assert.match(slot, /sandbox="allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox"/)
+  assert.equal(slot.includes('nap5k.com'), false)
+  assert.equal(slot.includes('createElement'), false)
+  // Removing the slot (chat/call/dialog open) removes the frame and its script.
+  assert.match(slot, /snapshot\.visibleFormat === 'inpage'[\s\S]*<\/aside>/)
+})
+
 test('CSP keeps nap5k.com off the app and scopes it to the isolated page only', () => {
   const vercel = JSON.parse(read('vercel.json'))
   const cspOf = (source) => {
@@ -79,7 +90,9 @@ test('CSP keeps nap5k.com off the app and scopes it to the isolated page only', 
     const csp = cspOf(source)
     assert.match(csp, /script-src 'self' https:\/\/nap5k\.com;/)
     assert.equal(/script-src[^;]*'unsafe-inline'/.test(csp), false, source)
-    assert.match(csp, /frame-ancestors 'none'/)
+    // 'self' only (the app's own chat/About shell may frame this page);
+    // third-party framing stays blocked by object-src/default-src.
+    assert.match(csp, /frame-ancestors 'self'/)
     assert.match(csp, /object-src 'none'/)
   }
   // The catch-all SPA rewrite must not swallow the isolated page.

@@ -67,6 +67,16 @@ export function isMonetagInPageEnabledForDocument(doc, origin) {
   }
 }
 
+/** SPA convenience wrapper over the current document/origin (fail-closed). */
+export function getMonetagInPageEnabled() {
+  try {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return false
+    return isMonetagInPageEnabledForDocument(document, window.location?.origin)
+  } catch {
+    return false
+  }
+}
+
 /**
  * Apply the switch to the isolated page HTML at build time.
  * - Enabled: the delimited loader block is kept exactly once.

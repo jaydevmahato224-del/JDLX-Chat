@@ -1,6 +1,7 @@
 import { Capacitor, registerPlugin } from '@capacitor/core'
 import { API_BASE_URL, isCapacitorNative } from '../config.js'
 import { getWebsiteAdLink } from './websiteAds.js'
+import { getMonetagInPageEnabled } from './monetagInPage.js'
 import {
   ADS_CONFIG_CACHE_KEY,
   ADS_CONFIG_TTL_MS,
@@ -24,6 +25,10 @@ const isNativePlatform = () =>
   typeof window !== 'undefined' && Capacitor?.isNativePlatform?.() === true
 
 const websiteLink = isNativePlatform() ? '' : getWebsiteAdLink()
+// Direct-view In-Page Push (framed isolated page only — the Monetag script
+// itself never enters this document; see ChatAdSlot). Captured once at load
+// like the Direct Link; absent/false on native, previews and switch-off builds.
+const inpagePushEnabled = !isNativePlatform() && websiteLink ? getMonetagInPageEnabled() : false
 
 // Mobile single-pane only (mirrors chatUiHelpers.isWideChatViewport's 768px
 // breakpoint): on wide layouts the conversation pane is visible next to the
@@ -293,7 +298,9 @@ export async function evaluateAds() {
   }
   if (websiteLink) {
     state.shownPlacement = gateAfterConfig.placement
-    state.shownFormat = 'smartlink'
+    // Switch on: the slot frames the isolated sponsored page so the ad is
+    // visible without a click (view earning). Switch off: unchanged Direct Link.
+    state.shownFormat = inpagePushEnabled ? 'inpage' : 'smartlink'
     emitSnapshot()
     scheduleEvaluation(timeUntilConfigExpires())
     return

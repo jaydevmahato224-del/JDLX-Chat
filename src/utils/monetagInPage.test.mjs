@@ -6,6 +6,7 @@ import {
   MONETAG_INPAGE_SCRIPT_URL,
   MONETAG_INPAGE_ZONE_ID,
   applyMonetagInPagePushBlock,
+  getMonetagInPageEnabled,
   isMonetagInPageEnabledForDocument,
   isValidMonetagInPageZone,
   monetagInPageHeadTags,
@@ -54,6 +55,23 @@ test('SPA signal requires the exact production origin and exact meta value', () 
   assert.equal(isMonetagInPageEnabledForDocument(null, origin), false)
   assert.equal(isMonetagInPageEnabledForDocument(undefined, undefined), false)
   assert.equal(isMonetagInPageEnabledForDocument({ head: { querySelector: () => { throw new Error('x') } } }, origin), false)
+})
+
+test('getMonetagInPageEnabled reads the SPA signal fail-closed', (t) => {
+  const doc = (content) => ({ head: { querySelector: () => (content === null ? null : { content }) } })
+  const setGlobals = (documentValue, origin) => {
+    globalThis.document = documentValue
+    globalThis.window = { location: { origin } }
+    t.after(() => { delete globalThis.document; delete globalThis.window })
+  }
+  setGlobals(doc('1'), 'https://jdlx-chat.vercel.app')
+  assert.equal(getMonetagInPageEnabled(), true)
+  setGlobals(doc('1'), 'https://preview.example')
+  assert.equal(getMonetagInPageEnabled(), false)
+  setGlobals(doc(null), 'https://jdlx-chat.vercel.app')
+  assert.equal(getMonetagInPageEnabled(), false)
+  setGlobals({ head: { querySelector: () => { throw new Error('x') } } }, 'https://jdlx-chat.vercel.app')
+  assert.equal(getMonetagInPageEnabled(), false)
 })
 
 test('isolated page block is stripped when disabled and kept exactly once when enabled', () => {

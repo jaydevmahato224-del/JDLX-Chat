@@ -4,7 +4,7 @@ import test from 'node:test'
 import { setImmediate as flush } from 'node:timers/promises'
 import { monetagHeadTags, parseSponsoredLink } from '../src/utils/websiteAds.js'
 
-async function setupAds(t, { native = true, origin, link } = {}) {
+async function setupAds(t, { native = true, origin, link, inpage = false } = {}) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })
   const windowEvents = new EventTarget()
   globalThis.window = Object.assign(windowEvents, {
@@ -13,7 +13,13 @@ async function setupAds(t, { native = true, origin, link } = {}) {
   })
   globalThis.document = Object.assign(new EventTarget(), {
     hidden: false,
-    head: { querySelector: name => name === 'meta[name="jdlx-sponsored-link"]' && link ? { content: link } : null },
+    head: {
+      querySelector: name => {
+        if (name === 'meta[name="jdlx-sponsored-link"]') return link ? { content: link } : null
+        if (name === 'meta[name="jdlx-monetag-inpage"]') return inpage ? { content: '1' } : null
+        return null
+      },
+    },
   })
   const calls = []
   const inventory = { fillBanner: false }
@@ -61,6 +67,27 @@ test('Monetag only accepts a fixed, public Direct Link and respects an empty bui
     assert.equal(parseSponsoredLink(link), '')
     assert.throws(() => monetagHeadTags({ MONETAG_SMARTLINK: link }), /MONETAG_SMARTLINK/)
   }
+})
+
+test('In-Page Push signal switches the web slot to the framed inpage format', async t => {
+  const { ads, calls } = await setupAds(t, { ...website, inpage: true })
+  const initialize = t.mock.method(globalThis.testAds, 'initialize')
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
+    data: { ads_enabled: true, ads_banner_enabled: true, ads_native_enabled: true },
+  }))
+  ads.setAdsRoute('/chat')
+  ads.setAdsContext({ placement: 'chat_list', eligible: true, formats: { banner: true, native: true } })
+  await flush()
+  assert.equal(ads.getAdsSnapshot().visibleFormat, 'inpage')
+  assert.equal(ads.getAdsSnapshot().spacerPx, 164)
+  assert.equal(ads.getAdsSnapshot().sponsoredLink, undefined)
+  // Opening a conversation (context ineligible) removes the framed slot entirely.
+  ads.setAdsContext({ placement: 'chat_list', eligible: false, formats: { banner: true, native: true } })
+  await flush()
+  assert.equal(ads.getAdsSnapshot().visibleFormat, null)
+  assert.equal(ads.getAdsSnapshot().spacerPx, 0)
+  assert.equal(initialize.mock.callCount(), 0)
+  assert.deepEqual(calls, [])
 })
 
 test('website ads respect the screen, dialogs, opt-out, width and banner switch without touching Start.io', async t => {

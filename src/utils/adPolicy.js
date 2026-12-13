@@ -77,6 +77,7 @@ export const AD_BANNER_SPACER_PX = 58
 export const AD_NATIVE_SPACER_PX = 132
 
 export function spacerPxForFormat(format) {
+  if (format === 'inpage') return 164 // Framed isolated sponsored page in the bottom slot; also moves the floating button.
   if (format === 'smartlink') return 56 // In-flow website row, also used to move the floating button.
   if (format === 'banner') return AD_BANNER_SPACER_PX
   if (format === 'native') return AD_NATIVE_SPACER_PX
