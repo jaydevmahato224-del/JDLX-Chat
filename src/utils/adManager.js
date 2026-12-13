@@ -28,7 +28,9 @@ const websiteLink = isNativePlatform() ? '' : getWebsiteAdLink()
 // Direct-view In-Page Push (framed isolated page only — the Monetag script
 // itself never enters this document; see ChatAdSlot). Captured once at load
 // like the Direct Link; absent/false on native, previews and switch-off builds.
-const inpagePushEnabled = !isNativePlatform() && websiteLink ? getMonetagInPageEnabled() : false
+const inpagePushEnabled = !isNativePlatform() && getMonetagInPageEnabled()
+const websiteAdsEnabled = !!websiteLink || inpagePushEnabled
+let frameUnavailable = false
 
 // Mobile single-pane only (mirrors chatUiHelpers.isWideChatViewport's 768px
 // breakpoint): on wide layouts the conversation pane is visible next to the
@@ -247,7 +249,8 @@ async function hideAds() {
 // ── Eligibility + evaluation ─────────────────────────────────────────────────
 function computeEligibility() {
   const ctx = state.context
-  if (!isNativePlatform() && !websiteLink) return { eligible: false, reason: 'Web ads off' }
+  const useFrame = inpagePushEnabled && !frameUnavailable
+  if (!isNativePlatform() && !websiteLink && !useFrame) return { eligible: false, reason: 'Web ads off' }
   if (document.hidden) return { eligible: false, reason: 'In background' }
   if (blockingDialogs.size) return { eligible: false, reason: 'Dialog open' }
   if (!isEligibleAdsRoute(state.route)) return { eligible: false, reason: 'Ad-free page' }
@@ -261,10 +264,10 @@ function computeEligibility() {
   // framed In-Page Push slot, which sits in-flow at the bottom of the list
   // pane (never overlaying the conversation pane), and the About page.
   const wideAllowed = websiteLink && state.route === '/about'
-  if (!wideAllowed && !inpagePushEnabled && !isMobileAdsViewport()) {
+  if (!wideAllowed && !useFrame && !isMobileAdsViewport()) {
     return { eligible: false, reason: 'Wide screen' }
   }
-  const formats = websiteLink ? { banner: ctx.formats.banner, native: false } : ctx.formats
+  const formats = websiteAdsEnabled ? { banner: ctx.formats.banner, native: false } : ctx.formats
   return { eligible: true, placement: ctx.placement, dark: ctx.dark === true, formats }
 }
 
@@ -310,11 +313,9 @@ export async function evaluateAds() {
     await hideAds()
     return
   }
-  if (websiteLink) {
+  if (websiteAdsEnabled) {
     state.shownPlacement = gateAfterConfig.placement
-    // Switch on: the slot frames the isolated sponsored page so the ad is
-    // visible without a click (view earning). Switch off: unchanged Direct Link.
-    state.shownFormat = inpagePushEnabled ? 'inpage' : 'smartlink'
+    state.shownFormat = inpagePushEnabled && !frameUnavailable ? 'inpage' : 'smartlink'
     emitSnapshot()
     scheduleEvaluation(timeUntilConfigExpires())
     return
@@ -365,6 +366,15 @@ export async function evaluateAds() {
   }
 }
 
+// A timeout, blocked script or dismissed panel ends this attempt. Re-run
+// all gates before falling back to the separately configured Direct Link.
+// A config refresh or resize must not keep requesting an empty frame.
+export function dismissEmptyAdFrame() {
+  if (state.shownFormat !== 'inpage') return
+  frameUnavailable = true
+  evaluateAds().catch(() => {})
+}
+
 /** Called by the router sync effect on every navigation. */
 export function setAdsRoute(pathname) {
   const next = String(pathname || '/')
@@ -381,6 +391,7 @@ export function setAdsRoute(pathname) {
  * doubt as ineligible.
  */
 export function setAdsContext(context) {
+  if (!context?.eligible || state.context?.placement !== context.placement) frameUnavailable = false
   state.context = context
     ? {
         placement: context.placement,
@@ -403,7 +414,7 @@ export function setAdsContext(context) {
 export function initAds() {
   if (initialized) return
   initialized = true
-  if (typeof window === 'undefined' || (!isNativePlatform() && !websiteLink)) return
+  if (typeof window === 'undefined' || (!isNativePlatform() && !websiteAdsEnabled)) return
 
   document.addEventListener('visibilitychange', () => evaluateAds().catch(() => {}))
   window.addEventListener('online', () => {

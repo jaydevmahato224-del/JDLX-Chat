@@ -53,6 +53,10 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/downloads/')) return;
+  // The sponsored document is not an SPA route. A slow or offline request
+  // must never put the cached messenger inside the chat list's own frame.
+  if (url.pathname === '/sponsored.html' || url.pathname === '/sponsored' ||
+      url.pathname === '/monetag-inpage.js') return;
 
   // Bypass SW cache completely on localhost/dev to ensure 100% fresh live Vite HMR
   if (url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.port === '5175' || url.port === '5173') {

@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { runInNewContext } from 'node:vm'
 
 // Security/isolation audit for the Monetag In-Page Push integration.
 // The ad script must be unreachable from the SPA shell (login, private
@@ -17,10 +18,40 @@ test('Monetag In-Page Push script is absent from the SPA shell and service worke
     const source = read(path)
     assert.equal(source.includes('nap5k.com'), false, path)
     assert.equal(source.includes('12481770'), false, path)
-    assert.equal(source.includes('monetag-inpage'), false, path)
+    // The worker only mentions the loader in its network-only bypass.
+    if (path !== 'public/sw.js') assert.equal(source.includes('monetag-inpage'), false, path)
   }
   // The verification meta tag and PWA shell stay exactly as they were.
   assert.match(read('index.html'), /<meta name="monetag" content="41f8576d6902e5aae997696af1f80536">/)
+})
+
+test('sponsored navigation and loader bypass the PWA fallback while chat still works offline', async () => {
+  const origin = 'https://jdlx-chat.vercel.app'
+  const listeners = {}
+  const cached = { appShell: true }
+  runInNewContext(read('public/sw.js'), {
+    self: {
+      location: { origin },
+      addEventListener(type, handler) { listeners[type] = handler },
+    },
+    URL, AbortController,
+    setTimeout() {},
+    fetch: async () => { throw new Error('offline') },
+    caches: { open: async () => ({ match: async path => path === '/index.html' ? cached : null }) },
+  })
+  function intercept(path, mode = 'navigate') {
+    let result
+    listeners.fetch({
+      request: { method: 'GET', mode, url: origin + path },
+      respondWith(promise) { result = promise },
+    })
+    return result
+  }
+  assert.equal(intercept('/sponsored.html'), undefined)
+  assert.equal(intercept('/sponsored'), undefined)
+  assert.equal(intercept('/monetag-inpage.js', 'no-cors'), undefined)
+  assert.equal(await intercept('/chat'), cached)
+  assert.equal(typeof listeners.push, 'function')
 })
 
 test('isolated public page carries no app bundle, storage or session surface', () => {
@@ -69,8 +100,11 @@ test('only About may link to the isolated page; chat and login never reference i
 test('chat-list slot frames the isolated page instead of loading Monetag in the SPA', () => {
   const slot = read('src/components/ChatAdSlot.jsx')
   assert.match(slot, /visibleFormat === 'inpage'/)
-  assert.match(slot, /src="\/sponsored\.html"/)
-  assert.match(slot, /sandbox="allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox"/)
+  assert.match(slot, /src="\/sponsored\.html#slot"/)
+  assert.match(slot, /sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"/)
+  assert.match(slot, /event\.source !== frame\.current\?\.contentWindow/)
+  assert.match(slot, /visibility: ready \? 'visible' : 'hidden'/)
+  assert.match(read('public/sponsored.html'), /html:is\(:target, \.framed\) \.wrap \{ display: none;/)
   assert.match(slot, /scrolling="no"/)
   assert.match(slot, /Sponsored · Monetag/)
   assert.equal(slot.includes('nap5k.com'), false)
@@ -87,10 +121,11 @@ test('CSP keeps nap5k.com off the app and scopes it to the isolated page only', 
     return entry.headers.find((h) => h.key === 'Content-Security-Policy')?.value || ''
   }
   const appCsp = cspOf('/(.*)')
-  assert.equal(appCsp.includes('nap5k.com'), false)
+  assert.doesNotMatch(appCsp, /nap5k\.com|jhnwr\.com|rtmark\.net/)
   for (const source of ['/sponsored.html', '/sponsored']) {
     const csp = cspOf(source)
     assert.match(csp, /script-src 'self' https:\/\/nap5k\.com;/)
+    assert.ok(csp.includes("connect-src 'self' https://nap5k.com https://jhnwr.com https://my.rtmark.net;"))
     assert.equal(/script-src[^;]*'unsafe-inline'/.test(csp), false, source)
     // 'self' only (the app's own chat/About shell may frame this page);
     // third-party framing stays blocked by object-src/default-src.
@@ -104,6 +139,7 @@ test('CSP keeps nap5k.com off the app and scopes it to the isolated page only', 
 
   const headers = read('public/_headers')
   const globalCspLine = headers.split('\n').find((l) => l.includes('Content-Security-Policy:'))
-  assert.equal(globalCspLine.includes('nap5k.com'), false)
+  assert.doesNotMatch(globalCspLine, /nap5k\.com|jhnwr\.com|rtmark\.net/)
+  assert.equal(headers.split(cspOf('/sponsored.html')).length - 1, 2)
   assert.match(headers, /\/sponsored\.html[\s\S]*script-src 'self' https:\/\/nap5k\.com;/)
 })

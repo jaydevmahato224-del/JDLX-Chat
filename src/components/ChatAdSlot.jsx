@@ -1,6 +1,7 @@
-import { useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { ArrowUpRight } from 'lucide-react'
 import {
+  dismissEmptyAdFrame,
   fetchAdDebugState,
   getAdsConfigSnapshot,
   getAdsSnapshot,
@@ -31,40 +32,63 @@ export function useChatAds({ placement, eligible, dark, banner = true, native = 
   }, [placement, eligibleFlag, darkFlag, banner, native])
 }
 
-/**
- * Android reserves space for the native bottom overlay. On the website the
- * slot normally renders a plain sponsored link. When the In-Page Push build
- * switch is on, the manager reports the 'inpage' format instead and this
- * slot frames the isolated /sponsored.html page so a Monetag ad is directly
- * visible (view earning). The third-party script runs only inside that
- * frame's document — never in the chat document — and removing the frame
- * (opening a chat/call/dialog, leaving the list) unloads it completely.
- * All route/dialog/call/opt-out/config gating stays in adManager.
- */
+function SponsoredFrame({ height }) {
+  const frame = useRef(null)
+  const [ready, setReady] = useState(false)
+  const [hasPanel, setHasPanel] = useState(false)
+
+  useLayoutEffect(() => {
+    // Even an old worker returning the app shell can trigger iframe.onload.
+    // Only reveal the isolated document after its own loader identifies it.
+    const timeout = setTimeout(dismissEmptyAdFrame, 12_000)
+    function onMessage(event) {
+      // Without allow-same-origin, only this WindowProxy may signal us.
+      if (event.origin !== 'null' || event.source !== frame.current?.contentWindow) return
+      if (event.data === 'jdlx:slot:ready') setReady(true)
+      if (event.data === 'jdlx:slot:panel') {
+        clearTimeout(timeout)
+        setHasPanel(true)
+      }
+      if (event.data === 'jdlx:slot:empty') dismissEmptyAdFrame()
+    }
+    window.addEventListener('message', onMessage)
+    return () => {
+      clearTimeout(timeout)
+      window.removeEventListener('message', onMessage)
+    }
+  }, [])
+
+  return (
+    <aside
+      aria-label="Sponsored"
+      className="flex shrink-0 flex-col border-t border-slate-400/20"
+      style={{ height }}
+    >
+      <span className="flex items-center justify-between px-3 pt-1.5 text-[10px] font-medium opacity-75">
+        Sponsored · Monetag
+        {!hasPanel && <span>Loading…</span>}
+      </span>
+      <iframe
+        ref={frame}
+        title="Sponsored offers by Monetag"
+        src="/sponsored.html#slot"
+        sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
+        referrerPolicy="no-referrer"
+        loading="eager"
+        scrolling="no"
+        className="block min-h-0 w-full flex-1 border-0"
+        style={{ visibility: ready ? 'visible' : 'hidden' }}
+      />
+    </aside>
+  )
+}
+
+// Removing the slot also unloads the isolated web document and its script.
 export default function ChatAdSlot() {
   const snapshot = useSyncExternalStore(subscribeAds, getAdsSnapshot, getAdsSnapshot)
   if (!snapshot?.spacerPx) return null
   if (snapshot.visibleFormat === 'inpage') {
-    return (
-      <aside
-        aria-label="Sponsored"
-        className="flex shrink-0 flex-col border-t border-slate-400/20"
-        style={{ height: snapshot.spacerPx }}
-      >
-        <span className="flex items-center px-3 pt-1.5 text-[10px] font-medium opacity-75">
-          Sponsored · Monetag
-        </span>
-        <iframe
-          title="Sponsored offers by Monetag"
-          src="/sponsored.html"
-          sandbox="allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox"
-          referrerPolicy="no-referrer"
-          loading="eager"
-          scrolling="no"
-          className="block min-h-0 w-full flex-1 border-0"
-        />
-      </aside>
-    )
+    return <SponsoredFrame height={snapshot.spacerPx} />
   }
   if (snapshot.sponsoredLink) {
     return (

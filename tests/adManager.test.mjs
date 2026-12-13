@@ -90,6 +90,55 @@ test('In-Page Push signal switches the web slot to the framed inpage format', as
   assert.deepEqual(calls, [])
 })
 
+test('an empty frame only falls back to a configured, eligible Direct Link for this visit', async t => {
+  const { ads, calls } = await setupAds(t, { ...website, inpage: true })
+  let enabled = true
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
+    data: { ads_enabled: enabled, ads_banner_enabled: true, ads_native_enabled: true },
+  }))
+  const list = { placement: 'chat_list', eligible: true, formats: { banner: true, native: true } }
+  ads.setAdsRoute('/chat')
+  ads.setAdsContext(list)
+  await flush()
+  ads.dismissEmptyAdFrame()
+  await flush()
+  assert.equal(ads.getAdsSnapshot().sponsoredLink, website.link)
+  assert.equal(ads.getAdsSnapshot().spacerPx, 56)
+  t.mock.timers.tick(300_000)
+  await flush()
+  assert.equal(ads.getAdsSnapshot().visibleFormat, 'smartlink')
+  ads.setAdsContext(null)
+  ads.setAdsContext(list)
+  await flush()
+  assert.equal(ads.getAdsSnapshot().visibleFormat, 'inpage')
+  const resume = ads.pauseAdsForDialog()
+  ads.dismissEmptyAdFrame()
+  assert.equal(ads.getAdsSnapshot().spacerPx, 0)
+  resume()
+  await flush()
+  assert.equal(ads.getAdsSnapshot().visibleFormat, 'inpage')
+  enabled = false
+  t.mock.timers.tick(300_000)
+  await flush()
+  assert.equal(ads.getAdsSnapshot().spacerPx, 0)
+  assert.deepEqual(calls, [])
+})
+
+test('In-Page Push is independent of the Direct Link and never falls through to Android', async t => {
+  const { ads, calls } = await setupAds(t, { ...website, link: '', inpage: true })
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
+    data: { ads_enabled: true, ads_banner_enabled: true, ads_native_enabled: true },
+  }))
+  ads.setAdsRoute('/chat')
+  ads.setAdsContext({ placement: 'chat_list', eligible: true, formats: { banner: true, native: true } })
+  await flush()
+  assert.equal(ads.getAdsSnapshot().visibleFormat, 'inpage')
+  ads.dismissEmptyAdFrame()
+  await flush()
+  assert.equal(ads.getAdsSnapshot().spacerPx, 0)
+  assert.deepEqual(calls, [])
+})
+
 test('framed In-Page Push shows on wide/desktop while the Direct Link stays hidden there', async t => {
   const { ads, calls } = await setupAds(t, { ...website, inpage: true })
   t.mock.method(globalThis, 'fetch', async () => Response.json({
@@ -101,6 +150,10 @@ test('framed In-Page Push shows on wide/desktop while the Direct Link stays hidd
   await flush()
   assert.equal(ads.getAdsSnapshot().visibleFormat, 'inpage')
   assert.equal(ads.getAdsSnapshot().spacerPx, 164)
+  ads.dismissEmptyAdFrame()
+  await flush()
+  assert.equal(ads.getAdsSnapshot().spacerPx, 0)
+  assert.equal(ads.getAdsSnapshot().sponsoredLink, undefined)
   assert.deepEqual(calls, [])
 })
 
