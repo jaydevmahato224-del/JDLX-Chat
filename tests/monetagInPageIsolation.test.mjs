@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
+import { createHash } from 'node:crypto'
 
 // Security/isolation audit for the Monetag In-Page Push integration.
 // The ad script must be unreachable from the SPA shell (login, private
@@ -70,8 +71,11 @@ test('isolated public page carries no app bundle, storage or session surface', (
   assert.match(page, /<meta name="robots" content="noindex, nofollow" \/>/)
 })
 
-test('loader is duplicate-proof, origin/path gated and free of sensitive access', () => {
+test('the isolated loader uses the exact publisher tag once, with no access to app data', () => {
   const loader = read('public/monetag-inpage.js')
+  const snippet = `(function(s){s.dataset.zone='12481770',s.src='https://nap5k.com/tag.min.js'})([document.documentElement, document.body].filter(Boolean).pop().appendChild(document.createElement('script')))`
+  assert.equal(loader.split(snippet).length, 2)
+  assert.match(read('public/sponsored.html'), /<meta name="referrer" content="no-referrer" \/>[\s\S]*<script src="\/monetag-inpage\.js"><\/script>[\s\S]*<\/head>/)
   assert.match(loader, /var ZONE = '12481770'/)
   assert.match(loader, /var SRC = 'https:\/\/nap5k\.com\/tag\.min\.js'/)
   assert.match(loader, /jdlx-chat\.vercel\.app/)
@@ -122,9 +126,11 @@ test('CSP keeps nap5k.com off the app and scopes it to the isolated page only', 
   }
   const appCsp = cspOf('/(.*)')
   assert.doesNotMatch(appCsp, /nap5k\.com|jhnwr\.com|rtmark\.net/)
+  const hash = createHash('sha256').update(read('public/monetag-inpage.js').replaceAll('\r\n', '\n')).digest('base64')
+  assert.equal(appCsp.includes(hash), false)
   for (const source of ['/sponsored.html', '/sponsored']) {
     const csp = cspOf(source)
-    assert.match(csp, /script-src 'self' https:\/\/nap5k\.com;/)
+    assert.ok(csp.includes(`script-src 'self' https://nap5k.com 'sha256-${hash}';`))
     assert.ok(csp.includes("connect-src 'self' https://nap5k.com https://jhnwr.com https://my.rtmark.net;"))
     assert.equal(/script-src[^;]*'unsafe-inline'/.test(csp), false, source)
     // 'self' only (the app's own chat/About shell may frame this page);
@@ -141,7 +147,7 @@ test('CSP keeps nap5k.com off the app and scopes it to the isolated page only', 
   const globalCspLine = headers.split('\n').find((l) => l.includes('Content-Security-Policy:'))
   assert.doesNotMatch(globalCspLine, /nap5k\.com|jhnwr\.com|rtmark\.net/)
   assert.equal(headers.split(cspOf('/sponsored.html')).length - 1, 2)
-  assert.match(headers, /\/sponsored\.html[\s\S]*script-src 'self' https:\/\/nap5k\.com;/)
+  assert.equal(globalCspLine.includes(hash), false)
 })
 
 test('a framed loader enforces the production host and signals only panel layout changes', () => {
@@ -160,11 +166,13 @@ test('a framed loader enforces the production host and signals only panel layout
       getComputedStyle: node => node.style,
     },
     document: {
-      documentElement: { classList: { add() {} } },
-      querySelector: selector => selector.startsWith('meta') ? { content: selector.includes('zone') ? '12481770' : '1' } : null,
+      documentElement: {
+        classList: { add() {} },
+        appendChild(script) { scripts.push(script); return script },
+      },
+      querySelector: selector => selector.startsWith('meta') ? { content: selector.includes('zone') ? '12481770' : '1' } : scripts[0],
       querySelectorAll: () => nodes,
       createElement: () => ({ dataset: {} }),
-      head: { appendChild: script => scripts.push(script) },
     },
     setInterval(callback) { checkLayout = callback },
     clearInterval() {},
@@ -176,6 +184,8 @@ test('a framed loader enforces the production host and signals only panel layout
   run()
   run()
   assert.equal(scripts.length, 1)
+  assert.equal(scripts[0].src, 'https://nap5k.com/tag.min.js')
+  assert.equal(scripts[0].dataset.zone, '12481770')
   const rect = { top: 0, left: 0, bottom: 1, right: 1 }
   const style = { visibility: 'visible', opacity: '1' }
   nodes.push({ getBoundingClientRect: () => rect, style })

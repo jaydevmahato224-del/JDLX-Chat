@@ -52,7 +52,27 @@ function monetagInPageIsolatedPagePlugin() {
         }
         return
       }
-      const next = applyMonetagInPagePushBlock(html, monetagInPageEnabled)
+      let next = applyMonetagInPagePushBlock(html, monetagInPageEnabled)
+      if (monetagInPageEnabled) {
+        // Keep the publisher code in the initial HTML of this page alone.
+        // Pin the exact loader bytes rather than granting general inline JS.
+        const loader = readFileSync('dist/monetag-inpage.js', 'utf8').replaceAll('\r\n', '\n')
+        const tag = '<script src="/monetag-inpage.js"></script>'
+        if (next.split(tag).length !== 2 || !next.split('</head>')[0].includes(tag)
+          || /<\/script/i.test(loader)) {
+          throw new Error('Expected a single safe In-Page Push loader in the sponsored page head')
+        }
+        const hash = createHash('sha256').update(loader).digest('base64')
+        const csp = JSON.parse(readFileSync('vercel.json', 'utf8')).headers
+        for (const route of ['/sponsored.html', '/sponsored']) {
+          const rule = csp.find(entry => entry.source === route)
+          const policy = rule?.headers.find(h => h.key === 'Content-Security-Policy')?.value
+          if (!policy?.includes(`'sha256-${hash}'`)) {
+            throw new Error(`Pin the sponsored loader 'sha256-${hash}' on ${route} in vercel.json and public/_headers`)
+          }
+        }
+        next = next.replace(tag, () => `<script>${loader}</script>`)
+      }
       if (next !== html) writeFileSync(pagePath, next)
       // Disabled deployments ship no loader file at all, so there is nothing
       // a stray page could include to reach the advertising script.

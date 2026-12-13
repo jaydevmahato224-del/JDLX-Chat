@@ -1,7 +1,7 @@
 // JDLX Chat — Monetag In-Page Push loader (isolated public page only).
 //
-// This file is referenced ONLY by /sponsored.html, and the Vite build strips
-// that reference unless MONETAG_INPAGE_PUSH_ENABLED is exactly '1'/'true'.
+// Vite embeds this file in the head of /sponsored.html only on enabled
+// web builds. Its SHA-256 is pinned in the two sponsored page CSP rules.
 // It must never be included from index.html or the React app: the page it
 // runs on holds no session, no storage and no user data by design.
 //
@@ -53,14 +53,12 @@
       return
     }
     window.__jdlxMonetagInPageLoaded = true
-    var script = document.createElement('script')
-    script.dataset.zone = ZONE
-    script.src = SRC
-    script.async = true
-    script.referrerPolicy = 'no-referrer'
+    // Publisher's exact In-Page Push code. The page enforces no-referrer.
+    ;(function(s){s.dataset.zone='12481770',s.src='https://nap5k.com/tag.min.js'})([document.documentElement, document.body].filter(Boolean).pop().appendChild(document.createElement('script')))
     if (framed) {
       notify('ready')
-      script.onerror = function () { notify('empty') }
+      var script = document.querySelector('script[data-zone="' + ZONE + '"]')
+      if (script) script.onerror = function () { notify('empty') }
       var showing = false
       var timer = setInterval(function () {
         if (hasPanel()) {
@@ -72,7 +70,6 @@
         }
       }, 750)
     }
-    document.head.appendChild(script)
   } catch (_) {
     notify('empty')
   }

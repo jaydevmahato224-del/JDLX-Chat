@@ -26,7 +26,7 @@
   X-Content-Type-Options: nosniff
   Referrer-Policy: no-referrer
   Permissions-Policy: camera=(), microphone=(), geolocation=()
-  Content-Security-Policy: default-src 'self'; script-src 'self' https://nap5k.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; font-src 'self' data:; connect-src 'self' https://nap5k.com https://jhnwr.com https://my.rtmark.net; worker-src 'self'; frame-src https://nap5k.com; frame-ancestors 'self'; base-uri 'self'; form-action 'self'; object-src 'none'
+  Content-Security-Policy: default-src 'self'; script-src 'self' https://nap5k.com 'sha256-jNpfbWMAzey0GQzH2/hrrDSO4scnEQn0If7YEDYhCs4='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; font-src 'self' data:; connect-src 'self' https://nap5k.com https://jhnwr.com https://my.rtmark.net; worker-src 'self'; frame-src https://nap5k.com; frame-ancestors 'self'; base-uri 'self'; form-action 'self'; object-src 'none'
 
 /sponsored
   Cache-Control: no-cache, no-store, must-revalidate
@@ -34,4 +34,4 @@
   X-Content-Type-Options: nosniff
   Referrer-Policy: no-referrer
   Permissions-Policy: camera=(), microphone=(), geolocation=()
-  Content-Security-Policy: default-src 'self'; script-src 'self' https://nap5k.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; font-src 'self' data:; connect-src 'self' https://nap5k.com https://jhnwr.com https://my.rtmark.net; worker-src 'self'; frame-src https://nap5k.com; frame-ancestors 'self'; base-uri 'self'; form-action 'self'; object-src 'none'
+  Content-Security-Policy: default-src 'self'; script-src 'self' https://nap5k.com 'sha256-jNpfbWMAzey0GQzH2/hrrDSO4scnEQn0If7YEDYhCs4='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; font-src 'self' data:; connect-src 'self' https://nap5k.com https://jhnwr.com https://my.rtmark.net; worker-src 'self'; frame-src https://nap5k.com; frame-ancestors 'self'; base-uri 'self'; form-action 'self'; object-src 'none'
