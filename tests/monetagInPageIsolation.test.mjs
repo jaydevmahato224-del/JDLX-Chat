@@ -71,6 +71,8 @@ test('chat-list slot frames the isolated page instead of loading Monetag in the 
   assert.match(slot, /visibleFormat === 'inpage'/)
   assert.match(slot, /src="\/sponsored\.html"/)
   assert.match(slot, /sandbox="allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox"/)
+  assert.match(slot, /scrolling="no"/)
+  assert.match(slot, /Sponsored · Monetag/)
   assert.equal(slot.includes('nap5k.com'), false)
   assert.equal(slot.includes('createElement'), false)
   // Removing the slot (chat/call/dialog open) removes the frame and its script.

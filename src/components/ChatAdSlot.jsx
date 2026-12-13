@@ -48,17 +48,20 @@ export default function ChatAdSlot() {
     return (
       <aside
         aria-label="Sponsored"
-        className="shrink-0 border-t border-slate-400/20"
+        className="flex shrink-0 flex-col border-t border-slate-400/20"
         style={{ height: snapshot.spacerPx }}
       >
-        <span className="sr-only">Sponsored · Monetag</span>
+        <span className="flex items-center px-3 pt-1.5 text-[10px] font-medium opacity-75">
+          Sponsored · Monetag
+        </span>
         <iframe
           title="Sponsored offers by Monetag"
           src="/sponsored.html"
           sandbox="allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox"
           referrerPolicy="no-referrer"
           loading="eager"
-          className="block h-full w-full border-0"
+          scrolling="no"
+          className="block min-h-0 w-full flex-1 border-0"
         />
       </aside>
     )
