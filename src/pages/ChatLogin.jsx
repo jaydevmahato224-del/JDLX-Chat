@@ -1,10 +1,11 @@
 import { useState, useEffect, useRef } from 'react'
 import { useNavigate, Link, useSearchParams } from 'react-router-dom'
 import {
-  MessageSquare,
   Shield,
+  ShieldCheck,
   Lock,
   ArrowRight,
+  ArrowLeft,
   AlertCircle,
   AtSign,
   User,
@@ -12,7 +13,6 @@ import {
   Smartphone,
   Eye,
   EyeOff,
-  Sparkles,
   Sun,
   Moon,
   Monitor,
@@ -24,11 +24,14 @@ import {
   LogIn,
   Loader2,
   Globe,
-  Download
+  Download,
+  KeyRound,
+  HelpCircle,
+  Check
 } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
 import { useChatStore } from '../store/useChatStore'
-import { API_BASE_URL, resolveMediaUrl, isCapacitorNative } from '../config'
+import { API_BASE_URL, isCapacitorNative } from '../config'
 import { CHAT_WEBSITE } from '../utils/chatWebsite'
 import { apiFetch, persistNativeRefreshSession } from '../utils/apiFetch'
 import {
@@ -37,6 +40,15 @@ import {
   parseOAuthCallbackParams,
   sanitizeUsernameInput,
 } from '../utils/authSessionHelpers'
+import {
+  GENDER_OPTIONS,
+  getPasswordRequirements,
+  getPasswordStrength,
+  getPasswordPolicyError,
+  normalizeIndianPhoneDigits,
+  formatIndianPhone,
+  getIdentifierType,
+} from '../utils/loginFormHelpers'
 import { useScreenProtection } from '../utils/screenProtection'
 import { isIOSDevice, IOS_THEME_LOCK_NOTICE } from '../utils/platformCapabilities'
 import { registerNativeBackHandler } from '../utils/nativeBackHandler'
@@ -81,89 +93,136 @@ function parseGoogleTicket(ticket) {
   }
 }
 
-// Password strength evaluator (0 to 4 score)
-function getPasswordStrength(password) {
-  if (!password) return { score: 0, label: '', color: '', textColor: '', hint: '' }
-  let score = 0
-  if (password.length >= 6) score += 1
-  if (password.length >= 8) score += 1
-  if (/[0-9]/.test(password) && /[a-zA-Z]/.test(password)) score += 1
-  if (/[^a-zA-Z0-9]/.test(password)) score += 1
-
-  if (score <= 1) {
-    return {
-      score: 1,
-      label: 'Weak',
-      color: 'bg-rose-500',
-      textColor: 'text-rose-500',
-      hint: 'Too weak — use 8+ chars with an uppercase, a lowercase & a number'
-    }
-  }
-  if (score === 2) {
-    return {
-      score: 2,
-      label: 'Fair',
-      color: 'bg-amber-500',
-      textColor: 'text-amber-500',
-      hint: 'Almost! Include an uppercase, a lowercase and a number'
-    }
-  }
-  if (score === 3) {
-    return {
-      score: 3,
-      label: 'Good',
-      color: 'bg-emerald-500',
-      textColor: 'text-emerald-500',
-      hint: 'Good password! Meets security standards'
-    }
-  }
-  return {
-    score: 4,
-    label: 'Strong',
-    color: 'bg-emerald-400',
-    textColor: 'text-emerald-400',
-    hint: 'Excellent! High-entropy cryptographic strength'
-  }
-}
-
-// Hard requirement enforced on submit (mirrors the backend policy): 8+
-// characters with at least one uppercase letter, one lowercase letter and one
-// number. Returns an error message, or null when the password qualifies.
-function getPasswordPolicyError(password) {
-  const pw = password || ''
-  if (pw.length < 8) return 'Password must be at least 8 characters long.'
-  if (!/[A-Z]/.test(pw)) return 'Password must include at least one uppercase letter.'
-  if (!/[a-z]/.test(pw)) return 'Password must include at least one lowercase letter.'
-  if (!/[0-9]/.test(pw)) return 'Password must include at least one number.'
-  return null
-}
-
-function formatIndianPhone(value) {
-  const digits = (value || '').replace(/\D/g, '').slice(0, 10)
-  if (digits.length > 5) {
-    return `${digits.slice(0, 5)} ${digits.slice(5)}`
-  }
-  return digits
-}
-
-function getIdentifierType(value) {
-  const clean = (value || '').trim()
-  if (!clean) return null
-  if (/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(clean)) return { label: 'Email', color: 'text-sky-500' }
-  const phoneDigits = clean.replace(/\D/g, '')
-  if (phoneDigits.length === 10 && /^[6-9]/.test(phoneDigits)) return { label: 'Mobile (India)', color: 'text-emerald-500' }
-  if (clean.startsWith('@') || /^[a-zA-Z0-9_]{3,}$/.test(clean)) return { label: 'Username', color: 'text-amber-500' }
-  return null
-}
-
 const GoogleIcon = () => (
-  <svg className="w-5 h-5 shrink-0" viewBox="0 0 24 24">
+  <svg className="h-5 w-5 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
     <path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" fill="#4285F4"/>
     <path d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" fill="#34A853"/>
     <path d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z" fill="#FBBC05"/>
     <path d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 4.53 2.18 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" fill="#EA4335"/>
   </svg>
 )
+
+function IdentifierKindIcon({ kind, className }) {
+  if (kind === 'email') return <Mail className={className} />
+  if (kind === 'phone') return <Smartphone className={className} />
+  if (kind === 'username') return <AtSign className={className} />
+  return <User className={className} />
+}
+
+function PasswordInputField({
+  id,
+  label,
+  value,
+  onChange,
+  showPassword,
+  onToggleVisibility,
+  autoComplete,
+  placeholder,
+  isLight,
+  badge = null,
+}) {
+  return (
+    <div className="space-y-1.5">
+      <div className="flex items-center justify-between gap-2">
+        <label htmlFor={id} className="field-label flex items-center gap-1.5">
+          <Lock className={`h-3.5 w-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
+          <span>{label}</span>
+        </label>
+        {badge}
+      </div>
+      <div className="relative flex items-center">
+        <input
+          id={id}
+          type={showPassword ? 'text' : 'password'}
+          autoComplete={autoComplete}
+          aria-label={label}
+          placeholder={placeholder}
+          value={value}
+          onChange={onChange}
+          className="ui-input pr-12"
+          required
+        />
+        <button
+          type="button"
+          onClick={onToggleVisibility}
+          aria-label={showPassword ? `Hide ${label.toLowerCase()}` : `Show ${label.toLowerCase()}`}
+          title={showPassword ? 'Hide password' : 'Show password'}
+          className={`absolute right-1.5 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-xl transition-colors ${
+            isLight
+              ? 'text-slate-400 hover:bg-slate-100 hover:text-slate-700'
+              : 'text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-100'
+          }`}
+        >
+          {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+        </button>
+      </div>
+    </div>
+  )
+}
+
+function PasswordStrengthIndicator({ password, isLight }) {
+  const reqs = getPasswordRequirements(password)
+  const strength = getPasswordStrength(password)
+  const checklist = [
+    { ok: reqs.minLength, label: '8+ chars' },
+    { ok: reqs.hasUpper, label: 'A-Z' },
+    { ok: reqs.hasLower, label: 'a-z' },
+    { ok: reqs.hasNumber, label: '0-9' },
+  ]
+
+  return (
+    <div className="space-y-2 pt-1">
+      {/* Live requirement pills so mobile users see rules before tapping submit */}
+      <div className="flex flex-wrap gap-1.5">
+        {checklist.map((item) => (
+          <span
+            key={item.label}
+            className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-semibold transition-colors ${
+              item.ok
+                ? isLight
+                  ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                  : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                : isLight
+                  ? 'border-slate-200 bg-slate-50 text-slate-500'
+                  : 'border-white/[0.08] bg-white/[0.03] text-zinc-400'
+            }`}
+          >
+            {item.ok
+              ? <Check className="h-3 w-3 shrink-0" />
+              : <span className={`h-1.5 w-1.5 rounded-full ${isLight ? 'bg-slate-300' : 'bg-zinc-600'}`} />}
+            <span>{item.label}</span>
+          </span>
+        ))}
+      </div>
+
+      {password.length > 0 && (
+        <div className="space-y-1 animate-fade-in">
+          <div className="flex items-center justify-between text-[10.5px] font-semibold">
+            <span className={isLight ? 'text-slate-500' : 'text-zinc-400'}>
+              Password strength
+            </span>
+            <span className={strength.textColor}>{strength.label}</span>
+          </div>
+          <div className="grid h-1.5 grid-cols-4 gap-1.5">
+            {[1, 2, 3, 4].map((step) => (
+              <div
+                key={step}
+                className={`h-full rounded-full transition-all duration-300 ${
+                  step <= strength.score
+                    ? strength.color
+                    : isLight ? 'bg-slate-200' : 'bg-zinc-800'
+                }`}
+              />
+            ))}
+          </div>
+          <p className={`text-[10.5px] ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+            {strength.hint}
+          </p>
+        </div>
+      )}
+    </div>
+  )
+}
 
 export default function ChatLogin() {
   const navigate = useNavigate()
@@ -191,7 +250,6 @@ export default function ChatLogin() {
     chatUser,
     chatTheme,
     resolvedChatTheme,
-    officialChatLogo,
     officialChatName,
     fetchChatBranding,
     toggleChatTheme,
@@ -250,7 +308,7 @@ export default function ChatLogin() {
     })
   }, [showIosThemeNotice])
 
-  // Tab mode: 'signin' | 'register' (default: 'signin')
+  // Tab mode: 'signin' | 'register' | 'changepassword' (default: 'signin')
   const [authMode, setAuthMode] = useState('signin')
   const [errorMsg, setErrorMsg] = useState('')
 
@@ -261,6 +319,7 @@ export default function ChatLogin() {
     if (!wantsPasswordChange) return
     setAuthMode(chatToken ? 'changepassword' : 'signin')
   }, [wantsPasswordChange, chatToken])
+
   const cardRef = useRef(null)
   const errorRef = useRef(null)
   const authModeMountedRef = useRef(false)
@@ -279,7 +338,12 @@ export default function ChatLogin() {
       authModeMountedRef.current = true
       return
     }
-    cardRef.current?.scrollIntoView({ block: 'start' })
+    const scrollRoot = cardRef.current?.closest('.app-scroll-root')
+    if (scrollRoot && typeof scrollRoot.scrollTo === 'function') {
+      scrollRoot.scrollTo({ top: 0 })
+    } else {
+      cardRef.current?.scrollIntoView({ block: 'start' })
+    }
   }, [authMode])
 
   // Sign In Form States
@@ -299,6 +363,7 @@ export default function ChatLogin() {
   // completed chat profile yet. No account exists until this form is sent.
   const [googleSignupTicket, setGoogleSignupTicket] = useState('')
   const [termsAgreed, setTermsAgreed] = useState(false)
+
   // Change Password form states (only shown when already authenticated)
   const [cpCurrentPassword, setCpCurrentPassword] = useState('')
   const [cpNewPassword, setCpNewPassword] = useState('')
@@ -306,23 +371,35 @@ export default function ChatLogin() {
   const [cpShowCurrent, setCpShowCurrent] = useState(false)
   const [cpShowNew, setCpShowNew] = useState(false)
   const [cpShowConfirm, setCpShowConfirm] = useState(false)
+
   // React StrictMode replays mount effects; a handoff code is single-use, so
   // make sure only the first invocation attempts the exchange.
   const oauthHandoffHandledRef = useRef(false)
 
-  // Derived inputs: Password strength & Login identifier detection
-  const pwStrength = getPasswordStrength(regPassword)
+  // On Android APK, hardware Back from the Register tab returns smoothly to Sign In.
+  useEffect(() => {
+    if (!isCapacitorNative()) return undefined
+    if (authMode !== 'register' || googleSignupTicket || wantsPasswordChange) return undefined
+    return registerNativeBackHandler(() => {
+      setAuthMode('signin')
+      setErrorMsg('')
+      return true
+    })
+  }, [authMode, googleSignupTicket, wantsPasswordChange])
+
+  // Derived inputs: Login identifier detection & Change-password match
   const detectedLoginType = getIdentifierType(loginIdentifier)
+  const cpPasswordsMatch = cpConfirmPassword.length > 0 && cpNewPassword === cpConfirmPassword
+  const cpPasswordsMismatch = cpConfirmPassword.length > 0 && cpNewPassword !== cpConfirmPassword
+
+  const switchAuthMode = (nextMode) => {
+    setAuthMode(nextMode)
+    setErrorMsg('')
+  }
 
   const handlePhoneChange = (e) => {
     setErrorMsg('')
-    let digits = e.target.value.replace(/\D/g, '')
-    // Indian mobile numbers never start with 0, but people habitually dial
-    // "0" before the number: "09102852964" used to be sliced to the FIRST 10
-    // digits, storing a wrong number. Strip the prefix instead of truncating.
-    if (digits.startsWith('0')) digits = digits.replace(/^0/, '')
-    if (digits.length > 10 && digits.startsWith('91')) digits = digits.slice(2)
-    setRegPhone(digits.slice(0, 10))
+    setRegPhone(normalizeIndianPhoneDigits(e.target.value))
   }
 
   // Real-time username check state
@@ -745,117 +822,205 @@ export default function ChatLogin() {
     }
   }
 
+  const handleBackFromPasswordChange = () => {
+    setErrorMsg('')
+    setCpCurrentPassword('')
+    setCpNewPassword('')
+    setCpConfirmPassword('')
+    if (chatToken) {
+      navigate('/chat', { replace: true })
+    } else {
+      setAuthMode('signin')
+      if (wantsPasswordChange) navigate('/login', { replace: true })
+    }
+  }
+
+  const isNativeApp = isCapacitorNative()
+  const showGoogleSection = authMode !== 'changepassword' && !googleSignupTicket
+
+  const headerPillClass = `inline-flex h-9 w-9 px-0 sm:w-auto sm:px-3 items-center justify-center gap-1.5 rounded-full border text-[11.5px] font-semibold transition-colors ${
+    isLight
+      ? 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 hover:text-slate-900 shadow-xs'
+      : 'border-white/10 bg-[#14171b] text-zinc-200 hover:bg-white/[0.07] hover:text-white'
+  }`
+
+  const compositeBoxClass = (extra = '') =>
+    `flex min-h-[46px] w-full items-center rounded-[14px] border transition-all ${
+      isLight
+        ? 'border-slate-200/90 bg-white shadow-xs focus-within:border-amber-500 focus-within:ring-[3px] focus-within:ring-amber-500/15'
+        : 'border-white/[0.1] bg-[#14171b] focus-within:border-[#facc15] focus-within:ring-[3px] focus-within:ring-amber-400/15'
+    } ${extra}`
+
   return (
-    <div className={`login-sheet app-scroll-root w-full font-sans select-text transition-colors duration-200 ${
-      isLight ? 'bg-[#f6f7f9] text-slate-900' : 'official-chat-dark dark bg-[#090a0c] text-white'
+    <div className={`login-sheet app-scroll-root relative w-full font-sans select-text transition-colors duration-200 ${
+      isLight ? 'bg-[#f4f5f7] text-slate-900' : 'official-chat-dark dark bg-[#090a0c] text-white'
     }`}>
-      {/* Full-bleed sticky top bar (no horizontal scroll gaps on mobile) */}
+      {/* Full-bleed sticky top navigation bar */}
       <header className={`sticky top-0 z-30 w-full ios-safe-header border-b px-3.5 pt-[max(0.85rem,env(safe-area-inset-top))] pb-2.5 transition-colors duration-200 sm:px-6 ${
-        isLight ? 'bg-white/95 border-slate-200/90' : 'bg-[#090a0c]/95 border-white/[0.08]'
+        isLight ? 'bg-white/[0.97] border-slate-200/80' : 'bg-[#090a0c]/[0.97] border-white/[0.08]'
       }`}>
-        <div className="mx-auto flex w-full max-w-[440px] items-center justify-between gap-2.5">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <div className={`h-9 w-9 shrink-0 overflow-hidden rounded-full border ${isLight ? 'border-slate-200 bg-white shadow-sm' : 'border-white/10 bg-[#14171b]'}`}>
-            <img src="/logo192.png" alt="" className="h-full w-full object-contain" />
-          </div>
-          <div className="min-w-0">
-            <p className={`truncate text-[14px] font-semibold leading-tight ${isLight ? 'text-slate-900' : 'text-white'}`}>
-              {chatBrandName}
-            </p>
-            <p className={`mt-0.5 flex items-center gap-1 text-[10.5px] font-medium ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-              <Lock className="h-2.5 w-2.5 shrink-0 text-emerald-500" />
-              <span className="truncate">End-to-end encrypted</span>
-            </p>
-          </div>
-        </div>
-
-        <div className="flex shrink-0 items-center gap-1.5">
-          <a
-            href={CHAT_WEBSITE}
-            target="_blank"
-            rel="noopener noreferrer"
-            title="Open the JDLX Chat website"
-            aria-label="Open the JDLX Chat website in a new tab"
-            className={`inline-flex h-9 w-9 sm:w-auto sm:px-2.5 items-center justify-center gap-1.5 rounded-full border text-[11px] font-semibold transition-colors ${
-              isLight
-                ? 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 hover:text-slate-900 shadow-xs'
-                : 'border-white/10 bg-[#14171b] text-zinc-300 hover:bg-white/5 hover:text-white'
-            }`}
-          >
-            <Globe className="h-4 w-4 shrink-0 stroke-[1.85]" />
-            <span className="hidden sm:inline">Website</span>
-          </a>
-
-          {!isCapacitorNative() && (
-            <a
-              href="/downloads/official-chat.apk"
-              download="official-chat.apk"
-              title="Download the JDLX Chat Android APK"
-              aria-label="Download the JDLX Chat Android APK"
-              className={`inline-flex h-9 w-9 sm:w-auto sm:px-2.5 items-center justify-center gap-1.5 rounded-full border text-[11px] font-semibold transition-colors ${
+        <div className="mx-auto flex w-full max-w-[464px] items-center justify-between gap-2">
+          {/* Left: Back to chat when signed in for password change, else brand lockup */}
+          {wantsPasswordChange && chatToken ? (
+            <button
+              type="button"
+              onClick={handleBackFromPasswordChange}
+              className={`inline-flex h-9 items-center gap-1.5 rounded-full border px-3 text-xs font-semibold transition-colors ${
                 isLight
-                  ? 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 hover:text-slate-900 shadow-xs'
-                  : 'border-white/10 bg-[#14171b] text-zinc-300 hover:bg-white/5 hover:text-white'
+                  ? 'border-slate-200 bg-white text-slate-800 hover:bg-slate-50 shadow-xs'
+                  : 'border-white/10 bg-[#14171b] text-zinc-100 hover:bg-white/[0.07]'
               }`}
             >
-              <Download className="h-4 w-4 shrink-0 stroke-[1.85]" />
-              <span className="hidden sm:inline">APK</span>
-            </a>
+              <ArrowLeft className="h-4 w-4 shrink-0" />
+              <span>Back to Chat</span>
+            </button>
+          ) : (
+            <div className="flex min-w-0 items-center gap-2.5">
+              <div className={`h-9 w-9 shrink-0 overflow-hidden rounded-xl border ${
+                isLight ? 'border-slate-200 bg-white shadow-xs' : 'border-white/10 bg-[#14171b]'
+              }`}>
+                <img src="/logo192.png" alt={chatBrandName} className="h-full w-full object-contain" />
+              </div>
+              <div className="min-w-0">
+                <p className={`truncate text-[14.5px] font-bold leading-tight tracking-tight ${
+                  isLight ? 'text-slate-900' : 'text-white'
+                }`}>
+                  {chatBrandName}
+                </p>
+                <p className={`mt-0.5 flex items-center gap-1 text-[10.5px] font-medium ${
+                  isLight ? 'text-slate-500' : 'text-zinc-400'
+                }`}>
+                  <Lock className="h-2.5 w-2.5 shrink-0 text-emerald-500" />
+                  <span className="sm:hidden">Encrypted chat</span>
+                  <span className="hidden sm:inline">End-to-end encrypted</span>
+                </p>
+              </div>
+            </div>
           )}
 
-          {/* Theme Switcher */}
-          <button
-            type="button"
-            onClick={() => {
-              if (isIOS) {
-                setShowIosThemeNotice(true)
-                return
-              }
-              toggleChatTheme()
-            }}
-            title={isIOS ? 'Obsidian Dark locked on iOS — click for info' : `Theme: ${themeLabel} — click to change`}
-            aria-label={isIOS ? 'Dark theme locked on iOS. Click for details.' : `Theme: ${themeLabel}. Click to change.`}
-            className={`ui-icon-btn h-9 w-9 border ${isLight ? 'border-slate-200 bg-white text-slate-700 shadow-xs' : 'border-white/10 bg-[#14171b] text-zinc-200'}`}
-          >
-            {isIOS
-              ? <Moon className="h-4 w-4 text-amber-400 stroke-[1.85]" />
-              : chatTheme === 'system'
-                ? <Monitor className="h-4 w-4 stroke-[1.85]" />
-                : chatTheme === 'light'
-                  ? <Moon className="h-4 w-4 stroke-[1.85]" />
-                  : <Sun className="h-4 w-4 text-amber-400 stroke-[1.85]" />}
-          </button>
-        </div>
+          {/* Right Quick Navigation Actions */}
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Link
+              to="/support"
+              title="Help & Support"
+              aria-label="Help and Support"
+              className={headerPillClass}
+            >
+              <HelpCircle className="h-4 w-4 shrink-0 stroke-[1.85]" />
+              <span className="hidden sm:inline">Help</span>
+            </Link>
+
+            <a
+              href={CHAT_WEBSITE}
+              target="_blank"
+              rel="noopener noreferrer"
+              title="Open the JDLX Chat website"
+              aria-label="Open the JDLX Chat website in a new tab"
+              className={headerPillClass}
+            >
+              <Globe className="h-4 w-4 shrink-0 stroke-[1.85]" />
+              <span className="hidden sm:inline">Website</span>
+            </a>
+
+            {!isNativeApp && (
+              <a
+                href="/downloads/official-chat.apk"
+                download="official-chat.apk"
+                title="Download the JDLX Chat Android APK"
+                aria-label="Download the JDLX Chat Android APK"
+                className={headerPillClass}
+              >
+                <Download className="h-4 w-4 shrink-0 stroke-[1.85]" />
+                <span className="hidden sm:inline">APK</span>
+              </a>
+            )}
+
+            {/* Theme Switcher */}
+            <button
+              type="button"
+              onClick={() => {
+                if (isIOS) {
+                  setShowIosThemeNotice(true)
+                  return
+                }
+                toggleChatTheme()
+              }}
+              title={isIOS ? 'Obsidian Dark locked on iOS — click for info' : `Theme: ${themeLabel} — click to change`}
+              aria-label={isIOS ? 'Dark theme locked on iOS. Click for details.' : `Theme: ${themeLabel}. Click to change.`}
+              className={`ui-icon-btn h-9 w-9 border ${
+                isLight ? 'border-slate-200 bg-white text-slate-700 shadow-xs' : 'border-white/10 bg-[#14171b] text-zinc-200'
+              }`}
+            >
+              {isIOS
+                ? <Moon className="h-4 w-4 text-amber-400 stroke-[1.85]" />
+                : chatTheme === 'system'
+                  ? <Monitor className="h-4 w-4 stroke-[1.85]" />
+                  : chatTheme === 'light'
+                    ? <Moon className="h-4 w-4 stroke-[1.85]" />
+                    : <Sun className="h-4 w-4 text-amber-400 stroke-[1.85]" />}
+            </button>
+          </div>
         </div>
       </header>
 
-      <div className="mx-auto flex w-full max-w-[440px] flex-1 flex-col px-3.5 sm:px-6 pb-[env(safe-area-inset-bottom)]">
-      {/* Main Card */}
-      <main className="flex w-full flex-1 flex-col pt-3 sm:pt-5 pb-4 sm:pb-8">
-        <div ref={cardRef} className={`ui-card relative overflow-hidden p-4 transition-colors sm:p-6 w-full min-w-0 ${
-          isLight
-            ? 'border-slate-200/90 bg-white rounded-3xl md:rounded-2xl shadow-xl shadow-slate-200/70'
-            : 'border-white/[0.08] bg-[#0f1114] rounded-3xl md:rounded-2xl shadow-2xl'
-        }`}>
-          {/* Emblem & Branding */}
-          <div className="mb-4 flex items-center gap-3.5">
-            <div className={`flex h-11 w-11 shrink-0 items-center justify-center overflow-hidden rounded-2xl border ${
-              isLight ? 'border-slate-200 bg-white shadow-sm' : 'border-white/10 bg-[#14171b]'
-            }`}>
-              <img
-                src="/logo192.png"
-                alt={chatBrandName || "JDLX Chat"}
-                className="h-full w-full object-contain"
-              />
-            </div>
-            <div className="min-w-0">
-              <div className={`mb-0.5 flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.14em] ${
-                isLight ? 'text-amber-700' : 'text-amber-400'
-              }`}>
-                <Shield className="h-3 w-3" />
-                <span>Secure access</span>
+      {/* Main Content Shell */}
+      <div className="mx-auto flex w-full max-w-[464px] flex-1 flex-col px-3.5 pb-[env(safe-area-inset-bottom)] sm:px-6">
+        <main className="flex w-full flex-1 flex-col pt-3.5 pb-4 sm:pt-6 sm:pb-6">
+          <div
+            ref={cardRef}
+            className={`ui-card relative w-full min-w-0 scroll-mt-20 sm:scroll-mt-24 overflow-hidden rounded-[26px] border p-4 transition-colors sm:rounded-3xl sm:p-6 ${
+              isLight
+                ? 'border-slate-200/90 bg-white shadow-[0_18px_45px_-22px_rgba(15,23,42,0.22)]'
+                : 'border-white/[0.09] bg-[#101216] shadow-[0_24px_60px_-20px_rgba(0,0,0,0.85)]'
+            }`}
+          >
+            {/* Subtle warm-amber radial top aura inside card */}
+            <div
+              aria-hidden="true"
+              className={`pointer-events-none absolute -top-20 left-1/2 h-40 w-72 -translate-x-1/2 rounded-full blur-3xl ${
+                isLight ? 'bg-amber-300/20' : 'bg-amber-400/[0.08]'
+              }`}
+            />
+
+            {/* Card Hero Header */}
+            <div className="relative mb-4">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <span className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10.5px] font-bold uppercase tracking-[0.12em] ${
+                  authMode === 'changepassword'
+                    ? isLight
+                      ? 'border-amber-200 bg-amber-50 text-amber-800'
+                      : 'border-amber-500/25 bg-amber-500/10 text-amber-300'
+                    : googleSignupTicket
+                      ? isLight
+                        ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                        : 'border-emerald-500/25 bg-emerald-500/10 text-emerald-300'
+                      : isLight
+                        ? 'border-amber-200/80 bg-amber-50/80 text-amber-800'
+                        : 'border-amber-400/20 bg-amber-400/10 text-amber-300'
+                }`}>
+                  {authMode === 'changepassword'
+                    ? <KeyRound className="h-3 w-3" />
+                    : googleSignupTicket
+                      ? <ShieldCheck className="h-3 w-3" />
+                      : <Shield className="h-3 w-3" />}
+                  <span>
+                    {authMode === 'changepassword'
+                      ? 'Account security'
+                      : googleSignupTicket
+                        ? 'Google verified'
+                        : 'Secure access'}
+                  </span>
+                </span>
+
+                <span className={`inline-flex items-center gap-1 text-[11px] font-medium ${
+                  isLight ? 'text-emerald-700' : 'text-emerald-400'
+                }`}>
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                  <span>Private</span>
+                </span>
               </div>
-              <h1 className={`text-[21px] sm:text-[22px] font-semibold leading-tight tracking-tight ${
+
+              <h1 className={`text-[22px] sm:text-[24px] font-bold leading-tight tracking-tight ${
                 isLight ? 'text-slate-900' : 'text-white'
               }`}>
                 {authMode === 'signin'
@@ -864,769 +1029,864 @@ export default function ChatLogin() {
                     ? 'Change Password'
                     : googleSignupTicket ? 'Finish Google sign-up' : 'Create your account'}
               </h1>
-            </div>
-          </div>
-          <p className={`mb-4 text-[12.5px] leading-relaxed ${
-            isLight ? 'text-slate-600' : 'text-zinc-400'
-          }`}>
-            {authMode === 'signin'
-              ? 'Sign in with your username, email or mobile number to continue to your private chats.'
-              : authMode === 'changepassword'
-                ? 'Enter your current password and set a new one. Your new password must be at least 8 characters with an uppercase letter, a lowercase letter and a number.'
-                : googleSignupTicket
-                  ? 'Google verified your email. Add the details your friends will see.'
-                  : 'Create your handle with your email and mobile number so friends can find you.'}
-          </p>
 
-          {inviteRef && (
-            <div className={`mb-3 flex items-center gap-2 rounded-xl border px-3 py-2.5 text-[11px] font-medium leading-snug ${
-              isLight
-                ? 'border-amber-200 bg-amber-50/70 text-amber-900'
-                : 'border-amber-500/20 bg-amber-500/[0.07] text-amber-200'
-            }`}>
-              <UserPlus className="h-4 w-4 shrink-0" />
-              <span className="min-w-0 break-words">
-                Invited by <strong className="font-semibold">@{inviteRef}</strong>. Sign in or create an account to connect.
-              </span>
+              <p className={`mt-1.5 text-[13px] leading-relaxed ${
+                isLight ? 'text-slate-600' : 'text-zinc-400'
+              }`}>
+                {authMode === 'signin'
+                  ? 'Sign in with your username, email or mobile number to jump right back into your chats.'
+                  : authMode === 'changepassword'
+                    ? 'Enter your current password and choose a strong new password (8+ chars, uppercase, lowercase and number).'
+                    : googleSignupTicket
+                      ? 'Google verified your email. Add your handle, mobile number and password to complete your Chat profile.'
+                      : 'Set up your unique handle, email and mobile number so contacts can reach you easily.'}
+              </p>
             </div>
-          )}
 
-          {/* Mode Switcher */}
-          <div className={`mb-4 grid ${chatToken ? 'grid-cols-3' : 'grid-cols-2'} gap-1 rounded-xl p-1 ${
-            isLight ? 'bg-slate-100' : 'bg-white/[0.05]'
-          }`}>
-            <button
-              type="button"
-              onClick={() => { setAuthMode('signin'); setErrorMsg('') }}
-              aria-pressed={authMode === 'signin'}
-              className={`flex flex-1 cursor-pointer touch-manipulation items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition-all ${
-                authMode === 'signin'
-                  ? isLight
-                    ? 'bg-white text-slate-900 shadow-sm'
-                    : 'bg-[#23262c] text-white shadow-sm'
-                  : isLight ? 'text-slate-600 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
+            {/* Invite Referral Banner */}
+            {inviteRef && (
+              <div className={`mb-4 flex items-center gap-2.5 rounded-2xl border px-3.5 py-2.5 text-[12px] font-medium leading-snug ${
+                isLight
+                  ? 'border-amber-200 bg-amber-50/80 text-amber-950'
+                  : 'border-amber-500/25 bg-amber-500/[0.08] text-amber-200'
+              }`}>
+                <div className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-xl ${
+                  isLight ? 'bg-amber-200/60 text-amber-800' : 'bg-amber-400/15 text-amber-300'
+                }`}>
+                  <UserPlus className="h-3.5 w-3.5" />
+                </div>
+                <span className="min-w-0 break-words">
+                  Invited by <strong className="font-semibold">@{inviteRef}</strong>. Sign in or create an account to connect.
+                </span>
+              </div>
+            )}
+
+            {/* Tactile Segmented Mode Switcher */}
+            <div
+              role="tablist"
+              aria-label="Account actions"
+              className={`mb-4 grid ${chatToken ? 'grid-cols-3' : 'grid-cols-2'} gap-1.5 rounded-2xl p-1.5 ${
+                isLight ? 'bg-slate-100/90' : 'bg-white/[0.05]'
               }`}
             >
-              <LogIn className="h-3.5 w-3.5" />
-              <span>Sign in</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => { setAuthMode('register'); setErrorMsg('') }}
-              aria-pressed={authMode === 'register'}
-              className={`flex flex-1 cursor-pointer touch-manipulation items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition-all ${
-                authMode === 'register'
-                  ? isLight
-                    ? 'bg-white text-slate-900 shadow-sm'
-                    : 'bg-[#23262c] text-white shadow-sm'
-                  : isLight ? 'text-slate-600 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
-              }`}
-            >
-              <UserPlus className="h-3.5 w-3.5" />
-              <span>Create account</span>
-            </button>
-            {chatToken && (
               <button
                 type="button"
-                onClick={() => { setAuthMode('changepassword'); setErrorMsg('') }}
-                aria-pressed={authMode === 'changepassword'}
-                className={`flex flex-1 cursor-pointer touch-manipulation items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition-all ${
-                  authMode === 'changepassword'
+                role="tab"
+                aria-selected={authMode === 'signin'}
+                aria-pressed={authMode === 'signin'}
+                onClick={() => switchAuthMode('signin')}
+                className={`flex min-h-[42px] cursor-pointer items-center justify-center gap-1.5 rounded-xl px-1.5 py-2 sm:px-2 whitespace-nowrap ${
+                  chatToken ? 'text-[11px] min-[390px]:text-xs' : 'text-xs'
+                } font-semibold transition-all ${
+                  authMode === 'signin'
                     ? isLight
                       ? 'bg-white text-slate-900 shadow-sm'
-                      : 'bg-[#23262c] text-white shadow-sm'
+                      : 'bg-[#1f232a] text-amber-300 shadow-sm ring-1 ring-white/10'
                     : isLight ? 'text-slate-600 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
                 }`}
               >
-                <Lock className="h-3.5 w-3.5" />
-                <span>Change Password</span>
-              </button>
-            )}
-          </div>
-
-          {/* Error Message Box */}
-          {errorMsg && (
-            <div
-              ref={errorRef}
-              role="alert"
-              className={`mb-3 flex items-start gap-2.5 rounded-xl border px-3 py-2.5 text-xs font-medium animate-shake ${
-                isLight
-                  ? 'border-rose-200 bg-rose-50 text-rose-700'
-                  : 'border-rose-500/25 bg-rose-500/10 text-rose-300'
-              }`}
-            >
-              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-              <span className="min-w-0 flex-1 break-words leading-snug">{errorMsg}</span>
-            </div>
-          )}
-
-          {/* TAB 1: SIGN IN FORM */}
-          {authMode === 'signin' && (
-            <form onSubmit={handleSignInSubmit} className="space-y-3">
-              {/* Identifier Input (Username, Email or Mobile) */}
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <label className="field-label flex items-center gap-1.5">
-                    <User className={`w-3.5 h-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
-                    <span>Username, Email or Mobile</span>
-                  </label>
-                  {detectedLoginType && (
-                    <span className={`text-[10px] font-bold ${detectedLoginType.color} flex items-center gap-1 animate-fade-in`}>
-                      <CheckCircle className="w-3 h-3" />
-                      <span>{detectedLoginType.label}</span>
-                    </span>
-                  )}
-                </div>
-                <input
-                  type="text"
-                  inputMode="text"
-                  autoComplete="username"
-                  aria-label="Username, email address or mobile number"
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  spellCheck="false"
-                  placeholder="@username, email or 10-digit mobile"
-                  value={loginIdentifier}
-                  onChange={(e) => setLoginIdentifier(e.target.value)}
-                  className="ui-input"
-                  required
-                />
-              </div>
-
-              {/* Password Input */}
-              <div className="space-y-1.5">
-                <label className="field-label flex items-center gap-1.5">
-                  <Lock className={`w-3.5 h-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
-                  <span>Password</span>
-                </label>
-                <div className="relative flex items-center">
-                  <input
-                    type={showLoginPassword ? 'text' : 'password'}
-                    autoComplete="current-password"
-                    aria-label="Password"
-                    placeholder="Enter your password"
-                    value={loginPassword}
-                    onChange={(e) => setLoginPassword(e.target.value)}
-                    className="ui-input pr-11"
-                    required
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowLoginPassword(!showLoginPassword)}
-                    aria-label={showLoginPassword ? 'Hide password' : 'Show password'}
-                    className={`absolute right-2 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-lg transition-colors ${
-                      isLight ? 'text-slate-400 hover:bg-slate-100 hover:text-slate-600' : 'text-zinc-400 hover:bg-white/5 hover:text-zinc-200'
-                    }`}
-                    title={showLoginPassword ? 'Hide password' : 'Show password'}
-                  >
-                    {showLoginPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-              </div>
-
-              {/* Sign In Submit Button */}
-              <button
-                type="submit"
-                disabled={loading}
-                className="ui-btn ui-btn-primary mt-1 w-full touch-manipulation"
-              >
-                {loading ? (
-                  <div className="h-5 w-5 animate-spin rounded-full border-2 border-[#171204]/30 border-t-[#171204]"></div>
-                ) : (
-                  <>
-                    <span>Sign in to {chatBrandName}</span>
-                    <ArrowRight className="h-4 w-4" />
-                  </>
-                )}
+                <LogIn className={`h-3.5 w-3.5 shrink-0 ${chatToken ? 'hidden min-[400px]:block' : ''}`} />
+                <span>Sign in</span>
               </button>
 
-              {/* Switch to Register link */}
-              <div className="text-center pt-0.5">
-                <button
-                  type="button"
-                  onClick={() => { setAuthMode('register'); setErrorMsg('') }}
-                  className={`text-xs font-medium underline-offset-4 transition-colors hover:underline ${
-                    isLight ? 'text-slate-600 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
-                  }`}
-                >
-                  New to {chatBrandName}? Create an account →
-                </button>
-              </div>
-            </form>
-          )}
-
-          {/* TAB 3: CHANGE PASSWORD FORM */}
-          {authMode === 'changepassword' && (
-            <form onSubmit={handleChangePasswordSubmit} className="space-y-3">
-              <p className={`text-[11px] leading-relaxed ${
-                isLight ? 'text-slate-600' : 'text-zinc-400'
-              }`}>
-                Changing password will sign you out of all devices. You will need to sign in again with your new password.
-              </p>
-
-              {/* Current Password */}
-              <div className="space-y-1">
-                <div className="flex items-center justify-between">
-                  <label className="field-label flex items-center gap-1.5">
-                    <Lock className={`w-3.5 h-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
-                    <span>Current Password</span>
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => setCpShowCurrent(!cpShowCurrent)}
-                    className={`text-[10px] font-medium transition-colors hover:underline ${
-                      isLight ? 'text-slate-500 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
-                    }`}
-                  >
-                    {cpShowCurrent ? 'Hide' : 'Show'}
-                  </button>
-                </div>
-                <input
-                  type={cpShowCurrent ? 'text' : 'password'}
-                  autoComplete="current-password"
-                  aria-label="Current password"
-                  placeholder="Enter your current password"
-                  value={cpCurrentPassword}
-                  onChange={(e) => setCpCurrentPassword(e.target.value)}
-                  className="ui-input"
-                  required
-                />
-              </div>
-
-              {/* New Password */}
-              <div className="space-y-1">
-                <div className="flex items-center justify-between">
-                  <label className="field-label flex items-center gap-1.5">
-                    <Lock className={`w-3.5 h-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
-                    <span>New Password</span>
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => setCpShowNew(!cpShowNew)}
-                    className={`text-[10px] font-medium transition-colors hover:underline ${
-                      isLight ? 'text-slate-500 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
-                    }`}
-                  >
-                    {cpShowNew ? 'Hide' : 'Show'}
-                  </button>
-                </div>
-                <input
-                  type={cpShowNew ? 'text' : 'password'}
-                  autoComplete="new-password"
-                  aria-label="New password"
-                  placeholder="At least 8 chars (Aa1)"
-                  value={cpNewPassword}
-                  onChange={(e) => setCpNewPassword(e.target.value)}
-                  className="ui-input"
-                  required
-                />
-              </div>
-
-              {/* Confirm New Password */}
-              <div className="space-y-1">
-                <div className="flex items-center justify-between">
-                  <label className="field-label flex items-center gap-1.5">
-                    <Lock className={`w-3.5 h-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
-                    <span>Confirm New Password</span>
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => setCpShowConfirm(!cpShowConfirm)}
-                    className={`text-[10px] font-medium transition-colors hover:underline ${
-                      isLight ? 'text-slate-500 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
-                    }`}
-                  >
-                    {cpShowConfirm ? 'Hide' : 'Show'}
-                  </button>
-                </div>
-                <input
-                  type={cpShowConfirm ? 'text' : 'password'}
-                  autoComplete="new-password"
-                  aria-label="Confirm new password"
-                  placeholder="Re-enter your new password"
-                  value={cpConfirmPassword}
-                  onChange={(e) => setCpConfirmPassword(e.target.value)}
-                  className="ui-input"
-                  required
-                />
-              </div>
-
-              {/* Change Password Submit Button */}
               <button
-                type="submit"
-                disabled={loading}
-                className="ui-btn ui-btn-primary w-full touch-manipulation"
-              >
-                {loading ? (
-                  <div className="h-5 w-5 animate-spin rounded-full border-2 border-[#171204]/30 border-t-[#171204]"></div>
-                ) : (
-                  <>
-                    <span>Change Password &amp; Sign Out Everywhere</span>
-                    <Lock className="h-4 w-4" />
-                  </>
-                )}
-              </button>
-
-              {/* Cancel link */}
-              <div className="text-center pt-0.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setErrorMsg('')
-                    setCpCurrentPassword('')
-                    setCpNewPassword('')
-                    setCpConfirmPassword('')
-                    // Signed-in users go back to their chats; otherwise reveal
-                    // the normal sign-in form and drop the query flag.
-                    if (chatToken) {
-                      navigate('/chat', { replace: true })
-                    } else {
-                      setAuthMode('signin')
-                      if (wantsPasswordChange) navigate('/login', { replace: true })
-                    }
-                  }}
-                  className={`text-xs font-medium underline-offset-4 transition-colors hover:underline ${
-                    isLight ? 'text-slate-600 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
-                  }`}
-                >
-                  ← Back
-                </button>
-              </div>
-            </form>
-          )}
-
-          {/* TAB 2: CREATE ACCOUNT FORM */}
-          {authMode === 'register' && (
-            <form onSubmit={handleRegisterSubmit} className="space-y-2.5">
-              {/* Google verified the identity; the chat account itself is
-                  created only when this form is submitted. */}
-              {googleSignupTicket && (
-                <div className={`rounded-xl border p-3 text-[11px] font-medium leading-snug ${
-                  isLight
-                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                    : 'border-emerald-500/25 bg-emerald-500/10 text-emerald-300'
-                }`}>
-                  Google account verified. Choose your username, password, mobile number and gender to create your Chat id.
-                </div>
-              )}
-
-              {/* 1. Full Name */}
-              <div className="space-y-1">
-                <label className="field-label flex items-center gap-1.5">
-                  <User className={`w-3.5 h-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
-                  <span>Full Name</span>
-                </label>
-                <input
-                  type="text"
-                  inputMode="text"
-                  autoComplete="name"
-                  aria-label="Full name"
-                  autoCapitalize="words"
-                  autoCorrect="off"
-                  placeholder="e.g. Jaydev Mahato"
-                  value={regFullName}
-                  onChange={(e) => setRegFullName(e.target.value)}
-                  className="ui-input"
-                  required
-                />
-              </div>
-
-              {/* 2. Username (@handle) — Auto-sanitized, No email domain */}
-              <div className="space-y-1">
-                <div className="flex items-center justify-between">
-                  <label className="field-label flex items-center gap-1.5">
-                    <AtSign className={`w-3.5 h-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
-                    <span>Unique Handle</span>
-                  </label>
-                  <span className={`text-[10px] ${isLight ? 'text-slate-400' : 'text-zinc-400'}`}>
-                    No email domains
-                  </span>
-                </div>
-                <div className="relative flex items-center">
-                  <span className={`absolute left-3.5 font-black text-sm ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`}>@</span>
-                  <input
-                    type="text"
-                    inputMode="text"
-                    autoComplete="off"
-                    aria-label="Unique username handle"
-                    autoCapitalize="none"
-                    autoCorrect="off"
-                    spellCheck="false"
-                    placeholder="choose_handle"
-                    value={regUsername}
-                    onChange={(e) => handleUsernameChange(e.target.value)}
-                    className="ui-input pl-8 pr-10 font-mono"
-                    required
-                  />
-                  <div className="absolute right-3 flex items-center">
-                    {usernameStatus.checking && (
-                      <Loader2 className="w-4 h-4 text-amber-500 animate-spin" />
-                    )}
-                    {!usernameStatus.checking && usernameStatus.available === true && (
-                      <CheckCircle className="w-4 h-4 text-emerald-500" />
-                    )}
-                    {!usernameStatus.checking && usernameStatus.available === false && (
-                      <XCircle className="w-4 h-4 text-rose-500" />
-                    )}
-                  </div>
-                </div>
-
-                {/* Real-time username feedback message */}
-                {usernameStatus.message && (
-                  <p aria-live="polite" className={`text-[11px] font-medium transition-all ${
-                    usernameStatus.available === true
-                      ? 'text-emerald-600 dark:text-emerald-400'
-                      : usernameStatus.available === false
-                        ? 'text-rose-500'
-                        : isLight ? 'text-slate-500' : 'text-zinc-400'
-                  }`}>
-                    {usernameStatus.message}
-                  </p>
-                )}
-              </div>
-
-              {/* 3. Email Address (primary sign-in identity) */}
-              <div className="space-y-1">
-                <label className="field-label flex items-center gap-1.5">
-                  <Mail className={`w-3.5 h-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
-                  <span>Email Address</span>
-                </label>
-                <input
-                  type="email"
-                  inputMode="email"
-                  autoComplete="email"
-                  aria-label="Email address"
-                  autoCapitalize="none"
-                  autoCorrect="off"
-                  spellCheck="false"
-                  placeholder="you@example.com"
-                  value={regEmail}
-                  onChange={(e) => setRegEmail(e.target.value)}
-                  readOnly={Boolean(googleSignupTicket)}
-                  className={`ui-input ${googleSignupTicket ? 'cursor-not-allowed opacity-70' : ''}`}
-                  required
-                />
-              </div>
-
-              {/* 4. Mobile Number (Dedicated Indian Mobile Component) */}
-              <div className="space-y-1">
-                <div className="flex items-center justify-between">
-                  <label className="field-label flex items-center gap-1.5">
-                    <Smartphone className={`w-3.5 h-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
-                    <span>Mobile Number</span>
-                  </label>
-                  {regPhone.length === 10 && (
-                    <span className="text-[10px] font-bold text-emerald-500 flex items-center gap-1 animate-fade-in">
-                      <CheckCircle className="w-3 h-3" />
-                      <span>Valid 10-digit</span>
-                    </span>
-                  )}
-                </div>
-                <div className="flex items-center gap-2">
-                  <div className={`flex shrink-0 select-none items-center gap-1.5 rounded-[14px] border px-2.5 py-2.5 ${
-                    isLight
-                      ? 'border-slate-200 bg-slate-50 text-slate-800'
-                      : 'border-white/10 bg-[#14171b] text-zinc-200'
-                  }`}>
-                    <span className="text-sm leading-none" role="img" aria-label="India flag">🇮🇳</span>
-                    <span className={`text-xs font-black ${isLight ? 'text-amber-700' : 'text-[#facc15]'}`}>+91</span>
-                  </div>
-                  <div className="relative flex-1 flex items-center">
-                    <input
-                      type="tel"
-                      inputMode="numeric"
-                      pattern="[0-9 ]*"
-                      title="Enter a 10-digit Indian mobile number"
-                      aria-label="Indian mobile number"
-                      autoComplete="tel-national"
-                      maxLength={11}
-                      placeholder="98765 43210"
-                      value={formatIndianPhone(regPhone)}
-                      onChange={handlePhoneChange}
-                      required
-                      className={`ui-input tracking-wide ${
-                        regPhone.length === 10 ? 'border-emerald-500/60 focus:border-emerald-500' : ''
-                      }`}
-                    />
-                    {regPhone.length === 10 && (
-                      <CheckCircle className="absolute right-3 w-4 h-4 text-emerald-500 animate-fade-in pointer-events-none" />
-                    )}
-                  </div>
-                </div>
-                <p className={`text-[10px] ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>
-                  Indian standard 10-digit mobile number (e.g. 98765 43210)
-                </p>
-              </div>
-
-              {/* 5. Gender */}
-              <div className="space-y-1">
-                <label className="field-label flex items-center gap-1.5">
-                  <Users className={`w-3.5 h-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
-                  <span>Gender</span>
-                </label>
-                <select
-                  value={regGender}
-                  onChange={(e) => setRegGender(e.target.value)}
-                  aria-label="Gender"
-                  className="ui-input ui-select"
-                  required
-                >
-                  <option value="">Select gender</option>
-                  <option value="male">Male</option>
-                  <option value="female">Female</option>
-                  <option value="other">Other</option>
-                  <option value="prefer_not_to_say">Prefer not to say</option>
-                </select>
-              </div>
-
-              {/* 6. Set Password */}
-              <div className="space-y-1">
-                <label className="field-label flex items-center gap-1.5">
-                  <Lock className={`w-3.5 h-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
-                  <span>Create Password</span>
-                </label>
-                <div className="relative flex items-center">
-                  <input
-                    type={showRegPassword ? 'text' : 'password'}
-                    autoComplete="new-password"
-                    aria-label="Create password"
-                    placeholder="Min 8 characters (A-Z, a-z, 0-9)"
-                    value={regPassword}
-                    onChange={(e) => setRegPassword(e.target.value)}
-                    className="ui-input pr-11"
-                    required
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowRegPassword(!showRegPassword)}
-                    aria-label={showRegPassword ? 'Hide password' : 'Show password'}
-                    className={`absolute right-2 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-lg transition-colors ${
-                      isLight ? 'text-slate-400 hover:bg-slate-100 hover:text-slate-600' : 'text-zinc-400 hover:bg-white/5 hover:text-zinc-200'
-                    }`}
-                    title={showRegPassword ? 'Hide password' : 'Show password'}
-                  >
-                    {showRegPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-                <p className={`text-[10px] ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>
-                  Use 8+ characters with an uppercase letter, a lowercase letter and a number.
-                </p>
-
-                {/* Password Strength Meter (Dynamic Segmented Bar) */}
-                {regPassword.length > 0 && (
-                  <div className="space-y-1 pt-1 animate-fade-in">
-                    <div className="flex items-center justify-between text-[10px] font-bold">
-                      <span className={isLight ? 'text-slate-500' : 'text-zinc-400'}>
-                        Password strength
-                      </span>
-                      <span className={`font-semibold ${pwStrength.textColor}`}>
-                        {pwStrength.label}
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-4 gap-1.5 h-1.5">
-                      {[1, 2, 3, 4].map((step) => (
-                        <div
-                          key={step}
-                          className={`h-full rounded-full transition-all duration-300 ${
-                            step <= pwStrength.score
-                              ? pwStrength.color
-                              : isLight ? 'bg-slate-200' : 'bg-zinc-800'
-                          }`}
-                        />
-                      ))}
-                    </div>
-                    <p className={`text-[10px] ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>
-                      {pwStrength.hint}
-                    </p>
-                  </div>
-                )}
-              </div>
-
-              {googleSignupTicket && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setGoogleSignupTicket('')
-                    setRegEmail('')
-                    setAuthMode('signin')
-                    setErrorMsg('')
-                  }}
-                  className={`w-full text-[11px] font-medium hover:underline ${
-                    isLight ? 'text-slate-500' : 'text-zinc-400'
-                  }`}
-                >
-                  Cancel and use a different sign-in method
-                </button>
-              )}
-
-              {/* Terms & Conditions agreement */}
-              <div className={`mt-3 flex items-start gap-2.5 ${isLight ? 'bg-slate-50/50 p-3 rounded-xl border border-slate-200' : 'bg-white/[0.03] p-3 rounded-xl border border-white/[0.06]'}`}>
-                <input
-                  type="checkbox"
-                  id="terms-checkbox"
-                  checked={termsAgreed}
-                  onChange={(e) => setTermsAgreed(e.target.checked)}
-                  className={`mt-1 h-4 w-4 shrink-0 rounded transition-colors ${
-                    isLight ? 'text-amber-600 border-slate-300 focus:ring-amber-500' : 'text-amber-500 border-white/[0.2] focus:ring-amber-500'
-                  }`}
-                />
-                <label htmlFor="terms-checkbox" className={`text-xs leading-relaxed cursor-pointer select-none ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
-                  I agree to the{' '}
-                  <Link
-                    to="/terms"
-                    onClick={(e) => e.stopPropagation()}
-                    className="font-semibold underline underline-offset-2 hover:text-amber-500"
-                  >
-                    Terms &amp; Conditions
-                  </Link>{' '}
-                  and{' '}
-                  <Link
-                    to="/privacy"
-                    onClick={(e) => e.stopPropagation()}
-                    className="font-semibold underline underline-offset-2 hover:text-amber-500"
-                  >
-                    Privacy Policy
-                  </Link>.
-                </label>
-              </div>
-
-              {/* Register Submit Button */}
-              <button
-                type="submit"
-                disabled={loading || !termsAgreed}
-                className={`ui-btn ui-btn-primary mt-1 w-full touch-manipulation ${
-                  !termsAgreed ? 'opacity-50 cursor-not-allowed' : ''
+                type="button"
+                role="tab"
+                aria-selected={authMode === 'register'}
+                aria-pressed={authMode === 'register'}
+                onClick={() => switchAuthMode('register')}
+                className={`flex min-h-[42px] cursor-pointer items-center justify-center gap-1.5 rounded-xl px-1.5 py-2 sm:px-2 whitespace-nowrap ${
+                  chatToken ? 'text-[11px] min-[390px]:text-xs' : 'text-xs'
+                } font-semibold transition-all ${
+                  authMode === 'register'
+                    ? isLight
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'bg-[#1f232a] text-amber-300 shadow-sm ring-1 ring-white/10'
+                    : isLight ? 'text-slate-600 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
                 }`}
               >
-                {loading ? (
-                  <div className="h-5 w-5 animate-spin rounded-full border-2 border-[#171204]/30 border-t-[#171204]"></div>
-                ) : (
-                  <>
-                    <span>Create account &amp; enter chat</span>
-                    <ArrowRight className="h-4 w-4" />
-                  </>
-                )}
+                <UserPlus className={`h-3.5 w-3.5 shrink-0 ${chatToken ? 'hidden min-[400px]:block' : ''}`} />
+                <span>Create account</span>
               </button>
 
-              {/* Switch to Sign In link */}
-              <div className="text-center pt-0.5">
+              {chatToken && (
                 <button
                   type="button"
-                  onClick={() => { setAuthMode('signin'); setErrorMsg('') }}
-                  className={`text-xs font-medium underline-offset-4 transition-colors hover:underline ${
-                    isLight ? 'text-slate-600 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
+                  role="tab"
+                  aria-selected={authMode === 'changepassword'}
+                  aria-pressed={authMode === 'changepassword'}
+                  onClick={() => switchAuthMode('changepassword')}
+                  className={`flex min-h-[42px] cursor-pointer items-center justify-center gap-1.5 rounded-xl px-1.5 py-2 sm:px-2 whitespace-nowrap text-[11px] min-[390px]:text-xs font-semibold transition-all ${
+                    authMode === 'changepassword'
+                      ? isLight
+                        ? 'bg-white text-slate-900 shadow-sm'
+                        : 'bg-[#1f232a] text-amber-300 shadow-sm ring-1 ring-white/10'
+                      : isLight ? 'text-slate-600 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
                   }`}
                 >
-                  Already have an account? Sign in →
+                  <KeyRound className="hidden h-3.5 w-3.5 shrink-0 min-[400px]:block" />
+                  <span className="truncate">Password</span>
+                </button>
+              )}
+            </div>
+
+            {/* Error Alert */}
+            {errorMsg && (
+              <div
+                ref={errorRef}
+                role="alert"
+                className={`mb-4 flex items-start gap-2.5 rounded-2xl border px-3.5 py-3 text-xs font-medium animate-shake ${
+                  isLight
+                    ? 'border-rose-200 bg-rose-50 text-rose-700'
+                    : 'border-rose-500/25 bg-rose-500/10 text-rose-300'
+                }`}
+              >
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span className="min-w-0 flex-1 break-words leading-snug">{errorMsg}</span>
+                <button
+                  type="button"
+                  onClick={() => setErrorMsg('')}
+                  aria-label="Dismiss error"
+                  className={`-mr-1 -mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg transition-colors ${
+                    isLight ? 'hover:bg-rose-100 text-rose-600' : 'hover:bg-rose-500/20 text-rose-300'
+                  }`}
+                >
+                  <X className="h-3.5 w-3.5" />
                 </button>
               </div>
-            </form>
-          )}
+            )}
 
-          {/* Divider */}
-          <div className="flex items-center gap-3 py-3">
-            <div className={`h-px flex-1 ${isLight ? 'bg-slate-200' : 'bg-white/[0.08]'}`}></div>
-            <span className={`text-[10px] font-medium uppercase tracking-[0.12em] ${
-              isLight ? 'text-slate-400' : 'text-zinc-500'
-            }`}>
-              or
-            </span>
-            <div className={`h-px flex-1 ${isLight ? 'bg-slate-200' : 'bg-white/[0.08]'}`}></div>
+            {/* TAB 1: SIGN IN FORM */}
+            {authMode === 'signin' && (
+              <form onSubmit={handleSignInSubmit} className="space-y-3.5">
+                {/* Identifier Input */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label htmlFor="login-identifier" className="field-label flex items-center gap-1.5">
+                      <IdentifierKindIcon
+                        kind={detectedLoginType?.kind}
+                        className={`h-3.5 w-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}
+                      />
+                      <span>Username, Email or Mobile</span>
+                    </label>
+                    {detectedLoginType && (
+                      <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-bold animate-fade-in ${
+                        detectedLoginType.color
+                      } ${isLight ? 'bg-slate-100' : 'bg-white/[0.06]'}`}>
+                        <CheckCircle className="h-3 w-3 shrink-0" />
+                        <span>{detectedLoginType.label}</span>
+                      </span>
+                    )}
+                  </div>
+
+                  <div className={compositeBoxClass('px-3')}>
+                    <IdentifierKindIcon
+                      kind={detectedLoginType?.kind}
+                      className={`mr-2.5 h-4 w-4 shrink-0 ${
+                        detectedLoginType
+                          ? detectedLoginType.color
+                          : isLight ? 'text-slate-400' : 'text-zinc-500'
+                      }`}
+                    />
+                    <input
+                      id="login-identifier"
+                      type="text"
+                      inputMode="text"
+                      autoComplete="username"
+                      aria-label="Username, email address or mobile number"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck="false"
+                      placeholder="@username, email or 10-digit mobile"
+                      value={loginIdentifier}
+                      onChange={(e) => {
+                        if (errorMsg) setErrorMsg('')
+                        setLoginIdentifier(e.target.value)
+                      }}
+                      className={`min-w-0 flex-1 bg-transparent py-2.5 text-sm font-medium placeholder:font-normal focus:outline-none ${
+                        isLight
+                          ? 'text-slate-900 placeholder:text-slate-400'
+                          : 'text-white placeholder:text-zinc-500'
+                      }`}
+                      required
+                    />
+                    {loginIdentifier && (
+                      <button
+                        type="button"
+                        onClick={() => setLoginIdentifier('')}
+                        aria-label="Clear username, email or mobile"
+                        className={`ml-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition-colors ${
+                          isLight ? 'text-slate-400 hover:bg-slate-100 hover:text-slate-700' : 'text-zinc-400 hover:bg-white/[0.08] hover:text-white'
+                        }`}
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Password Input */}
+                <PasswordInputField
+                  id="login-password"
+                  label="Password"
+                  value={loginPassword}
+                  onChange={(e) => {
+                    if (errorMsg) setErrorMsg('')
+                    setLoginPassword(e.target.value)
+                  }}
+                  showPassword={showLoginPassword}
+                  onToggleVisibility={() => setShowLoginPassword((prev) => !prev)}
+                  autoComplete="current-password"
+                  placeholder="Enter your password"
+                  isLight={isLight}
+                />
+
+                {/* Sign In Submit Button */}
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="ui-btn ui-btn-primary mt-1 min-h-[48px] w-full rounded-2xl text-[14.5px] font-bold touch-manipulation"
+                >
+                  {loading ? (
+                    <Loader2 className="h-5 w-5 animate-spin text-[#171204]" />
+                  ) : (
+                    <>
+                      <span>Sign in to {chatBrandName}</span>
+                      <ArrowRight className="h-4 w-4" />
+                    </>
+                  )}
+                </button>
+
+                {/* Quick Navigation & Support Row */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => switchAuthMode('register')}
+                    className={`text-xs font-semibold underline-offset-4 transition-colors hover:underline ${
+                      isLight ? 'text-amber-700 hover:text-amber-900' : 'text-amber-400 hover:text-amber-300'
+                    }`}
+                  >
+                    Create an account →
+                  </button>
+                  <Link
+                    to="/support"
+                    className={`text-xs font-medium underline-offset-4 transition-colors hover:underline ${
+                      isLight ? 'text-slate-500 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    Trouble signing in?
+                  </Link>
+                </div>
+              </form>
+            )}
+
+            {/* TAB 3: CHANGE PASSWORD FORM */}
+            {authMode === 'changepassword' && (
+              <form onSubmit={handleChangePasswordSubmit} className="space-y-3.5">
+                <div className={`flex items-start gap-2.5 rounded-2xl border p-3 text-[11.5px] leading-relaxed ${
+                  isLight
+                    ? 'border-amber-200/80 bg-amber-50/70 text-amber-900'
+                    : 'border-amber-500/20 bg-amber-500/[0.07] text-amber-200'
+                }`}>
+                  <KeyRound className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>
+                    Changing your password signs you out of all devices. You will need to sign in again using your new password.
+                  </span>
+                </div>
+
+                <PasswordInputField
+                  id="cp-current-password"
+                  label="Current Password"
+                  value={cpCurrentPassword}
+                  onChange={(e) => {
+                    if (errorMsg) setErrorMsg('')
+                    setCpCurrentPassword(e.target.value)
+                  }}
+                  showPassword={cpShowCurrent}
+                  onToggleVisibility={() => setCpShowCurrent((prev) => !prev)}
+                  autoComplete="current-password"
+                  placeholder="Enter your current password"
+                  isLight={isLight}
+                />
+
+                <div>
+                  <PasswordInputField
+                    id="cp-new-password"
+                    label="New Password"
+                    value={cpNewPassword}
+                    onChange={(e) => {
+                      if (errorMsg) setErrorMsg('')
+                      setCpNewPassword(e.target.value)
+                    }}
+                    showPassword={cpShowNew}
+                    onToggleVisibility={() => setCpShowNew((prev) => !prev)}
+                    autoComplete="new-password"
+                    placeholder="Min 8 chars (A-Z, a-z, 0-9)"
+                    isLight={isLight}
+                  />
+                  <PasswordStrengthIndicator password={cpNewPassword} isLight={isLight} />
+                </div>
+
+                <PasswordInputField
+                  id="cp-confirm-password"
+                  label="Confirm New Password"
+                  value={cpConfirmPassword}
+                  onChange={(e) => {
+                    if (errorMsg) setErrorMsg('')
+                    setCpConfirmPassword(e.target.value)
+                  }}
+                  showPassword={cpShowConfirm}
+                  onToggleVisibility={() => setCpShowConfirm((prev) => !prev)}
+                  autoComplete="new-password"
+                  placeholder="Re-enter your new password"
+                  isLight={isLight}
+                  badge={
+                    cpPasswordsMatch ? (
+                      <span className="inline-flex items-center gap-1 text-[10.5px] font-bold text-emerald-500">
+                        <CheckCircle className="h-3 w-3" />
+                        <span>Matches</span>
+                      </span>
+                    ) : cpPasswordsMismatch ? (
+                      <span className="inline-flex items-center gap-1 text-[10.5px] font-bold text-rose-500">
+                        <XCircle className="h-3 w-3" />
+                        <span>Does not match</span>
+                      </span>
+                    ) : null
+                  }
+                />
+
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="ui-btn ui-btn-primary mt-1 min-h-[48px] w-full rounded-2xl text-[14px] font-bold touch-manipulation"
+                >
+                  {loading ? (
+                    <Loader2 className="h-5 w-5 animate-spin text-[#171204]" />
+                  ) : (
+                    <>
+                      <span>Change Password &amp; Sign Out Everywhere</span>
+                      <Lock className="h-4 w-4" />
+                    </>
+                  )}
+                </button>
+
+                <div className="pt-0.5 text-center">
+                  <button
+                    type="button"
+                    onClick={handleBackFromPasswordChange}
+                    className={`inline-flex items-center gap-1 text-xs font-semibold underline-offset-4 transition-colors hover:underline ${
+                      isLight ? 'text-slate-600 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    <ArrowLeft className="h-3.5 w-3.5" />
+                    <span>{chatToken ? 'Back to Chat' : 'Back to Sign in'}</span>
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {/* TAB 2: CREATE ACCOUNT FORM */}
+            {authMode === 'register' && (
+              <form onSubmit={handleRegisterSubmit} className="space-y-4">
+                {googleSignupTicket && (
+                  <div className={`flex items-start gap-2.5 rounded-2xl border p-3 text-[12px] font-medium leading-snug ${
+                    isLight
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                      : 'border-emerald-500/25 bg-emerald-500/10 text-emerald-300'
+                  }`}>
+                    <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0" />
+                    <span>
+                      Google account verified. Choose your username, password, mobile number and gender to create your Chat id.
+                    </span>
+                  </div>
+                )}
+
+                {/* Group 1: Public Profile */}
+                <div className={`space-y-3 rounded-2xl border p-3.5 ${
+                  isLight ? 'border-slate-200/80 bg-slate-50/60' : 'border-white/[0.06] bg-white/[0.02]'
+                }`}>
+                  <div className={`text-[10.5px] font-bold uppercase tracking-[0.12em] ${
+                    isLight ? 'text-slate-500' : 'text-zinc-400'
+                  }`}>
+                    1. Your Profile
+                  </div>
+
+                  {/* Full Name */}
+                  <div className="space-y-1.5">
+                    <label htmlFor="reg-fullname" className="field-label flex items-center gap-1.5">
+                      <User className={`h-3.5 w-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
+                      <span>Full Name</span>
+                    </label>
+                    <input
+                      id="reg-fullname"
+                      type="text"
+                      inputMode="text"
+                      autoComplete="name"
+                      aria-label="Full name"
+                      autoCapitalize="words"
+                      autoCorrect="off"
+                      placeholder="e.g. Jaydev Mahato"
+                      value={regFullName}
+                      onChange={(e) => {
+                        if (errorMsg) setErrorMsg('')
+                        setRegFullName(e.target.value)
+                      }}
+                      className="ui-input"
+                      required
+                    />
+                  </div>
+
+                  {/* Unique Handle (@username) */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label htmlFor="reg-username" className="field-label flex items-center gap-1.5">
+                        <AtSign className={`h-3.5 w-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
+                        <span>Unique Handle</span>
+                      </label>
+                      <span className={`text-[10.5px] ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                        No email domains
+                      </span>
+                    </div>
+
+                    <div className={compositeBoxClass('overflow-hidden')}>
+                      <span className={`flex h-full min-h-[46px] shrink-0 items-center border-r px-3.5 font-black text-sm ${
+                        isLight
+                          ? 'border-slate-200 bg-slate-50 text-amber-600'
+                          : 'border-white/[0.08] bg-white/[0.04] text-[#facc15]'
+                      }`}>
+                        @
+                      </span>
+                      <input
+                        id="reg-username"
+                        type="text"
+                        inputMode="text"
+                        autoComplete="off"
+                        aria-label="Unique username handle"
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck="false"
+                        placeholder="choose_handle"
+                        value={regUsername}
+                        onChange={(e) => handleUsernameChange(e.target.value)}
+                        className={`min-w-0 flex-1 bg-transparent px-3 py-2.5 font-mono text-sm font-medium placeholder:font-normal focus:outline-none ${
+                          isLight
+                            ? 'text-slate-900 placeholder:text-slate-400'
+                            : 'text-white placeholder:text-zinc-500'
+                        }`}
+                        required
+                      />
+                      <div className="flex shrink-0 items-center pr-3">
+                        {usernameStatus.checking && (
+                          <Loader2 className="h-4 w-4 animate-spin text-amber-500" />
+                        )}
+                        {!usernameStatus.checking && usernameStatus.available === true && (
+                          <CheckCircle className="h-4 w-4 text-emerald-500" />
+                        )}
+                        {!usernameStatus.checking && usernameStatus.available === false && (
+                          <XCircle className="h-4 w-4 text-rose-500" />
+                        )}
+                      </div>
+                    </div>
+
+                    {usernameStatus.message && (
+                      <p
+                        aria-live="polite"
+                        className={`text-[11px] font-medium transition-all ${
+                          usernameStatus.available === true
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : usernameStatus.available === false
+                              ? 'text-rose-500'
+                              : isLight ? 'text-slate-500' : 'text-zinc-400'
+                        }`}
+                      >
+                        {usernameStatus.message}
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Gender — Tactile Mobile Pill Selector */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span id="reg-gender-label" className="field-label flex items-center gap-1.5">
+                        <Users className={`h-3.5 w-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
+                        <span>Gender</span>
+                      </span>
+                      {regGender && (
+                        <span className="text-[10.5px] font-semibold text-emerald-500">
+                          Selected
+                        </span>
+                      )}
+                    </div>
+                    <div
+                      role="radiogroup"
+                      aria-labelledby="reg-gender-label"
+                      className={`grid grid-cols-2 gap-2 rounded-xl ${
+                        errorMsg === 'Please select your gender.' ? 'ring-2 ring-rose-500/60 p-1' : ''
+                      }`}
+                    >
+                      {GENDER_OPTIONS.map((opt) => {
+                        const selected = regGender === opt.value
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            role="radio"
+                            aria-checked={selected}
+                            onClick={() => {
+                              if (errorMsg) setErrorMsg('')
+                              setRegGender(opt.value)
+                            }}
+                            className={`flex min-h-[42px] items-center justify-between gap-1.5 rounded-xl border px-3 py-2 text-left text-xs font-semibold transition-all ${
+                              selected
+                                ? isLight
+                                  ? 'border-amber-500 bg-amber-50 text-amber-950 shadow-xs'
+                                  : 'border-[#facc15] bg-[#facc15]/15 text-amber-200'
+                                : isLight
+                                  ? 'border-slate-200 bg-white text-slate-700 hover:border-slate-300'
+                                  : 'border-white/[0.09] bg-[#14171b] text-zinc-300 hover:border-white/20'
+                            }`}
+                          >
+                            <span className="truncate">{opt.label}</span>
+                            {selected && (
+                              <Check className={`h-3.5 w-3.5 shrink-0 ${
+                                isLight ? 'text-amber-600' : 'text-[#facc15]'
+                              }`} />
+                            )}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Group 2: Contact & Security */}
+                <div className={`space-y-3 rounded-2xl border p-3.5 ${
+                  isLight ? 'border-slate-200/80 bg-slate-50/60' : 'border-white/[0.06] bg-white/[0.02]'
+                }`}>
+                  <div className={`text-[10.5px] font-bold uppercase tracking-[0.12em] ${
+                    isLight ? 'text-slate-500' : 'text-zinc-400'
+                  }`}>
+                    2. Contact &amp; Security
+                  </div>
+
+                  {/* Email Address */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label htmlFor="reg-email" className="field-label flex items-center gap-1.5">
+                        <Mail className={`h-3.5 w-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
+                        <span>Email Address</span>
+                      </label>
+                      {googleSignupTicket && (
+                        <span className="inline-flex items-center gap-1 text-[10.5px] font-bold text-emerald-500">
+                          <CheckCircle className="h-3 w-3" />
+                          <span>Verified by Google</span>
+                        </span>
+                      )}
+                    </div>
+                    <input
+                      id="reg-email"
+                      type="email"
+                      inputMode="email"
+                      autoComplete="email"
+                      aria-label="Email address"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck="false"
+                      placeholder="you@example.com"
+                      value={regEmail}
+                      onChange={(e) => {
+                        if (errorMsg) setErrorMsg('')
+                        setRegEmail(e.target.value)
+                      }}
+                      readOnly={Boolean(googleSignupTicket)}
+                      className={`ui-input ${googleSignupTicket ? 'cursor-not-allowed opacity-75' : ''}`}
+                      required
+                    />
+                  </div>
+
+                  {/* Mobile Number (Indian +91 Composite Input) */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label htmlFor="reg-phone" className="field-label flex items-center gap-1.5">
+                        <Smartphone className={`h-3.5 w-3.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
+                        <span>Mobile Number</span>
+                      </label>
+                      {regPhone.length === 10 && (
+                        <span className="inline-flex items-center gap-1 text-[10.5px] font-bold text-emerald-500 animate-fade-in">
+                          <CheckCircle className="h-3 w-3" />
+                          <span>Valid 10-digit</span>
+                        </span>
+                      )}
+                    </div>
+
+                    <div className={compositeBoxClass(
+                      `overflow-hidden ${regPhone.length === 10 ? (isLight ? '!border-emerald-500/70' : '!border-emerald-500/60') : ''}`
+                    )}>
+                      <div className={`flex h-full min-h-[46px] shrink-0 select-none items-center gap-1.5 border-r px-3 ${
+                        isLight
+                          ? 'border-slate-200 bg-slate-50 text-slate-800'
+                          : 'border-white/[0.08] bg-white/[0.04] text-zinc-200'
+                      }`}>
+                        <span className="text-sm leading-none" role="img" aria-label="India flag">🇮🇳</span>
+                        <span className={`text-xs font-black ${isLight ? 'text-amber-700' : 'text-[#facc15]'}`}>+91</span>
+                      </div>
+                      <input
+                        id="reg-phone"
+                        type="tel"
+                        inputMode="numeric"
+                        pattern="[0-9 ]*"
+                        title="Enter a 10-digit Indian mobile number"
+                        aria-label="Indian mobile number"
+                        autoComplete="tel-national"
+                        maxLength={11}
+                        placeholder="98765 43210"
+                        value={formatIndianPhone(regPhone)}
+                        onChange={handlePhoneChange}
+                        required
+                        className={`min-w-0 flex-1 bg-transparent px-3 py-2.5 text-sm font-medium tracking-wide placeholder:font-normal focus:outline-none ${
+                          isLight
+                            ? 'text-slate-900 placeholder:text-slate-400'
+                            : 'text-white placeholder:text-zinc-500'
+                        }`}
+                      />
+                      {regPhone.length === 10 && (
+                        <CheckCircle className="mr-3 h-4 w-4 shrink-0 text-emerald-500 animate-fade-in pointer-events-none" />
+                      )}
+                    </div>
+
+                    <p className={`text-[10.5px] ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                      10-digit Indian mobile number (e.g. 98765 43210)
+                    </p>
+                  </div>
+
+                  {/* Create Password + Live Requirements & Strength */}
+                  <div>
+                    <PasswordInputField
+                      id="reg-password"
+                      label="Create Password"
+                      value={regPassword}
+                      onChange={(e) => {
+                        if (errorMsg) setErrorMsg('')
+                        setRegPassword(e.target.value)
+                      }}
+                      showPassword={showRegPassword}
+                      onToggleVisibility={() => setShowRegPassword((prev) => !prev)}
+                      autoComplete="new-password"
+                      placeholder="Min 8 chars (A-Z, a-z, 0-9)"
+                      isLight={isLight}
+                    />
+                    <PasswordStrengthIndicator password={regPassword} isLight={isLight} />
+                  </div>
+                </div>
+
+                {googleSignupTicket && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setGoogleSignupTicket('')
+                      setRegEmail('')
+                      switchAuthMode('signin')
+                    }}
+                    className={`w-full py-1 text-center text-[11.5px] font-medium hover:underline ${
+                      isLight ? 'text-slate-600' : 'text-zinc-400'
+                    }`}
+                  >
+                    Cancel and use a different sign-in method
+                  </button>
+                )}
+
+                {/* Terms & Conditions Agreement */}
+                <label
+                  htmlFor="terms-checkbox"
+                  className={`flex cursor-pointer select-none items-start gap-3 rounded-2xl border p-3.5 transition-colors ${
+                    termsAgreed
+                      ? isLight
+                        ? 'border-amber-300 bg-amber-50/50'
+                        : 'border-amber-400/30 bg-amber-400/[0.06]'
+                      : isLight
+                        ? 'border-slate-200 bg-slate-50/70 hover:border-slate-300'
+                        : 'border-white/[0.08] bg-white/[0.03] hover:border-white/15'
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    id="terms-checkbox"
+                    checked={termsAgreed}
+                    onChange={(e) => {
+                      if (errorMsg) setErrorMsg('')
+                      setTermsAgreed(e.target.checked)
+                    }}
+                    className={`mt-0.5 h-5 w-5 shrink-0 rounded-md accent-amber-500 transition-colors ${
+                      isLight ? 'border-slate-300' : 'border-white/20'
+                    }`}
+                  />
+                  <span className={`text-xs leading-relaxed ${isLight ? 'text-slate-600' : 'text-zinc-300'}`}>
+                    I agree to the{' '}
+                    <Link
+                      to="/terms"
+                      onClick={(e) => e.stopPropagation()}
+                      className="font-semibold underline underline-offset-2 hover:text-amber-500"
+                    >
+                      Terms &amp; Conditions
+                    </Link>{' '}
+                    and{' '}
+                    <Link
+                      to="/privacy"
+                      onClick={(e) => e.stopPropagation()}
+                      className="font-semibold underline underline-offset-2 hover:text-amber-500"
+                    >
+                      Privacy Policy
+                    </Link>.
+                  </span>
+                </label>
+
+                {/* Register Submit Button */}
+                <button
+                  type="submit"
+                  disabled={loading || !termsAgreed}
+                  className={`ui-btn ui-btn-primary min-h-[48px] w-full rounded-2xl text-[14.5px] font-bold touch-manipulation ${
+                    !termsAgreed ? 'opacity-50 cursor-not-allowed' : ''
+                  }`}
+                >
+                  {loading ? (
+                    <Loader2 className="h-5 w-5 animate-spin text-[#171204]" />
+                  ) : (
+                    <>
+                      <span>Create account &amp; enter chat</span>
+                      <ArrowRight className="h-4 w-4" />
+                    </>
+                  )}
+                </button>
+
+                {!termsAgreed && (
+                  <p className={`text-center text-[11px] ${isLight ? 'text-slate-500' : 'text-zinc-500'}`}>
+                    Tick the Terms &amp; Privacy box above to continue
+                  </p>
+                )}
+
+                <div className="pt-0.5 text-center">
+                  <button
+                    type="button"
+                    onClick={() => switchAuthMode('signin')}
+                    className={`text-xs font-semibold underline-offset-4 transition-colors hover:underline ${
+                      isLight ? 'text-slate-600 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    Already have an account? Sign in →
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {/* Google OAuth Section */}
+            {showGoogleSection && (
+              <>
+                <div className="flex items-center gap-3 py-3.5">
+                  <div className={`h-px flex-1 ${isLight ? 'bg-slate-200' : 'bg-white/[0.08]'}`} />
+                  <span className={`text-[10.5px] font-semibold uppercase tracking-[0.14em] ${
+                    isLight ? 'text-slate-400' : 'text-zinc-500'
+                  }`}>
+                    or continue with
+                  </span>
+                  <div className={`h-px flex-1 ${isLight ? 'bg-slate-200' : 'bg-white/[0.08]'}`} />
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleGoogleLogin}
+                  disabled={loading}
+                  className="ui-btn ui-btn-secondary min-h-[48px] w-full gap-3 rounded-2xl text-sm font-semibold touch-manipulation"
+                >
+                  <GoogleIcon />
+                  <span>Continue with Google</span>
+                </button>
+              </>
+            )}
+
+            {/* Security & Account Isolation Guarantee */}
+            <div className={`mt-5 space-y-2 border-t pt-4 ${isLight ? 'border-slate-200/90' : 'border-white/[0.07]'}`}>
+              <div className={`flex items-start gap-2.5 text-[11.5px] leading-relaxed ${
+                isLight ? 'text-slate-600' : 'text-zinc-400'
+              }`}>
+                <Lock className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${isLight ? 'text-amber-700' : 'text-amber-400'}`} />
+                <span>
+                  <strong className={`font-semibold ${isLight ? 'text-slate-900' : 'text-zinc-200'}`}>Isolated account.</strong>{' '}
+                  Sign in anytime with your username, email or mobile number and password.
+                </span>
+              </div>
+              <div className={`flex items-center gap-2.5 text-[11px] font-medium ${
+                isLight ? 'text-slate-500' : 'text-zinc-500'
+              }`}>
+                <CheckCircle className={`h-3.5 w-3.5 shrink-0 ${isLight ? 'text-emerald-600' : 'text-emerald-500'}`} />
+                <span>Encrypted messaging · Private and secure</span>
+              </div>
+            </div>
           </div>
 
-          {/* Login with Google — creates/uses chat-only identity */}
-          <button
-            type="button"
-            onClick={handleGoogleLogin}
-            disabled={loading}
-            className="ui-btn ui-btn-secondary w-full touch-manipulation gap-3"
-          >
-            <GoogleIcon />
-            <span>Continue with Google</span>
-          </button>
-
-          {/* Security & Notification Isolation Guarantee */}
-          <div className={`mt-5 space-y-2 border-t pt-4 ${isLight ? 'border-slate-200' : 'border-white/[0.07]'}`}>
-            <div className={`flex items-start gap-2 text-[11px] leading-relaxed ${
-              isLight ? 'text-slate-600' : 'text-zinc-400'
-            }`}>
-              <Lock className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${isLight ? 'text-amber-700' : 'text-amber-400'}`} />
-              <span>
-                <strong className={`font-semibold ${isLight ? 'text-slate-900' : 'text-zinc-200'}`}>Isolated account.</strong>{' '}
-                Sign in anytime with your username, email or mobile number and password.
+          {/* Web-only Official Android APK Promo Card (hidden inside native APK) */}
+          {!isNativeApp && authMode !== 'changepassword' && (
+            <a
+              href="/downloads/official-chat.apk"
+              download="official-chat.apk"
+              className={`mt-3 flex items-center justify-between gap-3 rounded-2xl border px-4 py-3 transition-colors ${
+                isLight
+                  ? 'border-slate-200/90 bg-white/85 text-slate-800 hover:bg-white shadow-xs'
+                  : 'border-white/[0.08] bg-[#101216]/90 text-zinc-200 hover:bg-[#15181e]'
+              }`}
+            >
+              <div className="flex min-w-0 items-center gap-3">
+                <div className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
+                  isLight ? 'bg-amber-100 text-amber-800' : 'bg-amber-400/15 text-[#facc15]'
+                }`}>
+                  <Smartphone className="h-4.5 w-4.5" />
+                </div>
+                <div className="min-w-0">
+                  <p className="truncate text-xs font-bold">Get the {chatBrandName} Android App</p>
+                  <p className={`truncate text-[11px] ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                    Faster calls &amp; instant push alerts
+                  </p>
+                </div>
+              </div>
+              <span className={`inline-flex shrink-0 items-center gap-1 rounded-xl px-2.5 py-1.5 text-[11px] font-bold ${
+                isLight ? 'bg-slate-900 text-white' : 'bg-[#facc15] text-[#171204]'
+              }`}>
+                <Download className="h-3.5 w-3.5" />
+                <span>APK</span>
               </span>
-            </div>
-            <div className={`flex items-center gap-2 text-[10px] font-medium ${
-              isLight ? 'text-slate-500' : 'text-zinc-500'
-            }`}>
-              <CheckCircle className={`h-3.5 w-3.5 shrink-0 ${isLight ? 'text-emerald-600' : 'text-emerald-500'}`} />
-              <span>Encrypted messaging · Private and secure</span>
-            </div>
-          </div>
-        </div>
-      </main>
+            </a>
+          )}
+        </main>
 
-      {/* FOOTER */}
-      <footer className={`py-3 pb-[max(0.9rem,env(safe-area-inset-bottom,0px))] text-center text-[10px] font-medium ${
-        isLight ? 'text-slate-500' : 'text-zinc-500'
-      }`}>
-        <div className="flex flex-wrap items-center justify-center gap-1.5">
-          <Link
-            to="/terms"
-            className={`underline underline-offset-2 hover:underline transition-colors ${
-              isLight ? 'text-slate-600 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
-            }`}
-          >
-            Terms
-          </Link>
-          <span className="text-zinc-300">·</span>
-          <Link
-            to="/about"
-            className={`underline underline-offset-2 hover:underline transition-colors ${
-              isLight ? 'text-slate-600 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
-            }`}
-          >
-            About
-          </Link>
-          <span className="text-zinc-300">·</span>
-          <Link
-            to="/privacy"
-            className={`underline underline-offset-2 hover:underline transition-colors ${
-              isLight ? 'text-slate-600 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
-            }`}
-          >
-            Privacy
-          </Link>
-          <span className="text-zinc-300">·</span>
-          <Link
-            to="/support"
-            className={`underline underline-offset-2 hover:underline transition-colors ${
-              isLight ? 'text-slate-600 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
-            }`}
-          >
-            Support
-          </Link>
-          <span className="text-zinc-300">·</span>
-          <Link
-            to="/grievance"
-            className={`underline underline-offset-2 hover:underline transition-colors ${
-              isLight ? 'text-slate-600 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
-            }`}
-          >
-            Grievance
-          </Link>
-          <span className="text-zinc-300">·</span>
-          <Link
-            to="/delete-account"
-            className={`underline underline-offset-2 hover:underline transition-colors ${
-              isLight ? 'text-slate-600 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
-            }`}
-          >
-            Delete Account
-          </Link>
-        </div>
-        <div className="mt-1">{chatBrandName} · Private standalone messenger</div>
-      </footer>
+        {/* Footer Links — spacious mobile touch targets */}
+        <footer className={`py-3 pb-[max(1rem,env(safe-area-inset-bottom,0px))] text-center text-[11px] font-medium ${
+          isLight ? 'text-slate-500' : 'text-zinc-500'
+        }`}>
+          <nav aria-label="Legal and support" className="flex flex-wrap items-center justify-center gap-1.5">
+            {[
+              { to: '/terms', label: 'Terms' },
+              { to: '/about', label: 'About' },
+              { to: '/privacy', label: 'Privacy' },
+              { to: '/support', label: 'Support' },
+              { to: '/grievance', label: 'Grievance' },
+              { to: '/delete-account', label: 'Delete Account' },
+            ].map((item) => (
+              <Link
+                key={item.to}
+                to={item.to}
+                className={`inline-flex min-h-[32px] items-center rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                  isLight
+                    ? 'text-slate-600 hover:bg-slate-200/70 hover:text-slate-900'
+                    : 'text-zinc-400 hover:bg-white/[0.06] hover:text-white'
+                }`}
+              >
+                {item.label}
+              </Link>
+            ))}
+          </nav>
+          <div className="mt-1.5 text-[10.5px] opacity-80">
+            {chatBrandName} · Private standalone messenger
+          </div>
+        </footer>
       </div>
 
       <AppOnlyFeatureNotice
