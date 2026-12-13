@@ -27,8 +27,12 @@ export async function initNativePlugins() {
   }
 
   try {
-    // Splash screen: hide after a short duration (also hidden in CSS via .splash-screen-exit)
-    await SplashScreen.hide()
+    // Wait a paint frame so the WebView animated splash is on-screen before
+    // cross-fading out the static native Android launch drawable.
+    if (typeof requestAnimationFrame === 'function') {
+      await new Promise((resolve) => requestAnimationFrame(() => resolve()))
+    }
+    await SplashScreen.hide({ fadeOutDuration: 220 })
   } catch {
     /* splash screen not available */
   }

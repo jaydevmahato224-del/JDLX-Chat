@@ -31,7 +31,15 @@ import {
   dispatchRegisteredNativeBackHandlers,
 } from './utils/nativeBackHandler'
 import ApkUpdatePrompt from './components/ApkUpdatePrompt'
+import LaunchSplashScreen from './components/LaunchSplashScreen'
 import { initAds, setAdsRoute } from './utils/adManager'
+import {
+  SPLASH_EXIT_DURATION_MS,
+  SPLASH_MAX_HOLD_MS,
+  SPLASH_MIN_DURATION_MS,
+  resolveSplashStatusText,
+  shouldBypassSplashDelay,
+} from './utils/splashHelpers'
 
 // Keeps the centralized ad manager's route in sync so ads can only ever
 // appear on allowlisted routes (chat list / about) and are hidden
@@ -157,6 +165,57 @@ function App() {
   const [apkUpdate, setApkUpdate] = useState(() => getApkUpdateSnapshot())
   const [retryingSession, setRetryingSession] = useState(false)
   const [confirmReconnectSignOut, setConfirmReconnectSignOut] = useState(false)
+
+  // Branded cold-start splash screen lifecycle (hands off cleanly from
+  // #pwa-splash-loader and Android's static @drawable/splash).
+  const [splashPhase, setSplashPhase] = useState(() => {
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    const loc = typeof window !== 'undefined' ? window.location : null
+    return shouldBypassSplashDelay({
+      isActiveCall: Boolean(useChatStore.getState().activeCall),
+      pathname: loc?.pathname,
+      search: loc?.search,
+      hash: loc?.hash,
+      prefersReducedMotion,
+    })
+      ? 'done'
+      : 'visible'
+  })
+  const [splashMinReady, setSplashMinReady] = useState(() => splashPhase === 'done')
+  const [splashMaxReached, setSplashMaxReached] = useState(false)
+
+  useEffect(() => {
+    if (activeCall && splashPhase !== 'done') {
+      setSplashPhase('done')
+    }
+  }, [activeCall, splashPhase])
+
+  useEffect(() => {
+    if (splashPhase !== 'visible') return undefined
+    const minTimer = setTimeout(() => setSplashMinReady(true), SPLASH_MIN_DURATION_MS)
+    const maxTimer = setTimeout(() => setSplashMaxReached(true), SPLASH_MAX_HOLD_MS)
+    return () => {
+      clearTimeout(minTimer)
+      clearTimeout(maxTimer)
+    }
+  }, [splashPhase])
+
+  useEffect(() => {
+    if (splashPhase !== 'visible') return undefined
+    if (!splashMinReady) return undefined
+    if (authHydrating && !splashMaxReached) return undefined
+    setSplashPhase('exiting')
+    return undefined
+  }, [splashPhase, splashMinReady, authHydrating, splashMaxReached])
+
+  useEffect(() => {
+    if (splashPhase !== 'exiting') return undefined
+    const exitTimer = setTimeout(() => setSplashPhase('done'), SPLASH_EXIT_DURATION_MS)
+    return () => clearTimeout(exitTimer)
+  }, [splashPhase])
 
   useEffect(() => {
     const unregisterSafety = registerUpdateSafetyReader(() => {
@@ -433,18 +492,17 @@ function App() {
 
   const isChatAuthed = Boolean(chatToken && chatUser)
   const isDark = resolvedChatTheme === 'dark'
+  const splashStatusText = resolveSplashStatusText({
+    authHydrating,
+    sessionReconnectPending,
+    isNative: isCapacitorNative(),
+  })
   const routeFallback = (
-    <div
-      role="status"
-      aria-live="polite"
-      aria-label="Loading JDLX Chat"
-      className={`min-h-[100dvh] flex flex-col items-center justify-center gap-4 ${isDark ? 'bg-[#090a0c]' : 'bg-[#f6f7f9]'}`}
-    >
-      <div className={`w-11 h-11 rounded-2xl border flex items-center justify-center overflow-hidden ${isDark ? 'border-white/10 bg-[#141519]' : 'border-slate-200 bg-white shadow-sm'}`}>
-        <img src="/logo192.png" alt="" className="w-full h-full object-contain" />
-      </div>
-      <div className={`w-6 h-6 rounded-full border-2 border-t-transparent animate-spin ${isDark ? 'border-white/15 border-t-[#f0b429]' : 'border-slate-300 border-t-[#c98a04]'}`} />
-    </div>
+    <LaunchSplashScreen
+      isDark={isDark}
+      statusText={splashStatusText}
+      showFooter={false}
+    />
   )
 
   const sessionReconnectScreen = (
@@ -640,6 +698,14 @@ function App() {
         </div>
       )}
       </Suspense>
+
+      {splashPhase !== 'done' && (
+        <LaunchSplashScreen
+          isDark={isDark}
+          isExiting={splashPhase === 'exiting'}
+          statusText={splashStatusText}
+        />
+      )}
     </Router>
   )
 }

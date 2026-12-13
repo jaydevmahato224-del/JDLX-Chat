@@ -606,19 +606,199 @@ button,
   0% {
     opacity: 1;
     transform: scale(1);
-    filter: blur(0px);
   }
   100% {
     opacity: 0;
-    transform: scale(1.04);
-    filter: blur(3px);
+    transform: scale(1.035);
     visibility: hidden;
   }
 }
 
 .splash-screen-exit {
-  animation: splash-screen-exit 700ms cubic-bezier(0.16, 1, 0.3, 1) forwards !important;
+  animation: splash-screen-exit 520ms cubic-bezier(0.22, 1, 0.36, 1) forwards !important;
   pointer-events: none !important;
+  will-change: transform, opacity;
+}
+
+@keyframes jdlxSplashAura {
+  0%, 100% {
+    opacity: 0.65;
+    transform: scale(0.95);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.06);
+  }
+}
+
+@keyframes jdlxSplashOrbit {
+  0% {
+    transform: rotate(0deg);
+  }
+  100% {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes jdlxSplashRipple {
+  0% {
+    opacity: 0.52;
+    transform: scale(0.9);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.72);
+  }
+}
+
+@keyframes jdlxSplashEmblemIn {
+  0% {
+    opacity: 0.72;
+    transform: scale(0.92) translateY(4px);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.03) translateY(-1px);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes jdlxSplashFloat {
+  0%, 100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-4px);
+  }
+}
+
+@keyframes jdlxSplashSheen {
+  0% {
+    transform: translateX(-165%) skewX(-24deg);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.9;
+  }
+  55% {
+    transform: translateX(220%) skewX(-24deg);
+    opacity: 0;
+  }
+  100% {
+    transform: translateX(220%) skewX(-24deg);
+    opacity: 0;
+  }
+}
+
+@keyframes jdlxSplashBubblePop {
+  0% {
+    opacity: 0;
+    transform: scale(0.55) translate(-4px, 6px);
+  }
+  70% {
+    opacity: 1;
+    transform: scale(1.08) translate(0, -1px);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translate(0, 0);
+  }
+}
+
+@keyframes jdlxSplashDotWave {
+  0%, 70%, 100% {
+    opacity: 0.35;
+    transform: translateY(0) scale(0.85);
+  }
+  35% {
+    opacity: 1;
+    transform: translateY(-2.5px) scale(1.15);
+  }
+}
+
+@keyframes jdlxSplashWordmarkIn {
+  0% {
+    opacity: 0;
+    transform: translateY(8px);
+    letter-spacing: 0.04em;
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+    letter-spacing: -0.02em;
+  }
+}
+
+@keyframes jdlxSplashProgressSweep {
+  0% {
+    transform: translateX(-120%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+.jdlx-splash-aura {
+  animation: jdlxSplashAura 3.4s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.jdlx-splash-orbit {
+  animation: jdlxSplashOrbit 6.5s linear infinite;
+  will-change: transform;
+}
+
+.jdlx-splash-ripple-1 {
+  animation: jdlxSplashRipple 2.4s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.jdlx-splash-ripple-2 {
+  animation: jdlxSplashRipple 2.4s cubic-bezier(0.16, 1, 0.3, 1) 1.2s infinite;
+  will-change: transform, opacity;
+}
+
+.jdlx-splash-emblem {
+  animation:
+    jdlxSplashEmblemIn 560ms cubic-bezier(0.22, 1, 0.36, 1) both,
+    jdlxSplashFloat 3.6s ease-in-out 560ms infinite;
+  will-change: transform, opacity;
+}
+
+.jdlx-splash-sheen {
+  animation: jdlxSplashSheen 2.8s cubic-bezier(0.22, 1, 0.36, 1) 200ms infinite;
+  will-change: transform, opacity;
+}
+
+.jdlx-splash-bubble-badge {
+  animation: jdlxSplashBubblePop 480ms cubic-bezier(0.22, 1, 0.36, 1) 160ms both;
+  will-change: transform, opacity;
+}
+
+.jdlx-splash-dot {
+  animation: jdlxSplashDotWave 1.2s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.jdlx-splash-dot:nth-child(2) {
+  animation-delay: 0.16s;
+}
+
+.jdlx-splash-dot:nth-child(3) {
+  animation-delay: 0.32s;
+}
+
+.jdlx-splash-wordmark {
+  animation: jdlxSplashWordmarkIn 520ms cubic-bezier(0.16, 1, 0.3, 1) 120ms both;
+  will-change: transform, opacity;
+}
+
+.jdlx-splash-progress-beam {
+  animation: jdlxSplashProgressSweep 1.6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  will-change: transform;
 }
 
 @keyframes home-smooth-reveal {
@@ -640,6 +820,20 @@ button,
   .splash-screen-exit {
     animation: none !important;
     opacity: 0 !important;
+  }
+  .jdlx-splash-aura,
+  .jdlx-splash-orbit,
+  .jdlx-splash-ripple-1,
+  .jdlx-splash-ripple-2,
+  .jdlx-splash-emblem,
+  .jdlx-splash-sheen,
+  .jdlx-splash-bubble-badge,
+  .jdlx-splash-dot,
+  .jdlx-splash-wordmark,
+  .jdlx-splash-progress-beam {
+    animation: none !important;
+    opacity: 1 !important;
+    transform: none !important;
   }
   .home-smooth-reveal {
     animation: none !important;
