@@ -3,6 +3,7 @@ import test from 'node:test'
 import {
   buildDownloadFetchCandidates,
   buildForcedDownloadUrl,
+  dataUrlToBlob,
   extensionFromMimeType,
   inferDownloadFilename,
   isBackendMediaPathUrl,
@@ -97,4 +98,19 @@ test('download destination defaults to gallery and only accepts app/gallery', ()
   assert.equal(writeDownloadDestination('bogus', storage), 'gallery')
   assert.equal(readDownloadDestination(storage), 'gallery')
   assert.equal(readDownloadDestination(null), 'gallery')
+})
+
+test('dataUrlToBlob decodes base64 and plain data URIs without fetch()', async () => {
+  const png = dataUrlToBlob('data:image/png;base64,iVBORw0KGgo=')
+  assert.ok(png instanceof Blob)
+  assert.equal(png.type, 'image/png')
+  assert.equal(png.size, 8)
+
+  const txt = dataUrlToBlob('data:text/plain,Hello%20JDLX')
+  assert.ok(txt instanceof Blob)
+  assert.equal(txt.type, 'text/plain')
+  assert.equal(await txt.text(), 'Hello JDLX')
+
+  assert.equal(dataUrlToBlob('https://example.com/a.jpg'), null)
+  assert.equal(dataUrlToBlob('data:invalid'), null)
 })

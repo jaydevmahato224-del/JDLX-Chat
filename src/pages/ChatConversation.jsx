@@ -2513,18 +2513,18 @@ export default function ChatConversation() {
     showPreviewAt(idx)
   }, [showPreviewAt])
 
-  const handleDownloadMedia = useCallback(async (url, customName = '', fallbackPrefix = 'JDLX_Photo') => {
+  const handleDownloadMedia = useCallback(async (url, customName = '', fallbackPrefix = 'JDLX_Photo', fallbackUrl = '') => {
     // Screenshot protection blocks screen CAPTURE (FLAG_SECURE + blank shield
     // + attempt alerts) but never blocks saving media through the app:
     // downloading a photo the user can already see is a legitimate action,
     // so it stays available in protected chats too.
     void roomScreenshotProtectedRef
-    if (!url) return
+    if (!url && !fallbackUrl) return
     setDownloadingPreview(true)
     const isGenericPhoto = !customName && fallbackPrefix === 'JDLX_Photo'
     const toastId = toast.loading(isGenericPhoto ? 'Downloading photo...' : 'Downloading file...')
     try {
-      const result = await downloadMediaUrl({ url, customName, fallbackPrefix })
+      const result = await downloadMediaUrl({ url: url || fallbackUrl, customName, fallbackPrefix, fallbackUrl })
       if (result?.ok) {
         const successText = result?.savedTo === 'gallery'
           ? 'Saved to Gallery (JDLX Chat folder)'
@@ -2665,7 +2665,9 @@ export default function ChatConversation() {
       } else if (e.key === 'f' || e.key === 'F') {
         toggleFullscreen()
       } else if ((e.key === 'd' || e.key === 'D') && !isAvatar) {
-        handleDownloadMedia(selectedPreviewImage)
+        const currentItem = previewImagesRef.current?.[previewIndexRef.current]
+        const fallback = currentItem?.remote_url || (currentItem?.url !== selectedPreviewImage ? currentItem?.url : '')
+        handleDownloadMedia(selectedPreviewImage, '', 'JDLX_Photo', fallback || '')
       } else if ((e.key === 'c' || e.key === 'C') && !isAvatar) {
         handleCopyMedia(selectedPreviewImage)
       }
@@ -7768,6 +7770,7 @@ export default function ChatConversation() {
       ))
       .map((m, idx) => ({
         url: chatMediaSource(m),
+        remote_url: m._localMediaUrl && m.media_url ? resolveMediaUrl(m.media_url) : undefined,
         id: m.id,
         caption: getMeaningfulMessageText(m),
         sender_name: m.sender_name,

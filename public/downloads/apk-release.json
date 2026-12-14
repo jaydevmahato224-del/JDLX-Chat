@@ -1,17 +1,22 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.26",
-  "versionCode": 29,
+  "versionName": "1.2.27",
+  "versionCode": 30,
   "channel": "production",
-  "releaseTitle": "Galaxy Media Viewer, Bright Theme, Recovery PIN & Admin Reconnect",
-  "releasedAt": "2026-12-14T05:58:16Z",
-  "sizeBytes": 4204829,
-  "sha256": "241eabc957014a03e255462ddc8a6c59d321a958091b20a9970093626b231a26",
+  "releaseTitle": "Reliable Media Downloads, Galaxy Viewer & Bright Theme",
+  "releasedAt": "2026-12-14T06:27:07Z",
+  "sizeBytes": 4205511,
+  "sha256": "a8d62be94e41b9f64310b3922e011dbccc9932c849fbf4cc3e35d027a4a86ed0",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
-  "summary": "Full-screen Galaxy/WhatsApp style image viewer with Bright theme support, accurate Recovery PIN backup status, and Admin-managed JDLX Reconnect.",
+  "summary": "Fixes 'Failed to fetch' when saving encrypted or local photos on Desktop PWA and Web, plus Galaxy/WhatsApp full-screen viewer, Bright theme sync, Recovery PIN status, and Admin Reconnect.",
   "highlights": [
+    {
+      "category": "Media & Downloads",
+      "title": "Reliable Photo & File Saving",
+      "description": "Fixes CSP blob/data restrictions and adds direct local anchor, canvas, and remote URL fallbacks so Save/Download works reliably across Web, PWA, and Android."
+    },
     {
       "category": "Media & Theme",
       "title": "Full-Screen Image Viewer & Bright Theme",
@@ -19,13 +24,8 @@
     },
     {
       "category": "Security",
-      "title": "Accurate Recovery PIN Backup Status",
-      "description": "Recognizes existing server key backups across sessions and shows Configured status with a Change PIN flow instead of Set PIN."
-    },
-    {
-      "category": "Reconnect",
-      "title": "Admin-Managed JDLX Reconnect",
-      "description": "Locks per-user JDLX Reconnect configuration to Admin Only while preserving intelligent catch-up reminders."
+      "title": "Recovery PIN Status & Admin Reconnect",
+      "description": "Accurately shows Configured Recovery PIN backups with Change PIN flow, and locks JDLX Reconnect management to Admin Only."
     }
   ]
 }

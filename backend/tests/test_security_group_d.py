@@ -63,7 +63,7 @@ def test_vercel_and_cloudflare_security_headers():
     theme_hash = "'sha256-" + base64.b64encode(digest).decode("ascii") + "'"
     assert theme_hash in csp
     assert "worker-src 'self'" in csp
-    assert "connect-src 'self' https://jdlx-chat-production.up.railway.app https://*.supabase.co wss://*.supabase.co" in csp
+    assert "connect-src 'self' blob: data: https://jdlx-chat-production.up.railway.app https://*.supabase.co wss://*.supabase.co" in csp
     assert " https: wss:;" not in csp
 
     cf_headers = _read_repo_file("public", "_headers")

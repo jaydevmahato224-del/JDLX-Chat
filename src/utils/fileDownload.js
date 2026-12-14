@@ -3,6 +3,7 @@ import { isCapacitorNative, mediaProxyUrl, resolveMediaUrl } from '../config'
 import {
   buildDownloadFetchCandidates,
   buildForcedDownloadUrl,
+  dataUrlToBlob,
   inferDownloadFilename,
   isBackendMediaPathUrl,
   isValidDownloadedBlob,
@@ -78,6 +79,29 @@ function blobToBase64(blob) {
     reader.onerror = () => reject(reader.error || new Error('Failed to read file data'))
     reader.readAsDataURL(blob)
   })
+}
+
+function findLoadedImageElement(url) {
+  if (typeof document === 'undefined' || !url) return null
+  const imgs = Array.from(document.images || [])
+  return imgs.find((el) => (el.currentSrc === url || el.src === url) && el.complete && el.naturalWidth > 0) || null
+}
+
+async function extractRenderedImageBlob(url) {
+  const img = findLoadedImageElement(url)
+  if (!img || typeof document === 'undefined') return null
+  try {
+    const canvas = document.createElement('canvas')
+    canvas.width = img.naturalWidth || img.width
+    canvas.height = img.naturalHeight || img.height
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return null
+    ctx.drawImage(img, 0, 0)
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'))
+    return blob && blob.size > 0 ? blob : null
+  } catch {
+    return null
+  }
 }
 
 async function fetchMediaBlob(resolvedUrl) {
@@ -174,6 +198,7 @@ export async function downloadMediaUrl({
   url,
   customName = '',
   fallbackPrefix = 'JDLX_Photo',
+  fallbackUrl = '',
 } = {}) {
   const resolvedUrl = resolveMediaUrl(url)
   if (!resolvedUrl || !/^(https?|blob|data):/i.test(resolvedUrl)) {
@@ -186,8 +211,24 @@ export async function downloadMediaUrl({
     fallbackPrefix,
   })
 
-  // 1. Blob / Data URLs always live in WebView/browser memory: read & save cleanly
-  if (/^(blob|data):/i.test(resolvedUrl)) {
+  // 1a. Data URLs decode cleanly in-memory without invoking fetch() or CSP connect-src
+  if (/^data:/i.test(resolvedUrl)) {
+    const decoded = dataUrlToBlob(resolvedUrl)
+    if (decoded && decoded.size > 0) {
+      const exactName = inferDownloadFilename({
+        url: resolvedUrl,
+        customName,
+        mimeType: decoded.type,
+        fallbackPrefix,
+      })
+      return await saveBlobCrossPlatform({ blob: decoded, filename: exactName, mimeType: decoded.type })
+    }
+    return { ok: false, error: 'Could not decode embedded file' }
+  }
+
+  // 1b. Blob URLs live in memory; if fetch() is blocked by CSP or the blob expired,
+  // recover cleanly via anchor download (desktop/web), canvas capture, or remote fallbackUrl.
+  if (/^blob:/i.test(resolvedUrl)) {
     try {
       const { blob, mimeType } = await fetchMediaBlob(resolvedUrl)
       const exactName = inferDownloadFilename({
@@ -197,8 +238,37 @@ export async function downloadMediaUrl({
         fallbackPrefix,
       })
       return await saveBlobCrossPlatform({ blob, filename: exactName, mimeType })
-    } catch (err) {
-      return { ok: false, error: err?.message || 'Could not save file' }
+    } catch {
+      const hasLiveImage = Boolean(findLoadedImageElement(resolvedUrl))
+      if (!isCapacitorNative() && hasLiveImage) {
+        triggerAnchorDownload(resolvedUrl, initialName, { newTab: false })
+        return { ok: true, method: 'blob_anchor', filename: initialName }
+      }
+      if (hasLiveImage) {
+        const renderedBlob = await extractRenderedImageBlob(resolvedUrl)
+        if (renderedBlob) {
+          const exactName = inferDownloadFilename({
+            url: resolvedUrl,
+            customName,
+            mimeType: renderedBlob.type,
+            fallbackPrefix,
+          })
+          return await saveBlobCrossPlatform({ blob: renderedBlob, filename: exactName, mimeType: renderedBlob.type })
+        }
+      }
+      const resolvedFallback = resolveMediaUrl(fallbackUrl)
+      if (resolvedFallback && /^https?:/i.test(resolvedFallback)) {
+        return await downloadMediaUrl({
+          url: resolvedFallback,
+          customName,
+          fallbackPrefix,
+        })
+      }
+      if (!isCapacitorNative()) {
+        triggerAnchorDownload(resolvedUrl, initialName, { newTab: false })
+        return { ok: true, method: 'blob_anchor', filename: initialName }
+      }
+      return { ok: false, error: 'Could not save file. Please reopen and try again.' }
     }
   }
 

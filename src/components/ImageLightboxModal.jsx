@@ -246,6 +246,11 @@ function ImageLightboxContent({
 
   const hasPrev = previewImages.length > 1 && previewIndex > 0
   const hasNext = previewImages.length > 1 && previewIndex < previewImages.length - 1
+  const resolvedPreviewUrl = currentPreview?.remote_url && currentPreview.remote_url !== selectedPreviewImage
+    ? currentPreview.remote_url
+    : currentPreview?.url && currentPreview.url !== selectedPreviewImage
+      ? currentPreview.url
+      : ''
 
   const isImageLoaded = loadedSrc === selectedPreviewImage
   const captionText = currentPreview?.caption ? String(currentPreview.caption).trim() : ''
@@ -1217,7 +1222,7 @@ function ImageLightboxContent({
                   disabled={downloadingPreview}
                   onClick={() => {
                     setMoreMenuOpen(false)
-                    handleDownloadMedia(selectedPreviewImage)
+                    handleDownloadMedia(selectedPreviewImage, '', 'JDLX_Photo', resolvedPreviewUrl)
                   }}
                   title="Save photo (D)"
                   ariaLabel="Download photo"
@@ -1444,7 +1449,7 @@ function ImageLightboxContent({
                 <LightboxActionButton
                   isLight={isLight}
                   disabled={downloadingPreview}
-                  onClick={() => handleDownloadMedia(selectedPreviewImage)}
+                  onClick={() => handleDownloadMedia(selectedPreviewImage, '', 'JDLX_Photo', resolvedPreviewUrl)}
                   title="Save photo (D)"
                   ariaLabel="Download photo"
                   label={downloadingPreview ? 'Saving…' : 'Save'}

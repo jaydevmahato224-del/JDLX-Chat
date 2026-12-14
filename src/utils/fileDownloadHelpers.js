@@ -196,3 +196,30 @@ export function isValidDownloadedBlob(blob, contentType = '', expectedExt = '') 
   }
   return true
 }
+
+/**
+ * Decode a `data:` URI into a Blob purely in JS (no `fetch()` or CSP needed).
+ */
+export function dataUrlToBlob(dataUrl) {
+  const raw = String(dataUrl || '')
+  if (!/^data:/i.test(raw)) return null
+  const commaIdx = raw.indexOf(',')
+  if (commaIdx < 0) return null
+  const header = raw.slice(5, commaIdx)
+  const payload = raw.slice(commaIdx + 1)
+  const parts = header.split(';').filter(Boolean)
+  const mimeType = parts[0] && parts[0].includes('/') ? parts[0].toLowerCase() : 'application/octet-stream'
+  const isBase64 = parts.some((p) => p.toLowerCase() === 'base64')
+  try {
+    if (isBase64) {
+      const binary = atob(payload.replace(/\s+/g, ''))
+      const bytes = new Uint8Array(binary.length)
+      for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i)
+      return new Blob([bytes], { type: mimeType })
+    }
+    const decoded = decodeURIComponent(payload)
+    return new Blob([decoded], { type: mimeType })
+  } catch {
+    return null
+  }
+}
