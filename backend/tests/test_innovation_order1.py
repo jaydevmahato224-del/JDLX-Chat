@@ -502,3 +502,105 @@ def test_reconnect_language_upgrade_and_legacy_preferences(client, db):
         starters[language] = set(data["suggestions"][0]["starters"])
     assert starters["english"].isdisjoint(starters["hinglish"])
     assert starters["mixed"] & starters["english"] and starters["mixed"] & starters["hinglish"]
+
+
+def test_recovery_pin_backup_flag_exposed_on_session_and_profile(client):
+    import base64
+
+    token, user = _register_chat_user(client, "backupflag", "9811110051")
+    headers = {"Authorization": f"Bearer {token}"}
+    assert not user.get("has_key_backup")
+
+    sess_before = client.get("/api/chat/auth/session", headers=headers)
+    assert sess_before.status_code == 200
+    assert not sess_before.get_json()["data"]["user"].get("has_key_backup")
+
+    prof_before = client.get("/api/chat/profile", headers=headers)
+    assert prof_before.status_code == 200
+    assert not prof_before.get_json()["data"]["profile"].get("has_key_backup")
+
+    prefix = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")
+    dummy_spki = base64.b64encode(prefix + b"\x04" + (b"\x11" * 64)).decode("ascii")
+    pub_res = client.post(
+        "/api/chat/keys",
+        headers=headers,
+        json={"public_key": dummy_spki, "identity_backup": '{"v":1,"cipher":"enc"}'},
+    )
+    assert pub_res.status_code == 200, pub_res.get_json()
+
+    sess_after = client.get("/api/chat/auth/session", headers=headers).get_json()["data"]["user"]
+    prof_after = client.get("/api/chat/profile", headers=headers).get_json()["data"]["profile"]
+    assert bool(sess_after.get("has_key_backup")) is True
+    assert bool(prof_after.get("has_key_backup")) is True
+    assert "identity_backup" not in sess_after
+    assert "identity_backup" not in prof_after
+
+
+def test_admin_reconnect_management_and_user_lock(client, db, make_user, mint_token):
+    user_token, user = _register_chat_user(client, "reclock", "9811110052")
+    user_headers = {"Authorization": f"Bearer {user_token}"}
+
+    # Regular chat token cannot access admin reconnect management
+    assert client.get("/api/chat/admin/reconnect/config", headers=user_headers).status_code in (401, 403)
+
+    admin_uid = make_user(email=f"rc_{uuid.uuid4().hex[:8]}@example.com", role="admin", name="Reconnect Admin")
+    admin_headers = {"Authorization": f"Bearer {mint_token(admin_uid, role='admin', type='admin')}"}
+
+    initial = client.get("/api/chat/admin/reconnect/config", headers=admin_headers)
+    assert initial.status_code == 200, initial.get_json()
+    init_data = initial.get_json()["data"]
+    assert init_data["enabled"] is True
+    assert init_data["configured"] is False
+    assert "stats" in init_data
+
+    saved = client.put(
+        "/api/chat/admin/reconnect/config",
+        headers=admin_headers,
+        json={
+            "enabled": True,
+            "locked": True,
+            "milestones": [7, 15],
+            "reminder_language": "english",
+            "quiet_start": "23:00",
+            "quiet_end": "07:00",
+            "lock_screen_privacy": True,
+            "timezone": "Asia/Kolkata",
+        },
+    )
+    assert saved.status_code == 200, saved.get_json()
+    saved_data = saved.get_json()["data"]
+    assert saved_data["configured"] is True
+    assert saved_data["locked"] is True
+    assert saved_data["milestones"] == [7, 15]
+    assert saved_data["reminder_language"] == "english"
+
+    # User sees the admin-managed policy and cannot modify settings
+    user_get = client.get("/api/chat/reconnect/settings", headers=user_headers)
+    assert user_get.status_code == 200
+    user_settings = user_get.get_json()["data"]["settings"]
+    assert user_settings["locked"] is True
+    assert user_settings["milestones"] == [7, 15]
+    assert user_settings["reminder_language"] == "english"
+
+    user_put = client.put(
+        "/api/chat/reconnect/settings",
+        headers=user_headers,
+        json={"enabled": False, "milestones": [30]},
+    )
+    assert user_put.status_code == 403
+
+    # Manual sweep endpoint works for admin
+    sweep = client.post("/api/chat/admin/reconnect/run", headers=admin_headers)
+    assert sweep.status_code == 200, sweep.get_json()
+    assert "delivered_count" in sweep.get_json()["data"]
+
+    # Admin can turn off Reconnect globally
+    disabled = client.put(
+        "/api/chat/admin/reconnect/config",
+        headers=admin_headers,
+        json={"enabled": False, "locked": True},
+    )
+    assert disabled.status_code == 200
+    assert disabled.get_json()["data"]["enabled"] is False
+    flags = client.get("/api/chat/features", headers=user_headers).get_json()["data"]["flags"]
+    assert flags["reconnect_mvp"] is False

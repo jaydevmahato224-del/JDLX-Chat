@@ -10,7 +10,7 @@ import { configureNativeCalls, clearNativeCalls, syncNativeFullScreenCallUi } fr
 import { isFullScreenCallUiEnabled, isLockScreenCallEnabled } from './utils/callUiPreference'
 import { ensureStartupPermissions } from './utils/appPermissions'
 import { installGlobalMobileKeyboardViewportFix } from './utils/mobileKeyboardHelper'
-import { initNativePlugins } from './utils/nativePlugins'
+import { initNativePlugins, syncNativeTheme } from './utils/nativePlugins'
 import { initDeepLinkHandler } from './utils/deepLink'
 import { initSentry } from './utils/sentry'
 import { initOfflineQueue } from './utils/offlineQueue'
@@ -488,13 +488,16 @@ function App() {
     return installGlobalMobileKeyboardViewportFix()
   }, [])
 
-  // Keep <html>/<body> in sync for Tailwind dark: variants and native chrome.
+  // Keep <html>/<body> & native status bar in sync for Bright/Dark variants.
   useEffect(() => {
     const root = document.documentElement
     const isDark = resolvedChatTheme === 'dark'
     root.classList.toggle('dark', isDark)
+    root.classList.toggle('light', !isDark)
     root.style.colorScheme = isDark ? 'dark' : 'light'
     document.body.classList.toggle('official-chat-dark', isDark)
+    document.body.classList.toggle('light', !isDark)
+    syncNativeTheme(isDark).catch(() => {})
     const metas = document.querySelectorAll('meta[name="theme-color"]')
     metas.forEach((m) => m.setAttribute('content', isDark ? '#090a0c' : '#f6f7f9'))
     const appleStatusMeta = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]')

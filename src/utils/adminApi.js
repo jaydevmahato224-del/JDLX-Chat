@@ -645,3 +645,15 @@ export async function uploadAdminLogoFile(file) {
     return { success: false, error: 'Logo upload failed' }
   }
 }
+
+export async function getAdminReconnectConfig() {
+  return adminJson('/admin/reconnect/config')
+}
+
+export async function updateAdminReconnectConfig(payload) {
+  return adminJson('/admin/reconnect/config', { method: 'PUT', body: JSON.stringify(payload) })
+}
+
+export async function triggerAdminReconnectRun() {
+  return adminJson('/admin/reconnect/run', { method: 'POST', body: JSON.stringify({}) })
+}

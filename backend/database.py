@@ -6,6 +6,7 @@ import math
 import queue
 import socket
 import sqlite3
+import sys
 import threading
 import os
 import re
@@ -33,7 +34,9 @@ def _load_runtime_env_overrides_file():
     the super-admin env endpoint. Skipped under pytest so test runs can never
     inherit a developer machine's overrides.
     """
-    if os.environ.get("PYTEST_CURRENT_TEST"):
+    # The env var only exists during a test call; module import happens at
+    # collection time, so also check that pytest itself is already loaded.
+    if "pytest" in sys.modules or os.environ.get("PYTEST_CURRENT_TEST"):
         return
     path = os.path.join(BASE_DIR, "runtime_env.local.json")
     try:

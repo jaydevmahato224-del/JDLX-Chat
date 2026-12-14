@@ -249,7 +249,6 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
   myMood,
   onOpenMoodConnect,
   reconnectSettings,
-  onOpenReconnect,
   memoriesStats,
   onOpenMemories,
   activeRoomId,
@@ -292,6 +291,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
   onToggleAppLockBiometric,
   identityPublicKey,
   onCopyPublicKey,
+  hasRecoveryPin = false,
   onOpenRecoverySetup,
   chatSessions,
   sessionsLoading,
@@ -309,6 +309,8 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
   const [showAdvancedSecurity, setShowAdvancedSecurity] = useState(false)
 
   if (!presence?.mounted) return null
+
+  const recoveryPinConfigured = Boolean(hasRecoveryPin || chatUser?.has_key_backup)
 
   const hiddenGhostCount = [
     ghostSettings?.hide_online_status,
@@ -1174,20 +1176,22 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                             <span>JDLX Reconnect</span>
                           </div>
                           <div className={`text-[10.5px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                            {reconnectSettings?.enabled ? 'Manage reminders and message ideas' : 'Gentle catch-up reminders are paused'}
+                            {reconnectSettings?.enabled !== false
+                              ? 'Smart catch-up nudges · Managed and locked by JDLX Admin'
+                              : 'Paused · Managed and locked by JDLX Admin'}
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          onClick={onOpenReconnect}
-                          className={`px-3 py-1.5 rounded-xl text-xs font-black cursor-pointer active:scale-95 transition-all shrink-0 ${
-                            reconnectSettings?.enabled
-                              ? 'bg-emerald-500/20 text-emerald-500 border border-emerald-500/30'
-                              : 'bg-gradient-to-r from-[#facc15] to-[#eab308] text-black shadow-sm'
+                        <span
+                          className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-[11px] font-bold border shrink-0 select-none ${
+                            isLight
+                              ? 'bg-slate-100 text-slate-600 border-slate-200'
+                              : 'bg-white/[0.05] text-zinc-400 border-white/[0.10]'
                           }`}
+                          title="JDLX Reconnect settings are managed by JDLX Admin"
                         >
-                          {reconnectSettings?.enabled ? 'Manage' : 'Enable'}
-                        </button>
+                          <Lock className="w-3 h-3" />
+                          Admin Only
+                        </span>
                       </div>
                     )}
 
@@ -1620,16 +1624,36 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                 <SettingsGroup isLight={isLight}>
                   <div className="p-3.5 flex items-center justify-between gap-3">
                     <div className="min-w-0">
-                      <div className={`text-xs font-black flex items-center gap-1.5 ${isLight ? 'text-slate-900' : 'text-white'}`}>
+                      <div className={`text-xs font-black flex items-center gap-1.5 flex-wrap ${isLight ? 'text-slate-900' : 'text-white'}`}>
                         <Key className="w-3.5 h-3.5 text-amber-500" />
                         <span>Recovery PIN</span>
+                        {recoveryPinConfigured && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-500 border border-emerald-500/30">
+                            <CheckCircle2 className="w-2.5 h-2.5" />
+                            Configured
+                          </span>
+                        )}
                       </div>
                       <p className={`text-[10.5px] font-medium mt-0.5 leading-relaxed ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                        Back up your encryption key to restore chats on a new phone. Never leaves your device.
+                        {recoveryPinConfigured
+                          ? 'Your encryption key backup is protected. Update your PIN anytime — never leaves your device.'
+                          : 'Back up your encryption key to restore chats on a new phone. Never leaves your device.'}
                       </p>
                     </div>
-                    <button type="button" onClick={onOpenRecoverySetup} className={primaryBtnClass}>
-                      Set PIN
+                    <button
+                      type="button"
+                      onClick={onOpenRecoverySetup}
+                      className={
+                        recoveryPinConfigured
+                          ? `px-3 py-1.5 rounded-xl text-xs font-bold border cursor-pointer active:scale-95 transition-all shrink-0 ${
+                              isLight
+                                ? 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                                : 'bg-white/[0.06] border-white/[0.12] text-zinc-200 hover:bg-white/[0.10]'
+                            }`
+                          : primaryBtnClass
+                      }
+                    >
+                      {recoveryPinConfigured ? 'Change PIN' : 'Set PIN'}
                     </button>
                   </div>
 

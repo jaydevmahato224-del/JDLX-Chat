@@ -180,7 +180,7 @@ export default function RecoveryPinModal() {
     storedPinSet = false
   }
   const requiresCurrentPin = Boolean(
-    displayMode === 'setup' && (identityHasBackup || storedPinSet)
+    displayMode === 'setup' && (identityHasBackup || storedPinSet || chatUser?.has_key_backup)
   )
 
   const handleSetup = async (event) => {
@@ -315,12 +315,18 @@ export default function RecoveryPinModal() {
           </div>
           <div className="min-w-0">
             <h2 id="recovery-pin-title" className="text-base font-semibold tracking-tight">
-              {displayMode === 'unlock' ? 'Unlock your chats' : 'Protect your chat backup'}
+              {displayMode === 'unlock'
+                ? 'Unlock your chats'
+                : requiresCurrentPin
+                  ? 'Update Recovery PIN'
+                  : 'Protect your chat backup'}
             </h2>
             <p className={`text-[11px] ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
               {displayMode === 'unlock'
                 ? 'This account has an encrypted key backup.'
-                : 'Encrypt your key with a Recovery PIN.'}
+                : requiresCurrentPin
+                  ? 'Your encryption key backup is already protected.'
+                  : 'Encrypt your key with a Recovery PIN.'}
             </p>
           </div>
         </div>
@@ -328,9 +334,9 @@ export default function RecoveryPinModal() {
         {mode === 'setup' ? (
           <form onSubmit={handleSetup} className="space-y-3">
             <p className={`text-xs leading-relaxed ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
-              Your messages stay end-to-end encrypted. Set a Recovery PIN so you can restore this
-              account's chats on a new device. The PIN is never sent to the server and cannot be
-              recovered if you forget it.
+              {requiresCurrentPin
+                ? "Your Recovery PIN is already set. Enter your current PIN below to change it. The PIN never leaves your device and cannot be recovered if forgotten."
+                : "Your messages stay end-to-end encrypted. Set a Recovery PIN so you can restore this account's chats on a new device. The PIN is never sent to the server and cannot be recovered if you forget it."}
             </p>
             {requiresCurrentPin && (
               <input
@@ -382,7 +388,7 @@ export default function RecoveryPinModal() {
                 className="ui-btn ui-btn-primary flex-1"
               >
                 {busy && <Loader2 className="h-4 w-4 animate-spin" />}
-                Save PIN
+                {requiresCurrentPin ? 'Update PIN' : 'Save PIN'}
               </button>
             </div>
           </form>

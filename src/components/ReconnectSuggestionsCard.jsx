@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { BellOff, ChevronLeft, ChevronRight, Clock, MessageCircle, Settings2, Sparkles, X } from 'lucide-react'
+import { ChevronLeft, ChevronRight, Clock, MessageCircle, Settings2, Sparkles, X } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { useChatStore } from '../store/useChatStore'
 import AvatarImage from './AvatarImage'
@@ -7,7 +7,6 @@ import AvatarImage from './AvatarImage'
 export default function ReconnectSuggestionsCard({ suggestions = [], onOpenChat, onOpenSettings, isLight = false }) {
   const snooze = useChatStore((s) => s.snoozeReconnectRoom)
   const dismiss = useChatStore((s) => s.dismissReconnectRoom)
-  const mute = useChatStore((s) => s.muteReconnectRoom)
   const [selectedRoom, setSelectedRoom] = useState(null)
   const [busy, setBusy] = useState(false)
   if (!suggestions.length) return null
@@ -53,9 +52,11 @@ export default function ReconnectSuggestionsCard({ suggestions = [], onOpenChat,
             </button>
           </div>
         )}
-        <button type="button" className={icon} onClick={onOpenSettings} aria-label="Reconnect settings" title="Reconnect settings">
-          <Settings2 className="size-4" />
-        </button>
+        {typeof onOpenSettings === 'function' && (
+          <button type="button" className={icon} onClick={onOpenSettings} aria-label="Reconnect settings" title="Reconnect settings">
+            <Settings2 className="size-4" />
+          </button>
+        )}
         <button type="button" className={icon} disabled={busy} aria-label="Dismiss reconnect suggestion"
           title="Dismiss until you chat again" onClick={() => act(dismiss, 'Dismissed until you chat again')}>
           <X className="size-4" />
@@ -86,10 +87,6 @@ export default function ReconnectSuggestionsCard({ suggestions = [], onOpenChat,
         <button type="button" className={later} aria-label="Snooze for 1 week" title="Snooze for 1 week"
           onClick={() => act((id) => snooze(id, 7), 'Snoozed for 1 week')}>
           1 week
-        </button>
-        <button type="button" className={icon} aria-label="Mute Reconnect for this friend" title="Mute Reconnect for this friend"
-          onClick={() => act((id) => mute(id, true), 'Muted. You can unmute in Reconnect settings.')}>
-          <BellOff className="size-4" />
         </button>
       </fieldset>
     </section>

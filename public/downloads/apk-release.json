@@ -1,31 +1,31 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.25",
-  "versionCode": 28,
+  "versionName": "1.2.26",
+  "versionCode": 29,
   "channel": "production",
-  "releaseTitle": "Redesigned Profile, Settings & JDLX Reconnect",
-  "releasedAt": "2026-12-14T04:43:26Z",
-  "sizeBytes": 4202831,
-  "sha256": "e65565f9811abda1a34c7e25c897ed2e65484fee7272114045bf267804a04539",
+  "releaseTitle": "Galaxy Media Viewer, Bright Theme, Recovery PIN & Admin Reconnect",
+  "releasedAt": "2026-12-14T05:58:16Z",
+  "sizeBytes": 4204829,
+  "sha256": "241eabc957014a03e255462ddc8a6c59d321a958091b20a9970093626b231a26",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
-  "summary": "A redesigned Profile & Settings hub with an Advanced Settings section, From JDLX Official launch branding, smarter JDLX Reconnect nudges, and encrypted local chat history.",
+  "summary": "Full-screen Galaxy/WhatsApp style image viewer with Bright theme support, accurate Recovery PIN backup status, and Admin-managed JDLX Reconnect.",
   "highlights": [
     {
-      "category": "Design",
-      "title": "Redesigned Profile & Settings",
-      "description": "Cleaner profile hero card, grouped everyday settings, and a dedicated Advanced Settings section for technical and security controls."
+      "category": "Media & Theme",
+      "title": "Full-Screen Image Viewer & Bright Theme",
+      "description": "Edge-to-edge full-screen photo viewer on mobile with floating top actions, floating thumbnail previews, smart navigation arrows, and full Bright Gold theme sync."
+    },
+    {
+      "category": "Security",
+      "title": "Accurate Recovery PIN Backup Status",
+      "description": "Recognizes existing server key backups across sessions and shows Configured status with a Change PIN flow instead of Set PIN."
     },
     {
       "category": "Reconnect",
-      "title": "Natural JDLX Reconnect & Branding",
-      "description": "More natural reconnect prompts and starters, plus the 'from JDLX Official' signature on the launch splash screen."
-    },
-    {
-      "category": "Privacy",
-      "title": "Encrypted local chat history",
-      "description": "Local chat archives stay encrypted on your device alongside safer session and login flows."
+      "title": "Admin-Managed JDLX Reconnect",
+      "description": "Locks per-user JDLX Reconnect configuration to Admin Only while preserving intelligent catch-up reminders."
     }
   ]
 }

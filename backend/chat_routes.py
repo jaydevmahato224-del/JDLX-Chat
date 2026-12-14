@@ -377,6 +377,19 @@ def _registration_closed_response():
     return error_response("New registrations are currently closed. Please try again later.", 403)
 
 
+def _invalidate_maintenance_cache():
+    # chat_app owns the request gate. Only touch it when it is already loaded,
+    # so importing chat_routes standalone never bootstraps the whole app.
+    try:
+        import sys as _sys
+        app_module = _sys.modules.get('chat_app')
+        cache = getattr(app_module, '_MAINTENANCE_CACHE', None) if app_module else None
+        if isinstance(cache, dict):
+            cache['expires_at'] = 0.0
+    except Exception:
+        pass
+
+
 # The canonical MIME for a given (kind, content). Used to verify the extension
 # actually matches what the content claims to be (no HTML/JS/execution code
 # disguised as a supported attachment).
@@ -1658,7 +1671,9 @@ def get_chat_user_row(conn, chat_user_id):
     """Fetch the Official Chat identity row (chat_users) or None."""
     cursor = conn.cursor()
     cursor.execute(
-        "SELECT id, google_sub, email, phone, name, username, gender, profile_image, role, is_active FROM chat_users WHERE id = ?",
+        """SELECT id, google_sub, email, phone, name, username, gender, profile_image, role, is_active,
+                  CASE WHEN identity_backup IS NOT NULL AND TRIM(identity_backup) != '' THEN 1 ELSE 0 END AS has_key_backup
+           FROM chat_users WHERE id = ?""",
         (chat_user_id,)
     )
     row = cursor.fetchone()
@@ -1936,7 +1951,9 @@ def chat_auth_refresh():
     try:
         cursor = conn.cursor()
         cursor.execute(
-            "SELECT id, google_sub, email, phone, name, username, profile_image, role, is_active, min_token_iat FROM chat_users WHERE id = ?",
+            """SELECT id, google_sub, email, phone, name, username, profile_image, role, is_active, min_token_iat,
+                      CASE WHEN identity_backup IS NOT NULL AND TRIM(identity_backup) != '' THEN 1 ELSE 0 END AS has_key_backup
+               FROM chat_users WHERE id = ?""",
             (user_id,)
         )
         user_row = cursor.fetchone()
@@ -2236,7 +2253,9 @@ def chat_exchange_handoff():
         # Re-validate the authenticated user row server-side at redemption time
         # and ensure private auth columns never leave the server.
         cursor.execute(
-            "SELECT id, google_sub, email, phone, name, username, profile_image, gender, role, is_active FROM chat_users WHERE id = ? LIMIT 1",
+            """SELECT id, google_sub, email, phone, name, username, profile_image, gender, role, is_active,
+                      CASE WHEN identity_backup IS NOT NULL AND TRIM(identity_backup) != '' THEN 1 ELSE 0 END AS has_key_backup
+               FROM chat_users WHERE id = ? LIMIT 1""",
             (chat_user['id'],),
         )
         fresh_row = cursor.fetchone()
@@ -6703,7 +6722,12 @@ def chat_auth_session():
     conn = get_db()
     try:
         cursor = conn.cursor()
-        cursor.execute("SELECT id, name, username, email, phone, gender, profile_image, role, bio FROM chat_users WHERE id = ?", (user_id,))
+        cursor.execute(
+            """SELECT id, name, username, email, phone, gender, profile_image, role, bio,
+                      CASE WHEN identity_backup IS NOT NULL AND TRIM(identity_backup) != '' THEN 1 ELSE 0 END AS has_key_backup
+               FROM chat_users WHERE id = ?""",
+            (user_id,)
+        )
         user_row = cursor.fetchone()
         if not user_row:
             return error_response("User not found", 404)
@@ -6740,7 +6764,9 @@ def chat_user_profile():
         cursor = conn.cursor()
         if request.method == 'GET':
             cursor.execute(
-                "SELECT id, google_sub, email, phone, name, username, gender, profile_image, role, is_active, bio, created_at, public_key FROM chat_users WHERE id = ?",
+                """SELECT id, google_sub, email, phone, name, username, gender, profile_image, role, is_active, bio, created_at, public_key,
+                          CASE WHEN identity_backup IS NOT NULL AND TRIM(identity_backup) != '' THEN 1 ELSE 0 END AS has_key_backup
+                   FROM chat_users WHERE id = ?""",
                 (user_id,)
             )
             row = cursor.fetchone()
@@ -6811,7 +6837,9 @@ def chat_user_profile():
         conn.commit()
 
         cursor.execute(
-            "SELECT id, google_sub, email, phone, name, username, gender, profile_image, role, is_active, bio, created_at, public_key FROM chat_users WHERE id = ?",
+            """SELECT id, google_sub, email, phone, name, username, gender, profile_image, role, is_active, bio, created_at, public_key,
+                      CASE WHEN identity_backup IS NOT NULL AND TRIM(identity_backup) != '' THEN 1 ELSE 0 END AS has_key_backup
+               FROM chat_users WHERE id = ?""",
             (user_id,)
         )
         updated_row = dict(cursor.fetchone())
@@ -10271,6 +10299,7 @@ def update_chat_admin_settings():
     # Apply panel limit/toggle changes to hot readers immediately.
     with _PANEL_SETTING_CACHE_LOCK:
         _PANEL_SETTING_CACHE.clear()
+    _invalidate_maintenance_cache()
 
     # Clear cache
     try:
@@ -10329,6 +10358,7 @@ def update_chat_maintenance_mode():
                 "SELECT value FROM system_settings WHERE key = 'construction_mode_message' LIMIT 1"
             ).fetchone()
             message_val = str(row['value'] if row else '') or ''
+        _invalidate_maintenance_cache()
         return success_response({
             'construction_mode': enabled_val,
             'construction_mode_message': message_val or '',

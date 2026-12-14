@@ -251,7 +251,6 @@ import CallScreen from '../components/CallScreen'
 import DeferredChatDialog from '../components/DeferredChatDialog'
 import CallEndedScreen from '../components/CallEndedScreen'
 import MoodConnectModal from '../components/MoodConnectModal'
-import ReconnectModal from '../components/ReconnectModal'
 import ReconnectSuggestionsCard, { ReconnectStarter } from '../components/ReconnectSuggestionsCard'
 import PrivacyShieldModal from '../components/PrivacyShieldModal'
 import AppOnlyFeatureNotice from '../components/AppOnlyFeatureNotice'
@@ -469,6 +468,7 @@ export default function ChatConversation() {
     removeOptimisticMessage,
     identityKeypair,
     identityPublicKey,
+    identityHasBackup,
     identityNeedsPassphrase,
     featureFlags,
     myMood,
@@ -522,6 +522,15 @@ export default function ChatConversation() {
   }))
 
   const messages = useHistoryMedia(storedMessages, chatUser?.id, activeRoomId, identityKeypair)
+  const hasRecoveryPin = useMemo(() => {
+    if (identityHasBackup || chatUser?.has_key_backup) return true
+    if (!chatUser?.id) return false
+    try {
+      return localStorage.getItem('jdlx_chat_recovery_pin_set_' + chatUser.id) === 'true'
+    } catch {
+      return false
+    }
+  }, [identityHasBackup, chatUser?.has_key_backup, chatUser?.id])
 
   // One tap = one call attempt. Setting up a call needs the mic permission and
   // an offer round-trip, so on a slow link the button used to stay unresponsive
@@ -656,7 +665,6 @@ export default function ChatConversation() {
   const [contactMediaTab, setContactMediaTab] = useState('media') // 'media' | 'docs' | 'links'
   const [showMoodModal, setShowMoodModal] = useState(false)
   const [moodModalTab, setMoodModalTab] = useState('mine')
-  const [showReconnectModal, setShowReconnectModal] = useState(false)
   const openNotificationRoomRef = useRef(null)
   const [showCapsuleModal, setShowCapsuleModal] = useState(false)
   const [capsuleModalTab, setCapsuleModalTab] = useState('compose')
@@ -4098,7 +4106,7 @@ export default function ChatConversation() {
       refreshBadges,
       inboxVisible: mobileView === 'list' || isWideChatViewport(),
       moodOpen: showMoodModal,
-      reconnectOpen: showReconnectModal,
+      reconnectOpen: false,
       statusOpen: Boolean(statusViewerState) || showStatusComposer,
     })
   })
@@ -4794,7 +4802,6 @@ export default function ChatConversation() {
     || showStatusComposer
     || showViewedStatuses
     || showMoodModal
-    || showReconnectModal
     || showCapsuleModal
     || showMemoriesModal
     || showGhostModal
@@ -4982,7 +4989,6 @@ export default function ChatConversation() {
       showStatusComposer,
       statusViewerState,
       showMoodModal,
-      showReconnectModal,
       confirmDialog,
       imageSendModal,
       forwardMessage,
@@ -5044,7 +5050,6 @@ export default function ChatConversation() {
       if (s.showMemoriesModal) { setShowMemoriesModal(false); return true }
       if (s.showGhostModal) { setShowGhostModal(false); return true }
       if (s.showMoodModal) { setShowMoodModal(false); return true }
-      if (s.showReconnectModal) { setShowReconnectModal(false); return true }
       if (s.confirmDialog) { setConfirmDialog(null); return true }
       if (s.imageSendModal?.items?.length) {
         s.handleRequestCloseImageSendModal?.()
@@ -8155,7 +8160,7 @@ export default function ChatConversation() {
         maxHeight: 'var(--mobile-vv-height, 100dvh)'
       }}
       className={`fixed left-0 right-0 z-[100] flex flex-col font-sans overflow-hidden transition-colors duration-200 ${
-        isLight ? 'bg-[#f6f7f9] text-slate-900' : 'official-chat-dark dark bg-[#090a0c] text-white'
+        isLight ? 'light bg-[#f6f7f9] text-slate-900' : 'official-chat-dark dark bg-[#090a0c] text-white'
       }`}
     >
       {/* ── TOP APPLICATION HEADER ── */}
@@ -8453,32 +8458,6 @@ export default function ChatConversation() {
                     </button>
                   )
                 })()}
-
-                {featureFlags?.reconnect_mvp !== false && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      triggerHaptic('light')
-                      setShowMobileListMenu(false)
-                      setShowReconnectModal(true)
-                    }}
-                    className={`w-full px-3 py-2.5 text-left rounded-xl text-xs font-semibold flex items-center justify-between transition-colors cursor-pointer ${
-                      isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-white/[0.06] text-zinc-100'
-                    }`}
-                  >
-                    <span className="flex items-center gap-3">
-                      <Sparkles className="w-4 h-4 text-amber-500 shrink-0 stroke-[1.85]" />
-                      <span>JDLX Reconnect</span>
-                    </span>
-                    <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-full ${
-                      reconnectSettings?.enabled
-                        ? 'bg-emerald-500/15 text-emerald-500'
-                        : isLight ? 'bg-slate-100 text-slate-500' : 'bg-white/10 text-zinc-400'
-                    }`}>
-                      {reconnectSettings?.enabled ? 'On' : 'Off'}
-                    </span>
-                  </button>
-                )}
 
                 <div className={`my-1 h-px ${isLight ? 'bg-slate-100' : 'bg-white/[0.07]'}`} />
 
@@ -9194,7 +9173,6 @@ export default function ChatConversation() {
               <ReconnectSuggestionsCard
                 suggestions={reconnectCards}
                 onOpenChat={handleOpenReconnectChat}
-                onOpenSettings={() => setShowReconnectModal(true)}
                 isLight={isLight}
               />
             )}
@@ -12972,10 +12950,6 @@ export default function ChatConversation() {
           setShowMoodModal(true)
         }}
         reconnectSettings={reconnectSettings}
-        onOpenReconnect={() => {
-          setShowProfileDrawer(false)
-          setShowReconnectModal(true)
-        }}
         memoriesStats={memoriesStats}
         onOpenMemories={() => {
           setShowProfileDrawer(false)
@@ -13068,6 +13042,7 @@ export default function ChatConversation() {
         onToggleAppLockBiometric={handleToggleAppLockBiometric}
         identityPublicKey={identityPublicKey}
         onCopyPublicKey={handleCopyPublicKey}
+        hasRecoveryPin={hasRecoveryPin}
         onOpenRecoverySetup={() => {
           setShowProfileDrawer(false)
           openRecoverySetup()
@@ -14080,6 +14055,7 @@ export default function ChatConversation() {
       })(imageSendModal?.items?.length ? imageSendModal : imageSendPresence.data)}
 
       <ImageLightboxModal
+        isLight={isLight}
         selectedPreviewImage={selectedPreviewImage}
         setSelectedPreviewImage={setSelectedPreviewImage}
         previewImages={previewImages}
@@ -17222,18 +17198,11 @@ export default function ChatConversation() {
         onClose={closeCallHistory}
       />
 
-      {/* ── INNOVATION ORDER 1 MODALS (MOOD, RECONNECT, PRIVACY SHIELD, APP-ONLY FALLBACK) ── */}
+      {/* ── INNOVATION ORDER 1 MODALS (MOOD, PRIVACY SHIELD, APP-ONLY FALLBACK) ── */}
       <MoodConnectModal
         open={showMoodModal}
         initialTab={moodModalTab}
         onClose={() => setShowMoodModal(false)}
-        isLight={isLight}
-      />
-      <ReconnectModal
-        key={chatUser?.id}
-        open={showReconnectModal && featureFlags?.reconnect_mvp !== false}
-        onClose={() => setShowReconnectModal(false)}
-        onOpenAppOnlyNotice={(title, msg) => openAppOnlyNoticeModal(title || 'JDLX Chat App Feature', msg || null)}
         isLight={isLight}
       />
       <PrivacyShieldModal

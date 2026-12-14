@@ -997,7 +997,125 @@ def _is_in_quiet_hours(now_utc, quiet_start, quiet_end, tz_name):
         return False
 
 
+def _load_admin_reconnect_config(cursor):
+    """Read admin-managed global Reconnect policy from system_settings, if set."""
+    row = cursor.execute(
+        "SELECT value FROM system_settings WHERE key = 'admin_reconnect_config' LIMIT 1"
+    ).fetchone()
+    if not row or not row["value"]:
+        return None
+    try:
+        raw = json.loads(row["value"])
+    except Exception:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    language = raw.get("reminder_language")
+    return {
+        "locked": bool(raw.get("locked", True)),
+        "milestones": _parse_milestones(raw.get("milestones", [7, 15, 30])),
+        "quiet_start": _validate_hhmm(raw.get("quiet_start"), "22:00"),
+        "quiet_end": _validate_hhmm(raw.get("quiet_end"), "08:00"),
+        "lock_screen_privacy": bool(raw.get("lock_screen_privacy", True)),
+        "timezone": _validate_timezone(raw.get("timezone")),
+        "reminder_language": language if language in RECONNECT_LANGUAGES else "mixed",
+    }
+
+
+def get_admin_reconnect_state(cursor):
+    """Return full JDLX Reconnect policy & delivery stats for the Admin Panel."""
+    admin_cfg = _load_admin_reconnect_config(cursor)
+    feature_enabled = _is_feature_enabled(cursor, "reconnect_mvp")
+    config = admin_cfg or {
+        "locked": True,
+        "milestones": [7, 15, 30],
+        "quiet_start": "22:00",
+        "quiet_end": "08:00",
+        "lock_screen_privacy": True,
+        "timezone": "Asia/Kolkata",
+        "reminder_language": "mixed",
+    }
+    deliveries_total = cursor.execute("SELECT COUNT(*) FROM chat_reconnect_deliveries").fetchone()[0] or 0
+    active_users = cursor.execute(
+        "SELECT COUNT(*) FROM chat_users WHERE is_active = 1 AND COALESCE(role, '') != 'team_system'"
+    ).fetchone()[0] or 0
+    snoozed_rooms = cursor.execute(
+        "SELECT COUNT(*) FROM chat_reconnect_room_state WHERE snoozed_until IS NOT NULL AND datetime(snoozed_until) > datetime('now')"
+    ).fetchone()[0] or 0
+    muted_rooms = cursor.execute(
+        "SELECT COUNT(*) FROM chat_reconnect_room_state WHERE COALESCE(muted, 0) = 1"
+    ).fetchone()[0] or 0
+    return {
+        "enabled": feature_enabled,
+        "configured": admin_cfg is not None,
+        **config,
+        "stats": {
+            "deliveries_total": int(deliveries_total),
+            "active_users": int(active_users),
+            "snoozed_rooms": int(snoozed_rooms),
+            "muted_rooms": int(muted_rooms),
+        },
+    }
+
+
+def save_admin_reconnect_config(cursor, data):
+    """Persist admin-managed global JDLX Reconnect configuration & feature flag."""
+    payload = data if isinstance(data, dict) else {}
+    existing = get_admin_reconnect_state(cursor)
+
+    enabled = bool(payload["enabled"]) if "enabled" in payload else bool(existing["enabled"])
+    locked = bool(payload["locked"]) if "locked" in payload else bool(existing.get("locked", True))
+    milestones = _parse_milestones(payload.get("milestones", existing["milestones"]))
+    quiet_start = _validate_hhmm(payload.get("quiet_start"), existing["quiet_start"])
+    quiet_end = _validate_hhmm(payload.get("quiet_end"), existing["quiet_end"])
+    lock_screen_privacy = (
+        bool(payload["lock_screen_privacy"])
+        if "lock_screen_privacy" in payload
+        else bool(existing["lock_screen_privacy"])
+    )
+    timezone_name = _validate_timezone(payload.get("timezone") or existing["timezone"])
+    language = payload.get("reminder_language")
+    if language is None:
+        language = existing["reminder_language"]
+    elif language not in RECONNECT_LANGUAGES:
+        raise ValueError("Unsupported reminder language")
+
+    stored = {
+        "locked": locked,
+        "milestones": milestones,
+        "quiet_start": quiet_start,
+        "quiet_end": quiet_end,
+        "lock_screen_privacy": lock_screen_privacy,
+        "timezone": timezone_name,
+        "reminder_language": language,
+    }
+    cursor.execute(
+        """INSERT INTO system_settings (key, value) VALUES ('admin_reconnect_config', ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+        (json.dumps(stored),),
+    )
+    cursor.execute(
+        """INSERT INTO chat_feature_flags (flag_key, enabled, updated_at)
+           VALUES ('reconnect_mvp', ?, CURRENT_TIMESTAMP)
+           ON CONFLICT(flag_key) DO UPDATE SET enabled = excluded.enabled, updated_at = CURRENT_TIMESTAMP""",
+        (1 if enabled else 0,),
+    )
+    return get_admin_reconnect_state(cursor)
+
+
 def _load_reconnect_settings(cursor, user_id):
+    admin_cfg = _load_admin_reconnect_config(cursor)
+    if admin_cfg and admin_cfg.get("locked"):
+        return {
+            "enabled": _is_feature_enabled(cursor, "reconnect_mvp"),
+            "milestones": admin_cfg["milestones"],
+            "quiet_start": admin_cfg["quiet_start"],
+            "quiet_end": admin_cfg["quiet_end"],
+            "lock_screen_privacy": admin_cfg["lock_screen_privacy"],
+            "timezone": admin_cfg["timezone"],
+            "reminder_language": admin_cfg["reminder_language"],
+            "locked": True,
+        }
     cursor.execute("SELECT * FROM chat_reconnect_settings WHERE user_id = ? LIMIT 1", (user_id,))
     row = cursor.fetchone()
     if not row:
@@ -1009,6 +1127,7 @@ def _load_reconnect_settings(cursor, user_id):
             "lock_screen_privacy": True,
             "timezone": "Asia/Kolkata",
             "reminder_language": "mixed",
+            "locked": False,
         }
     return {
         "enabled": bool(row["enabled"]),
@@ -1018,6 +1137,7 @@ def _load_reconnect_settings(cursor, user_id):
         "lock_screen_privacy": bool(row["lock_screen_privacy"]),
         "timezone": _validate_timezone(row["timezone"]),
         "reminder_language": row["reminder_language"] if row["reminder_language"] in RECONNECT_LANGUAGES else "mixed",
+        "locked": False,
     }
 
 
@@ -1292,19 +1412,27 @@ def dispatch_reconnect_reminders_for_user(cursor, user_id, *, now_utc=None, send
 
 
 def run_reconnect_cycle(*, now_utc=None, send_push=True):
-    """Run one background sweep across all users who opted in to Reconnect."""
+    """Run one background sweep across all eligible users."""
     conn = get_db()
     total_delivered = 0
     try:
         cursor = conn.cursor()
         if not _is_feature_enabled(cursor, "reconnect_mvp"):
             return 0
-        cursor.execute(
-            """SELECT u.id AS user_id
-               FROM chat_users u
-               LEFT JOIN chat_reconnect_settings s ON s.user_id = u.id
-               WHERE u.is_active = 1 AND COALESCE(s.enabled, 1) = 1"""
-        )
+        admin_cfg = _load_admin_reconnect_config(cursor)
+        if admin_cfg and admin_cfg.get("locked"):
+            cursor.execute(
+                """SELECT id AS user_id
+                   FROM chat_users
+                   WHERE is_active = 1 AND COALESCE(role, '') != 'team_system'"""
+            )
+        else:
+            cursor.execute(
+                """SELECT u.id AS user_id
+                   FROM chat_users u
+                   LEFT JOIN chat_reconnect_settings s ON s.user_id = u.id
+                   WHERE u.is_active = 1 AND COALESCE(s.enabled, 1) = 1"""
+            )
         user_ids = [int(r["user_id"]) for r in cursor.fetchall()]
         for uid in user_ids:
             sent = dispatch_reconnect_reminders_for_user(cursor, uid, now_utc=now_utc, send_push=send_push)
@@ -1395,6 +1523,9 @@ def update_reconnect_settings():
         cursor = conn.cursor()
         if denied := _require_feature_enabled(cursor, "reconnect_mvp", "JDLX Reconnect"):
             return denied
+        admin_cfg = _load_admin_reconnect_config(cursor)
+        if admin_cfg and admin_cfg.get("locked"):
+            return error_response("JDLX Reconnect is managed by JDLX Admin.", 403)
 
         cursor.execute(
             """INSERT INTO chat_reconnect_settings
@@ -1536,6 +1667,9 @@ def mute_reconnect_room(room_id):
         cursor = conn.cursor()
         if denied := _require_feature_enabled(cursor, "reconnect_mvp", "JDLX Reconnect"):
             return denied
+        admin_cfg = _load_admin_reconnect_config(cursor)
+        if admin_cfg and admin_cfg.get("locked"):
+            return error_response("JDLX Reconnect is managed by JDLX Admin.", 403)
         _room, err = _verify_direct_room_access(cursor, room_id, my_id)
         if err:
             return err

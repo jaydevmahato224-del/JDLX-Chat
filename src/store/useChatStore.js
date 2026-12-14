@@ -1327,10 +1327,12 @@ async function ensureLocalIdentity(get, set) {
     }
     if (!identity) return null
     if (!sameId(get().chatUser?.id, uid)) return null
-    let pinSetFlag = get().identityHasBackup
+    let pinSetFlag = Boolean(get().identityHasBackup || get().chatUser?.has_key_backup)
     try {
       if (localStorage.getItem(`jdlx_chat_recovery_pin_set_${uid}`) === 'true') {
         pinSetFlag = true
+      } else if (pinSetFlag) {
+        localStorage.setItem(`jdlx_chat_recovery_pin_set_${uid}`, 'true')
       }
     } catch {
       /* ignore */
@@ -1703,13 +1705,24 @@ export const useChatStore = create((set, get) => ({
         // A profile save may have completed while this snapshot was in flight.
         if (latestUser !== currentUser) return latestUser
         lastProfileSyncAt = Date.now()
-        const profileFields = ['profile_image', 'name', 'username', 'bio', 'gender', 'email', 'phone', 'role']
+        const profileFields = ['profile_image', 'name', 'username', 'bio', 'gender', 'email', 'phone', 'role', 'has_key_backup']
         const changed = profileFields.some(
           (field) => (latestUser[field] ?? null) !== (freshUser[field] ?? null)
         )
-        if (changed) {
+        const hasBackup = Boolean(freshUser.has_key_backup)
+        if (hasBackup) {
+          try {
+            localStorage.setItem(`jdlx_chat_recovery_pin_set_${targetUid}`, 'true')
+          } catch {
+            /* ignore */
+          }
+        }
+        if (changed || (hasBackup && !get().identityHasBackup)) {
           const mergedUser = { ...latestUser, ...freshUser }
-          set({ chatUser: mergedUser })
+          set({
+            chatUser: mergedUser,
+            ...(hasBackup ? { identityHasBackup: true } : {}),
+          })
           return mergedUser
         }
         return latestUser
@@ -1783,11 +1796,25 @@ export const useChatStore = create((set, get) => ({
       ? cachedMsgs
       : (cachedMsgs.length > 0 ? cachedMsgs : get().messages)
 
+    const hasBackupFromServer = Boolean(user?.has_key_backup)
+    let hasStoredPinSet = false
+    try {
+      hasStoredPinSet = Boolean(uid && localStorage.getItem(`jdlx_chat_recovery_pin_set_${uid}`) === 'true')
+      if (uid && hasBackupFromServer && !hasStoredPinSet) {
+        localStorage.setItem(`jdlx_chat_recovery_pin_set_${uid}`, 'true')
+        hasStoredPinSet = true
+      }
+    } catch {
+      hasStoredPinSet = false
+    }
+    const nextIdentityHasBackup = hasBackupFromServer || hasStoredPinSet || (!userChanged && Boolean(get().identityHasBackup))
+
     set({
       chatToken: token || null,
       chatUser: user || null,
       authHydrating: false,
       sessionReconnectPending: false,
+      identityHasBackup: nextIdentityHasBackup,
       activeRoom: userChanged ? (room || null) : (room || get().activeRoom),
       activeConversation: nextActiveConversation,
       activeRoomId: nextActiveRoomId,
@@ -1845,7 +1872,7 @@ export const useChatStore = create((set, get) => ({
             identityUserId: null,
             identityPublished: false,
             identityNeedsPassphrase: false,
-            identityHasBackup: false
+            identityHasBackup: nextIdentityHasBackup
           }
         : {})
     })

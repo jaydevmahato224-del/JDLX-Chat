@@ -46,6 +46,17 @@ test('ProfileSettingsModal keeps 3-tab structure, grouped essential settings, an
   assert.match(modal, /Recovery PIN/)
   assert.match(modal, /Log Out of JDLX Chat/)
   assert.match(modal, /Delete Account &amp; Data/)
+
+  // Recovery PIN displays Configured / Change PIN when already set
+  assert.match(modal, /hasRecoveryPin\s*=\s*false/)
+  assert.match(modal, /recoveryPinConfigured/)
+  assert.match(modal, /Configured/)
+  assert.match(modal, /Change PIN/)
+  assert.match(modal, /Set PIN/)
+
+  // JDLX Reconnect is locked to Admin Only in user Profile/Settings UI
+  assert.match(modal, /Admin Only/)
+  assert.doesNotMatch(modal, /onOpenReconnect/)
 })
 
 test('ChatConversation wires ProfileSettingsModal with all profile, settings, and security handlers', () => {
@@ -60,5 +71,12 @@ test('ChatConversation wires ProfileSettingsModal with all profile, settings, an
   assert.match(conv, /onToggleAppLockBiometric=\{handleToggleAppLockBiometric\}/)
   assert.match(conv, /onRevokeSession=\{revokeChatSession\}/)
   assert.match(conv, /onRevokeOtherSessions=\{revokeOtherChatSessions\}/)
+  assert.match(conv, /hasRecoveryPin=\{hasRecoveryPin\}/)
   assert.match(conv, /onOpenRecoverySetup=\{/)
+
+  // Users cannot open ReconnectModal from ChatConversation or ReconnectSuggestionsCard
+  assert.doesNotMatch(conv, /ReconnectModal/)
+  assert.doesNotMatch(conv, /setShowReconnectModal/)
+  const card = read('src/components/ReconnectSuggestionsCard.jsx')
+  assert.doesNotMatch(card, /BellOff/)
 })

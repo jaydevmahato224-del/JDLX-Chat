@@ -3,6 +3,39 @@ import { SplashScreen } from '@capacitor/splash-screen'
 import { StatusBar } from '@capacitor/status-bar'
 import { Keyboard } from '@capacitor/keyboard'
 
+function resolveInitialNativeDark() {
+  try {
+    const saved = localStorage.getItem('jdlx_chat_theme')
+    if (saved === 'light') return false
+    if (saved === 'dark') return true
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      return window.matchMedia('(prefers-color-scheme: dark)').matches
+    }
+  } catch {
+    /* ignore storage errors */
+  }
+  return true
+}
+
+/**
+ * Keep Android StatusBar & Keyboard appearance synchronized with Bright/Dark theme.
+ * No-op on web/browser.
+ */
+export async function syncNativeTheme(isDark = true) {
+  if (!Capacitor.isNativePlatform()) return
+  try {
+    await StatusBar.setStyle({ style: isDark ? 'DARK' : 'LIGHT' })
+    await StatusBar.setBackgroundColor({ color: isDark ? '#09090b' : '#f6f7f9' })
+  } catch {
+    /* status bar not available */
+  }
+  try {
+    await Keyboard.setStyle({ style: isDark ? 'DARK' : 'LIGHT' })
+  } catch {
+    /* keyboard plugin not available */
+  }
+}
+
 /**
  * Initialize native Capacitor plugins for the Android APK.
  * No-op on web/browser.
@@ -10,18 +43,12 @@ import { Keyboard } from '@capacitor/keyboard'
 export async function initNativePlugins() {
   if (!Capacitor.isNativePlatform()) return
 
-  try {
-    // Status bar: dark content, brand background color
-    await StatusBar.setStyle({ style: 'DARK' })
-    await StatusBar.setBackgroundColor({ color: '#09090b' })
-  } catch {
-    /* status bar not available */
-  }
+  const isDark = resolveInitialNativeDark()
+  await syncNativeTheme(isDark)
 
   try {
     // Keyboard: resize body so inputs stay visible above the soft keyboard
     await Keyboard.setResizeMode({ mode: 'body' })
-    await Keyboard.setStyle({ style: 'DARK' })
   } catch {
     /* keyboard plugin not available */
   }

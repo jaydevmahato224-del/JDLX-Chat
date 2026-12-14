@@ -2232,8 +2232,15 @@ def _rewrite_env_boot_file(conn):
 
         rows = conn.execute("SELECT env_key, env_value FROM admin_env_overrides").fetchall()
         data = {row['env_key']: row['env_value'] for row in rows}
-        with open(_env_boot_file_path(), 'w', encoding='utf-8') as fh:
+        path = _env_boot_file_path()
+        with open(path, 'w', encoding='utf-8') as fh:
             _json.dump(data, fh)
+        # The file can contain panel-managed secrets (JWT/TURN/VAPID/Turso);
+        # keep it owner-only where the platform allows chmod.
+        try:
+            os.chmod(path, 0o600)
+        except Exception:
+            pass
     except Exception:
         pass
 
@@ -2423,5 +2430,68 @@ def admin_control_delete_env_override(key):
     else:
         os.environ.pop(key, None)
     return success_response({'key': key, 'removed': True}, 'Env override removed')
+
+
+# ---------------------------------------------------------------------------
+# JDLX Reconnect centralized admin management
+# ---------------------------------------------------------------------------
+
+@admin_control_bp.route('/admin/reconnect/config', methods=['GET', 'PUT'])
+@admin_token_required
+def admin_control_reconnect_config():
+    denied = _require_chat_config_admin()
+    if denied:
+        return denied
+
+    from chat_innovation_routes import get_admin_reconnect_state, save_admin_reconnect_config
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        if request.method == 'GET':
+            return success_response(get_admin_reconnect_state(cursor), 'JDLX Reconnect config retrieved')
+
+        data = request.get_json(silent=True) or {}
+        try:
+            state = save_admin_reconnect_config(cursor, data)
+        except ValueError as exc:
+            return error_response(str(exc), 400)
+        _log_chat_admin_audit(
+            conn,
+            'ADMIN_RECONNECT_CONFIG',
+            'system_settings',
+            None,
+            f"enabled={state['enabled']}, locked={state['locked']}, milestones={state['milestones']}, lang={state['reminder_language']}",
+        )
+        conn.commit()
+        return success_response(state, 'JDLX Reconnect settings updated')
+    finally:
+        conn.close()
+
+
+@admin_control_bp.route('/admin/reconnect/run', methods=['POST'])
+@admin_token_required
+def admin_control_reconnect_run():
+    denied = _require_chat_config_admin()
+    if denied:
+        return denied
+
+    from chat_innovation_routes import run_reconnect_cycle
+
+    delivered_count = run_reconnect_cycle()
+    conn = get_db()
+    try:
+        _log_chat_admin_audit(
+            conn,
+            'ADMIN_RECONNECT_SWEEP',
+            'chat_reconnect_deliveries',
+            None,
+            f"delivered_count={delivered_count}",
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return success_response({'delivered_count': int(delivered_count or 0)}, 'JDLX Reconnect sweep completed')
+
 
 

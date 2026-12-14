@@ -53,3 +53,14 @@ test('normalization logic yields arrays/objects for both backend shapes', () => 
     .reduce((sum, m) => sum + Number(m.total_count || 0), 0)
   assert.equal(hits, 7)
 })
+
+test('AdminPanel Flow Health includes centralized JDLX Reconnect Control', () => {
+  const panel = read('src/pages/AdminPanel.jsx')
+  const api = read('src/utils/adminApi.js')
+  assert.match(api, /export async function getAdminReconnectConfig/)
+  assert.match(api, /export async function updateAdminReconnectConfig/)
+  assert.match(api, /export async function triggerAdminReconnectRun/)
+  assert.match(panel, /JDLX Reconnect Control/)
+  assert.match(panel, /Save Reconnect Policy/)
+  assert.match(panel, /Run Reconnect Sweep/)
+})

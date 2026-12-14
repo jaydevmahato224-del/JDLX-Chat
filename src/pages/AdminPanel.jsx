@@ -32,6 +32,7 @@ import {
   Globe,
   Server,
   ShieldCheck,
+  Sparkles,
 } from 'lucide-react'
 import {
   setMemoryAdminToken,
@@ -115,6 +116,9 @@ import {
   getAdminEnvOverrides,
   postAdminEnvOverride,
   deleteAdminEnvOverride,
+  getAdminReconnectConfig,
+  updateAdminReconnectConfig,
+  triggerAdminReconnectRun,
 } from '../utils/adminApi'
 import { isCapacitorNative } from '../config'
 import { registerNativeBackHandler } from '../utils/nativeBackHandler'
@@ -250,6 +254,22 @@ export default function AdminPanel() {
   const [innovationAnalytics, setInnovationAnalytics] = useState([])
   const [analyticsLoading, setAnalyticsLoading] = useState(false)
   const [flowHealth, setFlowHealth] = useState(null)
+  const [reconnectAdminConfig, setReconnectAdminConfig] = useState({
+    enabled: true,
+    configured: false,
+    locked: true,
+    milestones: [7, 15, 30],
+    quiet_start: '22:00',
+    quiet_end: '08:00',
+    lock_screen_privacy: true,
+    timezone: 'Asia/Kolkata',
+    reminder_language: 'mixed',
+    stats: { deliveries_total: 0, active_users: 0, snoozed_rooms: 0, muted_rooms: 0 },
+  })
+  const [reconnectAdminLoading, setReconnectAdminLoading] = useState(false)
+  const [reconnectAdminSaving, setReconnectAdminSaving] = useState(false)
+  const [reconnectAdminRunning, setReconnectAdminRunning] = useState(false)
+  const [reconnectAdminError, setReconnectAdminError] = useState('')
 
   // Connected-services inventory (presence + live reachability, no secrets)
   const [servicesData, setServicesData] = useState(null)
@@ -1654,11 +1674,97 @@ export default function AdminPanel() {
       if (result.success) {
         setSuccess(`Feature "${flagKey}" ${!currentEnabled ? 'enabled' : 'disabled'}`)
         loadFeatureFlags()
+        if (flagKey === 'reconnect_mvp') loadAdminReconnect()
       } else {
         setError(result.error || 'Failed to update feature flag')
       }
     } catch (err) {
       setError(err.message || 'Failed to update feature flag')
+    }
+  }
+
+  const loadAdminReconnect = async () => {
+    setReconnectAdminLoading(true)
+    setReconnectAdminError('')
+    try {
+      const result = await getAdminReconnectConfig()
+      if (result.success && result.data) {
+        const d = result.data
+        setReconnectAdminConfig({
+          enabled: d.enabled !== false,
+          configured: Boolean(d.configured),
+          locked: d.configured ? Boolean(d.locked) : true,
+          milestones: Array.isArray(d.milestones) && d.milestones.length ? d.milestones : [7, 15, 30],
+          quiet_start: d.quiet_start || '22:00',
+          quiet_end: d.quiet_end || '08:00',
+          lock_screen_privacy: Boolean(d.lock_screen_privacy),
+          timezone: d.timezone || 'Asia/Kolkata',
+          reminder_language: d.reminder_language || 'mixed',
+          stats: d.stats || { deliveries_total: 0, active_users: 0, snoozed_rooms: 0, muted_rooms: 0 },
+        })
+      } else {
+        setReconnectAdminError(result.error || 'Failed to load JDLX Reconnect configuration')
+      }
+    } catch (err) {
+      setReconnectAdminError(err.message || 'Failed to load JDLX Reconnect configuration')
+    } finally {
+      setReconnectAdminLoading(false)
+    }
+  }
+
+  const handleSaveAdminReconnect = async (e) => {
+    if (e?.preventDefault) e.preventDefault()
+    clearMessages()
+    setReconnectAdminError('')
+    const chosenMilestones = (reconnectAdminConfig.milestones || []).filter((m) => [7, 15, 30].includes(Number(m)))
+    if (chosenMilestones.length === 0) {
+      setReconnectAdminError('Select at least one inactivity milestone (7, 15, or 30 days).')
+      return
+    }
+    setReconnectAdminSaving(true)
+    try {
+      const result = await updateAdminReconnectConfig({
+        enabled: Boolean(reconnectAdminConfig.enabled),
+        locked: Boolean(reconnectAdminConfig.locked),
+        milestones: chosenMilestones,
+        quiet_start: reconnectAdminConfig.quiet_start || '22:00',
+        quiet_end: reconnectAdminConfig.quiet_end || '08:00',
+        lock_screen_privacy: Boolean(reconnectAdminConfig.lock_screen_privacy),
+        timezone: (reconnectAdminConfig.timezone || 'Asia/Kolkata').trim() || 'Asia/Kolkata',
+        reminder_language: reconnectAdminConfig.reminder_language || 'mixed',
+      })
+      if (result.success) {
+        if (result.data) setReconnectAdminConfig((prev) => ({ ...prev, ...result.data }))
+        setSuccess('JDLX Reconnect admin policy saved and applied')
+        loadFeatureFlags()
+      } else {
+        setReconnectAdminError(result.error || 'Failed to save JDLX Reconnect configuration')
+      }
+    } catch (err) {
+      setReconnectAdminError(err.message || 'Failed to save JDLX Reconnect configuration')
+    } finally {
+      setReconnectAdminSaving(false)
+    }
+  }
+
+  const handleRunAdminReconnectSweep = async () => {
+    clearMessages()
+    setReconnectAdminError('')
+    setReconnectAdminRunning(true)
+    try {
+      const result = await triggerAdminReconnectRun()
+      if (result.success) {
+        const count = Number(result.data?.delivered_count || 0)
+        setSuccess(`JDLX Reconnect sweep completed: ${count} reminder(s) delivered`)
+        loadAdminReconnect()
+        loadInnovationAnalytics()
+      } else {
+        setReconnectAdminError(result.error || 'Failed to run Reconnect sweep')
+      }
+    } catch (err) {
+      setReconnectAdminError(err.message || 'Failed to run Reconnect sweep')
+    } finally {
+      setReconnectAdminRunning(false)
     }
   }
 
@@ -1670,6 +1776,7 @@ export default function AdminPanel() {
     if (activeSection === 'flows') {
       loadFeatureFlags()
       loadInnovationAnalytics()
+      loadAdminReconnect()
     }
   }, [activeSection])
 
@@ -4535,7 +4642,7 @@ export default function AdminPanel() {
                     </p>
                   </div>
                   <button
-                    onClick={() => { loadFeatureFlags(); loadInnovationAnalytics() }}
+                    onClick={() => { loadFeatureFlags(); loadInnovationAnalytics(); loadAdminReconnect() }}
                     className="ml-auto text-xs font-bold text-amber-400 hover:text-amber-300"
                   >
                     Refresh
@@ -4611,6 +4718,231 @@ export default function AdminPanel() {
                     </div>
                   ))
                 )}
+              </div>
+
+              {/* JDLX Reconnect Admin Control */}
+              <div className="bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden mb-8">
+                <div className="p-4 sm:p-5 border-b border-white/10 flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                      <Sparkles className="w-4 h-4 text-amber-400" />
+                      <span>JDLX Reconnect Control</span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                          reconnectAdminConfig.locked
+                            ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                            : 'bg-white/5 text-slate-300 border-white/10'
+                        }`}
+                      >
+                        {reconnectAdminConfig.locked ? 'Locked for Users (Admin Only)' : 'User Customizations Allowed'}
+                      </span>
+                    </h3>
+                    <p className="text-xs text-slate-400 mt-1">
+                      Full admin control over JDLX Reconnect reminders, schedules, copy language, privacy and manual sweeps.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={loadAdminReconnect}
+                      disabled={reconnectAdminLoading || reconnectAdminSaving}
+                      className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-bold text-slate-200 flex items-center gap-1.5 disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${reconnectAdminLoading ? 'animate-spin' : ''}`} />
+                      Reload
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleRunAdminReconnectSweep}
+                      disabled={reconnectAdminRunning || reconnectAdminLoading || !reconnectAdminConfig.enabled}
+                      className="px-3 py-1.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/30 text-xs font-bold text-emerald-300 flex items-center gap-1.5 disabled:opacity-50"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      {reconnectAdminRunning ? 'Running…' : 'Run Reconnect Sweep'}
+                    </button>
+                  </div>
+                </div>
+
+                <form onSubmit={handleSaveAdminReconnect} className="p-4 sm:p-5 space-y-5">
+                  {reconnectAdminError && (
+                    <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300">
+                      {reconnectAdminError}
+                    </div>
+                  )}
+
+                  {/* Stats summary */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    <div className="rounded-xl bg-[#0a0c0f] border border-white/10 px-3.5 py-2.5">
+                      <div className="text-[11px] text-slate-400">Deliveries Sent</div>
+                      <div className="text-lg font-black text-white tabular-nums mt-0.5">
+                        {reconnectAdminConfig.stats?.deliveries_total ?? 0}
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-[#0a0c0f] border border-white/10 px-3.5 py-2.5">
+                      <div className="text-[11px] text-slate-400">Enabled Users</div>
+                      <div className="text-lg font-black text-white tabular-nums mt-0.5">
+                        {reconnectAdminConfig.stats?.active_users ?? 0}
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-[#0a0c0f] border border-white/10 px-3.5 py-2.5">
+                      <div className="text-[11px] text-slate-400">Snoozed Chats</div>
+                      <div className="text-lg font-black text-white tabular-nums mt-0.5">
+                        {reconnectAdminConfig.stats?.snoozed_rooms ?? 0}
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-[#0a0c0f] border border-white/10 px-3.5 py-2.5">
+                      <div className="text-[11px] text-slate-400">Muted Chats</div>
+                      <div className="text-lg font-black text-white tabular-nums mt-0.5">
+                        {reconnectAdminConfig.stats?.muted_rooms ?? 0}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Master toggles */}
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                    <label className="flex items-start gap-3 p-3.5 rounded-xl bg-[#0a0c0f] border border-white/10 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(reconnectAdminConfig.enabled)}
+                        onChange={(e) => setReconnectAdminConfig((p) => ({ ...p, enabled: e.target.checked }))}
+                        className="mt-1 accent-amber-400"
+                      />
+                      <div>
+                        <div className="text-xs font-bold text-white">Enable JDLX Reconnect</div>
+                        <div className="text-[11px] text-slate-400 mt-0.5">
+                          Master switch controlling Reconnect prompts and scheduled notifications.
+                        </div>
+                      </div>
+                    </label>
+
+                    <label className="flex items-start gap-3 p-3.5 rounded-xl bg-[#0a0c0f] border border-white/10 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(reconnectAdminConfig.locked)}
+                        onChange={(e) => setReconnectAdminConfig((p) => ({ ...p, locked: e.target.checked }))}
+                        className="mt-1 accent-amber-400"
+                      />
+                      <div>
+                        <div className="text-xs font-bold text-white flex items-center gap-1.5">
+                          <Lock className="w-3.5 h-3.5 text-amber-400" />
+                          Lock User Settings
+                        </div>
+                        <div className="text-[11px] text-slate-400 mt-0.5">
+                          Blocks per-user settings changes (403) and applies Admin rules globally.
+                        </div>
+                      </div>
+                    </label>
+
+                    <label className="flex items-start gap-3 p-3.5 rounded-xl bg-[#0a0c0f] border border-white/10 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(reconnectAdminConfig.lock_screen_privacy)}
+                        onChange={(e) => setReconnectAdminConfig((p) => ({ ...p, lock_screen_privacy: e.target.checked }))}
+                        className="mt-1 accent-amber-400"
+                      />
+                      <div>
+                        <div className="text-xs font-bold text-white">Hide Names on Lock Screen</div>
+                        <div className="text-[11px] text-slate-400 mt-0.5">
+                          Uses generic push titles so friend names are hidden on locked screens.
+                        </div>
+                      </div>
+                    </label>
+                  </div>
+
+                  {/* Schedule, milestones & language */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+                    <div>
+                      <span className="block text-xs font-bold text-slate-300 mb-2">Inactivity Milestones</span>
+                      <div className="flex flex-wrap gap-2">
+                        {[7, 15, 30].map((day) => {
+                          const active = (reconnectAdminConfig.milestones || []).includes(day)
+                          return (
+                            <button
+                              key={day}
+                              type="button"
+                              onClick={() => {
+                                setReconnectAdminConfig((p) => {
+                                  const curr = Array.isArray(p.milestones) ? p.milestones : [7]
+                                  const exists = curr.includes(day)
+                                  const next = exists ? curr.filter((d) => d !== day) : [...curr, day].sort((a, b) => a - b)
+                                  return { ...p, milestones: next }
+                                })
+                              }}
+                              className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-colors ${
+                                active
+                                  ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                                  : 'bg-[#0a0c0f] text-slate-400 border-white/10 hover:text-white'
+                              }`}
+                            >
+                              {day} days
+                            </button>
+                          )
+                        })}
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-bold text-slate-300 mb-2" htmlFor="reconnect-admin-lang">
+                        Reminder Tone / Language
+                      </label>
+                      <select
+                        id="reconnect-admin-lang"
+                        value={reconnectAdminConfig.reminder_language || 'mixed'}
+                        onChange={(e) => setReconnectAdminConfig((p) => ({ ...p, reminder_language: e.target.value }))}
+                        className="w-full rounded-xl bg-[#0a0c0f] border border-white/10 px-3 py-2 text-xs text-white outline-none focus:border-amber-500/50"
+                      >
+                        <option value="mixed">Mixed (English + Hinglish)</option>
+                        <option value="hinglish">Hinglish Only</option>
+                        <option value="english">English Only</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <span className="block text-xs font-bold text-slate-300 mb-2">Quiet Hours (Local)</span>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="time"
+                          aria-label="Quiet hours start"
+                          value={reconnectAdminConfig.quiet_start || '22:00'}
+                          onChange={(e) => setReconnectAdminConfig((p) => ({ ...p, quiet_start: e.target.value }))}
+                          className="w-full rounded-xl bg-[#0a0c0f] border border-white/10 px-2.5 py-2 text-xs text-white outline-none focus:border-amber-500/50"
+                        />
+                        <span className="text-xs text-slate-500">to</span>
+                        <input
+                          type="time"
+                          aria-label="Quiet hours end"
+                          value={reconnectAdminConfig.quiet_end || '08:00'}
+                          onChange={(e) => setReconnectAdminConfig((p) => ({ ...p, quiet_end: e.target.value }))}
+                          className="w-full rounded-xl bg-[#0a0c0f] border border-white/10 px-2.5 py-2 text-xs text-white outline-none focus:border-amber-500/50"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs font-bold text-slate-300 mb-2" htmlFor="reconnect-admin-tz">
+                        Schedule Timezone
+                      </label>
+                      <input
+                        id="reconnect-admin-tz"
+                        type="text"
+                        value={reconnectAdminConfig.timezone || 'Asia/Kolkata'}
+                        onChange={(e) => setReconnectAdminConfig((p) => ({ ...p, timezone: e.target.value }))}
+                        placeholder="Asia/Kolkata"
+                        className="w-full rounded-xl bg-[#0a0c0f] border border-white/10 px-3 py-2 text-xs text-white outline-none focus:border-amber-500/50"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-end gap-3 pt-1">
+                    <button
+                      type="submit"
+                      disabled={reconnectAdminSaving || reconnectAdminLoading}
+                      className="px-4 py-2 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-black text-xs font-black hover:brightness-105 disabled:opacity-50"
+                    >
+                      {reconnectAdminSaving ? 'Saving Policy…' : 'Save Reconnect Policy'}
+                    </button>
+                  </div>
+                </form>
               </div>
 
               {/* Analytics detail table */}
