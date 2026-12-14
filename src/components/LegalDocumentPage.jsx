@@ -4,6 +4,7 @@ import { useShallow } from 'zustand/react/shallow'
 import { ArrowLeft } from 'lucide-react'
 import { useChatStore } from '../store/useChatStore'
 import { apiFetch } from '../utils/apiFetch'
+import { DEFAULT_SUPPORT_EMAIL } from '../utils/chatWebsite'
 
 const LEGAL_LINKS = [
   { to: '/terms', label: 'Terms' },
@@ -26,10 +27,11 @@ export default function LegalDocumentPage({
   renderExtra,
 }) {
   const navigate = useNavigate()
-  const { officialChatName, officialChatLogo, resolvedChatTheme, termsAccepted } = useChatStore(
+  const { officialChatName, officialChatLogo, supportEmail: storeSupportEmail, resolvedChatTheme, termsAccepted } = useChatStore(
     useShallow((state) => ({
       officialChatName: state.officialChatName,
       officialChatLogo: state.officialChatLogo,
+      supportEmail: state.supportEmail,
       resolvedChatTheme: state.resolvedChatTheme,
       termsAccepted: state.termsAccepted,
     })),
@@ -37,7 +39,9 @@ export default function LegalDocumentPage({
 
   const isLight = resolvedChatTheme === 'light'
   const chatBrandName = officialChatName || 'JDLX Chat'
-  const [policyContent, setPolicyContent] = useState(defaultContent)
+  const activeSupportEmail = storeSupportEmail || DEFAULT_SUPPORT_EMAIL
+  const [customPolicyContent, setCustomPolicyContent] = useState('')
+  const policyContent = (customPolicyContent || defaultContent).replaceAll('support@jdlxmobile.in', activeSupportEmail)
   const [brandingExtras, setBrandingExtras] = useState({})
   const [contentLoaded, setContentLoaded] = useState(false)
 
@@ -52,8 +56,13 @@ export default function LegalDocumentPage({
         if (res.ok) {
           const json = await res.json()
           const data = json?.data || {}
+          if (active && typeof data.support_email === 'string' && data.support_email.trim()) {
+            useChatStore.setState({ supportEmail: data.support_email.trim() })
+          }
           if (active && brandingField && typeof data[brandingField] === 'string' && data[brandingField].trim()) {
-            setPolicyContent(data[brandingField])
+            setCustomPolicyContent(data[brandingField])
+          } else if (active) {
+            setCustomPolicyContent('')
           }
           if (active) {
             const extras = {}

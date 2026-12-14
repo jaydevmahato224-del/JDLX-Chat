@@ -5,6 +5,7 @@ import { ArrowLeft, AlertTriangle, Loader2, ShieldCheck, Trash2 } from 'lucide-r
 import toast from 'react-hot-toast'
 import { useChatStore } from '../store/useChatStore'
 import { apiFetch } from '../utils/apiFetch'
+import { DEFAULT_SUPPORT_EMAIL } from '../utils/chatWebsite'
 
 const CONFIRM_PHRASE = 'DELETE'
 
@@ -30,7 +31,7 @@ export default function DeleteAccount() {
 
   const isLight = resolvedChatTheme === 'light'
   const chatBrandName = officialChatName || 'JDLX Chat'
-  const contactEmail = supportEmail || 'support@jdlxmobile.in'
+  const contactEmail = supportEmail || DEFAULT_SUPPORT_EMAIL
   const isAuthed = Boolean(chatToken && chatUser?.id)
 
   const [identifier, setIdentifier] = useState('')

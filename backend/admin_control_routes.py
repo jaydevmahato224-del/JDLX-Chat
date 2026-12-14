@@ -17,7 +17,7 @@ trust model of local_admin):
 Every mutation writes an admin_audit_logs row via _log_chat_admin_audit().
 """
 
-import json
+import logging
 import os
 import re
 import secrets
@@ -33,6 +33,8 @@ import database as _db_module
 import panel_sync
 from database import get_db
 from media_signing import signed_media_url
+from utils import env_vault
+from utils.env_vault import ENV_OVERRIDE_KEYS, VaultError
 from utils.response_utils import error_response, success_response
 
 from chat_routes import (
@@ -59,6 +61,7 @@ from chat_routes import (
 )
 
 admin_control_bp = Blueprint('admin_control', __name__, url_prefix='/api/chat')
+logger = logging.getLogger(__name__)
 
 _ROOM_KIND_SQL = (
     "CASE WHEN r.room_type = 'group' THEN 'group' "
@@ -2184,35 +2187,6 @@ def admin_control_db_query():
 # returned by the API (masked last-4 only for panel-set rows) and never
 # written to the audit log.
 
-ENV_OVERRIDE_KEYS = {
-    'TURN_URLS': {'label': 'TURN URLs (comma-separated)', 'secret': False, 'restart': False},
-    'TURN_SECRET': {'label': 'TURN rotating secret (coturn)', 'secret': True, 'restart': False},
-    'TURN_STATIC_AUTH_SECRET': {'label': 'TURN static auth secret', 'secret': True, 'restart': False},
-    'TURN_USERNAME': {'label': 'TURN username', 'secret': False, 'restart': False},
-    'TURN_CREDENTIAL': {'label': 'TURN credential', 'secret': True, 'restart': False},
-    'TURN_TTL': {'label': 'TURN credential TTL seconds (300-86400)', 'secret': False, 'restart': False},
-    'ICE_SERVERS_JSON': {'label': 'ICE servers JSON override', 'secret': False, 'restart': False},
-    'STUN_URLS': {'label': 'STUN URLs (comma-separated)', 'secret': False, 'restart': False},
-    'FCM_SERVICE_ACCOUNT_JSON': {'label': 'Firebase service account JSON', 'secret': True, 'restart': True},
-    'FCM_PROJECT_ID': {'label': 'Firebase project ID', 'secret': False, 'restart': True},
-    'FCM_SERVICE_ACCOUNT_FILE': {'label': 'Firebase service account file path', 'secret': False, 'restart': True},
-    'SUPABASE_URL': {'label': 'Supabase project URL', 'secret': False, 'restart': False},
-    'SUPABASE_ANON_KEY': {'label': 'Supabase anon/publishable key', 'secret': True, 'restart': False},
-    'SUPABASE_JWT_SECRET': {'label': 'Supabase JWT/service secret (enables private realtime)', 'secret': True, 'restart': False},
-    'CHAT_GOOGLE_CLIENT_ID': {'label': 'Google OAuth client ID', 'secret': False, 'restart': False},
-    'CHAT_GOOGLE_CLIENT_SECRET': {'label': 'Google OAuth client secret', 'secret': True, 'restart': False},
-    'CHAT_GOOGLE_REDIRECT_URI': {'label': 'Google OAuth redirect URI', 'secret': False, 'restart': False},
-    'VAPID_PUBLIC_KEY': {'label': 'Web Push VAPID public key', 'secret': False, 'restart': True},
-    'VAPID_PRIVATE_KEY': {'label': 'Web Push VAPID private key', 'secret': True, 'restart': True},
-    'VAPID_SUBJECT': {'label': 'Web Push VAPID subject', 'secret': False, 'restart': True},
-    'CHAT_FRONTEND_URL': {'label': 'Canonical chat frontend URL', 'secret': False, 'restart': True},
-    'TURSO_DATABASE_URL': {'label': 'Turso/libSQL database URL', 'secret': False, 'restart': True},
-    'TURSO_AUTH_TOKEN': {'label': 'Turso auth token', 'secret': True, 'restart': True},
-    'JWT_SECRET': {'label': 'JWT signing secret (rotation signs everyone out)', 'secret': True, 'restart': True},
-    'DATABASE_PATH': {'label': 'Local SQLite path', 'secret': False, 'restart': True},
-    'FORCE_LOCAL_DB': {'label': 'Force local SQLite (1 or 0)', 'secret': False, 'restart': True},
-}
-
 _ENV_OVERRIDE_MAX_VALUE_LEN = 16384
 
 
@@ -2230,7 +2204,12 @@ def _ensure_env_overrides_table(conn):
 
 
 def _env_boot_file_path():
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), 'runtime_env.local.json')
+    return _db_module.ENV_BOOT_FILE
+
+
+@admin_control_bp.errorhandler(VaultError)
+def _panel_vault_error(error):
+    return error_response(str(error), 503)
 
 
 _env_lock = threading.Lock()
@@ -2289,17 +2268,22 @@ def refresh_env_overrides(*, startup=False, writer=None):
                 conn = get_db()
             if startup:
                 _ensure_env_overrides_table(conn)
-            rows = conn.execute("SELECT env_key, env_value FROM admin_env_overrides").fetchall()
-            values = {
-                row['env_key']: row['env_value'] for row in rows
-                if row['env_key'] in ENV_OVERRIDE_KEYS and isinstance(row['env_value'], str)
-                and row['env_value'] and '\x00' not in row['env_value']
-            }
+                # Also cover direct Flask startup without migrations_boot.py.
+                env_vault.migrate_overrides(conn)
+            values = env_vault.read_values(conn)
+        except VaultError:
+            if startup:
+                raise
+            # An unreadable snapshot must not rotate credentials or erase
+            # known-good values. The admin routes report a safe 503.
+            _env_revision, _env_refresh_at = revision, now + 5
+            logger.error('Could not authenticate the panel override snapshot')
+            return
         except Exception:
             # Never treat an unreadable DB as a mass deletion.
             _env_revision, _env_refresh_at = revision, now + 1
             if writer is not None:
-                current_app.logger.warning('Panel change committed but boot cache refresh failed')
+                logger.warning('Panel change committed but boot cache refresh failed')
             return
         finally:
             if writer is None and conn is not None:
@@ -2311,9 +2295,9 @@ def refresh_env_overrides(*, startup=False, writer=None):
         _env_revision = revision
         if writer is not None:
             try:
-                panel_sync.atomic_write(_env_boot_file_path(), json.dumps(values).encode())
+                env_vault.write_boot_file(_env_boot_file_path(), values)
             except OSError:
-                current_app.logger.warning('Could not update the panel boot cache')
+                logger.warning('Could not update the panel boot cache')
 
 
 def _publish_env_change(conn, key, value):
@@ -2395,7 +2379,7 @@ def admin_control_list_env_overrides():
                 'restart_required': meta['restart'],
                 'configured': True,
                 'source': 'panel',
-                'masked_value': _mask_env_value(row['env_value']),
+                'masked_value': _mask_env_value(env_vault.decrypt('env_value/' + key, row['env_value'])),
                 'updated_at': format_utc_iso(updated_at) if updated_at else None,
             })
         elif os.environ.get(key):
@@ -2450,19 +2434,17 @@ def admin_control_set_env_override():
     except (TypeError, ValueError):
         updated_by = None
 
+    encrypted = env_vault.encrypt('env_value/' + key, normalized)
     conn = get_db()
     try:
         _ensure_env_overrides_table(conn)
-        existing = conn.execute(
-            "SELECT previous_value, had_previous FROM admin_env_overrides WHERE env_key = ?",
-            (key,),
-        ).fetchone()
-        if existing is not None:
-            previous_value = existing['previous_value']
-            had_previous = int(existing['had_previous'] or 0)
-        else:
-            had_previous = 1 if key in os.environ else 0
-            previous_value = os.environ.get(key)
+        # Refuse to mix keys or overwrite an unreadable active snapshot.
+        env_vault.read_values(conn)
+        baseline = _runtime_previous.get(
+            key, _db_module._env_before_boot_overrides.get(key, os.environ.get(key))
+        )
+        had_previous = int(baseline is not None)
+        previous_value = env_vault.encrypt('previous_value/' + key, baseline) if had_previous else None
         conn.execute(
             """INSERT INTO admin_env_overrides
                    (env_key, env_value, previous_value, had_previous, updated_by, updated_at)
@@ -2471,7 +2453,7 @@ def admin_control_set_env_override():
                    env_value = excluded.env_value,
                    updated_by = excluded.updated_by,
                    updated_at = CURRENT_TIMESTAMP""",
-            (key, normalized, previous_value, had_previous, updated_by),
+            (key, encrypted, previous_value, had_previous, updated_by),
         )
         _log_chat_admin_audit(conn, 'ADMIN_ENV_OVERRIDE_SET', 'admin_env_overrides', None, f"env_key={key}")
         conn.commit()
@@ -2497,11 +2479,7 @@ def admin_control_delete_env_override(key):
     conn = get_db()
     try:
         _ensure_env_overrides_table(conn)
-        row = conn.execute(
-            "SELECT 1 FROM admin_env_overrides WHERE env_key = ?",
-            (key,),
-        ).fetchone()
-        if row is None:
+        if key not in env_vault.read_values(conn):
             return error_response("No panel override for this key", 404)
         conn.execute("DELETE FROM admin_env_overrides WHERE env_key = ?", (key,))
         _log_chat_admin_audit(conn, 'ADMIN_ENV_OVERRIDE_DELETE', 'admin_env_overrides', None, f"env_key={key}")

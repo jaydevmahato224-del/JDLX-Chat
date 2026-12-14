@@ -9938,6 +9938,9 @@ def update_chat_admin_room_status(room_id):
 # OFFICIAL CHAT BRANDING & APP ICON ADMIN CONTROLS
 # -----------------------------------------------------------------------------
 
+DEFAULT_SUPPORT_EMAIL = 'jdlxofficial@gmail.com'
+
+
 @chat_bp.route('/branding', methods=['GET'])
 def get_chat_branding():
     """Public chat branding (name/logo) for the login and app shell.
@@ -9972,7 +9975,7 @@ def get_chat_branding():
             'registration_enabled': True,
             'maintenance_enabled': False,
             'maintenance_message': '',
-            'support_email': 'support@jdlxmobile.in',
+            'support_email': DEFAULT_SUPPORT_EMAIL,
         }
         raw_settings = {}
         for row in cursor.fetchall():
@@ -9980,15 +9983,15 @@ def get_chat_branding():
             if row['key'] in branding:
                 branding[row['key']] = row['value']
         # Panel runtime gates ride along so the app shell can react without a
-        # second public endpoint. Missing/garbage rows keep today's defaults:
-        # registration open, maintenance off, historical support email.
+        # second public endpoint. Missing/garbage rows keep defaults:
+        # registration open, maintenance off, default support email.
         branding['registration_enabled'] = str(raw_settings.get('registration_enabled') or '').strip().lower() != 'false'
         branding['maintenance_enabled'] = str(raw_settings.get('construction_mode') or '').strip().lower() == 'true'
         branding['maintenance_message'] = str(raw_settings.get('construction_mode_message') or '').strip()
         support_email = str(raw_settings.get('support_email') or '').strip()
         branding['support_email'] = (
             support_email if re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", support_email)
-            else 'support@jdlxmobile.in'
+            else DEFAULT_SUPPORT_EMAIL
         )
         if branding.get('official_chat_logo') and not _db_module.is_valid_official_chat_logo(
             cursor,
@@ -10130,7 +10133,7 @@ def get_chat_admin_settings():
         settings['registration_enabled'] = str(extra.get('registration_enabled') or '').strip().lower() != 'false'
         settings['construction_mode'] = str(extra.get('construction_mode') or '').strip().lower() == 'true'
         settings['construction_mode_message'] = str(extra.get('construction_mode_message') or '')
-        settings['support_email'] = str(extra.get('support_email') or 'support@jdlxmobile.in')
+        settings['support_email'] = str(extra.get('support_email') or DEFAULT_SUPPORT_EMAIL)
         settings['apk_version_name'] = str(extra.get('apk_version_name') or '')
         settings['apk_version_code'] = _extra_int('apk_version_code', 0)
         settings['apk_min_version_code'] = _extra_int('apk_min_version_code', 0)

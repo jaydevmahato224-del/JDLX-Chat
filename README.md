@@ -73,6 +73,33 @@ also run the production web build and the Python backend test suite.
 * Default backend: `https://jdlx-chat-production.up.railway.app/api` (configurable via `VITE_CHAT_API_BASE_URL` in `.env`).
 * Standalone backend files & Dockerfile available under `backend/`.
 
+### Protecting panel environment overrides
+
+Before deploying with existing overrides, provision **`APP_VAULT_KEY`** in
+the backend secret manager. Generate at least 32 random bytes, encode them
+as base64 or hex, and supply the same value to the migration job and every
+worker. Keep it separate from `JWT_SECRET`, the database, backups and frontend
+variables. Retain a recovery copy in the secret manager.
+
+The first startup encrypts the existing `admin_env_overrides.env_value` and
+`previous_value` fields and the owner-only `runtime_env.local.json` cache.
+The migration also runs on an up-to-date schema. Stop older workers before
+the migration because they cannot read the new format. Verify the masked
+panel list and restart a worker before resuming edits.
+
+An installation without overrides can start without a vault key. Saving
+an override then returns HTTP 503. Existing overrides require the original
+key to start. If verification fails, restore the original key and retry.
+Changing the key alone will not re-encrypt existing data.
+
+This protection covers panel overrides. If the service uses the separate
+automatic JWT fallback, its `.jwt_secret` file and `jwt_fallback_secret`
+database entry are outside this migration. To avoid creating a fallback,
+configure a stable `JWT_SECRET` in the backend secret manager too.
+
+Earlier backups may still contain plaintext. Review their retention and
+access, and rotate credentials if an old copy may have been exposed.
+
 ### Admin settings across Gunicorn workers
 
 Workers sharing the same temporary directory see runtime environment overrides

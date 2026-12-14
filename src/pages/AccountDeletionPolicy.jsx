@@ -2,6 +2,7 @@ import { Link } from 'react-router-dom'
 import { Trash2 } from 'lucide-react'
 import LegalDocumentPage from '../components/LegalDocumentPage'
 import { useChatStore } from '../store/useChatStore'
+import { DEFAULT_SUPPORT_EMAIL } from '../utils/chatWebsite'
 
 const DEFAULT_DELETION_POLICY = `# Account & Data Deletion Policy
 
@@ -34,12 +35,12 @@ Retained records are deleted when the applicable retention period ends.
 In-app and website deletion takes effect immediately on our active systems. Backup copies, if any, are purged within 30 days. Some data may be retained longer only where the law requires it.
 
 ## 7. Contact
-If you cannot access your account or have questions about deletion, email support@jdlxmobile.in. You can also contact the Grievance Officer listed in our Grievance Redressal Policy.
+If you cannot access your account or have questions about deletion, email ${DEFAULT_SUPPORT_EMAIL}. You can also contact the Grievance Officer listed in our Grievance Redressal Policy.
 `
 
 export default function AccountDeletionPolicy() {
-  const supportEmail = useChatStore((s) => s.supportEmail) || 'support@jdlxmobile.in'
-  const defaultContentWithEmail = DEFAULT_DELETION_POLICY.replaceAll('support@jdlxmobile.in', supportEmail)
+  const supportEmail = useChatStore((s) => s.supportEmail) || DEFAULT_SUPPORT_EMAIL
+  const defaultContentWithEmail = DEFAULT_DELETION_POLICY.replaceAll(DEFAULT_SUPPORT_EMAIL, supportEmail)
   return (
     <LegalDocumentPage
       title="Account & Data Deletion"

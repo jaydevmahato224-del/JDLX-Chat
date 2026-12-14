@@ -65,7 +65,7 @@ logger = logging.getLogger(__name__)
 
 FCM_SCOPE = 'https://www.googleapis.com/auth/firebase.messaging'
 FCM_ENDPOINT = 'https://fcm.googleapis.com/v1/projects/{project_id}/messages:send'
-DEFAULT_VAPID_SUBJECT = 'mailto:admin@jdlxmobile.in'
+DEFAULT_VAPID_SUBJECT = 'mailto:jdlxofficial@gmail.com'
 DEFAULT_TAG = 'jdlx-chat'
 REQUEST_TIMEOUT_SECONDS = 10
 

@@ -7,7 +7,7 @@ import { ArrowLeft, Info, ShieldCheck, Smartphone, RefreshCw, Sparkles } from 'l
 import toast from 'react-hot-toast'
 import ChatAdSlot, { AdDebugBadge, useChatAds } from '../components/ChatAdSlot'
 import AdStatus from '../components/AdStatus'
-import { CHAT_WEBSITE, CHAT_WEBSITE_HOST } from '../utils/chatWebsite'
+import { CHAT_WEBSITE, CHAT_WEBSITE_HOST, DEFAULT_SUPPORT_EMAIL } from '../utils/chatWebsite'
 import { isMonetagInPageEnabledForDocument } from '../utils/monetagInPage'
 import {
   BUNDLED_APK_FALLBACK,
@@ -23,15 +23,17 @@ const APP_ID = 'in.jdlxmobile.chat'
 
 export default function AboutApp() {
   const navigate = useNavigate()
-  const { officialChatName, officialChatLogo, resolvedChatTheme, inCall } = useChatStore(useShallow((state) => ({
+  const { officialChatName, officialChatLogo, supportEmail, resolvedChatTheme, inCall } = useChatStore(useShallow((state) => ({
     officialChatName: state.officialChatName,
     officialChatLogo: state.officialChatLogo,
+    supportEmail: state.supportEmail,
     inCall: Boolean(state.activeCall),
     resolvedChatTheme: state.resolvedChatTheme
   })))
 
   const isLight = resolvedChatTheme === 'light'
   const chatBrandName = officialChatName || APP_NAME
+  const contactEmail = supportEmail || DEFAULT_SUPPORT_EMAIL
   const isNativeApk = isCapacitorNative()
 
   // Monetag In-Page Push stays on the isolated /sponsored.html page only.
@@ -233,6 +235,15 @@ export default function AboutApp() {
                     <a href={`${CHAT_WEBSITE}/support`} target="_blank" rel="noopener noreferrer"
                       className="text-amber-500 underline underline-offset-2 hover:text-amber-400">
                       {CHAT_WEBSITE_HOST}
+                    </a>
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <dt className="font-medium">Support Email</dt>
+                  <dd className="min-w-0 truncate">
+                    <a href={`mailto:${contactEmail}`}
+                      className="text-amber-500 underline underline-offset-2 hover:text-amber-400">
+                      {contactEmail}
                     </a>
                   </dd>
                 </div>

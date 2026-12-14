@@ -26,6 +26,8 @@ import {
   Paperclip,
   Smartphone,
   KeyRound,
+  Mail,
+  RotateCcw,
   Database,
   Phone,
   Flag,
@@ -122,6 +124,8 @@ import {
 } from '../utils/adminApi'
 import { isCapacitorNative } from '../config'
 import { registerNativeBackHandler } from '../utils/nativeBackHandler'
+import { DEFAULT_SUPPORT_EMAIL } from '../utils/chatWebsite'
+import { useChatStore } from '../store/useChatStore'
 
 const SECTIONS = [
   { id: 'dashboard', label: 'Dashboard', icon: BarChart3 },
@@ -215,7 +219,8 @@ export default function AdminPanel() {
   const [settingsRegistrationEnabled, setSettingsRegistrationEnabled] = useState(true)
   const [settingsMaintenanceEnabled, setSettingsMaintenanceEnabled] = useState(false)
   const [settingsMaintenanceMessage, setSettingsMaintenanceMessage] = useState('')
-  const [settingsSupportEmail, setSettingsSupportEmail] = useState('support@jdlxmobile.in')
+  const [settingsSupportEmail, setSettingsSupportEmail] = useState(DEFAULT_SUPPORT_EMAIL)
+  const [supportEmailSaving, setSupportEmailSaving] = useState(false)
   const [settingsSmartlinkUrl, setSettingsSmartlinkUrl] = useState('')
   const [settingsInpageZone, setSettingsInpageZone] = useState('')
   const [settingsApkVersionName, setSettingsApkVersionName] = useState('')
@@ -1526,7 +1531,7 @@ export default function AdminPanel() {
         setSettingsRegistrationEnabled(s.registration_enabled !== false)
         setSettingsMaintenanceEnabled(s.construction_mode === true)
         setSettingsMaintenanceMessage(s.construction_mode_message || '')
-        setSettingsSupportEmail(s.support_email || 'support@jdlxmobile.in')
+        setSettingsSupportEmail(s.support_email || DEFAULT_SUPPORT_EMAIL)
         setSettingsSmartlinkUrl(s.ads_smartlink_url || '')
         setSettingsInpageZone(s.ads_inpage_zone || '')
         setSettingsApkVersionName(s.apk_version_name || '')
@@ -1554,8 +1559,28 @@ export default function AdminPanel() {
     }
   }
 
+  const normalizeSupportEmailInput = (rawValue) => {
+    const trimmed = String(rawValue || '').trim()
+    if (trimmed && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+      return { valid: false, trimmed: '' }
+    }
+    return { valid: true, trimmed }
+  }
+
+  const syncSavedSupportEmail = (trimmedValue) => {
+    const resolvedEmail = trimmedValue || DEFAULT_SUPPORT_EMAIL
+    setSettingsSupportEmail(resolvedEmail)
+    useChatStore.setState({ supportEmail: resolvedEmail })
+    return resolvedEmail
+  }
+
   const saveSettings = async (e) => {
     e.preventDefault()
+    const check = normalizeSupportEmailInput(settingsSupportEmail)
+    if (!check.valid) {
+      setError(`Please enter a valid support email address (e.g. ${DEFAULT_SUPPORT_EMAIL})`)
+      return
+    }
     setSettingsLoading(true)
     clearMessages()
     try {
@@ -1568,7 +1593,7 @@ export default function AdminPanel() {
         registrationEnabled: settingsRegistrationEnabled,
         maintenanceEnabled: settingsMaintenanceEnabled,
         maintenanceMessage: settingsMaintenanceMessage,
-        supportEmail: settingsSupportEmail,
+        supportEmail: check.trimmed,
         adsSmartlinkUrl: settingsSmartlinkUrl,
         adsInpageZone: settingsInpageZone,
         apkVersionName: settingsApkVersionName,
@@ -1582,6 +1607,7 @@ export default function AdminPanel() {
         rateLimitsDisabled: isSuperAdmin ? settingsRateLimitsDisabled : undefined,
       })
       if (result.success) {
+        syncSavedSupportEmail(check.trimmed)
         setSuccess('Settings saved')
         loadSettings()
       } else {
@@ -1591,6 +1617,30 @@ export default function AdminPanel() {
       setError(err.message || 'Failed to save settings')
     } finally {
       setSettingsLoading(false)
+    }
+  }
+
+  const saveSupportEmailOnly = async (targetEmail = settingsSupportEmail) => {
+    const check = normalizeSupportEmailInput(targetEmail)
+    if (!check.valid) {
+      setError(`Please enter a valid support email address (e.g. ${DEFAULT_SUPPORT_EMAIL})`)
+      return
+    }
+    setSupportEmailSaving(true)
+    clearMessages()
+    try {
+      const result = await updateAdminSettings({ supportEmail: check.trimmed })
+      if (result.success) {
+        const resolvedEmail = syncSavedSupportEmail(check.trimmed)
+        setSuccess(`Support email updated to ${resolvedEmail}`)
+        loadSettings()
+      } else {
+        setError(result.error || 'Failed to update support email')
+      }
+    } catch (err) {
+      setError(err.message || 'Failed to update support email')
+    } finally {
+      setSupportEmailSaving(false)
     }
   }
 
@@ -1769,8 +1819,10 @@ export default function AdminPanel() {
   }
 
   useEffect(() => {
-    if (activeSection === 'settings') loadSettings()
-  }, [activeSection])
+    if (activeSection === 'settings' || (activeSection === 'support' && canWriteSettings)) {
+      loadSettings()
+    }
+  }, [activeSection, canWriteSettings])
 
   useEffect(() => {
     if (activeSection === 'flows') {
@@ -4207,8 +4259,31 @@ export default function AdminPanel() {
                       <input type="text" value={settingsMaintenanceMessage} onChange={(e) => setSettingsMaintenanceMessage(e.target.value)} disabled={settingsLoading} className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none" placeholder="e.g. Back after a short upgrade." />
                     </div>
                     <div>
-                      <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">Support email</label>
-                      <input type="text" value={settingsSupportEmail} onChange={(e) => setSettingsSupportEmail(e.target.value)} disabled={settingsLoading} className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none" placeholder="support@jdlxmobile.in" />
+                      <div className="flex items-center justify-between gap-2 mb-2">
+                        <label className="block text-xs font-bold text-slate-400 uppercase tracking-wider">Public Support Email</label>
+                        {settingsSupportEmail !== DEFAULT_SUPPORT_EMAIL && (
+                          <button
+                            type="button"
+                            onClick={() => setSettingsSupportEmail(DEFAULT_SUPPORT_EMAIL)}
+                            disabled={settingsLoading}
+                            className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-400 hover:text-amber-300 cursor-pointer"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            <span>Use {DEFAULT_SUPPORT_EMAIL}</span>
+                          </button>
+                        )}
+                      </div>
+                      <input
+                        type="email"
+                        value={settingsSupportEmail}
+                        onChange={(e) => setSettingsSupportEmail(e.target.value)}
+                        disabled={settingsLoading}
+                        className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+                        placeholder={DEFAULT_SUPPORT_EMAIL}
+                      />
+                      <p className="text-[11px] text-slate-500 mt-1.5">
+                        Shown on Support Center, About, Delete Account, Privacy, Terms, Grievance &amp; Child Safety pages. Leave blank to restore {DEFAULT_SUPPORT_EMAIL}.
+                      </p>
                     </div>
                   </div>
                   <div className="border-t border-white/10 pt-5 space-y-4">
@@ -4325,6 +4400,65 @@ export default function AdminPanel() {
                   <RefreshCw className={`w-3.5 h-3.5 ${supportLoading ? 'animate-spin' : ''}`} /> Refresh
                 </button>
               </div>
+
+              {canWriteSettings && (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault()
+                    saveSupportEmailOnly()
+                  }}
+                  className="bg-[#0f1114] border border-white/10 rounded-2xl p-5 mb-6"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3 mb-3">
+                    <div className="flex items-start gap-3 min-w-0">
+                      <div className="w-9 h-9 rounded-xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-400 shrink-0 mt-0.5">
+                        <Mail className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="text-sm font-black text-white">Public Support &amp; Contact Email</h3>
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                            {settingsSupportEmail || DEFAULT_SUPPORT_EMAIL}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-400 mt-0.5">
+                          Updates Support Center, About, Delete Account, Privacy, Terms, Grievance &amp; Child Safety pages everywhere.
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <input
+                      type="email"
+                      value={settingsSupportEmail}
+                      onChange={(e) => setSettingsSupportEmail(e.target.value)}
+                      disabled={supportEmailSaving || settingsLoading}
+                      placeholder={DEFAULT_SUPPORT_EMAIL}
+                      aria-label="Public Support Email"
+                      className="flex-1 min-w-[220px] bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-2.5 text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+                    />
+                    {settingsSupportEmail !== DEFAULT_SUPPORT_EMAIL && (
+                      <button
+                        type="button"
+                        onClick={() => saveSupportEmailOnly(DEFAULT_SUPPORT_EMAIL)}
+                        disabled={supportEmailSaving || settingsLoading}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl border border-white/10 bg-white/5 hover:bg-white/10 text-xs font-bold text-slate-300 hover:text-white transition cursor-pointer disabled:opacity-50"
+                        title={`Reset to ${DEFAULT_SUPPORT_EMAIL}`}
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>Reset</span>
+                      </button>
+                    )}
+                    <button
+                      type="submit"
+                      disabled={supportEmailSaving || settingsLoading}
+                      className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-black text-xs font-black transition cursor-pointer disabled:opacity-50"
+                    >
+                      {supportEmailSaving ? 'Saving…' : 'Save Email'}
+                    </button>
+                  </div>
+                </form>
+              )}
 
               <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-6">
                 {[

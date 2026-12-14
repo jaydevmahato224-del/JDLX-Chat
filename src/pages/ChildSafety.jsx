@@ -1,6 +1,7 @@
 import { Baby } from 'lucide-react'
 import LegalDocumentPage from '../components/LegalDocumentPage'
 import { useChatStore } from '../store/useChatStore'
+import { DEFAULT_SUPPORT_EMAIL } from '../utils/chatWebsite'
 
 const DEFAULT_CHILD_SAFETY = `# Child Safety Policy
 
@@ -30,12 +31,12 @@ We cooperate fully with law enforcement and child protection authorities, includ
 We provide in-app reporting and blocking tools, limit contact requests, and review abuse patterns to keep the platform safe for younger users. Parents and guardians are encouraged to monitor device usage and report concerns.
 
 ## 7. Contact
-To report a child safety concern, use the in-app Report option and email support@jdlxmobile.in with the subject "CHILD SAFETY". You can also contact the Grievance Officer listed in our Grievance Redressal Policy. In an emergency, contact local emergency services or Childline India at 1098.
+To report a child safety concern, use the in-app Report option and email ${DEFAULT_SUPPORT_EMAIL} with the subject "CHILD SAFETY". You can also contact the Grievance Officer listed in our Grievance Redressal Policy. In an emergency, contact local emergency services or Childline India at 1098.
 `
 
 export default function ChildSafety() {
-  const supportEmail = useChatStore((s) => s.supportEmail) || 'support@jdlxmobile.in'
-  const defaultContentWithEmail = DEFAULT_CHILD_SAFETY.replaceAll('support@jdlxmobile.in', supportEmail)
+  const supportEmail = useChatStore((s) => s.supportEmail) || DEFAULT_SUPPORT_EMAIL
+  const defaultContentWithEmail = DEFAULT_CHILD_SAFETY.replaceAll(DEFAULT_SUPPORT_EMAIL, supportEmail)
   return (
     <LegalDocumentPage
       title="Child Safety Policy"

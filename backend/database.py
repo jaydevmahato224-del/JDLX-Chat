@@ -26,6 +26,7 @@ load_dotenv(os.path.join(BASE_DIR, ".env"), override=False)
 
 # Keep the host values for workers that boot while a runtime override is active.
 _env_before_boot_overrides = {}
+ENV_BOOT_FILE = os.path.join(BASE_DIR, 'runtime_env.local.json')
 
 
 def _load_runtime_env_overrides_file():
@@ -33,26 +34,20 @@ def _load_runtime_env_overrides_file():
 
     The DB table `admin_env_overrides` is the source of truth; this JSON file
     is only a boot cache so import-time constants (Turso creds, JWT secret)
-    can pick overrides up before any DB connection exists. Written solely by
-    the super-admin env endpoint. Skipped under pytest so test runs can never
-    inherit a developer machine's overrides.
+    can pick overrides up before any DB connection exists. The migration job
+    and the super-admin endpoint rebuild the encrypted cache from the DB.
+    Pytest skips this step to avoid inheriting a developer's overrides.
     """
     # The env var only exists during a test call; module import happens at
     # collection time, so also check that pytest itself is already loaded.
     if "pytest" in sys.modules or os.environ.get("PYTEST_CURRENT_TEST"):
         return
-    path = os.path.join(BASE_DIR, "runtime_env.local.json")
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-    except Exception:
-        return
-    if not isinstance(data, dict):
-        return
-    for key, value in data.items():
-        if re.fullmatch(r"[A-Z][A-Z0-9_]*", str(key)) and isinstance(value, str) and value:
-            _env_before_boot_overrides[key] = os.environ.get(key)
-            os.environ[key] = value
+    from utils.env_vault import load_boot_file
+
+    # Verify the complete allowlisted snapshot before changing the process.
+    for key, value in load_boot_file(ENV_BOOT_FILE).items():
+        _env_before_boot_overrides[key] = os.environ.get(key)
+        os.environ[key] = value
 
 
 _load_runtime_env_overrides_file()
@@ -4526,6 +4521,12 @@ def init_db():
     cursor.execute("INSERT OR IGNORE INTO system_settings (key, value) VALUES ('official_chat_name', 'JDLX Chat')")
     # Upgrade legacy default name 'Official Chat' to 'JDLX Chat' if never customized
     cursor.execute("UPDATE system_settings SET value = 'JDLX Chat' WHERE key = 'official_chat_name' AND value = 'Official Chat'")
+    cursor.execute("INSERT OR IGNORE INTO system_settings (key, value) VALUES ('support_email', 'jdlxofficial@gmail.com')")
+    # Migrate deprecated default support email to the active official contact address
+    cursor.execute(
+        "UPDATE system_settings SET value = 'jdlxofficial@gmail.com' "
+        "WHERE key = 'support_email' AND lower(trim(value)) = 'support@jdlxmobile.in'"
+    )
 
     # ── JDLX Chat Team system user ──
     # A dedicated system identity (role='team_system') that the admin panel uses

@@ -5,6 +5,7 @@ import { ArrowLeft, Loader2 } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { useChatStore } from '../store/useChatStore'
 import { apiFetch } from '../utils/apiFetch'
+import { DEFAULT_SUPPORT_EMAIL } from '../utils/chatWebsite'
 import { executePolicyAccept, resolvePostAcceptTarget } from '../utils/legalAcceptHelper'
 
 const loadChatConversation = () => import('../pages/ChatConversation')
@@ -31,6 +32,7 @@ export default function LegalPolicyPage({
   const {
     officialChatName,
     officialChatLogo,
+    supportEmail: storeSupportEmail,
     resolvedChatTheme,
     termsAccepted,
     acceptTerms,
@@ -39,6 +41,7 @@ export default function LegalPolicyPage({
   } = useChatStore(useShallow((state) => ({
     officialChatName: state.officialChatName,
     officialChatLogo: state.officialChatLogo,
+    supportEmail: state.supportEmail,
     resolvedChatTheme: state.resolvedChatTheme,
     termsAccepted: state.termsAccepted,
     acceptTerms: state.acceptTerms,
@@ -48,6 +51,7 @@ export default function LegalPolicyPage({
 
   const isLight = resolvedChatTheme === 'light'
   const chatBrandName = officialChatName || 'JDLX Chat'
+  const activeSupportEmail = storeSupportEmail || DEFAULT_SUPPORT_EMAIL
   const isChatAuthed = Boolean(chatToken && chatUser?.id)
 
   const contentRef = useRef(null)
@@ -56,7 +60,8 @@ export default function LegalPolicyPage({
   const preloadPromiseRef = useRef(null)
   const [scrolled, setScrolled] = useState(Boolean(termsAccepted))
   const [accepted, setAccepted] = useState(Boolean(termsAccepted))
-  const [policyContent, setPolicyContent] = useState(defaultContent)
+  const [customPolicyContent, setCustomPolicyContent] = useState('')
+  const policyContent = (customPolicyContent || defaultContent).replaceAll('support@jdlxmobile.in', activeSupportEmail)
   const [contentLoaded, setContentLoaded] = useState(false)
   const [isContinuing, setIsContinuing] = useState(false)
 
@@ -75,9 +80,15 @@ export default function LegalPolicyPage({
         })
         if (res.ok) {
           const json = await res.json()
-          const remoteText = json?.data?.[brandingField]
+          const data = json?.data || {}
+          if (active && typeof data.support_email === 'string' && data.support_email.trim()) {
+            useChatStore.setState({ supportEmail: data.support_email.trim() })
+          }
+          const remoteText = data[brandingField]
           if (active && typeof remoteText === 'string' && remoteText.trim()) {
-            setPolicyContent(remoteText)
+            setCustomPolicyContent(remoteText)
+          } else if (active) {
+            setCustomPolicyContent('')
           }
         }
       } catch {

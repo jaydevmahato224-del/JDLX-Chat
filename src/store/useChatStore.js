@@ -27,6 +27,7 @@ import { sameId } from '../utils/ids'
 import { supabase, setSupabaseRealtimeAuth } from '../utils/supabaseClient'
 import { BACKEND_ORIGIN, getChatPhotoCandidates, SUPABASE_PRIVATE_CHANNELS, isCapacitorNative } from '../config'
 import { getClientPlatform, isIOSDevice } from '../utils/platformCapabilities'
+import { DEFAULT_SUPPORT_EMAIL } from '../utils/chatWebsite'
 import { inspectUrlLocally } from '../utils/privacyShield'
 import {
   archiveMessages, downloadHistoryFile, readHistoryMessage, readHistoryPage, removeHistory,
@@ -1369,7 +1370,7 @@ export const useChatStore = create((set, get) => ({
   resolvedChatTheme: resolveChatTheme(INITIAL_CHAT_THEME, INITIAL_SYSTEM_DARK),
   officialChatLogo: '/logo192.png',
   officialChatName: 'JDLX Chat',
-  supportEmail: 'support@jdlxmobile.in',
+  supportEmail: DEFAULT_SUPPORT_EMAIL,
   registrationEnabled: true,
   maintenanceEnabled: false,
   maintenanceMessage: '',
@@ -1543,7 +1544,7 @@ export const useChatStore = create((set, get) => ({
           officialChatName: json.data.official_chat_name || 'JDLX Chat',
           // Runtime gates ride along with branding. Absent fields (older
           // backend during rollout) keep the historical defaults.
-          supportEmail: json.data.support_email || 'support@jdlxmobile.in',
+          supportEmail: json.data.support_email || DEFAULT_SUPPORT_EMAIL,
           registrationEnabled: json.data.registration_enabled !== false,
           maintenanceEnabled: json.data.maintenance_enabled === true,
           maintenanceMessage: typeof json.data.maintenance_message === 'string' ? json.data.maintenance_message : ''

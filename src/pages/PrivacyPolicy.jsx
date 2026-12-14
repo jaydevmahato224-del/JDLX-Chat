@@ -1,6 +1,7 @@
 import { Lock } from 'lucide-react'
 import LegalPolicyPage from '../components/LegalPolicyPage'
 import { useChatStore } from '../store/useChatStore'
+import { DEFAULT_SUPPORT_EMAIL } from '../utils/chatWebsite'
 
 const DEFAULT_PRIVACY = `# Privacy Policy
 
@@ -26,7 +27,7 @@ We do not sell, rent, or trade your personal information. We may share limited d
 We retain your account information as long as your account is active. Message delivery records may be kept temporarily to ensure messages reach recipients. When you delete your account, your personal data is removed from our active systems.
 
 ## 7. Your Rights
-You may: access and update your profile information; request a copy of your data; request deletion of your account and associated data; or withdraw consent by contacting support at support@jdlxmobile.in.
+You may: access and update your profile information; request a copy of your data; request deletion of your account and associated data; or withdraw consent by contacting support at ${DEFAULT_SUPPORT_EMAIL}.
 
 ## 8. Security
 We use industry-standard encryption and security measures to protect your data. However, no method of transmission over the internet is 100% secure. You are responsible for keeping your password and recovery PIN confidential.
@@ -74,12 +75,12 @@ Deletion removes your profile, credentials, contacts, blocks, reports you filed,
 We may update this Privacy Policy from time to time. Continued use of the App after changes are posted constitutes acceptance of the revised policy.
 
 ## 14. Contact Us
-If you have questions about this Privacy Policy or your data, contact us at support@jdlxmobile.in. Grievance Officer details are published in our Grievance Redressal Policy.
+If you have questions about this Privacy Policy or your data, contact us at ${DEFAULT_SUPPORT_EMAIL}. Grievance Officer details are published in our Grievance Redressal Policy.
 `
 
 export default function PrivacyPolicy() {
-  const supportEmail = useChatStore((s) => s.supportEmail) || 'support@jdlxmobile.in'
-  const defaultContentWithEmail = DEFAULT_PRIVACY.replaceAll('support@jdlxmobile.in', supportEmail)
+  const supportEmail = useChatStore((s) => s.supportEmail) || DEFAULT_SUPPORT_EMAIL
+  const defaultContentWithEmail = DEFAULT_PRIVACY.replaceAll(DEFAULT_SUPPORT_EMAIL, supportEmail)
   return (
     <LegalPolicyPage
       title="Privacy Policy"

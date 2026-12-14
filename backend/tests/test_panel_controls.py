@@ -9,11 +9,13 @@ settings, super-admin for env overrides and rate-limit disabling).
 import json
 import multiprocessing
 import os
+import secrets
 import stat
 import uuid
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+from utils import env_vault
 
 
 @pytest.fixture(autouse=True)
@@ -21,6 +23,7 @@ def _isolate_panel_files(tmp_path, monkeypatch):
     import admin_control_routes
     import panel_sync
 
+    monkeypatch.setenv('APP_VAULT_KEY', secrets.token_urlsafe(32))
     monkeypatch.setattr(panel_sync, '_prefix', str(tmp_path / 'signal-'))
     monkeypatch.setattr(admin_control_routes, '_env_boot_file_path', lambda: str(tmp_path / 'boot.json'))
 
@@ -357,7 +360,8 @@ def test_changes_reach_another_worker_on_its_next_request(client, make_user, min
         post('env-overrides', key='FCM_PROJECT_ID', value='next-project')
         assert read()[3] == os.environ['FCM_PROJECT_ID'] == 'host-project'
         boot = tmp_path / 'boot.json'
-        assert json.loads(boot.read_text())['FCM_PROJECT_ID'] == 'next-project'
+        assert 'next-project' not in boot.read_text()
+        assert env_vault.load_boot_file(boot)['FCM_PROJECT_ID'] == 'next-project'
         assert stat.S_IMODE(boot.stat().st_mode) == 0o600
         remove('env-overrides/CHAT_GOOGLE_CLIENT_ID')
         assert read('/login/google')[1] == 'host-client'
@@ -388,7 +392,7 @@ def test_changes_reach_another_worker_on_its_next_request(client, make_user, min
     assert worker.exitcode == 0
 
 
-def test_env_refresh_keeps_last_snapshot_and_reconciles_missed_signals(client, db, monkeypatch):
+def test_env_refresh_keeps_last_snapshot_and_reconciles_missed_signals(client, db, monkeypatch, caplog):
     import admin_control_routes as controls
     import panel_sync
 
@@ -396,10 +400,20 @@ def test_env_refresh_keeps_last_snapshot_and_reconciles_missed_signals(client, d
     monkeypatch.setattr(controls, '_runtime_previous', {})
     monkeypatch.setattr(controls, '_env_refresh_at', 0)
     monkeypatch.setattr(controls, '_env_revision', None)
-    db.execute("INSERT INTO admin_env_overrides (env_key, env_value) VALUES ('TURN_TTL', '600')")
+    db.execute("INSERT INTO admin_env_overrides (env_key, env_value) VALUES ('TURN_TTL', ?)",
+               (env_vault.encrypt('env_value/TURN_TTL', '600'),))
     db.commit()
     controls.refresh_env_overrides()
     assert os.environ['TURN_TTL'] == '600'
+
+    damaged = 'enc:env:v1:' + secrets.token_urlsafe(32)
+    db.execute("UPDATE admin_env_overrides SET env_value=? WHERE env_key='TURN_TTL'", (damaged,))
+    db.commit()
+    panel_sync.invalidate('env')
+    controls.refresh_env_overrides()
+    assert os.environ['TURN_TTL'] == '600'
+    assert 'Could not authenticate' in caplog.text
+    assert damaged not in caplog.text
 
     calls = []
     with monkeypatch.context() as patch:
@@ -429,7 +443,8 @@ def test_overlapping_worker_edits_keep_latest_boot_snapshot(client, db, monkeypa
 
     monkeypatch.setenv('TURN_TTL', '300')
     monkeypatch.setattr(controls, '_runtime_previous', {})
-    db.execute("INSERT INTO admin_env_overrides (env_key, env_value) VALUES ('TURN_TTL', '450')")
+    db.execute("INSERT INTO admin_env_overrides (env_key, env_value) VALUES ('TURN_TTL', ?)",
+               (env_vault.encrypt('env_value/TURN_TTL', '450'),))
     db.commit()
     boot = tmp_path / 'boot.json'
     write = panel_sync.atomic_write
@@ -437,12 +452,76 @@ def test_overlapping_worker_edits_keep_latest_boot_snapshot(client, db, monkeypa
     def delayed_write(path, data):
         if path == str(boot) and not boot.exists():
             # A second commit overtakes this worker after SELECT but before replace.
-            db.execute("UPDATE admin_env_overrides SET env_value='600' WHERE env_key='TURN_TTL'")
+            db.execute("UPDATE admin_env_overrides SET env_value=? WHERE env_key='TURN_TTL'",
+                       (env_vault.encrypt('env_value/TURN_TTL', '600'),))
             db.commit()
             panel_sync.invalidate('env')
         write(path, data)
 
     monkeypatch.setattr(panel_sync, 'atomic_write', delayed_write)
     controls._publish_env_change(db, 'TURN_TTL', '450')
-    assert json.loads(boot.read_text()) == {'TURN_TTL': '600'}
+    assert env_vault.load_boot_file(boot) == {'TURN_TTL': '600'}
     assert os.environ['TURN_TTL'] == '600'
+
+
+def test_env_storage_encrypts_both_columns_and_boot_cache(client, db, make_user, mint_token, tmp_path, monkeypatch):
+    headers = _hdr(make_user, mint_token)
+    url = '/api/chat/admin/env-overrides'
+    original, first, edited = (secrets.token_urlsafe(32) for _ in range(3))
+    monkeypatch.setenv('TURN_SECRET', original)
+    boot = tmp_path / 'boot.json'
+
+    def save(value):
+        result = client.post(url, headers=headers, json={'key': 'TURN_SECRET', 'value': value})
+        assert result.status_code == 200
+        assert result.get_json()['data']['masked_value'].endswith(value[-4:])
+        assert os.environ['TURN_SECRET'] == value
+        row = db.execute("SELECT * FROM admin_env_overrides WHERE env_key='TURN_SECRET'").fetchone()
+        assert env_vault.decrypt('env_value/TURN_SECRET', row['env_value']) == value
+        assert env_vault.decrypt('previous_value/TURN_SECRET', row['previous_value']) == original
+        assert env_vault.load_boot_file(boot) == {'TURN_SECRET': value}
+        audit = db.execute("SELECT description FROM admin_audit_logs WHERE action_type='ADMIN_ENV_OVERRIDE_SET'").fetchall()
+        assert audit
+        listed = client.get(url, headers=headers).get_json()['data']['items']
+        item = next(entry for entry in listed if entry['key'] == 'TURN_SECRET')
+        assert item['masked_value'].endswith(value[-4:])
+        surfaces = [str(dict(row)), boot.read_text(), str(listed), str(result.get_json()), str([r[0] for r in audit])]
+        for text in surfaces:
+            assert all(secret not in text for secret in (first, edited, original, os.environ['APP_VAULT_KEY']))
+        return row
+
+    before = save(first)
+    after = save(edited)
+    assert after['previous_value'] == before['previous_value']
+    assert client.delete(url + '/TURN_SECRET', headers=headers).status_code == 200
+    assert os.environ['TURN_SECRET'] == original
+    assert env_vault.load_boot_file(boot) == {}
+
+
+def test_env_writes_fail_closed_when_key_is_unavailable(client, db, make_user, mint_token, tmp_path, monkeypatch):
+    headers = _hdr(make_user, mint_token)
+    url = '/api/chat/admin/env-overrides'
+    value = secrets.token_urlsafe(32)
+    payload = {'key': 'VAPID_PRIVATE_KEY', 'value': value}
+    boot = tmp_path / 'boot.json'
+    with monkeypatch.context() as patch:
+        patch.delenv('APP_VAULT_KEY')
+        missing = client.post(url, headers=headers, json=payload)
+        assert missing.status_code == 503
+        assert 'APP_VAULT_KEY' in missing.get_json()['message']
+        assert db.execute("SELECT COUNT(*) FROM admin_env_overrides").fetchone()[0] == 0
+        assert not boot.exists()
+
+    assert client.post(url, headers=headers, json=payload).status_code == 200
+    saved = boot.read_bytes()
+    stored = db.execute('SELECT env_value FROM admin_env_overrides').fetchone()[0]
+    monkeypatch.setenv('APP_VAULT_KEY', secrets.token_urlsafe(32))
+    for res in (client.get(url, headers=headers), client.post(url, headers=headers, json=payload),
+                client.delete(url + '/VAPID_PRIVATE_KEY', headers=headers)):
+        assert res.status_code == 503
+        assert value not in res.get_data(as_text=True)
+        assert stored not in res.get_data(as_text=True)
+    assert db.execute('SELECT env_value FROM admin_env_overrides').fetchone()[0] == stored
+    assert boot.read_bytes() == saved
+    with pytest.raises(env_vault.VaultError):
+        env_vault.load_boot_file(boot)

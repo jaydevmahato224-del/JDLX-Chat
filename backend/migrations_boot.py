@@ -23,14 +23,29 @@ def main() -> int:
     # One-shot CLI boot check: never spawn background pool-warmer threads that
     # open extra Turso connections only to exit seconds later.
     os.environ.setdefault("DB_POOL_WARM_MIN", "0")
-    from database import USE_TURSO, _open_connection, chat_schema_is_current, init_db  # imported late so env vars are already read
+    from database import ENV_BOOT_FILE, USE_TURSO, _open_connection, chat_schema_is_current, init_db
     from jwt_config import sync_jwt_secret_with_db
+    from utils import env_vault
 
     if chat_schema_is_current():
         logger.info("chat schema is up to date (fast probe)")
     else:
         init_db()
         logger.info("chat schema initialized/updated")
+
+    # Runs once before Gunicorn, including when the schema was already current.
+    # Restore the encrypted boot cache after a redeploy so import-time settings
+    # are available before the workers create their DB clients and JWT config.
+    conn = _open_connection()
+    try:
+        migrated = env_vault.migrate_overrides(conn)
+        values = env_vault.read_values(conn)
+        if values:
+            env_vault.write_boot_file(ENV_BOOT_FILE, values)
+        if migrated:
+            logger.info("Encrypted %d existing panel override rows", migrated)
+    finally:
+        conn.close()
 
     if USE_TURSO and not (os.environ.get("JWT_SECRET") or "").strip():
         conn = _open_connection()

@@ -16,8 +16,8 @@ export const DEFAULT_APK_RELEASE_URL = `${CHAT_WEBSITE}/downloads/apk-release.js
 export const DEFAULT_APK_DOWNLOAD_URL = `${CHAT_WEBSITE}/downloads/official-chat.apk`
 export const APK_CHECK_COOLDOWN_MS = 30 * 60 * 1000
 export const BUNDLED_APK_FALLBACK = Object.freeze({
-  versionName: '1.2.28',
-  versionCode: 31,
+  versionName: '1.2.29',
+  versionCode: 32,
 })
 
 const TRUSTED_APK_HOSTS = new Set([

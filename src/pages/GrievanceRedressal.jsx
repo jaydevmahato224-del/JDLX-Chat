@@ -2,9 +2,9 @@ import { Scale, LifeBuoy, ChevronRight } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import LegalDocumentPage from '../components/LegalDocumentPage'
 import { useChatStore } from '../store/useChatStore'
-import { CHAT_WEBSITE } from '../utils/chatWebsite'
+import { CHAT_WEBSITE, DEFAULT_SUPPORT_EMAIL } from '../utils/chatWebsite'
 
-const DEFAULT_OFFICER = `Grievance Officer for JDLX Chat | support@jdlxmobile.in | ${CHAT_WEBSITE}`
+const DEFAULT_OFFICER = `Grievance Officer for JDLX Chat | ${DEFAULT_SUPPORT_EMAIL} | ${CHAT_WEBSITE}`
 const GRIEVANCE_EXTRA_KEYS = ['official_chat_grievance_officer']
 
 const DEFAULT_GRIEVANCE = `# Grievance Redressal Policy
@@ -14,7 +14,7 @@ JDLX Chat is committed to addressing user complaints and grievances promptly, fa
 
 ## 2. How to File a Grievance
 - In the app: use Report on any profile or message, or Block the user. Reports reach our moderation team immediately.
-- By email: write to support@jdlxmobile.in with your username, a description of the issue, and any screenshots or message references.
+- By email: write to ${DEFAULT_SUPPORT_EMAIL} with your username, a description of the issue, and any screenshots or message references.
 - Through the website: visit the Help & Support page (/support) to submit and track a complaint, or the Delete Account page for account and data requests.
 Please include enough detail for us to identify the issue (your username, the other user's username if relevant, and the date/time).
 
@@ -39,13 +39,14 @@ JDLX Chat operates as an intermediary under Section 2(1)(w) of the Information T
 - Publishing periodic compliance reports as required.
 
 ## 7. Contact
-For any questions about this policy or a pending complaint, contact support@jdlxmobile.in.
+For any questions about this policy or a pending complaint, contact ${DEFAULT_SUPPORT_EMAIL}.
 `
 
 function OfficerCard({ officer, isLight }) {
-  const supportEmail = useChatStore((s) => s.supportEmail) || 'support@jdlxmobile.in'
+  const supportEmail = useChatStore((s) => s.supportEmail) || DEFAULT_SUPPORT_EMAIL
   const lines = String(officer || DEFAULT_OFFICER)
     .replaceAll('support@jdlxmobile.in', supportEmail)
+    .replaceAll(DEFAULT_SUPPORT_EMAIL, supportEmail)
     .split(/\||\n/)
     .map((part) => part.trim())
     .filter(Boolean)
@@ -73,8 +74,8 @@ function OfficerCard({ officer, isLight }) {
 }
 
 export default function GrievanceRedressal() {
-  const supportEmail = useChatStore((s) => s.supportEmail) || 'support@jdlxmobile.in'
-  const defaultContentWithEmail = DEFAULT_GRIEVANCE.replaceAll('support@jdlxmobile.in', supportEmail)
+  const supportEmail = useChatStore((s) => s.supportEmail) || DEFAULT_SUPPORT_EMAIL
+  const defaultContentWithEmail = DEFAULT_GRIEVANCE.replaceAll(DEFAULT_SUPPORT_EMAIL, supportEmail)
   return (
     <LegalDocumentPage
       title="Grievance Redressal"

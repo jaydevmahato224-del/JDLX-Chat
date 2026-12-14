@@ -234,7 +234,9 @@ export async function updateAdminSettings({
   mediaCapsMb,
   rateLimitsDisabled,
 }) {
-  const payload = { official_chat_logo: officialChatLogo, official_chat_name: officialChatName }
+  const payload = {}
+  if (typeof officialChatLogo === 'string') payload.official_chat_logo = officialChatLogo
+  if (typeof officialChatName === 'string') payload.official_chat_name = officialChatName
   // Optional groups are only sent when the caller manages them, so a
   // branding-only save can never silently flip runtime state. Booleans map
   // to the backend's strict 'true'/'false' contract; numbers are validated

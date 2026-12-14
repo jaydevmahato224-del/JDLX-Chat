@@ -23,6 +23,7 @@ import {
 import toast from 'react-hot-toast'
 import { useChatStore } from '../store/useChatStore'
 import { apiFetch } from '../utils/apiFetch'
+import { DEFAULT_SUPPORT_EMAIL } from '../utils/chatWebsite'
 import { normalizeUploadFilename, validateChatUploadFile } from '../utils/uploadHelpers'
 
 
@@ -94,7 +95,7 @@ export default function SupportCenter() {
   })))
 
   const isLight = resolvedChatTheme === 'light'
-  const supportEmail = storeSupportEmail || 'support@jdlxmobile.in'
+  const supportEmail = storeSupportEmail || DEFAULT_SUPPORT_EMAIL
   const chatBrandName = officialChatName || 'JDLX Chat'
   const isAuthed = Boolean(chatToken && chatUser?.id)
 

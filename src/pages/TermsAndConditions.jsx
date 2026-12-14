@@ -1,6 +1,7 @@
 import { ShieldCheck } from 'lucide-react'
 import LegalPolicyPage from '../components/LegalPolicyPage'
 import { useChatStore } from '../store/useChatStore'
+import { DEFAULT_SUPPORT_EMAIL } from '../utils/chatWebsite'
 
 const DEFAULT_TERMS = `# Terms & Conditions
 
@@ -32,7 +33,7 @@ To the fullest extent permitted by law, we are not liable for any indirect, inci
 You may permanently delete your account and personal data at any time from the App (Profile → Delete Account) or from the website Delete Account page. Deletion is immediate on our active systems and covers the data described in our Account & Data Deletion Policy. Some records may be retained where required by law or for safety and moderation purposes.
 
 ## 10. Grievance Redressal & IT Rules Compliance
-We comply with the Information Technology Act, 2000 and the Information Technology (Intermediary Guidelines and Digital Media Ethics Code) Rules, 2021. A Grievance Officer is appointed and their contact details are published in our Grievance Redressal Policy. Complaints are acknowledged within 24 hours and resolved within 15 days. We remove or disable access to unlawful content upon a court order or a direction from a competent government authority, prohibit unlawful and harmful content (including child sexual abuse material), and cooperate with law enforcement agencies. You can report users or content in the App or email support@jdlxmobile.in.
+We comply with the Information Technology Act, 2000 and the Information Technology (Intermediary Guidelines and Digital Media Ethics Code) Rules, 2021. A Grievance Officer is appointed and their contact details are published in our Grievance Redressal Policy. Complaints are acknowledged within 24 hours and resolved within 15 days. We remove or disable access to unlawful content upon a court order or a direction from a competent government authority, prohibit unlawful and harmful content (including child sexual abuse material), and cooperate with law enforcement agencies. You can report users or content in the App or email ${DEFAULT_SUPPORT_EMAIL}.
 
 ## 11. Governing Law
 These Terms are governed by the laws of India. Any disputes will be subject to the jurisdiction of the appropriate courts in India.
@@ -42,8 +43,8 @@ We may update these Terms from time to time. Continued use of the App after chan
 `
 
 export default function TermsAndConditions() {
-  const supportEmail = useChatStore((s) => s.supportEmail) || 'support@jdlxmobile.in'
-  const defaultContentWithEmail = DEFAULT_TERMS.replaceAll('support@jdlxmobile.in', supportEmail)
+  const supportEmail = useChatStore((s) => s.supportEmail) || DEFAULT_SUPPORT_EMAIL
+  const defaultContentWithEmail = DEFAULT_TERMS.replaceAll(DEFAULT_SUPPORT_EMAIL, supportEmail)
   return (
     <LegalPolicyPage
       title="Terms & Conditions"
