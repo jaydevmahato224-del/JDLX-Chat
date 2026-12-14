@@ -12,8 +12,9 @@ export function refreshChatFeatures(store, { refreshBadges, inboxVisible, moodOp
   )) {
     store.fetchMoodState()
   }
-  if (flags.reconnect_mvp !== false && (reconnectOpen || (inboxVisible && refreshBadges))) {
-    store.fetchReconnectState()
+  const showingReconnect = inboxVisible || store.reconnectOpenedRoomId != null
+  if (flags.reconnect_mvp !== false && (reconnectOpen || (showingReconnect && refreshBadges))) {
+    store.fetchReconnectState({ includeAll: Boolean(reconnectOpen) })
   }
   if (flags.status_stories !== false && (inboxVisible || statusOpen)) {
     if (refreshBadges || statusOpen || store.myStatuses.some(expired) ||

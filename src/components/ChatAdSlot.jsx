@@ -32,7 +32,7 @@ export function useChatAds({ placement, eligible, dark, banner = true, native = 
   }, [placement, eligibleFlag, darkFlag, banner, native])
 }
 
-function SponsoredFrame({ height }) {
+function SponsoredFrame({ height, zone }) {
   const frame = useRef(null)
   const [ready, setReady] = useState(false)
   const [hasPanel, setHasPanel] = useState(false)
@@ -71,7 +71,7 @@ function SponsoredFrame({ height }) {
       <iframe
         ref={frame}
         title="Sponsored offers by Monetag"
-        src="/sponsored.html#slot"
+        src={zone ? `/sponsored.html?zone=${encodeURIComponent(zone)}#slot` : '/sponsored.html#slot'}
         sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
         referrerPolicy="no-referrer"
         loading="eager"
@@ -88,7 +88,7 @@ export default function ChatAdSlot() {
   const snapshot = useSyncExternalStore(subscribeAds, getAdsSnapshot, getAdsSnapshot)
   if (!snapshot?.spacerPx) return null
   if (snapshot.visibleFormat === 'inpage') {
-    return <SponsoredFrame height={snapshot.spacerPx} />
+    return <SponsoredFrame height={snapshot.spacerPx} zone={snapshot.inpageZone || ''} />
   }
   if (snapshot.sponsoredLink) {
     return (

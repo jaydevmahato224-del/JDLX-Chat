@@ -23,8 +23,9 @@ const APP_ID = 'in.jdlxmobile.chat'
 
 export default function AboutApp() {
   const navigate = useNavigate()
-  const { officialChatName, resolvedChatTheme, inCall } = useChatStore(useShallow((state) => ({
+  const { officialChatName, officialChatLogo, resolvedChatTheme, inCall } = useChatStore(useShallow((state) => ({
     officialChatName: state.officialChatName,
+    officialChatLogo: state.officialChatLogo,
     inCall: Boolean(state.activeCall),
     resolvedChatTheme: state.resolvedChatTheme
   })))
@@ -100,7 +101,7 @@ export default function AboutApp() {
           </button>
           <div className="flex min-w-0 items-center gap-2.5">
             <div className={`h-9 w-9 shrink-0 overflow-hidden rounded-full border ${isLight ? 'border-slate-200 bg-white shadow-sm' : 'border-white/10 bg-[#14171b]'}`}>
-              <img src="/logo192.png" alt="" className="h-full w-full object-contain" />
+              <img src={officialChatLogo || '/logo192.png'} alt="" className="h-full w-full object-contain" />
             </div>
             <div className="min-w-0">
               <p className={`truncate text-[14px] font-semibold leading-tight ${isLight ? 'text-slate-900' : 'text-white'}`}>
@@ -132,7 +133,7 @@ export default function AboutApp() {
                   <div className={`shrink-0 w-10 h-10 rounded-xl border flex items-center justify-center ${
                     isLight ? 'border-slate-200 bg-white' : 'border-white/10 bg-[#14171b]'
                   }`}>
-                    <img src="/logo192.png" alt="" className="w-6 h-6 object-contain" />
+                    <img src={officialChatLogo || '/logo192.png'} alt="" className="w-6 h-6 object-contain" />
                   </div>
                   <div className="min-w-0">
                     <p className={`font-semibold leading-tight ${isLight ? 'text-slate-900' : 'text-white'}`}>

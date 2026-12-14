@@ -5,7 +5,7 @@ or modifies storefront ``users`` / ``orders`` / ``wallet`` data.
 
 Order 1 Features:
   - Feature Flags & Privacy-Preserving Aggregate Analytics (Phase 0)
-  - 11. JDLX Reconnect (7-day MVP + configurable 15/30d, quiet hours, snooze)
+  - 11. JDLX Reconnect (configurable milestones, quiet hours, snooze, conversation starters)
   - 2. Mood Connect (manual mood, audience visibility, expiry, quick reply)
   - 3. Privacy Shield Baseline (local rules + community/optional URL checks)
 
@@ -35,6 +35,7 @@ from chat_routes import (
     _group_member_ids,
     _insert_group_notifications,
     _is_safe_media_or_avatar_url,
+    _log_chat_admin_audit,
     _notify_room_event,
     _notify_user_social_event,
     _require_chat_config_admin,
@@ -193,6 +194,11 @@ def update_innovation_feature():
                VALUES (?, ?, CURRENT_TIMESTAMP)
                ON CONFLICT(flag_key) DO UPDATE SET enabled = excluded.enabled, updated_at = CURRENT_TIMESTAMP""",
             (flag_key, enabled),
+        )
+        conn.commit()
+        _log_chat_admin_audit(
+            conn, 'ADMIN_FEATURE_FLAG', 'chat_feature_flags', None,
+            f"flag_key={flag_key}, enabled={bool(enabled)}",
         )
         conn.commit()
         return success_response({"flag_key": flag_key, "enabled": bool(enabled)}, "Feature flag updated")
@@ -876,16 +882,54 @@ def report_suspicious_link():
 
 
 # ---------------------------------------------------------------------------
-# Feature #11: JDLX Reconnect (Gentle Inactivity Suggestions & Push MVP)
+# Feature #11: JDLX Reconnect
 # ---------------------------------------------------------------------------
 ALLOWED_RECONNECT_MILESTONES = (7, 15, 30)
 RECONNECT_COOLDOWN_DAYS = 7
+RECONNECT_CARD_WINDOW = datetime.timedelta(hours=24)
+RECONNECT_LANGUAGES = ("mixed", "hinglish", "english")
 _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
-GENTLE_RECONNECT_COPIES = (
-    "Kaafi waqt ho gaya! Agar mann ho, aaj apne dost ka haal pooch sakte hain.",
-    "It's been a little while — if you feel like it, drop a quick hello today.",
-)
+# Copy is chosen from the length of the gap, never from conversation text.
+# Even with a private lock screen the body can be shown, so keep names out.
+_RECONNECT_COPY = {
+    "hinglish": {
+        7: ("Dost ka hafta kaisa raha? Pooch ke dekho 😊", "Chhota sa hello? Bas haal-chaal pooch lo 👋"),
+        15: ("Thoda waqt ho gaya. Aaj thodi gupshup ho jaaye?", "‘Aur batao, kya naya hai?’ se baat shuru karein?"),
+        30: ("Kaafi din ho gaye. Ek simple ‘kaise ho?’ se shuru karo.", "Purane dost se catch up karein? Jab mann ho, hello bol do."),
+    },
+    "english": {
+        7: ("How’s your friend’s week going? Ask them 😊", "Got a minute to say hello? 👋"),
+        15: ("It’s been a little while. What’s new with your friend?", "Feel like catching up? A quick hello could get you started."),
+        30: ("It’s been a while. A simple “How have you been?” is enough.", "Thinking of an old friend? Say hi when you feel like it."),
+    },
+}
+_RECONNECT_STARTERS = {
+    "hinglish": {
+        7: ("Hey 👋 Kya haal hai?", "Ye hafta kaisa raha?", "Aaj kuch mazedaar hua?"),
+        15: ("Hey, sab kaisa chal raha hai?", "Aur batao, kya naya hai?", "Is weekend thodi gupshup karein?"),
+        30: ("Kaafi din ho gaye! Kaise ho?", "Aaj tumhari yaad aayi 😊 Sab badhiya?", "Kabhi time mile toh catch up karein?"),
+    },
+    "english": {
+        7: ("Hey! How’s your week going?", "Hi 👋 How are you?", "Anything fun happen today?"),
+        15: ("Hey, what’s new with you?", "How’s everything going?", "Free for a catch-up this weekend?"),
+        30: ("It’s been a while! How have you been?", "Hey, I was thinking of you today 😊", "Want to catch up sometime?"),
+    },
+}
+
+
+def _reconnect_copy(days_inactive, language, room_id, last_msg_id):
+    gap = 30 if days_inactive >= 30 else 15 if days_inactive >= 15 else 7
+    # Stable across refreshes, with variety across rooms and new chat cycles.
+    seed = hashlib.blake2s(f"{room_id}:{last_msg_id}:{gap}".encode(), digest_size=1).digest()[0]
+    primary = ("hinglish", "english")[seed % 2] if language == "mixed" else language
+    variants = _RECONNECT_COPY[primary][gap]
+    copy = variants[(seed // 2) % len(variants)]
+    starters = list(_RECONNECT_STARTERS[primary][gap])
+    if language == "mixed":
+        other = "english" if primary == "hinglish" else "hinglish"
+        starters[1] = _RECONNECT_STARTERS[other][gap][1]
+    return copy, starters
 
 
 def _validate_hhmm(val, default):
@@ -964,6 +1008,7 @@ def _load_reconnect_settings(cursor, user_id):
             "quiet_end": "08:00",
             "lock_screen_privacy": True,
             "timezone": "Asia/Kolkata",
+            "reminder_language": "mixed",
         }
     return {
         "enabled": bool(row["enabled"]),
@@ -972,13 +1017,14 @@ def _load_reconnect_settings(cursor, user_id):
         "quiet_end": _validate_hhmm(row["quiet_end"], "08:00"),
         "lock_screen_privacy": bool(row["lock_screen_privacy"]),
         "timezone": _validate_timezone(row["timezone"]),
+        "reminder_language": row["reminder_language"] if row["reminder_language"] in RECONNECT_LANGUAGES else "mixed",
     }
 
 
-def evaluate_reconnect_candidates(cursor, user_id, *, now_utc=None, include_all_rooms=False):
+def evaluate_reconnect_candidates(cursor, user_id, *, now_utc=None, include_all_rooms=False, include_recent=False):
     """Metadata-only evaluation of eligible direct friend chats for reconnect.
 
-    - Never reads message content (only last non-deleted message ID + timestamp).
+    - Only message IDs, timestamps and participation metadata are used.
     - Opening a chat or typing without sending never resets inactivity.
     - Excludes blocked, inactive/deleted, muted, or snoozed conversations.
     - Enforces 7-day cooldown and resets automatically after new message activity.
@@ -989,6 +1035,10 @@ def evaluate_reconnect_candidates(cursor, user_id, *, now_utc=None, include_all_
     if not settings["enabled"] and not include_all_rooms:
         return [], settings, in_quiet
 
+    # Only inspect participation for chats old enough to be ranked. Eligibility
+    # still uses the exact parsed timestamp and the full milestone rules below.
+    milestones = sorted(settings["milestones"])
+    cutoff = (now_utc - datetime.timedelta(days=milestones[0])).strftime("%Y-%m-%d %H:%M:%S")
     cursor.execute(
         """SELECT
                r.id AS room_id,
@@ -996,12 +1046,18 @@ def evaluate_reconnect_candidates(cursor, user_id, *, now_utc=None, include_all_
                u.name AS friend_name,
                u.username AS friend_username,
                u.profile_image AS friend_avatar,
-               (SELECT m.id FROM official_chat_messages m
-                WHERE m.room_id = r.id AND COALESCE(m.deleted, 0) = 0
-                ORDER BY m.id DESC LIMIT 1) AS last_msg_id,
-               (SELECT m.created_at FROM official_chat_messages m
-                WHERE m.room_id = r.id AND COALESCE(m.deleted, 0) = 0
-                ORDER BY m.id DESC LIMIT 1) AS last_msg_at,
+               last_msg.id AS last_msg_id,
+               last_msg.created_at AS last_msg_at,
+               CASE WHEN datetime(last_msg.created_at) <= ? AND COALESCE(rs.muted, 0) = 0 THEN
+               (SELECT COUNT(DISTINCT recent.user_id) FROM (
+                    SELECT m.user_id FROM official_chat_messages m
+                    WHERE m.room_id = r.id AND COALESCE(m.deleted, 0) = 0
+                      AND m.id > COALESCE(c.cleared_upto_id, 0)
+                      AND m.user_id IN (r.user_id, r.user_two_id)
+                      AND NOT EXISTS (SELECT 1 FROM chat_message_hides h
+                                      WHERE h.user_id = ? AND h.message_id = m.id)
+                    ORDER BY m.id DESC LIMIT 10
+               ) recent) ELSE 0 END AS participant_count,
                rs.muted,
                rs.snoozed_until,
                rs.dismissed_at,
@@ -1011,25 +1067,35 @@ def evaluate_reconnect_candidates(cursor, user_id, *, now_utc=None, include_all_
            FROM official_chat_rooms r
            JOIN chat_users u
              ON u.id = CASE WHEN r.user_id = ? THEN r.user_two_id ELSE r.user_id END
-           JOIN official_chat_friend_requests fr
-             ON ((fr.sender_id = ? AND fr.receiver_id = u.id)
-              OR (fr.receiver_id = ? AND fr.sender_id = u.id))
-            AND fr.status = 'accepted'
+           LEFT JOIN official_chat_room_clears c ON c.user_id = ? AND c.room_id = r.id
+           JOIN official_chat_messages last_msg ON last_msg.id = (
+               SELECT m.id FROM official_chat_messages m
+               WHERE m.room_id = r.id AND COALESCE(m.deleted, 0) = 0
+                 AND m.id > COALESCE(c.cleared_upto_id, 0)
+               ORDER BY m.id DESC LIMIT 1
+           )
            LEFT JOIN chat_reconnect_room_state rs
              ON rs.user_id = ? AND rs.room_id = r.id
            WHERE r.user_two_id IS NOT NULL
              AND COALESCE(NULLIF(r.room_type, ''), 'direct') = 'direct'
              AND (r.user_id = ? OR r.user_two_id = ?)
              AND u.is_active = 1 AND COALESCE(u.role, '') != 'team_system'
+             AND EXISTS(
+                 SELECT 1 FROM official_chat_friend_requests fr
+                 WHERE ((fr.sender_id = ? AND fr.receiver_id = u.id)
+                     OR (fr.receiver_id = ? AND fr.sender_id = u.id))
+                   AND fr.status = 'accepted'
+             )
+             AND NOT EXISTS(SELECT 1 FROM chat_message_hides h
+                            WHERE h.user_id = ? AND h.message_id = last_msg.id)
              AND NOT EXISTS(
                  SELECT 1 FROM chat_blocks b
                  WHERE (b.blocker_id = ? AND b.blocked_id = u.id)
                     OR (b.blocker_id = u.id AND b.blocked_id = ?)
              )""",
-        (user_id, user_id, user_id, user_id, user_id, user_id, user_id, user_id),
+        (cutoff,) + (user_id,) * 11,
     )
 
-    milestones = sorted(settings["milestones"])
     candidates = []
     for row in cursor.fetchall():
         last_msg_id = int(row["last_msg_id"] or 0)
@@ -1060,23 +1126,35 @@ def evaluate_reconnect_candidates(cursor, user_id, *, now_utc=None, include_all_
 
         dismissed_current_cycle = bool(dismissed_dt and dismissed_dt >= last_msg_dt)
         in_cooldown = bool(reminded_dt and (now_utc - reminded_dt).total_seconds() < RECONNECT_COOLDOWN_DAYS * 86400)
-        eligible = (
+        allowed = (
             settings["enabled"]
             and not muted
             and not snoozed
             and not dismissed_current_cycle
-            and not in_cooldown
-            and matched_milestone is not None
+        )
+        eligible = allowed and not in_cooldown and matched_milestone is not None
+
+        # A delivered nudge remains actionable in the inbox for one day. "Later"
+        # moves that window without bypassing the existing push cooldown or key.
+        returning = bool(
+            snoozed_until_dt and last_msg_dt < snoozed_until_dt <= now_utc
+            and (not reminded_dt or snoozed_until_dt > reminded_dt)
+        )
+        card_start = snoozed_until_dt if returning else reminded_dt
+        recent = bool(
+            allowed and not eligible and reminded_dt and last_reminded_msg_id == last_msg_id
+            and last_milestone_days in milestones and card_start <= now_utc < card_start + RECONNECT_CARD_WINDOW
         )
 
-        if not eligible and not include_all_rooms:
+        if not eligible and not include_all_rooms and not (include_recent and recent):
             continue
 
         friend_name = row["friend_name"] or (f"@{row['friend_username']}" if row["friend_username"] else "Friend")
-        gentle_copy = GENTLE_RECONNECT_COPIES[row["room_id"] % len(GENTLE_RECONNECT_COPIES)]
-        idempotency_key = (
-            f"reconnect:{user_id}:{row['room_id']}:{last_msg_id}:{matched_milestone or 0}"
+        gentle_copy, starters = _reconnect_copy(
+            days_inactive, settings["reminder_language"], row["room_id"], last_msg_id
         )
+        milestone = last_milestone_days if recent else matched_milestone
+        idempotency_key = f"reconnect:{user_id}:{row['room_id']}:{last_msg_id}:{milestone or 0}"
         candidates.append(
             {
                 "room_id": row["room_id"],
@@ -1085,18 +1163,25 @@ def evaluate_reconnect_candidates(cursor, user_id, *, now_utc=None, include_all_
                 "friend_username": row["friend_username"],
                 "friend_avatar": row["friend_avatar"],
                 "days_inactive": days_inactive,
-                "milestone_days": matched_milestone,
+                "milestone_days": milestone,
                 "last_msg_id": last_msg_id,
                 "last_activity_at": format_utc_iso(row["last_msg_at"]),
                 "muted": muted,
                 "snoozed_until": format_utc_iso(row["snoozed_until"]) if snoozed else None,
                 "eligible": eligible,
+                "recent": recent,
+                "_priority": (not returning, row["participant_count"] < 2),
                 "gentle_copy": gentle_copy,
+                "starters": starters,
                 "idempotency_key": idempotency_key,
             }
         )
 
-    candidates.sort(key=lambda c: (-int(c["eligible"]), -c["days_inactive"]))
+    # Prioritize explicit snoozes, then two-way conversations. Keep all eligible
+    # rooms and use the previous longest-silence ordering within each group.
+    candidates.sort(key=lambda c: (not c["eligible"], c["_priority"], -c["days_inactive"], c["room_id"]))
+    for candidate in candidates:
+        del candidate["_priority"]
     return candidates, settings, in_quiet
 
 
@@ -1301,6 +1386,9 @@ def update_reconnect_settings():
     quiet_end = _validate_hhmm(data.get("quiet_end"), "08:00")
     lock_screen_privacy = 1 if data.get("lock_screen_privacy", True) else 0
     timezone_name = _validate_timezone(data.get("timezone"))
+    language = data.get("reminder_language")
+    if language is not None and language not in RECONNECT_LANGUAGES:
+        return error_response("Unsupported reminder language", 400)
 
     conn = get_db()
     try:
@@ -1310,8 +1398,8 @@ def update_reconnect_settings():
 
         cursor.execute(
             """INSERT INTO chat_reconnect_settings
-                 (user_id, enabled, milestones_json, quiet_start, quiet_end, lock_screen_privacy, timezone, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                 (user_id, enabled, milestones_json, quiet_start, quiet_end, lock_screen_privacy, timezone, reminder_language, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                ON CONFLICT(user_id) DO UPDATE SET
                  enabled = excluded.enabled,
                  milestones_json = excluded.milestones_json,
@@ -1319,8 +1407,10 @@ def update_reconnect_settings():
                  quiet_end = excluded.quiet_end,
                  lock_screen_privacy = excluded.lock_screen_privacy,
                  timezone = excluded.timezone,
+                 reminder_language = COALESCE(?, chat_reconnect_settings.reminder_language),
                  updated_at = CURRENT_TIMESTAMP""",
-            (my_id, enabled, json.dumps(milestones), quiet_start, quiet_end, lock_screen_privacy, timezone_name),
+            (my_id, enabled, json.dumps(milestones), quiet_start, quiet_end, lock_screen_privacy,
+             timezone_name, language or "mixed", language),
         )
         if not enabled:
             record_feature_analytics(cursor, "reconnect_mvp", "opt_out", platform=_request_platform())
@@ -1344,11 +1434,12 @@ def get_reconnect_suggestions():
         if denied := _require_feature_enabled(cursor, "reconnect_mvp", "JDLX Reconnect"):
             return denied
         candidates, settings, in_quiet = evaluate_reconnect_candidates(
-            cursor, my_id, include_all_rooms=include_all
+            cursor, my_id, include_all_rooms=include_all, include_recent=True
         )
         return success_response(
             {
                 "suggestions": [c for c in candidates if c["eligible"]],
+                "recent_suggestions": [c for c in candidates if c["recent"]],
                 "rooms": candidates if include_all else None,
                 "settings": settings,
                 "in_quiet_hours": in_quiet,

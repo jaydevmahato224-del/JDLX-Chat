@@ -25,7 +25,7 @@ import { useChatStore } from '../store/useChatStore'
 import { apiFetch } from '../utils/apiFetch'
 import { normalizeUploadFilename, validateChatUploadFile } from '../utils/uploadHelpers'
 
-const SUPPORT_EMAIL = 'support@jdlxmobile.in'
+
 
 const CATEGORIES = [
   { id: 'account', label: 'Account & Login' },
@@ -79,17 +79,22 @@ export default function SupportCenter() {
 
   const {
     officialChatName,
+    officialChatLogo,
+    supportEmail: storeSupportEmail,
     resolvedChatTheme,
     chatToken,
     chatUser,
   } = useChatStore(useShallow((state) => ({
     officialChatName: state.officialChatName,
+    officialChatLogo: state.officialChatLogo,
+    supportEmail: state.supportEmail,
     resolvedChatTheme: state.resolvedChatTheme,
     chatToken: state.chatToken,
     chatUser: state.chatUser,
   })))
 
   const isLight = resolvedChatTheme === 'light'
+  const supportEmail = storeSupportEmail || 'support@jdlxmobile.in'
   const chatBrandName = officialChatName || 'JDLX Chat'
   const isAuthed = Boolean(chatToken && chatUser?.id)
 
@@ -824,7 +829,7 @@ export default function SupportCenter() {
           </button>
           <div className="flex min-w-0 items-center gap-2.5">
             <div className={`h-9 w-9 shrink-0 overflow-hidden rounded-full border ${isLight ? 'border-slate-200 bg-white shadow-sm' : 'border-white/10 bg-[#14171b]'}`}>
-              <img src="/logo192.png" alt="" className="h-full w-full object-contain" />
+              <img src={officialChatLogo || '/logo192.png'} alt="" className="h-full w-full object-contain" />
             </div>
             <div className="min-w-0">
               <p className={`truncate text-[14px] font-semibold leading-tight ${isLight ? 'text-slate-900' : 'text-white'}`}>
@@ -943,8 +948,8 @@ export default function SupportCenter() {
                 <p className={`mt-1 text-[11.5px] leading-relaxed ${mutedText}`}>
                   Not a {chatBrandName} user? Submit a grievance here and track it with your ticket ID and email.
                   For urgent safety issues, email{' '}
-                  <a href={`mailto:${SUPPORT_EMAIL}`} className="font-semibold text-amber-500 hover:underline">
-                    {SUPPORT_EMAIL}
+                  <a href={`mailto:${supportEmail}`} className="font-semibold text-amber-500 hover:underline">
+                    {supportEmail}
                   </a>.
                 </p>
                 <div className={`mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10.5px] font-semibold ${mutedText}`}>
@@ -1151,8 +1156,8 @@ export default function SupportCenter() {
                 <p className={`mt-0.5 text-[10.5px] leading-relaxed ${mutedText}`}>
                   Contact local emergency services first. For platform safety escalations, use the urgent option in a
                   complaint or email{' '}
-                  <a href={`mailto:${SUPPORT_EMAIL}`} className="font-semibold text-amber-500 hover:underline">
-                    {SUPPORT_EMAIL}
+                  <a href={`mailto:${supportEmail}`} className="font-semibold text-amber-500 hover:underline">
+                    {supportEmail}
                   </a>.
                 </p>
               </div>

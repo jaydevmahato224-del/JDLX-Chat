@@ -12,12 +12,16 @@ export default function DeleteAccount() {
   const navigate = useNavigate()
   const {
     officialChatName,
+    officialChatLogo,
+    supportEmail,
     resolvedChatTheme,
     chatToken,
     chatUser,
     chatLogout,
   } = useChatStore(useShallow((state) => ({
     officialChatName: state.officialChatName,
+    officialChatLogo: state.officialChatLogo,
+    supportEmail: state.supportEmail,
     resolvedChatTheme: state.resolvedChatTheme,
     chatToken: state.chatToken,
     chatUser: state.chatUser,
@@ -26,6 +30,7 @@ export default function DeleteAccount() {
 
   const isLight = resolvedChatTheme === 'light'
   const chatBrandName = officialChatName || 'JDLX Chat'
+  const contactEmail = supportEmail || 'support@jdlxmobile.in'
   const isAuthed = Boolean(chatToken && chatUser?.id)
 
   const [identifier, setIdentifier] = useState('')
@@ -100,7 +105,7 @@ export default function DeleteAccount() {
           </button>
           <div className="flex min-w-0 items-center gap-2.5">
             <div className={`h-9 w-9 shrink-0 overflow-hidden rounded-full border ${isLight ? 'border-slate-200 bg-white shadow-sm' : 'border-white/10 bg-[#14171b]'}`}>
-              <img src="/logo192.png" alt="" className="h-full w-full object-contain" />
+              <img src={officialChatLogo || '/logo192.png'} alt="" className="h-full w-full object-contain" />
             </div>
             <div className="min-w-0">
               <p className={`truncate text-[14px] font-semibold leading-tight ${isLight ? 'text-slate-900' : 'text-white'}`}>
@@ -246,8 +251,8 @@ export default function DeleteAccount() {
 
               <p className={`text-center text-[10.5px] leading-relaxed ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>
                 Prefer email? Send a deletion request to{' '}
-                <a href="mailto:support@jdlxmobile.in" className="font-semibold underline underline-offset-2">
-                  support@jdlxmobile.in
+                <a href={`mailto:${contactEmail}`} className="font-semibold underline underline-offset-2">
+                  {contactEmail}
                 </a>
                 . See our{' '}
                 <Link to="/account-deletion-policy" className="font-semibold underline underline-offset-2">

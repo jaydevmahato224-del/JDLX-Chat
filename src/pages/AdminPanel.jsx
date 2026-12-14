@@ -112,6 +112,9 @@ import {
   getAdminDbTable,
   postAdminDbQuery,
   uploadAdminLogoFile,
+  getAdminEnvOverrides,
+  postAdminEnvOverride,
+  deleteAdminEnvOverride,
 } from '../utils/adminApi'
 import { isCapacitorNative } from '../config'
 import { registerNativeBackHandler } from '../utils/nativeBackHandler'
@@ -204,6 +207,29 @@ export default function AdminPanel() {
   const [settingsAdsEnabled, setSettingsAdsEnabled] = useState(false)
   const [settingsAdsBannerEnabled, setSettingsAdsBannerEnabled] = useState(false)
   const [settingsAdsNativeEnabled, setSettingsAdsNativeEnabled] = useState(false)
+  // Panel runtime controls (defaults mirror the backend's historical values)
+  const [settingsRegistrationEnabled, setSettingsRegistrationEnabled] = useState(true)
+  const [settingsMaintenanceEnabled, setSettingsMaintenanceEnabled] = useState(false)
+  const [settingsMaintenanceMessage, setSettingsMaintenanceMessage] = useState('')
+  const [settingsSupportEmail, setSettingsSupportEmail] = useState('support@jdlxmobile.in')
+  const [settingsSmartlinkUrl, setSettingsSmartlinkUrl] = useState('')
+  const [settingsInpageZone, setSettingsInpageZone] = useState('')
+  const [settingsApkVersionName, setSettingsApkVersionName] = useState('')
+  const [settingsApkVersionCode, setSettingsApkVersionCode] = useState('')
+  const [settingsApkMinVersionCode, setSettingsApkMinVersionCode] = useState('')
+  const [settingsApkForceUpdate, setSettingsApkForceUpdate] = useState(false)
+  const [settingsApkDownloadUrl, setSettingsApkDownloadUrl] = useState('')
+  const [settingsAccessTtlHours, setSettingsAccessTtlHours] = useState(24)
+  const [settingsRefreshTtlDays, setSettingsRefreshTtlDays] = useState(90)
+  const [settingsMediaCaps, setSettingsMediaCaps] = useState({ image: 32, avatar: 5, audio: 15, video: 32, document: 20 })
+  const [settingsRateLimitsDisabled, setSettingsRateLimitsDisabled] = useState(false)
+
+  // Env overrides (System section)
+  const [envItems, setEnvItems] = useState([])
+  const [envLoading, setEnvLoading] = useState(false)
+  const [envKey, setEnvKey] = useState('')
+  const [envValue, setEnvValue] = useState('')
+  const [envSaving, setEnvSaving] = useState(false)
 
   // Support tickets state
   const [supportTickets, setSupportTickets] = useState([])
@@ -1230,9 +1256,72 @@ export default function AdminPanel() {
     }
   }, [])
 
+  const loadEnvOverrides = useCallback(async () => {
+    setEnvLoading(true)
+    try {
+      const result = await getAdminEnvOverrides()
+      if (result.success) {
+        const items = result.data?.items || []
+        setEnvItems(items)
+        setEnvKey((prev) => prev || items.find((i) => i.key === 'TURN_URLS')?.key || items[0]?.key || '')
+      }
+    } catch {
+      /* presence list is diagnostic only; keep the last known state */
+    } finally {
+      setEnvLoading(false)
+    }
+  }, [])
+
+  const handleSetEnvOverride = async () => {
+    if (!envKey || !envValue.trim()) {
+      setError('Choose an env key and enter a value')
+      return
+    }
+    if (!window.confirm(`Set panel override for ${envKey}?${envItems.find((i) => i.key === envKey)?.restart_required ? ' This key applies after a backend restart.' : ''}`)) return
+    setEnvSaving(true)
+    clearMessages()
+    try {
+      const result = await postAdminEnvOverride(envKey, envValue)
+      if (result.success) {
+        setSuccess(
+          result.data?.restart_required
+            ? `${envKey} saved — applies after backend restart (Railway redeploy/restart)`
+            : `${envKey} saved and applied`,
+        )
+        setEnvValue('')
+        loadEnvOverrides()
+      } else {
+        setError(result.error || 'Failed to save env override')
+      }
+    } catch (err) {
+      setError(err.message || 'Failed to save env override')
+    } finally {
+      setEnvSaving(false)
+    }
+  }
+
+  const handleDeleteEnvOverride = async (key) => {
+    if (!window.confirm(`Remove panel override for ${key}? The hosting environment value (if any) takes over again.`)) return
+    clearMessages()
+    try {
+      const result = await deleteAdminEnvOverride(key)
+      if (result.success) {
+        setSuccess(`${key} override removed`)
+        loadEnvOverrides()
+      } else {
+        setError(result.error || 'Failed to remove env override')
+      }
+    } catch (err) {
+      setError(err.message || 'Failed to remove env override')
+    }
+  }
+
   useEffect(() => {
-    if (activeSection === 'system') loadSystemAll()
-  }, [activeSection, loadSystemAll])
+    if (activeSection === 'system') {
+      loadSystemAll()
+      loadEnvOverrides()
+    }
+  }, [activeSection, loadSystemAll, loadEnvOverrides])
 
   const handleHealthProbe = async () => {
     clearMessages()
@@ -1414,6 +1503,27 @@ export default function AdminPanel() {
         setSettingsAdsEnabled(s.ads_enabled === 'true')
         setSettingsAdsBannerEnabled(s.ads_banner_enabled === 'true')
         setSettingsAdsNativeEnabled(s.ads_native_enabled === 'true')
+        setSettingsRegistrationEnabled(s.registration_enabled !== false)
+        setSettingsMaintenanceEnabled(s.construction_mode === true)
+        setSettingsMaintenanceMessage(s.construction_mode_message || '')
+        setSettingsSupportEmail(s.support_email || 'support@jdlxmobile.in')
+        setSettingsSmartlinkUrl(s.ads_smartlink_url || '')
+        setSettingsInpageZone(s.ads_inpage_zone || '')
+        setSettingsApkVersionName(s.apk_version_name || '')
+        setSettingsApkVersionCode(s.apk_version_code ?? '')
+        setSettingsApkMinVersionCode(s.apk_min_version_code ?? '')
+        setSettingsApkForceUpdate(s.apk_force_update === true)
+        setSettingsApkDownloadUrl(s.apk_download_url || '')
+        setSettingsAccessTtlHours(s.session_access_ttl_hours ?? 24)
+        setSettingsRefreshTtlDays(s.session_refresh_ttl_days ?? 90)
+        setSettingsMediaCaps({
+          image: s.media_image_max_mb ?? 32,
+          avatar: s.media_avatar_max_mb ?? 5,
+          audio: s.media_audio_max_mb ?? 15,
+          video: s.media_video_max_mb ?? 32,
+          document: s.media_document_max_mb ?? 20,
+        })
+        setSettingsRateLimitsDisabled(s.rate_limits_disabled === true)
       } else {
         setError(result.error || 'Failed to load settings')
       }
@@ -1435,16 +1545,25 @@ export default function AdminPanel() {
         adsEnabled: settingsAdsEnabled,
         adsBannerEnabled: settingsAdsBannerEnabled,
         adsNativeEnabled: settingsAdsNativeEnabled,
+        registrationEnabled: settingsRegistrationEnabled,
+        maintenanceEnabled: settingsMaintenanceEnabled,
+        maintenanceMessage: settingsMaintenanceMessage,
+        supportEmail: settingsSupportEmail,
+        adsSmartlinkUrl: settingsSmartlinkUrl,
+        adsInpageZone: settingsInpageZone,
+        apkVersionName: settingsApkVersionName,
+        apkVersionCode: settingsApkVersionCode,
+        apkMinVersionCode: settingsApkMinVersionCode,
+        apkForceUpdate: settingsApkForceUpdate,
+        apkDownloadUrl: settingsApkDownloadUrl,
+        accessTtlHours: settingsAccessTtlHours,
+        refreshTtlDays: settingsRefreshTtlDays,
+        mediaCapsMb: settingsMediaCaps,
+        rateLimitsDisabled: isSuperAdmin ? settingsRateLimitsDisabled : undefined,
       })
       if (result.success) {
         setSuccess('Settings saved')
-        setSettings({
-          official_chat_logo: settingsLogo,
-          official_chat_name: settingsName,
-          ads_enabled: settingsAdsEnabled ? 'true' : 'false',
-          ads_banner_enabled: settingsAdsBannerEnabled ? 'true' : 'false',
-          ads_native_enabled: settingsAdsNativeEnabled ? 'true' : 'false',
-        })
+        loadSettings()
       } else {
         setError(result.error || 'Failed to save settings')
       }
@@ -1502,7 +1621,6 @@ export default function AdminPanel() {
       { key: 'our_memories', label: 'Our Memories', category: 'Media' },
       { key: 'ghost_mode', label: 'Ghost Mode', category: 'Privacy' },
       { key: 'status_stories', label: 'Status Stories', category: 'Social' },
-      { key: 'platform_gate', label: 'Platform Gate', category: 'Access' },
     ]
 
     const flows = flowList.map((f) => {
@@ -3533,6 +3651,61 @@ export default function AdminPanel() {
                     {sysLoading && <p className="text-xs text-slate-500 mt-3">Loading system data…</p>}
                   </div>
 
+                  <div className="bg-[#0f1114] border border-white/10 rounded-2xl p-6 mb-8">
+                    <div className="flex flex-wrap items-center gap-2 mb-2">
+                      <h3 className="text-sm font-bold text-white mr-2">Server environment overrides</h3>
+                      <button onClick={() => loadEnvOverrides()} disabled={envLoading} className="px-3 py-1.5 text-xs font-bold rounded-lg border border-white/10 text-slate-300 hover:bg-white/5 disabled:opacity-60">Refresh</button>
+                    </div>
+                    <p className="text-xs text-slate-500 mb-4">
+                      Panel-set values win over the hosting environment and are never shown back (masked only).
+                      Super-admin only to change. Keys marked “restart” need a backend restart/redeploy to take effect;
+                      removing an override restores the hosting value.
+                    </p>
+                    <div className="flex flex-col md:flex-row gap-2 mb-4">
+                      <select
+                        value={envKey}
+                        onChange={(e) => setEnvKey(e.target.value)}
+                        disabled={envLoading || !isSuperAdmin}
+                        className="md:w-72 bg-[#0a0c0f] border border-white/10 rounded-xl px-3 py-2.5 text-sm text-slate-100 focus:border-amber-500 focus:outline-none disabled:opacity-60"
+                        aria-label="Env key"
+                      >
+                        {envItems.map((item) => (
+                          <option key={item.key} value={item.key}>{item.key}{item.restart_required ? ' · restart' : ''}</option>
+                        ))}
+                      </select>
+                      <input
+                        type="password"
+                        value={envValue}
+                        onChange={(e) => setEnvValue(e.target.value)}
+                        disabled={!isSuperAdmin}
+                        placeholder="New value (never displayed after save)"
+                        className="flex-1 bg-[#0a0c0f] border border-white/10 rounded-xl px-3 py-2.5 text-sm text-slate-100 focus:border-amber-500 focus:outline-none disabled:opacity-60"
+                        aria-label="Env value"
+                      />
+                      <button onClick={() => handleSetEnvOverride()} disabled={envSaving || !isSuperAdmin || !envKey} className="px-4 py-2.5 text-xs font-bold rounded-xl bg-amber-500 hover:bg-amber-600 disabled:opacity-60 text-black">
+                        {envSaving ? 'Saving…' : 'Set override'}
+                      </button>
+                    </div>
+                    {!isSuperAdmin && <p className="text-xs text-slate-500 mb-3">Sign in as super-admin to change values. You can still see masked presence.</p>}
+                    <div className="divide-y divide-white/5 max-h-80 overflow-y-auto">
+                      {envItems.map((item) => (
+                        <div key={item.key} className="py-2 flex items-center justify-between gap-3">
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold text-slate-200 truncate">{item.key}
+                              <span className={`ml-2 text-[10px] px-1.5 py-0.5 rounded ${item.source === 'panel' ? 'bg-amber-500/15 text-amber-300' : item.source === 'environment' ? 'bg-emerald-500/10 text-emerald-300' : 'bg-white/5 text-slate-500'}`}>{item.source}</span>
+                              {item.restart_required && <span className="ml-1 text-[10px] px-1.5 py-0.5 rounded bg-white/5 text-slate-400">restart</span>}
+                            </p>
+                            <p className="text-[11px] text-slate-500 truncate">{item.label}{item.masked_value ? ` · ${item.masked_value}` : ''}</p>
+                          </div>
+                          {item.source === 'panel' && (
+                            <button onClick={() => handleDeleteEnvOverride(item.key)} disabled={!isSuperAdmin} className="px-2.5 py-1.5 text-[11px] font-bold rounded-lg border border-rose-500/30 text-rose-300 hover:bg-rose-500/10 disabled:opacity-40 shrink-0">Remove</button>
+                          )}
+                        </div>
+                      ))}
+                      {envItems.length === 0 && <p className="py-4 text-center text-xs text-slate-500">{envLoading ? 'Loading env status…' : 'No env keys reported'}</p>}
+                    </div>
+                  </div>
+
                   <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
                     <div className="bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden">
                       <div className="p-4 border-b border-white/10"><h3 className="text-sm font-bold text-white">Newest Registered Users</h3></div>
@@ -3902,6 +4075,118 @@ export default function AdminPanel() {
                         />
                       </label>
                     ))}
+                  </div>
+                  <div className="border-t border-white/10 pt-5 space-y-4">
+                    <div>
+                      <p className="text-xs font-bold text-slate-400 uppercase tracking-wider">Access & app state</p>
+                      <p className="text-xs text-slate-500 mt-1">Existing users are never signed out by these toggles.</p>
+                    </div>
+                    <label className="flex items-start justify-between gap-4 cursor-pointer">
+                      <span>
+                        <span className="block text-sm font-semibold text-slate-200">Allow new registrations</span>
+                        <span className="block text-xs text-slate-500 mt-0.5">Off blocks new sign-ups (password + Google completion). Sign-in for existing users keeps working.</span>
+                      </span>
+                      <input type="checkbox" checked={settingsRegistrationEnabled} onChange={(e) => setSettingsRegistrationEnabled(e.target.checked)} disabled={settingsLoading} className="mt-0.5 h-5 w-5 shrink-0 accent-amber-500 cursor-pointer" aria-label="Allow new registrations" />
+                    </label>
+                    <label className="flex items-start justify-between gap-4 cursor-pointer">
+                      <span>
+                        <span className="block text-sm font-semibold text-slate-200">Maintenance mode</span>
+                        <span className="block text-xs text-slate-500 mt-0.5">Shows the maintenance screen and pauses regular chat API calls. This panel, health and legal/support pages stay reachable.</span>
+                      </span>
+                      <input type="checkbox" checked={settingsMaintenanceEnabled} onChange={(e) => setSettingsMaintenanceEnabled(e.target.checked)} disabled={settingsLoading} className="mt-0.5 h-5 w-5 shrink-0 accent-amber-500 cursor-pointer" aria-label="Maintenance mode" />
+                    </label>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">Maintenance message</label>
+                      <input type="text" value={settingsMaintenanceMessage} onChange={(e) => setSettingsMaintenanceMessage(e.target.value)} disabled={settingsLoading} className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none" placeholder="e.g. Back after a short upgrade." />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">Support email</label>
+                      <input type="text" value={settingsSupportEmail} onChange={(e) => setSettingsSupportEmail(e.target.value)} disabled={settingsLoading} className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none" placeholder="support@jdlxmobile.in" />
+                    </div>
+                  </div>
+                  <div className="border-t border-white/10 pt-5 space-y-4">
+                    <div>
+                      <p className="text-xs font-bold text-slate-400 uppercase tracking-wider">Website ad placements</p>
+                      <p className="text-xs text-slate-500 mt-1">
+                        Leave empty to keep the build defaults. The In-Page loader itself is build-gated
+                        (MONETAG_INPAGE_PUSH_ENABLED on Vercel) — a zone here only takes effect when that switch is on.
+                      </p>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">Direct Link URL (smartlink)</label>
+                      <input type="text" value={settingsSmartlinkUrl} onChange={(e) => setSettingsSmartlinkUrl(e.target.value)} disabled={settingsLoading} className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none" placeholder="https://uplcm.com/4/…" />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">In-Page Push zone ID</label>
+                      <input type="text" value={settingsInpageZone} onChange={(e) => setSettingsInpageZone(e.target.value)} disabled={settingsLoading} className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none" placeholder="12481770 (build default)" />
+                    </div>
+                  </div>
+                  <div className="border-t border-white/10 pt-5 space-y-4">
+                    <div>
+                      <p className="text-xs font-bold text-slate-400 uppercase tracking-wider">Android APK release</p>
+                      <p className="text-xs text-slate-500 mt-1">Overrides merge over the shipped release metadata; empty/0 keeps shipped values.</p>
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">Version name</label>
+                        <input type="text" value={settingsApkVersionName} onChange={(e) => setSettingsApkVersionName(e.target.value)} disabled={settingsLoading} className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none" placeholder="1.2.24" />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">Version code</label>
+                        <input type="number" min="0" value={settingsApkVersionCode} onChange={(e) => setSettingsApkVersionCode(e.target.value)} disabled={settingsLoading} className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none" placeholder="27" />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">Min supported code</label>
+                        <input type="number" min="0" value={settingsApkMinVersionCode} onChange={(e) => setSettingsApkMinVersionCode(e.target.value)} disabled={settingsLoading} className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none" placeholder="1" />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">APK download URL</label>
+                        <input type="text" value={settingsApkDownloadUrl} onChange={(e) => setSettingsApkDownloadUrl(e.target.value)} disabled={settingsLoading} className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none" placeholder="https://…/official-chat.apk" />
+                      </div>
+                    </div>
+                    <label className="flex items-start justify-between gap-4 cursor-pointer">
+                      <span>
+                        <span className="block text-sm font-semibold text-slate-200">Force update</span>
+                        <span className="block text-xs text-slate-500 mt-0.5">Older APK builds cannot dismiss the update prompt.</span>
+                      </span>
+                      <input type="checkbox" checked={settingsApkForceUpdate} onChange={(e) => setSettingsApkForceUpdate(e.target.checked)} disabled={settingsLoading} className="mt-0.5 h-5 w-5 shrink-0 accent-amber-500 cursor-pointer" aria-label="Force APK update" />
+                    </label>
+                  </div>
+                  <div className="border-t border-white/10 pt-5 space-y-4">
+                    <div>
+                      <p className="text-xs font-bold text-slate-400 uppercase tracking-wider">Sessions & limits</p>
+                      <p className="text-xs text-slate-500 mt-1">New sign-ins/uploads only — live tokens keep their original expiry. Disabling rate limits is super-admin only.</p>
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">Access token (hours)</label>
+                        <input type="number" min="1" max="720" value={settingsAccessTtlHours} onChange={(e) => setSettingsAccessTtlHours(e.target.value)} disabled={settingsLoading} className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none" />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">Refresh / inactivity (days)</label>
+                        <input type="number" min="1" max="365" value={settingsRefreshTtlDays} onChange={(e) => setSettingsRefreshTtlDays(e.target.value)} disabled={settingsLoading} className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none" />
+                      </div>
+                    </div>
+                    <div>
+                      <p className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-2">Upload cap per file (MB)</p>
+                      <div className="grid grid-cols-3 gap-3">
+                        {[
+                          ['image', 'Images'], ['avatar', 'Avatars'], ['audio', 'Audio'], ['video', 'Video'], ['document', 'Docs'],
+                        ].map(([kind, label]) => (
+                          <div key={kind}>
+                            <label className="block text-[11px] font-bold text-slate-500 mb-1.5 uppercase tracking-wider">{label}</label>
+                            <input type="number" min="1" max="32" value={settingsMediaCaps[kind]} onChange={(e) => setSettingsMediaCaps((prev) => ({ ...prev, [kind]: e.target.value }))} disabled={settingsLoading} className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-3 py-2.5 text-sm text-slate-100 focus:border-amber-500 focus:outline-none" />
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                    <label className="flex items-start justify-between gap-4 cursor-pointer">
+                      <span>
+                        <span className="block text-sm font-semibold text-slate-200">Disable rate limits</span>
+                        <span className="block text-xs text-slate-500 mt-0.5">Super-admin only. Turns off throttling and the login lockout — leave off in production.</span>
+                      </span>
+                      <input type="checkbox" checked={settingsRateLimitsDisabled} onChange={(e) => setSettingsRateLimitsDisabled(e.target.checked)} disabled={settingsLoading || !isSuperAdmin} className="mt-0.5 h-5 w-5 shrink-0 accent-amber-500 cursor-pointer disabled:opacity-40" aria-label="Disable rate limits" />
+                    </label>
                   </div>
                   <button
                     type="submit"

@@ -26,9 +26,10 @@ export default function LegalDocumentPage({
   renderExtra,
 }) {
   const navigate = useNavigate()
-  const { officialChatName, resolvedChatTheme, termsAccepted } = useChatStore(
+  const { officialChatName, officialChatLogo, resolvedChatTheme, termsAccepted } = useChatStore(
     useShallow((state) => ({
       officialChatName: state.officialChatName,
+      officialChatLogo: state.officialChatLogo,
       resolvedChatTheme: state.resolvedChatTheme,
       termsAccepted: state.termsAccepted,
     })),
@@ -101,7 +102,7 @@ export default function LegalDocumentPage({
           </button>
           <div className="flex min-w-0 items-center gap-2.5">
             <div className={`h-9 w-9 shrink-0 overflow-hidden rounded-full border ${isLight ? 'border-slate-200 bg-white shadow-sm' : 'border-white/10 bg-[#14171b]'}`}>
-              <img src="/logo192.png" alt="" className="h-full w-full object-contain" />
+              <img src={officialChatLogo || '/logo192.png'} alt="" className="h-full w-full object-contain" />
             </div>
             <div className="min-w-0">
               <p className={`truncate text-[14px] font-semibold leading-tight ${isLight ? 'text-slate-900' : 'text-white'}`}>

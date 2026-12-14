@@ -100,7 +100,11 @@ const state = {
   context: null, // { placement, eligible, dark, formats }
   shownFormat: null,
   shownPlacement: null,
-  snapshot: { visibleFormat: null, spacerPx: 0 },
+  // Panel placements from the latest ads-config fetch. Empty = build-time
+  // defaults (meta smartlink / loader zone). Refreshed every config cycle.
+  smartlinkUrl: '',
+  inpageZone: '',
+  snapshot: { visibleFormat: null, spacerPx: 0, sponsoredLink: undefined, inpageZone: '' },
 }
 
 const listeners = new Set()
@@ -120,11 +124,14 @@ function emitSnapshot() {
   const next = {
     visibleFormat: state.shownFormat,
     spacerPx: spacerPxForFormat(state.shownFormat),
-    sponsoredLink: state.shownFormat === 'smartlink' ? websiteLink : undefined,
+    sponsoredLink: state.shownFormat === 'smartlink' ? (state.smartlinkUrl || websiteLink) : undefined,
+    inpageZone: state.shownFormat === 'inpage' ? (state.inpageZone || '') : '',
   }
   if (
     next.visibleFormat === state.snapshot.visibleFormat
     && next.spacerPx === state.snapshot.spacerPx
+    && next.sponsoredLink === state.snapshot.sponsoredLink
+    && next.inpageZone === state.snapshot.inpageZone
   ) {
     return
   }
@@ -304,6 +311,11 @@ export async function evaluateAds() {
     return
   }
 
+  if (config) {
+    state.smartlinkUrl = config.smartlink_url || ''
+    state.inpageZone = config.inpage_zone || ''
+  }
+
   const format = resolveAdsFormat({ config, formats: gateAfterConfig.formats })
   if (!format) {
     // Allow slow cold starts to recover while the screen is still open.
@@ -314,8 +326,16 @@ export async function evaluateAds() {
     return
   }
   if (websiteAdsEnabled) {
+    const nextFormat = inpagePushEnabled && !frameUnavailable ? 'inpage' : 'smartlink'
+    // Never render a smartlink row with no href (build link empty and the
+    // panel has not set one): wait for the next config cycle instead.
+    if (nextFormat === 'smartlink' && !(state.smartlinkUrl || websiteLink)) {
+      scheduleEvaluation(timeUntilConfigExpires())
+      await hideAds()
+      return
+    }
     state.shownPlacement = gateAfterConfig.placement
-    state.shownFormat = inpagePushEnabled && !frameUnavailable ? 'inpage' : 'smartlink'
+    state.shownFormat = nextFormat
     emitSnapshot()
     scheduleEvaluation(timeUntilConfigExpires())
     return

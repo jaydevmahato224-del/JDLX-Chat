@@ -103,6 +103,24 @@ def test_team_system_target_is_protected(client, db, make_user, mint_token):
     assert deleted.status_code == 400
 
 
+def test_report_ban_cannot_target_team_system(client, db, make_user, mint_token):
+    headers = _hdr(make_user, mint_token, role="admin", email="ctl_repban@example.com")
+    team_id = db.execute("SELECT id FROM chat_users WHERE username = 'jdlx_team' LIMIT 1").fetchone()["id"]
+    reporter_id = _make_chat_user(db, username="rep_ban_u", phone="9877777777")
+    rep = db.execute(
+        """INSERT INTO chat_reports (reporter_id, reported_id, reason, details, status)
+           VALUES (?, ?, 'spam', 'bad stuff', 'open')""",
+        (reporter_id, team_id),
+    )
+    report_id = rep.lastrowid
+    db.commit()
+
+    patched = client.patch(f"/api/chat/admin/reports/{report_id}", headers=headers, json={"status": "resolved", "ban_reported": True})
+    assert patched.status_code == 403
+    still_active = db.execute("SELECT is_active FROM chat_users WHERE id = ?", (team_id,)).fetchone()["is_active"]
+    assert still_active == 1
+
+
 def test_staff_management_super_admin_only(client, make_user, mint_token):
     super_headers = _hdr(make_user, mint_token, email="ctl_super@example.com")
     mgr_headers = _hdr(make_user, mint_token, role="manager", email="ctl_manager@example.com")

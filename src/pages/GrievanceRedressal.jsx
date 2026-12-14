@@ -1,6 +1,7 @@
 import { Scale, LifeBuoy, ChevronRight } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import LegalDocumentPage from '../components/LegalDocumentPage'
+import { useChatStore } from '../store/useChatStore'
 import { CHAT_WEBSITE } from '../utils/chatWebsite'
 
 const DEFAULT_OFFICER = `Grievance Officer for JDLX Chat | support@jdlxmobile.in | ${CHAT_WEBSITE}`
@@ -42,7 +43,9 @@ For any questions about this policy or a pending complaint, contact support@jdlx
 `
 
 function OfficerCard({ officer, isLight }) {
+  const supportEmail = useChatStore((s) => s.supportEmail) || 'support@jdlxmobile.in'
   const lines = String(officer || DEFAULT_OFFICER)
+    .replaceAll('support@jdlxmobile.in', supportEmail)
     .split(/\||\n/)
     .map((part) => part.trim())
     .filter(Boolean)
@@ -70,13 +73,15 @@ function OfficerCard({ officer, isLight }) {
 }
 
 export default function GrievanceRedressal() {
+  const supportEmail = useChatStore((s) => s.supportEmail) || 'support@jdlxmobile.in'
+  const defaultContentWithEmail = DEFAULT_GRIEVANCE.replaceAll('support@jdlxmobile.in', supportEmail)
   return (
     <LegalDocumentPage
       title="Grievance Redressal"
       subtitle="Complaints & IT Rules compliance"
       icon={Scale}
       brandingField="official_chat_grievance_text"
-      defaultContent={DEFAULT_GRIEVANCE}
+      defaultContent={defaultContentWithEmail}
       contentId="grievance-content"
       brandingExtraKeys={GRIEVANCE_EXTRA_KEYS}
       renderExtra={(branding, { isLight }) => (

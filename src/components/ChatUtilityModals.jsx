@@ -22,6 +22,7 @@ import {
 } from '../hooks/useAnimatedPresence'
 import { CHAT_WALLPAPER_PRESETS } from '../utils/chatUiHelpers'
 import { triggerHaptic } from '../utils/haptics'
+import { useChatStore } from '../store/useChatStore'
 
 export const WallpaperPickerModal = memo(function WallpaperPickerModal({
   presence,
@@ -166,6 +167,7 @@ export const PwaInstallModal = memo(function PwaInstallModal({
   setIsPwaInstalled,
   onClose,
 }) {
+  const officialChatLogo = useChatStore((s) => s.officialChatLogo)
   if (!presence?.mounted) return null
 
   return (
@@ -205,7 +207,7 @@ export const PwaInstallModal = memo(function PwaInstallModal({
         <div className="text-center space-y-2">
           <div className="w-16 h-16 mx-auto rounded-2xl bg-gradient-to-tr from-[#facc15] to-[#eab308] p-0.5 flex items-center justify-center text-[#09090b] shadow-lg shadow-yellow-500/20 font-black text-2xl overflow-hidden">
             <div className="w-full h-full rounded-[14px] bg-[#09090b] flex items-center justify-center overflow-hidden">
-              <img src="/logo192.png" alt="JDLX Chat" className="w-full h-full object-contain rounded-[14px]" />
+              <img src={officialChatLogo || '/logo192.png'} alt="JDLX Chat" className="w-full h-full object-contain rounded-[14px]" />
             </div>
           </div>
           <div>

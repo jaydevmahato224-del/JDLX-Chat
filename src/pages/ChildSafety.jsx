@@ -1,5 +1,6 @@
 import { Baby } from 'lucide-react'
 import LegalDocumentPage from '../components/LegalDocumentPage'
+import { useChatStore } from '../store/useChatStore'
 
 const DEFAULT_CHILD_SAFETY = `# Child Safety Policy
 
@@ -33,13 +34,15 @@ To report a child safety concern, use the in-app Report option and email support
 `
 
 export default function ChildSafety() {
+  const supportEmail = useChatStore((s) => s.supportEmail) || 'support@jdlxmobile.in'
+  const defaultContentWithEmail = DEFAULT_CHILD_SAFETY.replaceAll('support@jdlxmobile.in', supportEmail)
   return (
     <LegalDocumentPage
       title="Child Safety Policy"
       subtitle="Protecting minors on JDLX Chat"
       icon={Baby}
       brandingField="official_chat_child_safety_text"
-      defaultContent={DEFAULT_CHILD_SAFETY}
+      defaultContent={defaultContentWithEmail}
       contentId="child-safety-content"
     />
   )

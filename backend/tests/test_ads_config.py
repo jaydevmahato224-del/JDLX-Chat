@@ -19,6 +19,8 @@ def test_ads_config_defaults_fail_closed(client):
         "ads_enabled": False,
         "ads_banner_enabled": False,
         "ads_native_enabled": False,
+        "smartlink_url": "",
+        "inpage_zone": "",
     }
     # Short shared cache like /branding; kill-switch latency stays bounded.
     assert res.headers.get("Cache-Control") == "public, max-age=300"
@@ -40,6 +42,8 @@ def test_ads_config_admin_toggle_round_trip(client, make_user, mint_token):
         "ads_enabled": True,
         "ads_banner_enabled": True,
         "ads_native_enabled": True,
+        "smartlink_url": "",
+        "inpage_zone": "",
     }
 
     # Admin GET surfaces the same string values for the panel toggles.
@@ -94,5 +98,7 @@ def test_ads_config_never_exposes_app_id_or_secrets(client, make_user, mint_toke
         "ads_enabled",
         "ads_banner_enabled",
         "ads_native_enabled",
+        "smartlink_url",
+        "inpage_zone",
     }
     assert "211283103" not in str(body)

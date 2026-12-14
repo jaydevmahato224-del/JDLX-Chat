@@ -44,7 +44,7 @@ def test_api_security_headers_and_cache_control(client, monkeypatch):
         headers={"X-Forwarded-Proto": "https"},
     )
     assert res_branding.status_code == 200
-    assert res_branding.headers.get("Cache-Control") == "public, max-age=300"
+    assert res_branding.headers.get("Cache-Control") == "public, max-age=30"
     assert res_branding.headers.get("Strict-Transport-Security") == "max-age=31536000; includeSubDomains"
 
 

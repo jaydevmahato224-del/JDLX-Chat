@@ -41,7 +41,24 @@ const ADS_DISABLED_CONFIG = Object.freeze({
   ads_enabled: false,
   ads_banner_enabled: false,
   ads_native_enabled: false,
+  smartlink_url: '',
+  inpage_zone: '',
 })
+
+// Panel placements ride along with the toggles. Both are re-validated here
+// (never trust the wire): only uplcm.com numeric-zone smartlinks and plain
+// numeric Monetag zone IDs survive; anything else falls back to the
+// build-time defaults in the loaders.
+const SMARTLINK_PATTERN = /^https:\/\/uplcm\.com\/4\/[1-9][0-9]*$/
+const INPAGE_ZONE_PATTERN = /^[1-9][0-9]*$/
+
+export function parseAdsSmartlinkUrl(value) {
+  return typeof value === 'string' && SMARTLINK_PATTERN.test(value) ? value : ''
+}
+
+export function parseAdsInpageZone(value) {
+  return typeof value === 'string' && value.length <= 20 && INPAGE_ZONE_PATTERN.test(value) ? value : ''
+}
 
 /**
  * Strictly parse an ads-config payload. Only literal boolean `true` enables a
@@ -55,6 +72,8 @@ export function parseAdsConfig(payload) {
     ads_enabled: payload.ads_enabled === true,
     ads_banner_enabled: payload.ads_banner_enabled === true,
     ads_native_enabled: payload.ads_native_enabled === true,
+    smartlink_url: parseAdsSmartlinkUrl(payload.smartlink_url),
+    inpage_zone: parseAdsInpageZone(payload.inpage_zone),
   }
 }
 

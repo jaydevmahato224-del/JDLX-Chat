@@ -212,14 +212,55 @@ export async function getAdminSettings() {
   return { success: true, data: json?.data || json }
 }
 
-export async function updateAdminSettings({ officialChatLogo, officialChatName, adsEnabled, adsBannerEnabled, adsNativeEnabled }) {
+export async function updateAdminSettings({
+  officialChatLogo,
+  officialChatName,
+  adsEnabled,
+  adsBannerEnabled,
+  adsNativeEnabled,
+  registrationEnabled,
+  maintenanceEnabled,
+  maintenanceMessage,
+  supportEmail,
+  adsSmartlinkUrl,
+  adsInpageZone,
+  apkVersionName,
+  apkVersionCode,
+  apkMinVersionCode,
+  apkForceUpdate,
+  apkDownloadUrl,
+  accessTtlHours,
+  refreshTtlDays,
+  mediaCapsMb,
+  rateLimitsDisabled,
+}) {
   const payload = { official_chat_logo: officialChatLogo, official_chat_name: officialChatName }
-  // Ads toggles are only sent when the caller manages them, so branding-only
-  // saves can never silently flip advertising state. Booleans map to the
-  // backend's strict 'true'/'false' contract (super-admin only, fail-closed).
+  // Optional groups are only sent when the caller manages them, so a
+  // branding-only save can never silently flip runtime state. Booleans map
+  // to the backend's strict 'true'/'false' contract; numbers are validated
+  // (and clamped) server-side.
   if (typeof adsEnabled === 'boolean') payload.ads_enabled = adsEnabled
   if (typeof adsBannerEnabled === 'boolean') payload.ads_banner_enabled = adsBannerEnabled
   if (typeof adsNativeEnabled === 'boolean') payload.ads_native_enabled = adsNativeEnabled
+  if (typeof registrationEnabled === 'boolean') payload.registration_enabled = registrationEnabled
+  if (typeof maintenanceEnabled === 'boolean') payload.construction_mode = maintenanceEnabled
+  if (typeof maintenanceMessage === 'string') payload.construction_mode_message = maintenanceMessage
+  if (typeof supportEmail === 'string') payload.support_email = supportEmail
+  if (typeof adsSmartlinkUrl === 'string') payload.ads_smartlink_url = adsSmartlinkUrl
+  if (typeof adsInpageZone === 'string') payload.ads_inpage_zone = adsInpageZone
+  if (typeof apkVersionName === 'string') payload.apk_version_name = apkVersionName
+  if (apkVersionCode !== undefined && apkVersionCode !== '') payload.apk_version_code = Number(apkVersionCode)
+  if (apkMinVersionCode !== undefined && apkMinVersionCode !== '') payload.apk_min_version_code = Number(apkMinVersionCode)
+  if (typeof apkForceUpdate === 'boolean') payload.apk_force_update = apkForceUpdate
+  if (typeof apkDownloadUrl === 'string') payload.apk_download_url = apkDownloadUrl
+  if (accessTtlHours !== undefined && accessTtlHours !== '') payload.session_access_ttl_hours = Number(accessTtlHours)
+  if (refreshTtlDays !== undefined && refreshTtlDays !== '') payload.session_refresh_ttl_days = Number(refreshTtlDays)
+  if (mediaCapsMb && typeof mediaCapsMb === 'object') {
+    for (const [kind, mb] of Object.entries(mediaCapsMb)) {
+      if (mb !== undefined && mb !== '') payload[`media_${kind}_max_mb`] = Number(mb)
+    }
+  }
+  if (typeof rateLimitsDisabled === 'boolean') payload.rate_limits_disabled = rateLimitsDisabled
   const res = await adminFetch('/admin/settings', {
     method: 'POST',
     body: JSON.stringify(payload),
@@ -227,6 +268,18 @@ export async function updateAdminSettings({ officialChatLogo, officialChatName, 
   const json = await res.json().catch(() => null)
   if (!res.ok) return { success: false, error: json?.message || 'Failed to update settings' }
   return { success: true, data: json?.data || json }
+}
+
+export async function getAdminEnvOverrides() {
+  return adminJson('/admin/env-overrides')
+}
+
+export async function postAdminEnvOverride(key, value) {
+  return adminJson('/admin/env-overrides', { method: 'POST', body: JSON.stringify({ key, value }) })
+}
+
+export async function deleteAdminEnvOverride(key) {
+  return adminJson(`/admin/env-overrides/${encodeURIComponent(key)}`, { method: 'DELETE' })
 }
 
 export async function getSecurityStats() {

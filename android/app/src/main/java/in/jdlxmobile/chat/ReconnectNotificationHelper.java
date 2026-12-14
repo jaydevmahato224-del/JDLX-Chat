@@ -104,8 +104,10 @@ public final class ReconnectNotificationHelper {
         Bundle extras = new Bundle();
         extras.putString(EXTRA_ROOM_ID, roomId);
 
+        // Request codes can repeat across rooms. PendingIntent identity ignores extras.
         Intent snoozeIntent = new Intent(context, ReconnectActionReceiver.class);
         snoozeIntent.setAction(ACTION_SNOOZE);
+        snoozeIntent.setData(msgIntent.getData());
         snoozeIntent.putExtras(extras);
         PendingIntent snoozePending = PendingIntent.getBroadcast(
             context,
@@ -116,6 +118,7 @@ public final class ReconnectNotificationHelper {
 
         Intent dismissIntent = new Intent(context, ReconnectActionReceiver.class);
         dismissIntent.setAction(ACTION_DISMISS);
+        dismissIntent.setData(msgIntent.getData());
         dismissIntent.putExtras(extras);
         PendingIntent dismissPending = PendingIntent.getBroadcast(
             context,

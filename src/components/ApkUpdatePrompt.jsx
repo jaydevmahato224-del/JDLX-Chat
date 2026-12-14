@@ -16,6 +16,7 @@ import {
   useAnimatedPresence,
 } from '../hooks/useAnimatedPresence'
 import { registerNativeBackHandler } from '../utils/nativeBackHandler'
+import { useChatStore } from '../store/useChatStore'
 import { pauseAdsForDialog } from '../utils/adManager'
 import {
   closeApkUpdateDetails,
@@ -41,6 +42,7 @@ function formatReleaseDate(iso) {
 }
 
 export default function ApkUpdatePrompt({ apkState, activeCall, isDark }) {
+  const officialChatLogo = useChatStore((s) => s.officialChatLogo)
   const isAvailable = Boolean(apkState?.available && apkState?.release)
   const detailsOpen = Boolean(isAvailable && apkState?.detailsOpen)
   const showBanner = Boolean(isAvailable && !apkState?.bannerDismissed && !activeCall && !detailsOpen)
@@ -167,7 +169,7 @@ export default function ApkUpdatePrompt({ apkState, activeCall, isDark }) {
                 <div className={`h-11 w-11 shrink-0 overflow-hidden rounded-2xl border p-1.5 ${
                   isDark ? 'border-amber-500/30 bg-[#16191e]' : 'border-amber-300/70 bg-amber-50'
                 }`}>
-                  <img src="/logo192.png" alt="" className="h-full w-full object-contain" />
+                  <img src={officialChatLogo || '/logo192.png'} alt="" className="h-full w-full object-contain" />
                 </div>
                 <div className="min-w-0">
                   <span className={`inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-[0.14em] ${

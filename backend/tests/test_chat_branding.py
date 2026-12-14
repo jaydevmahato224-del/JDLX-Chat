@@ -17,8 +17,14 @@ def test_branding_is_public_and_only_exposes_display_fields(client):
         'official_chat_terms_text', 'official_chat_privacy_text',
         'official_chat_grievance_text', 'official_chat_child_safety_text',
         'official_chat_account_deletion_text', 'official_chat_grievance_officer',
+        'registration_enabled', 'maintenance_enabled', 'maintenance_message',
+        'support_email',
     }
     assert body['data']['official_chat_name']
+    # Runtime-gate defaults preserve the historical behaviour exactly.
+    assert body['data']['registration_enabled'] is True
+    assert body['data']['maintenance_enabled'] is False
+    assert body['data']['support_email'] == 'support@jdlxmobile.in'
 
 
 def test_branding_preflight_is_allowed_from_the_app_origin(client):

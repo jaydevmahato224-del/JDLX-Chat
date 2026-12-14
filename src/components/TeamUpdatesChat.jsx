@@ -5,7 +5,7 @@ import { resolveCustomTeamLogo } from '../utils/avatarHelpers'
 import { apiFetch } from '../utils/apiFetch'
 import { useChatStore } from '../store/useChatStore'
 
-const appLogo = '/logo192.png'
+
 
 const AVATAR_SIZES = {
   sm: 'h-8 w-8',
@@ -15,6 +15,8 @@ const AVATAR_SIZES = {
 }
 
 export function TeamAvatar({ logo, isLight = false, size = 'md' }) {
+  const officialChatLogo = useChatStore((s) => s.officialChatLogo)
+  const appLogo = officialChatLogo || '/logo192.png'
   const customLogo = resolveCustomTeamLogo(logo, appLogo)
   const sizeClass = AVATAR_SIZES[size] || AVATAR_SIZES.md
   const bundledImg = (

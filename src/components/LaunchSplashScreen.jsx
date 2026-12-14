@@ -1,5 +1,6 @@
 import { memo } from 'react'
 import { Lock } from 'lucide-react'
+import { useChatStore } from '../store/useChatStore'
 
 /**
  * Branded, logo-aligned launch splash and route loading screen.
@@ -12,6 +13,7 @@ const LaunchSplashScreen = memo(function LaunchSplashScreen({
   statusText = 'Private Messenger',
   showFooter = true,
 }) {
+  const officialChatLogo = useChatStore((s) => s.officialChatLogo)
   return (
     <div
       role="status"
@@ -36,7 +38,7 @@ const LaunchSplashScreen = memo(function LaunchSplashScreen({
       </div>
 
       {/* Top Spacer for True Optical Centering */}
-      <div aria-hidden="true" className="h-6 shrink-0" />
+      <div aria-hidden="true" className="h-8 shrink-0" />
 
       {/* Center Brand Choreography */}
       <div className="relative z-10 flex flex-col items-center">
@@ -75,7 +77,7 @@ const LaunchSplashScreen = memo(function LaunchSplashScreen({
             }`}
           >
             <img
-              src="/logo192.png"
+              src={officialChatLogo || '/logo192.png'}
               alt="JDLX Chat"
               className="relative z-10 w-full h-full object-contain"
             />
@@ -149,20 +151,48 @@ const LaunchSplashScreen = memo(function LaunchSplashScreen({
         </p>
       </div>
 
-      {/* Bottom Encryption Trust Footer */}
+      {/* Bottom Encryption Trust & Developer Attribution Footer */}
       {showFooter ? (
-        <div
-          className={`relative z-10 flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-[10px] font-bold tracking-[0.14em] uppercase ${
-            isDark
-              ? 'bg-white/[0.03] border-white/[0.08] text-zinc-400'
-              : 'bg-white/80 border-slate-200/80 text-slate-500 shadow-xs'
-          }`}
-        >
-          <Lock className={`w-3 h-3 ${isDark ? 'text-[#facc15]' : 'text-amber-600'}`} />
-          <span>End-to-End Encrypted</span>
+        <div className="relative z-10 flex flex-col items-center gap-2.5">
+          <div
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-[10px] font-bold tracking-[0.14em] uppercase ${
+              isDark
+                ? 'bg-white/[0.03] border-white/[0.08] text-zinc-400'
+                : 'bg-white/80 border-slate-200/80 text-slate-500 shadow-xs'
+            }`}
+          >
+            <Lock className={`w-3 h-3 ${isDark ? 'text-[#facc15]' : 'text-amber-600'}`} />
+            <span>End-to-End Encrypted</span>
+          </div>
+
+          <div className="flex flex-col items-center text-center">
+            <span
+              className={`text-[10px] font-semibold tracking-[0.18em] lowercase leading-none ${
+                isDark ? 'text-zinc-500' : 'text-slate-400'
+              }`}
+            >
+              from
+            </span>
+            <span
+              className={`mt-1 text-xs font-extrabold tracking-[0.03em] leading-tight ${
+                isDark ? 'text-zinc-200' : 'text-slate-800'
+              }`}
+            >
+              JDLX{' '}
+              <span
+                className={`bg-clip-text text-transparent ${
+                  isDark
+                    ? 'bg-gradient-to-r from-[#fde047] via-[#facc15] to-[#f59e0b]'
+                    : 'bg-gradient-to-r from-amber-600 via-amber-500 to-yellow-600'
+                }`}
+              >
+                Official
+              </span>
+            </span>
+          </div>
         </div>
       ) : (
-        <div aria-hidden="true" className="h-6 shrink-0" />
+        <div aria-hidden="true" className="h-8 shrink-0" />
       )}
     </div>
   )

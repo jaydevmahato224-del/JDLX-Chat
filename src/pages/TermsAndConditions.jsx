@@ -1,5 +1,6 @@
 import { ShieldCheck } from 'lucide-react'
 import LegalPolicyPage from '../components/LegalPolicyPage'
+import { useChatStore } from '../store/useChatStore'
 
 const DEFAULT_TERMS = `# Terms & Conditions
 
@@ -41,13 +42,15 @@ We may update these Terms from time to time. Continued use of the App after chan
 `
 
 export default function TermsAndConditions() {
+  const supportEmail = useChatStore((s) => s.supportEmail) || 'support@jdlxmobile.in'
+  const defaultContentWithEmail = DEFAULT_TERMS.replaceAll('support@jdlxmobile.in', supportEmail)
   return (
     <LegalPolicyPage
       title="Terms & Conditions"
       subtitle={(brand) => `By using ${brand}`}
       icon={ShieldCheck}
       brandingField="official_chat_terms_text"
-      defaultContent={DEFAULT_TERMS}
+      defaultContent={defaultContentWithEmail}
       contentId="terms-content"
       checkboxId="terms-checkbox"
       primaryLabel="Terms & Conditions"

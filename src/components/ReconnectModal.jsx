@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Bell, Lock, Loader2, Moon, Smartphone, Sparkles, X } from 'lucide-react'
+import { Bell, BellOff, Languages, Lock, Loader2, Moon, Smartphone, Sparkles, X } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { useShallow } from 'zustand/react/shallow'
 import { isCapacitorNative } from '../config'
@@ -8,7 +8,7 @@ import { useChatStore } from '../store/useChatStore'
 import { SheetGrabHandle } from './SwipeableConversationRow'
 
 const MILESTONE_CHOICES = [
-  { days: 7, label: '7 days (MVP)' },
+  { days: 7, label: '7 days' },
   { days: 15, label: '15 days' },
   { days: 30, label: '30 days' },
 ]
@@ -25,58 +25,59 @@ export default function ReconnectModal({
 }) {
   const {
     reconnectSettings,
+    reconnectMutedRooms,
+    muteReconnectRoom,
     fetchReconnectState,
     updateReconnectSettings,
   } = useChatStore(useShallow((s) => ({
     reconnectSettings: s.reconnectSettings,
+    reconnectMutedRooms: s.reconnectMutedRooms,
+    muteReconnectRoom: s.muteReconnectRoom,
     fetchReconnectState: s.fetchReconnectState,
     updateReconnectSettings: s.updateReconnectSettings,
   })))
 
   const dialogRef = useDialogA11y(open, onClose)
-  const [enabled, setEnabled] = useState(true)
-  const [milestones, setMilestones] = useState([7])
-  const [quietStart, setQuietStart] = useState('22:00')
-  const [quietEnd, setQuietEnd] = useState('08:00')
-  const [lockScreenPrivacy, setLockScreenPrivacy] = useState(true)
+  // Polling may refresh the server snapshot while the sheet is open.
+  // Keep unsaved edits on top of it until the user closes the sheet.
+  const [changes, setChanges] = useState({})
   const [saving, setSaving] = useState(false)
+  const [unmuting, setUnmuting] = useState(null)
+  const {
+    enabled, milestones, quiet_start: quietStart, quiet_end: quietEnd,
+    lock_screen_privacy: lockScreenPrivacy, reminder_language: language = 'mixed',
+  } = { ...reconnectSettings, ...changes }
 
   useEffect(() => {
-    if (!open) return
-    fetchReconnectState()
+    if (open) fetchReconnectState({ includeAll: true })
+    else setChanges({})
   }, [open, fetchReconnectState])
-
-  useEffect(() => {
-    if (!open || !reconnectSettings) return
-    setEnabled(Boolean(reconnectSettings.enabled))
-    setMilestones(
-      Array.isArray(reconnectSettings.milestones) && reconnectSettings.milestones.length
-        ? reconnectSettings.milestones
-        : [7]
-    )
-    setQuietStart(reconnectSettings.quiet_start || '22:00')
-    setQuietEnd(reconnectSettings.quiet_end || '08:00')
-    setLockScreenPrivacy(reconnectSettings.lock_screen_privacy !== false)
-  }, [open, reconnectSettings])
 
   if (!open) return null
 
+  const change = (key, value) => setChanges((prev) => ({ ...prev, [key]: value }))
   const toggleMilestone = (days) => {
-    setMilestones((prev) => {
-      const exists = prev.includes(days)
-      if (exists && prev.length === 1) return prev
-      return exists ? prev.filter((d) => d !== days) : [...prev, days].sort((a, b) => a - b)
-    })
+    const exists = milestones.includes(days)
+    if (exists && milestones.length === 1) return
+    change('milestones', exists ? milestones.filter((d) => d !== days) : [...milestones, days].sort((a, b) => a - b))
   }
+
+  const unmute = async (roomId) => {
+    setUnmuting(roomId)
+    const ok = await muteReconnectRoom(roomId, false)
+    setUnmuting(null)
+    if (ok) toast.success('Reconnect reminders unmuted')
+    else toast.error('Could not unmute. Try again.')
+  }
+
+  let tz = reconnectSettings.timezone || 'Asia/Kolkata'
+  try {
+    tz = Intl.DateTimeFormat().resolvedOptions().timeZone || tz
+  } catch { /* Keep the saved timezone. */ }
+  if (tz === 'Asia/Calcutta') tz = 'Asia/Kolkata'
 
   const handleSave = async () => {
     setSaving(true)
-    let tz = 'Asia/Kolkata'
-    try {
-      tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Kolkata'
-    } catch {
-      tz = 'Asia/Kolkata'
-    }
     const res = await updateReconnectSettings({
       enabled,
       milestones,
@@ -84,10 +85,11 @@ export default function ReconnectModal({
       quiet_end: quietEnd,
       lock_screen_privacy: lockScreenPrivacy,
       timezone: tz,
+      reminder_language: language,
     })
     setSaving(false)
     if (res.success) {
-      toast.success(enabled ? 'JDLX Reconnect enabled' : 'JDLX Reconnect paused')
+      toast.success(enabled ? 'Reconnect preferences saved' : 'JDLX Reconnect paused')
       onClose?.()
     } else {
       toast.error(res.error || 'Could not save Reconnect settings')
@@ -102,6 +104,7 @@ export default function ReconnectModal({
       <div
         ref={dialogRef}
         role="dialog"
+        tabIndex={-1}
         aria-modal="true"
         aria-labelledby="reconnect-modal-title"
         onClick={(e) => e.stopPropagation()}
@@ -125,7 +128,7 @@ export default function ReconnectModal({
                 JDLX Reconnect
               </h3>
               <p className={`text-[11px] leading-snug ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                Gentle reminders for friends you haven&apos;t chatted with in a while. Metadata-only — never reads messages.
+                Catch up with friends at your own pace. Reconnect never reads message text or sends anything for you.
               </p>
             </div>
           </div>
@@ -148,9 +151,9 @@ export default function ReconnectModal({
           isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#181a20] border-white/[0.08]'
         }`}>
           <div className="min-w-0">
-            <div className="text-xs font-black">Gentle Reconnect Nudges</div>
+            <div className="text-xs font-black">Remind me to catch up</div>
             <div className={`text-[10.5px] ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-              Max 1 reminder per chat every 7 days • blocked/muted excluded
+              At most one alert per chat every 7 days. Blocked and muted friends are skipped.
             </div>
           </div>
           <button
@@ -158,7 +161,7 @@ export default function ReconnectModal({
             role="switch"
             aria-checked={enabled}
             aria-label="Enable JDLX Reconnect"
-            onClick={() => setEnabled((v) => !v)}
+            onClick={() => change('enabled', !enabled)}
             className={`relative h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors ${
               enabled ? 'bg-amber-400' : 'bg-zinc-700'
             }`}
@@ -173,7 +176,7 @@ export default function ReconnectModal({
         <div className="space-y-1.5">
           <div className="text-[11px] font-black uppercase tracking-wider opacity-75 flex items-center gap-1.5">
             <Bell className="w-3.5 h-3.5 text-amber-500" />
-            <span>Reminder Milestones</span>
+            <span>Remind me after</span>
           </div>
           <div className="flex flex-wrap gap-2">
             {MILESTONE_CHOICES.map((opt) => {
@@ -181,11 +184,12 @@ export default function ReconnectModal({
               return (
                 <button
                   key={opt.days}
+                  aria-pressed={active}
                   type="button"
                   onClick={() => toggleMilestone(opt.days)}
                   className={`px-3 py-1.5 rounded-xl border text-xs font-bold transition cursor-pointer ${
                     active
-                      ? 'border-amber-500 bg-amber-500/15 text-amber-500'
+                      ? 'border-amber-400 bg-[#facc15] text-zinc-950'
                       : isLight
                         ? 'border-slate-200 bg-slate-50 text-slate-600'
                         : 'border-white/10 bg-white/[0.03] text-zinc-400'
@@ -196,6 +200,25 @@ export default function ReconnectModal({
               )
             })}
           </div>
+          <p className="text-[11px] opacity-75">Pick one or more. A new message from either of you restarts the count.</p>
+        </div>
+
+        <div className="space-y-2">
+          <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider opacity-80">
+            <Languages className="size-3.5 text-amber-500" /> Reminders &amp; message ideas
+          </div>
+          <div className={`grid grid-cols-3 gap-1 rounded-xl p-1 ${isLight ? 'bg-slate-100' : 'bg-white/[0.06]'}`}>
+            {Object.entries({ mixed: 'Both', hinglish: 'Hinglish', english: 'English' }).map(([choice, label]) => (
+              <button key={choice} type="button" aria-pressed={language === choice}
+                onClick={() => change('reminder_language', choice)}
+                className={`min-h-9 rounded-lg text-xs font-bold cursor-pointer ${
+                  language === choice ? 'bg-[#facc15] text-zinc-950 shadow-sm' : 'hover:bg-amber-500/10'
+                }`}>
+                {label}
+              </button>
+            ))}
+          </div>
+          <p className="text-[11px] opacity-75">Tap a message idea in chat to edit it. You choose when to send.</p>
         </div>
 
         {/* Quiet hours */}
@@ -204,7 +227,8 @@ export default function ReconnectModal({
         }`}>
           <div className="text-xs font-black flex items-center gap-1.5">
             <Moon className="w-3.5 h-3.5 text-amber-500" />
-            <span>Quiet Hours (No alerts)</span>
+            <span>Quiet hours</span>
+            <span className="ml-auto text-[11px] font-medium opacity-75">{tz}</span>
           </div>
           <div className="grid grid-cols-2 gap-2">
             <label className="text-[11px] space-y-1">
@@ -212,7 +236,7 @@ export default function ReconnectModal({
               <input
                 type="time"
                 value={quietStart}
-                onChange={(e) => setQuietStart(e.target.value)}
+                onChange={(e) => change('quiet_start', e.target.value)}
                 className={`w-full rounded-xl border px-2.5 py-1.5 text-xs ${
                   isLight ? 'bg-white border-slate-200' : 'bg-[#111216] border-white/10'
                 }`}
@@ -223,13 +247,16 @@ export default function ReconnectModal({
               <input
                 type="time"
                 value={quietEnd}
-                onChange={(e) => setQuietEnd(e.target.value)}
+                onChange={(e) => change('quiet_end', e.target.value)}
                 className={`w-full rounded-xl border px-2.5 py-1.5 text-xs ${
                   isLight ? 'bg-white border-slate-200' : 'bg-[#111216] border-white/10'
                 }`}
               />
             </label>
           </div>
+          <p className="text-[11px] opacity-75">
+            {quietStart === quietEnd ? 'Start and end match, so alerts can arrive at any time.' : 'No alerts during these hours. Ideas stay available in Chats.'}
+          </p>
         </div>
 
         {/* Lock screen privacy + APK-only quick actions gate */}
@@ -251,7 +278,7 @@ export default function ReconnectModal({
               role="switch"
               aria-checked={lockScreenPrivacy}
               aria-label="Lock screen privacy"
-              onClick={() => setLockScreenPrivacy((v) => !v)}
+              onClick={() => change('lock_screen_privacy', !lockScreenPrivacy)}
               className={`relative h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors ${
                 lockScreenPrivacy ? 'bg-emerald-500' : 'bg-zinc-700'
               }`}
@@ -285,6 +312,23 @@ export default function ReconnectModal({
           )}
         </div>
 
+        {reconnectMutedRooms.length > 0 && (
+          <div className="space-y-2">
+            <h4 className="flex items-center gap-1.5 text-xs font-bold">
+              <BellOff className="size-3.5" /> Muted in Reconnect
+            </h4>
+            {reconnectMutedRooms.map((room) => (
+              <div key={room.room_id} className="flex items-center gap-2 text-xs">
+                <span className="min-w-0 flex-1 truncate" dir="auto">{room.friend_name}</span>
+                <button type="button" disabled={unmuting != null} onClick={() => unmute(room.room_id)}
+                  className={`min-h-9 rounded-xl px-3 font-bold cursor-pointer ${isLight ? 'bg-amber-50 text-amber-900' : 'bg-amber-400/10 text-amber-300'}`}>
+                  {unmuting === room.room_id ? 'Unmuting…' : 'Unmute'}
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
         </div>
 
         <div className={`px-4 sm:px-5 pt-3 pb-[max(1rem,env(safe-area-inset-bottom,0px))] sm:pb-4 border-t shrink-0 ${
@@ -292,7 +336,7 @@ export default function ReconnectModal({
         }`}>
           <button
             type="button"
-            disabled={saving}
+            disabled={saving || !quietStart || !quietEnd}
             onClick={handleSave}
             className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-black text-xs font-black flex items-center justify-center gap-1.5 shadow-md cursor-pointer active:scale-95 transition-transform"
           >

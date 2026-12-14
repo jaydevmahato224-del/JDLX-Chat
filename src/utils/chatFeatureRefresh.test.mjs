@@ -24,6 +24,19 @@ test('five idle minutes in the inbox refresh badges only at the fallback interva
   assert.deepEqual(calls, ['mood', 'reconnect', 'statuses', 'mood', 'reconnect', 'statuses'])
 })
 
+test('Reconnect chat opened from a notification refreshes on wake and only settings need muted rooms', () => {
+  const { store } = fixture()
+  const requests = []
+  store.fetchReconnectState = (options) => requests.push(options)
+  store.reconnectOpenedRoomId = 42
+  refreshChatFeatures(store, { inboxVisible: false, refreshBadges: true })
+  refreshChatFeatures(store, { inboxVisible: false, refreshBadges: false })
+  refreshChatFeatures(store, { reconnectOpen: true })
+  store.featureFlags.reconnect_mvp = false
+  refreshChatFeatures(store, { reconnectOpen: true, refreshBadges: true })
+  assert.deepEqual(requests, [{ includeAll: false }, { includeAll: true }])
+})
+
 test('mobile chat, open panels and expired badges refresh only their visible features', () => {
   const { calls, store } = fixture()
   refreshChatFeatures(store, { refreshBadges: true, inboxVisible: false })

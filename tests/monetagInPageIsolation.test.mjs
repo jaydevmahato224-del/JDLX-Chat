@@ -73,10 +73,13 @@ test('isolated public page carries no app bundle, storage or session surface', (
 
 test('the isolated loader uses the exact publisher tag once, with no access to app data', () => {
   const loader = read('public/monetag-inpage.js')
-  const snippet = `(function(s){s.dataset.zone='12481770',s.src='https://nap5k.com/tag.min.js'})([document.documentElement, document.body].filter(Boolean).pop().appendChild(document.createElement('script')))`
+  // The tag itself is unchanged; only the zone value is resolved (validated
+  // ?zone= param from the framing app, else the shipped default below).
+  const snippet = `(function(s){s.dataset.zone=ZONE,s.src='https://nap5k.com/tag.min.js'})([document.documentElement, document.body].filter(Boolean).pop().appendChild(document.createElement('script')))`
   assert.equal(loader.split(snippet).length, 2)
   assert.match(read('public/sponsored.html'), /<meta name="referrer" content="no-referrer" \/>[\s\S]*<script src="\/monetag-inpage\.js"><\/script>[\s\S]*<\/head>/)
-  assert.match(loader, /var ZONE = '12481770'/)
+  assert.match(loader, /zoneParam.*12481770/)
+  assert.match(loader, /URLSearchParams\(window\.location\.search\)/)
   assert.match(loader, /var SRC = 'https:\/\/nap5k\.com\/tag\.min\.js'/)
   assert.match(loader, /jdlx-chat\.vercel\.app/)
   assert.match(loader, /\/sponsored\.html/)
@@ -104,7 +107,8 @@ test('only About may link to the isolated page; chat and login never reference i
 test('chat-list slot frames the isolated page instead of loading Monetag in the SPA', () => {
   const slot = read('src/components/ChatAdSlot.jsx')
   assert.match(slot, /visibleFormat === 'inpage'/)
-  assert.match(slot, /src="\/sponsored\.html#slot"/)
+  assert.match(slot, /\/sponsored\.html\?zone=/)
+  assert.match(slot, /\/sponsored\.html#slot/)
   assert.match(slot, /sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"/)
   assert.match(slot, /event\.source !== frame\.current\?\.contentWindow/)
   assert.match(slot, /visibility: ready \? 'visible' : 'hidden'/)

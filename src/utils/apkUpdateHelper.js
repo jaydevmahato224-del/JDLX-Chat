@@ -1,12 +1,23 @@
 import { CHAT_WEBSITE, CHAT_WEBSITE_HOST } from './chatWebsite.js'
 
+// Backend base for panel APK overrides. Resolved locally (not via
+// config.js) so this module stays importable in plain Node tests.
+function resolveChatApiBaseUrl() {
+  const configured = (
+    import.meta.env?.VITE_CHAT_API_BASE_URL ||
+    import.meta.env?.VITE_API_BASE_URL ||
+    ''
+  ).trim().replace(/\/+$/, '')
+  return configured || 'https://jdlx-chat-production.up.railway.app/api'
+}
+
 export const APK_DISMISSED_VERSION_KEY = 'jdlx_apk_dismissed_version_code'
 export const DEFAULT_APK_RELEASE_URL = `${CHAT_WEBSITE}/downloads/apk-release.json`
 export const DEFAULT_APK_DOWNLOAD_URL = `${CHAT_WEBSITE}/downloads/official-chat.apk`
 export const APK_CHECK_COOLDOWN_MS = 30 * 60 * 1000
 export const BUNDLED_APK_FALLBACK = Object.freeze({
-  versionName: '1.2.24',
-  versionCode: 27,
+  versionName: '1.2.25',
+  versionCode: 28,
 })
 
 const TRUSTED_APK_HOSTS = new Set([
@@ -321,6 +332,51 @@ export async function fetchLatestApkRelease({ urls = resolveReleaseMetadataUrls(
   throw lastError || new Error('Could not check for APK updates')
 }
 
+/**
+ * Merge panel-set APK overrides (GET /chat/apk-release) over the static
+ * release metadata. Only keys the panel actually set are present in the
+ * payload, and every value is re-validated here: versions must be sane
+ * numbers/strings and the download URL must pass the same trusted-host
+ * check as shipped metadata. Pure — unit-testable without network.
+ */
+export function mergeApkReleaseOverrides(remote, overrides) {
+  if (!remote || !overrides || typeof overrides !== 'object') return remote
+  const next = { ...remote }
+  const versionCode = Number.parseInt(String(overrides.versionCode ?? ''), 10)
+  if (Number.isFinite(versionCode) && versionCode > 0) next.versionCode = versionCode
+  if (typeof overrides.versionName === 'string' && overrides.versionName.trim()) {
+    next.versionName = overrides.versionName.trim()
+  }
+  const minCode = Number.parseInt(String(overrides.minSupportedVersionCode ?? ''), 10)
+  if (Number.isFinite(minCode) && minCode >= 0) next.minSupportedVersionCode = minCode
+  if (typeof overrides.forceUpdate === 'boolean') next.forceUpdate = overrides.forceUpdate
+  if (
+    typeof overrides.downloadUrl === 'string'
+    && overrides.downloadUrl.trim()
+    && isTrustedApkDownloadUrl(overrides.downloadUrl.trim())
+  ) {
+    next.downloadUrl = overrides.downloadUrl.trim()
+  }
+  return next
+}
+
+export async function fetchApkReleaseOverrides() {
+  try {
+    const res = await fetch(`${resolveChatApiBaseUrl()}/chat/apk-release`, {
+      method: 'GET',
+      cache: 'no-store',
+      credentials: 'omit',
+      headers: { Accept: 'application/json' },
+      signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(5000) : undefined,
+    })
+    if (!res.ok) return null
+    const json = await res.json()
+    return json && typeof json === 'object' && !Array.isArray(json) ? json : null
+  } catch {
+    return null
+  }
+}
+
 export async function checkForApkUpdate({
   force = false,
   respectCooldown = true,
@@ -345,7 +401,11 @@ export async function checkForApkUpdate({
     setState({ checking: true, error: '' })
     try {
       const installed = await getInstalledApkInfo()
-      const remote = await fetchLatestApkRelease()
+      const [staticRemote, overrides] = await Promise.all([
+        fetchLatestApkRelease(),
+        fetchApkReleaseOverrides(),
+      ])
+      const remote = mergeApkReleaseOverrides(staticRemote, overrides)
       const available = isApkUpdateAvailable({
         installedVersionCode: installed.versionCode,
         installedVersionName: installed.versionName,

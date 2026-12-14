@@ -6,6 +6,7 @@ import {
   formatApkSizeMb,
   isApkUpdateAvailable,
   isTrustedApkDownloadUrl,
+  mergeApkReleaseOverrides,
   normalizeApkReleaseInfo,
   persistDismissedApkVersionCode,
   readDismissedApkVersionCode,
@@ -98,4 +99,41 @@ test('banner dismissal persists per versionCode until a newer release arrives or
     shouldShowApkBanner({ available: true, forceUpdate: true, remoteVersionCode: 5, dismissedVersionCode: 5 }),
     true
   )
+})
+
+test('mergeApkReleaseOverrides applies only validated panel fields', () => {
+  const remote = normalizeApkReleaseInfo({
+    versionName: '1.2.24',
+    versionCode: 27,
+    minSupportedVersionCode: 1,
+    forceUpdate: false,
+    downloadUrl: 'https://jdlx-chat.vercel.app/downloads/official-chat.apk',
+  })
+
+  const merged = mergeApkReleaseOverrides(remote, {
+    versionName: '9.9.9',
+    versionCode: 99,
+    minSupportedVersionCode: 90,
+    forceUpdate: true,
+    downloadUrl: 'https://jdlx-chat.vercel.app/downloads/official-chat.apk',
+  })
+  assert.equal(merged.versionName, '9.9.9')
+  assert.equal(merged.versionCode, 99)
+  assert.equal(merged.minSupportedVersionCode, 90)
+  assert.equal(merged.forceUpdate, true)
+
+  // Garbage/untrusted values keep the shipped metadata untouched.
+  const untouched = mergeApkReleaseOverrides(remote, {
+    versionCode: 'nope',
+    versionName: '   ',
+    forceUpdate: 'yes',
+    downloadUrl: 'https://evil.example.com/bad.apk',
+  })
+  assert.equal(untouched.versionCode, 27)
+  assert.equal(untouched.versionName, '1.2.24')
+  assert.equal(untouched.forceUpdate, false)
+  assert.equal(untouched.downloadUrl, remote.downloadUrl)
+
+  assert.equal(mergeApkReleaseOverrides(remote, null), remote)
+  assert.equal(mergeApkReleaseOverrides(null, { versionCode: 5 }), null)
 })

@@ -67,6 +67,7 @@ export function AppLockPinPad({ value, onKey, disabled = false, light = false })
  * this screen — only a correct PIN, a biometric match, or signing out.
  */
 export default function AppLockScreen() {
+  const officialChatLogo = useChatStore((s) => s.officialChatLogo)
   const chatLogout = useChatStore((s) => s.chatLogout)
   const setAppLockUnlocked = useChatStore((s) => s.setAppLockUnlocked)
   const disableAppLock = useChatStore((s) => s.disableAppLock)
@@ -191,7 +192,7 @@ export default function AppLockScreen() {
       className="fixed inset-0 z-[100] flex flex-col items-center justify-center bg-[#090a0c] px-6 py-8 font-sans text-white select-none overflow-y-auto"
     >
       <div className="mb-5 flex h-14 w-14 items-center justify-center overflow-hidden rounded-2xl border border-white/10 bg-[#14171b] shadow-2xl">
-        <img src="/logo192.png" alt="JDLX Chat" className="h-full w-full object-contain" />
+        <img src={officialChatLogo || '/logo192.png'} alt="JDLX Chat" className="h-full w-full object-contain" />
       </div>
 
       <div className="mb-2 flex items-center gap-2 text-amber-400">

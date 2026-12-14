@@ -6,6 +6,7 @@ block/mute/snooze exclusions, lock-screen privacy, and activity reset).
 """
 
 import datetime
+import sqlite3
 import uuid
 
 
@@ -316,3 +317,188 @@ def test_reconnect_mvp_milestones_cooldown_quiet_hours_and_reset(client, db):
         json={"muted": True},
     )
     assert mt.status_code == 200
+
+
+def _quiet_direct_room(db, owner, days, *, both=False):
+    peer = db.execute("INSERT INTO chat_users (name) VALUES ('Sample friend')").lastrowid
+    room = db.execute(
+        "INSERT INTO official_chat_rooms (room_key, user_id, user_two_id) VALUES (?, ?, ?)",
+        (uuid.uuid4().hex, owner, peer),
+    ).lastrowid
+    db.execute(
+        "INSERT INTO official_chat_friend_requests (sender_id, receiver_id, status) VALUES (?, ?, 'accepted')",
+        (peer, owner),
+    )
+    for sender in ([owner, peer] if both else [owner]):
+        message = db.execute(
+            """INSERT INTO official_chat_messages (room_id, user_id, sender_type, sender_name, message, created_at)
+               VALUES (?, ?, 'user', 'Test', 'private fixture', datetime('now', ?))""",
+            (room, sender, f"-{days} days"),
+        ).lastrowid
+    db.commit()
+    return room, peer, message
+
+
+def test_reconnect_priorities_privacy_and_delivery_cap(client, db, monkeypatch):
+    import chat_innovation_routes as routes
+
+    token, owner = _register_chat_user(client, "priority", "9811110041")
+    uid = owner["id"]
+    headers = {"Authorization": f"Bearer {token}"}
+    oldest, _, _ = _quiet_direct_room(db, uid, 90)
+    mutual, peer, _ = _quiet_direct_room(db, uid, 18, both=True)
+    later, _, _ = _quiet_direct_room(db, uid, 8)
+    other, _, _ = _quiet_direct_room(db, uid, 32)
+    blocked, blocked_peer, _ = _quiet_direct_room(db, uid, 31, both=True)
+    cleared, _, watermark = _quiet_direct_room(db, uid, 28, both=True)
+    hidden, _, hidden_msg = _quiet_direct_room(db, uid, 9)
+    db.execute("INSERT INTO chat_blocks (blocker_id, blocked_id) VALUES (?, ?)", (blocked_peer, uid))
+    db.execute("INSERT INTO official_chat_room_clears (room_id, user_id, cleared_upto_id) VALUES (?,?,?)",
+               (cleared, uid, watermark))
+    db.execute("INSERT INTO chat_message_hides (message_id, user_id) VALUES (?,?)", (hidden_msg, uid))
+    db.execute("INSERT INTO chat_reconnect_room_state (user_id, room_id, snoozed_until) VALUES (?,?,datetime('now','-1 hour'))",
+               (uid, later))
+    # Reciprocal accepted records must still yield one card and one delivery.
+    db.execute("INSERT INTO official_chat_friend_requests (sender_id, receiver_id, status) VALUES (?,?,'accepted')",
+               (uid, peer))
+    db.commit()
+    settings = {"enabled": True, "milestones": [7, 15, 30], "reminder_language": "hinglish",
+                "quiet_start": "00:00", "quiet_end": "00:00"}
+    assert client.put("/api/chat/reconnect/settings", headers=headers, json=settings).status_code == 200
+
+    def deny_message_content(action, table, column, _database, _trigger):
+        if action == sqlite3.SQLITE_READ and table == "official_chat_messages" and column in ("message", "media_url"):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    db.set_authorizer(deny_message_content)
+    data = client.get("/api/chat/reconnect/suggestions", headers=headers).get_json()["data"]
+    cards = data["suggestions"]
+    assert [s["room_id"] for s in cards] == [later, mutual, oldest, other]
+    assert [s["milestone_days"] for s in cards] == [7, 15, 30, 30]
+    assert len({s["starters"][0] for s in cards}) == 3
+    assert all(len(set(s["starters"])) == 3 for s in cards)
+    assert "private fixture" not in str(data)
+    assert data["recent_suggestions"] == []
+
+    # Capture the actual web and APK push payloads without contacting a provider.
+    pushes = []
+
+    class CaptureThread:
+        def __init__(self, *, target, kwargs, daemon):
+            self.payload = kwargs
+
+        def start(self):
+            pushes.append(self.payload)
+
+    monkeypatch.setattr(routes.threading, "Thread", CaptureThread)
+    delivered = routes.dispatch_reconnect_reminders_for_user(db.cursor(), uid)
+    assert [s["room_id"] for s in delivered] == [later, mutual, oldest]
+    assert len(pushes) == 6
+    assert all("Sample friend" not in str(p) and "private fixture" not in str(p) for p in pushes)
+    assert all("starters" not in p and "&reconnect=1" in p["url"] for p in pushes)
+    assert pushes[0]["extra"]["type"] == "reconnect_nudge"
+    assert pushes[1]["data"]["friend_name"] == ""
+    assert pushes[1]["include_notification"] is False
+    assert pushes[1]["data"]["lock_screen_privacy"] == "1"
+    assert db.execute("SELECT count(*) FROM chat_reconnect_deliveries").fetchone()[0] == 3
+    assert db.execute("SELECT count(*) FROM official_chat_messages WHERE room_id = ?", (mutual,)).fetchone()[0] == 2
+
+
+def test_reconnect_delivered_card_and_snooze_do_not_repeat_push(client, db, monkeypatch):
+    import chat_innovation_routes as routes
+
+    token, owner = _register_chat_user(client, "later", "9811110042")
+    uid = owner["id"]
+    room, peer, _ = _quiet_direct_room(db, uid, 10)
+    headers = {"Authorization": f"Bearer {token}"}
+    url = f"/api/chat/reconnect/rooms/{room}"
+    now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+    monkeypatch.setattr(routes, "_utc_now", lambda: now)
+
+    def cards():
+        data = client.get("/api/chat/reconnect/suggestions", headers=headers).get_json()["data"]
+        return data["suggestions"], data["recent_suggestions"]
+
+    def send():
+        delivered = routes.dispatch_reconnect_reminders_for_user(db.cursor(), uid, send_push=False)
+        db.commit()
+        return delivered
+
+    settings = {"enabled": True, "quiet_start": "00:00", "quiet_end": "00:00",
+                "reminder_language": "english", "lock_screen_privacy": False}
+    client.put("/api/chat/reconnect/settings", headers=headers, json=settings)
+    before = cards()[0][0]
+    assert send()[0]["push_title"] == "Say hi to Sample friend"
+    due, recent = cards()
+    assert due == [] and recent[0]["eligible"] is False
+    assert recent[0]["idempotency_key"] == before["idempotency_key"]
+    assert recent[0]["starters"] == before["starters"]
+    assert not send()
+    client.put("/api/chat/reconnect/settings", headers=headers, json={**settings, "enabled": False})
+    assert cards() == ([], [])
+    client.put("/api/chat/reconnect/settings", headers=headers, json=settings)
+    assert cards()[1]
+    db.execute("UPDATE chat_feature_flags SET enabled = 0 WHERE flag_key = 'reconnect_mvp'")
+    db.commit()
+    assert client.get("/api/chat/reconnect/suggestions", headers=headers).status_code == 403
+    assert not send()
+    db.execute("UPDATE chat_feature_flags SET enabled = 1 WHERE flag_key = 'reconnect_mvp'")
+    db.commit()
+    now += datetime.timedelta(hours=24)
+    assert cards() == ([], [])
+    for days in (1, 7):
+        assert client.post(url + "/snooze", headers=headers, json={"days": days}).status_code == 200
+        now += datetime.timedelta(days=days, seconds=-1)
+        assert cards() == ([], [])
+        now += datetime.timedelta(seconds=1)
+        assert cards()[1][0]["room_id"] == room
+        assert not send()
+    assert db.execute("SELECT count(*) FROM chat_reconnect_deliveries").fetchone()[0] == 1
+    assert client.post(url + "/mute", headers=headers).status_code == 200
+    assert cards() == ([], [])
+    assert client.post(url + "/mute", headers=headers, json={"muted": False}).status_code == 200
+    assert cards()[1]
+    db.execute("INSERT INTO chat_blocks (blocker_id, blocked_id) VALUES (?,?)", (uid, peer))
+    db.commit()
+    assert cards() == ([], [])
+    db.execute("DELETE FROM chat_blocks WHERE blocker_id = ?", (uid,))
+    db.commit()
+    assert client.post(url + "/dismiss", headers=headers).status_code == 200
+    assert cards() == ([], [])
+    # A later message starts a new cycle and invalidates the old card.
+    db.execute("""INSERT INTO official_chat_messages (room_id, user_id, sender_type, sender_name, message, created_at)
+                  VALUES (?, ?, 'user', 'Test', 'new', ?)""", (room, peer, now.strftime("%Y-%m-%d %H:%M:%S")))
+    db.commit()
+    assert cards() == ([], [])
+    now += datetime.timedelta(days=7)
+    assert len(send()) == 1
+
+
+def test_reconnect_language_upgrade_and_legacy_preferences(client, db):
+    import database
+
+    token, owner = _register_chat_user(client, "language", "9811110043")
+    uid = owner["id"]
+    _quiet_direct_room(db, uid, 12)
+    db.execute("ALTER TABLE chat_reconnect_settings DROP COLUMN reminder_language")
+    db.execute("INSERT INTO chat_reconnect_settings (user_id, enabled, milestones_json) VALUES (?,0,'[15,30]')", (uid,))
+    db.commit()
+    assert not database.chat_schema_is_current()
+    database.init_db()
+    assert database.chat_schema_is_current()
+    headers = {"Authorization": f"Bearer {token}"}
+    url = "/api/chat/reconnect/settings"
+    old = client.get(url, headers=headers).get_json()["data"]["settings"]
+    assert old["enabled"] is False and old["milestones"] == [15, 30] and old["reminder_language"] == "mixed"
+    assert client.put(url, headers=headers, json={"reminder_language": "unknown"}).status_code == 400
+    starters = {}
+    for language in ["english", "hinglish", "mixed"]:
+        res = client.put(url, headers=headers, json={"enabled": True, "reminder_language": language})
+        assert res.get_json()["data"]["settings"]["reminder_language"] == language
+        res = client.put(url, headers=headers, json={"enabled": True})  # older client
+        assert res.get_json()["data"]["settings"]["reminder_language"] == language
+        data = client.get("/api/chat/reconnect/suggestions", headers=headers).get_json()["data"]
+        starters[language] = set(data["suggestions"][0]["starters"])
+    assert starters["english"].isdisjoint(starters["hinglish"])
+    assert starters["mixed"] & starters["english"] and starters["mixed"] & starters["hinglish"]

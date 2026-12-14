@@ -228,9 +228,15 @@
       html.dark .pwa-splash-status {
         color: #a1a1aa;
       }
-      .pwa-splash-footer {
+      .pwa-splash-bottom {
         position: relative;
         z-index: 1;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 10px;
+      }
+      .pwa-splash-footer {
         display: inline-flex;
         align-items: center;
         gap: 6px;
@@ -248,6 +254,46 @@
         border-color: rgba(255, 255, 255, 0.08);
         background: rgba(255, 255, 255, 0.03);
         color: #a1a1aa;
+      }
+      .pwa-splash-dev-tag {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        text-align: center;
+      }
+      .pwa-splash-dev-from {
+        font-size: 10px;
+        font-weight: 600;
+        letter-spacing: 0.18em;
+        text-transform: lowercase;
+        line-height: 1;
+        color: #94a3b8;
+      }
+      html.dark .pwa-splash-dev-from {
+        color: #71717a;
+      }
+      .pwa-splash-dev-brand {
+        margin-top: 4px;
+        font-size: 12px;
+        font-weight: 800;
+        letter-spacing: 0.03em;
+        line-height: 1.25;
+        color: #1e293b;
+      }
+      html.dark .pwa-splash-dev-brand {
+        color: #e4e4e7;
+      }
+      .pwa-splash-dev-accent {
+        background: linear-gradient(90deg, #d97706, #f59e0b, #ca8a04);
+        -webkit-background-clip: text;
+        background-clip: text;
+        color: transparent;
+      }
+      html.dark .pwa-splash-dev-accent {
+        background: linear-gradient(90deg, #fde047, #facc15, #f59e0b);
+        -webkit-background-clip: text;
+        background-clip: text;
+        color: transparent;
       }
       @keyframes pwaSplashAura {
         0%, 100% { opacity: 0.65; transform: scale(0.95); }
@@ -415,7 +461,7 @@
         <div class="pwa-splash-aura" aria-hidden="true">
           <div class="pwa-splash-aura-glow"></div>
         </div>
-        <div aria-hidden="true" style="height:24px;flex-shrink:0;"></div>
+        <div aria-hidden="true" style="height:32px;flex-shrink:0;"></div>
         <div class="pwa-splash-center">
           <div class="pwa-splash-stage">
             <div class="pwa-splash-ripple" aria-hidden="true"></div>
@@ -444,12 +490,20 @@
             <button id="pwa-splash-retry" type="button">Retry</button>
           </div>
         </div>
-        <div class="pwa-splash-footer">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" style="color:#eab308" aria-hidden="true">
-            <rect width="18" height="11" x="3" y="11" rx="2" ry="2"></rect>
-            <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
-          </svg>
-          <span>End-to-End Encrypted</span>
+        <div class="pwa-splash-bottom">
+          <div class="pwa-splash-footer">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" style="color:#eab308" aria-hidden="true">
+              <rect width="18" height="11" x="3" y="11" rx="2" ry="2"></rect>
+              <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+            </svg>
+            <span>End-to-End Encrypted</span>
+          </div>
+          <div class="pwa-splash-dev-tag">
+            <span class="pwa-splash-dev-from">from</span>
+            <span class="pwa-splash-dev-brand">
+              JDLX <span class="pwa-splash-dev-accent">Official</span>
+            </span>
+          </div>
         </div>
       </div>
     </div>

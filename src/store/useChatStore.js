@@ -1038,6 +1038,25 @@ const CHAT_PROFILE_SYNC_COOLDOWN_MS = 25000
 const roomMessagesInFlightByRoom = new Map()
 const roomMessagesQueuedByRoom = new Map()
 let olderMessagesRequestVersion = 0
+let reconnectRequestVersion = 0
+
+// Ignore snapshots taken before a snooze, dismissal, mute or confirmed send.
+function removeReconnectSuggestion(set, roomId) {
+  reconnectRequestVersion++
+  set((state) => ({
+    reconnectSuggestions: state.reconnectSuggestions.filter((s) => !sameId(s.room_id, roomId)),
+    reconnectOpenedRoomId: sameId(state.reconnectOpenedRoomId, roomId) ? null : state.reconnectOpenedRoomId,
+  }))
+}
+
+function confirmReconnectSend(get, set, roomId, fromReconnect) {
+  const state = get()
+  if (!state.reconnectSuggestions.some((s) => sameId(s.room_id, roomId))) return
+  removeReconnectSuggestion(set, roomId)
+  if (fromReconnect && state.featureFlags.reconnect_mvp !== false && state.reconnectSettings.enabled) {
+    state.trackInnovationEvent('reconnect_mvp', 'reconnected')
+  }
+}
 const roomCallsInFlightByRoom = new Map()
 const roomCallsQueuedByRoom = new Map()
 const previewDecryptCache = new Map()
@@ -1348,6 +1367,10 @@ export const useChatStore = create((set, get) => ({
   resolvedChatTheme: resolveChatTheme(INITIAL_CHAT_THEME, INITIAL_SYSTEM_DARK),
   officialChatLogo: '/logo192.png',
   officialChatName: 'JDLX Chat',
+  supportEmail: 'support@jdlxmobile.in',
+  registrationEnabled: true,
+  maintenanceEnabled: false,
+  maintenanceMessage: '',
   activeRoom: null,
   activeRoomId: INITIAL_ACTIVE_ROOM_ID,
   activeConversation: INITIAL_ACTIVE_CONV,
@@ -1469,8 +1492,11 @@ export const useChatStore = create((set, get) => ({
     quiet_end: '08:00',
     lock_screen_privacy: true,
     timezone: 'Asia/Kolkata',
+    reminder_language: 'mixed',
   },
   reconnectSuggestions: [],
+  reconnectOpenedRoomId: null,
+  reconnectMutedRooms: [],
   reconnectInQuietHours: false,
   // ── Voice / Video call state ──
   activeCall: null,            // { roomId, callType, callerId, calleeId, state, ... }
@@ -1512,7 +1538,13 @@ export const useChatStore = create((set, get) => ({
       if (res.ok && json.data) {
         set({
           officialChatLogo: json.data.official_chat_logo || '/logo192.png',
-          officialChatName: json.data.official_chat_name || 'JDLX Chat'
+          officialChatName: json.data.official_chat_name || 'JDLX Chat',
+          // Runtime gates ride along with branding. Absent fields (older
+          // backend during rollout) keep the historical defaults.
+          supportEmail: json.data.support_email || 'support@jdlxmobile.in',
+          registrationEnabled: json.data.registration_enabled !== false,
+          maintenanceEnabled: json.data.maintenance_enabled === true,
+          maintenanceMessage: typeof json.data.maintenance_message === 'string' ? json.data.maintenance_message : ''
         })
         return json.data
       }
@@ -1801,6 +1833,11 @@ export const useChatStore = create((set, get) => ({
             roomCalls: [],
             roomCallsRoomId: null,
             ghostSettings: { ...useChatStore.getInitialState().ghostSettings },
+            reconnectSettings: useChatStore.getInitialState().reconnectSettings,
+            reconnectSuggestions: [],
+            reconnectOpenedRoomId: null,
+            reconnectMutedRooms: [],
+            reconnectInQuietHours: false,
             ghostLoading: false,
             clearedUptoByRoom: {},
             identityKeypair: null,
@@ -1989,7 +2026,10 @@ export const useChatStore = create((set, get) => ({
       myMood: null,
       friendMoods: [],
       moodResponses: [],
+      reconnectSettings: useChatStore.getInitialState().reconnectSettings,
       reconnectSuggestions: [],
+      reconnectOpenedRoomId: null,
+      reconnectMutedRooms: [],
       reconnectInQuietHours: false,
       capsulesByRoom: {},
       capsulesLoading: false,
@@ -3084,7 +3124,7 @@ export const useChatStore = create((set, get) => ({
   },
 
   // 2. Select a Conversation Thread
-  selectConversation: async (conv) => {
+  selectConversation: async (conv, { fromReconnect = false } = {}) => {
     if (!conv) return
     olderMessagesRequestVersion++
     const prevRoomId = get().activeRoomId
@@ -3095,7 +3135,7 @@ export const useChatStore = create((set, get) => ({
     const uid = get().chatUser?.id
     if (conv.room_type === 'team_updates') {
       setCachedActiveRoomId(uid, null)
-      set({ teamUpdatesOpen: true, activeRoomId: null, activeConversation: null, messages: [],
+      set({ teamUpdatesOpen: true, activeRoomId: null, activeConversation: null, reconnectOpenedRoomId: null, messages: [],
         roomCalls: [], roomCallsRoomId: null, peerTyping: false, peerOnline: false, derivedRoomKey: null })
       return
     }
@@ -3117,6 +3157,7 @@ export const useChatStore = create((set, get) => ({
       teamUpdatesOpen: false,
       activeConversation: { ...conv, unread_count: 0 },
       activeRoomId: conv.id,
+      reconnectOpenedRoomId: fromReconnect ? conv.id : null,
       messages: cachedMsgs,
       messagesLoading: cachedMsgs.length === 0,
       messagesHasMore: cachedMsgs.length > 0,
@@ -4692,7 +4733,12 @@ export const useChatStore = create((set, get) => ({
   },
 
   // 4. Send Message in Current or Specific Room
-  sendRoomMessage: async (roomId, text, mediaUrl = null, messageType = 'text', replyToId = null, existingTempId = null, existingClientMessageId = null, allowTransientRetry = !existingTempId) => {
+  sendRoomMessage: async (
+    roomId, text, mediaUrl = null, messageType = 'text', replyToId = null,
+    existingTempId = null, existingClientMessageId = null, allowTransientRetry = !existingTempId,
+    // The user can switch rooms before encryption or a retry finishes.
+    fromReconnect = sameId(get().reconnectOpenedRoomId, roomId || get().activeRoomId)
+  ) => {
     const token = get().chatToken
     const targetRoomId = roomId || get().activeRoomId
     if (!token || !targetRoomId) {
@@ -4766,7 +4812,7 @@ export const useChatStore = create((set, get) => ({
         ownsSendKey = false
         return get().sendRoomMessage(
           roomId, text, mediaUrl, messageType, replyToId,
-          failedDuplicate.id, failedDuplicate._clientId
+          failedDuplicate.id, failedDuplicate._clientId, false, fromReconnect
         )
       }
     }
@@ -4888,6 +4934,7 @@ export const useChatStore = create((set, get) => ({
           ))
         )
         if (!sameId(get().chatUser?.id, senderId)) return { success: true }
+        confirmReconnectSend(get, set, targetRoomId, fromReconnect)
         archiveRoomPage(get, set, senderId, targetRoomId, decryptedMsgs, identity)
         // The API now returns only the newly created message: replace the
         // optimistic bubble with the server copy.
@@ -4988,6 +5035,7 @@ export const useChatStore = create((set, get) => ({
         currentMsgs, pendingBubble, text, mediaUrl, get().chatUser?.id
       )
       if (alreadyConfirmed) {
+        if (sameId(get().chatUser?.id, senderId)) confirmReconnectSend(get, set, targetRoomId, fromReconnect)
         set((state) => ({
           sending: false,
           messages: state.messages.filter((m) => !sameId(m.id, tempId))
@@ -5006,7 +5054,7 @@ export const useChatStore = create((set, get) => ({
         }
         if (err?.httpStatus) await wait(300)
         return get().sendRoomMessage(
-          targetRoomId, text, mediaUrl, messageType, replyToId, tempId, clientMessageId, false
+          targetRoomId, text, mediaUrl, messageType, replyToId, tempId, clientMessageId, false, fromReconnect
         )
       }
 
@@ -5066,6 +5114,7 @@ export const useChatStore = create((set, get) => ({
             teamUpdatesOpen: false,
             activeConversation: conv,
             activeRoomId: conv.id,
+            reconnectOpenedRoomId: null,
             messages: [],
             messagesLoading: true,
             messagesHasMore: false
@@ -7565,18 +7614,29 @@ export const useChatStore = create((set, get) => ({
     }
   },
 
-  fetchReconnectState: async () => {
+  fetchReconnectState: async ({ includeAll = false } = {}) => {
     const token = get().chatToken
     if (!token) return
+    const version = ++reconnectRequestVersion
     try {
-      const res = await apiFetch('/chat/reconnect/suggestions', {
+      const res = await apiFetch('/chat/reconnect/suggestions' + (includeAll ? '?include_all=1' : ''), {
         headers: { Authorization: `Bearer ${token}` },
       })
       const json = await res.json().catch(() => null)
+      if (get().chatToken !== token || version !== reconnectRequestVersion) return
+      if (res.status === 403) {
+        set({ reconnectSuggestions: [], reconnectOpenedRoomId: null, reconnectMutedRooms: [] })
+        return
+      }
       if (res.ok && json?.success && json.data) {
+        const { suggestions, recent_suggestions: recent, rooms, settings } = json.data
+        const cards = settings?.enabled === false ? [] : [...(recent || []), ...(suggestions || [])]
+        const opened = get().reconnectOpenedRoomId
         set({
-          reconnectSuggestions: json.data.suggestions || [],
-          reconnectSettings: json.data.settings || get().reconnectSettings,
+          reconnectSuggestions: cards,
+          reconnectOpenedRoomId: cards.some((s) => sameId(s.room_id, opened)) ? opened : null,
+          reconnectSettings: settings || get().reconnectSettings,
+          ...(Array.isArray(rooms) ? { reconnectMutedRooms: rooms.filter((r) => r.muted) } : {}),
           reconnectInQuietHours: Boolean(json.data.in_quiet_hours),
         })
       }
@@ -7598,8 +7658,13 @@ export const useChatStore = create((set, get) => ({
         body: JSON.stringify({ ...payload, platform: getClientPlatform() }),
       })
       const json = await res.json().catch(() => null)
+      if (token !== get().chatToken) return { success: false, error: 'Session changed' }
       if (res.ok && json?.success) {
-        set({ reconnectSettings: json.data?.settings || get().reconnectSettings })
+        reconnectRequestVersion++
+        set({
+          reconnectSettings: json.data?.settings || get().reconnectSettings,
+          ...(!payload.enabled ? { reconnectSuggestions: [], reconnectOpenedRoomId: null } : {}),
+        })
         get().fetchReconnectState()
         return { success: true }
       }
@@ -7621,10 +7686,8 @@ export const useChatStore = create((set, get) => ({
         },
         body: JSON.stringify({ days, platform: getClientPlatform() }),
       })
-      if (res.ok) {
-        set((state) => ({
-          reconnectSuggestions: state.reconnectSuggestions.filter((s) => !sameId(s.room_id, roomId)),
-        }))
+      if (res.ok && token === get().chatToken) {
+        removeReconnectSuggestion(set, roomId)
         return true
       }
     } catch {
@@ -7645,10 +7708,8 @@ export const useChatStore = create((set, get) => ({
         },
         body: JSON.stringify({ platform: getClientPlatform() }),
       })
-      if (res.ok) {
-        set((state) => ({
-          reconnectSuggestions: state.reconnectSuggestions.filter((s) => !sameId(s.room_id, roomId)),
-        }))
+      if (res.ok && token === get().chatToken) {
+        removeReconnectSuggestion(set, roomId)
         return true
       }
     } catch {
@@ -7669,13 +7730,14 @@ export const useChatStore = create((set, get) => ({
         },
         body: JSON.stringify({ muted, platform: getClientPlatform() }),
       })
-      if (res.ok) {
+      if (res.ok && token === get().chatToken) {
         if (muted) {
-          set((state) => ({
-            reconnectSuggestions: state.reconnectSuggestions.filter((s) => !sameId(s.room_id, roomId)),
-          }))
+          removeReconnectSuggestion(set, roomId)
         } else {
-          get().fetchReconnectState()
+          set((state) => ({
+            reconnectMutedRooms: state.reconnectMutedRooms.filter((s) => !sameId(s.room_id, roomId)),
+          }))
+          get().fetchReconnectState({ includeAll: true })
         }
         return true
       }

@@ -25,8 +25,6 @@ import {
   Monitor,
   Palette,
   Phone,
-  Mail,
-  CheckCircle2,
   Lock,
   UserPlus,
   Users,
@@ -85,8 +83,6 @@ import {
   Star,
   AlertTriangle,
   History,
-  HeartHandshake,
-  Smartphone,
   Hourglass,
   Bookmark,
   Ghost,
@@ -95,8 +91,7 @@ import {
   PenLine,
   CircleOff,
   Info,
-  Megaphone,
-  LifeBuoy
+  Megaphone
 } from 'lucide-react'
 import QRCode from 'qrcode'
 import { useChatStore } from '../store/useChatStore'
@@ -167,15 +162,13 @@ import {
 } from '../utils/callNative'
 import { syncSwNotificationMeta } from '../utils/swNotificationMeta'
 import {
-  getNativeFullScreenSettingsAction,
   isFullScreenCallUiEnabled,
   nativeFullScreenAlertMode,
   setFullScreenCallUiEnabled,
   subscribeFullScreenCallUi,
   isLockScreenCallEnabled,
   setLockScreenCallEnabled,
-  subscribeLockScreenCall,
-  getFullScreenCallUiPlatformHint
+  subscribeLockScreenCall
 } from '../utils/callUiPreference'
 import {
   getContactKeys,
@@ -208,7 +201,9 @@ import {
   writeNotificationPreviewPref,
 } from '../utils/accountPrefsStorage'
 import { getChatPushSubscriptionState, isChatPushSupported } from '../utils/push'
-import { resolvePushUiState } from '../utils/notificationCenterHelpers'
+import { classifyChatNotification, resolvePushUiState } from '../utils/notificationCenterHelpers'
+import { currentReconnectCards } from '../utils/reconnect'
+import { createDraftRecovery } from '../utils/draftRecovery'
 import { registerNativeBackHandler } from '../utils/nativeBackHandler'
 import { useDialogA11y } from '../hooks/useDialogA11y'
 import {
@@ -257,7 +252,7 @@ import DeferredChatDialog from '../components/DeferredChatDialog'
 import CallEndedScreen from '../components/CallEndedScreen'
 import MoodConnectModal from '../components/MoodConnectModal'
 import ReconnectModal from '../components/ReconnectModal'
-import ReconnectSuggestionsCard from '../components/ReconnectSuggestionsCard'
+import ReconnectSuggestionsCard, { ReconnectStarter } from '../components/ReconnectSuggestionsCard'
 import PrivacyShieldModal from '../components/PrivacyShieldModal'
 import AppOnlyFeatureNotice from '../components/AppOnlyFeatureNotice'
 import CapsuleComposerModal from '../components/CapsuleComposerModal'
@@ -274,6 +269,7 @@ import StarredMessagesModal from '../components/StarredMessagesModal'
 import PushOptInBanner from '../components/PushOptInBanner'
 import NotificationsCenterDrawer from '../components/NotificationsCenterDrawer'
 import NotificationSettingsSheet from '../components/NotificationSettingsSheet'
+import ProfileSettingsModal from '../components/ProfileSettingsModal'
 import {
   FullScreenAlertNudgeBanner,
   FullScreenAlertStartupModal,
@@ -478,8 +474,10 @@ export default function ChatConversation() {
     myMood,
     friendMoods,
     reconnectSuggestions,
+    reconnectOpenedRoomId,
     reconnectSettings,
     fetchFeatureFlags,
+    fetchChatBranding,
     trackInnovationEvent,
     capsulesByRoom,
     fetchRoomCapsules,
@@ -659,6 +657,7 @@ export default function ChatConversation() {
   const [showMoodModal, setShowMoodModal] = useState(false)
   const [moodModalTab, setMoodModalTab] = useState('mine')
   const [showReconnectModal, setShowReconnectModal] = useState(false)
+  const openNotificationRoomRef = useRef(null)
   const [showCapsuleModal, setShowCapsuleModal] = useState(false)
   const [capsuleModalTab, setCapsuleModalTab] = useState('compose')
   const [capsuleClockMs, setCapsuleClockMs] = useState(() => Date.now())
@@ -2708,6 +2707,8 @@ export default function ChatConversation() {
   // Messaging state & unsent drafts per room (persisted in encrypted per-user IndexedDB vault)
   const [inputText, setInputText] = useState('')
   const [drafts, setDrafts] = useState({})
+  const [draftRecovery] = useState(createDraftRecovery)
+  const composerOwner = useRef({ userId: chatUser?.id, roomId: activeRoomId })
 
   useEffect(() => {
     const uid = chatUser?.id || null
@@ -2715,6 +2716,7 @@ export default function ChatConversation() {
     activeVaultRef.current = { uid, identity: identityKeypair || null }
 
     if (!uid || (prevUid && !sameId(prevUid, uid))) {
+      draftRecovery.clear()
       localVaultEditsRef.current = {
         contact_custom: { set: {}, deleted: new Set() },
         starred: { set: {}, deleted: new Set() },
@@ -2771,7 +2773,7 @@ export default function ChatConversation() {
     return () => {
       cancelled = true
     }
-  }, [chatUser?.id, identityKeypair])
+  }, [chatUser?.id, identityKeypair, draftRecovery])
 
   // Pinned conversation IDs in sidebar (account-scoped localStorage)
   const [pinnedRoomIds, setPinnedRoomIds] = useState(() => {
@@ -2814,6 +2816,7 @@ export default function ChatConversation() {
     const handleRoomCleared = (event) => {
       const { roomId: clearedRoomId, uid: eventUid } = event?.detail || {}
       if (!clearedRoomId || (eventUid && chatUser?.id && !sameId(eventUid, chatUser.id))) return
+      draftRecovery.cancel(clearedRoomId)
       if (sameId(useChatStore.getState().activeRoomId, clearedRoomId)) {
         seenTimestampsRef.current.clear()
       }
@@ -2852,7 +2855,7 @@ export default function ChatConversation() {
     }
     window.addEventListener('jdlx:chat-room-cleared', handleRoomCleared)
     return () => window.removeEventListener('jdlx:chat-room-cleared', handleRoomCleared)
-  }, [chatUser?.id])
+  }, [chatUser?.id, draftRecovery])
 
   // Hidden conversation IDs removed from chat list (persisted in localStorage).
   // Completely independent of friend / unfriend flow.
@@ -2887,11 +2890,11 @@ export default function ChatConversation() {
 
   const isConversationDeleted = useCallback((c) => {
     if (!c?.id || isTeamSystemIdentity(c)) return false
-    const at = deletedRoomsRef.current[String(c.id)]
+    const at = deletedRooms[String(c.id)]
     if (!at) return false
     const lastMs = new Date(c.last_message_at || c.last_message_created_at || 0).getTime()
     return !(lastMs && lastMs > at)
-  }, [])
+  }, [deletedRooms])
 
   const markRoomDeleted = useCallback((roomId) => {
     if (!roomId || roomId === 'jdlx-team') return
@@ -3428,6 +3431,7 @@ export default function ChatConversation() {
 
   const updateDraft = useCallback((roomId, text) => {
     if (!roomId) return
+    draftRecovery.cancel(roomId)
     setDrafts((prev) => {
       const next = { ...prev }
       const editLog = localVaultEditsRef.current.drafts
@@ -3459,7 +3463,7 @@ export default function ChatConversation() {
       }
       return next
     })
-  }, [])
+  }, [draftRecovery])
 
   const [uploadingImage, setUploadingImage] = useState(false)
   const [isRecording, setIsRecording] = useState(false)
@@ -3596,7 +3600,9 @@ export default function ChatConversation() {
   const [floatingHeartId, setFloatingHeartId] = useState(null)
 
   const handleInsertEmoji = (emoji) => {
-    setInputText((prev) => (prev || '') + emoji)
+    const nextText = (inputText || '') + emoji
+    setInputText(nextText)
+    if (!editingId) updateDraft(activeRoomId, nextText)
     adjustTextareaHeight()
     if (textareaRef.current) {
       textareaRef.current.focus()
@@ -4129,6 +4135,10 @@ export default function ChatConversation() {
     let lastBadgeRefresh = Date.now()
     const interval = setInterval(() => {
       if (document.visibilityState === 'hidden') return
+      // Panel changes (feature flags, branding, maintenance/registration
+      // gates) must reach an already-open session on the existing cycle.
+      fetchFeatureFlags()
+      fetchChatBranding()
       syncInbox()
       const now = Date.now()
       const refreshBadges = now - lastBadgeRefresh >= CHAT_BADGE_REFRESH_MS
@@ -4140,6 +4150,8 @@ export default function ChatConversation() {
     const resume = (event) => {
       if (document.visibilityState !== 'visible') return
       lastBadgeRefresh = Date.now()
+      fetchFeatureFlags()
+      fetchChatBranding()
       syncInbox({ forceProfile: event.type === 'online' })
       syncVisibleFeatures(true)
       syncVisibleRoom({ wake: true })
@@ -4152,7 +4164,7 @@ export default function ChatConversation() {
       document.removeEventListener('visibilitychange', resume)
       window.removeEventListener('online', resume)
     }
-  }, [hasChatSession, chatUser?.id, syncChatProfile, fetchFeatureFlags, fetchConversations, fetchFriendsAndRequests, fetchNotifications, fetchUnreadCount, fetchInviteInfo, fetchContactSuggestions, fetchMemories, fetchGhostSettings])
+  }, [hasChatSession, chatUser?.id, syncChatProfile, fetchFeatureFlags, fetchChatBranding, fetchConversations, fetchFriendsAndRequests, fetchNotifications, fetchUnreadCount, fetchInviteInfo, fetchContactSuggestions, fetchMemories, fetchGhostSettings])
 
   const previousMobileView = useRef(mobileView)
   useEffect(() => {
@@ -4559,8 +4571,7 @@ export default function ChatConversation() {
     }
     if (parsed.origin !== window.location.origin) return
     if (parsed.searchParams.get('open') === 'team') {
-      selectConversation({ id: 'jdlx-team', room_type: 'team_updates' })
-      setMobileView('chat')
+      openNotificationRoomRef.current({ id: 'jdlx-team', room_type: 'team_updates' })
       fetchConversations().catch(() => {})
       return
     }
@@ -4584,18 +4595,16 @@ export default function ChatConversation() {
     }
     const roomId = parsed.searchParams.get('room')
     if (!roomId) return
-    if (parsed.searchParams.get('reconnect') === '1') {
-      useChatStore.getState().trackInnovationEvent('reconnect_mvp', 'opened')
-    }
+    const accountId = useChatStore.getState().chatUser?.id
     await fetchConversations()
-    const conv = useChatStore.getState().conversations
-      .find((c) => sameId(c.id, roomId))
+    const current = useChatStore.getState()
+    if (!isConversationMountedRef.current || !sameId(current.chatUser?.id, accountId)) return
+    const conv = current.conversations.find((c) => sameId(c.id, roomId))
     if (conv) {
-      await selectConversation(conv)
-      setMobileView('chat')
+      openNotificationRoomRef.current(conv, parsed.searchParams.get('reconnect') === '1')
       scrollToBottom(false)
     }
-  }, [fetchConversations, selectConversation, scrollToBottom, handleCallDeepLink, fetchContactSuggestions])
+  }, [fetchConversations, scrollToBottom, handleCallDeepLink, fetchContactSuggestions])
 
   useEffect(() => {
     const onServiceWorkerMessage = (event) => {
@@ -5089,16 +5098,15 @@ export default function ChatConversation() {
           const roomId = parsed.pathname.replace(/^\/+/, '')
           if (roomId) {
             const store = useChatStore.getState()
-            if (parsed.hostname === 'reconnect') {
-              store.trackInnovationEvent('reconnect_mvp', 'opened')
-            } else if (parsed.hostname === 'capsule') {
+            if (parsed.hostname === 'capsule') {
               store.trackInnovationEvent('secret_capsule', 'opened')
             }
             await store.fetchConversations()
-            const conv = useChatStore.getState().conversations.find((c) => sameId(c.id, roomId))
+            const current = useChatStore.getState()
+            if (!active || !sameId(store.chatUser?.id, current.chatUser?.id)) return
+            const conv = current.conversations.find((c) => sameId(c.id, roomId))
             if (conv) {
-              await store.selectConversation(conv)
-              setMobileView('chat')
+              openNotificationRoomRef.current(conv, parsed.hostname === 'reconnect')
               if (parsed.hostname === 'capsule') {
                 store.fetchRoomCapsules(roomId)
               }
@@ -5139,16 +5147,28 @@ export default function ChatConversation() {
     }
   }, [handleCallDeepLink])
 
+  // Some entry points (e.g. opening a direct chat from a profile) change
+  // the active room in the store without going through the inbox handler.
+  // Bind the composer to the actual account and room before the next paint.
+  useLayoutEffect(() => {
+    const previous = composerOwner.current
+    const userId = chatUser?.id
+    const sameAccount = String(previous.userId) === String(userId)
+    if (sameAccount && String(previous.roomId) === String(activeRoomId)) return
+    composerOwner.current = { userId, roomId: activeRoomId }
+    setInputText(sameAccount && activeRoomId ? (drafts[activeRoomId] || '') : '')
+    setEditingId(null)
+    setEditDraft('')
+    setReplyTo(null)
+    requestAnimationFrame(adjustTextareaHeight)
+  }, [activeRoomId, chatUser?.id, drafts, adjustTextareaHeight])
+
   // 5. Select a conversation thread
-  const handleSelectConversation = (conv) => {
+  const handleSelectConversation = (conv, { fromReconnect = false } = {}) => {
     if (!conv) return
     triggerHaptic('light')
     if (activeRoomId && !sameId(activeRoomId, conv.id)) {
-      updateDraft(activeRoomId, inputText)
-      // Editing/Reply belong to the room they were started in — they must not
-      // survive the switch or the composer would target the wrong chat.
-      if (editingId) { setEditingId(null); setEditDraft('') }
-      if (replyTo) setReplyTo(null)
+      if (!editingId && inputText) updateDraft(activeRoomId, inputText)
     }
     const isTeamChat = isTeamSystemIdentity(conv)
     if (isTeamChat) {
@@ -5159,18 +5179,39 @@ export default function ChatConversation() {
       setShowWallpaperModal(false)
       setShowReportModal(false)
     }
-    const savedDraft = isTeamChat ? '' : (drafts[conv.id] || '')
-    setInputText(savedDraft)
+    if (sameId(activeRoomId, conv.id) && !editingId && !inputText && drafts[conv.id]) {
+      setInputText(drafts[conv.id])
+    }
     setShowAttachmentTray(false)
     if (sameId(activeRoomId, conv.id) && mobileView === 'chat') {
       setRoomReselection((version) => version + 1)
     }
     setMobileView('chat')
-    selectConversation(conv)
+    selectConversation(conv, { fromReconnect })
     requestAnimationFrame(() => {
       adjustTextareaHeight()
     })
   }
+
+  // Push listeners outlive a render. Always switch with the current draft
+  // and reply state, the same way as a tap on the inbox.
+  openNotificationRoomRef.current = (conv, reconnect = false) => {
+    const enabled = reconnect && featureFlags?.reconnect_mvp !== false && reconnectSettings?.enabled
+    handleSelectConversation(conv, { fromReconnect: Boolean(enabled) })
+    if (enabled) {
+      trackInnovationEvent('reconnect_mvp', 'opened')
+      useChatStore.getState().fetchReconnectState()
+    }
+  }
+
+  // On a cold notification launch the encrypted draft may arrive after the
+  // room. Restore it only while the user hasn't started editing.
+  useEffect(() => {
+    if (sameId(activeRoomId, reconnectOpenedRoomId) && !editingId && !inputText && drafts[activeRoomId]) {
+      setInputText(drafts[activeRoomId])
+      requestAnimationFrame(adjustTextareaHeight)
+    }
+  }, [activeRoomId, reconnectOpenedRoomId, inputText, editingId, drafts, adjustTextareaHeight])
 
   // 6. Send message in active room
 
@@ -5227,25 +5268,34 @@ export default function ChatConversation() {
     setInputText('')
     setReplyTo(null)
     updateDraft(activeRoomId, '')
+    const finishAttempt = draftRecovery.begin(activeRoomId)
     setShowAttachmentTray(false)
     if (textareaRef.current) {
       textareaRef.current.style.height = 'auto'
     }
 
+    let result
     try {
-      const result = await sendRoomMessage(activeRoomId, trimmed, null, 'text', replyToId)
-      if (!result.success) {
-        // Never silently lose the draft: put it back if the send failed.
-        setInputText((current) => current || trimmed)
+      result = await sendRoomMessage(activeRoomId, trimmed, null, 'text', replyToId)
+    } catch {
+      result = { success: false }
+    }
+    const canRestore = finishAttempt()
+    const state = useChatStore.getState()
+    if (!isConversationMountedRef.current || !sameId(state.chatUser?.id, chatUser?.id)) return
+    const stillHere = sameId(state.activeRoomId, activeRoomId)
+    if (!result.success) {
+      if (canRestore) {
         updateDraft(activeRoomId, trimmed)
-        setReplyTo((current) => current || pendingReply)
-        setTimeout(() => adjustTextareaHeight(), 50)
-        toast.error(result.error || 'Failed to send message')
-      } else {
-        scrollToBottom(true)
+        if (stillHere) {
+          setInputText((current) => current || trimmed)
+          setReplyTo((current) => current || pendingReply)
+          requestAnimationFrame(adjustTextareaHeight)
+        }
       }
-    } catch (err) {
-      console.warn('handleSendMessage error:', err)
+      toast.error(result.error || 'Failed to send message')
+    } else if (stillHere) {
+      scrollToBottom(true)
     }
   }
 
@@ -7074,7 +7124,7 @@ export default function ChatConversation() {
 
       if (targetConv) {
         setShowNotificationsDrawer(false)
-        handleSelectConversation(targetConv)
+        openNotificationRoomRef.current(targetConv, classifyChatNotification(n).category === 'reconnect')
         return
       }
     }
@@ -7986,23 +8036,36 @@ export default function ChatConversation() {
     })
   }, [featureFlags?.privacy_shield, activeRoomId])
 
-  const handleOpenReconnectChat = useCallback(async (suggestion) => {
-    if (!suggestion?.room_id) return
+  const reconnectCards = useMemo(() => {
+    if (featureFlags?.reconnect_mvp === false || !reconnectSettings?.enabled) return []
+    return currentReconnectCards(reconnectSuggestions, {
+      conversations, hiddenRoomIds, isDeleted: isConversationDeleted, isMuted: isRoomMuted,
+      activeRoomId, messages: storedMessages, displayName: getContactDisplayName,
+    })
+  }, [featureFlags?.reconnect_mvp, reconnectSettings?.enabled, reconnectSuggestions, conversations,
+    hiddenRoomIds, isConversationDeleted, isRoomMuted, activeRoomId, storedMessages, getContactDisplayName])
+
+  const activeReconnect = sameId(activeRoomId, reconnectOpenedRoomId)
+    ? reconnectCards.find((s) => sameId(s.room_id, activeRoomId))
+    : null
+
+  const handleOpenReconnectChat = (suggestion) => {
     const conv = conversations.find((c) => sameId(c.id, suggestion.room_id))
-    if (conv) {
-      await selectConversation(conv)
-      setMobileView('chat')
-      setTimeout(() => textareaRef.current?.focus?.(), 150)
-    } else {
-      await fetchConversations()
-      const refreshed = useChatStore.getState().conversations.find((c) => sameId(c.id, suggestion.room_id))
-      if (refreshed) {
-        await selectConversation(refreshed)
-        setMobileView('chat')
-        setTimeout(() => textareaRef.current?.focus?.(), 150)
-      }
-    }
-  }, [conversations, selectConversation, fetchConversations])
+    if (!conv) return
+    openNotificationRoomRef.current(conv, true)
+    requestAnimationFrame(() => {
+      if (sameId(activeRoomIdRef.current, conv.id)) textareaRef.current?.focus()
+    })
+  }
+
+  const chooseReconnectStarter = (text) => {
+    if (!activeReconnect || !sameId(activeRoomId, useChatStore.getState().activeRoomId) ||
+        inputText || drafts[activeRoomId] || editingId || replyTo || isComposerSendDisabled) return
+    setInputText(text)
+    updateDraft(activeRoomId, text)
+    focusComposerForReply()
+    requestAnimationFrame(adjustTextareaHeight)
+  }
 
   const renderHighlightedMessageText = useCallback((text, query, isCurrentMatch, linkMeta = null) => {
     if (!text) return null
@@ -9100,16 +9163,6 @@ export default function ChatConversation() {
             </div>
           )}
 
-          {/* JDLX Reconnect Gentle Suggestion Strip (Order 1 MVP) */}
-          {featureFlags?.reconnect_mvp !== false && reconnectSuggestions.length > 0 && (
-            <ReconnectSuggestionsCard
-              suggestions={reconnectSuggestions}
-              onOpenChat={handleOpenReconnectChat}
-              onOpenSettings={() => setShowReconnectModal(true)}
-              isLight={isLight}
-            />
-          )}
-
           {/* Conversation Threads Scroll List */}
           <div
             ref={convListRef}
@@ -9136,6 +9189,14 @@ export default function ChatConversation() {
                   </span>
                 </div>
               </div>
+            )}
+            {conversationTabFilter === 'all' && !conversationFilter.trim() && reconnectCards.length > 0 && (
+              <ReconnectSuggestionsCard
+                suggestions={reconnectCards}
+                onOpenChat={handleOpenReconnectChat}
+                onOpenSettings={() => setShowReconnectModal(true)}
+                isLight={isLight}
+              />
             )}
             {showFirstFriendAction && (
               <div className="mx-auto flex max-w-sm flex-col items-center gap-2 px-5 py-6 text-center">
@@ -11388,6 +11449,16 @@ export default function ChatConversation() {
                   </>
                 )}
 
+                {activeReconnect && !inputText && !drafts[activeRoomId] && !editingId && !replyTo &&
+                  !isComposerSendDisabled && !isRecording && !voiceReview && !sending &&
+                  sameId(loadedContactOwner, chatUser?.id) && (
+                    <ReconnectStarter
+                      key={activeRoomId}
+                      starters={activeReconnect.starters}
+                      onChoose={chooseReconnectStarter}
+                      isLight={isLight}
+                    />
+                  )}
                 {replyTo && (
                   <div className={`max-w-4xl mx-auto mb-2 px-3 py-2 rounded-xl flex items-center justify-between gap-2.5 transition-all shadow-md animate-in fade-in slide-in-from-bottom-2 duration-150 overflow-hidden relative border ${
                     isLight
@@ -11899,7 +11970,7 @@ export default function ChatConversation() {
                   : 'border-white/[0.07] bg-[#14171b]'
               }`}>
                 <img
-                  src="/logo192.png"
+                  src={officialChatLogo || '/logo192.png'}
                   alt={chatBrandName || "JDLX Chat"}
                   className="h-full w-full rounded-xl object-contain"
                 />
@@ -12818,1697 +12889,212 @@ export default function ChatConversation() {
       )}
 
       {/* ── LUXURY EDITABLE PROFILE & COMPREHENSIVE SETTINGS HUB ── */}
-      {profileDrawerPresence.mounted && (
-        <div 
-          onClick={() => setShowProfileDrawer(false)}
-          className={`fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-md p-0 sm:p-4 ${backdropMotionClass(profileDrawerPresence.isClosing)}`}
-        >
-          <div 
-            onClick={(e) => e.stopPropagation()}
-            ref={profileDialogRef}
-            role="dialog"
-            aria-modal="true"
-            aria-label="My profile"
-            tabIndex={-1}
-            className={`w-full max-w-lg rounded-t-[24px] sm:rounded-2xl border border-b-0 sm:border-b shadow-2xl relative overflow-hidden transition-colors flex flex-col max-h-[90dvh] pb-[max(0.75rem,env(safe-area-inset-bottom,0px))] sm:pb-0 ${sheetModalMotionClass(profileDrawerPresence.isClosing, 'sm')} jdlx-privacy-sensitive ${
-              isLight ? 'bg-white border-slate-200 text-slate-900' : 'bg-[#0f1114] border-white/[0.07] text-white'
-            }`}
-          >
-            <SheetGrabHandle onDismiss={() => setShowProfileDrawer(false)} />
-
-            {/* Header */}
-            <div className={`flex items-center justify-between p-4 sm:p-5 border-b shrink-0 ${
-              isLight ? 'border-slate-200 bg-slate-50/70' : 'border-white/[0.07] bg-[#16161a]'
-            }`}>
-              <div className="flex items-center gap-3">
-                <div className={`w-10 h-10 rounded-2xl flex items-center justify-center font-black ${
-                  isLight ? 'bg-amber-100 text-amber-800' : 'bg-yellow-500/15 text-[#facc15]'
-                }`}>
-                  <User className="w-5 h-5" />
-                </div>
-                <div>
-                  <h3 className={`font-semibold text-sm sm:text-base flex items-center gap-1.5 ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                    <span>Profile &amp; Settings</span>
-                    <span className="px-1.5 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider bg-gradient-to-r from-amber-500 to-yellow-500 text-black">
-                      JDLX
-                    </span>
-                    {screenSecurity && (
-                      <span className="px-1.5 py-0.5 rounded-full text-[8.5px] font-bold uppercase tracking-wider bg-emerald-500/15 border border-emerald-500/30 text-emerald-500 flex items-center gap-1">
-                        <Lock className="w-2.5 h-2.5" />
-                        <span>Secured</span>
-                      </span>
-                    )}
-                  </h3>
-                  <p className={`text-[11px] font-medium ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                    Customize your profile, preferences &amp; security
-                  </p>
-                </div>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    triggerHaptic('light')
-                    setProfileTab(profileTab === 'profile' ? 'settings' : 'profile')
-                  }}
-                  className={`p-2 rounded-xl transition-colors cursor-pointer ${
-                    profileTab === 'profile'
-                      ? isLight ? 'bg-slate-200 text-slate-500' : 'hover:bg-[#27272a] text-zinc-400 hover:text-white'
-                      : isLight ? 'bg-amber-100 text-amber-800' : 'bg-yellow-500/20 text-[#facc15]'
-                  }`}
-                  title={profileTab === 'profile' ? 'Open Settings' : 'Back to Profile'}
-                >
-                  <Settings className="w-5 h-5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    triggerHaptic('light')
-                    setShowProfileDrawer(false)
-                  }}
-                  className={`p-2 rounded-xl transition-colors cursor-pointer ${
-                    isLight ? 'hover:bg-slate-200 text-slate-500' : 'hover:bg-[#27272a] text-zinc-400 hover:text-white'
-                  }`}
-                  title="Close"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-            </div>
-
-            {/* Segmented Tab Bar */}
-            <div className={`flex items-center px-4 pt-3 pb-2 gap-2 border-b shrink-0 ${
-              isLight ? 'border-slate-200 bg-slate-100/60' : 'border-white/[0.07] bg-[#141418]'
-            }`}>
-              {[
-                { id: 'profile', label: 'Profile', shortLabel: 'Profile', Icon: User },
-                { id: 'settings', label: 'Settings', shortLabel: 'Settings', Icon: Settings },
-                { id: 'security', label: 'Security & Data', shortLabel: 'Security', Icon: ShieldCheck }
-              ].map(({ id, label, shortLabel, Icon }) => {
-                const active = profileTab === id
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    onClick={() => {
-                      triggerHaptic('light')
-                      setProfileTab(id)
-                    }}
-                    className={`flex-1 py-2 px-1.5 sm:px-2.5 rounded-xl text-xs font-black flex items-center justify-center gap-1 sm:gap-1.5 transition-all cursor-pointer min-w-0 ${
-                      active
-                        ? isLight
-                          ? 'bg-white text-slate-900 shadow-sm border border-slate-200/80'
-                          : 'bg-gradient-to-r from-[#facc15] to-[#eab308] text-black shadow-md shadow-yellow-500/20'
-                        : isLight
-                          ? 'text-slate-500 hover:text-slate-900 hover:bg-slate-200/60'
-                          : 'text-zinc-400 hover:text-white hover:bg-white/5'
-                    }`}
-                  >
-                    <Icon className="w-3.5 h-3.5 shrink-0" />
-                    <span className="truncate hidden sm:inline">{label}</span>
-                    <span className="truncate sm:hidden">{shortLabel || label}</span>
-                  </button>
-                )
-              })}
-            </div>
-
-            {/* Scrollable Tab Body */}
-            <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-5 custom-scrollbar">
-              {/* TAB 1: EDIT PROFILE */}
-              {profileTab === 'profile' && (
-                <form onSubmit={handleSaveProfile} className="space-y-4">
-                  {/* Avatar Upload Area */}
-                  <div className="flex flex-col items-center justify-center text-center">
-                    <input
-                      type="file"
-                      ref={avatarFileInputRef}
-                      disabled={isUploadingAvatar}
-                      onChange={handleAvatarSelect}
-                      accept="image/png,image/jpeg,image/webp,image/avif,image/heic,image/heif"
-                      className="hidden"
-                    />
-                    <div
-                      className="relative group cursor-pointer"
-                      onClick={() => {
-                        if (chatUser?.profile_image) {
-                          triggerHaptic('light')
-                          openLightbox(
-                            resolveMediaUrl(chatUser.profile_image),
-                            [{
-                              url: resolveMediaUrl(chatUser.profile_image),
-                              id: 'my-avatar',
-                              caption: '',
-                              sender_name: chatUser?.name || 'My Profile',
-                              subtitle: chatUser?.username ? `@${chatUser.username}` : '',
-                              title: 'Profile Photo',
-                              is_avatar: true
-                            }]
-                          )
-                        } else {
-                          pauseBlurShield(8000)
-                          avatarFileInputRef.current?.click()
-                        }
-                      }}
-                      title={chatUser?.profile_image ? "Click to view full photo" : "Click to upload photo"}
-                    >
-                      <div className={`w-24 h-24 rounded-3xl overflow-hidden flex items-center justify-center font-black text-3xl border-2 transition-all shadow-xl ${
-                        isLight
-                          ? 'bg-amber-100 text-amber-800 border-amber-300 ring-4 ring-amber-100/60'
-                          : 'bg-gradient-to-br from-yellow-500/20 to-amber-600/20 text-[#facc15] border-[#facc15]/50 ring-4 ring-yellow-500/10'
-                      }`}>
-                        {isUploadingAvatar ? (
-                          <Loader2 className="w-8 h-8 animate-spin text-[#facc15]" />
-                        ) : (
-                          <AvatarImage
-                            src={chatUser?.profile_image}
-                            alt={chatUser?.name || 'User'}
-                            loading="eager"
-                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300 jdlx-protected-image"
-                            fallback={<span>{chatUser?.name?.[0]?.toUpperCase() || 'U'}</span>}
-                            {...protectedMediaProps}
-                          />
-                        )}
-                      </div>
-                      <div 
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          pauseBlurShield(8000)
-                          avatarFileInputRef.current?.click()
-                        }}
-                        className="absolute -bottom-1 -right-1 p-2 rounded-xl bg-gradient-to-tr from-[#facc15] to-[#eab308] text-black shadow-lg shadow-yellow-500/30 group-hover:scale-110 active:scale-95 transition-all"
-                        title="Upload new photo"
-                      >
-                        <Camera className="w-4 h-4" />
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        pauseBlurShield(8000)
-                        avatarFileInputRef.current?.click()
-                      }}
-                      disabled={isUploadingAvatar}
-                      className={`mt-2.5 text-xs font-black inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
-                        isLight ? 'text-amber-700 hover:text-amber-800' : 'text-[#facc15] hover:underline'
-                      }`}
-                    >
-                      <Upload className="w-3.5 h-3.5" />
-                      <span>{isUploadingAvatar ? 'Uploading new photo...' : 'Change Profile Photo'}</span>
-                    </button>
-                    {chatUser?.profile_image && (
-                      <button
-                        type="button"
-                        disabled={isUploadingAvatar}
-                        onClick={() => {
-                          triggerHaptic('light')
-                          requestConfirm({
-                            title: 'Remove profile photo?',
-                            message: 'Your name, status and chats stay as they are. Only the photo is removed.',
-                            confirmLabel: 'Remove photo',
-                            destructive: true,
-                            onConfirm: async () => {
-                              const res = await updateChatProfile({ profile_image: null })
-                              if (res.success) toast.success('Profile photo removed')
-                              else toast.error(res.error || 'Could not remove profile photo')
-                            },
-                          })
-                        }}
-                        className={`text-[11px] font-bold inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50 ${
-                          isLight ? 'text-rose-600 hover:text-rose-700' : 'text-rose-400 hover:text-rose-300'
-                        }`}
-                      >
-                        <Trash2 className="w-3 h-3" />
-                        <span>Remove photo</span>
-                      </button>
-                    )}
-                    <p className={`text-[10px] mt-0.5 ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>
-                      Supports JPG, PNG or WebP up to 15MB
-                    </p>
-                  </div>
-
-                  {/* Display Name */}
-                  <div className="space-y-1.5">
-                    <label className={`block text-xs font-black uppercase tracking-wider ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
-                      Display Name <span className="text-amber-500">*</span>
-                    </label>
-                    <div className="relative">
-                      <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
-                        <User className="w-4 h-4" />
-                      </div>
-                      <input
-                        type="text"
-                        value={editName}
-                        onChange={(e) => setEditName(e.target.value)}
-                        placeholder="Your full name"
-                        maxLength={80}
-                        required
-                        className={`w-full pl-10 pr-4 py-2.5 rounded-2xl border text-sm font-medium transition-all outline-none ${
-                          isLight
-                            ? 'bg-slate-50 border-slate-200 text-slate-900 focus:bg-white focus:border-amber-500 focus:ring-2 focus:ring-amber-500/20'
-                            : 'bg-[#18181b] border-white/[0.07] text-white focus:border-[#facc15] focus:ring-2 focus:ring-yellow-500/20'
-                        }`}
-                      />
-                    </div>
-                  </div>
-
-                  {/* Username */}
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between">
-                      <label className={`block text-xs font-black uppercase tracking-wider ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
-                        Username (@handle)
-                      </label>
-                      <span className={`text-[10px] font-medium ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>
-                        Alphanumeric &amp; underscores
-                      </span>
-                    </div>
-                    <div className="relative">
-                      <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-amber-500 font-bold">
-                        @
-                      </div>
-                      <input
-                        type="text"
-                        value={editUsername}
-                        onChange={(e) => {
-                          const raw = e.target.value
-                          const cleaned = raw.toLowerCase().replace(/[^a-z0-9_]/g, '')
-                          setEditUsername(cleaned)
-                          if (cleaned !== raw.toLowerCase()) {
-                            setUsernameError('Only lowercase letters, numbers and underscores are allowed')
-                          } else {
-                            setUsernameError('')
-                          }
-                        }}
-                        placeholder="your_handle"
-                        maxLength={30}
-                        className={`w-full pl-8 pr-4 py-2.5 rounded-2xl border text-sm font-mono font-bold transition-all outline-none ${
-                          isLight
-                            ? 'bg-slate-50 border-slate-200 text-slate-900 focus:bg-white focus:border-amber-500 focus:ring-2 focus:ring-amber-500/20'
-                            : 'bg-[#18181b] border-white/[0.07] text-white focus:border-[#facc15] focus:ring-2 focus:ring-yellow-500/20'
-                        }`}
-                      />
-                      {usernameError && (
-                        <p className={`text-[10px] font-medium mt-0.5 text-rose-500 ${isLight ? '' : 'dark:text-rose-400'}`}>
-                          {usernameError}
-                        </p>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* About / Bio (WhatsApp style) */}
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between">
-                      <label className={`block text-xs font-black uppercase tracking-wider ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
-                        About / Bio Status
-                      </label>
-                      <span className={`text-[10px] font-mono ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>
-                        {editBio.length}/200
-                      </span>
-                    </div>
-                    <textarea
-                      value={editBio}
-                      onChange={(e) => setEditBio(e.target.value)}
-                      placeholder="Hey there! I am using JDLX Chat"
-                      maxLength={200}
-                      rows={2}
-                      className={`w-full px-3.5 py-2.5 rounded-2xl border text-xs sm:text-sm font-medium transition-all outline-none resize-none ${
-                        isLight
-                          ? 'bg-slate-50 border-slate-200 text-slate-900 focus:bg-white focus:border-amber-500 focus:ring-2 focus:ring-amber-500/20'
-                          : 'bg-[#18181b] border-white/[0.07] text-white focus:border-[#facc15] focus:ring-2 focus:ring-yellow-500/20'
-                      }`}
-                    />
-
-                    {/* Quick status presets */}
-                    <div className="pt-1">
-                      <span className={`block text-[10px] font-bold uppercase tracking-wider mb-1.5 ${isLight ? 'text-slate-400' : 'text-zinc-400'}`}>
-                        Quick Presets (Tap to apply)
-                      </span>
-                      <div className="flex flex-wrap gap-1.5">
-                        {[
-                          '🌟 Available',
-                          '⚡ Busy',
-                          '💼 At work',
-                          '🔒 Encrypted & Offline',
-                          '🚀 Building greatness',
-                          '💤 Sleeping'
-                        ].map((preset) => (
-                          <button
-                            key={preset}
-                            type="button"
-                            aria-pressed={editBio === preset}
-                            onClick={() => setEditBio(preset)}
-                            className={`px-2.5 py-1 rounded-xl text-[11px] font-bold transition-all cursor-pointer ${
-                              editBio === preset
-                                ? isLight
-                                  ? 'bg-amber-100 text-amber-800 border border-amber-300'
-                                  : 'bg-yellow-500/20 text-[#facc15] border border-yellow-500/40'
-                                : isLight
-                                  ? 'bg-slate-100 hover:bg-slate-200 text-slate-700'
-                                  : 'bg-[#1e1e24] hover:bg-[#27272a] text-zinc-300'
-                            }`}
-                          >
-                            {preset}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Gender Selector */}
-                  <div className="space-y-1.5">
-                    <label className={`block text-xs font-black uppercase tracking-wider ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
-                      Gender
-                    </label>
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                      {[
-                        { id: 'male', label: 'Male', emoji: '👨' },
-                        { id: 'female', label: 'Female', emoji: '👩' },
-                        { id: 'other', label: 'Other', emoji: '🌈' },
-                        { id: 'prefer_not_to_say', label: 'Private', emoji: '🔒' }
-                      ].map(({ id, label, emoji }) => {
-                        const selected = editGender === id
-                        return (
-                          <button
-                            key={id}
-                            type="button"
-                            aria-pressed={selected}
-                            onClick={() => setEditGender(id)}
-                            className={`p-2 rounded-xl border text-xs font-black flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                              selected
-                                ? isLight
-                                  ? 'bg-amber-50 border-amber-500 text-amber-900 shadow-sm'
-                                  : 'bg-yellow-500/20 border-[#facc15] text-[#facc15] shadow-md shadow-yellow-500/10'
-                                : isLight
-                                  ? 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'
-                                  : 'bg-[#18181b] border-white/[0.07] text-zinc-400 hover:bg-[#202025]'
-                            }`}
-                          >
-                            <span>{emoji}</span>
-                            <span>{label}</span>
-                          </button>
-                        )
-                      })}
-                    </div>
-                  </div>
-
-                  {/* Verified Contact Badges (Read-only security info) */}
-                  <div className={`p-3 rounded-2xl border space-y-2 ${
-                    isLight ? 'bg-slate-50 border-slate-200 text-slate-700' : 'bg-[#18181b] border-white/[0.07] text-zinc-300'
-                  }`}>
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span className="flex items-center gap-1.5 font-bold">
-                        <Phone className="w-3.5 h-3.5 text-amber-500" />
-                        <span>Registered Mobile</span>
-                      </span>
-                      <span className="font-mono font-bold">
-                        {chatUser?.phone ? `+91 ${chatUser.phone}` : 'Not linked'}
-                      </span>
-                    </div>
-                    {chatUser?.email && (
-                      <div className="flex items-center justify-between text-[11px] pt-1.5 border-t border-inherit">
-                        <span className="flex items-center gap-1.5 font-bold">
-                          <Mail className="w-3.5 h-3.5 text-amber-500" />
-                          <span>Google / Email</span>
-                        </span>
-                        <span className="truncate max-w-[200px] font-mono">
-                          {chatUser.email}
-                        </span>
-                      </div>
-                    )}
-                    <div className="flex items-center justify-between text-[11px] pt-1.5 border-t border-inherit">
-                      <span className="flex items-center gap-1.5 font-bold">
-                        <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
-                        <span>Security Level</span>
-                      </span>
-                      <span className="text-emerald-500 font-black">Verified Member</span>
-                    </div>
-                  </div>
-
-                  {/* Save Button */}
-                  <button
-                    type="submit"
-                    disabled={isSavingProfile}
-                    className="w-full py-3 rounded-2xl bg-gradient-to-r from-[#facc15] via-[#eab308] to-[#ca8a04] text-[#09090b] font-black text-xs hover:brightness-105 active:scale-[0.98] transition-all cursor-pointer shadow-lg shadow-yellow-500/20 flex items-center justify-center gap-2"
-                  >
-                    {isSavingProfile ? (
-                      <>
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>Saving Changes...</span>
-                      </>
-                    ) : (
-                      <>
-                        <Check className="w-4 h-4 stroke-[3]" />
-                        <span>Save Profile Changes</span>
-                      </>
-                    )}
-                  </button>
-                </form>
-              )}
-
-                  {/* App Settings shortcut — below the form, out of the field flow (Profile tab only) */}
-                  {profileTab === 'profile' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      triggerHaptic('light')
-                      setProfileTab('settings')
-                    }}
-                    className={`w-full p-3.5 rounded-2xl border flex items-center justify-between transition-all cursor-pointer group active:scale-[0.99] ${
-                      isLight
-                        ? 'bg-gradient-to-r from-amber-50 to-amber-100/60 hover:from-amber-100 hover:to-amber-200/70 border-amber-200 text-slate-900 shadow-xs'
-                        : 'bg-gradient-to-r from-[#18181b] to-[#202025] hover:from-[#202025] hover:to-[#27272a] border-[#facc15]/30 hover:border-[#facc15]/60 text-white shadow-md shadow-yellow-500/5'
-                    }`}
-                  >
-                    <span className="flex items-center gap-3">
-                      <span className={`flex w-10 h-10 rounded-xl items-center justify-center font-black transition-transform group-hover:rotate-45 duration-300 ${
-                        isLight ? 'bg-amber-500 text-white shadow-md shadow-amber-500/20' : 'bg-gradient-to-tr from-[#facc15] to-[#eab308] text-black shadow-md shadow-yellow-500/20'
-                      }`}>
-                        <Settings className="w-5 h-5" />
-                      </span>
-                      <span className="text-left">
-                        <span className="text-xs font-black flex items-center gap-1.5">
-                          <span>App Settings</span>
-                          <span className="px-1.5 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider bg-yellow-500/20 text-[#facc15] border border-yellow-500/30">
-                            All Settings
-                          </span>
-                        </span>
-                        <span className={`block text-[10.5px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                          Themes, notifications, sounds, wallpaper &amp; security
-                        </span>
-                      </span>
-                    </span>
-                    <span className="flex items-center gap-1 text-xs font-bold text-amber-600 dark:text-[#facc15]">
-                      <span>Open</span>
-                      <ChevronRight className="w-4 h-4 transition-transform group-hover:translate-x-1" />
-                    </span>
-                  </button>
-                  )}
-
-              {/* TAB 2: COMPREHENSIVE SETTINGS HUB */}
-              {(profileTab === 'settings') && (
-                <div className="space-y-5 animate-in fade-in duration-150">
-                  {/* 1. Appearance Theme Selector */}
-                  <div className="space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5">
-                        <Palette className={`w-4 h-4 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
-                        <h4 className={`text-xs font-black uppercase tracking-wider ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                          Color Theme &amp; Appearance
-                        </h4>
-                      </div>
-                      {isIOS && (
-                        <button
-                          type="button"
-                          onClick={openIosThemeAlert}
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 text-[#facc15] border border-amber-500/30 cursor-pointer"
-                        >
-                          <Lock className="w-2.5 h-2.5" />
-                          <span>iOS Dark Locked</span>
-                        </button>
-                      )}
-                    </div>
-
-                    {isIOS && (
-                      <div className="p-3 rounded-2xl border border-amber-500/25 bg-amber-500/10 text-[11px] leading-relaxed text-amber-200 flex items-start justify-between gap-2.5">
-                        <div className="min-w-0">
-                          <p className="font-bold text-[#facc15]">Dark theme locked on this iOS device</p>
-                          <p className="text-[10px] text-zinc-300 mt-0.5">
-                            Light &amp; System themes are not available on iOS web/PWA so the top notch stays seamless. Download our Android APK app for all themes.
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={openIosThemeAlert}
-                          className="px-2.5 py-1 rounded-xl bg-[#facc15] text-black text-[10px] font-black shrink-0 cursor-pointer"
-                        >
-                          Info
-                        </button>
-                      </div>
-                    )}
-
-                    <div className="space-y-2">
-                      {[
-                        {
-                          id: 'system',
-                          label: 'System Match',
-                          description: isIOS
-                            ? 'Not available on your iOS device / website PWA'
-                            : `Follow your OS appearance (currently ${resolvedChatTheme === 'dark' ? 'Dark' : 'Light'})`,
-                          Icon: Monitor
-                        },
-                        {
-                          id: 'light',
-                          label: 'Light Luxe',
-                          description: isIOS
-                            ? 'Not available on your iOS device / website PWA'
-                            : 'Bright Gold & Crisp Slate',
-                          Icon: Sun
-                        },
-                        { id: 'dark', label: 'Obsidian Dark', description: 'Matte Black & Electric Yellow', Icon: Moon }
-                      ].map(({ id, label, description, Icon }) => {
-                        const lockedForIos = isIOS && id !== 'dark'
-                        const selected = isIOS ? id === 'dark' : chatTheme === id
-                        return (
-                          <button
-                            key={id}
-                            type="button"
-                            aria-pressed={selected}
-                            onClick={() => {
-                              triggerHaptic('light')
-                              if (lockedForIos) {
-                                openIosThemeAlert()
-                                return
-                              }
-                              setChatTheme(id)
-                            }}
-                            className={`w-full p-3 rounded-2xl border flex items-center gap-3 text-left transition-all cursor-pointer ${
-                              lockedForIos
-                                ? 'border-white/[0.06] bg-[#141418] opacity-65 hover:opacity-90'
-                                : selected
-                                  ? isLight
-                                    ? 'border-amber-500 bg-amber-50/70 shadow-sm'
-                                    : 'border-[#facc15] bg-[#18181b] shadow-lg shadow-yellow-500/10'
-                                  : isLight
-                                    ? 'border-slate-200 bg-white hover:border-slate-300'
-                                    : 'border-white/[0.07] bg-[#18181b] hover:border-[#3f3f46]'
-                            }`}
-                          >
-                            <span className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
-                              selected
-                                ? isLight ? 'bg-amber-100 text-amber-700' : 'bg-yellow-500/15 text-[#facc15]'
-                                : isLight ? 'bg-slate-100 text-slate-500' : 'bg-[#27272a] text-zinc-400'
-                            }`}>
-                              <Icon className="w-4 h-4" />
-                            </span>
-                            <span className="min-w-0 flex-1">
-                              <span className={`block text-xs font-black ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                                {label}
-                              </span>
-                              <span className={`block text-[10px] font-medium ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                                {description}
-                              </span>
-                            </span>
-                            {lockedForIos ? (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9px] font-black uppercase bg-white/10 text-zinc-400 shrink-0">
-                                <Lock className="w-2.5 h-2.5" />
-                                <span>Unavailable</span>
-                              </span>
-                            ) : selected ? (
-                              <CheckCircle2 className={`w-4 h-4 shrink-0 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
-                            ) : null}
-                          </button>
-                        )
-                      })}
-                    </div>
-                  </div>
-
-                  {/* 2. Chat Controls & Behaviors */}
-                  <div className="space-y-3 pt-2 border-t border-inherit">
-                    <div className="flex items-center gap-1.5">
-                      <Sliders className={`w-4 h-4 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
-                      <h4 className={`text-xs font-black uppercase tracking-wider ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                        Chat Controls &amp; Behaviors
-                      </h4>
-                    </div>
-
-                    {/* Enter to Send Toggle */}
-                    <div className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
-                      isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
-                    }`}>
-                      <div className="min-w-0">
-                        <div className={`text-xs font-black ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                          Press Enter to Send
-                        </div>
-                        <div className={`text-[10px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                          {enterToSend ? 'Enter sends message • Shift+Enter inserts newline' : 'Enter creates new line • Send button dispatches'}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={enterToSend}
-                        aria-label="Press Enter to send"
-                        onClick={() => handleToggleEnterToSend(!enterToSend)}
-                        className={`relative h-6 w-12 shrink-0 cursor-pointer rounded-full transition-colors ${
-                          enterToSend ? 'bg-amber-400' : 'bg-zinc-700'
-                        }`}
-                      >
-                        <span className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-black transition-transform ${
-                          enterToSend ? 'translate-x-6' : 'translate-x-0'
-                        }`} />
-                      </button>
-                    </div>
-
-                    {/* Chat Sound Effects */}
-                    <div className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
-                      isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
-                    }`}>
-                      <div className="min-w-0">
-                        <div className={`text-xs font-black flex items-center gap-1.5 ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                          {chatSounds ? <Volume2 className="w-3.5 h-3.5 text-amber-500" /> : <VolumeX className="w-3.5 h-3.5 text-slate-400" />}
-                          <span>Sound Effects</span>
-                        </div>
-                        <div className={`text-[10px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                          Chimes for messages, plus the call ringtone &amp; connect tones
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={chatSounds}
-                        aria-label="Chat sound effects"
-                        onClick={() => handleToggleChatSounds(!chatSounds)}
-                        className={`relative h-6 w-12 shrink-0 cursor-pointer rounded-full transition-colors ${
-                          chatSounds ? 'bg-amber-400' : 'bg-zinc-700'
-                        }`}
-                      >
-                        <span className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-black transition-transform ${
-                          chatSounds ? 'translate-x-6' : 'translate-x-0'
-                        }`} />
-                      </button>
-                    </div>
-
-                    {/* Wallpaper Doodle Toggle */}
-                    <div className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
-                      isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
-                    }`}>
-                      <div className="min-w-0">
-                        <div className={`text-xs font-black ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                          Chat Wallpaper Doodle
-                        </div>
-                        <div className={`text-[10px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                          Subtle textured geometric doodle pattern behind message bubbles
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={showDoodle}
-                        aria-label="Chat wallpaper doodle"
-                        onClick={() => handleToggleDoodle(!showDoodle)}
-                        className={`relative h-6 w-12 shrink-0 cursor-pointer rounded-full transition-colors ${
-                          showDoodle ? 'bg-amber-400' : 'bg-zinc-700'
-                        }`}
-                      >
-                        <span className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-black transition-transform ${
-                          showDoodle ? 'translate-x-6' : 'translate-x-0'
-                        }`} />
-                      </button>
-                    </div>
-
-                    {/* Chat Wallpaper Customizer */}
-                    <div className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
-                      isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
-                    }`}>
-                      <div className="min-w-0">
-                        <div className={`text-xs font-black flex items-center gap-1.5 ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                          <Palette className="w-3.5 h-3.5 text-amber-500" />
-                          <span>Chat Wallpapers</span>
-                        </div>
-                        <div className={`text-[10px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                          {activeConversation ? `Active Chat: ${activeWallpaperPreset?.label || 'Default'}` : 'Customize background presets per conversation'}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (activeConversation) {
-                            setShowProfileDrawer(false)
-                            setShowWallpaperModal(true)
-                          } else {
-                            toast('Open any chat conversation to customize its wallpaper', { icon: '🎨' })
-                          }
-                        }}
-                        className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-black text-xs font-black cursor-pointer active:scale-95 transition-all shadow-sm shrink-0"
-                      >
-                        {activeConversation ? 'Change' : 'Open'}
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* 3. Push Notifications & Innovation Controls */}
-                  <div className="space-y-3 pt-2 border-t border-inherit">
-                    <div className="flex items-center gap-1.5">
-                      <Bell className={`w-4 h-4 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
-                      <h4 className={`text-xs font-black uppercase tracking-wider ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                        Notifications &amp; Alerts
-                      </h4>
-                    </div>
-
-                    {featureFlags?.mood_connect !== false && (
-                      <div className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
-                        isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
-                      }`}>
-                        <div className="min-w-0">
-                          <div className={`text-xs font-black flex items-center gap-1.5 ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                            <HeartHandshake className="w-3.5 h-3.5 text-amber-500" />
-                            <span>Mood Connect</span>
-                          </div>
-                          <div className={`text-[10px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                            {myMood ? `Active: ${myMood.emoji} ${myMood.label}` : 'Share your current mood or preference manually'}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setShowProfileDrawer(false)
-                            setMoodModalTab('mine')
-                            setShowMoodModal(true)
-                          }}
-                          className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-black text-xs font-black cursor-pointer active:scale-95 transition-all shadow-sm shrink-0"
-                        >
-                          {myMood ? 'Edit' : 'Set Mood'}
-                        </button>
-                      </div>
-                    )}
-
-                    {featureFlags?.reconnect_mvp !== false && (
-                      <div className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
-                        isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
-                      }`}>
-                        <div className="min-w-0">
-                          <div className={`text-xs font-black flex items-center gap-1.5 ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                            <Sparkles className="w-3.5 h-3.5 text-amber-500" />
-                            <span>JDLX Reconnect</span>
-                          </div>
-                          <div className={`text-[10px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                            {reconnectSettings?.enabled ? 'Gentle reminders active • quiet hours enabled' : 'Opt-in gentle nudges for quiet friend chats'}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setShowProfileDrawer(false)
-                            setShowReconnectModal(true)
-                          }}
-                          className={`px-3 py-1.5 rounded-xl text-xs font-black cursor-pointer active:scale-95 transition-all shrink-0 ${
-                            reconnectSettings?.enabled
-                              ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
-                              : 'bg-gradient-to-r from-[#facc15] to-[#eab308] text-black shadow-sm'
-                          }`}
-                        >
-                          {reconnectSettings?.enabled ? 'Manage' : 'Enable'}
-                        </button>
-                      </div>
-                    )}
-
-                    {featureFlags?.our_memories !== false && (
-                      <div className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
-                        isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
-                      }`}>
-                        <div className="min-w-0">
-                          <div className={`text-xs font-black flex items-center gap-1.5 ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                            <Bookmark className="w-3.5 h-3.5 text-rose-500" />
-                            <span>Our Memories</span>
-                          </div>
-                          <div className={`text-[10px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                            {Number(memoriesStats?.total_count || 0) > 0
-                              ? `${memoriesStats.total_count} private E2EE saved memory item(s)`
-                              : 'Save cherished chat messages in a private E2EE timeline'}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setShowProfileDrawer(false)
-                            setShowMemoriesModal(true)
-                          }}
-                          className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-black text-xs font-black cursor-pointer active:scale-95 transition-all shadow-sm shrink-0"
-                        >
-                          Open
-                        </button>
-                      </div>
-                    )}
-
-                    {featureFlags?.secret_capsule !== false && activeRoomId && (
-                      <div className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
-                        isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
-                      }`}>
-                        <div className="min-w-0">
-                          <div className={`text-xs font-black flex items-center gap-1.5 ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                            <Hourglass className="w-3.5 h-3.5 text-amber-500" />
-                            <span>Secret Capsules</span>
-                          </div>
-                          <div className={`text-[10px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                            Schedule an E2EE text surprise for {getContactDisplayName(activeConversation) || 'this chat'}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setShowProfileDrawer(false)
-                            openCapsuleModal('compose')
-                          }}
-                          className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-black text-xs font-black cursor-pointer active:scale-95 transition-all shadow-sm shrink-0"
-                        >
-                          Schedule
-                        </button>
-                      </div>
-                    )}
-
-                    <div className={`p-3.5 rounded-2xl border space-y-2.5 ${
-                      isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
-                    }`}>
-                      <div className="flex items-center justify-between gap-3">
-                        <div className="min-w-0">
-                          <div className={`text-xs font-black flex items-center gap-1.5 ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                            <Maximize2 className="w-3.5 h-3.5 text-emerald-500" />
-                            <span>Full-Screen Incoming Call UI</span>
-                          </div>
-                          <div className={`text-[10px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                            {getFullScreenCallUiPlatformHint({
-                              enabled: fullScreenCallUi,
-                              isNative: isCapacitorNative(),
-                              isIOS
-                            })}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={fullScreenCallUi}
-                          aria-label="Full-screen incoming call UI"
-                          onClick={() => handleToggleFullScreenCallUi(!fullScreenCallUi)}
-                          className={`relative h-6 w-12 shrink-0 cursor-pointer rounded-full transition-colors ${
-                            fullScreenCallUi ? 'bg-amber-400' : 'bg-zinc-700'
-                          }`}
-                        >
-                          <span className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-black transition-transform ${
-                            fullScreenCallUi ? 'translate-x-6' : 'translate-x-0'
-                          }`} />
-                        </button>
-                      </div>
-                      {isCapacitorNative() && fullScreenCallUi && (() => {
-                        const fsAction = getNativeFullScreenSettingsAction(appPermissions)
-                        if (!fsAction) return null
-                        return (
-                          <button
-                            type="button"
-                            onClick={handleFullScreenSettings}
-                            className={`w-full px-2.5 py-2 rounded-xl border text-[11px] font-bold flex items-center justify-between gap-2 transition-all cursor-pointer ${
-                              isLight
-                                ? 'bg-white border-amber-300 text-amber-800 hover:bg-amber-50'
-                                : 'bg-[#27272a] border-yellow-500/30 text-[#facc15] hover:bg-yellow-500/10'
-                            }`}
-                          >
-                            <span className="text-left">{fsAction.buttonLabel}</span>
-                            <span className="text-[9px] font-black uppercase shrink-0">{fsAction.cta}</span>
-                          </button>
-                        )
-                      })()}
-                    </div>
-
-                    <div className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
-                      isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
-                    }`}>
-                      <div className="min-w-0">
-                        <div className={`text-xs font-black ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                          Message Preview &amp; Quick Reply
-                        </div>
-                        <div className={`text-[10px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                          {showNotificationPreview
-                            ? 'Show message text in notifications with direct reply'
-                            : 'Hide message text and show "Sent you a chat"'}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={showNotificationPreview}
-                        aria-label="Message preview and quick reply in notifications"
-                        onClick={() => {
-                          triggerHaptic('light')
-                          handleToggleNotificationPreview(!showNotificationPreview)
-                        }}
-                        className={`relative h-6 w-12 shrink-0 cursor-pointer rounded-full transition-colors ${
-                          showNotificationPreview ? 'bg-amber-400' : 'bg-zinc-700'
-                        }`}
-                      >
-                        <span className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-black transition-transform ${
-                          showNotificationPreview ? 'translate-x-6' : 'translate-x-0'
-                        }`} />
-                      </button>
-                    </div>
-
-                    <div className={`p-3.5 rounded-2xl border ${
-                      isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
-                    }`}>
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="min-w-0">
-                          <div className={`text-xs font-black flex items-center gap-1.5 flex-wrap ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                            <Bell className="w-3.5 h-3.5 text-amber-500" />
-                            <span>Push Notifications</span>
-                            <span className={`px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider border ${
-                              pushUiState.status === 'active'
-                                ? isLight
-                                  ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                                  : 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
-                                : pushUiState.status === 'denied'
-                                  ? isLight
-                                    ? 'bg-rose-50 border-rose-200 text-rose-700'
-                                    : 'bg-rose-500/15 border-rose-500/30 text-rose-300'
-                                  : isLight
-                                    ? 'bg-amber-50 border-amber-200 text-amber-800'
-                                    : 'bg-amber-500/15 border-amber-500/30 text-amber-300'
-                            }`}>
-                              {pushUiState.shortLabel}
-                            </span>
-                          </div>
-                          <div className={`text-[10px] font-medium mt-0.5 leading-snug ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                            {pushUiState.headline}
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          {pushUiState.canQuickEnable && pushUiState.status !== 'paused' && (
-                            <button
-                              type="button"
-                              onClick={handleEnablePush}
-                              className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-black text-xs font-black cursor-pointer active:scale-95 transition-all shadow-sm"
-                            >
-                              {pushUiState.needsNativeSettings ? 'Allow' : 'Enable'}
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              triggerHaptic('light')
-                              setShowProfileDrawer(false)
-                              setShowNotificationSettings(true)
-                            }}
-                            className={`px-3 py-1.5 rounded-xl text-xs font-black cursor-pointer active:scale-95 transition-all border ${
-                              pushUiState.canQuickEnable && pushUiState.status !== 'paused'
-                                ? isLight
-                                  ? 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
-                                  : 'bg-[#27272a] border-white/10 text-zinc-200 hover:bg-white/10'
-                                : 'bg-gradient-to-r from-[#facc15] to-[#eab308] text-black border-transparent shadow-sm'
-                            }`}
-                          >
-                            Manage
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-
-                    {isCapacitorNative() && (
-                      <div className={`p-3.5 rounded-2xl border space-y-2.5 ${
-                        isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
-                      }`}>
-                        <div className="flex items-center justify-between gap-2">
-                          <div className={`text-xs font-black flex items-center gap-1.5 ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                            <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
-                            <span>App Permissions</span>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => openNativeAppSettings()}
-                            className={`text-[10px] font-bold hover:underline cursor-pointer ${
-                              isLight ? 'text-amber-700' : 'text-[#facc15]'
-                            }`}
-                          >
-                            Android Settings
-                          </button>
-                        </div>
-                        <div className="grid grid-cols-2 gap-1.5">
-                          {[
-                            { alias: 'contacts', label: 'Contacts' },
-                            { alias: 'microphone', label: 'Microphone' },
-                            { alias: 'camera', label: 'Camera' },
-                            { alias: 'notifications', label: 'Alerts' }
-                          ].map((item) => {
-                            const granted = appPermissions?.[item.alias] === 'granted'
-                            const busy = requestingPermAlias === item.alias
-                            return (
-                              <button
-                                key={item.alias}
-                                type="button"
-                                disabled={granted || busy}
-                                onClick={() => handleRequestPermissionFromSettings(item.alias)}
-                                className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-bold flex items-center justify-between gap-1.5 transition-all ${
-                                  granted
-                                    ? isLight
-                                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800 cursor-default'
-                                      : 'bg-emerald-500/10 border-emerald-500/20 text-emerald-300 cursor-default'
-                                    : isLight
-                                      ? 'bg-white border-amber-300 text-amber-800 hover:bg-amber-50 cursor-pointer'
-                                      : 'bg-[#27272a] border-yellow-500/30 text-[#facc15] hover:bg-yellow-500/10 cursor-pointer'
-                                }`}
-                              >
-                                <span className="truncate">{item.label}</span>
-                                <span className="text-[9px] font-black uppercase shrink-0">
-                                  {busy ? '…' : granted ? 'OK' : 'Allow'}
-                                </span>
-                              </button>
-                            )
-                          })}
-                        </div>
-                        {(() => {
-                          const fsAction = getNativeFullScreenSettingsAction(appPermissions)
-                          if (!fsAction) return null
-                          return (
-                            <button
-                              type="button"
-                              onClick={handleFullScreenSettings}
-                              className={`w-full px-2.5 py-2 rounded-xl border text-[11px] font-bold flex items-center justify-between gap-2 transition-all cursor-pointer ${
-                                isLight
-                                  ? 'bg-white border-amber-300 text-amber-800 hover:bg-amber-50'
-                                  : 'bg-[#27272a] border-yellow-500/30 text-[#facc15] hover:bg-yellow-500/10'
-                              }`}
-                            >
-                              <span className="text-left">{fsAction.isRevoked ? 'Full-Screen Call Alerts (Settings)' : 'Full-Screen Call Alerts (Lock Screen)'}</span>
-                              <span className="text-[9px] font-black uppercase shrink-0">{fsAction.cta}</span>
-                            </button>
-                          )
-                        })()}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* 4. App Installation (PWA) */}
-                  {!isPwaInstalled && !isCapacitorNative() && (
-                    <div className="space-y-3 pt-2 border-t border-inherit">
-                      <div className="flex items-center gap-1.5">
-                        <Download className={`w-4 h-4 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
-                        <h4 className={`text-xs font-black uppercase tracking-wider ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                          App Installation
-                        </h4>
-                      </div>
-
-                      <div className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
-                        isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
-                      }`}>
-                        <div className="min-w-0">
-                          <div className={`text-xs font-black flex items-center gap-1.5 ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                            <Download className="w-3.5 h-3.5 text-amber-500" />
-                            <span>Install JDLX App</span>
-                          </div>
-                          <div className={`text-[10px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                            Install JDLX Chat on your phone or desktop home screen
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            triggerPwaInstall()
-                          }}
-                          className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-black text-xs font-black cursor-pointer active:scale-95 transition-all shadow-sm shrink-0"
-                        >
-                          Install
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* 7. About */}
-                  <div className="space-y-3 pt-2 border-t border-inherit">
-                    <div className="flex items-center gap-1.5">
-                      <Info className="w-4 h-4 text-blue-500" />
-                      <h4 className={`text-xs font-black uppercase tracking-wider ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                        About
-                      </h4>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowProfileDrawer(false)
-                        navigate('/about')
-                      }}
-                      className={`w-full p-3.5 rounded-2xl border flex items-center justify-between gap-3 text-left cursor-pointer transition-all active:scale-[0.99] ${
-                        isLight ? 'bg-slate-50 border-slate-200 hover:bg-slate-100' : 'bg-[#18181b] border-white/[0.07] hover:bg-white/[0.04]'
-                      }`}
-                    >
-                      <span className="min-w-0">
-                        <span className={`block text-xs font-black ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                          About JDLX Chat
-                        </span>
-                        <span className={`block text-[10px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                          App info, version &amp; what&apos;s new
-                        </span>
-                      </span>
-                      <ChevronRight className={`w-4 h-4 shrink-0 ${isLight ? 'text-slate-400' : 'text-zinc-500'}`} />
-                    </button>
-                  </div>
-
-                  {/* 8. Sign Out Section */}
-                  <div className="pt-2 border-t border-inherit">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowProfileDrawer(false)
-                        navigate('/support')
-                      }}
-                      className={`w-full mb-2 py-2.5 rounded-2xl border text-xs font-bold flex items-center justify-center gap-2 cursor-pointer transition-all active:scale-98 ${
-                        isLight
-                          ? 'border-amber-200 bg-amber-50 text-amber-700 hover:bg-amber-100'
-                          : 'border-amber-500/20 bg-amber-500/10 text-amber-400 hover:bg-amber-500/15'
-                      }`}
-                    >
-                      <LifeBuoy className="w-4 h-4" />
-                      <span>Help &amp; Support</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        requestConfirm({
-                          title: 'Log out?',
-                          message: 'Logging out removes local messages and media from this device. History already removed from the server cannot be restored by your Recovery PIN.',
-                          confirmLabel: 'Log out',
-                          destructive: true,
-                          icon: 'logout',
-                          onConfirm: () => {
-                            chatLogout(true)
-                            setShowProfileDrawer(false)
-                          },
-                        })
-                      }}
-                      className="w-full py-2.5 rounded-2xl border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 text-rose-500 text-xs font-black flex items-center justify-center gap-2 cursor-pointer transition-all active:scale-98"
-                    >
-                      <LogOut className="w-4 h-4" />
-                      <span>Log Out of JDLX Chat</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowProfileDrawer(false)
-                        navigate('/delete-account')
-                      }}
-                      className={`w-full mt-2 py-2 rounded-2xl border text-[10.5px] font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-all active:scale-98 ${
-                        isLight
-                          ? 'border-rose-200 bg-rose-50 text-rose-600 hover:bg-rose-100'
-                          : 'border-rose-500/20 bg-transparent text-rose-400/90 hover:text-rose-300 hover:bg-rose-500/10'
-                      }`}
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      <span>Delete Account &amp; Data</span>
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* TAB 3: SECURITY & DATA */}
-              {profileTab === 'security' && (
-                <div className="space-y-4">
-                  {/* E2EE Security Status */}
-                  <div className={`p-4 rounded-2xl border ${
-                    isLight ? 'bg-amber-50/60 border-amber-200 text-slate-800' : 'bg-yellow-500/10 border-yellow-500/20 text-zinc-200'
-                  }`}>
-                    <div className="flex items-center gap-2 mb-1.5">
-                      <Lock className="w-4 h-4 text-amber-500" />
-                      <span className="font-black text-xs uppercase tracking-wider text-amber-500">
-                        End-to-End Encrypted Text Active
-                      </span>
-                    </div>
-                    <p className="text-[11px] leading-relaxed">
-                      Your text messages are end-to-end encrypted on this device via browser WebCrypto ECDH P-256 and AES-256-GCM. Photos, voice notes, videos and files are uploaded to the chat server but are not end-to-end encrypted yet.
-                    </p>
-                  </div>
-
-                  {/* Ghost Mode (Order 4 / Task 7 — Online, Last Seen, Read Receipts, Typing) */}
-                  {featureFlags?.ghost_mode !== false && (() => {
-                    const hiddenCount = [
-                      ghostSettings?.hide_online_status,
-                      ghostSettings?.hide_last_seen,
-                      ghostSettings?.hide_read_receipts,
-                      ghostSettings?.hide_typing_indicator,
-                    ].filter(Boolean).length
-                    return (
-                      <div className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 transition-all ${
-                        isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
-                      }`}>
-                        <div className="min-w-0 flex-1">
-                          <div className={`text-xs font-black uppercase tracking-wider flex items-center gap-1.5 ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
-                            <Ghost className="w-3.5 h-3.5 text-indigo-400" />
-                            <span>Ghost Mode</span>
-                            <span className={`text-[9px] px-1.5 py-0.5 rounded-full font-bold uppercase tracking-wider ${
-                              hiddenCount > 0
-                                ? 'bg-indigo-500/20 text-indigo-400 border border-indigo-500/30'
-                                : 'bg-zinc-700/40 text-zinc-400 border border-zinc-600/30'
-                            }`}>
-                              {hiddenCount > 0 ? `${hiddenCount}/4 Hidden` : 'Visible'}
-                            </span>
-                          </div>
-                          <p className={`text-[10.5px] font-medium mt-1 leading-relaxed ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                            Control Online status, Last Seen, Read Receipts, and Typing indicators across all devices with reciprocal visibility rules.
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            triggerHaptic('light')
-                            setShowProfileDrawer(false)
-                            setShowGhostModal(true)
-                          }}
-                          className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-black text-xs font-black cursor-pointer active:scale-95 transition-all shadow-sm shrink-0"
-                        >
-                          Manage
-                        </button>
-                      </div>
-                    )
-                  })()}
-
-                  {/* Stealth Anti-Screenshot Mask (standalone — global app-wide
-                      screenshot blocking was retired; capture protection now
-                      applies only per-chat/per-profile) */}
-                  <div className={`p-3.5 rounded-2xl border transition-all ${
-                    isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
-                  }`}>
-                    <div className="flex items-center justify-between gap-3">
-                      <div className="min-w-0 flex-1">
-                        <div className={`text-xs font-black uppercase tracking-wider flex items-center gap-1.5 ${isLight ? 'text-slate-700' : 'text-zinc-200'}`}>
-                          <Lock className="w-3.5 h-3.5 text-amber-500" />
-                          <span>Stealth Anti-Screenshot Mask</span>
-                          <span className="text-[8.5px] px-1.5 py-0.2 rounded-full font-bold uppercase tracking-wider bg-amber-500/15 text-amber-500 border border-amber-500/30">
-                            Desktop
-                          </span>
-                        </div>
-                        <p className={`text-[10px] font-medium mt-0.5 leading-snug ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                          Veils message bubbles with a frosted blur. Only the hovered message is revealed, preventing full-screen captures.
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={stealthMode}
-                        aria-label="Stealth Anti-Screenshot Mask"
-                        onClick={() => {
-                          const next = toggleStealthMode()
-                          setStealthMode(next)
-                          triggerHaptic('light')
-                          toast(next ? '👁️ Stealth Anti-Screenshot Mask Enabled' : 'Stealth Mask Disabled', {
-                            icon: next ? '👁️' : '🛡️',
-                            duration: 2500,
-                            style: { background: '#18181b', color: '#facc15', border: '1px solid rgba(250, 204, 21, 0.4)', fontSize: '12px' }
-                          })
-                        }}
-                        className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out ${
-                          stealthMode ? 'bg-amber-500' : isLight ? 'bg-slate-300' : 'bg-zinc-700'
-                        }`}
-                      >
-                        <span
-                          className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
-                            stealthMode ? 'translate-x-4' : 'translate-x-0'
-                          }`}
-                        />
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Downloaded Media Destination (Gallery vs JDLX-only storage) */}
-                  <div className={`p-3.5 rounded-2xl border transition-all ${
-                    isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
-                  }`}>
-                    <div className="flex items-center justify-between gap-3">
-                      <div className="min-w-0 flex-1">
-                        <div className={`text-xs font-black uppercase tracking-wider flex items-center gap-1.5 ${isLight ? 'text-slate-700' : 'text-zinc-200'}`}>
-                          <Download className="w-3.5 h-3.5 text-amber-500" />
-                          <span>Downloaded Media</span>
-                        </div>
-                        <p className={`text-[10px] font-medium mt-0.5 leading-snug ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                          Where photos and videos you download are saved. Gallery shows them in your Photos app (JDLX Chat folder); JDLX Chat only keeps them inside the app, hidden from Gallery.
-                        </p>
-                      </div>
-                      <select
-                        aria-label="Downloaded media destination"
-                        value={downloadDestination}
-                        onChange={(e) => {
-                          const next = setDownloadDestination(e.target.value)
-                          setDownloadDestinationState(next)
-                          triggerHaptic('light')
-                          toast(next === 'gallery' ? 'Downloads will save to Gallery' : 'Downloads will stay inside JDLX Chat', {
-                            icon: next === 'gallery' ? '🖼️' : '🔒',
-                            duration: 2500,
-                            style: { background: '#18181b', color: '#facc15', border: '1px solid rgba(250, 204, 21, 0.4)', fontSize: '12px' },
-                          })
-                        }}
-                        className={`shrink-0 rounded-xl border px-3 py-2 text-xs font-bold focus:outline-none cursor-pointer ${
-                          isLight
-                            ? 'bg-white border-slate-300 text-slate-700 focus:border-amber-500'
-                            : 'bg-[#0f1114] border-white/10 text-zinc-200 focus:border-amber-500'
-                        }`}
-                      >
-                        <option value="gallery">Gallery</option>
-                        <option value="app">JDLX Chat only</option>
-                      </select>
-                    </div>
-                  </div>
-
-                  {/* Quit Mode (hide chat UI — off by default) */}
-                  <div className={`p-3.5 rounded-2xl border transition-all ${
-                    isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
-                  }`}>
-                    <div className="flex items-center justify-between gap-3">
-                      <div className="min-w-0 flex-1">
-                        <div className={`text-xs font-black uppercase tracking-wider flex items-center gap-1.5 ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
-                          <LogOut className="w-3.5 h-3.5 text-amber-500" />
-                          <span>Quit Mode</span>
-                          <span className={`text-[9px] px-1.5 py-0.2 rounded-full font-bold uppercase tracking-wider ${
-                            quitMode
-                              ? 'bg-amber-500/15 text-amber-500 border border-amber-500/30'
-                              : 'bg-zinc-700/50 text-zinc-400 border border-zinc-600/30'
-                          }`}>
-                            {quitMode ? 'Active' : 'Off'}
-                          </span>
-                        </div>
-                        <p className={`text-[10.5px] font-medium mt-1 leading-relaxed ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                          When ON, the chat interface is dimmed and a Quit Mode banner shows so no one can read your screen at a glance. Tap the banner or this toggle to resume. Your chats, friends, and messages are untouched.
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={quitMode}
-                        aria-label="Quit Mode"
-                        onClick={() => {
-                          triggerHaptic('light')
-                          handleToggleQuitMode(!quitMode)
-                        }}
-                        className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus-visible:ring-2 focus-visible:ring-amber-500 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-[#0f1114] ${
-                          quitMode ? 'bg-amber-500' : isLight ? 'bg-slate-300' : 'bg-zinc-700'
-                        }`}
-                      >
-                        <span
-                          className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-lg ring-0 transition duration-200 ease-in-out ${
-                            quitMode ? 'translate-x-5' : 'translate-x-0'
-                          }`}
-                        />
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* App Lock (PIN + biometric) */}
-                  <div className={`p-3.5 rounded-2xl border transition-all ${
-                    isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
-                  }`}>
-                    <div className="flex items-center justify-between gap-3">
-                      <div className="min-w-0 flex-1">
-                        <div className={`text-xs font-black uppercase tracking-wider flex items-center gap-1.5 ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
-                          <Lock className="w-3.5 h-3.5 text-amber-500" />
-                          <span>App Lock</span>
-                          <span className={`text-[9px] px-1.5 py-0.2 rounded-full font-bold uppercase tracking-wider ${
-                            appLockEnabled
-                              ? 'bg-emerald-500/15 text-emerald-500 border border-emerald-500/30'
-                              : 'bg-zinc-700/50 text-zinc-400 border border-zinc-600/30'
-                          }`}>
-                            {appLockEnabled ? 'Active' : 'Off'}
-                          </span>
-                        </div>
-                        <p className={`text-[10.5px] font-medium mt-1 leading-relaxed ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                          Require your PIN when you open JDLX Chat and after 30 seconds away. Applies on this device only; your chats and messages are untouched.
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={appLockEnabled}
-                        aria-label="App Lock"
-                        onClick={() => handleToggleAppLock(!appLockEnabled)}
-                        className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus-visible:ring-2 focus-visible:ring-amber-500 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-[#0f1114] ${
-                          appLockEnabled ? 'bg-amber-500' : isLight ? 'bg-slate-300' : 'bg-zinc-700'
-                        }`}
-                      >
-                        <span
-                          className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-lg ring-0 transition duration-200 ease-in-out ${
-                            appLockEnabled ? 'translate-x-5' : 'translate-x-0'
-                          }`}
-                        />
-                      </button>
-                    </div>
-
-                    {appLockEnabled && (
-                      <div className={`mt-3 pt-3 border-t space-y-3 ${
-                        isLight ? 'border-slate-200/80' : 'border-white/[0.08]'
-                      }`}>
-                        <button
-                          type="button"
-                          onClick={() => setAppLockPinModalMode('change')}
-                          className="text-[11px] font-black uppercase tracking-wider text-amber-500 hover:underline cursor-pointer"
-                        >
-                          Change PIN
-                        </button>
-                        {appLockBiometricAvailable && (
-                          <div className="flex items-center justify-between gap-3">
-                            <div className="min-w-0 flex-1">
-                              <div className={`text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 ${isLight ? 'text-slate-700' : 'text-zinc-200'}`}>
-                                <Key className="w-3 h-3 text-amber-500" />
-                                <span>Fingerprint Unlock</span>
-                              </div>
-                              <p className={`text-[10px] font-medium mt-0.5 leading-snug ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                                Unlock with fingerprint or face instead of typing your PIN. PIN works as fallback.
-                              </p>
-                            </div>
-                            <button
-                              type="button"
-                              role="switch"
-                              aria-checked={appLockBiometricEnabled}
-                              aria-label="Fingerprint Unlock"
-                              onClick={() => handleToggleAppLockBiometric(!appLockBiometricEnabled)}
-                              className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out ${
-                                appLockBiometricEnabled ? 'bg-amber-500' : isLight ? 'bg-slate-300' : 'bg-zinc-700'
-                              }`}
-                            >
-                              <span
-                                className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
-                                  appLockBiometricEnabled ? 'translate-x-4' : 'translate-x-0'
-                                }`}
-                              />
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Public Key Fingerprint */}
-                  <div className={`p-3.5 rounded-2xl border space-y-2 ${
-                    isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
-                  }`}>
-                    <div className="flex items-center justify-between">
-                      <span className={`text-xs font-black uppercase tracking-wider flex items-center gap-1.5 ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
-                        <Key className="w-3.5 h-3.5 text-amber-500" />
-                        <span>Device Identity Fingerprint</span>
-                      </span>
-                      <button
-                        type="button"
-                        onClick={handleCopyPublicKey}
-                        className={`text-[10px] font-black flex items-center gap-1 px-2 py-0.5 rounded-lg border transition-all cursor-pointer ${
-                          isLight
-                            ? 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
-                            : 'bg-[#27272a] border-[#3f3f46] text-zinc-300 hover:text-white'
-                        }`}
-                      >
-                        <Copy className="w-3 h-3" />
-                        <span>Copy</span>
-                      </button>
-                    </div>
-                    <div className={`p-2.5 rounded-xl font-mono text-[10px] break-all leading-normal select-all ${
-                      isLight ? 'bg-white text-slate-600 border border-slate-200' : 'bg-black/40 text-amber-400/90 border border-white/5'
-                    }`}>
-                      {(identityPublicKey || chatUser?.public_key)
-                        ? `${String(identityPublicKey || chatUser.public_key).slice(0, 48)}...${String(identityPublicKey || chatUser.public_key).slice(-32)}`
-                        : 'ECDH P-256 active on this browser session'}
-                    </div>
-                  </div>
-
-                  {/* Encrypted Recovery Backup */}
-                  <div className={`p-3.5 rounded-2xl border ${
-                    isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
-                  }`}>
-                    <div className="flex items-center justify-between gap-3">
-                      <div className="min-w-0">
-                        <div className={`text-xs font-black uppercase tracking-wider flex items-center gap-1.5 ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
-                          <Key className="w-3.5 h-3.5 text-amber-500" />
-                          <span>Recovery PIN</span>
-                        </div>
-                        <div className={`text-[10px] font-medium mt-0.5 leading-relaxed ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                          Encrypt this device's key so you can restore chats on a new phone. The PIN never leaves this device.
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setShowProfileDrawer(false)
-                          openRecoverySetup()
-                        }}
-                        className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-black text-xs font-black cursor-pointer active:scale-95 transition-all shadow-sm shrink-0"
-                      >
-                        Set PIN
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Active Devices & Sessions */}
-                  <div className={`p-3.5 rounded-2xl border ${
-                    isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
-                  }`}>
-                    <div className="flex items-center justify-between gap-2 mb-2">
-                      <div className={`text-xs font-black uppercase tracking-wider flex items-center gap-1.5 ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
-                        <Smartphone className="w-3.5 h-3.5 text-amber-500" />
-                        <span>Active Devices &amp; Sessions</span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={loadChatSessions}
-                        disabled={sessionsLoading}
-                        className={`text-[10px] font-black flex items-center gap-1 px-2 py-0.5 rounded-lg border transition-all cursor-pointer ${
-                          isLight ? 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100' : 'bg-[#27272a] border-[#3f3f46] text-zinc-300 hover:text-white'
-                        } ${sessionsLoading ? 'opacity-60' : ''}`}
-                      >
-                        <RefreshCw className={`w-3 h-3 ${sessionsLoading ? 'animate-spin' : ''}`} />
-                        <span>Refresh</span>
-                      </button>
-                    </div>
-                    {sessionsLoading && chatSessions.length === 0 ? (
-                      <p className={`text-[11px] ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>Loading devices…</p>
-                    ) : chatSessions.length === 0 ? (
-                      <p className={`text-[11px] ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>No active device sessions found.</p>
-                    ) : (
-                      <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1 custom-scrollbar">
-                        {chatSessions.map((session) => (
-                          <div
-                            key={session.session_id}
-                            className={`p-2 rounded-xl flex items-center justify-between gap-2 text-xs border ${
-                              isLight ? 'bg-white border-slate-200' : 'bg-[#0f1114] border-white/[0.07]'
-                            }`}
-                          >
-                            <div className="min-w-0 flex-1">
-                              <div className={`font-bold truncate flex items-center gap-1.5 ${isLight ? 'text-slate-800' : 'text-zinc-200'}`}>
-                                <span className="truncate">{session.device_label || 'Unknown device'}</span>
-                                {session.current && (
-                                  <span className="text-[8.5px] px-1.5 py-0.2 rounded-full font-black uppercase tracking-wider bg-emerald-500/15 text-emerald-500 border border-emerald-500/30 shrink-0">This device</span>
-                                )}
-                              </div>
-                              <div className={`text-[9.5px] font-medium truncate ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>
-                                {session.ip_address ? `${session.ip_address} · ` : ''}Active {formatSessionTime(session.last_active_at)}
-                              </div>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => revokeChatSession(session.session_id)}
-                              disabled={Boolean(sessionActionBusy)}
-                              className={`px-2 py-1 rounded-lg text-[10px] font-black border transition-all cursor-pointer shrink-0 ${
-                                sessionActionBusy === session.session_id
-                                  ? 'opacity-50'
-                                  : 'bg-rose-500/10 text-rose-500 border-rose-500/30 hover:bg-rose-500/20'
-                              }`}
-                            >
-                              {sessionActionBusy === session.session_id ? 'Signing out…' : session.current ? 'Sign out' : 'Revoke'}
-                            </button>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                    {chatSessions.length > 1 && (
-                      <button
-                        type="button"
-                        onClick={revokeOtherChatSessions}
-                        disabled={Boolean(sessionActionBusy)}
-                        className="mt-2 w-full py-1.5 rounded-xl bg-rose-500/10 text-rose-500 border border-rose-500/30 text-[10.5px] font-black uppercase tracking-wider hover:bg-rose-500/20 transition-all cursor-pointer disabled:opacity-50"
-                      >
-                        {sessionActionBusy === 'others' ? 'Signing out other devices…' : 'Sign out all other devices'}
-                      </button>
-                    )}
-                  </div>
-
-                  {/* Change Password */}
-                  <div className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
-                    isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
-                  }`}>
-                    <div className="min-w-0">
-                      <div className={`text-xs font-black uppercase tracking-wider flex items-center gap-1.5 ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
-                        <Lock className="w-3.5 h-3.5 text-amber-500" />
-                        <span>Password</span>
-                      </div>
-                      <div className={`text-[10px] font-medium mt-0.5 leading-relaxed ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                        Change your chat password. You will be signed out of all devices.
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        triggerHaptic('light')
-                        setShowProfileDrawer(false)
-                        navigate('/login?change-password=1')
-                      }}
-                      className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-black text-xs font-black cursor-pointer active:scale-95 transition-all shadow-sm shrink-0"
-                    >
-                      Change
-                    </button>
-                  </div>
-
-                  {/* Connected Friends Overview */}
-                  <div className={`p-3.5 rounded-2xl border ${
-                    isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
-                  }`}>
-                    <div className="flex items-center justify-between mb-2">
-                      <div className={`text-xs font-black uppercase tracking-wider flex items-center gap-1.5 ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
-                        <Users className="w-3.5 h-3.5 text-amber-500" />
-                        <span>Direct Chat Contacts ({friends.length})</span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setShowProfileDrawer(false)
-                          setShowAddFriendModal(true)
-                          setFriendModalTab('search')
-                        }}
-                        className="text-[10px] font-black text-amber-500 hover:underline cursor-pointer"
-                      >
-                        + Add Friends
-                      </button>
-                    </div>
-                    {friends.length > 0 ? (
-                      <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1 custom-scrollbar">
-                        {friends.slice(0, 5).map((fr) => (
-                          <div
-                            key={fr.friend_id}
-                            className={`p-2 rounded-xl flex items-center justify-between text-xs border ${
-                              isLight ? 'bg-white border-slate-200' : 'bg-[#0f1114] border-white/[0.07]'
-                            }`}
-                          >
-                            <span className="font-bold truncate">@{fr.username || fr.name}</span>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setShowProfileDrawer(false)
-                                handleDirectChatStart({ id: fr.friend_id, username: fr.username, name: fr.name })
-                              }}
-                              className="px-2 py-0.5 rounded-lg bg-yellow-500/20 text-[#facc15] text-[10px] font-black cursor-pointer hover:bg-yellow-500/30"
-                            >
-                              Message
-                            </button>
-                          </div>
-                        ))}
-                      </div>
-                    ) : (
-                      <p className={`text-[11px] ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>
-                        No friends added yet. Share your invite link or search usernames to connect!
-                      </p>
-                    )}
-                  </div>
-
-                </div>
-              )}
-            </div>
-
-            {/* Modal Bottom Action Bar */}
-            <div className={`p-4 border-t shrink-0 flex items-center justify-between ${
-              isLight ? 'border-slate-200 bg-slate-50/70' : 'border-white/[0.07] bg-[#16161a]'
-            }`}>
-              <span className={`text-[10px] font-medium flex items-center gap-1 ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>
-                <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
-                <span>Protected by JDLX Security Engine</span>
-              </span>
-              <button
-                type="button"
-                onClick={() => setShowProfileDrawer(false)}
-                className="px-5 py-2 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-black font-black text-xs hover:brightness-105 active:scale-95 transition-all cursor-pointer shadow-sm"
-              >
-                Done
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <ProfileSettingsModal
+        presence={profileDrawerPresence}
+        dialogRef={profileDialogRef}
+        isLight={isLight}
+        screenSecurity={screenSecurity}
+        profileTab={profileTab}
+        setProfileTab={setProfileTab}
+        onClose={() => setShowProfileDrawer(false)}
+        chatUser={chatUser}
+        avatarFileInputRef={avatarFileInputRef}
+        isUploadingAvatar={isUploadingAvatar}
+        onAvatarSelect={handleAvatarSelect}
+        onOpenAvatarLightbox={() => {
+          if (!chatUser?.profile_image) return
+          triggerHaptic('light')
+          openLightbox(
+            resolveMediaUrl(chatUser.profile_image),
+            [{
+              url: resolveMediaUrl(chatUser.profile_image),
+              id: 'my-avatar',
+              caption: '',
+              sender_name: chatUser?.name || 'My Profile',
+              subtitle: chatUser?.username ? `@${chatUser.username}` : '',
+              title: 'Profile Photo',
+              is_avatar: true,
+            }]
+          )
+        }}
+        onRemoveAvatar={() => {
+          triggerHaptic('light')
+          requestConfirm({
+            title: 'Remove profile photo?',
+            message: 'Your name, status and chats stay as they are. Only the photo is removed.',
+            confirmLabel: 'Remove photo',
+            destructive: true,
+            onConfirm: async () => {
+              const res = await updateChatProfile({ profile_image: null })
+              if (res.success) toast.success('Profile photo removed')
+              else toast.error(res.error || 'Could not remove profile photo')
+            },
+          })
+        }}
+        editName={editName}
+        setEditName={setEditName}
+        editUsername={editUsername}
+        setEditUsername={setEditUsername}
+        usernameError={usernameError}
+        setUsernameError={setUsernameError}
+        editBio={editBio}
+        setEditBio={setEditBio}
+        editGender={editGender}
+        setEditGender={setEditGender}
+        isSavingProfile={isSavingProfile}
+        onSaveProfile={handleSaveProfile}
+        chatTheme={chatTheme}
+        resolvedChatTheme={resolvedChatTheme}
+        setChatTheme={setChatTheme}
+        isIOS={isIOS}
+        onOpenIosThemeAlert={openIosThemeAlert}
+        enterToSend={enterToSend}
+        onToggleEnterToSend={handleToggleEnterToSend}
+        chatSounds={chatSounds}
+        onToggleChatSounds={handleToggleChatSounds}
+        showDoodle={showDoodle}
+        onToggleDoodle={handleToggleDoodle}
+        activeConversation={activeConversation}
+        activeWallpaperPreset={activeWallpaperPreset}
+        onOpenWallpapers={() => {
+          if (activeConversation) {
+            setShowProfileDrawer(false)
+            setShowWallpaperModal(true)
+          } else {
+            toast('Open any chat conversation to customize its wallpaper', { icon: '🎨' })
+          }
+        }}
+        featureFlags={featureFlags}
+        myMood={myMood}
+        onOpenMoodConnect={() => {
+          setShowProfileDrawer(false)
+          setMoodModalTab('mine')
+          setShowMoodModal(true)
+        }}
+        reconnectSettings={reconnectSettings}
+        onOpenReconnect={() => {
+          setShowProfileDrawer(false)
+          setShowReconnectModal(true)
+        }}
+        memoriesStats={memoriesStats}
+        onOpenMemories={() => {
+          setShowProfileDrawer(false)
+          setShowMemoriesModal(true)
+        }}
+        activeRoomId={activeRoomId}
+        activeChatDisplayName={getContactDisplayName(activeConversation)}
+        onOpenCapsule={() => {
+          setShowProfileDrawer(false)
+          openCapsuleModal('compose')
+        }}
+        fullScreenCallUi={fullScreenCallUi}
+        onToggleFullScreenCallUi={handleToggleFullScreenCallUi}
+        isNative={isCapacitorNative()}
+        appPermissions={appPermissions}
+        requestingPermAlias={requestingPermAlias}
+        onRequestPermission={handleRequestPermissionFromSettings}
+        onOpenNativeAppSettings={() => openNativeAppSettings()}
+        onOpenFullScreenSettings={handleFullScreenSettings}
+        showNotificationPreview={showNotificationPreview}
+        onToggleNotificationPreview={handleToggleNotificationPreview}
+        pushUiState={pushUiState}
+        onEnablePush={handleEnablePush}
+        onOpenNotificationSettings={() => {
+          setShowProfileDrawer(false)
+          setShowNotificationSettings(true)
+        }}
+        downloadDestination={downloadDestination}
+        onChangeDownloadDestination={(val) => {
+          const next = setDownloadDestination(val)
+          setDownloadDestinationState(next)
+          triggerHaptic('light')
+          toast(next === 'gallery' ? 'Downloads will save to Gallery' : 'Downloads will stay inside JDLX Chat', {
+            icon: next === 'gallery' ? '🖼️' : '🔒',
+            duration: 2500,
+            style: { background: '#18181b', color: '#facc15', border: '1px solid rgba(250, 204, 21, 0.4)', fontSize: '12px' },
+          })
+        }}
+        isPwaInstalled={isPwaInstalled}
+        onTriggerPwaInstall={triggerPwaInstall}
+        onNavigateAbout={() => {
+          setShowProfileDrawer(false)
+          navigate('/about')
+        }}
+        onNavigateSupport={() => {
+          setShowProfileDrawer(false)
+          navigate('/support')
+        }}
+        onLogout={() => {
+          requestConfirm({
+            title: 'Log out?',
+            message: 'Logging out removes local messages and media from this device. History already removed from the server cannot be restored by your Recovery PIN.',
+            confirmLabel: 'Log out',
+            destructive: true,
+            icon: 'logout',
+            onConfirm: () => {
+              chatLogout(true)
+              setShowProfileDrawer(false)
+            },
+          })
+        }}
+        onNavigateDeleteAccount={() => {
+          setShowProfileDrawer(false)
+          navigate('/delete-account')
+        }}
+        ghostSettings={ghostSettings}
+        onOpenGhostMode={() => {
+          triggerHaptic('light')
+          setShowProfileDrawer(false)
+          setShowGhostModal(true)
+        }}
+        stealthMode={stealthMode}
+        onToggleStealthMode={() => {
+          const next = toggleStealthMode()
+          setStealthMode(next)
+          triggerHaptic('light')
+          toast(next ? '👁️ Stealth Anti-Screenshot Mask Enabled' : 'Stealth Mask Disabled', {
+            icon: next ? '👁️' : '🛡️',
+            duration: 2500,
+            style: { background: '#18181b', color: '#facc15', border: '1px solid rgba(250, 204, 21, 0.4)', fontSize: '12px' },
+          })
+        }}
+        quitMode={quitMode}
+        onToggleQuitMode={handleToggleQuitMode}
+        appLockEnabled={appLockEnabled}
+        onToggleAppLock={handleToggleAppLock}
+        onChangeAppLockPin={() => setAppLockPinModalMode('change')}
+        appLockBiometricAvailable={appLockBiometricAvailable}
+        appLockBiometricEnabled={appLockBiometricEnabled}
+        onToggleAppLockBiometric={handleToggleAppLockBiometric}
+        identityPublicKey={identityPublicKey}
+        onCopyPublicKey={handleCopyPublicKey}
+        onOpenRecoverySetup={() => {
+          setShowProfileDrawer(false)
+          openRecoverySetup()
+        }}
+        chatSessions={chatSessions}
+        sessionsLoading={sessionsLoading}
+        sessionActionBusy={sessionActionBusy}
+        onRefreshSessions={loadChatSessions}
+        onRevokeSession={revokeChatSession}
+        onRevokeOtherSessions={revokeOtherChatSessions}
+        formatSessionTime={formatSessionTime}
+        onNavigateChangePassword={() => {
+          triggerHaptic('light')
+          setShowProfileDrawer(false)
+          navigate('/login?change-password=1')
+        }}
+        friends={friends}
+        onOpenAddFriends={() => {
+          setShowProfileDrawer(false)
+          setShowAddFriendModal(true)
+          setFriendModalTab('search')
+        }}
+        onStartDirectChat={(fr) => {
+          setShowProfileDrawer(false)
+          handleDirectChatStart({ id: fr.friend_id, username: fr.username, name: fr.name })
+        }}
+      />
 
       {/* ── NOTIFICATIONS CENTER DRAWER ── */}
       <NotificationsCenterDrawer
@@ -14819,6 +13405,7 @@ export default function ChatConversation() {
                   type="button"
                   onClick={() => {
                     triggerHaptic('light')
+                    draftRecovery.cancel(activeRoomId)
                     setEditingId(actionMessage.id)
                     setInputText(getMeaningfulMessageText(actionMessage))
                     handleCloseActionMenu()
@@ -18643,7 +17230,8 @@ export default function ChatConversation() {
         isLight={isLight}
       />
       <ReconnectModal
-        open={showReconnectModal}
+        key={chatUser?.id}
+        open={showReconnectModal && featureFlags?.reconnect_mvp !== false}
         onClose={() => setShowReconnectModal(false)}
         onOpenAppOnlyNotice={(title, msg) => openAppOnlyNoticeModal(title || 'JDLX Chat App Feature', msg || null)}
         isLight={isLight}

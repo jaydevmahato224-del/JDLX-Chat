@@ -156,6 +156,9 @@ function App() {
     resolvedChatTheme,
     setSystemPrefersDark,
     fetchChatBranding,
+    officialChatLogo,
+    maintenanceEnabled,
+    maintenanceMessage,
     initRealtimeAuth,
     termsAccepted,
     activeCall,
@@ -354,6 +357,16 @@ function App() {
     fetchChatBranding()
   }, [fetchChatBranding])
 
+  // While maintenance mode is on, poll branding so the app recovers on its
+  // own within seconds of an admin switching it off (no manual reopen).
+  useEffect(() => {
+    if (!maintenanceEnabled) return undefined
+    const timer = setInterval(() => {
+      if (typeof document === 'undefined' || !document.hidden) fetchChatBranding()
+    }, 20000)
+    return () => clearInterval(timer)
+  }, [maintenanceEnabled, fetchChatBranding])
+
   // Request required Android runtime permissions (Contacts, Mic, Camera, Notifications)
   // once cleanly on app open before FCM registration asks separately.
   useEffect(() => {
@@ -514,7 +527,7 @@ function App() {
       }`}
     >
       <div className={`w-12 h-12 rounded-2xl border flex items-center justify-center overflow-hidden ${isDark ? 'border-white/10 bg-[#141519]' : 'border-slate-200 bg-white shadow-sm'}`}>
-        <img src="/logo192.png" alt="" className="w-full h-full object-contain" />
+        <img src={officialChatLogo || '/logo192.png'} alt="" className="w-full h-full object-contain" />
       </div>
       <div className="space-y-1 max-w-xs">
         <p className="text-sm font-semibold">Reconnecting your session…</p>
@@ -562,6 +575,37 @@ function App() {
     </div>
   )
 
+  // Panel maintenance mode gate. Only chat/auth surfaces are gated below;
+  // /admin (to switch it off), legal and support pages stay reachable.
+  const maintenanceScreen = (
+    <div
+      role="status"
+      aria-live="polite"
+      className={`min-h-[100dvh] flex flex-col items-center justify-center gap-4 px-6 text-center ${
+        isDark ? 'bg-[#090a0c] text-white' : 'bg-[#f6f7f9] text-slate-900'
+      }`}
+    >
+      <div className={`w-12 h-12 rounded-2xl border flex items-center justify-center overflow-hidden ${isDark ? 'border-white/10 bg-[#141519]' : 'border-slate-200 bg-white shadow-sm'}`}>
+        <img src={officialChatLogo || '/logo192.png'} alt="" className="w-full h-full object-contain" />
+      </div>
+      <div className="space-y-1 max-w-xs">
+        <p className="text-sm font-semibold">We&apos;re doing maintenance</p>
+        <p className={`text-xs ${isDark ? 'text-zinc-400' : 'text-slate-500'}`}>
+          {maintenanceMessage || 'JDLX Chat is temporarily down for maintenance. Please try again shortly.'}
+        </p>
+      </div>
+      <button
+        type="button"
+        onClick={() => fetchChatBranding()}
+        className="ui-btn ui-btn-primary text-xs px-4 py-2 min-h-[38px]"
+      >
+        Check again
+      </button>
+    </div>
+  )
+
+  const gated = (element) => (maintenanceEnabled ? maintenanceScreen : element)
+
   return (
     <Router>
       <AdsRouteSync />
@@ -601,16 +645,16 @@ function App() {
             isChatAuthed ? (
               !termsAccepted ? <Navigate to="/terms" replace /> : <Navigate to="/chat" replace />
             ) : sessionReconnectPending ? (
-              sessionReconnectScreen
+              maintenanceEnabled ? maintenanceScreen : sessionReconnectScreen
             ) : (
               <Navigate to="/login" replace />
             )
           }
         />
 
-        <Route path="/login" element={<ChatLogin />} />
+        <Route path="/login" element={gated(<ChatLogin />)} />
         {/* Alias kept for backend OAuth error redirects (/chat/login?error=...) */}
-        <Route path="/chat/login" element={<ChatLogin />} />
+        <Route path="/chat/login" element={gated(<ChatLogin />)} />
 
         <Route path="/terms" element={<TermsAndConditions />} />
         <Route path="/about" element={<AboutApp />} />
@@ -625,9 +669,9 @@ function App() {
           path="/chat"
           element={
             isChatAuthed ? (
-              !termsAccepted ? <Navigate to="/terms" replace /> : <ChatConversation />
+              !termsAccepted ? <Navigate to="/terms" replace /> : maintenanceEnabled ? maintenanceScreen : <ChatConversation />
             ) : sessionReconnectPending ? (
-              sessionReconnectScreen
+              maintenanceEnabled ? maintenanceScreen : sessionReconnectScreen
             ) : (
               <Navigate to="/login" replace />
             )
@@ -636,7 +680,7 @@ function App() {
 
         {/* Invite entry (@username deep link lands here) — login page reads the
             ?ref= param itself */}
-        <Route path="/chat/invite" element={<ChatLogin />} />
+        <Route path="/chat/invite" element={gated(<ChatLogin />)} />
 
         {/* Official Chat Admin Panel */}
         <Route path="/admin" element={<AdminPanel />} />

@@ -251,6 +251,8 @@ export default function ChatLogin() {
     chatTheme,
     resolvedChatTheme,
     officialChatName,
+    officialChatLogo,
+    registrationEnabled,
     fetchChatBranding,
     toggleChatTheme,
     loginWithPassword,
@@ -297,6 +299,7 @@ export default function ChatLogin() {
   const isIOS = isIOSDevice()
   const isLight = resolvedChatTheme === 'light'
   const chatBrandName = officialChatName || 'JDLX Chat'
+  const registrationClosed = registrationEnabled === false
   const themeLabel = isIOS ? 'Dark (iOS)' : (chatTheme === 'system' ? 'System' : chatTheme === 'light' ? 'Light' : 'Dark')
   const [showIosThemeNotice, setShowIosThemeNotice] = useState(false)
 
@@ -393,6 +396,11 @@ export default function ChatLogin() {
   const cpPasswordsMismatch = cpConfirmPassword.length > 0 && cpNewPassword !== cpConfirmPassword
 
   const switchAuthMode = (nextMode) => {
+    if (nextMode === 'register' && registrationClosed) {
+      setAuthMode('signin')
+      setErrorMsg('New registrations are currently closed. Existing users can sign in as usual.')
+      return
+    }
     setAuthMode(nextMode)
     setErrorMsg('')
   }
@@ -437,7 +445,11 @@ export default function ChatLogin() {
         const ticketPayload = parseGoogleTicket(parsed.ticket)
         Promise.resolve().then(() => {
           setGoogleSignupTicket(parsed.ticket)
-          setAuthMode('register')
+          if (useChatStore.getState().registrationEnabled === false) {
+            setErrorMsg('New registrations are currently closed. Existing users can sign in as usual.')
+          } else {
+            setAuthMode('register')
+          }
           setRegFullName(ticketPayload?.name || '')
           setRegEmail(ticketPayload?.email || '')
         })
@@ -521,10 +533,14 @@ export default function ChatLogin() {
           if (ticket) {
             const payload = parseGoogleTicket(ticket)
             setGoogleSignupTicket(ticket)
-            setAuthMode('register')
+            if (useChatStore.getState().registrationEnabled === false) {
+              setErrorMsg('New registrations are currently closed. Existing users can sign in as usual.')
+            } else {
+              setAuthMode('register')
+            }
             setRegFullName(payload?.name || '')
             setRegEmail(payload?.email || '')
-            setErrorMsg('')
+            if (useChatStore.getState().registrationEnabled !== false) setErrorMsg('')
             return
           }
           if (!code) return
@@ -652,6 +668,10 @@ export default function ChatLogin() {
   const handleRegisterSubmit = async (e) => {
     e.preventDefault()
     setErrorMsg('')
+    if (registrationClosed) {
+      setErrorMsg('New registrations are currently closed. Existing users can sign in as usual.')
+      return
+    }
 
     const cleanFullName = regFullName.trim()
     const cleanUsername = regUsername.trim()
@@ -879,7 +899,7 @@ export default function ChatLogin() {
               <div className={`h-9 w-9 shrink-0 overflow-hidden rounded-xl border ${
                 isLight ? 'border-slate-200 bg-white shadow-xs' : 'border-white/10 bg-[#14171b]'
               }`}>
-                <img src="/logo192.png" alt={chatBrandName} className="h-full w-full object-contain" />
+                <img src={officialChatLogo || '/logo192.png'} alt={chatBrandName} className="h-full w-full object-contain" />
               </div>
               <div className="min-w-0">
                 <p className={`truncate text-[14.5px] font-bold leading-tight tracking-tight ${
@@ -1061,11 +1081,23 @@ export default function ChatLogin() {
               </div>
             )}
 
+            {registrationClosed && (
+              <div className={`mb-4 flex items-center gap-2.5 rounded-2xl border px-3.5 py-2.5 text-[12px] font-medium leading-snug ${
+                isLight
+                  ? 'border-amber-200 bg-amber-50/80 text-amber-950'
+                  : 'border-amber-500/25 bg-amber-500/[0.08] text-amber-200'
+              }`}>
+                <span className="min-w-0 break-words">
+                  New registrations are currently closed. Existing users can sign in as usual.
+                </span>
+              </div>
+            )}
+
             {/* Tactile Segmented Mode Switcher */}
             <div
               role="tablist"
               aria-label="Account actions"
-              className={`mb-4 grid ${chatToken ? 'grid-cols-3' : 'grid-cols-2'} gap-1.5 rounded-2xl p-1.5 ${
+              className={`mb-4 grid ${chatToken ? (registrationClosed ? 'grid-cols-2' : 'grid-cols-3') : (registrationClosed ? 'grid-cols-1' : 'grid-cols-2')} gap-1.5 rounded-2xl p-1.5 ${
                 isLight ? 'bg-slate-100/90' : 'bg-white/[0.05]'
               }`}
             >
@@ -1089,6 +1121,7 @@ export default function ChatLogin() {
                 <span>Sign in</span>
               </button>
 
+              {!registrationClosed && (
               <button
                 type="button"
                 role="tab"
@@ -1108,6 +1141,7 @@ export default function ChatLogin() {
                 <UserPlus className={`h-3.5 w-3.5 shrink-0 ${chatToken ? 'hidden min-[400px]:block' : ''}`} />
                 <span>Create account</span>
               </button>
+              )}
 
               {chatToken && (
                 <button
@@ -1259,6 +1293,7 @@ export default function ChatLogin() {
 
                 {/* Quick Navigation & Support Row */}
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  {!registrationClosed && (
                   <button
                     type="button"
                     onClick={() => switchAuthMode('register')}
@@ -1268,6 +1303,7 @@ export default function ChatLogin() {
                   >
                     Create an account →
                   </button>
+                  )}
                   <Link
                     to="/support"
                     className={`text-xs font-medium underline-offset-4 transition-colors hover:underline ${
@@ -1386,7 +1422,7 @@ export default function ChatLogin() {
             )}
 
             {/* TAB 2: CREATE ACCOUNT FORM */}
-            {authMode === 'register' && (
+            {authMode === 'register' && !registrationClosed && (
               <form onSubmit={handleRegisterSubmit} className="space-y-4">
                 {googleSignupTicket && (
                   <div className={`flex items-start gap-2.5 rounded-2xl border p-3 text-[12px] font-medium leading-snug ${

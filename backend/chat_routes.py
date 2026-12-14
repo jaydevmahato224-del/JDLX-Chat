@@ -272,6 +272,111 @@ CHAT_MEDIA_EXTENSIONS = {
     'document': {'pdf'},
 }
 
+# Panel-controlled runtime limits, backed by system_settings rows written via
+# POST /admin/settings. Every reader is fail-safe: a missing row, garbage
+# value or unreadable DB returns exactly the pre-existing constant/default,
+# so behaviour with no panel overrides is byte-for-byte the old behaviour.
+# Values are clamped so a stray generic-settings edit cannot create absurd
+# sessions (e.g. a 10-year access token) or exceed the 32MB global body cap.
+_PANEL_SETTING_CACHE = {}
+_PANEL_SETTING_CACHE_LOCK = threading.Lock()
+_PANEL_SETTING_CACHE_TTL_S = 20
+
+
+def _cached_system_setting(key, default=''):
+    now = time.monotonic()
+    with _PANEL_SETTING_CACHE_LOCK:
+        hit = _PANEL_SETTING_CACHE.get(key)
+    if hit and hit[1] > now:
+        return hit[0]
+    value = None
+    conn = None
+    try:
+        conn = get_db()
+        row = conn.execute(
+            "SELECT value FROM system_settings WHERE key = ? LIMIT 1", (key,)
+        ).fetchone()
+        if row is not None:
+            value = row[0] if not hasattr(row, 'keys') else row['value']
+    except Exception:
+        value = None
+    finally:
+        if conn is not None:
+            conn.close()
+    if value is None:
+        # DB unreachable/missing: keep serving the last good value (or the
+        # default) for a few seconds instead of hammering the DB per call.
+        with _PANEL_SETTING_CACHE_LOCK:
+            stale = _PANEL_SETTING_CACHE.get(key)
+        if stale:
+            return stale[0]
+        value = default
+        expires = now + 5
+    else:
+        expires = now + _PANEL_SETTING_CACHE_TTL_S
+    with _PANEL_SETTING_CACHE_LOCK:
+        _PANEL_SETTING_CACHE[key] = (str(value), expires)
+    return str(value)
+
+
+def _cached_setting_int(key, default, minimum, maximum):
+    raw = _cached_system_setting(key, '')
+    try:
+        parsed = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(maximum, parsed))
+
+
+def _setting_is_true(key):
+    return _cached_system_setting(key, '').strip().lower() == 'true'
+
+
+def _access_token_ttl_seconds():
+    # Default 24h (CHAT_ACCESS_TTL_SECONDS); existing tokens keep their exp.
+    return _cached_setting_int('session_access_ttl_hours', 24, 1, 720) * 3600
+
+
+def _refresh_token_ttl_seconds():
+    # Default 90d (CHAT_REFRESH_TTL_SECONDS == inactivity logout window).
+    return _cached_setting_int('session_refresh_ttl_days', 90, 1, 365) * 86400
+
+
+def _media_limit_bytes(kind):
+    default_mb = CHAT_MEDIA_LIMITS.get(kind, 32 * 1024 * 1024) // (1024 * 1024)
+    mb = _cached_setting_int(f'media_{kind}_max_mb', default_mb, 1, 32)
+    return mb * 1024 * 1024
+
+
+def _rate_limits_disabled():
+    return _setting_is_true('rate_limits_disabled')
+
+
+def _registration_enabled():
+    # Fail-open: only the exact stored value 'false' closes registrations.
+    # Read directly (uncached): this gates low-frequency sign-up endpoints, and
+    # an admin toggle must apply to the very next attempt.
+    conn = None
+    try:
+        conn = get_db()
+        row = conn.execute(
+            "SELECT value FROM system_settings WHERE key = 'registration_enabled' LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return True
+        value = row['value'] if hasattr(row, 'keys') else row[0]
+        return str(value or '').strip().lower() != 'false'
+    except Exception:
+        return True
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _registration_closed_response():
+    return error_response("New registrations are currently closed. Please try again later.", 403)
+
+
 # The canonical MIME for a given (kind, content). Used to verify the extension
 # actually matches what the content claims to be (no HTML/JS/execution code
 # disguised as a supported attachment).
@@ -663,7 +768,9 @@ def check_chat_rate_limits(entries, commit=True):
     """
     # Honor the app-wide test escape hatch (same contract as app.py's own custom
     # limiter): headless test runs must never 429 on the chat endpoints.
-    if os.environ.get("DISABLE_RATE_LIMIT") == "1":
+    # The panel's rate_limits_disabled setting (super-admin only, default off)
+    # is the DB-backed equivalent of that env hatch.
+    if os.environ.get("DISABLE_RATE_LIMIT") == "1" or _rate_limits_disabled():
         return True
 
     now = int(time.time())
@@ -719,7 +826,7 @@ def _check_memory_rate_limit(scope, key, max_requests=120, window_seconds=60):
     Avoids consuming SQLite's single writer lock on every routine poll request
     while preserving per-user abuse protection and DISABLE_RATE_LIMIT.
     """
-    if os.environ.get("DISABLE_RATE_LIMIT") == "1":
+    if os.environ.get("DISABLE_RATE_LIMIT") == "1" or _rate_limits_disabled():
         return True
     now = int(time.time())
     bucket_key = f"{scope}:{key}"
@@ -749,7 +856,7 @@ _CHAT_LOGIN_LOCK_WINDOW_S = 900
 
 def _is_login_account_locked(acct_key):
     """True when an account identifier hit repeated failed logins (no write on check)."""
-    if not acct_key or os.environ.get("DISABLE_RATE_LIMIT") == "1":
+    if not acct_key or os.environ.get("DISABLE_RATE_LIMIT") == "1" or _rate_limits_disabled():
         return False
     now = int(time.time())
     db_key = f"chat_login_acct:{acct_key}"
@@ -927,7 +1034,7 @@ def _set_chat_refresh_cookie(response, refresh_token):
     response.set_cookie(
         CHAT_REFRESH_COOKIE_NAME,
         refresh_token,
-        max_age=CHAT_REFRESH_TTL_SECONDS,
+        max_age=_refresh_token_ttl_seconds(),
         **_chat_refresh_cookie_settings(),
     )
     return response
@@ -1073,7 +1180,7 @@ def _touch_user_session_activity(user_id, now_ts=None):
             return
         _session_touch_ts[key] = now
 
-    new_exp = now + CHAT_INACTIVITY_LOGOUT_SECONDS
+    new_exp = now + _refresh_token_ttl_seconds()
     conn = None
     try:
         conn = get_db()
@@ -1383,7 +1490,7 @@ def issue_chat_token(
     secret = get_secret_key()
     fid = family_id or secrets.token_hex(12)
     jti = refresh_jti or secrets.token_hex(16)
-    refresh_exp = now + CHAT_REFRESH_TTL_SECONDS
+    refresh_exp = now + _refresh_token_ttl_seconds()
 
     access_payload = {
         'user_id': user_id,
@@ -1397,7 +1504,7 @@ def issue_chat_token(
         # this 24h access token to expire (see chat_session_revocations).
         'fid': fid,
         'iat': now,
-        'exp': now + CHAT_ACCESS_TTL_SECONDS
+        'exp': now + _access_token_ttl_seconds()
     }
     refresh_payload = {
         'user_id': user_id,
@@ -1859,7 +1966,7 @@ def chat_auth_refresh():
                     int(tok_row['created_at'] or 0) if 'created_at' in tok_row.keys() else 0,
                     int(issued_at or 0),
                 )
-            if last_active_ts and (now_ts - last_active_ts) >= CHAT_INACTIVITY_LOGOUT_SECONDS:
+            if last_active_ts and (now_ts - last_active_ts) >= _refresh_token_ttl_seconds():
                 cursor.execute(
                     "UPDATE chat_refresh_tokens SET revoked = 1 WHERE family_id = ?",
                     (family_id,),
@@ -1906,7 +2013,7 @@ def chat_auth_refresh():
                 token_jti,
                 family_id,
                 user_id,
-                int(payload.get('exp') or (now_ts + CHAT_REFRESH_TTL_SECONDS)),
+                int(payload.get('exp') or (now_ts + _refresh_token_ttl_seconds())),
                 now_ts,
                 cursor=cursor,
                 rotated_at=now_ts,
@@ -2749,6 +2856,8 @@ def chat_login_mobile():
     client_ip = get_client_ip_address()
     if not check_chat_rate_limit("mobile_login", client_ip, max_requests=10, window_seconds=300):
         return error_response("Too many login attempts. Please wait 5 minutes before trying again.", 429)
+    if not _registration_enabled():
+        return _registration_closed_response()
 
     data = request.get_json(silent=True) or {}
     full_name = (data.get('full_name') or data.get('name') or '').strip()
@@ -2846,6 +2955,8 @@ def chat_auth_register():
     client_ip = get_client_ip_address()
     if not check_chat_rate_limit("register", client_ip, max_requests=10, window_seconds=300):
         return error_response("Too many registration attempts. Please wait a few minutes before trying again.", 429)
+    if not _registration_enabled():
+        return _registration_closed_response()
 
     data = request.get_json(silent=True) or {}
     full_name = (data.get('full_name') or data.get('name') or '').strip()
@@ -2995,6 +3106,9 @@ def chat_google_complete_signup():
     email = (payload.get('email') or '').strip().lower()
     picture = (payload.get('picture') or '').strip() or None
     existing_user_id = payload.get('existing_user_id')
+    # An existing account linking Google is a sign-in, not a registration.
+    if not existing_user_id and not _registration_enabled():
+        return _registration_closed_response()
     if email == 'team@jdlxchat.in':
         return error_response("This email is reserved for JDLX Chat Team.", 403)
     if not google_sub or not is_valid_chat_email(email):
@@ -7419,7 +7533,7 @@ def upload_chat_media():
         )
 
     # Read one byte past the per-kind cap: never buffer an unbounded body.
-    size_limit = CHAT_MEDIA_LIMITS[declared_kind]
+    size_limit = _media_limit_bytes(declared_kind)
     file_bytes = file.read(size_limit + 1)
     if len(file_bytes) > size_limit:
         return error_response(
@@ -7798,6 +7912,11 @@ def admin_send_broadcast():
             if not isinstance(extended, list):
                 return extended
             conn.commit()
+            _log_chat_admin_audit(
+                conn, 'ADMIN_BROADCAST', 'official_chat_rooms', None,
+                f"mode={mode}, delivered={len(extended)}",
+            )
+            conn.commit()
             recipient_ids = {uid for uid, _rid, _mid in extended}
             push_web = push_fcm = 0
             if send_push and recipient_ids:
@@ -7867,6 +7986,11 @@ def admin_send_broadcast():
                (user_id, title, message, sender_id, broadcast_type, is_read, created_at)
                VALUES (?, ?, ?, ?, 'broadcast', 0, datetime('now'))""",
             [(uid, title, message[:500], team_id) for uid in target_ids],
+        )
+        conn.commit()
+        _log_chat_admin_audit(
+            conn, 'ADMIN_BROADCAST', 'official_chat_notifications', None,
+            f"mode={mode}, delivered={len(target_ids)}",
         )
         conn.commit()
 
@@ -9808,7 +9932,8 @@ def get_chat_branding():
             "('official_chat_logo', 'official_chat_name', 'official_chat_terms_text', "
             "'official_chat_privacy_text', 'official_chat_grievance_text', "
             "'official_chat_child_safety_text', 'official_chat_account_deletion_text', "
-            "'official_chat_grievance_officer')"
+            "'official_chat_grievance_officer', 'registration_enabled', "
+            "'construction_mode', 'construction_mode_message', 'support_email')"
         )
         branding = {
             'official_chat_logo': '',
@@ -9819,9 +9944,27 @@ def get_chat_branding():
             'official_chat_child_safety_text': '',
             'official_chat_account_deletion_text': '',
             'official_chat_grievance_officer': '',
+            'registration_enabled': True,
+            'maintenance_enabled': False,
+            'maintenance_message': '',
+            'support_email': 'support@jdlxmobile.in',
         }
+        raw_settings = {}
         for row in cursor.fetchall():
-            branding[row['key']] = row['value']
+            raw_settings[row['key']] = row['value']
+            if row['key'] in branding:
+                branding[row['key']] = row['value']
+        # Panel runtime gates ride along so the app shell can react without a
+        # second public endpoint. Missing/garbage rows keep today's defaults:
+        # registration open, maintenance off, historical support email.
+        branding['registration_enabled'] = str(raw_settings.get('registration_enabled') or '').strip().lower() != 'false'
+        branding['maintenance_enabled'] = str(raw_settings.get('construction_mode') or '').strip().lower() == 'true'
+        branding['maintenance_message'] = str(raw_settings.get('construction_mode_message') or '').strip()
+        support_email = str(raw_settings.get('support_email') or '').strip()
+        branding['support_email'] = (
+            support_email if re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", support_email)
+            else 'support@jdlxmobile.in'
+        )
         if branding.get('official_chat_logo') and not _db_module.is_valid_official_chat_logo(
             cursor,
             branding['official_chat_logo'],
@@ -9829,9 +9972,10 @@ def get_chat_branding():
         ):
             branding['official_chat_logo'] = ''
         body, status = success_response(branding, 'Chat branding')
-        # Branding changes rarely; a short shared cache keeps this off the DB
-        # on every cold page load without hiding an admin rename for long.
-        body.headers['Cache-Control'] = 'public, max-age=300'
+        # Short shared cache (30s, matching the app's refetch cycle) so a
+        # maintenance/registration toggle reaches open sessions within a
+        # cycle without making branding a per-request DB hit.
+        body.headers['Cache-Control'] = 'public, max-age=30'
         return body, status
     finally:
         conn.close()
@@ -9851,12 +9995,31 @@ def _ads_flag_enabled(value):
     return str(value or '').strip().lower() == 'true'
 
 
+_ADS_SMARTLINK_SETTING_KEY = 'ads_smartlink_url'
+_ADS_INPAGE_ZONE_SETTING_KEY = 'ads_inpage_zone'
+_ADS_SMARTLINK_RE = re.compile(r"^https://uplcm\.com/4/[1-9][0-9]*$")
+_ADS_ZONE_RE = re.compile(r"^[1-9][0-9]*$")
+
+
+def _ads_smartlink_url(value):
+    text = str(value or '').strip()
+    return text if _ADS_SMARTLINK_RE.match(text) else ''
+
+
+def _ads_inpage_zone(value):
+    text = str(value or '').strip()
+    return text if len(text) <= 20 and _ADS_ZONE_RE.match(text) else ''
+
+
 def _read_ads_settings(cursor):
     cursor.execute(
         "SELECT key, value FROM system_settings WHERE key IN "
-        "('ads_enabled', 'ads_banner_enabled', 'ads_native_enabled')"
+        "('ads_enabled', 'ads_banner_enabled', 'ads_native_enabled', ?, ?)",
+        (_ADS_SMARTLINK_SETTING_KEY, _ADS_INPAGE_ZONE_SETTING_KEY),
     )
     settings = {key: 'false' for key in _ADS_SETTING_KEYS}
+    settings[_ADS_SMARTLINK_SETTING_KEY] = ''
+    settings[_ADS_INPAGE_ZONE_SETTING_KEY] = ''
     for row in cursor.fetchall():
         settings[row['key']] = row['value']
     return settings
@@ -9875,6 +10038,8 @@ def get_chat_ads_config():
         'ads_enabled': False,
         'ads_banner_enabled': False,
         'ads_native_enabled': False,
+        'smartlink_url': '',
+        'inpage_zone': '',
     }
     conn = get_db()
     try:
@@ -9882,9 +10047,15 @@ def get_chat_ads_config():
         settings = _read_ads_settings(cursor)
         for key in _ADS_SETTING_KEYS:
             config[key] = _ads_flag_enabled(settings.get(key))
+        # Panel-set placements (validated again on read): empty means the
+        # client keeps its build-time defaults.
+        config['smartlink_url'] = _ads_smartlink_url(settings.get(_ADS_SMARTLINK_SETTING_KEY))
+        config['inpage_zone'] = _ads_inpage_zone(settings.get(_ADS_INPAGE_ZONE_SETTING_KEY))
     except Exception:
         # Fail closed: never let a config-read failure enable ads.
         config = {key: False for key in _ADS_SETTING_KEYS}
+        config['smartlink_url'] = ''
+        config['inpage_zone'] = ''
     finally:
         conn.close()
     body, status = success_response(config, 'Chat ads config')
@@ -9910,6 +10081,43 @@ def get_chat_admin_settings():
         # Ads toggles ride along for the admin panel; missing rows read as
         # 'false' (fail-closed) exactly like the public /ads-config route.
         settings.update(_read_ads_settings(cursor))
+        # Panel runtime controls: every key defaults to today's behaviour.
+        extra_keys = (
+            'registration_enabled', 'construction_mode', 'construction_mode_message',
+            'support_email', 'apk_version_name', 'apk_version_code',
+            'apk_min_version_code', 'apk_force_update', 'apk_download_url',
+            'session_access_ttl_hours', 'session_refresh_ttl_days',
+            'media_image_max_mb', 'media_avatar_max_mb', 'media_audio_max_mb',
+            'media_video_max_mb', 'media_document_max_mb', 'rate_limits_disabled',
+        )
+        cursor.execute(
+            f"SELECT key, value FROM system_settings WHERE key IN ({', '.join('?' for _ in extra_keys)})",
+            extra_keys,
+        )
+        extra = {row['key']: row['value'] for row in cursor.fetchall()}
+
+        def _extra_int(key, default):
+            try:
+                return int(str(extra.get(key)).strip())
+            except (TypeError, ValueError):
+                return default
+
+        settings['registration_enabled'] = str(extra.get('registration_enabled') or '').strip().lower() != 'false'
+        settings['construction_mode'] = str(extra.get('construction_mode') or '').strip().lower() == 'true'
+        settings['construction_mode_message'] = str(extra.get('construction_mode_message') or '')
+        settings['support_email'] = str(extra.get('support_email') or 'support@jdlxmobile.in')
+        settings['apk_version_name'] = str(extra.get('apk_version_name') or '')
+        settings['apk_version_code'] = _extra_int('apk_version_code', 0)
+        settings['apk_min_version_code'] = _extra_int('apk_min_version_code', 0)
+        settings['apk_force_update'] = str(extra.get('apk_force_update') or '').strip().lower() == 'true'
+        settings['apk_download_url'] = str(extra.get('apk_download_url') or '')
+        settings['session_access_ttl_hours'] = _extra_int('session_access_ttl_hours', 24)
+        settings['session_refresh_ttl_days'] = _extra_int('session_refresh_ttl_days', 90)
+        for _kind, _default_bytes in CHAT_MEDIA_LIMITS.items():
+            settings[f'media_{_kind}_max_mb'] = _extra_int(
+                f'media_{_kind}_max_mb', _default_bytes // (1024 * 1024)
+            )
+        settings['rate_limits_disabled'] = str(extra.get('rate_limits_disabled') or '').strip().lower() == 'true'
         return success_response(settings, "Chat settings retrieved")
     finally:
         conn.close()
@@ -9939,6 +10147,81 @@ def update_chat_admin_settings():
             ads_updates[ads_key] = raw_ads_val.strip().lower()
         else:
             return error_response(f"Invalid value for {ads_key}", 400)
+    # Panel runtime controls: registration gate, maintenance mode, APK
+    # release overrides, session/media limits, ads placements, support
+    # email. Same strict validation as the ads toggles above; every key is
+    # optional so branding-only saves never rewrite unrelated state.
+    _panel_bool_keys = ('registration_enabled', 'construction_mode', 'apk_force_update', 'rate_limits_disabled')
+    panel_updates = {}
+    for bool_key in _panel_bool_keys:
+        if bool_key not in data:
+            continue
+        raw_bool_val = data.get(bool_key)
+        if isinstance(raw_bool_val, bool):
+            panel_updates[bool_key] = 'true' if raw_bool_val else 'false'
+        elif isinstance(raw_bool_val, str) and raw_bool_val.strip().lower() in ('true', 'false'):
+            panel_updates[bool_key] = raw_bool_val.strip().lower()
+        else:
+            return error_response(f"Invalid value for {bool_key}", 400)
+    if 'rate_limits_disabled' in panel_updates:
+        _role = str((getattr(request, 'admin_user', None) or {}).get('role') or '').strip().lower()
+        if _role != 'super_admin':
+            return error_response("Disabling rate limits requires a super admin", 403)
+
+    def _panel_int_value(int_key, minimum, maximum):
+        if int_key not in data:
+            return None
+        raw_int_val = data.get(int_key)
+        if isinstance(raw_int_val, bool):
+            return 'invalid'
+        try:
+            parsed_int = int(str(raw_int_val).strip())
+        except (TypeError, ValueError):
+            return 'invalid'
+        if parsed_int < minimum or parsed_int > maximum:
+            return 'invalid'
+        return str(parsed_int)
+
+    for int_key, _lo, _hi in (
+        ('session_access_ttl_hours', 1, 720),
+        ('session_refresh_ttl_days', 1, 365),
+        ('apk_version_code', 0, 999999999),
+        ('apk_min_version_code', 0, 999999999),
+        ('media_image_max_mb', 1, 32),
+        ('media_avatar_max_mb', 1, 32),
+        ('media_audio_max_mb', 1, 32),
+        ('media_video_max_mb', 1, 32),
+        ('media_document_max_mb', 1, 32),
+    ):
+        parsed_val = _panel_int_value(int_key, _lo, _hi)
+        if parsed_val == 'invalid':
+            return error_response(f"Invalid value for {int_key}", 400)
+        if parsed_val is not None:
+            panel_updates[int_key] = parsed_val
+    if 'construction_mode_message' in data:
+        panel_updates['construction_mode_message'] = str(data.get('construction_mode_message') or '').strip()[:300]
+    if 'support_email' in data:
+        _support_email = str(data.get('support_email') or '').strip()
+        if _support_email and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", _support_email):
+            return error_response("Invalid value for support_email", 400)
+        panel_updates['support_email'] = _support_email
+    if _ADS_SMARTLINK_SETTING_KEY in data:
+        _smartlink_val = str(data.get(_ADS_SMARTLINK_SETTING_KEY) or '').strip()
+        if _smartlink_val and not _ADS_SMARTLINK_RE.match(_smartlink_val):
+            return error_response(f"Invalid value for {_ADS_SMARTLINK_SETTING_KEY}", 400)
+        panel_updates[_ADS_SMARTLINK_SETTING_KEY] = _smartlink_val
+    if _ADS_INPAGE_ZONE_SETTING_KEY in data:
+        _zone_val = str(data.get(_ADS_INPAGE_ZONE_SETTING_KEY) or '').strip()
+        if _zone_val and not (len(_zone_val) <= 20 and _ADS_ZONE_RE.match(_zone_val)):
+            return error_response(f"Invalid value for {_ADS_INPAGE_ZONE_SETTING_KEY}", 400)
+        panel_updates[_ADS_INPAGE_ZONE_SETTING_KEY] = _zone_val
+    if 'apk_version_name' in data:
+        panel_updates['apk_version_name'] = str(data.get('apk_version_name') or '').strip()[:40]
+    if 'apk_download_url' in data:
+        _apk_url_val = str(data.get('apk_download_url') or '').strip()
+        if _apk_url_val and not (_apk_url_val.startswith('https://') and len(_apk_url_val) <= 500):
+            return error_response("Invalid value for apk_download_url", 400)
+        panel_updates['apk_download_url'] = _apk_url_val
     conn = get_db()
     try:
         cursor = conn.cursor()
@@ -9963,16 +10246,31 @@ def update_chat_admin_settings():
                    ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
                 (ads_key, ads_val)
             )
+        for panel_key, panel_val in panel_updates.items():
+            cursor.execute(
+                """INSERT INTO system_settings (key, value) VALUES (?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                (panel_key, panel_val)
+            )
+        _audit_key_order = dict.fromkeys((
+            'official_chat_logo', 'official_chat_name', *_ADS_SETTING_KEYS,
+            _ADS_SMARTLINK_SETTING_KEY, _ADS_INPAGE_ZONE_SETTING_KEY,
+            *panel_updates.keys(),
+        ))
         _log_chat_admin_audit(
             conn,
             'CHAT_SETTINGS_UPDATE',
             'system_settings',
             None,
-            f"Updated keys: {', '.join(k for k in ('official_chat_logo', 'official_chat_name', *_ADS_SETTING_KEYS) if k in data)}",
+            f"Updated keys: {', '.join(k for k in _audit_key_order if k in data)}",
         )
         conn.commit()
     finally:
         conn.close()
+
+    # Apply panel limit/toggle changes to hot readers immediately.
+    with _PANEL_SETTING_CACHE_LOCK:
+        _PANEL_SETTING_CACHE.clear()
 
     # Clear cache
     try:
@@ -9982,6 +10280,110 @@ def update_chat_admin_settings():
         pass
 
     return success_response(None, "Official Chat settings updated successfully")
+
+
+@chat_bp.route('/admin/maintenance-mode', methods=['POST'])
+@admin_token_required
+def update_chat_maintenance_mode():
+    """Toggle chat maintenance mode (config-admin).
+
+    While on, the app-level gate in chat_app answers 503 to regular chat API
+    calls; admin panel, health and branding stay reachable so the mode can
+    always be switched back off from here. Default off, fail-open on errors.
+    """
+    if denied := _require_chat_config_admin():
+        return denied
+    data = request.get_json(silent=True) or {}
+    raw_enabled = data.get('enabled')
+    if isinstance(raw_enabled, bool):
+        enabled_val = raw_enabled
+    elif isinstance(raw_enabled, str) and raw_enabled.strip().lower() in ('true', 'false'):
+        enabled_val = raw_enabled.strip().lower() == 'true'
+    else:
+        return error_response("Invalid value for enabled", 400)
+    message_val = None
+    if 'message' in data:
+        message_val = str(data.get('message') or '').strip()[:300]
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            """INSERT INTO system_settings (key, value) VALUES ('construction_mode', ?)
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+            ('true' if enabled_val else 'false',),
+        )
+        if message_val is not None:
+            cursor.execute(
+                """INSERT INTO system_settings (key, value) VALUES ('construction_mode_message', ?)
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                (message_val,),
+            )
+        _log_chat_admin_audit(
+            conn, 'CHAT_MAINTENANCE_MODE', 'system_settings', None,
+            f"construction_mode={'true' if enabled_val else 'false'}",
+        )
+        conn.commit()
+        if message_val is None:
+            row = cursor.execute(
+                "SELECT value FROM system_settings WHERE key = 'construction_mode_message' LIMIT 1"
+            ).fetchone()
+            message_val = str(row['value'] if row else '') or ''
+        return success_response({
+            'construction_mode': enabled_val,
+            'construction_mode_message': message_val or '',
+        }, "Maintenance mode updated")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/apk-release', methods=['GET'])
+def get_chat_apk_release():
+    """Panel-set APK release overrides (camelCase, only keys actually set).
+
+    The web client merges these over its static apk-release.json, so fields
+    the panel never touched keep their shipped values. No-store: an admin
+    force-update must reach clients on their next check, not a cache cycle.
+    """
+    overrides = {}
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT key, value FROM system_settings WHERE key IN "
+            "('apk_version_name', 'apk_version_code', 'apk_min_version_code', "
+            "'apk_force_update', 'apk_download_url')"
+        )
+        stored = {row['key']: row['value'] for row in cursor.fetchall()}
+    except Exception:
+        stored = {}
+    finally:
+        conn.close()
+
+    def _stored_int(key):
+        try:
+            return int(str(stored.get(key)).strip())
+        except (TypeError, ValueError):
+            return 0
+
+    version_name = str(stored.get('apk_version_name') or '').strip()
+    if version_name:
+        overrides['versionName'] = version_name
+    version_code = _stored_int('apk_version_code')
+    if version_code > 0:
+        overrides['versionCode'] = version_code
+    min_code = _stored_int('apk_min_version_code')
+    if min_code > 0:
+        overrides['minSupportedVersionCode'] = min_code
+    if 'apk_force_update' in stored:
+        overrides['forceUpdate'] = str(stored.get('apk_force_update') or '').strip().lower() == 'true'
+    download_url = str(stored.get('apk_download_url') or '').strip()
+    if download_url.startswith('https://'):
+        overrides['downloadUrl'] = download_url
+
+    response = jsonify(overrides)
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 
 @chat_bp.route('/admin/upload-logo', methods=['POST'])

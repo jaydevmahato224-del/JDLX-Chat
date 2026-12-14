@@ -23,6 +23,33 @@ logger = logging.getLogger(__name__)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(BASE_DIR, ".env"), override=False)
 
+
+def _load_runtime_env_overrides_file():
+    """Apply admin-panel env overrides persisted at boot (same-deploy restarts).
+
+    The DB table `admin_env_overrides` is the source of truth; this JSON file
+    is only a boot cache so import-time constants (Turso creds, JWT secret)
+    can pick overrides up before any DB connection exists. Written solely by
+    the super-admin env endpoint. Skipped under pytest so test runs can never
+    inherit a developer machine's overrides.
+    """
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    path = os.path.join(BASE_DIR, "runtime_env.local.json")
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return
+    if not isinstance(data, dict):
+        return
+    for key, value in data.items():
+        if re.fullmatch(r"[A-Z][A-Z0-9_]*", str(key)) and isinstance(value, str) and value:
+            os.environ[key] = value
+
+
+_load_runtime_env_overrides_file()
+
 # Local-testing escape hatch: set FORCE_LOCAL_DB=1 in the environment to run
 # against the local SQLite file even when Turso credentials are present in .env.
 # This only controls which DB connection is used — no business logic is changed.
@@ -1312,6 +1339,7 @@ def chat_schema_is_current():
         "chat_refresh_tokens",
         "chat_session_revocations",
         "chat_feature_flags",
+        "admin_env_overrides",
         "chat_feature_analytics",
         "chat_user_moods",
         "chat_user_mood_responses",
@@ -1361,6 +1389,7 @@ def chat_schema_is_current():
         },
         "official_chat_notifications": {"is_read", "sender_id", "broadcast_type"},
         "chat_push_tokens": {"supports_rich_chat_push"},
+        "chat_reconnect_settings": {"reminder_language"},
         "chat_refresh_tokens": {
             "last_active_at", "device_fp", "device_label", "user_agent", "ip_address",
         },
@@ -3359,6 +3388,18 @@ def init_db():
         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )''')
 
+    # Admin-panel env overrides (super-admin only, values never returned by
+    # the API — masked presence only). previous_value preserves the hosting
+    # env value so deleting an override restores it exactly.
+    cursor.execute('''CREATE TABLE IF NOT EXISTS admin_env_overrides (
+        env_key TEXT PRIMARY KEY,
+        env_value TEXT NOT NULL,
+        previous_value TEXT,
+        had_previous INTEGER NOT NULL DEFAULT 0,
+        updated_by INTEGER,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )''')
+
     # Privacy-preserving aggregate counters ONLY (never stores message text or PII).
     cursor.execute('''CREATE TABLE IF NOT EXISTS chat_feature_analytics (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -3401,8 +3442,10 @@ def init_db():
         quiet_end TEXT DEFAULT '08:00',
         lock_screen_privacy INTEGER NOT NULL DEFAULT 1,
         timezone TEXT DEFAULT 'Asia/Kolkata',
+        reminder_language TEXT NOT NULL DEFAULT 'mixed',
         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )''')
+    ensure_columns('chat_reconnect_settings', [('reminder_language', "TEXT NOT NULL DEFAULT 'mixed'")])
     cursor.execute('''CREATE TABLE IF NOT EXISTS chat_reconnect_room_state (
         user_id INTEGER NOT NULL,
         room_id INTEGER NOT NULL,

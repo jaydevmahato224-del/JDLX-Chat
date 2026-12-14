@@ -1,5 +1,6 @@
 import { Lock } from 'lucide-react'
 import LegalPolicyPage from '../components/LegalPolicyPage'
+import { useChatStore } from '../store/useChatStore'
 
 const DEFAULT_PRIVACY = `# Privacy Policy
 
@@ -77,13 +78,15 @@ If you have questions about this Privacy Policy or your data, contact us at supp
 `
 
 export default function PrivacyPolicy() {
+  const supportEmail = useChatStore((s) => s.supportEmail) || 'support@jdlxmobile.in'
+  const defaultContentWithEmail = DEFAULT_PRIVACY.replaceAll('support@jdlxmobile.in', supportEmail)
   return (
     <LegalPolicyPage
       title="Privacy Policy"
       subtitle="Your data, your control"
       icon={Lock}
       brandingField="official_chat_privacy_text"
-      defaultContent={DEFAULT_PRIVACY}
+      defaultContent={defaultContentWithEmail}
       contentId="privacy-content"
       checkboxId="privacy-checkbox"
       primaryLabel="Privacy Policy"

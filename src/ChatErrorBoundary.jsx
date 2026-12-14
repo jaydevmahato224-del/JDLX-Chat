@@ -1,5 +1,6 @@
 import React from 'react'
 import { apiFetch, clearMemoryChatToken, scrubLegacyAuthStorage, setChatSessionHint } from './utils/apiFetch'
+import { useChatStore } from './store/useChatStore'
 
 function getSafeErrorCode(error) {
   const raw = String(error?.name || error?.message || '').toLowerCase()
@@ -104,6 +105,7 @@ export class ChatErrorBoundary extends React.Component {
       const devMessage = import.meta.env.DEV
         ? (this.state.error?.message || String(this.state.error || ''))
         : ''
+      const brandLogo = useChatStore.getState().officialChatLogo || '/logo192.png'
 
       return (
         <div
@@ -111,7 +113,7 @@ export class ChatErrorBoundary extends React.Component {
           className="fixed inset-0 z-[99999] flex flex-col items-center justify-center bg-[#090a0c] p-6 font-sans text-white select-none"
         >
           <div className="mb-5 flex h-14 w-14 items-center justify-center overflow-hidden rounded-2xl border border-white/10 bg-[#14171b] shadow-2xl">
-            <img src="/logo192.png" alt="JDLX Chat" className="h-full w-full object-contain" />
+            <img src={brandLogo} alt="JDLX Chat" className="h-full w-full object-contain" />
           </div>
           <h2 className="mb-1 text-lg font-semibold tracking-tight text-zinc-100">
             Something went wrong

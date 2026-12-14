@@ -1,6 +1,7 @@
 import { Link } from 'react-router-dom'
 import { Trash2 } from 'lucide-react'
 import LegalDocumentPage from '../components/LegalDocumentPage'
+import { useChatStore } from '../store/useChatStore'
 
 const DEFAULT_DELETION_POLICY = `# Account & Data Deletion Policy
 
@@ -37,13 +38,15 @@ If you cannot access your account or have questions about deletion, email suppor
 `
 
 export default function AccountDeletionPolicy() {
+  const supportEmail = useChatStore((s) => s.supportEmail) || 'support@jdlxmobile.in'
+  const defaultContentWithEmail = DEFAULT_DELETION_POLICY.replaceAll('support@jdlxmobile.in', supportEmail)
   return (
     <LegalDocumentPage
       title="Account & Data Deletion"
       subtitle="How to delete your account and data"
       icon={Trash2}
       brandingField="official_chat_account_deletion_text"
-      defaultContent={DEFAULT_DELETION_POLICY}
+      defaultContent={defaultContentWithEmail}
       contentId="account-deletion-content"
       renderExtra={(_, { isLight }) => (
         <Link

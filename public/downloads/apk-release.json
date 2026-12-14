@@ -1,31 +1,31 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.24",
-  "versionCode": 27,
+  "versionName": "1.2.25",
+  "versionCode": 28,
   "channel": "production",
-  "releaseTitle": "New splash screen, logo and launcher icon",
-  "releasedAt": "2026-12-13T15:22:50Z",
-  "sizeBytes": 4181145,
-  "sha256": "2367ce7075d5f2f0b958426654bd87baec3f1bd33e4c8cfa795820aec8f323e0",
+  "releaseTitle": "Redesigned Profile, Settings & JDLX Reconnect",
+  "releasedAt": "2026-12-14T04:43:26Z",
+  "sizeBytes": 4202831,
+  "sha256": "e65565f9811abda1a34c7e25c897ed2e65484fee7272114045bf267804a04539",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
-  "summary": "A redesigned launch splash with the new JDLX logo, a faster fullscreen image viewer, and clearer ad status on the About page.",
+  "summary": "A redesigned Profile & Settings hub with an Advanced Settings section, From JDLX Official launch branding, smarter JDLX Reconnect nudges, and encrypted local chat history.",
   "highlights": [
     {
       "category": "Design",
-      "title": "New splash screen and logo",
-      "description": "The app now opens with the new animated JDLX splash in yellow, white and black, with the updated logo on web and Android."
+      "title": "Redesigned Profile & Settings",
+      "description": "Cleaner profile hero card, grouped everyday settings, and a dedicated Advanced Settings section for technical and security controls."
     },
     {
-      "category": "Images",
-      "title": "Smarter fullscreen viewer",
-      "description": "Pinch and double-tap zoom, swipe to browse or dismiss, rotate, and forward photos straight from the viewer."
+      "category": "Reconnect",
+      "title": "Natural JDLX Reconnect & Branding",
+      "description": "More natural reconnect prompts and starters, plus the 'from JDLX Official' signature on the launch splash screen."
     },
     {
-      "category": "App",
-      "title": "Ad status on About",
-      "description": "The Android About page now shows the last ad result for the chat list and About screens, so missing ads are easy to diagnose."
+      "category": "Privacy",
+      "title": "Encrypted local chat history",
+      "description": "Local chat archives stay encrypted on your device alongside safer session and login flows."
     }
   ]
 }

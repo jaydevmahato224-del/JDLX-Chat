@@ -40,7 +40,10 @@ test('ads routes are allowlist-based: only /chat and /about are eligible', () =>
 })
 
 test('parseAdsConfig fails closed on garbage and non-boolean values', () => {
-  const off = { ads_enabled: false, ads_banner_enabled: false, ads_native_enabled: false }
+  const off = {
+    ads_enabled: false, ads_banner_enabled: false, ads_native_enabled: false,
+    smartlink_url: '', inpage_zone: '',
+  }
   assert.deepEqual(parseAdsConfig(null), off)
   assert.deepEqual(parseAdsConfig(undefined), off)
   assert.deepEqual(parseAdsConfig('true'), off)
@@ -49,8 +52,27 @@ test('parseAdsConfig fails closed on garbage and non-boolean values', () => {
   assert.deepEqual(parseAdsConfig({ ads_enabled: 'true', ads_banner_enabled: 1 }), off)
   assert.deepEqual(
     parseAdsConfig({ ads_enabled: true, ads_banner_enabled: true, ads_native_enabled: false }),
-    { ads_enabled: true, ads_banner_enabled: true, ads_native_enabled: false },
+    { ...off, ads_enabled: true, ads_banner_enabled: true },
   )
+})
+
+test('parseAdsConfig carries only validated panel placements', () => {
+  const parsed = parseAdsConfig({
+    ads_enabled: true,
+    ads_banner_enabled: true,
+    ads_native_enabled: false,
+    smartlink_url: 'https://uplcm.com/4/99887766',
+    inpage_zone: '11223344',
+  })
+  assert.equal(parsed.smartlink_url, 'https://uplcm.com/4/99887766')
+  assert.equal(parsed.inpage_zone, '11223344')
+
+  for (const bad of ['https://evil.example.com/4/1', 'http://uplcm.com/4/12', 'https://uplcm.com/4/0', 42, null]) {
+    assert.equal(parseAdsConfig({ smartlink_url: bad }).smartlink_url, '', String(bad))
+  }
+  for (const bad of ['12a34', '', ' 123', 123, null, '1'.repeat(21)]) {
+    assert.equal(parseAdsConfig({ inpage_zone: bad }).inpage_zone, '', String(bad))
+  }
 })
 
 test('ads config cache freshness respects the TTL window', () => {

@@ -1536,6 +1536,10 @@ def admin_control_patch_report(report_id):
         row = c.execute("SELECT * FROM chat_reports WHERE id = ?", (report_id,)).fetchone()
         if not row:
             return error_response("Report not found", 404)
+        if data.get('ban_reported') and row['reported_id']:
+            target = c.execute("SELECT role FROM chat_users WHERE id = ?", (row['reported_id'],)).fetchone()
+            if target and _target_is_protected(target['role']):
+                return error_response("This account cannot be modified from the admin panel", 403)
         c.execute("UPDATE chat_reports SET status = ? WHERE id = ?", (status, report_id))
         if data.get('ban_reported') and row['reported_id']:
             now_ts = int(time.time())
@@ -2157,5 +2161,267 @@ def admin_control_db_query():
         )
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Runtime env overrides (super-admin only, DB-backed, masked on read)
+# ---------------------------------------------------------------------------
+# The hosting environment stays the baseline; an override row wins over it.
+# `restart=False` keys are read per-request by their consumers, so setting
+# os.environ applies them immediately. `restart=True` keys are consumed at
+# import time (or cached after first use) and only take effect on the next
+# process restart — the boot file (runtime_env.local.json, written alongside
+# the DB row) lets import-time readers pick them up before any DB connection
+# exists, and chat_app re-applies DB rows after a redeploy. Values are NEVER
+# returned by the API (masked last-4 only for panel-set rows) and never
+# written to the audit log.
+
+ENV_OVERRIDE_KEYS = {
+    'TURN_URLS': {'label': 'TURN URLs (comma-separated)', 'secret': False, 'restart': False},
+    'TURN_SECRET': {'label': 'TURN rotating secret (coturn)', 'secret': True, 'restart': False},
+    'TURN_STATIC_AUTH_SECRET': {'label': 'TURN static auth secret', 'secret': True, 'restart': False},
+    'TURN_USERNAME': {'label': 'TURN username', 'secret': False, 'restart': False},
+    'TURN_CREDENTIAL': {'label': 'TURN credential', 'secret': True, 'restart': False},
+    'TURN_TTL': {'label': 'TURN credential TTL seconds (300-86400)', 'secret': False, 'restart': False},
+    'ICE_SERVERS_JSON': {'label': 'ICE servers JSON override', 'secret': False, 'restart': False},
+    'STUN_URLS': {'label': 'STUN URLs (comma-separated)', 'secret': False, 'restart': False},
+    'FCM_SERVICE_ACCOUNT_JSON': {'label': 'Firebase service account JSON', 'secret': True, 'restart': True},
+    'FCM_PROJECT_ID': {'label': 'Firebase project ID', 'secret': False, 'restart': True},
+    'FCM_SERVICE_ACCOUNT_FILE': {'label': 'Firebase service account file path', 'secret': False, 'restart': True},
+    'SUPABASE_URL': {'label': 'Supabase project URL', 'secret': False, 'restart': False},
+    'SUPABASE_ANON_KEY': {'label': 'Supabase anon/publishable key', 'secret': True, 'restart': False},
+    'SUPABASE_JWT_SECRET': {'label': 'Supabase JWT/service secret (enables private realtime)', 'secret': True, 'restart': False},
+    'CHAT_GOOGLE_CLIENT_ID': {'label': 'Google OAuth client ID', 'secret': False, 'restart': False},
+    'CHAT_GOOGLE_CLIENT_SECRET': {'label': 'Google OAuth client secret', 'secret': True, 'restart': False},
+    'CHAT_GOOGLE_REDIRECT_URI': {'label': 'Google OAuth redirect URI', 'secret': False, 'restart': False},
+    'VAPID_PUBLIC_KEY': {'label': 'Web Push VAPID public key', 'secret': False, 'restart': True},
+    'VAPID_PRIVATE_KEY': {'label': 'Web Push VAPID private key', 'secret': True, 'restart': True},
+    'VAPID_SUBJECT': {'label': 'Web Push VAPID subject', 'secret': False, 'restart': True},
+    'CHAT_FRONTEND_URL': {'label': 'Canonical chat frontend URL', 'secret': False, 'restart': True},
+    'TURSO_DATABASE_URL': {'label': 'Turso/libSQL database URL', 'secret': False, 'restart': True},
+    'TURSO_AUTH_TOKEN': {'label': 'Turso auth token', 'secret': True, 'restart': True},
+    'JWT_SECRET': {'label': 'JWT signing secret (rotation signs everyone out)', 'secret': True, 'restart': True},
+    'DATABASE_PATH': {'label': 'Local SQLite path', 'secret': False, 'restart': True},
+    'FORCE_LOCAL_DB': {'label': 'Force local SQLite (1 or 0)', 'secret': False, 'restart': True},
+}
+
+_ENV_OVERRIDE_MAX_VALUE_LEN = 16384
+
+
+def _ensure_env_overrides_table(conn):
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS admin_env_overrides (
+               env_key TEXT PRIMARY KEY,
+               env_value TEXT NOT NULL,
+               previous_value TEXT,
+               had_previous INTEGER NOT NULL DEFAULT 0,
+               updated_by INTEGER,
+               updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+           )"""
+    )
+
+
+def _env_boot_file_path():
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), 'runtime_env.local.json')
+
+
+def _rewrite_env_boot_file(conn):
+    """Best-effort boot cache; the DB row above remains the source of truth."""
+    try:
+        import json as _json
+
+        rows = conn.execute("SELECT env_key, env_value FROM admin_env_overrides").fetchall()
+        data = {row['env_key']: row['env_value'] for row in rows}
+        with open(_env_boot_file_path(), 'w', encoding='utf-8') as fh:
+            _json.dump(data, fh)
+    except Exception:
+        pass
+
+
+def _mask_env_value(value):
+    text = str(value or '')
+    return ('••••' + text[-4:]) if len(text) > 4 else '••••'
+
+
+def _validate_env_override(key, value):
+    """Return (error_message_or_None, normalized_value)."""
+    text = str(value)
+    if '\x00' in text:
+        return "Invalid env value", None
+    if key == 'TURN_TTL':
+        try:
+            ttl = int(text.strip())
+        except (TypeError, ValueError):
+            return "TURN_TTL must be an integer between 300 and 86400", None
+        if ttl < 300 or ttl > 86400:
+            return "TURN_TTL must be an integer between 300 and 86400", None
+        return None, str(ttl)
+    if key == 'FORCE_LOCAL_DB':
+        lowered = text.strip().lower()
+        if lowered in ('1', 'true', 'yes'):
+            return None, '1'
+        if lowered in ('0', 'false', 'no'):
+            return None, '0'
+        return "FORCE_LOCAL_DB must be 1 or 0", None
+    if key == 'TURSO_DATABASE_URL':
+        if not text.startswith(('libsql://', 'https://')):
+            return "TURSO_DATABASE_URL must start with libsql:// or https://", None
+    if key in ('SUPABASE_URL', 'CHAT_FRONTEND_URL'):
+        if not text.startswith('https://'):
+            return f"{key} must start with https://", None
+    return None, text
+
+
+@admin_control_bp.route('/admin/env-overrides', methods=['GET'])
+@admin_token_required
+def admin_control_list_env_overrides():
+    denied = _require_chat_config_admin()
+    if denied:
+        return denied
+    conn = get_db()
+    try:
+        _ensure_env_overrides_table(conn)
+        conn.commit()
+        rows = {}
+        for row in conn.execute(
+            "SELECT env_key, env_value, updated_at FROM admin_env_overrides"
+        ).fetchall():
+            rows[row['env_key']] = row
+    finally:
+        conn.close()
+
+    items = []
+    for key, meta in ENV_OVERRIDE_KEYS.items():
+        row = rows.get(key)
+        if row is not None:
+            updated_at = row['updated_at']
+            items.append({
+                'key': key,
+                'label': meta['label'],
+                'secret': meta['secret'],
+                'restart_required': meta['restart'],
+                'configured': True,
+                'source': 'panel',
+                'masked_value': _mask_env_value(row['env_value']),
+                'updated_at': format_utc_iso(updated_at) if updated_at else None,
+            })
+        elif os.environ.get(key):
+            items.append({
+                'key': key,
+                'label': meta['label'],
+                'secret': meta['secret'],
+                'restart_required': meta['restart'],
+                'configured': True,
+                'source': 'environment',
+                'masked_value': None,
+                'updated_at': None,
+            })
+        else:
+            items.append({
+                'key': key,
+                'label': meta['label'],
+                'secret': meta['secret'],
+                'restart_required': meta['restart'],
+                'configured': False,
+                'source': 'none',
+                'masked_value': None,
+                'updated_at': None,
+            })
+    return success_response({'items': items}, 'Env overrides retrieved')
+
+
+@admin_control_bp.route('/admin/env-overrides', methods=['POST'])
+@admin_token_required
+def admin_control_set_env_override():
+    denied = _require_super_admin()
+    if denied:
+        return denied
+    data = request.get_json(silent=True) or {}
+    key = str(data.get('key') or '').strip()
+    if key not in ENV_OVERRIDE_KEYS:
+        return error_response("Unknown env key", 400)
+    raw_value = data.get('value')
+    if not isinstance(raw_value, str) or not raw_value.strip():
+        return error_response("Env value is required", 400)
+    value = raw_value.strip()
+    if len(value) > _ENV_OVERRIDE_MAX_VALUE_LEN:
+        return error_response("Env value is too long", 400)
+    error, normalized = _validate_env_override(key, value)
+    if error:
+        return error_response(error, 400)
+
+    meta = ENV_OVERRIDE_KEYS[key]
+    admin_user = getattr(request, 'admin_user', None) or {}
+    try:
+        updated_by = int(admin_user.get('user_id') or admin_user.get('sub'))
+    except (TypeError, ValueError):
+        updated_by = None
+
+    conn = get_db()
+    try:
+        _ensure_env_overrides_table(conn)
+        existing = conn.execute(
+            "SELECT previous_value, had_previous FROM admin_env_overrides WHERE env_key = ?",
+            (key,),
+        ).fetchone()
+        if existing is not None:
+            previous_value = existing['previous_value']
+            had_previous = int(existing['had_previous'] or 0)
+        else:
+            had_previous = 1 if key in os.environ else 0
+            previous_value = os.environ.get(key)
+        conn.execute(
+            """INSERT INTO admin_env_overrides
+                   (env_key, env_value, previous_value, had_previous, updated_by, updated_at)
+               VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+               ON CONFLICT(env_key) DO UPDATE SET
+                   env_value = excluded.env_value,
+                   updated_by = excluded.updated_by,
+                   updated_at = CURRENT_TIMESTAMP""",
+            (key, normalized, previous_value, had_previous, updated_by),
+        )
+        _log_chat_admin_audit(conn, 'ADMIN_ENV_OVERRIDE_SET', 'admin_env_overrides', None, f"env_key={key}")
+        conn.commit()
+        _rewrite_env_boot_file(conn)
+    finally:
+        conn.close()
+
+    os.environ[key] = normalized
+    return success_response({
+        'key': key,
+        'restart_required': meta['restart'],
+        'masked_value': _mask_env_value(normalized),
+    }, 'Env override saved; applies on next restart' if meta['restart'] else 'Env override saved and applied')
+
+
+@admin_control_bp.route('/admin/env-overrides/<key>', methods=['DELETE'])
+@admin_token_required
+def admin_control_delete_env_override(key):
+    denied = _require_super_admin()
+    if denied:
+        return denied
+    if key not in ENV_OVERRIDE_KEYS:
+        return error_response("Unknown env key", 400)
+    conn = get_db()
+    try:
+        _ensure_env_overrides_table(conn)
+        row = conn.execute(
+            "SELECT previous_value, had_previous FROM admin_env_overrides WHERE env_key = ?",
+            (key,),
+        ).fetchone()
+        if row is None:
+            return error_response("No panel override for this key", 404)
+        conn.execute("DELETE FROM admin_env_overrides WHERE env_key = ?", (key,))
+        _log_chat_admin_audit(conn, 'ADMIN_ENV_OVERRIDE_DELETE', 'admin_env_overrides', None, f"env_key={key}")
+        conn.commit()
+        _rewrite_env_boot_file(conn)
+    finally:
+        conn.close()
+
+    if int(row['had_previous'] or 0) and row['previous_value'] is not None:
+        os.environ[key] = row['previous_value']
+    else:
+        os.environ.pop(key, None)
+    return success_response({'key': key, 'removed': True}, 'Env override removed')
 
 

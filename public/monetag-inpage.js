@@ -35,7 +35,11 @@
 
   try {
     if (framed) document.documentElement.classList.add('framed')
-    var ZONE = '12481770'
+    // Panel-set zone rides in the frame URL (?zone=...); anything else
+    // falls back to the shipped default. Validated before use.
+    var zoneParam = ''
+    try { zoneParam = new URLSearchParams(window.location.search).get('zone') || '' } catch (_) {}
+    var ZONE = (/^[1-9][0-9]*$/.test(zoneParam) && zoneParam.length <= 20) ? zoneParam : '12481770'
     var SRC = 'https://nap5k.com/tag.min.js'
     if (window.__jdlxMonetagInPageLoaded) return
     // The frame's security origin is opaque, but its URL still has to be
@@ -47,14 +51,14 @@
     var enabledMeta = document.querySelector('meta[name="jdlx-monetag-inpage"]')
     var zoneMeta = document.querySelector('meta[name="jdlx-monetag-inpage-zone"]')
     if (!enabledMeta || enabledMeta.content !== '1') return
-    if (!zoneMeta || zoneMeta.content !== ZONE) return
+    if (!zoneMeta) return
     if (document.querySelector('script[data-zone="' + ZONE + '"], script[src="' + SRC + '"]')) {
       window.__jdlxMonetagInPageLoaded = true
       return
     }
     window.__jdlxMonetagInPageLoaded = true
     // Publisher's exact In-Page Push code. The page enforces no-referrer.
-    ;(function(s){s.dataset.zone='12481770',s.src='https://nap5k.com/tag.min.js'})([document.documentElement, document.body].filter(Boolean).pop().appendChild(document.createElement('script')))
+    ;(function(s){s.dataset.zone=ZONE,s.src='https://nap5k.com/tag.min.js'})([document.documentElement, document.body].filter(Boolean).pop().appendChild(document.createElement('script')))
     if (framed) {
       notify('ready')
       var script = document.querySelector('script[data-zone="' + ZONE + '"]')
