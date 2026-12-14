@@ -11,8 +11,10 @@ import {
   Download,
   FileText,
   Hourglass,
+  Image as ImageIcon,
   ImageOff,
   Lock,
+  Minimize2,
   MoreVertical,
   Phone,
   PhoneCall,
@@ -20,6 +22,7 @@ import {
   PhoneMissed,
   PhoneOff,
   PhoneOutgoing,
+  RotateCcw,
   ShieldAlert,
   Star,
   Timer,
@@ -54,46 +57,154 @@ import RetryableChatImage from './RetryableChatImage'
  * DB-backed proxy URLs, gives the whole chain one delayed retry, then we offer
  * a manual reload.
  */
-const ChatPhoto = memo(function ChatPhoto({ src, alt, className, onClick, ...rest }) {
-  const [failed, setFailed] = useState(false)
+const ChatPhoto = memo(function ChatPhoto({
+  src,
+  alt,
+  className = '',
+  onClick,
+  variant = 'album',
+  isUser = false,
+  isLight = false,
+  hideReloadOverlay = false,
+  ...rest
+}) {
   const [reloadToken, setReloadToken] = useState(0)
+  const [photoState, setPhotoState] = useState({ src: '', token: 0, status: 'loading' })
 
-  useEffect(() => {
-    setFailed(false)
-  }, [src])
+  const activeStatus = !src
+    ? 'failed'
+    : (photoState.src === src && photoState.token === reloadToken ? photoState.status : 'loading')
+  const isLoaded = activeStatus === 'loaded'
+  const isFailed = activeStatus === 'failed'
+  const isSingle = variant === 'single'
 
-  if (!src) return null
+  const triggerReload = useCallback((event) => {
+    event?.stopPropagation?.()
+    if (!src) return
+    const nextToken = reloadToken + 1
+    setReloadToken(nextToken)
+    setPhotoState({ src, token: nextToken, status: 'loading' })
+  }, [reloadToken, src])
+
+  const placeholderSurfaceClass = isUser
+    ? 'bg-black/[0.08] border-black/15 text-[#09090b]'
+    : isLight
+      ? 'bg-slate-100/95 border-slate-200 text-slate-700'
+      : 'bg-white/[0.07] border-white/10 text-zinc-200'
+
+  const badgeSurfaceClass = isUser
+    ? 'bg-[#09090b]/12 text-[#09090b]'
+    : isLight
+      ? 'bg-white border border-slate-200 text-amber-600'
+      : 'bg-white/10 border border-white/10 text-amber-400'
+
+  if (isFailed) {
+    if (hideReloadOverlay) {
+      return isSingle ? (
+        <div
+          className={`w-[min(252px,66vw)] min-h-[172px] rounded-xl border ${placeholderSurfaceClass}`}
+          aria-hidden="true"
+        />
+      ) : (
+        <div className={`w-full h-full ${placeholderSurfaceClass}`} aria-hidden="true" />
+      )
+    }
+
+    if (isSingle) {
+      return (
+        <button
+          type="button"
+          onClick={src ? triggerReload : undefined}
+          className={`w-[min(252px,66vw)] min-h-[176px] rounded-xl border flex flex-col items-center justify-center gap-2.5 px-4 py-6 pb-9 text-center transition active:scale-[0.99] ${
+            src ? 'cursor-pointer hover:brightness-95' : 'cursor-default'
+          } ${placeholderSurfaceClass}`}
+        >
+          <span className={`w-11 h-11 rounded-2xl flex items-center justify-center shadow-xs ${badgeSurfaceClass}`}>
+            <ImageOff className="h-5 w-5" />
+          </span>
+          <span className="space-y-1">
+            <span className="block text-xs font-bold leading-tight">
+              Photo didn&apos;t load
+            </span>
+            {src && (
+              <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10.5px] font-semibold ${
+                isUser
+                  ? 'bg-[#09090b]/12 text-[#09090b]'
+                  : isLight
+                    ? 'bg-white border border-slate-200 text-slate-700'
+                    : 'bg-white/10 text-zinc-200'
+              }`}>
+                <RotateCcw className="h-3 w-3" />
+                <span>Tap to reload</span>
+              </span>
+            )}
+          </span>
+        </button>
+      )
+    }
+
+    return (
+      <button
+        type="button"
+        onClick={src ? triggerReload : undefined}
+        className={`absolute inset-0 z-10 flex flex-col items-center justify-center gap-1.5 px-2 text-center transition ${
+          src ? 'cursor-pointer' : 'cursor-default'
+        } ${
+          isLight
+            ? 'bg-slate-100/95 text-slate-700 hover:bg-slate-200/90'
+            : 'bg-[#0b0d10]/90 text-zinc-200 hover:bg-[#12151a]'
+        }`}
+      >
+        <span className={`w-9 h-9 rounded-xl flex items-center justify-center ${
+          isLight ? 'bg-white border border-slate-200 text-amber-600' : 'bg-white/10 text-amber-400'
+        }`}>
+          <ImageOff className="h-4 w-4" />
+        </span>
+        <span className="text-[11px] font-bold leading-tight">
+          {src ? 'Tap to reload' : 'Unavailable'}
+        </span>
+      </button>
+    )
+  }
 
   return (
-    <>
+    <div
+      className={
+        isSingle
+          ? `relative w-full ${!isLoaded ? 'min-w-[220px] sm:min-w-[252px] min-h-[176px] rounded-xl overflow-hidden' : ''}`
+          : 'relative w-full h-full'
+      }
+    >
+      {!isLoaded && (
+        <div
+          aria-hidden="true"
+          className={`absolute inset-0 flex flex-col items-center justify-center gap-2 rounded-xl animate-pulse ${
+            isUser
+              ? 'bg-black/[0.08] text-[#09090b]/60'
+              : isLight
+                ? 'bg-slate-200/80 text-slate-500'
+                : 'bg-zinc-800/85 text-zinc-400'
+          }`}
+        >
+          <ImageIcon className="h-6 w-6 opacity-70" />
+          {isSingle && <span className="text-[10.5px] font-semibold opacity-75">Loading photo…</span>}
+        </div>
+      )}
       <RetryableChatImage
         {...rest}
         src={src}
         alt={alt}
-        className={className}
+        className={`${className} transition-opacity duration-200 ${isLoaded ? 'opacity-100' : 'opacity-0'}`}
         onClick={onClick}
         reloadToken={reloadToken}
-        onFailed={() => setFailed(true)}
+        onLoad={() => setPhotoState({ src, token: reloadToken, status: 'loaded' })}
+        onFailed={() => setPhotoState({ src, token: reloadToken, status: 'failed' })}
       />
-      {failed && (
-        <button
-          type="button"
-          onClick={(event) => {
-            event.stopPropagation()
-            setFailed(false)
-            setReloadToken((token) => token + 1)
-          }}
-          className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-1 bg-[#0b0d10]/90 px-2 text-center text-[11px] font-bold text-white"
-        >
-          <ImageOff className="h-4 w-4" />
-          <span>Tap to reload photo</span>
-        </button>
-      )}
-    </>
+    </div>
   )
 })
 
-function CellUploadOverlay({ pm, onRetryAnyMessage, onCancelUpload }) {
+function CellUploadOverlay({ pm, onRetryAnyMessage, onCompressAndRetry, onCancelUpload }) {
   if (pm._uploading) {
     return (
       <div className="absolute inset-0 bg-black/55 backdrop-blur-[2px] flex flex-col items-center justify-center gap-1 z-10 select-none">
@@ -142,7 +253,26 @@ function CellUploadOverlay({ pm, onRetryAnyMessage, onCancelUpload }) {
         <p className="text-[10.5px] font-bold text-white drop-shadow">
           {pm._uploadFailed ? 'Upload failed' : 'Send failed'}
         </p>
-        <div className="flex items-center gap-1.5 mt-0.5">
+        {pm._canCompressRetry && (
+          <p className="text-[9.5px] leading-tight text-amber-200/95 max-w-[180px] line-clamp-2 drop-shadow">
+            Large image — compress to send faster
+          </p>
+        )}
+        <div className="flex flex-wrap items-center justify-center gap-1.5 mt-0.5">
+          {pm._canCompressRetry && typeof onCompressAndRetry === 'function' && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation()
+                onCompressAndRetry(pm)
+              }}
+              title={pm._failReason || 'Compress photo and retry upload'}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-400 text-black text-[10px] font-extrabold shadow hover:bg-amber-300 active:scale-95 transition cursor-pointer"
+            >
+              <Minimize2 className="w-3 h-3 shrink-0" />
+              <span>Compress &amp; Retry</span>
+            </button>
+          )}
           <MessageRetryButton onRetry={() => onRetryAnyMessage(pm)} label="Retry attachment" />
           <button
             type="button"
@@ -423,6 +553,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
   handleOpenActionMenu,
   handleCancelUpload,
   handleRetryAnyMessage,
+  handleCompressAndRetryUpload,
   handleRetryAlbum,
   handleSwipeReply,
   handleDoubleTapReaction,
@@ -623,10 +754,14 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   {album.length === 2 && (
                     <div className="grid grid-cols-2 gap-1 rounded-xl overflow-hidden bg-black/20">
                       {album.slice(0, 2).map((pm, pIdx) => (
-                        <div key={pm.id} className="relative aspect-square overflow-hidden group/cell bg-zinc-900/60">
+                        <div key={pm.id} className={`relative aspect-square overflow-hidden group/cell ${isLight ? 'bg-slate-200/60' : 'bg-zinc-900/60'}`}>
                           <ChatPhoto
                             src={pm._previewUrl || chatMediaSource(pm)}
                             alt={`Photo ${pIdx + 1}`}
+                            variant="album"
+                            isUser={isUser}
+                            isLight={isLight}
+                            hideReloadOverlay={Boolean(pm._uploading || pm._uploadFailed || pm._failed)}
                             loading="lazy"
                             decoding="async"
                             onClick={() => {
@@ -637,7 +772,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                               pm._uploading ? 'filter brightness-75' : 'cursor-pointer hover:scale-[1.03]'
                             }`}
                           />
-                          <CellUploadOverlay pm={pm} onRetryAnyMessage={handleRetryAnyMessage} onCancelUpload={handleCancelUpload} />
+                          <CellUploadOverlay pm={pm} onRetryAnyMessage={handleRetryAnyMessage} onCompressAndRetry={handleCompressAndRetryUpload} onCancelUpload={handleCancelUpload} />
                         </div>
                       ))}
                     </div>
@@ -645,10 +780,14 @@ const ChatMessageRow = memo(function ChatMessageRow({
 
                   {album.length === 3 && (
                     <div className="grid grid-cols-2 gap-1 rounded-xl overflow-hidden bg-black/20">
-                      <div className="col-span-2 relative aspect-[16/10] overflow-hidden group/cell bg-zinc-900/60">
+                      <div className={`col-span-2 relative aspect-[16/10] overflow-hidden group/cell ${isLight ? 'bg-slate-200/60' : 'bg-zinc-900/60'}`}>
                         <ChatPhoto
                           src={album[0]._previewUrl || chatMediaSource(album[0])}
                           alt="Photo 1"
+                          variant="album"
+                          isUser={isUser}
+                          isLight={isLight}
+                          hideReloadOverlay={Boolean(album[0]._uploading || album[0]._uploadFailed || album[0]._failed)}
                           loading="lazy"
                           decoding="async"
                           onClick={() => {
@@ -659,15 +798,19 @@ const ChatMessageRow = memo(function ChatMessageRow({
                             album[0]._uploading ? 'filter brightness-75' : 'cursor-pointer hover:scale-[1.03]'
                           }`}
                         />
-                        <CellUploadOverlay pm={album[0]} onRetryAnyMessage={handleRetryAnyMessage} onCancelUpload={handleCancelUpload} />
+                        <CellUploadOverlay pm={album[0]} onRetryAnyMessage={handleRetryAnyMessage} onCompressAndRetry={handleCompressAndRetryUpload} onCancelUpload={handleCancelUpload} />
                       </div>
                       {album.slice(1, 3).map((pm, idx) => {
                         const pIdx = idx + 1
                         return (
-                          <div key={pm.id} className="col-span-1 relative aspect-square overflow-hidden group/cell bg-zinc-900/60">
+                          <div key={pm.id} className={`col-span-1 relative aspect-square overflow-hidden group/cell ${isLight ? 'bg-slate-200/60' : 'bg-zinc-900/60'}`}>
                             <ChatPhoto
                               src={pm._previewUrl || chatMediaSource(pm)}
                               alt={`Photo ${pIdx + 1}`}
+                              variant="album"
+                              isUser={isUser}
+                              isLight={isLight}
+                              hideReloadOverlay={Boolean(pm._uploading || pm._uploadFailed || pm._failed)}
                               loading="lazy"
                               decoding="async"
                               onClick={() => {
@@ -678,7 +821,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                                 pm._uploading ? 'filter brightness-75' : 'cursor-pointer hover:scale-[1.03]'
                               }`}
                             />
-                            <CellUploadOverlay pm={pm} onRetryAnyMessage={handleRetryAnyMessage} onCancelUpload={handleCancelUpload} />
+                            <CellUploadOverlay pm={pm} onRetryAnyMessage={handleRetryAnyMessage} onCompressAndRetry={handleCompressAndRetryUpload} onCancelUpload={handleCancelUpload} />
                           </div>
                         )
                       })}
@@ -688,10 +831,14 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   {album.length === 4 && (
                     <div className="grid grid-cols-2 gap-1 rounded-xl overflow-hidden bg-black/20">
                       {album.slice(0, 4).map((pm, pIdx) => (
-                        <div key={pm.id} className="col-span-1 relative aspect-square overflow-hidden group/cell bg-zinc-900/60">
+                        <div key={pm.id} className={`col-span-1 relative aspect-square overflow-hidden group/cell ${isLight ? 'bg-slate-200/60' : 'bg-zinc-900/60'}`}>
                           <ChatPhoto
                             src={pm._previewUrl || chatMediaSource(pm)}
                             alt={`Photo ${pIdx + 1}`}
+                            variant="album"
+                            isUser={isUser}
+                            isLight={isLight}
+                            hideReloadOverlay={Boolean(pm._uploading || pm._uploadFailed || pm._failed)}
                             loading="lazy"
                             decoding="async"
                             onClick={() => {
@@ -702,7 +849,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                               pm._uploading ? 'filter brightness-75' : 'cursor-pointer hover:scale-[1.03]'
                             }`}
                           />
-                          <CellUploadOverlay pm={pm} onRetryAnyMessage={handleRetryAnyMessage} onCancelUpload={handleCancelUpload} />
+                          <CellUploadOverlay pm={pm} onRetryAnyMessage={handleRetryAnyMessage} onCompressAndRetry={handleCompressAndRetryUpload} onCancelUpload={handleCancelUpload} />
                         </div>
                       ))}
                     </div>
@@ -711,10 +858,14 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   {album.length >= 5 && (
                     <div className="grid grid-cols-2 gap-1 rounded-xl overflow-hidden bg-black/20">
                       {album.slice(0, 3).map((pm, pIdx) => (
-                        <div key={pm.id} className="col-span-1 relative aspect-square overflow-hidden group/cell bg-zinc-900/60">
+                        <div key={pm.id} className={`col-span-1 relative aspect-square overflow-hidden group/cell ${isLight ? 'bg-slate-200/60' : 'bg-zinc-900/60'}`}>
                           <ChatPhoto
                             src={pm._previewUrl || chatMediaSource(pm)}
                             alt={`Photo ${pIdx + 1}`}
+                            variant="album"
+                            isUser={isUser}
+                            isLight={isLight}
+                            hideReloadOverlay={Boolean(pm._uploading || pm._uploadFailed || pm._failed)}
                             loading="lazy"
                             decoding="async"
                             onClick={() => {
@@ -725,7 +876,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                               pm._uploading ? 'filter brightness-75' : 'cursor-pointer hover:scale-[1.03]'
                             }`}
                           />
-                          <CellUploadOverlay pm={pm} onRetryAnyMessage={handleRetryAnyMessage} onCancelUpload={handleCancelUpload} />
+                          <CellUploadOverlay pm={pm} onRetryAnyMessage={handleRetryAnyMessage} onCompressAndRetry={handleCompressAndRetryUpload} onCancelUpload={handleCancelUpload} />
                         </div>
                       ))}
                       <div
@@ -739,6 +890,10 @@ const ChatMessageRow = memo(function ChatMessageRow({
                         <ChatPhoto
                           src={album[3]._previewUrl || chatMediaSource(album[3])}
                           alt="Photo 4"
+                          variant="album"
+                          isUser={isUser}
+                          isLight={isLight}
+                          hideReloadOverlay={Boolean(album[3]._uploading || album[3]._uploadFailed || album[3]._failed)}
                           loading="lazy"
                           decoding="async"
                           className="w-full h-full object-cover filter brightness-[0.55] transition-transform duration-200 hover:scale-[1.03]"
@@ -751,7 +906,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                             photos
                           </span>
                         </div>
-                        <CellUploadOverlay pm={album[3]} onRetryAnyMessage={handleRetryAnyMessage} onCancelUpload={handleCancelUpload} />
+                        <CellUploadOverlay pm={album[3]} onRetryAnyMessage={handleRetryAnyMessage} onCompressAndRetry={handleCompressAndRetryUpload} onCancelUpload={handleCancelUpload} />
                       </div>
                     </div>
                   )}
@@ -969,6 +1124,10 @@ const ChatMessageRow = memo(function ChatMessageRow({
                     <ChatPhoto
                       src={m._previewUrl || chatMediaSource(m)}
                       alt="Attachment"
+                      variant="single"
+                      isUser={isUser}
+                      isLight={isLight}
+                      hideReloadOverlay={Boolean(m._uploading || m._uploadFailed || m._failed)}
                       loading="lazy"
                       decoding="async"
                       onClick={() => {
@@ -979,7 +1138,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                         m._uploading ? 'filter brightness-75' : 'hover:scale-[1.01]'
                       }`}
                     />
-                    <CellUploadOverlay pm={m} onRetryAnyMessage={handleRetryAnyMessage} onCancelUpload={handleCancelUpload} />
+                    <CellUploadOverlay pm={m} onRetryAnyMessage={handleRetryAnyMessage} onCompressAndRetry={handleCompressAndRetryUpload} onCancelUpload={handleCancelUpload} />
 
                     {!hasText && (
                       <div className={`absolute bottom-2 right-2 px-2 py-0.5 rounded-full bg-black/60 backdrop-blur-md text-white text-[10px] flex items-center gap-1 shadow-md z-10 select-none ${
@@ -1251,6 +1410,7 @@ const ChatMessageList = memo(function ChatMessageList({
   handleOpenActionMenu,
   handleCancelUpload,
   handleRetryAnyMessage,
+  handleCompressAndRetryUpload,
   handleRetryAlbum,
   handleSwipeReply,
   handleDoubleTapReaction,
@@ -1437,6 +1597,7 @@ const ChatMessageList = memo(function ChatMessageList({
             handleOpenActionMenu={handleOpenActionMenu}
             handleCancelUpload={handleCancelUpload}
             handleRetryAnyMessage={handleRetryAnyMessage}
+            handleCompressAndRetryUpload={handleCompressAndRetryUpload}
             handleRetryAlbum={handleRetryAlbum}
             handleSwipeReply={handleSwipeReply}
             handleDoubleTapReaction={handleDoubleTapReaction}

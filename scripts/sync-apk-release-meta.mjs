@@ -1,43 +1,34 @@
 #!/usr/bin/env node
-import { createHash } from 'node:crypto'
-import { readFileSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { CHAT_WEBSITE } from '../src/utils/chatWebsite.js'
+import { checkGradleVersion, readApkInfo } from './apk-release.mjs'
 
 const apkPath = resolve(process.argv[2] || 'android/app/build/outputs/apk/release/app-release.apk')
-const gradlePath = resolve('android/app/build.gradle')
 const releaseMetaPath = resolve('public/downloads/apk-release.json')
+const outputPath = resolve(process.argv[3] || releaseMetaPath)
+const apk = await readApkInfo(apkPath)
+checkGradleVersion(apk)
 
-const gradleSrc = readFileSync(gradlePath, 'utf8')
-const codeMatch = gradleSrc.match(/versionCode\s+(\d+)/)
-const nameMatch = gradleSrc.match(/versionName\s+["']([^"']+)["']/)
-if (!codeMatch || !nameMatch) {
-  throw new Error('Could not read versionCode/versionName from android/app/build.gradle')
+// The build stages a pair. A standalone sync may only describe the public APK.
+if (outputPath === releaseMetaPath &&
+    !readFileSync(apkPath).equals(readFileSync('public/downloads/official-chat.apk'))) {
+  throw new Error('Official download differs from the build. Run npm run android:apk to publish both files.')
 }
 
-const versionCode = Number.parseInt(codeMatch[1], 10)
-const versionName = nameMatch[1].trim()
-const sizeBytes = statSync(apkPath).size
-const sha256 = createHash('sha256').update(readFileSync(apkPath)).digest('hex')
-
-let current = {}
-try {
-  current = JSON.parse(readFileSync(releaseMetaPath, 'utf8'))
-} catch {
-  current = {}
+// Preserve the existing notes, download URL and update policy. Never silently
+// replace malformed release settings with defaults.
+const current = existsSync(releaseMetaPath) ? JSON.parse(readFileSync(releaseMetaPath, 'utf8')) : {}
+if (!current || typeof current !== 'object' || Array.isArray(current)) {
+  throw new Error('Invalid apk-release.json')
 }
-
 const updated = {
   ...current,
-  appId: current.appId || 'in.jdlxmobile.chat',
-  versionName,
-  versionCode,
+  ...apk,
   channel: current.channel || 'production',
   releasedAt: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
-  sizeBytes,
-  sha256,
   downloadUrl: current.downloadUrl || `${CHAT_WEBSITE}/downloads/official-chat.apk`,
 }
 
-writeFileSync(releaseMetaPath, `${JSON.stringify(updated, null, 2)}\n`, 'utf8')
-console.log(`Synced apk-release.json: v${versionName} (code ${versionCode}, ${sizeBytes} bytes)`)
+writeFileSync(outputPath, `${JSON.stringify(updated, null, 2)}\n`, 'utf8')
+console.log(`Prepared apk-release.json for v${apk.versionName} (code ${apk.versionCode}, ${apk.sizeBytes} bytes)`)

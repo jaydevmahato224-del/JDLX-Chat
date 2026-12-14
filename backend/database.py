@@ -24,6 +24,9 @@ logger = logging.getLogger(__name__)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(BASE_DIR, ".env"), override=False)
 
+# Keep the host values for workers that boot while a runtime override is active.
+_env_before_boot_overrides = {}
+
 
 def _load_runtime_env_overrides_file():
     """Apply admin-panel env overrides persisted at boot (same-deploy restarts).
@@ -48,6 +51,7 @@ def _load_runtime_env_overrides_file():
         return
     for key, value in data.items():
         if re.fullmatch(r"[A-Z][A-Z0-9_]*", str(key)) and isinstance(value, str) and value:
+            _env_before_boot_overrides[key] = os.environ.get(key)
             os.environ[key] = value
 
 

@@ -17,9 +17,11 @@ trust model of local_admin):
 Every mutation writes an admin_audit_logs row via _log_chat_admin_audit().
 """
 
+import json
 import os
 import re
 import secrets
+import threading
 import time
 
 import jwt
@@ -28,6 +30,7 @@ from werkzeug.security import generate_password_hash
 from werkzeug.utils import secure_filename
 
 import database as _db_module
+import panel_sync
 from database import get_db
 from media_signing import signed_media_url
 from utils.response_utils import error_response, success_response
@@ -37,6 +40,7 @@ from chat_routes import (
     IMAGE_EXTENSIONS_BY_TYPE,
     _db_namespace,
     _emit_contact_joined_events,
+    _invalidate_maintenance_cache,
     _log_chat_admin_audit,
     _notify_contacts_user_joined,
     _require_chat_config_admin,
@@ -1849,6 +1853,8 @@ def admin_control_upsert_system_settings():
             written.append(key)
         _log_chat_admin_audit(conn, 'ADMIN_SYSTEM_SETTINGS', 'system_settings', None, f"Keys: {', '.join(written)[:400]}")
         conn.commit()
+        if {'construction_mode', 'construction_mode_message'}.intersection(written):
+            _invalidate_maintenance_cache()
         return success_response({'updated_keys': written}, 'System settings saved')
     finally:
         conn.close()
@@ -1866,6 +1872,8 @@ def admin_control_delete_system_setting(key):
         c.execute("DELETE FROM system_settings WHERE key = ?", (str(key),))
         _log_chat_admin_audit(conn, 'ADMIN_DELETE_SYSTEM_SETTING', 'system_settings', None, f"key={key}")
         conn.commit()
+        if key in ('construction_mode', 'construction_mode_message'):
+            _invalidate_maintenance_cache()
         return success_response(None, 'Setting deleted (app default restored)')
     finally:
         conn.close()
@@ -2225,24 +2233,102 @@ def _env_boot_file_path():
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), 'runtime_env.local.json')
 
 
-def _rewrite_env_boot_file(conn):
-    """Best-effort boot cache; the DB row above remains the source of truth."""
-    try:
-        import json as _json
+_env_lock = threading.Lock()
+_env_revision = object()
+_env_refresh_at = 0.0
+_runtime_previous = {
+    key: value for key, value in _db_module._env_before_boot_overrides.items()
+    if key in ENV_OVERRIDE_KEYS and not ENV_OVERRIDE_KEYS[key]['restart']
+}
 
-        rows = conn.execute("SELECT env_key, env_value FROM admin_env_overrides").fetchall()
-        data = {row['env_key']: row['env_value'] for row in rows}
-        path = _env_boot_file_path()
-        with open(path, 'w', encoding='utf-8') as fh:
-            _json.dump(data, fh)
-        # The file can contain panel-managed secrets (JWT/TURN/VAPID/Turso);
-        # keep it owner-only where the platform allows chmod.
+
+def _apply_runtime_value(key, value):
+    if value is not None:
+        _runtime_previous.setdefault(key, os.environ.get(key))
+        os.environ[key] = value
+    elif key in _runtime_previous:
+        # Undo only settings this worker applied, preserving missing vs empty.
+        original = _runtime_previous.pop(key)
+        if original is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = original
+
+
+def _apply_env_snapshot(values, *, startup=False):
+    for key in _runtime_previous.keys() - values.keys():
+        _apply_runtime_value(key, None)
+    for key, value in values.items():
+        if ENV_OVERRIDE_KEYS[key]['restart']:
+            if startup:
+                os.environ[key] = value
+        else:
+            _apply_runtime_value(key, value)
+
+
+def refresh_env_overrides(*, startup=False, writer=None):
+    """Load a committed snapshot on boot, after a write or on a sibling's signal."""
+    global _env_revision, _env_refresh_at
+
+    if not startup and writer is None and time.monotonic() < _env_refresh_at:
+        if panel_sync.revision('env') == _env_revision:
+            return
+    with _env_lock:
+        # Sample before SELECT. A write racing the query leaves a different
+        # revision for the next request, even if this read sees the old rows.
+        revision = panel_sync.revision('env')
+        now = time.monotonic()
+        if not startup and writer is None and revision == _env_revision and now < _env_refresh_at:
+            return
+        # A routine expiry must not stall unrelated requests behind a slow
+        # database. A changed revision still waits for the new snapshot.
+        _env_refresh_at = now + 60
+        conn = writer
         try:
-            os.chmod(path, 0o600)
+            if conn is None:
+                conn = get_db()
+            if startup:
+                _ensure_env_overrides_table(conn)
+            rows = conn.execute("SELECT env_key, env_value FROM admin_env_overrides").fetchall()
+            values = {
+                row['env_key']: row['env_value'] for row in rows
+                if row['env_key'] in ENV_OVERRIDE_KEYS and isinstance(row['env_value'], str)
+                and row['env_value'] and '\x00' not in row['env_value']
+            }
         except Exception:
-            pass
-    except Exception:
-        pass
+            # Never treat an unreadable DB as a mass deletion.
+            _env_revision, _env_refresh_at = revision, now + 1
+            if writer is not None:
+                current_app.logger.warning('Panel change committed but boot cache refresh failed')
+            return
+        finally:
+            if writer is None and conn is not None:
+                conn.close()
+
+        _apply_env_snapshot(values, startup=startup)
+        # Periodic reconciliation covers a missed notification or an external
+        # DB change. Normal requests perform only a local stat.
+        _env_revision = revision
+        if writer is not None:
+            try:
+                panel_sync.atomic_write(_env_boot_file_path(), json.dumps(values).encode())
+            except OSError:
+                current_app.logger.warning('Could not update the panel boot cache')
+
+
+def _publish_env_change(conn, key, value):
+    # Preserve immediate application in the writer even if the follow-up
+    # snapshot query fails after the successful commit.
+    if not ENV_OVERRIDE_KEYS[key]['restart']:
+        with _env_lock:
+            _apply_runtime_value(key, value)
+    panel_sync.invalidate('env')
+    # Another worker can commit and replace the boot cache while our SELECT
+    # is in flight. If that happens, republish from the latest DB snapshot.
+    revision = panel_sync.revision('env')
+    refresh_env_overrides(writer=conn)
+    if panel_sync.revision('env') != revision:
+        refresh_env_overrides(writer=conn)
 
 
 def _mask_env_value(value):
@@ -2389,11 +2475,10 @@ def admin_control_set_env_override():
         )
         _log_chat_admin_audit(conn, 'ADMIN_ENV_OVERRIDE_SET', 'admin_env_overrides', None, f"env_key={key}")
         conn.commit()
-        _rewrite_env_boot_file(conn)
+        _publish_env_change(conn, key, normalized)
     finally:
         conn.close()
 
-    os.environ[key] = normalized
     return success_response({
         'key': key,
         'restart_required': meta['restart'],
@@ -2413,7 +2498,7 @@ def admin_control_delete_env_override(key):
     try:
         _ensure_env_overrides_table(conn)
         row = conn.execute(
-            "SELECT previous_value, had_previous FROM admin_env_overrides WHERE env_key = ?",
+            "SELECT 1 FROM admin_env_overrides WHERE env_key = ?",
             (key,),
         ).fetchone()
         if row is None:
@@ -2421,14 +2506,10 @@ def admin_control_delete_env_override(key):
         conn.execute("DELETE FROM admin_env_overrides WHERE env_key = ?", (key,))
         _log_chat_admin_audit(conn, 'ADMIN_ENV_OVERRIDE_DELETE', 'admin_env_overrides', None, f"env_key={key}")
         conn.commit()
-        _rewrite_env_boot_file(conn)
+        _publish_env_change(conn, key, None)
     finally:
         conn.close()
 
-    if int(row['had_previous'] or 0) and row['previous_value'] is not None:
-        os.environ[key] = row['previous_value']
-    else:
-        os.environ.pop(key, None)
     return success_response({'key': key, 'removed': True}, 'Env override removed')
 
 

@@ -29,7 +29,8 @@ from flask import Flask, Response, abort, jsonify, request, send_from_directory
 from flask_cors import CORS
 from werkzeug.middleware.proxy_fix import ProxyFix
 
-from admin_control_routes import admin_control_bp
+import panel_sync
+from admin_control_routes import admin_control_bp, refresh_env_overrides
 from chat_oauth import chat_oauth_bp
 from chat_routes import chat_bp
 from chat_innovation_routes import chat_innovation_bp, start_reconnect_scheduler_if_needed
@@ -120,41 +121,17 @@ app.register_blueprint(chat_bp)
 app.register_blueprint(chat_oauth_bp)
 app.register_blueprint(chat_innovation_bp)
 app.register_blueprint(admin_control_bp)
+refresh_env_overrides(startup=True)
 start_reconnect_scheduler_if_needed(app)
 
 
-def _apply_env_overrides_from_db():
-    """Re-apply panel env overrides after a redeploy (DB is the truth).
+@app.before_request
+def _sync_panel_environment():
+    # Include Google sign-in and callback routes outside /api/chat. Health
+    # probes and static files should never need a panel database read.
+    if request.blueprint in (chat_bp.name, chat_oauth_bp.name, chat_innovation_bp.name, admin_control_bp.name):
+        refresh_env_overrides()
 
-    The on-disk boot file (see database.py) covers same-deploy restarts for
-    import-time constants; this covers redeploys for every runtime-read key.
-    Best-effort: any failure leaves the hosting environment untouched.
-    """
-    try:
-        from admin_control_routes import ENV_OVERRIDE_KEYS
-
-        conn = get_db()
-        try:
-            conn.execute(
-                """CREATE TABLE IF NOT EXISTS admin_env_overrides (
-                       env_key TEXT PRIMARY KEY, env_value TEXT NOT NULL,
-                       previous_value TEXT, had_previous INTEGER NOT NULL DEFAULT 0,
-                       updated_by INTEGER, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                   )"""
-            )
-            rows = conn.execute("SELECT env_key, env_value FROM admin_env_overrides").fetchall()
-        finally:
-            conn.close()
-        for row in rows:
-            key = row['env_key'] if hasattr(row, 'keys') else row[0]
-            value = row['env_value'] if hasattr(row, 'keys') else row[1]
-            if key in ENV_OVERRIDE_KEYS and isinstance(value, str) and value:
-                os.environ[key] = value
-    except Exception:
-        pass
-
-
-_apply_env_overrides_from_db()
 
 _IMAGE_MIME_TYPES = {
     "png": "image/png",
@@ -606,16 +583,16 @@ def _block_scanner_probes():
 
 
 # Panel maintenance mode (`construction_mode` system setting, default off).
-# Reads are cached 15s and fail OPEN: a DB hiccup can never lock the whole
-# chat out, and the admin panel/health/branding stay reachable so the mode
-# can always be switched off again from AdminPanel → Settings.
+# A committed change invalidates every worker immediately. The 15s TTL
+# covers missed signals. Admin, health and branding stay reachable.
 _MAINTENANCE_CACHE = {'enabled': False, 'message': '', 'expires_at': 0.0}
 _MAINTENANCE_EXEMPT_PREFIXES = ('/api/chat/admin/', '/health', '/api/health')
 
 
 def _maintenance_state():
     now = time.monotonic()
-    if _MAINTENANCE_CACHE['expires_at'] > now:
+    revision = panel_sync.revision('maintenance')
+    if _MAINTENANCE_CACHE.get('revision') == revision and _MAINTENANCE_CACHE['expires_at'] > now:
         return _MAINTENANCE_CACHE['enabled'], _MAINTENANCE_CACHE['message']
     enabled, message = False, ''
     conn = None
@@ -632,7 +609,7 @@ def _maintenance_state():
         # Fail open with the last known state (or off) for a few seconds.
         enabled = bool(_MAINTENANCE_CACHE['enabled'])
         message = _MAINTENANCE_CACHE['message']
-        _MAINTENANCE_CACHE['expires_at'] = now + 10
+        _MAINTENANCE_CACHE.update(revision=revision, expires_at=now + 10)
         return enabled, message
     finally:
         if conn is not None:
@@ -640,7 +617,7 @@ def _maintenance_state():
                 conn.close()
             except Exception:
                 pass
-    _MAINTENANCE_CACHE.update({'enabled': enabled, 'message': message, 'expires_at': now + 15})
+    _MAINTENANCE_CACHE.update(enabled=enabled, message=message, revision=revision, expires_at=now + 15)
     return enabled, message
 
 

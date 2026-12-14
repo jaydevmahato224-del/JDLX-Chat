@@ -49,14 +49,20 @@ npm run build
 For a local debug APK, run `npm run android:apk:debug`. The APK is in
 `android/app/build/outputs/apk/debug/app-debug.apk`.
 
-For an official download, configure `android/keystore.properties` and run:
+For a new release, update the version in `android/app/build.gradle` and
+`BUNDLED_APK_FALLBACK` in `src/utils/apkUpdateHelper.js`. Edit the release
+notes and update policy in `public/downloads/apk-release.json` as needed.
+With `android/keystore.properties` configured, run
 
 ```bash
 npm run android:apk
 ```
 
-This syncs web assets, builds the release, verifies the APK signature and updates
-the frontend, backend and built-site downloads.
+The script checks the signed APK's package and version against Gradle, then
+publishes the APK before its metadata to the frontend, backend and built site.
+It generates the version, size, SHA-256 and release time. Commit the APK and
+JSON together. The website build rejects a download whose package, version,
+size or SHA-256 differs from the JSON.
 
 ### 5. Run tests
 
@@ -66,6 +72,18 @@ also run the production web build and the Python backend test suite.
 ## 🌐 API & Backend Connection
 * Default backend: `https://jdlx-chat-production.up.railway.app/api` (configurable via `VITE_CHAT_API_BASE_URL` in `.env`).
 * Standalone backend files & Dockerfile available under `backend/`.
+
+### Admin settings across Gunicorn workers
+
+Workers sharing the same temporary directory see runtime environment overrides
+and maintenance changes on their next request. The notification files are
+empty. Each worker loads values from the database. Removing an override
+restores that worker's hosting value. Keys marked **restart** take effect
+after restarting the backend.
+
+Separate containers with independent temporary directories rely on the
+database refresh interval of 60 seconds for runtime overrides and 15 seconds
+for maintenance. These intervals also cover a missed notification.
 
 ## 📞 Voice & Video Calls (TURN relay)
 Calls use WebRTC and connect device-to-device whenever the network allows it. Two

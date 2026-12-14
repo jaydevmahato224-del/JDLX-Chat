@@ -113,6 +113,7 @@ import { buildDownloadFetchCandidates, isValidDownloadedBlob } from '../utils/fi
 import {
   MAX_IMAGE_BATCH_COUNT,
   MAX_VIDEO_BATCH_COUNT,
+  CHAT_UPLOAD_LIMITS_MB,
   normalizeUploadFilename,
   classifyRetryStrategy,
   validateChatUploadFile,
@@ -1893,6 +1894,7 @@ export default function ChatConversation() {
   const imageSendEpochRef = useRef(0)
   const imageSendConfirmEpochRef = useRef(-1)
   const previewThumbStripRef = useRef(null)
+  const imageSendSwipeStartRef = useRef(null)
   const imageSendModalRef = useRef(imageSendModal)
   imageSendModalRef.current = imageSendModal
   const activeRoomIdRef = useRef(activeRoomId)
@@ -5327,10 +5329,11 @@ export default function ChatConversation() {
   }, [activeRoomId, sendRoomMessage])
 
   // 7. Image attachment upload & rotation helper
-  // WhatsApp-grade client-side adaptive compression (Standard: 1280px / 320KB,
-  // HD: 2560px / 2MB) - drops multi-megabyte photos cleanly for fast transfer.
-  const compressImageFile = useCallback(async (file, { hd = false } = {}) => {
-    return compressImageForChat(file, getImageCompressionOptions(hd))
+  // Photos and videos send in Original quality by default so fine details stay
+  // intact. Adaptive compression (1280px / ~320KB) runs only when the user opts
+  // in via the Compress control or chooses Compress & Retry on oversized media.
+  const compressImageFile = useCallback(async (file) => {
+    return compressImageForChat(file, getImageCompressionOptions(false))
   }, [])
 
   const applyRotationToFile = useCallback(async (file, degrees) => {
@@ -5358,7 +5361,7 @@ export default function ChatConversation() {
           if (!blob) return resolve(file)
           const name = (file.name || 'image').replace(/\.[^.]+$/, '') + '.jpg'
           resolve(new File([blob], name, { type: 'image/jpeg', lastModified: Date.now() }))
-        }, 'image/jpeg', 0.92)
+        }, 'image/jpeg', 0.95)
       }
       img.onerror = () => {
         URL.revokeObjectURL(url)
@@ -5368,19 +5371,21 @@ export default function ChatConversation() {
     })
   }, [])
 
-  const prepareImageForSend = useCallback(async (file, { rotation = 0, hd = false } = {}) => {
+  const prepareImageForSend = useCallback(async (file, { rotation = 0, compress = false } = {}) => {
     let fileToProcess = file
     const normalizedRotation = ((Number(rotation) || 0) % 360 + 360) % 360
     if (normalizedRotation !== 0) {
       fileToProcess = await applyRotationToFile(fileToProcess, normalizedRotation)
     }
-    const compressedFile = await compressImageFile(fileToProcess, { hd })
-    const dims = await readImageDimensionsFromFile(compressedFile)
+    const finalFile = compress
+      ? await compressImageFile(fileToProcess)
+      : fileToProcess
+    const dims = await readImageDimensionsFromFile(finalFile)
     return {
-      file: compressedFile,
+      file: finalFile,
       width: dims.width,
       height: dims.height,
-      size: compressedFile?.size || 0,
+      size: finalFile?.size || 0,
     }
   }, [applyRotationToFile, compressImageFile])
 
@@ -5407,8 +5412,9 @@ export default function ChatConversation() {
         return
       }
       const { id: tempId, _rawFile: file, _kind: kind, _caption: customCaption, room_id: targetRoomId } = optimisticMsg
+      const canOfferCompressRetry = kind === 'image' && !optimisticMsg._compressed
 
-      const markFailed = (message) => {
+      const markFailed = (message, { canCompressRetry = false } = {}) => {
         if (cancelledUploadsRef.current.has(tempId)) {
           cancelledUploadsRef.current.delete(tempId)
           finish({ success: false, cancelled: true })
@@ -5418,7 +5424,8 @@ export default function ChatConversation() {
           _uploading: false,
           _uploadFailed: true,
           _pending: false,
-          _failReason: message
+          _failReason: message,
+          _canCompressRetry: Boolean(canCompressRetry),
         })
         toast.error(message)
         finish({ success: false, error: message })
@@ -5455,7 +5462,9 @@ export default function ChatConversation() {
             return
           }
           if (!validation.ok) {
-            markFailed(validation.error || 'Unsupported attachment type.')
+            markFailed(validation.error || 'Unsupported attachment type.', {
+              canCompressRetry: canOfferCompressRetry && Boolean(validation.oversized),
+            })
             return
           }
 
@@ -5463,6 +5472,9 @@ export default function ChatConversation() {
           formData.append('file', file, normalizeUploadFilename(file, kind || 'image'))
           formData.append('room_id', String(targetRoomId))
           formData.append('kind', kind || 'image')
+          if (kind === 'image' && !optimisticMsg._compressed) {
+            formData.append('original', '1')
+          }
 
           const startUpload = (initialToken, isRetry = false) => {
             if (cancelledUploadsRef.current.has(tempId)) {
@@ -5483,6 +5495,7 @@ export default function ChatConversation() {
               _uploadProgress: 0,
               _uploadFailed: false,
               _failed: false,
+              _canCompressRetry: false,
               _failReason: null
             })
 
@@ -5590,21 +5603,40 @@ export default function ChatConversation() {
               } catch { /* non-JSON body */ }
 
               const kindLabel = kind === 'image' ? 'photo' : (kind || 'file')
+              const isSizeError = xhr.status === 413 || /too large|entity|under \d+\s*mb|limit|size|exceed/i.test(serverErrorMsg || '')
+              const isHeavyOriginalImage = canOfferCompressRetry && (isSizeError || (file?.size || 0) >= 2 * 1024 * 1024)
               markFailed(
                 xhr.status === 401
                   ? 'Session expired while uploading. Tap Retry to send again.'
-                  : (serverErrorMsg || `Upload failed. Tap Retry on ${kindLabel}.`)
+                  : isSizeError && canOfferCompressRetry
+                    ? `Photo is too large for the server${file?.size ? ` (${formatMediaByteSize(file.size)})` : ''}. Tap Compress & Retry to send.`
+                    : isHeavyOriginalImage
+                      ? `${serverErrorMsg || `Server had trouble with this ${kindLabel}.`} Tap Compress & Retry to send faster.`
+                      : (serverErrorMsg || `Upload failed. Tap Retry on ${kindLabel}.`),
+                { canCompressRetry: isHeavyOriginalImage }
               )
             }
 
             xhr.onerror = () => {
               delete activeUploadsRef.current[tempId]
-              markFailed('Network error during upload. Tap Retry.')
+              const isHeavyOriginalImage = canOfferCompressRetry && (file?.size || 0) >= 2 * 1024 * 1024
+              markFailed(
+                isHeavyOriginalImage
+                  ? 'Upload interrupted. Tap Retry or Compress & Retry to send faster.'
+                  : 'Network error during upload. Tap Retry.',
+                { canCompressRetry: isHeavyOriginalImage }
+              )
             }
 
             xhr.ontimeout = () => {
               delete activeUploadsRef.current[tempId]
-              markFailed('Upload timed out. Tap Retry to send again.')
+              const isHeavyOriginalImage = canOfferCompressRetry && (file?.size || 0) >= 2 * 1024 * 1024
+              markFailed(
+                isHeavyOriginalImage
+                  ? 'Upload timed out on heavy photo. Tap Compress & Retry to shrink & send.'
+                  : 'Upload timed out. Tap Retry to send again.',
+                { canCompressRetry: isHeavyOriginalImage }
+              )
             }
 
             xhr.onabort = () => {
@@ -5690,6 +5722,63 @@ export default function ChatConversation() {
     cancelledUploadsRef.current.delete(msg.id)
     uploadSingleMediaWithProgress(msg)
   }, [uploadSingleMediaWithProgress])
+
+  const handleCompressAndRetryUpload = useCallback(async (msg) => {
+    if (!msg || !msg._rawFile) {
+      toast.error('Cannot compress & retry. Please re-select the photo.')
+      return
+    }
+    if (activeUploadsRef.current[msg.id]) return
+    cancelledUploadsRef.current.delete(msg.id)
+    const oldPreviewUrl = msg._previewUrl
+    updateMessageUploadState(msg.id, {
+      _uploading: true,
+      _pending: true,
+      _uploadProgress: 0,
+      _uploadFailed: false,
+      _failed: false,
+      _canCompressRetry: false,
+      _failReason: null,
+    })
+    try {
+      const compressedFile = await compressImageFile(msg._rawFile)
+      const nextFile = compressedFile || msg._rawFile
+      const nextPreviewUrl = nextFile !== msg._rawFile ? URL.createObjectURL(nextFile) : msg._previewUrl
+      const nextMsg = {
+        ...msg,
+        _rawFile: nextFile,
+        _previewUrl: nextPreviewUrl,
+        media_url: nextPreviewUrl,
+        _compressed: true,
+        _canCompressRetry: false,
+        _uploadFailed: false,
+        _failed: false,
+      }
+      updateMessageUploadState(msg.id, {
+        _rawFile: nextFile,
+        _previewUrl: nextPreviewUrl,
+        media_url: nextPreviewUrl,
+        _compressed: true,
+        _canCompressRetry: false,
+      })
+      if (oldPreviewUrl && nextPreviewUrl !== oldPreviewUrl && oldPreviewUrl.startsWith('blob:')) {
+        setTimeout(() => {
+          try { URL.revokeObjectURL(oldPreviewUrl) } catch {}
+        }, 120)
+      }
+      uploadSingleMediaWithProgress(nextMsg)
+    } catch (err) {
+      console.warn('Compress & retry failed:', err)
+      updateMessageUploadState(msg.id, {
+        _uploading: false,
+        _pending: false,
+        _uploadFailed: true,
+        _canCompressRetry: true,
+        _failReason: 'Failed to compress photo. Try Retry or choose a smaller file.',
+      })
+      toast.error('Could not compress photo for retry.')
+    }
+  }, [compressImageFile, updateMessageUploadState, uploadSingleMediaWithProgress])
 
   const handleRetryAnyMessage = useCallback((msg) => {
     const strategy = classifyRetryStrategy(msg)
@@ -5807,7 +5896,7 @@ export default function ChatConversation() {
         const combinedItems = [...prev.items, ...newItems]
         const nextState = {
           ...prev,
-          qualityMode: prev.qualityMode || 'standard',
+          compressEnabled: Boolean(prev.compressEnabled),
           items: combinedItems,
           activeIndex: combinedItems.length - 1,
         }
@@ -5821,7 +5910,7 @@ export default function ChatConversation() {
         items: newItems,
         activeIndex: 0,
         showEmoji: false,
-        qualityMode: 'standard',
+        compressEnabled: false,
       }
       imageSendModalRef.current = nextState
       return nextState
@@ -5908,14 +5997,15 @@ export default function ChatConversation() {
   const activeImagePreviewItem = imageSendModal?.items?.[imageSendModal?.activeIndex] || imageSendModal?.items?.[0] || null
   const activeImagePreviewId = activeImagePreviewItem?.id || null
   const activeImagePreviewRotation = activeImagePreviewItem?.rotation || 0
-  const activeImagePreviewQualityMode = imageSendModal?.qualityMode === 'hd' ? 'hd' : 'standard'
+  const activeImagePreviewCompress = Boolean(imageSendModal?.compressEnabled)
+  const activeImagePreviewModeKey = activeImagePreviewCompress ? 'compressed' : 'original'
 
   // Pre-compute actual output resolution & byte size for the active preview item
-  // so header stats truthfully reflect what will be sent (Standard vs HD).
+  // so header stats truthfully reflect Original vs Compressed before sending.
   useEffect(() => {
     if (!activeImagePreviewItem?.file || !activeImagePreviewId) return undefined
     const normalizedRotation = ((Number(activeImagePreviewRotation) || 0) % 360 + 360) % 360
-    const targetKey = `${activeImagePreviewQualityMode}:${normalizedRotation}`
+    const targetKey = `${activeImagePreviewModeKey}:${normalizedRotation}`
     if (activeImagePreviewItem.preparedKey === targetKey && activeImagePreviewItem.preparedFile) {
       return undefined
     }
@@ -5923,13 +6013,13 @@ export default function ChatConversation() {
     let cancelled = false
     prepareImageForSend(activeImagePreviewItem.file, {
       rotation: normalizedRotation,
-      hd: activeImagePreviewQualityMode === 'hd',
+      compress: activeImagePreviewCompress,
     }).then((prepared) => {
       if (cancelled) return
       setImageSendModal((prev) => {
         if (!prev?.items?.length) return prev
-        const currentQuality = prev.qualityMode === 'hd' ? 'hd' : 'standard'
-        if (currentQuality !== activeImagePreviewQualityMode) return prev
+        const currentCompress = Boolean(prev.compressEnabled)
+        if (currentCompress !== activeImagePreviewCompress) return prev
         let changed = false
         const nextItems = prev.items.map((item) => {
           if (item.id !== activeImagePreviewId) return item
@@ -5955,19 +6045,32 @@ export default function ChatConversation() {
   }, [
     activeImagePreviewId,
     activeImagePreviewItem,
-    activeImagePreviewQualityMode,
+    activeImagePreviewCompress,
+    activeImagePreviewModeKey,
     activeImagePreviewRotation,
     prepareImageForSend,
   ])
 
-  // Pre-Send Image Preview keyboard controls: ESC to dismiss, R to rotate
+  // Pre-Send Image Preview keyboard controls: ESC to dismiss, R to rotate, Left/Right to switch
   useEffect(() => {
     if (!imageSendModal) return undefined
     const handleKeyDown = (e) => {
       if (e.key === 'Escape') {
         if (!confirmDialog) handleRequestCloseImageSendModal()
-      } else if ((e.key === 'r' || e.key === 'R') && document.activeElement?.tagName !== 'INPUT' && document.activeElement?.tagName !== 'TEXTAREA') {
+        return
+      }
+      const tag = document.activeElement?.tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return
+      if (e.key === 'r' || e.key === 'R') {
         handleRotateActiveImage()
+      } else if (e.key === 'ArrowLeft') {
+        setImageSendModal((prev) => (
+          prev && prev.activeIndex > 0 ? { ...prev, activeIndex: prev.activeIndex - 1 } : prev
+        ))
+      } else if (e.key === 'ArrowRight') {
+        setImageSendModal((prev) => (
+          prev && prev.activeIndex < (prev.items?.length || 1) - 1 ? { ...prev, activeIndex: prev.activeIndex + 1 } : prev
+        ))
       }
     }
     window.addEventListener('keydown', handleKeyDown)
@@ -6059,19 +6162,32 @@ export default function ChatConversation() {
     const startEpoch = imageSendEpochRef.current
     const targetRoomId = activeRoomIdRef.current
     const imageFiles = []
+    const oversizedMoreImages = []
     let firstError = ''
     for (const f of files) {
       if (!isConversationMountedRef.current || startEpoch !== imageSendEpochRef.current || !imageSendModalRef.current?.items?.length) {
         return
       }
       const check = await validateChatUploadFile(f, { allowedKinds: ['image'] })
-      if (check.ok) imageFiles.push(f)
-      else if (!firstError) firstError = check.error
+      if (check.ok) {
+        imageFiles.push(f)
+      } else if (check.oversized && check.kind === 'image') {
+        oversizedMoreImages.push(f)
+        imageFiles.push(f)
+      } else if (!firstError) {
+        firstError = check.error
+      }
     }
     if (!isConversationMountedRef.current || startEpoch !== imageSendEpochRef.current || !imageSendModalRef.current?.items?.length) {
       return
     }
     if (firstError) toast.error(firstError)
+    if (oversizedMoreImages.length) {
+      toast(
+        `Large photo (${formatMediaByteSize(oversizedMoreImages[0].size)}) exceeds the ${CHAT_UPLOAD_LIMITS_MB.image} MB limit — tap Compress in preview to send smoothly.`,
+        { icon: 'ℹ️', duration: 5500 }
+      )
+    }
     if (imageFiles.length) {
       await openImageSendPreview(imageFiles, {
         appendOnly: true,
@@ -6081,7 +6197,7 @@ export default function ChatConversation() {
     }
   }
 
-  const handleConfirmSendImages = async () => {
+  const handleConfirmSendImages = async (options = {}) => {
     if (isBlockedConversation) {
       toast.error('Unblock this user to send attachments')
       handleCloseImageSendModal()
@@ -6099,11 +6215,37 @@ export default function ChatConversation() {
     if (!activeModal?.items?.length || !activeRoomId) return
     const currentEpoch = imageSendEpochRef.current
     if (imageSendConfirmEpochRef.current === currentEpoch) return
-    imageSendConfirmEpochRef.current = currentEpoch
 
-    const qualityMode = activeModal.qualityMode === 'hd' ? 'hd' : 'standard'
-    const isHd = qualityMode === 'hd'
+    const compressEnabled = options?.forceCompress === true || Boolean(activeModal.compressEnabled)
+    const qualityKey = compressEnabled ? 'compressed' : 'original'
     const itemsToSend = [...activeModal.items]
+    const imageLimitBytes = CHAT_UPLOAD_LIMITS_MB.image * 1024 * 1024
+    const oversizedUncompressed = !compressEnabled
+      ? itemsToSend.filter((item) => (item?.file?.size || 0) > imageLimitBytes)
+      : []
+    if (oversizedUncompressed.length > 0) {
+      const maxBytes = Math.max(...oversizedUncompressed.map((item) => item?.file?.size || 0))
+      const count = oversizedUncompressed.length
+      requestConfirm({
+        title: count > 1 ? 'Compress large photos to send?' : 'Compress large photo to send?',
+        message: `${count === 1 ? 'This photo is' : `${count} photos are up to`} ${formatMediaByteSize(maxBytes)}, above the ${CHAT_UPLOAD_LIMITS_MB.image} MB server limit, and may fail in original size. Compress so ${count === 1 ? 'it sends' : 'they send'} smoothly?`,
+        confirmLabel: 'Compress & Send',
+        cancelLabel: 'Back to preview',
+        destructive: false,
+        onConfirm: () => {
+          setImageSendModal((prev) => {
+            if (!prev) return prev
+            const next = { ...prev, compressEnabled: true }
+            imageSendModalRef.current = next
+            return next
+          })
+          handleConfirmSendImages({ forceCompress: true })
+        },
+      })
+      return
+    }
+
+    imageSendConfirmEpochRef.current = currentEpoch
     const currentTargetRoomId = activeRoomId
     const baseNow = Date.now()
 
@@ -6111,7 +6253,7 @@ export default function ChatConversation() {
     // get immediate feedback and subsequent batches/texts never get blocked or reordered.
     const batchEntries = itemsToSend.map((item, idx) => {
       const normalizedRotation = ((Number(item.rotation) || 0) % 360 + 360) % 360
-      const expectedKey = `${qualityMode}:${normalizedRotation}`
+      const expectedKey = `${qualityKey}:${normalizedRotation}`
       const cachedFile =
         item.preparedKey === expectedKey && item.preparedFile ? item.preparedFile : null
       const previewSource = cachedFile || item.file
@@ -6141,6 +6283,7 @@ export default function ChatConversation() {
         _rawFile: cachedFile || item.file,
         _caption: item.caption?.trim() || '',
         _kind: 'image',
+        _compressed: compressEnabled,
       }
       addOptimisticMediaMessage(optimisticMsg)
       return {
@@ -6171,7 +6314,7 @@ export default function ChatConversation() {
           if (!entry.cachedFile) {
             const prepared = await prepareImageForSend(entry.item.file, {
               rotation: entry.normalizedRotation,
-              hd: isHd,
+              compress: compressEnabled,
             })
             if (cancelledUploadsRef.current.has(entry.tempId)) {
               cancelledUploadsRef.current.delete(entry.tempId)
@@ -6249,6 +6392,8 @@ export default function ChatConversation() {
     const imageFiles = []
     const mediaFiles = []
     const rejected = []
+    const oversizedImages = []
+    const oversizedVideos = []
 
     for (const file of list) {
       if (!isConversationMountedRef.current || String(targetRoomId) !== String(activeRoomIdRef.current || '')) {
@@ -6256,6 +6401,15 @@ export default function ChatConversation() {
       }
       const check = await validateChatUploadFile(file)
       if (!check.ok) {
+        if (check.oversized && check.kind === 'image') {
+          oversizedImages.push(file)
+          imageFiles.push(file)
+          continue
+        }
+        if (check.oversized && check.kind === 'video') {
+          oversizedVideos.push({ file, error: check.error })
+          continue
+        }
         rejected.push(check.error)
         continue
       }
@@ -6275,8 +6429,24 @@ export default function ChatConversation() {
       return
     }
 
+    if (oversizedImages.length) {
+      toast(
+        `${oversizedImages.length === 1 ? 'Large photo' : `${oversizedImages.length} large photos`} (${formatMediaByteSize(oversizedImages[0].size)}) exceed the ${CHAT_UPLOAD_LIMITS_MB.image} MB limit — tap Compress in preview to send smoothly.`,
+        { icon: 'ℹ️', duration: 5500 }
+      )
+    }
+
+    if (oversizedVideos.length) {
+      const firstVideo = oversizedVideos[0]
+      const extraVideos = oversizedVideos.length > 1 ? ` (+${oversizedVideos.length - 1} more)` : ''
+      toast.error(
+        `Video (${formatMediaByteSize(firstVideo.file.size)}) exceeds the ${CHAT_UPLOAD_LIMITS_MB.video} MB server limit${extraVideos}. Please compress or trim it under ${CHAT_UPLOAD_LIMITS_MB.video} MB so the server can deliver it.`,
+        { duration: 6500 }
+      )
+    }
+
     if (!imageFiles.length && !mediaFiles.length) {
-      if (rejected.length) toast.error(rejected[0])
+      if (rejected.length && !oversizedVideos.length) toast.error(rejected[0])
       return
     }
 
@@ -11179,6 +11349,7 @@ export default function ChatConversation() {
                     handleOpenActionMenu={handleOpenActionMenu}
                     handleCancelUpload={handleCancelUpload}
                     handleRetryAnyMessage={handleRetryAnyMessage}
+                    handleCompressAndRetryUpload={handleCompressAndRetryUpload}
                     handleRetryAlbum={handleRetryAlbum}
                     handleSwipeReply={handleSwipeReply}
                     handleDoubleTapReaction={handleDoubleTapReaction}
@@ -13751,30 +13922,52 @@ export default function ChatConversation() {
         </div>
       )}
 
-      {/* ── PRE-SEND IMAGE PREVIEW & CAPTION MODAL (WhatsApp / Telegram Standard) ── */}
+      {/* ── PRE-SEND IMAGE PREVIEW & CAPTION MODAL (Galaxy / WhatsApp Full-Screen Standard) ── */}
       {imageSendPresence.mounted && ((imageSendModal) => {
         if (!imageSendModal?.items?.length) return null
         const activeItem = imageSendModal.items[imageSendModal.activeIndex] || imageSendModal.items[0]
-        const isHd = imageSendModal.qualityMode === 'hd'
+        const compressEnabled = Boolean(imageSendModal.compressEnabled)
         const isGif = activeItem.file?.type === 'image/gif'
         const normalizedRotation = ((Number(activeItem.rotation) || 0) % 360 + 360) % 360
-        const expectedKey = `${isHd ? 'hd' : 'standard'}:${normalizedRotation}`
+        const expectedKey = `${compressEnabled ? 'compressed' : 'original'}:${normalizedRotation}`
         const isPrepared = activeItem.preparedKey === expectedKey && Boolean(activeItem.preparedFile)
         const estimatedDims = computeScaledImageDimensions(activeItem.width, activeItem.height, {
           rotation: normalizedRotation,
-          maxDimension: isGif ? 0 : getImageCompressionOptions(isHd).maxDimension,
+          maxDimension: isGif || !compressEnabled ? 0 : getImageCompressionOptions(false).maxDimension,
         })
         const displayWidth = isPrepared && activeItem.preparedWidth ? activeItem.preparedWidth : estimatedDims.width
         const displayHeight = isPrepared && activeItem.preparedHeight ? activeItem.preparedHeight : estimatedDims.height
-        const displaySizeLabel = isGif
-          ? formatMediaByteSize(activeItem.size)
+        const displaySizeLabel = isGif || !compressEnabled
+          ? formatMediaByteSize((isPrepared && activeItem.preparedSize) || activeItem.size)
           : isPrepared
             ? formatMediaByteSize(activeItem.preparedSize)
-            : 'Preparing…'
-        const qualityLabel = isGif ? 'GIF' : (isHd ? 'HD' : 'Standard')
+            : 'Compressing…'
+        const qualityLabel = isGif ? 'GIF' : (compressEnabled ? 'Compressed' : 'Original')
+        const imageLimitBytes = CHAT_UPLOAD_LIMITS_MB.image * 1024 * 1024
+        const oversizedCount = imageSendModal.items.filter((it) => (it?.file?.size || 0) > imageLimitBytes).length
+        const isActiveOversized = (activeItem.file?.size || 0) > imageLimitBytes
+        const showOversizeSuggestion = !isGif && !compressEnabled && (isActiveOversized || oversizedCount > 0)
+        const totalItems = imageSendModal.items.length
+        const hasPrev = totalItems > 1 && imageSendModal.activeIndex > 0
+        const hasNext = totalItems > 1 && imageSendModal.activeIndex < totalItems - 1
+        const captionedCount = imageSendModal.items.filter((it) => Boolean(it.caption?.trim())).length
+        const glassCircleClass = isLight
+          ? 'bg-white/85 hover:bg-white text-slate-800 border border-slate-200/90 shadow-lg backdrop-blur-xl'
+          : 'bg-zinc-900/75 hover:bg-white/15 text-white border border-white/15 shadow-xl backdrop-blur-xl'
+        const toggleCompression = () => {
+          triggerHaptic('light')
+          setImageSendModal((prev) => (
+            prev ? { ...prev, compressEnabled: !prev.compressEnabled } : prev
+          ))
+        }
         return (
           <div
-            className={`fixed inset-0 z-[60] bg-black/95 flex flex-col justify-between text-white backdrop-blur-2xl select-none overflow-hidden jdlx-privacy-sensitive ${
+            style={{
+              backgroundColor: isLight ? 'rgba(248, 250, 252, 0.98)' : 'rgba(5, 5, 8, 0.98)',
+            }}
+            className={`fixed inset-0 z-[60] backdrop-blur-2xl select-none overflow-hidden jdlx-privacy-sensitive ${
+              isLight ? 'text-slate-900' : 'text-white'
+            } ${
               imageSendPresence.isClosing ? 'animate-viewer-backdrop-exit pointer-events-none' : 'animate-viewer-backdrop'
             }`}
             role="dialog"
@@ -13783,14 +13976,122 @@ export default function ChatConversation() {
             ref={imageSendDialogRef}
             tabIndex={-1}
           >
-            {/* Top Toolbar */}
-            <div className={`w-full flex items-center justify-between gap-2 pl-[max(0.75rem,env(safe-area-inset-left,0px))] pr-[max(0.75rem,env(safe-area-inset-right,0px))] sm:px-6 pt-[max(0.75rem,env(safe-area-inset-top,0px))] pb-3 border-b border-white/10 bg-black/40 backdrop-blur-md z-10 ${
-              imageSendPresence.isClosing ? 'animate-viewer-header-exit' : 'animate-viewer-header'
-            }`}>
+            {/* Subtle Ambient Radial Stage Glow */}
+            <div
+              aria-hidden="true"
+              className={`pointer-events-none fixed inset-0 transition-opacity duration-300 ${
+                isLight
+                  ? 'bg-[radial-gradient(circle_at_center,rgba(15,23,42,0.03)_0%,rgba(248,250,252,0)_65%)]'
+                  : 'bg-[radial-gradient(circle_at_center,rgba(255,255,255,0.04)_0%,rgba(9,9,11,0)_62%)]'
+              }`}
+            />
+
+            {/* Full-Screen Edge-to-Edge Media Stage */}
+            <div
+              onTouchStart={(e) => {
+                if (totalItems <= 1 || e.touches.length !== 1) return
+                imageSendSwipeStartRef.current = {
+                  x: e.touches[0].clientX,
+                  y: e.touches[0].clientY,
+                }
+              }}
+              onTouchEnd={(e) => {
+                const start = imageSendSwipeStartRef.current
+                imageSendSwipeStartRef.current = null
+                if (!start || totalItems <= 1 || !e.changedTouches?.length) return
+                const dx = e.changedTouches[0].clientX - start.x
+                const dy = e.changedTouches[0].clientY - start.y
+                if (Math.abs(dx) > 55 && Math.abs(dy) < 50) {
+                  if (dx < 0 && hasNext) {
+                    setImageSendModal((prev) => (prev ? { ...prev, activeIndex: Math.min(prev.items.length - 1, prev.activeIndex + 1) } : prev))
+                  } else if (dx > 0 && hasPrev) {
+                    setImageSendModal((prev) => (prev ? { ...prev, activeIndex: Math.max(0, prev.activeIndex - 1) } : prev))
+                  }
+                }
+              }}
+              className="relative w-full h-full flex items-center justify-center overflow-hidden px-0 py-0 sm:px-16 sm:py-20"
+            >
+              {/* Directional Navigation Arrows — shown only when Prev / Next photo exists */}
+              {hasPrev && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    triggerHaptic('light')
+                    setImageSendModal((prev) => (
+                      prev && prev.activeIndex > 0 ? { ...prev, activeIndex: prev.activeIndex - 1 } : prev
+                    ))
+                  }}
+                  aria-label="Previous photo"
+                  title="Previous photo (Left Arrow)"
+                  className={`absolute left-[max(0.5rem,env(safe-area-inset-left,0px))] sm:left-[max(1.25rem,env(safe-area-inset-left,0px))] top-1/2 -translate-y-1/2 z-30 w-9 h-9 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition-all duration-200 hover:scale-105 active:scale-95 cursor-pointer ${glassCircleClass} ${
+                    isLight ? 'hover:text-amber-700' : 'hover:text-[#facc15]'
+                  }`}
+                >
+                  <ChevronLeft className="w-5 h-5 sm:w-6 sm:h-6" />
+                </button>
+              )}
+              {hasNext && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    triggerHaptic('light')
+                    setImageSendModal((prev) => (
+                      prev && prev.activeIndex < prev.items.length - 1 ? { ...prev, activeIndex: prev.activeIndex + 1 } : prev
+                    ))
+                  }}
+                  aria-label="Next photo"
+                  title="Next photo (Right Arrow)"
+                  className={`absolute right-[max(0.5rem,env(safe-area-inset-right,0px))] sm:right-[max(1.25rem,env(safe-area-inset-right,0px))] top-1/2 -translate-y-1/2 z-30 w-9 h-9 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition-all duration-200 hover:scale-105 active:scale-95 cursor-pointer ${glassCircleClass} ${
+                    isLight ? 'hover:text-amber-700' : 'hover:text-[#facc15]'
+                  }`}
+                >
+                  <ChevronRight className="w-5 h-5 sm:w-6 sm:h-6" />
+                </button>
+              )}
+
+              <div
+                key={activeItem.id || activeItem.url}
+                className={`flex items-center justify-center w-full h-full ${
+                  imageSendPresence.isClosing ? 'animate-viewer-image-exit' : 'animate-viewer-image'
+                }`}
+              >
+                <img
+                  src={activeItem.url}
+                  alt="Selected"
+                  style={{
+                    transform: `rotate(${activeItem.rotation}deg)`,
+                    transition: 'transform 0.2s cubic-bezier(0.16, 1, 0.3, 1)',
+                  }}
+                  className={`object-contain rounded-none sm:rounded-2xl transition-shadow ${
+                    isLight
+                      ? 'sm:shadow-[0_24px_80px_rgba(15,23,42,0.18)] sm:ring-1 sm:ring-slate-900/10'
+                      : 'sm:shadow-[0_24px_80px_rgba(0,0,0,0.85)] sm:ring-1 sm:ring-white/10'
+                  } ${
+                    normalizedRotation % 180 !== 0
+                      ? 'max-w-[82dvh] sm:max-w-[70dvh] max-h-[96vw] sm:max-h-[78vw]'
+                      : 'max-h-[100dvh] sm:max-h-[78dvh] max-w-[100vw] sm:max-w-[84vw] w-auto h-auto'
+                  }`}
+                />
+              </div>
+            </div>
+
+            {/* Floating Top Header Overlay */}
+            <header
+              onClick={(e) => e.stopPropagation()}
+              className={`absolute top-0 inset-x-0 z-30 w-full flex items-center justify-between gap-2 pl-[max(0.75rem,env(safe-area-inset-left,0px))] pr-[max(0.75rem,env(safe-area-inset-right,0px))] sm:pl-[max(1.5rem,env(safe-area-inset-left,0px))] sm:pr-[max(1.5rem,env(safe-area-inset-right,0px))] pt-[max(0.75rem,env(safe-area-inset-top,0px))] pb-5 transition-[opacity,transform] duration-200 ${
+                isLight
+                  ? 'bg-gradient-to-b from-white/95 via-white/75 to-transparent'
+                  : 'bg-gradient-to-b from-black/85 via-black/45 to-transparent'
+              } ${
+                imageSendPresence.isClosing ? 'animate-viewer-header-exit' : 'animate-viewer-header'
+              }`}
+            >
               <button
                 type="button"
                 onClick={handleRequestCloseImageSendModal}
-                className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-white/10 hover:bg-white/20 active:scale-95 text-white flex items-center justify-center transition border border-white/15 backdrop-blur-md cursor-pointer shrink-0 shadow-md"
+                className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center transition active:scale-95 cursor-pointer shrink-0 ${glassCircleClass}`}
                 title="Back / Discard"
                 aria-label="Back"
               >
@@ -13799,19 +14100,25 @@ export default function ChatConversation() {
 
               {/* Center Details */}
               <div className="flex-1 flex flex-col items-center min-w-0 px-1 text-center">
-                <span className="text-xs sm:text-sm font-bold text-white truncate max-w-full">
+                <span className={`text-[13px] sm:text-[15px] font-bold tracking-tight truncate max-w-full ${isLight ? 'text-slate-900' : 'text-white'}`}>
                   {getContactDisplayName(activeConversation) || 'Send Photo'}
                 </span>
-                <span className="text-[10px] text-zinc-400 font-mono block truncate max-w-full">
+                <span className={`text-[10.5px] font-mono block truncate max-w-full ${isLight ? 'text-slate-600' : 'text-zinc-300'}`}>
                   {displayWidth && displayHeight ? `${displayWidth}×${displayHeight}` : ''}
                   {displaySizeLabel ? ` • ${displaySizeLabel}` : ''}
-                  <span className={isHd && !isGif ? 'text-[#facc15] font-semibold' : 'text-zinc-300 font-semibold'}>
+                  <span
+                    className={`font-semibold ${
+                      compressEnabled && !isGif
+                        ? isLight ? 'text-amber-700' : 'text-[#facc15]'
+                        : isLight ? 'text-emerald-700' : 'text-emerald-400'
+                    }`}
+                  >
                     {` • ${qualityLabel}`}
                   </span>
                 </span>
               </div>
 
-              {/* Right Tools: Reset, HD Toggle, Rotate 90° & Close */}
+              {/* Right Tools: Reset, Compress Icon Toggle, Rotate 90° & Close */}
               <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
                 {!isGif && activeItem.rotation !== 0 && (
                   <button
@@ -13826,7 +14133,7 @@ export default function ChatConversation() {
                     }}
                     title="Reset rotation"
                     aria-label="Reset rotation"
-                    className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-white/10 hover:bg-white/20 text-zinc-300 hover:text-white flex items-center justify-center transition border border-white/10 backdrop-blur-md cursor-pointer"
+                    className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center transition active:scale-95 cursor-pointer ${glassCircleClass}`}
                   >
                     <RotateCcw className="w-4 h-4" />
                   </button>
@@ -13834,29 +14141,43 @@ export default function ChatConversation() {
                 {!isGif && (
                   <button
                     type="button"
-                    aria-pressed={isHd}
-                    onClick={() => {
-                      triggerHaptic('light')
-                      setImageSendModal((prev) =>
-                        prev ? { ...prev, qualityMode: prev.qualityMode === 'hd' ? 'standard' : 'hd' } : prev
-                      )
-                    }}
-                    className={`h-9 sm:h-10 px-2.5 rounded-full text-[11px] font-black tracking-wide flex items-center justify-center transition border backdrop-blur-md cursor-pointer active:scale-95 ${
-                      isHd
-                        ? 'bg-[#facc15]/20 border-[#facc15] text-[#facc15] shadow-sm shadow-yellow-500/20'
-                        : 'bg-white/10 hover:bg-white/20 border-white/15 text-zinc-200'
+                    aria-pressed={compressEnabled}
+                    onClick={toggleCompression}
+                    className={`h-9 sm:h-10 ${compressEnabled ? 'px-2.5 sm:px-3 gap-1.5' : 'w-9 sm:w-auto sm:px-3 sm:gap-1.5'} rounded-full text-[11px] font-bold flex items-center justify-center transition border backdrop-blur-xl cursor-pointer active:scale-95 ${
+                      compressEnabled
+                        ? isLight
+                          ? 'bg-amber-500/20 border-amber-500/60 text-amber-800 shadow-md'
+                          : 'bg-[#facc15]/20 border-[#facc15] text-[#facc15] shadow-md shadow-yellow-500/20'
+                        : showOversizeSuggestion
+                          ? isLight
+                            ? 'bg-amber-50/95 border-amber-400 text-amber-800 ring-2 ring-amber-400/50 shadow-lg'
+                            : 'bg-zinc-900/85 border-[#facc15]/60 text-[#facc15] ring-2 ring-[#facc15]/40 shadow-xl'
+                          : glassCircleClass
                     }`}
-                    title={isHd ? 'HD quality enabled (up to 2560px). Tap for Standard' : 'Standard quality (up to 1280px). Tap for HD'}
-                    aria-label={isHd ? 'HD quality enabled, switch to Standard' : 'Switch to HD quality'}
+                    title={
+                      compressEnabled
+                        ? 'Compression active — tap to send Original quality'
+                        : 'Original quality — tap to compress photo before sending'
+                    }
+                    aria-label={
+                      compressEnabled
+                        ? 'Compression enabled, switch to Original quality'
+                        : 'Compress photo'
+                    }
                   >
-                    HD
+                    <Minimize2 className="w-4 h-4 shrink-0" />
+                    <span className={compressEnabled ? 'inline' : 'hidden sm:inline'}>
+                      {compressEnabled ? 'Compressed' : 'Compress'}
+                    </span>
                   </button>
                 )}
                 {!isGif && (
                   <button
                     type="button"
                     onClick={handleRotateActiveImage}
-                    className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-white/10 hover:bg-white/20 active:scale-95 text-white hover:text-[#facc15] flex items-center justify-center transition border border-white/10 backdrop-blur-md cursor-pointer"
+                    className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full flex items-center justify-center transition active:scale-95 cursor-pointer ${glassCircleClass} ${
+                      isLight ? 'hover:text-amber-700' : 'hover:text-[#facc15]'
+                    }`}
                     title="Rotate 90° (R)"
                     aria-label="Rotate 90 degrees"
                   >
@@ -13866,74 +14187,94 @@ export default function ChatConversation() {
                 <button
                   type="button"
                   onClick={handleRequestCloseImageSendModal}
-                  className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-white/10 hover:bg-rose-500/80 active:scale-95 text-white flex items-center justify-center transition border border-white/15 backdrop-blur-md cursor-pointer shadow-md hover:rotate-90"
+                  className={`hidden sm:flex w-10 h-10 rounded-full items-center justify-center transition-all active:scale-95 cursor-pointer group ${glassCircleClass} ${
+                    isLight ? 'hover:bg-rose-500 hover:text-white hover:border-rose-500' : 'hover:bg-rose-500/85'
+                  }`}
                   title="Close (Esc)"
                   aria-label="Close"
                 >
-                  <X className="w-5 h-5" />
+                  <X className="w-5 h-5 transition-transform group-hover:scale-110" />
                 </button>
               </div>
-            </div>
+            </header>
 
-            {/* Center Active Image Preview Viewport with Smooth Pop-In */}
-            <div className="flex-1 min-h-0 flex items-center justify-center p-4 relative overflow-hidden">
-              <div
-                key={activeItem.id || activeItem.url}
-                className={`flex items-center justify-center ${
-                  imageSendPresence.isClosing ? 'animate-viewer-image-exit' : 'animate-viewer-image'
-                }`}
-              >
-                <img
-                  src={activeItem.url}
-                  alt="Selected"
-                  style={{
-                    transform: `rotate(${activeItem.rotation}deg)`,
-                    transition: 'transform 0.2s cubic-bezier(0.16, 1, 0.3, 1)',
-                  }}
-                  className={`object-contain rounded-2xl shadow-2xl drop-shadow-2xl ${
-                    normalizedRotation % 180 !== 0
-                      ? 'max-w-[55dvh] sm:max-w-[62dvh] max-h-[92vw] sm:max-h-[80vw]'
-                      : 'max-h-[min(55dvh,100%)] sm:max-h-[min(62dvh,100%)] max-w-[92vw] sm:max-w-[80vw]'
-                  }`}
-                />
-              </div>
-            </div>
-
-            {/* Bottom Controls Area */}
-            <div className={`w-full bg-gradient-to-t from-black via-black/80 to-transparent pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom,0px))] sm:pb-[max(1.5rem,env(safe-area-inset-bottom,0px))] pl-[max(0rem,env(safe-area-inset-left,0px))] pr-[max(0rem,env(safe-area-inset-right,0px))] z-10 flex flex-col gap-2.5 ${
-              imageSendPresence.isClosing ? 'animate-viewer-footer-exit' : 'animate-viewer-footer'
-            }`}>
-              {/* Per-photo index & caption status indicator when sending multiple photos */}
-              {imageSendModal.items.length > 1 && (() => {
-                const captionedCount = imageSendModal.items.filter((it) => Boolean(it.caption?.trim())).length
-                return (
-                  <div className="flex items-center justify-center gap-2 px-4 text-[10.5px] font-semibold text-zinc-400">
-                    <span className="px-2 py-0.5 rounded-full bg-white/10 text-zinc-200 border border-white/10">
-                      Photo {imageSendModal.activeIndex + 1} of {imageSendModal.items.length}
-                    </span>
-                    {captionedCount > 0 && (
-                      <span className="text-[#facc15]">
-                        {captionedCount} {captionedCount === 1 ? 'caption' : 'captions'} added
+            {/* Floating Bottom Controls Overlay */}
+            <footer
+              onClick={(e) => e.stopPropagation()}
+              className={`absolute bottom-0 inset-x-0 z-30 w-full pt-8 pb-[max(0.75rem,env(safe-area-inset-bottom,0px))] sm:pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] pl-[max(0rem,env(safe-area-inset-left,0px))] pr-[max(0rem,env(safe-area-inset-right,0px))] flex flex-col gap-2.5 transition-[opacity,transform] duration-200 ${
+                isLight
+                  ? 'bg-gradient-to-t from-white/95 via-white/80 to-transparent'
+                  : 'bg-gradient-to-t from-black/90 via-black/65 to-transparent'
+              } ${
+                imageSendPresence.isClosing ? 'animate-viewer-footer-exit' : 'animate-viewer-footer'
+              }`}
+            >
+              {/* Server Limit / Large File Compression Suggestion Pill */}
+              {showOversizeSuggestion && (
+                <div className="w-full max-w-2xl mx-auto px-3 sm:px-4">
+                  <div
+                    className={`flex items-center justify-between gap-2.5 rounded-2xl border px-3.5 py-2 backdrop-blur-xl shadow-lg text-xs ${
+                      isLight
+                        ? 'bg-amber-50/95 border-amber-300 text-amber-950'
+                        : 'bg-[#1c1910]/95 border-[#facc15]/40 text-amber-100'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <AlertTriangle className={`w-4 h-4 shrink-0 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
+                      <span className="truncate font-semibold">
+                        {isActiveOversized
+                          ? `Large file (${formatMediaByteSize(activeItem.file?.size || 0)}) exceeds ${CHAT_UPLOAD_LIMITS_MB.image} MB limit — compress to deliver`
+                          : `${oversizedCount} large ${oversizedCount === 1 ? 'photo exceeds' : 'photos exceed'} ${CHAT_UPLOAD_LIMITS_MB.image} MB limit — compress to deliver`}
                       </span>
-                    )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={toggleCompression}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-gradient-to-r from-[#facc15] to-[#eab308] text-black text-[11px] font-black shrink-0 shadow cursor-pointer hover:brightness-105 active:scale-95 transition"
+                    >
+                      <Minimize2 className="w-3 h-3" />
+                      <span>Compress now</span>
+                    </button>
                   </div>
-                )
-              })()}
+                </div>
+              )}
 
-              {/* Thumbnail Strip (if multiple photos, or add more) */}
+              {/* Per-photo index & caption status indicator when sending multiple photos */}
+              {totalItems > 1 && (
+                <div className={`flex items-center justify-center gap-2 px-4 text-[10.5px] font-semibold ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
+                  <span
+                    className={`px-2.5 py-0.5 rounded-full border backdrop-blur-md ${
+                      isLight ? 'bg-white/90 text-slate-800 border-slate-200 shadow-xs' : 'bg-white/10 text-zinc-200 border-white/15'
+                    }`}
+                  >
+                    Photo {imageSendModal.activeIndex + 1} of {totalItems}
+                  </span>
+                  {captionedCount > 0 && (
+                    <span className={isLight ? 'text-amber-700' : 'text-[#facc15]'}>
+                      {captionedCount} {captionedCount === 1 ? 'caption' : 'captions'} added
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {/* Floating Thumbnail Strip */}
               <div
                 ref={previewThumbStripRef}
-                className="flex items-center gap-2 px-4 overflow-x-auto w-fit max-w-full sm:max-w-xl mx-auto scrollbar-none py-1"
+                className={`flex items-center gap-2 px-2.5 py-1.5 rounded-2xl border backdrop-blur-xl shadow-lg overflow-x-auto w-fit max-w-[calc(100%-1.5rem)] sm:max-w-xl mx-auto scrollbar-none ${
+                  isLight
+                    ? 'bg-white/80 border-slate-200/90'
+                    : 'bg-zinc-900/75 border-white/15'
+                }`}
               >
                 {imageSendModal.items.map((item, idx) => (
                   <div
                     key={item.id}
                     data-preview-thumb-idx={idx}
                     onClick={() => setImageSendModal((prev) => ({ ...prev, activeIndex: idx }))}
-                    className={`relative w-12 h-12 rounded-xl overflow-hidden cursor-pointer shrink-0 transition-all ${
+                    className={`relative w-11 h-11 sm:w-12 sm:h-12 rounded-xl overflow-hidden cursor-pointer shrink-0 transition-all ${
                       idx === imageSendModal.activeIndex
                         ? 'ring-2 ring-[#facc15] scale-105 opacity-100 shadow-md shadow-yellow-500/20'
-                        : 'opacity-50 hover:opacity-85'
+                        : 'opacity-55 hover:opacity-90'
                     }`}
                   >
                     <img
@@ -13948,14 +14289,14 @@ export default function ChatConversation() {
                         className="absolute bottom-1 left-1 w-2 h-2 rounded-full bg-[#facc15] ring-1 ring-black/80 shadow-xs"
                       />
                     )}
-                    {imageSendModal.items.length > 1 && (
+                    {totalItems > 1 && (
                       <button
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation()
                           handleRemovePreviewImage(idx)
                         }}
-                        className="absolute top-0.5 right-0.5 w-4 h-4 rounded-full bg-black/85 text-white flex items-center justify-center hover:bg-rose-500 transition cursor-pointer"
+                        className="absolute top-0.5 right-0.5 w-4 h-4 rounded-full bg-black/80 text-white flex items-center justify-center hover:bg-rose-500 transition cursor-pointer"
                         title="Remove"
                       >
                         <X className="w-2.5 h-2.5" />
@@ -13965,14 +14306,18 @@ export default function ChatConversation() {
                 ))}
                 <button
                   type="button"
-                  disabled={imageSendModal.items.length >= MAX_IMAGE_BATCH_COUNT}
+                  disabled={totalItems >= MAX_IMAGE_BATCH_COUNT}
                   onClick={() => {
                     pauseBlurShield(8000)
                     addMoreImagesInputRef.current?.click()
                   }}
-                  className="w-12 h-12 rounded-xl border border-dashed border-white/25 hover:border-yellow-400/60 hover:bg-white/5 text-zinc-400 hover:text-[#facc15] flex flex-col items-center justify-center gap-0.5 shrink-0 transition cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
+                  className={`w-11 h-11 sm:w-12 sm:h-12 rounded-xl border border-dashed flex flex-col items-center justify-center gap-0.5 shrink-0 transition cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed ${
+                    isLight
+                      ? 'border-slate-300 hover:border-amber-500 hover:bg-amber-50/70 text-slate-600 hover:text-amber-700'
+                      : 'border-white/25 hover:border-yellow-400/60 hover:bg-white/5 text-zinc-400 hover:text-[#facc15]'
+                  }`}
                   title={
-                    imageSendModal.items.length >= MAX_IMAGE_BATCH_COUNT
+                    totalItems >= MAX_IMAGE_BATCH_COUNT
                       ? `Maximum ${MAX_IMAGE_BATCH_COUNT} photos per batch`
                       : 'Add more photos'
                   }
@@ -13998,14 +14343,22 @@ export default function ChatConversation() {
                 </div>
               )}
 
-              {/* Caption Input Capsule + Send Button */}
-              <div className="w-full max-w-2xl mx-auto px-4 flex items-center gap-2.5">
-                <div className="flex-1 flex items-center gap-2 bg-[#18181b]/95 border border-white/15 rounded-full px-3.5 py-2 shadow-2xl focus-within:border-yellow-500/40 focus-within:ring-1 focus-within:ring-yellow-500/15 transition-all">
+              {/* Floating Caption Input Capsule + Send Button */}
+              <div className="w-full max-w-2xl mx-auto px-3 sm:px-4 flex items-center gap-2.5">
+                <div
+                  className={`flex-1 flex items-center gap-2 border rounded-full px-3.5 py-2 backdrop-blur-xl transition-all focus-within:border-yellow-500/50 focus-within:ring-2 focus-within:ring-yellow-500/15 ${
+                    isLight
+                      ? 'bg-white/95 border-slate-200 shadow-lg'
+                      : 'bg-[#18181b]/90 border-white/15 shadow-2xl'
+                  }`}
+                >
                   <button
                     type="button"
                     onClick={() => setImageSendModal((prev) => ({ ...prev, showEmoji: !prev.showEmoji }))}
                     className={`p-1 rounded-full transition shrink-0 cursor-pointer ${
-                      imageSendModal.showEmoji ? 'text-[#facc15]' : 'text-zinc-400 hover:text-white'
+                      imageSendModal.showEmoji
+                        ? isLight ? 'text-amber-600' : 'text-[#facc15]'
+                        : isLight ? 'text-slate-500 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
                     }`}
                     title="Add emojis"
                   >
@@ -14015,8 +14368,8 @@ export default function ChatConversation() {
                     type="text"
                     data-image-caption-input="true"
                     placeholder={
-                      imageSendModal.items.length > 1
-                        ? `Caption for photo ${imageSendModal.activeIndex + 1} of ${imageSendModal.items.length}...`
+                      totalItems > 1
+                        ? `Caption for photo ${imageSendModal.activeIndex + 1} of ${totalItems}...`
                         : 'Add a caption...'
                     }
                     value={activeItem.caption || ''}
@@ -14028,13 +14381,17 @@ export default function ChatConversation() {
                       }
                     }}
                     maxLength={1000}
-                    className="flex-1 bg-transparent text-sm text-white placeholder:text-zinc-500 focus:outline-none focus-visible:outline-none focus:ring-0 focus-visible:ring-0 no-focus-outline"
+                    className={`flex-1 bg-transparent text-sm focus:outline-none focus-visible:outline-none focus:ring-0 focus-visible:ring-0 no-focus-outline ${
+                      isLight ? 'text-slate-900 placeholder:text-slate-400' : 'text-white placeholder:text-zinc-500'
+                    }`}
                   />
                   {activeItem.caption && (
                     <button
                       type="button"
                       onClick={() => handleCaptionChange('')}
-                      className="p-1 rounded-full text-zinc-500 hover:text-white transition cursor-pointer"
+                      className={`p-1 rounded-full transition cursor-pointer ${
+                        isLight ? 'text-slate-400 hover:text-slate-700' : 'text-zinc-500 hover:text-white'
+                      }`}
                       title="Clear caption"
                     >
                       <X className="w-3.5 h-3.5" />
@@ -14045,14 +14402,14 @@ export default function ChatConversation() {
                 {/* Floating Yellow Send Button */}
                 <button
                   type="button"
-                  onClick={handleConfirmSendImages}
+                  onClick={() => handleConfirmSendImages()}
                   className="w-12 h-12 rounded-full bg-gradient-to-tr from-[#facc15] to-[#eab308] text-[#09090b] flex items-center justify-center shadow-lg shadow-yellow-500/30 hover:scale-105 active:scale-95 transition-all shrink-0 cursor-pointer disabled:opacity-50"
                   title="Send photo"
                 >
                   <Send className="w-5 h-5 ml-0.5" />
                 </button>
               </div>
-            </div>
+            </footer>
           </div>
         )
       })(imageSendModal?.items?.length ? imageSendModal : imageSendPresence.data)}

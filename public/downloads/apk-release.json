@@ -1,31 +1,31 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.27",
-  "versionCode": 30,
+  "versionName": "1.2.28",
+  "versionCode": 31,
   "channel": "production",
-  "releaseTitle": "Reliable Media Downloads, Galaxy Viewer & Bright Theme",
-  "releasedAt": "2026-12-14T06:27:07Z",
-  "sizeBytes": 4205511,
-  "sha256": "a8d62be94e41b9f64310b3922e011dbccc9932c849fbf4cc3e35d027a4a86ed0",
+  "releaseTitle": "Clean Photo Placeholders, Reliable Downloads & Galaxy Viewer",
+  "releasedAt": "2026-12-14T07:34:43Z",
+  "sizeBytes": 4209099,
+  "sha256": "e5ef4cbab8983f06e7ba11d8e9222647dd1b46f7f1d782529a622bf741d1d7d9",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
-  "summary": "Fixes 'Failed to fetch' when saving encrypted or local photos on Desktop PWA and Web, plus Galaxy/WhatsApp full-screen viewer, Bright theme sync, Recovery PIN status, and Admin Reconnect.",
+  "summary": "Prevents unloaded or failed chat photos from collapsing into flat strips with clean loading shimmer and tap-to-reload cards, plus reliable PWA/browser downloads and Galaxy-style media viewer.",
   "highlights": [
+    {
+      "category": "Chat UX",
+      "title": "Clean Photo Loading & Reload Placeholders",
+      "description": "Unloaded and unavailable chat photos now display a properly sized placeholder card with shimmer loading and a crisp Tap to reload control."
+    },
     {
       "category": "Media & Downloads",
       "title": "Reliable Photo & File Saving",
-      "description": "Fixes CSP blob/data restrictions and adds direct local anchor, canvas, and remote URL fallbacks so Save/Download works reliably across Web, PWA, and Android."
+      "description": "Fixes CSP blob/data restrictions and adds direct local anchor, canvas, and remote URL fallbacks across Web, PWA, and Android."
     },
     {
       "category": "Media & Theme",
       "title": "Full-Screen Image Viewer & Bright Theme",
-      "description": "Edge-to-edge full-screen photo viewer on mobile with floating top actions, floating thumbnail previews, smart navigation arrows, and full Bright Gold theme sync."
-    },
-    {
-      "category": "Security",
-      "title": "Recovery PIN Status & Admin Reconnect",
-      "description": "Accurately shows Configured Recovery PIN backups with Change PIN flow, and locks JDLX Reconnect management to Admin Only."
+      "description": "Edge-to-edge full-screen mobile photo viewer with floating top actions, floating thumbnails, smart arrows, and Bright theme sync."
     }
   ]
 }

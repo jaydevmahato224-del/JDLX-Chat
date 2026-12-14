@@ -54,8 +54,9 @@ test('ProfileSettingsModal keeps 3-tab structure, grouped essential settings, an
   assert.match(modal, /Change PIN/)
   assert.match(modal, /Set PIN/)
 
-  // JDLX Reconnect is locked to Admin Only in user Profile/Settings UI
-  assert.match(modal, /Admin Only/)
+  // JDLX Reconnect remains non-editable for users and shows Active/Paused status
+  assert.doesNotMatch(modal, /Admin Only/)
+  assert.match(modal, /reconnectSettings\?\.enabled !== false \? 'Active' : 'Paused'/)
   assert.doesNotMatch(modal, /onOpenReconnect/)
 })
 

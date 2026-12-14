@@ -9,6 +9,8 @@ import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import { readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
+import { join } from 'node:path'
+import { verifyApkRelease } from './scripts/apk-release.mjs'
 
 // Monetag In-Page Push switch (MONETAG_INPAGE_PUSH_ENABLED). Independent of
 // the Direct Link and of the server ads-config toggles; OFF unless the exact
@@ -89,6 +91,16 @@ export default defineConfig({
     tailwindcss(),
     websiteAdMetadata(),
     monetagInPageIsolatedPagePlugin(),
+    {
+      name: 'verify-apk-download',
+      apply: 'build',
+      async writeBundle({ dir }) {
+        // Android sync removes downloads from its assets and builds the new APK next.
+        if (process.env.JDLX_ANDROID_BUILD !== '1') {
+          await verifyApkRelease(join(dir, 'downloads'))
+        }
+      },
+    },
     {
       // Stamp the service worker cache with a per-build id so every deploy
       // invalidates the previous app shell. Falls back to a static name if the

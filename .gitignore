@@ -42,7 +42,7 @@ backend/jdlx.db
 # Backend secrets (never commit)
 backend/.env
 backend/.jwt_secret
-backend/runtime_env.local.json
+backend/runtime_env.local.json*
 backend/*.db
 backend/static/
 

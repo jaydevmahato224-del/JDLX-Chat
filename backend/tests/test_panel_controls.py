@@ -6,8 +6,23 @@ and writes must stay behind the established guards (config-admin for
 settings, super-admin for env overrides and rate-limit disabling).
 """
 
+import json
+import multiprocessing
 import os
+import stat
 import uuid
+from urllib.parse import parse_qs, urlparse
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _isolate_panel_files(tmp_path, monkeypatch):
+    import admin_control_routes
+    import panel_sync
+
+    monkeypatch.setattr(panel_sync, '_prefix', str(tmp_path / 'signal-'))
+    monkeypatch.setattr(admin_control_routes, '_env_boot_file_path', lambda: str(tmp_path / 'boot.json'))
 
 
 def _hdr(make_user, mint_token, role="super_admin", email=None):
@@ -65,7 +80,6 @@ def test_maintenance_mode_gates_chat_api_but_not_admin(client, make_user, mint_t
         json={"enabled": True, "message": "Back soon"},
     )
     assert saved.status_code == 200, saved.get_json()
-    _reset_maintenance_cache()
 
     blocked = client.get("/api/chat/ads-config")
     assert blocked.status_code == 503
@@ -85,7 +99,6 @@ def test_maintenance_mode_gates_chat_api_but_not_admin(client, make_user, mint_t
         json={"enabled": False},
     )
     assert off.status_code == 200
-    _reset_maintenance_cache()
     assert client.get("/api/chat/ads-config").status_code == 200
 
 
@@ -138,6 +151,7 @@ def test_env_override_runtime_and_restart_keys(client, make_user, mint_token):
         assert saved_jwt.status_code == 200, saved_jwt.get_json()
         assert saved_jwt.get_json()["data"]["restart_required"] is True
         assert secret not in str(saved_jwt.get_json())
+        assert os.environ.get('JWT_SECRET') == prev_jwt
 
         listed = client.get("/api/chat/admin/env-overrides", headers=headers).get_json()["data"]["items"]
         by_key = {item["key"]: item for item in listed}
@@ -281,3 +295,154 @@ def test_session_media_and_ratelimit_controls(client, make_user, mint_token):
             "rate_limits_disabled": False,
         },
     )
+
+
+def _panel_reader(pipe, signal_prefix):
+    """A second process with independent Flask globals and warm caches."""
+    import panel_sync
+
+    panel_sync._prefix = signal_prefix
+    from chat_app import app
+
+    reader = app.test_client()
+    while path := pipe.recv():
+        res = reader.get(path)
+        if path == '/login/google':
+            result = parse_qs(urlparse(res.location).query)['client_id'][0]
+        else:
+            result = res.get_json().get('message') if res.status_code == 503 else None
+        pipe.send((res.status_code, result, os.environ.get('TURN_TTL'), os.environ.get('FCM_PROJECT_ID')))
+
+
+def test_changes_reach_another_worker_on_its_next_request(client, make_user, mint_token, monkeypatch, tmp_path):
+    import database
+    import panel_sync
+
+    headers = _hdr(make_user, mint_token)
+    monkeypatch.setenv('WEB_CONCURRENCY', '2')
+    monkeypatch.setenv('DATABASE_PATH', database.DATABASE_PATH)
+    monkeypatch.setenv('FORCE_LOCAL_DB', '1')
+    monkeypatch.setenv('DISABLE_RECONNECT_SCHEDULER', '1')
+    monkeypatch.setenv('CHAT_GOOGLE_CLIENT_ID', 'host-client')
+    monkeypatch.setenv('FCM_PROJECT_ID', 'host-project')
+    monkeypatch.delenv('TURN_TTL', raising=False)
+
+    context = multiprocessing.get_context('spawn')
+    parent, child = context.Pipe()
+    worker = context.Process(target=_panel_reader, args=(child, panel_sync._prefix))
+    worker.start()
+    child.close()
+
+    def read(path='/api/chat/ads-config'):
+        parent.send(path)
+        assert parent.poll(20), 'Second worker did not answer'
+        return parent.recv()
+
+    def post(path, **data):
+        res = client.post('/api/chat/admin/' + path, headers=headers, json=data)
+        assert res.status_code == 200
+
+    def remove(path):
+        assert client.delete('/api/chat/admin/' + path, headers=headers).status_code == 200
+
+    try:
+        assert read() == (200, None, None, 'host-project')
+        assert read('/login/google')[1] == 'host-client'
+        post('env-overrides', key='CHAT_GOOGLE_CLIENT_ID', value='panel-client')
+        assert read('/login/google')[1] == 'panel-client'
+        post('env-overrides', key='CHAT_GOOGLE_CLIENT_ID', value='edited-client')
+        assert read('/login/google')[1] == 'edited-client'
+        post('env-overrides', key='TURN_TTL', value='450')
+        assert read()[2] == '450'
+        post('env-overrides', key='FCM_PROJECT_ID', value='next-project')
+        assert read()[3] == os.environ['FCM_PROJECT_ID'] == 'host-project'
+        boot = tmp_path / 'boot.json'
+        assert json.loads(boot.read_text())['FCM_PROJECT_ID'] == 'next-project'
+        assert stat.S_IMODE(boot.stat().st_mode) == 0o600
+        remove('env-overrides/CHAT_GOOGLE_CLIENT_ID')
+        assert read('/login/google')[1] == 'host-client'
+        remove('env-overrides/TURN_TTL')
+        assert read()[2] is None
+        remove('env-overrides/FCM_PROJECT_ID')
+        assert json.loads(boot.read_text()) == {}
+
+        # Neither process drops its cache by hand or waits out the 15s TTL.
+        post('maintenance-mode', enabled=True, message='First')
+        assert read()[:2] == (503, 'First')
+        post('settings', construction_mode_message='Second')
+        assert read()[:2] == (503, 'Second')
+        post('maintenance-mode', enabled=False)
+        assert read()[0] == 200
+        post('system-settings', key='construction_mode', value='true')
+        assert read()[:2] == (503, 'Second')
+        remove('system-settings/construction_mode')
+        assert read()[0] == 200
+    finally:
+        if worker.is_alive():
+            parent.send(None)
+        parent.close()
+        worker.join(5)
+        if worker.is_alive():
+            worker.terminate()
+            worker.join()
+    assert worker.exitcode == 0
+
+
+def test_env_refresh_keeps_last_snapshot_and_reconciles_missed_signals(client, db, monkeypatch):
+    import admin_control_routes as controls
+    import panel_sync
+
+    monkeypatch.setenv('TURN_TTL', '')
+    monkeypatch.setattr(controls, '_runtime_previous', {})
+    monkeypatch.setattr(controls, '_env_refresh_at', 0)
+    monkeypatch.setattr(controls, '_env_revision', None)
+    db.execute("INSERT INTO admin_env_overrides (env_key, env_value) VALUES ('TURN_TTL', '600')")
+    db.commit()
+    controls.refresh_env_overrides()
+    assert os.environ['TURN_TTL'] == '600'
+
+    calls = []
+    with monkeypatch.context() as patch:
+        def unavailable():
+            calls.append(True)
+            raise RuntimeError('database unavailable')
+
+        patch.setattr(controls, 'get_db', unavailable)
+        controls.refresh_env_overrides()
+        assert not calls  # The unchanged warm path makes no DB round trip.
+        panel_sync.invalidate('env')
+        controls.refresh_env_overrides()
+        assert len(calls) == 1
+        assert os.environ['TURN_TTL'] == '600'
+
+    db.execute("DELETE FROM admin_env_overrides WHERE env_key = 'TURN_TTL'")
+    db.commit()
+    # No notification. Simulate the retry deadline without sleeping.
+    monkeypatch.setattr(controls, '_env_refresh_at', 0)
+    controls.refresh_env_overrides()
+    assert os.environ['TURN_TTL'] == ''
+
+
+def test_overlapping_worker_edits_keep_latest_boot_snapshot(client, db, monkeypatch, tmp_path):
+    import admin_control_routes as controls
+    import panel_sync
+
+    monkeypatch.setenv('TURN_TTL', '300')
+    monkeypatch.setattr(controls, '_runtime_previous', {})
+    db.execute("INSERT INTO admin_env_overrides (env_key, env_value) VALUES ('TURN_TTL', '450')")
+    db.commit()
+    boot = tmp_path / 'boot.json'
+    write = panel_sync.atomic_write
+
+    def delayed_write(path, data):
+        if path == str(boot) and not boot.exists():
+            # A second commit overtakes this worker after SELECT but before replace.
+            db.execute("UPDATE admin_env_overrides SET env_value='600' WHERE env_key='TURN_TTL'")
+            db.commit()
+            panel_sync.invalidate('env')
+        write(path, data)
+
+    monkeypatch.setattr(panel_sync, 'atomic_write', delayed_write)
+    controls._publish_env_change(db, 'TURN_TTL', '450')
+    assert json.loads(boot.read_text()) == {'TURN_TTL': '600'}
+    assert os.environ['TURN_TTL'] == '600'

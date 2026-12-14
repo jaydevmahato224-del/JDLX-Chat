@@ -32,10 +32,12 @@ def _register(client):
     return auth, room_id
 
 
-def _upload(client, auth, payload, name, kind="image", room_id=None):
+def _upload(client, auth, payload, name, kind="image", room_id=None, original=None):
     data = {"kind": kind, "file": (io.BytesIO(payload), name)}
     if room_id is not None:
         data["room_id"] = str(room_id)
+    if original is not None:
+        data["original"] = str(original)
     return client.post("/api/chat/upload", headers=auth, data=data, content_type="multipart/form-data")
 
 
@@ -107,3 +109,43 @@ def test_upload_oversize_image_gets_friendly_limit_message(client, monkeypatch):
     res = _upload(client, auth, b"\x89PNG\r\n\x1a\n" + b"0" * 2048, "big.png", room_id=room_id)
     assert res.status_code == 400
     assert "under 0MB" not in res.get_json()["message"] or "1MB" in res.get_json()["message"] or "under" in res.get_json()["message"]
+
+
+def test_original_flag_preserves_image_bytes_while_compressed_downscales(client, tmp_path, monkeypatch):
+    import os
+    from PIL import Image
+    import chat_app
+
+    monkeypatch.setitem(chat_app.app.config, "UPLOAD_FOLDER", str(tmp_path))
+    auth, room_id = _register(client)
+
+    # Create a large high-res uncompressible PNG (1400x1000) so server JPEG
+    # downscaling dramatically shrinks it unless `original=1` is passed.
+    buf = io.BytesIO()
+    img = Image.frombytes("RGB", (1400, 1000), os.urandom(1400 * 1000 * 3))
+    img.save(buf, format="PNG")
+    original_bytes = buf.getvalue()
+
+    orig_res = _upload(client, auth, original_bytes, "shot.png", kind="image", room_id=room_id, original="1")
+    assert orig_res.status_code == 200, orig_res.get_json()
+    orig_data = orig_res.get_json()["data"]
+    assert orig_data["mime_type"] == "image/png"
+    orig_disk = client.get(orig_data["url"])
+    assert orig_disk.status_code == 200
+    assert orig_disk.data == original_bytes
+
+    comp_res = _upload(client, auth, original_bytes, "shot.png", kind="image", room_id=room_id)
+    assert comp_res.status_code == 200, comp_res.get_json()
+    comp_data = comp_res.get_json()["data"]
+    comp_disk = client.get(comp_data["url"])
+    assert comp_disk.status_code == 200
+    assert len(comp_disk.data) < len(original_bytes)
+    with Image.open(io.BytesIO(comp_disk.data)) as resized:
+        assert max(resized.size) <= 1280
+
+    # Avatars keep the 512px/80KB safeguard even if original=1 is sent.
+    avatar_res = _upload(client, auth, original_bytes, "avatar.png", kind="avatar", room_id=room_id, original="1")
+    assert avatar_res.status_code == 200, avatar_res.get_json()
+    avatar_disk = client.get(avatar_res.get_json()["data"]["url"])
+    with Image.open(io.BytesIO(avatar_disk.data)) as av:
+        assert max(av.size) <= 512

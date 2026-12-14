@@ -1,5 +1,5 @@
-import { memo } from 'react'
-import { ChevronRight, Copy, Star, X } from 'lucide-react'
+import { memo, useState } from 'react'
+import { ChevronRight, Copy, ImageOff, Star, X } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { SheetGrabHandle } from './SwipeableConversationRow'
 import { backdropMotionClass, sheetModalMotionClass } from '../hooks/useAnimatedPresence'
@@ -9,6 +9,36 @@ import { formatMessageTime, getMeaningfulMessageText } from '../utils/chatUiHelp
 import { triggerHaptic } from '../utils/haptics'
 import { copyTextToClipboard } from '../utils/clipboard'
 import { sameId } from '../utils/ids'
+
+function StarredMediaImage({ src, isLight }) {
+  const [failedSrc, setFailedSrc] = useState(null)
+  const failed = !src || failedSrc === src
+  return (
+    <div
+      className={`rounded-xl overflow-hidden max-h-48 border flex items-center justify-center ${
+        isLight ? 'border-slate-200 bg-slate-100' : 'border-white/10 bg-black/20'
+      }`}
+    >
+      {failed ? (
+        <div
+          className={`w-full min-h-[120px] flex flex-col items-center justify-center gap-1.5 px-4 py-5 text-center ${
+            isLight ? 'text-slate-500' : 'text-zinc-400'
+          }`}
+        >
+          <ImageOff className="w-5 h-5 opacity-75" />
+          <span className="text-[11px] font-semibold">Photo unavailable</span>
+        </div>
+      ) : (
+        <RetryableChatImage
+          src={src}
+          alt="Starred media"
+          onFailed={() => setFailedSrc(src)}
+          className="max-h-48 w-full object-cover rounded-xl"
+        />
+      )}
+    </div>
+  )
+}
 
 const StarredMessagesModal = memo(function StarredMessagesModal({
   presence,
@@ -134,13 +164,7 @@ const StarredMessagesModal = memo(function StarredMessagesModal({
 
                   {sMsg.media_url ? (
                     <div className="space-y-2">
-                      <div className="rounded-xl overflow-hidden max-h-48 border border-black/10 bg-black/20 flex items-center justify-center">
-                        <RetryableChatImage
-                          src={resolveMediaUrl(sMsg.media_url)}
-                          alt="Starred media"
-                          className="max-h-48 w-full object-cover rounded-xl"
-                        />
-                      </div>
+                      <StarredMediaImage src={resolveMediaUrl(sMsg.media_url)} isLight={isLight} />
                       {starredText && (
                         <p className="text-xs leading-relaxed break-words line-clamp-3 select-text">
                           {starredText}

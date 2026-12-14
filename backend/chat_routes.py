@@ -19,6 +19,7 @@ from werkzeug.security import generate_password_hash, check_password_hash
 import jwt
 
 import database as _db_module
+import panel_sync
 from database import (
     get_db,
     get_ghost_settings_for_user,
@@ -378,16 +379,7 @@ def _registration_closed_response():
 
 
 def _invalidate_maintenance_cache():
-    # chat_app owns the request gate. Only touch it when it is already loaded,
-    # so importing chat_routes standalone never bootstraps the whole app.
-    try:
-        import sys as _sys
-        app_module = _sys.modules.get('chat_app')
-        cache = getattr(app_module, '_MAINTENANCE_CACHE', None) if app_module else None
-        if isinstance(cache, dict):
-            cache['expires_at'] = 0.0
-    except Exception:
-        pass
+    panel_sync.invalidate('maintenance')
 
 
 # The canonical MIME for a given (kind, content). Used to verify the extension
@@ -7590,9 +7582,14 @@ def upload_chat_media():
     unique_prefix = "avatar" if declared_kind == "avatar" else "chat"
     unique_filename = f"{unique_prefix}_{secrets.token_hex(8)}_{filename}"
 
-    # WhatsApp-grade server-side safeguard: If image exceeds max dimension or byte cap,
-    # apply lossless EXIF orientation correction and adaptive Lanczos downscaling to ~150KB.
-    if declared_kind in ('image', 'avatar') and mime_type in ('image/jpeg', 'image/png', 'image/webp', 'image/avif', 'image/heic'):
+    # Apply server-side downscale safeguard for avatars or explicit/legacy compressed uploads;
+    # preserve original image bytes untouched when the client sends `original=1`.
+    wants_original = str(request.form.get('original') or request.args.get('original') or '').strip() == '1'
+    if declared_kind == 'avatar' or (
+        declared_kind == 'image'
+        and not wants_original
+        and mime_type in ('image/jpeg', 'image/png', 'image/webp', 'image/avif', 'image/heic')
+    ):
         try:
             from PIL import Image as PILImage, ImageOps as PILImageOps
             import io as py_io
@@ -10353,12 +10350,12 @@ def update_chat_maintenance_mode():
             f"construction_mode={'true' if enabled_val else 'false'}",
         )
         conn.commit()
+        _invalidate_maintenance_cache()
         if message_val is None:
             row = cursor.execute(
                 "SELECT value FROM system_settings WHERE key = 'construction_mode_message' LIMIT 1"
             ).fetchone()
             message_val = str(row['value'] if row else '') or ''
-        _invalidate_maintenance_cache()
         return success_response({
             'construction_mode': enabled_val,
             'construction_mode_message': message_val or '',

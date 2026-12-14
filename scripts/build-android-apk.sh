@@ -31,20 +31,12 @@ if (( ${#signers[@]} == 0 )); then
   echo 'Android SDK Build Tools with apksigner are required to publish the release.' >&2
   exit 1
 fi
-"${signers[${#signers[@]}-1]}" verify "$release_apk"
 
-# Refresh release manifest metadata (versionCode, versionName, sizeBytes, sha256)
-# when running inside the full repository, without breaking disposable test harnesses.
-if [[ -f scripts/sync-apk-release-meta.mjs && -f android/app/build.gradle ]]; then
-  node scripts/sync-apk-release-meta.mjs "$release_apk"
-fi
-
-# Stage all copies before replacing any downloads. A reader sees a complete APK
-# even while an update is being published.
+# Verify one staged APK and copy those same bytes to every destination.
+# Publish all binaries before any JSON advertises the new version.
 destinations=(public/downloads backend/static/downloads dist/downloads)
 staged=()
 staged_apks=()
-meta_targets=()
 staged_metas=()
 cleanup() {
   for file in "${staged[@]}"; do rm -f -- "$file"; done
@@ -54,21 +46,23 @@ for directory in "${destinations[@]}"; do
   mkdir -p "$directory"
   file=$(mktemp "$directory/.official-chat.apk.XXXXXX")
   staged+=("$file")
-  staged_apks+=("$file")
-  cp "$release_apk" "$file"
-  chmod 644 "$file"
-  if [[ -f public/downloads/apk-release.json && "$directory" != "public/downloads" ]]; then
-    meta_file=$(mktemp "$directory/.apk-release.json.XXXXXX")
-    staged+=("$meta_file")
-    staged_metas+=("$meta_file")
-    meta_targets+=("$directory/apk-release.json")
-    cp public/downloads/apk-release.json "$meta_file"
-    chmod 644 "$meta_file"
+  meta_file=$(mktemp "$directory/.apk-release.json.XXXXXX")
+  staged+=("$meta_file")
+  if (( ${#staged_apks[@]} == 0 )); then
+    cp "$release_apk" "$file"
+    "${signers[${#signers[@]}-1]}" verify "$file"
+    node scripts/sync-apk-release-meta.mjs "$file" "$meta_file"
+  else
+    cp "${staged_apks[0]}" "$file"
+    cp "${staged_metas[0]}" "$meta_file"
   fi
+  chmod 644 "$file" "$meta_file"
+  staged_apks+=("$file")
+  staged_metas+=("$meta_file")
 done
 for index in "${!destinations[@]}"; do
   mv -f -- "${staged_apks[index]}" "${destinations[index]}/official-chat.apk"
 done
 for index in "${!staged_metas[@]}"; do
-  mv -f -- "${staged_metas[index]}" "${meta_targets[index]}"
+  mv -f -- "${staged_metas[index]}" "${destinations[index]}/apk-release.json"
 done

@@ -30,6 +30,11 @@ const RetryableChatImage = memo(function RetryableChatImage({
   const isLocalPreview = /^(blob|data):/i.test(String(src || ''))
 
   const handleError = () => {
+    if (isLocalPreview) {
+      setFailed(true)
+      if (onFailed) onFailed()
+      return
+    }
     if (attempt + 1 < candidates.length) {
       setAttempt(attempt + 1)
       return
@@ -45,6 +50,7 @@ const RetryableChatImage = memo(function RetryableChatImage({
   }
 
   if (!src || candidates.length === 0) return null
+  if (failed && onFailed) return null
 
   const hideOnFail = failed && !onFailed
 
@@ -55,7 +61,7 @@ const RetryableChatImage = memo(function RetryableChatImage({
       alt={alt}
       className={className}
       style={hideOnFail ? { ...(style || {}), visibility: 'hidden' } : style}
-      onError={isLocalPreview ? undefined : handleError}
+      onError={handleError}
     />
   )
 })

@@ -251,12 +251,6 @@ export async function validateChatUploadFile(file, { allowedKinds = null } = {})
     return { ok: false, error: `Expected ${allowedKinds.join('/')} file, got ${declaredKind}.` }
   }
 
-  const limitMb = CHAT_UPLOAD_LIMITS_MB[declaredKind] || 15
-  if (typeof file.size === 'number' && file.size > limitMb * 1024 * 1024) {
-    const label = declaredKind.charAt(0).toUpperCase() + declaredKind.slice(1)
-    return { ok: false, error: `${label} size must be under ${limitMb}MB.`, oversized: true, kind: declaredKind }
-  }
-
   const headerBytes = await readFileHeaderBytes(file, 32)
   const sniffedKind = sniffChatFileHeader(headerBytes, declaredKind)
   if (!sniffedKind || sniffedKind !== declaredKind) {
@@ -264,6 +258,18 @@ export async function validateChatUploadFile(file, { allowedKinds = null } = {})
       ok: false,
       error: `File contents of "${rawName || 'attachment'}" do not match a valid ${declaredKind} file.`,
     }
+  }
+
+  const limitMb = CHAT_UPLOAD_LIMITS_MB[declaredKind] || 15
+  if (typeof file.size === 'number' && file.size > limitMb * 1024 * 1024) {
+    const label = declaredKind.charAt(0).toUpperCase() + declaredKind.slice(1)
+    const sizeMb = Math.max(limitMb + 1, Math.round(file.size / (1024 * 1024)))
+    const hint = declaredKind === 'image'
+      ? `${label} (${sizeMb}MB) must be under ${limitMb}MB — tap Compress to shrink and send cleanly.`
+      : declaredKind === 'video'
+        ? `${label} (${sizeMb}MB) must be under ${limitMb}MB. Please compress or trim the video before sending.`
+        : `${label} size must be under ${limitMb}MB.`
+    return { ok: false, error: hint, oversized: true, kind: declaredKind }
   }
 
   return { ok: true, kind: declaredKind }

@@ -1177,20 +1177,23 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                           </div>
                           <div className={`text-[10.5px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
                             {reconnectSettings?.enabled !== false
-                              ? 'Smart catch-up nudges · Managed and locked by JDLX Admin'
-                              : 'Paused · Managed and locked by JDLX Admin'}
+                              ? 'Gentle catch-up nudges for inactive friend chats'
+                              : 'Gentle catch-up reminders are currently paused'}
                           </div>
                         </div>
                         <span
-                          className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-[11px] font-bold border shrink-0 select-none ${
-                            isLight
-                              ? 'bg-slate-100 text-slate-600 border-slate-200'
-                              : 'bg-white/[0.05] text-zinc-400 border-white/[0.10]'
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold border shrink-0 select-none ${
+                            reconnectSettings?.enabled !== false
+                              ? isLight
+                                ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                                : 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                              : isLight
+                                ? 'bg-slate-100 text-slate-600 border-slate-200'
+                                : 'bg-white/[0.05] text-zinc-400 border-white/[0.10]'
                           }`}
-                          title="JDLX Reconnect settings are managed by JDLX Admin"
                         >
-                          <Lock className="w-3 h-3" />
-                          Admin Only
+                          <CheckCircle2 className="w-3 h-3" />
+                          <span>{reconnectSettings?.enabled !== false ? 'Active' : 'Paused'}</span>
                         </span>
                       </div>
                     )}

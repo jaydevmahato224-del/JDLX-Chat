@@ -10,6 +10,7 @@ android
 .env.*
 backend/.env
 backend/.env.*
+backend/runtime_env.local.json*
 *.db
 **/__pycache__
 __pycache__
