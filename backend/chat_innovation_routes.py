@@ -24,6 +24,7 @@ import re
 import sys
 import threading
 import time
+import uuid
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
@@ -1411,39 +1412,243 @@ def dispatch_reconnect_reminders_for_user(cursor, user_id, *, now_utc=None, send
     return delivered
 
 
-def run_reconnect_cycle(*, now_utc=None, send_push=True):
-    """Run one background sweep across all eligible users."""
+RECONNECT_SWEEP_BATCH_SIZE = 100
+RECONNECT_RUN_SYNC_WAIT_SECONDS = 1.5
+_RECONNECT_SWEEP_LOCK = threading.Lock()
+_RECONNECT_SWEEP_META_LOCK = threading.Lock()
+_RECONNECT_SWEEP_THREAD = None
+_RECONNECT_SWEEP_JOB = {
+    "job_id": None,
+    "status": "idle",
+    "running": False,
+    "already_running": False,
+    "started_at": None,
+    "finished_at": None,
+    "processed_users": 0,
+    "delivered_count": 0,
+    "error": None,
+}
+
+
+def get_reconnect_sweep_status():
+    """Return a snapshot of the active or most recent Reconnect sweep job."""
+    with _RECONNECT_SWEEP_META_LOCK:
+        return dict(_RECONNECT_SWEEP_JOB)
+
+
+def _run_reconnect_cycle_locked(
+    *,
+    now_utc=None,
+    send_push=True,
+    batch_size=RECONNECT_SWEEP_BATCH_SIZE,
+    progress_cb=None,
+):
+    """Run one keyset-paginated sweep across eligible users while lock is held."""
+    try:
+        batch_limit = max(1, min(int(batch_size or RECONNECT_SWEEP_BATCH_SIZE), 1000))
+    except (TypeError, ValueError):
+        batch_limit = RECONNECT_SWEEP_BATCH_SIZE
+
     conn = get_db()
     total_delivered = 0
+    processed_users = 0
     try:
         cursor = conn.cursor()
         if not _is_feature_enabled(cursor, "reconnect_mvp"):
             return 0
         admin_cfg = _load_admin_reconnect_config(cursor)
-        if admin_cfg and admin_cfg.get("locked"):
-            cursor.execute(
-                """SELECT id AS user_id
-                   FROM chat_users
-                   WHERE is_active = 1 AND COALESCE(role, '') != 'team_system'"""
-            )
-        else:
-            cursor.execute(
-                """SELECT u.id AS user_id
-                   FROM chat_users u
-                   LEFT JOIN chat_reconnect_settings s ON s.user_id = u.id
-                   WHERE u.is_active = 1 AND COALESCE(s.enabled, 1) = 1"""
-            )
-        user_ids = [int(r["user_id"]) for r in cursor.fetchall()]
-        for uid in user_ids:
-            sent = dispatch_reconnect_reminders_for_user(cursor, uid, now_utc=now_utc, send_push=send_push)
-            total_delivered += len(sent)
-        conn.commit()
+        locked = bool(admin_cfg and admin_cfg.get("locked"))
+        last_user_id = 0
+        while True:
+            if locked:
+                cursor.execute(
+                    """SELECT id AS user_id
+                       FROM chat_users
+                       WHERE is_active = 1
+                         AND COALESCE(role, '') != 'team_system'
+                         AND id > ?
+                       ORDER BY id ASC
+                       LIMIT ?""",
+                    (last_user_id, batch_limit),
+                )
+            else:
+                cursor.execute(
+                    """SELECT u.id AS user_id
+                       FROM chat_users u
+                       LEFT JOIN chat_reconnect_settings s ON s.user_id = u.id
+                       WHERE u.is_active = 1
+                         AND COALESCE(s.enabled, 1) = 1
+                         AND u.id > ?
+                       ORDER BY u.id ASC
+                       LIMIT ?""",
+                    (last_user_id, batch_limit),
+                )
+            rows = cursor.fetchall()
+            if not rows:
+                break
+            batch_ids = [int(r["user_id"]) for r in rows]
+            last_user_id = batch_ids[-1]
+            for uid in batch_ids:
+                try:
+                    sent = dispatch_reconnect_reminders_for_user(
+                        cursor, uid, now_utc=now_utc, send_push=send_push
+                    )
+                    total_delivered += len(sent)
+                except Exception as user_exc:
+                    logger.warning("Reconnect dispatch failed for user=%s: %s", uid, user_exc)
+                processed_users += 1
+            conn.commit()
+            if progress_cb is not None:
+                try:
+                    progress_cb(processed_users, total_delivered)
+                except Exception:
+                    pass
+            if len(batch_ids) < batch_limit:
+                break
         return total_delivered
     except Exception as exc:
         logger.warning("Reconnect cycle failed: %s", exc)
         return total_delivered
     finally:
         conn.close()
+
+
+def _initialize_sweep_job():
+    job_id = uuid.uuid4().hex[:12]
+    started_at = format_utc_iso(_utc_now())
+    with _RECONNECT_SWEEP_META_LOCK:
+        _RECONNECT_SWEEP_JOB.update({
+            "job_id": job_id,
+            "status": "running",
+            "running": True,
+            "already_running": False,
+            "started_at": started_at,
+            "finished_at": None,
+            "processed_users": 0,
+            "delivered_count": 0,
+            "error": None,
+        })
+    return job_id
+
+
+def _run_tracked_cycle(job_id, *, now_utc=None, send_push=True, batch_size=RECONNECT_SWEEP_BATCH_SIZE, on_complete=None):
+    def _progress(processed, delivered):
+        with _RECONNECT_SWEEP_META_LOCK:
+            if _RECONNECT_SWEEP_JOB.get("job_id") == job_id:
+                _RECONNECT_SWEEP_JOB["processed_users"] = int(processed)
+                _RECONNECT_SWEEP_JOB["delivered_count"] = int(delivered)
+
+    try:
+        delivered = _run_reconnect_cycle_locked(
+            now_utc=now_utc,
+            send_push=send_push,
+            batch_size=batch_size,
+            progress_cb=_progress,
+        )
+        if on_complete is not None:
+            try:
+                on_complete(int(delivered or 0))
+            except Exception as cb_exc:
+                logger.warning("Reconnect sweep completion callback failed: %s", cb_exc)
+        with _RECONNECT_SWEEP_META_LOCK:
+            _RECONNECT_SWEEP_JOB.update({
+                "status": "completed",
+                "running": False,
+                "already_running": False,
+                "finished_at": format_utc_iso(_utc_now()),
+                "delivered_count": int(delivered or 0),
+            })
+        return int(delivered or 0)
+    except Exception as exc:
+        with _RECONNECT_SWEEP_META_LOCK:
+            _RECONNECT_SWEEP_JOB.update({
+                "status": "failed",
+                "running": False,
+                "already_running": False,
+                "finished_at": format_utc_iso(_utc_now()),
+                "error": str(exc),
+            })
+        raise
+
+
+def run_reconnect_cycle(*, now_utc=None, send_push=True, batch_size=RECONNECT_SWEEP_BATCH_SIZE):
+    """Run one background sweep across all eligible users (deduplicated via lock)."""
+    if not _RECONNECT_SWEEP_LOCK.acquire(blocking=False):
+        logger.info("Skipping overlapping reconnect cycle while another sweep is active")
+        return 0
+    job_id = _initialize_sweep_job()
+    try:
+        return _run_tracked_cycle(
+            job_id,
+            now_utc=now_utc,
+            send_push=send_push,
+            batch_size=batch_size,
+        )
+    finally:
+        _RECONNECT_SWEEP_LOCK.release()
+
+
+def start_reconnect_sweep_async(
+    *,
+    now_utc=None,
+    send_push=True,
+    batch_size=RECONNECT_SWEEP_BATCH_SIZE,
+    wait_seconds=RECONNECT_RUN_SYNC_WAIT_SECONDS,
+    on_complete=None,
+):
+    """Start a background paginated sweep or return the active sweep job if already running."""
+    global _RECONNECT_SWEEP_THREAD
+    if not _RECONNECT_SWEEP_LOCK.acquire(blocking=False):
+        with _RECONNECT_SWEEP_META_LOCK:
+            snapshot = dict(_RECONNECT_SWEEP_JOB)
+        snapshot["already_running"] = True
+        snapshot["running"] = True
+        if snapshot.get("status") != "running":
+            snapshot["status"] = "running"
+        return snapshot
+
+    job_id = _initialize_sweep_job()
+    done_event = threading.Event()
+
+    def _worker():
+        try:
+            _run_tracked_cycle(
+                job_id,
+                now_utc=now_utc,
+                send_push=send_push,
+                batch_size=batch_size,
+                on_complete=on_complete,
+            )
+        finally:
+            _RECONNECT_SWEEP_LOCK.release()
+            done_event.set()
+
+    worker = threading.Thread(target=_worker, name=f"reconnect-sweep-{job_id}", daemon=True)
+    try:
+        worker.start()
+    except Exception as exc:
+        with _RECONNECT_SWEEP_META_LOCK:
+            _RECONNECT_SWEEP_JOB.update({
+                "status": "failed",
+                "running": False,
+                "already_running": False,
+                "finished_at": format_utc_iso(_utc_now()),
+                "error": str(exc),
+            })
+        _RECONNECT_SWEEP_LOCK.release()
+        done_event.set()
+        raise
+
+    with _RECONNECT_SWEEP_META_LOCK:
+        _RECONNECT_SWEEP_THREAD = worker
+
+    try:
+        wait_val = max(0.0, float(wait_seconds or 0.0))
+    except (TypeError, ValueError):
+        wait_val = 0.0
+    if wait_val > 0.0:
+        done_event.wait(timeout=wait_val)
+    return get_reconnect_sweep_status()
 
 
 _SCHEDULER_LOCK = threading.Lock()

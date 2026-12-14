@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -26,6 +26,10 @@ test('Default support email is jdlxofficial@gmail.com everywhere across web, leg
     'backend/chat_routes.py',
     'backend/notifications/notification_service.py',
   ]
+  // local_admin/ is untracked (.git/info/exclude), so verify it when present locally without failing fresh CI clones.
+  if (existsSync(join(root, 'local_admin/server.py'))) {
+    filesWithoutOldDefault.push('local_admin/server.py')
+  }
 
   for (const path of filesWithoutOldDefault) {
     const content = read(path)

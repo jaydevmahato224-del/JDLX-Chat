@@ -604,3 +604,81 @@ def test_admin_reconnect_management_and_user_lock(client, db, make_user, mint_to
     assert disabled.get_json()["data"]["enabled"] is False
     flags = client.get("/api/chat/features", headers=user_headers).get_json()["data"]["flags"]
     assert flags["reconnect_mvp"] is False
+
+
+def test_reconnect_sweep_paginates_dedups_and_runs_async(client, db, make_user, mint_token, monkeypatch):
+    import threading
+    import chat_innovation_routes as innovation
+
+    admin_uid = make_user(email=f"rc_async_{uuid.uuid4().hex[:8]}@example.com", role="admin", name="Async Admin")
+    admin_headers = {"Authorization": f"Bearer {mint_token(admin_uid, role='admin', type='admin')}"}
+
+    created_ids = []
+    for idx in range(5):
+        _, u = _register_chat_user(client, f"pag_{idx}_{uuid.uuid4().hex[:4]}", f"98121100{idx}1")
+        created_ids.append(int(u["id"]))
+
+    # 1) Keyset pagination visits every active user across multiple batches cleanly.
+    seen = []
+    monkeypatch.setattr(
+        innovation,
+        "dispatch_reconnect_reminders_for_user",
+        lambda cursor, uid, now_utc=None, send_push=True: seen.append(int(uid)) or [],
+    )
+    assert innovation.run_reconnect_cycle(send_push=False, batch_size=2) == 0
+    for uid in created_ids:
+        assert seen.count(uid) == 1
+    assert [u for u in seen if u in created_ids] == sorted(created_ids)
+
+    # 2) Async background execution, non-blocking overlap lock, and status polling.
+    entered = threading.Event()
+    gate = threading.Event()
+
+    def _blocking_dispatch(cursor, uid, now_utc=None, send_push=True):
+        entered.set()
+        assert gate.wait(timeout=5)
+        return []
+
+    monkeypatch.setattr(innovation, "dispatch_reconnect_reminders_for_user", _blocking_dispatch)
+
+    first = client.post("/api/chat/admin/reconnect/run", headers=admin_headers, json={"async": True})
+    assert first.status_code == 200, first.get_json()
+    first_data = first.get_json()["data"]
+    assert first_data["running"] is True
+    assert first_data["status"] == "running"
+    assert first_data["already_running"] is False
+    assert "delivered_count" in first_data
+
+    assert entered.wait(timeout=5)
+
+    # Overlapping scheduler or repeated admin click must not run a second sweep.
+    assert innovation.run_reconnect_cycle(send_push=False) == 0
+    second = client.post("/api/chat/admin/reconnect/run", headers=admin_headers)
+    assert second.status_code == 200
+    second_data = second.get_json()["data"]
+    assert second_data["already_running"] is True
+    assert second_data["running"] is True
+    assert second_data["job_id"] == first_data["job_id"]
+
+    polled_mid = client.get("/api/chat/admin/reconnect/status", headers=admin_headers)
+    assert polled_mid.status_code == 200
+    assert polled_mid.get_json()["data"]["running"] is True
+
+    gate.set()
+    worker = innovation._RECONNECT_SWEEP_THREAD
+    assert worker is not None
+    worker.join(timeout=5)
+
+    polled_done = client.get("/api/chat/admin/reconnect/run", headers=admin_headers)
+    assert polled_done.status_code == 200
+    done_data = polled_done.get_json()["data"]
+    assert done_data["status"] == "completed"
+    assert done_data["running"] is False
+    assert done_data["processed_users"] >= 5
+
+    audit = db.execute(
+        "SELECT description FROM admin_audit_logs WHERE action_type = 'ADMIN_RECONNECT_SWEEP' ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    assert audit is not None
+    assert "delivered_count=" in audit["description"]
+

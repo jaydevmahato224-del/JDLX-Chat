@@ -526,17 +526,19 @@ def test_chat_rate_limit_is_enforced(client, db):
     assert res_reg.status_code == 201
     auth = {'Authorization': f"Bearer {res_reg.get_json()['data']['chat_token']}"}
 
-    # conftest disables the limiter for the rest of the suite; enable it for
-    # this one check only (the app-wide shield stays bypassed: it reads the
-    # value once at import time).
-    os.environ.pop('DISABLE_RATE_LIMIT', None)
+    # Restore exact prior env state instead of leaking DISABLE_RATE_LIMIT='1'
+    # into subsequent test files (e.g. test_panel_controls.py).
+    prev_disable_rate_limit = os.environ.pop('DISABLE_RATE_LIMIT', None)
     try:
         statuses = [
             client.post('/api/chat/direct-chat/999999', headers=auth).status_code
             for _ in range(31)
         ]
     finally:
-        os.environ['DISABLE_RATE_LIMIT'] = '1'
+        if prev_disable_rate_limit is not None:
+            os.environ['DISABLE_RATE_LIMIT'] = prev_disable_rate_limit
+        else:
+            os.environ.pop('DISABLE_RATE_LIMIT', None)
 
     # 30 allowed attempts (unknown user -> 404), then the limiter kicks in.
     assert statuses[:30] == [404] * 30
@@ -977,7 +979,7 @@ def test_username_enumeration_is_throttled(client, db):
     """Unauthenticated handle lookups stop at the per-IP cap instead of scanning."""
     import os
 
-    os.environ.pop('DISABLE_RATE_LIMIT', None)
+    prev_disable_rate_limit = os.environ.pop('DISABLE_RATE_LIMIT', None)
     try:
         statuses = [
             client.get(
@@ -987,7 +989,10 @@ def test_username_enumeration_is_throttled(client, db):
             for i in range(21)
         ]
     finally:
-        os.environ['DISABLE_RATE_LIMIT'] = '1'
+        if prev_disable_rate_limit is not None:
+            os.environ['DISABLE_RATE_LIMIT'] = prev_disable_rate_limit
+        else:
+            os.environ.pop('DISABLE_RATE_LIMIT', None)
 
     assert statuses[:20] == [200] * 20
     assert statuses[-1] == 429

@@ -27,11 +27,14 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.security.DigestInputStream;
+import java.security.MessageDigest;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -373,11 +376,167 @@ public class FileDownloadPlugin extends Plugin {
         call.resolve(ret);
     }
 
+    private static String normalizeSha256Hex(String rawSha) {
+        if (rawSha == null) return "";
+        String clean = rawSha.trim().toLowerCase(Locale.US);
+        if (clean.length() != 64) return "";
+        for (int i = 0; i < 64; i++) {
+            char c = clean.charAt(i);
+            boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            if (!hex) return "";
+        }
+        return clean;
+    }
+
+    private static String toLowerHex(byte[] digest) {
+        StringBuilder sb = new StringBuilder(digest.length * 2);
+        for (byte b : digest) {
+            sb.append(Character.forDigit((b >> 4) & 0xF, 16));
+            sb.append(Character.forDigit(b & 0xF, 16));
+        }
+        return sb.toString();
+    }
+
+    private static String downloadVerifiedApk(
+        Context context,
+        String url,
+        String safeName,
+        String resolvedMime,
+        String userAgent,
+        String expectedSha256
+    ) throws Exception {
+        Uri parsed = Uri.parse(url);
+        String scheme = parsed.getScheme();
+        if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) {
+            throw new IllegalArgumentException("Unsupported download URL scheme");
+        }
+        if ("http".equalsIgnoreCase(scheme)) {
+            String host = parsed.getHost() != null ? parsed.getHost().toLowerCase(Locale.US) : "";
+            if (!"localhost".equals(host) && !"127.0.0.1".equals(host)) {
+                throw new IllegalArgumentException("Verified APK download requires HTTPS");
+            }
+        }
+
+        File stagingDir = new File(context.getCacheDir(), "apk_verify");
+        if (!stagingDir.exists() && !stagingDir.mkdirs()) {
+            throw new IllegalStateException("Could not create APK staging directory");
+        }
+        File stagedFile = new File(stagingDir, safeName + ".part");
+        HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
+        connection.setInstanceFollowRedirects(true);
+        connection.setConnectTimeout(20000);
+        connection.setReadTimeout(120000);
+        if (userAgent != null && !userAgent.isEmpty()) {
+            connection.setRequestProperty("User-Agent", userAgent);
+        }
+        try {
+            String cookies = CookieManager.getInstance().getCookie(url);
+            if (cookies != null && !cookies.isEmpty()) {
+                connection.setRequestProperty("Cookie", cookies);
+            }
+        } catch (Throwable ignored) {}
+
+        String actualSha;
+        try {
+            int code = connection.getResponseCode();
+            if (code == 503) {
+                throw new IllegalStateException("APK verification failed on server (HTTP 503)");
+            }
+            if (code < 200 || code >= 300) {
+                throw new IllegalStateException("Download failed (HTTP " + code + ")");
+            }
+            String headerSha = normalizeSha256Hex(connection.getHeaderField("X-Content-Sha256"));
+            if (!headerSha.isEmpty() && !headerSha.equals(expectedSha256)) {
+                throw new SecurityException("APK checksum mismatch reported by server header");
+            }
+
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            try (DigestInputStream in = new DigestInputStream(connection.getInputStream(), md);
+                 FileOutputStream fos = new FileOutputStream(stagedFile)) {
+                byte[] buffer = new byte[64 * 1024];
+                int read;
+                while ((read = in.read(buffer)) != -1) {
+                    fos.write(buffer, 0, read);
+                }
+                fos.flush();
+            }
+            actualSha = toLowerHex(md.digest());
+            if (!actualSha.equals(expectedSha256)) {
+                throw new SecurityException("APK checksum mismatch (SHA-256 verification failed)");
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ContentResolver resolver = context.getContentResolver();
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.Downloads.DISPLAY_NAME, safeName);
+                values.put(MediaStore.Downloads.MIME_TYPE, resolvedMime);
+                values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                values.put(MediaStore.Downloads.IS_PENDING, 1);
+
+                Uri itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                if (itemUri == null) {
+                    throw new IllegalStateException("Could not create Downloads entry");
+                }
+                try (InputStream fis = new FileInputStream(stagedFile);
+                     OutputStream out = resolver.openOutputStream(itemUri)) {
+                    if (out == null) {
+                        throw new IllegalStateException("Could not open Downloads stream");
+                    }
+                    byte[] buf = new byte[64 * 1024];
+                    int r;
+                    while ((r = fis.read(buf)) != -1) {
+                        out.write(buf, 0, r);
+                    }
+                    out.flush();
+                } catch (Exception writeErr) {
+                    try { resolver.delete(itemUri, null, null); } catch (Throwable ignored) {}
+                    throw writeErr;
+                }
+                values.clear();
+                values.put(MediaStore.Downloads.IS_PENDING, 0);
+                resolver.update(itemUri, values, null, null);
+                return actualSha;
+            }
+
+            File outDir;
+            try {
+                outDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                if (!outDir.exists() && !outDir.mkdirs()) {
+                    outDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                }
+            } catch (SecurityException se) {
+                outDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+            }
+            if (outDir == null) {
+                outDir = new File(context.getFilesDir(), "downloads");
+            }
+            if (!outDir.exists()) outDir.mkdirs();
+            File destFile = new File(outDir, safeName);
+            try (InputStream fis = new FileInputStream(stagedFile);
+                 FileOutputStream out = new FileOutputStream(destFile)) {
+                byte[] buf = new byte[64 * 1024];
+                int r;
+                while ((r = fis.read(buf)) != -1) {
+                    out.write(buf, 0, r);
+                }
+                out.flush();
+            }
+            return actualSha;
+        } finally {
+            connection.disconnect();
+            if (stagedFile.exists()) {
+                // Never leave unverified or temporary APK bytes in cache.
+                stagedFile.delete();
+            }
+        }
+    }
+
     @PluginMethod
     public void downloadUrl(PluginCall call) {
         String url = call.getString("url", "").trim();
         String filename = call.getString("filename", "");
         String mimeType = call.getString("mimeType", "");
+        String expectedSha256 = normalizeSha256Hex(call.getString("expectedSha256", ""));
 
         if (url.isEmpty()) {
             call.reject("URL is required");
@@ -405,6 +564,29 @@ public class FileDownloadPlugin extends Plugin {
         String guessed = URLUtil.guessFileName(url, null, mimeType);
         String safeName = sanitizeFilename(filename, guessed);
         String resolvedMime = resolveMimeType(mimeType, safeName);
+
+        if (!expectedSha256.isEmpty() && ("application/vnd.android.package-archive".equals(resolvedMime) || safeName.toLowerCase(Locale.US).endsWith(".apk"))) {
+            final Context ctx = getContext();
+            final String finalUrl = url;
+            final String finalName = safeName;
+            final String finalMime = resolvedMime;
+            final String finalUa = userAgent;
+            final String finalSha = expectedSha256;
+            IO_EXECUTOR.execute(() -> {
+                try {
+                    String actualSha = downloadVerifiedApk(ctx, finalUrl, finalName, finalMime, finalUa, finalSha);
+                    JSObject ret = new JSObject();
+                    ret.put("filename", finalName);
+                    ret.put("savedTo", "downloads");
+                    ret.put("verified", true);
+                    ret.put("sha256", actualSha);
+                    call.resolve(ret);
+                } catch (Exception e) {
+                    call.reject("Download verification failed: " + e.getMessage());
+                }
+            });
+            return;
+        }
 
         // Gallery-bound media streams into MediaStore (guaranteed visible in
         // Photos/Gallery). Any failure falls back to the DownloadManager

@@ -51,6 +51,7 @@ from chat_routes import (
     chat_password_policy_error,
     clean_and_validate_chat_username,
     format_utc_iso,
+    get_client_ip_address,
     get_or_create_chat_room,
     get_or_create_direct_room,
     get_secret_key,
@@ -2289,13 +2290,17 @@ def refresh_env_overrides(*, startup=False, writer=None, strict_boot_write=False
                 # Also cover direct Flask startup without migrations_boot.py.
                 env_vault.migrate_overrides(conn)
             values = env_vault.read_values(conn)
-        except VaultError:
-            if startup or strict_boot_write:
+        except VaultError as exc:
+            if strict_boot_write:
                 raise
-            # An unreadable snapshot must not rotate credentials or erase
-            # known-good values. The admin routes report a safe 503.
+            # An unreadable snapshot (missing/rotated APP_VAULT_KEY) must not
+            # crash startup or erase known-good values. Admin routes return 503.
             _env_revision, _env_refresh_at = revision, now + 5
-            logger.error('Could not authenticate the panel override snapshot')
+            logger.error(
+                'Could not authenticate the panel override snapshot%s (%s)',
+                ' on startup' if startup else '',
+                exc,
+            )
             return
         except Exception:
             if strict_boot_write:
@@ -2650,29 +2655,69 @@ def admin_control_reconnect_config():
         conn.close()
 
 
-@admin_control_bp.route('/admin/reconnect/run', methods=['POST'])
+@admin_control_bp.route('/admin/reconnect/status', methods=['GET'])
+@admin_token_required
+def admin_control_reconnect_status():
+    denied = _require_chat_config_admin()
+    if denied:
+        return denied
+
+    from chat_innovation_routes import get_reconnect_sweep_status
+
+    return success_response(get_reconnect_sweep_status(), 'JDLX Reconnect sweep status retrieved')
+
+
+@admin_control_bp.route('/admin/reconnect/run', methods=['GET', 'POST'])
 @admin_token_required
 def admin_control_reconnect_run():
     denied = _require_chat_config_admin()
     if denied:
         return denied
 
-    from chat_innovation_routes import run_reconnect_cycle
+    from chat_innovation_routes import (
+        RECONNECT_RUN_SYNC_WAIT_SECONDS,
+        get_reconnect_sweep_status,
+        start_reconnect_sweep_async,
+    )
 
-    delivered_count = run_reconnect_cycle()
-    conn = get_db()
-    try:
-        _log_chat_admin_audit(
-            conn,
-            'ADMIN_RECONNECT_SWEEP',
-            'chat_reconnect_deliveries',
-            None,
-            f"delivered_count={delivered_count}",
-        )
-        conn.commit()
-    finally:
-        conn.close()
-    return success_response({'delivered_count': int(delivered_count or 0)}, 'JDLX Reconnect sweep completed')
+    if request.method == 'GET':
+        return success_response(get_reconnect_sweep_status(), 'JDLX Reconnect sweep status retrieved')
+
+    data = request.get_json(silent=True) or {}
+    async_only = bool(data.get('async')) or (request.args.get('async') == '1')
+    admin_user = getattr(request, 'admin_user', None) or {}
+    captured_admin_id = admin_user.get('user_id') or admin_user.get('sub')
+    captured_ip = get_client_ip_address()
+
+    def _audit_completed(delivered_count):
+        audit_conn = get_db()
+        try:
+            _log_chat_admin_audit(
+                audit_conn,
+                'ADMIN_RECONNECT_SWEEP',
+                'chat_reconnect_deliveries',
+                None,
+                f"delivered_count={delivered_count}",
+                admin_id=captured_admin_id,
+                ip_address=captured_ip,
+            )
+            audit_conn.commit()
+        finally:
+            audit_conn.close()
+
+    job = start_reconnect_sweep_async(
+        wait_seconds=0.0 if async_only else RECONNECT_RUN_SYNC_WAIT_SECONDS,
+        on_complete=_audit_completed,
+    )
+    if job.get('status') == 'failed':
+        return error_response(job.get('error') or 'JDLX Reconnect sweep failed', 500)
+    if job.get('already_running'):
+        msg = 'JDLX Reconnect sweep is already running in background'
+    elif job.get('running'):
+        msg = 'JDLX Reconnect sweep started in background'
+    else:
+        msg = 'JDLX Reconnect sweep completed'
+    return success_response(job, msg)
 
 
 

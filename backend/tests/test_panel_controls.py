@@ -268,6 +268,69 @@ def test_ads_placements_and_apk_overrides_round_trip(client, make_user, mint_tok
     assert client.get("/api/chat/ads-config").get_json()["data"]["inpage_zone"] == "11223344"
 
 
+def test_download_apk_and_panel_override_verify_sha256(client, db, make_user, mint_token, tmp_path, monkeypatch):
+    import hashlib
+    import json
+
+    headers = _hdr(make_user, mint_token, role="super_admin")
+    apk_bytes = b"JDLX-TEST-APK-PAYLOAD-BYTES"
+    actual_sha = hashlib.sha256(apk_bytes).hexdigest()
+    wrong_sha = "f" * 64
+
+    apk_file = tmp_path / "official-chat.apk"
+    apk_file.write_bytes(apk_bytes)
+    rel_file = tmp_path / "apk-release.json"
+    rel_file.write_text(json.dumps({"sha256": actual_sha}), encoding="utf-8")
+    monkeypatch.setenv("CHAT_APK_PATH", str(apk_file))
+
+    # Matching static release metadata serves APK with X-Content-Sha256 and ETag headers.
+    ok_dl = client.get("/api/chat/download/apk")
+    assert ok_dl.status_code == 200
+    assert ok_dl.data == apk_bytes
+    assert ok_dl.headers.get("X-Content-Sha256") == actual_sha
+    assert ok_dl.headers.get("ETag") == f'"{actual_sha}"'
+
+    # Saving panel override pointing to /api/chat/download/apk rejects a mismatched SHA-256.
+    mismatch_save = client.post(
+        "/api/chat/admin/settings",
+        headers=headers,
+        json={
+            "apk_download_url": "https://jdlx-chat-production.up.railway.app/api/chat/download/apk",
+            "apk_sha256": wrong_sha,
+        },
+    )
+    assert mismatch_save.status_code == 400
+
+    # Pointing apk_download_url to /api/chat/download/apk without apk_sha256 auto-supplies local APK sha256.
+    auto_save = client.post(
+        "/api/chat/admin/settings",
+        headers=headers,
+        json={
+            "apk_download_url": "https://jdlx-chat-production.up.railway.app/api/chat/download/apk",
+            "apk_sha256": "",
+        },
+    )
+    assert auto_save.status_code == 200
+    rel = client.get("/api/chat/apk-release").get_json()
+    assert rel["sha256"] == actual_sha
+    assert "checksumMismatch" not in rel
+
+    # If static/panel SHA-256 and served file diverge (e.g. corrupt disk file / DB mismatch), refuse with 503.
+    rel_file.write_text(json.dumps({"sha256": wrong_sha}), encoding="utf-8")
+    bad_dl = client.get("/api/chat/download/apk")
+    assert bad_dl.status_code == 503
+
+    rel_file.write_text(json.dumps({"sha256": actual_sha}), encoding="utf-8")
+    db.execute(
+        "INSERT INTO system_settings (key, value) VALUES ('apk_sha256', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (wrong_sha,),
+    )
+    db.commit()
+    assert client.get("/api/chat/download/apk").status_code == 503
+    mismatch_rel = client.get("/api/chat/apk-release").get_json()
+    assert mismatch_rel["checksumMismatch"] is True
+
+
 def test_session_media_and_ratelimit_controls(client, db, make_user, mint_token, monkeypatch):
     import time
     from werkzeug.security import generate_password_hash

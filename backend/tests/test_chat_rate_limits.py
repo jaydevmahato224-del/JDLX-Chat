@@ -179,3 +179,38 @@ def test_rate_upsert_commits_on_libsql():
         conn.commit()
     finally:
         conn.close()
+
+
+def test_disable_rate_limit_ignored_outside_test_runtime(db, monkeypatch):
+    """Outside test runtimes, DISABLE_RATE_LIMIT=1 must not disable limits or lockouts."""
+    monkeypatch.setenv("DISABLE_RATE_LIMIT", "1")
+    monkeypatch.setattr(chat_routes, "_is_test_runtime", lambda: False)
+    monkeypatch.setattr(chat_routes, "_DISABLE_RATE_LIMIT_WARNED", False)
+
+    assert chat_routes.check_chat_rate_limit("send", "prod_u1", max_requests=1, window_seconds=60) is True
+    assert chat_routes.check_chat_rate_limit("send", "prod_u1", max_requests=1, window_seconds=60) is False
+
+    assert chat_routes._check_memory_rate_limit("poll", "prod_mem_u1", max_requests=1, window_seconds=60) is True
+    assert chat_routes._check_memory_rate_limit("poll", "prod_mem_u1", max_requests=1, window_seconds=60) is False
+
+    for _ in range(chat_routes._CHAT_LOGIN_LOCK_MAX):
+        assert chat_routes._record_failed_login_attempt("prod_acct") is False
+    assert chat_routes._is_login_account_locked("prod_acct") is True
+    assert chat_routes._record_failed_login_attempt("prod_acct") is True
+
+
+def test_disable_rate_limit_never_bypasses_critical_auth_or_login_lockout(db, monkeypatch):
+    """Even in test runtime, critical auth throttles and login lockouts stay active."""
+    monkeypatch.setenv("DISABLE_RATE_LIMIT", "1")
+
+    assert chat_routes.check_chat_rate_limit("chat_login", "crit_u1", max_requests=1, window_seconds=60) is True
+    assert chat_routes.check_chat_rate_limit("chat_login", "crit_u1", max_requests=1, window_seconds=60) is False
+
+    assert chat_routes._check_memory_rate_limit("db_fallback:chat_login", "crit_mem_u1", max_requests=1, window_seconds=60) is True
+    assert chat_routes._check_memory_rate_limit("db_fallback:chat_login", "crit_mem_u1", max_requests=1, window_seconds=60) is False
+
+    for _ in range(chat_routes._CHAT_LOGIN_LOCK_MAX):
+        assert chat_routes._record_failed_login_attempt("crit_acct") is False
+    assert chat_routes._is_login_account_locked("crit_acct") is True
+    assert chat_routes._record_failed_login_attempt("crit_acct") is True
+

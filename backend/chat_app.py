@@ -108,7 +108,7 @@ CORS(
     },
     supports_credentials=True,
     allow_headers=["Authorization", "Content-Type", "X-Requested-With", "Accept", "X-JDLX-Platform"],
-    expose_headers=["X-Chat-Cleared-Upto"],
+    expose_headers=["X-Chat-Cleared-Upto", "X-Content-Sha256"],
     methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     # Cache the CORS preflight for a day. Without this the browser re-sent an
     # OPTIONS round-trip before EVERY authenticated call (an extra ~0.5s hop to

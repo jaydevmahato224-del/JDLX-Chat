@@ -3,6 +3,8 @@ import test from 'node:test'
 import {
   APK_DISMISSED_VERSION_KEY,
   compareVersionNames,
+  computeBufferSha256Hex,
+  downloadVerifiedApkBytes,
   formatApkSizeMb,
   isApkUpdateAvailable,
   isTrustedApkDownloadUrl,
@@ -10,7 +12,10 @@ import {
   normalizeApkReleaseInfo,
   persistDismissedApkVersionCode,
   readDismissedApkVersionCode,
+  resetApkUpdateStateForTests,
   shouldShowApkBanner,
+  triggerApkDownload,
+  verifyApkBytesSha256,
 } from './apkUpdateHelper.js'
 
 test('compareVersionNames and isApkUpdateAvailable compare versionCode first then semver', () => {
@@ -149,4 +154,121 @@ test('mergeApkReleaseOverrides applies only validated panel fields', () => {
 
   assert.equal(mergeApkReleaseOverrides(remote, null), remote)
   assert.equal(mergeApkReleaseOverrides(null, { versionCode: 5 }), null)
+  assert.equal(mergeApkReleaseOverrides(remote, { checksumMismatch: true }).checksumMismatch, true)
+})
+
+test('verifyApkBytesSha256 and triggerApkDownload verify APK payloads and block mismatches', async () => {
+  resetApkUpdateStateForTests()
+  const payload = new TextEncoder().encode('signed-jdlx-apk-payload-bytes')
+  const validSha = await computeBufferSha256Hex(payload)
+  const wrongSha = '0'.repeat(64)
+
+  const okCheck = await verifyApkBytesSha256(payload, validSha.toUpperCase(), { requireExpected: true })
+  assert.equal(okCheck.verified, true)
+  assert.equal(okCheck.actual, validSha)
+
+  const badCheck = await verifyApkBytesSha256(payload, wrongSha, { requireExpected: true })
+  assert.equal(badCheck.verified, false)
+  assert.equal(badCheck.reason, 'sha256_mismatch')
+
+  // downloadVerifiedApkBytes rejects both header mismatch and HTTP 503
+  await assert.rejects(
+    downloadVerifiedApkBytes('https://jdlx-chat.vercel.app/downloads/official-chat.apk', validSha, {
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'x-content-sha256': wrongSha }),
+        arrayBuffer: async () => payload.buffer,
+      }),
+    }),
+    (err) => err?.code === 'APK_SHA256_MISMATCH',
+  )
+
+  await assert.rejects(
+    downloadVerifiedApkBytes('https://jdlx-chat.vercel.app/downloads/official-chat.apk', validSha, {
+      fetchImpl: async () => ({ ok: false, status: 503, headers: new Headers() }),
+    }),
+    (err) => err?.code === 'APK_SERVER_INTEGRITY_FAILED',
+  )
+
+  // Minimal DOM/URL shims to exercise triggerApkDownload end-to-end
+  const prevDoc = globalThis.document
+  const prevCreateObj = URL.createObjectURL
+  const prevRevokeObj = URL.revokeObjectURL
+  const clicks = []
+  globalThis.document = {
+    body: { appendChild: () => {} },
+    createElement: () => ({
+      href: '',
+      download: '',
+      rel: '',
+      style: {},
+      click() { clicks.push({ href: this.href, download: this.download }) },
+      remove() {},
+    }),
+  }
+  URL.createObjectURL = () => 'blob:https://jdlx-chat.vercel.app/verified-apk'
+  URL.revokeObjectURL = () => {}
+
+  try {
+    // Verified download succeeds via blob URL
+    const goodRes = await triggerApkDownload(
+      {
+        versionName: '1.2.30',
+        downloadUrl: 'https://jdlx-chat.vercel.app/downloads/official-chat.apk',
+        sha256: validSha,
+      },
+      {
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'x-content-sha256': validSha }),
+          arrayBuffer: async () => payload.buffer,
+        }),
+      },
+    )
+    assert.equal(goodRes.started, true)
+    assert.equal(goodRes.verified, true)
+    assert.equal(goodRes.method, 'verified_blob')
+    assert.equal(goodRes.sha256, validSha)
+    assert.equal(clicks.length, 1)
+    assert.equal(clicks[0].download, 'official-chat-v1.2.30.apk')
+
+    // Tampered APK bytes block download completely (no anchor click)
+    const tamperedRes = await triggerApkDownload(
+      {
+        versionName: '1.2.30',
+        downloadUrl: 'https://jdlx-chat.vercel.app/downloads/official-chat.apk',
+        sha256: wrongSha,
+      },
+      {
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          arrayBuffer: async () => payload.buffer,
+        }),
+      },
+    )
+    assert.equal(tamperedRes.started, false)
+    assert.equal(tamperedRes.verified, false)
+    assert.match(tamperedRes.error, /SHA-256/i)
+    assert.equal(clicks.length, 1)
+
+    // Flagged server checksumMismatch also blocks immediately
+    const blockedRes = await triggerApkDownload({
+      versionName: '1.2.30',
+      downloadUrl: 'https://jdlx-chat.vercel.app/downloads/official-chat.apk',
+      sha256: validSha,
+      checksumMismatch: true,
+    })
+    assert.equal(blockedRes.started, false)
+    assert.equal(blockedRes.verified, false)
+    assert.equal(clicks.length, 1)
+  } finally {
+    globalThis.document = prevDoc
+    URL.createObjectURL = prevCreateObj
+    URL.revokeObjectURL = prevRevokeObj
+    resetApkUpdateStateForTests()
+  }
 })

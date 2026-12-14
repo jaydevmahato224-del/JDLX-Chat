@@ -11,6 +11,7 @@ import {
   isValidMonetagInPageZone,
   monetagInPageHeadTags,
   parseMonetagInPageEnabled,
+  resolveAllowedMonetagInPageHosts,
   resolveAllowedMonetagInPageZones,
 } from './monetagInPage.js'
 import { monetagHeadTags } from './websiteAds.js'
@@ -45,11 +46,28 @@ test('In-Page Push switch is independent and fail-closed by default', () => {
   assert.deepEqual(monetagHeadTags({ MONETAG_SMARTLINK: '' }), [])
 })
 
-test('SPA signal requires the exact production origin and exact meta value', () => {
-  const doc = (content) => ({ head: { querySelector: () => (content === null ? null : { content }) } })
+test('SPA signal requires HTTPS and explicitly allowed official or build-configured hosts', () => {
+  const doc = (content, allowedHosts = null) => ({
+    head: {
+      querySelector: () => (content === null ? null : {
+        content,
+        getAttribute: (name) => (name === 'data-allowed-hosts' ? allowedHosts : null),
+      }),
+    },
+  })
   const origin = 'https://jdlx-chat.vercel.app'
   assert.equal(isMonetagInPageEnabledForDocument(doc('1'), origin), true)
+  assert.equal(isMonetagInPageEnabledForDocument(doc('1'), 'https://chat.jdlxmobile.in'), true)
+  assert.equal(isMonetagInPageEnabledForDocument(doc('1'), 'https://www.chat.jdlxmobile.in'), true)
   assert.equal(isMonetagInPageEnabledForDocument(doc('1'), 'https://preview.example'), false)
+  assert.equal(
+    isMonetagInPageEnabledForDocument(doc('1', 'jdlx-chat-git-feat.vercel.app'), 'https://jdlx-chat-git-feat.vercel.app'),
+    true,
+  )
+  assert.equal(
+    isMonetagInPageEnabledForDocument(doc('1', 'jdlx-chat-git-feat.vercel.app'), 'https://evil-jdlx.vercel.app'),
+    false,
+  )
   assert.equal(isMonetagInPageEnabledForDocument(doc('1'), 'http://jdlx-chat.vercel.app'), false)
   assert.equal(isMonetagInPageEnabledForDocument(doc('true'), origin), false)
   assert.equal(isMonetagInPageEnabledForDocument(doc(null), origin), false)
@@ -107,7 +125,24 @@ test('resolveAllowedMonetagInPageZones keeps default zone and injects allowlist 
     resolveAllowedMonetagInPageZones({ MONETAG_ALLOWED_ZONES: '11223344, bad, 12481770, 55667788' }),
     ['12481770', '11223344', '55667788'],
   )
+  const hosts = resolveAllowedMonetagInPageHosts({
+    MONETAG_ALLOWED_HOSTS: 'custom.example.com, https://evil/path, localhost',
+    VERCEL_URL: 'jdlx-chat-git-fix.vercel.app',
+  })
+  assert.ok(hosts.includes('jdlx-chat.vercel.app'))
+  assert.ok(hosts.includes('chat.jdlxmobile.in'))
+  assert.ok(hosts.includes('custom.example.com'))
+  assert.ok(hosts.includes('jdlx-chat-git-fix.vercel.app'))
+  assert.equal(hosts.includes('localhost'), false)
+
   const html = page(`${MONETAG_INPAGE_BLOCK_START}<meta name="jdlx-monetag-inpage" content="1" /><meta name="jdlx-monetag-inpage-zone" content="12481770" data-allowed-zones="12481770" /><script src="/monetag-inpage.js"></script>${MONETAG_INPAGE_BLOCK_END}`)
-  const updated = applyMonetagInPagePushBlock(html, true, ['12481770', '11223344'])
+  const updated = applyMonetagInPagePushBlock(html, true, ['12481770', '11223344'], hosts)
   assert.match(updated, /data-allowed-zones="12481770,11223344"/)
+  assert.match(updated, /data-allowed-hosts="[^"]*jdlx-chat-git-fix\.vercel\.app/)
+
+  const headWithHosts = monetagInPageHeadTags({
+    MONETAG_INPAGE_PUSH_ENABLED: '1',
+    VERCEL_URL: 'jdlx-chat-git-fix.vercel.app',
+  })
+  assert.match(headWithHosts[0].attrs['data-allowed-hosts'], /jdlx-chat-git-fix\.vercel\.app/)
 })

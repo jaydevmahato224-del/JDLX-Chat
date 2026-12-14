@@ -5,10 +5,17 @@ import {
   shouldOverwriteClipboardForCaptureSource,
 } from './screenProtectionHelpers.js'
 
-// Native Capacitor plugin reference for hardware FLAG_SECURE on Android
+// Native Capacitor plugin reference for hardware FLAG_SECURE on Android.
+// Reuse any previously registered proxy across HMR/test bundles to avoid duplicate-registration warnings.
+const PLUGIN_CACHE_KEY = Symbol.for('jdlx.capacitor.registeredPlugins')
 let ScreenProtectionNative = null
 try {
-  ScreenProtectionNative = registerPlugin('ScreenProtection')
+  const pluginCache = globalThis[PLUGIN_CACHE_KEY] || (globalThis[PLUGIN_CACHE_KEY] = new Map())
+  ScreenProtectionNative = pluginCache.get('ScreenProtection') || null
+  if (!ScreenProtectionNative) {
+    ScreenProtectionNative = Capacitor?.Plugins?.ScreenProtection || registerPlugin('ScreenProtection')
+    if (ScreenProtectionNative) pluginCache.set('ScreenProtection', ScreenProtectionNative)
+  }
 } catch (e) {
   // Graceful fallback on Web / browser
 }

@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import {
   Shield,
   Users,
@@ -119,6 +119,7 @@ import {
   postAdminEnvOverride,
   deleteAdminEnvOverride,
   getAdminReconnectConfig,
+  getAdminReconnectSweepStatus,
   updateAdminReconnectConfig,
   triggerAdminReconnectRun,
 } from '../utils/adminApi'
@@ -162,8 +163,11 @@ const canUseSection = (sectionId, role) => {
   return true
 }
 
-export default function AdminPanel() {
-  const [isAuthenticated, setIsAuthenticated] = useState(false)
+export default function AdminPanel({
+  initialSection = 'dashboard',
+  initialReconnectConfig = null,
+} = {}) {
+  const [isAuthenticated, setIsAuthenticated] = useState(() => isAdminAuthenticated())
   const [isLoading, setIsLoading] = useState(false)
   const [error, setError] = useState('')
   const [success, setSuccess] = useState('')
@@ -268,22 +272,38 @@ export default function AdminPanel() {
   const [innovationAnalytics, setInnovationAnalytics] = useState([])
   const [analyticsLoading, setAnalyticsLoading] = useState(false)
   const [flowHealth, setFlowHealth] = useState(null)
-  const [reconnectAdminConfig, setReconnectAdminConfig] = useState({
-    enabled: true,
-    configured: false,
-    locked: true,
-    milestones: [7, 15, 30],
-    quiet_start: '22:00',
-    quiet_end: '08:00',
-    lock_screen_privacy: true,
-    timezone: 'Asia/Kolkata',
-    reminder_language: 'mixed',
-    stats: { deliveries_total: 0, active_users: 0, snoozed_rooms: 0, muted_rooms: 0 },
-  })
+  const [reconnectAdminConfig, setReconnectAdminConfig] = useState(() => (
+    initialReconnectConfig || {
+      enabled: true,
+      configured: false,
+      locked: true,
+      milestones: [7, 15, 30],
+      quiet_start: '22:00',
+      quiet_end: '08:00',
+      lock_screen_privacy: true,
+      timezone: 'Asia/Kolkata',
+      reminder_language: 'mixed',
+      stats: { deliveries_total: 0, active_users: 0, snoozed_rooms: 0, muted_rooms: 0 },
+    }
+  ))
   const [reconnectAdminLoading, setReconnectAdminLoading] = useState(false)
   const [reconnectAdminSaving, setReconnectAdminSaving] = useState(false)
   const [reconnectAdminRunning, setReconnectAdminRunning] = useState(false)
   const [reconnectAdminError, setReconnectAdminError] = useState('')
+  const [reconnectSweepProgress, setReconnectSweepProgress] = useState(null)
+  const reconnectPollTimerRef = useRef(null)
+  const reconnectMountedRef = useRef(true)
+
+  useEffect(() => {
+    reconnectMountedRef.current = true
+    return () => {
+      reconnectMountedRef.current = false
+      if (reconnectPollTimerRef.current) {
+        clearTimeout(reconnectPollTimerRef.current)
+        reconnectPollTimerRef.current = null
+      }
+    }
+  }, [])
 
   // Connected-services inventory (presence + live reachability, no secrets)
   const [servicesData, setServicesData] = useState(null)
@@ -361,7 +381,7 @@ export default function AdminPanel() {
   const [adminNotifications, setAdminNotifications] = useState([])
   const [broadcastExtrasLoading, setBroadcastExtrasLoading] = useState(false)
 
-  const [activeSection, setActiveSection] = useState('dashboard')
+  const [activeSection, setActiveSection] = useState(initialSection)
   const [adminRole, setAdminRole] = useState(() => getAdminRole())
   const canWriteSettings = SETTINGS_ROLES.has(adminRole)
   const isSuperAdmin = adminRole === 'super_admin'
@@ -1888,23 +1908,86 @@ export default function AdminPanel() {
     }
   }
 
+  const scheduleReconnectSweepPoll = useCallback(() => {
+    if (reconnectPollTimerRef.current) {
+      clearTimeout(reconnectPollTimerRef.current)
+      reconnectPollTimerRef.current = null
+    }
+    reconnectPollTimerRef.current = setTimeout(async () => {
+      reconnectPollTimerRef.current = null
+      if (!reconnectMountedRef.current) return
+      try {
+        const statusRes = await getAdminReconnectSweepStatus()
+        if (!reconnectMountedRef.current) return
+        if (!statusRes.success) {
+          setReconnectAdminRunning(false)
+          setReconnectSweepProgress(null)
+          setReconnectAdminError(statusRes.error || 'Failed to check Reconnect sweep status')
+          return
+        }
+        const job = statusRes.data || {}
+        if (job.running || job.status === 'running') {
+          setReconnectSweepProgress({
+            processed: Number(job.processed_users || 0),
+            delivered: Number(job.delivered_count || 0),
+          })
+          scheduleReconnectSweepPoll()
+          return
+        }
+        setReconnectAdminRunning(false)
+        setReconnectSweepProgress(null)
+        if (job.status === 'failed') {
+          setReconnectAdminError(job.error || 'Failed to run Reconnect sweep')
+          return
+        }
+        const count = Number(job.delivered_count || 0)
+        setSuccess(`JDLX Reconnect sweep completed: ${count} reminder(s) delivered`)
+        loadAdminReconnect()
+        loadInnovationAnalytics()
+      } catch (err) {
+        if (!reconnectMountedRef.current) return
+        setReconnectAdminRunning(false)
+        setReconnectSweepProgress(null)
+        setReconnectAdminError(err.message || 'Failed to check Reconnect sweep status')
+      }
+    }, 1500)
+  }, [])
+
   const handleRunAdminReconnectSweep = async () => {
+    if (reconnectAdminRunning) return
     clearMessages()
     setReconnectAdminError('')
     setReconnectAdminRunning(true)
+    setReconnectSweepProgress(null)
     try {
       const result = await triggerAdminReconnectRun()
+      if (!reconnectMountedRef.current) return
       if (result.success) {
-        const count = Number(result.data?.delivered_count || 0)
+        const job = result.data || {}
+        if (job.running || job.status === 'running') {
+          setReconnectSweepProgress({
+            processed: Number(job.processed_users || 0),
+            delivered: Number(job.delivered_count || 0),
+          })
+          setSuccess(
+            job.already_running
+              ? 'JDLX Reconnect sweep is already running in the background…'
+              : 'JDLX Reconnect sweep started in the background…',
+          )
+          scheduleReconnectSweepPoll()
+          return
+        }
+        const count = Number(job.delivered_count || 0)
         setSuccess(`JDLX Reconnect sweep completed: ${count} reminder(s) delivered`)
         loadAdminReconnect()
         loadInnovationAnalytics()
       } else {
         setReconnectAdminError(result.error || 'Failed to run Reconnect sweep')
       }
+      setReconnectAdminRunning(false)
     } catch (err) {
+      if (!reconnectMountedRef.current) return
       setReconnectAdminError(err.message || 'Failed to run Reconnect sweep')
-    } finally {
       setReconnectAdminRunning(false)
     }
   }
@@ -1920,8 +2003,22 @@ export default function AdminPanel() {
       loadFeatureFlags()
       loadInnovationAnalytics()
       loadAdminReconnect()
+      getAdminReconnectSweepStatus()
+        .then((res) => {
+          if (!reconnectMountedRef.current || !res?.success) return
+          const job = res.data || {}
+          if (job.running || job.status === 'running') {
+            setReconnectAdminRunning(true)
+            setReconnectSweepProgress({
+              processed: Number(job.processed_users || 0),
+              delivered: Number(job.delivered_count || 0),
+            })
+            scheduleReconnectSweepPoll()
+          }
+        })
+        .catch(() => {})
     }
-  }, [activeSection])
+  }, [activeSection, scheduleReconnectSweepPoll])
 
   const loadServices = useCallback(async () => {
     setServicesLoading(true)
@@ -5135,7 +5232,11 @@ export default function AdminPanel() {
                       className="px-3 py-1.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/30 text-xs font-bold text-emerald-300 flex items-center gap-1.5 disabled:opacity-50"
                     >
                       <Send className="w-3.5 h-3.5" />
-                      {reconnectAdminRunning ? 'Running…' : 'Run Reconnect Sweep'}
+                      {reconnectAdminRunning
+                        ? reconnectSweepProgress && reconnectSweepProgress.processed > 0
+                          ? `Running… (${reconnectSweepProgress.processed})`
+                          : 'Running…'
+                        : 'Run Reconnect Sweep'}
                     </button>
                   </div>
                 </div>

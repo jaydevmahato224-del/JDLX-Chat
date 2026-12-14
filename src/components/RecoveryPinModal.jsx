@@ -21,7 +21,7 @@ const SETUP_SNOOZE_MS = 7 * 24 * 60 * 60 * 1000
  *
  * The PIN never leaves the browser. The server only stores an AES-GCM blob.
  */
-export default function RecoveryPinModal() {
+export default function RecoveryPinModal({ initialMode = null } = {}) {
   const {
     chatToken,
     chatUser,
@@ -37,7 +37,7 @@ export default function RecoveryPinModal() {
 
   const uid = chatUser?.id
   const isLight = resolvedChatTheme === 'light'
-  const [mode, setMode] = useState(null)
+  const [mode, setMode] = useState(initialMode)
   const [currentPin, setCurrentPin] = useState('')
   const [pin, setPin] = useState('')
   const [confirmPin, setConfirmPin] = useState('')
@@ -331,7 +331,7 @@ export default function RecoveryPinModal() {
           </div>
         </div>
 
-        {mode === 'setup' ? (
+        {displayMode === 'setup' ? (
           <form onSubmit={handleSetup} className="space-y-3">
             <p className={`text-xs leading-relaxed ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
               {requiresCurrentPin

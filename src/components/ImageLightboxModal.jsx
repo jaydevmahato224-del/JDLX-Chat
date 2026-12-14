@@ -172,7 +172,6 @@ function ImageLightboxContent({
 
   const [chromeHidden, setChromeHidden] = useState(false)
   const [moreMenuOpen, setMoreMenuOpen] = useState(false)
-  const [arrowsVisible, setArrowsVisible] = useState(() => previewImages.length > 1)
   const [loadedSrc, setLoadedSrc] = useState(null)
   const [naturalDims, setNaturalDims] = useState(null)
   const [copiedNotice, setCopiedNotice] = useState(false)
@@ -239,8 +238,6 @@ function ImageLightboxContent({
   const tapTimerRef = useRef(null)
   const copiedTimerRef = useRef(null)
   const smoothTimerRef = useRef(null)
-  const arrowsTimerRef = useRef(null)
-  const isArrowHoveredRef = useRef(false)
   const suppressClickRef = useRef(false)
   const pinchStateRef = useRef(null)
 
@@ -290,34 +287,7 @@ function ImageLightboxContent({
     if (tapTimerRef.current) clearTimeout(tapTimerRef.current)
     if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current)
     if (smoothTimerRef.current) clearTimeout(smoothTimerRef.current)
-    if (arrowsTimerRef.current) clearTimeout(arrowsTimerRef.current)
   }, [])
-
-  const scheduleArrowsHide = useCallback((delayMs = 2200) => {
-    if (arrowsTimerRef.current) clearTimeout(arrowsTimerRef.current)
-    arrowsTimerRef.current = setTimeout(() => {
-      if (!isArrowHoveredRef.current) {
-        setArrowsVisible(false)
-      }
-      arrowsTimerRef.current = null
-    }, delayMs)
-  }, [])
-
-  const revealArrowsTemporarily = useCallback(() => {
-    if (previewImages.length <= 1) return
-    setArrowsVisible(true)
-    scheduleArrowsHide(2200)
-  }, [previewImages.length, scheduleArrowsHide])
-
-  // Auto-fade directional arrows cleanly after open or index change unless hovered.
-  useEffect(() => {
-    if (previewImages.length <= 1) return undefined
-    const showTimer = setTimeout(() => {
-      setArrowsVisible(true)
-      scheduleArrowsHide(2200)
-    }, 0)
-    return () => clearTimeout(showTimer)
-  }, [previewIndex, previewImages.length, scheduleArrowsHide])
 
   // Clear entrance animation fill classes once entry finishes so tap-to-hide chrome transitions smoothly.
   useEffect(() => {
@@ -571,10 +541,6 @@ function ImageLightboxContent({
     if (e.target instanceof Element && e.target.closest('button')) return
     if (e.pointerType === 'mouse' && e.button !== 0) return
 
-    if (e.pointerType === 'mouse') {
-      revealArrowsTemporarily()
-    }
-
     activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
     if (activePointersRef.current.size >= 2) {
       isPanningRef.current = false
@@ -608,12 +574,9 @@ function ImageLightboxContent({
     }
 
     try { e.currentTarget.setPointerCapture(e.pointerId) } catch {}
-  }, [isPanningRef, panOffset.x, panOffset.y, panStartRef, previewZoom, revealArrowsTemporarily])
+  }, [isPanningRef, panOffset.x, panOffset.y, panStartRef, previewZoom])
 
   const handleStagePointerMove = useCallback((e) => {
-    if (e.pointerType === 'mouse') {
-      revealArrowsTemporarily()
-    }
     if (!activePointersRef.current.has(e.pointerId)) return
     activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
     if (activePointersRef.current.size >= 2) return
@@ -661,7 +624,7 @@ function ImageLightboxContent({
         setDragOffset({ x: dx * resistance, y: 0 })
       }
     }
-  }, [isPanningRef, panStartRef, previewImageFailed, previewImages.length, previewZoom, revealArrowsTemporarily, setPanOffset, viewportBox.height, viewportBox.width])
+  }, [isPanningRef, panStartRef, previewImageFailed, previewImages.length, previewZoom, setPanOffset, viewportBox.height, viewportBox.width])
 
   const finishStagePointer = useCallback((e, isCancel = false) => {
     activePointersRef.current.delete(e.pointerId)
@@ -751,11 +714,7 @@ function ImageLightboxContent({
       if (previewZoom <= 1.01) {
         if (tapTimerRef.current) clearTimeout(tapTimerRef.current)
         tapTimerRef.current = setTimeout(() => {
-          setChromeHidden((prev) => {
-            const nextHidden = !prev
-            if (!nextHidden) revealArrowsTemporarily()
-            return nextHidden
-          })
+          setChromeHidden((prev) => !prev)
           tapTimerRef.current = null
         }, 235)
       }
@@ -770,7 +729,6 @@ function ImageLightboxContent({
     previewImageFailed,
     previewImages.length,
     previewZoom,
-    revealArrowsTemporarily,
     viewportBox.height,
     viewportBox.width,
   ])
@@ -834,7 +792,7 @@ function ImageLightboxContent({
     ? 'bg-white/85 hover:bg-white text-slate-800 border border-slate-200/90 shadow-lg backdrop-blur-xl'
     : 'bg-zinc-900/75 hover:bg-white/15 text-white border border-white/15 shadow-xl backdrop-blur-xl'
 
-  const showFloatingNavArrows = (hasPrev || hasNext) && previewZoom <= 1.01 && !previewImageFailed && !effectiveChromeHidden && arrowsVisible
+  const showFloatingNavArrows = (hasPrev || hasNext) && previewZoom <= 1.01 && !previewImageFailed && !effectiveChromeHidden
   const showBottomDock = Boolean(captionText) || previewImages.length > 1 || !isAvatarPreview
 
   return (
@@ -891,12 +849,9 @@ function ImageLightboxContent({
         {hasPrev && (
           <button
             type="button"
-            onMouseEnter={() => { isArrowHoveredRef.current = true; setArrowsVisible(true) }}
-            onMouseLeave={() => { isArrowHoveredRef.current = false; scheduleArrowsHide(1200) }}
             onClick={(e) => {
               e.stopPropagation()
               handlePrevPreview()
-              revealArrowsTemporarily()
             }}
             aria-label="Previous photo"
             title="Previous photo (Left Arrow)"
@@ -912,12 +867,9 @@ function ImageLightboxContent({
         {hasNext && (
           <button
             type="button"
-            onMouseEnter={() => { isArrowHoveredRef.current = true; setArrowsVisible(true) }}
-            onMouseLeave={() => { isArrowHoveredRef.current = false; scheduleArrowsHide(1200) }}
             onClick={(e) => {
               e.stopPropagation()
               handleNextPreview()
-              revealArrowsTemporarily()
             }}
             aria-label="Next photo"
             title="Next photo (Right Arrow)"
@@ -1025,6 +977,8 @@ function ImageLightboxContent({
                 key={`${selectedPreviewImage}:${retrySeed}`}
                 src={selectedPreviewImage}
                 alt={isAvatarPreview ? 'Profile Photo' : 'Enlarged Attachment'}
+                draggable={false}
+                onDragStart={(e) => e.preventDefault()}
                 referrerPolicy="no-referrer"
                 onLoad={(e) => {
                   setLoadedSrc(selectedPreviewImage)

@@ -666,6 +666,11 @@ export async function updateAdminReconnectConfig(payload) {
   return adminJson('/admin/reconnect/config', { method: 'PUT', body: JSON.stringify(payload) })
 }
 
-export async function triggerAdminReconnectRun() {
-  return adminJson('/admin/reconnect/run', { method: 'POST', body: JSON.stringify({}) })
+export async function getAdminReconnectSweepStatus() {
+  return adminJson('/admin/reconnect/status')
+}
+
+export async function triggerAdminReconnectRun(options = {}) {
+  const payload = options && options.async ? { async: true } : {}
+  return adminJson('/admin/reconnect/run', { method: 'POST', body: JSON.stringify(payload) })
 }

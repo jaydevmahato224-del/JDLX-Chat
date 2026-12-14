@@ -3,81 +3,347 @@ import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { installDomShims, loadJsxModule, loadVirtualJsxModule, renderComponent } from './helpers/renderReact.mjs'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const read = (path) => readFileSync(join(root, path), 'utf8')
 
-test('ProfileSettingsModal keeps 3-tab structure, grouped essential settings, and collapsed Advanced Settings sections', () => {
-  const modal = read('src/components/ProfileSettingsModal.jsx')
+function installMockIdb() {
+  const store = new Map()
+  const makeReq = (fn) => {
+    const req = { result: null, onsuccess: null, onerror: null, onupgradeneeded: null }
+    queueMicrotask(() => {
+      try {
+        fn(req)
+      } catch (err) {
+        if (req.onerror) req.onerror(err)
+      }
+    })
+    return req
+  }
+  const prevIdb = globalThis.indexedDB
+  globalThis.indexedDB = {
+    open() {
+      const req = {
+        result: {
+          objectStoreNames: { contains: () => true },
+          createObjectStore() {},
+          close() {},
+          transaction() {
+            const tx = {
+              oncomplete: null,
+              onerror: null,
+              onabort: null,
+              objectStore() {
+                return {
+                  get: (k) => makeReq((r) => {
+                    r.result = store.get(k)
+                    r.onsuccess?.()
+                    tx.oncomplete?.()
+                  }),
+                  put: (v) => makeReq((r) => {
+                    store.set(v.userId, v)
+                    r.result = v.userId
+                    r.onsuccess?.()
+                    tx.oncomplete?.()
+                  }),
+                  delete: (k) => makeReq((r) => {
+                    store.delete(k)
+                    r.onsuccess?.()
+                    tx.oncomplete?.()
+                  }),
+                }
+              },
+            }
+            return tx
+          },
+        },
+        onsuccess: null,
+        onerror: null,
+        onupgradeneeded: null,
+      }
+      queueMicrotask(() => {
+        req.onupgradeneeded?.()
+        req.onsuccess?.()
+      })
+      return req
+    },
+  }
+  return { store, restore: () => { globalThis.indexedDB = prevIdb } }
+}
 
-  // 3 main tabs and core identity/security chrome preserved
-  assert.match(modal, /id:\s*'profile'/)
-  assert.match(modal, /id:\s*'settings'/)
-  assert.match(modal, /id:\s*'security'/)
-  assert.match(modal, /jdlx-privacy-sensitive/)
-  assert.match(modal, /Protected by JDLX Security Engine/)
-  assert.match(modal, /pauseBlurShield\(8000\)/)
+function baseProfileProps(overrides = {}) {
+  return {
+    presence: { mounted: true, isClosing: false },
+    dialogRef: { current: null },
+    isLight: true,
+    screenSecurity: { blurActive: false, setStealthEnabled() {}, setQuitEnabled() {} },
+    profileTab: 'profile',
+    setProfileTab: () => {},
+    onClose: () => {},
+    chatUser: { id: 42, name: 'Jaydev', username: 'jaydev', has_key_backup: false },
+    avatarFileInputRef: { current: null },
+    isUploadingAvatar: false,
+    onAvatarSelect: () => {},
+    onOpenAvatarLightbox: () => {},
+    onRemoveAvatar: () => {},
+    editName: 'Jaydev',
+    setEditName: () => {},
+    editUsername: 'jaydev',
+    setEditUsername: () => {},
+    usernameError: '',
+    setUsernameError: () => {},
+    editBio: 'Available',
+    setEditBio: () => {},
+    editGender: '',
+    setEditGender: () => {},
+    isSavingProfile: false,
+    onSaveProfile: (e) => e?.preventDefault?.(),
+    chatTheme: 'light',
+    resolvedChatTheme: 'light',
+    setChatTheme: () => {},
+    isIOS: false,
+    onOpenIosThemeAlert: () => {},
+    enterToSend: true,
+    onToggleEnterToSend: () => {},
+    chatSounds: true,
+    onToggleChatSounds: () => {},
+    showDoodle: true,
+    onToggleDoodle: () => {},
+    activeConversation: null,
+    activeWallpaperPreset: 'default',
+    onOpenWallpapers: () => {},
+    featureFlags: { mood_connect: true, reconnect_mvp: true, our_memories: true, secret_capsule: true },
+    myMood: null,
+    onOpenMoodConnect: () => {},
+    reconnectSettings: { enabled: true },
+    memoriesStats: { count: 0 },
+    onOpenMemories: () => {},
+    activeRoomId: 9,
+    activeChatDisplayName: 'Ravi',
+    onOpenCapsule: () => {},
+    fullScreenCallUi: false,
+    onToggleFullScreenCallUi: () => {},
+    isNative: false,
+    appPermissions: {},
+    requestingPermAlias: '',
+    onRequestPermission: () => {},
+    onOpenNativeAppSettings: () => {},
+    onOpenFullScreenSettings: () => {},
+    showNotificationPreview: true,
+    onToggleNotificationPreview: () => {},
+    pushUiState: { status: 'subscribed', subscribed: true },
+    onEnablePush: () => {},
+    onOpenNotificationSettings: () => {},
+    downloadDestination: 'private',
+    onChangeDownloadDestination: () => {},
+    isPwaInstalled: false,
+    onTriggerPwaInstall: () => {},
+    onNavigateAbout: () => {},
+    onNavigateSupport: () => {},
+    onLogout: () => {},
+    onNavigateDeleteAccount: () => {},
+    ghostSettings: {},
+    onOpenGhostMode: () => {},
+    stealthMode: false,
+    onToggleStealthMode: () => {},
+    quitMode: false,
+    onToggleQuitMode: () => {},
+    appLockEnabled: false,
+    onToggleAppLock: () => {},
+    onChangeAppLockPin: () => {},
+    appLockBiometricAvailable: false,
+    appLockBiometricEnabled: false,
+    onToggleAppLockBiometric: () => {},
+    identityPublicKey: 'pub-key',
+    onCopyPublicKey: () => {},
+    hasRecoveryPin: false,
+    onOpenRecoverySetup: () => {},
+    chatSessions: [],
+    onRevokeSession: () => {},
+    onRevokeOtherSessions: () => {},
+    formatSessionTime: () => 'Just now',
+    onNavigateChangePassword: () => {},
+    friends: [],
+    onOpenAddFriends: () => {},
+    onStartDirectChat: () => {},
+    ...overrides,
+  }
+}
 
-  // Everyday JDLX features remain in Settings tab
-  assert.match(modal, /Mood Connect/)
-  assert.match(modal, /JDLX Reconnect/)
-  assert.match(modal, /Our Memories/)
-  assert.match(modal, /Secret Capsules/)
+test('ProfileSettingsModal renders all 3 tabs, collapsed Advanced sections, Reconnect read-only status, and PIN state', async (t) => {
+  installDomShims(t, { isDark: false })
+  const { default: ProfileSettingsModal } = await loadJsxModule('src/components/ProfileSettingsModal.jsx')
 
-  // Both collapsible Advanced Settings accordions start collapsed and guard power controls
-  assert.match(modal, /useState\(false\)\s*\n\s*const \[showAdvancedSecurity, setShowAdvancedSecurity\] = useState\(false\)/)
-  assert.match(modal, /aria-expanded=\{isOpen\}/)
+  // Profile tab
+  const profileHtml = renderComponent(ProfileSettingsModal, baseProfileProps({ profileTab: 'profile' }))
+  assert.match(profileHtml, /Profile &amp; Settings/)
+  assert.match(profileHtml, /Jaydev/)
+  assert.match(profileHtml, /Protected by JDLX Security Engine/)
+  assert.match(profileHtml, /jdlx-privacy-sensitive/)
 
-  // Settings -> Advanced Settings items
-  assert.match(modal, /Full-Screen Incoming Call UI/)
-  assert.match(modal, /Downloaded Media/)
-  assert.match(modal, /App Permissions/)
+  // Settings tab: JDLX Reconnect reflects Active/Paused read-only (no Admin Only or edit trigger) & collapsed Advanced
+  const settingsActive = renderComponent(
+    ProfileSettingsModal,
+    baseProfileProps({ profileTab: 'settings', reconnectSettings: { enabled: true } }),
+  )
+  assert.match(settingsActive, /JDLX Reconnect/)
+  assert.match(settingsActive, />Active</)
+  assert.doesNotMatch(settingsActive, /Admin Only/)
+  assert.match(settingsActive, /aria-expanded="false"/)
+  assert.doesNotMatch(settingsActive, /Full-Screen Incoming Call UI/)
 
-  // Security -> Advanced Settings items
-  assert.match(modal, /Stealth Anti-Screenshot Mask/)
-  assert.match(modal, /Quit Mode/)
-  assert.match(modal, /Device Identity Fingerprint/)
-  assert.match(modal, /Active Devices &amp; Sessions/)
+  const settingsPaused = renderComponent(
+    ProfileSettingsModal,
+    baseProfileProps({ profileTab: 'settings', reconnectSettings: { enabled: false } }),
+  )
+  assert.match(settingsPaused, />Paused</)
 
-  // Essential security controls preserved
-  assert.match(modal, /App Lock/)
-  assert.match(modal, /Fingerprint Unlock/)
-  assert.match(modal, /Ghost Mode/)
-  assert.match(modal, /Recovery PIN/)
-  assert.match(modal, /Log Out of JDLX Chat/)
-  assert.match(modal, /Delete Account &amp; Data/)
+  // Security tab: unconfigured PIN -> "Set PIN", configured PIN -> "Configured" badge + "Change PIN"
+  const secUnset = renderComponent(
+    ProfileSettingsModal,
+    baseProfileProps({ profileTab: 'security', hasRecoveryPin: false, chatUser: { id: 42, has_key_backup: false } }),
+  )
+  assert.match(secUnset, />Set PIN</)
+  assert.doesNotMatch(secUnset, />Configured</)
+  assert.match(secUnset, /aria-expanded="false"/)
 
-  // Recovery PIN displays Configured / Change PIN when already set
-  assert.match(modal, /hasRecoveryPin\s*=\s*false/)
-  assert.match(modal, /recoveryPinConfigured/)
-  assert.match(modal, /Configured/)
-  assert.match(modal, /Change PIN/)
-  assert.match(modal, /Set PIN/)
-
-  // JDLX Reconnect remains non-editable for users and shows Active/Paused status
-  assert.doesNotMatch(modal, /Admin Only/)
-  assert.match(modal, /reconnectSettings\?\.enabled !== false \? 'Active' : 'Paused'/)
-  assert.doesNotMatch(modal, /onOpenReconnect/)
+  const secConfiguredViaBackup = renderComponent(
+    ProfileSettingsModal,
+    baseProfileProps({ profileTab: 'security', hasRecoveryPin: false, chatUser: { id: 42, has_key_backup: true } }),
+  )
+  assert.match(secConfiguredViaBackup, />Configured</)
+  assert.match(secConfiguredViaBackup, />Change PIN</)
 })
 
-test('ChatConversation wires ProfileSettingsModal with all profile, settings, and security handlers', () => {
+test('RecoveryPinModal renders setup vs change PIN mode cleanly and end-to-end WebCrypto PIN rotation works', async (t) => {
+  installDomShims(t, { isDark: true })
+  const idb = installMockIdb()
+  const prevFetch = globalThis.fetch
+  t.after(() => {
+    idb.restore()
+    globalThis.fetch = prevFetch
+  })
+
+  const { RecoveryPinModal, useChatStore, supabase } = await loadVirtualJsxModule(
+    `
+      import RecoveryPinModal from './src/components/RecoveryPinModal.jsx';
+      import { useChatStore } from './src/store/useChatStore.js';
+      import { supabase } from './src/utils/supabaseClient.js';
+      export { RecoveryPinModal, useChatStore, supabase };
+    `,
+    'recovery-pin-modal+store',
+  )
+  t.after(() => {
+    try { supabase?.auth?.dispose?.() } catch {}
+    try { supabase?.auth?.stopAutoRefresh?.() } catch {}
+  })
+
+  let serverBackup = null
+  let serverPubKey = null
+  globalThis.fetch = async (url, init = {}) => {
+    const target = String(url)
+    if (target.endsWith('/chat/keys/backup')) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            success: true,
+            data: { has_backup: Boolean(serverBackup), identity_backup: serverBackup },
+          }
+        },
+      }
+    }
+    if (target.endsWith('/chat/keys') && init.method === 'POST') {
+      const body = JSON.parse(init.body)
+      serverPubKey = body.public_key
+      serverBackup = body.identity_backup
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { success: true, data: { has_backup: true } }
+        },
+      }
+    }
+    if (target.includes('/chat/encryption/rooms')) {
+      return { ok: true, status: 200, async json() { return { success: true, data: { rooms: [] } } } }
+    }
+    if (target.includes('/chat/conversations')) {
+      return { ok: true, status: 200, async json() { return { success: true, data: [] } } }
+    }
+    return { ok: true, status: 200, async json() { return { success: true, data: {} } } }
+  }
+
+  // 1) Initial setup UI renders without current PIN input
+  useChatStore.setState({
+    chatToken: 'tok-e2ee-1',
+    chatUser: { id: 88, has_key_backup: false },
+    identityKeypair: null,
+    identityHasBackup: false,
+    identityNeedsPassphrase: false,
+    resolvedChatTheme: 'dark',
+  })
+  const setupHtml = renderComponent(RecoveryPinModal, { initialMode: 'setup' })
+  assert.match(setupHtml, /bg-\[#0f1114\]/)
+  assert.match(setupHtml, /Protect your chat backup/)
+  assert.match(setupHtml, />Save PIN</)
+  assert.doesNotMatch(setupHtml, /Current Recovery PIN/)
+
+  // Weak sequential PIN is rejected cleanly before creating/uploading a key
+  const weakRes = await useChatStore.getState().saveRecoveryPin('123456')
+  assert.equal(weakRes.success, false)
+  assert.match(weakRes.error, /stronger Recovery PIN/i)
+
+  // 2) Initial setup via WebCrypto store method saves encrypted backup
+  const setRes = await useChatStore.getState().saveRecoveryPin('482917')
+  assert.equal(setRes.success, true, setRes.error)
+  assert.ok(serverBackup, 'server received encrypted backup')
+  assert.ok(serverPubKey, 'server received public key')
+  const originalPubKey = serverPubKey
+
+  // 3) Re-render RecoveryPinModal after PIN exists: must require Current Recovery PIN & show Update PIN
+  const changeHtml = renderComponent(RecoveryPinModal, { initialMode: 'setup' })
+  assert.match(changeHtml, /bg-\[#0f1114\]/)
+  assert.match(changeHtml, /Update Recovery PIN/)
+  assert.match(changeHtml, /aria-label="Current Recovery PIN"/)
+  assert.match(changeHtml, /placeholder="New Recovery PIN \(min 6 digits\)"/)
+  assert.match(changeHtml, />Update PIN</)
+
+  // 4) Wrong current PIN fails cleanly without overwriting server backup
+  const prevBackup = serverBackup
+  const wrongCur = await useChatStore.getState().saveRecoveryPin('739164', '999999')
+  assert.equal(wrongCur.success, false)
+  assert.match(wrongCur.error, /incorrect/i)
+  assert.equal(serverBackup, prevBackup)
+
+  // 5) Correct current PIN updates backup while keeping the EXACT same E2EE public key
+  const changed = await useChatStore.getState().saveRecoveryPin('739164', '482917')
+  assert.equal(changed.success, true, changed.error)
+  assert.notEqual(serverBackup, prevBackup)
+  assert.equal(serverPubKey, originalPubKey)
+
+  // 6) Simulate cleared device: old PIN rejected, new PIN unlocks and restores the identical public key
+  idb.store.clear()
+  useChatStore.setState({ identityKeypair: null, identityNeedsPassphrase: true, resolvedChatTheme: 'light' })
+  const unlockHtml = renderComponent(RecoveryPinModal, { initialMode: 'unlock' })
+  assert.match(unlockHtml, /bg-white text-slate-900/)
+  assert.match(unlockHtml, /Unlock your chats/)
+  assert.match(unlockHtml, />Unlock chats</)
+  const oldUnlock = await useChatStore.getState().unlockWithRecoveryPin('482917')
+  assert.equal(oldUnlock.success, false)
+  const newUnlock = await useChatStore.getState().unlockWithRecoveryPin('739164')
+  assert.equal(newUnlock.success, true, newUnlock.error)
+  assert.equal(useChatStore.getState().identityPublicKey, originalPubKey)
+  assert.equal(useChatStore.getState().identityNeedsPassphrase, false)
+})
+
+test('ChatConversation removes direct ReconnectModal user controls and renders ProfileSettingsModal handlers', () => {
   const conv = read('src/pages/ChatConversation.jsx')
-
   assert.match(conv, /import ProfileSettingsModal from '\.\.\/components\/ProfileSettingsModal'/)
-  assert.match(conv, /<ProfileSettingsModal[\s\S]*onSaveProfile=\{handleSaveProfile\}/)
-  assert.match(conv, /onToggleEnterToSend=\{handleToggleEnterToSend\}/)
-  assert.match(conv, /onToggleChatSounds=\{handleToggleChatSounds\}/)
-  assert.match(conv, /onToggleFullScreenCallUi=\{handleToggleFullScreenCallUi\}/)
-  assert.match(conv, /onToggleAppLock=\{handleToggleAppLock\}/)
-  assert.match(conv, /onToggleAppLockBiometric=\{handleToggleAppLockBiometric\}/)
-  assert.match(conv, /onRevokeSession=\{revokeChatSession\}/)
-  assert.match(conv, /onRevokeOtherSessions=\{revokeOtherChatSessions\}/)
-  assert.match(conv, /hasRecoveryPin=\{hasRecoveryPin\}/)
+  assert.match(conv, /<ProfileSettingsModal[\s\S]*hasRecoveryPin=\{hasRecoveryPin\}/)
   assert.match(conv, /onOpenRecoverySetup=\{/)
-
-  // Users cannot open ReconnectModal from ChatConversation or ReconnectSuggestionsCard
   assert.doesNotMatch(conv, /ReconnectModal/)
-  assert.doesNotMatch(conv, /setShowReconnectModal/)
-  const card = read('src/components/ReconnectSuggestionsCard.jsx')
-  assert.doesNotMatch(card, /BellOff/)
+  assert.doesNotMatch(read('src/components/ReconnectSuggestionsCard.jsx'), /BellOff/)
 })

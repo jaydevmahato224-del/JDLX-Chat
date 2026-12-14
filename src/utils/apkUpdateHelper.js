@@ -364,6 +364,7 @@ export function mergeApkReleaseOverrides(remote, overrides) {
   }
   const normalizedSha = normalizeApkSha256(overrides.sha256)
   if (normalizedSha) next.sha256 = normalizedSha
+  if (overrides.checksumMismatch === true) next.checksumMismatch = true
   return next
 }
 
@@ -476,13 +477,151 @@ export function dismissApkUpdateBanner() {
   setState({ bannerDismissed: true, detailsOpen: false })
 }
 
-export async function triggerApkDownload(release = updateState.release) {
-  const targetUrl = isTrustedApkDownloadUrl(release?.downloadUrl)
+function toUint8View(bytesOrBuffer) {
+  if (bytesOrBuffer instanceof Uint8Array) return bytesOrBuffer
+  if (bytesOrBuffer instanceof ArrayBuffer) return new Uint8Array(bytesOrBuffer)
+  if (ArrayBuffer.isView(bytesOrBuffer)) {
+    return new Uint8Array(bytesOrBuffer.buffer, bytesOrBuffer.byteOffset, bytesOrBuffer.byteLength)
+  }
+  throw new TypeError('Expected ArrayBuffer or TypedArray bytes')
+}
+
+export async function computeBufferSha256Hex(bytesOrBuffer) {
+  const subtle = globalThis.crypto?.subtle
+  if (!subtle) {
+    throw new Error('SHA-256 verification unavailable in this environment')
+  }
+  const view = toUint8View(bytesOrBuffer)
+  const digest = await subtle.digest('SHA-256', view)
+  const arr = new Uint8Array(digest)
+  let hex = ''
+  for (let i = 0; i < arr.length; i += 1) {
+    hex += arr[i].toString(16).padStart(2, '0')
+  }
+  return hex
+}
+
+export async function verifyApkBytesSha256(bytesOrBuffer, expectedSha256, { requireExpected = false } = {}) {
+  const expected = normalizeApkSha256(expectedSha256)
+  if (!expected) {
+    return {
+      verified: !requireExpected,
+      skipped: !requireExpected,
+      expected: '',
+      actual: '',
+      reason: 'missing_expected_sha256',
+    }
+  }
+  if (!globalThis.crypto?.subtle) {
+    return {
+      verified: false,
+      skipped: false,
+      expected,
+      actual: '',
+      reason: 'crypto_subtle_unavailable',
+    }
+  }
+  const actual = await computeBufferSha256Hex(bytesOrBuffer)
+  const matched = actual === expected
+  return {
+    verified: matched,
+    skipped: false,
+    expected,
+    actual,
+    reason: matched ? 'matched' : 'sha256_mismatch',
+  }
+}
+
+export async function downloadVerifiedApkBytes(
+  targetUrl,
+  expectedSha256,
+  { fetchImpl = globalThis.fetch, timeoutMs = 120000 } = {},
+) {
+  const baseOrigin = typeof window !== 'undefined' ? window.location?.origin || '' : ''
+  if (!isTrustedApkDownloadUrl(targetUrl, baseOrigin)) {
+    throw new Error('Untrusted APK download URL')
+  }
+  if (typeof fetchImpl !== 'function') {
+    throw new Error('Fetch API is unavailable')
+  }
+  const expected = normalizeApkSha256(expectedSha256)
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null
+  try {
+    const res = await fetchImpl(targetUrl, {
+      method: 'GET',
+      cache: 'no-store',
+      credentials: 'omit',
+      signal: controller ? controller.signal : undefined,
+    })
+    if (!res.ok) {
+      const err = new Error(
+        res.status === 503
+          ? 'Server refused APK download due to checksum verification failure.'
+          : `APK download returned HTTP ${res.status}`,
+      )
+      if (res.status === 503) err.code = 'APK_SERVER_INTEGRITY_FAILED'
+      throw err
+    }
+    const headerSha = normalizeApkSha256(res.headers?.get?.('x-content-sha256'))
+    if (expected && headerSha && headerSha !== expected) {
+      const mismatchErr = new Error('APK security check failed (server checksum header mismatch). Download blocked.')
+      mismatchErr.code = 'APK_SHA256_MISMATCH'
+      mismatchErr.expected = expected
+      mismatchErr.actual = headerSha
+      throw mismatchErr
+    }
+    const buffer = await res.arrayBuffer()
+    if (!buffer || buffer.byteLength <= 0) {
+      const emptyErr = new Error('Downloaded APK payload is empty')
+      emptyErr.code = 'APK_SHA256_MISMATCH'
+      throw emptyErr
+    }
+    const check = await verifyApkBytesSha256(buffer, expected, { requireExpected: Boolean(expected) })
+    if (!check.verified) {
+      const verifyErr = new Error('APK security check failed (SHA-256 checksum mismatch). Download blocked.')
+      verifyErr.code = 'APK_SHA256_MISMATCH'
+      verifyErr.expected = check.expected
+      verifyErr.actual = check.actual
+      throw verifyErr
+    }
+    return {
+      buffer,
+      sha256: check.actual,
+      verified: Boolean(!check.skipped && check.verified),
+    }
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+function triggerAnchorDownload(href, filename) {
+  const a = document.createElement('a')
+  a.href = href
+  a.download = filename
+  a.rel = 'noopener noreferrer'
+  a.style.display = 'none'
+  document.body.appendChild(a)
+  a.click()
+  const removeTimer = setTimeout(() => a.remove(), 150)
+  removeTimer?.unref?.()
+}
+
+export async function triggerApkDownload(release = updateState.release, { fetchImpl = globalThis.fetch } = {}) {
+  const baseOrigin = typeof window !== 'undefined' ? window.location?.origin || '' : ''
+  const targetUrl = isTrustedApkDownloadUrl(release?.downloadUrl, baseOrigin)
     ? release.downloadUrl
     : DEFAULT_APK_DOWNLOAD_URL
+  const expectedSha = normalizeApkSha256(release?.sha256)
   const filename = release?.versionName
     ? `official-chat-v${release.versionName.replace(/[^A-Za-z0-9._-]/g, '_')}.apk`
     : 'official-chat.apk'
+
+  if (release?.checksumMismatch) {
+    const mismatchMsg = 'APK release metadata checksum does not match the server binary. Download blocked.'
+    setState({ downloading: false, downloadStarted: false, error: mismatchMsg })
+    return { started: false, verified: false, error: mismatchMsg, method: 'blocked' }
+  }
 
   setState({ downloading: true, error: '' })
   try {
@@ -491,61 +630,93 @@ export async function triggerApkDownload(release = updateState.release) {
       if (typeof Capacitor?.isPluginAvailable === 'function' && Capacitor.isPluginAvailable('FileDownload')) {
         try {
           const FileDownload = registerPlugin('FileDownload')
-          // Bound the native call: if the plugin stalls, fall through to the
-          // anchor path instead of leaving the spinner hanging forever.
-          await Promise.race([
+          // Bound the native call cleanly (allow extra time when native side verifies SHA-256).
+          const pluginTimeoutMs = expectedSha ? 120000 : 20000
+          const pluginRes = await Promise.race([
             FileDownload.downloadUrl({
               url: targetUrl,
               filename,
               mimeType: 'application/vnd.android.package-archive',
+              ...(expectedSha ? { expectedSha256: expectedSha } : {}),
             }),
-            new Promise((_, reject) => setTimeout(() => reject(new Error('download-timeout')), 20000)),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('download-timeout')), pluginTimeoutMs)),
           ])
           setState({ downloading: false, downloadStarted: true })
-          return { started: true, method: 'native_download_manager', filename }
+          return {
+            started: true,
+            method: 'native_download_manager',
+            filename,
+            verified: Boolean(pluginRes?.verified),
+            sha256: normalizeApkSha256(pluginRes?.sha256 || '') || undefined,
+          }
         } catch (err) {
-          console.warn('FileDownload.downloadUrl failed for APK update, trying anchor download:', err)
+          const msg = String(err?.message || '')
+          if (/checksum mismatch|verification failed|integrity/i.test(msg)) {
+            setState({ downloading: false, downloadStarted: false, error: msg })
+            return { started: false, verified: false, error: msg, method: 'native_download_manager' }
+          }
+          console.warn('FileDownload.downloadUrl failed for APK update, trying verified fallback:', err)
         }
       }
 
-      // Anchor download next: inside the APK WebView this hits the native
-      // download listener (DownloadManager), the most reliable path here —
-      // deliberately before the external Browser/Custom Tab hand-off, which
-      // some OEM builds fail on (the update tap must never crash the app).
+      if (expectedSha && typeof fetchImpl === 'function' && globalThis.crypto?.subtle && typeof Blob !== 'undefined' && typeof URL?.createObjectURL === 'function') {
+        try {
+          const { buffer, sha256 } = await downloadVerifiedApkBytes(targetUrl, expectedSha, { fetchImpl })
+          if (typeof document !== 'undefined') {
+            const blobUrl = URL.createObjectURL(new Blob([buffer], { type: 'application/vnd.android.package-archive' }))
+            triggerAnchorDownload(blobUrl, filename)
+            const revokeTimer = setTimeout(() => URL.revokeObjectURL(blobUrl), 60000)
+            revokeTimer?.unref?.()
+            setState({ downloading: false, downloadStarted: true })
+            return { started: true, verified: true, sha256, method: 'verified_blob', filename }
+          }
+        } catch (verifyErr) {
+          if (verifyErr?.code === 'APK_SHA256_MISMATCH' || verifyErr?.code === 'APK_SERVER_INTEGRITY_FAILED') {
+            setState({ downloading: false, downloadStarted: false, error: verifyErr.message })
+            return { started: false, verified: false, error: verifyErr.message, method: 'verified_blob' }
+          }
+        }
+      }
+
+      // Anchor download fallback: inside the APK WebView this hits the native
+      // download listener (DownloadManager) when FileDownload or CORS blob read
+      // isn't available on legacy shells (must never crash the app).
       if (typeof document !== 'undefined') {
         try {
-          const a = document.createElement('a')
-          a.href = targetUrl
-          a.download = filename
-          a.rel = 'noopener noreferrer'
-          a.style.display = 'none'
-          document.body.appendChild(a)
-          a.click()
-          setTimeout(() => a.remove(), 150)
+          triggerAnchorDownload(targetUrl, filename)
           setState({ downloading: false, downloadStarted: true })
-          return { started: true, method: 'anchor', filename }
+          return { started: true, verified: false, method: 'anchor', filename }
         } catch (anchorErr) {
           console.warn('Anchor APK download failed:', anchorErr)
         }
       }
       // NOTE: no Browser/Custom-Tab hand-off here on purpose — opening an
       // external browser activity from the update tap has crashed the app
-      // on some OEM builds. FileDownload + the WebView anchor listener
-      // (both DownloadManager-backed) cover the flow; if both fail we
-      // surface the manual URL below instead of handing off.
+      // on some OEM builds.
+    }
+
+    if (expectedSha && typeof fetchImpl === 'function' && globalThis.crypto?.subtle && typeof Blob !== 'undefined' && typeof URL?.createObjectURL === 'function' && typeof document !== 'undefined') {
+      try {
+        const { buffer, sha256 } = await downloadVerifiedApkBytes(targetUrl, expectedSha, { fetchImpl })
+        const blobUrl = URL.createObjectURL(new Blob([buffer], { type: 'application/vnd.android.package-archive' }))
+        triggerAnchorDownload(blobUrl, filename)
+        const revokeTimer = setTimeout(() => URL.revokeObjectURL(blobUrl), 60000)
+        revokeTimer?.unref?.()
+        setState({ downloading: false, downloadStarted: true })
+        return { started: true, verified: true, sha256, method: 'verified_blob', filename }
+      } catch (verifyErr) {
+        if (verifyErr?.code === 'APK_SHA256_MISMATCH' || verifyErr?.code === 'APK_SERVER_INTEGRITY_FAILED') {
+          setState({ downloading: false, downloadStarted: false, error: verifyErr.message })
+          return { started: false, verified: false, error: verifyErr.message, method: 'verified_blob' }
+        }
+        console.warn('Verified blob APK download failed, falling back to browser download:', verifyErr)
+      }
     }
 
     if (typeof document !== 'undefined') {
-      const a = document.createElement('a')
-      a.href = targetUrl
-      a.download = filename
-      a.rel = 'noopener noreferrer'
-      a.style.display = 'none'
-      document.body.appendChild(a)
-      a.click()
-      setTimeout(() => a.remove(), 150)
+      triggerAnchorDownload(targetUrl, filename)
       setState({ downloading: false, downloadStarted: true })
-      return { started: true, method: 'anchor', filename }
+      return { started: true, verified: false, method: 'anchor', filename }
     }
 
     const manualError = `Could not start the download automatically. Please open ${targetUrl} in your browser to update.`

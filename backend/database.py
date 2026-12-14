@@ -26,10 +26,11 @@ load_dotenv(os.path.join(BASE_DIR, ".env"), override=False)
 
 # Keep the host values for workers that boot while a runtime override is active.
 _env_before_boot_overrides = {}
+_boot_vault_error = None
 ENV_BOOT_FILE = (os.environ.get('ENV_BOOT_FILE') or '').strip() or os.path.join(BASE_DIR, 'runtime_env.local.json')
 
 
-def _load_runtime_env_overrides_file():
+def _load_runtime_env_overrides_file(*, _allow_in_pytest=False):
     """Apply admin-panel env overrides persisted at boot (same-deploy restarts).
 
     The DB table `admin_env_overrides` is the source of truth; this JSON file
@@ -38,16 +39,32 @@ def _load_runtime_env_overrides_file():
     and the super-admin endpoint rebuild the encrypted cache from the DB.
     Pytest skips this step to avoid inheriting a developer's overrides.
     """
+    global _boot_vault_error
     # The env var only exists during a test call; module import happens at
     # collection time, so also check that pytest itself is already loaded.
-    if "pytest" in sys.modules or os.environ.get("PYTEST_CURRENT_TEST"):
-        return
-    from utils.env_vault import load_boot_file
+    if not _allow_in_pytest and ("pytest" in sys.modules or os.environ.get("PYTEST_CURRENT_TEST")):
+        return {}
+    from utils.env_vault import VaultError, load_boot_file
 
+    try:
+        loaded = load_boot_file(ENV_BOOT_FILE)
+    except VaultError as exc:
+        # Missing, rotated, or invalid APP_VAULT_KEY must not crash-loop module
+        # import; keep host env intact and preserve the encrypted boot cache.
+        _boot_vault_error = str(exc)
+        logger.error(
+            "Ignoring panel boot cache %s at startup (%s); falling back to host environment until APP_VAULT_KEY and stored data match.",
+            ENV_BOOT_FILE,
+            exc,
+        )
+        return {}
+
+    _boot_vault_error = None
     # Verify the complete allowlisted snapshot before changing the process.
-    for key, value in load_boot_file(ENV_BOOT_FILE).items():
+    for key, value in loaded.items():
         _env_before_boot_overrides[key] = os.environ.get(key)
         os.environ[key] = value
+    return loaded
 
 
 _load_runtime_env_overrides_file()

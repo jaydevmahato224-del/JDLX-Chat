@@ -38,12 +38,18 @@ def main() -> int:
     # are available before the workers create their DB clients and JWT config.
     conn = _open_connection()
     try:
-        migrated = env_vault.migrate_overrides(conn)
-        values = env_vault.read_values(conn)
-        if values or os.path.exists(ENV_BOOT_FILE):
-            env_vault.write_boot_file(ENV_BOOT_FILE, values)
-        if migrated:
-            logger.info("Encrypted %d existing panel override rows", migrated)
+        try:
+            migrated = env_vault.migrate_overrides(conn)
+            values = env_vault.read_values(conn)
+            if values or os.path.exists(ENV_BOOT_FILE):
+                env_vault.write_boot_file(ENV_BOOT_FILE, values)
+            if migrated:
+                logger.info("Encrypted %d existing panel override rows", migrated)
+        except env_vault.VaultError as exc:
+            logger.error(
+                "Skipping panel override boot sync (%s); workers will boot with host environment until APP_VAULT_KEY and stored overrides match.",
+                exc,
+            )
     finally:
         conn.close()
 

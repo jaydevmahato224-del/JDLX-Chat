@@ -206,6 +206,60 @@ test('a framed loader enforces the production host and signals only panel layout
   assert.deepEqual(messages, ['jdlx:slot:ready', 'jdlx:slot:panel', 'jdlx:slot:empty'])
 })
 
+test('loader supports official custom domains and explicitly allowlisted preview hosts', () => {
+  for (const [host, allowedHostsAttr, shouldLoad] of [
+    ['chat.jdlxmobile.in', '', true],
+    ['www.chat.jdlxmobile.in', '', true],
+    ['jdlx-chat-git-preview.vercel.app', 'jdlx-chat-git-preview.vercel.app', true],
+    ['evil-jdlx.vercel.app', 'jdlx-chat-git-preview.vercel.app', false],
+  ]) {
+    const scripts = []
+    const posted = []
+    const location = { protocol: 'https:', host, pathname: '/sponsored.html', search: '' }
+    const win = {
+      location,
+      innerWidth: 360,
+      innerHeight: 142,
+      parent: { postMessage: (val, target) => posted.push({ val, target }) },
+      getComputedStyle: () => ({ visibility: 'visible', opacity: '1' }),
+    }
+    const ctx = {
+      window: win,
+      URLSearchParams,
+      document: {
+        documentElement: {
+          classList: { add() {} },
+          appendChild(script) { scripts.push(script); return script },
+        },
+        querySelector: (selector) => {
+          if (selector === 'meta[name="jdlx-monetag-inpage"]') {
+            return {
+              content: '1',
+              getAttribute: (n) => (n === 'data-allowed-hosts' ? allowedHostsAttr : null),
+            }
+          }
+          if (selector === 'meta[name="jdlx-monetag-inpage-zone"]') {
+            return { content: '12481770', getAttribute: () => '12481770' }
+          }
+          return scripts[0]
+        },
+        querySelectorAll: () => [],
+        createElement: () => ({ dataset: {} }),
+      },
+      setInterval: () => 0,
+      clearInterval() {},
+    }
+    runInNewContext(read('public/monetag-inpage.js'), ctx)
+    if (shouldLoad) {
+      assert.equal(scripts.length, 1, host)
+      assert.deepEqual(posted, [{ val: 'jdlx:slot:ready', target: `https://${host}` }])
+    } else {
+      assert.deepEqual(scripts, [], host)
+      assert.deepEqual(posted, [], host)
+    }
+  }
+})
+
 test('loader ignores ?zone= hijacks on direct visits and rejects unallowlisted framed zones', () => {
   const runCase = ({ framed, search, allowedZones }) => {
     const scripts = []

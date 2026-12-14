@@ -4,6 +4,8 @@ import json
 import os
 import secrets
 import stat
+import subprocess
+import sys
 
 import pytest
 
@@ -103,3 +105,118 @@ def test_migration_requires_independent_host_key(db, tmp_path, monkeypatch):
             env_vault.load_boot_file(path)
         assert db.execute('SELECT env_value FROM admin_env_overrides').fetchone()[0] == jwt
         assert path.read_text() == original
+
+
+def test_boot_cache_vault_error_does_not_crash_startup_or_clobber_cache(tmp_path, monkeypatch):
+    boot = tmp_path / 'boot.json'
+    monkeypatch.setenv('JWT_SECRET', secrets.token_urlsafe(32))
+    monkeypatch.setenv('TURN_TTL', '300')
+    monkeypatch.setattr(database, '_boot_vault_error', None)
+    monkeypatch.setattr(database, '_env_before_boot_overrides', {})
+
+    env_vault.write_boot_file(boot, {'TURN_TTL': '720'})
+    sealed = boot.read_bytes()
+
+    bad_keys = [None, '', 'too-short', os.environ['JWT_SECRET'], secrets.token_urlsafe(32)]
+    for bad_key in bad_keys:
+        with monkeypatch.context() as mp:
+            if bad_key is None:
+                mp.delenv('APP_VAULT_KEY', raising=False)
+            else:
+                mp.setenv('APP_VAULT_KEY', bad_key)
+            loaded = database._load_runtime_env_overrides_file(_allow_in_pytest=True)
+            assert loaded == {}
+            assert database._boot_vault_error
+            assert os.environ['TURN_TTL'] == '300'
+            assert boot.read_bytes() == sealed
+
+    # Restoring the original APP_VAULT_KEY clears the recorded error and loads normally.
+    assert database._load_runtime_env_overrides_file(_allow_in_pytest=True) == {'TURN_TTL': '720'}
+    assert database._boot_vault_error is None
+    assert os.environ['TURN_TTL'] == '720'
+
+
+def test_migrations_boot_and_startup_refresh_survive_vault_mismatch(db, tmp_path, monkeypatch):
+    import admin_control_routes as controls
+
+    boot = tmp_path / 'boot.json'
+    encrypted_ttl = env_vault.encrypt('env_value/TURN_TTL', '720')
+    db.execute(
+        "INSERT INTO admin_env_overrides (env_key, env_value) VALUES ('TURN_TTL', ?)",
+        (encrypted_ttl,),
+    )
+    db.commit()
+    env_vault.write_boot_file(boot, {'TURN_TTL': '720'})
+    sealed = boot.read_bytes()
+    monkeypatch.delenv('TURN_TTL', raising=False)
+
+    for bad_key in (None, secrets.token_urlsafe(32)):
+        if bad_key is None:
+            monkeypatch.delenv('APP_VAULT_KEY', raising=False)
+        else:
+            monkeypatch.setenv('APP_VAULT_KEY', bad_key)
+        assert migrations_boot.main() == 0
+        controls.refresh_env_overrides(startup=True)
+        assert 'TURN_TTL' not in os.environ
+        assert boot.read_bytes() == sealed
+        assert db.execute("SELECT env_value FROM admin_env_overrides WHERE env_key='TURN_TTL'").fetchone()[0] == encrypted_ttl
+        with pytest.raises(env_vault.VaultError):
+            env_vault.load_boot_file(boot)
+        with pytest.raises(env_vault.VaultError):
+            env_vault.read_values(db)
+
+
+def test_real_non_pytest_import_database_survives_boot_vault_mismatch(tmp_path):
+    import sqlite3
+
+    boot = tmp_path / 'boot.json'
+    sub_db = tmp_path / 'sub.db'
+    env_vault.write_boot_file(boot, {'TURN_TTL': '720'})
+
+    encrypted_ttl = env_vault.encrypt('env_value/TURN_TTL', '720')
+    seed = sqlite3.connect(str(sub_db))
+    try:
+        seed.execute(
+            """CREATE TABLE IF NOT EXISTS admin_env_overrides (
+                env_key TEXT PRIMARY KEY,
+                env_value TEXT NOT NULL,
+                previous_value TEXT,
+                had_previous INTEGER NOT NULL DEFAULT 0,
+                updated_by INTEGER,
+                updated_at TEXT
+            )"""
+        )
+        seed.execute(
+            "INSERT INTO admin_env_overrides (env_key, env_value) VALUES ('TURN_TTL', ?)",
+            (encrypted_ttl,),
+        )
+        seed.commit()
+    finally:
+        seed.close()
+
+    child_env = {
+        key: val
+        for key, val in os.environ.items()
+        if key not in ('APP_VAULT_KEY', 'PYTEST_CURRENT_TEST')
+    }
+    child_env['APP_VAULT_KEY'] = ''
+    child_env['ENV_BOOT_FILE'] = str(boot)
+    child_env['DATABASE_PATH'] = str(sub_db)
+    child_env['FORCE_LOCAL_DB'] = '1'
+    child_env['JWT_SECRET'] = secrets.token_urlsafe(32)
+
+    backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    proc = subprocess.run(
+        [
+            sys.executable,
+            '-c',
+            'import database, migrations_boot, chat_app; assert database._boot_vault_error; assert migrations_boot.main() == 0',
+        ],
+        cwd=backend_dir,
+        env=child_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+

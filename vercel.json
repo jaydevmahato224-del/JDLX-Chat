@@ -82,6 +82,16 @@
       ]
     },
     {
+      "source": "/downloads/official-chat.apk",
+      "headers": [
+        { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" },
+        { "key": "Pragma", "value": "no-cache" },
+        { "key": "Expires", "value": "0" },
+        { "key": "Access-Control-Allow-Origin", "value": "*" },
+        { "key": "Access-Control-Allow-Methods", "value": "GET, HEAD, OPTIONS" }
+      ]
+    },
+    {
       "source": "/(.*)",
       "headers": [
         { "key": "X-Content-Type-Options", "value": "nosniff" },
@@ -105,7 +115,7 @@
         { "key": "Permissions-Policy", "value": "camera=(), microphone=(), geolocation=()" },
         {
           "key": "Content-Security-Policy",
-          "value": "default-src 'self'; script-src 'self' https://nap5k.com 'sha256-LPR71a3mSJl4/XJ16c8+BL8BPKC/RcQG/UtECDDOfRY='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; font-src 'self' data:; connect-src 'self' https://nap5k.com https://jhnwr.com https://my.rtmark.net; worker-src 'self'; frame-src https://nap5k.com; frame-ancestors 'self'; base-uri 'self'; form-action 'self'; object-src 'none'"
+          "value": "default-src 'self'; script-src 'self' https://nap5k.com 'sha256-q7BTqXgqWjnXz9VqXNnVL2jUA0f/nJd9U8QLHQ7xnYY='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; font-src 'self' data:; connect-src 'self' https://nap5k.com https://jhnwr.com https://my.rtmark.net; worker-src 'self'; frame-src https://nap5k.com; frame-ancestors 'self'; base-uri 'self'; form-action 'self'; object-src 'none'"
         }
       ]
     },
@@ -119,7 +129,7 @@
         { "key": "Permissions-Policy", "value": "camera=(), microphone=(), geolocation=()" },
         {
           "key": "Content-Security-Policy",
-          "value": "default-src 'self'; script-src 'self' https://nap5k.com 'sha256-LPR71a3mSJl4/XJ16c8+BL8BPKC/RcQG/UtECDDOfRY='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; font-src 'self' data:; connect-src 'self' https://nap5k.com https://jhnwr.com https://my.rtmark.net; worker-src 'self'; frame-src https://nap5k.com; frame-ancestors 'self'; base-uri 'self'; form-action 'self'; object-src 'none'"
+          "value": "default-src 'self'; script-src 'self' https://nap5k.com 'sha256-q7BTqXgqWjnXz9VqXNnVL2jUA0f/nJd9U8QLHQ7xnYY='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; font-src 'self' data:; connect-src 'self' https://nap5k.com https://jhnwr.com https://my.rtmark.net; worker-src 'self'; frame-src https://nap5k.com; frame-ancestors 'self'; base-uri 'self'; form-action 'self'; object-src 'none'"
         }
       ]
     }

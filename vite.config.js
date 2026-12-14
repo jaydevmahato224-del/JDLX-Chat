@@ -4,6 +4,7 @@ import {
   applyMonetagInPagePushBlock,
   monetagInPageHeadTags,
   parseMonetagInPageEnabled,
+  resolveAllowedMonetagInPageHosts,
   resolveAllowedMonetagInPageZones,
 } from './src/utils/monetagInPage.js'
 import react from '@vitejs/plugin-react'
@@ -20,6 +21,7 @@ import { verifyApkRelease } from './scripts/apk-release.mjs'
 // (see monetagInPageIsolatedPagePlugin below and src/utils/monetagInPage.js).
 let monetagInPageEnabled = false
 let monetagAllowedZones = []
+let monetagAllowedHosts = []
 
 function websiteAdMetadata() {
   let tags = []
@@ -28,10 +30,17 @@ function websiteAdMetadata() {
     apply: 'build',
     configResolved({ mode, envDir }) {
       if (process.env.JDLX_ANDROID_BUILD !== '1') {
-        const env = loadEnv(mode, envDir, 'MONETAG_')
+        const env = {
+          ...loadEnv(mode, envDir, ['MONETAG_', 'VERCEL_']),
+          VERCEL_URL: process.env.VERCEL_URL || '',
+          VERCEL_BRANCH_URL: process.env.VERCEL_BRANCH_URL || '',
+          VERCEL_PROJECT_PRODUCTION_URL: process.env.VERCEL_PROJECT_PRODUCTION_URL || '',
+          MONETAG_ALLOWED_HOSTS: process.env.MONETAG_ALLOWED_HOSTS || loadEnv(mode, envDir, 'MONETAG_').MONETAG_ALLOWED_HOSTS || '',
+        }
         tags = monetagHeadTags(env)
         monetagInPageEnabled = parseMonetagInPageEnabled(env.MONETAG_INPAGE_PUSH_ENABLED)
         monetagAllowedZones = resolveAllowedMonetagInPageZones(env)
+        monetagAllowedHosts = resolveAllowedMonetagInPageHosts(env)
         tags = [...tags, ...monetagInPageHeadTags(env)]
       }
     },
@@ -57,7 +66,7 @@ function monetagInPageIsolatedPagePlugin() {
         }
         return
       }
-      let next = applyMonetagInPagePushBlock(html, monetagInPageEnabled, monetagAllowedZones)
+      let next = applyMonetagInPagePushBlock(html, monetagInPageEnabled, monetagAllowedZones, monetagAllowedHosts)
       if (monetagInPageEnabled) {
         // Keep the publisher code in the initial HTML of this page alone.
         // Pin the exact loader bytes rather than granting general inline JS.

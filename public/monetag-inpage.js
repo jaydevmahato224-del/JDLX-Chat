@@ -37,16 +37,29 @@
     if (framed) document.documentElement.classList.add('framed')
     var SRC = 'https://nap5k.com/tag.min.js'
     if (window.__jdlxMonetagInPageLoaded) return
-    // The frame's security origin is opaque, but its URL still has to be
-    // the exact production URL. Never bypass this check for an embed.
-    if (window.location.protocol !== 'https:' || window.location.host !== 'jdlx-chat.vercel.app') return
-    // Isolated page only. If this tag were ever copied into the SPA shell,
-    // these path checks refuse to run on login/chat/app routes.
-    if (window.location.pathname !== '/sponsored.html' && window.location.pathname !== '/sponsored') return
     var enabledMeta = document.querySelector('meta[name="jdlx-monetag-inpage"]')
     var zoneMeta = document.querySelector('meta[name="jdlx-monetag-inpage-zone"]')
     if (!enabledMeta || enabledMeta.content !== '1') return
     if (!zoneMeta) return
+    // Allow official JDLX domains plus explicitly allowlisted build hosts
+    // (custom/preview deploys); never bypass HTTPS or accept wildcard origins.
+    var allowedHosts = {
+      'jdlx-chat.vercel.app': true,
+      'chat.jdlxmobile.in': true,
+      'www.chat.jdlxmobile.in': true
+    }
+    var extraHostsRaw = (enabledMeta.getAttribute && enabledMeta.getAttribute('data-allowed-hosts')) || ''
+    var extraHostsList = String(extraHostsRaw).split(',')
+    for (var h = 0; h < extraHostsList.length; h++) {
+      var candidateHost = extraHostsList[h].trim().toLowerCase()
+      if (/^[a-z0-9.-]+$/.test(candidateHost) && candidateHost.indexOf('.') > 0) allowedHosts[candidateHost] = true
+    }
+    var currentHost = String(window.location.host || '').toLowerCase()
+    if (window.location.protocol !== 'https:' || !allowedHosts[currentHost]) return
+    app = 'https://' + currentHost
+    // Isolated page only. If this tag were ever copied into the SPA shell,
+    // these path checks refuse to run on login/chat/app routes.
+    if (window.location.pathname !== '/sponsored.html' && window.location.pathname !== '/sponsored') return
     // Only publisher-allowlisted numeric zones may override the default zone,
     // and only when embedded inside our own chat frame. Direct public visits
     // always use the shipped default zone so ?zone=<arbitrary> cannot hijack tags.

@@ -74,8 +74,10 @@ export default function ApkUpdatePrompt({ apkState, activeCall, isDark }) {
     if (res?.started) {
       toast.success(
         res.method === 'native_download_manager'
-          ? `Downloading ${res.filename}… Open the notification when done to install.`
-          : `Opening APK download for v${release?.versionName}…`,
+          ? `${res.verified ? 'Verified ' : ''}Downloading ${res.filename}… Open the notification when done to install.`
+          : res.verified
+            ? `Verified SHA-256 & saving ${res.filename}…`
+            : `Opening APK download for v${release?.versionName}…`,
         { id: 'apk-update-download', duration: 4500 }
       )
     } else if (res?.error) {

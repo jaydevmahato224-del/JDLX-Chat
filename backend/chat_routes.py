@@ -9,11 +9,12 @@ import hashlib
 import secrets
 import logging
 import re
+import sys
 import threading
 import urllib.request
 from functools import wraps
 from urllib.parse import parse_qs, urlparse
-from flask import Blueprint, request, jsonify, current_app, send_file, redirect, g, make_response
+from flask import Blueprint, request, jsonify, current_app, has_app_context, send_file, redirect, g, make_response
 from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash, check_password_hash
 import jwt
@@ -788,6 +789,41 @@ _CRITICAL_AUTH_RATE_SCOPES = frozenset({
     "key_publish",
 })
 
+_DISABLE_RATE_LIMIT_WARNED = False
+
+
+def _is_test_runtime():
+    """Return True only when running inside an automated test runner."""
+    return (
+        "pytest" in sys.modules
+        or bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        or (has_app_context() and bool(current_app.config.get("TESTING")))
+    )
+
+
+def _env_rate_limit_bypass_enabled(scope=None):
+    """Allow DISABLE_RATE_LIMIT=1 only in tests and never for critical auth scopes.
+
+    Production/staging runtimes always ignore DISABLE_RATE_LIMIT=1 so a stray
+    environment variable cannot bypass auth limits or login lockouts.
+    """
+    global _DISABLE_RATE_LIMIT_WARNED
+    if os.environ.get("DISABLE_RATE_LIMIT") != "1":
+        return False
+    if not _is_test_runtime():
+        if not _DISABLE_RATE_LIMIT_WARNED:
+            _DISABLE_RATE_LIMIT_WARNED = True
+            logging.getLogger(__name__).warning(
+                "[SECURITY] Ignoring DISABLE_RATE_LIMIT=1 outside test runtime"
+            )
+        return False
+    if scope is None:
+        return False
+    base_scope = scope.split(":", 1)[-1] if str(scope).startswith("db_fallback:") else scope
+    if base_scope in _CRITICAL_AUTH_RATE_SCOPES:
+        return False
+    return True
+
 
 def check_chat_rate_limits(entries, commit=True):
     """Check several (scope, key, max_requests, window_seconds) budgets at once.
@@ -804,18 +840,15 @@ def check_chat_rate_limits(entries, commit=True):
     ``commit=False`` leaves the counter write in the caller's transaction so a
     route that writes more (message send) pays for one commit instead of two.
     """
-    # Honor the app-wide test escape hatch (same contract as app.py's own custom
-    # limiter): headless test runs must never 429 on the chat endpoints.
-    if os.environ.get("DISABLE_RATE_LIMIT") == "1":
-        return True
-
-    # The bounded panel kill switch (super-admin step-up, auto-expiring TTL) only
-    # pauses non-auth throttles; auth brute-force & login protections stay active.
-    active_entries = (
-        [entry for entry in entries if entry[0] in _CRITICAL_AUTH_RATE_SCOPES]
-        if _rate_limits_disabled()
-        else list(entries)
-    )
+    # The bounded panel kill switch (super-admin step-up, auto-expiring TTL) and
+    # the test-only DISABLE_RATE_LIMIT escape hatch only pause non-auth throttles;
+    # auth brute-force & login protections stay active (and env bypass is ignored in prod).
+    active_entries = [
+        entry
+        for entry in entries
+        if not _env_rate_limit_bypass_enabled(entry[0])
+        and (not _rate_limits_disabled() or entry[0] in _CRITICAL_AUTH_RATE_SCOPES)
+    ]
     if not active_entries:
         return True
 
@@ -872,7 +905,7 @@ def _check_memory_rate_limit(scope, key, max_requests=120, window_seconds=60):
     Avoids consuming SQLite's single writer lock on every routine poll request
     while preserving per-user abuse protection and DISABLE_RATE_LIMIT.
     """
-    if os.environ.get("DISABLE_RATE_LIMIT") == "1":
+    if _env_rate_limit_bypass_enabled(scope):
         return True
     base_scope = scope.split(':', 1)[-1] if str(scope).startswith('db_fallback:') else scope
     if _rate_limits_disabled() and base_scope not in _CRITICAL_AUTH_RATE_SCOPES:
@@ -906,7 +939,7 @@ _CHAT_LOGIN_LOCK_WINDOW_S = 900
 def _is_login_account_locked(acct_key):
     """True when an account identifier hit repeated failed logins (no write on check)."""
     # Login brute-force lockout stays enforced even when general chat throttles are paused.
-    if not acct_key or os.environ.get("DISABLE_RATE_LIMIT") == "1":
+    if not acct_key or _env_rate_limit_bypass_enabled("chat_login"):
         return False
     now = int(time.time())
     db_key = f"chat_login_acct:{acct_key}"
@@ -935,7 +968,7 @@ def _is_login_account_locked(acct_key):
 
 
 def _record_failed_login_attempt(acct_key):
-    if not acct_key or os.environ.get("DISABLE_RATE_LIMIT") == "1":
+    if not acct_key or _env_rate_limit_bypass_enabled("chat_login"):
         return False
     allowed = check_chat_rate_limit(
         "chat_login_acct",
@@ -9253,14 +9286,17 @@ def _require_chat_config_admin():
     return None
 
 
-def _log_chat_admin_audit(conn, action_type, target_entity, target_id=None, description=None):
+def _log_chat_admin_audit(conn, action_type, target_entity, target_id=None, description=None, *, admin_id=None, ip_address=None):
     """Best-effort audit record for chat admin panel mutations."""
-    admin_user = getattr(request, 'admin_user', None) or {}
-    admin_id = admin_user.get('user_id') or admin_user.get('sub')
+    if admin_id is None:
+        admin_user = getattr(request, 'admin_user', None) or {}
+        admin_id = admin_user.get('user_id') or admin_user.get('sub')
     try:
         admin_id = int(admin_id)
     except (TypeError, ValueError):
         return
+    if ip_address is None:
+        ip_address = get_client_ip_address()
     try:
         conn.execute(
             """INSERT INTO admin_audit_logs
@@ -9272,7 +9308,7 @@ def _log_chat_admin_audit(conn, action_type, target_entity, target_id=None, desc
                 str(target_entity)[:64],
                 int(target_id) if target_id is not None else None,
                 str(description or '')[:500] or None,
-                get_client_ip_address(),
+                ip_address,
             ),
         )
     except Exception as audit_err:
@@ -10110,11 +10146,75 @@ _TRUSTED_APK_HOSTS = frozenset({
     'jdlx-chat-production.up.railway.app',
 })
 _APK_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_APK_HASH_CACHE_LOCK = threading.Lock()
+_APK_HASH_CACHE = {}
 
 
 def _normalize_apk_sha256(value):
     text = str(value or '').strip().lower()
     return text if _APK_SHA256_RE.match(text) else ''
+
+
+def _resolve_local_chat_apk_path():
+    backend_root = os.path.dirname(os.path.abspath(__file__))
+    configured_apk = (os.environ.get('CHAT_APK_PATH') or '').strip()
+    candidates = tuple(
+        path for path in (
+            configured_apk,
+            os.path.join(backend_root, 'static', 'downloads', 'official-chat.apk'),
+            os.path.join(backend_root, 'static', 'downloads', 'jdlx-chat.apk'),
+        ) if path
+    )
+    return next((p for p in candidates if os.path.isfile(p)), None)
+
+
+def _compute_file_sha256(path):
+    real = os.path.realpath(path)
+    stat_res = os.stat(real)
+    sig = (int(getattr(stat_res, 'st_mtime_ns', int(stat_res.st_mtime * 1e9))), int(stat_res.st_size))
+    with _APK_HASH_CACHE_LOCK:
+        cached = _APK_HASH_CACHE.get(real)
+        if cached and cached[0] == sig:
+            return cached[1]
+    digest = hashlib.sha256()
+    with open(real, 'rb') as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    hex_digest = digest.hexdigest().lower()
+    with _APK_HASH_CACHE_LOCK:
+        if len(_APK_HASH_CACHE) > 32:
+            _APK_HASH_CACHE.clear()
+        _APK_HASH_CACHE[real] = (sig, hex_digest)
+    return hex_digest
+
+
+def _read_static_apk_release_sha256(apk_path):
+    if not apk_path:
+        return ''
+    release_path = os.path.join(os.path.dirname(os.path.abspath(apk_path)), 'apk-release.json')
+    if not os.path.isfile(release_path):
+        return ''
+    try:
+        with open(release_path, encoding='utf-8') as fh:
+            meta = json.load(fh)
+        if isinstance(meta, dict):
+            return _normalize_apk_sha256(meta.get('sha256'))
+    except Exception:
+        pass
+    return ''
+
+
+def _url_targets_backend_apk_endpoint(raw_url):
+    text = str(raw_url or '').strip()
+    if not text:
+        return False
+    try:
+        return (urlparse(text).path or '').rstrip('/') == '/api/chat/download/apk'
+    except Exception:
+        return False
 
 
 def _is_trusted_apk_download_url(raw_url):
@@ -10428,6 +10528,24 @@ def update_chat_admin_settings():
     conn = get_db()
     try:
         cursor = conn.cursor()
+        # Cross-check panel SHA-256 against the local served APK whenever
+        # apk_download_url points directly to /api/chat/download/apk.
+        if 'apk_sha256' in panel_updates or 'apk_download_url' in panel_updates:
+            stored_apk_rows = {
+                row['key']: row['value']
+                for row in cursor.execute(
+                    "SELECT key, value FROM system_settings WHERE key IN ('apk_download_url', 'apk_sha256')"
+                ).fetchall()
+            }
+            eff_url = panel_updates.get('apk_download_url', stored_apk_rows.get('apk_download_url', ''))
+            eff_sha = panel_updates.get('apk_sha256', _normalize_apk_sha256(stored_apk_rows.get('apk_sha256')))
+            if eff_sha and _url_targets_backend_apk_endpoint(eff_url):
+                local_apk = _resolve_local_chat_apk_path()
+                if local_apk and _compute_file_sha256(local_apk) != eff_sha:
+                    return error_response(
+                        "apk_sha256 does not match the APK currently served by /api/chat/download/apk",
+                        400,
+                    )
         if 'official_chat_logo' in data:
             logo_val = str(data.get('official_chat_logo') or '').strip()
             cursor.execute(
@@ -10611,6 +10729,15 @@ def get_chat_apk_release():
     sha256_val = _normalize_apk_sha256(stored.get('apk_sha256'))
     if sha256_val:
         overrides['sha256'] = sha256_val
+    elif _url_targets_backend_apk_endpoint(overrides.get('downloadUrl')):
+        local_apk = _resolve_local_chat_apk_path()
+        if local_apk:
+            overrides['sha256'] = _compute_file_sha256(local_apk)
+
+    if overrides.get('sha256') and _url_targets_backend_apk_endpoint(overrides.get('downloadUrl')):
+        local_apk = _resolve_local_chat_apk_path()
+        if local_apk and _compute_file_sha256(local_apk) != overrides['sha256']:
+            overrides['checksumMismatch'] = True
 
     response = jsonify(overrides)
     response.headers['Cache-Control'] = 'no-store'
@@ -11168,26 +11295,55 @@ def download_chat_apk():
     """Direct APK download endpoint for the Official Chat Android app."""
     if not _check_memory_rate_limit("download_apk", get_client_ip_address(), max_requests=30, window_seconds=300):
         return error_response("Too many download requests. Please try again later.", 429)
-    backend_root = os.path.dirname(os.path.abspath(__file__))
     # A separate chat service may not have the APK inside its deploy image.
     # CHAT_APK_PATH lets ops point at an absolute path without changing code.
-    configured_apk = (os.environ.get('CHAT_APK_PATH') or '').strip()
-    candidates = tuple(
-        path for path in (
-            configured_apk,
-            os.path.join(backend_root, 'static', 'downloads', 'official-chat.apk'),
-            os.path.join(backend_root, 'static', 'downloads', 'jdlx-chat.apk'),
-        ) if path
-    )
-    target = next((p for p in candidates if os.path.isfile(p)), None)
-    if target:
-        return send_file(
+    target = _resolve_local_chat_apk_path()
+    if not target:
+        return error_response('Official Chat APK not found on server.', 404)
+
+    actual_sha = _compute_file_sha256(target)
+    expected_sha = ''
+    conn = get_db()
+    try:
+        rows = {
+            row['key']: row['value']
+            for row in conn.execute(
+                "SELECT key, value FROM system_settings WHERE key IN ('apk_download_url', 'apk_sha256')"
+            ).fetchall()
+        }
+        panel_url = str(rows.get('apk_download_url') or '').strip()
+        panel_sha = _normalize_apk_sha256(rows.get('apk_sha256'))
+        if panel_sha and (not panel_url or _url_targets_backend_apk_endpoint(panel_url)):
+            expected_sha = panel_sha
+    except Exception:
+        pass
+    finally:
+        conn.close()
+
+    if not expected_sha:
+        expected_sha = _read_static_apk_release_sha256(target)
+
+    if expected_sha and actual_sha != expected_sha:
+        logger.error(
+            "Refusing to serve APK %s: SHA-256 mismatch (actual=%s expected=%s)",
+            target,
+            actual_sha,
+            expected_sha,
+        )
+        return error_response('Official Chat APK checksum verification failed on server.', 503)
+
+    response = make_response(
+        send_file(
             target,
             mimetype='application/vnd.android.package-archive',
             as_attachment=True,
-            download_name='official-chat.apk'
+            download_name='official-chat.apk',
         )
-    return error_response('Official Chat APK not found on server.', 404)
+    )
+    response.headers['X-Content-Sha256'] = actual_sha
+    response.headers['ETag'] = f'"{actual_sha}"'
+    response.headers['Cache-Control'] = 'no-cache, must-revalidate'
+    return response
 
 
 # -----------------------------------------------------------------------------
