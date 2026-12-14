@@ -26,6 +26,13 @@ const TRUSTED_APK_HOSTS = new Set([
   'www.chat.jdlxmobile.in',
   'jdlx-chat-production.up.railway.app',
 ])
+const APK_SHA256_RE = /^[0-9a-f]{64}$/i
+
+export function normalizeApkSha256(value) {
+  if (typeof value !== 'string') return ''
+  const trimmed = value.trim().toLowerCase()
+  return APK_SHA256_RE.test(trimmed) ? trimmed : ''
+}
 
 const listeners = new Set()
 let inFlightCheck = null
@@ -102,10 +109,11 @@ export function compareVersionNames(remoteName, installedName) {
 export function isTrustedApkDownloadUrl(rawUrl, baseOrigin = '') {
   if (!rawUrl || typeof rawUrl !== 'string') return false
   const trimmed = rawUrl.trim()
-  if (!trimmed) return false
+  if (!trimmed || trimmed.length > 500) return false
   try {
     const parsed = baseOrigin ? new URL(trimmed, baseOrigin) : new URL(trimmed)
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false
+    if (parsed.username || parsed.password) return false
     if (parsed.protocol === 'http:' && parsed.hostname !== 'localhost' && parsed.hostname !== '127.0.0.1') {
       return false
     }
@@ -114,10 +122,7 @@ export function isTrustedApkDownloadUrl(rawUrl, baseOrigin = '') {
       const baseHost = new URL(baseOrigin).hostname.toLowerCase()
       if (host === baseHost && parsed.pathname.endsWith('.apk')) return true
     }
-    if (
-      TRUSTED_APK_HOSTS.has(host) ||
-      (host.endsWith('.vercel.app') && host.split('.')[0].startsWith('jdlx-chat'))
-    ) {
+    if (TRUSTED_APK_HOSTS.has(host)) {
       return parsed.pathname.endsWith('.apk') || parsed.pathname === '/api/chat/download/apk'
     }
     return false
@@ -184,7 +189,7 @@ export function normalizeApkReleaseInfo(raw) {
     releaseTitle: String(raw.releaseTitle || `JDLX Chat v${versionName || cleanVersionCode}`).trim(),
     releasedAt: raw.releasedAt ? String(raw.releasedAt).trim() : '',
     sizeBytes,
-    sha256: typeof raw.sha256 === 'string' ? raw.sha256.trim() : '',
+    sha256: normalizeApkSha256(raw.sha256),
     minSupportedVersionCode: Number.parseInt(String(raw.minSupportedVersionCode ?? 0), 10) || 0,
     forceUpdate: Boolean(raw.forceUpdate),
     downloadUrl,
@@ -357,6 +362,8 @@ export function mergeApkReleaseOverrides(remote, overrides) {
   ) {
     next.downloadUrl = overrides.downloadUrl.trim()
   }
+  const normalizedSha = normalizeApkSha256(overrides.sha256)
+  if (normalizedSha) next.sha256 = normalizedSha
   return next
 }
 

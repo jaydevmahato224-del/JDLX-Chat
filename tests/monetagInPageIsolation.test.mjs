@@ -205,3 +205,50 @@ test('a framed loader enforces the production host and signals only panel layout
   checkLayout()
   assert.deepEqual(messages, ['jdlx:slot:ready', 'jdlx:slot:panel', 'jdlx:slot:empty'])
 })
+
+test('loader ignores ?zone= hijacks on direct visits and rejects unallowlisted framed zones', () => {
+  const runCase = ({ framed, search, allowedZones }) => {
+    const scripts = []
+    const win = {
+      location: { protocol: 'https:', host: 'jdlx-chat.vercel.app', pathname: '/sponsored.html', search },
+      innerWidth: 360,
+      innerHeight: 142,
+      getComputedStyle: () => ({ visibility: 'visible', opacity: '1' }),
+    }
+    win.parent = framed ? { postMessage() {} } : win
+    const context = {
+      window: win,
+      URLSearchParams,
+      document: {
+        documentElement: {
+          classList: { add() {} },
+          appendChild(script) { scripts.push(script); return script },
+        },
+        querySelector: (selector) => {
+          if (selector === 'meta[name="jdlx-monetag-inpage"]') return { content: '1' }
+          if (selector === 'meta[name="jdlx-monetag-inpage-zone"]') {
+            return {
+              content: '12481770',
+              getAttribute: (name) => (name === 'data-allowed-zones' ? allowedZones : null),
+            }
+          }
+          return scripts[0]
+        },
+        querySelectorAll: () => [],
+        createElement: () => ({ dataset: {} }),
+      },
+      setInterval: () => 0,
+      clearInterval() {},
+    }
+    runInNewContext(read('public/monetag-inpage.js'), context)
+    return scripts[0]?.dataset?.zone
+  }
+
+  // Direct visit (?zone=99999999 or even ?zone=11223344) cannot hijack our public page.
+  assert.equal(runCase({ framed: false, search: '?zone=99999999', allowedZones: '12481770,11223344' }), '12481770')
+  assert.equal(runCase({ framed: false, search: '?zone=11223344', allowedZones: '12481770,11223344' }), '12481770')
+  // Framed visit rejects arbitrary non-allowlisted zone IDs.
+  assert.equal(runCase({ framed: true, search: '?zone=99999999', allowedZones: '12481770' }), '12481770')
+  // Framed visit accepts an explicitly allowlisted publisher zone.
+  assert.equal(runCase({ framed: true, search: '?zone=11223344', allowedZones: '12481770,11223344' }), '11223344')
+})

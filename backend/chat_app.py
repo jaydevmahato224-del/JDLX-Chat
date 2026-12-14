@@ -583,8 +583,8 @@ def _block_scanner_probes():
 
 
 # Panel maintenance mode (`construction_mode` system setting, default off).
-# A committed change invalidates every worker immediately. The 15s TTL
-# covers missed signals. Admin, health and branding stay reachable.
+# A committed change invalidates every worker immediately. The 5s TTL
+# covers missed signals across workers. Admin, health and branding stay reachable.
 _MAINTENANCE_CACHE = {'enabled': False, 'message': '', 'expires_at': 0.0}
 _MAINTENANCE_EXEMPT_PREFIXES = ('/api/chat/admin/', '/health', '/api/health')
 
@@ -606,18 +606,16 @@ def _maintenance_state():
         enabled = str(stored.get('construction_mode') or '').strip().lower() == 'true'
         message = str(stored.get('construction_mode_message') or '').strip()
     except Exception:
-        # Fail open with the last known state (or off) for a few seconds.
-        enabled = bool(_MAINTENANCE_CACHE['enabled'])
-        message = _MAINTENANCE_CACHE['message']
-        _MAINTENANCE_CACHE.update(revision=revision, expires_at=now + 10)
-        return enabled, message
+        # Fail open on transient DB errors so users aren't trapped in stale 503s.
+        _MAINTENANCE_CACHE.update(enabled=False, message='', revision=revision, expires_at=now + 5)
+        return False, ''
     finally:
         if conn is not None:
             try:
                 conn.close()
             except Exception:
                 pass
-    _MAINTENANCE_CACHE.update(enabled=enabled, message=message, revision=revision, expires_at=now + 15)
+    _MAINTENANCE_CACHE.update(enabled=enabled, message=message, revision=revision, expires_at=now + 5)
     return enabled, message
 
 
@@ -625,7 +623,7 @@ def _maintenance_state():
 def _enforce_maintenance_mode():
     try:
         path = request.path or ''
-        if path in ('/health', '/api/health', '/api/chat/branding'):
+        if path in ('/health', '/api/health', '/api/chat/branding', '/api/chat/admin'):
             return None
         if path.startswith(_MAINTENANCE_EXEMPT_PREFIXES):
             return None

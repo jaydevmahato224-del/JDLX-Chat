@@ -76,6 +76,13 @@ _LEGAL_PAGE_KEYS = {
     'account_deletion': 'official_chat_account_deletion_text',
 }
 
+# Security-critical kill-switch keys must only change through the step-up
+# verified /admin/settings handler, never via the generic key/value endpoint.
+_PROTECTED_SECURITY_SETTING_KEYS = frozenset({
+    'rate_limits_disabled',
+    'rate_limits_disabled_until',
+})
+
 
 # ---------------------------------------------------------------------------
 # Guards + small helpers
@@ -1840,6 +1847,12 @@ def admin_control_upsert_system_settings():
             updates = {data.get('key'): data.get('value')}
         else:
             return error_response("settings object or key/value is required", 400)
+    for raw_key in updates:
+        if str(raw_key or '').strip() in _PROTECTED_SECURITY_SETTING_KEYS:
+            return error_response(
+                "Manage rate-limit pause from Chat Settings with super-admin step-up confirmation.",
+                403,
+            )
     conn = get_db()
     try:
         c = conn.cursor()
@@ -1869,6 +1882,11 @@ def admin_control_delete_system_setting(key):
     denied = _require_chat_config_admin()
     if denied:
         return denied
+    if str(key or '').strip() in _PROTECTED_SECURITY_SETTING_KEYS:
+        return error_response(
+            "Manage rate-limit pause from Chat Settings with super-admin step-up confirmation.",
+            403,
+        )
     conn = get_db()
     try:
         c = conn.cursor()
@@ -2245,7 +2263,7 @@ def _apply_env_snapshot(values, *, startup=False):
             _apply_runtime_value(key, value)
 
 
-def refresh_env_overrides(*, startup=False, writer=None):
+def refresh_env_overrides(*, startup=False, writer=None, strict_boot_write=False):
     """Load a committed snapshot on boot, after a write or on a sibling's signal."""
     global _env_revision, _env_refresh_at
 
@@ -2272,7 +2290,7 @@ def refresh_env_overrides(*, startup=False, writer=None):
                 env_vault.migrate_overrides(conn)
             values = env_vault.read_values(conn)
         except VaultError:
-            if startup:
+            if startup or strict_boot_write:
                 raise
             # An unreadable snapshot must not rotate credentials or erase
             # known-good values. The admin routes report a safe 503.
@@ -2280,6 +2298,8 @@ def refresh_env_overrides(*, startup=False, writer=None):
             logger.error('Could not authenticate the panel override snapshot')
             return
         except Exception:
+            if strict_boot_write:
+                raise
             # Never treat an unreadable DB as a mass deletion.
             _env_revision, _env_refresh_at = revision, now + 1
             if writer is not None:
@@ -2297,10 +2317,12 @@ def refresh_env_overrides(*, startup=False, writer=None):
             try:
                 env_vault.write_boot_file(_env_boot_file_path(), values)
             except OSError:
+                if strict_boot_write:
+                    raise
                 logger.warning('Could not update the panel boot cache')
 
 
-def _publish_env_change(conn, key, value):
+def _publish_env_change(conn, key, value, *, strict=False):
     # Preserve immediate application in the writer even if the follow-up
     # snapshot query fails after the successful commit.
     if not ENV_OVERRIDE_KEYS[key]['restart']:
@@ -2310,9 +2332,56 @@ def _publish_env_change(conn, key, value):
     # Another worker can commit and replace the boot cache while our SELECT
     # is in flight. If that happens, republish from the latest DB snapshot.
     revision = panel_sync.revision('env')
-    refresh_env_overrides(writer=conn)
+    refresh_env_overrides(writer=conn, strict_boot_write=strict)
     if panel_sync.revision('env') != revision:
-        refresh_env_overrides(writer=conn)
+        refresh_env_overrides(writer=conn, strict_boot_write=strict)
+
+
+def _is_boot_path_writable(boot_path):
+    target = os.path.abspath(boot_path)
+    parent = os.path.dirname(target)
+    if os.path.exists(target):
+        return os.access(target, os.W_OK) and os.access(parent, os.W_OK | os.X_OK)
+    return os.path.exists(parent) and os.access(parent, os.W_OK | os.X_OK)
+
+
+def _restore_env_override_row(conn, key, prev_row):
+    if prev_row is None:
+        conn.execute("DELETE FROM admin_env_overrides WHERE env_key = ?", (key,))
+        return
+    conn.execute(
+        """INSERT INTO admin_env_overrides
+               (env_key, env_value, previous_value, had_previous, updated_by, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(env_key) DO UPDATE SET
+               env_value = excluded.env_value,
+               previous_value = excluded.previous_value,
+               had_previous = excluded.had_previous,
+               updated_by = excluded.updated_by,
+               updated_at = excluded.updated_at""",
+        (
+            key,
+            prev_row['env_value'],
+            prev_row['previous_value'],
+            prev_row['had_previous'],
+            prev_row['updated_by'],
+            prev_row['updated_at'],
+        ),
+    )
+
+
+def _rollback_failed_env_publish(conn, key, prev_row, action_label):
+    _restore_env_override_row(conn, key, prev_row)
+    _log_chat_admin_audit(
+        conn,
+        'ADMIN_ENV_OVERRIDE_WRITE_FAILED',
+        'admin_env_overrides',
+        None,
+        f"env_key={key} action={action_label} reason=boot_cache_write_failed",
+    )
+    conn.commit()
+    panel_sync.invalidate('env')
+    refresh_env_overrides(writer=conn, strict_boot_write=False)
 
 
 def _mask_env_value(value):
@@ -2368,18 +2437,23 @@ def admin_control_list_env_overrides():
         conn.close()
 
     items = []
+    db_values = {}
     for key, meta in ENV_OVERRIDE_KEYS.items():
         row = rows.get(key)
         if row is not None:
+            decrypted = env_vault.decrypt('env_value/' + key, row['env_value'])
+            db_values[key] = decrypted
             updated_at = row['updated_at']
+            pending_restart = bool(meta['restart'] and os.environ.get(key) != decrypted)
             items.append({
                 'key': key,
                 'label': meta['label'],
                 'secret': meta['secret'],
                 'restart_required': meta['restart'],
+                'pending_restart': pending_restart,
                 'configured': True,
                 'source': 'panel',
-                'masked_value': _mask_env_value(env_vault.decrypt('env_value/' + key, row['env_value'])),
+                'masked_value': _mask_env_value(decrypted),
                 'updated_at': format_utc_iso(updated_at) if updated_at else None,
             })
         elif os.environ.get(key):
@@ -2388,6 +2462,7 @@ def admin_control_list_env_overrides():
                 'label': meta['label'],
                 'secret': meta['secret'],
                 'restart_required': meta['restart'],
+                'pending_restart': False,
                 'configured': True,
                 'source': 'environment',
                 'masked_value': None,
@@ -2399,12 +2474,26 @@ def admin_control_list_env_overrides():
                 'label': meta['label'],
                 'secret': meta['secret'],
                 'restart_required': meta['restart'],
+                'pending_restart': False,
                 'configured': False,
                 'source': 'none',
                 'masked_value': None,
                 'updated_at': None,
             })
-    return success_response({'items': items}, 'Env overrides retrieved')
+    boot_path = _env_boot_file_path()
+    boot_writable = _is_boot_path_writable(boot_path)
+    try:
+        boot_synced = env_vault.load_boot_file(boot_path) == db_values
+    except (OSError, VaultError):
+        boot_synced = False
+    return success_response({
+        'items': items,
+        'boot_status': {
+            'writable': boot_writable,
+            'synced': boot_synced,
+            'pending_restart_keys': [item['key'] for item in items if item.get('pending_restart')],
+        },
+    }, 'Env overrides retrieved')
 
 
 @admin_control_bp.route('/admin/env-overrides', methods=['POST'])
@@ -2440,6 +2529,12 @@ def admin_control_set_env_override():
         _ensure_env_overrides_table(conn)
         # Refuse to mix keys or overwrite an unreadable active snapshot.
         env_vault.read_values(conn)
+        prev_row_raw = conn.execute(
+            "SELECT env_key, env_value, previous_value, had_previous, updated_by, updated_at "
+            "FROM admin_env_overrides WHERE env_key = ? LIMIT 1",
+            (key,),
+        ).fetchone()
+        prev_row = dict(prev_row_raw) if prev_row_raw is not None else None
         baseline = _runtime_previous.get(
             key, _db_module._env_before_boot_overrides.get(key, os.environ.get(key))
         )
@@ -2455,15 +2550,26 @@ def admin_control_set_env_override():
                    updated_at = CURRENT_TIMESTAMP""",
             (key, encrypted, previous_value, had_previous, updated_by),
         )
+        conn.commit()
+        try:
+            _publish_env_change(conn, key, normalized, strict=True)
+        except (OSError, VaultError, RuntimeError) as exc:
+            logger.error("Rolling back env override %s after boot cache write failed: %s", key, exc)
+            _rollback_failed_env_publish(conn, key, prev_row, 'set')
+            return error_response(
+                "Could not persist the panel boot cache (filesystem read-only or permission denied). "
+                "The override was rolled back cleanly so restarts will not revert to hosting values.",
+                503,
+            )
         _log_chat_admin_audit(conn, 'ADMIN_ENV_OVERRIDE_SET', 'admin_env_overrides', None, f"env_key={key}")
         conn.commit()
-        _publish_env_change(conn, key, normalized)
     finally:
         conn.close()
 
     return success_response({
         'key': key,
         'restart_required': meta['restart'],
+        'boot_cache_synced': True,
         'masked_value': _mask_env_value(normalized),
     }, 'Env override saved; applies on next restart' if meta['restart'] else 'Env override saved and applied')
 
@@ -2481,14 +2587,30 @@ def admin_control_delete_env_override(key):
         _ensure_env_overrides_table(conn)
         if key not in env_vault.read_values(conn):
             return error_response("No panel override for this key", 404)
+        prev_row_raw = conn.execute(
+            "SELECT env_key, env_value, previous_value, had_previous, updated_by, updated_at "
+            "FROM admin_env_overrides WHERE env_key = ? LIMIT 1",
+            (key,),
+        ).fetchone()
+        prev_row = dict(prev_row_raw) if prev_row_raw is not None else None
         conn.execute("DELETE FROM admin_env_overrides WHERE env_key = ?", (key,))
+        conn.commit()
+        try:
+            _publish_env_change(conn, key, None, strict=True)
+        except (OSError, VaultError, RuntimeError) as exc:
+            logger.error("Rolling back env override deletion %s after boot cache write failed: %s", key, exc)
+            _rollback_failed_env_publish(conn, key, prev_row, 'delete')
+            return error_response(
+                "Could not update the panel boot cache (filesystem read-only or permission denied). "
+                "Deletion was rolled back cleanly.",
+                503,
+            )
         _log_chat_admin_audit(conn, 'ADMIN_ENV_OVERRIDE_DELETE', 'admin_env_overrides', None, f"env_key={key}")
         conn.commit()
-        _publish_env_change(conn, key, None)
     finally:
         conn.close()
 
-    return success_response({'key': key, 'removed': True}, 'Env override removed')
+    return success_response({'key': key, 'removed': True, 'boot_cache_synced': True}, 'Env override removed')
 
 
 # ---------------------------------------------------------------------------

@@ -35,11 +35,6 @@
 
   try {
     if (framed) document.documentElement.classList.add('framed')
-    // Panel-set zone rides in the frame URL (?zone=...); anything else
-    // falls back to the shipped default. Validated before use.
-    var zoneParam = ''
-    try { zoneParam = new URLSearchParams(window.location.search).get('zone') || '' } catch (_) {}
-    var ZONE = (/^[1-9][0-9]*$/.test(zoneParam) && zoneParam.length <= 20) ? zoneParam : '12481770'
     var SRC = 'https://nap5k.com/tag.min.js'
     if (window.__jdlxMonetagInPageLoaded) return
     // The frame's security origin is opaque, but its URL still has to be
@@ -52,6 +47,21 @@
     var zoneMeta = document.querySelector('meta[name="jdlx-monetag-inpage-zone"]')
     if (!enabledMeta || enabledMeta.content !== '1') return
     if (!zoneMeta) return
+    // Only publisher-allowlisted numeric zones may override the default zone,
+    // and only when embedded inside our own chat frame. Direct public visits
+    // always use the shipped default zone so ?zone=<arbitrary> cannot hijack tags.
+    var defaultZone = (/^[1-9][0-9]*$/.test(zoneMeta.content || '') && zoneMeta.content.length <= 20) ? zoneMeta.content : '12481770'
+    var allowedRaw = (zoneMeta.getAttribute && zoneMeta.getAttribute('data-allowed-zones')) || defaultZone
+    var allowedZones = {}
+    var allowedList = String(allowedRaw).split(',')
+    for (var z = 0; z < allowedList.length; z++) {
+      var candidate = allowedList[z].trim()
+      if (/^[1-9][0-9]*$/.test(candidate) && candidate.length <= 20) allowedZones[candidate] = true
+    }
+    allowedZones[defaultZone] = true
+    var zoneParam = ''
+    try { zoneParam = framed ? (new URLSearchParams(window.location.search).get('zone') || '') : '' } catch (_) {}
+    var ZONE = (/^[1-9][0-9]*$/.test(zoneParam) && zoneParam.length <= 20 && allowedZones[zoneParam]) ? zoneParam : (defaultZone || '12481770')
     if (document.querySelector('script[data-zone="' + ZONE + '"], script[src="' + SRC + '"]')) {
       window.__jdlxMonetagInPageLoaded = true
       return

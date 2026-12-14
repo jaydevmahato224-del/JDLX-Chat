@@ -125,6 +125,7 @@ import {
 import { isCapacitorNative } from '../config'
 import { registerNativeBackHandler } from '../utils/nativeBackHandler'
 import { DEFAULT_SUPPORT_EMAIL } from '../utils/chatWebsite'
+import { isTrustedApkDownloadUrl, normalizeApkSha256 } from '../utils/apkUpdateHelper'
 import { useChatStore } from '../store/useChatStore'
 
 const SECTIONS = [
@@ -228,13 +229,21 @@ export default function AdminPanel() {
   const [settingsApkMinVersionCode, setSettingsApkMinVersionCode] = useState('')
   const [settingsApkForceUpdate, setSettingsApkForceUpdate] = useState(false)
   const [settingsApkDownloadUrl, setSettingsApkDownloadUrl] = useState('')
+  const [settingsApkSha256, setSettingsApkSha256] = useState('')
   const [settingsAccessTtlHours, setSettingsAccessTtlHours] = useState(24)
   const [settingsRefreshTtlDays, setSettingsRefreshTtlDays] = useState(90)
   const [settingsMediaCaps, setSettingsMediaCaps] = useState({ image: 32, avatar: 5, audio: 15, video: 32, document: 20 })
   const [settingsRateLimitsDisabled, setSettingsRateLimitsDisabled] = useState(false)
+  const [settingsRateLimitsDisabledUntil, setSettingsRateLimitsDisabledUntil] = useState(0)
+  const [showRateLimitStepUp, setShowRateLimitStepUp] = useState(false)
+  const [rateLimitStepUpPassword, setRateLimitStepUpPassword] = useState('')
+  const [rateLimitStepUpConfirm, setRateLimitStepUpConfirm] = useState('')
+  const [rateLimitDisableMinutes, setRateLimitDisableMinutes] = useState(15)
+  const [rateLimitActionSaving, setRateLimitActionSaving] = useState(false)
 
   // Env overrides (System section)
   const [envItems, setEnvItems] = useState([])
+  const [envBootStatus, setEnvBootStatus] = useState(null)
   const [envLoading, setEnvLoading] = useState(false)
   const [envKey, setEnvKey] = useState('')
   const [envValue, setEnvValue] = useState('')
@@ -1288,6 +1297,7 @@ export default function AdminPanel() {
       if (result.success) {
         const items = result.data?.items || []
         setEnvItems(items)
+        setEnvBootStatus(result.data?.boot_status || null)
         setEnvKey((prev) => prev || items.find((i) => i.key === 'TURN_URLS')?.key || items[0]?.key || '')
       }
     } catch {
@@ -1539,6 +1549,7 @@ export default function AdminPanel() {
         setSettingsApkMinVersionCode(s.apk_min_version_code ?? '')
         setSettingsApkForceUpdate(s.apk_force_update === true)
         setSettingsApkDownloadUrl(s.apk_download_url || '')
+        setSettingsApkSha256(s.apk_sha256 || '')
         setSettingsAccessTtlHours(s.session_access_ttl_hours ?? 24)
         setSettingsRefreshTtlDays(s.session_refresh_ttl_days ?? 90)
         setSettingsMediaCaps({
@@ -1549,6 +1560,7 @@ export default function AdminPanel() {
           document: s.media_document_max_mb ?? 20,
         })
         setSettingsRateLimitsDisabled(s.rate_limits_disabled === true)
+        setSettingsRateLimitsDisabledUntil(Number(s.rate_limits_disabled_until || 0))
       } else {
         setError(result.error || 'Failed to load settings')
       }
@@ -1581,6 +1593,16 @@ export default function AdminPanel() {
       setError(`Please enter a valid support email address (e.g. ${DEFAULT_SUPPORT_EMAIL})`)
       return
     }
+    const trimmedApkUrl = settingsApkDownloadUrl.trim()
+    if (trimmedApkUrl && !isTrustedApkDownloadUrl(trimmedApkUrl)) {
+      setError('APK download URL must use https:// on an official JDLX host (jdlx-chat.vercel.app, chat.jdlxmobile.in, www.chat.jdlxmobile.in, jdlx-chat-production.up.railway.app) ending in .apk or /api/chat/download/apk.')
+      return
+    }
+    const trimmedApkSha = settingsApkSha256.trim().toLowerCase()
+    if (trimmedApkSha && !normalizeApkSha256(trimmedApkSha)) {
+      setError('APK SHA-256 must be 64 hexadecimal characters (0-9, a-f).')
+      return
+    }
     setSettingsLoading(true)
     clearMessages()
     try {
@@ -1600,11 +1622,11 @@ export default function AdminPanel() {
         apkVersionCode: settingsApkVersionCode,
         apkMinVersionCode: settingsApkMinVersionCode,
         apkForceUpdate: settingsApkForceUpdate,
-        apkDownloadUrl: settingsApkDownloadUrl,
+        apkDownloadUrl: trimmedApkUrl,
+        apkSha256: trimmedApkSha,
         accessTtlHours: settingsAccessTtlHours,
         refreshTtlDays: settingsRefreshTtlDays,
         mediaCapsMb: settingsMediaCaps,
-        rateLimitsDisabled: isSuperAdmin ? settingsRateLimitsDisabled : undefined,
       })
       if (result.success) {
         syncSavedSupportEmail(check.trimmed)
@@ -1617,6 +1639,75 @@ export default function AdminPanel() {
       setError(err.message || 'Failed to save settings')
     } finally {
       setSettingsLoading(false)
+    }
+  }
+
+  const handlePauseRateLimits = async (e) => {
+    e.preventDefault()
+    if (!isSuperAdmin) return
+    const phrase = String(rateLimitStepUpConfirm || '').trim().toUpperCase()
+    if (phrase !== 'DISABLE RATE LIMITS') {
+      setError('Type DISABLE RATE LIMITS exactly to confirm pausing chat rate limits.')
+      return
+    }
+    if (!rateLimitStepUpPassword) {
+      setError('Enter your super-admin password to complete step-up verification.')
+      return
+    }
+    setRateLimitActionSaving(true)
+    clearMessages()
+    try {
+      const mins = Math.max(5, Math.min(60, Number(rateLimitDisableMinutes) || 15))
+      const result = await updateAdminSettings({
+        rateLimitsDisabled: true,
+        confirmPassword: rateLimitStepUpPassword,
+        rateLimitsConfirm: 'DISABLE RATE LIMITS',
+        rateLimitsDisableMinutes: mins,
+      })
+      if (result.success) {
+        setRateLimitStepUpPassword('')
+        setRateLimitStepUpConfirm('')
+        setShowRateLimitStepUp(false)
+        setSuccess(`General chat rate limits paused for ${mins} minutes (login & brute-force lockouts remain active).`)
+        loadSettings()
+      } else {
+        setError(result.error || 'Failed to pause rate limits')
+      }
+    } catch (err) {
+      setError(err.message || 'Failed to pause rate limits')
+    } finally {
+      setRateLimitActionSaving(false)
+    }
+  }
+
+  const handleResumeRateLimits = async () => {
+    if (!isSuperAdmin) return
+    setRateLimitActionSaving(true)
+    clearMessages()
+    try {
+      const result = await updateAdminSettings({ rateLimitsDisabled: false })
+      if (result.success) {
+        setSettingsRateLimitsDisabled(false)
+        setSettingsRateLimitsDisabledUntil(0)
+        setShowRateLimitStepUp(false)
+        setSuccess('General chat rate limits restored cleanly.')
+        loadSettings()
+      } else {
+        setError(result.error || 'Failed to restore rate limits')
+      }
+    } catch (err) {
+      setError(err.message || 'Failed to restore rate limits')
+    } finally {
+      setRateLimitActionSaving(false)
+    }
+  }
+
+  const formatRateLimitUntil = (untilUnix) => {
+    if (!untilUnix || untilUnix <= 0) return ''
+    try {
+      return new Date(untilUnix * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    } catch {
+      return ''
     }
   }
 
@@ -1819,10 +1910,10 @@ export default function AdminPanel() {
   }
 
   useEffect(() => {
-    if (activeSection === 'settings' || (activeSection === 'support' && canWriteSettings)) {
+    if (activeSection === 'settings' || (activeSection === 'support' && canWriteSettings) || (activeSection === 'dashboard' && isSuperAdmin)) {
       loadSettings()
     }
-  }, [activeSection, canWriteSettings])
+  }, [activeSection, canWriteSettings, isSuperAdmin])
 
   useEffect(() => {
     if (activeSection === 'flows') {
@@ -2123,6 +2214,27 @@ export default function AdminPanel() {
             <div className="mb-6 p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-sm flex items-center gap-3">
               <CheckCircle2 className="w-5 h-5 shrink-0" />
               <span>{success}</span>
+            </div>
+          )}
+          {isSuperAdmin && settingsRateLimitsDisabled && (
+            <div className="mb-6 p-4 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-200 text-sm flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-bold text-white">General chat rate limits are temporarily paused</p>
+                  <p className="text-xs text-rose-200/80 mt-0.5">
+                    Auto-resumes {settingsRateLimitsDisabledUntil ? `at ${formatRateLimitUntil(settingsRateLimitsDisabledUntil)}` : 'shortly'}. Account login lockouts and brute-force guards remain active.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleResumeRateLimits}
+                disabled={rateLimitActionSaving}
+                className="px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black text-xs font-black transition cursor-pointer disabled:opacity-50"
+              >
+                {rateLimitActionSaving ? 'Restoring…' : 'Re-Enable Now'}
+              </button>
             </div>
           )}
 
@@ -3817,9 +3929,19 @@ export default function AdminPanel() {
                     </div>
                     <p className="text-xs text-slate-500 mb-4">
                       Panel-set values win over the hosting environment and are never shown back (masked only).
-                      Super-admin only to change. Keys marked “restart” need a backend restart/redeploy to take effect;
+                      Super-admin only to change. Keys marked “restart” persist in the encrypted boot cache and apply after a backend restart/redeploy;
                       removing an override restores the hosting value.
                     </p>
+                    {envBootStatus && (!envBootStatus.writable || !envBootStatus.synced) && (
+                      <div className="mb-4 p-3 rounded-xl bg-rose-500/15 border border-rose-500/35 text-rose-200 text-xs flex items-start gap-2.5">
+                        <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                        <span>
+                          {!envBootStatus.writable
+                            ? 'Backend boot cache path is read-only or not writable. Changes that require writing runtime_env.local.json will fail safely instead of silently reverting on restart.'
+                            : 'Boot cache file is out of sync with the database. Run a clean restart/migration before relying on restart-required overrides.'}
+                        </span>
+                      </div>
+                    )}
                     <div className="flex flex-col md:flex-row gap-2 mb-4">
                       <select
                         value={envKey}
@@ -3853,6 +3975,7 @@ export default function AdminPanel() {
                             <p className="text-xs font-bold text-slate-200 truncate">{item.key}
                               <span className={`ml-2 text-[10px] px-1.5 py-0.5 rounded ${item.source === 'panel' ? 'bg-amber-500/15 text-amber-300' : item.source === 'environment' ? 'bg-emerald-500/10 text-emerald-300' : 'bg-white/5 text-slate-500'}`}>{item.source}</span>
                               {item.restart_required && <span className="ml-1 text-[10px] px-1.5 py-0.5 rounded bg-white/5 text-slate-400">restart</span>}
+                              {item.pending_restart && <span className="ml-1 text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30">pending restart</span>}
                             </p>
                             <p className="text-[11px] text-slate-500 truncate">{item.label}{item.masked_value ? ` · ${item.masked_value}` : ''}</p>
                           </div>
@@ -4323,7 +4446,12 @@ export default function AdminPanel() {
                       </div>
                       <div>
                         <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">APK download URL</label>
-                        <input type="text" value={settingsApkDownloadUrl} onChange={(e) => setSettingsApkDownloadUrl(e.target.value)} disabled={settingsLoading} className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none" placeholder="https://…/official-chat.apk" />
+                        <input type="text" value={settingsApkDownloadUrl} onChange={(e) => setSettingsApkDownloadUrl(e.target.value)} disabled={settingsLoading} className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none" placeholder="https://jdlx-chat.vercel.app/downloads/official-chat.apk" />
+                        <p className="text-[11px] text-slate-500 mt-1">Official JDLX host only (.apk or /api/chat/download/apk).</p>
+                      </div>
+                      <div className="col-span-2">
+                        <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">APK SHA-256 checksum (optional)</label>
+                        <input type="text" value={settingsApkSha256} onChange={(e) => setSettingsApkSha256(e.target.value)} disabled={settingsLoading} maxLength={64} className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-xs font-mono text-slate-100 focus:border-amber-500 focus:outline-none" placeholder="64 lowercase/uppercase hex characters (empty keeps shipped hash)" />
                       </div>
                     </div>
                     <label className="flex items-start justify-between gap-4 cursor-pointer">
@@ -4337,7 +4465,7 @@ export default function AdminPanel() {
                   <div className="border-t border-white/10 pt-5 space-y-4">
                     <div>
                       <p className="text-xs font-bold text-slate-400 uppercase tracking-wider">Sessions & limits</p>
-                      <p className="text-xs text-slate-500 mt-1">New sign-ins/uploads only — live tokens keep their original expiry. Disabling rate limits is super-admin only.</p>
+                      <p className="text-xs text-slate-500 mt-1">New sign-ins/uploads only — live tokens keep their original expiry.</p>
                     </div>
                     <div className="grid grid-cols-2 gap-3">
                       <div>
@@ -4362,13 +4490,6 @@ export default function AdminPanel() {
                         ))}
                       </div>
                     </div>
-                    <label className="flex items-start justify-between gap-4 cursor-pointer">
-                      <span>
-                        <span className="block text-sm font-semibold text-slate-200">Disable rate limits</span>
-                        <span className="block text-xs text-slate-500 mt-0.5">Super-admin only. Turns off throttling and the login lockout — leave off in production.</span>
-                      </span>
-                      <input type="checkbox" checked={settingsRateLimitsDisabled} onChange={(e) => setSettingsRateLimitsDisabled(e.target.checked)} disabled={settingsLoading || !isSuperAdmin} className="mt-0.5 h-5 w-5 shrink-0 accent-amber-500 cursor-pointer disabled:opacity-40" aria-label="Disable rate limits" />
-                    </label>
                   </div>
                   <button
                     type="submit"
@@ -4378,6 +4499,128 @@ export default function AdminPanel() {
                     {settingsLoading ? 'Saving…' : 'Save Settings'}
                   </button>
                 </form>
+              </div>
+
+              <div className="bg-[#0f1114] border border-rose-500/25 rounded-2xl p-6 max-w-xl mt-6">
+                <div className="flex flex-wrap items-start justify-between gap-3 mb-3">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <Shield className="w-4 h-4 text-rose-400 shrink-0" />
+                      <h3 className="text-sm font-black text-white">Security Kill Switch · Chat Rate Limits</h3>
+                    </div>
+                    <p className="text-xs text-slate-400 mt-1">
+                      Temporarily pauses non-auth chat/media throttles (5–60 min auto-expiry). Login lockouts, password checks, PIN lockouts, and admin step-up guards stay active.
+                    </p>
+                  </div>
+                  <span
+                    className={`px-2.5 py-1 rounded-full text-[10.5px] font-bold uppercase tracking-wider border shrink-0 ${
+                      settingsRateLimitsDisabled
+                        ? 'bg-rose-500/15 text-rose-300 border-rose-500/35'
+                        : 'bg-emerald-500/10 text-emerald-400 border-emerald-500/25'
+                    }`}
+                  >
+                    {settingsRateLimitsDisabled
+                      ? `Paused${settingsRateLimitsDisabledUntil ? ` until ${formatRateLimitUntil(settingsRateLimitsDisabledUntil)}` : ''}`
+                      : 'Active (Protected)'}
+                  </span>
+                </div>
+
+                {!isSuperAdmin ? (
+                  <p className="text-xs text-slate-500">Super-admin role required to modify rate-limit protections.</p>
+                ) : settingsRateLimitsDisabled ? (
+                  <div className="pt-2">
+                    <button
+                      type="button"
+                      onClick={handleResumeRateLimits}
+                      disabled={rateLimitActionSaving}
+                      className="w-full py-2.5 px-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-black text-xs font-black transition cursor-pointer"
+                    >
+                      {rateLimitActionSaving ? 'Restoring Rate Limits…' : 'Re-Enable Rate Limits Immediately'}
+                    </button>
+                  </div>
+                ) : !showRateLimitStepUp ? (
+                  <div className="pt-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        clearMessages()
+                        setShowRateLimitStepUp(true)
+                      }}
+                      className="px-4 py-2.5 rounded-xl border border-rose-500/35 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 text-xs font-bold transition cursor-pointer"
+                    >
+                      Temporarily Pause Rate Limits (Step-Up Required)…
+                    </button>
+                  </div>
+                ) : (
+                  <form onSubmit={handlePauseRateLimits} className="space-y-3 pt-3 border-t border-white/10">
+                    <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/25 text-xs text-rose-200">
+                      Confirm both duration and your super-admin password. Rate limits automatically resume when the timer expires.
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-400 mb-1.5 uppercase tracking-wider">Auto-Resume Duration</label>
+                      <select
+                        value={rateLimitDisableMinutes}
+                        onChange={(e) => setRateLimitDisableMinutes(Number(e.target.value))}
+                        disabled={rateLimitActionSaving}
+                        className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-3.5 py-2.5 text-sm text-slate-100 focus:border-amber-500 focus:outline-none"
+                      >
+                        <option value={5}>5 minutes</option>
+                        <option value={15}>15 minutes (Recommended max)</option>
+                        <option value={30}>30 minutes</option>
+                        <option value={60}>60 minutes</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-400 mb-1.5 uppercase tracking-wider">Type DISABLE RATE LIMITS</label>
+                      <input
+                        type="text"
+                        value={rateLimitStepUpConfirm}
+                        onChange={(e) => setRateLimitStepUpConfirm(e.target.value)}
+                        disabled={rateLimitActionSaving}
+                        placeholder="DISABLE RATE LIMITS"
+                        autoComplete="off"
+                        className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-3.5 py-2.5 text-sm font-mono text-slate-100 focus:border-rose-500 focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-400 mb-1.5 uppercase tracking-wider">Super-Admin Password</label>
+                      <input
+                        type="password"
+                        value={rateLimitStepUpPassword}
+                        onChange={(e) => setRateLimitStepUpPassword(e.target.value)}
+                        disabled={rateLimitActionSaving}
+                        placeholder="Re-enter your password"
+                        autoComplete="current-password"
+                        className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-3.5 py-2.5 text-sm text-slate-100 focus:border-rose-500 focus:outline-none"
+                      />
+                    </div>
+                    <div className="flex items-center gap-2.5 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowRateLimitStepUp(false)
+                          setRateLimitStepUpPassword('')
+                          setRateLimitStepUpConfirm('')
+                        }}
+                        disabled={rateLimitActionSaving}
+                        className="flex-1 py-2.5 px-4 rounded-xl border border-white/10 bg-white/5 hover:bg-white/10 text-xs font-bold text-slate-300 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={
+                          rateLimitActionSaving ||
+                          String(rateLimitStepUpConfirm || '').trim().toUpperCase() !== 'DISABLE RATE LIMITS' ||
+                          !rateLimitStepUpPassword
+                        }
+                        className="flex-1 py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-40 text-white text-xs font-black cursor-pointer transition"
+                      >
+                        {rateLimitActionSaving ? 'Verifying…' : 'Confirm & Pause Limits'}
+                      </button>
+                    </div>
+                  </form>
+                )}
               </div>
             </>
           )}

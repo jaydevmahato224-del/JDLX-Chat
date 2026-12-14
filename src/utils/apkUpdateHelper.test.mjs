@@ -54,6 +54,14 @@ test('isTrustedApkDownloadUrl rejects arbitrary third-party or non-APK links', (
   assert.equal(isTrustedApkDownloadUrl('https://jdlx-chat.vercel.app/downloads/official-chat.apk'), true)
   assert.equal(isTrustedApkDownloadUrl('https://chat.jdlxmobile.in/downloads/official-chat.apk'), true)
   assert.equal(isTrustedApkDownloadUrl('https://jdlx-chat-production.up.railway.app/api/chat/download/apk'), true)
+  assert.equal(isTrustedApkDownloadUrl('https://jdlx-chat-evil.vercel.app/downloads/official-chat.apk'), false)
+  assert.equal(
+    isTrustedApkDownloadUrl(
+      'https://jdlx-chat-preview.vercel.app/downloads/official-chat.apk',
+      'https://jdlx-chat-preview.vercel.app'
+    ),
+    true
+  )
   assert.equal(isTrustedApkDownloadUrl('https://evil.example.com/official-chat.apk'), false)
   assert.equal(isTrustedApkDownloadUrl('javascript:alert(1)'), false)
   assert.equal(isTrustedApkDownloadUrl('http://jdlx-chat.vercel.app/downloads/official-chat.apk'), false)
@@ -110,17 +118,20 @@ test('mergeApkReleaseOverrides applies only validated panel fields', () => {
     downloadUrl: 'https://jdlx-chat.vercel.app/downloads/official-chat.apk',
   })
 
+  const sampleSha = 'ABCDEF0123456789'.repeat(4)
   const merged = mergeApkReleaseOverrides(remote, {
     versionName: '9.9.9',
     versionCode: 99,
     minSupportedVersionCode: 90,
     forceUpdate: true,
     downloadUrl: 'https://jdlx-chat.vercel.app/downloads/official-chat.apk',
+    sha256: sampleSha,
   })
   assert.equal(merged.versionName, '9.9.9')
   assert.equal(merged.versionCode, 99)
   assert.equal(merged.minSupportedVersionCode, 90)
   assert.equal(merged.forceUpdate, true)
+  assert.equal(merged.sha256, sampleSha.toLowerCase())
 
   // Garbage/untrusted values keep the shipped metadata untouched.
   const untouched = mergeApkReleaseOverrides(remote, {
@@ -128,11 +139,13 @@ test('mergeApkReleaseOverrides applies only validated panel fields', () => {
     versionName: '   ',
     forceUpdate: 'yes',
     downloadUrl: 'https://evil.example.com/bad.apk',
+    sha256: 'not-a-valid-sha',
   })
   assert.equal(untouched.versionCode, 27)
   assert.equal(untouched.versionName, '1.2.24')
   assert.equal(untouched.forceUpdate, false)
   assert.equal(untouched.downloadUrl, remote.downloadUrl)
+  assert.equal(untouched.sha256, remote.sha256)
 
   assert.equal(mergeApkReleaseOverrides(remote, null), remote)
   assert.equal(mergeApkReleaseOverrides(null, { versionCode: 5 }), null)

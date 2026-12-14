@@ -37,7 +37,23 @@ export function parseMonetagInPageEnabled(value) {
 }
 
 export function isValidMonetagInPageZone(value) {
-  return typeof value === 'string' && /^[1-9][0-9]*$/.test(value)
+  return typeof value === 'string' && /^[1-9][0-9]*$/.test(value) && value.length <= 20
+}
+
+/**
+ * Parse comma-separated publisher-owned zone IDs from MONETAG_ALLOWED_ZONES,
+ * always retaining the shipped default zone MONETAG_INPAGE_ZONE_ID.
+ */
+export function resolveAllowedMonetagInPageZones(env = {}) {
+  const zones = new Set([MONETAG_INPAGE_ZONE_ID])
+  const raw = env && typeof env === 'object' ? env.MONETAG_ALLOWED_ZONES : undefined
+  if (typeof raw === 'string' && raw.trim()) {
+    for (const part of raw.split(',')) {
+      const candidate = part.trim()
+      if (isValidMonetagInPageZone(candidate)) zones.add(candidate)
+    }
+  }
+  return Array.from(zones)
 }
 
 /**
@@ -85,7 +101,7 @@ export function getMonetagInPageEnabled() {
  * - Enabled with a missing/duplicated block fails the build loudly instead
  *   of silently shipping an unwired (or double-wired) page.
  */
-export function applyMonetagInPagePushBlock(html, enabled) {
+export function applyMonetagInPagePushBlock(html, enabled, allowedZones = null) {
   if (typeof html !== 'string') throw new Error('Monetag In-Page Push: page HTML must be a string')
   const starts = html.split(MONETAG_INPAGE_BLOCK_START).length - 1
   if (starts > 1) throw new Error('Monetag In-Page Push: duplicate loader block in isolated page')
@@ -95,6 +111,16 @@ export function applyMonetagInPagePushBlock(html, enabled) {
     if (enabled) throw new Error('Monetag In-Page Push: loader block placeholder missing in isolated page')
     return html
   }
-  if (enabled) return html
-  return html.slice(0, start) + html.slice(end + MONETAG_INPAGE_BLOCK_END.length)
+  if (!enabled) return html.slice(0, start) + html.slice(end + MONETAG_INPAGE_BLOCK_END.length)
+  if (Array.isArray(allowedZones) && allowedZones.length > 0) {
+    const clean = Array.from(new Set(allowedZones.filter(isValidMonetagInPageZone)))
+    if (clean.length > 0) {
+      const attrValue = clean.join(',')
+      const zoneMetaRe = /(<meta\s+name="jdlx-monetag-inpage-zone"\s+content="[0-9]+"\s*)(?:data-allowed-zones="[^"]*"\s*)?(\/>)/
+      if (zoneMetaRe.test(html)) {
+        return html.replace(zoneMetaRe, `$1data-allowed-zones="${attrValue}" $2`)
+      }
+    }
+  }
+  return html
 }

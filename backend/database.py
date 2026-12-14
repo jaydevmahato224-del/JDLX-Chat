@@ -26,7 +26,7 @@ load_dotenv(os.path.join(BASE_DIR, ".env"), override=False)
 
 # Keep the host values for workers that boot while a runtime override is active.
 _env_before_boot_overrides = {}
-ENV_BOOT_FILE = os.path.join(BASE_DIR, 'runtime_env.local.json')
+ENV_BOOT_FILE = (os.environ.get('ENV_BOOT_FILE') or '').strip() or os.path.join(BASE_DIR, 'runtime_env.local.json')
 
 
 def _load_runtime_env_overrides_file():

@@ -229,10 +229,14 @@ export async function updateAdminSettings({
   apkMinVersionCode,
   apkForceUpdate,
   apkDownloadUrl,
+  apkSha256,
   accessTtlHours,
   refreshTtlDays,
   mediaCapsMb,
   rateLimitsDisabled,
+  confirmPassword,
+  rateLimitsConfirm,
+  rateLimitsDisableMinutes,
 }) {
   const payload = {}
   if (typeof officialChatLogo === 'string') payload.official_chat_logo = officialChatLogo
@@ -255,6 +259,7 @@ export async function updateAdminSettings({
   if (apkMinVersionCode !== undefined && apkMinVersionCode !== '') payload.apk_min_version_code = Number(apkMinVersionCode)
   if (typeof apkForceUpdate === 'boolean') payload.apk_force_update = apkForceUpdate
   if (typeof apkDownloadUrl === 'string') payload.apk_download_url = apkDownloadUrl
+  if (typeof apkSha256 === 'string') payload.apk_sha256 = apkSha256.trim().toLowerCase()
   if (accessTtlHours !== undefined && accessTtlHours !== '') payload.session_access_ttl_hours = Number(accessTtlHours)
   if (refreshTtlDays !== undefined && refreshTtlDays !== '') payload.session_refresh_ttl_days = Number(refreshTtlDays)
   if (mediaCapsMb && typeof mediaCapsMb === 'object') {
@@ -263,6 +268,11 @@ export async function updateAdminSettings({
     }
   }
   if (typeof rateLimitsDisabled === 'boolean') payload.rate_limits_disabled = rateLimitsDisabled
+  if (typeof confirmPassword === 'string' && confirmPassword) payload.confirm_password = confirmPassword
+  if (typeof rateLimitsConfirm === 'string' && rateLimitsConfirm) payload.rate_limits_confirm = rateLimitsConfirm
+  if (rateLimitsDisableMinutes !== undefined && rateLimitsDisableMinutes !== '') {
+    payload.rate_limits_disable_minutes = Number(rateLimitsDisableMinutes)
+  }
   const res = await adminFetch('/admin/settings', {
     method: 'POST',
     body: JSON.stringify(payload),

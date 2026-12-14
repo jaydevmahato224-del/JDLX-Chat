@@ -40,7 +40,7 @@ def main() -> int:
     try:
         migrated = env_vault.migrate_overrides(conn)
         values = env_vault.read_values(conn)
-        if values:
+        if values or os.path.exists(ENV_BOOT_FILE):
             env_vault.write_boot_file(ENV_BOOT_FILE, values)
         if migrated:
             logger.info("Encrypted %d existing panel override rows", migrated)

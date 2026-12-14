@@ -286,9 +286,10 @@ _PANEL_SETTING_CACHE_TTL_S = 20
 
 def _cached_system_setting(key, default=''):
     now = time.monotonic()
+    rev = panel_sync.revision('panel_settings')
     with _PANEL_SETTING_CACHE_LOCK:
         hit = _PANEL_SETTING_CACHE.get(key)
-    if hit and hit[1] > now:
+    if hit and hit[1] > now and (len(hit) < 3 or hit[2] == rev):
         return hit[0]
     value = None
     conn = None
@@ -316,7 +317,7 @@ def _cached_system_setting(key, default=''):
     else:
         expires = now + _PANEL_SETTING_CACHE_TTL_S
     with _PANEL_SETTING_CACHE_LOCK:
-        _PANEL_SETTING_CACHE[key] = (str(value), expires)
+        _PANEL_SETTING_CACHE[key] = (str(value), expires, rev)
     return str(value)
 
 
@@ -349,8 +350,26 @@ def _media_limit_bytes(kind):
     return mb * 1024 * 1024
 
 
+_RATE_LIMIT_DISABLE_MIN_MINUTES = 5
+_RATE_LIMIT_DISABLE_DEFAULT_MINUTES = 15
+_RATE_LIMIT_DISABLE_MAX_MINUTES = 60
+_RATE_LIMIT_DISABLE_CONFIRM_PHRASE = 'DISABLE RATE LIMITS'
+
+
+def _rate_limits_disabled_until_ts():
+    if not _setting_is_true('rate_limits_disabled'):
+        return 0
+    raw_until = _cached_system_setting('rate_limits_disabled_until', '').strip()
+    try:
+        until_ts = int(raw_until)
+    except (TypeError, ValueError):
+        return 0
+    return until_ts if until_ts > int(time.time()) else 0
+
+
 def _rate_limits_disabled():
-    return _setting_is_true('rate_limits_disabled')
+    # Fail-closed unless an explicit finite expiry timestamp in the future is set.
+    return _rate_limits_disabled_until_ts() > 0
 
 
 def _registration_enabled():
@@ -755,6 +774,20 @@ _AUTH_FALLBACK_RATE_SCOPES = frozenset({
     "profile_update",
 })
 
+# Auth, step-up, account-deletion, key-backup, and admin limits can NEVER be
+# bypassed by the admin panel rate-limit pause (only test-env DISABLE_RATE_LIMIT=1).
+_CRITICAL_AUTH_RATE_SCOPES = frozenset({
+    *_AUTH_FALLBACK_RATE_SCOPES,
+    "admin_login",
+    "admin_stepup",
+    "chat_account_delete",
+    "chat_account_delete_web",
+    "chat_admin",
+    "session_revoke",
+    "session_revoke_others",
+    "key_publish",
+})
+
 
 def check_chat_rate_limits(entries, commit=True):
     """Check several (scope, key, max_requests, window_seconds) budgets at once.
@@ -773,9 +806,17 @@ def check_chat_rate_limits(entries, commit=True):
     """
     # Honor the app-wide test escape hatch (same contract as app.py's own custom
     # limiter): headless test runs must never 429 on the chat endpoints.
-    # The panel's rate_limits_disabled setting (super-admin only, default off)
-    # is the DB-backed equivalent of that env hatch.
-    if os.environ.get("DISABLE_RATE_LIMIT") == "1" or _rate_limits_disabled():
+    if os.environ.get("DISABLE_RATE_LIMIT") == "1":
+        return True
+
+    # The bounded panel kill switch (super-admin step-up, auto-expiring TTL) only
+    # pauses non-auth throttles; auth brute-force & login protections stay active.
+    active_entries = (
+        [entry for entry in entries if entry[0] in _CRITICAL_AUTH_RATE_SCOPES]
+        if _rate_limits_disabled()
+        else list(entries)
+    )
+    if not active_entries:
         return True
 
     now = int(time.time())
@@ -784,7 +825,7 @@ def check_chat_rate_limits(entries, commit=True):
     try:
         conn = get_db()
         try:
-            for scope, key, max_requests, window_seconds in entries:
+            for scope, key, max_requests, window_seconds in active_entries:
                 # fetchall(), not fetchone(): libsql keeps a RETURNING statement
                 # "in progress" until its rows are exhausted, and commit() then
                 # raises "cannot commit transaction - SQL statements in progress".
@@ -811,11 +852,11 @@ def check_chat_rate_limits(entries, commit=True):
             or getattr(conn, "_discarded", False)
         ):
             reset_request_db()
-        if any(scope in _AUTH_FALLBACK_RATE_SCOPES for scope, _, _, _ in entries):
+        if any(scope in _AUTH_FALLBACK_RATE_SCOPES for scope, _, _, _ in active_entries):
             logger.warning("Chat rate limiter DB unavailable; using memory fallback: %s", e)
             return all(
                 _check_memory_rate_limit(f"db_fallback:{scope}", key, max_req, win_s)
-                for scope, key, max_req, win_s in entries
+                for scope, key, max_req, win_s in active_entries
             )
         logger.warning("Chat rate limiter unavailable, allowing request: %s", e)
         return True
@@ -831,7 +872,10 @@ def _check_memory_rate_limit(scope, key, max_requests=120, window_seconds=60):
     Avoids consuming SQLite's single writer lock on every routine poll request
     while preserving per-user abuse protection and DISABLE_RATE_LIMIT.
     """
-    if os.environ.get("DISABLE_RATE_LIMIT") == "1" or _rate_limits_disabled():
+    if os.environ.get("DISABLE_RATE_LIMIT") == "1":
+        return True
+    base_scope = scope.split(':', 1)[-1] if str(scope).startswith('db_fallback:') else scope
+    if _rate_limits_disabled() and base_scope not in _CRITICAL_AUTH_RATE_SCOPES:
         return True
     now = int(time.time())
     bucket_key = f"{scope}:{key}"
@@ -861,7 +905,8 @@ _CHAT_LOGIN_LOCK_WINDOW_S = 900
 
 def _is_login_account_locked(acct_key):
     """True when an account identifier hit repeated failed logins (no write on check)."""
-    if not acct_key or os.environ.get("DISABLE_RATE_LIMIT") == "1" or _rate_limits_disabled():
+    # Login brute-force lockout stays enforced even when general chat throttles are paused.
+    if not acct_key or os.environ.get("DISABLE_RATE_LIMIT") == "1":
         return False
     now = int(time.time())
     db_key = f"chat_login_acct:{acct_key}"
@@ -10027,6 +10072,23 @@ _ADS_SMARTLINK_SETTING_KEY = 'ads_smartlink_url'
 _ADS_INPAGE_ZONE_SETTING_KEY = 'ads_inpage_zone'
 _ADS_SMARTLINK_RE = re.compile(r"^https://uplcm\.com/4/[1-9][0-9]*$")
 _ADS_ZONE_RE = re.compile(r"^[1-9][0-9]*$")
+_MONETAG_DEFAULT_INPAGE_ZONE = '12481770'
+
+
+def _allowed_inpage_zones():
+    """Publisher-owned In-Page Push zone IDs accepted on this domain.
+
+    Always retains the shipped default zone (`12481770`) and optionally reads
+    additional comma-separated zone IDs from `MONETAG_ALLOWED_ZONES`.
+    """
+    zones = {_MONETAG_DEFAULT_INPAGE_ZONE}
+    raw = str(os.getenv('MONETAG_ALLOWED_ZONES') or '').strip()
+    if raw:
+        for item in raw.split(','):
+            candidate = item.strip()
+            if candidate and len(candidate) <= 20 and _ADS_ZONE_RE.match(candidate):
+                zones.add(candidate)
+    return zones
 
 
 def _ads_smartlink_url(value):
@@ -10036,7 +10098,40 @@ def _ads_smartlink_url(value):
 
 def _ads_inpage_zone(value):
     text = str(value or '').strip()
-    return text if len(text) <= 20 and _ADS_ZONE_RE.match(text) else ''
+    if not (len(text) <= 20 and _ADS_ZONE_RE.match(text)):
+        return ''
+    return text if text in _allowed_inpage_zones() else ''
+
+
+_TRUSTED_APK_HOSTS = frozenset({
+    'jdlx-chat.vercel.app',
+    'chat.jdlxmobile.in',
+    'www.chat.jdlxmobile.in',
+    'jdlx-chat-production.up.railway.app',
+})
+_APK_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _normalize_apk_sha256(value):
+    text = str(value or '').strip().lower()
+    return text if _APK_SHA256_RE.match(text) else ''
+
+
+def _is_trusted_apk_download_url(raw_url):
+    text = str(raw_url or '').strip()
+    if not text or len(text) > 500:
+        return False
+    try:
+        parsed = urlparse(text)
+    except Exception:
+        return False
+    if parsed.scheme != 'https' or parsed.username or parsed.password:
+        return False
+    host = (parsed.hostname or '').lower()
+    if host not in _TRUSTED_APK_HOSTS:
+        return False
+    path = parsed.path or ''
+    return path.endswith('.apk') or path == '/api/chat/download/apk'
 
 
 def _read_ads_settings(cursor):
@@ -10113,10 +10208,11 @@ def get_chat_admin_settings():
         extra_keys = (
             'registration_enabled', 'construction_mode', 'construction_mode_message',
             'support_email', 'apk_version_name', 'apk_version_code',
-            'apk_min_version_code', 'apk_force_update', 'apk_download_url',
+            'apk_min_version_code', 'apk_force_update', 'apk_download_url', 'apk_sha256',
             'session_access_ttl_hours', 'session_refresh_ttl_days',
             'media_image_max_mb', 'media_avatar_max_mb', 'media_audio_max_mb',
             'media_video_max_mb', 'media_document_max_mb', 'rate_limits_disabled',
+            'rate_limits_disabled_until',
         )
         cursor.execute(
             f"SELECT key, value FROM system_settings WHERE key IN ({', '.join('?' for _ in extra_keys)})",
@@ -10139,14 +10235,48 @@ def get_chat_admin_settings():
         settings['apk_min_version_code'] = _extra_int('apk_min_version_code', 0)
         settings['apk_force_update'] = str(extra.get('apk_force_update') or '').strip().lower() == 'true'
         settings['apk_download_url'] = str(extra.get('apk_download_url') or '')
+        settings['apk_sha256'] = _normalize_apk_sha256(extra.get('apk_sha256'))
         settings['session_access_ttl_hours'] = _extra_int('session_access_ttl_hours', 24)
         settings['session_refresh_ttl_days'] = _extra_int('session_refresh_ttl_days', 90)
         for _kind, _default_bytes in CHAT_MEDIA_LIMITS.items():
             settings[f'media_{_kind}_max_mb'] = _extra_int(
                 f'media_{_kind}_max_mb', _default_bytes // (1024 * 1024)
             )
-        settings['rate_limits_disabled'] = str(extra.get('rate_limits_disabled') or '').strip().lower() == 'true'
+        _raw_rl_disabled = str(extra.get('rate_limits_disabled') or '').strip().lower() == 'true'
+        _raw_rl_until = _extra_int('rate_limits_disabled_until', 0)
+        _rl_active = _raw_rl_disabled and _raw_rl_until > int(time.time())
+        settings['rate_limits_disabled'] = _rl_active
+        settings['rate_limits_disabled_until'] = _raw_rl_until if _rl_active else 0
         return success_response(settings, "Chat settings retrieved")
+    finally:
+        conn.close()
+
+
+def _verify_super_admin_step_up(admin_id, password, action_label):
+    """Verify live super-admin password before risky security control mutations."""
+    if not admin_id or not password:
+        return "Enter your super-admin password to confirm this security change.", 400
+    if not check_chat_rate_limit("admin_stepup", f"admin_{admin_id}", max_requests=5, window_seconds=300):
+        return "Too many step-up password attempts. Wait 5 minutes before trying again.", 429
+    conn = get_db()
+    try:
+        row = conn.execute(
+            "SELECT password_hash, account_status FROM users WHERE id = ? LIMIT 1",
+            (admin_id,),
+        ).fetchone()
+        pw_hash = (row['password_hash'] if row else '') or ''
+        active = str((row['account_status'] if row else '') or 'active').strip().lower() == 'active'
+        if not row or not active or not pw_hash or not check_password_hash(pw_hash, password):
+            _log_chat_admin_audit(
+                conn,
+                'CHAT_RATE_LIMITS_KILL_SWITCH_DENIED',
+                'system_settings',
+                None,
+                f"Failed step-up confirmation for {action_label}",
+            )
+            conn.commit()
+            return "Step-up password verification failed. Rate limits remain active.", 403
+        return None, 200
     finally:
         conn.close()
 
@@ -10191,10 +10321,44 @@ def update_chat_admin_settings():
             panel_updates[bool_key] = raw_bool_val.strip().lower()
         else:
             return error_response(f"Invalid value for {bool_key}", 400)
+    _rl_duration_minutes = None
     if 'rate_limits_disabled' in panel_updates:
-        _role = str((getattr(request, 'admin_user', None) or {}).get('role') or '').strip().lower()
+        _admin_info = getattr(request, 'admin_user', None) or {}
+        _role = str(_admin_info.get('role') or '').strip().lower()
         if _role != 'super_admin':
             return error_response("Disabling rate limits requires a super admin", 403)
+        if panel_updates['rate_limits_disabled'] == 'true':
+            _confirm_phrase = str(data.get('rate_limits_confirm') or '').strip().upper()
+            if _confirm_phrase != _RATE_LIMIT_DISABLE_CONFIRM_PHRASE:
+                return error_response(
+                    f"Confirmation required: enter phrase '{_RATE_LIMIT_DISABLE_CONFIRM_PHRASE}' to pause rate limits.",
+                    400,
+                )
+            _raw_mins = data.get('rate_limits_disable_minutes')
+            if _raw_mins is None or _raw_mins == '':
+                _rl_duration_minutes = _RATE_LIMIT_DISABLE_DEFAULT_MINUTES
+            elif isinstance(_raw_mins, bool):
+                return error_response("Invalid rate_limits_disable_minutes", 400)
+            else:
+                try:
+                    _rl_duration_minutes = int(str(_raw_mins).strip())
+                except (TypeError, ValueError):
+                    return error_response("Invalid rate_limits_disable_minutes", 400)
+                if not (_RATE_LIMIT_DISABLE_MIN_MINUTES <= _rl_duration_minutes <= _RATE_LIMIT_DISABLE_MAX_MINUTES):
+                    return error_response(
+                        f"rate_limits_disable_minutes must be between {_RATE_LIMIT_DISABLE_MIN_MINUTES} and {_RATE_LIMIT_DISABLE_MAX_MINUTES}.",
+                        400,
+                    )
+            _step_err, _step_status = _verify_super_admin_step_up(
+                _admin_info.get('user_id') or _admin_info.get('id'),
+                str(data.get('confirm_password') or ''),
+                f"pause rate limits ({_rl_duration_minutes}m)",
+            )
+            if _step_err:
+                return error_response(_step_err, _step_status)
+            panel_updates['rate_limits_disabled_until'] = str(int(time.time()) + (_rl_duration_minutes * 60))
+        else:
+            panel_updates['rate_limits_disabled_until'] = '0'
 
     def _panel_int_value(int_key, minimum, maximum):
         if int_key not in data:
@@ -10240,16 +10404,27 @@ def update_chat_admin_settings():
         panel_updates[_ADS_SMARTLINK_SETTING_KEY] = _smartlink_val
     if _ADS_INPAGE_ZONE_SETTING_KEY in data:
         _zone_val = str(data.get(_ADS_INPAGE_ZONE_SETTING_KEY) or '').strip()
-        if _zone_val and not (len(_zone_val) <= 20 and _ADS_ZONE_RE.match(_zone_val)):
-            return error_response(f"Invalid value for {_ADS_INPAGE_ZONE_SETTING_KEY}", 400)
+        if _zone_val and not _ads_inpage_zone(_zone_val):
+            return error_response(
+                f"Invalid value for {_ADS_INPAGE_ZONE_SETTING_KEY} (zone must be in MONETAG_ALLOWED_ZONES)",
+                400,
+            )
         panel_updates[_ADS_INPAGE_ZONE_SETTING_KEY] = _zone_val
     if 'apk_version_name' in data:
         panel_updates['apk_version_name'] = str(data.get('apk_version_name') or '').strip()[:40]
     if 'apk_download_url' in data:
         _apk_url_val = str(data.get('apk_download_url') or '').strip()
-        if _apk_url_val and not (_apk_url_val.startswith('https://') and len(_apk_url_val) <= 500):
-            return error_response("Invalid value for apk_download_url", 400)
+        if _apk_url_val and not _is_trusted_apk_download_url(_apk_url_val):
+            return error_response(
+                "Invalid value for apk_download_url (must be https:// on an official JDLX host ending in .apk or /api/chat/download/apk)",
+                400,
+            )
         panel_updates['apk_download_url'] = _apk_url_val
+    if 'apk_sha256' in data:
+        _raw_sha = str(data.get('apk_sha256') or '').strip().lower()
+        if _raw_sha and not _APK_SHA256_RE.match(_raw_sha):
+            return error_response("Invalid value for apk_sha256 (must be 64 hexadecimal characters)", 400)
+        panel_updates['apk_sha256'] = _raw_sha
     conn = get_db()
     try:
         cursor = conn.cursor()
@@ -10292,13 +10467,36 @@ def update_chat_admin_settings():
             None,
             f"Updated keys: {', '.join(k for k in _audit_key_order if k in data)}",
         )
+        if panel_updates.get('rate_limits_disabled') == 'true':
+            _until = panel_updates.get('rate_limits_disabled_until', '0')
+            _log_chat_admin_audit(
+                conn,
+                'CHAT_RATE_LIMITS_KILL_SWITCH_ENABLED',
+                'system_settings',
+                None,
+                f"Paused non-auth chat rate limits for {_rl_duration_minutes}m (until={_until}; auth/login lockouts remain active)",
+            )
+            logger.warning(
+                "[SECURITY] Super-admin paused non-auth chat rate limits for %sm (until=%s)",
+                _rl_duration_minutes,
+                _until,
+            )
+        elif panel_updates.get('rate_limits_disabled') == 'false':
+            _log_chat_admin_audit(
+                conn,
+                'CHAT_RATE_LIMITS_KILL_SWITCH_DISABLED',
+                'system_settings',
+                None,
+                "Re-enabled chat rate limits",
+            )
         conn.commit()
     finally:
         conn.close()
 
-    # Apply panel limit/toggle changes to hot readers immediately.
+    # Apply panel limit/toggle changes to hot readers immediately across workers.
     with _PANEL_SETTING_CACHE_LOCK:
         _PANEL_SETTING_CACHE.clear()
+    panel_sync.invalidate('panel_settings')
     _invalidate_maintenance_cache()
 
     # Clear cache
@@ -10382,7 +10580,7 @@ def get_chat_apk_release():
         cursor.execute(
             "SELECT key, value FROM system_settings WHERE key IN "
             "('apk_version_name', 'apk_version_code', 'apk_min_version_code', "
-            "'apk_force_update', 'apk_download_url')"
+            "'apk_force_update', 'apk_download_url', 'apk_sha256')"
         )
         stored = {row['key']: row['value'] for row in cursor.fetchall()}
     except Exception:
@@ -10408,8 +10606,11 @@ def get_chat_apk_release():
     if 'apk_force_update' in stored:
         overrides['forceUpdate'] = str(stored.get('apk_force_update') or '').strip().lower() == 'true'
     download_url = str(stored.get('apk_download_url') or '').strip()
-    if download_url.startswith('https://'):
+    if _is_trusted_apk_download_url(download_url):
         overrides['downloadUrl'] = download_url
+    sha256_val = _normalize_apk_sha256(stored.get('apk_sha256'))
+    if sha256_val:
+        overrides['sha256'] = sha256_val
 
     response = jsonify(overrides)
     response.headers['Cache-Control'] = 'no-store'

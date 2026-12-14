@@ -192,11 +192,13 @@ def test_env_override_runtime_and_restart_keys(client, make_user, mint_token):
             os.environ.pop('JWT_SECRET', None)
 
 
-def test_ads_placements_and_apk_overrides_round_trip(client, make_user, mint_token):
+def test_ads_placements_and_apk_overrides_round_trip(client, make_user, mint_token, monkeypatch):
     headers = _hdr(make_user, mint_token, role="super_admin")
+    monkeypatch.setenv("MONETAG_ALLOWED_ZONES", "11223344")
 
     assert client.get("/api/chat/apk-release").get_json() == {}
 
+    sample_sha = "ABCDEF0123456789" * 4
     saved = client.post(
         "/api/chat/admin/settings", headers=headers,
         json={
@@ -207,6 +209,7 @@ def test_ads_placements_and_apk_overrides_round_trip(client, make_user, mint_tok
             "apk_min_version_code": 90,
             "apk_force_update": True,
             "apk_download_url": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
+            "apk_sha256": sample_sha,
             "support_email": "help@jdlxmobile.in",
         },
     )
@@ -224,12 +227,13 @@ def test_ads_placements_and_apk_overrides_round_trip(client, make_user, mint_tok
         "minSupportedVersionCode": 90,
         "forceUpdate": True,
         "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
+        "sha256": sample_sha.lower(),
     }
 
     branding = client.get("/api/chat/branding").get_json()["data"]
     assert branding["support_email"] == "help@jdlxmobile.in"
 
-    # Invalid placements are rejected and never written.
+    # Invalid placements, non-allowlisted zones and untrusted APK hosts are rejected.
     bad = client.post(
         "/api/chat/admin/settings", headers=headers,
         json={"ads_smartlink_url": "https://evil.example.com/4/1"},
@@ -240,13 +244,42 @@ def test_ads_placements_and_apk_overrides_round_trip(client, make_user, mint_tok
         json={"ads_inpage_zone": "12a34"},
     )
     assert bad_zone.status_code == 400
+    unlisted_zone = client.post(
+        "/api/chat/admin/settings", headers=headers,
+        json={"ads_inpage_zone": "99999999"},
+    )
+    assert unlisted_zone.status_code == 400
+    for bad_apk_url in (
+        "https://evil.example.com/official-chat.apk",
+        "https://jdlx-chat-evil.vercel.app/downloads/official-chat.apk",
+        "https://jdlx-chat.vercel.app/not-an-apk.html",
+        "http://jdlx-chat.vercel.app/downloads/official-chat.apk",
+    ):
+        resp = client.post(
+            "/api/chat/admin/settings", headers=headers,
+            json={"apk_download_url": bad_apk_url},
+        )
+        assert resp.status_code == 400, bad_apk_url
+    bad_sha = client.post(
+        "/api/chat/admin/settings", headers=headers,
+        json={"apk_sha256": "deadbeef"},
+    )
+    assert bad_sha.status_code == 400
     assert client.get("/api/chat/ads-config").get_json()["data"]["inpage_zone"] == "11223344"
 
 
-def test_session_media_and_ratelimit_controls(client, make_user, mint_token):
+def test_session_media_and_ratelimit_controls(client, db, make_user, mint_token, monkeypatch):
+    import time
+    from werkzeug.security import generate_password_hash
     import chat_routes
 
-    headers = _hdr(make_user, mint_token, role="super_admin")
+    uid = make_user(email=f"pc_sa_{uuid.uuid4().hex[:8]}@example.com", role="super_admin", name="StepUp SuperAdmin")
+    db.execute(
+        "UPDATE users SET password_hash = ? WHERE id = ?",
+        (generate_password_hash("StepUpSecret1!"), uid),
+    )
+    db.commit()
+    headers = {"Authorization": f"Bearer {mint_token(uid, role='super_admin', type='admin')}"}
     mgr = _hdr(make_user, mint_token, role="manager")
 
     # Defaults are the historical constants.
@@ -254,6 +287,55 @@ def test_session_media_and_ratelimit_controls(client, make_user, mint_token):
     assert chat_routes._media_limit_bytes('image') == 32 * 1024 * 1024
     assert chat_routes._rate_limits_disabled() is False
 
+    # Missing confirmation/step-up must be rejected before disabling rate limits.
+    no_confirm = client.post(
+        "/api/chat/admin/settings", headers=headers,
+        json={"rate_limits_disabled": True},
+    )
+    assert no_confirm.status_code == 400
+    assert chat_routes._rate_limits_disabled() is False
+
+    # Wrong confirmation phrase rejected.
+    bad_phrase = client.post(
+        "/api/chat/admin/settings", headers=headers,
+        json={
+            "rate_limits_disabled": True,
+            "rate_limits_confirm": "yes",
+            "confirm_password": "StepUpSecret1!",
+        },
+    )
+    assert bad_phrase.status_code == 400
+
+    # Out-of-range pause duration rejected.
+    bad_ttl = client.post(
+        "/api/chat/admin/settings", headers=headers,
+        json={
+            "rate_limits_disabled": True,
+            "rate_limits_confirm": "DISABLE RATE LIMITS",
+            "confirm_password": "StepUpSecret1!",
+            "rate_limits_disable_minutes": 999,
+        },
+    )
+    assert bad_ttl.status_code == 400
+
+    # Wrong password rejected (403) + security audit logged.
+    bad_pw = client.post(
+        "/api/chat/admin/settings", headers=headers,
+        json={
+            "rate_limits_disabled": True,
+            "rate_limits_confirm": "DISABLE RATE LIMITS",
+            "confirm_password": "WrongPassword!",
+            "rate_limits_disable_minutes": 15,
+        },
+    )
+    assert bad_pw.status_code == 403
+    assert chat_routes._rate_limits_disabled() is False
+    denied_audit = db.execute(
+        "SELECT COUNT(*) FROM admin_audit_logs WHERE action_type = 'CHAT_RATE_LIMITS_KILL_SWITCH_DENIED'"
+    ).fetchone()[0]
+    assert denied_audit >= 1
+
+    # Valid step-up + confirmation + bounded TTL succeeds.
     saved = client.post(
         "/api/chat/admin/settings", headers=headers,
         json={
@@ -261,6 +343,9 @@ def test_session_media_and_ratelimit_controls(client, make_user, mint_token):
             "session_refresh_ttl_days": 30,
             "media_image_max_mb": 5,
             "rate_limits_disabled": True,
+            "rate_limits_confirm": "DISABLE RATE LIMITS",
+            "confirm_password": "StepUpSecret1!",
+            "rate_limits_disable_minutes": 15,
         },
     )
     assert saved.status_code == 200, saved.get_json()
@@ -269,9 +354,35 @@ def test_session_media_and_ratelimit_controls(client, make_user, mint_token):
     assert chat_routes._media_limit_bytes('image') == 5 * 1024 * 1024
     assert chat_routes._rate_limits_disabled() is True
 
-    # With limits disabled the DB-backed limiter allows everything.
+    settings_snap = client.get("/api/chat/admin/settings", headers=headers).get_json()["data"]
+    assert settings_snap["rate_limits_disabled"] is True
+    assert settings_snap["rate_limits_disabled_until"] > int(time.time())
+
+    enabled_audit = db.execute(
+        "SELECT COUNT(*) FROM admin_audit_logs WHERE action_type = 'CHAT_RATE_LIMITS_KILL_SWITCH_ENABLED'"
+    ).fetchone()[0]
+    assert enabled_audit >= 1
+
+    # Non-auth chat limit is paused, while critical auth/login brute-force limits stay enforced.
     for _ in range(5):
-        assert chat_routes.check_chat_rate_limit("panel_ctrl_probe", "user_1") is True
+        assert chat_routes.check_chat_rate_limit("panel_ctrl_probe", "user_1", max_requests=2, window_seconds=60) is True
+    assert chat_routes.check_chat_rate_limit("chat_login", "198.51.100.88", max_requests=2, window_seconds=60) is True
+    assert chat_routes.check_chat_rate_limit("chat_login", "198.51.100.88", max_requests=2, window_seconds=60) is True
+    assert chat_routes.check_chat_rate_limit("chat_login", "198.51.100.88", max_requests=2, window_seconds=60) is False
+
+    acct_key = f"user:bruteforce_{uuid.uuid4().hex[:6]}"
+    for _ in range(chat_routes._CHAT_LOGIN_LOCK_MAX):
+        chat_routes._record_failed_login_attempt(acct_key)
+    assert chat_routes._is_login_account_locked(acct_key) is True
+
+    # Generic /admin/system-settings side-door cannot overwrite or delete rate-limit kill-switch keys.
+    side_set = client.post(
+        "/api/chat/admin/system-settings", headers=mgr,
+        json={"key": "rate_limits_disabled", "value": "true"},
+    )
+    assert side_set.status_code == 403
+    side_del = client.delete("/api/chat/admin/system-settings/rate_limits_disabled", headers=mgr)
+    assert side_del.status_code == 403
 
     # A manager (config-admin) may not disable rate limits.
     denied = client.post(
@@ -279,6 +390,14 @@ def test_session_media_and_ratelimit_controls(client, make_user, mint_token):
         json={"rate_limits_disabled": True},
     )
     assert denied.status_code == 403
+
+    # Expired TTL fails closed automatically (even if rate_limits_disabled row stays 'true').
+    with monkeypatch.context() as mp:
+        mp.setattr(time, "time", lambda: float(settings_snap["rate_limits_disabled_until"] + 5))
+        assert chat_routes._rate_limits_disabled() is False
+        assert client.get("/api/chat/admin/settings", headers=headers).get_json()["data"]["rate_limits_disabled"] is False
+        assert chat_routes.check_chat_rate_limit("panel_ctrl_probe", "user_expired", max_requests=1, window_seconds=60) is True
+        assert chat_routes.check_chat_rate_limit("panel_ctrl_probe", "user_expired", max_requests=1, window_seconds=60) is False
 
     # Out-of-range values rejected, previous values untouched.
     bad = client.post(
@@ -288,8 +407,8 @@ def test_session_media_and_ratelimit_controls(client, make_user, mint_token):
     assert bad.status_code == 400
     assert chat_routes._media_limit_bytes('image') == 5 * 1024 * 1024
 
-    # Restore defaults so later module-level readers see historical values.
-    client.post(
+    # Restoring protections requires no confirmation friction and records disabled audit.
+    restored = client.post(
         "/api/chat/admin/settings", headers=headers,
         json={
             "session_access_ttl_hours": 24,
@@ -298,6 +417,12 @@ def test_session_media_and_ratelimit_controls(client, make_user, mint_token):
             "rate_limits_disabled": False,
         },
     )
+    assert restored.status_code == 200
+    assert chat_routes._rate_limits_disabled() is False
+    disabled_audit = db.execute(
+        "SELECT COUNT(*) FROM admin_audit_logs WHERE action_type = 'CHAT_RATE_LIMITS_KILL_SWITCH_DISABLED'"
+    ).fetchone()[0]
+    assert disabled_audit >= 1
 
 
 def _panel_reader(pipe, signal_prefix):
@@ -525,3 +650,114 @@ def test_env_writes_fail_closed_when_key_is_unavailable(client, db, make_user, m
     assert boot.read_bytes() == saved
     with pytest.raises(env_vault.VaultError):
         env_vault.load_boot_file(boot)
+
+
+def test_env_boot_cache_write_failure_rolls_back_db_and_audit(client, db, make_user, mint_token, tmp_path, monkeypatch):
+    import admin_control_routes as controls
+
+    headers = _hdr(make_user, mint_token)
+    url = '/api/chat/admin/env-overrides'
+    boot = tmp_path / 'boot.json'
+
+    # 1) Save a real restart-required key cleanly first.
+    first_jwt = secrets.token_urlsafe(32)
+    res_ok = client.post(url, headers=headers, json={'key': 'JWT_SECRET', 'value': first_jwt})
+    assert res_ok.status_code == 200
+    assert res_ok.get_json()['data']['boot_cache_synced'] is True
+    assert env_vault.load_boot_file(boot) == {'JWT_SECRET': first_jwt}
+
+    listed = client.get(url, headers=headers).get_json()['data']
+    assert listed['boot_status']['synced'] is True
+    jwt_item = next(i for i in listed['items'] if i['key'] == 'JWT_SECRET')
+    assert jwt_item['pending_restart'] is True
+    assert 'JWT_SECRET' in listed['boot_status']['pending_restart_keys']
+
+    # 2) Simulate read-only filesystem / permission error when trying to overwrite JWT_SECRET or add TURSO_DATABASE_URL.
+    def deny_write(path, values):
+        raise PermissionError('Read-only file system')
+
+    with monkeypatch.context() as mp:
+        mp.setattr(env_vault, 'write_boot_file', deny_write)
+        mp.setenv('TURN_TTL', '300')
+
+        failed_new = client.post(url, headers=headers, json={'key': 'TURSO_DATABASE_URL', 'value': 'libsql://new-db.turso.io'})
+        assert failed_new.status_code == 503
+        assert 'rolled back' in failed_new.get_json()['message'].lower()
+        assert env_vault.read_values(db) == {'JWT_SECRET': first_jwt}
+        assert env_vault.load_boot_file(boot) == {'JWT_SECRET': first_jwt}
+
+        # No fake SET audit row may exist for the rolled-back TURSO_DATABASE_URL write.
+        bogus_audit = db.execute(
+            "SELECT COUNT(*) FROM admin_audit_logs WHERE action_type = 'ADMIN_ENV_OVERRIDE_SET' AND description LIKE '%TURSO_DATABASE_URL%'"
+        ).fetchone()[0]
+        assert bogus_audit == 0
+
+        # Runtime override rollback must restore os.environ as well as DB.
+        failed_rt = client.post(url, headers=headers, json={'key': 'TURN_TTL', 'value': '900'})
+        assert failed_rt.status_code == 503
+        assert os.environ['TURN_TTL'] == '300'
+        assert env_vault.read_values(db) == {'JWT_SECRET': first_jwt}
+
+        # Overwriting existing JWT_SECRET on unwritable boot cache rolls back to first_jwt.
+        second_jwt = secrets.token_urlsafe(32)
+        failed_update = client.post(url, headers=headers, json={'key': 'JWT_SECRET', 'value': second_jwt})
+        assert failed_update.status_code == 503
+        assert env_vault.read_values(db) == {'JWT_SECRET': first_jwt}
+        assert env_vault.load_boot_file(boot) == {'JWT_SECRET': first_jwt}
+
+        # Deleting JWT_SECRET when boot cache cannot update also rolls back DB and avoids fake DELETE audit.
+        failed_del = client.delete(url + '/JWT_SECRET', headers=headers)
+        assert failed_del.status_code == 503
+        assert env_vault.read_values(db) == {'JWT_SECRET': first_jwt}
+        del_audit = db.execute(
+            "SELECT COUNT(*) FROM admin_audit_logs WHERE action_type = 'ADMIN_ENV_OVERRIDE_DELETE'"
+        ).fetchone()[0]
+        assert del_audit == 0
+        fail_audit = db.execute(
+            "SELECT COUNT(*) FROM admin_audit_logs WHERE action_type = 'ADMIN_ENV_OVERRIDE_WRITE_FAILED'"
+        ).fetchone()[0]
+        assert fail_audit == 4
+
+    # When filesystem becomes writable again and boot path directory is readable, status recovers cleanly.
+    monkeypatch.setenv('JWT_SECRET', first_jwt)
+    controls.refresh_env_overrides(startup=False)
+    recovered = client.get(url, headers=headers).get_json()['data']
+    jwt_after = next(i for i in recovered['items'] if i['key'] == 'JWT_SECRET')
+    assert jwt_after['pending_restart'] is False
+    assert recovered['boot_status']['synced'] is True
+    assert client.delete(url + '/JWT_SECRET', headers=headers).status_code == 200
+    assert env_vault.load_boot_file(boot) == {}
+
+
+def test_maintenance_mode_fail_open_and_exact_admin_exempt(client, make_user, mint_token, monkeypatch):
+    import chat_app
+
+    headers = _hdr(make_user, mint_token, role='super_admin')
+    on_resp = client.post(
+        '/api/chat/admin/settings',
+        headers=headers,
+        json={'construction_mode': True, 'construction_mode_message': 'Upgrading DB'},
+    )
+    assert on_resp.status_code == 200
+    blocked = client.get('/api/chat/ads-config')
+    assert blocked.status_code == 503
+    assert blocked.get_json()['maintenance'] is True
+
+    # Exact /api/chat/admin path is never trapped by maintenance 503 (only non-maintenance 404/etc.).
+    exact_admin = client.get('/api/chat/admin')
+    assert exact_admin.status_code != 503
+
+    # If the cache expires while the DB raises an error, _maintenance_state fails open (off).
+    def broken_db():
+        raise RuntimeError('transient db outage')
+
+    with monkeypatch.context() as mp:
+        mp.setattr(chat_app, 'get_db', broken_db)
+        chat_app._MAINTENANCE_CACHE['expires_at'] = 0.0
+        enabled, msg = chat_app._maintenance_state()
+        assert (enabled, msg) == (False, '')
+        res = client.get('/api/chat/ads-config')
+        assert res.status_code != 503
+
+    off_resp = client.post('/api/chat/admin/settings', headers=headers, json={'construction_mode': False})
+    assert off_resp.status_code == 200

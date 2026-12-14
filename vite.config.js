@@ -4,6 +4,7 @@ import {
   applyMonetagInPagePushBlock,
   monetagInPageHeadTags,
   parseMonetagInPageEnabled,
+  resolveAllowedMonetagInPageZones,
 } from './src/utils/monetagInPage.js'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
@@ -18,6 +19,7 @@ import { verifyApkRelease } from './scripts/apk-release.mjs'
 // the ad script itself loads solely on the isolated /sponsored.html page
 // (see monetagInPageIsolatedPagePlugin below and src/utils/monetagInPage.js).
 let monetagInPageEnabled = false
+let monetagAllowedZones = []
 
 function websiteAdMetadata() {
   let tags = []
@@ -29,6 +31,7 @@ function websiteAdMetadata() {
         const env = loadEnv(mode, envDir, 'MONETAG_')
         tags = monetagHeadTags(env)
         monetagInPageEnabled = parseMonetagInPageEnabled(env.MONETAG_INPAGE_PUSH_ENABLED)
+        monetagAllowedZones = resolveAllowedMonetagInPageZones(env)
         tags = [...tags, ...monetagInPageHeadTags(env)]
       }
     },
@@ -54,7 +57,7 @@ function monetagInPageIsolatedPagePlugin() {
         }
         return
       }
-      let next = applyMonetagInPagePushBlock(html, monetagInPageEnabled)
+      let next = applyMonetagInPagePushBlock(html, monetagInPageEnabled, monetagAllowedZones)
       if (monetagInPageEnabled) {
         // Keep the publisher code in the initial HTML of this page alone.
         // Pin the exact loader bytes rather than granting general inline JS.

@@ -1840,16 +1840,6 @@ export default function ChatConversation() {
     })
   }, [chatUser?.id])
 
-  const toggleMuteRoom = useCallback((roomId) => {
-    if (!roomId) return
-    if (isRoomMuted(roomId)) {
-      unmuteRoom(roomId)
-    } else {
-      setSelectedMuteDuration('8h')
-      setShowMuteModal(true)
-    }
-  }, [isRoomMuted, unmuteRoom])
-
   // Prune expired mutes periodically
   useEffect(() => {
     const now = Date.now()
@@ -2698,7 +2688,6 @@ export default function ChatConversation() {
   const [actionMessage, setActionMessage] = useState(null)
   const [actionMessageAnchor, setActionMessageAnchor] = useState(null)
   const [editingId, setEditingId] = useState(null)
-  const [editDraft, setEditDraft] = useState('')
 
   const handleOpenActionMenu = useCallback((msg, rect = null) => {
     setActionMessage(msg)
@@ -5084,7 +5073,7 @@ export default function ChatConversation() {
       if (s.showAttachmentTray) { setShowAttachmentTray(false); return true }
       if (s.showEmojiPicker) { setShowEmojiPicker(false); return true }
       if (s.actionMessage) { setActionMessage(null); return true }
-      if (s.editingId) { setEditingId(null); setEditDraft(''); return true }
+      if (s.editingId) { setEditingId(null); return true }
       if (s.showMenu) { setShowMenu(false); return true }
       if (s.mobileView === 'chat') { setMobileView('list'); return true }
       return false
@@ -5167,7 +5156,6 @@ export default function ChatConversation() {
     composerOwner.current = { userId, roomId: activeRoomId }
     setInputText(sameAccount && activeRoomId ? (drafts[activeRoomId] || '') : '')
     setEditingId(null)
-    setEditDraft('')
     setReplyTo(null)
     requestAnimationFrame(adjustTextareaHeight)
   }, [activeRoomId, chatUser?.id, drafts, adjustTextareaHeight])
@@ -7594,12 +7582,6 @@ export default function ChatConversation() {
       }
     }
     await refreshPushRuntimeState().catch(() => {})
-  }
-
-  const handleLogout = () => {
-    chatLogout(true)
-    navigate('/chat/login', { replace: true })
-    toast.success(`Logged out from ${chatBrandName}`)
   }
 
   // Search-match predicate shared by the All/Hidden tab filters.
@@ -15702,7 +15684,6 @@ export default function ChatConversation() {
                       { id: '24h', label: '24 Hours', Icon: Hourglass },
                     ].map((chip) => {
                       const isCur = currentDisappearingMode === chip.id
-                      const ChipIcon = chip.Icon
                       return (
                         <button
                           key={chip.id}
@@ -15721,7 +15702,7 @@ export default function ChatConversation() {
                                 : 'bg-[#141417] hover:bg-[#1f1f24] border-[#2b2b32] text-zinc-300'
                           }`}
                         >
-                          <ChipIcon className="w-3.5 h-3.5 shrink-0 stroke-[2]" />
+                          <chip.Icon className="w-3.5 h-3.5 shrink-0 stroke-[2]" />
                           <span className="truncate w-full text-center leading-tight">{chip.label}</span>
                         </button>
                       )
@@ -16825,7 +16806,6 @@ export default function ChatConversation() {
                     { id: '24h', label: '24 Hours', Icon: Hourglass },
                   ].map((chip) => {
                     const isCur = getDisappearingMode(friendQuickActionsTarget) === chip.id
-                    const ChipIcon = chip.Icon
                     return (
                       <button
                         key={chip.id}
@@ -16843,7 +16823,7 @@ export default function ChatConversation() {
                               : 'bg-[#0f1114] hover:bg-[#1f1f24] border-[#2b2b32] text-zinc-300'
                         }`}
                       >
-                        <ChipIcon className="w-3.5 h-3.5 shrink-0 stroke-[2]" />
+                        <chip.Icon className="w-3.5 h-3.5 shrink-0 stroke-[2]" />
                         <span className="truncate w-full text-center leading-tight">{chip.label}</span>
                       </button>
                     )

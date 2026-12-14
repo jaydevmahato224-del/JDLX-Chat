@@ -11,6 +11,7 @@ import {
   isValidMonetagInPageZone,
   monetagInPageHeadTags,
   parseMonetagInPageEnabled,
+  resolveAllowedMonetagInPageZones,
 } from './monetagInPage.js'
 import { monetagHeadTags } from './websiteAds.js'
 
@@ -98,4 +99,15 @@ test('missing or duplicated loader block fails loudly only when enabled', () => 
   assert.throws(() => applyMonetagInPagePushBlock(page(block + block), false), /duplicate/)
   assert.throws(() => applyMonetagInPagePushBlock(page(block + block), true), /duplicate/)
   assert.throws(() => applyMonetagInPagePushBlock(null, false), /string/)
+})
+
+test('resolveAllowedMonetagInPageZones keeps default zone and injects allowlist meta', () => {
+  assert.deepEqual(resolveAllowedMonetagInPageZones({}), ['12481770'])
+  assert.deepEqual(
+    resolveAllowedMonetagInPageZones({ MONETAG_ALLOWED_ZONES: '11223344, bad, 12481770, 55667788' }),
+    ['12481770', '11223344', '55667788'],
+  )
+  const html = page(`${MONETAG_INPAGE_BLOCK_START}<meta name="jdlx-monetag-inpage" content="1" /><meta name="jdlx-monetag-inpage-zone" content="12481770" data-allowed-zones="12481770" /><script src="/monetag-inpage.js"></script>${MONETAG_INPAGE_BLOCK_END}`)
+  const updated = applyMonetagInPagePushBlock(html, true, ['12481770', '11223344'])
+  assert.match(updated, /data-allowed-zones="12481770,11223344"/)
 })
