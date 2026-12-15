@@ -152,12 +152,39 @@ function resolveSafeNotificationUrl(rawUrl, baseOrigin) {
   }
 }
 
-function openSwDb(name, version) {
+// Read-only open for the SW. indexedDB.open() CREATES the database when it
+// does not exist yet — doing that here with an empty upgrade handler used to
+// poison the app's databases (empty v1, no stores): the app's later open at
+// the same version never fires its upgrade, stores stayed missing, identity
+// writes silently failed and a fresh keypair was minted every reload.
+// So: never create from the SW. When databases() is available, only open
+// databases that already exist, at their actual version. The upgrade handler
+// (legacy browsers without databases()) creates the exact store the app
+// expects, so even a SW-first open there is harmless.
+async function openSwDb(name, storeName, keyPath) {
+  if (typeof indexedDB === 'undefined') return null;
+  let version = 1;
+  try {
+    if (typeof indexedDB.databases === 'function') {
+      const dbs = await indexedDB.databases();
+      const found = (dbs || []).find((d) => d.name === name);
+      if (!found) return null;
+      version = found.version || 1;
+    }
+  } catch {
+    /* fall through to the legacy open below */
+  }
   return new Promise((resolve) => {
-    if (typeof indexedDB === 'undefined') return resolve(null);
     try {
       const req = indexedDB.open(name, version);
-      req.onupgradeneeded = () => {};
+      req.onupgradeneeded = () => {
+        try {
+          const db = req.result;
+          if (storeName && !db.objectStoreNames.contains(storeName)) {
+            db.createObjectStore(storeName, { keyPath });
+          }
+        } catch {}
+      };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => resolve(null);
     } catch {
@@ -188,13 +215,13 @@ function readIdbRecord(db, storeName, key) {
 }
 
 async function readSwNotificationMeta() {
-  const db = await openSwDb('jdlx-chat-sw-meta', 1);
+  const db = await openSwDb('jdlx-chat-sw-meta', 'meta', 'key');
   return readIdbRecord(db, 'meta', 'current');
 }
 
 async function readSwIdentity(userId) {
   if (!userId) return null;
-  const db = await openSwDb('jdlx-chat-e2ee', 1);
+  const db = await openSwDb('jdlx-chat-e2ee', 'identity', 'userId');
   return readIdbRecord(db, 'identity', String(userId));
 }
 

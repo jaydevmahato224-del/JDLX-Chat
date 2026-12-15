@@ -135,7 +135,7 @@ test('AVIF, HEIC and MOV uploads validate by ftyp brand (not just JPG/PNG)', asy
   const bigVideoRes = await validateChatUploadFile(bigVideo, { allowedKinds: ['video'] })
   assert.equal(bigVideoRes.ok, false)
   assert.equal(bigVideoRes.oversized, true)
-  assert.match(bigVideoRes.error, /under 32MB/)
+  assert.match(bigVideoRes.error, /videos up to 32 MB can be sent/)
 })
 
 test('MAX_IMAGE_BATCH_COUNT defines a bounded multi-photo cap', () => {

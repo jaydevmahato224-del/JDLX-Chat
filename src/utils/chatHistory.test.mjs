@@ -34,6 +34,12 @@ function fixture(t) {
   }
   globalThis.indexedDB = {
     open: () => request({
+      // The self-healing openers (chatCrypto/chatHistory) probe
+      // objectStoreNames.contains(...) before using a database.
+      objectStoreNames: {
+        contains: (name) => ['identity', 'messages', 'files', 'keys'].includes(name),
+      },
+      createObjectStore: () => ({}),
       close() {},
       transaction(names, mode) {
         const writes = []

@@ -30,25 +30,62 @@ function makeVaultKey(userId, kind) {
 }
 
 function openLocalVaultDb() {
+  // Self-healing open (same pattern as chatCrypto): if a store-less open
+  // ever poisoned this DB (empty at the right version, upgrade never fires
+  // again), bump the version once so the entries store is really created.
   return new Promise((resolve) => {
     if (typeof indexedDB === 'undefined') return resolve(null)
-    try {
-      const request = indexedDB.open(VAULT_DB_NAME, 1)
-      request.onupgradeneeded = () => {
-        try {
-          const db = request.result
-          if (!db.objectStoreNames.contains(VAULT_STORE_NAME)) {
-            db.createObjectStore(VAULT_STORE_NAME, { keyPath: 'vaultKey' })
-          }
-        } catch {
-          /* ignore */
-        }
+    let settled = false
+    const done = (value) => {
+      if (!settled) {
+        settled = true
+        resolve(value)
       }
-      request.onsuccess = () => resolve(request.result)
-      request.onerror = () => resolve(null)
-    } catch {
-      resolve(null)
     }
+    const attempt = (version, retried) => {
+      try {
+        const request = version ? indexedDB.open(VAULT_DB_NAME, version) : indexedDB.open(VAULT_DB_NAME)
+        request.onupgradeneeded = () => {
+          try {
+            const db = request.result
+            if (!db.objectStoreNames.contains(VAULT_STORE_NAME)) {
+              db.createObjectStore(VAULT_STORE_NAME, { keyPath: 'vaultKey' })
+            }
+          } catch {
+            /* ignore */
+          }
+        }
+        request.onsuccess = () => {
+          const db = request.result
+          let hasStore = false
+          try {
+            hasStore = db.objectStoreNames.contains(VAULT_STORE_NAME)
+          } catch {
+            hasStore = false
+          }
+          if (hasStore) return done(db)
+          try { db.close() } catch { /* ignore */ }
+          if (retried) return done(null)
+          attempt((Number(db.version) || 1) + 1, true)
+        }
+        request.onerror = () => {
+          if (!retried && typeof indexedDB.databases === 'function') {
+            indexedDB.databases()
+              .then((dbs) => {
+                const found = (dbs || []).find((d) => d.name === VAULT_DB_NAME)
+                if (found?.version) attempt(found.version, true)
+                else done(null)
+              })
+              .catch(() => done(null))
+          } else {
+            done(null)
+          }
+        }
+      } catch {
+        done(null)
+      }
+    }
+    attempt(undefined, false)
   })
 }
 

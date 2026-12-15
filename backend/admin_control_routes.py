@@ -32,7 +32,7 @@ from werkzeug.utils import secure_filename
 import database as _db_module
 import panel_sync
 from database import get_db
-from media_signing import signed_media_url
+from media_signing import refresh_media_url, signed_media_url
 from utils import env_vault
 from utils.env_vault import ENV_OVERRIDE_KEYS, VaultError
 from utils.response_utils import error_response, success_response
@@ -83,6 +83,14 @@ _PROTECTED_SECURITY_SETTING_KEYS = frozenset({
     'rate_limits_disabled',
     'rate_limits_disabled_until',
 })
+
+# Chat-realm roles that confer chat-admin powers (_require_chat_admin in
+# chat_routes). Assigning them is super-admin only — otherwise any
+# config-admin (manager/admin) could mint/patch a chat account straight to
+# super_admin and own a privileged chat session. The panel UI only offers
+# customer/specialist/admin for chat users, so this breaks no UI flow; the
+# 'admin' chat role stays config-admin-assignable exactly as before.
+_CHAT_PRIVILEGED_ASSIGN_ROLES = frozenset({'super_admin', 'team_admin'})
 
 
 # ---------------------------------------------------------------------------
@@ -320,6 +328,12 @@ def admin_control_maintenance(action):
         except Exception:
             current = False
         return success_response({'schema_current': current}, 'Database schema verified & initialized')
+    if action == 'sweep_rate_limits':
+        # Same lockout-bypass surface as DELETE /admin/security/rate-limits:
+        # wiping every bucket is super-admin only (see that endpoint).
+        denied = _require_super_admin()
+        if denied:
+            return denied
     denied = _require_chat_config_admin()
     if denied:
         return denied
@@ -724,6 +738,9 @@ def admin_control_list_users():
                 FROM chat_users u WHERE {where} ORDER BY {order_sql} LIMIT ? OFFSET ?""",
             (*params, limit, offset),
         ).fetchall()], 'created_at', 'last_seen_at')
+        for u in users:
+            if u.get('profile_image'):
+                u['profile_image'] = refresh_media_url(u['profile_image'])
         return success_response({'users': users, 'total': total, 'limit': limit, 'offset': offset}, 'Chat users retrieved')
     finally:
         conn.close()
@@ -746,6 +763,8 @@ def admin_control_create_user():
 
     if role == 'team_system':
         return error_response("The team_system role is reserved for the verified team account", 400)
+    if role in _CHAT_PRIVILEGED_ASSIGN_ROLES and _requester_role() != 'super_admin':
+        return error_response(f"Only a super admin can assign the {role} role", 403)
     if not full_name or len(full_name) < 2:
         return error_response("Full name must be at least 2 characters", 400)
     clean_u, u_err = clean_and_validate_chat_username(raw_username)
@@ -809,6 +828,8 @@ def admin_control_get_user(uid):
         if not row:
             return error_response("Chat user not found", 404)
         user = dict(row)
+        if user.get('profile_image'):
+            user['profile_image'] = refresh_media_url(user['profile_image'])
         _fmt_rows([user], 'created_at', 'last_seen_at')
         fcm_tokens = [dict(r) for r in c.execute(
             "SELECT id, device_type, device_model, SUBSTR(fcm_token, 1, 24) AS token_prefix, updated_at FROM chat_push_tokens WHERE chat_user_id = ?", (uid,),
@@ -912,6 +933,12 @@ def admin_control_patch_user(uid):
         role = str(data.get('role') if data.get('role') is not None else (row['role'] or 'customer')).strip().lower() or 'customer'
         if role == 'team_system' and str(row['role'] or '').lower() != 'team_system':
             return error_response("The team_system role is reserved for the verified team account", 400)
+        if (
+            role in _CHAT_PRIVILEGED_ASSIGN_ROLES
+            and role != str(row['role'] or '').strip().lower()
+            and _requester_role() != 'super_admin'
+        ):
+            return error_response(f"Only a super admin can assign the {role} role", 403)
         is_active = int(bool(data.get('is_active'))) if 'is_active' in data else int(row['is_active'])
         min_token_iat = int(row['min_token_iat'] or 0)
         if int(row['is_active']) == 1 and is_active == 0:
@@ -1235,6 +1262,8 @@ def admin_control_room_detail(room_id):
             encrypted = isinstance(text, str) and (text.startswith('enc:v1:') or text.startswith('enc:v2:'))
             msg['is_encrypted'] = encrypted
             msg['display_message'] = '[End-to-End Encrypted Message]' if encrypted else text
+            if msg.get('media_url'):
+                msg['media_url'] = refresh_media_url(msg['media_url'])
 
         members = []
         try:
@@ -2015,7 +2044,12 @@ def admin_control_delete_media(filename):
 @admin_control_bp.route('/admin/security/rate-limits', methods=['DELETE'])
 @admin_token_required
 def admin_control_clear_rate_limits():
-    denied = _require_chat_config_admin()
+    # Clearing buckets defeats brute-force lockouts, so this sits in the
+    # super-admin tier alongside pausing rate limits (chat settings kill
+    # switch): a manager/config-admin must not wipe every bucket — or
+    # iterate the list endpoint resetting buckets one by one. Super-admin
+    # single-bucket unlocks and bulk clears remain available (audited).
+    denied = _require_super_admin()
     if denied:
         return denied
     key = (request.args.get('key') or '').strip()
@@ -2042,9 +2076,112 @@ def _quote_ident(name):
     return '"' + str(name).replace('"', '""') + '"'
 
 
+# DB Browser / SQL-console secret handling.
+# The browser endpoints used to be readable by ANY live admin-panel role and
+# returned every column verbatim — password hashes, the VAPID private key,
+# live push/session/OAuth-handoff tokens and key/value secrets such as
+# jwt_fallback_secret leaked to low-privilege admins. Defense in depth:
+#   1. DB Browser (tables + rows) is super-admin only, like staff/SQL writes.
+#   2. Sensitive columns are ALWAYS masked in browser rows (even for
+#      super-admins — the browser is for operational rows, and grid shape /
+#      column names stay intact so the panel flow is unchanged).
+#   3. SQL console keeps its existing roles (config-admin reads, super
+#      writes) but non-super callers can neither reference sensitive columns
+#      nor receive them back from SELECT * — results are masked by column
+#      name. Super-admin console output is unchanged (and already audited).
+_DB_REDACTED = '[REDACTED]'
+
+_DB_SENSITIVE_EXACT_COLUMNS = frozenset({
+    'password_hash', 'password_salt', 'security_pin_hash', 'pin_hash',
+    'private_key', 'secret', 'jwt_fallback_secret', 'fcm_token', 'token',
+    'auth_token', 'access_token', 'refresh_token', 'id_token',
+    'setup_token', 'share_token', 'otp_hash', 'otp_salt', 'env_value',
+    'previous_value', 'user_json', 'jti',
+})
+
+_DB_SENSITIVE_BY_TABLE = {
+    'oauth_handoff_codes': frozenset({'code', 'challenge', 'token', 'user_json'}),
+    'admin_env_overrides': frozenset({'env_value', 'previous_value'}),
+}
+
+_DB_KV_VALUE_TABLES = frozenset({'chat_system_config', 'system_settings'})
+
+_DB_SENSITIVE_SQL_REF_RE = re.compile(
+    r'\b(password_hash|password_salt|security_pin_hash|pin_hash|private_key'
+    r'|jwt_fallback_secret|fcm_token|otp_hash|otp_salt|env_value|previous_value'
+    r'|auth_token|access_token|refresh_token|id_token|setup_token|share_token'
+    r'|secret_key)\b|\btoken\b|\botp\b',
+    re.I,
+)
+
+
+def _db_column_is_sensitive(table_name, col):
+    c = str(col or '').strip().lower()
+    t = str(table_name or '').strip().lower()
+    if not c:
+        return False
+    if c in _DB_SENSITIVE_EXACT_COLUMNS:
+        return True
+    if c in _DB_SENSITIVE_BY_TABLE.get(t, frozenset()):
+        return True
+    if c.endswith('_token') or c.endswith('_secret'):
+        return True
+    if 'private_key' in c:
+        return True
+    if 'password' in c and not c.endswith('_at'):
+        return True
+    if c.endswith('_pin_hash'):
+        return True
+    if c == 'otp' or c.startswith('otp_') or c.endswith('_otp'):
+        return True
+    return False
+
+
+def _db_kv_key_is_sensitive(key):
+    k = str(key or '').strip().lower()
+    if not k or 'public' in k:
+        return False
+    # Deliberately NOT a blanket "*_key" rule: ordinary settings such as
+    # "*_key_id" / public identifiers must stay visible in the browser.
+    return any(w in k for w in (
+        'secret', 'token', 'password', 'private', 'api_key', 'apikey',
+        'access_key', 'auth_key', 'signing_key', 'server_key',
+        'vault', 'jwt', 'vapid', 'handoff', 'credential',
+    ))
+
+
+def _db_mask_sensitive_row(row, table_name=None):
+    """Return a copy of `row` with sensitive values replaced by [REDACTED].
+
+    Key/value tables (chat_system_config / system_settings) are row-aware:
+    the `value` of a secret-looking key (e.g. jwt_fallback_secret) is masked
+    while ordinary settings stay visible.
+    """
+    out = dict(row)
+    key_val = None
+    for key_col in ('key', 'setting_key', 'env_key', 'flag_key'):
+        if key_col in out:
+            key_val = out[key_col]
+            break
+    kv_sensitive = _db_kv_key_is_sensitive(key_val) if key_val is not None else False
+    table_sensitive_kv = str(table_name or '').strip().lower() in _DB_KV_VALUE_TABLES
+    for col in list(out.keys()):
+        c = str(col).strip().lower()
+        if _db_column_is_sensitive(table_name, col):
+            out[col] = _DB_REDACTED
+        elif kv_sensitive and (table_sensitive_kv or table_name is None) and c in (
+            'value', 'env_value', 'previous_value', 'setting_value', 'config_value',
+        ):
+            out[col] = _DB_REDACTED
+    return out
+
+
 @admin_control_bp.route('/admin/db/tables', methods=['GET'])
 @admin_token_required
 def admin_control_db_tables():
+    denied = _require_super_admin()
+    if denied:
+        return denied
     include_counts = str(request.args.get('counts') or '').strip().lower() in ('1', 'true', 'yes')
     include_columns = str(request.args.get('columns') or '').strip().lower() in ('1', 'true', 'yes')
     conn = get_db()
@@ -2072,6 +2209,9 @@ def admin_control_db_tables():
 @admin_control_bp.route('/admin/db/table/<table_name>', methods=['GET'])
 @admin_token_required
 def admin_control_db_table_rows(table_name):
+    denied = _require_super_admin()
+    if denied:
+        return denied
     limit = _safe_int_arg('limit', 50, 1, 200)
     offset = _safe_int_arg('offset', 0, 0, 1000000)
     conn = get_db()
@@ -2098,7 +2238,11 @@ def admin_control_db_table_rows(table_name):
                 if isinstance(val, (bytes, bytearray)):
                     val = f"[BINARY {len(val)} bytes]"
                 row[col] = val
-            rows.append(row)
+            # Secrets (password hashes, VAPID private key, live tokens,
+            # key/value secrets) are never returned raw — not even to
+            # super-admins through the browser grid. Column names and row
+            # shape are unchanged, so the panel rendering flow is intact.
+            rows.append(_db_mask_sensitive_row(row, table_name))
         return success_response(
             {'table': table_name, 'columns': columns, 'rows': rows, 'total': total, 'limit': limit, 'offset': offset},
             'DB table rows retrieved',
@@ -2153,6 +2297,16 @@ def admin_control_db_query():
         denied = _require_super_admin()
         if denied:
             return denied
+    # Non-super config-admins keep read access, but must never pull secrets
+    # through the console: referencing a sensitive column (even aliased) is
+    # blocked, and SELECT * results are masked by column name below.
+    # Super-admin output is unchanged (already audit-logged per query).
+    is_super_admin = _requester_role() == 'super_admin'
+    if not is_super_admin and is_read and _DB_SENSITIVE_SQL_REF_RE.search(stripped):
+        return error_response(
+            "Sensitive columns (passwords, tokens, secrets, private keys) can only be queried by a super admin",
+            403,
+        )
     conn = get_db()
     try:
         c = conn.cursor()
@@ -2177,6 +2331,8 @@ def admin_control_db_query():
                     if isinstance(val, (bytes, bytearray)):
                         val = f"[BINARY {len(val)} bytes]"
                     row[col] = val
+                if not is_super_admin and is_read:
+                    row = _db_mask_sensitive_row(row, None)
                 rows.append(row)
             if not is_read:
                 conn.commit()

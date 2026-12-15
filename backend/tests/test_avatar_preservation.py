@@ -347,8 +347,12 @@ def test_avatar_prefix_isolation_branding_self_heal_and_error_no_store(client, d
     assert dl.status_code == 200
     assert dl.headers.get("Content-Disposition") == 'attachment; filename="my_photo.png"'
 
-    # Missing upload 404 responses on /static/uploads/ must never be cached.
-    missing_res = client.get("/static/uploads/avatar_0123456789abcdef_missing.jpg")
+    # Unsigned missing upload requests are denied without revealing existence; signed missing uploads 404 without caching.
+    unsigned_missing = client.get("/static/uploads/avatar_0123456789abcdef_missing.jpg")
+    assert unsigned_missing.status_code == 403
+    assert unsigned_missing.headers.get("Cache-Control") == "no-store"
+
+    missing_res = client.get(signed_media_url("/static/uploads/avatar_0123456789abcdef_missing.jpg"))
     assert missing_res.status_code == 404
     assert missing_res.headers.get("Cache-Control") == "no-store"
 

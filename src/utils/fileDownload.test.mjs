@@ -67,14 +67,12 @@ test('sanitizeDownloadFilename, candidates, mime map, and blob validation handle
   )
   assert.deepEqual(
     buildDownloadFetchCandidates(
-      'https://a.test/static/uploads/x.jpg?m=expired',
-      'https://a.test/api/media-proxy/x.jpg?m=expired'
+      'https://a.test/static/uploads/x.jpg?m=sig1',
+      'https://a.test/api/media-proxy/x.jpg?m=sig1'
     ),
     [
-      'https://a.test/static/uploads/x.jpg?m=expired',
-      'https://a.test/static/uploads/x.jpg',
-      'https://a.test/api/media-proxy/x.jpg?m=expired',
-      'https://a.test/api/media-proxy/x.jpg',
+      'https://a.test/static/uploads/x.jpg?m=sig1',
+      'https://a.test/api/media-proxy/x.jpg?m=sig1',
     ]
   )
   assert.deepEqual(

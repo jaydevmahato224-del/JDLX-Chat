@@ -25,6 +25,9 @@ if os.environ.get("RENDER", "").lower() != "true":
     # Do not override variables supplied by the shell/test harness.
     load_dotenv(os.path.join(BASE_DIR, ".env"), override=False)
 
+from urllib.parse import urlparse
+
+import jwt
 from flask import Flask, Response, abort, jsonify, request, send_from_directory
 from flask_cors import CORS
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -314,63 +317,380 @@ def _escape_like_contains(text):
     return f"%{escaped}%"
 
 
+def _escape_like_path_suffix(base_name):
+    escaped = str(base_name or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%/{escaped}%"
+
+
+def _extract_local_media_basename(raw_url):
+    """Return the exact basename for local /static/uploads or /api/media-proxy URLs."""
+    raw = str(raw_url or "").strip()
+    if not raw or raw.startswith(("blob:", "data:", "//")):
+        return None
+    try:
+        path = urlparse(raw).path or ""
+    except Exception:
+        return None
+    for prefix in ("/static/uploads/", "/api/media-proxy/", "static/uploads/", "api/media-proxy/"):
+        if path.startswith(prefix):
+            leaf = os.path.basename(path[len(prefix):].rstrip("/"))
+            return leaf or None
+    return None
+
+
+def _execute_ignoring_missing_schema(conn, sql, params=()):
+    try:
+        return conn.execute(sql, params).fetchall()
+    except Exception as exc:
+        if is_transient_db_error(exc):
+            raise
+        err_text = str(exc).lower()
+        if "no such table" in err_text or "no such column" in err_text:
+            return []
+        raise
+
+
+def _rows_match_exact_basename(conn, sql, params, base_name):
+    for row in _execute_ignoring_missing_schema(conn, sql, params):
+        raw_val = _row_value(row, "media_ref", 0)
+        if _extract_local_media_basename(raw_val) == base_name:
+            return True
+    return False
+
+
+def _is_public_brand_logo(conn, base_name):
+    """True when `base_name` is the active public `official_chat_logo`."""
+    if not base_name:
+        return False
+    return _rows_match_exact_basename(
+        conn,
+        "SELECT value AS media_ref FROM system_settings WHERE key = 'official_chat_logo' AND value IS NOT NULL LIMIT 5",
+        (),
+        base_name,
+    )
+
+
 def _is_persistent_avatar_or_logo(conn, base_name):
     """True when `base_name` is actively referenced as a user/group avatar or brand logo."""
     if not base_name:
         return False
-    pattern = _escape_like_contains(base_name)
+    if _is_public_brand_logo(conn, base_name):
+        return True
+    pattern = _escape_like_path_suffix(base_name)
     checks = (
-        "SELECT 1 FROM chat_users WHERE profile_image IS NOT NULL AND profile_image LIKE ? ESCAPE '\\' LIMIT 1",
-        "SELECT 1 FROM official_chat_rooms WHERE avatar IS NOT NULL AND avatar LIKE ? ESCAPE '\\' LIMIT 1",
-        "SELECT 1 FROM system_settings WHERE key = 'official_chat_logo' AND value IS NOT NULL AND value LIKE ? ESCAPE '\\' LIMIT 1",
+        "SELECT profile_image AS media_ref FROM chat_users WHERE profile_image IS NOT NULL AND profile_image LIKE ? ESCAPE '\\' LIMIT 25",
+        "SELECT avatar AS media_ref FROM official_chat_rooms WHERE avatar IS NOT NULL AND avatar LIKE ? ESCAPE '\\' LIMIT 25",
     )
-    for sql in checks:
+    return any(_rows_match_exact_basename(conn, sql, (pattern,), base_name) for sql in checks)
+
+
+def _extract_bearer_or_cookie_tokens():
+    tokens = []
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header:
+        parts = auth_header.split(" ", 1)
+        if len(parts) == 2 and parts[1].strip():
+            tokens.append((parts[1].strip(), True))
+    for cookie_name in ("chat_token", "token"):
+        cookie_val = request.cookies.get(cookie_name)
+        if cookie_val and cookie_val.strip():
+            tokens.append((cookie_val.strip(), False))
+    return tokens
+
+
+def _is_valid_admin_token(conn, payload, *, from_header):
+    if not from_header:
+        return False
+    token_type = str(payload.get("type") or "").strip().lower()
+    if token_type and token_type not in ("access", "admin"):
+        return False
+    if "exp" not in payload:
+        return False
+    claim_role = str(payload.get("role") or "").strip().lower()
+    from chat_routes import CHAT_ADMIN_PANEL_ROLES, CHAT_SUPPORT_ADMIN_ROLES, _CHAT_ADMIN_PERMISSIONS
+
+    if claim_role not in CHAT_ADMIN_PANEL_ROLES:
+        return False
+    try:
+        admin_id = int(payload.get("user_id") or payload.get("sub"))
+    except (TypeError, ValueError):
+        return False
+    rows = _execute_ignoring_missing_schema(
+        conn,
+        "SELECT id, role, account_status, min_token_iat FROM users WHERE id = ?",
+        (admin_id,),
+    )
+    if not rows:
+        return False
+    row = rows[0]
+    db_role = str(_row_value(row, "role", 1) or "").strip().lower()
+    if db_role != claim_role or db_role not in CHAT_ADMIN_PANEL_ROLES:
+        return False
+    if str(_row_value(row, "account_status", 2) or "active").strip().lower() != "active":
+        return False
+    min_iat = _row_value(row, "min_token_iat", 3)
+    if min_iat:
+        tok_iat = payload.get("iat")
         try:
-            if conn.execute(sql, (pattern,)).fetchone():
-                return True
-        except Exception as exc:
-            if is_transient_db_error(exc):
-                raise
-            err_text = str(exc).lower()
-            if "no such table" in err_text or "no such column" in err_text:
+            if not tok_iat or int(tok_iat) < int(min_iat):
+                return False
+        except (TypeError, ValueError):
+            return False
+    admin_rows = _execute_ignoring_missing_schema(
+        conn,
+        "SELECT status FROM admins WHERE user_id = ? LIMIT 1",
+        (admin_id,),
+    )
+    if admin_rows and str(_row_value(admin_rows[0], "status", 0) or "").strip().lower() == "disabled":
+        return False
+    if db_role not in CHAT_SUPPORT_ADMIN_ROLES:
+        ph = ",".join("?" for _ in _CHAT_ADMIN_PERMISSIONS)
+        perm_rows = _execute_ignoring_missing_schema(
+            conn,
+            f"SELECT 1 FROM admin_permissions WHERE admin_id = ? AND permission IN ({ph}) LIMIT 1",
+            (admin_id, *_CHAT_ADMIN_PERMISSIONS),
+        )
+        if not perm_rows:
+            return False
+    return True
+
+
+def _resolve_valid_chat_user_id(conn, payload):
+    if payload.get("type") != "official_chat":
+        return None
+    user_id = payload.get("user_id") or payload.get("id")
+    try:
+        user_id = int(user_id)
+    except (TypeError, ValueError):
+        return None
+    session_fid = payload.get("fid")
+    if session_fid:
+        rev_rows = _execute_ignoring_missing_schema(
+            conn,
+            "SELECT 1 FROM chat_session_revocations WHERE family_id = ? LIMIT 1",
+            (str(session_fid),),
+        )
+        if rev_rows:
+            return None
+    rows = _execute_ignoring_missing_schema(
+        conn,
+        "SELECT is_active, min_token_iat FROM chat_users WHERE id = ? AND COALESCE(role, '') != 'team_system'",
+        (user_id,),
+    )
+    if not rows or not _row_value(rows[0], "is_active", 0):
+        return None
+    min_iat = _row_value(rows[0], "min_token_iat", 1)
+    issued_at = payload.get("iat")
+    if min_iat and issued_at and int(issued_at) < int(min_iat):
+        return None
+    return user_id
+
+
+def _is_user_authorized_for_media(conn, user_id, base_name):
+    """True only when `user_id` owns, sent, or is permitted to view `base_name`."""
+    if not user_id or not base_name:
+        return False
+    if _execute_ignoring_missing_schema(
+        conn,
+        "SELECT 1 FROM uploaded_media WHERE filename = ? AND uploader_id = ? LIMIT 1",
+        (base_name, user_id),
+    ):
+        return True
+
+    pattern = _escape_like_path_suffix(base_name)
+    # 1. Chat messages (must be room participant, not deleted/archived/cleared/hidden)
+    if _rows_match_exact_basename(
+        conn,
+        """SELECT m.media_url AS media_ref
+           FROM official_chat_messages m
+           JOIN official_chat_rooms r ON r.id = m.room_id
+           LEFT JOIN official_chat_room_clears c ON c.room_id = m.room_id AND c.user_id = ?
+           WHERE m.media_url IS NOT NULL
+             AND m.media_url LIKE ? ESCAPE '\\'
+             AND COALESCE(m.deleted, 0) = 0
+             AND COALESCE(m.archived, 0) = 0
+             AND m.id > COALESCE(c.cleared_upto_id, 0)
+             AND m.id NOT IN (SELECT message_id FROM chat_message_hides WHERE user_id = ?)
+             AND (
+                 (r.room_type != 'group' AND (r.user_id = ? OR r.user_two_id = ?))
+                 OR (r.room_type = 'group' AND COALESCE(r.status, 'active') != 'deleted'
+                     AND EXISTS (
+                         SELECT 1 FROM official_chat_group_members gm
+                         WHERE gm.room_id = r.id AND gm.user_id = ?
+                     ))
+             )
+           LIMIT 25""",
+        (user_id, pattern, user_id, user_id, user_id, user_id),
+        base_name,
+    ):
+        return True
+
+    # 2. Private user memories & support evidence
+    if _rows_match_exact_basename(
+        conn,
+        "SELECT media_url AS media_ref FROM chat_memories WHERE user_id = ? AND media_url IS NOT NULL AND media_url LIKE ? ESCAPE '\\' LIMIT 25",
+        (user_id, pattern),
+        base_name,
+    ):
+        return True
+    if _rows_match_exact_basename(
+        conn,
+        "SELECT evidence_url AS media_ref FROM chat_support_tickets WHERE user_id = ? AND evidence_url IS NOT NULL AND evidence_url LIKE ? ESCAPE '\\' LIMIT 25",
+        (user_id, pattern),
+        base_name,
+    ):
+        return True
+
+    # 3. Time capsules (sender always sees their non-cancelled scheduled/unlocked capsule; recipients only once unlocked)
+    if _rows_match_exact_basename(
+        conn,
+        """SELECT cc.media_url AS media_ref
+           FROM chat_message_capsules cc
+           JOIN official_chat_rooms r ON r.id = cc.room_id
+           WHERE cc.media_url IS NOT NULL
+             AND cc.media_url LIKE ? ESCAPE '\\'
+             AND cc.status NOT IN ('cancelled', 'expired')
+             AND (
+                 cc.sender_id = ?
+                 OR (
+                     cc.status = 'unlocked'
+                     AND (
+                         (r.room_type != 'group' AND (r.user_id = ? OR r.user_two_id = ?))
+                         OR (r.room_type = 'group' AND COALESCE(r.status, 'active') != 'deleted'
+                             AND EXISTS (
+                                 SELECT 1 FROM official_chat_group_members gm
+                                 WHERE gm.room_id = r.id AND gm.user_id = ?
+                             ))
+                     )
+                 )
+             )
+           LIMIT 25""",
+        (pattern, user_id, user_id, user_id, user_id),
+        base_name,
+    ):
+        return True
+
+    # 4. Status stories (owner or unblocked accepted friend matching audience rules)
+    status_rows = _execute_ignoring_missing_schema(
+        conn,
+        """SELECT s.user_id, s.visibility, s.audience_ids_json, s.media_url
+           FROM chat_statuses s
+           WHERE s.media_url IS NOT NULL
+             AND s.media_url LIKE ? ESCAPE '\\'
+             AND s.expires_at > datetime('now')
+           LIMIT 25""",
+        (pattern,),
+    )
+    if status_rows:
+        from chat_innovation_routes import _can_viewer_see_status
+        for srow in status_rows:
+            if _extract_local_media_basename(_row_value(srow, "media_url", 3)) != base_name:
                 continue
-            raise
+            author_id = int(_row_value(srow, "user_id", 0))
+            if author_id == user_id:
+                return True
+            blocked = _execute_ignoring_missing_schema(
+                conn,
+                """SELECT 1 FROM chat_blocks
+                   WHERE (blocker_id = ? AND blocked_id = ?)
+                      OR (blocker_id = ? AND blocked_id = ?) LIMIT 1""",
+                (user_id, author_id, author_id, user_id),
+            )
+            if blocked:
+                continue
+            friends = _execute_ignoring_missing_schema(
+                conn,
+                """SELECT 1 FROM official_chat_friend_requests
+                   WHERE ((sender_id = ? AND receiver_id = ?)
+                       OR (sender_id = ? AND receiver_id = ?))
+                     AND status = 'accepted' LIMIT 1""",
+                (user_id, author_id, author_id, user_id),
+            )
+            if friends and _can_viewer_see_status(srow, user_id):
+                return True
+
+    # 5. Active profile avatars & group avatars for rooms the user belongs to
+    if _rows_match_exact_basename(
+        conn,
+        "SELECT profile_image AS media_ref FROM chat_users WHERE is_active = 1 AND profile_image IS NOT NULL AND profile_image LIKE ? ESCAPE '\\' LIMIT 25",
+        (pattern,),
+        base_name,
+    ):
+        return True
+    if _rows_match_exact_basename(
+        conn,
+        """SELECT r.avatar AS media_ref
+           FROM official_chat_rooms r
+           WHERE r.avatar IS NOT NULL
+             AND r.avatar LIKE ? ESCAPE '\\'
+             AND EXISTS (
+                 SELECT 1 FROM official_chat_group_members gm
+                 WHERE gm.room_id = r.id AND gm.user_id = ?
+             )
+           LIMIT 25""",
+        (pattern, user_id),
+        base_name,
+    ):
+        return True
+
     return False
 
 
-def _query_uploaded_media_with_retry(rel_path, base_name, *, provided_sig=None, like_fallback=False):
-    """Fetch `(mime_type, data, sig_allowed)` from `uploaded_media` with transient DB retry."""
+def _is_authorized_media_caller(conn, base_name):
+    """Authenticate Bearer/cookie caller and verify authorization for `base_name`."""
+    tokens = _extract_bearer_or_cookie_tokens()
+    if not tokens:
+        return False
+    secret = get_jwt_secret()
+    for token, from_header in tokens:
+        try:
+            payload = jwt.decode(token, secret, algorithms=["HS256"])
+        except Exception:
+            continue
+        if _is_valid_admin_token(conn, payload, from_header=from_header):
+            return True
+        chat_uid = _resolve_valid_chat_user_id(conn, payload)
+        if chat_uid is not None and _is_user_authorized_for_media(conn, chat_uid, base_name):
+            return True
+    return False
+
+
+def _query_uploaded_media_with_retry(rel_path, base_name, *, provided_sig=None):
+    """Authorize (when unsigned/invalid-sig) and fetch `(mime_type, data, allowed, is_public_logo)`."""
     from media_signing import verify_media_signature
 
-    sig_valid = True
-    if provided_sig:
-        sig_valid = verify_media_signature(base_name, provided_sig)
+    sig_valid = bool(provided_sig and verify_media_signature(base_name, provided_sig))
 
     last_exc = None
     for attempt in (0, 1):
         conn = None
         try:
             conn = get_db()
-            if provided_sig and not sig_valid:
-                # Persistent user avatars, group icons, and chat brand logos must keep
-                # loading even if their ?m= token aged past 30 days or crossed a key change.
-                if not _is_persistent_avatar_or_logo(conn, base_name):
-                    return None, None, False
+            is_public_logo = False
+            if not sig_valid:
+                is_public_logo = _is_public_brand_logo(conn, base_name)
+                if provided_sig:
+                    # Expired/rotated-key ?m= signatures still load active avatars/logos or authorized caller files.
+                    allowed = (
+                        is_public_logo
+                        or _is_persistent_avatar_or_logo(conn, base_name)
+                        or _is_authorized_media_caller(conn, base_name)
+                    )
+                else:
+                    # Unsigned requests NEVER bypass auth: only public brand logo or verified owner/participant/admin.
+                    allowed = is_public_logo or _is_authorized_media_caller(conn, base_name)
+                if not allowed:
+                    return None, None, False, False
 
             row = conn.execute(
                 "SELECT mime_type, data FROM uploaded_media WHERE filename IN (?, ?) LIMIT 1",
                 (rel_path, base_name),
             ).fetchone()
-            if not row and like_fallback and base_name:
-                row = conn.execute(
-                    "SELECT mime_type, data FROM uploaded_media WHERE filename LIKE ? ESCAPE '\\' LIMIT 1",
-                    (_escape_like_contains(base_name),),
-                ).fetchone()
             if not row:
-                return None, None, True
+                return None, None, True, is_public_logo
             saved_mime = _row_value(row, "mime_type", 0)
             raw_data = _row_value(row, "data", 1)
-            return saved_mime, _bytes_value(raw_data) if raw_data is not None else b"", True
+            return saved_mime, _bytes_value(raw_data) if raw_data is not None else b"", True, is_public_logo
         except Exception as exc:
             last_exc = exc
             if attempt == 0 and is_transient_db_error(exc):
@@ -385,7 +705,62 @@ def _query_uploaded_media_with_retry(rel_path, base_name, *, provided_sig=None, 
                     pass
     if last_exc:
         raise last_exc
-    return None, None, True
+    return None, None, False, False
+
+
+def _safe_upload_disk_path(upload_folder, rel_path):
+    real_root = os.path.realpath(upload_folder)
+    candidate = os.path.realpath(os.path.join(upload_folder, rel_path))
+    if candidate != real_root and not candidate.startswith(real_root + os.sep):
+        return None
+    return candidate
+
+
+def _serve_protected_media(rel_path, base_name, ext, *, allowed_mimes, immutable_on_valid_sig=False):
+    upload_folder = app.config["UPLOAD_FOLDER"]
+    file_path = _safe_upload_disk_path(upload_folder, rel_path)
+    if file_path is None:
+        abort(404)
+
+    provided_sig = (request.args.get("m") or "").strip() or None
+    from media_signing import verify_media_signature
+    sig_ok = bool(provided_sig and verify_media_signature(base_name, provided_sig))
+
+    if sig_ok and os.path.isfile(file_path):
+        cache_control = "private, max-age=31536000, immutable" if immutable_on_valid_sig else "private, max-age=86400"
+        return _build_media_disk_response(
+            upload_folder, rel_path, cache_control, mimetype=allowed_mimes.get(ext)
+        )
+
+    saved_mime, data, allowed, is_public_logo = _query_uploaded_media_with_retry(
+        rel_path, base_name, provided_sig=provided_sig
+    )
+    if not allowed:
+        abort(403)
+
+    if is_public_logo:
+        cache_control = "public, max-age=86400"
+    elif sig_ok:
+        cache_control = "private, max-age=31536000, immutable" if immutable_on_valid_sig else "private, max-age=86400"
+    elif provided_sig:
+        cache_control = "private, max-age=86400"
+    else:
+        cache_control = "private, max-age=300"
+
+    if not data and os.path.isfile(file_path):
+        return _build_media_disk_response(
+            upload_folder, rel_path, cache_control, mimetype=allowed_mimes.get(ext)
+        )
+    if not data:
+        abort(404)
+    mime_type = (
+        saved_mime
+        if saved_mime in set(allowed_mimes.values())
+        else allowed_mimes.get(ext, "application/octet-stream")
+    )
+    return _cache_and_serve_media(
+        upload_folder, rel_path, file_path, data, mime_type, cache_control
+    )
 
 
 @app.route("/api/media-proxy/<path:media_ref>")
@@ -394,7 +769,6 @@ def media_proxy(media_ref):
     ref = (media_ref or "").strip()
     if not ref:
         abort(404)
-    provided_sig = request.args.get("m")
     if ref.startswith(("http://", "https://")):
         candidate = ref.rsplit("/", 1)[-1]
     else:
@@ -407,81 +781,34 @@ def media_proxy(media_ref):
         abort(403)
 
     base_name = os.path.basename(candidate)
-    upload_folder = app.config["UPLOAD_FOLDER"]
-    file_path = os.path.join(upload_folder, base_name)
-    cache_control = "public, max-age=86400"
-
-    if provided_sig:
-        from media_signing import verify_media_signature
-        sig_ok = verify_media_signature(base_name, provided_sig)
-    else:
-        sig_ok = True
-
-    if sig_ok and os.path.isfile(file_path):
-        return _build_media_disk_response(upload_folder, base_name, cache_control)
-
-    saved_mime, data, sig_allowed = _query_uploaded_media_with_retry(
-        base_name, base_name, provided_sig=provided_sig, like_fallback=False
-    )
-    if not sig_allowed:
-        abort(403)
-    if not data and os.path.isfile(file_path):
-        return _build_media_disk_response(upload_folder, base_name, cache_control)
-    if not data:
-        abort(404)
-    mime_type = (
-        saved_mime
-        if saved_mime in _PROXY_MIME_TYPES.values()
-        else _PROXY_MIME_TYPES[ext]
-    )
-    return _cache_and_serve_media(
-        upload_folder, base_name, file_path, data, mime_type, cache_control
+    return _serve_protected_media(
+        base_name,
+        base_name,
+        ext,
+        allowed_mimes=_PROXY_MIME_TYPES,
+        immutable_on_valid_sig=False,
     )
 
 
 @app.route("/static/uploads/<path:filename>")
 def serve_upload(filename):
     """Serve chat media from disk, rehydrating from uploaded_media if needed."""
-    if ".." in filename.replace("\\", "/").split("/"):
+    normalized = (filename or "").replace("\\", "/")
+    if not normalized or normalized.startswith("/") or ".." in normalized.split("/"):
         abort(404)
-    ext = filename.rsplit(".", 1)[1].lower() if "." in filename else ""
+    ext = normalized.rsplit(".", 1)[1].lower() if "." in normalized else ""
     if ext not in _ALLOWED_EXTENSIONS:
         abort(403)
 
-    base_name = os.path.basename(filename)
-    provided_sig = request.args.get("m")
-    signed = bool(provided_sig)
-    if signed:
-        from media_signing import verify_media_signature
-        sig_ok = verify_media_signature(base_name, provided_sig)
-    else:
-        sig_ok = True
-
-    upload_folder = app.config["UPLOAD_FOLDER"]
-    file_path = os.path.join(upload_folder, filename)
-    disk_cache_control = "public, max-age=31536000, immutable" if (signed and sig_ok) else "public, max-age=86400"
-    if sig_ok and os.path.isfile(file_path):
-        return _build_media_disk_response(upload_folder, filename, disk_cache_control)
-
-    saved_mime, data, sig_allowed = _query_uploaded_media_with_retry(
-        filename, base_name, provided_sig=provided_sig, like_fallback=True
-    )
-    if not sig_allowed:
-        abort(403)
-    if not data and os.path.isfile(file_path):
-        return _build_media_disk_response(upload_folder, filename, "public, max-age=86400")
-    if not data:
+    base_name = os.path.basename(normalized)
+    if not base_name:
         abort(404)
-    mime_type = (
-        saved_mime
-        if saved_mime in set(_MEDIA_MIME_TYPES.values())
-        else _MEDIA_MIME_TYPES.get(ext, "application/octet-stream")
-    )
-    fallback_cache_control = (
-        "public, max-age=31536000, immutable" if (signed and sig_ok) else "public, max-age=86400"
-    )
-    return _cache_and_serve_media(
-        upload_folder, filename, file_path, data, mime_type, fallback_cache_control
+    return _serve_protected_media(
+        normalized,
+        base_name,
+        ext,
+        allowed_mimes=_MEDIA_MIME_TYPES,
+        immutable_on_valid_sig=True,
     )
 
 

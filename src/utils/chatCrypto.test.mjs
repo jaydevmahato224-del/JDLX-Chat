@@ -14,6 +14,8 @@ import {
   encryptRoomMessageV2,
   exportRoomAesKeyBytes,
   fingerprintPublicKey,
+  encryptIdentityBackup,
+  identityBackupVerifierForBlob,
   getOrCreateIdentityKeypair,
   hardenIdentityNonExtractable,
   isEncryptedMemory,
@@ -210,7 +212,9 @@ test('Group C: PIN strength rules require min 6 numeric digits and deterministic
   assert.ok(validateRecoveryPinStrength('abcdefgh')) // letters only rejected
   assert.ok(validateRecoveryPinStrength('jdlx2026')) // letters rejected (numbers only)
   assert.ok(validateRecoveryPinStrength('Jdlx#2026Pin')) // symbols/letters rejected
-  assert.equal(validateRecoveryPinStrength('482915'), null) // 6-digit numeric accepted
+  assert.ok(validateRecoveryPinStrength('482915')) // 6 digits now too short for NEW pins
+  assert.ok(validateRecoveryPinStrength('4829157')) // 7 digits still too short
+  assert.equal(validateRecoveryPinStrength('48291573'), null) // 8-digit numeric accepted
   assert.equal(validateRecoveryPinStrength('7392018465'), null) // longer numeric accepted
 
   const h1 = await fingerprintPublicKey('abc-pub-key-1')
@@ -412,4 +416,52 @@ test('exportRoomAesKeyBytes derives identical AES-256-GCM room key bytes even wi
 
   await clearIdentity('nk_alice')
   await clearIdentity('nk_bob')
+})
+
+test('identity backup: new blobs use hardened KDF params, legacy 600k/16-byte-salt blobs still decrypt', async () => {
+  const jwkString = JSON.stringify({ jwkPrivate: { kty: 'EC' }, marker: 'probe' })
+
+  // New blob: 1.2M iterations, 32-byte salt, round-trips with the PIN.
+  const blob = await encryptIdentityBackup(jwkString, '48291573')
+  assert.ok(blob.startsWith('jdlx:e2ee-backup:v1:'))
+  const payload = JSON.parse(Buffer.from(blob.slice('jdlx:e2ee-backup:v1:'.length), 'base64').toString('utf8'))
+  assert.equal(payload.iterations, 1200000)
+  assert.equal(Buffer.from(payload.salt, 'base64').length, 32)
+  assert.equal(await decryptIdentityBackup(blob, '48291573'), jwkString)
+  assert.equal(await decryptIdentityBackup(blob, '48291574'), null)
+
+  // Legacy blob crafted with pre-hardening params (600k iterations, 16-byte
+  // salt) must still decrypt — existing users' backups keep working.
+  const subtle = globalThis.crypto.subtle
+  const salt = globalThis.crypto.getRandomValues(new Uint8Array(16))
+  const iv = globalThis.crypto.getRandomValues(new Uint8Array(12))
+  const material = await subtle.importKey('raw', new TextEncoder().encode('482915'), 'PBKDF2', false, ['deriveKey'])
+  const legacyKey = await subtle.deriveKey(
+    { name: 'PBKDF2', salt, iterations: 600000, hash: 'SHA-256' },
+    material,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  )
+  const ct = await subtle.encrypt({ name: 'AES-GCM', iv }, legacyKey, new TextEncoder().encode(jwkString))
+  const legacyBlob = 'jdlx:e2ee-backup:v1:' + Buffer.from(JSON.stringify({
+    v: 1,
+    iterations: 600000,
+    salt: Buffer.from(salt).toString('base64'),
+    iv: Buffer.from(iv).toString('base64'),
+    ciphertext: Buffer.from(new Uint8Array(ct)).toString('base64')
+  }), 'utf8').toString('base64')
+  assert.equal(await decryptIdentityBackup(legacyBlob, '482915'), jwkString)
+  assert.equal(await decryptIdentityBackup(legacyBlob, '482916'), null)
+})
+
+test('identity backup verifier proves PIN knowledge without exposing it', async () => {
+  const blob = await encryptIdentityBackup('{"probe":1}', '48291573')
+  const good = await identityBackupVerifierForBlob(blob, '48291573')
+  const again = await identityBackupVerifierForBlob(blob, '48291573')
+  const wrong = await identityBackupVerifierForBlob(blob, '48291574')
+  assert.match(good, /^[0-9a-f]{64}$/)
+  assert.equal(good, again)
+  assert.notEqual(good, wrong)
+  assert.equal(await identityBackupVerifierForBlob('not-a-blob', '48291573'), null)
 })

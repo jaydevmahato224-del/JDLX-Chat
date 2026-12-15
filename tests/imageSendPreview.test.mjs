@@ -49,7 +49,8 @@ test('Pre-send image viewer sends Original quality by default, supports Bright/D
   assert.match(conv, /Compress now/)
   assert.match(conv, /Compress & Send/)
   assert.match(conv, /handleCompressAndRetryUpload/)
-  assert.match(conv, /Please compress or trim it under \$\{CHAT_UPLOAD_LIMITS_MB\.video\} MB/)
+  assert.match(conv, /videos over \$\{CHAT_UPLOAD_LIMITS_MB\.video\} MB can't be sent as-is/)
+  assert.match(conv, /Compress videos to send\?/)
 
   // Message list upload overlay renders Compress & Retry when large original upload hits server/network trouble
   assert.match(msgList, /onCompressAndRetry/)
@@ -78,6 +79,6 @@ test('validateChatUploadFile validates magic bytes before size check so executab
   assert.equal(imgRes.ok, false)
   assert.equal(imgRes.oversized, true)
   assert.equal(imgRes.kind, 'image')
-  assert.match(imgRes.error, new RegExp(`under ${CHAT_UPLOAD_LIMITS_MB.image}MB`))
+  assert.match(imgRes.error, new RegExp(`photos up to ${CHAT_UPLOAD_LIMITS_MB.image} MB can be sent`))
   assert.match(imgRes.error, /compress/i)
 })

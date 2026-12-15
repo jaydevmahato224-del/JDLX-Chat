@@ -658,7 +658,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
         style={bubbleAnim?.delayMs ? { animationDelay: `${bubbleAnim.delayMs}ms` } : undefined}
         className={`flex flex-col min-w-0 ${isUser ? 'items-end' : 'items-start'} max-w-[85%] sm:max-w-[70%] ${
           isUser ? 'ml-auto' : 'mr-auto'
-        } ${isFirstInGroup ? 'mt-3 sm:mt-3.5' : 'mt-0.5'} ${
+        } ${isFirstInGroup ? 'mt-3 sm:mt-3.5' : isImage || isAlbum ? 'mt-2' : 'mt-0.5'} ${
           bubbleAnim?.className || ''
         }`}
       >
@@ -680,8 +680,8 @@ const ChatMessageRow = memo(function ChatMessageRow({
             className={`group relative min-w-0 max-w-full jdlx-stealth-msg ${
               isAlbum
                 ? 'p-1 sm:p-1.5 w-[280px] sm:w-[320px] max-w-full'
-                : (isImage && !hasText)
-                  ? 'p-1 sm:p-1.5 w-[260px] sm:w-[300px] max-w-full'
+                : isImage
+                  ? 'p-1.5 w-[min(330px,82vw)] sm:w-[350px] max-w-full'
                   : 'px-3.5 py-2 sm:px-4 sm:py-2.5 text-[13px] sm:text-[14px]'
             } break-words leading-relaxed shadow-sm select-none md:select-text ${bubbleCorners} ${
               isUser
@@ -1120,7 +1120,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                 )}
 
                 {isImage && (
-                  <div className="relative mb-1 overflow-hidden rounded-xl cursor-pointer group/single select-none">
+                  <div className={`relative overflow-hidden rounded-xl cursor-pointer group/single select-none ${isLight ? 'bg-slate-200/70' : 'bg-black/30'} ${hasText ? 'mb-2' : ''}`}>
                     <ChatPhoto
                       src={m._previewUrl || chatMediaSource(m)}
                       alt="Attachment"
@@ -1134,9 +1134,10 @@ const ChatMessageRow = memo(function ChatMessageRow({
                         if (m._uploading || m._uploadFailed || m._failed || (typeof m.id === 'number' && m.id < 0)) return
                         openLightbox(chatMediaSource(m), allChatImages, singleImageIdx >= 0 ? singleImageIdx : 0)
                       }}
-                      className={`max-h-72 w-full rounded-xl object-cover transition-all duration-200 ${
-                        m._uploading ? 'filter brightness-75' : 'hover:scale-[1.01]'
+                      className={`block w-full rounded-xl object-contain transition-[filter] duration-200 ${
+                        m._uploading ? 'filter brightness-75' : ''
                       }`}
+                      style={{ maxHeight: 440 }}
                     />
                     <CellUploadOverlay pm={m} onRetryAnyMessage={handleRetryAnyMessage} onCompressAndRetry={handleCompressAndRetryUpload} onCancelUpload={handleCancelUpload} />
 
@@ -1163,7 +1164,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                     hasFailReason
                       ? 'flex flex-col items-stretch gap-1'
                       : 'flex flex-wrap items-end justify-between gap-x-2.5 gap-y-0.5'
-                  } min-w-[min(80px,100%)] max-w-full`}>
+                  } min-w-[min(80px,100%)] max-w-full ${isImage ? 'px-1.5 pt-1 pb-0.5' : ''}`}>
                     {m.message_type === 'capsule' && !m.deleted && m.message_type !== 'deleted' && (
                       <div className="w-full mb-1">
                         <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-black ${

@@ -45,6 +45,21 @@ function measureLocalStorageQuickCacheBytes(uid) {
 
 async function measureVaultBytes(uid) {
   if (!uid || typeof indexedDB === 'undefined') return 0
+  // Inspection must never CREATE the database: indexedDB.open() on a missing
+  // name creates an empty DB, and with no stores created there it poisons
+  // the vault (app opens at the same version never fire their upgrade).
+  // Existence + real version come from databases() when available.
+  let vaultVersion = 1
+  try {
+    if (typeof indexedDB.databases === 'function') {
+      const dbs = await indexedDB.databases()
+      const found = (dbs || []).find((d) => d.name === 'jdlx-chat-local-vault')
+      if (!found) return 0
+      vaultVersion = found.version || 1
+    }
+  } catch {
+    /* fall through to the version-1 open below */
+  }
   return new Promise((resolve) => {
     let settled = false
     const finish = (val) => {
@@ -54,10 +69,19 @@ async function measureVaultBytes(uid) {
       }
     }
     try {
-      const req = indexedDB.open('jdlx-chat-local-vault', 1)
+      const req = indexedDB.open('jdlx-chat-local-vault', vaultVersion)
       req.onerror = () => finish(0)
       req.onupgradeneeded = () => {
-        // Do not create stores just for inspection if vault was never created
+        // Legacy fallback (no databases()): if this open somehow creates
+        // the DB, create the real store so it cannot poison the vault.
+        try {
+          const db = req.result
+          if (!db.objectStoreNames.contains('entries')) {
+            db.createObjectStore('entries', { keyPath: 'vaultKey' })
+          }
+        } catch {
+          /* ignore */
+        }
       }
       req.onsuccess = () => {
         const db = req.result

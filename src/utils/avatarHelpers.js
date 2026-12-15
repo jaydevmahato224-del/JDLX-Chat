@@ -57,12 +57,11 @@ export function buildUploadProxyFallbackUrl(value, backendOrigin, apiBaseUrl) {
 /**
  * Ordered retry candidates for chat message photos.
  *
- * The first candidate keeps the stored signed URL untouched. When that load
- * fails we retry the same file without its `?m=` token (the server still serves
- * persisted media unsigned, so an aged-out signature no longer hides the photo),
- * then through the DB-backed media proxy — again with and without the token.
+ * Preserves the signed `?m=` capability token on every candidate so the
+ * server's strict signature gate keeps private media protected while falling
+ * back through `/api/media-proxy/` when the static upload route is unreachable.
  */
-export function buildChatPhotoFallbackCandidates(value, backendOrigin, apiBaseUrl) {
+export function buildChatPhotoFallbackCandidates(value, backendOrigin, apiBaseUrl, options = {}) {
   const primary = resolveMediaUrlWithOrigin(value, backendOrigin)
   if (!primary) return []
   if (/^(blob|data):/i.test(primary)) return [primary]
@@ -70,19 +69,10 @@ export function buildChatPhotoFallbackCandidates(value, backendOrigin, apiBaseUr
   const push = (url) => {
     if (url && !out.includes(url)) out.push(url)
   }
-  let unsigned = ''
-  try {
-    const parsed = new URL(primary)
-    if (parsed.searchParams.has('m')) {
-      parsed.searchParams.delete('m')
-      unsigned = parsed.toString()
-      push(unsigned)
-    }
-  } catch {
-    /* Opaque/relative URL: the resolved candidate is all we have. */
-  }
   push(buildUploadProxyFallbackUrl(primary, backendOrigin, apiBaseUrl))
-  if (unsigned) push(buildUploadProxyFallbackUrl(unsigned, backendOrigin, apiBaseUrl))
+  if (shouldUseSameOriginMediaProxy({ ...options, backendOrigin })) {
+    push(buildUploadProxyFallbackUrl(primary, backendOrigin, '/api'))
+  }
   return out
 }
 

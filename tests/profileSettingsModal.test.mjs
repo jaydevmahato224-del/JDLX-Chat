@@ -312,32 +312,38 @@ test('RecoveryPinModal renders setup vs change PIN mode cleanly and end-to-end W
   // Weak sequential PIN is rejected cleanly before creating/uploading a key
   const weakRes = await useChatStore.getState().saveRecoveryPin('123456')
   assert.equal(weakRes.success, false)
-  assert.match(weakRes.error, /stronger Recovery PIN/i)
+  assert.match(weakRes.error, /at least 8 digits|stronger Recovery PIN/i)
 
-  // 2) Initial setup via WebCrypto store method saves encrypted backup
-  const setRes = await useChatStore.getState().saveRecoveryPin('482917')
+  // 2) Initial setup via WebCrypto store method saves encrypted backup.
+  // The identity created BEFORE the first PIN (via initE2EE) must be the exact
+  // key that gets backed up/published — first PIN setup must never rotate it.
+  await useChatStore.getState().initE2EE(88)
+  const pubKeyBeforePin = useChatStore.getState().identityPublicKey
+  assert.ok(pubKeyBeforePin, 'identity public key exists before first PIN setup')
+  const setRes = await useChatStore.getState().saveRecoveryPin('48291736')
   assert.equal(setRes.success, true, setRes.error)
   assert.ok(serverBackup, 'server received encrypted backup')
   assert.ok(serverPubKey, 'server received public key')
   const originalPubKey = serverPubKey
+  assert.equal(originalPubKey, pubKeyBeforePin, 'first PIN setup preserved the existing identity')
 
   // 3) Re-render RecoveryPinModal after PIN exists: must require Current Recovery PIN & show Update PIN
   const changeHtml = renderComponent(RecoveryPinModal, { initialMode: 'setup' })
   assert.match(changeHtml, /bg-\[#0f1114\]/)
   assert.match(changeHtml, /Update Recovery PIN/)
   assert.match(changeHtml, /aria-label="Current Recovery PIN"/)
-  assert.match(changeHtml, /placeholder="New Recovery PIN \(min 6 digits\)"/)
+  assert.match(changeHtml, /placeholder="New Recovery PIN \(min 8 digits\)"/)
   assert.match(changeHtml, />Update PIN</)
 
   // 4) Wrong current PIN fails cleanly without overwriting server backup
   const prevBackup = serverBackup
-  const wrongCur = await useChatStore.getState().saveRecoveryPin('739164', '999999')
+  const wrongCur = await useChatStore.getState().saveRecoveryPin('73916420', '99999999')
   assert.equal(wrongCur.success, false)
   assert.match(wrongCur.error, /incorrect/i)
   assert.equal(serverBackup, prevBackup)
 
   // 5) Correct current PIN updates backup while keeping the EXACT same E2EE public key
-  const changed = await useChatStore.getState().saveRecoveryPin('739164', '482917')
+  const changed = await useChatStore.getState().saveRecoveryPin('73916420', '48291736')
   assert.equal(changed.success, true, changed.error)
   assert.notEqual(serverBackup, prevBackup)
   assert.equal(serverPubKey, originalPubKey)
@@ -349,9 +355,9 @@ test('RecoveryPinModal renders setup vs change PIN mode cleanly and end-to-end W
   assert.match(unlockHtml, /bg-white text-slate-900/)
   assert.match(unlockHtml, /Unlock your chats/)
   assert.match(unlockHtml, />Unlock chats</)
-  const oldUnlock = await useChatStore.getState().unlockWithRecoveryPin('482917')
+  const oldUnlock = await useChatStore.getState().unlockWithRecoveryPin('48291736')
   assert.equal(oldUnlock.success, false)
-  const newUnlock = await useChatStore.getState().unlockWithRecoveryPin('739164')
+  const newUnlock = await useChatStore.getState().unlockWithRecoveryPin('73916420')
   assert.equal(newUnlock.success, true, newUnlock.error)
   assert.equal(useChatStore.getState().identityPublicKey, originalPubKey)
   assert.equal(useChatStore.getState().identityNeedsPassphrase, false)

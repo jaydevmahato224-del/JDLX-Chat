@@ -118,3 +118,71 @@ def test_status_lifecycle_friends_only_views_expiry_and_delete(client, db):
     db.commit()
     after_exp = client.get("/api/chat/statuses", headers={"Authorization": f"Bearer {tok_a}"})
     assert after_exp.get_json()["data"]["my_statuses"] == []
+
+
+def _fake_mp4(duration_seconds, timescale=90000):
+    """Minimal MP4 with a real moov/mvhd box (ftyp brand isom)."""
+    units = int(duration_seconds * timescale)
+    mvhd_payload = (
+        b"\x00\x00\x00\x00"  # version 0 + flags
+        + (0).to_bytes(4, "big")  # creation_time
+        + (0).to_bytes(4, "big")  # modification_time
+        + timescale.to_bytes(4, "big")
+        + units.to_bytes(4, "big")
+    )
+    mvhd = (8 + len(mvhd_payload)).to_bytes(4, "big") + b"mvhd" + mvhd_payload
+    moov = (8 + len(mvhd)).to_bytes(4, "big") + b"moov" + mvhd
+    ftyp_payload = b"isom" + (512).to_bytes(4, "big") + b"isomiso2"
+    ftyp = (8 + len(ftyp_payload)).to_bytes(4, "big") + b"ftyp" + ftyp_payload
+    return ftyp + moov
+
+
+def _upload_status_video(client, token, data_bytes, filename, mime):
+    return client.post(
+        "/api/chat/upload",
+        headers={"Authorization": f"Bearer {token}"},
+        data={
+            "kind": "video",
+            "scope": "status",
+            "file": (io.BytesIO(data_bytes), filename, mime),
+        },
+        content_type="multipart/form-data",
+    )
+
+
+def test_status_video_duration_limit_is_status_scoped(client, db):
+    from chat_routes import (
+        STATUS_VIDEO_MAX_BYTES,
+        STATUS_VIDEO_MAX_SECONDS,
+        _probe_mp4_duration_seconds,
+    )
+
+    assert STATUS_VIDEO_MAX_SECONDS == 60
+    assert STATUS_VIDEO_MAX_BYTES == 15 * 1024 * 1024
+    assert _probe_mp4_duration_seconds(_fake_mp4(90)) == 90
+    assert _probe_mp4_duration_seconds(_fake_mp4(30)) == 30
+    assert _probe_mp4_duration_seconds(b"not a video at all") is None
+
+    tok, _user = _register_user(client, "vids", "9844440010")
+
+    # Within the limit: accepted.
+    short = _upload_status_video(client, tok, _fake_mp4(30), "short.mp4", "video/mp4")
+    assert short.status_code == 200, short.get_json()
+
+    # Longer than 60s but already compressed to <=15MB: allowed as-is.
+    long_small = _upload_status_video(client, tok, _fake_mp4(90), "long.mp4", "video/mp4")
+    assert long_small.status_code == 200, long_small.get_json()
+
+    # Longer than 60s AND larger than 15MB: rejected with guidance to trim
+    # or compress (the composer handles both before upload).
+    padded_long = _fake_mp4(90) + b"\x00" * (STATUS_VIDEO_MAX_BYTES + 1024)
+    long_res = _upload_status_video(client, tok, padded_long, "long.mp4", "video/mp4")
+    assert long_res.status_code == 400
+    assert "60 seconds" in (long_res.get_json()["message"] or "")
+    assert "15 MB" in (long_res.get_json()["message"] or "")
+
+    # WebM containers are not MP4-parsed: fail open (bounded by the frontend
+    # composer check + size caps), never a false duration rejection.
+    webm_bytes = b"\x1aE\xdf\xa3" + b"\x00" * 64
+    webm_res = _upload_status_video(client, tok, webm_bytes, "clip.webm", "video/webm")
+    assert webm_res.status_code == 200, webm_res.get_json()

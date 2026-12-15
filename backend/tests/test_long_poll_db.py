@@ -216,7 +216,7 @@ def test_chat_token_required_retries_transient_db_error(client, db, monkeypatch)
             return getattr(self._inner, name)
 
         def execute(self, sql, params=()):
-            if "SELECT is_active, min_token_iat" in sql and calls["count"] == 0:
+            if "SELECT role, is_active, min_token_iat" in sql and calls["count"] == 0:
                 calls["count"] += 1
                 raise ValueError(
                     "Hrana: `stream error: interactive transaction was rolled back "

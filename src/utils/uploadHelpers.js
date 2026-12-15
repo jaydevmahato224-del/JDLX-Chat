@@ -265,10 +265,10 @@ export async function validateChatUploadFile(file, { allowedKinds = null } = {})
     const label = declaredKind.charAt(0).toUpperCase() + declaredKind.slice(1)
     const sizeMb = Math.max(limitMb + 1, Math.round(file.size / (1024 * 1024)))
     const hint = declaredKind === 'image'
-      ? `${label} (${sizeMb}MB) must be under ${limitMb}MB — tap Compress to shrink and send cleanly.`
+      ? `This photo is ${sizeMb} MB — photos up to ${limitMb} MB can be sent. Tap Compress to shrink it and send.`
       : declaredKind === 'video'
-        ? `${label} (${sizeMb}MB) must be under ${limitMb}MB. Please compress or trim the video before sending.`
-        : `${label} size must be under ${limitMb}MB.`
+        ? `This video is ${sizeMb} MB — videos up to ${limitMb} MB can be sent. Choose a smaller video, or trim this one.`
+        : `This ${label.toLowerCase()} is ${sizeMb} MB — please choose a file up to ${limitMb} MB.`
     return { ok: false, error: hint, oversized: true, kind: declaredKind }
   }
 

@@ -2271,6 +2271,13 @@ html, body {
   .mobile-chat-pane.mobile-chat-dragging {
     transition: none;
   }
+  /* Respect reduced-motion: pane jumps instead of sliding, matching the
+     presence tracker's zero-delay unmount. */
+  @media (prefers-reduced-motion: reduce) {
+    .mobile-chat-pane {
+      transition: none;
+    }
+  }
 }
 
 /* 4. Fluid Sent & Received Message Bubble Entrances (tail-anchored spring physics) */
@@ -3031,6 +3038,49 @@ button, a, [role="button"], input, textarea, select {
 .touch-scroll {
   -webkit-overflow-scrolling: touch;
   overscroll-behavior: contain;
+}
+
+.status-updates-panel::before {
+  content: "";
+  position: absolute;
+  inset: -80px -30px auto auto;
+  width: 210px;
+  height: 150px;
+  pointer-events: none;
+  background: radial-gradient(circle, rgb(245 158 11 / 0.09), transparent 68%);
+}
+
+.status-stories-reveal {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transform: translateY(-5px);
+  transition:
+    grid-template-rows 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 220ms ease,
+    transform 320ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.status-stories-reveal.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.status-stories-reveal.is-open .status-story-item {
+  animation: status-story-arrive 360ms both cubic-bezier(0.22, 1, 0.36, 1);
+  animation-delay: min(calc(var(--story-index, 0) * 28ms), 196ms);
+}
+
+@keyframes status-story-arrive {
+  from {
+    opacity: 0;
+    transform: translateY(7px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
 }
 
 .pb-safe {

@@ -118,12 +118,12 @@ import {
   classifyRetryStrategy,
   validateChatUploadFile,
 } from '../utils/uploadHelpers'
+import { transcodeVideoFile } from '../utils/videoTrimCompress'
 import { sameId } from '../utils/ids'
 import {
   decryptMessageForRoom,
   exportRoomAesKeyBytes,
   fingerprintPublicKey,
-  getPeerPublicKeyFromConv,
   getRoomSecretFromConv,
   isLegacyV1Room,
   resolveRoomEncryptionState,
@@ -579,7 +579,6 @@ export default function ChatConversation() {
     activeConversation?.blocked_by_me || activeConversation?.blocked_me
   )
   const activeConvIsLegacyOrGroup = isLegacyV1Room(activeConversation)
-  const activeConvPeerKey = getPeerPublicKeyFromConv(activeConversation)
   const activeConvSecret = getRoomSecretFromConv(activeConversation)
   const e2eeSendBlock = useMemo(() => {
     if (!activeConversation) return null
@@ -617,11 +616,26 @@ export default function ChatConversation() {
   const focusViewportTimersRef = useRef([])
 
   // Mobile Edge Swipe-to-Back (iOS / Android Native standard: clientX <= 28px)
-  const [edgeSwipeOffset, setEdgeSwipeOffset] = useState(0)
+  // The drag itself is driven imperatively through refs/DOM (no per-move React
+  // re-render of this whole screen) so the pane tracks the finger at 60fps.
+  // `isEdgeDragging` state only toggles the no-transition class at gesture
+  // start/end. When an overlay covers the chat, the same rightward swipe
+  // closes the TOPMOST overlay first (same LIFO order as Android Back)
+  // instead of dragging the chat pane out from underneath it — that is what
+  // left sheets/profile cards stacked on top of the sliding pane.
   const [isEdgeDragging, setIsEdgeDragging] = useState(false)
   const isEdgeSwipingRef = useRef(false)
   const edgeSwipeStartRef = useRef({ x: 0, y: 0 })
   const edgeHapticFiredRef = useRef(false)
+  const mobileChatPaneRef = useRef(null)
+  const edgePillRef = useRef(null)
+  const edgeSwipeOffsetRef = useRef(0)
+  const edgeVelocityRef = useRef(0)
+  const edgeSamplesRef = useRef([])
+  const edgeOverlayCloseRef = useRef(false)
+  const edgeCancelledRef = useRef(false)
+  const closeTopmostOverlayRef = useRef(null)
+  const hasOpenOverlayRef = useRef(null)
 
   // Modals & Drawers
   const [showAddFriendModal, setShowAddFriendModal] = useState(false)
@@ -1187,23 +1201,46 @@ export default function ChatConversation() {
       activeConversation.contact_public_key || activeConversation.other_user?.public_key || ''
     )
 
-    try {
-      const verifyPayload = JSON.stringify({
-        app: 'JDLX Chat',
-        room: activeConversation.id,
-        p1: myKeyMaterial.slice(0, 32),
-        p2: peerKeyMaterial.slice(0, 32),
-      })
-      QRCode.toDataURL(verifyPayload, {
-        width: 320,
-        margin: 1.5,
-        color: { dark: '#000000', light: '#ffffff' },
-      })
-        .then((url) => { if (!cancelled) setQrCodeDataUrl(url) })
-        .catch((err) => console.error('Failed to generate verification QR code:', err))
-    } catch (err) {
-      console.error('Failed to build verification QR payload:', err)
+    // QR carries each side's full public-key fingerprint (SHA-256 hex of the
+    // complete SPKI, same value the verified-pin compares). Never truncate
+    // the base64 SPKI itself: its first ~32 chars are the constant ASN.1
+    // P-256 header, identical for every user — that made all QRs identical
+    // and a MITM key swap undetectable by scan.
+    const fingerprintOrFallback = async (material) => {
+      const clean = String(material || '').trim()
+      if (!clean) return ''
+      try {
+        const fp = await fingerprintPublicKey(clean)
+        return fp || clean
+      } catch {
+        return clean
+      }
     }
+
+    ;(async () => {
+      try {
+        const [p1, p2] = await Promise.all([
+          fingerprintOrFallback(myKeyMaterial),
+          fingerprintOrFallback(peerKeyMaterial),
+        ])
+        if (cancelled) return
+        const verifyPayload = JSON.stringify({
+          app: 'JDLX Chat',
+          room: activeConversation.id,
+          p1,
+          p2,
+        })
+        const url = await QRCode.toDataURL(verifyPayload, {
+          width: 512,
+          margin: 1.5,
+          errorCorrectionLevel: 'Q',
+          color: { dark: '#000000', light: '#ffffff' },
+        })
+        if (!cancelled) setQrCodeDataUrl(url)
+      } catch (err) {
+        console.error('Failed to build verification QR payload:', err)
+      }
+    })()
 
     async function computeSafetyDigits() {
       try {
@@ -3020,7 +3057,25 @@ export default function ChatConversation() {
   // In-app confirmation sheet. window.confirm() blocks the JS thread, looks
   // broken in the installed PWA/TWA, and ignores dark mode + safe areas.
   const [confirmDialog, setConfirmDialog] = useState(null)
-  const requestConfirm = useCallback((options) => setConfirmDialog(options), [])
+  const confirmDialogOptionsRef = useRef(null)
+  const requestConfirm = useCallback((options) => {
+    confirmDialogOptionsRef.current = options
+    setConfirmDialog(options)
+  }, [])
+  // Plain close used by the dialog's own buttons (it invokes onCancel itself
+  // for cancel paths, and onConfirm after onClose for the confirm path).
+  const handleCloseConfirmDialog = useCallback(() => {
+    confirmDialogOptionsRef.current = null
+    setConfirmDialog(null)
+  }, [])
+  // Esc / hardware-Back close: also resolve promise-style dialogs as cancelled
+  // so awaited confirmations (e.g. video compress) can never hang.
+  const cancelConfirmDialog = useCallback(() => {
+    const options = confirmDialogOptionsRef.current
+    confirmDialogOptionsRef.current = null
+    setConfirmDialog(null)
+    options?.onCancel?.()
+  }, [])
 
   // ── Group chat state/actions (member list, rename, add/remove, leave) ──
   const groupDetailsRef = useRef(groupDetails)
@@ -3310,7 +3365,7 @@ export default function ChatConversation() {
   const contactDialogRef = useDialogA11y(showContactInfoModal, () => setShowContactInfoModal(false))
   const createGroupDialogRef = useDialogA11y(showCreateGroupModal, () => setShowCreateGroupModal(false))
   const addGroupMembersDialogRef = useDialogA11y(showAddGroupMembers, () => setShowAddGroupMembers(false))
-  const confirmDialogRef = useDialogA11y(Boolean(confirmDialog), () => setConfirmDialog(null))
+  const confirmDialogRef = useDialogA11y(Boolean(confirmDialog), cancelConfirmDialog)
   const addFriendDialogRef = useDialogA11y(showAddFriendModal, () => {
     setShowAddFriendModal(false)
     setGlobalSearchQuery('')
@@ -3541,6 +3596,11 @@ export default function ChatConversation() {
     setShowMobileChatMenu(false)
     if (mobileView !== 'chat') {
       setMobileChatSlideIn(false)
+      // Leaving the chat must not leave composer popovers (emoji picker /
+      // attachment tray) open underneath — they would reappear stacked on
+      // top of the next chat visit. Drafts/reply/edit state are untouched.
+      setShowEmojiPicker(false)
+      setShowAttachmentTray(false)
       return undefined
     }
     setShowMobileListMenu(false)
@@ -4023,37 +4083,119 @@ export default function ChatConversation() {
   }, [mobileView, scrollToBottom])
 
   // Mobile Edge Swipe-to-Back gesture handlers
+  // Drag updates go straight to the pane's --mobile-chat-x var and the pill
+  // styles (refs), never through React state, so a finger move costs a style
+  // write instead of re-rendering this entire screen. On release the pane
+  // settles in the SAME task: re-enable the CSS transition (drop the
+  // dragging class) and write the target var together — the browser then
+  // animates from the finger position to the target with no 1-frame hitch
+  // and no flash back to 0% mid-exit.
+  const hideEdgePill = () => {
+    const pill = edgePillRef.current
+    if (!pill) return
+    pill.style.opacity = '0'
+    pill.style.visibility = 'hidden'
+  }
+
+  const updateEdgePill = (offsetPx) => {
+    const pill = edgePillRef.current
+    if (!pill) return
+    const scale = Math.min(0.7 + (offsetPx / 120) * 0.4, 1.1)
+    pill.style.left = `${Math.min(offsetPx * 0.8, 64)}px`
+    pill.style.opacity = String(Math.min(offsetPx / 50, 1))
+    pill.style.visibility = offsetPx > 6 ? 'visible' : 'hidden'
+    pill.style.transform = `translate(-50%, -50%) scale(${scale})`
+  }
+
+  const settleEdgePane = (targetVar) => {
+    const pane = mobileChatPaneRef.current
+    if (pane) {
+      pane.classList.remove('mobile-chat-dragging')
+      pane.style.setProperty('--mobile-chat-x', targetVar)
+    }
+    setIsEdgeDragging(false)
+    hideEdgePill()
+  }
+
+  const cancelEdgeSwipe = () => {
+    edgeCancelledRef.current = true
+    isEdgeSwipingRef.current = false
+    edgeSwipeOffsetRef.current = 0
+    edgeVelocityRef.current = 0
+    edgeSamplesRef.current = []
+    edgeHapticFiredRef.current = false
+    if (!edgeOverlayCloseRef.current) settleEdgePane('0%')
+  }
+
   const handleEdgeTouchStart = (e) => {
     if (mobileView !== 'chat' || e.touches.length !== 1) return
+    // Wide/tablet viewports show list+chat side by side — there is no
+    // pane to swipe back from, so the gesture must stay inert there.
+    if (typeof window !== 'undefined' && isWideChatViewport()) return
     const touch = e.touches[0]
-    if (touch.clientX <= 28) {
-      isEdgeSwipingRef.current = true
-      setIsEdgeDragging(true)
-      edgeSwipeStartRef.current = { x: touch.clientX, y: touch.clientY }
-      edgeHapticFiredRef.current = false
-    } else {
+    if (touch.clientX > 28) {
       isEdgeSwipingRef.current = false
-      setIsEdgeDragging(false)
+      return
+    }
+    isEdgeSwipingRef.current = true
+    edgeCancelledRef.current = false
+    edgeHapticFiredRef.current = false
+    // Overlay covering the chat? This swipe will dismiss the topmost one on
+    // release (like Android Back) and must NOT drag the pane underneath it.
+    edgeOverlayCloseRef.current = Boolean(hasOpenOverlayRef.current?.())
+    edgeSwipeStartRef.current = { x: touch.clientX, y: touch.clientY }
+    edgeSwipeOffsetRef.current = 0
+    edgeVelocityRef.current = 0
+    edgeSamplesRef.current = [{ x: touch.clientX, t: performance.now() }]
+    if (!edgeOverlayCloseRef.current) {
+      setIsEdgeDragging(true)
+      mobileChatPaneRef.current?.classList.add('mobile-chat-dragging')
     }
   }
 
   const handleEdgeTouchMove = (e) => {
-    if (!isEdgeSwipingRef.current || e.touches.length !== 1) return
+    if (!isEdgeSwipingRef.current || edgeCancelledRef.current) return
+    if (e.touches.length !== 1) {
+      cancelEdgeSwipe()
+      return
+    }
     const touch = e.touches[0]
     const deltaX = touch.clientX - edgeSwipeStartRef.current.x
     const deltaY = Math.abs(touch.clientY - edgeSwipeStartRef.current.y)
 
     // Cancel if gesture is predominantly vertical scroll
     if (deltaY > 35 && deltaX < 20) {
-      isEdgeSwipingRef.current = false
-      setIsEdgeDragging(false)
-      setEdgeSwipeOffset(0)
+      cancelEdgeSwipe()
+      return
+    }
+
+    // Flick velocity from recent samples (px/ms), for commit-on-flick.
+    const now = performance.now()
+    const samples = edgeSamplesRef.current
+    samples.push({ x: touch.clientX, t: now })
+    while (samples.length > 1 && now - samples[0].t > 120) samples.shift()
+    if (samples.length > 1) {
+      const first = samples[0]
+      const dt = now - first.t
+      if (dt > 8) edgeVelocityRef.current = (touch.clientX - first.x) / dt
+    }
+
+    if (edgeOverlayCloseRef.current) {
+      // No pane motion while an overlay is up; just track the raw swipe so
+      // release can decide whether to dismiss the topmost overlay.
+      edgeSwipeOffsetRef.current = Math.max(0, deltaX)
       return
     }
 
     if (deltaX > 0) {
-      const clampedOffset = deltaX > 120 ? 120 + (deltaX - 120) * 0.25 : deltaX
-      setEdgeSwipeOffset(clampedOffset)
+      const viewportW = typeof window !== 'undefined' ? window.innerWidth : 390
+      const rubberBanded = deltaX > 120 ? 120 + (deltaX - 120) * 0.25 : deltaX
+      // Hard cap so a long drag across the screen can never park the pane
+      // half-way off-screen (the stacked/clipped look in the bug report).
+      const clampedOffset = Math.min(rubberBanded, Math.max(160, viewportW * 0.55))
+      edgeSwipeOffsetRef.current = clampedOffset
+      mobileChatPaneRef.current?.style.setProperty('--mobile-chat-x', `${clampedOffset}px`)
+      updateEdgePill(clampedOffset)
 
       if (deltaX >= 60 && !edgeHapticFiredRef.current) {
         edgeHapticFiredRef.current = true
@@ -4061,25 +4203,53 @@ export default function ChatConversation() {
       } else if (deltaX < 60) {
         edgeHapticFiredRef.current = false
       }
+    } else if (edgeSwipeOffsetRef.current !== 0) {
+      edgeSwipeOffsetRef.current = 0
+      mobileChatPaneRef.current?.style.setProperty('--mobile-chat-x', '0px')
+      hideEdgePill()
     }
   }
 
-  const handleEdgeTouchEnd = () => {
+  const finishEdgeSwipe = (isCancelled) => {
     if (!isEdgeSwipingRef.current) return
     isEdgeSwipingRef.current = false
-    setIsEdgeDragging(false)
-
-    if (edgeSwipeOffset >= 60) {
-      triggerHaptic('light')
-      setMobileView('list')
-    }
-    // Clear swipe offset on the next frame so .mobile-chat-pane re-enables
-    // its CSS transform transition before animating to 100% (or back to 0%).
-    requestAnimationFrame(() => {
-      setEdgeSwipeOffset(0)
-    })
+    const wasCancelled = isCancelled || edgeCancelledRef.current
+    edgeCancelledRef.current = false
+    const finalOffset = edgeSwipeOffsetRef.current
+    const finalVelocity = edgeVelocityRef.current
+    const overlayClose = edgeOverlayCloseRef.current
+    edgeOverlayCloseRef.current = false
+    edgeSwipeOffsetRef.current = 0
+    edgeVelocityRef.current = 0
+    edgeSamplesRef.current = []
     edgeHapticFiredRef.current = false
+
+    if (overlayClose) {
+      // Same commit bar as a Back press: a deliberate rightward swipe closes
+      // only the topmost overlay; the next swipe then handles the next layer.
+      if (!wasCancelled && (finalOffset >= 60 || (finalOffset >= 24 && finalVelocity > 0.45))) {
+        triggerHaptic('light')
+        closeTopmostOverlayRef.current?.()
+      }
+      return
+    }
+
+    if (wasCancelled) {
+      settleEdgePane('0%')
+      return
+    }
+
+    const commit =
+      finalOffset >= 60 || (finalOffset >= 24 && finalVelocity > 0.45)
+    if (commit) triggerHaptic('light')
+    // Start the CSS settle from the exact finger position, then (on commit)
+    // flip mobileView so presence animates/unmounts the pane at 100%.
+    settleEdgePane(commit ? '100%' : '0%')
+    if (commit) setMobileView('list')
   }
+
+  const handleEdgeTouchEnd = () => finishEdgeSwipe(false)
+  const handleEdgeTouchCancel = () => finishEdgeSwipe(true)
 
   const fileInputRef = useRef(null)
   const mediaRecorderRef = useRef(null)
@@ -5093,70 +5263,116 @@ export default function ChatConversation() {
     }
   })
 
+  // Single source of truth for "close the topmost layer" — used by Android
+  // hardware Back AND by the mobile edge swipe (see handleEdgeTouchStart), so
+  // a swipe can never slide the chat pane out from under a still-open sheet,
+  // menu, picker or call UI. Order is topmost-first (calls, then dialogs /
+  // sheets / popovers, then editing, then leaving the chat) and is unchanged
+  // from the original hardware-back handler.
+  const closeTopmostOverlay = useCallback(() => {
+    const storeState = useChatStore.getState()
+    const c = storeState.activeCall
+    const uid = storeState.chatUser?.id
+    const callFullscreen = Boolean(
+      c && !storeState.callIsMinimized
+      && (c.state === 'active' || (c.state === 'ringing' && String(c.callerId) === String(uid)))
+    )
+    if (callFullscreen) { storeState.minimizeCall(); return true }
+    if (storeState.callEndedInfo) { storeState.dismissCallEnded(); return true }
+    if (storeState.callHistoryOpen) { storeState.closeCallHistory(); return true }
+
+    const s = backHandlerStateRef.current
+    if (s.appOnlyNoticeTitle) {
+      setAppOnlyNoticeTitle('')
+      setAppOnlyNoticeMeta(null)
+      return true
+    }
+    if (s.privacyShieldTarget) { setPrivacyShieldTarget(null); return true }
+    if (s.statusViewerState) { setStatusViewerState(null); return true }
+    if (s.showStatusComposer) { setShowStatusComposer(false); return true }
+    if (s.showCapsuleModal) { setShowCapsuleModal(false); return true }
+    if (s.showMemoriesModal) { setShowMemoriesModal(false); return true }
+    if (s.showGhostModal) { setShowGhostModal(false); return true }
+    if (s.showMoodModal) { setShowMoodModal(false); return true }
+    if (s.confirmDialog) { cancelConfirmDialog(); return true }
+    if (s.imageSendModal?.items?.length) {
+      s.handleRequestCloseImageSendModal?.()
+      return true
+    }
+    if (s.forwardMessage) { setForwardMessage(null); setForwardSearch(''); return true }
+    if (s.selectedPreviewImage) { handleClosePreview(); return true }
+    if (s.friendQuickActionsTarget) { setFriendQuickActionsTarget(null); return true }
+    if (s.showFriendsMenu) { setShowFriendsMenu(false); return true }
+    if (s.showMobileListMenu) { setShowMobileListMenu(false); return true }
+    if (s.showMobileChatMenu) { setShowMobileChatMenu(false); return true }
+    if (s.showSafetyVerificationModal) { setShowSafetyVerificationModal(false); return true }
+    if (s.showDisappearingModal) { setShowDisappearingModal(false); return true }
+    if (s.showStarredModal) { setShowStarredModal(false); return true }
+    if (s.showMuteModal) { setShowMuteModal(false); return true }
+    if (s.showWallpaperModal) { setShowWallpaperModal(false); return true }
+    if (s.showAddGroupMembers) { setShowAddGroupMembers(false); return true }
+    if (s.showCreateGroupModal) { setShowCreateGroupModal(false); return true }
+    if (s.showContactInfoModal) { setShowContactInfoModal(false); return true }
+    if (s.showPwaInstallModal) { setShowPwaInstallModal(false); return true }
+    if (s.showReportModal) { setShowReportModal(false); return true }
+    if (s.showBroadcastComposer) { setShowBroadcastComposer(false); return true }
+    if (s.showFullScreenPromptModal) { setShowFullScreenPromptModal(false); return true }
+    if (s.showNotificationSettings) { setShowNotificationSettings(false); return true }
+    if (s.showManageStorageModal) { setShowManageStorageModal(false); return true }
+    if (s.showNotificationsDrawer) { setShowNotificationsDrawer(false); return true }
+    if (s.showProfileDrawer) { setShowProfileDrawer(false); return true }
+    if (s.showAddFriendModal) { setShowAddFriendModal(false); return true }
+    if (s.showAttachmentTray) { setShowAttachmentTray(false); return true }
+    if (s.showEmojiPicker) { setShowEmojiPicker(false); return true }
+    if (s.actionMessage) { setActionMessage(null); return true }
+    if (s.editingId) { setEditingId(null); return true }
+    if (s.showMenu) { setShowMenu(false); return true }
+    return false
+  }, [handleClosePreview, cancelConfirmDialog])
+
+  // True while any layer above the chat pane is open. The edge swipe checks
+  // this at touchstart (via ref) to decide between "drag pane" and
+  // "dismiss topmost layer on release", mirroring hardware Back exactly.
+  const hasOpenOverlay = useCallback(() => {
+    const storeState = useChatStore.getState()
+    const c = storeState.activeCall
+    const uid = storeState.chatUser?.id
+    const callFullscreen = Boolean(
+      c && !storeState.callIsMinimized
+      && (c.state === 'active' || (c.state === 'ringing' && String(c.callerId) === String(uid)))
+    )
+    if (callFullscreen || storeState.callEndedInfo || storeState.callHistoryOpen) return true
+    const s = backHandlerStateRef.current
+    return Boolean(
+      s.appOnlyNoticeTitle || s.privacyShieldTarget || s.statusViewerState
+      || s.showStatusComposer || s.showCapsuleModal || s.showMemoriesModal
+      || s.showGhostModal || s.showMoodModal || s.confirmDialog
+      || s.imageSendModal?.items?.length || s.forwardMessage
+      || s.selectedPreviewImage || s.friendQuickActionsTarget
+      || s.showFriendsMenu || s.showMobileListMenu || s.showMobileChatMenu
+      || s.showSafetyVerificationModal || s.showDisappearingModal
+      || s.showStarredModal || s.showMuteModal || s.showWallpaperModal
+      || s.showAddGroupMembers || s.showCreateGroupModal
+      || s.showContactInfoModal || s.showPwaInstallModal || s.showReportModal
+      || s.showBroadcastComposer || s.showFullScreenPromptModal
+      || s.showNotificationSettings || s.showManageStorageModal
+      || s.showNotificationsDrawer || s.showProfileDrawer
+      || s.showAddFriendModal || s.showAttachmentTray || s.showEmojiPicker
+      || s.actionMessage || s.editingId || s.showMenu
+    )
+  }, [])
+
+  closeTopmostOverlayRef.current = closeTopmostOverlay
+  hasOpenOverlayRef.current = hasOpenOverlay
+
   useEffect(() => {
     if (!isCapacitorNative()) return undefined
     return registerNativeBackHandler(() => {
-      const storeState = useChatStore.getState()
-      const c = storeState.activeCall
-      const uid = storeState.chatUser?.id
-      const callFullscreen = Boolean(
-        c && !storeState.callIsMinimized
-        && (c.state === 'active' || (c.state === 'ringing' && String(c.callerId) === String(uid)))
-      )
-      if (callFullscreen) { storeState.minimizeCall(); return true }
-      if (storeState.callEndedInfo) { storeState.dismissCallEnded(); return true }
-      if (storeState.callHistoryOpen) { storeState.closeCallHistory(); return true }
-
-      const s = backHandlerStateRef.current
-      if (s.appOnlyNoticeTitle) {
-        setAppOnlyNoticeTitle('')
-        setAppOnlyNoticeMeta(null)
-        return true
-      }
-      if (s.privacyShieldTarget) { setPrivacyShieldTarget(null); return true }
-      if (s.statusViewerState) { setStatusViewerState(null); return true }
-      if (s.showStatusComposer) { setShowStatusComposer(false); return true }
-      if (s.showCapsuleModal) { setShowCapsuleModal(false); return true }
-      if (s.showMemoriesModal) { setShowMemoriesModal(false); return true }
-      if (s.showGhostModal) { setShowGhostModal(false); return true }
-      if (s.showMoodModal) { setShowMoodModal(false); return true }
-      if (s.confirmDialog) { setConfirmDialog(null); return true }
-      if (s.imageSendModal?.items?.length) {
-        s.handleRequestCloseImageSendModal?.()
-        return true
-      }
-      if (s.forwardMessage) { setForwardMessage(null); setForwardSearch(''); return true }
-      if (s.selectedPreviewImage) { handleClosePreview(); return true }
-      if (s.friendQuickActionsTarget) { setFriendQuickActionsTarget(null); return true }
-      if (s.showFriendsMenu) { setShowFriendsMenu(false); return true }
-      if (s.showMobileListMenu) { setShowMobileListMenu(false); return true }
-      if (s.showMobileChatMenu) { setShowMobileChatMenu(false); return true }
-      if (s.showSafetyVerificationModal) { setShowSafetyVerificationModal(false); return true }
-      if (s.showDisappearingModal) { setShowDisappearingModal(false); return true }
-      if (s.showStarredModal) { setShowStarredModal(false); return true }
-      if (s.showMuteModal) { setShowMuteModal(false); return true }
-      if (s.showWallpaperModal) { setShowWallpaperModal(false); return true }
-      if (s.showAddGroupMembers) { setShowAddGroupMembers(false); return true }
-      if (s.showCreateGroupModal) { setShowCreateGroupModal(false); return true }
-      if (s.showContactInfoModal) { setShowContactInfoModal(false); return true }
-      if (s.showPwaInstallModal) { setShowPwaInstallModal(false); return true }
-      if (s.showReportModal) { setShowReportModal(false); return true }
-      if (s.showBroadcastComposer) { setShowBroadcastComposer(false); return true }
-      if (s.showFullScreenPromptModal) { setShowFullScreenPromptModal(false); return true }
-      if (s.showNotificationSettings) { setShowNotificationSettings(false); return true }
-      if (s.showManageStorageModal) { setShowManageStorageModal(false); return true }
-      if (s.showNotificationsDrawer) { setShowNotificationsDrawer(false); return true }
-      if (s.showProfileDrawer) { setShowProfileDrawer(false); return true }
-      if (s.showAddFriendModal) { setShowAddFriendModal(false); return true }
-      if (s.showAttachmentTray) { setShowAttachmentTray(false); return true }
-      if (s.showEmojiPicker) { setShowEmojiPicker(false); return true }
-      if (s.actionMessage) { setActionMessage(null); return true }
-      if (s.editingId) { setEditingId(null); return true }
-      if (s.showMenu) { setShowMenu(false); return true }
-      if (s.mobileView === 'chat') { setMobileView('list'); return true }
+      if (closeTopmostOverlay()) return true
+      if (backHandlerStateRef.current.mobileView === 'chat') { setMobileView('list'); return true }
       return false
     })
-  }, [])
+  }, [closeTopmostOverlay])
 
   // Native incoming-call screen / notification action deep link:
   // jdlxchat://call/<call_id>?action=answer|decline
@@ -5258,6 +5474,7 @@ export default function ChatConversation() {
       setInputText(drafts[conv.id])
     }
     setShowAttachmentTray(false)
+    setShowEmojiPicker(false)
     if (sameId(activeRoomId, conv.id) && mobileView === 'chat') {
       setRoomReselection((version) => version + 1)
     }
@@ -6250,7 +6467,7 @@ export default function ChatConversation() {
     if (firstError) toast.error(firstError)
     if (oversizedMoreImages.length) {
       toast(
-        `Large photo (${formatMediaByteSize(oversizedMoreImages[0].size)}) exceeds the ${CHAT_UPLOAD_LIMITS_MB.image} MB limit — tap Compress in preview to send smoothly.`,
+        `This photo is ${formatMediaByteSize(oversizedMoreImages[0].size)} — photos over ${CHAT_UPLOAD_LIMITS_MB.image} MB need a little compression. Tap Compress in the preview to send it.`,
         { icon: 'ℹ️', duration: 5500 }
       )
     }
@@ -6294,7 +6511,7 @@ export default function ChatConversation() {
       const count = oversizedUncompressed.length
       requestConfirm({
         title: count > 1 ? 'Compress large photos to send?' : 'Compress large photo to send?',
-        message: `${count === 1 ? 'This photo is' : `${count} photos are up to`} ${formatMediaByteSize(maxBytes)}, above the ${CHAT_UPLOAD_LIMITS_MB.image} MB server limit, and may fail in original size. Compress so ${count === 1 ? 'it sends' : 'they send'} smoothly?`,
+        message: `${count === 1 ? 'This photo is' : `These ${count} photos are up to`} ${formatMediaByteSize(maxBytes)} — photos over ${CHAT_UPLOAD_LIMITS_MB.image} MB can't be sent in original size. Compress ${count === 1 ? 'it' : 'them'} a little so ${count === 1 ? 'it sends' : 'they send'} smoothly?`,
         confirmLabel: 'Compress & Send',
         cancelLabel: 'Back to preview',
         destructive: false,
@@ -6497,18 +6714,76 @@ export default function ChatConversation() {
 
     if (oversizedImages.length) {
       toast(
-        `${oversizedImages.length === 1 ? 'Large photo' : `${oversizedImages.length} large photos`} (${formatMediaByteSize(oversizedImages[0].size)}) exceed the ${CHAT_UPLOAD_LIMITS_MB.image} MB limit — tap Compress in preview to send smoothly.`,
+        `${oversizedImages.length === 1 ? 'This photo is' : `These ${oversizedImages.length} photos are up to`} ${formatMediaByteSize(oversizedImages[0].size)} — photos over ${CHAT_UPLOAD_LIMITS_MB.image} MB need a little compression. Tap Compress in the preview to send ${oversizedImages.length === 1 ? 'it' : 'them'}.`,
         { icon: 'ℹ️', duration: 5500 }
       )
     }
 
     if (oversizedVideos.length) {
-      const firstVideo = oversizedVideos[0]
-      const extraVideos = oversizedVideos.length > 1 ? ` (+${oversizedVideos.length - 1} more)` : ''
-      toast.error(
-        `Video (${formatMediaByteSize(firstVideo.file.size)}) exceeds the ${CHAT_UPLOAD_LIMITS_MB.video} MB server limit${extraVideos}. Please compress or trim it under ${CHAT_UPLOAD_LIMITS_MB.video} MB so the server can deliver it.`,
-        { duration: 6500 }
-      )
+      // WhatsApp-style: instead of a hard reject, offer to compress the
+      // video (slightly lower quality) so it can be sent. Only videos that
+      // were already rejected for size reach this branch — normal sends are
+      // untouched, and any compression failure falls back to a friendly
+      // message telling the user what to do next.
+      const toCompress = oversizedVideos.slice(0, MAX_VIDEO_BATCH_COUNT)
+      const firstSize = formatMediaByteSize(oversizedVideos[0].file.size)
+      const alsoCount = oversizedVideos.length - 1
+      const compressAccepted = await new Promise((resolve) => {
+        requestConfirm({
+          title: alsoCount > 0 ? 'Compress videos to send?' : 'Compress this video to send?',
+          message: alsoCount > 0
+            ? `This video is ${firstSize}, and ${alsoCount} more ${alsoCount === 1 ? 'is' : 'are'} also too large. Videos over ${CHAT_UPLOAD_LIMITS_MB.video} MB can't be sent as-is — compress ${alsoCount === 1 ? 'them' : 'them'} a little (slightly lower quality) and send right away?`
+            : `This video is ${firstSize} — videos over ${CHAT_UPLOAD_LIMITS_MB.video} MB can't be sent as-is. Compress it a little (slightly lower quality) and send right away?`,
+          confirmLabel: 'Compress & Send',
+          cancelLabel: 'Not now',
+          destructive: false,
+          onConfirm: () => resolve(true),
+          onCancel: () => resolve(false),
+        })
+      })
+      if (!compressAccepted) {
+        toast.error(
+          `This video is ${firstSize} — videos up to ${CHAT_UPLOAD_LIMITS_MB.video} MB can be sent. Please choose a smaller video or trim this one.`,
+          { duration: 6500 }
+        )
+      } else {
+        const compressToastId = toast.loading('Compressing your video… 0%')
+        for (const { file } of toCompress) {
+          if (
+            !isConversationMountedRef.current ||
+            String(targetRoomId) !== String(activeRoomIdRef.current || '') ||
+            startEpoch !== imageSendEpochRef.current ||
+            (wasMobileChat && mobileViewRef.current !== 'chat')
+          ) {
+            toast.dismiss(compressToastId)
+            return
+          }
+          try {
+            const compressed = await transcodeVideoFile(file, {
+              targetMaxBytes: Math.floor(CHAT_UPLOAD_LIMITS_MB.video * 1024 * 1024 * 0.92),
+              maxDimension: 1280,
+              onProgress: (ratio) => {
+                toast.loading(`Compressing your video… ${Math.round(ratio * 100)}%`, { id: compressToastId })
+              },
+            })
+            const recheck = await validateChatUploadFile(compressed)
+            if (recheck.ok) {
+              mediaFiles.push({ file: compressed, kind: 'video' })
+            } else {
+              toast.error(
+                `This video is still ${formatMediaByteSize(compressed.size)} after compressing — videos up to ${CHAT_UPLOAD_LIMITS_MB.video} MB can be sent. Please trim it shorter and try again.`,
+                { duration: 6500 }
+              )
+            }
+          } catch {
+            toast.error(
+              'Could not compress this video on this device. Please trim it to a shorter clip or choose a smaller video.',
+              { duration: 6500 }
+            )
+          }
+        }
+        toast.success('Video compressed — sending now.', { id: compressToastId })
+      }
     }
 
     if (!imageFiles.length && !mediaFiles.length) {
@@ -6525,7 +6800,7 @@ export default function ChatConversation() {
     const videoEntries = mediaFiles.filter((entry) => entry.kind === 'video')
     if (videoEntries.length > MAX_VIDEO_BATCH_COUNT) {
       const excess = videoEntries.length - MAX_VIDEO_BATCH_COUNT
-      toast.error(`You can send up to ${MAX_VIDEO_BATCH_COUNT} videos at once (${excess} skipped)`)
+      toast.error(`You can send up to ${MAX_VIDEO_BATCH_COUNT} videos at once — ${excess} extra ${excess === 1 ? 'video was' : 'videos were'} skipped.`)
       let dropped = 0
       for (let i = mediaFiles.length - 1; i >= 0 && dropped < excess; i -= 1) {
         if (mediaFiles[i].kind === 'video') {
@@ -8212,7 +8487,6 @@ export default function ChatConversation() {
   const handleCloseWallpaperModal = useCallback(() => setShowWallpaperModal(false), [])
   const handleCloseStarredModal = useCallback(() => setShowStarredModal(false), [])
   const handleClosePwaInstallModal = useCallback(() => setShowPwaInstallModal(false), [])
-  const handleCloseConfirmDialog = useCallback(() => setConfirmDialog(null), [])
   const handleJumpToStarredMessage = useCallback((msgId) => {
     setShowStarredModal(false)
     setShowContactInfoModal(false)
@@ -8375,7 +8649,11 @@ export default function ChatConversation() {
 
   const unseenStatusCount = (friendStatuses || []).reduce((total, friend) => total + (friend.unseen_count || 0), 0)
   const hasStatuses = Boolean(myStatuses?.length || friendStatuses?.length)
-  const showStatusRings = hasStatuses && (unseenStatusCount > 0 || showViewedStatuses)
+  const showStatusRings = hasStatuses && showViewedStatuses
+
+  useEffect(() => {
+    if (unseenStatusCount > 0) setShowViewedStatuses(true)
+  }, [unseenStatusCount])
   const showFirstFriendAction = conversationsLoaded && !conversationsLoading && !conversationsError &&
     conversationTabFilter === 'all' && !conversationFilter.trim() && !friends.length && !conversations.length
 
@@ -9198,155 +9476,217 @@ export default function ChatConversation() {
           )}
 
           {featureFlags?.status_stories !== false && hasStatuses && (
-            <div className={`border-b px-3 ${showStatusRings ? 'py-2' : 'py-1'} ${isLight ? 'border-slate-200 bg-white' : 'border-white/[0.07] bg-[#0f1114]'}`}>
-              <div className={showStatusRings ? 'mb-2' : ''}>
-                {unseenStatusCount > 0 ? (
-                  <span className="text-xs font-semibold">Status <span className="text-amber-700 dark:text-amber-400">· {unseenStatusCount} new</span></span>
-                ) : (
-                  <button type="button" aria-expanded={showStatusRings} onClick={() => setShowViewedStatuses(!showViewedStatuses)}
-                    className="inline-flex min-h-8 items-center gap-1 rounded-lg text-xs font-semibold">
-                    View status <ChevronDown className={`size-3.5 ${showStatusRings ? 'rotate-180' : ''}`} />
-                  </button>
-                )}
-              </div>
-              {showStatusRings && (
-                <div className="flex items-center gap-2 overflow-x-auto pb-0.5 scrollbar-none overscroll-x-contain touch-scroll">
-                  {/* My Status Ring */}
-                  <div className="relative shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        triggerHaptic('light')
-                        if (myStatuses && myStatuses.length > 0) {
-                          setStatusViewerState({ bundleIndex: 0, statusIndex: 0 })
-                        } else {
-                          setShowStatusComposer(true)
-                        }
-                      }}
-                      title={myStatuses?.length > 0 ? `View my status (${myStatuses.length})` : 'Add a 24h status update'}
-                      className={`w-[68px] py-1 px-1 rounded-2xl flex flex-col items-center gap-1.5 active:scale-95 transition-all cursor-pointer select-none ${
-                        isLight ? 'hover:bg-slate-100/80' : 'hover:bg-white/[0.04]'
-                      }`}
-                    >
-                      <div className="relative shrink-0">
-                        <div
-                          className={`rounded-full transition-all ${
-                            myStatuses && myStatuses.length > 0
-                              ? 'p-[2.5px] bg-gradient-to-tr from-amber-400 via-yellow-500 to-rose-500 shadow-xs'
-                              : isLight
-                                ? 'p-[1.5px] border border-dashed border-slate-300'
-                                : 'p-[1.5px] border border-dashed border-zinc-600'
-                          }`}
-                        >
-                          <div className={`w-11 h-11 rounded-full flex items-center justify-center font-semibold text-sm overflow-hidden border-2 ${
-                            isLight
-                              ? 'border-white bg-amber-50 text-amber-800'
-                              : 'border-[#0f1114] bg-[#1a1d22] text-amber-300'
-                          }`}>
-                            <AvatarImage
-                              src={chatUser?.profile_image || chatUser?.avatar}
-                              className="w-full h-full object-cover pointer-events-none"
-                              fallback={(chatUser?.name?.[0] || chatUser?.username?.[0] || 'U').toUpperCase()}
-                            />
-                          </div>
-                        </div>
-                        <span
-                          role="button"
-                          tabIndex={0}
-                          aria-label="Create new status"
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            triggerHaptic('light')
-                            setShowStatusComposer(true)
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault()
-                              e.stopPropagation()
-                              setShowStatusComposer(true)
-                            }
-                          }}
-                          className="absolute -bottom-0.5 -right-0.5 flex h-5 w-5 items-center justify-center rounded-full bg-amber-400 text-[#171204] border-2 border-white dark:border-[#0f1114] shadow-xs hover:scale-110 transition-transform"
-                          title="Post a new status"
-                        >
-                          <Plus className="w-3 h-3 stroke-[2.8]" />
-                        </span>
-                      </div>
-                      <span className={`text-[11px] font-semibold truncate w-full text-center leading-tight ${isLight ? 'text-slate-700' : 'text-zinc-200'}`}>
-                        {myStatuses?.length > 0 ? `My Status (${myStatuses.length})` : 'My Status'}
-                      </span>
-                    </button>
+            <section
+              aria-label="Status updates"
+              className={`status-updates-panel relative isolate overflow-hidden border-b ${
+                isLight
+                  ? 'border-slate-200/90 bg-[#fffdf8] text-slate-950'
+                  : 'border-white/[0.07] bg-[#0f1114] text-white'
+              }`}
+            >
+              <div className="relative z-10 flex min-h-[62px] items-center justify-between gap-3 px-3.5 py-2.5 sm:px-4">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <span className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-[13px] border shadow-sm ${
+                    isLight
+                      ? 'border-amber-200/80 bg-gradient-to-br from-amber-100 to-orange-50 text-amber-700'
+                      : 'border-amber-400/15 bg-gradient-to-br from-amber-400/20 to-orange-500/[0.07] text-amber-300'
+                  }`}>
+                    <Camera className="h-[17px] w-[17px]" strokeWidth={2.2} />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <h2 className="text-[13px] font-extrabold tracking-[-0.01em]">Updates</h2>
+                      <span className={`rounded-full border px-1.5 py-px text-[8px] font-bold uppercase tracking-[0.12em] ${
+                        isLight ? 'border-slate-200 bg-white/80 text-slate-400' : 'border-white/[0.08] bg-white/[0.04] text-zinc-500'
+                      }`}>24h</span>
+                    </div>
+                    <p className={`mt-0.5 truncate text-[10px] font-medium ${isLight ? 'text-slate-500' : 'text-zinc-500'}`}>
+                      Moments from you and your friends
+                    </p>
                   </div>
-
-                  {/* Friends' Active Status Rings */}
-                  {(friendStatuses || []).map((fb) => {
-                    const hasUnseen = (fb.unseen_count || 0) > 0
-                    const displayName =
-                      getContactDisplayName({ friend_id: fb.user_id, name: fb.name, username: fb.username }) ||
-                      fb.name ||
-                      (fb.username ? `@${fb.username}` : 'Friend')
-
-                    return (
-                      <div key={fb.user_id} className="relative shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            triggerHaptic('light')
-                            const bIdx = statusBundles.findIndex((b) => !b.isMe && sameId(b.user_id, fb.user_id))
-                            if (bIdx < 0) return
-                            const firstUnseen = (fb.statuses || []).findIndex((st) => !st.viewed_by_me)
-                            setStatusViewerState({
-                              bundleIndex: bIdx,
-                              statusIndex: firstUnseen >= 0 ? firstUnseen : 0,
-                            })
-                          }}
-                          title={`View ${displayName}'s status (${fb.total_count})`}
-                          className={`w-[68px] py-1 px-1 rounded-2xl flex flex-col items-center gap-1.5 active:scale-95 tap-bounce transition-all cursor-pointer select-none ${
-                            isLight ? 'hover:bg-slate-100/80' : 'hover:bg-white/[0.04]'
-                          }`}
-                        >
-                          <div className="relative shrink-0">
-                            <div
-                              className={`rounded-full transition-all ${
-                                hasUnseen
-                                  ? 'p-[2.5px] bg-gradient-to-tr from-amber-400 via-yellow-500 to-rose-500 shadow-xs'
-                                  : isLight
-                                    ? 'p-[2px] bg-slate-300'
-                                    : 'p-[2px] bg-white/20'
-                              }`}
-                            >
-                              <div className={`w-11 h-11 rounded-full flex items-center justify-center font-semibold text-sm overflow-hidden border-2 ${
-                                isLight
-                                  ? 'border-white bg-slate-100 text-slate-700'
-                                  : 'border-[#0f1114] bg-[#1a1d22] text-zinc-200'
-                              }`}>
-                                <AvatarImage
-                                  src={fb.avatar}
-                                  className="w-full h-full object-cover pointer-events-none"
-                                  fallback={(displayName[0] || 'U').toUpperCase()}
-                                />
-                              </div>
-                            </div>
-                            {fb.unseen_count > 1 && (
-                              <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-amber-400 text-[#171204] text-[9px] font-black flex items-center justify-center border-2 border-white dark:border-[#0f1114]">
-                                {fb.unseen_count}
-                              </span>
-                            )}
-                          </div>
-                          <span className={`text-[11px] truncate w-full text-center leading-tight ${
-                            hasUnseen
-                              ? isLight ? 'font-bold text-slate-900' : 'font-bold text-white'
-                              : isLight ? 'font-medium text-slate-500' : 'font-medium text-zinc-400'
-                          }`}>
-                            {displayName}
-                          </span>
-                        </button>
-                      </div>
-                    )
-                  })}
                 </div>
-              )}
-            </div>
+
+                <button
+                  type="button"
+                  aria-expanded={showStatusRings}
+                  aria-controls="status-stories-list"
+                  aria-label={showStatusRings ? 'Hide status updates' : 'Show status updates'}
+                  onClick={() => {
+                    triggerHaptic('light')
+                    setShowViewedStatuses(!showViewedStatuses)
+                  }}
+                  className={`group flex min-h-9 shrink-0 cursor-pointer items-center gap-2 rounded-full border py-1 pl-1 pr-2.5 text-[10px] font-bold transition-all active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+                    isLight
+                      ? 'border-slate-200/90 bg-white text-slate-500 shadow-sm hover:border-amber-200 hover:text-slate-800'
+                      : 'border-white/[0.08] bg-white/[0.035] text-zinc-400 hover:border-amber-400/25 hover:bg-white/[0.06] hover:text-zinc-100'
+                  }`}
+                >
+                  {unseenStatusCount > 0 && (
+                    <span className="rounded-full bg-gradient-to-r from-amber-300 to-yellow-500 px-2 py-1 text-[9px] font-black tabular-nums text-[#211b08] shadow-sm">
+                      {unseenStatusCount} new
+                    </span>
+                  )}
+                  <span>{showStatusRings ? 'Hide' : 'View'}</span>
+                  <ChevronDown className={`h-3.5 w-3.5 transition-transform duration-300 ${showStatusRings ? 'rotate-180' : 'group-hover:translate-y-0.5'}`} />
+                </button>
+              </div>
+
+              <div className={`status-stories-reveal relative z-10 ${showStatusRings ? 'is-open' : ''}`} aria-hidden={!showStatusRings}>
+                <div className="min-h-0 overflow-hidden">
+                  <div
+                    id="status-stories-list"
+                    inert={!showStatusRings}
+                    className="flex snap-x snap-mandatory items-start gap-1.5 overflow-x-auto overscroll-x-contain px-2.5 pb-3 pt-0.5 scrollbar-none touch-scroll sm:gap-2 sm:px-3"
+                  >
+                    {/* My Status Ring */}
+                    <div className="status-story-item relative shrink-0 snap-start" style={{ '--story-index': 0 }}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          triggerHaptic('light')
+                          if (myStatuses && myStatuses.length > 0) {
+                            setStatusViewerState({ bundleIndex: 0, statusIndex: 0 })
+                          } else {
+                            setShowStatusComposer(true)
+                          }
+                        }}
+                        title={myStatuses?.length > 0 ? `View my status (${myStatuses.length})` : 'Add a 24h status update'}
+                        className={`group flex w-[76px] cursor-pointer select-none flex-col items-center rounded-[18px] border px-1 pb-2 pt-2 transition-all duration-200 active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 sm:w-[82px] ${
+                          isLight
+                            ? 'border-amber-200/70 bg-gradient-to-b from-amber-50/90 to-white shadow-[0_3px_12px_rgba(146,94,10,0.06)] hover:-translate-y-0.5 hover:border-amber-300 hover:shadow-md'
+                            : 'border-amber-400/15 bg-gradient-to-b from-amber-400/[0.08] to-white/[0.025] shadow-[0_3px_14px_rgba(0,0,0,0.12)] hover:-translate-y-0.5 hover:border-amber-400/30 hover:bg-amber-400/[0.08]'
+                        }`}
+                      >
+                        <span className="relative mb-1.5 block shrink-0">
+                          <span className={`block rounded-full p-[2.5px] ${
+                            myStatuses && myStatuses.length > 0
+                              ? 'status-story-ring bg-gradient-to-tr from-amber-400 via-yellow-500 to-rose-500'
+                              : isLight
+                                ? 'border border-dashed border-amber-300 bg-amber-50'
+                                : 'border border-dashed border-amber-400/30 bg-amber-400/[0.04]'
+                          }`}>
+                            <span className={`flex h-[50px] w-[50px] items-center justify-center overflow-hidden rounded-full border-[3px] text-sm font-bold ${
+                              isLight ? 'border-white bg-amber-50 text-amber-800' : 'border-[#141414] bg-[#1a1d22] text-amber-300'
+                            }`}>
+                              <AvatarImage
+                                src={chatUser?.profile_image || chatUser?.avatar}
+                                className="h-full w-full object-cover pointer-events-none"
+                                fallback={(chatUser?.name?.[0] || chatUser?.username?.[0] || 'U').toUpperCase()}
+                              />
+                            </span>
+                          </span>
+                          <span
+                            role="button"
+                            tabIndex={0}
+                            aria-label="Create new status"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              triggerHaptic('light')
+                              setShowStatusComposer(true)
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault()
+                                e.stopPropagation()
+                                setShowStatusComposer(true)
+                              }
+                            }}
+                            className={`absolute -bottom-0.5 -right-0.5 flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-full border-[2.5px] bg-gradient-to-br from-yellow-300 to-amber-500 text-[#171204] shadow-md transition-transform hover:scale-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+                              isLight ? 'border-white' : 'border-[#141414]'
+                            }`}
+                            title="Post a new status"
+                          >
+                            <Plus className="h-3 w-3 stroke-[3]" />
+                          </span>
+                        </span>
+                        <span className={`w-full truncate text-center text-[11px] font-bold leading-tight ${isLight ? 'text-slate-800' : 'text-zinc-100'}`}>
+                          Your status
+                        </span>
+                        <span className={`mt-1 max-w-full truncate text-[9px] font-medium leading-none ${isLight ? 'text-amber-700' : 'text-amber-300/80'}`}>
+                          {myStatuses?.length > 0 ? `${myStatuses.length} update${myStatuses.length > 1 ? 's' : ''}` : 'Add update'}
+                        </span>
+                      </button>
+                    </div>
+
+                    <div aria-hidden="true" className={`mx-0.5 h-[58px] w-px shrink-0 self-center ${isLight ? 'bg-slate-200/80' : 'bg-white/[0.07]'}`} />
+
+                    {/* Friends' Active Status Rings */}
+                    {(friendStatuses || []).map((fb, friendIndex) => {
+                      const hasUnseen = (fb.unseen_count || 0) > 0
+                      const displayName =
+                        getContactDisplayName({ friend_id: fb.user_id, name: fb.name, username: fb.username }) ||
+                        fb.name ||
+                        (fb.username ? `@${fb.username}` : 'Friend')
+
+                      return (
+                        <div key={fb.user_id} className="status-story-item relative shrink-0 snap-start" style={{ '--story-index': friendIndex + 1 }}>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              triggerHaptic('light')
+                              const bIdx = statusBundles.findIndex((b) => !b.isMe && sameId(b.user_id, fb.user_id))
+                              if (bIdx < 0) return
+                              const firstUnseen = (fb.statuses || []).findIndex((st) => !st.viewed_by_me)
+                              setStatusViewerState({
+                                bundleIndex: bIdx,
+                                statusIndex: firstUnseen >= 0 ? firstUnseen : 0,
+                              })
+                            }}
+                            title={`View ${displayName}'s status (${fb.total_count})`}
+                            className={`group flex w-[76px] cursor-pointer select-none flex-col items-center rounded-[18px] border border-transparent px-1 pb-2 pt-2 transition-all duration-200 active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 sm:w-[82px] ${
+                              isLight
+                                ? 'hover:-translate-y-0.5 hover:border-slate-200/80 hover:bg-white hover:shadow-sm'
+                                : 'hover:-translate-y-0.5 hover:border-white/[0.07] hover:bg-white/[0.04]'
+                            }`}
+                          >
+                            <span className="relative mb-1.5 block shrink-0">
+                              <span className={`block rounded-full p-[2.5px] ${
+                                hasUnseen
+                                  ? 'status-story-ring bg-gradient-to-tr from-amber-300 via-yellow-500 to-rose-500 shadow-[0_0_14px_rgba(245,158,11,0.16)]'
+                                  : isLight
+                                    ? 'border-[2px] border-slate-200 bg-slate-100'
+                                    : 'border-[2px] border-white/10 bg-white/[0.03]'
+                              }`}>
+                                <span className={`flex h-[50px] w-[50px] items-center justify-center overflow-hidden rounded-full border-[3px] text-sm font-bold ${
+                                  isLight ? 'border-[#fffdf8] bg-slate-100 text-slate-700' : 'border-[#111315] bg-[#1a1d22] text-zinc-200'
+                                }`}>
+                                  <AvatarImage
+                                    src={fb.avatar}
+                                    className={`h-full w-full object-cover pointer-events-none ${hasUnseen ? '' : 'opacity-80'}`}
+                                    fallback={(displayName[0] || 'U').toUpperCase()}
+                                  />
+                                </span>
+                              </span>
+                              {fb.unseen_count > 0 && (
+                                <span className={`absolute -right-1 -top-0.5 flex h-[18px] min-w-[18px] items-center justify-center rounded-full border-2 bg-amber-400 px-1 text-[9px] font-black tabular-nums text-[#211b08] shadow-sm ${
+                                  isLight ? 'border-[#fffdf8]' : 'border-[#111315]'
+                                }`}>
+                                  {fb.unseen_count}
+                                </span>
+                              )}
+                            </span>
+                            <span className={`w-full truncate text-center text-[11px] leading-tight ${
+                              hasUnseen
+                                ? isLight ? 'font-bold text-slate-900' : 'font-bold text-white'
+                                : isLight ? 'font-semibold text-slate-500' : 'font-medium text-zinc-400'
+                            }`}>
+                              {displayName}
+                            </span>
+                            <span className={`mt-1 text-[9px] font-semibold leading-none ${
+                              hasUnseen
+                                ? isLight ? 'text-amber-700' : 'text-amber-300/80'
+                                : isLight ? 'text-slate-400' : 'text-zinc-600'
+                            }`}>
+                              {hasUnseen ? 'New update' : 'Viewed'}
+                            </span>
+                          </button>
+                        </div>
+                      )
+                    })}
+                  </div>
+                </div>
+              </div>
+            </section>
           )}
 
           {/* Phonebook Contact Suggestions Strip (Contacts already on JDLX Chat) */}
@@ -10461,12 +10801,13 @@ export default function ChatConversation() {
         {/* ══════════════════════════════════════════════════════════════ */}
         {/* RIGHT PANE: ACTIVE CHAT CONVERSATION VIEW                     */}
         {/* ══════════════════════════════════════════════════════════════ */}
-        <main 
+        <main
+          ref={mobileChatPaneRef}
           style={{
             touchAction: 'pan-y',
             overscrollBehaviorX: 'none',
-            '--mobile-chat-x': edgeSwipeOffset > 0
-              ? `${edgeSwipeOffset}px`
+            '--mobile-chat-x': edgeSwipeOffsetRef.current > 0
+              ? `${edgeSwipeOffsetRef.current}px`
               : mobileChatPresence.isClosing
                 ? '100%'
                 : mobileChatSlideIn
@@ -10476,7 +10817,7 @@ export default function ChatConversation() {
           onTouchStart={handleEdgeTouchStart}
           onTouchMove={handleEdgeTouchMove}
           onTouchEnd={handleEdgeTouchEnd}
-          onTouchCancel={handleEdgeTouchEnd}
+          onTouchCancel={handleEdgeTouchCancel}
           className={`relative w-full max-w-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:transition-colors jdlx-privacy-sensitive ${
             isLight ? 'bg-[#f6f7f9]' : 'bg-[#090a0c]'
           } ${
@@ -10487,19 +10828,22 @@ export default function ChatConversation() {
               : 'hidden md:flex'
           }`}
         >
-          {/* Floating Edge Swipe-to-Back Visual Pill (iOS / Android Native standard) */}
-          {edgeSwipeOffset > 6 && (
-            <div 
-              style={{
-                left: `${Math.min(edgeSwipeOffset * 0.8, 64)}px`,
-                opacity: Math.min(edgeSwipeOffset / 50, 1),
-                transform: `translateY(-50%) scale(${Math.min(0.7 + (edgeSwipeOffset / 120) * 0.4, 1.1)})`,
-              }}
-              className="pointer-events-none absolute top-1/2 z-50 flex h-10 w-10 -translate-x-1/2 items-center justify-center rounded-full bg-amber-400 text-[#171204] shadow-lg shadow-amber-500/20 transition-transform"
-            >
-              <ArrowLeft className={`w-5 h-5 transition-transform duration-150 ${edgeSwipeOffset >= 60 ? 'scale-125 stroke-[2.5]' : 'stroke-2'}`} />
-            </div>
-          )}
+          {/* Floating Edge Swipe-to-Back Visual Pill (iOS / Android Native standard).
+              Always mounted; position/opacity are driven imperatively via ref
+              during the drag (updateEdgePill) so it never pops in/out. */}
+          <div
+            ref={edgePillRef}
+            aria-hidden="true"
+            style={{
+              left: '0px',
+              opacity: 0,
+              visibility: 'hidden',
+              transform: 'translate(-50%, -50%) scale(0.7)',
+            }}
+            className="pointer-events-none absolute top-1/2 z-50 flex h-10 w-10 items-center justify-center rounded-full bg-amber-400 text-[#171204] shadow-lg shadow-amber-500/20"
+          >
+            <ArrowLeft className="w-5 h-5 stroke-2" />
+          </div>
 
           {teamUpdatesOpen && !activeRoomId ? (
             (mobileChatPresence.mounted || isWideChatViewport()) && (
@@ -10721,11 +11065,6 @@ export default function ChatConversation() {
                           <span className="hidden sm:flex items-center gap-1 text-[10px] font-medium text-amber-600 dark:text-amber-400 truncate" title="Room-secret encrypted chat (legacy/group)">
                             <Lock className="w-2.5 h-2.5 shrink-0" />
                             <span>{activeConversation?.is_group ? 'Group encrypted' : 'Legacy room'}</span>
-                          </span>
-                        ) : (activeConvPeerKey && !identityNeedsPassphrase) ? (
-                          <span className="hidden sm:flex items-center gap-1 text-[10px] font-medium text-emerald-600 dark:text-emerald-400 truncate" title="End-to-End Encrypted Messaging (ECDH v2)">
-                            <Lock className="w-2.5 h-2.5 shrink-0" />
-                            <span>Text E2EE</span>
                           </span>
                         ) : activeConversation?._fromCache ? (
                           <span className="hidden sm:flex items-center gap-1 text-[10px] font-medium text-amber-600 dark:text-amber-400 truncate" title="Syncing encryption keys">
@@ -11149,37 +11488,7 @@ export default function ChatConversation() {
                   !activeWallpaperClass ? (isLight ? 'bg-[#f8f9fb]' : 'bg-[#0b0d10]') : ''
                 }`}
               >
-                {/* Subtle End-to-End Encrypted Background Watermark (clipped inside inset-0 so rotated/scaled layers never expand scrollWidth) */}
-                {(roomScreenshotProtected || roomProfileProtected) && (
-                  <div
-                    aria-hidden="true"
-                    className="pointer-events-none absolute inset-0 z-0 overflow-hidden select-none"
-                  >
-                    <div className="h-full w-full opacity-[0.03] dark:opacity-[0.045] flex flex-wrap gap-x-16 gap-y-12 p-8 font-mono text-[10.5px] font-bold uppercase tracking-widest text-current rotate-[-12deg] scale-125">
-                      {Array.from({ length: 32 }).map((_, i) => (
-                        <span key={i} className="whitespace-nowrap">
-                          🔒 End-to-End Encrypted
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                )}
-                {/* WhatsApp-Style End-to-End Encryption Notice (Appears only once messages are loaded) */}
                 <div ref={messagesContentRef} className="relative z-10 w-full min-w-0 max-w-full overflow-x-clip px-3 py-4 sm:px-6 space-y-1.5">
-                {!((messagesLoading || (activeRoomId && !sameId(initialRoomFetchedRef.current, activeRoomId))) && (!messages || messages.length === 0)) && (
-                  <div className="w-full flex justify-center my-3 px-3 select-none animate-in fade-in duration-300">
-                    <div className={`max-w-[92%] sm:max-w-sm rounded-2xl px-3.5 py-2 text-center flex items-center justify-center gap-2 border shadow-xs ${
-                      isLight 
-                        ? 'bg-amber-50/90 border-amber-200/80 text-amber-900' 
-                        : 'bg-[#14171c]/95 border-amber-500/20 text-amber-100/90'
-                    }`}>
-                      <Lock className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                      <p className="text-[11px] leading-snug font-medium">
-                        Messages and calls are end-to-end encrypted. No one outside of this chat, not even JDLX, can read them.
-                      </p>
-                    </div>
-                  </div>
-                )}
 
                 {/* Sealed Secret Message Capsule Countdown Strip */}
                 {featureFlags?.secret_capsule !== false && activeScheduledCapsules.length > 0 && (() => {

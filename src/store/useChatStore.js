@@ -95,6 +95,7 @@ import {
   decryptMessageForRoom,
   encryptIdentityBackup,
   decryptIdentityBackup,
+  identityBackupVerifierForBlob,
   isEncryptedIdentityBackup,
   validateRecoveryPinStrength,
   encryptPersonalMemory,
@@ -1266,7 +1267,8 @@ async function decryptStoredMessage(m, roomId, activeConv, identity) {
   // local copy for this account and message.
   if (dec.locked && identity && !state.identityNeedsPassphrase && m.archive_version && !m.deleted) {
     const saved = await readHistoryMessage(currentMyId, roomId, m.id, identity)
-    if (saved?.archive_version === m.archive_version && saved.raw_message === raw && saved.media_url === m.media_url) {
+    const sameMediaBase = (a, b) => String(a || '').split('?')[0] === String(b || '').split('?')[0]
+    if (saved?.archive_version === m.archive_version && saved.raw_message === raw && sameMediaBase(saved.media_url, m.media_url)) {
       return { ...saved, ...m, message: saved.message, _locked: false }
     }
   }
@@ -1325,7 +1327,11 @@ async function ensureLocalIdentity(get, set) {
         identity = await restoreIdentityFromJwkString(uid, backup, { extractable: false })
       }
       if (!identity?.privateKey) {
-        identity = await getOrCreateIdentityKeypair(uid)
+        // Born extractable on purpose: the first Recovery PIN setup must be
+        // able to back up THIS key (saveRecoveryPin then hardens the local
+        // copy to non-extractable). A non-extractable newborn could only be
+        // backed up by rotating it — silently orphaning its messages.
+        identity = await getOrCreateIdentityKeypair(uid, null, { extractable: true })
       }
     }
     if (!identity) return null
@@ -2117,7 +2123,7 @@ export const useChatStore = create((set, get) => ({
     let identity = get().identityKeypair
     if (!identity) {
       const uid = get().chatUser?.id
-      identity = uid ? await getOrCreateIdentityKeypair(uid) : null
+      identity = uid ? await getOrCreateIdentityKeypair(uid, null, { extractable: true }) : null
       if (identity) {
         set({
           identityKeypair: identity,
@@ -2247,7 +2253,7 @@ export const useChatStore = create((set, get) => ({
   // Encrypt this device's identity key with a recovery PIN and store only the
   // ciphertext on the server. Cross-device restore stays available, but the
   // backend cannot decrypt the backup.
-  saveRecoveryPin: async (passphrase, currentPassphrase = '') => {
+  saveRecoveryPin: async (passphrase, currentPassphrase = '', options = {}) => {
     const token = get().chatToken
     const uid = get().chatUser?.id
     const pin = typeof passphrase === 'string' ? passphrase.trim() : ''
@@ -2300,20 +2306,61 @@ export const useChatStore = create((set, get) => ({
           }
           encryptedBackup = await encryptIdentityBackup(backupJwk, pin)
         } else {
-          // Initial backup on a device whose identity was born non-extractable:
-          // mint a backed-up pair atomically, seal it under PIN, and keep only
-          // the non-extractable hardened copy locally.
-          const minted = await createBackedUpIdentityKeypair(uid, pin)
-          if (!minted?.identity || !minted?.encryptedBackup) {
-            return { success: false, error: 'Could not create encrypted recovery backup' }
+          // No PIN-encrypted backup yet, and the local identity cannot be
+          // exported (born non-extractable by an older build). Two safe paths
+          // before any key rotation is even considered:
+          let preservedLegacy = false
+          if (blob && typeof blob === 'string') {
+            // Legacy plaintext server backup for THIS identity: seal that
+            // exact key under the PIN instead of replacing it.
+            try {
+              const legacyJwk = JSON.parse(blob)
+              if (legacyJwk?.jwkPrivate && legacyJwk?.publicKeyB64 === identity.publicKeyB64) {
+                backupJwk = blob
+                jwkPrivate = legacyJwk.jwkPrivate
+                jwkPublic = legacyJwk.jwkPublic || null
+                encryptedBackup = await encryptIdentityBackup(backupJwk, pin)
+                preservedLegacy = Boolean(encryptedBackup)
+              }
+            } catch {
+              /* not a parseable legacy backup — fall through */
+            }
           }
-          nextIdentity = minted.identity
-          targetPublicKeyB64 = minted.identity.publicKeyB64
-          encryptedBackup = minted.encryptedBackup
+          if (!preservedLegacy) {
+            // Rotating here would discard the current private key and make
+            // every message encrypted to it unreadable. Refuse until the UI
+            // has shown the warning and the user explicitly continues.
+            if (options?.allowIdentityRotation !== true) {
+              return {
+                success: false,
+                rotationWarning: true,
+                error: 'Setting a Recovery PIN on this device will create a new encryption key. Messages encrypted with your current key may no longer open here.'
+              }
+            }
+            // Initial backup on a device whose identity was born non-extractable:
+            // mint a backed-up pair atomically, seal it under PIN, and keep only
+            // the non-extractable hardened copy locally.
+            const minted = await createBackedUpIdentityKeypair(uid, pin)
+            if (!minted?.identity || !minted?.encryptedBackup) {
+              return { success: false, error: 'Could not create encrypted recovery backup' }
+            }
+            nextIdentity = minted.identity
+            targetPublicKeyB64 = minted.identity.publicKeyB64
+            encryptedBackup = minted.encryptedBackup
+          }
         }
       }
 
       if (!encryptedBackup) return { success: false, error: 'Could not encrypt the recovery backup' }
+
+      // Proof verifier for server-side lockout clearing on future unlocks:
+      // the server only ever sees this HMAC, never the PIN or derived key.
+      let backupVerifier = ''
+      try {
+        backupVerifier = (await identityBackupVerifierForBlob(encryptedBackup, pin)) || ''
+      } catch {
+        backupVerifier = ''
+      }
 
       const res = await apiFetch('/chat/keys', {
         method: 'POST',
@@ -2323,7 +2370,8 @@ export const useChatStore = create((set, get) => ({
         },
         body: JSON.stringify({
           public_key: targetPublicKeyB64,
-          identity_backup: encryptedBackup
+          identity_backup: encryptedBackup,
+          ...(backupVerifier ? { identity_backup_verifier: backupVerifier } : {})
         })
       })
       const json = await res.json().catch(() => ({}))
@@ -2419,14 +2467,25 @@ export const useChatStore = create((set, get) => ({
       const identity = await restoreIdentityFromJwkString(uid, jwkString)
       if (!identity) return { success: false, error: 'Could not restore the encryption key' }
 
-      apiFetch('/chat/keys/backup/attempt', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ status: 'succeeded' }),
-      }).catch(() => {})
+      // Report success WITH proof (HMAC verifier of the derived key): the
+      // server only clears the brute-force lockout on a matching verifier,
+      // so a bare "succeeded" claim can no longer reset it. Fire-and-forget
+      // as before — unlock success never waits on this.
+      ;(async () => {
+        try {
+          const verifier = await identityBackupVerifierForBlob(blob, passphrase).catch(() => null)
+          await apiFetch('/chat/keys/backup/attempt', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify(verifier ? { status: 'succeeded', verifier } : { status: 'succeeded' }),
+          })
+        } catch {
+          /* ignore */
+        }
+      })()
 
       set({
         identityKeypair: identity,
@@ -2463,7 +2522,7 @@ export const useChatStore = create((set, get) => ({
       // new keypair; otherwise getOrCreateIdentityKeypair returns the old key.
       clearUserChatCaches(uid)
       await clearIdentity(uid)
-      const identity = await getOrCreateIdentityKeypair(uid)
+      const identity = await getOrCreateIdentityKeypair(uid, null, { extractable: true })
       if (!identity) return { success: false, error: 'Could not create a new encryption key' }
       set({
         identityKeypair: identity,
@@ -8151,7 +8210,7 @@ export const useChatStore = create((set, get) => ({
         if (get().identityNeedsPassphrase) {
           return { success: false, error: 'Please unlock your E2EE Recovery PIN first to encrypt saved memories.' }
         }
-        identity = await getOrCreateIdentityKeypair(uid)
+        identity = await getOrCreateIdentityKeypair(uid, null, { extractable: true })
         if (identity) {
           set({
             identityKeypair: identity,

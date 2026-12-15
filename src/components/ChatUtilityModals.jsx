@@ -298,11 +298,17 @@ const ConfirmActionDialogContent = memo(function ConfirmActionDialogContent({
   onClose,
 }) {
   const [checkboxChecked, setCheckboxChecked] = useState(Boolean(active.checkboxDefaultChecked))
+  // Optional promise-style dialogs (e.g. video compress confirm) resolve on
+  // cancel too; dialogs without onCancel keep the exact previous behaviour.
+  const handleCancel = () => {
+    active.onCancel?.()
+    onClose()
+  }
 
   return (
     <div
       role="presentation"
-      onClick={onClose}
+      onClick={handleCancel}
       className={`fixed inset-0 z-[70] bg-black/75 backdrop-blur-md flex items-center justify-center p-4 ${backdropMotionClass(presence.isClosing)}`}
     >
       <div
@@ -325,7 +331,7 @@ const ConfirmActionDialogContent = memo(function ConfirmActionDialogContent({
 
         <button
           type="button"
-          onClick={onClose}
+          onClick={handleCancel}
           className={`absolute top-4 right-4 p-1.5 rounded-xl transition cursor-pointer ${
             isLight ? 'hover:bg-slate-100 text-slate-500' : 'hover:bg-white/10 text-zinc-400'
           }`}
@@ -383,7 +389,7 @@ const ConfirmActionDialogContent = memo(function ConfirmActionDialogContent({
           <button
             type="button"
             autoFocus
-            onClick={onClose}
+            onClick={handleCancel}
             className={`flex-1 py-2.5 px-4 rounded-xl text-xs font-bold border transition-all active:scale-95 cursor-pointer text-center ${
               isLight
                 ? 'bg-slate-100 hover:bg-slate-200 border-slate-200 text-slate-700'

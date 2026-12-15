@@ -315,3 +315,228 @@ def test_broadcast_existing_all_mode_unchanged(client, db, make_user, mint_token
     assert res.status_code == 200, res.get_json()
     assert res.get_json()["data"]["delivered"] >= 1
     assert res.get_json()["data"]["push_sent"] == 0
+
+
+def test_db_browser_requires_super_admin_and_redacts_secrets(client, db, make_user, mint_token):
+    """DB Browser must not leak hashes/tokens to low-privilege panel roles.
+
+    - tables + row endpoints: super-admin only (403 for manager/support)
+    - browser rows: sensitive values masked even for super-admin, while
+      ordinary columns stay visible (grid shape/flow unchanged)
+    - SQL console: super-admin unchanged; non-super reads keep working but
+      cannot reference or receive sensitive columns
+    """
+    super_headers = _hdr(make_user, mint_token, email="ctl_db_super@example.com")
+    mgr_headers = _hdr(make_user, mint_token, role="manager", email="ctl_db_mgr2@example.com")
+    support_headers = _hdr(make_user, mint_token, role="support_admin", email="ctl_db_sup@example.com")
+
+    # Plant sentinels that must never come back raw to non-super callers,
+    # and must be masked in the browser even for the super-admin.
+    uid = _make_chat_user(db, username="db_leak_probe", phone="9855556666")
+    db.execute("UPDATE chat_users SET password_hash = 'pbkdf2:SENTINEL_HASH_VALUE' WHERE id = ?", (uid,))
+    db.execute(
+        "INSERT OR REPLACE INTO chat_system_config (key, value) VALUES ('jwt_fallback_secret', 'SENTINEL_JWT_SECRET'), ('probe_visible_key', 'visible-value')"
+    )
+    db.execute(
+        "INSERT OR REPLACE INTO admin_env_overrides (env_key, env_value, previous_value) VALUES ('PROBE_SECRET_ENV', 'SENTINEL_ENV_VALUE', 'SENTINEL_PREV_VALUE')"
+    )
+    db.commit()
+
+    # Low-privilege panel roles: both browser endpoints are super-only.
+    for hdrs in (mgr_headers, support_headers):
+        assert client.get("/api/chat/admin/db/tables?counts=1", headers=hdrs).status_code == 403
+        assert client.get("/api/chat/admin/db/table/chat_users", headers=hdrs).status_code == 403
+
+    # Super-admin browser: works, ordinary data visible, secrets masked.
+    tables = client.get("/api/chat/admin/db/tables?counts=1", headers=super_headers)
+    assert tables.status_code == 200, tables.get_json()
+    rows_res = client.get("/api/chat/admin/db/table/chat_users?limit=50", headers=super_headers)
+    assert rows_res.status_code == 200, rows_res.get_json()
+    body = rows_res.get_data(as_text=True)
+    assert "SENTINEL_HASH_VALUE" not in body
+    rows = rows_res.get_json()["data"]["rows"]
+    mine = [r for r in rows if r.get("username") == "db_leak_probe"]
+    assert mine and mine[0]["password_hash"] == "[REDACTED]"
+
+    kv_res = client.get("/api/chat/admin/db/table/chat_system_config?limit=200", headers=super_headers)
+    assert kv_res.status_code == 200, kv_res.get_json()
+    kv_body = kv_res.get_data(as_text=True)
+    assert "SENTINEL_JWT_SECRET" not in kv_body
+    kv_rows = {r["key"]: r["value"] for r in kv_res.get_json()["data"]["rows"]}
+    assert kv_rows["jwt_fallback_secret"] == "[REDACTED]"
+    assert kv_rows["probe_visible_key"] == "visible-value"
+
+    env_res = client.get("/api/chat/admin/db/table/admin_env_overrides?limit=50", headers=super_headers)
+    assert env_res.status_code == 200, env_res.get_json()
+    assert "SENTINEL_ENV_VALUE" not in env_res.get_data(as_text=True)
+    assert "SENTINEL_PREV_VALUE" not in env_res.get_data(as_text=True)
+
+    # SQL console, non-super: explicit sensitive reference blocked...
+    blocked = client.post("/api/chat/admin/db/query", headers=mgr_headers, json={
+        "sql": "SELECT password_hash FROM chat_users WHERE id = %d" % uid,
+    })
+    assert blocked.status_code == 403, blocked.get_json()
+    # ...SELECT * still runs (flow intact) but secret columns come back masked.
+    starred = client.post("/api/chat/admin/db/query", headers=mgr_headers, json={
+        "sql": "SELECT * FROM chat_users WHERE id = %d" % uid,
+    })
+    assert starred.status_code == 200, starred.get_json()
+    assert "SENTINEL_HASH_VALUE" not in starred.get_data(as_text=True)
+    starred_rows = starred.get_json()["data"]["rows"]
+    assert starred_rows and starred_rows[0]["password_hash"] == "[REDACTED]"
+    assert starred_rows[0]["username"] == "db_leak_probe"
+    # Ordinary reads are unaffected for non-super callers.
+    ordinary = client.post("/api/chat/admin/db/query", headers=mgr_headers, json={
+        "sql": "SELECT id, username FROM chat_users WHERE id = %d" % uid,
+    })
+    assert ordinary.status_code == 200
+    assert ordinary.get_json()["data"]["rows"][0]["username"] == "db_leak_probe"
+
+    # SQL console, super-admin: unchanged audited flow, raw values visible.
+    super_sel = client.post("/api/chat/admin/db/query", headers=super_headers, json={
+        "sql": "SELECT password_hash FROM chat_users WHERE id = %d" % uid,
+    })
+    assert super_sel.status_code == 200, super_sel.get_json()
+    assert super_sel.get_json()["data"]["rows"][0]["password_hash"] == "pbkdf2:SENTINEL_HASH_VALUE"
+
+
+def test_rate_limit_clear_requires_super_admin(client, db, make_user, mint_token):
+    """Clearing rate-limit buckets (bulk or single) is super-admin only:
+    config-admins (manager/admin) must not be able to defeat brute-force
+    lockouts. Other maintenance actions stay config-admin flows."""
+    super_headers = _hdr(make_user, mint_token, email="ctl_rl_super@example.com")
+    mgr_headers = _hdr(make_user, mint_token, role="manager", email="ctl_rl_mgr@example.com")
+    admin_headers = _hdr(make_user, mint_token, role="admin", email="ctl_rl_admin@example.com")
+
+    def _seed():
+        db.execute("DELETE FROM chat_rate_limits")
+        db.execute(
+            "INSERT INTO chat_rate_limits (key, window_start, count) VALUES ('login:203.0.113.9', 1700000000, 9), ('register:203.0.113.10', 1700000000, 3)"
+        )
+        db.commit()
+
+    def _count():
+        return db.execute("SELECT COUNT(*) FROM chat_rate_limits").fetchone()[0]
+
+    _seed()
+    # Manager/admin: bulk clear and single-bucket reset are both denied,
+    # and the buckets survive (lockout cannot be bypassed).
+    for hdrs in (mgr_headers, admin_headers):
+        assert client.delete("/api/chat/admin/security/rate-limits", headers=hdrs).status_code == 403
+        assert client.delete(
+            "/api/chat/admin/security/rate-limits?key=login%3A203.0.113.9", headers=hdrs
+        ).status_code == 403
+        assert client.post("/api/chat/admin/maintenance/sweep_rate_limits", headers=hdrs).status_code == 403
+    assert _count() == 2
+
+    # Other maintenance actions remain available to config-admins.
+    ok = client.post("/api/chat/admin/maintenance/expire_stale_calls", headers=mgr_headers)
+    assert ok.status_code == 200, ok.get_json()
+
+    # Super-admin: single-bucket reset works and leaves other buckets intact...
+    single = client.delete(
+        "/api/chat/admin/security/rate-limits?key=login%3A203.0.113.9", headers=super_headers
+    )
+    assert single.status_code == 200, single.get_json()
+    assert single.get_json()["data"]["cleared"] == 1
+    assert _count() == 1
+
+    # ...bulk clear works via DELETE...
+    bulk = client.delete("/api/chat/admin/security/rate-limits", headers=super_headers)
+    assert bulk.status_code == 200, bulk.get_json()
+    assert bulk.get_json()["data"]["cleared"] == 1
+    assert _count() == 0
+
+    # ...and via the maintenance sweep (same surface, same gate).
+    _seed()
+    swept = client.post("/api/chat/admin/maintenance/sweep_rate_limits", headers=super_headers)
+    assert swept.status_code == 200, swept.get_json()
+    assert _count() == 0
+
+
+def test_config_admin_cannot_assign_privileged_chat_roles(client, db, make_user, mint_token):
+    """Only a panel super-admin may assign chat super_admin/team_admin.
+    Ordinary config-admin flows (create customer/admin chat users, patch
+    regular fields) stay intact."""
+    super_headers = _hdr(make_user, mint_token, email="ctl_esc_super@example.com")
+    mgr_headers = _hdr(make_user, mint_token, role="manager", email="ctl_esc_mgr@example.com")
+
+    def _create(hdrs, uname, phone, role):
+        return client.post("/api/chat/admin/users", headers=hdrs, json={
+            "full_name": "Esc Probe", "username": uname, "phone": phone,
+            "password": "StrongPass123", "role": role,
+        })
+
+    for privileged in ("super_admin", "team_admin"):
+        res = _create(mgr_headers, f"esc_{privileged[:4]}_mgr", "9811110001", privileged)
+        assert res.status_code == 403, (privileged, res.get_json())
+
+    # Manager creating ordinary/UI-offered chat roles still works.
+    created_admin = _create(mgr_headers, "esc_admin_ok", "9811110002", "admin")
+    assert created_admin.status_code == 201, created_admin.get_json()
+    created_customer = _create(mgr_headers, "esc_cust_ok", "9811110003", "customer")
+    assert created_customer.status_code == 201, created_customer.get_json()
+    target_id = created_customer.get_json()["data"]["user"]["id"]
+
+    # Manager cannot patch anyone (incl. self-service style targets) up to
+    # a privileged chat role, but ordinary patches still work.
+    for privileged in ("super_admin", "team_admin"):
+        res = client.patch(
+            f"/api/chat/admin/users/{target_id}", headers=mgr_headers, json={"role": privileged}
+        )
+        assert res.status_code == 403, (privileged, res.get_json())
+    patched = client.patch(
+        f"/api/chat/admin/users/{target_id}", headers=mgr_headers, json={"role": "admin"}
+    )
+    assert patched.status_code == 200, patched.get_json()
+    assert patched.get_json()["data"]["user"]["role"] == "admin"
+
+    # Super-admin assigning the privileged role works (intended flow).
+    made = _create(super_headers, "esc_super_ok", "9811110004", "super_admin")
+    assert made.status_code == 201, made.get_json()
+    assert made.get_json()["data"]["user"]["role"] == "super_admin"
+    promoted = client.patch(
+        f"/api/chat/admin/users/{target_id}", headers=super_headers, json={"role": "team_admin"}
+    )
+    assert promoted.status_code == 200, promoted.get_json()
+
+
+def test_chat_token_role_is_db_authoritative_demotion_is_immediate(client, db, make_user, mint_token):
+    """A chat token claiming super_admin stops conferring chat-admin powers
+    on the very next request after DB demotion — the 24h token lifetime and
+    the 30s auth cache must not resurrect the old role. Normal chat use of
+    the same (unexpired, unrevoked) token keeps working."""
+    super_headers = _hdr(make_user, mint_token, email="ctl_dem_super@example.com")
+    uname = f"demote_{uuid.uuid4().hex[:6]}"
+
+    created = client.post("/api/chat/admin/users", headers=super_headers, json={
+        "full_name": "Demote Probe", "username": uname, "phone": "9811120001",
+        "password": "ChatSuper123", "role": "super_admin",
+    })
+    assert created.status_code == 201, created.get_json()
+    uid = created.get_json()["data"]["user"]["id"]
+
+    login = client.post("/api/chat/auth/login", json={"identifier": uname, "password": "ChatSuper123"})
+    assert login.status_code == 200, login.get_json()
+    chat_token = login.get_json()["data"]["chat_token"]
+    auth = {"Authorization": f"Bearer {chat_token}"}
+
+    # Privileged chat action works while DB role is super_admin.
+    before = client.post("/api/chat/admin/broadcast", headers=auth, json={
+        "title": "Probe", "message": "hello", "mode": "all", "send_push": False,
+    })
+    assert before.status_code == 200, before.get_json()
+
+    # Super-admin demotes the chat role to customer (no force-logout: the
+    # token's iat/min_token_iat are untouched, claim still says super_admin).
+    demoted = client.patch(f"/api/chat/admin/users/{uid}", headers=super_headers, json={"role": "customer"})
+    assert demoted.status_code == 200, demoted.get_json()
+
+    after = client.post("/api/chat/admin/broadcast", headers=auth, json={
+        "title": "Probe", "message": "hello again", "mode": "all", "send_push": False,
+    })
+    assert after.status_code == 403, after.get_json()
+
+    # Same token still works for ordinary chat (demotion is not a logout).
+    convs = client.get("/api/chat/conversations", headers=auth)
+    assert convs.status_code == 200, convs.get_json()

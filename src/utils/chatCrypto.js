@@ -225,23 +225,71 @@ export async function decryptChatMessage(rawMessage, roomSecret, roomId) {
 /* v2 - true end-to-end encryption (ECDH identity keys)                */
 /* ------------------------------------------------------------------ */
 
-function openIdentityDb() {
+// Open a database guaranteed to contain `storeName`. Self-heals databases
+// previously poisoned by a store-less open (empty DB at the right version):
+// the store can only be created during a version upgrade, so when an
+// existing DB lacks it we bump the version once. VersionError (DB already
+// healed concurrently to a higher version) is retried at the real version
+// via indexedDB.databases() when available.
+function openDbEnsuringStore(name, storeName, keyPath) {
   return new Promise((resolve) => {
     if (typeof indexedDB === 'undefined') return resolve(null)
-    try {
-      const request = indexedDB.open(IDENTITY_DB, 1)
-      request.onupgradeneeded = () => {
-        const db = request.result
-        if (!db.objectStoreNames.contains(IDENTITY_STORE)) {
-          db.createObjectStore(IDENTITY_STORE, { keyPath: 'userId' })
-        }
+    let settled = false
+    const done = (value) => {
+      if (!settled) {
+        settled = true
+        resolve(value)
       }
-      request.onsuccess = () => resolve(request.result)
-      request.onerror = () => resolve(null)
-    } catch {
-      resolve(null)
     }
+    const attempt = (version, retried) => {
+      try {
+        const request = version ? indexedDB.open(name, version) : indexedDB.open(name)
+        request.onupgradeneeded = () => {
+          try {
+            const db = request.result
+            if (!db.objectStoreNames.contains(storeName)) {
+              db.createObjectStore(storeName, { keyPath })
+            }
+          } catch {
+            /* ignore */
+          }
+        }
+        request.onsuccess = () => {
+          const db = request.result
+          let hasStore = false
+          try {
+            hasStore = db.objectStoreNames.contains(storeName)
+          } catch {
+            hasStore = false
+          }
+          if (hasStore) return done(db)
+          try { db.close() } catch { /* ignore */ }
+          if (retried) return done(null)
+          attempt((Number(db.version) || 1) + 1, true)
+        }
+        request.onerror = () => {
+          if (!retried && typeof indexedDB.databases === 'function') {
+            indexedDB.databases()
+              .then((dbs) => {
+                const found = (dbs || []).find((d) => d.name === name)
+                if (found?.version) attempt(found.version, true)
+                else done(null)
+              })
+              .catch(() => done(null))
+          } else {
+            done(null)
+          }
+        }
+      } catch {
+        done(null)
+      }
+    }
+    attempt(undefined, false)
   })
+}
+
+function openIdentityDb() {
+  return openDbEnsuringStore(IDENTITY_DB, IDENTITY_STORE, 'userId')
 }
 
 function hasRecoveryPinFlag(key) {
@@ -1032,13 +1080,15 @@ export async function decryptMessageForRoom(
 // stored backup cannot be decrypted server-side.
 // -----------------------------------------------------------------------------
 const IDENTITY_BACKUP_PREFIX = 'jdlx:e2ee-backup:v1:'
-const IDENTITY_BACKUP_ITERATIONS = 600000
+// New backups use 1.2M PBKDF2 iterations (stored per-blob, so older blobs
+// at lower counts still decrypt — see decryptIdentityBackup's accepted range).
+const IDENTITY_BACKUP_ITERATIONS = 1200000
 
 export function isEncryptedIdentityBackup(value) {
   return typeof value === 'string' && value.startsWith(IDENTITY_BACKUP_PREFIX)
 }
 
-async function deriveIdentityBackupKey(cryptoObj, passphrase, salt, iterations) {
+async function deriveIdentityBackupKey(cryptoObj, passphrase, salt, iterations, extractable = false) {
   const material = await cryptoObj.subtle.importKey(
     'raw',
     new TextEncoder().encode(passphrase),
@@ -1050,7 +1100,7 @@ async function deriveIdentityBackupKey(cryptoObj, passphrase, salt, iterations) 
     { name: 'PBKDF2', salt, iterations, hash: 'SHA-256' },
     material,
     { name: 'AES-GCM', length: 256 },
-    false,
+    Boolean(extractable),
     ['encrypt', 'decrypt']
   )
 }
@@ -1063,7 +1113,7 @@ export async function encryptIdentityBackup(jwkString, passphrase) {
   const cryptoObj = getCrypto()
   if (!cryptoObj || !jwkString || !passphrase) return null
   try {
-    const salt = cryptoObj.getRandomValues(new Uint8Array(16))
+    const salt = cryptoObj.getRandomValues(new Uint8Array(32))
     const iv = cryptoObj.getRandomValues(new Uint8Array(12))
     const key = await deriveIdentityBackupKey(cryptoObj, passphrase, salt, IDENTITY_BACKUP_ITERATIONS)
     const cipherBuffer = await cryptoObj.subtle.encrypt(
@@ -1098,21 +1148,23 @@ const _COMMON_WEAK_PINS = new Set([
 
 /**
  * Validate new recovery PIN strength (setup/change only — never blocks legacy unlocks).
- * Numeric-only PIN of at least 6 digits, so it is easy to remember and type
- * on a phone keypad. Obvious repeats/sequences are still rejected. Existing
- * alphanumeric PINs keep working for unlock: this validator is only called
- * when a PIN is saved (setup or change), never when one is verified.
+ * Numeric-only PIN of at least 8 digits, so it is easy to remember and type
+ * on a phone keypad while giving ~10^8 combinations against offline
+ * brute-force of a leaked backup blob (6 digits was only ~10^6). Obvious
+ * repeats/sequences are still rejected. Existing shorter/alphanumeric PINs
+ * keep working for unlock: this validator is only called when a PIN is
+ * saved (setup or change), never when one is verified.
  */
 export function validateRecoveryPinStrength(passphrase) {
   const clean = typeof passphrase === 'string' ? passphrase.trim() : ''
   if (!clean) {
-    return 'Recovery PIN must be at least 6 digits.'
+    return 'Recovery PIN must be at least 8 digits.'
   }
   if (!/^\d+$/.test(clean)) {
-    return 'Recovery PIN must contain only numbers (e.g., 482915).'
+    return 'Recovery PIN must contain only numbers (e.g., 48291573).'
   }
-  if (clean.length < 6) {
-    return 'Recovery PIN must be at least 6 digits.'
+  if (clean.length < 8) {
+    return 'Recovery PIN must be at least 8 digits.'
   }
   const lower = clean.toLowerCase()
   if (/^(.)\1+$/.test(lower)) {
@@ -1146,7 +1198,9 @@ export async function decryptIdentityBackup(blob, passphrase) {
     const payload = JSON.parse(new TextDecoder().decode(base64ToBytes(blob.slice(IDENTITY_BACKUP_PREFIX.length))))
     const iterations = Number(payload?.iterations)
     if (!payload?.salt || !payload?.iv || !payload?.ciphertext) return null
-    if (!Number.isFinite(iterations) || iterations < 10000 || iterations > 1000000) return null
+    // Accepted range covers legacy blobs (older, lower counts) through the
+    // current 1.2M; the cap stops a hostile blob from hanging the client.
+    if (!Number.isFinite(iterations) || iterations < 10000 || iterations > 3000000) return null
     const key = await deriveIdentityBackupKey(
       cryptoObj,
       passphrase,
@@ -1159,6 +1213,48 @@ export async function decryptIdentityBackup(blob, passphrase) {
       base64ToBytes(payload.ciphertext)
     )
     return new TextDecoder().decode(plainBuffer)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Proof-of-unlock verifier for a backup blob + PIN: HMAC-SHA256 over the
+ * PIN-derived key, hex-encoded. Stored server-side (never the PIN or key)
+ * so POST /keys/backup/attempt only clears the brute-force lockout when
+ * the client proves it actually derived the correct key — a bare
+ * "succeeded" claim from any session token is ignored. Returns null when
+ * crypto is unavailable or the blob is malformed.
+ */
+export async function identityBackupVerifierForBlob(blob, passphrase) {
+  const cryptoObj = getCrypto()
+  if (!cryptoObj || !isEncryptedIdentityBackup(blob) || !passphrase) return null
+  try {
+    const payload = JSON.parse(new TextDecoder().decode(base64ToBytes(blob.slice(IDENTITY_BACKUP_PREFIX.length))))
+    const iterations = Number(payload?.iterations)
+    if (!payload?.salt || !payload?.iv || !payload?.ciphertext) return null
+    if (!Number.isFinite(iterations) || iterations < 10000 || iterations > 3000000) return null
+    const derived = await deriveIdentityBackupKey(
+      cryptoObj,
+      passphrase,
+      base64ToBytes(payload.salt),
+      iterations,
+      true
+    )
+    const rawKey = await cryptoObj.subtle.exportKey('raw', derived)
+    const hmacKey = await cryptoObj.subtle.importKey(
+      'raw',
+      rawKey,
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign']
+    )
+    const sig = await cryptoObj.subtle.sign(
+      'HMAC',
+      hmacKey,
+      new TextEncoder().encode('jdlx-backup-verify-v1')
+    )
+    return bytesToHex(new Uint8Array(sig))
   } catch {
     return null
   }

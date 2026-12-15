@@ -12,26 +12,63 @@ const SW_META_DB = 'jdlx-chat-sw-meta'
 const SW_META_STORE = 'meta'
 const SW_META_KEY = 'current'
 
+// Same self-healing open as chatCrypto's identity DB: guarantees the meta
+// store exists (bumping the version once to create it if an earlier
+// store-less open poisoned the database with an empty v1).
 function openSwMetaDb() {
   return new Promise((resolve) => {
     if (typeof indexedDB === 'undefined') return resolve(null)
-    try {
-      const req = indexedDB.open(SW_META_DB, 1)
-      req.onupgradeneeded = () => {
-        try {
-          const db = req.result
-          if (!db.objectStoreNames.contains(SW_META_STORE)) {
-            db.createObjectStore(SW_META_STORE, { keyPath: 'key' })
-          }
-        } catch {
-          /* ignore */
-        }
+    let settled = false
+    const done = (value) => {
+      if (!settled) {
+        settled = true
+        resolve(value)
       }
-      req.onsuccess = () => resolve(req.result)
-      req.onerror = () => resolve(null)
-    } catch {
-      resolve(null)
     }
+    const attempt = (version, retried) => {
+      try {
+        const req = version ? indexedDB.open(SW_META_DB, version) : indexedDB.open(SW_META_DB)
+        req.onupgradeneeded = () => {
+          try {
+            const db = req.result
+            if (!db.objectStoreNames.contains(SW_META_STORE)) {
+              db.createObjectStore(SW_META_STORE, { keyPath: 'key' })
+            }
+          } catch {
+            /* ignore */
+          }
+        }
+        req.onsuccess = () => {
+          const db = req.result
+          let hasStore = false
+          try {
+            hasStore = db.objectStoreNames.contains(SW_META_STORE)
+          } catch {
+            hasStore = false
+          }
+          if (hasStore) return done(db)
+          try { db.close() } catch { /* ignore */ }
+          if (retried) return done(null)
+          attempt((Number(db.version) || 1) + 1, true)
+        }
+        req.onerror = () => {
+          if (!retried && typeof indexedDB.databases === 'function') {
+            indexedDB.databases()
+              .then((dbs) => {
+                const found = (dbs || []).find((d) => d.name === SW_META_DB)
+                if (found?.version) attempt(found.version, true)
+                else done(null)
+              })
+              .catch(() => done(null))
+          } else {
+            done(null)
+          }
+        }
+      } catch {
+        done(null)
+      }
+    }
+    attempt(undefined, false)
   })
 }
 

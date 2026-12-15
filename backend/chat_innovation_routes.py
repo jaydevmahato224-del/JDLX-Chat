@@ -40,6 +40,7 @@ from chat_routes import (
     _notify_room_event,
     _notify_user_social_event,
     _require_chat_config_admin,
+    _validate_media_ref_ownership,
     admin_token_required,
     broadcast_supabase_chat_event,
     chat_token_required,
@@ -48,6 +49,7 @@ from chat_routes import (
     get_chat_room_for_user,
 )
 from database import get_db, get_ghost_settings_for_user
+from media_signing import refresh_media_url
 from utils.response_utils import error_response, success_response
 
 logger = logging.getLogger(__name__)
@@ -517,7 +519,7 @@ def get_friends_moods():
             serialized.pop("audience_ids", None)
             serialized["name"] = row["name"]
             serialized["username"] = row["username"]
-            serialized["profile_image"] = row["profile_image"]
+            serialized["profile_image"] = refresh_media_url(row["profile_image"]) if row["profile_image"] else row["profile_image"]
             friend_moods.append(serialized)
 
         cursor.execute(
@@ -1282,7 +1284,7 @@ def evaluate_reconnect_candidates(cursor, user_id, *, now_utc=None, include_all_
                 "friend_id": row["friend_id"],
                 "friend_name": friend_name,
                 "friend_username": row["friend_username"],
-                "friend_avatar": row["friend_avatar"],
+                "friend_avatar": refresh_media_url(row["friend_avatar"]) if row["friend_avatar"] else row["friend_avatar"],
                 "days_inactive": days_inactive,
                 "milestone_days": milestone,
                 "last_msg_id": last_msg_id,
@@ -2027,6 +2029,9 @@ def _serialize_capsule_row(row, my_id, now_utc):
     # Only the sender can inspect their own scheduled payload to support editing.
     can_expose_payload = is_unlocked or (is_sender and status == "scheduled")
 
+    exposed_media_url = (row["media_url"] or None) if can_expose_payload else None
+    if exposed_media_url:
+        exposed_media_url = refresh_media_url(exposed_media_url)
     return {
         "id": int(row["id"]),
         "room_id": int(row["room_id"]),
@@ -2037,7 +2042,7 @@ def _serialize_capsule_row(row, my_id, now_utc):
         "title": row["title"] or "",
         "preset_type": row["preset_type"] or "custom",
         "encrypted_payload": (row["encrypted_payload"] or None) if can_expose_payload else None,
-        "media_url": (row["media_url"] or None) if can_expose_payload else None,
+        "media_url": exposed_media_url,
         "unlock_at_utc": format_utc_iso(row["unlock_at_utc"]),
         "timezone": row["timezone"] or "Asia/Kolkata",
         "status": status,
@@ -2436,6 +2441,10 @@ def create_room_capsule(room_id):
         _room, _is_group, recipient_id, err = _verify_capsule_room_write_access(cursor, room_id, my_id)
         if err:
             return err
+        if media_url:
+            ok, media_err = _validate_media_ref_ownership(cursor, media_url, my_id)
+            if not ok:
+                return error_response(media_err or "Invalid media URL", 403)
 
         pending_row = cursor.execute(
             """SELECT COUNT(*) AS cnt FROM chat_message_capsules
@@ -2641,7 +2650,7 @@ def _serialize_memory_row(row):
         "label": row["label"] or "moment",
         "note": row["note"] or "",
         "encrypted_snapshot": row["encrypted_snapshot"],
-        "media_url": row["media_url"] or None,
+        "media_url": refresh_media_url(row["media_url"]) if row["media_url"] else None,
         "message_type": row["message_type"] or "text",
         "event_date": row["event_date"],
         "original_created_at": format_utc_iso(row["original_created_at"]) if row["original_created_at"] else None,
@@ -2782,6 +2791,10 @@ def save_memory():
             return error_response("Chat room not found", 404)
         if not allowed:
             return error_response("Access denied to this chat room", 403)
+        if media_url:
+            ok, media_err = _validate_media_ref_ownership(cursor, media_url, my_id)
+            if not ok:
+                return error_response(media_err or "Invalid media URL", 403)
 
         orig_created = data.get("original_created_at")
         if source_message_id is not None:
@@ -3201,7 +3214,7 @@ def _serialize_status_item(row, *, viewed_by_me=False, viewers=None):
         "user_id": int(row["user_id"]),
         "status_type": row["status_type"] or "text",
         "text_content": row["text_content"] or "",
-        "media_url": row["media_url"] or None,
+        "media_url": refresh_media_url(row["media_url"]) if row["media_url"] else None,
         "bg_gradient": row["bg_gradient"] or "amber_gold",
         "font_style": row["font_style"] or "sans",
         "visibility": row["visibility"] or "friends",
@@ -3273,7 +3286,7 @@ def list_statuses():
                     "user_id": int(vrow["viewer_id"]),
                     "name": vrow["viewer_name"] or "",
                     "username": vrow["viewer_username"] or "",
-                    "avatar": vrow["viewer_avatar"] or "",
+                    "avatar": refresh_media_url(vrow["viewer_avatar"]) if vrow["viewer_avatar"] else "",
                     "viewed_at": format_utc_iso(vrow["viewed_at"]) if vrow["viewed_at"] else None,
                 })
 
@@ -3322,7 +3335,7 @@ def list_statuses():
                             "user_id": uid,
                             "name": row["author_name"] or "",
                             "username": row["author_username"] or "",
-                            "avatar": row["author_avatar"] or "",
+                            "avatar": refresh_media_url(row["author_avatar"]) if row["author_avatar"] else "",
                             "latest_at": format_utc_iso(row["created_at"]) if row["created_at"] else None,
                             "latest_ts": _parse_utc_dt(row["created_at"]).timestamp() if _parse_utc_dt(row["created_at"]) else 0.0,
                             "unseen_count": 0,
@@ -3405,6 +3418,10 @@ def create_status():
         cursor = conn.cursor()
         if denied := _require_feature_enabled(cursor, "status_stories", "Chat Status"):
             return denied
+        if media_url:
+            ok, media_err = _validate_media_ref_ownership(cursor, media_url, my_id)
+            if not ok:
+                return error_response(media_err or "Invalid status media", 403)
 
         rows = cursor.execute(
             """INSERT INTO chat_statuses

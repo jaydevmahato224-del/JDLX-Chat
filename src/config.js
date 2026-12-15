@@ -99,7 +99,11 @@ export function getUploadProxyFallbackUrl(value) {
 }
 
 export function getChatPhotoCandidates(value) {
-  return buildChatPhotoFallbackCandidates(value, BACKEND_ORIGIN, API_BASE_URL)
+  return buildChatPhotoFallbackCandidates(value, BACKEND_ORIGIN, API_BASE_URL, {
+    hostname: typeof window !== 'undefined' ? window.location.hostname : '',
+    origin: typeof window !== 'undefined' ? window.location.origin : '',
+    isNative: isCapacitorNative(),
+  })
 }
 
 export function getAvatarCandidates(value) {

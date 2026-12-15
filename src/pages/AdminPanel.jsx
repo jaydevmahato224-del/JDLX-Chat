@@ -2871,7 +2871,7 @@ export default function AdminPanel({
                   <div className="p-4 border-b border-white/10 flex items-center justify-between">
                     <span className="text-sm font-bold text-white">Rate Limits</span>
                     <div className="flex items-center gap-3">
-                      {canWriteSettings && (
+                      {isSuperAdmin && (
                         <button
                           onClick={() => handleClearRateLimit(null)}
                           className="px-3 py-1.5 text-[11px] font-bold rounded-lg border border-rose-500/30 text-rose-300 hover:bg-rose-500/10"
@@ -2906,7 +2906,7 @@ export default function AdminPanel({
                               <span className="text-xs text-slate-500 font-mono">{formatDate(rl.window_start)}</span>
                             </td>
                             <td className="px-6 py-3 text-right">
-                              {canWriteSettings && (
+                              {isSuperAdmin && (
                                 <button onClick={() => handleClearRateLimit(rl.key)} className="px-2.5 py-1.5 text-[11px] font-bold rounded-lg border border-rose-500/30 text-rose-300 hover:bg-rose-500/10">Reset</button>
                               )}
                             </td>
@@ -4007,7 +4007,9 @@ export default function AdminPanel({
                         <button onClick={() => handleMaintenance('init_db')} className="px-4 py-2.5 text-xs font-bold rounded-xl border border-amber-500/30 text-amber-300 hover:bg-amber-500/10">Init / Verify Schema</button>
                       )}
                       <button onClick={() => handleMaintenance('expire_stale_calls')} className="px-4 py-2.5 text-xs font-bold rounded-xl border border-white/10 text-slate-300 hover:bg-white/5">Expire Stale Calls</button>
-                      <button onClick={() => handleMaintenance('sweep_rate_limits')} className="px-4 py-2.5 text-xs font-bold rounded-xl border border-white/10 text-slate-300 hover:bg-white/5">Clear Rate Limits</button>
+                      {isSuperAdmin && (
+                        <button onClick={() => handleMaintenance('sweep_rate_limits')} className="px-4 py-2.5 text-xs font-bold rounded-xl border border-white/10 text-slate-300 hover:bg-white/5">Clear Rate Limits</button>
+                      )}
                       <button onClick={() => handleMaintenance('clear_typing')} className="px-4 py-2.5 text-xs font-bold rounded-xl border border-white/10 text-slate-300 hover:bg-white/5">Clear Typing</button>
                       <button onClick={() => handleMaintenance('cleanup_sso_codes')} className="px-4 py-2.5 text-xs font-bold rounded-xl border border-white/10 text-slate-300 hover:bg-white/5">Purge Auth Codes</button>
                     </div>
@@ -4257,6 +4259,13 @@ export default function AdminPanel({
 
               {sysTab === 'db' && (
                 <>
+                  {!isSuperAdmin && (
+                    <div className="mb-8 rounded-2xl border border-white/10 bg-[#0f1114] p-5 text-sm text-slate-300">
+                      <p className="font-bold text-white">Database Browser is super-admin only</p>
+                      <p className="mt-1 text-xs text-slate-400">Table browsing can expose credentials and live tokens, so it is restricted to super admins. The SQL Console below remains available with the existing read permissions (writes stay super-admin only).</p>
+                    </div>
+                  )}
+                  {isSuperAdmin && (
                   <div className="grid grid-cols-1 xl:grid-cols-3 gap-6 mb-8">
                     <div className="bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden">
                       <div className="p-4 border-b border-white/10 space-y-3">
@@ -4326,6 +4335,7 @@ export default function AdminPanel({
                       </div>
                     </div>
                   </div>
+                  )}
 
                   <div className="bg-[#0f1114] border border-white/10 rounded-2xl p-6">
                     <div className="flex flex-wrap items-center gap-3 mb-4">

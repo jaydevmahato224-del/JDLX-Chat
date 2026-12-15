@@ -1391,7 +1391,7 @@ def chat_schema_is_current():
             "sender_type", "reply_to_id", "deleted", "edited_at", "updated_at",
             "client_message_id", "archived",
         },
-        "uploaded_media": {"content_sha256"},
+        "uploaded_media": {"content_sha256", "uploader_id"},
         "official_chat_read_state": {
             "visible_last_read_id",
         },
@@ -1415,6 +1415,7 @@ def chat_schema_is_current():
         "chat_users": {
             "password_hash", "public_key", "identity_backup", "min_token_iat",
             "gender", "bio", "profile_image", "last_seen_at",
+            "identity_backup_verifier",
         },
         "chat_support_tickets": {
             "ticket_number", "user_id", "contact_name", "contact_email",
@@ -1602,7 +1603,7 @@ def init_db():
         data BLOB NOT NULL,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )''')
-    ensure_columns('uploaded_media', [('content_sha256', 'TEXT')])
+    ensure_columns('uploaded_media', [('content_sha256', 'TEXT'), ('uploader_id', 'INTEGER')])
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_uploaded_media_filename ON uploaded_media(filename)')
 
     cursor.execute('''CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, google_id TEXT UNIQUE NOT NULL, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL, profile_image TEXT, role TEXT NOT NULL DEFAULT 'user', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)''')
@@ -3264,6 +3265,10 @@ def init_db():
         # Android APK, and Webview can transparently share the same identity
         # keypair without creating decrypt lockouts across devices.
         ('identity_backup', 'TEXT'),
+        # HMAC verifier over the PIN-derived backup key (hex). Lets the
+        # server confirm a claimed successful PIN unlock before clearing
+        # the backup-attempt lockout; the PIN itself never leaves the device.
+        ('identity_backup_verifier', 'TEXT'),
         # Logout revocation marker (same contract as users.min_token_iat): every
         # chat access/refresh token issued before this timestamp is rejected.
         ('min_token_iat', 'INTEGER DEFAULT 0'),

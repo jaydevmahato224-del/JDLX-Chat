@@ -273,7 +273,9 @@ export default function StatusViewerModal({
       >
         {/* Background Media / Text Canvas */}
         <div
-          className={`relative flex-1 flex items-center justify-center overflow-hidden ${
+          className={`relative flex-1 flex items-center justify-center overflow-hidden pt-[76px] ${
+            currentStatus.status_type !== 'text' && currentStatus.text_content ? 'pb-[92px]' : 'pb-4'
+          } ${
             currentStatus.status_type === 'text'
               ? getStatusGradientClass(currentStatus.bg_gradient)
               : 'bg-black'
@@ -438,9 +440,10 @@ export default function StatusViewerModal({
             </div>
           </div>
 
-          {/* Caption Overlay for Image / Video Statuses */}
+          {/* Caption Overlay for Image / Video Statuses — sits in the reserved
+              bottom padding zone above the footer, not glued onto the media */}
           {currentStatus.status_type !== 'text' && currentStatus.text_content && (
-            <div className="absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/85 via-black/50 to-transparent px-4 pt-8 pb-4 text-center pointer-events-none">
+            <div className="absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/85 via-black/50 to-transparent px-5 pt-10 pb-5 text-center pointer-events-none">
               <p className="text-sm font-medium text-white drop-shadow-sm whitespace-pre-wrap break-words">
                 {currentStatus.text_content}
               </p>

@@ -80,24 +80,35 @@ test('buildImageFallbackCandidates retries uploads via media-proxy without break
   )
 })
 
-test('buildChatPhotoFallbackCandidates retries chat photos without an expired signature and via media-proxy', () => {
+test('buildChatPhotoFallbackCandidates preserves signature and falls back via media-proxy', () => {
   const signed = `${ORIGIN}/static/uploads/chat_ab12_photo.jpg?m=1700000000%3Aabc123`
   assert.deepEqual(
     buildChatPhotoFallbackCandidates(signed, ORIGIN, API_BASE),
     [
       signed,
-      `${ORIGIN}/static/uploads/chat_ab12_photo.jpg`,
       `${API_BASE}/media-proxy/chat_ab12_photo.jpg?m=1700000000%3Aabc123`,
-      `${API_BASE}/media-proxy/chat_ab12_photo.jpg`,
     ]
   )
 
-  // Unsigned chat media keeps a working proxy fallback
   assert.deepEqual(
-    buildChatPhotoFallbackCandidates('/static/uploads/chat_cd34_photo.jpg', ORIGIN, API_BASE),
+    buildChatPhotoFallbackCandidates(signed, ORIGIN, API_BASE, {
+      hostname: 'chat.jdlxmobile.in',
+      origin: 'https://chat.jdlxmobile.in',
+      isNative: false,
+    }),
     [
-      `${ORIGIN}/static/uploads/chat_cd34_photo.jpg`,
-      `${API_BASE}/media-proxy/chat_cd34_photo.jpg`,
+      signed,
+      `${API_BASE}/media-proxy/chat_ab12_photo.jpg?m=1700000000%3Aabc123`,
+      '/api/media-proxy/chat_ab12_photo.jpg?m=1700000000%3Aabc123',
+    ]
+  )
+
+  // Relative chat media keeps a working proxy fallback
+  assert.deepEqual(
+    buildChatPhotoFallbackCandidates('/static/uploads/chat_cd34_photo.jpg?m=sig9', ORIGIN, API_BASE),
+    [
+      `${ORIGIN}/static/uploads/chat_cd34_photo.jpg?m=sig9`,
+      `${API_BASE}/media-proxy/chat_cd34_photo.jpg?m=sig9`,
     ]
   )
 

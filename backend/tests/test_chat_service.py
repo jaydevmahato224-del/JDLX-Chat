@@ -46,15 +46,21 @@ def test_chat_service_serves_db_backed_upload(app_module, db, monkeypatch, tmp_p
     )
     db.commit()
 
+    from media_signing import signed_media_url
+
+    signed_path = signed_media_url(f"/static/uploads/{filename}")
     with chat_app.app.test_client() as client:
-        response = client.get(f"/static/uploads/{filename}")
+        # Unsigned unauthenticated requests must be rejected.
+        assert client.get(f"/static/uploads/{filename}").status_code == 403
+
+        response = client.get(signed_path)
         assert response.status_code == 200
         assert response.data == payload
         assert response.mimetype == "image/png"
         assert (tmp_path / filename).read_bytes() == payload
 
         cors_res = client.get(
-            f"/static/uploads/{filename}?download=1&filename=SavedPhoto.png",
+            f"{signed_path}&download=1&filename=SavedPhoto.png",
             headers={"Origin": "https://chat.jdlxmobile.in"},
         )
         assert cors_res.status_code == 200

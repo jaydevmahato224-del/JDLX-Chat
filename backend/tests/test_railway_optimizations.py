@@ -242,19 +242,28 @@ def test_gzip_and_media_proxy_disk_cache_and_etag(client, db, monkeypatch, tmp_p
     )
     db.commit()
 
-    first = client.get(f"/api/media-proxy/{fname}")
+    from media_signing import signed_media_url
+
+    # Unsigned unauthenticated media requests are rejected, while signed URLs cache to disk and return 304 on ETag.
+    assert client.get(f"/api/media-proxy/{fname}").status_code == 403
+    assert client.get(f"/static/uploads/{fname}").status_code == 403
+
+    signed_proxy = signed_media_url(f"/api/media-proxy/{fname}")
+    signed_static = signed_media_url(f"/static/uploads/{fname}")
+
+    first = client.get(signed_proxy)
     assert first.status_code == 200
     assert first.data == img_bytes
     assert (tmp_path / fname).read_bytes() == img_bytes
     etag = first.headers.get("ETag")
     assert etag
 
-    cond = client.get(f"/api/media-proxy/{fname}", headers={"If-None-Match": etag})
+    cond = client.get(signed_proxy, headers={"If-None-Match": etag})
     assert cond.status_code == 304
 
     origin = {"Origin": "https://chat.jdlxmobile.in"}
     proxy_dl = client.get(
-        f"/api/media-proxy/{fname}?download=1&filename=Saved%20Image.png",
+        f"{signed_proxy}&download=1&filename=Saved%20Image.png",
         headers=origin,
     )
     assert proxy_dl.status_code == 200
@@ -262,7 +271,7 @@ def test_gzip_and_media_proxy_disk_cache_and_etag(client, db, monkeypatch, tmp_p
     assert 'attachment; filename="Saved_Image.png"' in proxy_dl.headers.get("Content-Disposition", "")
 
     static_dl = client.get(
-        f"/static/uploads/{fname}?download=1&filename=Saved%20Image.png",
+        f"{signed_static}&download=1&filename=Saved%20Image.png",
         headers=origin,
     )
     assert static_dl.status_code == 200

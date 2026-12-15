@@ -13,7 +13,7 @@ import sys
 import threading
 import urllib.request
 from functools import wraps
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, parse_qsl, urlparse
 from flask import Blueprint, request, jsonify, current_app, has_app_context, send_file, redirect, g, make_response
 from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -29,7 +29,7 @@ from database import (
     reset_request_db,
 )
 from jwt_config import get_jwt_secret
-from media_signing import signed_media_url
+from media_signing import refresh_media_url, signed_media_url, verify_media_signature
 from notifications.notification_service import send_chat_device_push, send_chat_push
 from utils.response_utils import success_response, error_response
 from auth.oauth_handoff import consume_handoff_code, delete_handoff_code
@@ -221,7 +221,7 @@ def _get_cached_chat_auth(user_id):
         entry = _AUTH_CACHE.get(key)
         if not entry:
             return None
-        expires_at, is_active, min_token_iat, created_at = entry
+        expires_at, is_active, min_token_iat, created_at, role = entry
         if now >= expires_at:
             _AUTH_CACHE.pop(key, None)
             return None
@@ -229,6 +229,7 @@ def _get_cached_chat_auth(user_id):
             "is_active": is_active,
             "min_token_iat": min_token_iat,
             "created_at": created_at,
+            "role": role,
         }
 
 
@@ -240,7 +241,11 @@ def _set_cached_chat_auth(user_id, row):
     except (TypeError, ValueError):
         return
     now = time.monotonic()
-    entry = (now + _AUTH_CACHE_TTL_S, row["is_active"], row["min_token_iat"], row["created_at"])
+    try:
+        cached_role = row["role"]
+    except Exception:
+        cached_role = None
+    entry = (now + _AUTH_CACHE_TTL_S, row["is_active"], row["min_token_iat"], row["created_at"], cached_role)
     with _AUTH_CACHE_LOCK:
         if len(_AUTH_CACHE) >= _AUTH_CACHE_MAX_SIZE:
             expired = [k for k, v in _AUTH_CACHE.items() if now >= v[0]]
@@ -491,6 +496,77 @@ def sniff_chat_media_by_kind(data, declared_kind):
     # check strict via CHAT_CONTENT_EXTENSIONS_BY_MIME.
     return declared_kind, mime, CHAT_CONTENT_EXTENSIONS_BY_MIME.get(mime, exts)
 
+
+# Status (Stories) videos only. Length rule is size-aware: a status video
+# longer than STATUS_VIDEO_MAX_SECONDS is still fine when the uploaded file
+# is already compressed to STATUS_VIDEO_MAX_BYTES or less; only long AND
+# large uploads are rejected (the composer compresses or trims those first).
+# This is deliberately scoped to scope=status uploads in upload_chat_media
+# below — regular chat video messages keep their existing size-only caps.
+STATUS_VIDEO_MAX_SECONDS = 60
+STATUS_VIDEO_MAX_BYTES = 15 * 1024 * 1024
+
+
+def _probe_mp4_duration_seconds(data):
+    """Best-effort MP4/MOV duration from the top-level moov/mvhd boxes.
+
+    Returns seconds as a float, or None when the container cannot be parsed
+    confidently (WebM/EBML, truncated files, 64-bit box sizes). Callers must
+    fail open on None so an unusual-but-valid upload is never rejected; this
+    is a status-length guard, not container validation (sniffing above has
+    already validated the magic bytes).
+    """
+    try:
+        if not data or len(data) < 8:
+            return None
+
+        def _boxes(buf, start, end):
+            offset = start
+            while offset + 8 <= end:
+                size = int.from_bytes(buf[offset:offset + 4], 'big')
+                box_type = buf[offset + 4:offset + 8]
+                if size == 1 or size < 8:
+                    return  # 64-bit size / malformed: bail out (fail open)
+                box_end = offset + size
+                if box_end > end:
+                    return
+                yield box_type, offset + 8, box_end
+                offset = box_end
+
+        for box_type, payload_start, box_end in _boxes(data, 0, len(data)):
+            if box_type != b'moov':
+                continue
+            for child_type, child_start, child_end in _boxes(data, payload_start, box_end):
+                if child_type != b'mvhd':
+                    continue
+                # mvhd payload: version(1) flags(3), then version-dependent
+                # creation/modification/timescale/duration fields.
+                version = data[child_start] if child_start < child_end else 0
+                if version == 1:
+                    timescale_at = child_start + 4 + 16
+                    duration_at = timescale_at + 4
+                    duration_len = 8
+                else:
+                    timescale_at = child_start + 4 + 8
+                    duration_at = timescale_at + 4
+                    duration_len = 4
+                if duration_at + duration_len > child_end:
+                    return None
+                timescale = int.from_bytes(data[timescale_at:timescale_at + 4], 'big')
+                duration_units = int.from_bytes(
+                    data[duration_at:duration_at + duration_len], 'big'
+                )
+                if timescale <= 0 or duration_units <= 0:
+                    return None
+                seconds = duration_units / timescale
+                # Sanity bound: anything beyond a day is a mis-parse, not a video.
+                return seconds if seconds <= 86400 else None
+            return None
+        return None
+    except Exception:
+        return None
+
+
 # Canonical image MIME per sniffed type + the extensions that may claim it.
 IMAGE_MIME_BY_TYPE = {
     'png': 'image/png',
@@ -576,6 +652,134 @@ def _is_safe_media_or_avatar_url(value):
     except Exception:
         return False
     return parsed.scheme in ('http', 'https') and bool(parsed.netloc)
+
+
+def _extract_managed_media_basename(value):
+    s = str(value or '').strip()
+    if not s or s.startswith(('blob:', 'data:', '//')):
+        return None
+    try:
+        path = urlparse(s).path or ''
+    except Exception:
+        return None
+    for prefix in ('/static/uploads/', '/api/media-proxy/', 'static/uploads/', 'api/media-proxy/'):
+        if path.startswith(prefix):
+            leaf = os.path.basename(path[len(prefix):].rstrip('/'))
+            return leaf or None
+    return None
+
+
+def _validate_media_ref_ownership(
+    cursor,
+    media_url,
+    actor_id,
+    *,
+    allow_existing_url=None,
+    require_avatar_prefix_for_aged=False,
+):
+    """Reject unsigned or forged local upload references belonging to another user."""
+    if not media_url:
+        return True, None
+    raw = str(media_url).strip()
+    if not raw:
+        return True, None
+    base_name = _extract_managed_media_basename(raw)
+    if not base_name:
+        return True, None
+    if allow_existing_url and raw == str(allow_existing_url).strip():
+        return True, None
+
+    try:
+        query_items = parse_qsl(urlparse(raw).query, keep_blank_values=True)
+    except Exception:
+        query_items = []
+    provided_sig = next((v for k, v in query_items if k == 'm'), None)
+    if provided_sig:
+        if verify_media_signature(base_name, provided_sig):
+            return True, None
+        if (
+            require_avatar_prefix_for_aged
+            and base_name.startswith(('avatar_', 'chat_avatar_'))
+            and verify_media_signature(base_name, provided_sig, max_age_seconds=None)
+        ):
+            return True, None
+        return False, "Invalid or expired media attachment"
+
+    # Unsigned local upload URL: never allow claiming another user's upload or cross-room file.
+    try:
+        row = cursor.execute(
+            "SELECT uploader_id FROM uploaded_media WHERE filename = ? LIMIT 1",
+            (base_name,),
+        ).fetchone()
+    except Exception as exc:
+        if 'no such column' in str(exc).lower():
+            row = None
+        else:
+            raise
+    if row and row['uploader_id'] is not None and not same_id_check(row['uploader_id'], actor_id):
+        return False, "Access denied to this media attachment"
+
+    escaped = base_name.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+    pattern = f"%/{escaped}%"
+    msg_rows = cursor.execute(
+        """SELECT m.media_url, r.room_type, r.user_id, r.user_two_id, r.id AS room_id
+           FROM official_chat_messages m
+           JOIN official_chat_rooms r ON r.id = m.room_id
+           WHERE m.media_url IS NOT NULL AND m.media_url LIKE ? ESCAPE '\\'
+           LIMIT 25""",
+        (pattern,),
+    ).fetchall()
+    for mr in msg_rows:
+        if _extract_managed_media_basename(mr['media_url']) != base_name:
+            continue
+        if mr['room_type'] == 'group':
+            mem = cursor.execute(
+                "SELECT 1 FROM official_chat_group_members WHERE room_id = ? AND user_id = ? LIMIT 1",
+                (mr['room_id'], actor_id),
+            ).fetchone()
+            if not mem:
+                return False, "Access denied to this media attachment"
+        elif not same_id_check(mr['user_id'], actor_id) and not same_id_check(mr['user_two_id'], actor_id):
+            return False, "Access denied to this media attachment"
+
+    for table, col in (('chat_memories', 'media_url'), ('chat_support_tickets', 'evidence_url'), ('chat_statuses', 'media_url')):
+        try:
+            other_rows = cursor.execute(
+                f"SELECT user_id, {col} AS media_ref FROM {table} WHERE {col} IS NOT NULL AND {col} LIKE ? ESCAPE '\\' LIMIT 25",
+                (pattern,),
+            ).fetchall()
+        except Exception as exc:
+            if 'no such table' in str(exc).lower():
+                other_rows = []
+            else:
+                raise
+        for orow in other_rows:
+            if _extract_managed_media_basename(orow['media_ref']) == base_name and not same_id_check(orow['user_id'], actor_id):
+                return False, "Access denied to this media attachment"
+
+    try:
+        cap_rows = cursor.execute(
+            """SELECT sender_id, status, room_id, media_url FROM chat_message_capsules
+               WHERE media_url IS NOT NULL AND media_url LIKE ? ESCAPE '\\' LIMIT 25""",
+            (pattern,),
+        ).fetchall()
+    except Exception as exc:
+        if 'no such table' in str(exc).lower():
+            cap_rows = []
+        else:
+            raise
+    for crow in cap_rows:
+        if _extract_managed_media_basename(crow['media_url']) != base_name:
+            continue
+        if same_id_check(crow['sender_id'], actor_id):
+            continue
+        if crow['status'] == 'unlocked':
+            _, allowed = get_chat_room_for_user(cursor, crow['room_id'], actor_id)
+            if allowed:
+                continue
+        return False, "Access denied to this media attachment"
+
+    return True, None
 
 logger = logging.getLogger('chat_routes')
 
@@ -1175,6 +1379,8 @@ def _build_auth_session_response(
     code=200,
     include_room=True,
 ):
+    if isinstance(user, dict) and user.get("profile_image"):
+        user = {**user, "profile_image": refresh_media_url(user["profile_image"])}
     payload = {
         "chat_token": chat_token,
         "user": user,
@@ -1665,7 +1871,7 @@ def chat_token_required(f):
                     conn = get_db()
                     try:
                         row = conn.execute(
-                            "SELECT is_active, min_token_iat, created_at FROM chat_users WHERE id = ? AND COALESCE(role, '') != 'team_system'",
+                            "SELECT role, is_active, min_token_iat, created_at FROM chat_users WHERE id = ? AND COALESCE(role, '') != 'team_system'",
                             (user_id,)
                         ).fetchone()
                     finally:
@@ -1695,12 +1901,39 @@ def chat_token_required(f):
         _touch_user_session_activity(user_id, int(time.time()))
         _maybe_run_chat_retention_sweep()
 
+        # Role is DB-authoritative, never the token claim: a demoted
+        # privileged user must lose chat-admin powers on the very next
+        # request, not when their 24h access token expires. Normal users
+        # cost no extra query (role rides the auth row/cache above); when
+        # either side looks privileged we do one fresh read so even the
+        # 30s single-worker auth cache cannot resurrect a demoted role.
+        _privileged_chat_roles = ('admin', 'team_admin', 'super_admin')
+        claim_role = str(payload.get('role') or 'user').strip().lower()
+        try:
+            db_role = str(row['role'] or '').strip().lower()
+        except Exception:
+            db_role = ''
+        if claim_role in _privileged_chat_roles or db_role in _privileged_chat_roles:
+            try:
+                _fresh_conn = get_db()
+                try:
+                    _fresh = _fresh_conn.execute(
+                        "SELECT role FROM chat_users WHERE id = ?", (user_id,)
+                    ).fetchone()
+                    if _fresh:
+                        db_role = str(_fresh['role'] or '').strip().lower()
+                finally:
+                    _fresh_conn.close()
+            except Exception:
+                pass
+        effective_role = db_role or claim_role
+
         request.chat_user = {
             'user_id': user_id,
             'email': payload.get('email', ''),
             'name': payload.get('name', ''),
             'username': payload.get('username', ''),
-            'role': payload.get('role', 'user'),
+            'role': effective_role,
             'type': payload.get('type', 'official_chat'),
             'session_id': session_fid,
             # Account age drives the stricter new-account send budget. Carried
@@ -1747,7 +1980,12 @@ def get_chat_user_row(conn, chat_user_id):
         (chat_user_id,)
     )
     row = cursor.fetchone()
-    return dict(row) if row else None
+    if not row:
+        return None
+    user_dict = dict(row)
+    if user_dict.get('profile_image'):
+        user_dict['profile_image'] = refresh_media_url(user_dict['profile_image'])
+    return user_dict
 
 
 def clean_and_validate_chat_username(raw_username):
@@ -2518,13 +2756,21 @@ def publish_chat_public_key():
     if identity_backup and len(identity_backup) > 4000:
         return error_response("Invalid identity backup", 400)
 
+    # Optional proof verifier for PIN-unlock lockout clearing: HMAC over the
+    # PIN-derived backup key, computed client-side at backup save time. When
+    # a new backup is stored without a verifier, any stale verifier is
+    # cleared so a later claim can never match the old PIN's verifier.
+    backup_verifier = (data.get('identity_backup_verifier') or '').strip().lower()
+    if backup_verifier and not re.fullmatch(r'[0-9a-f]{64}', backup_verifier):
+        return error_response("Invalid identity backup verifier", 400)
+
     conn = get_db()
     try:
         cursor = conn.cursor()
         if identity_backup:
             cursor.execute(
-                "UPDATE chat_users SET public_key = ?, identity_backup = ? WHERE id = ?",
-                (public_key, identity_backup, my_id)
+                "UPDATE chat_users SET public_key = ?, identity_backup = ?, identity_backup_verifier = ? WHERE id = ?",
+                (public_key, identity_backup, backup_verifier or None, my_id)
             )
         else:
             cursor.execute("UPDATE chat_users SET public_key = ? WHERE id = ?", (public_key, my_id))
@@ -2646,9 +2892,37 @@ def record_chat_backup_attempt():
     try:
         cursor = conn.cursor()
         if status_val == 'succeeded':
-            cursor.execute("DELETE FROM chat_rate_limits WHERE key IN (?, ?)", (fail_key, lock_key))
-            conn.commit()
-            return success_response({'attempts': 0, 'retry_after': 0, 'locked_until': 0}, "Backup unlocked")
+            # A client claim of success must NEVER clear the lockout by
+            # itself — otherwise anyone with a session token can reset the
+            # counter after every guess and brute-force online forever.
+            # Clearing requires proof: the HMAC verifier computed client-side
+            # from the PIN-derived backup key (stored at backup-save time).
+            # Legacy accounts without a stored verifier simply let the
+            # lockout expire by time. Either way the response shape is
+            # unchanged; the web client fire-and-forgets this call.
+            provided = (data.get('verifier') or '').strip().lower()
+            verifier_row = cursor.execute(
+                "SELECT identity_backup_verifier FROM chat_users WHERE id = ?", (my_id,)
+            ).fetchone()
+            stored_verifier = ''
+            if verifier_row:
+                try:
+                    stored_verifier = str(verifier_row['identity_backup_verifier'] or '').strip().lower()
+                except Exception:
+                    stored_verifier = ''
+            if stored_verifier and provided and secrets.compare_digest(provided, stored_verifier):
+                cursor.execute("DELETE FROM chat_rate_limits WHERE key IN (?, ?)", (fail_key, lock_key))
+                conn.commit()
+                return success_response({'attempts': 0, 'retry_after': 0, 'locked_until': 0}, "Backup unlocked")
+            retry_after_now, locked_until_now = _get_backup_lockout_remaining(cursor, my_id)
+            fail_row = cursor.execute(
+                "SELECT count FROM chat_rate_limits WHERE key = ?", (fail_key,)
+            ).fetchone()
+            current_attempts = int(fail_row['count']) if fail_row else 0
+            return success_response(
+                {'attempts': current_attempts, 'retry_after': retry_after_now, 'locked_until': locked_until_now},
+                "Attempt recorded",
+            )
 
         rows = cursor.execute(_CHAT_RATE_UPSERT, (fail_key, now_ts, 1800, 1800)).fetchall()
         attempts = int(rows[0]['count']) if rows else 1
@@ -3587,8 +3861,11 @@ def _sanitize_chat_message(m, viewer_id=None, viewer_hide_receipts=False):
         m['message'] = ''
         m['media_url'] = None
         m['message_type'] = 'deleted'
-    elif not m.get('archived') and m.get('sender_type') == 'user':
-        m['archive_version'] = _archive_version(m)
+    else:
+        if not m.get('archived') and m.get('sender_type') == 'user':
+            m['archive_version'] = _archive_version(m)
+        if m.get('media_url'):
+            m['media_url'] = refresh_media_url(m['media_url'])
     receipt_hidden = bool(m.pop('receipt_hidden', 0))
     if viewer_id is not None and same_id_check(m.get('user_id'), viewer_id):
         if receipt_hidden or viewer_hide_receipts:
@@ -3760,6 +4037,8 @@ def _group_member_rows(cursor, room_id, viewer_id=None):
         hide_online = bool(viewer_ghost.get('hide_online_status') or member_ghost.get('hide_online_status'))
         member['is_online'] = False if hide_online else bool(member.get('is_online'))
         member['joined_at'] = format_utc_iso(member.get('joined_at'))
+        if member.get('profile_image'):
+            member['profile_image'] = refresh_media_url(member['profile_image'])
         members.append(member)
     return members
 
@@ -3833,7 +4112,7 @@ def _format_group_conversation(
         'other_user': None,
         'contact_name': room.get('title') or 'Group',
         'contact_username': 'group',
-        'contact_avatar': room.get('avatar') or None,
+        'contact_avatar': refresh_media_url(room.get('avatar')) if room.get('avatar') else None,
         'contact_online': False,
         'contact_public_key': None,
         'contact_bio': f"{member_count} member{'s' if member_count != 1 else ''}",
@@ -4104,7 +4383,7 @@ def _group_details(cursor, room_id, user_id):
         'id': room['id'],
         'title': room.get('title') or 'Group',
         'name': room.get('title') or 'Group',
-        'avatar': room.get('avatar') or None,
+        'avatar': refresh_media_url(room.get('avatar')) if room.get('avatar') else None,
         'room_key': room['room_key'],
         'room_type': 'group',
         'e2e_secret': room.get('e2e_secret'),
@@ -4498,7 +4777,13 @@ def list_blocked_chat_users():
                ORDER BY b.created_at DESC""",
             (my_id,)
         )
-        return success_response([dict(r) for r in cursor.fetchall()], "Blocked users retrieved")
+        blocked_rows = []
+        for r in cursor.fetchall():
+            item = dict(r)
+            if item.get('profile_image'):
+                item['profile_image'] = refresh_media_url(item['profile_image'])
+            blocked_rows.append(item)
+        return success_response(blocked_rows, "Blocked users retrieved")
     finally:
         conn.close()
 
@@ -4567,7 +4852,7 @@ def _serialize_discovery_user(row, my_id, ghost_map=None):
         'id': target_id,
         'name': row['name'],
         'username': row['username'],
-        'profile_image': row['profile_image'],
+        'profile_image': refresh_media_url(row['profile_image']) if row['profile_image'] else None,
         'role': row['role'],
         'is_online': False if (my_hide_online or target_hide_online) else bool(row['is_online']),
         'room_id': row['room_id'],
@@ -5004,7 +5289,7 @@ def get_chat_conversations():
                     'id': other_id,
                     'name': r['contact_name'],
                     'username': r['contact_username'],
-                    'profile_image': r['contact_avatar'],
+                    'profile_image': refresh_media_url(r['contact_avatar']) if r['contact_avatar'] else r['contact_avatar'],
                     'public_key': r['contact_public_key'],
                     'bio': r['contact_bio'] or 'Hey there! I am using JDLX Chat',
                     'is_online': contact_online,
@@ -5012,7 +5297,7 @@ def get_chat_conversations():
                 },
                 'contact_name': contact_name,
                 'contact_username': contact_username,
-                'contact_avatar': r['contact_avatar'],
+                'contact_avatar': refresh_media_url(r['contact_avatar']) if r['contact_avatar'] else r['contact_avatar'],
                 'contact_online': contact_online,
                 'contact_last_seen': contact_last_seen,
                 'contact_public_key': r['contact_public_key'],
@@ -5132,6 +5417,8 @@ def open_direct_chat(target_user_id):
         )
         visible_last = cursor.fetchone()
         target_dict = dict(target_user)
+        if target_dict.get('profile_image'):
+            target_dict['profile_image'] = refresh_media_url(target_dict['profile_image'])
         conn.commit()
 
         fallback_last_msg = '' if cleared_upto > 0 else 'Conversation opened'
@@ -5350,6 +5637,16 @@ def update_chat_group_avatar(room_id):
             return error_response("Group not found or you are not a member", 404)
         if not _group_member_is_admin(cursor, room_id, my_id):
             return error_response("Only group admins can change the group picture", 403)
+        if avatar:
+            ok, media_err = _validate_media_ref_ownership(
+                cursor,
+                avatar,
+                my_id,
+                allow_existing_url=group.get('avatar'),
+                require_avatar_prefix_for_aged=True,
+            )
+            if not ok:
+                return error_response(media_err or "Invalid group picture URL", 403)
 
         cursor.execute(
             "UPDATE official_chat_rooms SET avatar = ? WHERE id = ?",
@@ -5930,6 +6227,10 @@ def _send_room_message_impl(room_id):
             return error_response("Chat room not found", 404)
         if not can_access:
             return error_response("Access denied to this chat room", 403)
+        if media_url:
+            ok, media_err = _validate_media_ref_ownership(cursor, media_url, my_id)
+            if not ok:
+                return error_response(media_err or "Invalid media URL", 403)
 
         is_group_room = room_dict.get('room_type') == 'group'
         recipient_id = None
@@ -6383,7 +6684,12 @@ def _chat_social_state(cursor, my_id):
            ORDER BY fr.updated_at DESC""",
         (my_id, my_id, my_id, my_id)
     )
-    friends = [dict(f) for f in cursor.fetchall()]
+    friends = []
+    for f in cursor.fetchall():
+        item = dict(f)
+        if item.get('profile_image'):
+            item['profile_image'] = refresh_media_url(item['profile_image'])
+        friends.append(item)
 
     cursor.execute(
         """SELECT fr.id AS request_id, fr.created_at, u.id AS user_id, u.name, u.username, u.profile_image
@@ -6395,7 +6701,12 @@ def _chat_social_state(cursor, my_id):
            ORDER BY fr.created_at DESC""",
         (my_id,)
     )
-    incoming = [dict(r) for r in cursor.fetchall()]
+    incoming = []
+    for r in cursor.fetchall():
+        item = dict(r)
+        if item.get('profile_image'):
+            item['profile_image'] = refresh_media_url(item['profile_image'])
+        incoming.append(item)
 
     cursor.execute(
         """SELECT fr.id AS request_id, fr.created_at, u.id AS user_id, u.name, u.username, u.profile_image
@@ -6407,7 +6718,12 @@ def _chat_social_state(cursor, my_id):
            ORDER BY fr.created_at DESC""",
         (my_id,)
     )
-    outgoing = [dict(r) for r in cursor.fetchall()]
+    outgoing = []
+    for r in cursor.fetchall():
+        item = dict(r)
+        if item.get('profile_image'):
+            item['profile_image'] = refresh_media_url(item['profile_image'])
+        outgoing.append(item)
 
     max_msg_id, unread_msgs, revision = _chat_social_revision(cursor, my_id)
 
@@ -6514,7 +6830,12 @@ def get_chat_friends_and_requests():
                ORDER BY fr.updated_at DESC""",
             (my_id, my_id, my_id, my_id)
         )
-        friends = [dict(f) for f in cursor.fetchall()]
+        friends = []
+        for f in cursor.fetchall():
+            item = dict(f)
+            if item.get('profile_image'):
+                item['profile_image'] = refresh_media_url(item['profile_image'])
+            friends.append(item)
         ghost_map = get_ghost_settings_map(cursor, [my_id, *[f['friend_id'] for f in friends]])
         my_ghost = ghost_map[int(my_id)]
         my_hide_online = bool(my_ghost.get('hide_online_status'))
@@ -6532,7 +6853,12 @@ def get_chat_friends_and_requests():
                ORDER BY fr.created_at DESC""",
             (my_id,)
         )
-        incoming = [dict(r) for r in cursor.fetchall()]
+        incoming = []
+        for r in cursor.fetchall():
+            item = dict(r)
+            if item.get('profile_image'):
+                item['profile_image'] = refresh_media_url(item['profile_image'])
+            incoming.append(item)
 
         # 3. Outgoing Requests
         cursor.execute(
@@ -6543,7 +6869,12 @@ def get_chat_friends_and_requests():
                ORDER BY fr.created_at DESC""",
             (my_id,)
         )
-        outgoing = [dict(r) for r in cursor.fetchall()]
+        outgoing = []
+        for r in cursor.fetchall():
+            item = dict(r)
+            if item.get('profile_image'):
+                item['profile_image'] = refresh_media_url(item['profile_image'])
+            outgoing.append(item)
 
         return success_response({
             'friends': friends,
@@ -6813,6 +7144,8 @@ def chat_auth_session():
             return error_response("User not found", 404)
 
         user_data = dict(user_row)
+        if user_data.get('profile_image'):
+            user_data['profile_image'] = refresh_media_url(user_data['profile_image'])
         room = get_or_create_chat_room(conn, user_id, user_data.get('name', 'Customer'))
 
         # Fetch unread notifications count
@@ -6852,7 +7185,10 @@ def chat_user_profile():
             row = cursor.fetchone()
             if not row:
                 return error_response("User not found", 404)
-            return success_response({"profile": dict(row)})
+            profile_dict = dict(row)
+            if profile_dict.get('profile_image'):
+                profile_dict['profile_image'] = refresh_media_url(profile_dict['profile_image'])
+            return success_response({"profile": profile_dict})
 
         # PUT: Update profile fields
         data = request.get_json(silent=True) or {}
@@ -6904,6 +7240,16 @@ def chat_user_profile():
             profile_image = (str(profile_image).strip() or None) if profile_image is not None else None
             if profile_image and not _is_safe_media_or_avatar_url(profile_image):
                 return error_response("Invalid profile image URL", 400)
+            if profile_image:
+                ok, media_err = _validate_media_ref_ownership(
+                    cursor,
+                    profile_image,
+                    user_id,
+                    allow_existing_url=current_user.get('profile_image'),
+                    require_avatar_prefix_for_aged=True,
+                )
+                if not ok:
+                    return error_response(media_err or "Invalid profile image URL", 403)
 
         # Only submitted columns belong to this edit. A concurrent bio save
         # must not write the avatar read before an upload committed.
@@ -6923,6 +7269,8 @@ def chat_user_profile():
             (user_id,)
         )
         updated_row = dict(cursor.fetchone())
+        if updated_row.get('profile_image'):
+            updated_row['profile_image'] = refresh_media_url(updated_row['profile_image'])
         return success_response({"message": "Profile updated successfully", "user": updated_row})
     finally:
         conn.close()
@@ -7209,6 +7557,8 @@ def get_chat_messages():
         for m in messages:
             if m.get('created_at'):
                 m['created_at'] = format_utc_iso(m['created_at'])
+            if m.get('media_url'):
+                m['media_url'] = refresh_media_url(m['media_url'])
 
         # Mark specialist messages as read — only for messages not sent by the
         # current user, so one user's fetch doesn't mark another user's messages read.
@@ -7245,6 +7595,10 @@ def send_chat_message():
     conn = get_db()
     try:
         cursor = conn.cursor()
+        if media_url:
+            ok, media_err = _validate_media_ref_ownership(cursor, media_url, user_id)
+            if not ok:
+                return error_response(media_err or "Invalid media URL", 403)
         cursor.execute("SELECT id, name FROM chat_users WHERE id = ?", (user_id,))
         u_row = cursor.fetchone()
         sender_name = u_row['name'] if u_row and u_row['name'] else 'Customer'
@@ -7335,6 +7689,8 @@ def send_chat_message():
         for m in messages:
             if m.get('created_at'):
                 m['created_at'] = format_utc_iso(m['created_at'])
+            if m.get('media_url'):
+                m['media_url'] = refresh_media_url(m['media_url'])
 
         return success_response(messages, "Message sent successfully")
     finally:
@@ -7547,6 +7903,7 @@ def _persist_uploaded_media(
     mime_type,
     file_bytes,
     *,
+    uploader_id=None,
     after_insert=None,
     retry_any_first_error=False,
 ):
@@ -7557,9 +7914,9 @@ def _persist_uploaded_media(
         try:
             cursor = conn.cursor()
             cursor.execute(
-                """INSERT OR REPLACE INTO uploaded_media (filename, mime_type, data, content_sha256)
-                   VALUES (?, ?, ?, ?)""",
-                (unique_filename, mime_type, file_bytes, hashlib.sha256(file_bytes).hexdigest()),
+                """INSERT OR REPLACE INTO uploaded_media (filename, mime_type, data, content_sha256, uploader_id)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (unique_filename, mime_type, file_bytes, hashlib.sha256(file_bytes).hexdigest(), uploader_id),
             )
             if after_insert is not None:
                 after_insert(cursor, conn)
@@ -7645,7 +8002,7 @@ def upload_chat_media():
     file_bytes = file.read(size_limit + 1)
     if len(file_bytes) > size_limit:
         return error_response(
-            f"{declared_kind.capitalize()} file must be under {size_limit // (1024 * 1024)}MB",
+            f"This {declared_kind} is too large to upload. Please choose a file up to {size_limit // (1024 * 1024)} MB.",
             400
         )
 
@@ -7659,6 +8016,26 @@ def upload_chat_media():
     sniffed_kind, mime_type, allowed_exts = sniffed
     if ext not in allowed_exts:
         return error_response("File extension does not match its content", 400)
+
+    # Status-only length rule: longer than STATUS_VIDEO_MAX_SECONDS is fine
+    # when the file is already compressed to STATUS_VIDEO_MAX_BYTES or less;
+    # long AND larger than that is rejected. Chat video messages (no
+    # scope=status) are untouched. MP4/MOV durations come from the
+    # moov/mvhd boxes; anything unparseable (e.g. WebM) fails open here and
+    # is bounded by the status composer's compression/trim flow plus the
+    # per-kind size caps above.
+    if upload_scope == 'status' and declared_kind == 'video':
+        duration_seconds = _probe_mp4_duration_seconds(file_bytes)
+        if (
+            duration_seconds is not None
+            and duration_seconds > STATUS_VIDEO_MAX_SECONDS
+            and len(file_bytes) > STATUS_VIDEO_MAX_BYTES
+        ):
+            return error_response(
+                f"This status video is longer than {STATUS_VIDEO_MAX_SECONDS} seconds and larger than 15 MB. "
+                "Please trim it to a shorter part, or compress it to 15 MB or less.",
+                400,
+            )
     if sniffed_kind != declared_kind:
         # WebM/EBML registered as audio/webm or video/webm, MP4 as video/mp4 -
         # only the server-declared kind disambiguates those two, which we
@@ -7719,7 +8096,7 @@ def upload_chat_media():
 
     # Persist in uploaded_media database table (retrying transient Turso drops so
     # container rebuilds on git push never lose the image).
-    _persist_uploaded_media(unique_filename, mime_type, file_bytes)
+    _persist_uploaded_media(unique_filename, mime_type, file_bytes, uploader_id=uploader_id)
     _sweep_orphaned_chat_uploads()
 
     media_url = signed_media_url(f"/static/uploads/{unique_filename}")
@@ -8952,6 +9329,10 @@ def create_chat_support_ticket():
     conn = get_db()
     try:
         cursor = conn.cursor()
+        if evidence_url:
+            ok, media_err = _validate_media_ref_ownership(cursor, evidence_url, my_id)
+            if not ok:
+                return error_response(media_err or "Invalid evidence attachment", 403)
         ticket_number = _generate_chat_support_ticket_number(cursor)
         cursor.execute(
             """INSERT INTO chat_support_tickets
@@ -9429,7 +9810,10 @@ def admin_token_required(f):
         if not _check_memory_rate_limit("chat_admin", f"admin_{live_admin['id']}", max_requests=180, window_seconds=60):
             return error_response("Too many admin requests. Please slow down.", 429)
 
-        request.admin_user = payload
+        # Downstream guards read request.admin_user['role'] — hand them the
+        # live DB role, not the token snapshot (already equality-checked
+        # above, so this changes no behavior, only removes stale trust).
+        request.admin_user = {**payload, 'role': live_admin['role']}
         return f(*args, **kwargs)
     return decorated
 
@@ -9846,6 +10230,8 @@ def get_chat_admin_rooms():
                 r['last_message_at'] = format_utc_iso(r['last_message_at'])
             if r.get('created_at'):
                 r['created_at'] = format_utc_iso(r['created_at'])
+            if r.get('profile_image'):
+                r['profile_image'] = refresh_media_url(r['profile_image'])
 
         return success_response(rooms, "Admin chat rooms retrieved")
     finally:
@@ -9891,6 +10277,8 @@ def get_chat_admin_room_messages(room_id):
         for m in messages:
             if m.get('created_at'):
                 m['created_at'] = format_utc_iso(m['created_at'])
+            if m.get('media_url'):
+                m['media_url'] = refresh_media_url(m['media_url'])
 
         return success_response({
             'room': dict(room_row),
@@ -11248,7 +11636,12 @@ def get_chat_admin_blocked_users():
                LIMIT ? OFFSET ?""",
             (limit, offset),
         )
-        blocked = [dict(r) for r in cursor.fetchall()]
+        blocked = []
+        for r in cursor.fetchall():
+            item = dict(r)
+            if item.get('profile_image'):
+                item['profile_image'] = refresh_media_url(item['profile_image'])
+            blocked.append(item)
         return success_response(blocked, "Blocked users retrieved")
     finally:
         conn.close()
@@ -11538,7 +11931,7 @@ def chat_incoming_call():
             "started_at": call['started_at'],
             "caller_name": call['caller_name'],
             "caller_username": call['caller_username'],
-            "caller_avatar": call['caller_avatar'],
+            "caller_avatar": refresh_media_url(call['caller_avatar']) if call['caller_avatar'] else call['caller_avatar'],
         }, "Incoming call")
     finally:
         conn.close()
@@ -11649,11 +12042,12 @@ def _format_call_entry(row, viewer_id, now_ts=None, include_peer=False):
         'duration_seconds': duration,
     }
     if include_peer:
+        raw_peer_avatar = row['peer_avatar'] if 'peer_avatar' in keys else None
         entry['peer'] = {
             'id': row['peer_id'] if 'peer_id' in keys else None,
             'name': row['peer_name'] if 'peer_name' in keys else None,
             'username': row['peer_username'] if 'peer_username' in keys else None,
-            'profile_image': row['peer_avatar'] if 'peer_avatar' in keys else None,
+            'profile_image': refresh_media_url(raw_peer_avatar) if raw_peer_avatar else raw_peer_avatar,
         }
     return entry
 

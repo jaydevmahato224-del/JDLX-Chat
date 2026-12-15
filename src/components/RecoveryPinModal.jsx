@@ -44,6 +44,7 @@ export default function RecoveryPinModal({ initialMode = null } = {}) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [confirmFresh, setConfirmFresh] = useState(false)
+  const [rotationWarning, setRotationWarning] = useState(false)
   const [lockUntil, setLockUntil] = useState(0)
   const [nowTick, setNowTick] = useState(() => Date.now())
   const handledNonceRef = useRef(0)
@@ -126,6 +127,7 @@ export default function RecoveryPinModal({ initialMode = null } = {}) {
     setConfirmPin('')
     setError('')
     setConfirmFresh(false)
+    setRotationWarning(false)
   }
 
   const handleLater = () => {
@@ -202,9 +204,19 @@ export default function RecoveryPinModal({ initialMode = null } = {}) {
       return
     }
     setBusy(true)
-    const result = await saveRecoveryPin(cleanPin, cleanCurrent)
+    const result = await saveRecoveryPin(cleanPin, cleanCurrent, {
+      allowIdentityRotation: rotationWarning,
+    })
     setBusy(false)
     if (!result?.success) {
+      if (result?.rotationWarning) {
+        // First attempt reached the legacy non-extractable key: nothing was
+        // changed yet. Show the warning and let the user decide with the
+        // PINs they already typed — submitting again continues the rotation.
+        setRotationWarning(true)
+        setError('')
+        return
+      }
       setError(result?.error || 'Could not save the recovery backup.')
       return
     }
@@ -355,8 +367,8 @@ export default function RecoveryPinModal({ initialMode = null } = {}) {
               type="password"
               inputMode="numeric"
               autoComplete="new-password"
-              aria-label="Recovery PIN, at least 6 digits, numbers only"
-              placeholder={requiresCurrentPin ? 'New Recovery PIN (min 6 digits)' : 'Recovery PIN (min 6 digits)'}
+              aria-label="Recovery PIN, at least 8 digits, numbers only"
+              placeholder={requiresCurrentPin ? 'New Recovery PIN (min 8 digits)' : 'Recovery PIN (min 8 digits)'}
               value={pin}
               onChange={(e) => setPin(e.target.value.replace(/\D/g, ''))}
               disabled={busy}
@@ -372,6 +384,27 @@ export default function RecoveryPinModal({ initialMode = null } = {}) {
               onChange={(e) => setConfirmPin(e.target.value.replace(/\D/g, ''))}
               disabled={busy}
             />
+            {rotationWarning && (
+              <div
+                role="alert"
+                className={`rounded-xl border p-3 text-xs leading-relaxed ${
+                  isLight ? 'border-red-200 bg-red-50 text-red-800' : 'border-red-900/60 bg-red-950/30 text-red-300'
+                }`}
+              >
+                <p className="font-bold">Important — please read before continuing</p>
+                <p className="mt-1">
+                  The encryption key on this device was created in a way that cannot be backed up
+                  directly. Setting a Recovery PIN will create a <strong>new key</strong> for this
+                  account. After that, messages encrypted with your current key — including older
+                  chats on this device — may no longer open here. New messages will work normally.
+                </p>
+                <p className="mt-1.5">
+                  If you need those older chats, tap <strong>Later</strong> instead and keep using
+                  this device as it is. Continue only if you understand and are okay with starting
+                  fresh with the new key.
+                </p>
+              </div>
+            )}
             {error && <p role="alert" className="text-xs font-medium text-rose-500">{error}</p>}
             <div className="flex gap-2 pt-1">
               <button
@@ -388,7 +421,7 @@ export default function RecoveryPinModal({ initialMode = null } = {}) {
                 className="ui-btn ui-btn-primary flex-1"
               >
                 {busy && <Loader2 className="h-4 w-4 animate-spin" />}
-                {requiresCurrentPin ? 'Update PIN' : 'Save PIN'}
+                {rotationWarning ? 'Set PIN & continue' : requiresCurrentPin ? 'Update PIN' : 'Save PIN'}
               </button>
             </div>
           </form>

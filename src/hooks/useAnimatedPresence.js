@@ -67,30 +67,34 @@ export function useAnimatedPresence(value, exitDurationMs = 200) {
 export const backdropMotionClass = (isClosing) =>
   isClosing ? 'animate-backdrop-exit pointer-events-none' : 'animate-backdrop-enter'
 
+// Exiting panels get pointer-events-none (like their backdrops already do):
+// presence keeps them mounted ~290ms for the exit animation, and without
+// this an invisible exiting sheet stacked over the next screen swallows
+// taps and looks like a stuck/stacked layer.
 export const sheetModalMotionClass = (isClosing, breakpoint = 'sm') => {
   if (breakpoint === 'md') {
     return isClosing
-      ? 'animate-sheet-exit-down md:animate-modal-exit'
+      ? 'animate-sheet-exit-down md:animate-modal-exit pointer-events-none'
       : 'animate-sheet-spring-up md:animate-modal-enter'
   }
   return isClosing
-    ? 'animate-sheet-exit-down sm:animate-modal-exit'
+    ? 'animate-sheet-exit-down sm:animate-modal-exit pointer-events-none'
     : 'animate-sheet-spring-up sm:animate-modal-enter'
 }
 
 export const drawerMotionClass = (isClosing, breakpoint = 'sm') => {
   if (breakpoint === 'md') {
     return isClosing
-      ? 'animate-sheet-exit-down md:animate-drawer-exit-right'
+      ? 'animate-sheet-exit-down md:animate-drawer-exit-right pointer-events-none'
       : 'animate-sheet-spring-up md:animate-drawer-spring-right'
   }
   return isClosing
-    ? 'animate-sheet-exit-down sm:animate-drawer-exit-right'
+    ? 'animate-sheet-exit-down sm:animate-drawer-exit-right pointer-events-none'
     : 'animate-sheet-spring-up sm:animate-drawer-spring-right'
 }
 
 export const modalMotionClass = (isClosing) =>
-  isClosing ? 'animate-modal-exit' : 'animate-modal-enter'
+  isClosing ? 'animate-modal-exit pointer-events-none' : 'animate-modal-enter'
 
 export const popoverMotionClass = (isClosing) =>
   isClosing ? 'animate-popover-exit pointer-events-none' : 'animate-popover-spring'
