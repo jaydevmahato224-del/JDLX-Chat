@@ -167,6 +167,7 @@ function App() {
   const [swUpdate, setSwUpdate] = useState({ available: false, applying: false })
   const [apkUpdate, setApkUpdate] = useState(() => getApkUpdateSnapshot())
   const [retryingSession, setRetryingSession] = useState(false)
+  const [reconnectAttempt, setReconnectAttempt] = useState(0)
   const [confirmReconnectSignOut, setConfirmReconnectSignOut] = useState(false)
 
   // Branded cold-start splash screen lifecycle (hands off cleanly from
@@ -317,22 +318,43 @@ function App() {
   }, [])
 
   useEffect(() => {
-    if (!sessionReconnectPending) setConfirmReconnectSignOut(false)
+    if (!sessionReconnectPending) {
+      setConfirmReconnectSignOut(false)
+      setReconnectAttempt(0)
+    }
   }, [sessionReconnectPending])
 
   // Auto-retry must keep firing while pending, not once: a failed retry
   // leaves sessionReconnectPending=true (unchanged), so a one-shot timeout
   // keyed on that boolean never re-arms and the reconnect screen would sit
-  // forever even after the backend/network recovers. The interval keeps
-  // ticking; bootstrap single-flight dedupes overlapping attempts.
+  // forever even after the backend/network recovers. Retries use capped
+  // backoff (5s doubling to 30s) instead of a fixed 5s tick: fast-failing
+  // bootstraps otherwise burn the server's chat_refresh budget (40 req /
+  // 300s per IP, counting the internal retry) and lock themselves into a
+  // permanent 429 wall. Bootstrap single-flight dedupes overlaps.
   useEffect(() => {
     if (!sessionReconnectPending || chatToken) return undefined
-    const tick = () => {
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) return
-      hydrateChatSession()
+    let cancelled = false
+    let timer = null
+    let attempt = 0
+    const schedule = () => {
+      if (cancelled) return
+      const delay = Math.min(5000 * 2 ** attempt, 30000)
+      attempt += 1
+      timer = setTimeout(() => {
+        if (cancelled) return
+        setReconnectAttempt(attempt)
+        if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+          hydrateChatSession()
+        }
+        schedule()
+      }, delay)
     }
-    const timer = setInterval(tick, 5000)
-    return () => clearInterval(timer)
+    schedule()
+    return () => {
+      cancelled = true
+      if (timer) clearTimeout(timer)
+    }
   }, [sessionReconnectPending, chatToken, hydrateChatSession])
 
   // Cross-tab logout propagation (no tokens ever travel over BroadcastChannel).
@@ -543,6 +565,11 @@ function App() {
         <p className={`text-xs ${isDark ? 'text-zinc-400' : 'text-slate-500'}`}>
           Waiting for a stable connection so your chat stays signed in.
         </p>
+        {reconnectAttempt > 0 && (
+          <p className={`text-[11px] ${isDark ? 'text-zinc-500' : 'text-slate-400'}`}>
+            Still trying… (attempt {reconnectAttempt})
+          </p>
+        )}
       </div>
       <div className="flex items-center gap-2.5 pt-1">
         <button
