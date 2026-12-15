@@ -1517,9 +1517,17 @@ const ChatMessageList = memo(function ChatMessageList({
         // is missing, and requires both usernames to be non-empty — the old
         // `a || usernameMatch` form let a peer message with a missing/empty
         // username (undefined === undefined) render as own (right/yellow).
-        const isUser = (m.user_id != null && chatUserId != null)
-          ? sameId(m.user_id, chatUserId)
-          : Boolean(chatUserUsername && m.username && m.sender_type === 'user' && m.username === chatUserUsername)
+        // Exception: support-room specialist replies are stored with the
+        // CUSTOMER's user_id and sender_type='specialist' (authorship lives
+        // in sender_type, per backend read-receipt semantics), so by id alone
+        // they looked like the customer's own messages (right/yellow) in
+        // that one chat type. Staff-authored rows always render peer-side;
+        // direct chats (sender_type='user') are unaffected.
+        const isUser = m.sender_type === 'specialist'
+          ? false
+          : (m.user_id != null && chatUserId != null)
+            ? sameId(m.user_id, chatUserId)
+            : Boolean(chatUserUsername && m.username && m.sender_type === 'user' && m.username === chatUserUsername)
         const curDateStr = parseDateStr(m.created_at)
 
         const prevItem = idx > 0 ? groupedMessages[idx - 1] : null

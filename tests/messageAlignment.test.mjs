@@ -19,6 +19,10 @@ test('message alignment is ID-first (peer left, own right) with no username over
   // Alignment classes themselves were already correct and stay put.
   assert.match(source, /isUser \? 'items-end' : 'items-start'/)
   assert.match(source, /isUser \? 'ml-auto' : 'mr-auto'/)
+  // Support-room specialist replies carry the customer's user_id with
+  // sender_type='specialist' — authorship must win over id there, or staff
+  // replies render on the customer's own (right) side in that one chat type.
+  assert.match(source, /m\.sender_type === 'specialist'\s*\n?\s*\? false/)
 })
 
 test('mobile media keeps WhatsApp-style compact widths', () => {
