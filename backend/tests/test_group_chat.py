@@ -265,3 +265,32 @@ def test_group_per_member_read_receipts_unreads_and_metadata_social_revision(cli
     assert next(m for m in alice_msgs_after if m["id"] == msg_id)["is_read"] == 1
     alice_conv_after = next(c for c in client.get("/api/chat/conversations", headers={"Authorization": f"Bearer {tok_a}"}).get_json()["data"] if c["id"] == room_id)
     assert alice_conv_after["last_message_is_read"] is True
+
+
+def test_group_creation_validation_and_null_status_inbox_visibility(client, db):
+    tok_a, user_a = _register(client, "Creator X", f"cx_{uuid.uuid4().hex[:6]}", "9871000041")
+    tok_b, user_b = _register(client, "Friend Y", f"fy_{uuid.uuid4().hex[:6]}", "9871000042")
+    _make_friends(client, tok_a, user_a, tok_b, user_b)
+
+    # Empty or <2 char group name returns explicit 400
+    bad_name = client.post(
+        "/api/chat/groups",
+        headers={"Authorization": f"Bearer {tok_a}"},
+        json={"name": " ", "member_ids": [user_b["id"]]},
+    )
+    assert bad_name.status_code == 400
+
+    # Valid group even if creator ID appears in member_ids (stripped cleanly)
+    created = client.post(
+        "/api/chat/groups",
+        headers={"Authorization": f"Bearer {tok_a}"},
+        json={"name": "Weekend Plan", "member_ids": [user_a["id"], user_b["id"]]},
+    )
+    assert created.status_code == 201, created.get_json()
+    room_id = created.get_json()["data"]["conversation"]["id"]
+
+    # Null status stays visible in batch inbox fetch (matches single-room builder)
+    db.execute("UPDATE official_chat_rooms SET status = NULL WHERE id = ?", (room_id,))
+    db.commit()
+    inbox = client.get("/api/chat/conversations", headers={"Authorization": f"Bearer {tok_a}"}).get_json()["data"]
+    assert any(c["id"] == room_id and c["is_group"] is True for c in inbox)

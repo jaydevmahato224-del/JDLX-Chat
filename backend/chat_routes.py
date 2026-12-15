@@ -3939,7 +3939,7 @@ def _build_group_conversations_batch(cursor, user_id):
         """SELECT r.*, gm.role AS my_role
            FROM official_chat_group_members gm
            JOIN official_chat_rooms r ON r.id = gm.room_id
-           WHERE gm.user_id = ? AND r.room_type = 'group' AND r.status != 'deleted'""",
+           WHERE gm.user_id = ? AND r.room_type = 'group' AND COALESCE(r.status, 'active') != 'deleted'""",
         (user_id,)
     )
     room_rows = [dict(r) for r in cursor.fetchall()]
@@ -4478,6 +4478,7 @@ def unblock_chat_user(target_id):
             (my_id, target_id)
         )
         conn.commit()
+        _notify_user_social_event(my_id, target_id)
         return success_response({'blocked': False, 'user_id': target_id}, "User unblocked")
     finally:
         conn.close()
@@ -5236,6 +5237,15 @@ def create_chat_group():
             (my_id, room_key, name, e2e_secret)
         )
         room_id = cursor.lastrowid
+        if not room_id:
+            row = cursor.execute(
+                "SELECT id FROM official_chat_rooms WHERE room_key = ? LIMIT 1",
+                (room_key,),
+            ).fetchone()
+            room_id = int(row['id']) if row else None
+        if not room_id:
+            conn.rollback()
+            return error_response("Could not create the group", 500)
         cursor.execute(
             """INSERT INTO official_chat_group_members
                (room_id, user_id, role, added_by) VALUES (?, ?, 'admin', ?)""",

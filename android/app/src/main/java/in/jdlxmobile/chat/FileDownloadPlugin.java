@@ -11,6 +11,7 @@ import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
+import android.os.StatFs;
 import android.provider.MediaStore;
 import android.util.Base64;
 import android.webkit.CookieManager;
@@ -18,6 +19,7 @@ import android.webkit.MimeTypeMap;
 import android.webkit.URLUtil;
 import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
+import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.PermissionState;
 import com.getcapacitor.Plugin;
@@ -791,6 +793,201 @@ public class FileDownloadPlugin extends Plugin {
                 call.resolve(ret);
             } catch (Throwable e) {
                 try { call.reject("Could not save file: " + e.getMessage()); } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    // ── App Storage Inspection & Cleanup (Manage Storage) ──────────────────
+
+    private static File resolvePrivateBucketDir(Context ctx, String bucket) {
+        if ("pictures".equals(bucket)) {
+            File base = ctx.getExternalFilesDir(Environment.DIRECTORY_PICTURES);
+            return base != null ? new File(base, GALLERY_SUBDIR) : null;
+        }
+        if ("movies".equals(bucket)) {
+            File base = ctx.getExternalFilesDir(Environment.DIRECTORY_MOVIES);
+            return base != null ? new File(base, GALLERY_SUBDIR) : null;
+        }
+        if ("ext_downloads".equals(bucket)) {
+            return ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+        }
+        if ("files_downloads".equals(bucket)) {
+            return new File(ctx.getFilesDir(), "downloads");
+        }
+        if ("files_pictures".equals(bucket)) {
+            return new File(ctx.getFilesDir(), GALLERY_SUBDIR);
+        }
+        return null;
+    }
+
+    private static String classifyPrivateFileKind(String name) {
+        String lower = name == null ? "" : name.toLowerCase(Locale.US);
+        if (lower.endsWith(".mp4") || lower.endsWith(".mov") || lower.endsWith(".webm") || lower.endsWith(".mkv")) {
+            return "video";
+        }
+        if (lower.endsWith(".mp3") || lower.endsWith(".m4a") || lower.endsWith(".aac") || lower.endsWith(".ogg") || lower.endsWith(".wav")) {
+            return "audio";
+        }
+        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.endsWith(".webp") || lower.endsWith(".gif") || lower.endsWith(".avif") || lower.endsWith(".heic")) {
+            return "image";
+        }
+        return "document";
+    }
+
+    private static long[] measureDirectoryTree(File dir, int depth) {
+        long bytes = 0L;
+        long count = 0L;
+        if (dir == null || !dir.exists() || depth > 8) return new long[] { 0L, 0L };
+        File[] children = dir.listFiles();
+        if (children == null) return new long[] { 0L, 0L };
+        for (File child : children) {
+            if (child.isFile()) {
+                bytes += Math.max(0L, child.length());
+                count += 1L;
+            } else if (child.isDirectory()) {
+                long[] sub = measureDirectoryTree(child, depth + 1);
+                bytes += sub[0];
+                count += sub[1];
+            }
+        }
+        return new long[] { bytes, count };
+    }
+
+    private static long clearDirectoryContents(File dir, int depth) {
+        long freed = 0L;
+        if (dir == null || !dir.exists() || depth > 8) return 0L;
+        File[] children = dir.listFiles();
+        if (children == null) return 0L;
+        for (File child : children) {
+            if (child.isDirectory()) {
+                freed += clearDirectoryContents(child, depth + 1);
+                try { child.delete(); } catch (Throwable ignored) {}
+            } else if (child.isFile()) {
+                long len = Math.max(0L, child.length());
+                try {
+                    if (child.delete()) freed += len;
+                } catch (Throwable ignored) {}
+            }
+        }
+        return freed;
+    }
+
+    @PluginMethod
+    public void getStorageBreakdown(PluginCall call) {
+        final Context ctx = getContext();
+        IO_EXECUTOR.execute(() -> {
+            try {
+                long privateBytes = 0L;
+                int privateCount = 0;
+                JSArray privateFiles = new JSArray();
+                String[] buckets = new String[] { "pictures", "movies", "ext_downloads", "files_downloads", "files_pictures" };
+                for (String bucket : buckets) {
+                    File dir = resolvePrivateBucketDir(ctx, bucket);
+                    if (dir == null || !dir.isDirectory()) continue;
+                    File[] children = dir.listFiles();
+                    if (children == null) continue;
+                    for (File f : children) {
+                        if (!f.isFile()) continue;
+                        long len = Math.max(0L, f.length());
+                        privateBytes += len;
+                        privateCount += 1;
+                        JSObject item = new JSObject();
+                        item.put("id", bucket + ":" + f.getName());
+                        item.put("bucket", bucket);
+                        item.put("name", f.getName());
+                        item.put("bytes", len);
+                        item.put("kind", classifyPrivateFileKind(f.getName()));
+                        item.put("lastModified", f.lastModified());
+                        privateFiles.put(item);
+                    }
+                }
+
+                long[] intCache = measureDirectoryTree(ctx.getCacheDir(), 0);
+                long[] extCache = measureDirectoryTree(ctx.getExternalCacheDir(), 0);
+                long cacheBytes = intCache[0] + extCache[0];
+                long cacheCount = intCache[1] + extCache[1];
+
+                long deviceFreeBytes = 0L;
+                long deviceTotalBytes = 0L;
+                try {
+                    StatFs stat = new StatFs(ctx.getFilesDir().getAbsolutePath());
+                    deviceFreeBytes = stat.getAvailableBytes();
+                    deviceTotalBytes = stat.getTotalBytes();
+                } catch (Throwable ignored) {}
+
+                JSObject ret = new JSObject();
+                ret.put("privateFilesBytes", privateBytes);
+                ret.put("privateFilesCount", privateCount);
+                ret.put("privateFiles", privateFiles);
+                ret.put("cacheBytes", cacheBytes);
+                ret.put("cacheCount", cacheCount);
+                ret.put("deviceFreeBytes", deviceFreeBytes);
+                ret.put("deviceTotalBytes", deviceTotalBytes);
+                ret.put("downloadDestination", readDestination(ctx));
+                call.resolve(ret);
+            } catch (Throwable e) {
+                try { call.reject("Could not inspect storage: " + e.getMessage()); } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    @PluginMethod
+    public void deleteAppPrivateFiles(PluginCall call) {
+        final Context ctx = getContext();
+        final JSArray items = call.getArray("items");
+        if (items == null || items.length() == 0) {
+            JSObject empty = new JSObject();
+            empty.put("deletedCount", 0);
+            empty.put("freedBytes", 0L);
+            call.resolve(empty);
+            return;
+        }
+        IO_EXECUTOR.execute(() -> {
+            try {
+                int deletedCount = 0;
+                long freedBytes = 0L;
+                for (int i = 0; i < items.length(); i++) {
+                    Object rawObj = items.opt(i);
+                    if (!(rawObj instanceof org.json.JSONObject)) continue;
+                    org.json.JSONObject entry = (org.json.JSONObject) rawObj;
+                    String bucket = entry.optString("bucket", "");
+                    String name = entry.optString("name", "");
+                    if (name.isEmpty() || name.contains("/") || name.contains("\\") || name.contains("..")) continue;
+                    File dir = resolvePrivateBucketDir(ctx, bucket);
+                    if (dir == null || !dir.isDirectory()) continue;
+                    File target = new File(dir, name);
+                    String dirCanon = dir.getCanonicalPath();
+                    String targetCanon = target.getCanonicalPath();
+                    if (!targetCanon.startsWith(dirCanon + File.separator) || !target.isFile()) continue;
+                    long len = Math.max(0L, target.length());
+                    if (target.delete()) {
+                        deletedCount += 1;
+                        freedBytes += len;
+                    }
+                }
+                JSObject ret = new JSObject();
+                ret.put("deletedCount", deletedCount);
+                ret.put("freedBytes", freedBytes);
+                call.resolve(ret);
+            } catch (Throwable e) {
+                try { call.reject("Could not delete files: " + e.getMessage()); } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    @PluginMethod
+    public void clearAppCache(PluginCall call) {
+        final Context ctx = getContext();
+        IO_EXECUTOR.execute(() -> {
+            try {
+                long freed = 0L;
+                freed += clearDirectoryContents(ctx.getCacheDir(), 0);
+                freed += clearDirectoryContents(ctx.getExternalCacheDir(), 0);
+                JSObject ret = new JSObject();
+                ret.put("freedBytes", freed);
+                call.resolve(ret);
+            } catch (Throwable e) {
+                try { call.reject("Could not clear app cache: " + e.getMessage()); } catch (Throwable ignored) {}
             }
         });
     }

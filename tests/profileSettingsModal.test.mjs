@@ -99,6 +99,11 @@ function baseProfileProps(overrides = {}) {
     setEditGender: () => {},
     isSavingProfile: false,
     onSaveProfile: (e) => e?.preventDefault?.(),
+    blockedUsers: [],
+    blockedUsersLoading: false,
+    unblockingUserId: null,
+    onRefreshBlockedUsers: () => {},
+    onUnblockUser: () => {},
     chatTheme: 'light',
     resolvedChatTheme: 'light',
     setChatTheme: () => {},
@@ -176,11 +181,24 @@ test('ProfileSettingsModal renders all 3 tabs, collapsed Advanced sections, Reco
   const { default: ProfileSettingsModal } = await loadJsxModule('src/components/ProfileSettingsModal.jsx')
 
   // Profile tab
-  const profileHtml = renderComponent(ProfileSettingsModal, baseProfileProps({ profileTab: 'profile' }))
+  const profileHtml = renderComponent(
+    ProfileSettingsModal,
+    baseProfileProps({
+      profileTab: 'profile',
+      editGender: 'male',
+      blockedUsers: [{ id: 88, name: 'Blocked Contact', username: 'blocked_one' }],
+    }),
+  )
   assert.match(profileHtml, /Profile &amp; Settings/)
   assert.match(profileHtml, /Jaydev/)
   assert.match(profileHtml, /Protected by JDLX Security Engine/)
   assert.match(profileHtml, /jdlx-privacy-sensitive/)
+  assert.match(profileHtml, /aria-expanded="false"[^>]*aria-label="Edit gender"/)
+  assert.match(profileHtml, />Male</)
+  assert.doesNotMatch(profileHtml, />Female</)
+  assert.match(profileHtml, /Blocked Users/)
+  assert.match(profileHtml, />1 blocked</)
+  assert.match(profileHtml, /aria-expanded="false"[^>]*aria-label="Manage blocked users"/)
 
   // Settings tab: JDLX Reconnect reflects Active/Paused read-only (no Admin Only or edit trigger) & collapsed Advanced
   const settingsActive = renderComponent(
@@ -343,7 +361,108 @@ test('ChatConversation removes direct ReconnectModal user controls and renders P
   const conv = read('src/pages/ChatConversation.jsx')
   assert.match(conv, /import ProfileSettingsModal from '\.\.\/components\/ProfileSettingsModal'/)
   assert.match(conv, /<ProfileSettingsModal[\s\S]*hasRecoveryPin=\{hasRecoveryPin\}/)
+  assert.match(conv, /<ProfileSettingsModal[\s\S]*blockedUsers=\{blockedUsers\}/)
+  assert.match(conv, /onRefreshBlockedUsers=\{\(\) => fetchBlockedUsers\(\)\}/)
+  assert.match(conv, /onUnblockUser=\{\(blocked\) =>/)
   assert.match(conv, /onOpenRecoverySetup=\{/)
   assert.doesNotMatch(conv, /ReconnectModal/)
   assert.doesNotMatch(read('src/components/ReconnectSuggestionsCard.jsx'), /BellOff/)
+})
+
+test('useChatStore fetchBlockedUsers, blockUser, and unblockUser keep blockedUsers and conversation flags in sync with rollback', async (t) => {
+  installDomShims(t, { isDark: true })
+  const prevFetch = globalThis.fetch
+  t.after(() => {
+    globalThis.fetch = prevFetch
+  })
+
+  const { useChatStore, supabase } = await loadVirtualJsxModule(
+    `
+      import { useChatStore } from './src/store/useChatStore.js';
+      import { supabase } from './src/utils/supabaseClient.js';
+      export { useChatStore, supabase };
+    `,
+    'blocked-users-store',
+  )
+  t.after(() => {
+    try { supabase?.auth?.dispose?.() } catch {}
+    try { supabase?.auth?.stopAutoRefresh?.() } catch {}
+  })
+
+  let serverBlocked = [
+    { id: 101, name: 'Ravi', username: 'ravi', profile_image: null },
+    { id: 999, name: 'JDLX Chat Team', username: 'jdlx_team', is_team_system: true },
+  ]
+  let failNextUnblock = false
+
+  globalThis.fetch = async (url, init = {}) => {
+    const target = String(url)
+    const method = (init.method || 'GET').toUpperCase()
+    if (target.endsWith('/chat/blocks') && method === 'GET') {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { success: true, data: serverBlocked }
+        },
+      }
+    }
+    if (target.endsWith('/chat/users/102/block') && method === 'POST') {
+      serverBlocked = [
+        { id: 102, name: 'Mantu', username: 'mantu', profile_image: null },
+        ...serverBlocked,
+      ]
+      return { ok: true, status: 200, async json() { return { success: true } } }
+    }
+    if (target.endsWith('/chat/users/101/block') && method === 'DELETE') {
+      if (failNextUnblock) {
+        return {
+          ok: false,
+          status: 500,
+          async json() { return { success: false, error: 'Server error' } },
+        }
+      }
+      serverBlocked = serverBlocked.filter((u) => u.id !== 101)
+      return { ok: true, status: 200, async json() { return { success: true } } }
+    }
+    return { ok: true, status: 200, async json() { return { success: true, data: {} } } }
+  }
+
+  useChatStore.setState({
+    chatToken: 'tok-block-1',
+    chatUser: { id: 1, name: 'Jaydev' },
+    blockedUsers: [],
+    conversations: [
+      { id: 10, type: 'direct', other_user: { id: 101, name: 'Ravi' }, blocked_by_me: true },
+      { id: 11, type: 'direct', other_user: { id: 102, name: 'Mantu' }, blocked_by_me: false },
+    ],
+    activeConversation: { id: 10, type: 'direct', other_user: { id: 101, name: 'Ravi' }, blocked_by_me: true },
+  })
+
+  // 1) Fetch blocked users filters out official team_system account
+  const list = await useChatStore.getState().fetchBlockedUsers()
+  assert.equal(list.length, 1)
+  assert.equal(list[0].id, 101)
+  assert.equal(useChatStore.getState().blockedUsers.length, 1)
+
+  // 2) Failed unblock rolls back both blockedUsers and blocked_by_me
+  failNextUnblock = true
+  const failOk = await useChatStore.getState().unblockUser(101)
+  assert.equal(failOk, false)
+  assert.equal(useChatStore.getState().blockedUsers.length, 1)
+  assert.equal(useChatStore.getState().activeConversation.blocked_by_me, true)
+
+  // 3) Successful unblock updates blockedUsers + conversation + activeConversation
+  failNextUnblock = false
+  const okUnblock = await useChatStore.getState().unblockUser(101)
+  assert.equal(okUnblock, true)
+  assert.equal(useChatStore.getState().blockedUsers.length, 0)
+  assert.equal(useChatStore.getState().activeConversation.blocked_by_me, false)
+  assert.equal(useChatStore.getState().conversations.find((c) => c.id === 10).blocked_by_me, false)
+
+  // 4) Block refreshes blockedUsers without breaking direct block flow
+  const okBlock = await useChatStore.getState().blockUser(102)
+  assert.equal(okBlock, true)
+  assert.ok(useChatStore.getState().blockedUsers.some((u) => u.id === 102))
+  assert.equal(useChatStore.getState().conversations.find((c) => c.id === 11).blocked_by_me, true)
 })

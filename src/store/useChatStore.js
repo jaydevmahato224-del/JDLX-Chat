@@ -119,6 +119,7 @@ import {
   mergeIncomingReactionBroadcast,
   resolveGroupReadBroadcastHorizon,
   resolveTypingDisplayName,
+  validateCreateGroupInput,
 } from '../utils/groupChatHelpers'
 
 const CHAT_THEME_KEY = 'jdlx_chat_theme'
@@ -1023,6 +1024,7 @@ let conversationsInFlight = null
 let conversationsRefreshQueued = false
 let conversationsQueuedPromise = null
 let conversationsDebounceTimer = null
+let conversationsStateEpoch = 0
 let syncProfileInFlight = null
 let lastProfileSyncAt = 0
 
@@ -1381,6 +1383,8 @@ export const useChatStore = create((set, get) => ({
   teamUpdatesSummary: null,
   teamUpdatesOpen: false,
   friends: INITIAL_FRIENDS,
+  blockedUsers: [],
+  blockedUsersLoading: false,
   incomingRequests: [],
   outgoingRequests: [],
   pendingRequestsCount: 0,
@@ -2006,6 +2010,8 @@ export const useChatStore = create((set, get) => ({
       teamUpdatesSummary: null,
       teamUpdatesOpen: false,
       friends: [],
+      blockedUsers: [],
+      blockedUsersLoading: false,
       // Never leave a post-call summary or the history sheet on the login
       // screen of the next account.
       callEndedInfo: null,
@@ -2690,6 +2696,7 @@ export const useChatStore = create((set, get) => ({
     if (!token) return
 
     conversationsInFlight = (async () => {
+      const requestEpoch = conversationsStateEpoch
       set({ conversationsLoading: true, conversationsError: null })
       // Read the local E2EE key and fetch the inbox at the same time. The old
       // code waited for the key-publish POST first, so a cold open showed the
@@ -2770,6 +2777,13 @@ export const useChatStore = create((set, get) => ({
           })
         )
         if (get().chatToken !== token) return
+        if (requestEpoch !== conversationsStateEpoch) {
+          // A local mutation (such as creating a group) occurred while this
+          // inbox snapshot was in flight; re-fetch instead of wiping it out.
+          conversationsRefreshQueued = true
+          set({ conversationsLoading: false })
+          return
+        }
 
         // Strip stale last_message previews only when room messages have fully loaded and are confirmed empty
         const messagesConfirmedEmpty = !get().messagesLoading && !get().messagesError && get().messages.length === 0
@@ -2883,22 +2897,20 @@ export const useChatStore = create((set, get) => ({
   createGroup: async ({ name, memberIds = [] } = {}) => {
     const token = get().chatToken
     if (!token) return { success: false, error: 'Not authenticated' }
-    const title = String(name || '').trim()
-    const ids = (memberIds || [])
-      .map((id) => Number(id))
-      .filter((id) => Number.isFinite(id) && id > 0)
-    if (title.length < 2) {
-      return { success: false, error: 'Group name must be at least 2 characters' }
-    }
-    if (!ids.length) {
-      return { success: false, error: 'Add at least one friend to create a group' }
+    const check = validateCreateGroupInput({
+      name,
+      memberIds,
+      myId: get().chatUser?.id,
+    })
+    if (!check.valid) {
+      return { success: false, error: check.error }
     }
 
     try {
       const res = await apiFetch('/chat/groups', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ name: title, member_ids: ids })
+        body: JSON.stringify({ name: check.name, member_ids: check.memberIds })
       })
       const json = await res.json().catch(() => null)
       if (!res.ok || !json?.success) {
@@ -2906,6 +2918,7 @@ export const useChatStore = create((set, get) => ({
       }
       const conversation = json.data?.conversation || null
       if (conversation) {
+        conversationsStateEpoch += 1
         set((state) => ({
           conversations: [
             conversation,
@@ -4371,6 +4384,33 @@ export const useChatStore = create((set, get) => ({
   },
 
   // 3d. Safety controls: block/unblock + report
+  fetchBlockedUsers: async () => {
+    const token = get().chatToken
+    if (!token) return []
+    const accountId = get().chatUser?.id
+    set({ blockedUsersLoading: true })
+    try {
+      const res = await apiFetch('/chat/blocks', {
+        headers: { Authorization: `Bearer ${token}` }
+      })
+      const json = await res.json().catch(() => null)
+      if (!sameId(get().chatUser?.id, accountId)) return []
+      if (res.ok && json?.success && Array.isArray(json.data)) {
+        const list = json.data.filter((entry) => entry && !isTeamSystemIdentity(entry))
+        set({ blockedUsers: list, blockedUsersLoading: false })
+        return list
+      }
+      set({ blockedUsersLoading: false })
+      return get().blockedUsers
+    } catch (e) {
+      if (sameId(get().chatUser?.id, accountId)) {
+        set({ blockedUsersLoading: false })
+      }
+      console.warn('Fetch blocked users error:', e)
+      return get().blockedUsers
+    }
+  },
+
   blockUser: async (userId) => {
     const token = get().chatToken
     if (!token || !userId || userId === 'jdlx-team') return false
@@ -4380,13 +4420,33 @@ export const useChatStore = create((set, get) => ({
     // Optimistic instant UI update (0ms)
     const prevActive = get().activeConversation
     const prevConversations = get().conversations
+    const prevBlockedUsers = get().blockedUsers
+    const knownTarget =
+      (prevActive && sameId(prevActive.other_user?.id, userId) ? prevActive.other_user : null) ||
+      prevConversations.find((c) => sameId(c.other_user?.id, userId))?.other_user ||
+      matchedFriend ||
+      null
+    const alreadyInBlocked = prevBlockedUsers.some((u) => sameId(u?.id, userId))
+    const nextBlockedUsers = alreadyInBlocked
+      ? prevBlockedUsers
+      : [
+          {
+            id: knownTarget?.friend_id ?? knownTarget?.id ?? userId,
+            name: knownTarget?.name || knownTarget?.username || 'Blocked user',
+            username: knownTarget?.username || '',
+            profile_image: knownTarget?.profile_image || null,
+            created_at: new Date().toISOString(),
+          },
+          ...prevBlockedUsers,
+        ]
     set({
       activeConversation: prevActive && sameId(prevActive.other_user?.id, userId)
         ? { ...prevActive, blocked_by_me: true }
         : prevActive,
       conversations: prevConversations.map((c) =>
         sameId(c.other_user?.id, userId) ? { ...c, blocked_by_me: true } : c
-      )
+      ),
+      blockedUsers: nextBlockedUsers,
     })
 
     try {
@@ -4395,12 +4455,21 @@ export const useChatStore = create((set, get) => ({
         headers: { Authorization: `Bearer ${token}` }
       })
       if (!res.ok) {
-        set({ activeConversation: prevActive, conversations: prevConversations })
+        set({
+          activeConversation: prevActive,
+          conversations: prevConversations,
+          blockedUsers: prevBlockedUsers,
+        })
         return false
       }
+      get().fetchBlockedUsers().catch(() => {})
       return true
     } catch (e) {
-      set({ activeConversation: prevActive, conversations: prevConversations })
+      set({
+        activeConversation: prevActive,
+        conversations: prevConversations,
+        blockedUsers: prevBlockedUsers,
+      })
       console.warn('Block user error:', e)
       return false
     }
@@ -4415,13 +4484,17 @@ export const useChatStore = create((set, get) => ({
     // Optimistic instant UI update (0ms)
     const prevActive = get().activeConversation
     const prevConversations = get().conversations
+    const prevBlockedUsers = get().blockedUsers
     set({
       activeConversation: prevActive && sameId(prevActive.other_user?.id, userId)
         ? { ...prevActive, blocked_by_me: false }
         : prevActive,
       conversations: prevConversations.map((c) =>
         sameId(c.other_user?.id, userId) ? { ...c, blocked_by_me: false } : c
-      )
+      ),
+      blockedUsers: (Array.isArray(prevBlockedUsers) ? prevBlockedUsers : []).filter(
+        (u) => !sameId(u?.id, userId)
+      ),
     })
 
     try {
@@ -4430,12 +4503,20 @@ export const useChatStore = create((set, get) => ({
         headers: { Authorization: `Bearer ${token}` }
       })
       if (!res.ok) {
-        set({ activeConversation: prevActive, conversations: prevConversations })
+        set({
+          activeConversation: prevActive,
+          conversations: prevConversations,
+          blockedUsers: prevBlockedUsers,
+        })
         return false
       }
       return true
     } catch (e) {
-      set({ activeConversation: prevActive, conversations: prevConversations })
+      set({
+        activeConversation: prevActive,
+        conversations: prevConversations,
+        blockedUsers: prevBlockedUsers,
+      })
       console.warn('Unblock user error:', e)
       return false
     }

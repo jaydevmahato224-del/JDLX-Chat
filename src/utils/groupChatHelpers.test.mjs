@@ -8,6 +8,8 @@ import {
   resolveGroupReadBroadcastHorizon,
   resolveTypingDisplayName,
   formatGroupSenderPrefix,
+  filterSelectableGroupFriends,
+  validateCreateGroupInput,
 } from './groupChatHelpers.js'
 
 test('isGroupConversation and resolveConversationPeerId isolate group rooms from 1:1 peer logic', () => {
@@ -139,4 +141,42 @@ test('formatGroupSenderPrefix formats clean short group preview prefixes', () =>
   assert.equal(formatGroupSenderPrefix(''), '')
   assert.equal(formatGroupSenderPrefix(null), '')
   assert.equal(formatGroupSenderPrefix('Superlongusernamewithoutspaces'), 'Superlongusername…')
+})
+
+test('validateCreateGroupInput catches missing name/members and normalizes valid group payloads', () => {
+  const missingName = validateCreateGroupInput({ name: '   ', memberIds: [2, 3], myId: 1 })
+  assert.equal(missingName.valid, false)
+  assert.equal(missingName.field, 'name')
+  assert.match(missingName.error, /at least 2 characters/i)
+
+  const shortName = validateCreateGroupInput({ name: 'A', memberIds: [2], myId: 1 })
+  assert.equal(shortName.valid, false)
+  assert.equal(shortName.field, 'name')
+
+  const noMembers = validateCreateGroupInput({ name: 'Weekend Squad', memberIds: [1], myId: 1 })
+  assert.equal(noMembers.valid, false)
+  assert.equal(noMembers.field, 'members')
+
+  const ok = validateCreateGroupInput({ name: '  Study Group  ', memberIds: [2, '3', 2, 1], myId: 1 })
+  assert.deepEqual(ok, {
+    valid: true,
+    field: null,
+    error: null,
+    name: 'Study Group',
+    memberIds: [2, 3],
+  })
+})
+
+test('filterSelectableGroupFriends dedupes and excludes current user', () => {
+  const list = filterSelectableGroupFriends(
+    [
+      { friend_id: 1, name: 'Self' },
+      { friend_id: 2, name: 'Ravi' },
+      { id: 2, name: 'Ravi dup' },
+      { friend_id: 3, name: 'Mantu' },
+      { friend_id: 0, name: 'Invalid' },
+    ],
+    1
+  )
+  assert.deepEqual(list.map((f) => Number(f.friend_id ?? f.id)), [2, 3])
 })

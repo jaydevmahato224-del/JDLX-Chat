@@ -1,5 +1,6 @@
-import { memo, useState } from 'react'
+import { memo, useEffect, useState } from 'react'
 import {
+  Ban,
   Bell,
   Bookmark,
   Camera,
@@ -10,6 +11,7 @@ import {
   Copy,
   Download,
   Ghost,
+  HardDrive,
   HeartHandshake,
   Hourglass,
   Info,
@@ -25,6 +27,7 @@ import {
   Palette,
   Phone,
   RefreshCw,
+  Search,
   Settings,
   ShieldCheck,
   Sliders,
@@ -42,6 +45,7 @@ import {
 import AvatarImage from './AvatarImage'
 import { SheetGrabHandle } from './SwipeableConversationRow'
 import { backdropMotionClass, sheetModalMotionClass } from '../hooks/useAnimatedPresence'
+import { filterBlockedUsers } from '../utils/chatUiHelpers'
 import { getFullScreenCallUiPlatformHint, getNativeFullScreenSettingsAction } from '../utils/callUiPreference'
 import { triggerHaptic } from '../utils/haptics'
 import { pauseBlurShield, protectedMediaProps } from '../utils/screenProtection'
@@ -229,6 +233,11 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
   setEditGender,
   isSavingProfile,
   onSaveProfile,
+  blockedUsers = [],
+  blockedUsersLoading = false,
+  unblockingUserId = null,
+  onRefreshBlockedUsers,
+  onUnblockUser,
 
   // Settings tab
   chatTheme,
@@ -269,6 +278,8 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
   onOpenNotificationSettings,
   downloadDestination,
   onChangeDownloadDestination,
+  storageSummary = '',
+  onOpenManageStorage,
   isPwaInstalled,
   onTriggerPwaInstall,
   onNavigateAbout,
@@ -305,10 +316,25 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
   onOpenAddFriends,
   onStartDirectChat,
 }) {
+  const [showGenderEditor, setShowGenderEditor] = useState(false)
+  const [showBlockedUsers, setShowBlockedUsers] = useState(false)
+  const [blockedSearch, setBlockedSearch] = useState('')
   const [showAdvancedSettings, setShowAdvancedSettings] = useState(false)
   const [showAdvancedSecurity, setShowAdvancedSecurity] = useState(false)
 
+  useEffect(() => {
+    if (!presence?.mounted || profileTab !== 'profile') {
+      setShowGenderEditor(false)
+      setShowBlockedUsers(false)
+      setBlockedSearch('')
+    }
+  }, [presence?.mounted, profileTab])
+
   if (!presence?.mounted) return null
+
+  const filteredBlockedUsers = filterBlockedUsers(blockedUsers, blockedSearch)
+
+  const selectedGenderOption = GENDER_OPTIONS.find((opt) => opt.id === editGender) || null
 
   const recoveryPinConfigured = Boolean(hasRecoveryPin || chatUser?.has_key_backup)
 
@@ -474,10 +500,11 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
         <div className="flex-1 min-h-0 overflow-y-auto px-4 py-4 sm:p-5 space-y-5 custom-scrollbar">
           {/* ── TAB 1: PROFILE ── */}
           {profileTab === 'profile' && (
-            <form onSubmit={onSaveProfile} className="space-y-4">
-              <input
-                type="file"
-                ref={avatarFileInputRef}
+            <div className="space-y-4">
+              <form onSubmit={onSaveProfile} className="space-y-4">
+                <input
+                  type="file"
+                  ref={avatarFileInputRef}
                 disabled={isUploadingAvatar}
                 onChange={onAvatarSelect}
                 accept="image/png,image/jpeg,image/webp,image/avif,image/heic,image/heif"
@@ -727,35 +754,98 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                     </div>
                   </div>
 
-                  {/* Gender */}
+                  {/* Gender (compact editable section; options stay collapsed until Edit is tapped) */}
                   <div className="space-y-1.5">
-                    <label className={`block text-[11px] font-black uppercase tracking-wider ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
+                    <span className={`block text-[11px] font-black uppercase tracking-wider ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
                       Gender
-                    </label>
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                      {GENDER_OPTIONS.map(({ id, label, emoji }) => {
-                        const selected = editGender === id
-                        return (
-                          <button
-                            key={id}
-                            type="button"
-                            aria-pressed={selected}
-                            onClick={() => setEditGender(id)}
-                            className={`p-2 rounded-xl border text-xs font-black flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                              selected
+                    </span>
+                    <div
+                      className={`rounded-xl border overflow-hidden transition-colors ${
+                        isLight
+                          ? 'bg-white border-slate-200'
+                          : 'bg-[#0f1114] border-white/[0.08]'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        aria-expanded={showGenderEditor}
+                        aria-label="Edit gender"
+                        onClick={() => {
+                          triggerHaptic('light')
+                          setShowGenderEditor((prev) => !prev)
+                        }}
+                        className={`w-full px-3.5 py-2.5 flex items-center justify-between gap-3 text-left transition-colors cursor-pointer ${
+                          isLight ? 'hover:bg-slate-50' : 'hover:bg-white/[0.03]'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2 min-w-0">
+                          <span className="text-sm leading-none shrink-0">
+                            {selectedGenderOption ? selectedGenderOption.emoji : '🔒'}
+                          </span>
+                          <span className={`text-xs sm:text-sm font-semibold truncate ${isLight ? 'text-slate-900' : 'text-white'}`}>
+                            {selectedGenderOption ? selectedGenderOption.label : 'Private'}
+                          </span>
+                        </span>
+                        <span className="flex items-center gap-1.5 shrink-0">
+                          <span
+                            className={`px-2 py-0.5 rounded-lg text-[10px] font-black uppercase tracking-wider border ${
+                              showGenderEditor
                                 ? isLight
-                                  ? 'bg-amber-50 border-amber-500 text-amber-900 shadow-xs'
-                                  : 'bg-yellow-500/20 border-[#facc15] text-[#facc15] shadow-md shadow-yellow-500/10'
+                                  ? 'bg-slate-100 border-slate-300 text-slate-600'
+                                  : 'bg-white/[0.06] border-white/15 text-zinc-300'
                                 : isLight
-                                  ? 'bg-white border-slate-200 text-slate-600 hover:bg-slate-100'
-                                  : 'bg-[#0f1114] border-white/[0.08] text-zinc-400 hover:bg-white/[0.05]'
+                                  ? 'bg-amber-50 border-amber-200 text-amber-800'
+                                  : 'bg-yellow-500/15 border-[#facc15]/30 text-[#facc15]'
                             }`}
                           >
-                            <span>{emoji}</span>
-                            <span>{label}</span>
-                          </button>
-                        )
-                      })}
+                            {showGenderEditor ? 'Close' : 'Edit'}
+                          </span>
+                          <ChevronDown
+                            className={`w-4 h-4 transition-transform duration-200 ${
+                              showGenderEditor ? 'rotate-180' : ''
+                            } ${isLight ? 'text-slate-400' : 'text-zinc-400'}`}
+                          />
+                        </span>
+                      </button>
+
+                      {showGenderEditor && (
+                        <div
+                          className={`p-2.5 border-t grid grid-cols-2 sm:grid-cols-4 gap-2 ${
+                            isLight
+                              ? 'border-slate-200/80 bg-slate-50/70'
+                              : 'border-white/[0.06] bg-white/[0.02]'
+                          }`}
+                        >
+                          {GENDER_OPTIONS.map(({ id, label, emoji }) => {
+                            const selected = editGender === id
+                            return (
+                              <button
+                                key={id}
+                                type="button"
+                                aria-pressed={selected}
+                                onClick={() => {
+                                  triggerHaptic('light')
+                                  setEditGender(id)
+                                  setShowGenderEditor(false)
+                                }}
+                                className={`p-2 rounded-xl border text-xs font-black flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                                  selected
+                                    ? isLight
+                                      ? 'bg-amber-50 border-amber-500 text-amber-900 shadow-xs'
+                                      : 'bg-yellow-500/20 border-[#facc15] text-[#facc15] shadow-md shadow-yellow-500/10'
+                                    : isLight
+                                      ? 'bg-white border-slate-200 text-slate-600 hover:bg-slate-100'
+                                      : 'bg-[#0f1114] border-white/[0.08] text-zinc-400 hover:bg-white/[0.05]'
+                                }`}
+                              >
+                                <span>{emoji}</span>
+                                <span>{label}</span>
+                                {selected && <Check className="w-3 h-3 shrink-0" />}
+                              </button>
+                            )
+                          })}
+                        </div>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -817,6 +907,239 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                   </>
                 )}
               </button>
+              </form>
+
+              {/* Blocked Users (collapsible search & unblock section outside profile <form>) */}
+              <div className="space-y-2.5 pt-1">
+                <div className="flex items-center justify-between gap-2 px-1">
+                  <div className="flex items-center gap-1.5">
+                    <Ban className={`w-3.5 h-3.5 ${isLight ? 'text-rose-600' : 'text-rose-400'}`} />
+                    <h4 className={`text-[11px] font-black uppercase tracking-[0.12em] ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
+                      Blocked Users
+                    </h4>
+                  </div>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                      blockedUsers.length > 0
+                        ? isLight
+                          ? 'bg-rose-50 text-rose-700 border-rose-200'
+                          : 'bg-rose-500/15 text-rose-300 border-rose-500/30'
+                        : isLight
+                          ? 'bg-slate-100 text-slate-600 border-slate-200'
+                          : 'bg-zinc-900 text-zinc-400 border-zinc-800'
+                    }`}
+                  >
+                    {blockedUsers.length} blocked
+                  </span>
+                </div>
+
+                <div
+                  className={`rounded-2xl border p-3.5 space-y-3 ${
+                    isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18191e] border-white/[0.08]'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      triggerHaptic('light')
+                      const next = !showBlockedUsers
+                      setShowBlockedUsers(next)
+                      if (next) {
+                        onRefreshBlockedUsers?.()
+                      }
+                    }}
+                    aria-expanded={showBlockedUsers}
+                    aria-label="Manage blocked users"
+                    className="w-full flex items-center justify-between gap-3 text-left cursor-pointer group"
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <span
+                        className={`flex w-8 h-8 rounded-xl items-center justify-center shrink-0 border ${
+                          isLight
+                            ? 'bg-rose-50 text-rose-600 border-rose-200'
+                            : 'bg-rose-500/15 text-rose-400 border-rose-500/30'
+                        }`}
+                      >
+                        <Ban className="w-3.5 h-3.5" />
+                      </span>
+                      <span className="min-w-0">
+                        <span className={`block text-xs font-bold ${isLight ? 'text-slate-900' : 'text-white'}`}>
+                          Blocked contacts
+                        </span>
+                        <span className={`block text-[10.5px] font-medium mt-0.5 truncate ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                          {blockedUsersLoading && blockedUsers.length === 0
+                            ? 'Loading blocked contacts…'
+                            : blockedUsers.length === 0
+                              ? 'No blocked users right now'
+                              : `Find & unblock (${blockedUsers.length})`}
+                        </span>
+                      </span>
+                    </span>
+                    <span className="flex items-center gap-1.5 shrink-0">
+                      <span
+                        className={`px-2.5 py-1 rounded-full text-[10px] font-bold border transition-colors ${
+                          showBlockedUsers
+                            ? 'bg-[#facc15]/15 text-amber-700 dark:text-[#facc15] border-amber-500/35'
+                            : isLight
+                              ? 'bg-white text-slate-700 border-slate-200 group-hover:bg-slate-100'
+                              : 'bg-zinc-900 text-zinc-200 border-zinc-700 group-hover:bg-zinc-800'
+                        }`}
+                      >
+                        {showBlockedUsers ? 'Hide' : 'Manage'}
+                      </span>
+                      <ChevronDown
+                        className={`w-4 h-4 transition-transform duration-200 ${
+                          showBlockedUsers ? 'rotate-180' : ''
+                        } ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}
+                      />
+                    </span>
+                  </button>
+
+                  {showBlockedUsers && (
+                    <div className="pt-2.5 border-t border-black/10 dark:border-white/[0.08] space-y-2.5">
+                      <div className="flex items-center gap-2">
+                        <div className="relative flex-1 min-w-0">
+                          <Search
+                            className={`w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none ${
+                              isLight ? 'text-slate-400' : 'text-zinc-500'
+                            }`}
+                          />
+                          <input
+                            type="search"
+                            value={blockedSearch}
+                            onChange={(e) => setBlockedSearch(e.target.value)}
+                            placeholder="Search by name or @username…"
+                            aria-label="Search blocked users"
+                            className={`w-full pl-8 pr-8 py-2 rounded-xl border text-base sm:text-xs font-medium focus:outline-none transition-colors ${
+                              isLight
+                                ? 'bg-white border-slate-200 text-slate-900 placeholder-slate-400 focus:border-amber-500'
+                                : 'bg-[#121318] border-zinc-800 text-white placeholder-zinc-500 focus:border-[#facc15]/60'
+                            }`}
+                          />
+                          {blockedSearch.trim() && (
+                            <button
+                              type="button"
+                              onClick={() => setBlockedSearch('')}
+                              aria-label="Clear blocked user search"
+                              className={`absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded-lg cursor-pointer ${
+                                isLight ? 'text-slate-400 hover:text-slate-700' : 'text-zinc-500 hover:text-white'
+                              }`}
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            triggerHaptic('light')
+                            onRefreshBlockedUsers?.()
+                          }}
+                          disabled={blockedUsersLoading}
+                          title="Refresh blocked users"
+                          aria-label="Refresh blocked users"
+                          className={`p-2 rounded-xl border transition-colors shrink-0 cursor-pointer disabled:opacity-60 ${
+                            isLight
+                              ? 'bg-white hover:bg-slate-100 border-slate-200 text-slate-600'
+                              : 'bg-[#121318] hover:bg-zinc-800 border-zinc-800 text-zinc-300'
+                          }`}
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 ${blockedUsersLoading ? 'animate-spin' : ''}`} />
+                        </button>
+                      </div>
+
+                      <div className="max-h-60 overflow-y-auto custom-scrollbar space-y-2 pr-0.5">
+                        {blockedUsersLoading && blockedUsers.length === 0 ? (
+                          <div className={`py-6 flex items-center justify-center gap-2 text-xs font-medium ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                            <Loader2 className="w-4 h-4 animate-spin text-[#facc15]" />
+                            <span>Loading blocked users…</span>
+                          </div>
+                        ) : blockedUsers.length === 0 ? (
+                          <div
+                            className={`p-3 rounded-xl border text-center text-[11px] leading-relaxed ${
+                              isLight
+                                ? 'bg-white border-slate-200 text-slate-500'
+                                : 'bg-[#121318] border-zinc-800/90 text-zinc-400'
+                            }`}
+                          >
+                            You haven&apos;t blocked anyone. Blocked users can&apos;t send you messages or calls.
+                          </div>
+                        ) : filteredBlockedUsers.length === 0 ? (
+                          <div
+                            className={`p-3 rounded-xl border text-center text-[11px] leading-relaxed ${
+                              isLight
+                                ? 'bg-white border-slate-200 text-slate-500'
+                                : 'bg-[#121318] border-zinc-800/90 text-zinc-400'
+                            }`}
+                          >
+                            No blocked user matches &ldquo;{blockedSearch.trim()}&rdquo;.
+                          </div>
+                        ) : (
+                          filteredBlockedUsers.map((blocked) => {
+                            const blockedId = blocked?.id
+                            const displayName = blocked?.name || (blocked?.username ? `@${blocked.username}` : 'Blocked user')
+                            const handleLabel = blocked?.username ? `@${blocked.username}` : 'Blocked contact'
+                            const isBusy =
+                              unblockingUserId !== null &&
+                              unblockingUserId !== undefined &&
+                              String(unblockingUserId) === String(blockedId)
+                            return (
+                              <div
+                                key={blockedId}
+                                className={`flex items-center justify-between gap-2.5 p-2.5 rounded-xl border ${
+                                  isLight ? 'bg-white border-slate-200' : 'bg-[#121318] border-zinc-800/90'
+                                }`}
+                              >
+                                <div className="flex items-center gap-2.5 min-w-0">
+                                  <div
+                                    className={`w-9 h-9 rounded-full overflow-hidden flex items-center justify-center font-bold text-xs shrink-0 border ${
+                                      isLight
+                                        ? 'bg-amber-100 text-amber-800 border-amber-200'
+                                        : 'bg-zinc-800 text-zinc-200 border-zinc-700'
+                                    }`}
+                                  >
+                                    <AvatarImage
+                                      src={blocked?.profile_image}
+                                      alt={displayName}
+                                      className="w-full h-full object-cover jdlx-protected-image"
+                                      fallback={<span>{displayName?.[0]?.toUpperCase() || 'U'}</span>}
+                                      {...protectedMediaProps}
+                                    />
+                                  </div>
+                                  <div className="min-w-0">
+                                    <p className={`text-xs font-bold truncate ${isLight ? 'text-slate-900' : 'text-white'}`}>
+                                      {displayName}
+                                    </p>
+                                    <p className={`text-[10.5px] font-medium truncate ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                                      {handleLabel}
+                                    </p>
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    triggerHaptic('light')
+                                    onUnblockUser?.(blocked)
+                                  }}
+                                  disabled={isBusy}
+                                  className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold border transition-all shrink-0 inline-flex items-center gap-1 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
+                                    isLight
+                                      ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border-emerald-200'
+                                      : 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border-emerald-500/30'
+                                  }`}
+                                >
+                                  {isBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : <CheckCircle2 className="w-3 h-3" />}
+                                  <span>{isBusy ? 'Unblocking…' : 'Unblock'}</span>
+                                </button>
+                              </div>
+                            )
+                          })
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
 
               {/* Quick Jump to Settings */}
               <button
@@ -853,7 +1176,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                 </span>
                 <ChevronRight className="w-4 h-4 text-amber-600 dark:text-[#facc15] shrink-0 transition-transform group-hover:translate-x-0.5" />
               </button>
-            </form>
+            </div>
           )}
 
           {/* ── TAB 2: SETTINGS (Everyday Essentials + JDLX Features + Collapsible Advanced Settings) ── */}
@@ -1139,6 +1462,47 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                       isLight={isLight}
                     />
                   </div>
+                </SettingsGroup>
+              </div>
+
+              {/* 3b. Storage & Data */}
+              <div className="space-y-2">
+                <SectionHeading
+                  icon={<HardDrive className={`w-3.5 h-3.5 shrink-0 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />}
+                  title="Storage & Data"
+                  isLight={isLight}
+                />
+                <SettingsGroup isLight={isLight}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      triggerHaptic('light')
+                      onOpenManageStorage?.()
+                    }}
+                    className={`w-full p-3.5 flex items-center justify-between gap-3 text-left cursor-pointer transition-colors ${rowHoverClass}`}
+                  >
+                    <span className="flex items-center gap-3 min-w-0">
+                      <span
+                        className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                          isLight ? 'bg-amber-100 text-amber-700' : 'bg-yellow-500/15 text-[#facc15]'
+                        }`}
+                      >
+                        <HardDrive className="w-4 h-4" />
+                      </span>
+                      <span className="min-w-0">
+                        <span className={`block text-xs font-black ${isLight ? 'text-slate-900' : 'text-white'}`}>
+                          Manage Storage
+                        </span>
+                        <span className={`block text-[10.5px] font-medium mt-0.5 truncate ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                          {storageSummary || 'Inspect media, chat archive & app cache'}
+                        </span>
+                      </span>
+                    </span>
+                    <span className="flex items-center gap-1.5 shrink-0">
+                      <span className={primaryBtnClass}>Manage</span>
+                      <ChevronRight className={`w-4 h-4 ${isLight ? 'text-slate-400' : 'text-zinc-500'}`} />
+                    </span>
+                  </button>
                 </SettingsGroup>
               </div>
 

@@ -130,7 +130,12 @@ import {
 } from '../utils/chatCrypto'
 import { readEncryptedVaultEntry, writeEncryptedVaultEntry } from '../utils/localVault'
 import { isTeamSystemIdentity } from '../utils/cacheSanitizers'
-import { isGroupConversation, formatGroupSenderPrefix } from '../utils/groupChatHelpers'
+import {
+  isGroupConversation,
+  formatGroupSenderPrefix,
+  filterSelectableGroupFriends,
+  validateCreateGroupInput,
+} from '../utils/groupChatHelpers'
 import { triggerHaptic } from '../utils/haptics'
 import ChatAdSlot, { AdDebugBadge, useChatAds } from '../components/ChatAdSlot'
 import { getAdsSnapshot, subscribeAds } from '../utils/adManager'
@@ -270,6 +275,8 @@ import PushOptInBanner from '../components/PushOptInBanner'
 import NotificationsCenterDrawer from '../components/NotificationsCenterDrawer'
 import NotificationSettingsSheet from '../components/NotificationSettingsSheet'
 import ProfileSettingsModal from '../components/ProfileSettingsModal'
+import ManageStorageModal from '../components/ManageStorageModal'
+import { inspectAppStorage } from '../utils/storageManager'
 import {
   FullScreenAlertNudgeBanner,
   FullScreenAlertStartupModal,
@@ -447,6 +454,9 @@ export default function ChatConversation() {
     peerOnline,
     peerLastReadId,
     peerLastDeliveredId,
+    blockedUsers,
+    blockedUsersLoading,
+    fetchBlockedUsers,
     blockUser,
     unblockUser,
     reportUser,
@@ -625,6 +635,9 @@ export default function ChatConversation() {
   const [showFullScreenPromptModal, setShowFullScreenPromptModal] = useState(false)
   const [alertNudgeDismissed, setAlertNudgeDismissed] = useState(false)
   const [showProfileDrawer, setShowProfileDrawer] = useState(false)
+  const [unblockingUserId, setUnblockingUserId] = useState(null)
+  const [showManageStorageModal, setShowManageStorageModal] = useState(false)
+  const [storageSummaryText, setStorageSummaryText] = useState('')
   const [showNotificationsDrawer, setShowNotificationsDrawer] = useState(false)
   const [showNotificationSettings, setShowNotificationSettings] = useState(false)
   const [pushPausedByUser, setPushPausedByUser] = useState(() =>
@@ -699,7 +712,9 @@ export default function ChatConversation() {
   const [showCreateGroupModal, setShowCreateGroupModal] = useState(false)
   const [newGroupName, setNewGroupName] = useState('')
   const [newGroupMemberIds, setNewGroupMemberIds] = useState([])
+  const [newGroupError, setNewGroupError] = useState(null)
   const [creatingGroup, setCreatingGroup] = useState(false)
+  const newGroupNameInputRef = useRef(null)
   const [groupDetails, setGroupDetails] = useState(null)
   const [groupDetailsLoading, setGroupDetailsLoading] = useState(false)
   const [showAddGroupMembers, setShowAddGroupMembers] = useState(false)
@@ -3080,9 +3095,30 @@ export default function ChatConversation() {
     })
   ), [friends, groupMemberIdSet])
 
+  useEffect(() => {
+    if (!showCreateGroupModal) {
+      setNewGroupError(null)
+    }
+  }, [showCreateGroupModal])
+
+  const selectableGroupFriends = useMemo(
+    () => filterSelectableGroupFriends(friends, chatUser?.id),
+    [friends, chatUser?.id]
+  )
+
+  const newGroupValidation = useMemo(
+    () => validateCreateGroupInput({
+      name: newGroupName,
+      memberIds: newGroupMemberIds,
+      myId: chatUser?.id,
+    }),
+    [newGroupName, newGroupMemberIds, chatUser?.id]
+  )
+
   const toggleNewGroupMember = (userId) => {
     const id = Number(userId)
     if (!Number.isFinite(id)) return
+    setNewGroupError((prev) => (prev?.field === 'members' ? null : prev))
     setNewGroupMemberIds((prev) => (
       prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
     ))
@@ -3090,9 +3126,24 @@ export default function ChatConversation() {
 
   const handleCreateGroup = async () => {
     if (creatingGroup) return
+    const check = validateCreateGroupInput({
+      name: newGroupName,
+      memberIds: newGroupMemberIds,
+      myId: chatUser?.id,
+    })
+    if (!check.valid) {
+      triggerHaptic('light')
+      setNewGroupError({ field: check.field, message: check.error })
+      toast.error(check.error)
+      if (check.field === 'name') {
+        newGroupNameInputRef.current?.focus?.()
+      }
+      return
+    }
+    setNewGroupError(null)
     triggerHaptic('light')
     setCreatingGroup(true)
-    const res = await createGroup({ name: newGroupName, memberIds: newGroupMemberIds })
+    const res = await createGroup({ name: check.name, memberIds: check.memberIds })
     setCreatingGroup(false)
     if (!res.success) {
       toast.error(res.error || 'Could not create the group')
@@ -3102,6 +3153,7 @@ export default function ChatConversation() {
     setShowCreateGroupModal(false)
     setNewGroupName('')
     setNewGroupMemberIds([])
+    setNewGroupError(null)
     setMobileView('chat')
   }
 
@@ -3265,6 +3317,7 @@ export default function ChatConversation() {
     setGlobalSearchResults([])
   }, 'input[type="search"], input[placeholder^="Search by @username"]')
   const profileDialogRef = useDialogA11y(showProfileDrawer, () => setShowProfileDrawer(false))
+  const manageStorageDialogRef = useDialogA11y(showManageStorageModal, () => setShowManageStorageModal(false))
   const notificationsDialogRef = useDialogA11y(showNotificationsDrawer, () => setShowNotificationsDrawer(false))
   const notificationSettingsDialogRef = useDialogA11y(showNotificationSettings, () => setShowNotificationSettings(false))
   const fullScreenPromptDialogRef = useDialogA11y(showFullScreenPromptModal, () => setShowFullScreenPromptModal(false))
@@ -3542,6 +3595,7 @@ export default function ChatConversation() {
   )
   const addFriendModalPresence = useAnimatedPresence(showAddFriendModal, 290)
   const profileDrawerPresence = useAnimatedPresence(showProfileDrawer, 290)
+  const manageStoragePresence = useAnimatedPresence(showManageStorageModal, 290)
   const notificationsDrawerPresence = useAnimatedPresence(showNotificationsDrawer, 290)
   const notificationSettingsPresence = useAnimatedPresence(showNotificationSettings, 290)
   const fullScreenPromptPresence = useAnimatedPresence(showFullScreenPromptModal, 290)
@@ -4283,6 +4337,27 @@ export default function ChatConversation() {
     refreshPushRuntimeState().catch(() => {})
   }, [refreshPushRuntimeState, showNotificationSettings, showProfileDrawer, showNotificationsDrawer])
 
+  useEffect(() => {
+    if (!showProfileDrawer || !chatUser?.id) return
+    fetchBlockedUsers().catch(() => {})
+  }, [showProfileDrawer, chatUser?.id, fetchBlockedUsers])
+
+  useEffect(() => {
+    if (!showProfileDrawer || profileTab !== 'settings' || !chatUser?.id) return undefined
+    let cancelled = false
+    inspectAppStorage({
+      uid: chatUser.id,
+      identity: identityKeypairRef.current,
+      conversations: conversationsRef.current,
+      getContactDisplayName,
+    }).then((stats) => {
+      if (!cancelled && stats?.formattedTotal != null) {
+        setStorageSummaryText(`${stats.formattedTotal} used · ${stats.totalMediaCount} files`)
+      }
+    }).catch(() => {})
+    return () => { cancelled = true }
+  }, [showProfileDrawer, profileTab, chatUser?.id, getContactDisplayName])
+
   const isLightRef = useRef(isLight)
   isLightRef.current = isLight
   const chatSoundsRef = useRef(chatSounds)
@@ -4799,6 +4874,7 @@ export default function ChatConversation() {
     || showMemoriesModal
     || showGhostModal
     || showNotificationSettings
+    || showManageStorageModal
     || statusViewerState
   )
   useChatAds({
@@ -5001,6 +5077,7 @@ export default function ChatConversation() {
       showReportModal,
       showFullScreenPromptModal,
       showNotificationSettings,
+      showManageStorageModal,
       showNotificationsDrawer,
       showBroadcastComposer,
       showProfileDrawer,
@@ -5067,6 +5144,7 @@ export default function ChatConversation() {
       if (s.showBroadcastComposer) { setShowBroadcastComposer(false); return true }
       if (s.showFullScreenPromptModal) { setShowFullScreenPromptModal(false); return true }
       if (s.showNotificationSettings) { setShowNotificationSettings(false); return true }
+      if (s.showManageStorageModal) { setShowManageStorageModal(false); return true }
       if (s.showNotificationsDrawer) { setShowNotificationsDrawer(false); return true }
       if (s.showProfileDrawer) { setShowProfileDrawer(false); return true }
       if (s.showAddFriendModal) { setShowAddFriendModal(false); return true }
@@ -13077,6 +13155,37 @@ export default function ChatConversation() {
         setEditGender={setEditGender}
         isSavingProfile={isSavingProfile}
         onSaveProfile={handleSaveProfile}
+        blockedUsers={blockedUsers}
+        blockedUsersLoading={blockedUsersLoading}
+        unblockingUserId={unblockingUserId}
+        onRefreshBlockedUsers={() => fetchBlockedUsers()}
+        onUnblockUser={(blocked) => {
+          const targetId = blocked?.id
+          if (!targetId) return
+          const targetName =
+            blocked?.name ||
+            (blocked?.username ? `@${blocked.username}` : 'this user')
+          requestConfirm({
+            title: `Unblock ${targetName}?`,
+            message: 'This contact will be able to send you messages and calls again.',
+            confirmLabel: 'Unblock',
+            destructive: false,
+            icon: 'check',
+            onConfirm: async () => {
+              triggerHaptic('medium')
+              setUnblockingUserId(targetId)
+              try {
+                const ok = await unblockUser(targetId)
+                if (ok) toast.success(`${targetName} unblocked`)
+                else toast.error('Could not unblock contact')
+              } finally {
+                setUnblockingUserId((prev) =>
+                  prev !== null && prev !== undefined && String(prev) === String(targetId) ? null : prev
+                )
+              }
+            },
+          })
+        }}
         chatTheme={chatTheme}
         resolvedChatTheme={resolvedChatTheme}
         setChatTheme={setChatTheme}
@@ -13143,6 +13252,11 @@ export default function ChatConversation() {
             duration: 2500,
             style: { background: '#18181b', color: '#facc15', border: '1px solid rgba(250, 204, 21, 0.4)', fontSize: '12px' },
           })
+        }}
+        storageSummary={storageSummaryText}
+        onOpenManageStorage={() => {
+          setShowProfileDrawer(false)
+          setShowManageStorageModal(true)
         }}
         isPwaInstalled={isPwaInstalled}
         onTriggerPwaInstall={triggerPwaInstall}
@@ -13277,6 +13391,45 @@ export default function ChatConversation() {
         onUnmuteRoom={unmuteRoom}
         onOpenNativeAppSettings={openNativeAppSettings}
         onOpenNativeFullScreenIntentSettings={handleFullScreenSettings}
+      />
+
+      {/* ── WHATSAPP-STYLE MANAGE STORAGE MODAL (APK & PWA) ── */}
+      <ManageStorageModal
+        open={showManageStorageModal}
+        presence={manageStoragePresence}
+        dialogRef={manageStorageDialogRef}
+        isLight={isLight}
+        isNative={isCapacitorNative()}
+        uid={chatUser?.id}
+        identity={identityKeypair}
+        conversations={conversations}
+        getContactDisplayName={getContactDisplayName}
+        downloadDestination={downloadDestination}
+        onChangeDownloadDestination={(val) => {
+          const next = setDownloadDestination(val)
+          setDownloadDestinationState(next)
+          triggerHaptic('light')
+          toast(next === 'gallery' ? 'Downloads will save to Gallery' : 'Downloads will stay inside JDLX Chat', {
+            icon: next === 'gallery' ? '🖼️' : '🔒',
+            duration: 2500,
+            style: { background: '#18181b', color: '#facc15', border: '1px solid rgba(250, 204, 21, 0.4)', fontSize: '12px' },
+          })
+        }}
+        onClearChat={(chat, onCleared) => {
+          openClearConversationConfirm(chat.roomId, chat.title, {
+            onSuccess: () => {
+              onCleared?.()
+            },
+          })
+        }}
+        requestConfirm={requestConfirm}
+        onStatsUpdated={(nextStats) => {
+          if (nextStats?.formattedTotal != null) {
+            setStorageSummaryText(`${nextStats.formattedTotal} used · ${nextStats.totalMediaCount} files`)
+          }
+        }}
+        onToast={toast}
+        onClose={() => setShowManageStorageModal(false)}
       />
 
       {/* ── FULL-SCREEN CALL ALERTS PERMISSION MODAL (ANDROID APK) ── */}
@@ -14759,21 +14912,60 @@ export default function ChatConversation() {
               <h3 className="flex items-center gap-2 text-sm font-bold"><Users className="h-4 w-4 text-amber-500" /> New group</h3>
               <button type="button" onClick={() => setShowCreateGroupModal(false)} aria-label="Close create group" className="ui-icon-btn h-8 w-8"><X className="h-4 w-4" /></button>
             </div>
-            <input
-              type="text"
-              value={newGroupName}
-              onChange={(e) => setNewGroupName(e.target.value)}
-              placeholder="Group name"
-              maxLength={80}
-              className={`mb-3 w-full rounded-xl border px-3 py-2.5 text-sm font-semibold focus:outline-hidden focus:ring-2 ${isLight ? 'border-slate-200 bg-slate-50 text-slate-900 focus:ring-amber-400' : 'border-white/10 bg-[#18181b] text-zinc-100 focus:ring-yellow-500/30'}`}
-            />
-            <div className={`mb-1.5 text-[11px] font-black uppercase tracking-wider ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-              Add friends · {newGroupMemberIds.length} selected
+            <div className="mb-3">
+              <div className="mb-1 flex items-center justify-between">
+                <label
+                  htmlFor="new-group-name-input"
+                  className={`text-[11px] font-bold uppercase tracking-wider ${isLight ? 'text-slate-600' : 'text-zinc-300'}`}
+                >
+                  Group name <span className="text-amber-500">*</span>
+                </label>
+                <span className={`text-[10px] font-medium ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                  Min 2 characters
+                </span>
+              </div>
+              <input
+                id="new-group-name-input"
+                ref={newGroupNameInputRef}
+                type="text"
+                value={newGroupName}
+                onChange={(e) => {
+                  setNewGroupName(e.target.value)
+                  if (newGroupError?.field === 'name') setNewGroupError(null)
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    handleCreateGroup()
+                  }
+                }}
+                placeholder="Enter group name"
+                maxLength={80}
+                aria-invalid={newGroupError?.field === 'name'}
+                className={`w-full rounded-xl border px-3 py-2.5 text-base md:text-sm font-semibold focus:outline-hidden focus:ring-2 ${
+                  newGroupError?.field === 'name'
+                    ? (isLight ? 'border-rose-400 bg-rose-50/40 text-slate-900 focus:ring-rose-300' : 'border-rose-500/70 bg-[#18181b] text-zinc-100 focus:ring-rose-500/30')
+                    : (isLight ? 'border-slate-200 bg-slate-50 text-slate-900 focus:ring-amber-400' : 'border-white/10 bg-[#18181b] text-zinc-100 focus:ring-yellow-500/30')
+                }`}
+              />
+              {newGroupError?.field === 'name' && (
+                <p role="alert" className="mt-1 text-[11px] font-semibold text-rose-500">
+                  {newGroupError.message}
+                </p>
+              )}
+            </div>
+            <div className={`mb-1.5 flex items-center justify-between text-[11px] font-black uppercase tracking-wider ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+              <span>Add friends · {newGroupValidation.memberIds.length} selected</span>
+              {newGroupError?.field === 'members' && (
+                <span role="alert" className="text-[10px] font-semibold normal-case tracking-normal text-rose-500">
+                  {newGroupError.message}
+                </span>
+              )}
             </div>
             <div className="custom-scrollbar min-h-0 flex-1 space-y-1.5 overflow-y-auto py-1">
-              {(friends || []).length === 0 ? (
+              {selectableGroupFriends.length === 0 ? (
                 <p className={`px-2 py-6 text-center text-xs ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>Add friends first, then create a group with them.</p>
-              ) : friends.map((friend) => {
+              ) : selectableGroupFriends.map((friend) => {
                 const id = Number(friend.friend_id ?? friend.id)
                 const selected = newGroupMemberIds.includes(id)
                 return (
@@ -14806,8 +14998,13 @@ export default function ChatConversation() {
               <button
                 type="button"
                 onClick={handleCreateGroup}
-                disabled={creatingGroup || newGroupName.trim().length < 2 || !newGroupMemberIds.length}
-                className="rounded-xl bg-amber-500 px-3 py-2 text-xs font-bold text-black disabled:opacity-60"
+                disabled={creatingGroup}
+                aria-disabled={creatingGroup || !newGroupValidation.valid}
+                className={`rounded-xl px-3 py-2 text-xs font-bold transition-colors ${
+                  creatingGroup || !newGroupValidation.valid
+                    ? (isLight ? 'bg-amber-200 text-amber-900/60' : 'bg-amber-500/25 text-amber-200/70')
+                    : 'bg-amber-500 text-black hover:bg-amber-400 active:scale-[0.98] cursor-pointer'
+                } disabled:opacity-60`}
               >
                 {creatingGroup ? 'Creating…' : 'Create group'}
               </button>

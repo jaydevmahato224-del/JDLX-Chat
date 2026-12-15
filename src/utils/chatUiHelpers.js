@@ -290,3 +290,17 @@ export function formatMessageDateDivider(isoString) {
     return 'Today'
   }
 }
+
+/**
+ * Filter blocked users list by name or @username without mutating source order.
+ */
+export function filterBlockedUsers(users = [], query = '') {
+  const list = Array.isArray(users) ? users.filter((u) => u && u.id != null) : []
+  const q = String(query || '').trim().toLowerCase().replace(/^@+/, '')
+  if (!q) return list
+  return list.filter((u) => {
+    const name = String(u.name || '').toLowerCase()
+    const username = String(u.username || '').toLowerCase().replace(/^@+/, '')
+    return name.includes(q) || username.includes(q)
+  })
+}

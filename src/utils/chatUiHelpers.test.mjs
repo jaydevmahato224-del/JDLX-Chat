@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { DISAPPEARING_OPTIONS, partitionInstantDeleteIds } from './chatUiHelpers.js'
+import { DISAPPEARING_OPTIONS, filterBlockedUsers, partitionInstantDeleteIds } from './chatUiHelpers.js'
 
 const ME = 7
 const PEER = 9
@@ -52,4 +52,16 @@ test('partitionInstantDeleteIds is inert for invalid inputs', () => {
   assert.deepEqual(partitionInstantDeleteIds(null, new Set([1]), 0, isOwnFn), { ownIds: [], peerIds: [] })
   assert.deepEqual(partitionInstantDeleteIds([], null, 0, isOwnFn), { ownIds: [], peerIds: [] })
   assert.deepEqual(partitionInstantDeleteIds('nope', new Set([1]), 0, isOwnFn), { ownIds: [], peerIds: [] })
+})
+
+test('filterBlockedUsers matches display name and @username handles cleanly', () => {
+  const list = [
+    { id: 1, name: 'Ravi Kumar', username: 'ravi_k' },
+    { id: 2, name: 'Mantu Mahato', username: 'mantu111' },
+    null,
+  ]
+  assert.deepEqual(filterBlockedUsers(list, '').map((u) => u.id), [1, 2])
+  assert.deepEqual(filterBlockedUsers(list, '@ravi').map((u) => u.id), [1])
+  assert.deepEqual(filterBlockedUsers(list, 'mantu').map((u) => u.id), [2])
+  assert.deepEqual(filterBlockedUsers(list, 'nobody'), [])
 })

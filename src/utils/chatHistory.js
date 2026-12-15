@@ -220,6 +220,184 @@ export async function removeHistory(uid, room = null, { id, through = Infinity }
   }
 }
 
+function encryptedRecordBytes(record) {
+  if (!record || typeof record !== 'object') return 0
+  const ivLen = record.iv?.byteLength || record.iv?.length || 0
+  const cipherLen = record.ciphertext?.byteLength || record.ciphertext?.length || 0
+  return ivLen + cipherLen
+}
+
+function inferArchiveLeafName(mediaUrl, fileType, id) {
+  const raw = String(mediaUrl || '').split('?')[0].split('#')[0].split('/').pop() || ''
+  const cleaned = raw.replace(/^chat_[a-f0-9]{8,}_/i, '')
+  if (cleaned) return cleaned
+  const ext = String(fileType || '').split('/')[1] || ''
+  return ext ? `Media_${id}.${ext}` : `Media_${id}`
+}
+
+/**
+ * Inspect per-room encrypted history and offline media sizes for Manage Storage.
+ * Read-only: never modifies keys, receipts, or archival state.
+ */
+export async function inspectHistoryStorage(uid, identity = null) {
+  const empty = {
+    totalMessageCount: 0,
+    totalMessageBytes: 0,
+    totalFileCount: 0,
+    totalFileBytes: 0,
+    byRoom: {},
+    files: [],
+    identityLocked: !identity?.privateKey,
+  }
+  if (!uid || typeof indexedDB === 'undefined') return empty
+
+  try {
+    const range = IDBKeyRange.bound([String(uid)], [String(uid), []])
+    const snapshot = await transaction(CONTENT, 'readonly', (tx) => {
+      const msgEntries = []
+      const fileEntries = []
+      const msgReq = tx.objectStore('messages').openCursor(range)
+      msgReq.onsuccess = () => {
+        const cursor = msgReq.result
+        if (!cursor) return
+        msgEntries.push([cursor.key, cursor.value])
+        cursor.continue()
+      }
+      const fileReq = tx.objectStore('files').openCursor(range)
+      fileReq.onsuccess = () => {
+        const cursor = fileReq.result
+        if (!cursor) return
+        fileEntries.push([cursor.key, cursor.value])
+        cursor.continue()
+      }
+      return () => ({ msgEntries, fileEntries })
+    })
+
+    const byRoom = {}
+    const msgByCompositeKey = new Map()
+    let totalMessageCount = 0
+    let totalMessageBytes = 0
+
+    const ensureRoomBucket = (roomId) => {
+      const key = String(roomId)
+      if (!byRoom[key]) {
+        byRoom[key] = {
+          roomId: key,
+          messageCount: 0,
+          messageBytes: 0,
+          fileCount: 0,
+          fileBytes: 0,
+          totalBytes: 0,
+        }
+      }
+      return byRoom[key]
+    }
+
+    for (const [key, record] of snapshot?.msgEntries || []) {
+      const roomId = String(key?.[1] ?? '')
+      const msgId = Number(key?.[2])
+      if (!roomId || !Number.isFinite(msgId)) continue
+      const bytes = encryptedRecordBytes(record)
+      totalMessageCount += 1
+      totalMessageBytes += bytes
+      const bucket = ensureRoomBucket(roomId)
+      bucket.messageCount += 1
+      bucket.messageBytes += bytes
+      bucket.totalBytes += bytes
+      msgByCompositeKey.set(`${roomId}:${msgId}`, { key, record })
+    }
+
+    const secret = identity?.privateKey ? await deviceKey(uid, identity, false).catch(() => null) : null
+    let totalFileCount = 0
+    let totalFileBytes = 0
+    const files = []
+
+    for (const [key, record] of snapshot?.fileEntries || []) {
+      const roomId = String(key?.[1] ?? '')
+      const msgId = Number(key?.[2])
+      if (!roomId || !Number.isFinite(msgId)) continue
+      const bytes = encryptedRecordBytes(record)
+      totalFileCount += 1
+      totalFileBytes += bytes
+      const bucket = ensureRoomBucket(roomId)
+      bucket.fileCount += 1
+      bucket.fileBytes += bytes
+      bucket.totalBytes += bytes
+
+      let decoded = null
+      const matchedMsg = msgByCompositeKey.get(`${roomId}:${msgId}`)
+      if (secret && matchedMsg) {
+        decoded = await decode(matchedMsg.key, matchedMsg.record, secret)
+      }
+      const fileType = decoded?._fileType || ''
+      const messageType = decoded?.message_type || (fileType.startsWith('video/') ? 'video' : fileType.startsWith('audio/') ? 'audio' : fileType === 'application/pdf' ? 'document' : 'image')
+      files.push({
+        uid: String(uid),
+        roomId,
+        id: msgId,
+        bytes,
+        fileType,
+        messageType,
+        fileName: decoded ? inferArchiveLeafName(decoded.media_url, fileType, msgId) : `Encrypted media #${msgId}`,
+        senderName: decoded?.sender_name || '',
+        createdAt: decoded?.created_at || null,
+        archived: Boolean(decoded?.archived),
+        locked: !decoded,
+        source: 'archive',
+      })
+    }
+
+    files.sort((a, b) => b.bytes - a.bytes)
+    return {
+      totalMessageCount,
+      totalMessageBytes,
+      totalFileCount,
+      totalFileBytes,
+      byRoom,
+      files,
+      identityLocked: !secret,
+    }
+  } catch {
+    return empty
+  }
+}
+
+/**
+ * Remove only selected encrypted media blobs from `jdlx-chat-history.files`.
+ * Keeps chat text rows, keys, and server state intact, and cancels any
+ * in-flight archival downloads for those IDs so deleted files are not re-added.
+ */
+export async function removeHistoryFiles(uid, entries = []) {
+  if (!uid || !Array.isArray(entries) || entries.length === 0) return 0
+  const validEntries = entries
+    .map((entry) => ({
+      roomId: entry?.roomId != null ? String(entry.roomId) : '',
+      id: Number(entry?.id),
+    }))
+    .filter((entry) => entry.roomId && Number.isFinite(entry.id) && entry.id > 0)
+  if (!validEntries.length) return 0
+
+  for (const entry of validEntries) {
+    for (const task of pending) {
+      if (String(uid) === String(task.uid) && String(task.room) === entry.roomId) {
+        task.cancelled.add(entry.id)
+      }
+    }
+  }
+
+  try {
+    await transaction(['files'], 'readwrite', (tx) => {
+      const store = tx.objectStore('files')
+      for (const entry of validEntries) {
+        store.delete(indexKey(uid, entry.roomId, entry.id))
+      }
+    })
+    return validEntries.length
+  } catch {
+    return 0
+  }
+}
+
 async function saveOne(uid, identity, secret, message, download, active) {
   const key = indexKey(uid, message.room_id, message.id)
   const row = Object.fromEntries(FIELDS.map((field) => [field, message[field]]))

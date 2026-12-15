@@ -120,3 +120,64 @@ export function formatGroupSenderPrefix(senderName) {
   const first = trimmed.split(/\s+/)[0] || trimmed
   return first.length > 18 ? `${first.slice(0, 17)}…` : first
 }
+
+/**
+ * Filter selectable friends for group creation (valid numeric IDs, deduped, never self).
+ */
+export function filterSelectableGroupFriends(friends = [], myId = null) {
+  const seen = new Set()
+  const out = []
+  for (const friend of Array.isArray(friends) ? friends : []) {
+    if (!friend || typeof friend !== 'object') continue
+    const id = Number(friend.friend_id ?? friend.id)
+    if (!Number.isFinite(id) || id <= 0) continue
+    if (myId != null && sameId(id, myId)) continue
+    if (seen.has(id)) continue
+    seen.add(id)
+    out.push(friend)
+  }
+  return out
+}
+
+/**
+ * Validate group creation input before submitting to POST /api/chat/groups.
+ */
+export function validateCreateGroupInput({ name = '', memberIds = [], myId = null } = {}) {
+  const trimmedName = String(name || '').trim()
+  const seen = new Set()
+  const cleanIds = []
+  for (const rawId of Array.isArray(memberIds) ? memberIds : []) {
+    const id = Number(rawId)
+    if (!Number.isFinite(id) || id <= 0) continue
+    if (myId != null && sameId(id, myId)) continue
+    if (seen.has(id)) continue
+    seen.add(id)
+    cleanIds.push(id)
+  }
+
+  if (trimmedName.length < 2) {
+    return {
+      valid: false,
+      field: 'name',
+      error: 'Enter a group name (at least 2 characters)',
+      name: trimmedName,
+      memberIds: cleanIds,
+    }
+  }
+  if (!cleanIds.length) {
+    return {
+      valid: false,
+      field: 'members',
+      error: 'Select at least 1 friend to create a group',
+      name: trimmedName,
+      memberIds: cleanIds,
+    }
+  }
+  return {
+    valid: true,
+    field: null,
+    error: null,
+    name: trimmedName,
+    memberIds: cleanIds,
+  }
+}

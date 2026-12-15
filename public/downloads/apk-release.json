@@ -1,26 +1,26 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.29",
-  "versionCode": 32,
+  "versionName": "1.2.30",
+  "versionCode": 33,
   "channel": "production",
-  "releaseTitle": "Support Contact Sync & Admin Controls",
-  "releasedAt": "2026-12-14T08:20:12Z",
-  "sizeBytes": 4210145,
-  "sha256": "d14ebace4594010a88f0e3723e1e972adb6bbbfaae1b433779f0dce0148205cf",
+  "releaseTitle": "Blocked Users, Manage Storage & Group Fixes",
+  "releasedAt": "2026-12-15T01:50:34Z",
+  "sizeBytes": 4225383,
+  "sha256": "ae389ea3f7cf07fe79b0fd2150a2cbea4630641584a0377258339dd884fdc0a9",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
-  "summary": "Updates official support email across web, legal/policy pages, About screen, and security metadata to jdlxofficial@gmail.com with live Admin Panel editing.",
+  "summary": "Adds WhatsApp-style Manage Storage for APK and PWA, Blocked Users search and unblock inside Profile, compact editable Gender selector, and Group Chat creation reliability fixes.",
   "highlights": [
     {
-      "category": "Support & Trust",
-      "title": "Updated Official Support Email",
-      "description": "Support Center, Privacy, Terms, Grievance, Child Safety, Account Deletion, and About now consistently use the active official support contact."
+      "category": "Profile & Safety",
+      "title": "Blocked Users Management & Compact Gender",
+      "description": "Search, view, and unblock blocked contacts directly inside Profile while editing gender from a compact collapsible row."
     },
     {
-      "category": "Admin Controls",
-      "title": "Live Support Email Management",
-      "description": "Admins can update or reset the public support email directly from Support or Settings inside the Admin Panel."
+      "category": "Storage & Groups",
+      "title": "Manage Storage (APK & PWA) & Group Fixes",
+      "description": "Inspect and clean chat media, archives, and app cache safely without deleting encryption keys, plus reliable group creation."
     }
   ]
 }

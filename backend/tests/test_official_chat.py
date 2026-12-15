@@ -1258,11 +1258,13 @@ def test_block_and_report_controls(client, db):
 
     blocks = client.get('/api/chat/blocks', headers=auth_a).get_json()['data']
     assert [b['id'] for b in blocks] == [bob['user']['id']]
+    assert blocks[0]['username'] == bob['user']['username']
 
-    # 4. Unblock restores messaging
+    # 4. Unblock restores messaging and clears blocked users list
     assert client.delete(
         f"/api/chat/users/{bob['user']['id']}/block", headers=auth_a
     ).status_code == 200
+    assert client.get('/api/chat/blocks', headers=auth_a).get_json()['data'] == []
     assert client.post(f'/api/chat/rooms/{room_id}/messages', headers=auth_a, json={
         'message': 'unblocked now'
     }).status_code == 200

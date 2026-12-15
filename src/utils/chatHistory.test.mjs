@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { archiveMessages, canArchive, downloadHistoryFile, readHistoryFile, readHistoryMessage, removeHistory } from './chatHistory.js'
+import {
+  archiveMessages,
+  canArchive,
+  downloadHistoryFile,
+  inspectHistoryStorage,
+  readHistoryFile,
+  readHistoryMessage,
+  removeHistory,
+  removeHistoryFiles,
+} from './chatHistory.js'
 import { sanitizeCachedMessage } from './cacheSanitizers.js'
 
 const identity = { userId: '7', privateKey: {}, publicKeyB64: 'test-public' }
@@ -15,7 +24,9 @@ function fixture(t) {
   const state = { fail: false, receipts: [], identity: new Map(), messages: new Map(), files: new Map(), keys: new Map() }
   state.identity.set(JSON.stringify(identity.userId), identity)
   const previous = globalThis.indexedDB
-  t.after(() => { globalThis.indexedDB = previous })
+  const prevRange = globalThis.IDBKeyRange
+  globalThis.IDBKeyRange = { bound: (lower, upper) => ({ lower, upper }) }
+  t.after(() => { globalThis.indexedDB = previous; globalThis.IDBKeyRange = prevRange })
   const request = (result) => {
     const req = { result }
     queueMicrotask(() => req.onsuccess?.())
@@ -33,6 +44,26 @@ function fixture(t) {
               get: (key) => request(structuredClone(store.get(JSON.stringify(key)))),
               put: (data, key) => writes.push(() => store.set(JSON.stringify(key), structuredClone(data))),
               delete: (key) => writes.push(() => store.delete(JSON.stringify(key))),
+              openCursor: () => {
+                const req = { result: null }
+                const entries = Array.from(store.entries()).map(([k, v]) => [JSON.parse(k), structuredClone(v)])
+                let idx = 0
+                const advance = () => {
+                  queueMicrotask(() => {
+                    if (idx >= entries.length) {
+                      req.result = null
+                      req.onsuccess?.()
+                      return
+                    }
+                    const [key, value] = entries[idx]
+                    idx += 1
+                    req.result = { key, value, continue: advance }
+                    req.onsuccess?.()
+                  })
+                }
+                advance()
+                return req
+              },
             }
           },
         }
@@ -126,4 +157,28 @@ test('the background downloader restricts origins and rejects HTML and incomplet
   assert.equal(await download(), null)
   fetch.mock.mockImplementation(async () => new Response(pdf, { headers: { 'Content-Type': file.type, 'Content-Length': '800' } }))
   assert.equal(await download(), null)
+})
+
+test('inspectHistoryStorage measures encrypted sizes and removeHistoryFiles removes only selected files while preserving text and keys', async (t) => {
+  const db = fixture(t)
+  await db.save([message, media, { ...media, id: 3 }])
+
+  const before = await inspectHistoryStorage(7, identity)
+  assert.equal(before.totalMessageCount, 3)
+  assert.equal(before.totalFileCount, 2)
+  assert.ok(before.totalFileBytes > 0)
+  assert.ok(before.totalMessageBytes > 0)
+  assert.equal(before.byRoom['8'].fileCount, 2)
+  assert.equal(before.files.length, 2)
+  assert.equal(before.files[0].fileName, 'chat_test.pdf')
+
+  const removed = await removeHistoryFiles(7, [{ roomId: '8', id: 2 }])
+  assert.equal(removed, 1)
+
+  const after = await inspectHistoryStorage(7, identity)
+  assert.equal(after.totalMessageCount, 3)
+  assert.equal(after.totalFileCount, 1)
+  assert.equal(after.files[0].id, 3)
+  assert.equal((await readHistoryMessage(7, 8, 2, identity)).id, 2)
+  assert.equal(db.keys.size, 1)
 })
