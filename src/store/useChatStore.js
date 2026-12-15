@@ -1862,6 +1862,9 @@ export const useChatStore = create((set, get) => ({
       error: null,
       ...(userChanged
         ? {
+            myStatuses: [],
+            friendStatuses: [],
+            statusesLoading: false,
             callHistory: [],
             callHistoryFetchedAt: 0,
             callHistoryLoading: false,
@@ -8497,6 +8500,7 @@ export const useChatStore = create((set, get) => ({
   // ── Chat Status / Stories (24h WhatsApp & Instagram style friend updates) ──
   fetchStatuses: async () => {
     const token = get().chatToken
+    const owner = get().chatUser?.id
     if (!token) return { my_statuses: [], friend_statuses: [] }
     if (get().featureFlags?.status_stories === false) {
       set({ myStatuses: [], friendStatuses: [] })
@@ -8509,6 +8513,7 @@ export const useChatStore = create((set, get) => ({
         timeoutMs: 12000,
       })
       const json = await res.json().catch(() => null)
+      if (!sameId(owner, get().chatUser?.id)) return { my_statuses: [], friend_statuses: [] }
       if (res.ok && json?.success && json.data) {
         const myStatuses = Array.isArray(json.data.my_statuses) ? json.data.my_statuses : []
         const friendStatuses = Array.isArray(json.data.friend_statuses) ? json.data.friend_statuses : []
@@ -8522,7 +8527,7 @@ export const useChatStore = create((set, get) => ({
     return { my_statuses: get().myStatuses, friend_statuses: get().friendStatuses }
   },
 
-  createStatus: async (payload) => {
+  createStatus: async (payload, signal) => {
     const token = get().chatToken
     if (!token) return { success: false, error: 'Not authenticated' }
     try {
@@ -8533,9 +8538,11 @@ export const useChatStore = create((set, get) => ({
           'X-JDLX-Platform': getClientPlatform(),
         },
         body: JSON.stringify({ ...payload, platform: getClientPlatform() }),
-        timeoutMs: 15000,
+        timeoutMs: 30000,
+        signal,
       })
       const json = await res.json().catch(() => null)
+      if (signal?.aborted) return { success: false, error: 'Session changed' }
       if (res.ok && json?.success && json.data?.status) {
         const created = json.data.status
         set((state) => ({

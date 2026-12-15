@@ -244,3 +244,51 @@ def test_oauth_never_emits_url_tokens_and_exchange_revalidates_user_status(clien
         json={"code": code_locked, "verifier": verifier},
     )
     assert locked_ex.status_code == 403
+
+
+def test_session_outage_stops_nested_retries_and_recovers_with_same_cookie(client, db, monkeypatch):
+    import queue
+    from unittest.mock import Mock
+
+    import requests
+    import chat_app
+    import database
+
+    headers = {"Origin": "https://jdlx-chat.vercel.app", "X-Requested-With": "JDLXChat-Cookie"}
+    registration = client.post(
+        "/api/chat/auth/register", headers=headers,
+        json={"full_name": "Test Session", "username": "offline_session", "phone": "9888100066",
+              "password": "SessionTest123"},
+    )
+    assert registration.status_code == 201
+    with monkeypatch.context() as remote:
+        remote.setattr(database, "USE_TURSO", True)
+        remote.setattr(database, "TURSO_URL", "libsql://offline.invalid")
+        remote.setattr(database, "_POOL", queue.LifoQueue())
+        remote.setitem(chat_app._MAINTENANCE_CACHE, "expires_at", 0)
+        http = Mock()
+        http.post.side_effect = [requests.exceptions.Timeout(), Mock(status_code=429)]
+        remote.setattr(database, "_get_turso_http_session", lambda: http)
+        res = client.post("/api/chat/auth/refresh", headers=headers, json={})
+        assert res.status_code == 503
+        assert res.headers["Retry-After"] == "5"
+        assert not _cookie_headers(res)
+        assert http.post.call_count == 1
+        assert 0 < http.post.call_args.kwargs["timeout"].total <= 12
+        assert client.get("/api/chat/branding").status_code == 503
+        assert http.post.call_count == 2
+
+    assert client.post("/api/chat/auth/refresh", headers=headers, json={}).status_code == 200
+
+
+def test_maintenance_and_rate_checks_use_the_same_deadline(monkeypatch):
+    import pytest
+    import database
+
+    monkeypatch.setattr(database.time, "monotonic", lambda: 100)
+    budget = database.TursoRequestBudget(12)
+    monkeypatch.setattr(database.time, "monotonic", lambda: 110)
+    assert budget.timeout((5, 12)).total == 2
+    monkeypatch.setattr(database.time, "monotonic", lambda: 113)
+    with pytest.raises(database.TursoRequestUnavailable):
+        budget.timeout((5, 12))

@@ -14,6 +14,7 @@ import time
 from urllib.parse import urlparse
 import requests
 from requests.adapters import HTTPAdapter
+from urllib3.util import Timeout
 from dotenv import load_dotenv
 
 # Prefer IPv4 over broken/unreachable IPv6/NAT64 routes.
@@ -220,6 +221,8 @@ def is_transient_db_error(error):
 
 def _is_transient_connection_error(error):
     """True for dead-stream/transport failures that a reconnect can fix."""
+    if isinstance(error, TursoRequestUnavailable):
+        return False  # The caller must start a new HTTP request to try again.
     if isinstance(error, (ConnectionError, TimeoutError)):
         return True
     text = str(error).lower()
@@ -241,6 +244,38 @@ _TURSO_CONNECT_TIMEOUT = float(os.environ.get("TURSO_CONNECT_TIMEOUT_S", "5"))
 _TURSO_READ_TIMEOUT = float(os.environ.get("TURSO_READ_TIMEOUT_S", "12"))
 _TURSO_CLOSE_TIMEOUT = (2.0, 3.0)
 _TURSO_SESSION_LOCAL = threading.local()
+
+
+class TursoRequestUnavailable(RuntimeError):
+    """Stop layered retries after an outage during chat startup."""
+
+
+class TursoRequestBudget:
+    """Share one deadline across middleware, rate limits and the route itself."""
+
+    def __init__(self, seconds):
+        self.deadline = time.monotonic() + seconds
+        self.failed = False
+
+    def fail(self, reason):
+        if not self.failed:
+            logger.warning("Chat startup database unavailable (%s)", reason)
+        self.failed = True
+        raise TursoRequestUnavailable("Chat database temporarily unavailable") from None
+
+    def timeout(self, limits):
+        remaining = self.deadline - time.monotonic()
+        if self.failed or remaining <= 0:
+            self.fail("deadline")
+        connect, read = limits
+        return Timeout(total=remaining, connect=connect, read=read)
+
+
+def _request_budget():
+    from flask import g, has_request_context
+    return getattr(g, "turso_budget", None) if has_request_context() else None
+
+
 _READ_SQL_KEYWORDS = ("SELECT", "PRAGMA", "EXPLAIN", "VALUES", "VACUUM")
 _STREAM_GONE_MARKERS = (
     "stream not found",
@@ -434,18 +469,29 @@ class TursoHttpConnection:
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
+        budget = _request_budget()
+        limits = timeout or self._timeout
         try:
             resp = _get_turso_http_session().post(
                 endpoint,
                 json=payload,
                 headers=headers,
-                timeout=timeout or self._timeout,
+                timeout=budget.timeout(limits) if budget else limits,
             )
         except requests.exceptions.Timeout as exc:
+            if budget:
+                budget.fail("timeout")
             raise TimeoutError(f"Turso HTTP request timed out: {exc}") from exc
         except requests.exceptions.RequestException as exc:
+            if budget:
+                budget.fail(type(exc).__name__)
             raise ConnectionError(f"Turso HTTP error: {exc}") from exc
 
+        # A stale stream (404) still gets its normal one-time replacement.
+        # Provider failures must not retry through each layer or be mistaken
+        # for an expired user session.
+        if budget and (resp.status_code in (401, 402, 403, 429) or resp.status_code >= 500):
+            budget.fail(f"upstream HTTP {resp.status_code}")
         if resp.status_code in (401, 403):
             raise RuntimeError(
                 f"Turso HTTP status={resp.status_code}: Unauthorized {resp.text[:250]}"
@@ -467,6 +513,8 @@ class TursoHttpConnection:
         try:
             data = resp.json()
         except ValueError as exc:
+            if budget:
+                budget.fail("invalid upstream response")
             raise ConnectionError(f"Turso HTTP returned invalid JSON: {exc}") from exc
 
         next_base = data.get("base_url")
@@ -1060,7 +1108,7 @@ def _destroy_raw_connection_async(conn):
     _destroy_raw_handle_async(getattr(conn, "_conn", conn))
 
 def _create_turso_connection():
-    max_retries = 3
+    max_retries = 1 if _request_budget() else 3
     for attempt in range(max_retries):
         raw_conn = None
         try:

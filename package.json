@@ -32,6 +32,7 @@
     "@sentry/react": "^11.23.0",
     "@supabase/supabase-js": "^2.119.0",
     "lucide-react": "^0.575.0",
+    "mediabunny": "1.66.8",
     "qrcode": "^1.5.4",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",

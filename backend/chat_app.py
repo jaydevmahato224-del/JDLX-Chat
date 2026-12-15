@@ -28,7 +28,7 @@ if os.environ.get("RENDER", "").lower() != "true":
 from urllib.parse import urlparse
 
 import jwt
-from flask import Flask, Response, abort, jsonify, request, send_from_directory
+from flask import Flask, Response, abort, g, jsonify, request, send_from_directory
 from flask_cors import CORS
 from werkzeug.middleware.proxy_fix import ProxyFix
 
@@ -38,6 +38,8 @@ from chat_oauth import chat_oauth_bp
 from chat_routes import chat_bp
 from chat_innovation_routes import chat_innovation_bp, start_reconnect_scheduler_if_needed
 from database import (
+    TursoRequestBudget,
+    TursoRequestUnavailable,
     USE_TURSO,
     _open_connection,
     get_db,
@@ -130,6 +132,10 @@ start_reconnect_scheduler_if_needed(app)
 
 @app.before_request
 def _sync_panel_environment():
+    # Leave room for the response to reach the client before its 18s abort.
+    # Keep the budget on this request, never on a pooled connection.
+    if request.path in ('/api/chat/auth/refresh', '/api/chat/branding'):
+        g.turso_budget = TursoRequestBudget(12)
     # Include Google sign-in and callback routes outside /api/chat. Health
     # probes and static files should never need a panel database read.
     if request.blueprint in (chat_bp.name, chat_oauth_bp.name, chat_innovation_bp.name, admin_control_bp.name):
@@ -1045,6 +1051,11 @@ def not_found(_error):
 @app.errorhandler(413)
 def payload_too_large(_error):
     return jsonify({"success": False, "message": "File is too large"}), 413
+
+
+@app.errorhandler(TursoRequestUnavailable)
+def database_temporarily_unavailable(_error):
+    return jsonify(success=False, message="Chat is temporarily unavailable. Please retry shortly."), 503, {"Retry-After": "5"}
 
 
 @app.errorhandler(500)

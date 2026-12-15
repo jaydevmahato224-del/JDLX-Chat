@@ -130,7 +130,7 @@ async function withCrossTabRefreshLock(work) {
   return work()
 }
 
-async function refreshChatToken(explicitRefreshToken = null) {
+async function refreshChatToken(explicitRefreshToken = null, { bootstrap = false } = {}) {
   if (refreshInFlight) return refreshInFlight
 
   refreshInFlight = withCrossTabRefreshLock(async () => {
@@ -181,8 +181,9 @@ async function refreshChatToken(explicitRefreshToken = null) {
         }
 
         if (!res.ok) {
-          // 5xx / 429 / temporary server restart: retry once quickly, preserve session hint
-          if (attempt === 0) {
+          // At startup the reconnect screen already schedules the next attempt.
+          // Never immediately replay a rate-limited or unavailable response.
+          if (!bootstrap && attempt === 0 && res.status !== 429 && res.status !== 503) {
             await new Promise((r) => setTimeout(r, REFRESH_TRANSIENT_RETRY_DELAY_MS))
             continue
           }
@@ -205,12 +206,12 @@ async function refreshChatToken(explicitRefreshToken = null) {
         }
         return { token: data.chat_token, user: data.user || null, isExplicitAuthFailure: false }
       } catch (networkError) {
-        if (attempt === 0) {
+        if (!bootstrap && attempt === 0 && !controller.signal.aborted) {
           await new Promise((r) => setTimeout(r, REFRESH_TRANSIENT_RETRY_DELAY_MS))
           continue
         }
         // Offline, airplane mode, WiFi handoff, or connection timeout: DO NOT clear session hint
-        console.warn('Chat token refresh connection error (session preserved):', networkError)
+        console.warn('Chat token refresh unavailable (session preserved)')
         return { token: null, user: null, isExplicitAuthFailure: false }
       } finally {
         clearTimeout(timeoutId)
@@ -292,7 +293,7 @@ export async function bootstrapChatSession() {
     const { legacyToken, legacyRefresh } = consumeLegacyAuthFromStorage(getLocalStorageSafe())
 
     if (legacyRefresh || nativeRefresh) {
-      const migrated = await refreshChatToken(legacyRefresh || nativeRefresh)
+      const migrated = await refreshChatToken(legacyRefresh || nativeRefresh, { bootstrap: !legacyRefresh })
       if (migrated?.token || migrated?.isExplicitAuthFailure) return migrated
       if (legacyToken) {
         return await verifyLegacyAccessToken(legacyToken)
@@ -301,7 +302,7 @@ export async function bootstrapChatSession() {
     }
 
     if (shouldCheckCookie) {
-      const refreshed = await refreshChatToken()
+      const refreshed = await refreshChatToken(null, { bootstrap: true })
       if (refreshed?.token) return refreshed
       if (legacyToken) {
         return await verifyLegacyAccessToken(legacyToken)
@@ -331,8 +332,33 @@ export async function refreshChatAccessToken() {
   return result
 }
 
+// Fetch does not report multipart upload progress. Keep the same URL, auth
+// rotation, cancellation and timeout handling for callers that need it.
+function uploadWithProgress(url, init, onProgress, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    const abort = () => xhr.abort()
+    const signal = init.signal
+    if (signal?.aborted) return reject(signal.reason)
+    xhr.open(init.method, url)
+    xhr.withCredentials = true
+    xhr.timeout = timeoutMs
+    for (const [name, value] of Object.entries(init.headers)) xhr.setRequestHeader(name, value)
+    xhr.upload.onprogress = ({ lengthComputable, loaded, total }) => {
+      if (lengthComputable && total > 0) onProgress(loaded / total)
+    }
+    xhr.onerror = () => reject(new TypeError('Upload connection failed'))
+    xhr.onabort = () => reject(signal?.reason || new DOMException('Cancelled', 'AbortError'))
+    xhr.ontimeout = () => reject(createTimeoutError())
+    xhr.onload = () => resolve(new Response(xhr.status === 204 ? null : xhr.responseText, { status: xhr.status }))
+    xhr.onloadend = () => signal?.removeEventListener('abort', abort)
+    signal?.addEventListener('abort', abort, { once: true })
+    xhr.send(init.body)
+  })
+}
+
 export async function apiFetch(endpoint, options = {}) {
-  const { _chatRetried, timeoutMs, ...fetchOptions } = options
+  const { _chatRetried, timeoutMs, onUploadProgress, ...fetchOptions } = options
   const url = buildChatUrl(endpoint)
   const chatToken = getMemoryChatToken()
 
@@ -381,15 +407,18 @@ export async function apiFetch(endpoint, options = {}) {
   if (combinedSignal) timeoutOptions.signal = combinedSignal
 
   try {
-    const response = await fetch(url, {
+    const init = {
       ...fetchOptions,
       ...timeoutOptions,
       headers: defaultHeaders,
       credentials: 'include',
-    })
+    }
+    const response = isFormData && onUploadProgress
+      ? await uploadWithProgress(url, init, onUploadProgress, effectiveTimeoutMs)
+      : await fetch(url, init)
 
     const isAuthSkip = isAuthSkipRetryEndpoint(endpoint)
-    if (response.status === 401 && chatToken && !_chatRetried && !isAuthSkip) {
+    if (response.status === 401 && chatToken && !_chatRetried && !isAuthSkip && !combinedSignal?.aborted) {
       // 1. Concurrency shortcut: check if another concurrent request already refreshed the token in memory
       const currentMemToken = getMemoryChatToken()
       if (currentMemToken && currentMemToken !== chatToken) {

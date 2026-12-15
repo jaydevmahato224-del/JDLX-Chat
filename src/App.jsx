@@ -328,10 +328,8 @@ function App() {
   // leaves sessionReconnectPending=true (unchanged), so a one-shot timeout
   // keyed on that boolean never re-arms and the reconnect screen would sit
   // forever even after the backend/network recovers. Retries use capped
-  // backoff (5s doubling to 30s) instead of a fixed 5s tick: fast-failing
-  // bootstraps otherwise burn the server's chat_refresh budget (40 req /
-  // 300s per IP, counting the internal retry) and lock themselves into a
-  // permanent 429 wall. Bootstrap single-flight dedupes overlaps.
+  // backoff (5s doubling to 30s). Count actual online retries and let
+  // each finish before starting the next delay.
   useEffect(() => {
     if (!sessionReconnectPending || chatToken) return undefined
     let cancelled = false
@@ -340,12 +338,12 @@ function App() {
     const schedule = () => {
       if (cancelled) return
       const delay = Math.min(5000 * 2 ** attempt, 30000)
-      attempt += 1
-      timer = setTimeout(() => {
+      timer = setTimeout(async () => {
         if (cancelled) return
-        setReconnectAttempt(attempt)
         if (typeof navigator === 'undefined' || navigator.onLine !== false) {
-          hydrateChatSession()
+          attempt += 1
+          setReconnectAttempt(attempt)
+          if (await hydrateChatSession()) return
         }
         schedule()
       }, delay)
@@ -563,7 +561,7 @@ function App() {
       <div className="space-y-1 max-w-xs">
         <p className="text-sm font-semibold">Reconnecting your session…</p>
         <p className={`text-xs ${isDark ? 'text-zinc-400' : 'text-slate-500'}`}>
-          Waiting for a stable connection so your chat stays signed in.
+          We can’t reach chat right now. We’ll retry automatically.
         </p>
         {reconnectAttempt > 0 && (
           <p className={`text-[11px] ${isDark ? 'text-zinc-500' : 'text-slate-400'}`}>

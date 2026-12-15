@@ -4,7 +4,6 @@ import {
   Check,
   Clock,
   Image as ImageIcon,
-  Loader2,
   Palette,
   Send,
   Type,
@@ -13,15 +12,12 @@ import {
   X,
 } from 'lucide-react'
 import toast from 'react-hot-toast'
-import { useShallow } from 'zustand/react/shallow'
 import { useDialogA11y } from '../hooks/useDialogA11y'
 import { useChatStore } from '../store/useChatStore'
-import { apiFetch } from '../utils/apiFetch'
-import { compressImageForChat, formatMediaByteSize } from '../utils/imageCompression'
-import { normalizeUploadFilename } from '../utils/uploadHelpers'
-import { probeVideoDurationSeconds, transcodeVideoFile } from '../utils/videoTrimCompress'
+import { formatMediaByteSize } from '../utils/imageCompression'
+import { dismissStatusUpload, getFailedStatusDraft, startStatusUpload } from '../store/statusUpload'
+import StatusVideoEditor from './StatusVideoEditor'
 import { pauseBlurShield } from '../utils/screenProtection'
-import { triggerHaptic } from '../utils/haptics'
 import { SheetGrabHandle } from './SwipeableConversationRow'
 import {
   getStatusFontClass,
@@ -30,169 +26,56 @@ import {
   STATUS_GRADIENTS,
 } from '../utils/statusThemes'
 
-// Status-only rules (chat videos are unaffected): a status video may run
-// longer than STATUS_VIDEO_MAX_SECONDS as long as the uploaded file stays
-// within STATUS_VIDEO_TARGET_BYTES. Videos already at/under the target are
-// uploaded untouched; larger ones are compressed on publish, and the manual
-// trimmer (user-picked part, never automatic) is the fallback.
-const STATUS_VIDEO_MAX_SECONDS = 60
-const STATUS_VIDEO_TARGET_BYTES = 15 * 1024 * 1024
-const STATUS_VIDEO_TRANSCODE_TARGET_BYTES = Math.floor(STATUS_VIDEO_TARGET_BYTES * 0.95)
-
-function formatStatusSeconds(totalSeconds) {
-  const safe = Math.max(0, Math.floor(Number(totalSeconds) || 0))
-  const minutes = Math.floor(safe / 60)
-  const seconds = safe % 60
-  return minutes > 0 ? `${minutes}:${String(seconds).padStart(2, '0')}` : `${seconds}s`
+export default function StatusComposerModal({ open, ...props }) {
+  return open ? <StatusDraft {...props} /> : null
 }
 
-export default function StatusComposerModal({
-  open = false,
-  onClose,
-  isLight = false,
-}) {
-  const { chatToken, friends, createStatus } = useChatStore(
-    useShallow((s) => ({
-      chatToken: s.chatToken,
-      friends: s.friends,
-      createStatus: s.createStatus,
-    }))
-  )
-
-  const dialogRef = useDialogA11y(open, onClose)
+function StatusDraft({ onClose, isLight = false }) {
+  const friends = useChatStore((s) => s.friends)
+  const dialogRef = useDialogA11y(true, onClose)
   const fileInputRef = useRef(null)
-
-  const [mode, setMode] = useState('text') // 'text' | 'media'
-  const [textContent, setTextContent] = useState('')
-  const [bgGradient, setBgGradient] = useState('amber_gold')
-  const [fontStyle, setFontStyle] = useState('sans')
-  const [selectedFile, setSelectedFile] = useState(null)
+  const [retry] = useState(getFailedStatusDraft)
+  const original = retry?.payload
+  const [mode, setMode] = useState(retry?.file ? 'media' : 'text')
+  const [textContent, setTextContent] = useState(original?.text_content || '')
+  const [bgGradient, setBgGradient] = useState(original?.bg_gradient || 'amber_gold')
+  const [fontStyle, setFontStyle] = useState(original?.font_style || 'sans')
+  const [selectedFile, setSelectedFile] = useState(retry?.file || null)
   const [previewUrl, setPreviewUrl] = useState('')
-  const [mediaKind, setMediaKind] = useState('image') // 'image' | 'video'
-  const [visibility, setVisibility] = useState('friends') // 'friends' | 'except' | 'only'
-  const [audienceIds, setAudienceIds] = useState([])
-  const [publishing, setPublishing] = useState(false)
-  // WhatsApp-style manual trim (status videos over the limit only): the user
-  // picks the start/end of the part they want to share — nothing is trimmed
-  // automatically. Nulls mean "no trim needed / not a long video".
-  const [videoDurationSeconds, setVideoDurationSeconds] = useState(null)
-  const [trimStartSeconds, setTrimStartSeconds] = useState(null)
-  const [trimEndSeconds, setTrimEndSeconds] = useState(null)
-  const [trimProgress, setTrimProgress] = useState(null)
-  const [trimMode, setTrimMode] = useState(false)
-  const [trimFallback, setTrimFallback] = useState(false)
+  const [visibility, setVisibility] = useState(original?.visibility || 'friends')
+  const [audienceIds, setAudienceIds] = useState(original?.audience_ids || [])
+  const [clip, setClip] = useState(retry?.clip || null)
+  const [crop, setCrop] = useState(retry?.crop || { ratio: 0 })
+  const mediaKind = selectedFile?.type.startsWith('video/') ? 'video' : 'image'
 
   useEffect(() => {
-    if (!open) {
-      setTextContent('')
-      setSelectedFile(null)
-      setMediaKind('image')
-      setVisibility('friends')
-      setAudienceIds([])
-      setPublishing(false)
-      setVideoDurationSeconds(null)
-      setTrimStartSeconds(null)
-      setTrimEndSeconds(null)
-      setTrimProgress(null)
-      setTrimMode(false)
-      setTrimFallback(false)
-      setPreviewUrl((prev) => {
-        if (prev) {
-          try { URL.revokeObjectURL(prev) } catch {}
-        }
-        return ''
-      })
-    }
-  }, [open])
+    if (!selectedFile) return
+    const url = URL.createObjectURL(selectedFile)
+    setPreviewUrl(url)
+    return () => URL.revokeObjectURL(url)
+  }, [selectedFile])
 
-  if (!open) return null
+  function chooseFile() {
+    pauseBlurShield(8000)
+    fileInputRef.current?.click()
+  }
 
-  const handleFilePicked = async (e) => {
+  function handleFilePicked(e) {
     const file = e.target.files?.[0]
     e.target.value = ''
     if (!file) return
-    const isVideo = file.type.startsWith('video/')
-    const isImage = file.type.startsWith('image/')
-    if (!isVideo && !isImage) {
+    if (!file.type.startsWith('video/') && !file.type.startsWith('image/')) {
       toast.error('Please choose a photo or an MP4/WebM video.')
       return
     }
-    if (isImage && file.size > 10 * 1024 * 1024) {
-      toast.error(
-        `This photo is ${formatMediaByteSize(file.size)} — status photos can be up to 10 MB. Please choose a smaller photo.`
-      )
+    if (file.type.startsWith('image/') && file.size > 10 * 1024 * 1024) {
+      toast.error('This photo is ' + formatMediaByteSize(file.size) + '. Choose a photo up to 10 MB.')
       return
     }
-    // Videos are not size-rejected at pick time: at/under the 15 MB target
-    // they upload as-is (already compressed, any length); larger ones are
-    // compressed on publish, with manual trimming as the fallback.
-    let pickedDuration = null
-    if (isVideo) {
-      // Fail-open: an unprobeable duration (null) still lets the pick through;
-      // the backend re-checks MP4/MOV containers for scope=status uploads.
-      pickedDuration = await probeVideoDurationSeconds(file)
-    }
-    if (previewUrl) {
-      try { URL.revokeObjectURL(previewUrl) } catch {}
-    }
-    setVideoDurationSeconds(pickedDuration)
-    setTrimMode(false)
-    setTrimFallback(false)
-    if (
-      pickedDuration !== null
-      && pickedDuration > STATUS_VIDEO_MAX_SECONDS
-      && file.size > STATUS_VIDEO_TARGET_BYTES
-    ) {
-      // Large AND long: compression on publish will handle it, and the
-      // sliders below let the user trim a shorter part themselves instead.
-      setTrimStartSeconds(0)
-      setTrimEndSeconds(STATUS_VIDEO_MAX_SECONDS)
-      toast(
-        `This video is ${formatStatusSeconds(pickedDuration)} and ${formatMediaByteSize(file.size)}. When you post, it will be compressed to under 15 MB — or trim a shorter part below.`,
-        { icon: '✂️', duration: 5000 }
-      )
-    } else {
-      setTrimStartSeconds(null)
-      setTrimEndSeconds(null)
-    }
+    setClip(null)
+    setCrop({ ratio: 0 })
     setSelectedFile(file)
-    setMediaKind(isVideo ? 'video' : 'image')
-    setPreviewUrl(URL.createObjectURL(file))
     setMode('media')
-  }
-
-  const statusVideoNeedsCompression =
-    mediaKind === 'video' && Boolean(selectedFile) && selectedFile.size > STATUS_VIDEO_TARGET_BYTES
-
-  const showStatusTrimPanel =
-    mediaKind === 'video'
-    && Boolean(selectedFile)
-    && videoDurationSeconds !== null
-    && (trimFallback || (videoDurationSeconds > STATUS_VIDEO_MAX_SECONDS && statusVideoNeedsCompression))
-
-  const shouldTrimOnPublish =
-    mediaKind === 'video' && trimMode && trimStartSeconds !== null && trimEndSeconds !== null
-
-  const handleTrimStartChange = (value) => {
-    setTrimMode(true)
-    const duration = videoDurationSeconds || 0
-    const currentEnd = trimEndSeconds ?? STATUS_VIDEO_MAX_SECONDS
-    const nextStart = Math.min(Math.max(0, value), Math.max(0, currentEnd - 1))
-    setTrimStartSeconds(nextStart)
-    if (currentEnd - nextStart > STATUS_VIDEO_MAX_SECONDS) {
-      setTrimEndSeconds(Math.min(duration, nextStart + STATUS_VIDEO_MAX_SECONDS))
-    }
-  }
-
-  const handleTrimEndChange = (value) => {
-    setTrimMode(true)
-    const duration = videoDurationSeconds || 0
-    const currentStart = trimStartSeconds ?? 0
-    const nextEnd = Math.max(Math.min(value, duration), currentStart + 1)
-    setTrimEndSeconds(nextEnd)
-    if (nextEnd - currentStart > STATUS_VIDEO_MAX_SECONDS) {
-      setTrimStartSeconds(nextEnd - STATUS_VIDEO_MAX_SECONDS)
-    }
   }
 
   const toggleAudienceFriend = (fid) => {
@@ -202,8 +85,7 @@ export default function StatusComposerModal({
     )
   }
 
-  const handlePublish = async () => {
-    if (publishing) return
+  const handlePublish = () => {
     if (mode === 'text' && !textContent.trim()) {
       toast.error('Please write something for your status.')
       return
@@ -217,121 +99,20 @@ export default function StatusComposerModal({
       return
     }
 
-    setPublishing(true)
-    try {
-      let uploadedMediaUrl = null
-      if (mode === 'media' && selectedFile) {
-        let uploadFile = selectedFile
-        if (mediaKind === 'image') {
-          try {
-            uploadFile = await compressImageForChat(selectedFile)
-          } catch {
-            uploadFile = selectedFile
-          }
-        }
-        if (mediaKind === 'video' && shouldTrimOnPublish) {
-          // The user picked a part with the trim sliders: only that part is
-          // prepared and uploaded — nothing is trimmed automatically.
-          try {
-            uploadFile = await transcodeVideoFile(selectedFile, {
-              startSeconds: trimStartSeconds || 0,
-              endSeconds: Math.min(
-                trimEndSeconds ?? STATUS_VIDEO_MAX_SECONDS,
-                (trimStartSeconds || 0) + STATUS_VIDEO_MAX_SECONDS
-              ),
-              targetMaxBytes: STATUS_VIDEO_TRANSCODE_TARGET_BYTES,
-              maxDimension: 1280,
-              onProgress: (ratio) => setTrimProgress(ratio),
-            })
-          } catch {
-            toast.error(
-              `We couldn't prepare the part you selected. Please trim a shorter part (up to ${STATUS_VIDEO_MAX_SECONDS} seconds) and try again.`
-            )
-            setTrimProgress(null)
-            setPublishing(false)
-            return
-          }
-          setTrimProgress(null)
-        } else if (statusVideoNeedsCompression) {
-          // Larger than the 15 MB status target: compress the whole video
-          // (any length is fine once it fits). Already-compressed videos at
-          // or under the target never reach this branch — they upload as-is.
-          const activateTrimFallback = async (message) => {
-            setTrimFallback(true)
-            const retryDuration = videoDurationSeconds ?? await probeVideoDurationSeconds(selectedFile)
-            if (retryDuration) {
-              setVideoDurationSeconds(retryDuration)
-              setTrimStartSeconds((prev) => prev ?? 0)
-              setTrimEndSeconds((prev) => prev ?? Math.min(retryDuration, STATUS_VIDEO_MAX_SECONDS))
-            }
-            toast.error(message)
-          }
-          try {
-            const compressed = await transcodeVideoFile(selectedFile, {
-              targetMaxBytes: STATUS_VIDEO_TRANSCODE_TARGET_BYTES,
-              maxDimension: 1280,
-              onProgress: (ratio) => setTrimProgress(ratio),
-            })
-            setTrimProgress(null)
-            if (compressed.size > STATUS_VIDEO_TARGET_BYTES) {
-              await activateTrimFallback(
-                `This video is still ${formatMediaByteSize(compressed.size)} after compressing — status videos can be up to 15 MB. Please trim a shorter part below and post again.`
-              )
-              setPublishing(false)
-              return
-            }
-            uploadFile = compressed
-          } catch {
-            setTrimProgress(null)
-            await activateTrimFallback(
-              'Could not compress this video on this device. Please trim a shorter part below, or choose a smaller video.'
-            )
-            setPublishing(false)
-            return
-          }
-        }
-        const formData = new FormData()
-        formData.append('file', uploadFile, normalizeUploadFilename(uploadFile, mediaKind))
-        formData.append('kind', mediaKind)
-        formData.append('scope', 'status')
-
-        const upRes = await apiFetch('/chat/upload', {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${chatToken}` },
-          body: formData,
-          timeoutMs: mediaKind === 'video' ? 120000 : 45000,
-        })
-        const upJson = await upRes.json().catch(() => null)
-        if (!upRes.ok || !upJson?.success || !upJson?.data?.url) {
-          toast.error(upJson?.message || 'Could not upload your status media. Please try again.')
-          setPublishing(false)
-          return
-        }
-        uploadedMediaUrl = upJson.data.url
-      }
-
-      const res = await createStatus({
+    const started = startStatusUpload({
+      file: mode === 'media' ? selectedFile : null,
+      clip,
+      crop,
+      payload: {
         status_type: mode === 'text' ? 'text' : mediaKind,
         text_content: textContent.trim(),
-        media_url: uploadedMediaUrl,
         bg_gradient: bgGradient,
         font_style: fontStyle,
         visibility,
         audience_ids: visibility === 'friends' ? [] : audienceIds,
-      })
-
-      if (res.success) {
-        triggerHaptic('medium')
-        toast.success('Status posted for 24 hours')
-        onClose?.()
-      } else {
-        toast.error(res.error || 'Could not post status')
-      }
-    } catch (err) {
-      toast.error(err?.message || 'Could not publish status')
-    } finally {
-      setPublishing(false)
-    }
+      },
+    })
+    if (started) onClose?.()
   }
 
   return (
@@ -400,10 +181,7 @@ export default function StatusComposerModal({
             type="button"
             onClick={() => {
               setMode('media')
-              if (!selectedFile) {
-                pauseBlurShield(8000)
-                fileInputRef.current?.click()
-              }
+              if (!selectedFile) chooseFile()
             }}
             className={`flex-1 py-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition cursor-pointer ${
               mode === 'media'
@@ -427,6 +205,7 @@ export default function StatusComposerModal({
 
         {/* Scrollable Body */}
         <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 sm:p-5 space-y-4">
+          {retry && <div role="alert" className="text-xs rounded-xl p-3 bg-amber-500/15">Post didn’t finish. Check your updates before retrying.</div>}
           {mode === 'text' ? (
             <>
               {/* Live Gradient Card Preview + Input */}
@@ -489,40 +268,21 @@ export default function StatusComposerModal({
           ) : (
             <>
               {/* Media Preview or Picker Trigger */}
-              {previewUrl ? (
+              {previewUrl && mediaKind === 'video' ? (
+                <StatusVideoEditor key={previewUrl} file={selectedFile} src={previewUrl}
+                  clip={clip} onClip={setClip} crop={crop} onCrop={setCrop} onChangeFile={chooseFile} />
+              ) : previewUrl ? (
                 <div className="relative rounded-2xl overflow-hidden bg-black border border-white/10 flex items-center justify-center max-h-[260px]">
-                  {mediaKind === 'video' ? (
-                    <video
-                      src={previewUrl}
-                      controls
-                      playsInline
-                      className="max-h-[260px] w-full object-contain"
-                    />
-                  ) : (
-                    <img
-                      src={previewUrl}
-                      alt="Status preview"
-                      className="max-h-[260px] w-full object-contain"
-                    />
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      pauseBlurShield(8000)
-                      fileInputRef.current?.click()
-                    }}
-                    className="absolute bottom-2.5 right-2.5 px-3 py-1.5 rounded-xl bg-black/75 text-white text-xs font-bold border border-white/15 backdrop-blur-md cursor-pointer hover:bg-black"
-                  >
+                  <img src={previewUrl} alt="Status preview" className="max-h-[260px] w-full object-contain" />
+                  <button type="button" onClick={chooseFile}
+                    className="absolute bottom-2.5 right-2.5 px-3 py-1.5 rounded-xl bg-black/75 text-white text-xs font-bold border border-white/15 backdrop-blur-md cursor-pointer hover:bg-black">
                     Change
                   </button>
                 </div>
               ) : (
                 <button
                   type="button"
-                  onClick={() => {
-                    pauseBlurShield(8000)
-                    fileInputRef.current?.click()
-                  }}
+                  onClick={chooseFile}
                   className={`w-full py-10 rounded-3xl border-2 border-dashed flex flex-col items-center justify-center gap-2 cursor-pointer transition ${
                     isLight
                       ? 'border-slate-300 bg-slate-50 hover:bg-slate-100 text-slate-600'
@@ -536,63 +296,6 @@ export default function StatusComposerModal({
                   <span className="text-xs font-bold">Tap to select Photo or Video</span>
                   <span className="text-[11px] opacity-65">Photos up to 10 MB • Larger videos are compressed to under 15 MB</span>
                 </button>
-              )}
-
-              {showStatusTrimPanel && (
-                <div
-                  aria-label="Trim status video"
-                  className={`rounded-2xl border p-3.5 space-y-3 ${
-                    isLight ? 'bg-amber-50 border-amber-200' : 'bg-white/[0.04] border-white/10'
-                  }`}
-                >
-                  <p className={`text-xs leading-relaxed ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
-                    {trimFallback
-                      ? `We couldn't make this video small enough by compressing alone. Trim a shorter part below (up to ${STATUS_VIDEO_MAX_SECONDS} seconds) — it will be compressed to under 15 MB when you post.`
-                      : `This video is ${formatStatusSeconds(videoDurationSeconds)} and ${selectedFile ? formatMediaByteSize(selectedFile.size) : ''}. When you post, it will be compressed to under 15 MB — longer videos are okay as long as they stay under 15 MB. Or trim a shorter part yourself:`}
-                  </p>
-                  <div>
-                    <div className="flex items-center justify-between text-[11px] font-bold">
-                      <span>Start</span>
-                      <span className="tabular-nums opacity-75">{formatStatusSeconds(trimStartSeconds)}</span>
-                    </div>
-                    <input
-                      type="range"
-                      aria-label="Trim start"
-                      min={0}
-                      max={videoDurationSeconds}
-                      step={0.1}
-                      value={trimStartSeconds}
-                      disabled={publishing}
-                      onChange={(e) => handleTrimStartChange(Number(e.target.value))}
-                      className="w-full accent-amber-500"
-                    />
-                  </div>
-                  <div>
-                    <div className="flex items-center justify-between text-[11px] font-bold">
-                      <span>End</span>
-                      <span className="tabular-nums opacity-75">{formatStatusSeconds(trimEndSeconds)}</span>
-                    </div>
-                    <input
-                      type="range"
-                      aria-label="Trim end"
-                      min={0}
-                      max={videoDurationSeconds}
-                      step={0.1}
-                      value={trimEndSeconds}
-                      disabled={publishing}
-                      onChange={(e) => handleTrimEndChange(Number(e.target.value))}
-                      className="w-full accent-amber-500"
-                    />
-                  </div>
-                  <p className={`text-[11px] font-semibold ${isLight ? 'text-amber-800' : 'text-amber-300/90'}`}>
-                    Selected part:{' '}
-                    <span className="tabular-nums">
-                      {formatStatusSeconds(Math.max(0, (trimEndSeconds || 0) - (trimStartSeconds || 0)))}
-                    </span>{' '}
-                    of {formatStatusSeconds(videoDurationSeconds)}
-                    {trimProgress !== null ? ` • Preparing your clip… ${Math.round(trimProgress * 100)}%` : ''}
-                  </p>
-                </div>
               )}
 
               <input
@@ -677,21 +380,20 @@ export default function StatusComposerModal({
         <div className={`px-4 sm:px-5 py-3 border-t flex items-center justify-end gap-2 shrink-0 ${isLight ? 'border-slate-200 bg-white' : 'border-white/[0.08] bg-[#121318]'}`}>
           <button
             type="button"
-            onClick={onClose}
+            onClick={() => { if (retry) dismissStatusUpload(); onClose?.() }}
             className={`px-4 py-2 rounded-xl text-xs font-bold cursor-pointer ${
               isLight ? 'bg-slate-100 text-slate-700 hover:bg-slate-200' : 'bg-white/[0.06] text-zinc-300 hover:bg-white/10'
             }`}
           >
-            Cancel
+            {retry ? 'Discard' : 'Cancel'}
           </button>
           <button
             type="button"
-            disabled={publishing}
             onClick={handlePublish}
             className="px-4 py-2 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-black text-xs font-black flex items-center gap-1.5 shadow-md cursor-pointer active:scale-95 transition-transform disabled:opacity-50"
           >
-            {publishing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
-            <span>{trimProgress !== null ? `Preparing clip… ${Math.round(trimProgress * 100)}%` : publishing ? 'Posting…' : 'Post Status'}</span>
+            <Send className="w-3.5 h-3.5" />
+            <span>{retry ? 'Retry post' : 'Post Status'}</span>
           </button>
         </div>
       </div>

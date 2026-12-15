@@ -1051,7 +1051,7 @@ def check_chat_rate_limits(entries, commit=True):
         entry
         for entry in entries
         if not _env_rate_limit_bypass_enabled(entry[0])
-        and (not _rate_limits_disabled() or entry[0] in _CRITICAL_AUTH_RATE_SCOPES)
+        and (entry[0] in _CRITICAL_AUTH_RATE_SCOPES or not _rate_limits_disabled())
     ]
     if not active_entries:
         return True
@@ -1112,7 +1112,7 @@ def _check_memory_rate_limit(scope, key, max_requests=120, window_seconds=60):
     if _env_rate_limit_bypass_enabled(scope):
         return True
     base_scope = scope.split(':', 1)[-1] if str(scope).startswith('db_fallback:') else scope
-    if _rate_limits_disabled() and base_scope not in _CRITICAL_AUTH_RATE_SCOPES:
+    if base_scope not in _CRITICAL_AUTH_RATE_SCOPES and _rate_limits_disabled():
         return True
     now = int(time.time())
     bucket_key = f"{scope}:{key}"
@@ -1283,7 +1283,7 @@ def log_chat_security_event(conn, user_id, event_type, details=None, *, commit=T
         if commit:
             conn.commit()
     except Exception as e:
-        if not commit and is_transient_db_error(e):
+        if not commit and (isinstance(e, _db_module.TursoRequestUnavailable) or is_transient_db_error(e)):
             raise
         logger.warning(f"Failed to log chat security event: {e}")
 
@@ -1430,7 +1430,7 @@ def _record_refresh_token(
             if do_sweep:
                 cursor.execute("DELETE FROM chat_refresh_tokens WHERE expires_at < ?", (now_ts,))
         except Exception as exc:
-            if is_transient_db_error(exc):
+            if isinstance(exc, _db_module.TursoRequestUnavailable) or is_transient_db_error(exc):
                 raise
             logger.debug("Refresh token persistence skipped on caller cursor: %s", exc)
         return
@@ -2215,7 +2215,6 @@ def grant_chat_sso_code():
 
 
 @chat_bp.route('/auth/refresh', methods=['POST'])
-@db_retry_on_transient
 def chat_auth_refresh():
     """Exchange a valid refresh token for a fresh access token + rotated refresh token."""
     client_ip = get_client_ip_address()
@@ -2356,8 +2355,10 @@ def chat_auth_refresh():
             refresh_jti=new_jti,
             cursor=cursor,
         )
+        # Keep the audit write in the same transaction. No more database
+        # round trips after rotation commits and before the cookie goes out.
+        log_chat_security_event(conn, user_id, 'TOKEN_ROTATION', "Refreshed short-lived chat session", commit=False)
         conn.commit()
-        log_chat_security_event(conn, user_id, 'TOKEN_ROTATION', "Refreshed short-lived chat session")
         return _build_auth_session_response(
             chat_token=new_token,
             refresh_token=new_refresh,

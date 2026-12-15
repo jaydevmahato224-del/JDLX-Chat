@@ -263,6 +263,8 @@ import AppOnlyFeatureNotice from '../components/AppOnlyFeatureNotice'
 import CapsuleComposerModal from '../components/CapsuleComposerModal'
 import GhostModeModal from '../components/GhostModeModal'
 import StatusViewerModal from '../components/StatusViewerModal'
+import StatusUploadRing from '../components/StatusUploadRing'
+import { useStatusUpload } from '../store/statusUpload'
 import AvatarImage from '../components/AvatarImage'
 import MessageRetryButton from '../components/MessageRetryButton'
 import ChatMessageList from '../components/ChatMessageList'
@@ -8648,8 +8650,15 @@ export default function ChatConversation() {
     : (showDoodle ? 'chat-wallpaper-doodle' : '')
 
   const unseenStatusCount = (friendStatuses || []).reduce((total, friend) => total + (friend.unseen_count || 0), 0)
-  const hasStatuses = Boolean(myStatuses?.length || friendStatuses?.length)
+  const statusUploadPhase = useStatusUpload((s) => s.phase)
+  const statusUploadFailed = statusUploadPhase === 'failed'
+  const uploadingStatus = ['preparing', 'uploading', 'posting'].includes(statusUploadPhase)
+  const hasStatuses = Boolean(myStatuses?.length || friendStatuses?.length || statusUploadPhase !== 'idle')
   const showStatusRings = hasStatuses && showViewedStatuses
+
+  useEffect(() => {
+    if (uploadingStatus || statusUploadFailed) setShowViewedStatuses(true)
+  }, [uploadingStatus, statusUploadFailed])
 
   useEffect(() => {
     if (unseenStatusCount > 0) setShowViewedStatuses(true)
@@ -8717,6 +8726,7 @@ export default function ChatConversation() {
                   />
                 </div>
               </div>
+              <StatusUploadRing compact />
               {/* Subtle online beacon dot on user avatar */}
               <span className="absolute bottom-0 right-0 flex h-2.5 w-2.5 items-center justify-center pointer-events-none">
                 <span className={`relative inline-flex h-2.5 w-2.5 rounded-full ring-2 ring-white dark:ring-[#0f1114] ${
@@ -9270,10 +9280,11 @@ export default function ChatConversation() {
                     setShowStatusComposer(true)
                   }}
                   className="inline-flex min-h-10 shrink-0 cursor-pointer items-center gap-1 rounded-full px-2.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 dark:text-zinc-300 dark:hover:bg-white/5"
-                  aria-label="Add status"
+                  disabled={uploadingStatus}
+                  aria-label={statusUploadFailed ? 'Review failed status' : 'Add status'}
                 >
                   <Plus className="size-3.5" />
-                  <span>Status</span>
+                  <span>{statusUploadFailed ? 'Retry' : 'Status'}</span>
                 </button>
               )}
             </div>
@@ -9544,13 +9555,16 @@ export default function ChatConversation() {
                         type="button"
                         onClick={() => {
                           triggerHaptic('light')
-                          if (myStatuses && myStatuses.length > 0) {
+                          if (statusUploadFailed) {
+                            setShowStatusComposer(true)
+                          } else if (myStatuses && myStatuses.length > 0) {
                             setStatusViewerState({ bundleIndex: 0, statusIndex: 0 })
                           } else {
                             setShowStatusComposer(true)
                           }
                         }}
-                        title={myStatuses?.length > 0 ? `View my status (${myStatuses.length})` : 'Add a 24h status update'}
+                        disabled={uploadingStatus && !myStatuses?.length}
+                        title={statusUploadFailed ? 'Review and retry status' : myStatuses?.length > 0 ? `View my status (${myStatuses.length})` : 'Add a 24h status update'}
                         className={`group flex w-[76px] cursor-pointer select-none flex-col items-center rounded-[18px] border px-1 pb-2 pt-2 transition-all duration-200 active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 sm:w-[82px] ${
                           isLight
                             ? 'border-amber-200/70 bg-gradient-to-b from-amber-50/90 to-white shadow-[0_3px_12px_rgba(146,94,10,0.06)] hover:-translate-y-0.5 hover:border-amber-300 hover:shadow-md'
@@ -9575,7 +9589,8 @@ export default function ChatConversation() {
                               />
                             </span>
                           </span>
-                          <span
+                          <StatusUploadRing />
+                          {!uploadingStatus && !statusUploadFailed && <span
                             role="button"
                             tabIndex={0}
                             aria-label="Create new status"
@@ -9597,13 +9612,15 @@ export default function ChatConversation() {
                             title="Post a new status"
                           >
                             <Plus className="h-3 w-3 stroke-[3]" />
-                          </span>
+                          </span>}
                         </span>
                         <span className={`w-full truncate text-center text-[11px] font-bold leading-tight ${isLight ? 'text-slate-800' : 'text-zinc-100'}`}>
                           Your status
                         </span>
                         <span className={`mt-1 max-w-full truncate text-[9px] font-medium leading-none ${isLight ? 'text-amber-700' : 'text-amber-300/80'}`}>
-                          {myStatuses?.length > 0 ? `${myStatuses.length} update${myStatuses.length > 1 ? 's' : ''}` : 'Add update'}
+                          {statusUploadFailed ? 'Tap to retry' : statusUploadPhase === 'preparing' ? 'Preparing…'
+                            : statusUploadPhase === 'uploading' ? 'Uploading…' : statusUploadPhase === 'posting' ? 'Posting…'
+                              : statusUploadPhase === 'done' ? 'Posted' : myStatuses?.length > 0 ? `${myStatuses.length} update${myStatuses.length > 1 ? 's' : ''}` : 'Add update'}
                         </span>
                       </button>
                     </div>
@@ -18094,6 +18111,7 @@ export default function ChatConversation() {
         isLight={isLight}
       />
       <DeferredChatDialog
+        key={chatUser?.id}
         load={loadStatusComposer}
         label="Status composer"
         open={showStatusComposer}

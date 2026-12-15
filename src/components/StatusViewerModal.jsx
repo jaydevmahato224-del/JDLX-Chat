@@ -61,6 +61,7 @@ export default function StatusViewerModal({
   useEffect(() => {
     if (!open) {
       setShowViewersSheet(false)
+      setMuted(false)
       setReplyText('')
       setPaused(false)
       setProgress(0)
@@ -157,16 +158,36 @@ export default function StatusViewerModal({
     }
   }, [open, currentStatus?.id, currentStatus?.status_type, isEffectivelyPaused, goNext])
 
-  // Sync video pause/play
+  // A browser can block audible autoplay even after tapping into a story.
+  // Only fall back for that policy failure, and expose the real mute state.
   useEffect(() => {
     const vid = videoRef.current
-    if (!vid || currentStatus?.status_type !== 'video') return
+    if (!open || !vid || currentStatus?.status_type !== 'video') return
     if (isEffectivelyPaused) {
       vid.pause()
-    } else {
-      vid.play().catch(() => {})
+      return
     }
-  }, [isEffectivelyPaused, currentStatus?.id, currentStatus?.status_type])
+    let active = true
+    vid.play().catch(async (err) => {
+      if (!active || err.name === 'AbortError') return
+      if (err.name === 'NotAllowedError' && !vid.muted) {
+        vid.muted = true
+        setMuted(true)
+        try { await vid.play(); return } catch {}
+      }
+      if (active) setPaused(true)
+    })
+    return () => { active = false }
+  }, [open, isEffectivelyPaused, currentStatus?.id, currentStatus?.status_type])
+
+  function toggleVideoSound() {
+    const vid = videoRef.current
+    if (!vid) return
+    vid.muted = !vid.muted
+    setMuted(vid.muted)
+    // Keep play inside the tap so mobile autoplay restrictions are satisfied.
+    if (!vid.muted && !isEffectivelyPaused) vid.play().catch(() => setPaused(true))
+  }
 
   // Keyboard navigation
   useEffect(() => {
@@ -299,7 +320,6 @@ export default function StatusViewerModal({
               ref={videoRef}
               key={currentStatus.id}
               src={resolveMediaUrl(currentStatus.media_url)}
-              autoPlay
               playsInline
               muted={muted}
               onTimeUpdate={() => {
@@ -387,9 +407,9 @@ export default function StatusViewerModal({
                 {currentStatus.status_type === 'video' && (
                   <button
                     type="button"
-                    onClick={() => setMuted((m) => !m)}
+                    onClick={toggleVideoSound}
                     aria-label={muted ? 'Unmute video' : 'Mute video'}
-                    className="w-8 h-8 rounded-full bg-black/40 hover:bg-black/60 flex items-center justify-center cursor-pointer"
+                    className={`w-9 h-9 rounded-full flex items-center justify-center cursor-pointer ${muted ? 'bg-amber-400 text-black' : 'bg-black/40 hover:bg-black/60'}`}
                   >
                     {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
                   </button>

@@ -12,12 +12,12 @@ test('session reconnect auto-retry keeps firing with capped backoff while pendin
   // chat_refresh budget (40 req / 300s per IP) and self-lock into 429s.
   // The scheduler must therefore re-arm itself with capped exponential backoff.
   assert.match(source, /Math\.min\(5000 \* 2 \*\* attempt, 30000\)/)
-  assert.match(source, /setTimeout\(\(\) => \{/)
+  assert.match(source, /setTimeout\(async \(\) => \{/)
   assert.match(source, /clearTimeout\(timer\)/)
   assert.match(source, /if \(!sessionReconnectPending \|\| chatToken\) return undefined/)
   // Attempt counter surfaces progress instead of a seemingly frozen screen.
   assert.match(source, /Still trying… \(attempt \{reconnectAttempt\}\)/)
-  assert.match(source, /setReconnectAttempt\(attempt\)/)
+  assert.match(source, /setReconnectAttempt\(attempt\)\s+if \(await hydrateChatSession\(\)\) return/)
   assert.match(source, /setReconnectAttempt\(0\)/)
   // Neither the dead one-shot pattern nor the fixed 5s hammer remains.
   assert.equal(source.includes('setInterval(tick, 5000)'), false)
