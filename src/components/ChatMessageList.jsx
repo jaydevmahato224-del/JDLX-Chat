@@ -679,9 +679,9 @@ const ChatMessageRow = memo(function ChatMessageRow({
             style={{ WebkitTouchCallout: 'none' }}
             className={`group relative min-w-0 max-w-full jdlx-stealth-msg ${
               isAlbum
-                ? 'p-1 sm:p-1.5 w-[280px] sm:w-[320px] max-w-full'
+                ? 'p-1 sm:p-1.5 w-[min(280px,76vw)] sm:w-[320px] max-w-full'
                 : isImage
-                  ? 'p-1.5 w-[min(330px,82vw)] sm:w-[350px] max-w-full'
+                  ? 'p-1.5 w-[min(300px,76vw)] sm:w-[350px] max-w-full'
                   : 'px-3.5 py-2 sm:px-4 sm:py-2.5 text-[13px] sm:text-[14px]'
             } break-words leading-relaxed shadow-sm select-none md:select-text ${bubbleCorners} ${
               isUser
@@ -1137,7 +1137,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                       className={`block w-full rounded-xl object-contain transition-[filter] duration-200 ${
                         m._uploading ? 'filter brightness-75' : ''
                       }`}
-                      style={{ maxHeight: 440 }}
+                      style={{ maxHeight: 'min(440px, 62dvh)' }}
                     />
                     <CellUploadOverlay pm={m} onRetryAnyMessage={handleRetryAnyMessage} onCompressAndRetry={handleCompressAndRetryUpload} onCancelUpload={handleCancelUpload} />
 
@@ -1512,7 +1512,14 @@ const ChatMessageList = memo(function ChatMessageList({
         const idx = start + localIdx
         const m = item.message
         const album = item.messages || [m]
-        const isUser = sameId(m.user_id, chatUserId) || (m.sender_type === 'user' && m.username === chatUserUsername)
+        // Sender identity is ID-first: when both ids are present they alone
+        // decide left/right. The username fallback only applies when the id
+        // is missing, and requires both usernames to be non-empty — the old
+        // `a || usernameMatch` form let a peer message with a missing/empty
+        // username (undefined === undefined) render as own (right/yellow).
+        const isUser = (m.user_id != null && chatUserId != null)
+          ? sameId(m.user_id, chatUserId)
+          : Boolean(chatUserUsername && m.username && m.sender_type === 'user' && m.username === chatUserUsername)
         const curDateStr = parseDateStr(m.created_at)
 
         const prevItem = idx > 0 ? groupedMessages[idx - 1] : null
