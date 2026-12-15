@@ -320,13 +320,19 @@ function App() {
     if (!sessionReconnectPending) setConfirmReconnectSignOut(false)
   }, [sessionReconnectPending])
 
+  // Auto-retry must keep firing while pending, not once: a failed retry
+  // leaves sessionReconnectPending=true (unchanged), so a one-shot timeout
+  // keyed on that boolean never re-arms and the reconnect screen would sit
+  // forever even after the backend/network recovers. The interval keeps
+  // ticking; bootstrap single-flight dedupes overlapping attempts.
   useEffect(() => {
     if (!sessionReconnectPending || chatToken) return undefined
-    const timer = setTimeout(() => {
+    const tick = () => {
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return
       hydrateChatSession()
-    }, 5000)
-    return () => clearTimeout(timer)
+    }
+    const timer = setInterval(tick, 5000)
+    return () => clearInterval(timer)
   }, [sessionReconnectPending, chatToken, hydrateChatSession])
 
   // Cross-tab logout propagation (no tokens ever travel over BroadcastChannel).
