@@ -77,6 +77,29 @@ test('direct chats resolve by id and disambiguate equal display names only', () 
   assert.equal(directChatTitle('Same name', { ...room, is_group: true }, 'Same name'), 'Same name')
 })
 
+test('long messages collapse to 10 lines until Read more is tapped', () => {
+  // Regression: the collapsed span used to combine `block` with
+  // `line-clamp-[10]`. Tailwind emits `.block` after `.line-clamp-[10]` in
+  // the generated stylesheet, so display:block won, the clamp was ignored,
+  // and Read more/Show less only flipped the label (full text both ways).
+  assert.doesNotMatch(source, /'block line-clamp-\[10\]'/)
+  assert.match(source, /expanded \? 'block' : 'line-clamp-\[10\]'/)
+  assert.match(source, /<span className="block">\s*<span className=\{expanded \? 'block' : 'line-clamp-\[10\]'\}>/)
+
+  // Thresholds, per-room expansion state and the propagation-stopping toggle
+  // are unchanged — this is display-only collapsing of very long texts.
+  assert.match(source, /LONG_TEXT_CHAR_THRESHOLD = 700/)
+  assert.match(source, /LONG_TEXT_LINE_THRESHOLD = 12/)
+  assert.match(source, /value\.length > LONG_TEXT_CHAR_THRESHOLD \|\| lineCount > LONG_TEXT_LINE_THRESHOLD/)
+  assert.match(source, /if \(!isLong\) return children/)
+  assert.match(source, /aria-expanded=\{expanded\}/)
+  assert.match(source, /e\.stopPropagation\(\)/)
+  assert.match(source, /onToggle\(\)/)
+  assert.match(source, /expanded \? \(\s*<>\s*Show less/)
+  assert.match(source, /Read more/)
+  assert.match(source, /setExpandedMessageIds\(new Set\(\)\)\s*\}, \[activeRoomId\]\)/)
+})
+
 test('mobile media keeps WhatsApp-style compact widths', () => {
   assert.match(source, /w-\[min\(252px,72vw\)\] sm:w-\[276px\]/)
   assert.match(source, /w-\[min\(240px,70vw\)\] sm:w-\[264px\]/)

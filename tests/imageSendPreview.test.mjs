@@ -58,6 +58,41 @@ test('Pre-send image viewer sends Original quality by default, supports Bright/D
   assert.match(msgList, /handleCompressAndRetryUpload/)
 })
 
+test('failed upload overlay fits album cells without touching the grid or retry handlers', () => {
+  const msgList = read('src/components/ChatMessageList.jsx')
+  const retryButton = read('src/components/MessageRetryButton.jsx')
+
+  // Album grid itself is unchanged (same bubble width / square cells).
+  assert.match(msgList, /w-\[min\(252px,72vw\)\] sm:w-\[276px\]/)
+  assert.match(msgList, /grid grid-cols-2 gap-1 rounded-xl overflow-hidden bg-black\/20/)
+  assert.match(msgList, /relative aspect-square overflow-hidden group\/cell/)
+
+  // Album cells render the compact failed overlay; the bottom-right cell of
+  // each album layout reserves the strip occupied by the floating timestamp.
+  assert.match(msgList, /<CellUploadOverlay pm=\{pm\} compact reserveTimestampSpace=\{pIdx === 1\}/)
+  assert.match(msgList, /<CellUploadOverlay pm=\{pm\} compact reserveTimestampSpace=\{pIdx === 2\}/)
+  assert.match(msgList, /<CellUploadOverlay pm=\{pm\} compact reserveTimestampSpace=\{pIdx === 3\}/)
+  assert.match(msgList, /<CellUploadOverlay pm=\{album\[3\]\} compact reserveTimestampSpace/)
+  assert.match(msgList, /reserveTimestampSpace=\{!hasText\}/)
+  assert.match(msgList, /pb-7/)
+  assert.match(msgList, /hideHintForTimestamp/)
+
+  // Compact overlay keeps a single-line Compress & Retry label (no pill wrap)
+  // and preserves every handler: compress, retry and remove.
+  assert.match(msgList, /whitespace-nowrap px-1\.5 py-\[3px\] rounded-full bg-amber-400/)
+  assert.match(msgList, /onCompressAndRetry\(pm\)/)
+  assert.match(msgList, /onRetryAnyMessage\(pm\)/)
+  assert.match(msgList, /onCancelUpload\(pm\.id\)/)
+  assert.match(msgList, /title=\{pm\._failReason \|\| 'Failed to send'\}/)
+
+  // Retry button gains an opt-in compact size only; the default 44px target
+  // used by roomier (non-album) failed rows is unchanged.
+  assert.match(retryButton, /compact = false/)
+  assert.match(retryButton, /min-h-11/)
+  assert.match(retryButton, /h-\[22px\]/)
+  assert.match(msgList, /<MessageRetryButton compact=\{compact\} onRetry=\{\(\) => onRetryAnyMessage\(pm\)\}/)
+})
+
 test('validateChatUploadFile validates magic bytes before size check so executables never bypass security checks while oversized photos get compress guidance', async () => {
   const exeAsJpg = mockFile(
     'payload.jpg',

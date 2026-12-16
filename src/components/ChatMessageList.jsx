@@ -203,7 +203,7 @@ const ChatPhoto = memo(function ChatPhoto({
   )
 })
 
-function CellUploadOverlay({ pm, onRetryAnyMessage, onCompressAndRetry, onCancelUpload }) {
+function CellUploadOverlay({ pm, onRetryAnyMessage, onCompressAndRetry, onCancelUpload, compact = false, reserveTimestampSpace = false }) {
   if (pm._uploading) {
     return (
       <div className="absolute inset-0 bg-black/55 backdrop-blur-[2px] flex flex-col items-center justify-center gap-1 z-10 select-none">
@@ -241,23 +241,36 @@ function CellUploadOverlay({ pm, onRetryAnyMessage, onCompressAndRetry, onCancel
   }
 
   if (pm._uploadFailed || pm._failed) {
+    // Album cells are ~120px squares, so the failed overlay must stay compact
+    // there: inline icon+title, stacked single-line actions, and (where the
+    // floating timestamp pill sits) a reserved bottom strip. Handlers and
+    // _failReason are unchanged; single photos keep the roomier layout.
+    const hideHintForTimestamp = compact && reserveTimestampSpace
     return (
       <div
         title={pm._failReason || 'Failed to send'}
-        className="absolute inset-0 bg-black/70 backdrop-blur-[2px] flex flex-col items-center justify-center gap-1.5 p-2 text-center z-10 select-none"
+        className={`absolute inset-0 bg-black/70 backdrop-blur-[2px] flex flex-col items-center justify-center text-center z-10 select-none ${
+          reserveTimestampSpace
+            ? 'px-1.5 pt-1.5 pb-7'
+            : compact
+              ? 'p-1.5'
+              : 'p-2'
+        } ${compact ? 'gap-1' : 'gap-1.5'}`}
       >
-        <div className="w-8 h-8 rounded-full bg-rose-500/25 border border-rose-400/50 flex items-center justify-center text-rose-300 shadow">
-          <AlertCircle className="w-4 h-4" />
+        <div className="flex min-w-0 max-w-full items-center justify-center gap-1">
+          <div className={`${compact ? 'w-5 h-5' : 'w-7 h-7'} shrink-0 rounded-full bg-rose-500/25 border border-rose-400/50 flex items-center justify-center text-rose-300 shadow`}>
+            <AlertCircle className={compact ? 'w-3 h-3' : 'w-4 h-4'} />
+          </div>
+          <p className={`${compact ? 'text-[11px] leading-[14px]' : 'text-xs leading-4'} font-bold whitespace-nowrap text-white drop-shadow`}>
+            {pm._uploadFailed ? 'Upload failed' : 'Send failed'}
+          </p>
         </div>
-        <p className="text-[10.5px] font-bold text-white drop-shadow">
-          {pm._uploadFailed ? 'Upload failed' : 'Send failed'}
-        </p>
-        {pm._canCompressRetry && (
-          <p className="text-[9.5px] leading-tight text-amber-200/95 max-w-[180px] line-clamp-2 drop-shadow">
+        {pm._canCompressRetry && !hideHintForTimestamp && (
+          <p className={`${compact ? 'text-[9px] leading-[11px] max-w-[170px]' : 'text-[9.5px] leading-tight max-w-[180px]'} text-amber-200/95 line-clamp-2 drop-shadow`}>
             Large image — compress to send faster
           </p>
         )}
-        <div className="flex flex-wrap items-center justify-center gap-1.5 mt-0.5">
+        <div className={`flex flex-col items-center justify-center ${compact ? 'gap-1' : 'gap-1.5'} mt-0.5 max-w-full`}>
           {pm._canCompressRetry && typeof onCompressAndRetry === 'function' && (
             <button
               type="button"
@@ -266,24 +279,31 @@ function CellUploadOverlay({ pm, onRetryAnyMessage, onCompressAndRetry, onCancel
                 onCompressAndRetry(pm)
               }}
               title={pm._failReason || 'Compress photo and retry upload'}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-400 text-black text-[10px] font-extrabold shadow hover:bg-amber-300 active:scale-95 transition cursor-pointer"
+              className={compact
+                ? 'inline-flex max-w-full items-center gap-[3px] whitespace-nowrap px-1.5 py-[3px] rounded-full bg-amber-400 text-black text-[9px] leading-[11px] font-extrabold shadow hover:bg-amber-300 active:scale-95 transition cursor-pointer'
+                : 'inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-400 text-black text-[10px] font-extrabold shadow hover:bg-amber-300 active:scale-95 transition cursor-pointer'}
             >
-              <Minimize2 className="w-3 h-3 shrink-0" />
-              <span>Compress &amp; Retry</span>
+              <Minimize2 className={`${compact ? 'w-2.5 h-2.5' : 'w-3 h-3'} shrink-0`} />
+              <span className="min-w-0 truncate">Compress &amp; Retry</span>
             </button>
           )}
-          <MessageRetryButton onRetry={() => onRetryAnyMessage(pm)} label="Retry attachment" />
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation()
-              onCancelUpload(pm.id)
-            }}
-            title="Remove failed attachment"
-            className="px-2 py-1 rounded-full bg-white/20 text-white text-[10.5px] font-semibold hover:bg-rose-500/80 active:scale-95 transition cursor-pointer"
-          >
-            <Trash2 className="w-3 h-3" />
-          </button>
+          <div className="flex items-center justify-center gap-1.5">
+            <MessageRetryButton compact={compact} onRetry={() => onRetryAnyMessage(pm)} label="Retry attachment" />
+            <button
+              type="button"
+              aria-label="Remove failed attachment"
+              onClick={(e) => {
+                e.stopPropagation()
+                onCancelUpload(pm.id)
+              }}
+              title="Remove failed attachment"
+              className={compact
+                ? 'inline-flex w-[22px] h-[22px] shrink-0 items-center justify-center rounded-full bg-white/20 text-white hover:bg-rose-500/80 active:scale-95 transition cursor-pointer'
+                : 'px-2 py-1 rounded-full bg-white/20 text-white text-[10.5px] font-semibold hover:bg-rose-500/80 active:scale-95 transition cursor-pointer'}
+            >
+              <Trash2 className="w-3 h-3" />
+            </button>
+          </div>
         </div>
       </div>
     )
@@ -786,7 +806,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                               pm._uploading ? 'filter brightness-75' : 'cursor-pointer hover:scale-[1.03]'
                             }`}
                           />
-                          <CellUploadOverlay pm={pm} onRetryAnyMessage={handleRetryAnyMessage} onCompressAndRetry={handleCompressAndRetryUpload} onCancelUpload={handleCancelUpload} />
+                          <CellUploadOverlay pm={pm} compact reserveTimestampSpace={pIdx === 1} onRetryAnyMessage={handleRetryAnyMessage} onCompressAndRetry={handleCompressAndRetryUpload} onCancelUpload={handleCancelUpload} />
                         </div>
                       ))}
                     </div>
@@ -812,7 +832,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                             album[0]._uploading ? 'filter brightness-75' : 'cursor-pointer hover:scale-[1.03]'
                           }`}
                         />
-                        <CellUploadOverlay pm={album[0]} onRetryAnyMessage={handleRetryAnyMessage} onCompressAndRetry={handleCompressAndRetryUpload} onCancelUpload={handleCancelUpload} />
+                        <CellUploadOverlay pm={album[0]} compact onRetryAnyMessage={handleRetryAnyMessage} onCompressAndRetry={handleCompressAndRetryUpload} onCancelUpload={handleCancelUpload} />
                       </div>
                       {album.slice(1, 3).map((pm, idx) => {
                         const pIdx = idx + 1
@@ -835,7 +855,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                                 pm._uploading ? 'filter brightness-75' : 'cursor-pointer hover:scale-[1.03]'
                               }`}
                             />
-                            <CellUploadOverlay pm={pm} onRetryAnyMessage={handleRetryAnyMessage} onCompressAndRetry={handleCompressAndRetryUpload} onCancelUpload={handleCancelUpload} />
+                            <CellUploadOverlay pm={pm} compact reserveTimestampSpace={pIdx === 2} onRetryAnyMessage={handleRetryAnyMessage} onCompressAndRetry={handleCompressAndRetryUpload} onCancelUpload={handleCancelUpload} />
                           </div>
                         )
                       })}
@@ -863,7 +883,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                               pm._uploading ? 'filter brightness-75' : 'cursor-pointer hover:scale-[1.03]'
                             }`}
                           />
-                          <CellUploadOverlay pm={pm} onRetryAnyMessage={handleRetryAnyMessage} onCompressAndRetry={handleCompressAndRetryUpload} onCancelUpload={handleCancelUpload} />
+                          <CellUploadOverlay pm={pm} compact reserveTimestampSpace={pIdx === 3} onRetryAnyMessage={handleRetryAnyMessage} onCompressAndRetry={handleCompressAndRetryUpload} onCancelUpload={handleCancelUpload} />
                         </div>
                       ))}
                     </div>
@@ -890,7 +910,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                               pm._uploading ? 'filter brightness-75' : 'cursor-pointer hover:scale-[1.03]'
                             }`}
                           />
-                          <CellUploadOverlay pm={pm} onRetryAnyMessage={handleRetryAnyMessage} onCompressAndRetry={handleCompressAndRetryUpload} onCancelUpload={handleCancelUpload} />
+                          <CellUploadOverlay pm={pm} compact onRetryAnyMessage={handleRetryAnyMessage} onCompressAndRetry={handleCompressAndRetryUpload} onCancelUpload={handleCancelUpload} />
                         </div>
                       ))}
                       <div
@@ -920,7 +940,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                             photos
                           </span>
                         </div>
-                        <CellUploadOverlay pm={album[3]} onRetryAnyMessage={handleRetryAnyMessage} onCompressAndRetry={handleCompressAndRetryUpload} onCancelUpload={handleCancelUpload} />
+                        <CellUploadOverlay pm={album[3]} compact reserveTimestampSpace onRetryAnyMessage={handleRetryAnyMessage} onCompressAndRetry={handleCompressAndRetryUpload} onCancelUpload={handleCancelUpload} />
                       </div>
                     </div>
                   )}
@@ -1152,7 +1172,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                         m._uploading ? 'filter brightness-75' : ''
                       }`}
                     />
-                    <CellUploadOverlay pm={m} onRetryAnyMessage={handleRetryAnyMessage} onCompressAndRetry={handleCompressAndRetryUpload} onCancelUpload={handleCancelUpload} />
+                    <CellUploadOverlay pm={m} reserveTimestampSpace={!hasText} onRetryAnyMessage={handleRetryAnyMessage} onCompressAndRetry={handleCompressAndRetryUpload} onCancelUpload={handleCancelUpload} />
 
                     {!hasText && (
                       <div className={`absolute bottom-2 right-2 px-2 py-0.5 rounded-full bg-black/60 backdrop-blur-md text-white text-[10px] flex items-center gap-1 shadow-md z-10 select-none ${
@@ -1369,9 +1389,12 @@ function CollapsibleMessageText({ text, expanded, onToggle, buttonClassName = ''
   const lineCount = value ? value.split('\n').length : 0
   const isLong = value.length > LONG_TEXT_CHAR_THRESHOLD || lineCount > LONG_TEXT_LINE_THRESHOLD
   if (!isLong) return children
+  // Collapsed span must not also carry `block`: Tailwind emits `.block` after
+  // `.line-clamp-[10]`, so display:block would win and silently disable the
+  // clamp (Read more/Show less would only flip the label, not the height).
   return (
     <span className="block">
-      <span className={expanded ? 'block' : 'block line-clamp-[10]'}>{children}</span>
+      <span className={expanded ? 'block' : 'line-clamp-[10]'}>{children}</span>
       <button
         type="button"
         aria-expanded={expanded}
