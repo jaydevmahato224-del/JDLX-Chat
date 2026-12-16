@@ -2970,6 +2970,12 @@ def init_db():
         # Per-profile screenshot protection (direct rooms): same idea for
         # the contact profile view. Independent toggle from the chat flag.
         ('profile_screenshot_protection', "INTEGER DEFAULT 0"),
+        # Group controls (WhatsApp-style): description text, admin-only posting
+        # and whether regular members may add new members. Defaults keep the
+        # existing behaviour (no restriction, admins-only member adds).
+        ('description', "TEXT DEFAULT ''"),
+        ('only_admins_post', 'INTEGER DEFAULT 0'),
+        ('members_can_add', 'INTEGER DEFAULT 0'),
     ])
 
     cursor.execute('''CREATE TABLE IF NOT EXISTS official_chat_friend_requests (

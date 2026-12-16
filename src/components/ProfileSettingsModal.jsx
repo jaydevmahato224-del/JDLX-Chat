@@ -1353,7 +1353,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                       <div className={`text-[10.5px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
                         {activeConversation
                           ? `Current chat: ${activeWallpaperPreset?.label || 'Default'}`
-                          : 'Customize background presets per conversation'}
+                          : 'Choose a photo or theme for an open chat'}
                       </div>
                     </div>
                     <button type="button" onClick={onOpenWallpapers} className={primaryBtnClass}>

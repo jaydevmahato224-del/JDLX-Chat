@@ -291,8 +291,11 @@ import {
   PrivacyShieldOverlay,
   PwaInstallModal,
   ViewportDragOverlay,
-  WallpaperPickerModal,
 } from '../components/ChatUtilityModals'
+import WallpaperPickerModal from '../components/WallpaperPickerModal'
+import ChatWallpaper from '../components/ChatWallpaper'
+import { useWallpaperPhoto } from '../hooks/useWallpaperPhoto'
+import { wallpaperKey } from '../utils/chatWallpaper'
 import { splitTextWithUrls } from '../utils/privacyShield'
 import { CHAT_BADGE_REFRESH_MS, refreshChatFeatures } from '../utils/chatFeatureRefresh'
 import { getCapabilityStatus, openSafeExternalUrl } from '../utils/platformCapabilities'
@@ -477,6 +480,7 @@ export default function ChatConversation() {
     leaveGroup,
     uploadGroupAvatar,
     setGroupMemberRole,
+    updateGroupSettings,
     updateChatProfile,
     uploadProfileAvatar,
     syncChatProfile,
@@ -606,7 +610,15 @@ export default function ChatConversation() {
     }
     return null
   }, [activeConversation, identityKeypair, identityNeedsPassphrase])
-  const isComposerSendDisabled = isBlockedConversation || Boolean(e2eeSendBlock)
+  const activeGroupIsAdminEarly = Boolean(
+    activeConversation?.is_creator || activeConversation?.my_role === 'admin'
+  )
+  const activeGroupPostRestricted = Boolean(
+    isGroupConversation(activeConversation)
+    && activeConversation?.only_admins_post
+    && !activeGroupIsAdminEarly
+  )
+  const isComposerSendDisabled = isBlockedConversation || Boolean(e2eeSendBlock) || activeGroupPostRestricted
 
   // View state: 'list' (WhatsApp chat list) or 'chat' (active room) on small screens
   const [mobileView, setMobileView] = useState('list')
@@ -742,6 +754,8 @@ export default function ChatConversation() {
   const [groupActionBusy, setGroupActionBusy] = useState(false)
   const [isEditingGroupName, setIsEditingGroupName] = useState(false)
   const [groupNameDraft, setGroupNameDraft] = useState('')
+  const [isEditingGroupDescription, setIsEditingGroupDescription] = useState(false)
+  const [groupDescriptionDraft, setGroupDescriptionDraft] = useState('')
   const [isUploadingGroupAvatar, setIsUploadingGroupAvatar] = useState(false)
   const groupAvatarInputRef = useRef(null)
   const [isSearchingChat, setIsSearchingChat] = useState(false)
@@ -915,7 +929,10 @@ export default function ChatConversation() {
 
   const saveContactCustomData = useCallback((conv, updates) => {
     const editingNickname = typeof updates.nickname === 'string'
-    const keys = editingNickname ? getNicknameKeys(conv).slice(0, 1) : getContactKeys(conv)
+    // A room ID and a contact ID can have the same numeric value.
+    const keys = typeof updates.wallpaper === 'string'
+      ? [wallpaperKey(conv.id)].filter(Boolean)
+      : editingNickname ? getNicknameKeys(conv).slice(0, 1) : getContactKeys(conv)
     if (keys.length === 0) return
     setContactCustomData((prev) => {
       let current = {}
@@ -1044,23 +1061,32 @@ export default function ChatConversation() {
   // ── CUSTOM CHAT WALLPAPER PER CONTACT (Item 2.7) ──
   const [showWallpaperModal, setShowWallpaperModal] = useState(false)
 
+  const { photo: wallpaperPhoto, loading: loadingWallpaper, savePhoto: saveWallpaperPhoto } =
+    useWallpaperPhoto(chatUser?.id, identityKeypair, activeConversation?.id)
+
   const getContactWallpaper = useCallback((conv) => {
     if (!conv) return 'default'
-    const keys = getContactKeys(conv)
-    for (const k of keys) {
+    // Prefer room-specific changes, then honor presets from older vaults.
+    for (const k of [wallpaperKey(conv.id), ...getContactKeys(conv)]) {
       const wp = contactCustomData[k]?.wallpaper
       if (wp) return wp
     }
     return 'default'
   }, [contactCustomData, getContactKeys])
 
-  const setContactWallpaper = useCallback((conv, wallpaperId) => {
-    if (!conv) return
+  const setContactWallpaper = useCallback(async (conv, wallpaperId, photo) => {
+    if (!conv || !sameId(conv.id, activeRoomId)) return false
+    if (photo || wallpaperPhoto) {
+      if (!await saveWallpaperPhoto(photo)) return false
+      const state = useChatStore.getState()
+      if (!sameId(state.chatUser?.id, chatUser?.id) || !sameId(state.activeRoomId, conv.id)) return false
+    }
+    if (!photo) saveContactCustomData(conv, { wallpaper: wallpaperId })
     triggerHaptic('light')
-    saveContactCustomData(conv, { wallpaper: wallpaperId })
     const preset = CHAT_WALLPAPER_PRESETS.find((p) => p.id === wallpaperId)
-    toast.success(`Wallpaper set to ${preset?.label || wallpaperId}! 🎨`)
-  }, [saveContactCustomData])
+    toast.success(photo ? 'Photo wallpaper applied' : `Wallpaper set to ${preset.label}`)
+    return true
+  }, [activeRoomId, chatUser?.id, wallpaperPhoto, saveWallpaperPhoto, saveContactCustomData])
 
   // ── STARRED / SAVED MESSAGES (Item 2.8 — encrypted per-user IndexedDB vault) ──
   const [showStarredModal, setShowStarredModal] = useState(false)
@@ -3099,6 +3125,7 @@ export default function ChatConversation() {
     if (!showContactInfoModal) {
       setGroupDetails(null)
       setIsEditingGroupName(false)
+      setIsEditingGroupDescription(false)
       setShowAddGroupMembers(false)
       return undefined
     }
@@ -3110,6 +3137,9 @@ export default function ChatConversation() {
       && (cur.avatar || null) === (activeConversation.contact_avatar || null)
       && Number(cur.member_count || 0) === Number(activeConversation.member_count || 0)
       && (cur.my_role || 'member') === (activeConversation.my_role || 'member')
+      && (cur.description || '') === (activeConversation.description || '')
+      && Boolean(cur.only_admins_post) === Boolean(activeConversation.only_admins_post)
+      && Boolean(cur.members_can_add) === Boolean(activeConversation.members_can_add)
     )
     if (isSynced) return undefined
 
@@ -3135,6 +3165,9 @@ export default function ChatConversation() {
     activeConversation?.contact_avatar,
     activeConversation?.member_count,
     activeConversation?.my_role,
+    activeConversation?.description,
+    activeConversation?.only_admins_post,
+    activeConversation?.members_can_add,
     fetchGroupDetails,
   ])
 
@@ -3326,11 +3359,60 @@ export default function ChatConversation() {
     })
   }
 
+  const handleSaveGroupDescription = async () => {
+    if (!activeRoomId || groupActionBusy) return
+    const description = groupDescriptionDraft.trim()
+    if (description.length > 512) {
+      toast.error('Group description must be 512 characters or less')
+      return
+    }
+    setGroupActionBusy(true)
+    const res = await updateGroupSettings(activeRoomId, { description })
+    setGroupActionBusy(false)
+    if (!res.success) {
+      toast.error(res.error || 'Could not update group description')
+      return
+    }
+    if (res.group) setGroupDetails(res.group)
+    else refreshGroupDetails(activeRoomId)
+    setIsEditingGroupDescription(false)
+    toast.success('Group description updated')
+  }
+
+  const handleToggleGroupSetting = async (key, value) => {
+    if (!activeRoomId || groupActionBusy) return
+    if (key !== 'only_admins_post' && key !== 'members_can_add') return
+    setGroupActionBusy(true)
+    const res = await updateGroupSettings(activeRoomId, { [key]: Boolean(value) })
+    setGroupActionBusy(false)
+    if (!res.success) {
+      toast.error(res.error || 'Could not update group settings')
+      return
+    }
+    if (res.group) setGroupDetails(res.group)
+    else refreshGroupDetails(activeRoomId)
+    if (key === 'only_admins_post') {
+      toast.success(value ? 'Only admins can send messages now' : 'All members can send messages now')
+    } else if (key === 'members_can_add') {
+      toast.success(value ? 'Members can add people now' : 'Only admins can add people now')
+    }
+  }
+
   const activeGroupIsAdmin = Boolean(
     groupDetails?.is_creator
     || activeConversation?.is_creator
     || (groupDetails?.my_role || activeConversation?.my_role) === 'admin'
   )
+  const activeGroupCanAddMembers = Boolean(
+    activeGroupIsAdmin
+    || groupDetails?.members_can_add
+    || activeConversation?.members_can_add
+  )
+  const activeGroupSettings = {
+    description: groupDetails?.description ?? activeConversation?.description ?? '',
+    only_admins_post: Boolean(groupDetails?.only_admins_post ?? activeConversation?.only_admins_post),
+    members_can_add: Boolean(groupDetails?.members_can_add ?? activeConversation?.members_can_add),
+  }
   const activeGroupMembers = groupDetails?.members || []
   const activeGroupMemberCount = (
     groupDetails?.member_count
@@ -5542,6 +5624,10 @@ export default function ChatConversation() {
       if (e2eeSendBlock.reason === 'pin_required') {
         openRecoverySetup()
       }
+      return
+    }
+    if (activeGroupPostRestricted) {
+      toast.error('Only group admins can send messages right now')
       return
     }
 
@@ -8585,14 +8671,10 @@ export default function ChatConversation() {
     )
   }, [handleOpenExternalLink])
 
-  // Active contact wallpaper derivation (Item 2.7)
   const activeContactWallpaper = getContactWallpaper(activeConversation)
-  const activeWallpaperPreset = useMemo(() => {
-    return CHAT_WALLPAPER_PRESETS.find((p) => p.id === activeContactWallpaper) || CHAT_WALLPAPER_PRESETS[0]
-  }, [activeContactWallpaper])
-  const activeWallpaperClass = activeContactWallpaper !== 'default'
-    ? (activeWallpaperPreset?.className || '')
-    : (showDoodle ? 'chat-wallpaper-doodle' : '')
+  const savedWallpaperPreset = CHAT_WALLPAPER_PRESETS.find(p => p.id === activeContactWallpaper) || CHAT_WALLPAPER_PRESETS[0]
+  const activeWallpaperPreset = wallpaperPhoto ? { id: 'photo', label: 'Your photo' } : savedWallpaperPreset
+  const activeWallpaperClass = savedWallpaperPreset.className || (showDoodle ? 'chat-wallpaper-doodle' : 'bg-[#f8f9fb] dark:bg-[#0b0d10]')
 
   const unseenStatusCount = (friendStatuses || []).reduce((total, friend) => total + (friend.unseen_count || 0), 0)
   const statusUploadPhase = useStatusUpload((s) => s.phase)
@@ -8938,6 +9020,7 @@ export default function ChatConversation() {
                     }
                     toggleChatTheme()
                   }}
+                  data-theme-switch={chatTheme}
                   className={`w-full px-3 py-2.5 text-left rounded-xl text-xs font-semibold flex items-center justify-between transition-colors cursor-pointer ${
                     isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-white/[0.06] text-zinc-100'
                   }`}
@@ -9072,6 +9155,7 @@ export default function ChatConversation() {
               }
               toggleChatTheme()
             }}
+            data-theme-switch={chatTheme}
             title={isIOS ? 'Obsidian Dark locked on iOS — click for info' : `Theme: ${themeLabel} — click to change`}
             aria-label={isIOS ? 'Dark theme locked on iOS. Click for details.' : `Theme: ${themeLabel}. Click to change.`}
             className="ui-icon-btn"
@@ -11434,8 +11518,9 @@ export default function ChatConversation() {
                 </div>
               )}
 
-              {/* Messages Scroll Area with Luxury Starlight Wallpaper */}
-              <div 
+              <div className="relative flex min-h-0 min-w-0 flex-1 flex-col" data-chat-wallpaper={activeWallpaperPreset.id}>
+                <ChatWallpaper key={activeConversation.id} background={activeWallpaperClass} photo={wallpaperPhoto} />
+              <div
                 ref={messagesContainerRef}
                 onScroll={handleMessagesScroll}
                 onWheel={stopOpeningPin}
@@ -11449,11 +11534,7 @@ export default function ChatConversation() {
                   touchAction: 'pan-y',
                   overscrollBehaviorX: 'none'
                 }}
-                className={`relative flex-1 min-h-0 min-w-0 overflow-x-hidden overflow-y-auto overscroll-contain transition-colors ${
-                  activeWallpaperClass
-                } ${
-                  !activeWallpaperClass ? (isLight ? 'bg-[#f8f9fb]' : 'bg-[#0b0d10]') : ''
-                }`}
+                className="relative flex-1 min-h-0 min-w-0 overflow-x-hidden overflow-y-auto overscroll-contain"
               >
                 <div ref={messagesContentRef} className="relative z-10 w-full min-w-0 max-w-full overflow-x-clip px-3 py-4 sm:px-6 space-y-1.5">
 
@@ -11731,6 +11812,8 @@ export default function ChatConversation() {
 
                 <div ref={messagesEndRef} />
                 </div>
+              </div>
+
               </div>
 
               {/* Active Chat Message Input Bar */}
@@ -12052,6 +12135,16 @@ export default function ChatConversation() {
                         Unblock
                       </button>
                     )}
+                  </div>
+                )}
+                {!isBlockedConversation && !e2eeSendBlock && activeGroupPostRestricted && (
+                  <div className={`max-w-4xl mx-auto mb-2 px-3 py-2 rounded-xl text-[11px] font-semibold border flex items-center justify-center gap-2 ${
+                    isLight
+                      ? 'bg-amber-50 border-amber-200 text-amber-900'
+                      : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                  }`}>
+                    <Lock className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                    <span className="text-center">Only admins can send messages in this group.</span>
                   </div>
                 )}
                 {!isBlockedConversation && e2eeSendBlock && (
@@ -15000,8 +15093,108 @@ export default function ChatConversation() {
                 </p>
               </div>
 
+              <div className={`rounded-2xl border p-3 text-left ${isLight ? 'border-slate-200 bg-slate-50' : 'border-white/[0.07] bg-white/[0.03]'}`}>
+                <div className="mb-1 flex items-center justify-between gap-2">
+                  <span className={`text-[11px] font-black uppercase tracking-wider ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>Description</span>
+                  {activeGroupIsAdmin && !isEditingGroupDescription && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setGroupDescriptionDraft(activeGroupSettings.description || '')
+                        setIsEditingGroupDescription(true)
+                      }}
+                      className={`rounded-lg border px-2 py-1 text-[10px] font-bold transition-all active:scale-95 ${isLight ? 'border-amber-200 bg-amber-50 text-amber-800' : 'border-yellow-500/30 bg-yellow-500/10 text-[#facc15]'}`}
+                    >
+                      {activeGroupSettings.description ? 'Edit' : 'Add'}
+                    </button>
+                  )}
+                </div>
+                {isEditingGroupDescription ? (
+                  <div className="space-y-2">
+                    <textarea
+                      value={groupDescriptionDraft}
+                      onChange={(e) => setGroupDescriptionDraft(e.target.value)}
+                      maxLength={512}
+                      rows={3}
+                      autoFocus
+                      placeholder="What is this group about?"
+                      className={`w-full resize-none rounded-xl border px-3 py-2 text-xs focus:outline-hidden focus:ring-2 ${isLight ? 'border-amber-300 bg-white text-slate-900 focus:ring-amber-400' : 'border-yellow-500/40 bg-[#18181b] text-zinc-100 focus:ring-yellow-500/30'}`}
+                    />
+                    <div className="flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setIsEditingGroupDescription(false)}
+                        className={`rounded-xl border px-2.5 py-1.5 text-[11px] font-bold ${isLight ? 'border-slate-300 bg-slate-100 text-slate-700' : 'border-zinc-700 bg-zinc-800 text-zinc-300'}`}
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleSaveGroupDescription}
+                        disabled={groupActionBusy}
+                        className="rounded-xl bg-amber-500 px-2.5 py-1.5 text-[11px] font-bold text-black disabled:opacity-60"
+                      >
+                        Save
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <p className={`whitespace-pre-wrap break-words text-xs ${activeGroupSettings.description ? (isLight ? 'text-slate-700' : 'text-zinc-200') : (isLight ? 'text-slate-400' : 'text-zinc-500')}`}>
+                    {activeGroupSettings.description || (activeGroupIsAdmin ? 'Add a description for this group.' : 'No description added.')}
+                  </p>
+                )}
+              </div>
+
+              {activeGroupIsAdmin && (
+                <div>
+                  <div className={`mb-1.5 text-[11px] font-black uppercase tracking-wider ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>Group controls</div>
+                  <div className={`divide-y overflow-hidden rounded-2xl border ${isLight ? 'divide-slate-100 border-slate-200' : 'divide-white/[0.05] border-white/[0.07]'}`}>
+                    <div className="flex items-center justify-between gap-3 px-3 py-2.5">
+                      <div className="min-w-0">
+                        <p className={`text-xs font-bold ${isLight ? 'text-slate-900' : 'text-white'}`}>Only admins can send messages</p>
+                        <p className={`text-[10px] ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>Members can read, but only admins can post.</p>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={activeGroupSettings.only_admins_post}
+                        aria-label="Only admins can send messages"
+                        onClick={() => {
+                          triggerHaptic('light')
+                          handleToggleGroupSetting('only_admins_post', !activeGroupSettings.only_admins_post)
+                        }}
+                        disabled={groupActionBusy}
+                        className={`relative h-6 w-11 shrink-0 rounded-full transition-colors disabled:opacity-60 ${activeGroupSettings.only_admins_post ? 'bg-amber-500' : (isLight ? 'bg-slate-300' : 'bg-zinc-700')}`}
+                      >
+                        <span className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow-sm transition-all ${activeGroupSettings.only_admins_post ? 'left-[22px]' : 'left-0.5'}`} />
+                      </button>
+                    </div>
+                    <div className="flex items-center justify-between gap-3 px-3 py-2.5">
+                      <div className="min-w-0">
+                        <p className={`text-xs font-bold ${isLight ? 'text-slate-900' : 'text-white'}`}>Members can add people</p>
+                        <p className={`text-[10px] ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>Allow any member to add their friends to this group.</p>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={activeGroupSettings.members_can_add}
+                        aria-label="Members can add people"
+                        onClick={() => {
+                          triggerHaptic('light')
+                          handleToggleGroupSetting('members_can_add', !activeGroupSettings.members_can_add)
+                        }}
+                        disabled={groupActionBusy}
+                        className={`relative h-6 w-11 shrink-0 rounded-full transition-colors disabled:opacity-60 ${activeGroupSettings.members_can_add ? 'bg-amber-500' : (isLight ? 'bg-slate-300' : 'bg-zinc-700')}`}
+                      >
+                        <span className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow-sm transition-all ${activeGroupSettings.members_can_add ? 'left-[22px]' : 'left-0.5'}`} />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
               <div className="grid grid-cols-2 gap-2">
-                {activeGroupIsAdmin && (
+                {activeGroupCanAddMembers && (
                   <button
                     type="button"
                     onClick={() => {
@@ -15020,7 +15213,7 @@ export default function ChatConversation() {
                   type="button"
                   onClick={handleLeaveGroup}
                   disabled={groupActionBusy}
-                  className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2.5 text-xs font-bold text-rose-500 transition-all active:scale-95 disabled:opacity-60 ${isLight ? 'border-rose-200 bg-rose-50 hover:bg-rose-100' : 'border-rose-500/25 bg-rose-500/10 hover:bg-rose-500/15'} ${activeGroupIsAdmin ? '' : 'col-span-2'}`}
+                  className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2.5 text-xs font-bold text-rose-500 transition-all active:scale-95 disabled:opacity-60 ${isLight ? 'border-rose-200 bg-rose-50 hover:bg-rose-100' : 'border-rose-500/25 bg-rose-500/10 hover:bg-rose-500/15'} ${activeGroupCanAddMembers ? '' : 'col-span-2'}`}
                 >
                   <LogOut className="h-4 w-4" />
                   Leave group
@@ -16190,7 +16383,7 @@ export default function ChatConversation() {
                     setShowWallpaperModal(true)
                   }}
                   className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 cursor-pointer hover:scale-[1.01] active:scale-[0.99] transition-all shadow-xs ${
-                    getContactWallpaper(activeConversation) !== 'default'
+                    activeWallpaperPreset.id !== 'default'
                       ? isLight 
                         ? 'bg-amber-50/90 border-amber-300 text-amber-950 shadow-amber-500/10' 
                         : 'bg-yellow-500/10 border-yellow-500/30 text-amber-200 shadow-yellow-500/10'
@@ -16202,7 +16395,7 @@ export default function ChatConversation() {
                 >
                   <div className="flex items-center gap-3 min-w-0">
                     <div className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border ${
-                      getContactWallpaper(activeConversation) !== 'default'
+                      activeWallpaperPreset.id !== 'default'
                         ? 'bg-amber-500/20 text-[#facc15] border-yellow-500/40 shadow-xs'
                         : isLight ? 'bg-slate-200/80 text-slate-600 border-slate-300' : 'bg-white/10 text-zinc-400 border-white/10'
                     }`}>
@@ -16213,17 +16406,17 @@ export default function ChatConversation() {
                         Chat Wallpaper &amp; Theme
                       </span>
                       <span className="text-[11px] opacity-70 block truncate">
-                        {CHAT_WALLPAPER_PRESETS.find((p) => p.id === getContactWallpaper(activeConversation))?.label || 'Default Theme'}
+                        Choose a photo or theme
                       </span>
                     </div>
                   </div>
                   <div className="flex items-center gap-1 shrink-0">
                     <span className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-full border ${
-                      getContactWallpaper(activeConversation) !== 'default'
+                      activeWallpaperPreset.id !== 'default'
                         ? 'bg-yellow-500/20 text-[#facc15] border-yellow-500/30'
                         : 'bg-zinc-500/10 text-zinc-400 border-zinc-500/20'
                     }`}>
-                      {CHAT_WALLPAPER_PRESETS.find((p) => p.id === getContactWallpaper(activeConversation))?.label || 'Default'}
+                      {activeWallpaperPreset.label}
                     </span>
                     <ChevronRight className="w-4 h-4 opacity-50" />
                   </div>
@@ -17748,11 +17941,13 @@ export default function ChatConversation() {
         key={`${chatUser?.id}-${activeRoomId}`}
         showDoodle={showDoodle}
         presence={wallpaperModalPresence}
-        activeConversation={activeConversation}
-        isLight={isLight}
+        conversation={activeConversation || wallpaperModalPresence.data}
+        scrollRef={messagesContainerRef}
         getContactDisplayName={getContactDisplayName}
-        getContactWallpaper={getContactWallpaper}
-        setContactWallpaper={setContactWallpaper}
+        savedPreset={savedWallpaperPreset}
+        savedPhoto={wallpaperPhoto}
+        loading={loadingWallpaper}
+        onApply={setContactWallpaper}
         onClose={handleCloseWallpaperModal}
       />}
 

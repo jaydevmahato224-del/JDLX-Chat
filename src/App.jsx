@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { BrowserRouter as Router, Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-dom'
 import toast, { Toaster } from 'react-hot-toast'
 import { useShallow } from 'zustand/react/shallow'
@@ -524,9 +524,18 @@ function App() {
   }, [])
 
   // Keep <html>/<body> & native status bar in sync for Bright/Dark variants.
-  useEffect(() => {
+  const lastAppearance = useRef(resolvedChatTheme)
+  useLayoutEffect(() => {
     const root = document.documentElement
     const isDark = resolvedChatTheme === 'dark'
+    // Arm the color transitions before the browser paints the new classes.
+    // Avoid animating the initial appearance or leaving transitions on during chat.
+    let timer
+    if (lastAppearance.current !== resolvedChatTheme && !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+      root.classList.add('chat-theme-changing')
+      timer = setTimeout(() => root.classList.remove('chat-theme-changing'), 360)
+    }
+    lastAppearance.current = resolvedChatTheme
     root.classList.toggle('dark', isDark)
     root.classList.toggle('light', !isDark)
     root.style.colorScheme = isDark ? 'dark' : 'light'
@@ -538,6 +547,10 @@ function App() {
     const appleStatusMeta = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]')
     if (appleStatusMeta) {
       appleStatusMeta.setAttribute('content', isDark ? 'black' : 'default')
+    }
+    return () => {
+      clearTimeout(timer)
+      root.classList.remove('chat-theme-changing')
     }
   }, [resolvedChatTheme])
 

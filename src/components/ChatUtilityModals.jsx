@@ -7,7 +7,6 @@ import {
   Image as ImageIcon,
   Lock,
   LogOut,
-  Palette,
   ShieldAlert,
   Trash2,
   Upload,
@@ -20,111 +19,8 @@ import {
   modalMotionClass,
   sheetModalMotionClass,
 } from '../hooks/useAnimatedPresence'
-import { CHAT_WALLPAPER_PRESETS } from '../utils/chatUiHelpers'
 import { triggerHaptic } from '../utils/haptics'
 import { useChatStore } from '../store/useChatStore'
-
-export const WallpaperPickerModal = memo(function WallpaperPickerModal({
-  presence,
-  activeConversation,
-  isLight,
-  getContactDisplayName,
-  getContactWallpaper,
-  showDoodle,
-  setContactWallpaper,
-  onClose,
-}) {
-  const conv = activeConversation || presence?.data
-  const [draftId, setDraftId] = useState(null)
-  if (!presence?.mounted || !conv) return null
-  const savedId = getContactWallpaper(conv)
-  const selected = CHAT_WALLPAPER_PRESETS.find((preset) => preset.id === (draftId ?? savedId)) || CHAT_WALLPAPER_PRESETS[0]
-  const defaultBackground = showDoodle ? 'chat-wallpaper-doodle' : isLight ? 'bg-[#f8f9fb]' : 'bg-[#0b0d10]'
-
-  return (
-    <div
-      onClick={onClose}
-      className={`fixed inset-0 bg-black/85 backdrop-blur-xl z-[85] flex items-end sm:items-center justify-center p-0 sm:p-4 ${backdropMotionClass(presence.isClosing)}`}
-    >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        role="dialog"
-        aria-modal="true"
-        aria-label="Chat wallpaper"
-        className={`w-full max-w-md rounded-t-[24px] sm:rounded-2xl border border-b-0 sm:border-b shadow-2xl overflow-hidden ${sheetModalMotionClass(presence.isClosing, 'sm')} max-h-[92dvh] flex flex-col pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] sm:pb-0 ${
-          isLight ? 'bg-white border-slate-200 text-slate-900 shadow-slate-300/50' : 'bg-[#0f1114] border-white/[0.07] text-white shadow-black/90'
-        }`}
-      >
-        <div className="relative pt-3 pb-2 px-5 sm:px-6 bg-gradient-to-b from-amber-500/15 via-yellow-500/5 to-transparent shrink-0">
-          <SheetGrabHandle onDismiss={onClose} />
-          <div className="flex items-center justify-between mt-1">
-            <span className="text-[11px] font-black uppercase tracking-wider text-amber-500 flex items-center gap-1.5">
-              <Palette className="w-4 h-4" />
-              Chat Wallpaper &amp; Theme
-            </span>
-            <button
-              type="button"
-              onClick={() => {
-                triggerHaptic('light')
-                onClose()
-              }}
-              className={`p-1.5 rounded-full border transition-all cursor-pointer ${
-                isLight
-                  ? 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-200'
-                  : 'bg-[#1a1a20] hover:bg-[#25252c] text-zinc-300 border-[#2f2f38]'
-              }`}
-              title="Close"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-        </div>
-
-        <div className="flex-1 min-h-0 overflow-y-auto px-5 sm:px-6 py-4 space-y-4 custom-scrollbar">
-          <h3 className="truncate text-base font-semibold">Wallpaper for {getContactDisplayName(conv)}</h3>
-          <div aria-label="Wallpaper preview" className={`flex flex-col gap-2 rounded-2xl border border-black/10 p-4 dark:border-white/10 ${selected.className || defaultBackground}`}>
-            <span className="self-start rounded-2xl rounded-bl-sm border border-[var(--bubble-in-edge)] bg-[var(--bubble-in)] px-3 py-2 text-sm text-[var(--app-text)] shadow-sm">
-              See you at six?
-            </span>
-            <span className="self-end rounded-2xl rounded-br-sm bg-[var(--bubble-out)] px-3 py-2 text-sm text-[#201804] shadow-sm">
-              I'll be there 👋
-            </span>
-          </div>
-          <div className="grid grid-cols-2 gap-2">
-            {CHAT_WALLPAPER_PRESETS.map((preset) => (
-              <button
-                key={preset.id}
-                type="button"
-                aria-pressed={selected.id === preset.id}
-                onClick={() => setDraftId(preset.id)}
-                className={`flex min-h-11 items-center gap-2 rounded-xl border px-2.5 py-2 text-left text-xs font-semibold ${selected.id === preset.id
-                  ? 'border-amber-500 bg-amber-500/10'
-                  : 'border-slate-200 hover:bg-slate-100 dark:border-white/10 dark:hover:bg-white/5'}`}
-              >
-                <span aria-hidden="true" className={`size-6 shrink-0 rounded-full border border-black/15 dark:border-white/15 ${preset.className || defaultBackground}`} />
-                {preset.label}
-                {selected.id === preset.id && <Check className="ml-auto size-3.5 shrink-0" />}
-              </button>
-            ))}
-          </div>
-        </div>
-        <div className="flex shrink-0 gap-2 border-t border-black/10 px-5 py-3 dark:border-white/10">
-          {selected.id !== 'default' && (
-            <button type="button" onClick={() => setDraftId('default')} className="min-h-11 rounded-xl px-3 text-sm font-semibold">
-              Reset
-            </button>
-          )}
-          <button type="button" onClick={() => {
-            if (selected.id !== savedId) setContactWallpaper(conv, selected.id)
-            onClose()
-          }} className="min-h-11 flex-1 rounded-xl bg-amber-400 px-4 text-sm font-semibold text-[#171204] hover:bg-amber-300">
-            {selected.id === savedId ? 'Done' : 'Apply wallpaper'}
-          </button>
-        </div>
-      </div>
-    </div>
-  )
-})
 
 export const ViewportDragOverlay = memo(function ViewportDragOverlay({
   presence,

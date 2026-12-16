@@ -294,3 +294,93 @@ def test_group_creation_validation_and_null_status_inbox_visibility(client, db):
     db.commit()
     inbox = client.get("/api/chat/conversations", headers={"Authorization": f"Bearer {tok_a}"}).get_json()["data"]
     assert any(c["id"] == room_id and c["is_group"] is True for c in inbox)
+
+
+def test_group_settings_description_admin_only_posting_and_member_add_control(client, db):
+    tok_a, user_a = _register(client, "Owner A", f"sa_{uuid.uuid4().hex[:6]}", "9871000051")
+    tok_b, user_b = _register(client, "Member B", f"sb_{uuid.uuid4().hex[:6]}", "9871000052")
+    tok_c, user_c = _register(client, "Friend C", f"sc_{uuid.uuid4().hex[:6]}", "9871000053")
+    tok_d, user_d = _register(client, "Friend D", f"sd_{uuid.uuid4().hex[:6]}", "9871000054")
+    _make_friends(client, tok_a, user_a, tok_b, user_b)
+    _make_friends(client, tok_b, user_b, tok_c, user_c)
+    _make_friends(client, tok_b, user_b, tok_d, user_d)
+    room_id = _create_group(client, tok_a, "Controls Group", [user_b["id"]])
+
+    # Regular member cannot change settings
+    assert client.patch(
+        f"/api/chat/groups/{room_id}/settings",
+        headers={"Authorization": f"Bearer {tok_b}"},
+        json={"description": "hijack"},
+    ).status_code == 403
+
+    # Admin updates description and settings
+    res = client.patch(
+        f"/api/chat/groups/{room_id}/settings",
+        headers={"Authorization": f"Bearer {tok_a}"},
+        json={
+            "description": "  Project updates only  ",
+            "only_admins_post": True,
+            "members_can_add": True,
+        },
+    )
+    assert res.status_code == 200, res.get_json()
+    data = res.get_json()["data"]
+    assert data["description"] == "Project updates only"
+    assert data["only_admins_post"] is True
+    assert data["members_can_add"] is True
+
+    # Member sees settings in details and conversation payload
+    member_details = client.get(
+        f"/api/chat/groups/{room_id}", headers={"Authorization": f"Bearer {tok_b}"}
+    ).get_json()["data"]
+    assert member_details["description"] == "Project updates only"
+    assert member_details["only_admins_post"] is True
+    assert member_details["members_can_add"] is True
+    member_conv = next(
+        c for c in client.get("/api/chat/conversations", headers={"Authorization": f"Bearer {tok_b}"}).get_json()["data"]
+        if c["id"] == room_id
+    )
+    assert member_conv["description"] == "Project updates only"
+    assert member_conv["only_admins_post"] is True
+    assert member_conv["members_can_add"] is True
+
+    # Admin-only posting blocks regular members but not admins
+    assert client.post(
+        f"/api/chat/rooms/{room_id}/messages",
+        headers={"Authorization": f"Bearer {tok_b}"},
+        json={"message": "enc:v1:aa:bb", "client_message_id": "blocked-post-1"},
+    ).status_code == 403
+    assert client.post(
+        f"/api/chat/rooms/{room_id}/messages",
+        headers={"Authorization": f"Bearer {tok_a}"},
+        json={"message": "enc:v1:aa:bb", "client_message_id": "admin-post-1"},
+    ).status_code == 200
+
+    # Members can add their own accepted friends while members_can_add is on
+    add_ok = client.post(
+        f"/api/chat/groups/{room_id}/members",
+        headers={"Authorization": f"Bearer {tok_b}"},
+        json={"member_ids": [user_c["id"]]},
+    )
+    assert add_ok.status_code == 200, add_ok.get_json()
+
+    # Turning members_can_add off restores admin-only member adds
+    off = client.patch(
+        f"/api/chat/groups/{room_id}/settings",
+        headers={"Authorization": f"Bearer {tok_a}"},
+        json={"members_can_add": False, "only_admins_post": False},
+    )
+    assert off.status_code == 200
+    assert off.get_json()["data"]["members_can_add"] is False
+    assert client.post(
+        f"/api/chat/groups/{room_id}/members",
+        headers={"Authorization": f"Bearer {tok_b}"},
+        json={"member_ids": [user_d["id"]]},
+    ).status_code == 403
+
+    # Posting works again for regular members once restriction is off
+    assert client.post(
+        f"/api/chat/rooms/{room_id}/messages",
+        headers={"Authorization": f"Bearer {tok_b}"},
+        json={"message": "enc:v1:cc:dd", "client_message_id": "member-post-2"},
+    ).status_code == 200

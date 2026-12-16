@@ -3,6 +3,7 @@
  *   - starred messages (`starred`)
  *   - unsent message drafts (`drafts`)
  *   - custom contact nicknames/notes/wallpapers (`contact_custom`)
+ *   - a separate wallpaper photo per room (`wallpaper:<room>`)
  *
  * Replaces global plaintext localStorage keys (`jdlx_chat_starred_messages`,
  * `jdlx_chat_drafts`, `jdlx_chat_contact_custom_data`) so decrypted text never
@@ -119,9 +120,10 @@ async function idbPutVaultRecord(vaultKey, userId, kind, ciphertext) {
         ciphertext,
         updatedAt: Date.now(),
       })
-      req.onsuccess = () => resolve(true)
       req.onerror = () => resolve(false)
-      tx.oncomplete = () => { try { db.close() } catch {} }
+      // A successful put can still be rolled back at commit (e.g. quota).
+      tx.oncomplete = () => { try { db.close() } catch {}; resolve(true) }
+      tx.onabort = () => { try { db.close() } catch {}; resolve(false) }
     } catch {
       try { db.close() } catch {}
       resolve(false)
@@ -131,17 +133,17 @@ async function idbPutVaultRecord(vaultKey, userId, kind, ciphertext) {
 
 async function idbDeleteVaultRecord(vaultKey) {
   const db = await openLocalVaultDb()
-  if (!db) return
+  if (!db) return false
   return new Promise((resolve) => {
     try {
       const tx = db.transaction(VAULT_STORE_NAME, 'readwrite')
       tx.objectStore(VAULT_STORE_NAME).delete(vaultKey)
-      tx.oncomplete = () => { try { db.close() } catch {}; resolve() }
-      tx.onerror = () => { try { db.close() } catch {}; resolve() }
-      tx.onabort = () => { try { db.close() } catch {}; resolve() }
+      tx.oncomplete = () => { try { db.close() } catch {}; resolve(true) }
+      tx.onerror = () => { try { db.close() } catch {}; resolve(false) }
+      tx.onabort = () => { try { db.close() } catch {}; resolve(false) }
     } catch {
       try { db.close() } catch {}
-      resolve()
+      resolve(false)
     }
   })
 }
@@ -223,8 +225,7 @@ export async function writeEncryptedVaultEntry(userId, identity, kind, dataObj) 
   const clean = dataObj && typeof dataObj === 'object' ? dataObj : {}
   const vaultKey = makeVaultKey(userId, kind)
   if (Object.keys(clean).length === 0) {
-    await idbDeleteVaultRecord(vaultKey)
-    return true
+    return idbDeleteVaultRecord(vaultKey)
   }
   if (!identity?.privateKey) return false
 
@@ -238,7 +239,10 @@ export async function writeEncryptedVaultEntry(userId, identity, kind, dataObj) 
 export async function clearUserLocalVault(userId) {
   scrubLegacyLocalVaultStorage()
   if (!userId) return
-  await Promise.all(
-    LOCAL_VAULT_KINDS.map((kind) => idbDeleteVaultRecord(makeVaultKey(userId, kind)))
-  )
+  const keys = LOCAL_VAULT_KINDS.map((kind) => makeVaultKey(userId, kind))
+  if (typeof IDBKeyRange !== 'undefined') {
+    const prefix = makeVaultKey(userId, 'wallpaper:')
+    keys.push(IDBKeyRange.bound(prefix, prefix + '\uffff'))
+  }
+  await Promise.all(keys.map(idbDeleteVaultRecord))
 }

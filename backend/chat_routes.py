@@ -3961,6 +3961,21 @@ def _clean_group_title(value):
     return title[:80]
 
 
+def _clean_group_description(value):
+    """Group description is user text: strip control chars and cap the length."""
+    description = re.sub(r'[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]', '', str(value or '')).strip()
+    return description[:512]
+
+
+def _coerce_group_setting_bool(value):
+    """Accept JSON booleans, numbers and common string spellings."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return str(value or '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
 def _parse_group_member_ids(raw_ids, actor_id=None):
     """Normalise a member-id list (dedupe, drop the actor, cap at 49)."""
     if not isinstance(raw_ids, list):
@@ -4133,6 +4148,9 @@ def _format_group_conversation(
         'creator_id': room.get('user_id'),
         'is_creator': same_id_check(room.get('user_id'), user_id),
         'my_role': my_role or 'member',
+        'description': room.get('description') or '',
+        'only_admins_post': bool(room.get('only_admins_post')),
+        'members_can_add': bool(room.get('members_can_add')),
         'last_read_id': last_read_id,
         'cleared_upto_id': cleared_upto_id,
     }
@@ -4391,6 +4409,9 @@ def _group_details(cursor, room_id, user_id):
         'creator_id': room.get('user_id'),
         'is_creator': same_id_check(room.get('user_id'), user_id),
         'my_role': my_member['role'] or 'member',
+        'description': room.get('description') or '',
+        'only_admins_post': bool(room.get('only_admins_post')),
+        'members_can_add': bool(room.get('members_can_add')),
         'member_count': len(members),
         'members': members,
         'created_at': format_utc_iso(room.get('created_at')),
@@ -5669,6 +5690,65 @@ def update_chat_group_avatar(room_id):
         conn.close()
 
 
+@chat_bp.route('/groups/<int:room_id>/settings', methods=['PATCH'])
+@chat_token_required
+def update_chat_group_settings(room_id):
+    """Update admin-controlled group settings (description, posting/add rules).
+
+    Only admins can change these. Fields not present in the request keep their
+    current value, so old clients and partial updates stay compatible.
+    """
+    my_id = request.chat_user['user_id']
+    if not check_chat_rate_limit("group_settings", f"user_{my_id}", max_requests=30, window_seconds=300):
+        return error_response("Too many group setting updates. Please wait a moment.", 429)
+    data = request.get_json(silent=True) or {}
+    updates = {}
+    if 'description' in data:
+        updates['description'] = _clean_group_description(data.get('description'))
+    if 'only_admins_post' in data:
+        updates['only_admins_post'] = 1 if _coerce_group_setting_bool(data.get('only_admins_post')) else 0
+    if 'members_can_add' in data:
+        updates['members_can_add'] = 1 if _coerce_group_setting_bool(data.get('members_can_add')) else 0
+    if not updates:
+        return error_response("No group settings provided", 400)
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        group = _group_details(cursor, room_id, my_id)
+        if not group:
+            return error_response("Group not found or you are not a member", 404)
+        if not _group_member_is_admin(cursor, room_id, my_id):
+            return error_response("Only group admins can change group settings", 403)
+
+        assignments = ', '.join(f"{column} = ?" for column in updates)
+        cursor.execute(
+            f"UPDATE official_chat_rooms SET {assignments} WHERE id = ?",
+            (*updates.values(), room_id)
+        )
+        member_ids = _group_member_ids(cursor, room_id)
+        actor = request.chat_user.get('username') or f"user_{my_id}"
+        other_member_ids = [uid for uid in member_ids if not same_id_check(uid, my_id)]
+        if other_member_ids:
+            changed = []
+            if 'description' in updates:
+                changed.append('description')
+            if 'only_admins_post' in updates:
+                changed.append('who can send messages')
+            if 'members_can_add' in updates:
+                changed.append('who can add members')
+            _insert_group_notifications(
+                cursor, room_id, other_member_ids,
+                f"{group['title']} settings updated",
+                f"@{actor} updated {' and '.join(changed)} in \"{group['title']}\""
+            )
+        conn.commit()
+        _broadcast_group_metadata_update(room_id, member_ids, action='settings_updated', actor_id=my_id)
+        return success_response(_group_details(cursor, room_id, my_id), "Group settings updated")
+    finally:
+        conn.close()
+
+
 @chat_bp.route('/groups/<int:room_id>/members/<int:member_id>/role', methods=['PATCH'])
 @chat_token_required
 def update_chat_group_member_role(room_id, member_id):
@@ -5748,7 +5828,8 @@ def add_chat_group_members(room_id):
         group = _group_details(cursor, room_id, my_id)
         if not group:
             return error_response("Group not found or you are not a member", 404)
-        if not _group_member_is_admin(cursor, room_id, my_id):
+        is_admin = _group_member_is_admin(cursor, room_id, my_id)
+        if not is_admin and not group.get('members_can_add'):
             return error_response("Only group admins can add members", 403)
 
         existing_ids = set(_group_member_ids(cursor, room_id))
@@ -6249,6 +6330,12 @@ def _send_room_message_impl(room_id):
                 return error_response(media_err or "Invalid media URL", 403)
 
         is_group_room = room_dict.get('room_type') == 'group'
+        if (
+            is_group_room
+            and room_dict.get('only_admins_post')
+            and not _group_member_is_admin(cursor, room_id, my_id)
+        ):
+            return error_response("Only group admins can send messages in this group", 403)
         recipient_id = None
         if room_dict.get('user_two_id') and not is_group_room:
             recipient_id = room_dict['user_two_id'] if room_dict['user_id'] == my_id else room_dict['user_id']

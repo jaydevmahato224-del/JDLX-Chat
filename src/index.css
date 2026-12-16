@@ -1590,45 +1590,110 @@ button,
   background-size: 64px 64px;
 }
 
+/* Animate only the color surfaces of the active app during a mode switch.
+   This keeps gestures, video playback and the privacy shield independent. */
+@property --wallpaper-center {
+  syntax: "<color>";
+  inherits: false;
+  initial-value: transparent;
+}
+@property --wallpaper-edge {
+  syntax: "<color>";
+  inherits: false;
+  initial-value: transparent;
+}
+:is(.chat-wallpaper-midnight,.chat-wallpaper-emerald,.chat-wallpaper-cyber,.chat-wallpaper-sunset,.chat-wallpaper-crimson) {
+  background: radial-gradient(circle at 50% 20%, var(--wallpaper-center) 0%, var(--wallpaper-edge) 80%);
+}
+@media (prefers-reduced-motion: no-preference) {
+  html.chat-theme-changing,
+  .chat-theme-changing body,
+  .chat-theme-changing #root :where(main, aside, header, footer, button, input, textarea, svg,
+    [class*="text-"], [class*="bg-"], [class*="border"], [class*="chat-wallpaper-"]) {
+    transition-property: background-color, color, border-color, fill, --wallpaper-center, --wallpaper-edge;
+    transition-duration: 310ms;
+    transition-timing-function: cubic-bezier(.25, .65, .3, 1);
+  }
+  [data-theme-switch] svg {
+    animation: theme-icon-in 340ms cubic-bezier(.25,.85,.25,1);
+  }
+  .wallpaper-fade-out {
+    animation: wallpaper-fade 300ms ease-in-out both;
+  }
+  .status-viewer-exit {
+    animation: status-backdrop-out var(--status-exit-duration) ease-in both;
+  }
+  .status-viewer-exit > div:first-child {
+    animation: status-card-out var(--status-exit-duration) cubic-bezier(.3,.05,.4,1) both;
+  }
+}
+@keyframes theme-icon-in {
+  from { transform: rotate(-35deg) scale(.65); opacity: .35; }
+  to { transform: rotate(0) scale(1); opacity: 1; }
+}
+@keyframes wallpaper-fade {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}
+@keyframes status-backdrop-out {
+  from { opacity: 1; background-color: #000; }
+  55% { opacity: .85; background-color: rgb(0 0 0 / .24); }
+  to { opacity: 0; background-color: transparent; }
+}
+@keyframes status-card-out {
+  from { transform: translateY(0) scale(1); }
+  to { transform: translateY(4%) scale(.87); border-radius: 28px; }
+}
+
 /* Custom Contact Chat Wallpapers (Item 2.7) */
 .chat-wallpaper-midnight {
-  background: radial-gradient(circle at 50% 20%, #172554 0%, #030712 80%) !important;
+  --wallpaper-center: #172554;
+  --wallpaper-edge: #030712;
 }
 :root:not(.dark) .chat-wallpaper-midnight,
 .light .chat-wallpaper-midnight {
-  background: radial-gradient(circle at 50% 20%, #dbeafe 0%, #eff6ff 80%) !important;
+  --wallpaper-center: #dbeafe;
+  --wallpaper-edge: #eff6ff;
 }
 
 .chat-wallpaper-emerald {
-  background: radial-gradient(circle at 50% 20%, #064e3b 0%, #022c22 80%) !important;
+  --wallpaper-center: #064e3b;
+  --wallpaper-edge: #022c22;
 }
 :root:not(.dark) .chat-wallpaper-emerald,
 .light .chat-wallpaper-emerald {
-  background: radial-gradient(circle at 50% 20%, #d1fae5 0%, #ecfdf5 80%) !important;
+  --wallpaper-center: #d1fae5;
+  --wallpaper-edge: #ecfdf5;
 }
 
 .chat-wallpaper-cyber {
-  background: radial-gradient(circle at 50% 20%, #4c1d95 0%, #0f051d 80%) !important;
+  --wallpaper-center: #4c1d95;
+  --wallpaper-edge: #0f051d;
 }
 :root:not(.dark) .chat-wallpaper-cyber,
 .light .chat-wallpaper-cyber {
-  background: radial-gradient(circle at 50% 20%, #f3e8ff 0%, #faf5ff 80%) !important;
+  --wallpaper-center: #f3e8ff;
+  --wallpaper-edge: #faf5ff;
 }
 
 .chat-wallpaper-sunset {
-  background: radial-gradient(circle at 50% 20%, #78350f 0%, #1c0d02 80%) !important;
+  --wallpaper-center: #78350f;
+  --wallpaper-edge: #1c0d02;
 }
 :root:not(.dark) .chat-wallpaper-sunset,
 .light .chat-wallpaper-sunset {
-  background: radial-gradient(circle at 50% 20%, #fef3c7 0%, #fffbeb 80%) !important;
+  --wallpaper-center: #fef3c7;
+  --wallpaper-edge: #fffbeb;
 }
 
 .chat-wallpaper-crimson {
-  background: radial-gradient(circle at 50% 20%, #881337 0%, #1a030a 80%) !important;
+  --wallpaper-center: #881337;
+  --wallpaper-edge: #1a030a;
 }
 :root:not(.dark) .chat-wallpaper-crimson,
 .light .chat-wallpaper-crimson {
-  background: radial-gradient(circle at 50% 20%, #ffe4e6 0%, #fff1f2 80%) !important;
+  --wallpaper-center: #ffe4e6;
+  --wallpaper-edge: #fff1f2;
 }
 
 .chat-wallpaper-oled {

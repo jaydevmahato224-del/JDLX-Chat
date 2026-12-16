@@ -3097,6 +3097,60 @@ export const useChatStore = create((set, get) => ({
     }
   },
 
+  updateGroupSettings: async (roomId, settings = {}) => {
+    const token = get().chatToken
+    if (!token || !roomId) return { success: false, error: 'Not authenticated' }
+    const payload = {}
+    if (settings && Object.prototype.hasOwnProperty.call(settings, 'description')) {
+      payload.description = String(settings.description || '').trim().slice(0, 512)
+    }
+    if (settings && Object.prototype.hasOwnProperty.call(settings, 'only_admins_post')) {
+      payload.only_admins_post = Boolean(settings.only_admins_post)
+    }
+    if (settings && Object.prototype.hasOwnProperty.call(settings, 'members_can_add')) {
+      payload.members_can_add = Boolean(settings.members_can_add)
+    }
+    if (!Object.keys(payload).length) return { success: false, error: 'No group settings to update' }
+    try {
+      const res = await apiFetch(`/chat/groups/${roomId}/settings`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify(payload)
+      })
+      const json = await res.json().catch(() => null)
+      if (!res.ok || !json?.success) {
+        return { success: false, error: json?.message || json?.error || 'Could not update group settings' }
+      }
+      const group = json.data || null
+      set((state) => {
+        const patchConv = (c) => {
+          if (!sameId(c.id, roomId)) return c
+          const next = { ...c }
+          if (group?.description !== undefined) next.description = group.description
+          if (group?.only_admins_post !== undefined) next.only_admins_post = Boolean(group.only_admins_post)
+          if (group?.members_can_add !== undefined) next.members_can_add = Boolean(group.members_can_add)
+          if (group?.title) next.contact_name = group.title
+          if (group && Object.prototype.hasOwnProperty.call(group, 'avatar')) {
+            next.contact_avatar = group.avatar || null
+          }
+          if (group?.my_role) next.my_role = group.my_role
+          if (group?.creator_id !== undefined) next.creator_id = group.creator_id
+          return next
+        }
+        return {
+          conversations: state.conversations.map(patchConv),
+          activeConversation: state.activeConversation && sameId(state.activeConversation.id, roomId)
+            ? patchConv(state.activeConversation)
+            : state.activeConversation
+        }
+      })
+      return { success: true, group }
+    } catch (e) {
+      console.warn('Update group settings error:', e)
+      return { success: false, error: 'Could not update group settings' }
+    }
+  },
+
   applyGroupAvatar: (roomId, avatar) => {
     set((state) => ({
       conversations: state.conversations.map((c) =>
@@ -3181,6 +3235,9 @@ export const useChatStore = create((set, get) => ({
       }
       if (groupDetails?.my_role) next.my_role = groupDetails.my_role
       if (groupDetails?.creator_id !== undefined) next.creator_id = groupDetails.creator_id
+      if (groupDetails?.description !== undefined) next.description = groupDetails.description
+      if (groupDetails?.only_admins_post !== undefined) next.only_admins_post = Boolean(groupDetails.only_admins_post)
+      if (groupDetails?.members_can_add !== undefined) next.members_can_add = Boolean(groupDetails.members_can_add)
       return next
     }
     set((state) => ({

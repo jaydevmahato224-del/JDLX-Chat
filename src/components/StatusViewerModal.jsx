@@ -16,6 +16,7 @@ import toast from 'react-hot-toast'
 import { resolveMediaUrl } from '../config'
 import AvatarImage from './AvatarImage'
 import { useDialogA11y } from '../hooks/useDialogA11y'
+import { useAnimatedPresence } from '../hooks/useAnimatedPresence'
 import { useChatStore } from '../store/useChatStore'
 import { triggerHaptic } from '../utils/haptics'
 import {
@@ -25,6 +26,7 @@ import {
 } from '../utils/statusThemes'
 
 const STORY_DURATION_MS = 5500
+const EXIT_DURATION_MS = 260
 
 /**
  * Immersive full-screen WhatsApp/Instagram-style 24h status viewer supporting
@@ -58,8 +60,17 @@ export default function StatusViewerModal({
   const touchStartRef = useRef(null)
   const viewedIdsRef = useRef(new Set())
 
+  // Retain the last slide for the exit only. Timers, receipts, keyboard
+  // navigation and sound all follow the real open state.
+  const bundle = bundles[bundleIdx]
+  const slide = bundle?.statuses?.[statusIdx]
+  const presence = useAnimatedPresence(open && slide ? { bundle, slide } : null, EXIT_DURATION_MS)
+  const currentBundle = open ? bundle : presence.data?.bundle
+  const currentStatus = open ? slide : presence.data?.slide
+
   useEffect(() => {
     if (!open) {
+      if (presence.mounted) return
       setShowViewersSheet(false)
       setMuted(false)
       setReplyText('')
@@ -77,12 +88,10 @@ export default function StatusViewerModal({
     setProgress(0)
     setShowViewersSheet(false)
     setReplyText('')
-  }, [open, initialBundleIndex, initialStatusIndex])
-
-  const currentBundle = bundles[bundleIdx] || null
-  const currentStatus = currentBundle?.statuses?.[statusIdx] || null
+  }, [open, initialBundleIndex, initialStatusIndex, presence.mounted])
 
   const goNext = useCallback(() => {
+    if (!open) return
     if (!currentBundle) {
       onClose?.()
       return
@@ -101,7 +110,7 @@ export default function StatusViewerModal({
       return
     }
     onClose?.()
-  }, [bundleIdx, statusIdx, bundles, currentBundle, onClose])
+  }, [open, bundleIdx, statusIdx, bundles, currentBundle, onClose])
 
   const goPrev = useCallback(() => {
     if (!currentBundle) return
@@ -162,8 +171,8 @@ export default function StatusViewerModal({
   // Only fall back for that policy failure, and expose the real mute state.
   useEffect(() => {
     const vid = videoRef.current
-    if (!open || !vid || currentStatus?.status_type !== 'video') return
-    if (isEffectivelyPaused) {
+    if (!vid || currentStatus?.status_type !== 'video') return
+    if (!open || isEffectivelyPaused) {
       vid.pause()
       return
     }
@@ -214,7 +223,7 @@ export default function StatusViewerModal({
     [currentStatus]
   )
 
-  if (!open || !currentBundle || !currentStatus) return null
+  if (!presence.mounted || !currentBundle || !currentStatus) return null
 
   const handleDeleteCurrent = async () => {
     if (deleting || !currentBundle.isMe) return
@@ -269,7 +278,9 @@ export default function StatusViewerModal({
       aria-modal="true"
       aria-label={`${authorTitle} status viewer`}
       tabIndex={-1}
-      className="fixed inset-0 z-[160] flex items-center justify-center bg-black text-white select-none overflow-hidden"
+      inert={presence.isClosing}
+      style={{ '--status-exit-duration': `${EXIT_DURATION_MS}ms` }}
+      className={`fixed inset-0 z-[160] flex items-center justify-center bg-black text-white select-none overflow-hidden ${presence.isClosing ? 'status-viewer-exit pointer-events-none' : ''}`}
     >
       <div
         className="relative flex h-full w-full max-w-md sm:max-h-[90dvh] sm:rounded-3xl sm:border sm:border-white/15 flex-col overflow-hidden bg-[#09090b] shadow-2xl"
@@ -323,6 +334,7 @@ export default function StatusViewerModal({
               playsInline
               muted={muted}
               onTimeUpdate={() => {
+                if (!open) return
                 const v = videoRef.current
                 if (v && v.duration > 0) {
                   setProgress(Math.min(100, (v.currentTime / v.duration) * 100))

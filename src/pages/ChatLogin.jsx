@@ -965,6 +965,7 @@ export default function ChatLogin() {
                 }
                 toggleChatTheme()
               }}
+              data-theme-switch={chatTheme}
               title={isIOS ? 'Obsidian Dark locked on iOS — click for info' : `Theme: ${themeLabel} — click to change`}
               aria-label={isIOS ? 'Dark theme locked on iOS. Click for details.' : `Theme: ${themeLabel}. Click to change.`}
               className={`ui-icon-btn h-9 w-9 border ${
