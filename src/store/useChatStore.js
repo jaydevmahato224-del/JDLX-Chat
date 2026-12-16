@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import { createMoodActions } from './moodActions'
 import toast from 'react-hot-toast'
 import {
   apiFetch,
@@ -1479,6 +1480,8 @@ export const useChatStore = create((set, get) => ({
   memoriesStats: { total_count: 0, approx_bytes: 0, by_label: {} },
   memoriesLoading: false,
   myMood: null,
+  moodCheckin: null,
+  moodSaving: false,
   moodCatalog: [
     { key: 'happy', label: 'Happy', emoji: '😊', hint: 'Up for chatting' },
     { key: 'okay', label: 'Doing Okay', emoji: '🙂', hint: 'Chill & around' },
@@ -1845,6 +1848,7 @@ export const useChatStore = create((set, get) => ({
       // previous page when the user asks, including after a desktop restore.
       messagesHasMore: cachedMsgs.length > 0 || (!userChanged && get().messagesHasMore),
       loadingOlderMessages: userChanged ? false : get().loadingOlderMessages,
+      ...(userChanged ? { myMood: null, moodCheckin: null, moodSaving: false, friendMoods: [], moodResponses: [] } : {}),
       notifications: userChanged ? [] : get().notifications,
       unreadCount: userChanged ? 0 : get().unreadCount,
       incomingRequests: userChanged ? [] : get().incomingRequests,
@@ -2072,6 +2076,8 @@ export const useChatStore = create((set, get) => ({
       notifications: [],
       unreadCount: 0,
       myMood: null,
+      moodCheckin: null,
+      moodSaving: false,
       friendMoods: [],
       moodResponses: [],
       reconnectSettings: useChatStore.getInitialState().reconnectSettings,
@@ -5678,6 +5684,9 @@ export const useChatStore = create((set, get) => ({
               get().fetchContactSuggestions()
             }
           })
+          .on('broadcast', { event: 'mood_event' }, () => {
+            if (!controller.signal.aborted) get().fetchMoodState()
+          })
           .on('broadcast', { event: 'status_event' }, () => {
             get().fetchStatuses()
           })
@@ -7775,75 +7784,7 @@ export const useChatStore = create((set, get) => ({
     }
   },
 
-  fetchMoodState: async () => {
-    const token = get().chatToken
-    if (!token) return
-    try {
-      const [mineRes, friendsRes] = await Promise.all([
-        apiFetch('/chat/mood', { headers: { Authorization: `Bearer ${token}` } }),
-        apiFetch('/chat/friends/moods', { headers: { Authorization: `Bearer ${token}` } }),
-      ])
-      const mineJson = await mineRes.json().catch(() => null)
-      const friendsJson = await friendsRes.json().catch(() => null)
-      const patch = {}
-      if (mineRes.ok && mineJson?.success && mineJson.data) {
-        patch.myMood = mineJson.data.mood || null
-        if (Array.isArray(mineJson.data.catalog)) patch.moodCatalog = mineJson.data.catalog
-        if (Array.isArray(mineJson.data.quick_replies)) patch.moodQuickReplies = mineJson.data.quick_replies
-      }
-      if (friendsRes.ok && friendsJson?.success && friendsJson.data) {
-        patch.friendMoods = friendsJson.data.friend_moods || []
-        patch.moodResponses = friendsJson.data.recent_responses || []
-      }
-      if (Object.keys(patch).length) set(patch)
-    } catch (e) {
-      console.warn('Mood fetch error:', e)
-    }
-  },
-
-  saveMyMood: async (payload) => {
-    const token = get().chatToken
-    if (!token) return { success: false, error: 'Not authenticated' }
-    try {
-      const res = await apiFetch('/chat/mood', {
-        method: 'PUT',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'X-JDLX-Platform': getClientPlatform(),
-        },
-        body: JSON.stringify({ ...payload, platform: getClientPlatform() }),
-      })
-      const json = await res.json().catch(() => null)
-      if (res.ok && json?.success) {
-        set({ myMood: json.data?.mood || null })
-        return { success: true, mood: json.data?.mood || null }
-      }
-      return { success: false, error: json?.message || json?.error || 'Could not update mood' }
-    } catch (e) {
-      return { success: false, error: e?.message || 'Network error' }
-    }
-  },
-
-  clearMyMood: async () => {
-    const token = get().chatToken
-    if (!token) return false
-    try {
-      const res = await apiFetch('/chat/mood', {
-        method: 'DELETE',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'X-JDLX-Platform': getClientPlatform(),
-        },
-      })
-      if (res.ok) {
-        set({ myMood: null })
-        return true
-      }
-    } catch {
-      /* ignore */
-    }
-    return false
-  },
+  ...createMoodActions(set, get, apiFetch, getClientPlatform),
 
   sendMoodQuickReply: async (targetUserId, responseKey) => {
     const token = get().chatToken

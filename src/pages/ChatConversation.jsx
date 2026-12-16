@@ -265,6 +265,8 @@ import CallScreen from '../components/CallScreen'
 import DeferredChatDialog from '../components/DeferredChatDialog'
 import CallEndedScreen from '../components/CallEndedScreen'
 import MoodConnectModal from '../components/MoodConnectModal'
+import MoodCheckIn from '../components/MoodCheckIn'
+import { useMoodCheckIn } from '../hooks/useMoodCheckIn'
 import ReconnectSuggestionsCard, { ReconnectStarter } from '../components/ReconnectSuggestionsCard'
 import PrivacyShieldModal from '../components/PrivacyShieldModal'
 import AppOnlyFeatureNotice from '../components/AppOnlyFeatureNotice'
@@ -4417,6 +4419,25 @@ export default function ChatConversation() {
   }, [chatToken, navigate])
 
   const hasChatSession = Boolean(chatToken && chatUser?.id)
+  const moodEnabled = featureFlags?.mood_connect !== false
+  const moodLocked = (appLockEnabled && !appLockUnlocked) || showFullScreenPromptModal
+  const { dailyOpen, onReminder, cancelCheckin, dismiss: dismissMood } = useMoodCheckIn({
+    uid: hasChatSession ? chatUser.id : null,
+    enabled: moodEnabled,
+    inbox: mobileView === 'list' && !conversationFilter,
+    locked: moodLocked,
+    blocked: Boolean(
+      activeCall || callHistoryOpen || showProfileDrawer || appLockPinModalMode || showNotificationsDrawer
+      || showAddFriendModal || showBroadcastComposer || showCreateGroupModal || showStatusComposer
+      || showViewedStatuses || statusViewerState || showCapsuleModal || showMemoriesModal || showGhostModal
+      || showNotificationSettings || showManageStorageModal || showPwaInstallModal || confirmDialog
+      || showMobileListMenu || showFriendsMenu || friendQuickActionsTarget || imageSendModal || forwardMessage
+      || selectedPreviewImage || showContactInfoModal || showReportModal || privacyShieldTarget
+    ),
+    open: showMoodModal, tab: moodModalTab, setOpen: setShowMoodModal, setTab: setMoodModalTab,
+    myMood, friendMoods,
+  })
+  const moodPresence = useAnimatedPresence(dailyOpen && !moodLocked && !activeCall ? moodModalTab : null, 180)
   const syncVisibleFeatures = useEffectEvent((refreshBadges) => {
     refreshChatFeatures(useChatStore.getState(), {
       refreshBadges,
@@ -4915,6 +4936,12 @@ export default function ChatConversation() {
       return
     }
     if (parsed.origin !== window.location.origin) return
+    if (parsed.searchParams.get('open') === 'mood'
+      && !parsed.searchParams.has('room') && !parsed.searchParams.has('incoming_call')) {
+      onReminder()
+      return
+    }
+    cancelCheckin()
     if (parsed.searchParams.get('open') === 'team') {
       openNotificationRoomRef.current({ id: 'jdlx-team', room_type: 'team_updates' })
       fetchConversations().catch(() => {})
@@ -4949,7 +4976,7 @@ export default function ChatConversation() {
       openNotificationRoomRef.current(conv, parsed.searchParams.get('reconnect') === '1')
       scrollToBottom(false)
     }
-  }, [fetchConversations, scrollToBottom, handleCallDeepLink, fetchContactSuggestions])
+  }, [fetchConversations, scrollToBottom, handleCallDeepLink, fetchContactSuggestions, onReminder, cancelCheckin])
 
   useEffect(() => {
     const onServiceWorkerMessage = (event) => {
@@ -5103,7 +5130,7 @@ export default function ChatConversation() {
 
     try {
       const params = new URLSearchParams(window.location.search)
-      if (['requests', 'suggestions', 'team'].includes(params.get('open')) || params.get('room') || params.get('incoming_call')) {
+      if (['requests', 'suggestions', 'team', 'mood'].includes(params.get('open')) || params.get('room') || params.get('incoming_call')) {
         const target = window.location.href
         window.history.replaceState({}, document.title, window.location.pathname)
         openNotificationTargetUrl(target)
@@ -5326,6 +5353,7 @@ export default function ChatConversation() {
       showStatusComposer,
       statusViewerState,
       showMoodModal,
+      dismissMood,
       confirmDialog,
       imageSendModal,
       forwardMessage,
@@ -5391,7 +5419,7 @@ export default function ChatConversation() {
     if (s.showCapsuleModal) { setShowCapsuleModal(false); return true }
     if (s.showMemoriesModal) { setShowMemoriesModal(false); return true }
     if (s.showGhostModal) { setShowGhostModal(false); return true }
-    if (s.showMoodModal) { setShowMoodModal(false); return true }
+    if (s.showMoodModal) { s.dismissMood(); return true }
     if (s.confirmDialog) { cancelConfirmDialog(); return true }
     if (s.imageSendModal?.items?.length) {
       s.handleRequestCloseImageSendModal?.()
@@ -8571,13 +8599,15 @@ export default function ChatConversation() {
 
   const friendMoodByUserId = useMemo(() => {
     const map = new Map()
+    if (!moodEnabled) return map
+    const blocked = new Set(blockedUsers.map(u => String(u.id)))
     for (const fm of friendMoods || []) {
-      if (fm?.user_id != null) map.set(String(fm.user_id), fm)
+      if (fm?.user_id != null && !blocked.has(String(fm.user_id))) map.set(String(fm.user_id), fm)
     }
     return map
-  }, [friendMoods])
+  }, [friendMoods, moodEnabled, blockedUsers])
 
-  const activeFriendMood = (!activeConversation?.is_group && activeConversation?.other_user?.id != null)
+  const activeFriendMood = (!isBlockedConversation && !activeConversation?.is_group && activeConversation?.other_user?.id != null)
     ? (friendMoodByUserId.get(String(activeConversation.other_user.id)) || null)
     : null
 
@@ -9135,7 +9165,7 @@ export default function ChatConversation() {
               type="button"
               onClick={() => {
                 triggerHaptic('light')
-                setMoodModalTab('mine')
+                setMoodModalTab('quick')
                 setShowMoodModal(true)
               }}
               title={myMood ? `Mood: ${myMood.label}` : 'Share Mood (Mood Connect)'}
@@ -9415,7 +9445,7 @@ export default function ChatConversation() {
               type="button"
               onClick={() => {
                 triggerHaptic('light')
-                setMoodModalTab('mine')
+                setMoodModalTab('quick')
                 setShowMoodModal(true)
               }}
               title={myMood ? `Mood: ${myMood.label}` : 'Share Mood (Mood Connect)'}
@@ -10831,6 +10861,8 @@ export default function ChatConversation() {
                   }
                   const isSelected = sameId(activeRoomId, conv.id)
                   const isConvGroup = isGroupConversation(conv)
+                  const peerMood = !isConvGroup && !conv.blocked_by_me && !conv.blocked_me
+                    && friendMoodByUserId.get(String(conv.other_user?.id ?? conv.contact_id))
                   const isOnline = !isConvGroup && !ghostSettings?.hide_online_status && Boolean(
                     (sameId(activeRoomId, conv.id) && isContactOnline) || 
                     conv.contact_online ||
@@ -10923,6 +10955,11 @@ export default function ChatConversation() {
                               isLight ? 'text-slate-900' : 'text-zinc-100'
                             }`}>
                               <span className="truncate">{directChatTitle(getContactDisplayName(conv), conv, chatUser?.name)}</span>
+                              {peerMood && (
+                                <span role="img" className="shrink-0 leading-none" aria-label={peerMood.label} title={peerMood.label}>
+                                  {peerMood.emoji}
+                                </span>
+                              )}
                               {getContactCustomNickname(conv) && (
                                 <Tag className="w-2.5 h-2.5 text-amber-500 shrink-0 opacity-70" title={`Custom device name (Original: ${conv.contact_name})`} />
                               )}
@@ -18293,8 +18330,19 @@ export default function ChatConversation() {
       />
 
       {/* ── INNOVATION ORDER 1 MODALS (MOOD, PRIVACY SHIELD, APP-ONLY FALLBACK) ── */}
+      {moodPresence.mounted && !activeCall && !moodLocked && moodEnabled && (
+        <MoodCheckIn
+          key={moodPresence.data}
+          morning={moodPresence.data === 'morning'}
+          closing={moodPresence.isClosing}
+          user={chatUser}
+          onDismiss={dismissMood}
+          onClose={() => setShowMoodModal(false)}
+          onAdvanced={() => setMoodModalTab('mine')}
+        />
+      )}
       <MoodConnectModal
-        open={showMoodModal}
+        open={showMoodModal && !dailyOpen}
         initialTab={moodModalTab}
         onClose={() => setShowMoodModal(false)}
         isLight={isLight}

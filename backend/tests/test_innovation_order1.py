@@ -682,3 +682,85 @@ def test_reconnect_sweep_paginates_dedups_and_runs_async(client, db, make_user, 
     assert audit is not None
     assert "delivered_count=" in audit["description"]
 
+
+
+def test_morning_checkin_expires_at_local_midnight_and_keeps_privacy(client, db, monkeypatch):
+    import chat_innovation_routes as routes
+
+    now = datetime.datetime(2026, 3, 8, 6, tzinfo=datetime.timezone.utc)
+    monkeypatch.setattr(routes, "_utc_now", lambda: now)
+    events = []
+    monkeypatch.setattr(routes, "broadcast_supabase_chat_event", events.extend)
+    token, user = _register_chat_user(client, "morning", "9811110091")
+    peer_token, peer = _register_chat_user(client, "peer", "9811110092")
+    _make_friends_and_dm(client, token, user, peer_token, peer)
+    headers = {"Authorization": f"Bearer {token}"}
+    path = "/api/chat/mood"
+    daily = {"timezone": "America/New_York", "for_today": True}
+    assert client.put(path, headers=headers, json={"mood_key": "fresh", "for_today": True}).status_code == 400
+    for key in ("fresh", "vibing", "chilling", "sleepy", "energetic", "busy"):
+        result = client.put(path, headers=headers, json={**daily, "mood_key": key})
+        assert result.status_code == 200
+        mood = result.get_json()["data"]["mood"]
+        assert mood["mood_key"] == key
+        # Spring forward occurs during this day. Midnight is 04:00 UTC.
+        assert mood["expires_at"] == "2026-03-09T04:00:00Z"
+    assert (f"chat_user_{peer['id']}", "mood_event", {}) in events
+    assert client.put(path, headers=headers, json={
+        "mood_key": "happy", "visibility": "hidden", "note": "private", "expiry_hours": 4,
+    }).status_code == 200
+    events.clear()
+    saved = client.put(path, headers=headers, json={**daily, "mood_key": "fresh"}).get_json()["data"]["mood"]
+    assert saved["visibility"] == "hidden" and saved["note"] == "private"
+    assert events == [(f"chat_user_{user['id']}", "mood_event", {})]
+    assert client.delete(path, headers=headers, json={"timezone": daily["timezone"]}).status_code == 200
+    state = client.get(path, headers=headers).get_json()["data"]
+    assert state["mood"] is None
+    assert state["checkin"]["handled_day"] == "2026-03-08"
+
+
+def test_mood_skip_and_reminder_are_local_and_do_not_create_unread_items(client, db, monkeypatch):
+    import chat_innovation_routes as routes
+    import mood_checkins
+    from notifications import notification_service
+
+    now = datetime.datetime(2026, 5, 2, 2, 30, tzinfo=datetime.timezone.utc)
+    monkeypatch.setattr(routes, "_utc_now", lambda: now)
+    monkeypatch.setattr(routes, "broadcast_supabase_chat_event", lambda events: None)
+    calls = []
+    def capture(*args, **kwargs):
+        calls.append((args, kwargs))
+    monkeypatch.setattr(notification_service, "send_chat_push", capture)
+    monkeypatch.setattr(notification_service, "send_chat_device_push", capture)
+    token, user = _register_chat_user(client, "reminder", "9811110093")
+    uid = user["id"]
+    headers = {"Authorization": f"Bearer {token}"}
+    path = "/api/chat/mood/check-in"
+    zone = {"timezone": "Asia/Kolkata"}
+    assert client.put(path, headers=headers, json={"timezone": "invalid"}).status_code == 400
+    assert client.put(path, headers=headers, json={**zone, "skip": True}).status_code == 200
+    assert client.put(path, headers=headers, json=zone).status_code == 200
+    db.execute("INSERT INTO chat_push_tokens (chat_user_id, fcm_token) VALUES (?, 'test-reminder')", (uid,))
+    db.commit()
+    unread = "SELECT count(*) FROM official_chat_notifications WHERE user_id = ? AND is_read = 0"
+    initial = db.execute(unread, (uid,)).fetchone()[0]
+    mood_checkins.run_mood_reminders(now)
+    tomorrow = now + datetime.timedelta(days=1)
+    mood_checkins.run_mood_reminders(tomorrow - datetime.timedelta(minutes=1))
+    assert calls == []
+    mood_checkins.run_mood_reminders(tomorrow)
+    mood_checkins.run_mood_reminders(tomorrow)
+    assert len(calls) == 2
+    for args, kwargs in calls:
+        assert args[0] == uid and args[1] == "Good morning, User!"
+        assert kwargs["url"] == "/chat?open=mood" and "mood" in args[2]
+    assert db.execute(unread, (uid,)).fetchone()[0] == initial
+    client.put("/api/chat/mood", headers=headers, json={"mood_key": "okay", "expiry_hours": None})
+    mood_checkins.run_mood_reminders(now + datetime.timedelta(days=2))
+    assert len(calls) == 2
+    db.execute("UPDATE chat_feature_flags SET enabled = 0 WHERE flag_key = 'mood_connect'")
+    db.execute("DELETE FROM chat_user_moods WHERE user_id = ?", (uid,))
+    db.commit()
+    mood_checkins.run_mood_reminders(now + datetime.timedelta(days=3))
+    assert len(calls) == 2
+    assert client.put(path, headers=headers, json=zone).status_code == 403

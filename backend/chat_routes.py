@@ -7588,6 +7588,7 @@ def delete_chat_account_data(cursor, user_id):
         (user_id, user_id),
     )
     cursor.execute("DELETE FROM chat_user_moods WHERE user_id = ?", (user_id,))
+    cursor.execute("DELETE FROM chat_mood_checkins WHERE user_id = ?", (user_id,))
     cursor.execute(
         "DELETE FROM chat_user_mood_responses WHERE sender_id = ? OR target_user_id = ?",
         (user_id, user_id),

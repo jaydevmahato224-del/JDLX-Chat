@@ -52,6 +52,10 @@ def test_authenticated_account_deletion_removes_all_data(client, db):
         "INSERT INTO chat_reconnect_settings (user_id) VALUES (?)",
         (alice_id,),
     )
+    db.execute(
+        "INSERT INTO chat_mood_checkins (user_id, timezone) VALUES (?, 'Asia/Kolkata')",
+        (alice_id,),
+    )
     support_ticket = db.execute(
         """INSERT INTO chat_support_tickets
            (ticket_number, user_id, category, subject, description)
@@ -86,6 +90,7 @@ def test_authenticated_account_deletion_removes_all_data(client, db):
     assert res.get_json()['success'] is True
 
     assert db.execute("SELECT 1 FROM chat_users WHERE id = ?", (alice_id,)).fetchone() is None
+    assert db.execute("SELECT 1 FROM chat_mood_checkins WHERE user_id = ?", (alice_id,)).fetchone() is None
     assert db.execute("SELECT 1 FROM chat_users WHERE id = ?", (bob_id,)).fetchone() is not None
     assert db.execute("SELECT 1 FROM official_chat_rooms WHERE id = ?", (room_id,)).fetchone() is None
     assert db.execute(

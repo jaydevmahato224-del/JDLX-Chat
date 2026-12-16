@@ -1411,6 +1411,7 @@ def chat_schema_is_current():
         "admin_env_overrides",
         "chat_feature_analytics",
         "chat_user_moods",
+        "chat_mood_checkins",
         "chat_user_mood_responses",
         "chat_reconnect_settings",
         "chat_reconnect_room_state",
@@ -1484,6 +1485,7 @@ def chat_schema_is_current():
         "idx_chat_notif_user_read",
         "idx_chat_notif_user_created",
         "idx_chat_mood_resp_target",
+        "idx_chat_mood_zone",
         "idx_chat_reconnect_deliv_user",
         "idx_chat_safety_domain",
         "idx_chat_capsules_due",
@@ -3524,6 +3526,14 @@ def init_db():
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )''')
+    # Keep only the latest check-in and reminder days, independent of mood expiry/clear.
+    cursor.execute('''CREATE TABLE IF NOT EXISTS chat_mood_checkins (
+        user_id INTEGER PRIMARY KEY,
+        timezone TEXT NOT NULL,
+        handled_day TEXT NOT NULL DEFAULT '',
+        reminded_day TEXT NOT NULL DEFAULT ''
+    )''')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_mood_zone ON chat_mood_checkins(timezone)')
     cursor.execute('''CREATE TABLE IF NOT EXISTS chat_user_mood_responses (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         sender_id INTEGER NOT NULL,

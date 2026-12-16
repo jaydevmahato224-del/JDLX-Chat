@@ -50,6 +50,7 @@ from chat_routes import (
 )
 from database import get_db, get_ghost_settings_for_user
 from media_signing import refresh_media_url
+from mood_checkins import mood_reminder_loop, mood_zone, record_checkin
 from utils.response_utils import error_response, success_response
 
 logger = logging.getLogger(__name__)
@@ -266,6 +267,11 @@ MOOD_CATALOG = {
     "need_space": {"key": "need_space", "label": "Need Space", "emoji": "🌙", "hint": "Quiet time right now"},
     "busy": {"key": "busy", "label": "Busy", "emoji": "⚡", "hint": "Replies may be delayed"},
     "celebrating": {"key": "celebrating", "label": "Celebrating", "emoji": "🎉", "hint": "Good news today"},
+    "fresh": {"key": "fresh", "label": "Fresh", "emoji": "😎", "hint": "Feeling great & energized"},
+    "sleepy": {"key": "sleepy", "label": "Sleepy", "emoji": "😴", "hint": "Need coffee ASAP"},
+    "chilling": {"key": "chilling", "label": "Chilling", "emoji": "😌", "hint": "Taking it easy"},
+    "vibing": {"key": "vibing", "label": "Vibing", "emoji": "🎧", "hint": "In the groove"},
+    "energetic": {"key": "energetic", "label": "Energetic", "emoji": "🔥", "hint": "Hyped up & active"},
 }
 
 MOOD_QUICK_REPLIES = {
@@ -358,6 +364,54 @@ def _serialize_mood_row(row):
     }
 
 
+def _notify_mood_change(cursor, user_id, previous, current):
+    # Invalidate both audiences after a visibility change. Only the authenticated
+    # /friends/moods read supplies content, never the broadcast itself.
+    friends = _accepted_friend_ids(cursor, user_id)
+    _notify_user_social_event(*friends)
+    recipients = {user_id}
+    for mood in (previous, current):
+        if mood and mood["visibility"] == "friends":
+            recipients.update(friends)
+        elif mood and mood["visibility"] == "selected":
+            recipients.update(friends.intersection(mood["audience_ids"]))
+    if len(recipients) > 1:
+        cursor.execute(
+            """SELECT blocked_id AS uid FROM chat_blocks WHERE blocker_id = ?
+               UNION SELECT blocker_id AS uid FROM chat_blocks WHERE blocked_id = ?""",
+            (user_id, user_id),
+        )
+        recipients.difference_update(row["uid"] for row in cursor.fetchall())
+    events = [(f"chat_user_{uid}", "mood_event", {}) for uid in recipients]
+    for start in range(0, len(events), 100):
+        broadcast_supabase_chat_event(events[start:start + 100])
+
+
+@chat_innovation_bp.route("/mood/check-in", methods=["PUT"])
+@chat_token_required
+def update_mood_checkin():
+    my_id = request.chat_user["user_id"]
+    data = request.get_json(silent=True) or {}
+    zone = mood_zone(data.get("timezone")) if isinstance(data, dict) else None
+    if not zone:
+        return error_response("Invalid check-in timezone", 400)
+    if not check_chat_rate_limit("mood_checkin", f"user_{my_id}", max_requests=30, window_seconds=60):
+        return error_response("Too many check-ins. Please wait a moment.", 429)
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        if denied := _require_feature_enabled(cursor, "mood_connect", "Mood Connect"):
+            return denied
+        skipped = data.get("skip") is True
+        record_checkin(cursor, my_id, zone, _utc_now(), handled=skipped)
+        conn.commit()
+        if skipped:
+            broadcast_supabase_chat_event([(f"chat_user_{my_id}", "mood_event", {})])
+        return success_response({"skipped": skipped}, "Check-in updated")
+    finally:
+        conn.close()
+
+
 @chat_innovation_bp.route("/mood", methods=["GET"])
 @chat_token_required
 def get_my_mood():
@@ -371,11 +425,18 @@ def get_my_mood():
         row = cursor.fetchone()
         mood = _serialize_mood_row(row)
         if row and mood is None:
-            cursor.execute("DELETE FROM chat_user_moods WHERE user_id = ?", (my_id,))
+            # Do not delete a fresh selection made between this read and cleanup.
+            cursor.execute(
+                "DELETE FROM chat_user_moods WHERE user_id = ? AND mood_key = ? AND expires_at IS ?",
+                (my_id, row["mood_key"], row["expires_at"]),
+            )
             conn.commit()
+        cursor.execute("SELECT timezone, handled_day FROM chat_mood_checkins WHERE user_id = ?", (my_id,))
+        checkin = cursor.fetchone()
         return success_response(
             {
                 "mood": mood,
+                "checkin": dict(checkin) if checkin else {},
                 "catalog": list(MOOD_CATALOG.values()),
                 "quick_replies": list(MOOD_QUICK_REPLIES.values()),
             },
@@ -393,6 +454,8 @@ def upsert_my_mood():
         return error_response("Too many mood updates. Please wait a moment.", 429)
 
     data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return error_response("Invalid mood selection", 400)
     mood_key = str(data.get("mood_key") or "").strip().lower()
     if mood_key not in MOOD_CATALOG:
         return error_response("Please select a valid mood option.", 400)
@@ -408,7 +471,16 @@ def upsert_my_mood():
 
     raw_expiry = data.get("expiry_hours", 24)
     expires_at_sql = None
-    if raw_expiry is not None and raw_expiry != "" and raw_expiry != 0:
+    zone = mood_zone(data.get("timezone"))
+    for_today = data.get("for_today") is True
+    now = _utc_now()
+    if for_today:
+        if not zone:
+            return error_response("Invalid check-in timezone", 400)
+        tomorrow = now.astimezone(zone).date() + datetime.timedelta(days=1)
+        midnight = datetime.datetime.combine(tomorrow, datetime.time.min, tzinfo=zone)
+        expires_at_sql = midnight.astimezone(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    elif raw_expiry is not None and raw_expiry != "" and raw_expiry != 0:
         try:
             expiry_hours = int(raw_expiry)
         except (TypeError, ValueError):
@@ -423,6 +495,13 @@ def upsert_my_mood():
         if denied := _require_feature_enabled(cursor, "mood_connect", "Mood Connect"):
             return denied
 
+        cursor.execute("SELECT * FROM chat_user_moods WHERE user_id = ?", (my_id,))
+        previous = _serialize_mood_row(cursor.fetchone())
+        if for_today and previous:
+            # A one-tap change must never broaden an existing private audience.
+            visibility = previous["visibility"]
+            raw_audience = previous["audience_ids"]
+            note = previous["note"]
         clean_audience = []
         if visibility == "selected":
             accepted = _accepted_friend_ids(cursor, my_id)
@@ -447,15 +526,15 @@ def upsert_my_mood():
                  updated_at = CURRENT_TIMESTAMP""",
             (my_id, mood_key, note, visibility, json.dumps(clean_audience), expires_at_sql),
         )
+        if zone:
+            record_checkin(cursor, my_id, zone, now, handled=True)
         record_feature_analytics(cursor, "mood_connect", "mood_shared", platform=_request_platform())
         conn.commit()
 
         cursor.execute("SELECT * FROM chat_user_moods WHERE user_id = ? LIMIT 1", (my_id,))
         saved = _serialize_mood_row(cursor.fetchone())
 
-        # Notify connected friends via social hub so badges refresh promptly.
-        for fid in _accepted_friend_ids(cursor, my_id):
-            _notify_user_social_event(fid)
+        _notify_mood_change(cursor, my_id, previous, saved)
 
         return success_response({"mood": saved}, "Mood updated")
     finally:
@@ -471,11 +550,16 @@ def clear_my_mood():
         cursor = conn.cursor()
         if denied := _require_feature_enabled(cursor, "mood_connect", "Mood Connect"):
             return denied
+        cursor.execute("SELECT * FROM chat_user_moods WHERE user_id = ?", (my_id,))
+        previous = _serialize_mood_row(cursor.fetchone())
         cursor.execute("DELETE FROM chat_user_moods WHERE user_id = ?", (my_id,))
+        data = request.get_json(silent=True)
+        zone = mood_zone(data.get("timezone")) if isinstance(data, dict) else None
+        if zone:
+            record_checkin(cursor, my_id, zone, _utc_now(), handled=True)
         record_feature_analytics(cursor, "mood_connect", "mood_cleared", platform=_request_platform())
         conn.commit()
-        for fid in _accepted_friend_ids(cursor, my_id):
-            _notify_user_social_event(fid)
+        _notify_mood_change(cursor, my_id, previous, None)
         return success_response({"cleared": True}, "Mood cleared")
     finally:
         conn.close()
@@ -1661,7 +1745,7 @@ def start_reconnect_scheduler_if_needed(app=None):
     """Start the lightweight background scheduler in production WSGI.
 
     Runs Secret Message Capsule due-unlocks every 60 seconds and the Reconnect
-    nudge sweep every 30 minutes (1800s).
+    nudge sweep every 30 minutes (1800s). Morning reminders run independently.
     """
     global _SCHEDULER_STARTED
     if "pytest" in sys.modules or os.environ.get("PYTEST_CURRENT_TEST"):
@@ -1691,6 +1775,7 @@ def start_reconnect_scheduler_if_needed(app=None):
             elapsed_reconnect += 60
 
     threading.Thread(target=_loop, name="jdlx-innovation-scheduler", daemon=True).start()
+    threading.Thread(target=mood_reminder_loop, name="jdlx-mood-reminders", daemon=True).start()
     return True
 
 
