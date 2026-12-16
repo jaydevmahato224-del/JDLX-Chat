@@ -20,7 +20,8 @@ window.addEventListener('vite:preloadError', (event) => {
   try {
     lastReload = Number(sessionStorage.getItem(CHUNK_RELOAD_KEY) || 0)
   } catch {
-    lastReload = 0
+    // Without a persistent cooldown, reloading a missing chunk can loop.
+    return
   }
   const { hasActiveCall, isSending } = readUpdateSafetyState()
   if (
@@ -33,12 +34,12 @@ window.addEventListener('vite:preloadError', (event) => {
   ) {
     return
   }
-  event.preventDefault()
   try {
     sessionStorage.setItem(CHUNK_RELOAD_KEY, String(Date.now()))
   } catch {
-    // sessionStorage unavailable (private mode/quota): still attempt one reload.
+    return
   }
+  event.preventDefault()
   window.location.reload()
 })
 

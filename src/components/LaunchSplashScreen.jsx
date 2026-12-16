@@ -1,6 +1,8 @@
-import { memo } from 'react'
+import { memo, useEffect, useState } from 'react'
 import { Lock } from 'lucide-react'
+import toast from 'react-hot-toast'
 import { useChatStore } from '../store/useChatStore'
+import { readUpdateSafetyState } from '../utils/pwaUpdateHelper'
 
 /**
  * Branded, logo-aligned launch splash and route loading screen.
@@ -12,8 +14,15 @@ const LaunchSplashScreen = memo(function LaunchSplashScreen({
   isExiting = false,
   statusText = 'Private Messenger',
   showFooter = true,
+  allowRetry = false,
 }) {
   const officialChatLogo = useChatStore((s) => s.officialChatLogo)
+  const [delayed, setDelayed] = useState(false)
+  useEffect(() => {
+    if (!allowRetry) return
+    const timer = setTimeout(() => setDelayed(true), 8000)
+    return () => clearTimeout(timer)
+  }, [allowRetry])
   return (
     <div
       role="status"
@@ -147,8 +156,29 @@ const LaunchSplashScreen = memo(function LaunchSplashScreen({
             isDark ? 'text-zinc-400' : 'text-slate-500'
           }`}
         >
-          {statusText}
+          {delayed ? 'Connection delayed' : statusText}
         </p>
+        {delayed && (
+          <div className="mt-4 flex flex-col items-center gap-3 text-center">
+            <p className={`text-sm ${isDark ? 'text-zinc-300' : 'text-slate-600'}`}>
+              {navigator.onLine === false ? 'You’re offline. Reconnect to continue.' : 'Chat is taking longer than usual to load.'}
+            </p>
+            <button
+              type="button"
+              className="rounded-full bg-amber-400 px-6 py-2.5 text-sm font-semibold text-zinc-950"
+              onClick={() => {
+                const { hasActiveCall, isSending } = readUpdateSafetyState()
+                if (hasActiveCall || isSending) {
+                  toast('Wait for the call, message or status upload to finish before retrying.')
+                  return
+                }
+                window.location.reload()
+              }}
+            >
+              Retry
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Bottom Encryption Trust & Developer Attribution Footer */}

@@ -1,12 +1,11 @@
 // JDLX Chat Standalone Service Worker
 // __BUILD_ID__ is replaced with a unique value on every production build, so a
 // deploy automatically invalidates the old app shell instead of serving stale JS.
-const CACHE_NAME = 'jdlx-chat-cache-v24-__BUILD_ID__';
-const CHAT_APP_SHELL = [
-  '/',
-  '/index.html',
-  '/chat',
-  '/login',
+const CACHE_NAME = 'jdlx-chat-cache-v25-__BUILD_ID__';
+const CHAT_SHELL_ASSETS = [
+  /* __CHAT_SHELL_ASSETS__ */
+];
+const OPTIONAL_ASSETS = [
   '/manifest.json',
   '/favicon.ico',
   '/logo192.png',
@@ -14,21 +13,36 @@ const CHAT_APP_SHELL = [
   '/maskable-192.png',
   '/maskable-512.png',
   '/apple-touch-icon.png',
-  /* __OFFLINE_CHAT_DIALOGS__ */
 ];
 
+function validBundle(path, response) {
+  if (response?.status !== 200) return false;
+  const type = response.headers.get('Content-Type')?.split(';')[0].trim() || '';
+  return path.endsWith('.css') ? /^text\/css$/i.test(type) : /^(text|application)\/(java|ecma)script$/i.test(type);
+}
+
+async function installShell() {
+  const cache = await caches.open(CACHE_NAME);
+  // Keep the previous worker active if a deployment changes mid-install.
+  // An SPA rewrite can return index.html with status 200 for missing JS.
+  const html = await fetch('/index.html', { cache: 'no-store' });
+  if (!html.ok || !/^text\/html\b/i.test(html.headers.get('Content-Type'))) {
+    throw new Error('Chat shell unavailable');
+  }
+  const documentText = await html.clone().text();
+  const entry = CHAT_SHELL_ASSETS.find(path => path.startsWith('/assets/index-') && path.endsWith('.js'));
+  if (entry && !documentText.includes(entry)) throw new Error('Chat shell version changed');
+  await Promise.all(CHAT_SHELL_ASSETS.map(async path => {
+    const response = await fetch(path);
+    if (!validBundle(path, response)) throw new Error('Chat bundle unavailable');
+    await cache.put(path, response);
+  }));
+  await cache.put('/index.html', html);
+  await Promise.all(OPTIONAL_ASSETS.map(path => cache.add(path).catch(() => {})));
+}
+
 self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => {
-      return Promise.all(
-        CHAT_APP_SHELL.map((url) =>
-          cache.add(url).catch((err) => {
-            console.warn('Gracefully skipped caching on chat SW install:', url, err);
-          })
-        )
-      );
-    })
-  );
+  event.waitUntil(installShell());
 });
 
 self.addEventListener('message', (event) => {
@@ -41,7 +55,7 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
       Promise.all(
-        keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))
+        keys.filter((k) => k.startsWith('jdlx-chat-cache-') && k !== CACHE_NAME).map((k) => caches.delete(k))
       )
     ).then(() => self.clients.claim())
   );
@@ -68,31 +82,21 @@ self.addEventListener('fetch', (event) => {
   if (event.request.mode === 'navigate') {
     event.respondWith(
       (async () => {
-        // Fast-path: race network with 1.2s timeout so mobile never hangs on white screen
+        // An explicit reload should give the latest deployment time to arrive.
+        const reload = ['reload', 'no-cache'].includes(event.request.cache);
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), reload ? 10000 : 1200);
         try {
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 1200);
-          const networkResponse = await fetch(event.request, { signal: controller.signal });
-          clearTimeout(timer);
-          if (networkResponse && networkResponse.status === 200) {
-            const cache = await caches.open(CACHE_NAME);
-            cache.put(event.request, networkResponse.clone()).catch(() => {});
-            return networkResponse;
-          }
+          const networkResponse = await fetch(event.request, { signal: controller.signal, cache: 'no-store' });
+          // Leave the installed offline snapshot paired with its own bundles.
+          if (networkResponse?.status === 200) return networkResponse;
         } catch (e) {
           // Network timed out or offline — fallback to cached App Shell immediately
+        } finally {
+          if (timer != null) clearTimeout(timer);
         }
 
-        // Cache fallback: properly await in sequence so Promise truthiness bug never returns undefined
-        const cache = await caches.open(CACHE_NAME);
-        const cached = (
-          (await cache.match('/index.html')) ||
-          (await cache.match('/')) ||
-          (await cache.match('/chat')) ||
-          (await cache.match('/login')) ||
-          (await cache.match(event.request))
-        );
-
+        const cached = await caches.open(CACHE_NAME).then(cache => cache.match('/index.html')).catch(() => null);
         if (cached) return cached;
 
         // Final fallback: try network directly without timeout
@@ -110,7 +114,22 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Stale-While-Revalidate for local JS, CSS, fonts, and images
+  // Vite hashes the contents of these files. Never replace a working module
+  // with an HTML fallback after the original deployment has gone away.
+  if (/^\/assets\/.*\.(js|css)$/.test(url.pathname)) {
+    event.respondWith((async () => {
+      const cache = await caches.open(CACHE_NAME).catch(() => null);
+      const cached = await cache?.match(event.request).catch(() => null);
+      if (validBundle(url.pathname, cached)) return cached;
+      const response = await fetch(event.request, { cache: 'reload' });
+      if (!validBundle(url.pathname, response)) return Response.error();
+      cache?.put(event.request, response.clone()).catch(() => {});
+      return response;
+    })());
+    return;
+  }
+
+  // Stale-While-Revalidate for other local assets
   event.respondWith(
     (async () => {
       const cache = await caches.open(CACHE_NAME);

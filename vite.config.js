@@ -9,7 +9,7 @@ import {
 } from './src/utils/monetagInPage.js'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
-import { readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { verifyApkRelease } from './scripts/apk-release.mjs'
@@ -114,27 +114,34 @@ export default defineConfig({
       },
     },
     {
-      // Stamp the service worker cache with a per-build id so every deploy
-      // invalidates the previous app shell. Falls back to a static name if the
-      // file cannot be read, which keeps the build usable either way.
       name: 'sw-build-version',
       apply: 'build',
-      closeBundle() {
-        try {
-          const buildId =
-            (process.env.VERCEL_GIT_COMMIT_SHA || '').slice(0, 10) || String(Date.now())
-          const swPath = 'dist/sw.js'
-          const source = readFileSync(swPath, 'utf8')
-          // These dialogs used to be part of the cached chat screen. Save their
-          // bytes during PWA installation so a first offline open still works.
-          const dialogs = readdirSync('dist/assets')
-            .filter((name) => /^(CallHistorySheet|MemoriesModal|StatusComposerModal)-.*\.js$/.test(name))
-            .map((name) => JSON.stringify('/assets/' + name))
-          writeFileSync(swPath, source.replaceAll('__BUILD_ID__', buildId)
-            .replace('/* __OFFLINE_CHAT_DIALOGS__ */', dialogs.join(', ')))
-        } catch {
-          /* non-fatal: sw keeps its static cache name */
+      writeBundle({ dir }, bundle) {
+        // The first visit downloads these before the worker controls the page.
+        // Include static dependencies, without pulling in every lazy page/worker.
+        const assets = new Set()
+        function include(file) {
+          const chunk = bundle[file]
+          if (chunk?.type !== 'chunk' || assets.has(file)) return
+          assets.add(file)
+          for (const css of chunk.viteMetadata?.importedCss || []) assets.add(css)
+          for (const dependency of chunk.imports) include(dependency)
         }
+        const screens = new Set([
+          'ChatLogin', 'ChatConversation', 'RecoveryPinModal', 'TermsAndConditions',
+          'CallHistorySheet', 'MemoriesModal', 'StatusComposerModal',
+        ])
+        for (const chunk of Object.values(bundle)) {
+          if (chunk.type === 'chunk' && (chunk.isEntry || screens.has(chunk.name))) include(chunk.fileName)
+        }
+        const buildId = (process.env.VERCEL_GIT_COMMIT_SHA || '').slice(0, 10) || String(Date.now())
+        const swPath = join(dir, 'sw.js')
+        const source = readFileSync(swPath, 'utf8')
+        const urls = [...assets].map(file => JSON.stringify('/' + file))
+        writeFileSync(swPath, source.replaceAll('__BUILD_ID__', buildId)
+          .replace('/* __CHAT_SHELL_ASSETS__ */', urls.join(', ')))
+      },
+      closeBundle() {
 
         // The CSP in vercel.json pins the inline theme script by SHA-256. If
         // that script ever changes without updating the hash, the browser would

@@ -124,10 +124,23 @@ let bootstrapInFlight = null
 
 async function withCrossTabRefreshLock(work) {
   if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
+    // A frozen tab can hold this lock indefinitely. Bound only the queue
+    // wait. Never rotate the shared cookie outside the lock on a timeout.
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 5000)
+    let acquired = false
     try {
-      return await navigator.locks.request('jdlx_chat_refresh_lock', work)
-    } catch {
+      return await navigator.locks.request('jdlx_chat_refresh_lock', { signal: controller.signal }, () => {
+        acquired = true
+        clearTimeout(timer)
+        return work()
+      })
+    } catch (err) {
+      if (acquired) throw err
+      if (controller.signal.aborted) return { token: null, user: null, isExplicitAuthFailure: false }
       return work()
+    } finally {
+      clearTimeout(timer)
     }
   }
   return work()

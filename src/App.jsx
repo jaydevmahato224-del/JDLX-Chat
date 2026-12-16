@@ -3,6 +3,7 @@ import { BrowserRouter as Router, Routes, Route, Navigate, useLocation, useNavig
 import toast, { Toaster } from 'react-hot-toast'
 import { useShallow } from 'zustand/react/shallow'
 import { useChatStore } from './store/useChatStore'
+import { useStatusUpload } from './store/statusUpload'
 import { hasChatSessionHint, maybeKeepChatSessionAlive } from './utils/apiFetch'
 import { initChatNativePush, syncChatPushToken } from './utils/nativePush'
 import { readNotificationPreviewPref, readPushPausedPref } from './utils/accountPrefsStorage'
@@ -66,6 +67,13 @@ const AccountDeletionPolicy = lazy(() => import('./pages/AccountDeletionPolicy')
 const DeleteAccount = lazy(() => import('./pages/DeleteAccount'))
 const SupportCenter = lazy(() => import('./pages/SupportCenter'))
 const AdminPanel = lazy(() => import('./pages/AdminPanel'))
+
+// Router transitions can keep the previous route visible while a chunk loads.
+// After a redirect from "/" that would leave only an empty <Navigate />.
+function RouteBoundary({ fallback, children }) {
+  const { pathname } = useLocation()
+  return <Suspense key={pathname} fallback={fallback}>{children}</Suspense>
+}
 
 // Handles Android hardware Back across all routes while honoring screen-level
 // interceptors (open calls, modals, drawers, chat view) in LIFO order.
@@ -226,7 +234,8 @@ function App() {
       const state = useChatStore.getState()
       return {
         hasActiveCall: Boolean(state.activeCall),
-        isSending: Boolean(state.sending),
+        isSending: Boolean(state.sending) ||
+          ['preparing', 'uploading', 'posting'].includes(useStatusUpload.getState().phase),
       }
     })
     const unsubscribeSw = subscribeSwUpdate(setSwUpdate)
@@ -544,6 +553,7 @@ function App() {
       isDark={isDark}
       statusText={splashStatusText}
       showFooter={false}
+      allowRetry
     />
   )
 
@@ -669,8 +679,8 @@ function App() {
         }}
       />
 
-      <Suspense fallback={routeFallback}>
       {authHydrating ? routeFallback : (
+      <RouteBoundary fallback={routeFallback}>
       <Routes>
         {/* Direct Root Route: instant landing on /chat when logged in, without flashing /login */}
         <Route
@@ -722,10 +732,15 @@ function App() {
         {/* Default → login */}
         <Route path="*" element={<Navigate to="/login" replace />} />
       </Routes>
+      </RouteBoundary>
       )}
 
-      {/* PIN-encrypted E2EE key backup: setup on this device, unlock on a new one. */}
-      <RecoveryPinModal />
+      {/* A slow PIN dialog download must not hide the whole router. */}
+      {isChatAuthed && (
+        <Suspense fallback={null}>
+          <RecoveryPinModal />
+        </Suspense>
+      )}
 
       {/* Native Android APK update notification banner & changelog modal */}
       <ApkUpdatePrompt apkState={apkUpdate} activeCall={activeCall} isDark={isDark} />
@@ -755,7 +770,7 @@ function App() {
               onClick={() => {
                 const res = applySwUpdate()
                 if (!res.applied && (res.reason === 'active_call' || res.reason === 'sending')) {
-                  toast('Finish your active call or message before updating', { id: 'sw-update-busy' })
+                  toast('Wait for the call, message or status upload to finish before updating', { id: 'sw-update-busy' })
                 }
               }}
               className="shrink-0 rounded-xl bg-amber-400 px-2.5 py-1 text-[11px] font-bold text-[#171204] hover:bg-amber-300 active:scale-95 transition cursor-pointer disabled:opacity-60"
@@ -775,8 +790,6 @@ function App() {
           </div>
         </div>
       )}
-      </Suspense>
-
       {splashPhase !== 'done' && (
         <LaunchSplashScreen
           isDark={isDark}

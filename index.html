@@ -399,7 +399,11 @@
           });
           var appleMeta = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
           if (appleMeta) appleMeta.setAttribute('content', dark ? 'black' : 'default');
+        } catch (e) {
+          // A blocked theme preference must not disable boot recovery.
+        }
 
+        try {
           var fallbackShown = false;
           var showSplashFallback = function (isScriptError) {
             if (fallbackShown) return;
@@ -421,8 +425,7 @@
             }
             if (fallback) fallback.style.display = 'flex';
             var retryBtn = document.getElementById('pwa-splash-retry');
-            if (retryBtn && !retryBtn.dataset.bound) {
-              retryBtn.dataset.bound = '1';
+            if (retryBtn) {
               retryBtn.addEventListener('click', function () {
                 window.location.reload();
               });
@@ -444,12 +447,6 @@
             if (!document.getElementById('pwa-splash-loader')) {
               window.clearTimeout(bootTimer);
               return;
-            }
-            var retryBtn = document.getElementById('pwa-splash-retry');
-            if (retryBtn) {
-              retryBtn.addEventListener('click', function () {
-                window.location.reload();
-              });
             }
           });
         } catch (e) {}

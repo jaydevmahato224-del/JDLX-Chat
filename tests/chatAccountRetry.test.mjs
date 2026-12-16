@@ -55,3 +55,35 @@ test('a late refresh cannot overwrite a newer login or log it out', async (t) =>
     network.mock.restore()
   }
 })
+
+test('a stalled tab cannot block refresh forever or cause an unlocked cookie rotation', async (t) => {
+  const originalLocks = Object.getOwnPropertyDescriptor(navigator, 'locks')
+  t.after(() => {
+    if (originalLocks) Object.defineProperty(navigator, 'locks', originalLocks)
+    else delete navigator.locks
+  })
+  let occupied = true
+  const locks = {
+    async request(name, { signal }, work) {
+      assert.equal(name, 'jdlx_chat_refresh_lock')
+      if (!occupied) return work()
+      return new Promise((resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      })
+    },
+  }
+  Object.defineProperty(navigator, 'locks', { configurable: true, value: locks })
+  const schedule = globalThis.setTimeout
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => schedule(fn, ms === 5000 ? 1 : ms, ...args))
+  const network = t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({ data: { chat_token: 'renewed', user: { id: 1 } } }))
+  setMemoryChatToken('original', 1)
+  const unavailable = await refreshChatAccessToken()
+  assert.equal(unavailable.token, null)
+  assert.equal(unavailable.isExplicitAuthFailure, false)
+  assert.equal(getMemoryChatToken(), 'original')
+  assert.equal(network.mock.callCount(), 0)
+  occupied = false
+  assert.equal((await refreshChatAccessToken()).token, 'renewed')
+  assert.equal(network.mock.callCount(), 1)
+})
