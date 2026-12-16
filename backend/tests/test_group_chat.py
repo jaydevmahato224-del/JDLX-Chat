@@ -280,6 +280,12 @@ def test_group_creation_validation_and_null_status_inbox_visibility(client, db):
     )
     assert bad_name.status_code == 400
 
+    # Invalid JSON shape and ambiguous IDs must not insert a different member.
+    for body in (['invalid'], {'name': 'Team', 'member_ids': [user_b['id'] + 0.5]},
+                 {'name': 'Team', 'member_ids': [2**65]}, {'name': 'Team', 'member_ids': [True]}):
+        assert client.post('/api/chat/groups', headers={'Authorization': f'Bearer {tok_a}'},
+                           json=body).status_code == 400
+
     # Valid group even if creator ID appears in member_ids (stripped cleanly)
     created = client.post(
         "/api/chat/groups",
@@ -384,3 +390,92 @@ def test_group_settings_description_admin_only_posting_and_member_add_control(cl
         headers={"Authorization": f"Bearer {tok_b}"},
         json={"message": "enc:v1:cc:dd", "client_message_id": "member-post-2"},
     ).status_code == 200
+
+
+def test_group_tools_permissions_votes_pin_and_transfer(client, db):
+    accounts = [_register(client, 'Group Test', 'gt_' + uuid.uuid4().hex[:8], f'987220000{i}') for i in range(4)]
+    (ta, a), (tb, b), (tc, c), (td, d) = accounts
+    for token, user in accounts[1:3]:
+        _make_friends(client, ta, a, token, user)
+    room = _create_group(client, ta, 'Plans', [b['id'], c['id']])
+    url = f'/api/chat/groups/{room}'
+
+    def hdr(token):
+        return {'Authorization': f'Bearer {token}'}
+
+    def change(token, action, status=200, **kw):
+        response = client.post(url + '/tools', headers=hdr(token), json=dict(action=action, **kw))
+        assert response.status_code == status, response.get_json()
+
+    def details(token):
+        return client.get(url, headers=hdr(token)).get_json()['data']
+
+    change(td, 'tag', 404, tag='Outsider')
+    change(tb, 'tag', 400, tag='Admin')
+    change(tb, 'tag', tag='Coach')
+    assert next(m for m in details(ta)['members'] if m['id'] == b['id'])['member_tag'] == 'Coach'
+    change(tb, 'pin', 403, message_id=1)
+    change(ta, 'pin', 404, message_id=999999)
+    msg = client.post(f'/api/chat/rooms/{room}/messages', headers=hdr(ta),
+                      json={'message': 'enc:v1:00:11', 'client_message_id': 'pin-test'})
+    assert msg.status_code in (200, 201)
+    mid = db.execute('SELECT max(id) FROM official_chat_messages WHERE room_id=?', (room,)).fetchone()[0]
+    change(ta, 'pin', message_id=mid, hours=168)
+    assert details(tb)['pin']['id'] == mid
+    db.execute('INSERT INTO chat_message_hides (user_id, message_id) VALUES (?,?)', (b['id'], mid))
+    db.commit()
+    assert details(tb)['pin'] is None
+    change(ta, 'unpin', 409, message_id=mid+1)
+    change(ta, 'unpin', message_id=mid)
+    assert details(ta)['pin'] is None
+
+    payload = 'enc:v1:aad:' + '00'*12 + ':' + '0a'*50
+    change(tb, 'poll', 400, payload='plaintext', size=2)
+    change(tb, 'poll', 400, payload=payload, size=25)
+    change(tb, 'poll', payload=payload, size=3)
+    poll_id = details(ta)['poll']['id']
+    change(ta, 'poll', 409, payload=payload, size=2)
+    change(tc, 'vote', 400, poll_id=poll_id, choice=True)
+    change(tc, 'vote', 400, poll_id=poll_id, choice=3)
+    change(td, 'vote', 404, poll_id=poll_id, choice=1)
+    change(tc, 'vote', poll_id=poll_id, choice=1)
+    change(tc, 'vote', poll_id=poll_id, choice=0)
+    assert details(ta)['poll']['counts'] == [1, 0, 0]
+    assert details(ta)['poll']['mine'] is None
+    assert details(tc)['poll']['mine'] == 0
+    assert all('poll_choice' not in m for m in details(ta)['members'])
+    change(tc, 'vote', poll_id=poll_id, choice=None)
+    assert details(tb)['poll']['counts'] == [0, 0, 0]
+    change(tc, 'close_poll', 403, poll_id=poll_id)
+    change(tb, 'close_poll', poll_id=poll_id)
+    change(tc, 'vote', 409, poll_id=poll_id, choice=0)
+    client.patch(url+'/settings', headers=hdr(ta), json={'only_admins_post': True})
+    change(tb, 'poll', 403, payload=payload, size=2)
+    change(ta, 'poll', payload=payload, size=2)
+    change(tb, 'vote', 409, poll_id=poll_id, choice=1)
+    new_id = details(tb)['poll']['id']
+    change(tc, 'vote', poll_id=new_id, choice=1)
+    assert details(ta)['poll']['counts'] == [0, 1]
+    assert client.delete(url+f"/members/{c['id']}", headers=hdr(ta)).status_code == 200
+    assert details(ta)['poll']['counts'] == [0, 0]
+    change(tc, 'vote', 404, poll_id=new_id, choice=0)
+    change(ta, 'transfer', 409, user_id=b['id'])
+    assert client.patch(url+f"/members/{b['id']}/role", headers=hdr(ta), json={'role':'admin'}).status_code == 200
+    change(tb, 'transfer', 403, user_id=a['id'])
+    change(ta, 'transfer', user_id=b['id'])
+    assert details(tb)['is_creator']
+    assert details(ta)['my_role'] == 'admin'
+    change(ta, 'transfer', 403, user_id=b['id'])
+    assert client.post('/api/chat/groups', headers=hdr(ta), json={
+        'name':'Over capacity', 'member_ids':list(range(200, 250)),
+    }).status_code == 400
+    events = details(tb)['events']
+    codes = [event['kind'] for event in events]
+    assert codes == ['created', 'pin', 'unpin', 'poll', 'close_poll', 'only_admins_post_1',
+                     'poll', 'member_removed', 'promoted', 'transfer']
+    assert all(set(event) == {'id', 'kind', 'created_at'} for event in events)
+    assert client.post(f'/api/chat/rooms/{room}/clear', headers=hdr(tb)).status_code == 200
+    assert details(tb)['events'] == []
+    assert details(ta)['events'] == events
+    change(ta, 'close_poll', poll_id=new_id)
+    assert [e['kind'] for e in details(tb)['events']] == ['close_poll']

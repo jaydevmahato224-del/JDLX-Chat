@@ -29,6 +29,7 @@ from database import (
     reset_request_db,
 )
 from jwt_config import get_jwt_secret
+from group_tools import GroupActionError, apply_group_action, group_tools, record_group_event
 from media_signing import refresh_media_url, signed_media_url, verify_media_signature
 from notifications.notification_service import send_chat_device_push, send_chat_push
 from utils.response_utils import success_response, error_response
@@ -3977,20 +3978,26 @@ def _coerce_group_setting_bool(value):
 
 
 def _parse_group_member_ids(raw_ids, actor_id=None):
-    """Normalise a member-id list (dedupe, drop the actor, cap at 49)."""
+    """Normalise a member-id list (dedupe and drop the actor without silently dropping selections)."""
     if not isinstance(raw_ids, list):
         return None
     ids = []
     for raw in raw_ids:
+        if isinstance(raw, bool) or (isinstance(raw, float) and not raw.is_integer()):
+            return None
         try:
             uid = int(raw)
         except (TypeError, ValueError):
+            return None
+        if uid > 2**53 - 1:
             return None
         if uid <= 0 or (actor_id is not None and uid == actor_id):
             continue
         if uid not in ids:
             ids.append(uid)
-    return ids[:49]
+            if len(ids) >= MAX_GROUP_MEMBERS:
+                break  # Both callers reject this many additional members.
+    return ids
 
 
 def get_chat_room_for_user(cursor, room_id, user_id):
@@ -4029,7 +4036,7 @@ def get_chat_room_for_user(cursor, room_id, user_id):
 
 def _group_member_rows(cursor, room_id, viewer_id=None):
     cursor.execute(
-        """SELECT gm.user_id, gm.role, gm.joined_at,
+        """SELECT gm.user_id, gm.role, gm.joined_at, gm.member_tag,
                   u.name, u.username, u.profile_image,
                   CASE WHEN u.last_seen_at >= datetime('now', '-90 seconds')
                        THEN 1 ELSE 0 END AS is_online
@@ -5522,6 +5529,8 @@ def create_chat_group():
         return error_response("Too many groups created. Please try again later.", 429)
 
     data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return error_response("Expected group details", 400)
     name = _clean_group_title(data.get('name') or data.get('title'))
     if len(name) < 2:
         return error_response("Group name must be at least 2 characters", 400)
@@ -5578,6 +5587,7 @@ def create_chat_group():
             f"Added to {name}",
             f"@{actor} added you to the group \"{name}\""
         )
+        record_group_event(cursor, room_id, 'created')
         conn.commit()
 
         conversation = _build_group_conversation(cursor, room_id, my_id)
@@ -5608,7 +5618,47 @@ def get_chat_group(room_id):
         group = _group_details(cursor, room_id, my_id)
         if not group:
             return error_response("Group not found or you are not a member", 404)
+        group.update(group_tools(cursor, room_id, my_id))
         return success_response(group, "Group retrieved")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/groups/<int:room_id>/tools', methods=['POST'])
+@chat_token_required
+def change_group_tools(room_id):
+    uid = request.chat_user['user_id']
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return error_response('Expected a group action', 400)
+    if not check_chat_rate_limit('group_tools', f'user_{uid}', max_requests=60, window_seconds=60):
+        return error_response('Too many group updates. Try again shortly.', 429)
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        # Authorize against current membership in the same transaction as
+        # the change. In particular, a late vote cannot hit a replacement poll.
+        cursor.execute("BEGIN IMMEDIATE")
+        room, allowed = get_chat_room_for_user(cursor, room_id, uid)
+        if not allowed or room.get('room_type') != 'group':
+            conn.rollback()
+            return error_response('Group unavailable', 404)
+        apply_group_action(cursor, room, uid, data)
+        if data['action'] in ('transfer', 'pin', 'unpin', 'poll', 'close_poll'):
+            record_group_event(cursor, room_id, data['action'])
+        transfer = data['action'] == 'transfer'
+        members = _group_member_ids(cursor, room_id) if transfer else []
+        conn.commit()
+        if transfer:
+            _broadcast_group_metadata_update(room_id, members, action='owner_changed', actor_id=uid)
+        else:
+            # The room only gets an invalidation. Votes and private results
+            # never travel in a broadcast or an inbox notification.
+            broadcast_supabase_chat_event([(f'chat_room_{room_id}', 'group_tools_updated', {'room_id': room_id})])
+        return success_response({'room_id': room_id}, 'Group updated')
+    except GroupActionError as exc:
+        conn.rollback()
+        return error_response(str(exc), exc.status)
     finally:
         conn.close()
 
@@ -5633,6 +5683,8 @@ def rename_chat_group(room_id):
 
         cursor.execute("UPDATE official_chat_rooms SET title = ? WHERE id = ?", (name, room_id))
         member_ids = _group_member_ids(cursor, room_id)
+        if group['title'] != name:
+            record_group_event(cursor, room_id, 'renamed')
         conn.commit()
         _broadcast_group_metadata_update(room_id, member_ids, action='renamed', actor_id=my_id)
         return success_response(_group_details(cursor, room_id, my_id), "Group renamed")
@@ -5680,6 +5732,7 @@ def update_chat_group_avatar(room_id):
             (avatar or None, room_id)
         )
         member_ids = _group_member_ids(cursor, room_id)
+        record_group_event(cursor, room_id, 'avatar_updated')
         conn.commit()
         _broadcast_group_metadata_update(room_id, member_ids, action='avatar_updated', actor_id=my_id)
         return success_response(
@@ -5702,6 +5755,8 @@ def update_chat_group_settings(room_id):
     if not check_chat_rate_limit("group_settings", f"user_{my_id}", max_requests=30, window_seconds=300):
         return error_response("Too many group setting updates. Please wait a moment.", 429)
     data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return error_response("Expected group details", 400)
     updates = {}
     if 'description' in data:
         updates['description'] = _clean_group_description(data.get('description'))
@@ -5742,6 +5797,10 @@ def update_chat_group_settings(room_id):
                 f"{group['title']} settings updated",
                 f"@{actor} updated {' and '.join(changed)} in \"{group['title']}\""
             )
+        for key, value in updates.items():
+            if group.get(key) != value:
+                code = key if key == 'description' else f"{key}_{int(value)}"
+                record_group_event(cursor, room_id, code)
         conn.commit()
         _broadcast_group_metadata_update(room_id, member_ids, action='settings_updated', actor_id=my_id)
         return success_response(_group_details(cursor, room_id, my_id), "Group settings updated")
@@ -5759,6 +5818,8 @@ def update_chat_group_member_role(room_id, member_id):
     """
     my_id = request.chat_user['user_id']
     data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return error_response("Expected group details", 400)
     role = str(data.get('role') or '').strip().lower()
     if role not in ('admin', 'member'):
         return error_response("Role must be 'admin' or 'member'", 400)
@@ -5768,6 +5829,7 @@ def update_chat_group_member_role(room_id, member_id):
     conn = get_db()
     try:
         cursor = conn.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
         group = _group_details(cursor, room_id, my_id)
         if not group:
             return error_response("Group not found or you are not a member", 404)
@@ -5803,6 +5865,7 @@ def update_chat_group_member_role(room_id, member_id):
             (member_id, room_id, title[:120], message[:500])
         )
         member_ids = _group_member_ids(cursor, room_id)
+        record_group_event(cursor, room_id, 'promoted' if role == 'admin' else 'demoted')
         conn.commit()
         _broadcast_group_metadata_update(room_id, member_ids, action='role_updated', actor_id=my_id)
         return success_response(_group_details(cursor, room_id, my_id), "Member role updated")
@@ -5818,13 +5881,18 @@ def add_chat_group_members(room_id):
         return error_response("Too many member changes. Please try again later.", 429)
 
     data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return error_response("Expected group details", 400)
     new_ids = _parse_group_member_ids(data.get('member_ids'), my_id)
     if not new_ids:
         return error_response("Select at least one friend to add", 400)
+    if len(new_ids) >= MAX_GROUP_MEMBERS:
+        return error_response(f"A group can have at most {MAX_GROUP_MEMBERS} members", 400)
 
     conn = get_db()
     try:
         cursor = conn.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
         group = _group_details(cursor, room_id, my_id)
         if not group:
             return error_response("Group not found or you are not a member", 404)
@@ -5870,6 +5938,7 @@ def add_chat_group_members(room_id):
             f"@{actor} added you to the group \"{group['title']}\""
         )
         all_member_ids = _group_member_ids(cursor, room_id)
+        record_group_event(cursor, room_id, 'members_added')
         conn.commit()
         _broadcast_group_metadata_update(room_id, all_member_ids, action='members_added', actor_id=my_id)
         _dispatch_chat_pushes(
@@ -5894,6 +5963,7 @@ def remove_chat_group_member(room_id, member_id):
     conn = get_db()
     try:
         cursor = conn.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
         group = _group_details(cursor, room_id, my_id)
         if not group:
             return error_response("Group not found or you are not a member", 404)
@@ -5937,6 +6007,7 @@ def remove_chat_group_member(room_id, member_id):
              f"You were removed from the group \"{group['title']}\"")
         )
         remaining_ids = _group_member_ids(cursor, room_id)
+        record_group_event(cursor, room_id, 'member_removed')
         conn.commit()
         _broadcast_group_metadata_update(room_id, [*remaining_ids, member_id], action='member_removed', actor_id=my_id)
         return success_response(_group_details(cursor, room_id, my_id), "Member removed")
@@ -5951,6 +6022,7 @@ def leave_chat_group(room_id):
     conn = get_db()
     try:
         cursor = conn.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
         cursor.execute("SELECT * FROM official_chat_rooms WHERE id = ? AND room_type = 'group'", (room_id,))
         row = cursor.fetchone()
         if not row:
@@ -6013,11 +6085,16 @@ def leave_chat_group(room_id):
                 )
             else:
                 # Nobody left: retire the room so it disappears from every inbox.
+                cursor.execute("DELETE FROM official_chat_group_tools WHERE room_id = ?", (room_id,))
                 cursor.execute(
                     "UPDATE official_chat_rooms SET status = 'deleted' WHERE id = ?",
                     (room_id,)
                 )
         remaining_ids = _group_member_ids(cursor, room_id)
+        if remaining_ids:
+            record_group_event(cursor, room_id, 'member_left')
+        else:
+            cursor.execute('DELETE FROM official_chat_group_events WHERE room_id=?', (room_id,))
         conn.commit()
         _broadcast_group_metadata_update(room_id, [*remaining_ids, my_id], action='member_left', actor_id=my_id)
         return success_response(
@@ -7389,6 +7466,8 @@ def _delete_chat_room_scope(cursor, room_id):
         cursor.execute(f"DELETE FROM chat_message_reactions WHERE message_id IN ({marks})", message_ids)
     cursor.execute("DELETE FROM official_chat_messages WHERE room_id = ?", (room_id,))
     for table in (
+        "official_chat_group_tools",
+        "official_chat_group_events",
         "official_chat_room_clears",
         "official_chat_read_state",
         "chat_typing",
@@ -7478,6 +7557,8 @@ def delete_chat_account_data(cursor, user_id):
         cursor.execute(f"DELETE FROM chat_message_reactions WHERE message_id IN ({marks})", authored_ids)
     cursor.execute("DELETE FROM official_chat_messages WHERE user_id = ?", (user_id,))
 
+    cursor.execute("""UPDATE official_chat_group_tools SET poll_id=NULL,poll_creator=NULL,
+                      poll_payload=NULL,poll_size=NULL,poll_until=NULL WHERE poll_creator=?""", (user_id,))
     # Room participation state.
     cursor.execute("DELETE FROM official_chat_message_saves WHERE user_id = ?", (user_id,))
     cursor.execute("DELETE FROM official_chat_room_clears WHERE user_id = ?", (user_id,))
@@ -9236,6 +9317,12 @@ def clear_room_history(room_id):
                    cleared_at = excluded.cleared_at""",
             (room_id, my_id, max_id, max_call_id)
         )
+        if room.get("room_type") == "group":
+            cursor.execute(
+                '''UPDATE official_chat_room_clears SET cleared_upto_event_id=COALESCE(
+                       (SELECT MAX(id) FROM official_chat_group_events WHERE room_id=?),0)
+                   WHERE room_id=? AND user_id=?''', (room_id, room_id, my_id)
+            )
 
         # Resolve unread state while respecting caller's Ghost Mode receipt privacy.
         my_ghost = get_ghost_settings_for_user(cursor, my_id)

@@ -1,7 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { spacerPxForFormat } from '../utils/adPolicy'
 import { ArrowUpRight } from 'lucide-react'
 import {
   dismissEmptyAdFrame,
+  revealAdFrame,
   fetchAdDebugState,
   getAdsConfigSnapshot,
   getAdsSnapshot,
@@ -35,7 +37,6 @@ export function useChatAds({ placement, eligible, dark, banner = true, native = 
 function SponsoredFrame({ height, zone }) {
   const frame = useRef(null)
   const [ready, setReady] = useState(false)
-  const [hasPanel, setHasPanel] = useState(false)
 
   useLayoutEffect(() => {
     // Even an old worker returning the app shell can trigger iframe.onload.
@@ -47,7 +48,7 @@ function SponsoredFrame({ height, zone }) {
       if (event.data === 'jdlx:slot:ready') setReady(true)
       if (event.data === 'jdlx:slot:panel') {
         clearTimeout(timeout)
-        setHasPanel(true)
+        revealAdFrame()
       }
       if (event.data === 'jdlx:slot:empty') dismissEmptyAdFrame()
     }
@@ -61,12 +62,13 @@ function SponsoredFrame({ height, zone }) {
   return (
     <aside
       aria-label="Sponsored"
-      className="flex shrink-0 flex-col border-t border-slate-400/20"
+      aria-hidden={!height}
+      inert={!height}
+      className="shrink-0 overflow-hidden"
       style={{ height }}
     >
-      <span className="flex items-center justify-between px-3 pt-1.5 text-[10px] font-medium opacity-75">
+      <span className="block h-5 border-t border-slate-400/20 px-3 text-[10px] font-medium leading-5 opacity-75">
         Sponsored · Monetag
-        {!hasPanel && <span>Loading…</span>}
       </span>
       <iframe
         ref={frame}
@@ -76,7 +78,9 @@ function SponsoredFrame({ height, zone }) {
         referrerPolicy="no-referrer"
         loading="eager"
         scrolling="no"
-        className="block min-h-0 w-full flex-1 border-0"
+        tabIndex={height ? 0 : -1}
+        className="block w-full border-0"
+        height={spacerPxForFormat('inpage') - 20}
         style={{ visibility: ready ? 'visible' : 'hidden' }}
       />
     </aside>
@@ -86,10 +90,10 @@ function SponsoredFrame({ height, zone }) {
 // Removing the slot also unloads the isolated web document and its script.
 export default function ChatAdSlot() {
   const snapshot = useSyncExternalStore(subscribeAds, getAdsSnapshot, getAdsSnapshot)
-  if (!snapshot?.spacerPx) return null
   if (snapshot.visibleFormat === 'inpage') {
-    return <SponsoredFrame height={snapshot.spacerPx} zone={snapshot.inpageZone || ''} />
+    return <SponsoredFrame key={snapshot.inpageZone} height={snapshot.spacerPx} zone={snapshot.inpageZone || ''} />
   }
+  if (!snapshot?.spacerPx) return null
   if (snapshot.sponsoredLink) {
     return (
       <aside

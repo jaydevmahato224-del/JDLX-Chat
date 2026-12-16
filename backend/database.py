@@ -1391,6 +1391,8 @@ def chat_schema_is_current():
         "official_chat_read_state",
         "official_chat_calls",
         "official_chat_group_members",
+        "official_chat_group_tools",
+        "official_chat_group_events",
         "chat_blocks",
         "chat_reports",
         "official_chat_notifications",
@@ -1426,6 +1428,7 @@ def chat_schema_is_current():
         "oauth_handoff_codes",
     )
     required_columns = {
+        "official_chat_group_members": {"member_tag", "poll_id", "poll_choice"},
         "official_chat_rooms": {
             "status", "assigned_specialist", "last_message", "last_message_at",
             "username", "user_two_id", "room_type", "e2e_secret", "avatar",
@@ -1444,7 +1447,7 @@ def chat_schema_is_current():
             "visible_last_read_id",
         },
         "official_chat_room_clears": {
-            "cleared_upto_call_id",
+            "cleared_upto_call_id", "cleared_upto_event_id",
         },
         "official_chat_calls": {
             "candidates", "callee_id", "call_type", "state", "offer_sdp",
@@ -3174,6 +3177,26 @@ def init_db():
         PRIMARY KEY(room_id, user_id)
     )''')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_group_members_user ON official_chat_group_members(user_id, room_id)')
+    # A vote belongs to the membership, so leaving or being removed also
+    # removes it. A new poll has a fresh ID and never inherits older votes.
+    ensure_columns('official_chat_group_members', [
+        ('member_tag', "TEXT DEFAULT ''"),
+        ('poll_id', 'TEXT'),
+        ('poll_choice', 'INTEGER'),
+    ])
+    cursor.execute('''CREATE TABLE IF NOT EXISTS official_chat_group_tools (
+        room_id INTEGER PRIMARY KEY,
+        pin_id INTEGER, pin_until INTEGER,
+        poll_id TEXT, poll_creator INTEGER, poll_payload TEXT,
+        poll_size INTEGER, poll_until INTEGER
+    )''')
+
+    cursor.execute('''CREATE TABLE IF NOT EXISTS official_chat_group_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, room_id INTEGER NOT NULL,
+        kind TEXT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )''')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_group_events ON official_chat_group_events(room_id, id)')
+    ensure_columns('official_chat_room_clears', [('cleared_upto_event_id', 'INTEGER DEFAULT 0')])
 
     # Safety controls: user blocks (either direction stops DMs) and abuse
     # reports that admins can review.

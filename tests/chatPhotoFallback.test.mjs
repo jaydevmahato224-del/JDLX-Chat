@@ -20,8 +20,10 @@ test('ChatMessageList ChatPhoto keeps proper proportions while loading or failed
 
   assert.match(list, /variant="single"/)
   assert.match(list, /variant="album"/)
-  assert.match(list, /min-h-\[176px\]/)
-  assert.match(list, /min-h-\[172px\]/)
+  assert.match(list, /aspect-\[5\/4\].*group\/single/)
+  assert.match(list, /w-full h-full rounded-xl border flex flex-col items-center/)
+  assert.match(list, /w-full h-full rounded-xl border \$\{placeholderSurfaceClass\}/)
+  assert.match(list, /className="relative w-full h-full"[\s\S]*?!isLoaded/)
   assert.match(list, /Photo didn&apos;t load/)
   assert.match(list, /Tap to reload/)
   assert.match(list, /Loading photo…/)

@@ -3011,7 +3011,7 @@ export const useChatStore = create((set, get) => ({
       })
       const json = await res.json().catch(() => null)
       if (!res.ok || !json?.success) {
-        return { success: false, error: json?.message || json?.error || 'Could not load group details' }
+        return { success: false, status: res.status, error: json?.message || json?.error || 'Could not load group details' }
       }
       return { success: true, group: json.data || null }
     } catch (e) {
@@ -3135,6 +3135,7 @@ export const useChatStore = create((set, get) => ({
           }
           if (group?.my_role) next.my_role = group.my_role
           if (group?.creator_id !== undefined) next.creator_id = group.creator_id
+          if (group?.is_creator !== undefined) next.is_creator = Boolean(group.is_creator)
           return next
         }
         return {
@@ -3235,6 +3236,7 @@ export const useChatStore = create((set, get) => ({
       }
       if (groupDetails?.my_role) next.my_role = groupDetails.my_role
       if (groupDetails?.creator_id !== undefined) next.creator_id = groupDetails.creator_id
+      if (groupDetails?.is_creator !== undefined) next.is_creator = Boolean(groupDetails.is_creator)
       if (groupDetails?.description !== undefined) next.description = groupDetails.description
       if (groupDetails?.only_admins_post !== undefined) next.only_admins_post = Boolean(groupDetails.only_admins_post)
       if (groupDetails?.members_can_add !== undefined) next.members_can_add = Boolean(groupDetails.members_can_add)
@@ -4091,6 +4093,10 @@ export const useChatStore = create((set, get) => ({
           })
           .on('broadcast', { event: 'group_updated' }, () => {
             scheduleConversationsRefresh(get, 100)
+            window.dispatchEvent(new CustomEvent('jdlx:group-update', { detail: { roomId } }))
+          })
+          .on('broadcast', { event: 'group_tools_updated' }, () => {
+            window.dispatchEvent(new CustomEvent('jdlx:group-update', { detail: { roomId } }))
           })
           .on('presence', { event: 'sync' }, () => {
             if (get().ghostSettings?.hide_online_status || isGroupConversation(get().activeConversation)) {

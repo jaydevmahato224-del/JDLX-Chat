@@ -125,7 +125,7 @@ test('placement tags mirror the native allowlist pattern', () => {
 })
 
 test('spacer heights are reserved only for a visible format', () => {
-  assert.equal(spacerPxForFormat('inpage'), 164)
+  assert.equal(spacerPxForFormat('inpage'), 124)
   assert.equal(spacerPxForFormat('banner'), 58)
   assert.equal(spacerPxForFormat('native'), 132)
   assert.equal(spacerPxForFormat(null), 0)

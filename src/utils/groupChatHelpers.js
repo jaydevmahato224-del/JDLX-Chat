@@ -164,6 +164,12 @@ export function validateCreateGroupInput({ name = '', memberIds = [], myId = nul
       memberIds: cleanIds,
     }
   }
+  if (cleanIds.length > 49) {
+    return {
+      valid: false, field: 'members', error: 'Choose up to 49 friends',
+      name: trimmedName, memberIds: cleanIds,
+    }
+  }
   if (!cleanIds.length) {
     return {
       valid: false,

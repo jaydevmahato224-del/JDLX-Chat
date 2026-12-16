@@ -13,6 +13,7 @@ import {
   Hourglass,
   Image as ImageIcon,
   ImageOff,
+  Info,
   Lock,
   Minimize2,
   MoreVertical,
@@ -104,7 +105,7 @@ const ChatPhoto = memo(function ChatPhoto({
     if (hideReloadOverlay) {
       return isSingle ? (
         <div
-          className={`w-[min(252px,66vw)] min-h-[172px] rounded-xl border ${placeholderSurfaceClass}`}
+          className={`w-full h-full rounded-xl border ${placeholderSurfaceClass}`}
           aria-hidden="true"
         />
       ) : (
@@ -117,7 +118,7 @@ const ChatPhoto = memo(function ChatPhoto({
         <button
           type="button"
           onClick={src ? triggerReload : undefined}
-          className={`w-[min(252px,66vw)] min-h-[176px] rounded-xl border flex flex-col items-center justify-center gap-2.5 px-4 py-6 pb-9 text-center transition active:scale-[0.99] ${
+          className={`w-full h-full rounded-xl border flex flex-col items-center justify-center gap-1 px-2 pb-5 text-center transition active:scale-[0.99] ${
             src ? 'cursor-pointer hover:brightness-95' : 'cursor-default'
           } ${placeholderSurfaceClass}`}
         >
@@ -171,11 +172,7 @@ const ChatPhoto = memo(function ChatPhoto({
 
   return (
     <div
-      className={
-        isSingle
-          ? `relative w-full ${!isLoaded ? 'min-w-[220px] sm:min-w-[252px] min-h-[176px] rounded-xl overflow-hidden' : ''}`
-          : 'relative w-full h-full'
-      }
+      className="relative w-full h-full"
     >
       {!isLoaded && (
         <div
@@ -545,6 +542,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
   disappearingMode,
   activeRoomId,
   isGroupRoom,
+  memberTag,
   contactDisplayName,
   otherUserId,
   isLight,
@@ -610,6 +608,22 @@ const ChatMessageRow = memo(function ChatMessageRow({
     })
     return Object.values(map)
   }, [isAlbum, album])
+
+  if (m._isNotice) {
+    return (
+      <div className="my-3 flex flex-col items-center gap-2 text-center" data-room-notice="">
+        {showDateDivider && <span className="rounded-full bg-zinc-800/80 px-3 py-1 text-[10px] text-white">{formatMessageDateDivider(m.created_at)}</span>}
+        <div className={'inline-flex max-w-[88%] items-center gap-2 rounded-2xl border px-3 py-2 shadow-sm backdrop-blur-md ' +
+          (isLight ? 'border-amber-200/60 bg-white/95 text-slate-700' : 'border-white/10 bg-zinc-900/95 text-zinc-200')}>
+          {m.local ? <Lock className="h-3.5 w-3.5 shrink-0 text-amber-500" /> : <Info className="h-4 w-4 shrink-0 text-amber-500" />}
+          <span className="text-[11px] font-semibold leading-4">{m.notice}
+            {m.local && <span className="block text-[10px] font-normal opacity-70">Only on this device</span>}
+          </span>
+          <time className="shrink-0 text-[9px] tabular-nums opacity-65" dateTime={m.created_at}>{formatMessageTime(m.created_at)}</time>
+        </div>
+      </div>
+    )
+  }
 
   if (m && (m._isCallEvent || m.message_type === 'call')) {
     return (
@@ -678,9 +692,9 @@ const ChatMessageRow = memo(function ChatMessageRow({
             style={{ WebkitTouchCallout: 'none' }}
             className={`group relative min-w-0 max-w-full jdlx-stealth-msg ${
               isAlbum
-                ? 'p-1 sm:p-1.5 w-[min(280px,76vw)] sm:w-[320px] max-w-full'
+                ? 'p-1 w-[min(252px,72vw)] sm:w-[276px] max-w-full'
                 : isImage
-                  ? 'p-1.5 w-[min(300px,76vw)] sm:w-[350px] max-w-full'
+                  ? 'p-1 w-[min(240px,70vw)] sm:w-[264px] max-w-full'
                   : 'px-3.5 py-2 sm:px-4 sm:py-2.5 text-[13px] sm:text-[14px]'
             } break-words leading-relaxed shadow-sm select-none md:select-text ${bubbleCorners} ${
               isUser
@@ -717,6 +731,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                 isLight ? 'text-amber-700' : 'text-amber-400'
               }`}>
                 {m.sender_name || 'Member'}
+                {memberTag && <span className="ml-2 break-all text-[10px] font-medium opacity-75">· {memberTag}</span>}
               </p>
             )}
 
@@ -779,7 +794,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
 
                   {album.length === 3 && (
                     <div className="grid grid-cols-2 gap-1 rounded-xl overflow-hidden bg-black/20">
-                      <div className={`col-span-2 relative aspect-[16/10] overflow-hidden group/cell ${isLight ? 'bg-slate-200/60' : 'bg-zinc-900/60'}`}>
+                      <div className={`col-span-2 relative aspect-[2/1] overflow-hidden group/cell ${isLight ? 'bg-slate-200/60' : 'bg-zinc-900/60'}`}>
                         <ChatPhoto
                           src={album[0]._previewUrl || chatMediaSource(album[0])}
                           alt="Photo 1"
@@ -1119,7 +1134,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                 )}
 
                 {isImage && (
-                  <div className={`relative overflow-hidden rounded-xl cursor-pointer group/single select-none ${isLight ? 'bg-slate-200/70' : 'bg-black/30'} ${hasText ? 'mb-2' : ''}`}>
+                  <div className={`relative w-full aspect-[5/4] overflow-hidden rounded-xl cursor-pointer group/single select-none ${isLight ? 'bg-slate-200/70' : 'bg-black/30'} ${hasText ? 'mb-2' : ''}`}>
                     <ChatPhoto
                       src={m._previewUrl || chatMediaSource(m)}
                       alt="Attachment"
@@ -1133,10 +1148,9 @@ const ChatMessageRow = memo(function ChatMessageRow({
                         if (m._uploading || m._uploadFailed || m._failed || (typeof m.id === 'number' && m.id < 0)) return
                         openLightbox(chatMediaSource(m), allChatImages, singleImageIdx >= 0 ? singleImageIdx : 0)
                       }}
-                      className={`block w-full rounded-xl object-contain transition-[filter] duration-200 ${
+                      className={`block w-full h-full rounded-xl object-cover object-center transition-[filter] duration-200 ${
                         m._uploading ? 'filter brightness-75' : ''
                       }`}
-                      style={{ maxHeight: 'min(440px, 62dvh)' }}
                     />
                     <CellUploadOverlay pm={m} onRetryAnyMessage={handleRetryAnyMessage} onCompressAndRetry={handleCompressAndRetryUpload} onCancelUpload={handleCancelUpload} />
 
@@ -1392,6 +1406,7 @@ const ChatMessageList = memo(function ChatMessageList({
   chatUserUsername,
   activeRoomId,
   isGroupRoom,
+  groupTags,
   contactDisplayName,
   otherUserId,
   isLight,
@@ -1526,12 +1541,12 @@ const ChatMessageList = memo(function ChatMessageList({
         const isPrevCall = Boolean(prevMsg && (prevMsg._isCallEvent || prevMsg.message_type === 'call'))
         const isNextCall = Boolean(nextMsg && (nextMsg._isCallEvent || nextMsg.message_type === 'call'))
 
-        const isFirstInGroup = isCurrentCall || isPrevCall || !(
+        const isFirstInGroup = isCurrentCall || isPrevCall || prevMsg?._isNotice || !(
           sameChatSender(prevMsg, m) &&
           curDateStr === prevDateStr
         )
 
-        const isLastInGroup = isCurrentCall || isNextCall || !(
+        const isLastInGroup = isCurrentCall || isNextCall || nextMsg?._isNotice || !(
           sameChatSender(nextMsg, m) &&
           curDateStr === nextDateStr
         )
@@ -1585,6 +1600,7 @@ const ChatMessageList = memo(function ChatMessageList({
             disappearingMode={disappearingMode}
             activeRoomId={activeRoomId}
             isGroupRoom={isGroupRoom}
+            memberTag={groupTags?.get(String(m.user_id))}
             contactDisplayName={contactDisplayName}
             otherUserId={otherUserId}
             isLight={isLight}

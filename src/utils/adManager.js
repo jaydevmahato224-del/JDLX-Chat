@@ -31,6 +31,7 @@ const websiteLink = isNativePlatform() ? '' : getWebsiteAdLink()
 const inpagePushEnabled = !isNativePlatform() && getMonetagInPageEnabled()
 const websiteAdsEnabled = !!websiteLink || inpagePushEnabled
 let frameUnavailable = false
+let panelVisible = false
 
 // Mobile single-pane only (mirrors chatUiHelpers.isWideChatViewport's 768px
 // breakpoint): on wide layouts the conversation pane is visible next to the
@@ -123,7 +124,7 @@ export function pauseAdsForDialog() {
 function emitSnapshot() {
   const next = {
     visibleFormat: state.shownFormat,
-    spacerPx: spacerPxForFormat(state.shownFormat),
+    spacerPx: state.shownFormat === 'inpage' && !panelVisible ? 0 : spacerPxForFormat(state.shownFormat),
     sponsoredLink: state.shownFormat === 'smartlink' ? (state.smartlinkUrl || websiteLink) : undefined,
     inpageZone: state.shownFormat === 'inpage' ? (state.inpageZone || '') : '',
   }
@@ -241,6 +242,7 @@ async function nativeShow(format, placement, dark) {
 }
 
 async function hideAds() {
+  panelVisible = false
   state.shownFormat = null
   state.shownPlacement = null
   emitSnapshot()
@@ -313,6 +315,7 @@ export async function evaluateAds() {
 
   if (config) {
     state.smartlinkUrl = config.smartlink_url || ''
+    if (state.inpageZone !== (config.inpage_zone || '')) panelVisible = false
     state.inpageZone = config.inpage_zone || ''
   }
 
@@ -334,6 +337,7 @@ export async function evaluateAds() {
       await hideAds()
       return
     }
+    if (state.shownPlacement !== gateAfterConfig.placement || nextFormat !== 'inpage') panelVisible = false
     state.shownPlacement = gateAfterConfig.placement
     state.shownFormat = nextFormat
     emitSnapshot()
@@ -386,12 +390,21 @@ export async function evaluateAds() {
   }
 }
 
+// Keep the New Chat button and list in sync with the actual visible panel.
+export function revealAdFrame() {
+  if (state.shownFormat !== 'inpage' || frameUnavailable) return
+  panelVisible = true
+  emitSnapshot()
+}
+
 // A timeout, blocked script or dismissed panel ends this attempt. Re-run
 // all gates before falling back to the separately configured Direct Link.
 // A config refresh or resize must not keep requesting an empty frame.
 export function dismissEmptyAdFrame() {
   if (state.shownFormat !== 'inpage') return
   frameUnavailable = true
+  panelVisible = false
+  emitSnapshot()
   evaluateAds().catch(() => {})
 }
 

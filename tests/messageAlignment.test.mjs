@@ -78,8 +78,10 @@ test('direct chats resolve by id and disambiguate equal display names only', () 
 })
 
 test('mobile media keeps WhatsApp-style compact widths', () => {
-  assert.match(source, /w-\[min\(280px,76vw\)\] sm:w-\[320px\]/)
-  assert.match(source, /w-\[min\(300px,76vw\)\] sm:w-\[350px\]/)
-  assert.match(source, /maxHeight: 'min\(440px, 62dvh\)'/)
+  assert.match(source, /w-\[min\(252px,72vw\)\] sm:w-\[276px\]/)
+  assert.match(source, /w-\[min\(240px,70vw\)\] sm:w-\[264px\]/)
+  assert.match(source, /aspect-\[5\/4\].*group\/single/)
+  assert.match(source, /w-full h-full rounded-xl object-cover object-center/)
+  assert.match(source, /openLightbox\(chatMediaSource\(m\), allChatImages, singleImageIdx/)
   assert.equal(source.includes('max-h-72'), false)
 })

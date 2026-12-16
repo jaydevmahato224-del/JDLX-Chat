@@ -1,3 +1,9 @@
+import { ChartNoAxesColumn } from 'lucide-react'
+import { GroupBar, GroupTools, MemberOptions, GroupPersonSearch } from '../components/GroupTools'
+import { useGroupRoom } from '../hooks/useGroupRoom'
+import { useRoomNotices } from '../hooks/useRoomNotices'
+import { groupMention, insertMention, searchGroupPeople } from '../utils/groupTools'
+import { withRoomNotices } from '../utils/roomNotices'
 import { useState, useEffect, useEffectEvent, useLayoutEffect, useRef, useCallback, useMemo, useSyncExternalStore } from 'react'
 import { useNavigate, Link } from 'react-router-dom'
 import { useShallow } from 'zustand/react/shallow'
@@ -610,13 +616,14 @@ export default function ChatConversation() {
     }
     return null
   }, [activeConversation, identityKeypair, identityNeedsPassphrase])
-  const activeGroupIsAdminEarly = Boolean(
-    activeConversation?.is_creator || activeConversation?.my_role === 'admin'
-  )
+  const [showContactInfoModal, setShowContactInfoModal] = useState(false)
+  const { groupDetails, groupDetailsLoading, groupError, refreshGroupDetails, groupAction, toolBusy } =
+    useGroupRoom(isGroupConversation(activeConversation) ? activeRoomId : null, chatUser?.id, showContactInfoModal, fetchGroupDetails)
+  const { addNotice, clearNotices, personal } = useRoomNotices(chatUser?.id, activeRoomId, activeConversation)
+  const groupPermissions = groupDetails ?? activeConversation
+  const activeGroupIsAdmin = Boolean(groupPermissions?.is_creator || groupPermissions?.my_role === 'admin')
   const activeGroupPostRestricted = Boolean(
-    isGroupConversation(activeConversation)
-    && activeConversation?.only_admins_post
-    && !activeGroupIsAdminEarly
+    isGroupConversation(activeConversation) && groupPermissions?.only_admins_post && !activeGroupIsAdmin
   )
   const isComposerSendDisabled = isBlockedConversation || Boolean(e2eeSendBlock) || activeGroupPostRestricted
 
@@ -707,7 +714,6 @@ export default function ChatConversation() {
     document.addEventListener('keydown', handleKeyDown)
     return () => document.removeEventListener('keydown', handleKeyDown)
   }, [showBroadcastComposer, broadcastSending])
-  const [showContactInfoModal, setShowContactInfoModal] = useState(false)
   const [contactMediaTab, setContactMediaTab] = useState('media') // 'media' | 'docs' | 'links'
   const [showMoodModal, setShowMoodModal] = useState(false)
   const [moodModalTab, setMoodModalTab] = useState('mine')
@@ -747,8 +753,15 @@ export default function ChatConversation() {
   const [newGroupError, setNewGroupError] = useState(null)
   const [creatingGroup, setCreatingGroup] = useState(false)
   const newGroupNameInputRef = useRef(null)
-  const [groupDetails, setGroupDetails] = useState(null)
-  const [groupDetailsLoading, setGroupDetailsLoading] = useState(false)
+  const [focusGroupPoll, setFocusGroupPoll] = useState(false)
+  const [memberQuery, setMemberQuery] = useState('')
+  const [friendQuery, setFriendQuery] = useState('')
+  const [adminsOnly, setAdminsOnly] = useState(false)
+  const openGroupPollSheet = () => {
+    setShowAttachmentTray(false)
+    setFocusGroupPoll(true)
+    setShowContactInfoModal(true)
+  }
   const [showAddGroupMembers, setShowAddGroupMembers] = useState(false)
   const [addGroupMemberIds, setAddGroupMemberIds] = useState([])
   const [groupActionBusy, setGroupActionBusy] = useState(false)
@@ -909,12 +922,12 @@ export default function ChatConversation() {
   ])
 
   const timelineItems = useMemo(
-    () => mergeRoomCallsWithMessages(messages, roomCalls, {
+    () => withRoomNotices(mergeRoomCallsWithMessages(messages, roomCalls, {
       activeRoomId,
       messagesHasMore,
       peerName: getContactDisplayName(activeConversation),
-    }),
-    [messages, roomCalls, activeRoomId, messagesHasMore, activeConversation, getContactDisplayName]
+    }), groupDetails?.events, personal, messagesHasMore),
+    [messages, roomCalls, activeRoomId, messagesHasMore, activeConversation, getContactDisplayName, groupDetails?.events, personal]
   )
 
   const getContactPrivateNote = useCallback((conv) => {
@@ -934,6 +947,8 @@ export default function ChatConversation() {
       ? [wallpaperKey(conv.id)].filter(Boolean)
       : editingNickname ? getNicknameKeys(conv).slice(0, 1) : getContactKeys(conv)
     if (keys.length === 0) return
+    if (editingNickname) addNotice(conv.id, updates.nickname.trim() ? 'You changed the contact name' : 'You restored the contact name')
+    if (typeof updates.note === 'string') addNotice(conv.id, updates.note.trim() ? 'You updated your private note' : 'You removed your private note')
     setContactCustomData((prev) => {
       let current = {}
       for (const k of keys) {
@@ -979,7 +994,7 @@ export default function ChatConversation() {
       }
       return next
     })
-  }, [])
+  }, [addNotice])
 
   const editingContactId = showContactInfoModal ? activeConversation?.id : null
   const savedNickname = editingContactId ? getContactCustomNickname(activeConversation) : ''
@@ -1084,9 +1099,10 @@ export default function ChatConversation() {
     if (!photo) saveContactCustomData(conv, { wallpaper: wallpaperId })
     triggerHaptic('light')
     const preset = CHAT_WALLPAPER_PRESETS.find((p) => p.id === wallpaperId)
+    addNotice(conv.id, photo || wallpaperId !== 'default' ? 'You changed the chat wallpaper' : 'You restored the default wallpaper')
     toast.success(photo ? 'Photo wallpaper applied' : `Wallpaper set to ${preset.label}`)
     return true
-  }, [activeRoomId, chatUser?.id, wallpaperPhoto, saveWallpaperPhoto, saveContactCustomData])
+  }, [activeRoomId, chatUser?.id, wallpaperPhoto, saveWallpaperPhoto, saveContactCustomData, addNotice])
 
   // ── STARRED / SAVED MESSAGES (Item 2.8 — encrypted per-user IndexedDB vault) ──
   const [showStarredModal, setShowStarredModal] = useState(false)
@@ -1465,8 +1481,11 @@ export default function ChatConversation() {
 
     const opt = DISAPPEARING_OPTIONS.find((o) => o.id === mode)
     const targetName = conv ? getContactDisplayName(conv) : 'this chat'
+    if (conv === activeConversation || sameId(fallbackId, activeRoomId)) {
+      addNotice(activeRoomId, mode === 'off' ? 'You turned off auto-delete' : 'You changed auto-delete to ' + (opt?.label || mode))
+    }
     toast.success(`Auto-delete for ${targetName}: ${opt ? opt.label : mode}`)
-  }, [activeConversation, activeRoomId, chatUser?.id, getContactKeys, getContactDisplayName])
+  }, [activeConversation, activeRoomId, chatUser?.id, getContactKeys, getContactDisplayName, addNotice])
 
   // Friends Bar Custom Settings & Sorting State
   const [friendsSortMode, setFriendsSortMode] = useState('online')
@@ -1904,10 +1923,11 @@ export default function ChatConversation() {
       return next
     })
 
+    addNotice(roomId, 'You muted notifications · ' + opt.label)
     toast.success(`Notifications muted: ${opt.label}`, {
       icon: '🔕'
     })
-  }, [chatUser?.id])
+  }, [chatUser?.id, addNotice])
 
   const unmuteRoom = useCallback((roomId) => {
     if (!roomId) return
@@ -1918,10 +1938,11 @@ export default function ChatConversation() {
       writeMutedRoomsPref(typeof localStorage !== 'undefined' ? localStorage : null, chatUser?.id, next)
       return next
     })
+    addNotice(roomId, 'You unmuted notifications')
     toast.success('Notifications unmuted for this chat', {
       icon: '🔔'
     })
-  }, [chatUser?.id])
+  }, [chatUser?.id, addNotice])
 
   // Prune expired mutes periodically
   useEffect(() => {
@@ -2900,6 +2921,7 @@ export default function ChatConversation() {
     const handleRoomCleared = (event) => {
       const { roomId: clearedRoomId, uid: eventUid } = event?.detail || {}
       if (!clearedRoomId || (eventUid && chatUser?.id && !sameId(eventUid, chatUser.id))) return
+      clearNotices(clearedRoomId)
       draftRecovery.cancel(clearedRoomId)
       if (sameId(useChatStore.getState().activeRoomId, clearedRoomId)) {
         seenTimestampsRef.current.clear()
@@ -2939,7 +2961,7 @@ export default function ChatConversation() {
     }
     window.addEventListener('jdlx:chat-room-cleared', handleRoomCleared)
     return () => window.removeEventListener('jdlx:chat-room-cleared', handleRoomCleared)
-  }, [chatUser?.id, draftRecovery])
+  }, [chatUser?.id, draftRecovery, clearNotices])
 
   // Hidden conversation IDs removed from chat list (persisted in localStorage).
   // Completely independent of friend / unfriend flow.
@@ -3058,11 +3080,12 @@ export default function ChatConversation() {
       chatUser?.id,
       next
     )
+    addNotice(roomId, wasPinned ? 'You unpinned this chat' : 'You pinned this chat')
     toast.success(wasPinned ? 'Chat unpinned' : 'Chat pinned to top', {
       icon: wasPinned ? '📌' : '⭐',
       duration: 2000
     })
-  }, [chatUser?.id])
+  }, [chatUser?.id, addNotice])
 
   // Hide a conversation from the chat list. Does NOT delete messages, does NOT
   // touch the friend / unfriend relationship. Completely standalone option.
@@ -3109,84 +3132,36 @@ export default function ChatConversation() {
   }, [])
 
   // ── Group chat state/actions (member list, rename, add/remove, leave) ──
-  const groupDetailsRef = useRef(groupDetails)
-  groupDetailsRef.current = groupDetails
-
   useEffect(() => {
     if (!activeRoomId && !teamUpdatesOpen && mobileView === 'chat') {
       setMobileView('list')
       setShowContactInfoModal(false)
       setShowAddGroupMembers(false)
-      setGroupDetails(null)
     }
   }, [activeRoomId, teamUpdatesOpen, mobileView])
 
   useEffect(() => {
     if (!showContactInfoModal) {
-      setGroupDetails(null)
       setIsEditingGroupName(false)
       setIsEditingGroupDescription(false)
       setShowAddGroupMembers(false)
-      return undefined
+      setMemberQuery('')
+      setAdminsOnly(false)
+      setFocusGroupPoll(false)
     }
-    if (!isGroupConversation(activeConversation)) return undefined
-    const cur = groupDetailsRef.current
-    const sameGroupLoaded = cur && sameId(cur.id, activeConversation.id)
-    const isSynced = sameGroupLoaded && (
-      (cur.title || '') === (activeConversation.contact_name || '')
-      && (cur.avatar || null) === (activeConversation.contact_avatar || null)
-      && Number(cur.member_count || 0) === Number(activeConversation.member_count || 0)
-      && (cur.my_role || 'member') === (activeConversation.my_role || 'member')
-      && (cur.description || '') === (activeConversation.description || '')
-      && Boolean(cur.only_admins_post) === Boolean(activeConversation.only_admins_post)
-      && Boolean(cur.members_can_add) === Boolean(activeConversation.members_can_add)
-    )
-    if (isSynced) return undefined
-
-    let cancelled = false
-    if (!sameGroupLoaded) {
-      setGroupDetails(null)
-      setGroupDetailsLoading(true)
-    }
-    fetchGroupDetails(activeConversation.id).then((res) => {
-      if (cancelled) return
-      if (res.success) setGroupDetails(res.group)
-      else if (!sameGroupLoaded) toast.error(res.error || 'Could not load group details')
-    }).finally(() => {
-      if (!cancelled) setGroupDetailsLoading(false)
-    })
-    return () => { cancelled = true }
-  }, [
-    showContactInfoModal,
-    activeConversation?.id,
-    activeConversation?.is_group,
-    activeConversation?.room_type,
-    activeConversation?.contact_name,
-    activeConversation?.contact_avatar,
-    activeConversation?.member_count,
-    activeConversation?.my_role,
-    activeConversation?.description,
-    activeConversation?.only_admins_post,
-    activeConversation?.members_can_add,
-    fetchGroupDetails,
-  ])
-
-  const refreshGroupDetails = useCallback(async (roomId) => {
-    const res = await fetchGroupDetails(roomId)
-    if (res.success) setGroupDetails(res.group)
-    return res
-  }, [fetchGroupDetails])
+  }, [showContactInfoModal])
+  useEffect(() => { setFriendQuery('') }, [showCreateGroupModal, showAddGroupMembers])
 
   const groupMemberIdSet = useMemo(() => new Set(
     (groupDetails?.members || []).map((m) => Number(m.id))
   ), [groupDetails])
 
   const addableGroupFriends = useMemo(() => (
-    (friends || []).filter((f) => {
+    filterSelectableGroupFriends(friends, chatUser?.id).filter((f) => {
       const id = Number(f.friend_id ?? f.id)
       return Number.isFinite(id) && !groupMemberIdSet.has(id)
     })
-  ), [friends, groupMemberIdSet])
+  ), [friends, groupMemberIdSet, chatUser?.id])
 
   useEffect(() => {
     if (!showCreateGroupModal) {
@@ -3198,6 +3173,11 @@ export default function ChatConversation() {
     () => filterSelectableGroupFriends(friends, chatUser?.id),
     [friends, chatUser?.id]
   )
+
+  const visibleAddFriends = useMemo(() => showAddGroupMembers
+    ? searchGroupPeople(addableGroupFriends, friendQuery) : [], [showAddGroupMembers, addableGroupFriends, friendQuery])
+  const visibleCreateFriends = useMemo(() => showCreateGroupModal
+    ? searchGroupPeople(selectableGroupFriends, friendQuery) : [], [showCreateGroupModal, selectableGroupFriends, friendQuery])
 
   const newGroupValidation = useMemo(
     () => validateCreateGroupInput({
@@ -3271,6 +3251,10 @@ export default function ChatConversation() {
 
   const handleAddGroupMembers = async () => {
     if (!activeRoomId || groupActionBusy) return
+    if (addGroupMemberIds.length > availablePlaces) {
+      toast.error('This group can have up to 50 members')
+      return
+    }
     if (!addGroupMemberIds.length) {
       toast.error('Select at least one friend to add')
       return
@@ -3302,8 +3286,7 @@ export default function ChatConversation() {
       const compressedAvatar = await compressAvatarImage(file)
       const res = await uploadGroupAvatar(activeRoomId, compressedAvatar)
       if (res.success) {
-        if (res.group) setGroupDetails(res.group)
-        else refreshGroupDetails(activeRoomId)
+        refreshGroupDetails()
         toast.success('Group picture updated')
       } else {
         toast.error(res.error || 'Failed to upload the group picture')
@@ -3326,8 +3309,7 @@ export default function ChatConversation() {
       toast.error(res.error || 'Could not update the member role')
       return
     }
-    if (res.group) setGroupDetails(res.group)
-    else refreshGroupDetails(activeRoomId)
+    refreshGroupDetails()
     toast.success(
       nextRole === 'admin'
         ? `${member.name || member.username || 'Member'} is now an admin`
@@ -3373,8 +3355,7 @@ export default function ChatConversation() {
       toast.error(res.error || 'Could not update group description')
       return
     }
-    if (res.group) setGroupDetails(res.group)
-    else refreshGroupDetails(activeRoomId)
+    refreshGroupDetails()
     setIsEditingGroupDescription(false)
     toast.success('Group description updated')
   }
@@ -3389,8 +3370,7 @@ export default function ChatConversation() {
       toast.error(res.error || 'Could not update group settings')
       return
     }
-    if (res.group) setGroupDetails(res.group)
-    else refreshGroupDetails(activeRoomId)
+    refreshGroupDetails()
     if (key === 'only_admins_post') {
       toast.success(value ? 'Only admins can send messages now' : 'All members can send messages now')
     } else if (key === 'members_can_add') {
@@ -3398,28 +3378,38 @@ export default function ChatConversation() {
     }
   }
 
-  const activeGroupIsAdmin = Boolean(
-    groupDetails?.is_creator
-    || activeConversation?.is_creator
-    || (groupDetails?.my_role || activeConversation?.my_role) === 'admin'
-  )
-  const activeGroupCanAddMembers = Boolean(
-    activeGroupIsAdmin
-    || groupDetails?.members_can_add
-    || activeConversation?.members_can_add
-  )
+  const activeGroupCanAddMembers = Boolean(activeGroupIsAdmin || groupPermissions?.members_can_add)
   const activeGroupSettings = {
     description: groupDetails?.description ?? activeConversation?.description ?? '',
     only_admins_post: Boolean(groupDetails?.only_admins_post ?? activeConversation?.only_admins_post),
     members_can_add: Boolean(groupDetails?.members_can_add ?? activeConversation?.members_can_add),
   }
   const activeGroupMembers = groupDetails?.members || []
-  const activeGroupMemberCount = (
-    groupDetails?.member_count
-    ?? activeGroupMembers.length
-    ?? activeConversation?.member_count
-    ?? 0
-  )
+  const activeGroupMemberCount = groupDetails?.member_count ?? activeConversation?.member_count ?? activeGroupMembers.length
+  const availablePlaces = Math.max(0, 50 - activeGroupMemberCount)
+  const groupTags = useMemo(() => new Map((groupDetails?.members || []).map(member =>
+    [String(member.id), member.member_tag])), [groupDetails?.members])
+  const otherOnlineCount = activeGroupMembers.filter(m => m.is_online && !sameId(m.id, chatUser?.id)).length
+  const visibleGroupMembers = searchGroupPeople(activeGroupMembers, memberQuery, adminsOnly)
+  const confirmMemberRole = member => {
+    const demote = member.role === 'admin'
+    const name = member.name || member.username || 'this member'
+    requestConfirm({
+      title: demote ? 'Remove admin rights?' : 'Make admin?',
+      message: demote ? name + ' will stay in the group as a member.' : name + ' will be able to manage members and group settings.',
+      confirmLabel: demote ? 'Remove rights' : 'Make admin',
+      destructive: demote,
+      onConfirm: () => handleToggleGroupMemberRole(member),
+    })
+  }
+  const transferOwnership = member => requestConfirm({
+    title: 'Transfer group ownership?',
+    message: (member.name || member.username) + ' will own this group. You will stay an admin. Only the new owner can transfer it back.',
+    destructive: true, confirmLabel: 'Transfer',
+    onConfirm: async () => {
+      if (await groupAction({ action: 'transfer', user_id: Number(member.id) })) toast.success('Group ownership transferred')
+    },
+  })
 
   const handleLeaveGroup = () => {
     if (!activeRoomId || groupActionBusy) return
@@ -3439,7 +3429,6 @@ export default function ChatConversation() {
           return
         }
         setShowContactInfoModal(false)
-        setGroupDetails(null)
         setMobileView('list')
         toast.success('You left the group')
       }
@@ -4072,6 +4061,29 @@ export default function ChatConversation() {
       textareaRef.current.style.height = `${nextHeight}px`
     }
   }, [])
+
+  const [mentionCaret, setMentionCaret] = useState(null)
+  const [mentionIndex, setMentionIndex] = useState(0)
+  const mention = groupDetails && !isComposerSendDisabled && mentionCaret != null
+    ? groupMention(inputText, mentionCaret, activeGroupMembers, chatUser?.id) : null
+  const trackMention = target => {
+    if (!groupDetails) return
+    setMentionIndex(0)
+    setMentionCaret(target.selectionStart === target.selectionEnd ? target.selectionStart : null)
+  }
+  const chooseMention = member => {
+    if (!mention || !member) return
+    const { text, caret } = insertMention(inputText, mention, member.username)
+    setInputText(text)
+    updateDraft(activeRoomId, text)
+    setMentionCaret(null)
+    requestAnimationFrame(() => {
+      if (!sameId(activeRoomIdRef.current, activeRoomId)) return
+      textareaRef.current?.focus()
+      textareaRef.current?.setSelectionRange(caret, caret)
+      adjustTextareaHeight()
+    })
+  }
 
   const formatRecordingDuration = (seconds) => {
     const mins = Math.floor(seconds / 60)
@@ -5536,6 +5548,7 @@ export default function ChatConversation() {
     composerOwner.current = { userId, roomId: activeRoomId }
     setInputText(sameAccount && activeRoomId ? (drafts[activeRoomId] || '') : '')
     setEditingId(null)
+    setMentionCaret(null)
     setReplyTo(null)
     requestAnimationFrame(adjustTextareaHeight)
   }, [activeRoomId, chatUser?.id, drafts, adjustTextareaHeight])
@@ -8378,6 +8391,7 @@ export default function ChatConversation() {
           links.push({
             id: `${m.id}-${uIdx}`,
             url: rawUrl,
+            sender_id: m.user_id,
             domain,
             messageSnippet: m.message.replace(rawUrl, '').trim(),
             sender_name: m.sender_name,
@@ -8692,6 +8706,321 @@ export default function ChatConversation() {
   }, [unseenStatusCount])
   const showFirstFriendAction = conversationsLoaded && !conversationsLoading && !conversationsError &&
     conversationTabFilter === 'all' && !conversationFilter.trim() && !friends.length && !conversations.length
+
+  const renderSharedMediaPanel = (activeConversation) => (
+    <div
+      id="contact-shared-media-section"
+      className={`rounded-2xl border overflow-hidden transition-all shadow-xs ${
+        isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
+      }`}
+    >
+      {/* Header Title with Dynamic Total Count Badge */}
+      <div className={`px-4 py-3 flex items-center justify-between border-b ${
+        isLight ? 'border-slate-200/80 bg-white/50' : 'border-white/[0.07]/80 bg-[#141416]/50'
+      }`}>
+        <span className="text-[10.5px] font-black uppercase tracking-wider text-amber-500 flex items-center gap-1.5">
+          <Sparkles className="w-3.5 h-3.5" />
+          Media, Links &amp; Docs
+        </span>
+        <span className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-full ${
+          isLight ? 'bg-amber-100 text-amber-800 border border-amber-200' : 'bg-yellow-500/10 text-[#facc15] border border-yellow-500/25'
+        }`}>
+          {allChatMedia.length + allChatDocs.length + allChatLinks.length} items
+        </span>
+      </div>
+
+      {/* 3 Segmented Pill Tabs */}
+      <div className={`p-1.5 grid grid-cols-3 gap-1 border-b ${
+        isLight ? 'border-slate-200/80 bg-slate-100/60' : 'border-white/[0.07]/80 bg-[#121214]'
+      }`}>
+        {/* Media Tab */}
+        <button
+          type="button"
+          onClick={() => {
+            triggerHaptic('light')
+            setContactMediaTab('media')
+          }}
+          className={`py-1.5 px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer select-none ${
+            contactMediaTab === 'media'
+              ? isLight
+                ? 'bg-white text-amber-800 shadow-xs border border-slate-200'
+                : 'bg-yellow-500/15 text-[#facc15] border border-yellow-500/30 shadow-xs shadow-yellow-500/10'
+              : isLight
+                ? 'text-slate-600 hover:text-slate-900 hover:bg-white/50'
+                : 'text-zinc-400 hover:text-zinc-200 hover:bg-white/5'
+          }`}
+        >
+          <ImageIcon className="w-3.5 h-3.5 shrink-0" />
+          <span>Media</span>
+          <span className="text-[10px] opacity-75 font-mono">({allChatMedia.length})</span>
+        </button>
+
+        {/* Docs Tab */}
+        <button
+          type="button"
+          onClick={() => {
+            triggerHaptic('light')
+            setContactMediaTab('docs')
+          }}
+          className={`py-1.5 px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer select-none ${
+            contactMediaTab === 'docs'
+              ? isLight
+                ? 'bg-white text-amber-800 shadow-xs border border-slate-200'
+                : 'bg-yellow-500/15 text-[#facc15] border border-yellow-500/30 shadow-xs shadow-yellow-500/10'
+              : isLight
+                ? 'text-slate-600 hover:text-slate-900 hover:bg-white/50'
+                : 'text-zinc-400 hover:text-zinc-200 hover:bg-white/5'
+          }`}
+        >
+          <FileText className="w-3.5 h-3.5 shrink-0" />
+          <span>Docs</span>
+          <span className="text-[10px] opacity-75 font-mono">({allChatDocs.length})</span>
+        </button>
+
+        {/* Links Tab */}
+        <button
+          type="button"
+          onClick={() => {
+            triggerHaptic('light')
+            setContactMediaTab('links')
+          }}
+          className={`py-1.5 px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer select-none ${
+            contactMediaTab === 'links'
+              ? isLight
+                ? 'bg-white text-amber-800 shadow-xs border border-slate-200'
+                : 'bg-yellow-500/15 text-[#facc15] border border-yellow-500/30 shadow-xs shadow-yellow-500/10'
+              : isLight
+                ? 'text-slate-600 hover:text-slate-900 hover:bg-white/50'
+                : 'text-zinc-400 hover:text-zinc-200 hover:bg-white/5'
+          }`}
+        >
+          <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+          <span>Links</span>
+          <span className="text-[10px] opacity-75 font-mono">({allChatLinks.length})</span>
+        </button>
+      </div>
+
+      {/* ── Tab 1 Content: Media (Photos & Videos) ── */}
+      {contactMediaTab === 'media' && (
+        <div className="p-3">
+          {allChatMedia.length > 0 ? (
+            <div className="grid grid-cols-4 gap-2 max-h-56 overflow-y-auto pr-1 custom-scrollbar">
+              {allChatMedia.map((mItem, mIdx) => {
+                const imgIdx = allChatImages.findIndex((img) => sameId(img.id, mItem.id))
+                return (
+                  <div
+                    key={mItem.id || mIdx}
+                    onClick={() => {
+                      triggerHaptic('light')
+                      if (mItem.type === 'image' || imgIdx >= 0) {
+                        setShowContactInfoModal(false)
+                        openLightbox(mItem.url, allChatImages, imgIdx >= 0 ? imgIdx : 0)
+                      } else if (mItem.type === 'video') {
+                        const safeUrl = sanitizeSafeUrl(mItem.url)
+                        if (safeUrl !== '#') window.open(safeUrl, '_blank', 'noopener,noreferrer')
+                      }
+                    }}
+                    className="group/item relative aspect-square rounded-xl overflow-hidden border border-white/10 cursor-pointer hover:scale-105 active:scale-95 transition-all shadow-xs bg-black/20"
+                    title={mItem.caption || (mItem.type === 'video' ? 'Click to open video' : 'Click to view photo')}
+                  >
+                    {mItem.type === 'video' ? (
+                      <div className="w-full h-full flex items-center justify-center bg-zinc-900 text-white relative">
+                        <Video className="w-6 h-6 text-amber-400 opacity-80" />
+                        <span className="absolute bottom-1 right-1 p-0.5 rounded bg-black/70 text-[9px] font-bold text-white flex items-center gap-0.5">
+                          <Play className="w-2.5 h-2.5 fill-white" />
+                        </span>
+                      </div>
+                    ) : mItem.type === 'audio' ? (
+                      <div className="w-full h-full flex items-center justify-center bg-amber-500/15 text-amber-500">
+                        <Music className="w-6 h-6" />
+                      </div>
+                    ) : (
+                      <RetryableChatImage
+                        src={mItem.url}
+                        alt=""
+                        className="w-full h-full object-cover group-hover/item:brightness-110 transition-all"
+                        loading="lazy"
+                      />
+                    )}
+                    <div className="absolute inset-0 bg-black/30 opacity-0 group-hover/item:opacity-100 transition-opacity flex items-center justify-center">
+                      <Maximize2 className="w-4 h-4 text-white drop-shadow" />
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          ) : (
+            <div className="py-6 flex flex-col items-center justify-center text-center gap-2">
+              <div className={`w-10 h-10 rounded-2xl flex items-center justify-center ${
+                isLight ? 'bg-amber-100 text-amber-700' : 'bg-yellow-500/10 text-yellow-500'
+              }`}>
+                <ImageIcon className="w-5 h-5 opacity-80" />
+              </div>
+              <p className="text-xs font-semibold opacity-60">No photos or videos shared yet</p>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ── Tab 2 Content: Docs (PDFs & Documents) ── */}
+      {contactMediaTab === 'docs' && (
+        <div className="p-3">
+          {allChatDocs.length > 0 ? (
+            <div className="space-y-2 max-h-56 overflow-y-auto pr-1 custom-scrollbar">
+              {allChatDocs.map((doc, dIdx) => (
+                <div
+                  key={doc.id || dIdx}
+                  className={`p-2.5 rounded-xl border flex items-center justify-between gap-2.5 transition-all ${
+                    isLight
+                      ? 'bg-white hover:bg-slate-100 border-slate-200'
+                      : 'bg-[#141417] hover:bg-[#1c1c21] border-white/[0.07]'
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                    <div className="w-9 h-9 rounded-xl flex items-center justify-center bg-blue-500/15 text-blue-500 shrink-0 border border-blue-500/20">
+                      <FileText className="w-4.5 h-4.5" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-bold truncate leading-tight" title={doc.name}>
+                        {doc.name}
+                      </p>
+                      <span className="text-[10px] opacity-60 font-mono">
+                        {doc.created_at ? formatTime(doc.created_at) : 'Document'}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        triggerHaptic('light')
+                        const copied = await copyTextToClipboard(doc.url)
+                        if (copied) toast.success('Document link copied!')
+                        else toast.error('Could not copy document link')
+                      }}
+                      className="p-1.5 rounded-lg opacity-60 hover:opacity-100 hover:bg-white/10 transition cursor-pointer"
+                      title="Copy link"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                    </button>
+                    <a
+                      href={sanitizeSafeUrl(doc.url)}
+                      download={doc.name}
+                      onClick={(e) => {
+                        e.preventDefault()
+                        triggerHaptic('light')
+                        handleDownloadMedia(sanitizeSafeUrl(doc.url), doc.name, 'JDLX_Document')
+                      }}
+                      className="p-1.5 rounded-lg bg-blue-500/15 text-blue-500 hover:bg-blue-500/25 transition cursor-pointer"
+                      title="Download Document"
+                      aria-label={`Download ${doc.name}`}
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                    </a>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="py-6 flex flex-col items-center justify-center text-center gap-2">
+              <div className={`w-10 h-10 rounded-2xl flex items-center justify-center ${
+                isLight ? 'bg-blue-100 text-blue-700' : 'bg-blue-500/10 text-blue-400'
+              }`}>
+                <FileText className="w-5 h-5 opacity-80" />
+              </div>
+              <p className="text-xs font-semibold opacity-60">No documents or files shared yet</p>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ── Tab 3 Content: Links (Web URLs) ── */}
+      {contactMediaTab === 'links' && (
+        <div className="p-3">
+          {allChatLinks.length > 0 ? (
+            <div className="space-y-2 max-h-56 overflow-y-auto pr-1 custom-scrollbar">
+              {allChatLinks.map((linkItem, lIdx) => (
+                <div
+                  key={linkItem.id || lIdx}
+                  className={`p-2.5 rounded-xl border flex items-center justify-between gap-2.5 transition-all ${
+                    isLight
+                      ? 'bg-white hover:bg-slate-100 border-slate-200'
+                      : 'bg-[#141417] hover:bg-[#1c1c21] border-white/[0.07]'
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                    <div className="w-9 h-9 rounded-xl flex items-center justify-center bg-emerald-500/15 text-emerald-500 shrink-0 border border-emerald-500/20">
+                      <ExternalLink className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className={`text-[10px] font-black uppercase px-1.5 py-0.2 rounded font-mono ${
+                          isLight ? 'bg-emerald-100 text-emerald-800' : 'bg-emerald-500/15 text-emerald-400'
+                        }`}>
+                          {linkItem.domain}
+                        </span>
+                        {linkItem.created_at && (
+                          <span className="text-[10px] opacity-50 font-mono">
+                            {formatTime(linkItem.created_at)}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-blue-400 truncate hover:underline pt-0.5" title={linkItem.url}>
+                        {linkItem.url}
+                      </p>
+                      {linkItem.messageSnippet && (
+                        <p className="text-[11px] opacity-70 truncate italic">
+                          "{linkItem.messageSnippet}"
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        triggerHaptic('light')
+                        const copied = await copyTextToClipboard(linkItem.url)
+                        if (copied) toast.success('Link copied to clipboard!')
+                        else toast.error('Could not copy link')
+                      }}
+                      className="p-1.5 rounded-lg opacity-60 hover:opacity-100 hover:bg-white/10 transition cursor-pointer"
+                      title="Copy URL"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleOpenExternalLink(linkItem.url, {
+                          roomId: activeRoomId,
+                          senderId: activeConversation?.is_group ? linkItem.sender_id : activeConversation?.other_user?.id || null,
+                          senderName: activeConversation?.is_group ? linkItem.sender_name : getContactDisplayName(activeConversation)
+                        })
+                      }}
+                      className="p-1.5 rounded-lg bg-emerald-500/15 text-emerald-500 hover:bg-emerald-500/25 transition cursor-pointer"
+                      title="Check link with Privacy Shield & open"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="py-6 flex flex-col items-center justify-center text-center gap-2">
+              <div className={`w-10 h-10 rounded-2xl flex items-center justify-center ${
+                isLight ? 'bg-emerald-100 text-emerald-700' : 'bg-emerald-500/10 text-emerald-400'
+              }`}>
+                <ExternalLink className="w-5 h-5 opacity-80" />
+              </div>
+              <p className="text-xs font-semibold opacity-60">No links shared in this conversation</p>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
 
   return (
     <div
@@ -11398,6 +11727,11 @@ export default function ChatConversation() {
                 </div>
               </div>
 
+              {groupDetails && !isSearchingChat && (
+                <GroupBar group={groupDetails} messages={messages} admin={activeGroupIsAdmin}
+                  busy={toolBusy} onAction={groupAction} onJump={jumpToQuote} onPoll={openGroupPollSheet} light={isLight} />
+              )}
+
               {/* ── IN-CHAT MESSAGE SEARCH BAR (WhatsApp / Telegram Standard) ── */}
               {isSearchingChat && (
                 <div className={`z-20 flex flex-wrap animate-in items-center gap-2 border-b px-3 py-2.5 slide-in-from-top-2 duration-150 sm:px-6 ${
@@ -11748,6 +12082,7 @@ export default function ChatConversation() {
                     chatUserUsername={chatUser?.username}
                     activeRoomId={activeRoomId}
                     isGroupRoom={isGroupConversation(activeConversation)}
+                    groupTags={groupTags}
                     contactDisplayName={getContactDisplayName(activeConversation)}
                     otherUserId={activeConversation?.other_user?.id || null}
                     isLight={isLight}
@@ -11827,6 +12162,21 @@ export default function ChatConversation() {
                     : 'border-white/[0.07] bg-[#0f1114]'
                 }`}
               >
+                {mention && (
+                  <div className={'absolute inset-x-2 bottom-full z-40 mb-2 max-h-[32dvh] overflow-y-auto rounded-2xl border p-1.5 shadow-xl sm:left-4 sm:max-w-sm ' +
+                    (isLight ? 'border-slate-200 bg-white text-slate-900' : 'border-white/10 bg-zinc-900 text-zinc-100')}>
+                    {mention.choices.map((member, index) => (
+                      <button type="button" key={member.id} onMouseDown={e => e.preventDefault()}
+                        onClick={() => chooseMention(member)} aria-label={'Mention @' + member.username}
+                        className={'flex min-h-11 w-full items-center gap-2 rounded-xl px-3 text-left text-xs hover:bg-amber-500/10 ' +
+                          (index === mentionIndex ? 'bg-amber-500/15' : '')}>
+                        <span className="w-7 shrink-0 text-center text-lg font-bold text-amber-500">@</span>
+                        <span className="min-w-0 flex-1 truncate font-semibold">{member.name || member.username}</span>
+                        <span className="max-w-[45%] truncate opacity-70">@{member.username}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
                 {(quoteJump || replyReturnId != null) && (
                   <button type="button" onClick={() => {
                     if (quoteJump) {
@@ -11950,6 +12300,13 @@ export default function ChatConversation() {
                           <span className={`text-[11px] font-bold tracking-tight ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
                             Capsule
                           </span>
+                        </button>
+                      )}
+                      {groupDetails && !activeGroupPostRestricted && (
+                        <button type="button" onClick={openGroupPollSheet}
+                          className="col-span-full flex min-h-10 items-center justify-center gap-2 rounded-xl bg-amber-500/10 text-xs font-bold">
+                          <ChartNoAxesColumn size={17} className="text-amber-500" />
+                          {groupDetails.poll && !groupDetails.poll.closed ? 'View group poll' : 'Create poll'}
                         </button>
                       )}
                     </div>
@@ -12368,7 +12725,9 @@ export default function ChatConversation() {
                         placeholder={mobileView === 'chat' ? "Message…" : (enterToSend ? "Type a message (Shift+Enter for new line)…" : "Type a message (Enter for new line)…")}
                         value={inputText}
                         enterKeyHint={enterToSend ? "send" : "enter"}
-                        onFocus={() => {
+                        onSelect={e => trackMention(e.target)}
+                        onFocus={e => {
+                          trackMention(e.target)
                           if (typeof window !== 'undefined') {
                             window.scrollTo(0, 0)
                           }
@@ -12386,10 +12745,11 @@ export default function ChatConversation() {
                             }, delay)
                           )
                         }}
-                        onBlur={() => stopTyping(activeRoomId)}
+                        onBlur={() => { stopTyping(activeRoomId); setMentionCaret(null) }}
                         onPaste={handlePaste}
                         onChange={(e) => {
                           const val = e.target.value
+                          trackMention(e.target)
                           setInputText(val)
                           updateDraft(activeRoomId, val)
                           adjustTextareaHeight()
@@ -12397,6 +12757,17 @@ export default function ChatConversation() {
                           else stopTyping(activeRoomId)
                         }}
                         onKeyDown={(e) => {
+                          if (e.nativeEvent.isComposing) return
+                          if (mention && !e.shiftKey && ['Escape', 'ArrowDown', 'ArrowUp', 'Tab', 'Enter'].includes(e.key)) {
+                            e.preventDefault()
+                            e.stopPropagation()
+                            if (e.key === 'Escape') setMentionCaret(null)
+                            else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                              const n = mention.choices.length
+                              setMentionIndex(i => (i + n + (e.key === 'ArrowDown' ? 1 : -1)) % n)
+                            } else chooseMention(mention.choices[mentionIndex] || mention.choices[0])
+                            return
+                          }
                           if (e.key === 'Enter' && !e.shiftKey) {
                             if (enterToSend) {
                               e.preventDefault()
@@ -14078,6 +14449,26 @@ export default function ChatConversation() {
                 </button>
               )}
 
+              {groupDetails && activeGroupIsAdmin && Number(actionMessage.id) > 0 &&
+                !actionMessage._locked && !actionMessage.deleted && actionMessage.message_type !== 'deleted' &&
+                messages.some(m => sameId(m.id, actionMessage.id)) && (
+                <button type="button" disabled={toolBusy}
+                  className="flex w-full items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-left text-xs font-bold hover:bg-amber-500/10"
+                  onClick={() => {
+                    const unpin = sameId(groupDetails.pin?.id, actionMessage.id)
+                    handleCloseActionMenu()
+                    const updatePin = () => groupAction({ action: unpin ? 'unpin' : 'pin', message_id: Number(actionMessage.id), hours: 168 })
+                    if (groupDetails.pin && !unpin) requestConfirm({
+                      title: 'Replace the pinned message?', message: 'The new message will be pinned for 7 days.',
+                      confirmLabel: 'Replace', onConfirm: updatePin,
+                    })
+                    else updatePin()
+                  }}>
+                  <Pin className="h-4 w-4 text-amber-500" />
+                  {sameId(groupDetails.pin?.id, actionMessage.id) ? 'Unpin message' : 'Pin for 7 days'}
+                </button>
+              )}
+
               {/* Action 4: Star / Unstar Message (Item 2.8) */}
               {!isUnsentOptimistic && !actionMessage.deleted && actionMessage.message_type !== 'deleted' && (
                 <button
@@ -15089,9 +15480,22 @@ export default function ChatConversation() {
                 )}
                 <p className={`text-xs font-medium ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
                   {activeGroupMemberCount} member{activeGroupMemberCount === 1 ? '' : 's'}
-                  {activeGroupIsAdmin ? ' · You are an admin' : ''}
+                  {groupDetails?.is_creator ? ' · You own this group' : activeGroupIsAdmin ? ' · You are an admin' : ''}
+                  {otherOnlineCount > 0 && ' · ' + otherOnlineCount + (otherOnlineCount === 1 ? ' other online' : ' others online')}
                 </p>
               </div>
+
+              {groupError && <button type="button" onClick={refreshGroupDetails}
+                className="w-full rounded-xl bg-rose-500/10 p-3 text-xs text-rose-500">{groupError} · Retry</button>}
+              {groupDetails && <GroupTools key={groupDetails.id} group={groupDetails} userId={chatUser?.id}
+                admin={activeGroupIsAdmin} busy={toolBusy || groupActionBusy} onAction={groupAction}
+                focusPoll={focusGroupPoll} confirm={requestConfirm} muted={isRoomMuted(activeRoomId)}
+                shortcuts={[
+                  () => { setShowContactInfoModal(false); setIsSearchingChat(true); setTimeout(() => chatSearchInputRef.current?.focus(), 180) },
+                  () => { setShowContactInfoModal(false); setShowMuteModal(true) },
+                  () => { setShowContactInfoModal(false); setShowWallpaperModal(true) },
+                  () => { setShowContactInfoModal(false); setShowStarredModal(true) },
+                ]} />}
 
               <div className={`rounded-2xl border p-3 text-left ${isLight ? 'border-slate-200 bg-slate-50' : 'border-white/[0.07] bg-white/[0.03]'}`}>
                 <div className="mb-1 flex items-center justify-between gap-2">
@@ -15197,6 +15601,7 @@ export default function ChatConversation() {
                 {activeGroupCanAddMembers && (
                   <button
                     type="button"
+                    disabled={!groupDetails || !availablePlaces}
                     onClick={() => {
                       triggerHaptic('light')
                       setAddGroupMemberIds([])
@@ -15206,7 +15611,7 @@ export default function ChatConversation() {
                     className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2.5 text-xs font-bold transition-all active:scale-95 ${isLight ? 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100' : 'border-amber-500/25 bg-amber-500/10 text-amber-300 hover:bg-amber-500/15'}`}
                   >
                     <UserPlus className="h-4 w-4" />
-                    Add members
+                    {availablePlaces ? 'Add members' : 'Group full · 50'}
                   </button>
                 )}
                 <button
@@ -15225,18 +15630,22 @@ export default function ChatConversation() {
                   <span>Members</span>
                   {groupDetailsLoading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                 </div>
+                {groupDetails && <GroupPersonSearch label="Search members" query={memberQuery} setQuery={setMemberQuery}
+                  admins={adminsOnly} setAdmins={setAdminsOnly} />}
                 <div className={`divide-y overflow-hidden rounded-2xl border ${isLight ? 'divide-slate-100 border-slate-200' : 'divide-white/[0.05] border-white/[0.07]'}`}>
                   {activeGroupMembers.length === 0 && groupDetailsLoading ? (
                     <div className={`px-3 py-4 text-center text-xs ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>Loading members…</div>
                   ) : activeGroupMembers.length === 0 ? (
                     <div className={`px-3 py-4 text-center text-xs ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>No members loaded.</div>
-                  ) : activeGroupMembers.map((member) => {
+                  ) : !visibleGroupMembers.length ? (
+                    <p className="p-4 text-center text-xs opacity-75">No matching members</p>
+                  ) : visibleGroupMembers.map((member) => {
                     const memberId = member.id
                     const isMe = sameId(memberId, chatUser?.id)
                     const isCreator = sameId(memberId, groupDetails?.creator_id)
                     const canRemove = activeGroupIsAdmin && !isMe && !isCreator
                     return (
-                      <div key={memberId} className="flex items-center gap-2.5 px-3 py-2.5">
+                      <div key={memberId} className="flex flex-wrap items-center gap-2 px-3 py-2">
                         <div className={`flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-xl border text-xs font-bold ${isLight ? 'border-slate-200 bg-amber-50 text-amber-800' : 'border-white/10 bg-[#1a1d22] text-amber-300'}`}>
                           <AvatarImage
                             src={member.profile_image}
@@ -15251,45 +15660,22 @@ export default function ChatConversation() {
                           {member.username && (
                             <p className={`truncate text-[10px] font-mono ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>@{member.username}</p>
                           )}
+                          {member.member_tag && <p className="truncate text-[11px] opacity-80">{member.member_tag}</p>}
                         </div>
                         {(isCreator || member.role === 'admin') && (
                           <span className="shrink-0 rounded-full border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-amber-600 dark:text-amber-400">
-                            {isCreator ? 'Creator' : 'Admin'}
+                            {isCreator ? 'Owner' : 'Admin'}
                           </span>
                         )}
-                        {activeGroupIsAdmin && !isMe && !isCreator && (
-                          <button
-                            type="button"
-                            onClick={() => handleToggleGroupMemberRole(member)}
-                            disabled={groupActionBusy}
-                            className={`shrink-0 rounded-lg p-1.5 transition-all active:scale-95 disabled:opacity-60 ${(member.role || 'member') === 'admin' ? 'text-amber-600 hover:bg-amber-500/10 dark:text-amber-400' : (isLight ? 'text-slate-500 hover:bg-slate-100' : 'text-zinc-400 hover:bg-white/10')}`}
-                            title={(member.role || 'member') === 'admin' ? 'Remove admin rights' : 'Make admin'}
-                            aria-label={(member.role || 'member') === 'admin' ? 'Remove admin rights' : 'Make admin'}
-                          >
-                            {(member.role || 'member') === 'admin' ? (
-                              <ShieldAlert className="h-4 w-4" />
-                            ) : (
-                              <ShieldCheck className="h-4 w-4" />
-                            )}
-                          </button>
-                        )}
-                        {canRemove && (
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveGroupMember(member)}
-                            disabled={groupActionBusy}
-                            className="shrink-0 rounded-lg p-1.5 text-rose-500 transition-all hover:bg-rose-500/10 active:scale-95 disabled:opacity-60"
-                            title={`Remove ${member.name || member.username || 'member'}`}
-                            aria-label={`Remove ${member.name || member.username || 'member'}`}
-                          >
-                            <X className="h-4 w-4" />
-                          </button>
-                        )}
+                        {canRemove && <MemberOptions member={member} owner={groupDetails.is_creator}
+                          onRole={confirmMemberRole} onRemove={handleRemoveGroupMember} onTransfer={transferOwnership}
+                          busy={groupActionBusy || toolBusy} />}
                       </div>
                     )
                   })}
                 </div>
               </div>
+              {renderSharedMediaPanel(activeConversation)}
             </div>
           </div>
         </div>
@@ -15315,18 +15701,24 @@ export default function ChatConversation() {
               <h3 className="flex items-center gap-2 text-sm font-bold"><UserPlus className="h-4 w-4 text-amber-500" /> Add members</h3>
               <button type="button" onClick={() => setShowAddGroupMembers(false)} aria-label="Close add members" className="ui-icon-btn h-8 w-8"><X className="h-4 w-4" /></button>
             </div>
+            <GroupPersonSearch label="Search friends" query={friendQuery} setQuery={setFriendQuery}
+              count={addGroupMemberIds.length + ' / ' + availablePlaces} />
             <div className="custom-scrollbar min-h-0 flex-1 space-y-1.5 overflow-y-auto py-1">
               {addableGroupFriends.length === 0 ? (
                 <p className={`px-2 py-6 text-center text-xs ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>All your friends are already in this group.</p>
-              ) : addableGroupFriends.map((friend) => {
+              ) : !visibleAddFriends.length ? (
+                <p className="p-4 text-center text-xs opacity-75">No matching friends</p>
+              ) : visibleAddFriends.map((friend) => {
                 const id = Number(friend.friend_id ?? friend.id)
                 const selected = addGroupMemberIds.includes(id)
                 return (
                   <button
                     key={id}
+                    aria-pressed={selected}
+                    disabled={!selected && addGroupMemberIds.length >= availablePlaces}
                     type="button"
                     onClick={() => setAddGroupMemberIds((prev) => (selected ? prev.filter((x) => x !== id) : [...prev, id]))}
-                    className={`flex w-full items-center gap-2.5 rounded-xl border px-3 py-2 text-left transition-colors ${selected ? (isLight ? 'border-amber-300 bg-amber-50' : 'border-amber-500/40 bg-amber-500/10') : (isLight ? 'border-slate-200 bg-white hover:bg-slate-50' : 'border-white/[0.07] bg-[#14161a] hover:bg-white/[0.04]')}`}
+                    className={`flex disabled:opacity-40 w-full items-center gap-2.5 rounded-xl border px-3 py-2 text-left transition-colors ${selected ? (isLight ? 'border-amber-300 bg-amber-50' : 'border-amber-500/40 bg-amber-500/10') : (isLight ? 'border-slate-200 bg-white hover:bg-slate-50' : 'border-white/[0.07] bg-[#14161a] hover:bg-white/[0.04]')}`}
                   >
                     <div className={`flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-full border text-xs font-bold ${isLight ? 'border-slate-200 bg-slate-100 text-slate-700' : 'border-white/10 bg-[#1a1d22] text-zinc-200'}`}>
                       <AvatarImage
@@ -15351,7 +15743,7 @@ export default function ChatConversation() {
               <button
                 type="button"
                 onClick={handleAddGroupMembers}
-                disabled={groupActionBusy || !addGroupMemberIds.length}
+                disabled={groupActionBusy || !addGroupMemberIds.length || addGroupMemberIds.length > availablePlaces}
                 className="rounded-xl bg-amber-500 px-3 py-2 text-xs font-bold text-black disabled:opacity-60"
               >
                 {groupActionBusy ? 'Adding…' : `Add ${addGroupMemberIds.length || ''}`.trim()}
@@ -15431,18 +15823,24 @@ export default function ChatConversation() {
                 </span>
               )}
             </div>
+            <GroupPersonSearch label="Search friends" query={friendQuery} setQuery={setFriendQuery}
+              count={newGroupMemberIds.length + ' / ' + 49} />
             <div className="custom-scrollbar min-h-0 flex-1 space-y-1.5 overflow-y-auto py-1">
               {selectableGroupFriends.length === 0 ? (
                 <p className={`px-2 py-6 text-center text-xs ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>Add friends first, then create a group with them.</p>
-              ) : selectableGroupFriends.map((friend) => {
+              ) : !visibleCreateFriends.length ? (
+                <p className="p-4 text-center text-xs opacity-75">No matching friends</p>
+              ) : visibleCreateFriends.map((friend) => {
                 const id = Number(friend.friend_id ?? friend.id)
                 const selected = newGroupMemberIds.includes(id)
                 return (
                   <button
                     key={id}
+                    aria-pressed={selected}
+                    disabled={!selected && newGroupMemberIds.length >= 49}
                     type="button"
                     onClick={() => toggleNewGroupMember(id)}
-                    className={`flex w-full items-center gap-2.5 rounded-xl border px-3 py-2 text-left transition-colors ${selected ? (isLight ? 'border-amber-300 bg-amber-50' : 'border-amber-500/40 bg-amber-500/10') : (isLight ? 'border-slate-200 bg-white hover:bg-slate-50' : 'border-white/[0.07] bg-[#14161a] hover:bg-white/[0.04]')}`}
+                    className={`flex disabled:opacity-40 w-full items-center gap-2.5 rounded-xl border px-3 py-2 text-left transition-colors ${selected ? (isLight ? 'border-amber-300 bg-amber-50' : 'border-amber-500/40 bg-amber-500/10') : (isLight ? 'border-slate-200 bg-white hover:bg-slate-50' : 'border-white/[0.07] bg-[#14161a] hover:bg-white/[0.04]')}`}
                   >
                     <div className={`flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-full border text-xs font-bold ${isLight ? 'border-slate-200 bg-slate-100 text-slate-700' : 'border-white/10 bg-[#1a1d22] text-zinc-200'}`}>
                       <AvatarImage
@@ -16473,319 +16871,7 @@ export default function ChatConversation() {
                 </div>
               </div>
 
-              {/* ── SHARED MEDIA, DOCS & LINKS TABBED HUB (Item 2.1) ── */}
-              <div 
-                id="contact-shared-media-section"
-                className={`rounded-2xl border overflow-hidden transition-all shadow-xs ${
-                  isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
-                }`}
-              >
-                {/* Header Title with Dynamic Total Count Badge */}
-                <div className={`px-4 py-3 flex items-center justify-between border-b ${
-                  isLight ? 'border-slate-200/80 bg-white/50' : 'border-white/[0.07]/80 bg-[#141416]/50'
-                }`}>
-                  <span className="text-[10.5px] font-black uppercase tracking-wider text-amber-500 flex items-center gap-1.5">
-                    <Sparkles className="w-3.5 h-3.5" />
-                    Media, Links &amp; Docs
-                  </span>
-                  <span className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-full ${
-                    isLight ? 'bg-amber-100 text-amber-800 border border-amber-200' : 'bg-yellow-500/10 text-[#facc15] border border-yellow-500/25'
-                  }`}>
-                    {allChatMedia.length + allChatDocs.length + allChatLinks.length} items
-                  </span>
-                </div>
-
-                {/* 3 Segmented Pill Tabs */}
-                <div className={`p-1.5 grid grid-cols-3 gap-1 border-b ${
-                  isLight ? 'border-slate-200/80 bg-slate-100/60' : 'border-white/[0.07]/80 bg-[#121214]'
-                }`}>
-                  {/* Media Tab */}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      triggerHaptic('light')
-                      setContactMediaTab('media')
-                    }}
-                    className={`py-1.5 px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer select-none ${
-                      contactMediaTab === 'media'
-                        ? isLight 
-                          ? 'bg-white text-amber-800 shadow-xs border border-slate-200' 
-                          : 'bg-yellow-500/15 text-[#facc15] border border-yellow-500/30 shadow-xs shadow-yellow-500/10'
-                        : isLight
-                          ? 'text-slate-600 hover:text-slate-900 hover:bg-white/50'
-                          : 'text-zinc-400 hover:text-zinc-200 hover:bg-white/5'
-                    }`}
-                  >
-                    <ImageIcon className="w-3.5 h-3.5 shrink-0" />
-                    <span>Media</span>
-                    <span className="text-[10px] opacity-75 font-mono">({allChatMedia.length})</span>
-                  </button>
-
-                  {/* Docs Tab */}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      triggerHaptic('light')
-                      setContactMediaTab('docs')
-                    }}
-                    className={`py-1.5 px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer select-none ${
-                      contactMediaTab === 'docs'
-                        ? isLight 
-                          ? 'bg-white text-amber-800 shadow-xs border border-slate-200' 
-                          : 'bg-yellow-500/15 text-[#facc15] border border-yellow-500/30 shadow-xs shadow-yellow-500/10'
-                        : isLight
-                          ? 'text-slate-600 hover:text-slate-900 hover:bg-white/50'
-                          : 'text-zinc-400 hover:text-zinc-200 hover:bg-white/5'
-                    }`}
-                  >
-                    <FileText className="w-3.5 h-3.5 shrink-0" />
-                    <span>Docs</span>
-                    <span className="text-[10px] opacity-75 font-mono">({allChatDocs.length})</span>
-                  </button>
-
-                  {/* Links Tab */}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      triggerHaptic('light')
-                      setContactMediaTab('links')
-                    }}
-                    className={`py-1.5 px-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer select-none ${
-                      contactMediaTab === 'links'
-                        ? isLight 
-                          ? 'bg-white text-amber-800 shadow-xs border border-slate-200' 
-                          : 'bg-yellow-500/15 text-[#facc15] border border-yellow-500/30 shadow-xs shadow-yellow-500/10'
-                        : isLight
-                          ? 'text-slate-600 hover:text-slate-900 hover:bg-white/50'
-                          : 'text-zinc-400 hover:text-zinc-200 hover:bg-white/5'
-                    }`}
-                  >
-                    <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                    <span>Links</span>
-                    <span className="text-[10px] opacity-75 font-mono">({allChatLinks.length})</span>
-                  </button>
-                </div>
-
-                {/* ── Tab 1 Content: Media (Photos & Videos) ── */}
-                {contactMediaTab === 'media' && (
-                  <div className="p-3">
-                    {allChatMedia.length > 0 ? (
-                      <div className="grid grid-cols-4 gap-2 max-h-56 overflow-y-auto pr-1 custom-scrollbar">
-                        {allChatMedia.map((mItem, mIdx) => {
-                          const imgIdx = allChatImages.findIndex((img) => sameId(img.id, mItem.id))
-                          return (
-                            <div
-                              key={mItem.id || mIdx}
-                              onClick={() => {
-                                triggerHaptic('light')
-                                if (mItem.type === 'image' || imgIdx >= 0) {
-                                  setShowContactInfoModal(false)
-                                  openLightbox(mItem.url, allChatImages, imgIdx >= 0 ? imgIdx : 0)
-                                } else if (mItem.type === 'video') {
-                                  const safeUrl = sanitizeSafeUrl(mItem.url)
-                                  if (safeUrl !== '#') window.open(safeUrl, '_blank', 'noopener,noreferrer')
-                                }
-                              }}
-                              className="group/item relative aspect-square rounded-xl overflow-hidden border border-white/10 cursor-pointer hover:scale-105 active:scale-95 transition-all shadow-xs bg-black/20"
-                              title={mItem.caption || (mItem.type === 'video' ? 'Click to open video' : 'Click to view photo')}
-                            >
-                              {mItem.type === 'video' ? (
-                                <div className="w-full h-full flex items-center justify-center bg-zinc-900 text-white relative">
-                                  <Video className="w-6 h-6 text-amber-400 opacity-80" />
-                                  <span className="absolute bottom-1 right-1 p-0.5 rounded bg-black/70 text-[9px] font-bold text-white flex items-center gap-0.5">
-                                    <Play className="w-2.5 h-2.5 fill-white" />
-                                  </span>
-                                </div>
-                              ) : mItem.type === 'audio' ? (
-                                <div className="w-full h-full flex items-center justify-center bg-amber-500/15 text-amber-500">
-                                  <Music className="w-6 h-6" />
-                                </div>
-                              ) : (
-                                <RetryableChatImage
-                                  src={mItem.url}
-                                  alt=""
-                                  className="w-full h-full object-cover group-hover/item:brightness-110 transition-all"
-                                  loading="lazy"
-                                />
-                              )}
-                              <div className="absolute inset-0 bg-black/30 opacity-0 group-hover/item:opacity-100 transition-opacity flex items-center justify-center">
-                                <Maximize2 className="w-4 h-4 text-white drop-shadow" />
-                              </div>
-                            </div>
-                          )
-                        })}
-                      </div>
-                    ) : (
-                      <div className="py-6 flex flex-col items-center justify-center text-center gap-2">
-                        <div className={`w-10 h-10 rounded-2xl flex items-center justify-center ${
-                          isLight ? 'bg-amber-100 text-amber-700' : 'bg-yellow-500/10 text-yellow-500'
-                        }`}>
-                          <ImageIcon className="w-5 h-5 opacity-80" />
-                        </div>
-                        <p className="text-xs font-semibold opacity-60">No photos or videos shared yet</p>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {/* ── Tab 2 Content: Docs (PDFs & Documents) ── */}
-                {contactMediaTab === 'docs' && (
-                  <div className="p-3">
-                    {allChatDocs.length > 0 ? (
-                      <div className="space-y-2 max-h-56 overflow-y-auto pr-1 custom-scrollbar">
-                        {allChatDocs.map((doc, dIdx) => (
-                          <div
-                            key={doc.id || dIdx}
-                            className={`p-2.5 rounded-xl border flex items-center justify-between gap-2.5 transition-all ${
-                              isLight 
-                                ? 'bg-white hover:bg-slate-100 border-slate-200' 
-                                : 'bg-[#141417] hover:bg-[#1c1c21] border-white/[0.07]'
-                            }`}
-                          >
-                            <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                              <div className="w-9 h-9 rounded-xl flex items-center justify-center bg-blue-500/15 text-blue-500 shrink-0 border border-blue-500/20">
-                                <FileText className="w-4.5 h-4.5" />
-                              </div>
-                              <div className="min-w-0 flex-1">
-                                <p className="text-xs font-bold truncate leading-tight" title={doc.name}>
-                                  {doc.name}
-                                </p>
-                                <span className="text-[10px] opacity-60 font-mono">
-                                  {doc.created_at ? formatTime(doc.created_at) : 'Document'}
-                                </span>
-                              </div>
-                            </div>
-                            <div className="flex items-center gap-1 shrink-0">
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  triggerHaptic('light')
-                                  const copied = await copyTextToClipboard(doc.url)
-                                  if (copied) toast.success('Document link copied!')
-                                  else toast.error('Could not copy document link')
-                                }}
-                                className="p-1.5 rounded-lg opacity-60 hover:opacity-100 hover:bg-white/10 transition cursor-pointer"
-                                title="Copy link"
-                              >
-                                <Copy className="w-3.5 h-3.5" />
-                              </button>
-                              <a
-                                href={sanitizeSafeUrl(doc.url)}
-                                download={doc.name}
-                                onClick={(e) => {
-                                  e.preventDefault()
-                                  triggerHaptic('light')
-                                  handleDownloadMedia(sanitizeSafeUrl(doc.url), doc.name, 'JDLX_Document')
-                                }}
-                                className="p-1.5 rounded-lg bg-blue-500/15 text-blue-500 hover:bg-blue-500/25 transition cursor-pointer"
-                                title="Download Document"
-                                aria-label={`Download ${doc.name}`}
-                              >
-                                <Download className="w-3.5 h-3.5" />
-                              </a>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    ) : (
-                      <div className="py-6 flex flex-col items-center justify-center text-center gap-2">
-                        <div className={`w-10 h-10 rounded-2xl flex items-center justify-center ${
-                          isLight ? 'bg-blue-100 text-blue-700' : 'bg-blue-500/10 text-blue-400'
-                        }`}>
-                          <FileText className="w-5 h-5 opacity-80" />
-                        </div>
-                        <p className="text-xs font-semibold opacity-60">No documents or files shared yet</p>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {/* ── Tab 3 Content: Links (Web URLs) ── */}
-                {contactMediaTab === 'links' && (
-                  <div className="p-3">
-                    {allChatLinks.length > 0 ? (
-                      <div className="space-y-2 max-h-56 overflow-y-auto pr-1 custom-scrollbar">
-                        {allChatLinks.map((linkItem, lIdx) => (
-                          <div
-                            key={linkItem.id || lIdx}
-                            className={`p-2.5 rounded-xl border flex items-center justify-between gap-2.5 transition-all ${
-                              isLight 
-                                ? 'bg-white hover:bg-slate-100 border-slate-200' 
-                                : 'bg-[#141417] hover:bg-[#1c1c21] border-white/[0.07]'
-                            }`}
-                          >
-                            <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                              <div className="w-9 h-9 rounded-xl flex items-center justify-center bg-emerald-500/15 text-emerald-500 shrink-0 border border-emerald-500/20">
-                                <ExternalLink className="w-4 h-4" />
-                              </div>
-                              <div className="min-w-0 flex-1">
-                                <div className="flex items-center gap-1.5">
-                                  <span className={`text-[10px] font-black uppercase px-1.5 py-0.2 rounded font-mono ${
-                                    isLight ? 'bg-emerald-100 text-emerald-800' : 'bg-emerald-500/15 text-emerald-400'
-                                  }`}>
-                                    {linkItem.domain}
-                                  </span>
-                                  {linkItem.created_at && (
-                                    <span className="text-[10px] opacity-50 font-mono">
-                                      {formatTime(linkItem.created_at)}
-                                    </span>
-                                  )}
-                                </div>
-                                <p className="text-xs text-blue-400 truncate hover:underline pt-0.5" title={linkItem.url}>
-                                  {linkItem.url}
-                                </p>
-                                {linkItem.messageSnippet && (
-                                  <p className="text-[11px] opacity-70 truncate italic">
-                                    "{linkItem.messageSnippet}"
-                                  </p>
-                                )}
-                              </div>
-                            </div>
-                            <div className="flex items-center gap-1 shrink-0">
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  triggerHaptic('light')
-                                  const copied = await copyTextToClipboard(linkItem.url)
-                                  if (copied) toast.success('Link copied to clipboard!')
-                                  else toast.error('Could not copy link')
-                                }}
-                                className="p-1.5 rounded-lg opacity-60 hover:opacity-100 hover:bg-white/10 transition cursor-pointer"
-                                title="Copy URL"
-                              >
-                                <Copy className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  handleOpenExternalLink(linkItem.url, {
-                                    roomId: activeRoomId,
-                                    senderId: activeConversation?.other_user?.id || null,
-                                    senderName: getContactDisplayName(activeConversation)
-                                  })
-                                }}
-                                className="p-1.5 rounded-lg bg-emerald-500/15 text-emerald-500 hover:bg-emerald-500/25 transition cursor-pointer"
-                                title="Check link with Privacy Shield & open"
-                              >
-                                <ExternalLink className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    ) : (
-                      <div className="py-6 flex flex-col items-center justify-center text-center gap-2">
-                        <div className={`w-10 h-10 rounded-2xl flex items-center justify-center ${
-                          isLight ? 'bg-emerald-100 text-emerald-700' : 'bg-emerald-500/10 text-emerald-400'
-                        }`}>
-                          <ExternalLink className="w-5 h-5 opacity-80" />
-                        </div>
-                        <p className="text-xs font-semibold opacity-60">No links shared in this conversation</p>
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
+              {renderSharedMediaPanel(activeConversation)}
 
               {/* Encryption & Security Verification Card */}
               {!activeConversation.contact_public_key ? (
