@@ -83,3 +83,50 @@ def test_different_client_message_ids_are_both_stored(client, db):
         (room_id, alice),
     ).fetchone()["c"]
     assert count == 2, "two deliberate sends of the same text must both be stored"
+
+
+def test_same_display_name_direct_chat_preserves_each_photo_sender(client, db):
+    first, second = _chat_user(db, "Same name"), _chat_user(db, "Same name")
+    room_id = _direct_room(db, first, second)
+    url = f"/api/chat/rooms/{room_id}/messages"
+    for sender in (first, second):
+        # The idempotency key belongs to one account, even in a shared room.
+        response = client.post(url, headers=_headers(sender), json={
+            "media_url": "/static/test.png", "message_type": "image",
+            "expected_sender_id": str(sender),
+            "client_message_id": "photo-1",
+        })
+        assert response.status_code == 200
+        assert response.get_json()["data"][0]["user_id"] == sender
+
+    for viewer, peer in ((first, second), (second, first)):
+        headers = _headers(viewer)
+        history = client.get(url, headers=headers).get_json()["data"]
+        assert [m["user_id"] for m in history] == [first, second]
+        assert history[0]["username"] != history[1]["username"]
+        delta = client.get(url, headers=headers, query_string={"after_id": history[0]["id"]})
+        assert [m["user_id"] for m in delta.get_json()["data"]] == [second]
+        conversations = client.get("/api/chat/conversations", headers=headers).get_json()["data"]
+        room = next(c for c in conversations if c["id"] == room_id)
+        assert room["other_user"]["id"] == peer
+        assert room["last_message_user_id"] == second
+        assert room["last_message_sender_type"] == "user"
+
+
+def test_account_switch_cannot_post_or_retry_as_the_other_participant(client, db):
+    first, second = _chat_user(db, "Same name"), _chat_user(db, "Same name")
+    room_id = _direct_room(db, first, second)
+    url = f"/api/chat/rooms/{room_id}/messages"
+    original, switched = _headers(first), _headers(second)
+    payload = {"expected_sender_id": first, "message": "test", "client_message_id": "draft"}
+    assert client.post(url, headers=original, json=payload).status_code == 200
+    assert client.post(url, headers=switched, json=payload).status_code == 409
+    upload = client.post("/api/chat/upload", headers=switched, data={
+        "room_id": room_id, "kind": "image", "expected_sender_id": first,
+    })
+    assert upload.status_code == 409
+    photo = {"expected_sender_id": first, "media_url": "/static/test.png", "message_type": "image"}
+    assert client.post(url, headers=switched, json=photo).status_code == 409
+    assert client.post(url, headers=original, json=payload).status_code == 200
+    history = client.get(url, headers=switched).get_json()["data"]
+    assert [m["user_id"] for m in history] == [first]

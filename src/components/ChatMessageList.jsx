@@ -33,12 +33,14 @@ import {
 import { chatMediaSource } from '../config'
 import { triggerHaptic } from '../utils/haptics'
 import { sameId } from '../utils/ids'
+import { isOwnChatMessage, sameChatSender } from '../utils/messageSender'
 import { buildCallPresentation } from '../utils/callTimelineHelpers'
 import {
   animateReactionTap,
   formatMessageDateDivider,
   formatMessageTime,
   getChatAttachmentKind,
+  isChatImageMessage,
   getMeaningfulMessageText,
   getMessageMediaFallbackLabel,
   sanitizeSafeUrl,
@@ -624,10 +626,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
     )
   }
 
-  const isImage = Boolean(
-    m && m.media_url && !m.deleted && m.message_type !== 'deleted' && !m._locked &&
-    m.message !== '🔒 [Encrypted Message]' && getChatAttachmentKind(m) === 'image'
-  )
+  const isImage = isChatImageMessage(m)
   const hasText = Boolean(getMeaningfulMessageText(m))
 
   return (
@@ -1512,22 +1511,7 @@ const ChatMessageList = memo(function ChatMessageList({
         const idx = start + localIdx
         const m = item.message
         const album = item.messages || [m]
-        // Sender identity is ID-first: when both ids are present they alone
-        // decide left/right. The username fallback only applies when the id
-        // is missing, and requires both usernames to be non-empty — the old
-        // `a || usernameMatch` form let a peer message with a missing/empty
-        // username (undefined === undefined) render as own (right/yellow).
-        // Exception: support-room specialist replies are stored with the
-        // CUSTOMER's user_id and sender_type='specialist' (authorship lives
-        // in sender_type, per backend read-receipt semantics), so by id alone
-        // they looked like the customer's own messages (right/yellow) in
-        // that one chat type. Staff-authored rows always render peer-side;
-        // direct chats (sender_type='user') are unaffected.
-        const isUser = m.sender_type === 'specialist'
-          ? false
-          : (m.user_id != null && chatUserId != null)
-            ? sameId(m.user_id, chatUserId)
-            : Boolean(chatUserUsername && m.username && m.sender_type === 'user' && m.username === chatUserUsername)
+        const isUser = isOwnChatMessage(m, chatUserId, chatUserUsername)
         const curDateStr = parseDateStr(m.created_at)
 
         const prevItem = idx > 0 ? groupedMessages[idx - 1] : null
@@ -1543,14 +1527,12 @@ const ChatMessageList = memo(function ChatMessageList({
         const isNextCall = Boolean(nextMsg && (nextMsg._isCallEvent || nextMsg.message_type === 'call'))
 
         const isFirstInGroup = isCurrentCall || isPrevCall || !(
-          prevMsg &&
-          (sameId(prevMsg.user_id, m.user_id) || (prevMsg.sender_type === 'user' && prevMsg.username && prevMsg.username === m.username)) &&
+          sameChatSender(prevMsg, m) &&
           curDateStr === prevDateStr
         )
 
         const isLastInGroup = isCurrentCall || isNextCall || !(
-          nextMsg &&
-          (sameId(nextMsg.user_id, m.user_id) || (nextMsg.sender_type === 'user' && nextMsg.username && nextMsg.username === m.username)) &&
+          sameChatSender(nextMsg, m) &&
           curDateStr === nextDateStr
         )
 

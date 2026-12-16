@@ -4,6 +4,8 @@
  * and make formatting logic directly unit-testable.
  */
 
+import { sameChatSender } from './messageSender.js'
+
 const timeFormatter = new Intl.DateTimeFormat(undefined, {
   hour: '2-digit',
   minute: '2-digit',
@@ -122,6 +124,37 @@ export function getChatAttachmentKind(m) {
   if (AUDIO_EXTENSIONS.has(ext)) return 'audio'
   if (DOCUMENT_EXTENSIONS.has(ext)) return 'document'
   return 'image'
+}
+
+export function isChatImageMessage(m) {
+  return Boolean(m?.media_url && !m.deleted && !m._locked && m.message !== '🔒 [Encrypted Message]' &&
+    getChatAttachmentKind(m) === 'image')
+}
+
+// Consecutive photos form an album only within one author's reply thread.
+// The 60-second window applies to each pair of adjacent photos.
+export function groupChatMessages(items = []) {
+  const groups = []
+  if (!items?.length) return groups
+  for (let i = 0; i < items.length;) {
+    const first = items[i++]
+    const messages = [first]
+    if (isChatImageMessage(first)) {
+      while (i < items.length) {
+        const next = items[i]
+        if (!isChatImageMessage(next) || !sameChatSender(first, next) ||
+            (next.reply_to_id ?? null) !== (first.reply_to_id ?? null)) break
+        const gap = Math.abs(new Date(next.created_at) - new Date(items[i - 1].created_at))
+        if (gap > 60_000) break
+        messages.push(next)
+        i++
+      }
+    }
+    groups.push(messages.length > 1
+      ? { type: 'album', id: `album-${first.id}`, message: first, lastMessage: messages.at(-1), messages }
+      : { type: 'single', id: first.id, message: first, messages })
+  }
+  return groups
 }
 
 export const ATTACHMENT_PLACEHOLDER_CAPTIONS = new Set([

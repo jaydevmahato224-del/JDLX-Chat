@@ -120,6 +120,7 @@ import {
 } from '../utils/uploadHelpers'
 import { transcodeVideoFile } from '../utils/videoTrimCompress'
 import { sameId } from '../utils/ids'
+import { directChatTitle, isOwnChatMessage, matchesChatAccount } from '../utils/messageSender'
 import {
   decryptMessageForRoom,
   exportRoomAesKeyBytes,
@@ -132,6 +133,7 @@ import { readEncryptedVaultEntry, writeEncryptedVaultEntry } from '../utils/loca
 import { isTeamSystemIdentity } from '../utils/cacheSanitizers'
 import {
   isGroupConversation,
+  resolveConversationPeerId,
   formatGroupSenderPrefix,
   filterSelectableGroupFriends,
   validateCreateGroupInput,
@@ -307,6 +309,8 @@ import {
   formatSafetyFingerprint,
   formatTime,
   getChatAttachmentKind,
+  groupChatMessages,
+  isChatImageMessage,
   getMeaningfulMessageText,
   partitionInstantDeleteIds,
   getMediaFileName,
@@ -1088,6 +1092,7 @@ export default function ChatConversation() {
           message_type: m.message_type || 'text',
           created_at: m.created_at || new Date().toISOString(),
           user_id: m.user_id,
+          sender_type: m.sender_type,
           sender_name: m.user?.display_name || m.user?.username || m.username || 'Contact',
           starredAt: new Date().toISOString()
         }
@@ -1508,11 +1513,12 @@ export default function ChatConversation() {
   const getConversationForFriend = useCallback((fr) => {
     if (!fr) return null
     const friendId = fr.friend_id || fr.id
-    return (conversations || []).find((c) =>
-      (friendId && (sameId(c.other_user?.id, friendId) || sameId(c.user_two_id, friendId) || sameId(c.contact_id, friendId))) ||
-      (fr.username && c.contact_username && c.contact_username.toLowerCase() === fr.username.toLowerCase())
-    ) || null
-  }, [conversations])
+    return (conversations || []).find((c) => {
+      if (isGroupConversation(c) || isTeamSystemIdentity(c)) return false
+      const peerId = resolveConversationPeerId(c, chatUser?.id) ?? c.contact_id ?? c.user_two_id
+      return matchesChatAccount(peerId, c.other_user?.username || c.contact_username, friendId, fr.username)
+    }) || null
+  }, [conversations, chatUser?.id])
 
   const sortedFriends = useMemo(() => {
     if (!friends || !friends.length) return []
@@ -1559,10 +1565,7 @@ export default function ChatConversation() {
     if (!conv || conv.is_group || isTeamSystemIdentity(conv)) return null
     const peerId = conv.other_user?.id || conv.user_two_id || conv.contact_id
     const uname = (conv.contact_username || conv.other_user?.username || '').toLowerCase()
-    const match = (friends || []).find((f) =>
-      (peerId && sameId(f.friend_id, peerId)) ||
-      (uname && f.username && f.username.toLowerCase() === uname)
-    )
+    const match = (friends || []).find((f) => matchesChatAccount(peerId, uname, f.friend_id, f.username))
     if (match) return match
     if (!peerId) return null
     return {
@@ -1669,7 +1672,7 @@ export default function ChatConversation() {
         if (!seenMs) return // not seen yet — do not delete
 
         if (now - seenMs >= opt.ms) {
-          const isUser = sameId(m.user_id, chatUser?.id) || (m.sender_type === 'user' && m.username === chatUser?.username)
+          const isUser = isOwnChatMessage(m, chatUser?.id, chatUser?.username)
           deleteMessage(m.id, isUser ? 'everyone' : 'me')
         }
       })
@@ -1707,7 +1710,7 @@ export default function ChatConversation() {
       messages,
       seenTimestampsRef.current,
       currentDisappearingBaseline,
-      (m) => sameId(m.user_id, chatUser?.id) || (m.sender_type === 'user' && m.username === chatUser?.username)
+      (m) => isOwnChatMessage(m, chatUser?.id, chatUser?.username)
     )
     instantSeenSnapshotRef.current = { roomId: activeRoomId, ownIds, peerIds }
   }, [messages, activeRoomId, currentDisappearingMode, currentDisappearingBaseline, chatUser?.id, chatUser?.username])
@@ -4866,6 +4869,8 @@ export default function ChatConversation() {
     const onNativePush = (event) => openNotificationTargetUrl(event.detail?.url)
     const onForegroundPush = async (event) => {
       const detail = event?.detail || {}
+      const recipient = useChatStore.getState().chatUser?.id
+      if (detail.recipient_id && !sameId(detail.recipient_id, recipient)) return
       if (!detail.body && !detail.title && !detail.cipher_message && !detail.has_media) return
       event.preventDefault()
 
@@ -4943,6 +4948,7 @@ export default function ChatConversation() {
         displayBody = 'Sent you a chat'
       }
 
+      if (!sameId(recipient, useChatStore.getState().chatUser?.id)) return
       if (chatSoundsRef.current) playSound('notification')
 
       const canReplyInline = Boolean(
@@ -4958,6 +4964,7 @@ export default function ChatConversation() {
         canQuickReply: canReplyInline,
         onQuickReply: canReplyInline
           ? async (replyText) => {
+              if (!sameId(recipient, useChatStore.getState().chatUser?.id)) return false
               const res = await useChatStore.getState().sendRoomMessage(roomId, replyText)
               if (!res?.success) {
                 toast.error(res?.error || 'Could not send reply')
@@ -5113,12 +5120,7 @@ export default function ChatConversation() {
   useEffect(() => {
     const lastMsg = timelineItems.length ? timelineItems[timelineItems.length - 1] : null
     const lastId = lastMsg ? lastMsg.id : null
-    const isMineMessage = Boolean(
-      lastMsg && (
-        sameId(lastMsg.user_id, chatUser?.id) ||
-        (lastMsg.sender_type === 'user' && lastMsg.username === chatUser?.username)
-      )
-    )
+    const isMineMessage = isOwnChatMessage(lastMsg, chatUser?.id, chatUser?.username)
     const el = messagesContainerRef.current
     const distanceToBottom = el
       ? Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight)
@@ -5212,10 +5214,10 @@ export default function ChatConversation() {
     lastSoundEventRef.current = { roomId: activeRoomId, id: last.id }
 
     if (!isNewMessage || !chatSounds) return
-    if (sameId(last.user_id, chatUser?.id)) return
+    if (isOwnChatMessage(last, chatUser?.id, chatUser?.username)) return
     if (isRoomMuted(activeRoomId)) return
     playChatSound()
-  }, [messages, activeRoomId, chatUser?.id, chatSounds, playChatSound, isRoomMuted])
+  }, [messages, activeRoomId, chatUser?.id, chatUser?.username, chatSounds, playChatSound, isRoomMuted])
 
   // Android hardware back: close overlays, then leave the open chat for the
   // conversation list, and only exit the app from the list itself.
@@ -5606,7 +5608,9 @@ export default function ChatConversation() {
       failedMsg.reply_to_id,
       failedMsg.id,
       failedMsg._clientId,
-      false
+      false,
+      undefined,
+      failedMsg.user_id
     )
     if (res && res.success === false && !res.deduped) {
       toast.error(res.error || 'Failed to send. Tap Retry.')
@@ -5697,6 +5701,7 @@ export default function ChatConversation() {
         return
       }
       const { id: tempId, _rawFile: file, _kind: kind, _caption: customCaption, room_id: targetRoomId } = optimisticMsg
+      const senderChanged = () => !isOwnChatMessage(optimisticMsg, useChatStore.getState().chatUser?.id)
       const canOfferCompressRetry = kind === 'image' && !optimisticMsg._compressed
 
       const markFailed = (message, { canCompressRetry = false } = {}) => {
@@ -5756,12 +5761,17 @@ export default function ChatConversation() {
           const formData = new FormData()
           formData.append('file', file, normalizeUploadFilename(file, kind || 'image'))
           formData.append('room_id', String(targetRoomId))
+          formData.append('expected_sender_id', String(optimisticMsg.user_id))
           formData.append('kind', kind || 'image')
           if (kind === 'image' && !optimisticMsg._compressed) {
             formData.append('original', '1')
           }
 
           const startUpload = (initialToken, isRetry = false) => {
+            if (senderChanged()) {
+              finish({ success: false, cancelled: true })
+              return
+            }
             if (cancelledUploadsRef.current.has(tempId)) {
               cancelledUploadsRef.current.delete(tempId)
               finish({ success: false, cancelled: true })
@@ -5801,6 +5811,10 @@ export default function ChatConversation() {
 
             xhr.onload = async () => {
               delete activeUploadsRef.current[tempId]
+              if (senderChanged()) {
+                finish({ success: false, cancelled: true })
+                return
+              }
 
               // The direct XHR bypasses apiFetch, so it must participate in the
               // same token rotation. On an expired access token, refresh once and
@@ -5835,6 +5849,10 @@ export default function ChatConversation() {
                         await beforeCommitSend()
                       } catch { /* never block subsequent commit */ }
                     }
+                    if (senderChanged()) {
+                      finish({ success: false, cancelled: true })
+                      return
+                    }
                     if (cancelledUploadsRef.current.has(tempId)) {
                       cancelledUploadsRef.current.delete(tempId)
                       finish({ success: false, cancelled: true })
@@ -5864,7 +5882,9 @@ export default function ChatConversation() {
                       null,
                       tempId,
                       optimisticMsg?._clientId || null,
-                      true
+                      true,
+                      undefined,
+                      optimisticMsg.user_id
                     )
                     if (sendRes?.success) {
                       scrollToBottom(true)
@@ -7516,11 +7536,7 @@ export default function ChatConversation() {
     if (!targetUser?.id || sameId(startingChatUserId, targetUser.id)) return
 
     // Instant local shortcut: if conversation already in state, switch in 0ms without waiting!
-    const existing = conversations.find((c) =>
-      sameId(c.other_user?.id, targetUser.id) ||
-      sameId(c.user_two_id, targetUser.id) ||
-      c.contact_username === targetUser.username
-    )
+    const existing = getConversationForFriend(targetUser)
     if (existing) {
       setShowAddFriendModal(false)
       handleSelectConversation(existing)
@@ -7554,6 +7570,7 @@ export default function ChatConversation() {
       }
       targetConv = res.conversation
     }
+    if (!sameId(chatUser?.id, useChatStore.getState().chatUser?.id)) return false
     const snippet = (status?.text_content || '').trim()
     const preview = snippet
       ? snippet.slice(0, 70) + (snippet.length > 70 ? '…' : '')
@@ -7566,7 +7583,7 @@ export default function ChatConversation() {
     }
     trackInnovationEvent('status_stories', 'status_replied')
     return true
-  }, [getConversationForFriend, openDirectChat, sendRoomMessage, trackInnovationEvent])
+  }, [getConversationForFriend, openDirectChat, sendRoomMessage, trackInnovationEvent, chatUser?.id])
 
   // Forward a message to another chat. Uses the same cross-room send path
   // as status replies: sendRoomMessage re-encrypts text for the target room
@@ -8016,77 +8033,7 @@ export default function ChatConversation() {
     return hiddenConversations.filter((c) => matchesConversationQuery(c)).length
   }, [hiddenConversations, conversationFilter, matchesConversationQuery])
 
-  // Helper: Detect whether a message is a valid photo/image attachment
-  const isChatImageMessage = useCallback((m) => {
-    if (!m || !m.media_url) return false
-    if (m.deleted || m.message_type === 'deleted') return false
-    if (m._locked || m.message === '🔒 [Encrypted Message]') return false
-    return getChatAttachmentKind(m) === 'image'
-  }, [])
-
-  // Cluster consecutive image messages from same sender within 60s into Album / Collage clusters
-  const groupedMessages = useMemo(() => {
-    if (!timelineItems || !timelineItems.length) return []
-    const result = []
-    let i = 0
-    while (i < timelineItems.length) {
-      const m = timelineItems[i]
-      const isImg = isChatImageMessage(m)
-
-      if (!isImg) {
-        result.push({
-          type: 'single',
-          id: m.id,
-          message: m,
-          messages: [m],
-        })
-        i++
-        continue
-      }
-
-      // Look ahead for consecutive image messages from same sender within 60 seconds
-      const album = [m]
-      let j = i + 1
-      while (j < timelineItems.length) {
-        const nextM = timelineItems[j]
-        if (!isChatImageMessage(nextM) || (nextM.reply_to_id ?? null) !== (m.reply_to_id ?? null)) break
-        const sameSender =
-          sameId(nextM.user_id, m.user_id) ||
-          (nextM.sender_type === 'user' && nextM.username && nextM.username === m.username)
-        if (!sameSender) break
-
-        const tPrev = new Date(timelineItems[j - 1].created_at).getTime()
-        const tNext = new Date(nextM.created_at).getTime()
-        if (!isNaN(tPrev) && !isNaN(tNext) && Math.abs(tNext - tPrev) > 60 * 1000) {
-          break
-        }
-
-        album.push(nextM)
-        j++
-      }
-
-      if (album.length > 1) {
-        result.push({
-          type: 'album',
-          id: `album-${album[0].id}`,
-          message: album[0],
-          lastMessage: album[album.length - 1],
-          messages: album,
-        })
-        i = j
-      } else {
-        result.push({
-          type: 'single',
-          id: m.id,
-          message: m,
-          messages: [m],
-        })
-        i++
-      }
-    }
-    return result
-  }, [timelineItems, isChatImageMessage])
-
+  const groupedMessages = useMemo(() => groupChatMessages(timelineItems), [timelineItems])
   groupedMessagesRef.current = groupedMessages
 
   // Keep the bounded render window synchronized across room changes, live sends, and upward prepends
@@ -8169,9 +8116,7 @@ export default function ChatConversation() {
 
     for (const item of groupedMessages) {
       const m = item.message
-      const isUser = Boolean(
-        m && (sameId(m.user_id, chatUser?.id) || (m.sender_type === 'user' && m.username === chatUser?.username))
-      )
+      const isUser = isOwnChatMessage(m, chatUser?.id, chatUser?.username)
       const isPendingItem = (item.messages || [m]).some((pm) => Boolean(pm?._pending || pm?._uploading))
 
       // Preserve any committed animation decision so re-renders mid-animation never snap/restart
@@ -8284,7 +8229,7 @@ export default function ChatConversation() {
         created_at: m.created_at,
         index: idx,
       }))
-  }, [messages, isChatImageMessage])
+  }, [messages])
 
   // All media items (Photos, Videos, Audio) in conversation for Contact Profile Hub
   const allChatMedia = useMemo(() => {
@@ -10481,7 +10426,10 @@ export default function ChatConversation() {
                   )
                   const roomDraft = drafts[conv.id]?.trim()
                   const hasDraft = Boolean(roomDraft && !isSelected)
-                  const isSentByMe = Boolean(chatUser?.id && sameId(conv.last_message_user_id, chatUser.id) && conv.last_message)
+                  const isSentByMe = Boolean(conv.last_message && isOwnChatMessage({
+                    user_id: conv.last_message_user_id,
+                    sender_type: conv.last_message_sender_type,
+                  }, chatUser?.id))
                   const groupSenderPrefix = (
                     isConvGroup &&
                     !isSentByMe &&
@@ -10561,7 +10509,7 @@ export default function ChatConversation() {
                             <h4 className={`flex min-w-0 items-center gap-1.5 truncate text-[15px] font-semibold transition-colors ${
                               isLight ? 'text-slate-900' : 'text-zinc-100'
                             }`}>
-                              <span className="truncate">{getContactDisplayName(conv)}</span>
+                              <span className="truncate">{directChatTitle(getContactDisplayName(conv), conv, chatUser?.name)}</span>
                               {getContactCustomNickname(conv) && (
                                 <Tag className="w-2.5 h-2.5 text-amber-500 shrink-0 opacity-70" title={`Custom device name (Original: ${conv.contact_name})`} />
                               )}
@@ -10942,7 +10890,7 @@ export default function ChatConversation() {
                         <h3 className={`flex min-w-0 items-center gap-1.5 text-[14px] sm:text-[15px] font-semibold tracking-tight ${
                           isLight ? 'text-slate-900' : 'text-white'
                         }`}>
-                          <span className="min-w-0 truncate">{getContactDisplayName(activeConversation)}</span>
+                          <span className="min-w-0 truncate">{directChatTitle(getContactDisplayName(activeConversation), activeConversation, chatUser?.name)}</span>
                           {getContactCustomNickname(activeConversation) && (
                             <span className="hidden sm:inline-block text-[9px] font-mono px-1 py-0.2 rounded bg-amber-500/15 text-amber-500 dark:text-[#facc15] font-bold shrink-0 border border-amber-500/25" title={`Custom device name (Original: ${activeConversation.contact_name})`}>
                               custom
@@ -11077,7 +11025,9 @@ export default function ChatConversation() {
                                     })()}
                           </span>
                         </span>
-                        <span className={`hidden sm:inline opacity-30 ${isLight ? 'text-slate-400' : 'text-zinc-600'}`}>•</span>
+                        {(activeConvIsLegacyOrGroup || activeConversation?._fromCache || e2eeSendBlock) && (
+                          <span className={`hidden sm:inline opacity-30 ${isLight ? 'text-slate-400' : 'text-zinc-600'}`}>•</span>
+                        )}
                         {activeConvIsLegacyOrGroup ? (
                           <span className="hidden sm:flex items-center gap-1 text-[10px] font-medium text-amber-600 dark:text-amber-400 truncate" title="Room-secret encrypted chat (legacy/group)">
                             <Lock className="w-2.5 h-2.5 shrink-0" />
@@ -11088,7 +11038,7 @@ export default function ChatConversation() {
                             <Lock className="w-2.5 h-2.5 shrink-0" />
                             <span>Syncing keys…</span>
                           </span>
-                        ) : (
+                        ) : e2eeSendBlock && (
                           <button
                             type="button"
                             onClick={identityNeedsPassphrase ? openRecoverySetup : handleRefreshEncryptionKeys}
@@ -13777,7 +13727,7 @@ export default function ChatConversation() {
       {actionMenuPresence.mounted && ((actionMessage, actionMessageAnchor) => {
         if (!actionMessage) return null
         const isUnsentOptimistic = typeof actionMessage.id === 'number' && actionMessage.id < 0
-        const isUser = sameId(actionMessage.user_id, chatUser?.id) || (actionMessage.sender_type === 'user' && actionMessage.username === chatUser?.username)
+        const isUser = isOwnChatMessage(actionMessage, chatUser?.id)
         const vw = typeof window !== 'undefined' ? window.innerWidth : 380
         const vh = typeof window !== 'undefined' ? window.innerHeight : 700
 
@@ -14010,7 +13960,7 @@ export default function ChatConversation() {
               )}
 
               {/* Action 3: Edit Message (Own text messages only) */}
-              {!isUnsentOptimistic && sameId(actionMessage.user_id, chatUser?.id) && !actionMessage.deleted && (
+              {!isUnsentOptimistic && isUser && !actionMessage.deleted && (
                 <button
                   type="button"
                   onClick={() => {
@@ -14133,7 +14083,7 @@ export default function ChatConversation() {
               )}
 
               {/* Action 5: Delete for everyone (Confirmed own messages only) */}
-              {!isUnsentOptimistic && sameId(actionMessage.user_id, chatUser?.id) && !actionMessage.deleted && (
+              {!isUnsentOptimistic && isUser && !actionMessage.deleted && (
                 <button
                   type="button"
                   onClick={() => {
@@ -14562,7 +14512,7 @@ export default function ChatConversation() {
               {/* Center Details */}
               <div className="flex-1 flex flex-col items-center min-w-0 px-1 text-center">
                 <span className={`text-[13px] sm:text-[15px] font-bold tracking-tight truncate max-w-full ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                  {getContactDisplayName(activeConversation) || 'Send Photo'}
+                  {directChatTitle(getContactDisplayName(activeConversation), activeConversation, chatUser?.name) || 'Send Photo'}
                 </span>
                 <span className={`text-[10.5px] font-mono block truncate max-w-full ${isLight ? 'text-slate-600' : 'text-zinc-300'}`}>
                   {displayWidth && displayHeight ? `${displayWidth}×${displayHeight}` : ''}

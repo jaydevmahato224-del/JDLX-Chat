@@ -5201,6 +5201,7 @@ def get_chat_conversations():
                    last_msg.message AS last_msg_text,
                    last_msg.created_at AS last_msg_created_at,
                    last_msg.user_id AS last_msg_user_id,
+                   last_msg.sender_type AS last_msg_sender_type,
                    last_msg.sender_name AS last_msg_sender_name,
                    CASE 
                        WHEN last_msg.deleted = 1 THEN 'deleted'
@@ -5269,7 +5270,10 @@ def get_chat_conversations():
             has_last_msg = r['last_msg_id'] is not None
             raw_last_msg = r['last_msg_text'] if has_last_msg else ''
             last_msg_time = r['last_msg_created_at'] if has_last_msg else r['created_at']
-            last_msg_is_mine = bool(has_last_msg and same_id_check(r['last_msg_user_id'], my_id))
+            last_msg_is_mine = bool(
+                has_last_msg and r['last_msg_sender_type'] == 'user'
+                and same_id_check(r['last_msg_user_id'], my_id)
+            )
             last_msg_seen = (
                 bool(r['last_msg_is_read'])
                 and (not bool(r['last_msg_receipt_hidden']))
@@ -5310,6 +5314,7 @@ def get_chat_conversations():
                 'last_message': raw_last_msg or '',
                 'last_message_at': format_utc_iso(last_msg_time) if last_msg_time else None,
                 'last_message_user_id': r['last_msg_user_id'] if has_last_msg else None,
+                'last_message_sender_type': r['last_msg_sender_type'] if has_last_msg else None,
                 'last_message_sender_name': r['last_msg_sender_name'] if has_last_msg else None,
                 'last_message_type': (r['last_msg_type'] or 'text') if has_last_msg else 'text',
                 'last_message_is_read': last_msg_seen,
@@ -6203,11 +6208,21 @@ def send_room_message(room_id):
         return _send_room_message_impl(room_id)
 
 
+def _sender_changed(payload, authenticated_id):
+    # Both participants can post to the same room. A retry with a different
+    # session must never turn one participant's draft into the other's send.
+    # Older clients omit this check. Only the session supplies the author.
+    return ('expected_sender_id' in payload
+            and str(payload['expected_sender_id']).strip() != str(authenticated_id))
+
+
 def _send_room_message_impl(room_id):
     """Send a message inside a specific 1-to-1 or group room."""
     my_id = request.chat_user['user_id']
     is_new_account = _is_new_chat_account(request.chat_user.get('created_at'))
     data = request.get_json(silent=True) or {}
+    if _sender_changed(data, my_id):
+        return error_response("Account changed. Check your account before sending again.", 409)
     message_text = (data.get('message') or '').strip()
     media_url = data.get('media_url')
     if media_url is not None:
@@ -7962,6 +7977,8 @@ def upload_chat_media():
     ):
         room_id = None
     else:
+        if _sender_changed(request.form, uploader_id):
+            return error_response("Account changed. Check your account before uploading again.", 409)
         raw_room_id = request.form.get('room_id') or request.args.get('room_id')
         try:
             room_id = int(raw_room_id)

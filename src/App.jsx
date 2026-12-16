@@ -703,7 +703,7 @@ function App() {
           path="/chat"
           element={
             isChatAuthed ? (
-              !termsAccepted ? <Navigate to="/terms" replace /> : maintenanceEnabled ? maintenanceScreen : <ChatConversation />
+              !termsAccepted ? <Navigate to="/terms" replace /> : maintenanceEnabled ? maintenanceScreen : <ChatConversation key={chatUser?.id} />
             ) : sessionReconnectPending ? (
               maintenanceEnabled ? maintenanceScreen : sessionReconnectScreen
             ) : (

@@ -8,7 +8,7 @@ import RetryableChatImage from './RetryableChatImage'
 import { formatMessageTime, getMeaningfulMessageText } from '../utils/chatUiHelpers'
 import { triggerHaptic } from '../utils/haptics'
 import { copyTextToClipboard } from '../utils/clipboard'
-import { sameId } from '../utils/ids'
+import { isOwnChatMessage } from '../utils/messageSender'
 
 function StarredMediaImage({ src, isLight }) {
   const [failedSrc, setFailedSrc] = useState(null)
@@ -124,7 +124,7 @@ const StarredMessagesModal = memo(function StarredMessagesModal({
             </div>
           ) : (
             activeRoomStarredMessages.map((sMsg) => {
-              const isMine = sameId(sMsg.user_id, chatUser?.id)
+              const isMine = isOwnChatMessage(sMsg, chatUser?.id, chatUser?.username)
               const senderName = isMine ? 'You' : (sMsg.sender_name || getContactDisplayName(activeConversation))
               const starredText = getMeaningfulMessageText(sMsg)
 

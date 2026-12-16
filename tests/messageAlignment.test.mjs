@@ -1,28 +1,80 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
+import { directChatTitle, isOwnChatMessage, matchesChatAccount, sameChatSender } from '../src/utils/messageSender.js'
+import { sanitizeCachedConversation, sanitizeCachedMessage } from '../src/utils/cacheSanitizers.js'
+import { groupChatMessages } from '../src/utils/chatUiHelpers.js'
 
 const source = readFileSync(new URL('../src/components/ChatMessageList.jsx', import.meta.url), 'utf8')
 
-test('message alignment is ID-first (peer left, own right) with no username override', () => {
-  // When both ids exist they alone decide side — a stale/empty denormalized
-  // username must never flip a peer message to the own (right) side.
-  assert.match(source, /m\.user_id != null && chatUserId != null/)
-  assert.match(source, /\? sameId\(m\.user_id, chatUserId\)/)
-  // Username fallback exists only for missing ids and needs both names present.
-  assert.match(source, /Boolean\(chatUserUsername && m\.username && m\.sender_type === 'user' && m\.username === chatUserUsername\)/)
-  // The old override-prone form is gone from the render path.
-  assert.equal(
-    source.includes("|| (m.sender_type === 'user' && m.username === chatUserUsername)"),
-    false
-  )
-  // Alignment classes themselves were already correct and stay put.
+const mine = { user_id: 10, username: 'first', sender_type: 'user', sender_name: 'Same name' }
+const peer = { user_id: '20', username: 'second', sender_type: 'user', sender_name: 'Same name' }
+const fromMe = (m) => isOwnChatMessage(m, '10', 'first')
+
+test('each participant sees the other on the left for live and cached photos', () => {
+  for (const sender of [mine, peer]) {
+    const photo = { ...sender, message_type: 'image', raw_message: 'enc:v2:test' }
+    for (const row of [photo, sanitizeCachedMessage(photo)]) {
+      assert.equal(fromMe(row), sender === mine)
+      assert.equal(isOwnChatMessage(row, 20, 'second'), sender === peer)
+    }
+  }
+  assert.equal(fromMe({ ...peer, username: mine.username }), false)
+  assert.equal(fromMe({ ...mine, username: peer.username }), true)
+  assert.equal(fromMe({ ...mine, id: -1, _uploading: true }), true)
+  assert.equal(fromMe({ ...mine, sender_type: 'call' }), true)
+  assert.equal(fromMe({ ...peer, sender_type: 'call' }), false)
+  assert.match(source, /const isUser = isOwnChatMessage\(m, chatUserId, chatUserUsername\)/)
   assert.match(source, /isUser \? 'items-end' : 'items-start'/)
   assert.match(source, /isUser \? 'ml-auto' : 'mr-auto'/)
-  // Support-room specialist replies carry the customer's user_id with
-  // sender_type='specialist' — authorship must win over id there, or staff
-  // replies render on the customer's own (right) side in that one chat type.
-  assert.match(source, /m\.sender_type === 'specialist'\s*\n?\s*\? false/)
+})
+
+test('legacy messages require a real username when ids are absent', () => {
+  assert.equal(fromMe({ ...mine, user_id: null }), true)
+  assert.equal(fromMe({ ...peer, user_id: null }), false)
+  assert.equal(isOwnChatMessage({ sender_type: 'user', user_id: ' ', username: '' }, '', ''), false)
+  assert.equal(isOwnChatMessage({ sender_type: 'user' }), false)
+  assert.equal(sameChatSender({ ...mine, user_id: null }, mine), false)
+})
+
+test('photos and bubble corners cannot group different senders via stale handles or shared support ids', () => {
+  assert.equal(sameChatSender(mine, { ...mine, user_id: '10', username: 'renamed' }), true)
+  assert.equal(sameChatSender(mine, { ...peer, username: mine.username }), false)
+  for (const sender_type of ['system', 'specialist']) {
+    const staff = { ...mine, sender_type }
+    assert.equal(fromMe(staff), false)
+    assert.equal(sameChatSender(mine, staff), false)
+    assert.equal(sameChatSender(staff, mine), false)
+    const cached = sanitizeCachedConversation({ id: 1, last_message_user_id: 10, last_message_sender_type: sender_type })
+    assert.equal(cached.last_message_sender_type, sender_type)
+  }
+})
+
+test('albums preserve ordering, reply boundaries and separate incoming photos from outgoing', () => {
+  const photo = (id, sender, seconds, extra) => ({
+    ...sender, id, media_url: '/test.png', created_at: new Date(seconds * 1000).toISOString(), ...extra,
+  })
+  const groups = groupChatMessages([
+    photo(1, mine, 0), photo(2, peer, 1, { username: mine.username }),
+    photo(3, peer, 61), photo(4, peer, 121), photo(5, peer, 182),
+    photo(6, peer, 183, { reply_to_id: 1 }), photo(7, peer, 184, { _locked: true }),
+    photo(8, mine, 185), photo(9, mine, 186, { sender_type: 'specialist' }),
+  ])
+  assert.deepEqual(groups.map(g => g.id), [1, 'album-2', 5, 6, 7, 8, 9])
+  assert.deepEqual(groups.map(g => fromMe(g.message)), [true, false, false, false, false, true, false])
+  assert.deepEqual(groups[1].messages.map(m => m.id), [2, 3, 4])
+  assert.equal(groups[1].lastMessage.id, 4)
+})
+
+test('direct chats resolve by id and disambiguate equal display names only', () => {
+  assert.equal(matchesChatAccount(10, 'first', 20, 'first'), false)
+  assert.equal(matchesChatAccount('10', 'old', 10, 'new'), true)
+  assert.equal(matchesChatAccount(10, undefined, 20, undefined), false)
+  assert.equal(matchesChatAccount(10, 'first', null, 'FIRST'), true)
+  const room = { other_user: { username: 'second' } }
+  assert.equal(directChatTitle('Same name', room, 'Same name'), 'Same name · @second')
+  assert.equal(directChatTitle('Nickname', room, 'Same name'), 'Nickname')
+  assert.equal(directChatTitle('Same name', { ...room, is_group: true }, 'Same name'), 'Same name')
 })
 
 test('mobile media keeps WhatsApp-style compact widths', () => {

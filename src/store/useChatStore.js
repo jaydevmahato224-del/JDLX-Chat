@@ -24,6 +24,7 @@ import {
   extractAuthErrorMessage,
 } from '../utils/authSessionHelpers'
 import { sameId } from '../utils/ids'
+import { isOwnChatMessage, sameChatSender } from '../utils/messageSender'
 import { supabase, setSupabaseRealtimeAuth } from '../utils/supabaseClient'
 import { BACKEND_ORIGIN, getChatPhotoCandidates, SUPABASE_PRIVATE_CHANNELS, isCapacitorNative } from '../config'
 import { getClientPlatform, isIOSDevice } from '../utils/platformCapabilities'
@@ -558,7 +559,7 @@ const maxConfirmedMessageId = (messages) => (messages || []).reduce(
 const optimisticMatchesServer = (opt, server) => {
   if (!isOptimisticMessage(opt) || !server) return false
   if (typeof server.id !== 'number' || server.id <= 0) return false
-  if (!sameId(server.user_id, opt.user_id)) return false
+  if (!sameChatSender(server, opt)) return false
   const floor = Number(opt._baseMaxId)
   // Without a baseline a server row cannot be told apart from an older message
   // with identical text, so never drop the pending bubble in that case.
@@ -595,7 +596,7 @@ const hasFreshConfirmation = (messages, optimistic, text, mediaUrl, myId) => {
   )
   const confirmations = (messages || []).filter((m) => (
     m && typeof m.id === 'number' && m.id > 0 && m.id > floor
-    && sameId(m.user_id, myId) && sameContent(m)
+    && isOwnChatMessage(m, myId) && sameContent(m)
   ))
   if (!confirmations.length) return false
   const olderPending = (messages || []).filter((m) => (
@@ -1748,7 +1749,7 @@ export const useChatStore = create((set, get) => ({
   },
 
   setChatAuth: (token, user, room = null) => {
-    setMemoryChatToken(token)
+    setMemoryChatToken(token, user?.id)
     scrubLegacyAuthStorage()
     setChatSessionHint(Boolean(token && user))
 
@@ -1837,6 +1838,8 @@ export const useChatStore = create((set, get) => ({
         : (cachedConvs.length > 0 || get().conversationsLoaded),
       friends: nextFriends,
       messages: nextMessages,
+      sending: userChanged ? false : get().sending,
+      _openingDirectChatId: userChanged ? null : get()._openingDirectChatId,
       messagesLoading: userChanged ? false : get().messagesLoading,
       // A ciphertext cache is a partial snapshot. Probe the server for the
       // previous page when the user asks, including after a desktop restore.
@@ -2040,6 +2043,8 @@ export const useChatStore = create((set, get) => ({
       contactsSyncedAt: 0,
       contactsSyncedCount: 0,
       messages: [],
+      sending: false,
+      _openingDirectChatId: null,
       messagesLoading: false,
       messagesError: null,
       messagesHasMore: false,
@@ -3528,6 +3533,7 @@ export const useChatStore = create((set, get) => ({
                         last_message_at: latestMsg.created_at || c.last_message_at,
                         last_message_type: latestMsg.deleted ? 'deleted' : (latestMsg.message_type || 'text'),
                         last_message_user_id: latestMsg.user_id,
+                        last_message_sender_type: latestMsg.sender_type,
                         last_message_is_read: !get().ghostSettings?.hide_read_receipts && Boolean(latestMsg.is_read)
                       }
                     : c
@@ -3539,6 +3545,7 @@ export const useChatStore = create((set, get) => ({
                       last_message_at: latestMsg.created_at || state.activeConversation.last_message_at,
                       last_message_type: latestMsg.deleted ? 'deleted' : (latestMsg.message_type || 'text'),
                       last_message_user_id: latestMsg.user_id,
+                      last_message_sender_type: latestMsg.sender_type,
                       last_message_is_read: !get().ghostSettings?.hide_read_receipts && Boolean(latestMsg.is_read)
                     }
                   : state.activeConversation
@@ -3559,7 +3566,7 @@ export const useChatStore = create((set, get) => ({
             const arrivedPeerMsg = decryptedMsgs.some((m) => (
               m && typeof m.id === 'number' && m.id > 0 &&
               !prevConfirmedSet.has(m.id) &&
-              !sameId(m.user_id, uid) &&
+              !isOwnChatMessage(m, uid) &&
               (!typingUser?.id || sameId(m.user_id, typingUser.id))
             ))
             if (arrivedPeerMsg) {
@@ -3571,7 +3578,7 @@ export const useChatStore = create((set, get) => ({
             set({ peerLastDeliveredId: savedDelivered })
           }
           const isPageVisible = typeof document === 'undefined' || document.visibilityState === 'visible'
-          const peerMsgs = merged.filter((m) => m && !sameId(m.user_id, uid))
+          const peerMsgs = merged.filter((m) => m && m.id > 0 && !isOwnChatMessage(m, uid))
           const peerId = getConversationPeerId(activeConv, uid)
           if (peerMsgs.length > 0) {
             const maxPeerMsgId = Math.max(...peerMsgs.map((m) => m.id))
@@ -3810,7 +3817,7 @@ export const useChatStore = create((set, get) => ({
             if (!payload || !payload.id) return
             const preFetchMyId = get().chatUser?.id
             const payloadIdNum = Number(payload.id)
-            const isFromSelf = payload.user_id != null && preFetchMyId && sameId(payload.user_id, preFetchMyId)
+            const isFromSelf = isOwnChatMessage(payload, preFetchMyId)
             const alreadyConfirmed = Number.isFinite(payloadIdNum) && payloadIdNum > 0
               && get().messages.some((m) => m && sameId(m.id, payloadIdNum))
             // Skip redundant self-echo refetches when sendRoomMessage already placed the confirmed row in state.
@@ -3831,7 +3838,7 @@ export const useChatStore = create((set, get) => ({
 
             const currentMyId = get().chatUser?.id
             const peerMsgs = get().messages.filter(
-              (m) => m && m.id > 0 && !sameId(m.user_id, currentMyId)
+              (m) => m && m.id > 0 && !isOwnChatMessage(m, currentMyId)
             )
             // Clear lingering typing state when an authoritative message from the typing peer arrives
             const currentTypingUser = get().peerTypingUser
@@ -4075,7 +4082,7 @@ export const useChatStore = create((set, get) => ({
               }
               // Immediately announce delivery receipt for any existing peer messages
               const peerMsgs = get().messages.filter(
-                (m) => m && m.id > 0 && !sameId(m.user_id, myId)
+                (m) => m && m.id > 0 && !isOwnChatMessage(m, myId)
               )
               const maxPeerMsgId = peerMsgs.length
                 ? Math.max(...peerMsgs.map((m) => Number(m.id) || 0))
@@ -4868,7 +4875,8 @@ export const useChatStore = create((set, get) => ({
 
   addOptimisticMediaMessage: (optimisticMsg) => {
     set((state) => {
-      if (!sameId(state.activeRoomId, optimisticMsg.room_id)) return state
+      if (!sameId(state.activeRoomId, optimisticMsg.room_id) ||
+          !isOwnChatMessage(optimisticMsg, state.chatUser?.id)) return state
       return {
         messages: [...state.messages, {
           _clientId: `c_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`,
@@ -4908,7 +4916,8 @@ export const useChatStore = create((set, get) => ({
     roomId, text, mediaUrl = null, messageType = 'text', replyToId = null,
     existingTempId = null, existingClientMessageId = null, allowTransientRetry = !existingTempId,
     // The user can switch rooms before encryption or a retry finishes.
-    fromReconnect = sameId(get().reconnectOpenedRoomId, roomId || get().activeRoomId)
+    fromReconnect = sameId(get().reconnectOpenedRoomId, roomId || get().activeRoomId),
+    senderId = get().chatUser?.id
   ) => {
     const token = get().chatToken
     const targetRoomId = roomId || get().activeRoomId
@@ -4925,7 +4934,9 @@ export const useChatStore = create((set, get) => ({
       return { success: false, error: 'No active chat room' }
     }
 
-    const senderId = get().chatUser?.id
+    const stillSender = () => sameId(get().chatUser?.id, senderId)
+    const accountChanged = { success: false, error: 'Account changed. Check your account before sending again.' }
+    if (!stillSender()) return accountChanged
     const preCheckConv = (
       (sameId(get().activeRoomId, targetRoomId) ? get().activeConversation : null) ||
       get().conversations.find((c) => sameId(c.id, targetRoomId)) ||
@@ -4933,6 +4944,7 @@ export const useChatStore = create((set, get) => ({
     )
     const preCheckNeedsPin = Boolean(get().identityNeedsPassphrase)
     const preCheckIdentity = get().identityKeypair || (preCheckNeedsPin ? null : await ensureLocalIdentity(get, set))
+    if (!stillSender()) return accountChanged
     if (preCheckIdentity) get().initE2EE().catch(() => {})
     const preCheckPolicy = resolveRoomEncryptionState(preCheckConv, preCheckIdentity, {
       identityNeedsPassphrase: preCheckNeedsPin,
@@ -4953,7 +4965,7 @@ export const useChatStore = create((set, get) => ({
     // One send per room+content at a time. A double-fired submit (Enter plus
     // form submit, or a double tap) used to create a second bubble with its own
     // idempotency key, and the backend could only store it as a second message.
-    const sendKey = `${targetRoomId}|${messageType}|${mediaUrl || ''}|${text || ''}`
+    const sendKey = `${senderId}|${targetRoomId}|${messageType}|${mediaUrl || ''}|${text || ''}`
     let ownsSendKey = false
     let ownsTempId = false
     if (existingTempId) {
@@ -4983,7 +4995,7 @@ export const useChatStore = create((set, get) => ({
         ownsSendKey = false
         return get().sendRoomMessage(
           roomId, text, mediaUrl, messageType, replyToId,
-          failedDuplicate.id, failedDuplicate._clientId, false, fromReconnect
+          failedDuplicate.id, failedDuplicate._clientId, false, fromReconnect, senderId
         )
       }
     }
@@ -5012,7 +5024,7 @@ export const useChatStore = create((set, get) => ({
         _sentAt: Date.now(),
         _baseMaxId: maxConfirmedMessageId(get().messages),
         room_id: targetRoomId,
-        user_id: get().chatUser?.id,
+        user_id: senderId,
         sender_type: 'user',
         sender_name: get().chatUser?.name || 'You',
         username: get().chatUser?.username,
@@ -5076,6 +5088,7 @@ export const useChatStore = create((set, get) => ({
         })
       }
 
+      if (!stillSender()) return accountChanged
       const res = await apiFetch(`/chat/rooms/${targetRoomId}/messages`, {
         method: 'POST',
         signal: controller.signal,
@@ -5084,6 +5097,7 @@ export const useChatStore = create((set, get) => ({
           Authorization: `Bearer ${token}`
         },
         body: JSON.stringify({
+          expected_sender_id: senderId,
           message: payloadMessage,
           media_url: mediaUrl,
           message_type: messageType,
@@ -5189,6 +5203,7 @@ export const useChatStore = create((set, get) => ({
       }
     } catch (err) {
       clearTimeout(timeoutId)
+      if (!stillSender()) return accountChanged
       const isTimeout = err?.name === 'AbortError'
       const failReason = isTimeout
         ? `Timed out after ${Math.round(SEND_MESSAGE_TIMEOUT_MS / 1000)}s`
@@ -5206,7 +5221,7 @@ export const useChatStore = create((set, get) => ({
         currentMsgs, pendingBubble, text, mediaUrl, get().chatUser?.id
       )
       if (alreadyConfirmed) {
-        if (sameId(get().chatUser?.id, senderId)) confirmReconnectSend(get, set, targetRoomId, fromReconnect)
+        confirmReconnectSend(get, set, targetRoomId, fromReconnect)
         set((state) => ({
           sending: false,
           messages: state.messages.filter((m) => !sameId(m.id, tempId))
@@ -5225,7 +5240,7 @@ export const useChatStore = create((set, get) => ({
         }
         if (err?.httpStatus) await wait(300)
         return get().sendRoomMessage(
-          targetRoomId, text, mediaUrl, messageType, replyToId, tempId, clientMessageId, false, fromReconnect
+          targetRoomId, text, mediaUrl, messageType, replyToId, tempId, clientMessageId, false, fromReconnect, senderId
         )
       }
 
@@ -5242,22 +5257,22 @@ export const useChatStore = create((set, get) => ({
       playSound('error')
       return { success: false, error: isTimeout ? 'Message sending timed out. Please check connection and try again.' : (err?.message || 'Failed to send message') }
     } finally {
+      clearTimeout(timeoutId)
       if (ownsSendKey) inFlightSendKeys.delete(sendKey)
       if (ownsTempId) inFlightTempSendIds.delete(existingTempId)
-      set({ sending: false })
+      if (stillSender()) set({ sending: false })
     }
   },
 
   // 5. Open Direct 1-to-1 Chat with any User
   openDirectChat: async (targetUserId) => {
     const token = get().chatToken
+    const accountId = get().chatUser?.id
     if (!token || !targetUserId || targetUserId === 'jdlx-team') return { success: false }
 
     // Instant local shortcut: if direct conversation already exists in memory, switch to it immediately!
-    const existing = get().conversations.find((c) =>
-      sameId(c.other_user?.id, targetUserId) ||
-      sameId(c.user_two_id, targetUserId) ||
-      (c.room_type === 'direct' && sameId(c.other_user_id, targetUserId))
+    const existing = get().conversations.find((c) => !isGroupConversation(c) &&
+      sameId(getConversationPeerId(c, accountId) ?? c.other_user_id ?? c.contact_id ?? c.user_two_id, targetUserId)
     )
     if (existing) {
       get().selectConversation(existing)
@@ -5273,6 +5288,7 @@ export const useChatStore = create((set, get) => ({
         headers: { Authorization: `Bearer ${token}` }
       })
       const json = await res.json()
+      if (!sameId(get().chatUser?.id, accountId)) return { success: false }
       if (res.ok && json.success && json.data?.conversation) {
         const conv = json.data.conversation
         set((state) => {
@@ -5293,6 +5309,7 @@ export const useChatStore = create((set, get) => ({
         })
         get().startRealtime()
         await get().fetchRoomMessages(conv.id)
+        if (!sameId(get().chatUser?.id, accountId)) return { success: false }
         get().fetchConversations()
         return { success: true, conversation: conv }
       }
@@ -5300,7 +5317,7 @@ export const useChatStore = create((set, get) => ({
     } catch (err) {
       return { success: false, error: err.message }
     } finally {
-      set({ _openingDirectChatId: null })
+      if (sameId(get().chatUser?.id, accountId)) set({ _openingDirectChatId: null })
     }
   },
 
@@ -8627,7 +8644,14 @@ if (typeof window !== 'undefined') {
   window.addEventListener('jdlx:chat-token-refreshed', (event) => {
     const data = event.detail || {}
     if (!data.chat_token) return
-    setMemoryChatToken(data.chat_token)
+    const current = useChatStore.getState()
+    if (current.chatUser?.id && data.user?.id && !sameId(current.chatUser.id, data.user.id)) {
+      // A different signed-in browser tab changed the shared cookie. Clear
+      // the old account's messages, keys and subscriptions as on normal login.
+      current.setChatAuth(data.chat_token, data.user)
+      return
+    }
+    setMemoryChatToken(data.chat_token, data.user?.id)
     useChatStore.setState((state) => ({
       chatToken: data.chat_token,
       chatUser: userFromTokenRefresh(state.chatUser, data.user)

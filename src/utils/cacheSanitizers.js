@@ -100,6 +100,7 @@ export function sanitizeCachedConversation(c) {
     last_message: '',
     last_message_at: c.last_message_at || null,
     last_message_user_id: c.last_message_user_id ?? null,
+    last_message_sender_type: c.last_message_sender_type || null,
     last_message_sender_name: c.last_message_sender_name || null,
     last_message_type: c.last_message_type || 'text',
     last_message_is_read: Boolean(c.last_message_is_read),

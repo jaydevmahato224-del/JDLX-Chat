@@ -33,14 +33,16 @@ import {
  */
 
 let memoryAccessToken = null
+let memoryAccountId = null
 let lastTokenSyncAt = 0
 
 export function getMemoryChatToken() {
   return memoryAccessToken
 }
 
-export function setMemoryChatToken(token) {
+export function setMemoryChatToken(token, accountId = memoryAccountId) {
   memoryAccessToken = token || null
+  memoryAccountId = token && accountId != null ? String(accountId) : null
   if (token) {
     lastTokenSyncAt = Date.now()
   }
@@ -48,6 +50,7 @@ export function setMemoryChatToken(token) {
 
 export function clearMemoryChatToken() {
   memoryAccessToken = null
+  memoryAccountId = null
   lastTokenSyncAt = 0
 }
 
@@ -132,6 +135,8 @@ async function withCrossTabRefreshLock(work) {
 
 async function refreshChatToken(explicitRefreshToken = null, { bootstrap = false } = {}) {
   if (refreshInFlight) return refreshInFlight
+  const originalToken = memoryAccessToken
+  const superseded = { token: null, user: null, isExplicitAuthFailure: false }
 
   refreshInFlight = withCrossTabRefreshLock(async () => {
     const isNative = isCapacitorNative()
@@ -142,6 +147,7 @@ async function refreshChatToken(explicitRefreshToken = null, { bootstrap = false
     let nativeSwappedRetryUsed = false
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (memoryAccessToken !== originalToken) return superseded
       const controller = new AbortController()
       const timeoutId = setTimeout(
         () => controller.abort(createTimeoutError()),
@@ -160,6 +166,7 @@ async function refreshChatToken(explicitRefreshToken = null, { bootstrap = false
           signal: controller.signal,
         })
 
+        if (memoryAccessToken !== originalToken) return superseded
         if (classifyRefreshFailureStatus(res.status)) {
           // If a background native receiver (e.g. Android lock-screen reply)
           // rotated the stored refresh token while this request was in flight,
@@ -196,8 +203,10 @@ async function refreshChatToken(explicitRefreshToken = null, { bootstrap = false
           return { token: null, user: null, isExplicitAuthFailure: false }
         }
 
+        if (memoryAccessToken !== originalToken) return superseded
         await persistNativeRefreshSession(data)
-        setMemoryChatToken(data.chat_token)
+        if (memoryAccessToken !== originalToken) return superseded
+        setMemoryChatToken(data.chat_token, data.user?.id)
         setChatSessionHint(true)
         scrubLegacyAuthStorage()
 
@@ -267,7 +276,7 @@ async function verifyLegacyAccessToken(legacyToken) {
     const json = await res.json().catch(() => null)
     const user = json?.data?.user || null
     if (!user) return { token: null, user: null, isExplicitAuthFailure: false }
-    setMemoryChatToken(legacyToken)
+    setMemoryChatToken(legacyToken, user.id)
     setChatSessionHint(true)
     return { token: legacyToken, user, isExplicitAuthFailure: false }
   } catch {
@@ -361,6 +370,7 @@ export async function apiFetch(endpoint, options = {}) {
   const { _chatRetried, timeoutMs, onUploadProgress, ...fetchOptions } = options
   const url = buildChatUrl(endpoint)
   const chatToken = getMemoryChatToken()
+  const requestAccountId = memoryAccountId
 
   // Per-call timeout when supplied, otherwise a default deadline for requests
   // that do not bring their own cancellation signal. `timeoutMs: 0` disables.
@@ -419,6 +429,8 @@ export async function apiFetch(endpoint, options = {}) {
 
     const isAuthSkip = isAuthSkipRetryEndpoint(endpoint)
     if (response.status === 401 && chatToken && !_chatRetried && !isAuthSkip && !combinedSignal?.aborted) {
+      // Only replay a request after rotating credentials for the same account.
+      if (requestAccountId !== memoryAccountId) return response
       // 1. Concurrency shortcut: check if another concurrent request already refreshed the token in memory
       const currentMemToken = getMemoryChatToken()
       if (currentMemToken && currentMemToken !== chatToken) {
@@ -431,6 +443,7 @@ export async function apiFetch(endpoint, options = {}) {
 
       // 2. Perform safe single-flight cookie token refresh
       const refreshResult = await refreshChatToken()
+      if (requestAccountId !== memoryAccountId && refreshResult?.token) return response
       if (refreshResult?.token) {
         return apiFetch(endpoint, {
           ...options,

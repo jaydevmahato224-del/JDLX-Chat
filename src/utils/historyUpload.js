@@ -28,6 +28,7 @@ export async function mediaForSharing(message, targetRoom, uid, identity, token)
   form.append('file', file, normalizeUploadFilename({ name, type: file.type }, kind))
   form.append('kind', kind)
   form.append('room_id', String(targetRoom))
+  form.append('expected_sender_id', String(uid))
   const response = await apiFetch('/chat/upload', {
     method: 'POST', headers: { Authorization: `Bearer ${token}` }, body: form, timeoutMs: 600000,
   })
