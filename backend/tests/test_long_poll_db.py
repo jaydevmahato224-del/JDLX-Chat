@@ -172,6 +172,60 @@ def test_boot_migration_repairs_missing_broadcast_columns(db):
     assert tuple(row) == ("Keep this notice", None, "direct")
 
 
+def test_checkin_upgrade_avoids_full_init_and_preserves_data(db, monkeypatch):
+    import database
+    import migrations_boot
+
+    def unexpected_init():
+        raise AssertionError("A check-in upgrade must not run the full database setup")
+
+    monkeypatch.setattr(database, "init_db", unexpected_init)
+    user_id = _chat_user(db, "Before upgrade")
+    db.execute("DROP TABLE chat_mood_checkins")
+    db.commit()
+    assert not database.chat_schema_is_current()
+    assert migrations_boot.main() == 0
+    assert database.chat_schema_is_current()
+    assert db.execute("SELECT name FROM chat_users WHERE id = ?", (user_id,)).fetchone()[0] == "Before upgrade"
+
+    db.execute("INSERT INTO chat_mood_checkins(user_id, timezone) VALUES (?, 'Asia/Kolkata')", (user_id,))
+    db.execute("DROP INDEX idx_chat_mood_zone")
+    db.commit()
+    assert not database.chat_schema_is_current()
+    assert migrations_boot.main() == 0
+    assert database.chat_schema_is_current()
+    assert db.execute("SELECT timezone FROM chat_mood_checkins WHERE user_id = ?", (user_id,)).fetchone()[0] == "Asia/Kolkata"
+
+
+def test_boot_probe_timeout_does_not_trigger_full_init(db, monkeypatch):
+    import database
+    import migrations_boot
+    import pytest
+
+    class TimedOutProbe:
+        def cursor(self):
+            raise TimeoutError("metadata unavailable")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(database, "_open_connection", TimedOutProbe)
+    monkeypatch.setattr(database, "init_db", lambda: pytest.fail("unexpected full migration"))
+    with pytest.raises(TimeoutError, match="metadata unavailable"):
+        migrations_boot.main()
+
+
+def test_deploy_readiness_requires_healthy_db(client, monkeypatch):
+    import chat_app
+
+    for state in ("timeout", "busy", "unreachable", "ok"):
+        monkeypatch.setattr(chat_app, "_probe_health_db", lambda: state)
+        assert client.get("/api/health").status_code == 200
+        ready = client.get("/api/health/ready")
+        assert ready.status_code == (200 if state == "ok" else 503)
+        assert ready.get_json()["database"] == state
+
+
 def test_health_returns_degraded_without_hanging_on_db_timeout(monkeypatch):
     import threading
     import chat_app

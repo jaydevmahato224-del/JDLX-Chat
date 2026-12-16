@@ -1370,7 +1370,35 @@ def schema_is_current():
             pass
 
 
+def _ensure_mood_checkins(cursor):
+    # Retain check-in and reminder days independently of mood expiry/clear.
+    cursor.execute('''CREATE TABLE IF NOT EXISTS chat_mood_checkins (
+        user_id INTEGER PRIMARY KEY,
+        timezone TEXT NOT NULL,
+        handled_day TEXT NOT NULL DEFAULT '',
+        reminded_day TEXT NOT NULL DEFAULT ''
+    )''')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_mood_zone ON chat_mood_checkins(timezone)')
+
+
 def chat_schema_is_current():
+    """Read-only schema status for admin diagnostics."""
+    try:
+        return _check_chat_schema(migrate=False)
+    except Exception:
+        return False
+
+
+def ensure_chat_schema():
+    """Only confirmed schema drift warrants full init. Let probe errors stop boot."""
+    if _check_chat_schema(migrate=True):
+        logger.info("chat schema is up to date (fast probe)")
+    else:
+        init_db()
+        logger.info("chat schema initialized/updated")
+
+
+def _check_chat_schema(*, migrate):
     """Fast boot probe for the standalone JDLX Chat service.
 
     Verifies every chat table, migrated column, and default branding row in
@@ -1509,7 +1537,8 @@ def chat_schema_is_current():
             required_tables,
         )
         found_tables = {row[0] for row in cur.fetchall()}
-        if not set(required_tables).issubset(found_tables):
+        missing_tables = set(required_tables) - found_tables
+        if missing_tables and not (migrate and missing_tables == {"chat_mood_checkins"}):
             return False
         for table, cols in required_columns.items():
             cur.execute(f"PRAGMA table_info({table})")
@@ -1522,7 +1551,8 @@ def chat_schema_is_current():
             required_indexes,
         )
         found_indexes = {row[0] for row in cur.fetchall()}
-        if not set(required_indexes).issubset(found_indexes):
+        missing_indexes = set(required_indexes) - found_indexes
+        if missing_indexes and not (migrate and missing_indexes == {"idx_chat_mood_zone"}):
             return False
         cur.execute(
             "SELECT COUNT(*) FROM system_settings WHERE key IN ('official_chat_logo', 'official_chat_name')"
@@ -1530,9 +1560,13 @@ def chat_schema_is_current():
         row = cur.fetchone()
         if not row or int(row[0]) < 2:
             return False
+        # Only the check-in table/index can be missing here. Avoid holding a
+        # remote write transaction across hundreds of unrelated startup queries.
+        if missing_tables or missing_indexes:
+            _ensure_mood_checkins(cur)
+            conn.commit()
+            logger.info("Applied mood check-in schema upgrade")
         return True
-    except Exception:
-        return False
     finally:
         try:
             conn.close()
@@ -3526,14 +3560,7 @@ def init_db():
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     )''')
-    # Keep only the latest check-in and reminder days, independent of mood expiry/clear.
-    cursor.execute('''CREATE TABLE IF NOT EXISTS chat_mood_checkins (
-        user_id INTEGER PRIMARY KEY,
-        timezone TEXT NOT NULL,
-        handled_day TEXT NOT NULL DEFAULT '',
-        reminded_day TEXT NOT NULL DEFAULT ''
-    )''')
-    cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_mood_zone ON chat_mood_checkins(timezone)')
+    _ensure_mood_checkins(cursor)
     cursor.execute('''CREATE TABLE IF NOT EXISTS chat_user_mood_responses (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         sender_id INTEGER NOT NULL,

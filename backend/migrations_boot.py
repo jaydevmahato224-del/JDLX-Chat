@@ -23,15 +23,11 @@ def main() -> int:
     # One-shot CLI boot check: never spawn background pool-warmer threads that
     # open extra Turso connections only to exit seconds later.
     os.environ.setdefault("DB_POOL_WARM_MIN", "0")
-    from database import ENV_BOOT_FILE, USE_TURSO, _open_connection, chat_schema_is_current, init_db
+    from database import ENV_BOOT_FILE, USE_TURSO, _open_connection, ensure_chat_schema
     from jwt_config import sync_jwt_secret_with_db
     from utils import env_vault
 
-    if chat_schema_is_current():
-        logger.info("chat schema is up to date (fast probe)")
-    else:
-        init_db()
-        logger.info("chat schema initialized/updated")
+    ensure_chat_schema()
 
     # Runs once before Gunicorn, including when the schema was already current.
     # Restore the encrypted boot cache after a redeploy so import-time settings

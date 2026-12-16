@@ -223,6 +223,7 @@ def _probe_health_db():
     return result["status"]
 
 
+@app.get("/api/health/ready")
 @app.get("/health")
 @app.get("/api/health")
 def health():
@@ -231,11 +232,14 @@ def health():
     except Exception as exc:
         logger.warning("Chat health check DB probe warning: %s", exc)
         db_state = "unreachable"
+    # Keep liveness available during an outage. New deployments must also
+    # reach the database before they can take over session traffic.
+    status_code = 503 if request.path == "/api/health/ready" and db_state != "ok" else 200
     return jsonify({
         "status": "ok" if db_state == "ok" else "degraded",
         "service": "jdlx-chat",
         "database": db_state,
-    }), 200
+    }), status_code
 
 
 @app.get("/")

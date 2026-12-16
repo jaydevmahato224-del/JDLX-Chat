@@ -7,7 +7,7 @@ dockerfilePath = "Dockerfile.chat"
 
 [deploy]
 # 120s: give sufficient time for migrations and gunicorn startup to complete cleanly
-healthcheckPath = "/api/health"
+healthcheckPath = "/api/health/ready"
 healthcheckTimeout = 120
 restartPolicyType = "ON_FAILURE"
 restartPolicyMaxRetries = 10

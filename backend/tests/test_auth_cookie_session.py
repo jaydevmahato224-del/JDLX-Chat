@@ -8,6 +8,41 @@ def _cookie_headers(res):
     return res.headers.getlist("Set-Cookie")
 
 
+def test_existing_cookie_recovers_after_db_outage_and_checkin_upgrade(client, db, monkeypatch):
+    import chat_routes
+    import database
+    import migrations_boot
+
+    headers = {"X-Requested-With": "JDLXChat-Cookie", "Origin": "https://chat.jdlxmobile.in"}
+    reg = client.post("/api/chat/auth/register", headers=headers, json={
+        "full_name": "Returning User",
+        "username": f"return_{uuid.uuid4().hex[:6]}",
+        "phone": "9888100009",
+        "password": "CookiePass123",
+    })
+    assert reg.status_code == 201
+    user_id = reg.get_json()["data"]["user"]["id"]
+    db.execute("DROP TABLE chat_mood_checkins")
+    db.commit()
+
+    def unavailable():
+        raise database.TursoRequestUnavailable("database timeout")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(chat_routes, "get_db", unavailable)
+        retry = client.post("/api/chat/auth/refresh", headers=headers, json={})
+        assert retry.status_code == 503
+        assert not any(c.startswith("chat_refresh_token=") for c in _cookie_headers(retry))
+
+    assert migrations_boot.main() == 0
+    refreshed = client.post("/api/chat/auth/refresh", headers=headers, json={})
+    assert refreshed.status_code == 200
+    token = refreshed.get_json()["data"]["chat_token"]
+    session = client.get("/api/chat/auth/session", headers={"Authorization": f"Bearer {token}"})
+    assert session.status_code == 200
+    assert session.get_json()["data"]["user"]["id"] == user_id
+
+
 def test_cookie_mode_sets_httponly_refresh_cookie_omits_body_token_and_rotates(client, db):
     uname = f"ck_{uuid.uuid4().hex[:6]}"
     reg = client.post(
