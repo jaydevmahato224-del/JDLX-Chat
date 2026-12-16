@@ -1,26 +1,31 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.30",
-  "versionCode": 33,
+  "versionName": "1.2.31",
+  "versionCode": 34,
   "channel": "production",
-  "releaseTitle": "Blocked Users, Manage Storage & Group Fixes",
-  "releasedAt": "2026-12-15T01:50:34Z",
-  "sizeBytes": 4225383,
-  "sha256": "ae389ea3f7cf07fe79b0fd2150a2cbea4630641584a0377258339dd884fdc0a9",
+  "releaseTitle": "Group Controls, Photo Wallpapers & Theme Polish",
+  "releasedAt": "2026-12-16T03:55:42Z",
+  "sizeBytes": 4378953,
+  "sha256": "a32f48f9a18bac388fed83f66c4041e363810edb97cded99c3003a52f03f3dc7",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
-  "summary": "Adds WhatsApp-style Manage Storage for APK and PWA, Blocked Users search and unblock inside Profile, compact editable Gender selector, and Group Chat creation reliability fixes.",
+  "summary": "Adds WhatsApp-style group controls (description, admin-only posting, member add permission), per-chat photo wallpapers saved only on your device, smooth theme switch animation and a soft status viewer close animation.",
   "highlights": [
     {
-      "category": "Profile & Safety",
-      "title": "Blocked Users Management & Compact Gender",
-      "description": "Search, view, and unblock blocked contacts directly inside Profile while editing gender from a compact collapsible row."
+      "category": "Group Chats",
+      "title": "Group Description & Admin Controls",
+      "description": "Admins can set a group description, restrict sending to admins and choose who can add members. Members see a clear banner when posting is limited."
     },
     {
-      "category": "Storage & Groups",
-      "title": "Manage Storage (APK & PWA) & Group Fixes",
-      "description": "Inspect and clean chat media, archives, and app cache safely without deleting encryption keys, plus reliable group creation."
+      "category": "Personalization",
+      "title": "Photo Wallpaper & Theme Animation",
+      "description": "Pick a photo from your gallery for any chat with dim and blur controls. Wallpaper stays encrypted on your device and never uploads. Theme switches now animate smoothly."
+    },
+    {
+      "category": "Status",
+      "title": "Smooth Status Close Animation",
+      "description": "Closing a status stops playback and timers at once, then fades out softly."
     }
   ]
 }
