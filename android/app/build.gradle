@@ -1,5 +1,21 @@
 apply plugin: 'com.android.application'
 
+// Keep the sideload release independent. Refuse stale Capacitor assets from
+// the other channel, even when Gradle is invoked outside the build script.
+def playStoreBuild = providers.gradleProperty('jdlxPlay').orNull == 'true'
+def playMarker = file('src/main/assets/public/jdlx-play-release.json')
+def playVersion = null
+if (playStoreBuild != playMarker.exists()) {
+    throw new GradleException('Wrong Android assets for this channel. Run npm run android:play or npm run android:sync.')
+}
+if (playStoreBuild) {
+    def parser = new groovy.json.JsonSlurper()
+    playVersion = parser.parse(rootProject.file('play-release.json'))
+    if (playVersion != parser.parse(playMarker)) {
+        throw new GradleException('Play assets and native release versions differ.')
+    }
+}
+
 // Release signing credentials live outside version control in
 // android/keystore.properties (ignored by git). Without it the release build
 // still compiles, but produces an unsigned artifact.
@@ -13,12 +29,18 @@ if (hasReleaseKeystore) {
 android {
     namespace = "in.jdlxmobile.chat"
     compileSdk = rootProject.ext.compileSdkVersion
+    buildFeatures { buildConfig = true }
     defaultConfig {
         applicationId "in.jdlxmobile.chat"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 34
         versionName "1.2.31"
+        buildConfigField 'boolean', 'JDLX_PLAY', playStoreBuild.toString()
+        if (playStoreBuild) {
+            versionCode = playVersion.versionCode
+            versionName = playVersion.versionName
+        }
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -86,5 +108,6 @@ try {
         apply plugin: 'com.google.gms.google-services'
     }
 } catch(Exception e) {
+    if (playStoreBuild) throw e
     logger.info("google-services.json not found, google-services plugin not applied. Push Notifications won't work")
 }

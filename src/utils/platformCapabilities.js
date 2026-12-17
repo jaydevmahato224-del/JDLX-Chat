@@ -1,4 +1,5 @@
 import { API_BASE_URL, isCapacitorNative } from '../config'
+import { PLAY_LISTING, IS_PLAY_BUILD } from './androidDistribution.js'
 import { IOS_THEME_LOCK_NOTICE, isIOSDevice } from './iosPlatformHelpers.js'
 
 export { IOS_THEME_LOCK_NOTICE, isIOSDevice }
@@ -11,6 +12,7 @@ export function getClientPlatform() {
 }
 
 export function getAppDownloadUrl() {
+  if (IS_PLAY_BUILD) return PLAY_LISTING
   const cleanApiBase = String(API_BASE_URL || '').replace(/\/+$/, '')
   return `${cleanApiBase}/chat/download/apk`
 }

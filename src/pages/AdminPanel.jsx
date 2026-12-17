@@ -126,6 +126,7 @@ import {
 import { isCapacitorNative } from '../config'
 import { registerNativeBackHandler } from '../utils/nativeBackHandler'
 import { DEFAULT_SUPPORT_EMAIL } from '../utils/chatWebsite'
+import { IS_PLAY_BUILD } from '../utils/androidDistribution'
 import { isTrustedApkDownloadUrl, normalizeApkSha256 } from '../utils/apkUpdateHelper'
 import { useChatStore } from '../store/useChatStore'
 
@@ -4553,7 +4554,7 @@ export default function AdminPanel({
                       </div>
                       <div>
                         <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">APK download URL</label>
-                        <input type="text" value={settingsApkDownloadUrl} onChange={(e) => setSettingsApkDownloadUrl(e.target.value)} disabled={settingsLoading} className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none" placeholder="https://jdlx-chat.vercel.app/downloads/official-chat.apk" />
+                        <input type="text" value={settingsApkDownloadUrl} onChange={(e) => setSettingsApkDownloadUrl(e.target.value)} disabled={settingsLoading} className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none" placeholder={IS_PLAY_BUILD ? 'Official HTTPS URL for direct Android distribution' : 'https://jdlx-chat.vercel.app/downloads/official-chat.apk'} />
                         <p className="text-[11px] text-slate-500 mt-1">Official JDLX host only (.apk or /api/chat/download/apk).</p>
                       </div>
                       <div className="col-span-2">

@@ -1,4 +1,5 @@
 import { CHAT_WEBSITE, CHAT_WEBSITE_HOST } from './chatWebsite.js'
+import { IS_PLAY_BUILD, PLAY_RELEASE } from './androidDistribution.js'
 
 // Backend base for panel APK overrides. Resolved locally (not via
 // config.js) so this module stays importable in plain Node tests.
@@ -12,10 +13,10 @@ function resolveChatApiBaseUrl() {
 }
 
 export const APK_DISMISSED_VERSION_KEY = 'jdlx_apk_dismissed_version_code'
-export const DEFAULT_APK_RELEASE_URL = `${CHAT_WEBSITE}/downloads/apk-release.json`
-export const DEFAULT_APK_DOWNLOAD_URL = `${CHAT_WEBSITE}/downloads/official-chat.apk`
+export const DEFAULT_APK_RELEASE_URL = IS_PLAY_BUILD ? '' : `${CHAT_WEBSITE}/downloads/apk-release.json`
+export const DEFAULT_APK_DOWNLOAD_URL = IS_PLAY_BUILD ? '' : `${CHAT_WEBSITE}/downloads/official-chat.apk`
 export const APK_CHECK_COOLDOWN_MS = 30 * 60 * 1000
-export const BUNDLED_APK_FALLBACK = Object.freeze({
+export const BUNDLED_APK_FALLBACK = Object.freeze(PLAY_RELEASE || {
   versionName: '1.2.31',
   versionCode: 34,
 })
@@ -390,7 +391,7 @@ export async function checkForApkUpdate({
   respectCooldown = true,
   allowWebCheck = false,
 } = {}) {
-  if (!allowWebCheck && !isCapacitorAndroidNative()) {
+  if (IS_PLAY_BUILD || (!allowWebCheck && !isCapacitorAndroidNative())) {
     return getApkUpdateSnapshot()
   }
   if (inFlightCheck) return inFlightCheck
@@ -538,6 +539,7 @@ export async function downloadVerifiedApkBytes(
   { fetchImpl = globalThis.fetch, timeoutMs = 120000 } = {},
 ) {
   const baseOrigin = typeof window !== 'undefined' ? window.location?.origin || '' : ''
+  if (IS_PLAY_BUILD) throw new Error('Updates are managed by Google Play.')
   if (!isTrustedApkDownloadUrl(targetUrl, baseOrigin)) {
     throw new Error('Untrusted APK download URL')
   }
@@ -608,6 +610,7 @@ function triggerAnchorDownload(href, filename) {
 }
 
 export async function triggerApkDownload(release = updateState.release, { fetchImpl = globalThis.fetch } = {}) {
+  if (IS_PLAY_BUILD) return { started: false, verified: false, method: 'blocked', error: 'Updates are managed by Google Play.' }
   const baseOrigin = typeof window !== 'undefined' ? window.location?.origin || '' : ''
   const targetUrl = isTrustedApkDownloadUrl(release?.downloadUrl, baseOrigin)
     ? release.downloadUrl

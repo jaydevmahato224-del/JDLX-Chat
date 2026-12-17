@@ -15,6 +15,7 @@
     "test": "node --test src/utils/*.test.mjs tests/*.test.mjs",
     "preview": "vite preview --port 5177",
     "android:sync": "JDLX_ANDROID_BUILD=1 npm run build && npx cap sync android && rm -rf android/app/src/main/assets/public/downloads",
+    "android:play": "bash scripts/build-android-play.sh",
     "android:apk": "bash scripts/build-android-apk.sh release",
     "android:apk:debug": "bash scripts/build-android-apk.sh debug"
   },

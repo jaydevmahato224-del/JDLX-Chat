@@ -1,4 +1,5 @@
 import { memo, useState } from 'react'
+import { PLAY_LISTING, IS_PLAY_BUILD } from '../utils/androidDistribution'
 import {
   AlertTriangle,
   Ban,
@@ -144,6 +145,10 @@ export const PwaInstallModal = memo(function PwaInstallModal({
               <li>Tap <strong>Add</strong> at top-right to launch standalone</li>
             </ol>
           </div>
+        ) : IS_PLAY_BUILD ? (
+          <a href={PLAY_LISTING} target="_blank" rel="noopener noreferrer" className="text-amber-500 font-semibold">
+            Open Google Play
+          </a>
         ) : (
           <div className="space-y-2">
             <a

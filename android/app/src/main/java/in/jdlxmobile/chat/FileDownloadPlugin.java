@@ -568,6 +568,12 @@ public class FileDownloadPlugin extends Plugin {
         String resolvedMime = resolveMimeType(mimeType, safeName);
 
         if (!expectedSha256.isEmpty() && ("application/vnd.android.package-archive".equals(resolvedMime) || safeName.toLowerCase(Locale.US).endsWith(".apk"))) {
+            // Only the direct distribution uses this verified self-update path.
+            // Ordinary chat attachments and gallery downloads stay independent.
+            if (BuildConfig.JDLX_PLAY) {
+                call.reject("This app receives updates from Google Play.");
+                return;
+            }
             final Context ctx = getContext();
             final String finalUrl = url;
             final String finalName = safeName;

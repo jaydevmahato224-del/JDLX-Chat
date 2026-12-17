@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from 'react'
+import { IS_PLAY_BUILD } from '../utils/androidDistribution'
 import { useNavigate, Link, useSearchParams } from 'react-router-dom'
 import {
   Shield,
@@ -942,7 +943,7 @@ export default function ChatLogin() {
               <span className="hidden sm:inline">Website</span>
             </a>
 
-            {!isNativeApp && (
+            {!IS_PLAY_BUILD && !isNativeApp && (
               <a
                 href="/downloads/official-chat.apk"
                 download="official-chat.apk"
@@ -1861,7 +1862,7 @@ export default function ChatLogin() {
           </div>
 
           {/* Web-only Official Android APK Promo Card (hidden inside native APK) */}
-          {!isNativeApp && authMode !== 'changepassword' && (
+          {!IS_PLAY_BUILD && !isNativeApp && authMode !== 'changepassword' && (
             <a
               href="/downloads/official-chat.apk"
               download="official-chat.apk"

@@ -3,6 +3,7 @@ import { useNavigate, Link } from 'react-router-dom'
 import { useShallow } from 'zustand/react/shallow'
 import { useChatStore } from '../store/useChatStore'
 import { isCapacitorNative } from '../config'
+import { PLAY_LISTING, IS_PLAY_BUILD } from '../utils/androidDistribution'
 import { ArrowLeft, Info, ShieldCheck, Smartphone, RefreshCw, Sparkles } from 'lucide-react'
 import toast from 'react-hot-toast'
 import ChatAdSlot, { AdDebugBadge, useChatAds } from '../components/ChatAdSlot'
@@ -55,13 +56,13 @@ export default function AboutApp() {
 
   useEffect(() => {
     let active = true
-    const unsubscribe = subscribeApkUpdate(setApkUpdate)
+    const unsubscribe = IS_PLAY_BUILD ? null : subscribeApkUpdate(setApkUpdate)
     getInstalledApkInfo().then((info) => {
       if (active && info) setInstalledInfo(info)
     })
     return () => {
       active = false
-      unsubscribe()
+      unsubscribe?.()
     }
   }, [])
 
@@ -159,7 +160,16 @@ export default function AboutApp() {
                       {isNativeApk ? 'Android' : 'Web / PWA'}
                     </span>
                   </div>
-                  {isNativeApk && (
+                  {IS_PLAY_BUILD && (
+                    <div className="flex items-center justify-between mt-2 pt-2 border-t border-dashed border-current/15 text-[11px]">
+                      <span>App updates</span>
+                      <a href={PLAY_LISTING} target="_blank" rel="noopener noreferrer"
+                         className="py-1 font-semibold text-amber-600 dark:text-amber-400">
+                        Open Google Play
+                      </a>
+                    </div>
+                  )}
+                  {isNativeApk && !IS_PLAY_BUILD && (
                     <div className={`flex justify-between items-center mt-2 pt-2 border-t border-dashed text-[11px] ${
                       isLight ? 'border-slate-200/80' : 'border-white/[0.06]'
                     }`}>

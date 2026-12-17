@@ -95,12 +95,25 @@ function monetagInPageIsolatedPagePlugin() {
   }
 }
 
-// Official Chat — standalone frontend (separate Vercel project/domain from the
-// JDLX Mobile storefront). No Capacitor, no storefront PWA shell here.
+const playRelease = process.env.JDLX_ANDROID_BUILD === '1' && process.env.JDLX_ANDROID_CHANNEL === 'play'
+  ? JSON.parse(readFileSync('android/play-release.json', 'utf8'))
+  : null
+
 export default defineConfig({
+  define: {
+    __JDLX_PLAY_BUILD__: JSON.stringify(Boolean(playRelease)),
+    __JDLX_PLAY_RELEASE__: JSON.stringify(playRelease),
+  },
   plugins: [
     react(),
     tailwindcss(),
+    playRelease && {
+      name: 'play-release-marker',
+      apply: 'build',
+      generateBundle() {
+        this.emitFile({ type: 'asset', fileName: 'jdlx-play-release.json', source: JSON.stringify(playRelease) })
+      },
+    },
     websiteAdMetadata(),
     monetagInPageIsolatedPagePlugin(),
     {

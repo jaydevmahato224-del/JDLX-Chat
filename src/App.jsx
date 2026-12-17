@@ -32,6 +32,7 @@ import {
   dispatchRegisteredNativeBackHandlers,
 } from './utils/nativeBackHandler'
 import ApkUpdatePrompt from './components/ApkUpdatePrompt'
+import { IS_PLAY_BUILD } from './utils/androidDistribution'
 import LaunchSplashScreen from './components/LaunchSplashScreen'
 import { initAds, setAdsRoute } from './utils/adManager'
 import {
@@ -239,10 +240,10 @@ function App() {
       }
     })
     const unsubscribeSw = subscribeSwUpdate(setSwUpdate)
-    const unsubscribeApk = subscribeApkUpdate(setApkUpdate)
+    const unsubscribeApk = IS_PLAY_BUILD ? null : subscribeApkUpdate(setApkUpdate)
     return () => {
       unsubscribeSw()
-      unsubscribeApk()
+      unsubscribeApk?.()
       unregisterSafety()
     }
   }, [])
@@ -250,7 +251,7 @@ function App() {
   // Check for native Android APK updates on startup, resume, and reconnect
   // without blocking initial render or interrupting calls.
   useEffect(() => {
-    if (!isCapacitorNative()) return undefined
+    if (IS_PLAY_BUILD || !isCapacitorNative()) return undefined
     const startupTimer = setTimeout(() => {
       checkForApkUpdate().catch(() => {})
     }, 1800)
@@ -756,7 +757,7 @@ function App() {
       )}
 
       {/* Native Android APK update notification banner & changelog modal */}
-      <ApkUpdatePrompt apkState={apkUpdate} activeCall={activeCall} isDark={isDark} />
+      {!IS_PLAY_BUILD && <ApkUpdatePrompt apkState={apkUpdate} activeCall={activeCall} isDark={isDark} />}
 
       {/* Explicit, non-disruptive PWA update prompt (never interrupts calls, sends, or forms) */}
       {swUpdate.available && !activeCall && (
