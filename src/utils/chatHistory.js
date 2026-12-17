@@ -175,7 +175,7 @@ export async function downloadHistoryFile(row, candidates, backendOrigin) {
     try {
       const res = await fetch(url.href, {
         credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
-        signal: controller.signal,
+        signal: controller.signal, priority: 'low',
       })
       if (res.status !== 200 || Number(res.headers.get('content-length')) > MAX_FILE_BYTES) continue
       const blob = await res.blob()

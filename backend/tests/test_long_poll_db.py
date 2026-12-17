@@ -94,6 +94,46 @@ def test_social_events_poll_survives_releasing_the_connection(client, db):
     assert res.get_json()["data"]["revision"] == revision
 
 
+def test_social_poll_omits_only_unchanged_lists_for_opted_in_clients(client, db):
+    alice, bob = _chat_user(db, "Alice"), _chat_user(db, "Bob")
+    headers = _headers(alice)
+    db.execute(
+        "INSERT INTO official_chat_friend_requests (sender_id, receiver_id, status) VALUES (?, ?, 'pending')",
+        (bob, alice),
+    )
+    db.commit()
+    endpoint = "/api/chat/social/events"
+    legacy = client.get(endpoint, headers=headers).get_json()["data"]
+    assert "roster" not in legacy
+    assert legacy["incoming_requests"][0]["user_id"] == bob
+    first = client.get(endpoint + "?roster=initial", headers=headers).get_json()["data"]
+    assert first["incoming_requests"] == legacy["incoming_requests"]
+    query = endpoint + "?roster=" + first["roster"]
+    compact = client.get(query, headers=headers).get_json()["data"]
+    assert compact["roster_unchanged"] and compact["pending_count"] == 1
+    assert not {"friends", "incoming_requests", "outgoing_requests"}.intersection(compact)
+    assert compact["revision"] == first["revision"]
+    assert client.get(query, headers=_headers(bob)).get_json()["data"]["outgoing_requests"]
+
+    db.execute("UPDATE chat_users SET name = 'Bobby' WHERE id = ?", (bob,))
+    db.commit()
+    renamed = client.get(query, headers=headers).get_json()["data"]
+    assert renamed["incoming_requests"][0]["name"] == "Bobby"
+    assert renamed["roster"] != first["roster"]
+    db.execute("UPDATE official_chat_friend_requests SET status = 'accepted' WHERE sender_id = ?", (bob,))
+    room = _direct_room(db, alice, bob)
+    accepted = client.get(endpoint + "?roster=" + renamed["roster"], headers=headers).get_json()["data"]
+    assert accepted["friends"][0]["friend_id"] == bob
+    assert accepted["incoming_requests"] == [] and accepted["pending_count"] == 0
+
+    send = client.post(f"/api/chat/rooms/{room}/messages", headers=_headers(bob), json={"message": "Hi"})
+    assert send.get_json()["success"]
+    changed = client.get(endpoint + "?roster=" + accepted["roster"], headers=headers).get_json()["data"]
+    assert changed["roster_unchanged"]
+    assert changed["revision"] != accepted["revision"]
+    assert changed["unread_messages"] > accepted["unread_messages"]
+
+
 def test_warm_pool_once_drains_finite_and_never_loops(monkeypatch):
     import queue
     import time

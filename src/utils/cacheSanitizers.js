@@ -68,6 +68,17 @@ export function sanitizeCachedMessage(m) {
   }
 }
 
+// Only the last 50 eligible encrypted rows are persisted. Stop as soon as
+// that window is full, even if thousands of older rows are on screen.
+export function recentCachedMessages(messages) {
+  const recent = []
+  for (let i = messages.length - 1; i >= 0 && recent.length < 50; i--) {
+    const row = sanitizeCachedMessage(messages[i])
+    if (row) recent.push(row)
+  }
+  return recent.reverse()
+}
+
 export function sanitizeCachedConversation(c) {
   if (!c || typeof c !== 'object' || c.id == null || isTeamSystemIdentity(c)) return null
 

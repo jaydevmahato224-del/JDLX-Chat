@@ -6852,7 +6852,7 @@ def _chat_social_revision(cursor, my_id):
     )
 
 
-def _chat_social_state(cursor, my_id):
+def _chat_social_state(cursor, my_id, roster=None):
     """Snapshot of friends + friend requests, with a revision fingerprint.
 
     Shared shape with /friends; the revision changes on every new request,
@@ -6870,12 +6870,7 @@ def _chat_social_state(cursor, my_id):
            ORDER BY fr.updated_at DESC""",
         (my_id, my_id, my_id, my_id)
     )
-    friends = []
-    for f in cursor.fetchall():
-        item = dict(f)
-        if item.get('profile_image'):
-            item['profile_image'] = refresh_media_url(item['profile_image'])
-        friends.append(item)
+    friends = [dict(row) for row in cursor.fetchall()]
 
     cursor.execute(
         """SELECT fr.id AS request_id, fr.created_at, u.id AS user_id, u.name, u.username, u.profile_image
@@ -6887,12 +6882,7 @@ def _chat_social_state(cursor, my_id):
            ORDER BY fr.created_at DESC""",
         (my_id,)
     )
-    incoming = []
-    for r in cursor.fetchall():
-        item = dict(r)
-        if item.get('profile_image'):
-            item['profile_image'] = refresh_media_url(item['profile_image'])
-        incoming.append(item)
+    incoming = [dict(row) for row in cursor.fetchall()]
 
     cursor.execute(
         """SELECT fr.id AS request_id, fr.created_at, u.id AS user_id, u.name, u.username, u.profile_image
@@ -6904,24 +6894,35 @@ def _chat_social_state(cursor, my_id):
            ORDER BY fr.created_at DESC""",
         (my_id,)
     )
-    outgoing = []
-    for r in cursor.fetchall():
-        item = dict(r)
-        if item.get('profile_image'):
-            item['profile_image'] = refresh_media_url(item['profile_image'])
-        outgoing.append(item)
+    outgoing = [dict(row) for row in cursor.fetchall()]
 
     max_msg_id, unread_msgs, revision = _chat_social_revision(cursor, my_id)
 
-    return {
-        'friends': friends,
-        'incoming_requests': incoming,
-        'outgoing_requests': outgoing,
+    state = {
         'pending_count': len(incoming),
         'unread_messages': unread_msgs,
         'latest_message_id': max_msg_id,
         'revision': revision,
     }
+    # The wake-up revision includes unread counts but misses profile changes.
+    # Only omit lists when this account's actual ordered rows match. Fingerprint
+    # before re-signing media, and refresh signed URLs at least once an hour.
+    if roster is not None:
+        has_images = any(row.get('profile_image') for group in (friends, incoming, outgoing) for row in group)
+        media_epoch = int(time.time()) // 3600 if has_images else 0
+        rows = json.dumps([my_id, media_epoch, friends, incoming, outgoing],
+                          separators=(',', ':'), default=str).encode()
+        state['roster'] = hashlib.sha256(rows).hexdigest()[:24]
+        if roster == state['roster']:
+            state['roster_unchanged'] = True
+            return state
+
+    for items in (friends, incoming, outgoing):
+        for item in items:
+            if item.get('profile_image'):
+                item['profile_image'] = refresh_media_url(item['profile_image'])
+    state.update(friends=friends, incoming_requests=incoming, outgoing_requests=outgoing)
+    return state
 
 
 @chat_bp.route('/social/events', methods=['GET'])
@@ -6939,6 +6940,7 @@ def chat_social_events():
         return error_response("Too many realtime checks. Please slow down.", 429)
 
     since = (request.args.get('since') or '').strip()
+    roster = request.args.get('roster')
     try:
         timeout = max(1, min(int(request.args.get('timeout', 3)), 4))
     except (TypeError, ValueError):
@@ -6954,19 +6956,19 @@ def chat_social_events():
         while True:
             seen_seq = _USER_SOCIAL_HUB.current_seq(wait_entry) if wait_entry is not None else 0
             if not since:
-                state = _chat_social_state(cursor, my_id)
+                state = _chat_social_state(cursor, my_id, roster)
                 state['server_time'] = int(time.time())
                 return success_response(state, "Social state retrieved")
 
             _, _, revision = _chat_social_revision(cursor, my_id)
             if revision != since:
-                state = _chat_social_state(cursor, my_id)
+                state = _chat_social_state(cursor, my_id, roster)
                 state['server_time'] = int(time.time())
                 return success_response(state, "Social state retrieved")
 
             remaining = deadline - time.time()
             if remaining <= 0:
-                state = _chat_social_state(cursor, my_id)
+                state = _chat_social_state(cursor, my_id, roster)
                 state['server_time'] = int(time.time())
                 msg = "Social state retrieved" if state['revision'] != since else "No social changes"
                 return success_response(state, msg)
@@ -6984,7 +6986,7 @@ def chat_social_events():
                 conn = get_db()
                 cursor = conn.cursor()
             if wait_entry is not None and time.time() >= deadline:
-                state = _chat_social_state(cursor, my_id)
+                state = _chat_social_state(cursor, my_id, roster)
                 state['server_time'] = int(time.time())
                 msg = "Social state retrieved" if state['revision'] != since else "No social changes"
                 return success_response(state, msg)

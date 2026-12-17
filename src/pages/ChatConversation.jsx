@@ -4837,8 +4837,8 @@ export default function ChatConversation() {
     ) {
       initialRoomFetchedRef.current = activeRoomId
       hydrateCachedMessages()
-      fetchRoomMessages(activeRoomId)
-      fetchRoomCalls(activeRoomId).catch(() => {})
+      fetchRoomMessages(activeRoomId, { joinExisting: true, callsRequested: true })
+      fetchRoomCalls(activeRoomId, { joinExisting: true }).catch(() => {})
     }
   }, [activeRoomId, mobileView, fetchRoomMessages, fetchRoomCalls, hydrateCachedMessages])
 

@@ -37,10 +37,12 @@ import {
 } from '../utils/chatHistory'
 import { normalizeUploadFilename } from '../utils/uploadHelpers'
 import { mediaForSharing } from '../utils/historyUpload'
+import { chatTimeoutMs, createRosterSync, noteChatTimeout, waitForChatReconnect } from '../utils/chatSync'
 import {
   isTeamSystemIdentity,
   parseClearWatermarkHeader,
   pruneMessagesByClearWatermark,
+  recentCachedMessages,
   sanitizeCachedConversation,
   sanitizeCachedFriend,
   sanitizeCachedMessage,
@@ -110,6 +112,7 @@ import {
   buildRoomDecryptKeySignature,
   getCachedPreviewDecryption,
   isMessageLockedPlaceholder,
+  mapChatBatches,
   newestSyncedMessageId,
   reuseDecryptedMessageIfValid,
   setCachedPreviewDecryption,
@@ -784,10 +787,7 @@ const getCachedMessages = (userId, roomId) => {
 const setCachedMessages = (userId, roomId, msgs) => {
   if (!userId || !roomId) return
   try {
-    const toCache = (msgs || [])
-      .map(sanitizeCachedMessage)
-      .filter(Boolean)
-      .slice(-50)
+    const toCache = recentCachedMessages(msgs || [])
     if (toCache.length === 0) {
       localStorage.removeItem(`jdlx_chat_cache_msgs_${userId}_${roomId}`)
     } else {
@@ -1287,6 +1287,20 @@ async function decryptStoredMessage(m, roomId, activeConv, identity) {
     _unencryptedWarning: dec.unencryptedWarning,
     _e2eeVersion: dec.e2eeVersion,
   }
+}
+
+// A new key may unlock a few old rows. Only allocate promises for those
+// candidates and never overwrite messages edited or received while waiting.
+async function retryLockedRows(get, roomId, activeConv, identity, signature, isCurrent) {
+  const locked = get().messages.filter((m) => isMessageLockedPlaceholder(m) &&
+    m._attemptedKeySig !== signature && (m.raw_message || isEncryptedMessage(m.message)))
+  if (!locked.length) return get().messages
+  const entries = await mapChatBatches(locked, async (m) => [
+    m, stampMessageKeySignature(await decryptStoredMessage(m, roomId, activeConv, identity), signature),
+  ], isCurrent)
+  if (!entries) return null
+  const updates = new Map(entries)
+  return get().messages.map((m) => updates.get(m) || m)
 }
 
 // Read (or create) the local identity key without waiting for the key-publish
@@ -2820,6 +2834,7 @@ export const useChatStore = create((set, get) => ({
 
       try {
         const res = await apiFetch('/chat/conversations?include_team_updates=1', {
+          timeoutMs: chatTimeoutMs('read'),
           headers: { Authorization: `Bearer ${token}` }
         })
         const json = await res.json()
@@ -2842,8 +2857,8 @@ export const useChatStore = create((set, get) => ({
         // Decrypt previews strictly with in-memory LRU cache so unchanged inbox rows
         // skip redundant WebCrypto calls on bursts and polls.
         const myPubB64 = identity?.publicKeyB64 || get().identityPublicKey || ''
-        const decryptedConvs = await Promise.all(
-          convs.map(async (c) => {
+        const decryptedConvs = await mapChatBatches(
+          convs, async (c) => {
             const rawPreview = c.last_message
             if (!rawPreview && c.last_message_id && c.last_message_type !== 'deleted' && identity) {
               const local = await readHistoryMessage(get().chatUser?.id, c.id, c.last_message_id, identity)
@@ -2889,9 +2904,9 @@ export const useChatStore = create((set, get) => ({
               last_message_unencrypted: Boolean(dec.unencryptedWarning),
               last_message_downgraded: Boolean(dec.downgraded),
             }
-          })
+          }, () => get().chatToken === token
         )
-        if (get().chatToken !== token) return
+        if (!decryptedConvs || get().chatToken !== token) return
         if (requestEpoch !== conversationsStateEpoch) {
           // A local mutation (such as creating a group) occurred while this
           // inbox snapshot was in flight; re-fetch instead of wiping it out.
@@ -3394,9 +3409,9 @@ export const useChatStore = create((set, get) => ({
       ))
     }))
     // Non-blocking fetch so UI view switches instantaneously in 0ms:
-    get().startRealtime()
-    get().fetchRoomMessages(conv.id).catch(() => {})
+    get().fetchRoomMessages(conv.id, { callsRequested: true }).catch(() => {})
     get().fetchRoomCalls(conv.id).catch(() => {})
+    get().startRealtime()
     get().fetchUnreadCount().catch(() => {})
 
     // PRE-DERIVE E2EE ROOM KEY in background so sends are instant
@@ -3445,21 +3460,23 @@ export const useChatStore = create((set, get) => ({
       if (!m._fromCache || !byId.has(m.id)) byId.set(m.id, m)
     }
     const combined = pruneMessagesByClearWatermark([...byId.values()], watermark).sort(sortChatMessages)
-    const decrypted = await Promise.all(
-      combined.map(async (m) => {
+    const stillHydrating = () => get().messages === snapshot &&
+      sameId(get().chatUser?.id, uid) && sameId(get().activeRoomId, roomId)
+    const decrypted = await mapChatBatches(
+      combined, async (m) => {
         if (m && m.raw_message && isMessageLockedPlaceholder(m) && m._attemptedKeySig !== currentKeySig) {
           return stampMessageKeySignature(await decryptStoredMessage(m, roomId, activeConv, identity), currentKeySig)
         }
         return m
-      })
+      }, stillHydrating
     )
 
     // A server fetch may have replaced the list while keys were loading.
-    if (get().messages !== snapshot || !sameId(get().chatUser?.id, uid) || !sameId(get().activeRoomId, roomId)) return
+    if (!decrypted || !stillHydrating()) return
     if (decrypted.length) set({ messages: decrypted, messagesLoading: false, ...(!livePage && { messagesHasMore: true }) })
   },
 
-  fetchRoomMessages: async (roomId) => {
+  fetchRoomMessages: async (roomId, { joinExisting = false, callsRequested = false } = {}) => {
     const token = get().chatToken
     const targetRoomId = roomId || get().activeRoomId
     if (!token || !targetRoomId) return
@@ -3467,7 +3484,9 @@ export const useChatStore = create((set, get) => ({
     const roomKey = String(targetRoomId)
     const inFlight = roomMessagesInFlightByRoom.get(roomKey)
     if (inFlight) {
-      roomMessagesQueuedByRoom.set(roomKey, true)
+      // Selection and pane mount request the same snapshot. Actual realtime
+      // changes during that request still need the trailing refresh.
+      if (!joinExisting) roomMessagesQueuedByRoom.set(roomKey, true)
       return inFlight
     }
 
@@ -3487,7 +3506,6 @@ export const useChatStore = create((set, get) => ({
         roomSecret: preConv?.e2e_secret || preConv?.room_key || '',
       })
       const hasRetryableLocked = shouldRetryLockedMessages(existing, preKeySig)
-      const confirmedIds = existing.filter((m) => m && typeof m.id === 'number' && m.id > 0).map((m) => m.id)
       // A local page may have gaps (a failed attachment download, for
       // example). Reconcile the entire latest page before incremental polling.
       const localPage = existing.some((m) => m._fromCache || m._offlinePage)
@@ -3498,7 +3516,7 @@ export const useChatStore = create((set, get) => ({
 
       if (existing.length === 0) {
         set({ messagesLoading: true, messagesError: null })
-      } else {
+      } else if (get().messagesError) {
         set({ messagesError: null })
       }
 
@@ -3508,9 +3526,11 @@ export const useChatStore = create((set, get) => ({
 
       try {
         const res = await apiFetch(`/chat/rooms/${targetRoomId}/messages${query}`, {
+          priority: 'high',
+          timeoutMs: chatTimeoutMs('read'),
           headers: { Authorization: `Bearer ${token}` }
         })
-        if (currentRequest() && !newestId) {
+        if (currentRequest() && !newestId && !callsRequested) {
           get().fetchRoomCalls(targetRoomId).catch(() => {})
         }
         const json = await res.json().catch(() => null)
@@ -3539,34 +3559,34 @@ export const useChatStore = create((set, get) => ({
             roomSecret: activeConv?.e2e_secret || activeConv?.room_key || '',
           })
           const existingById = new Map()
-          for (const prevMsg of (sameId(get().activeRoomId, targetRoomId) ? get().messages : existing)) {
-            if (prevMsg?.id != null) existingById.set(prevMsg.id, prevMsg)
+          if (rawMsgs.length) {
+            for (const prevMsg of get().messages) {
+              if (prevMsg?.id != null) existingById.set(prevMsg.id, prevMsg)
+            }
           }
 
           // Progressive micro-batched WebCrypto decryption (reuses already decrypted unchanged rows)
-          const decryptedMsgs = []
-          const BATCH_SIZE = 12
-          for (let i = 0; i < rawMsgs.length; i += BATCH_SIZE) {
-            const chunk = rawMsgs.slice(i, i + BATCH_SIZE)
-            const chunkDecrypted = await Promise.all(
-              chunk.map(async (m) => {
-                const reused = reuseDecryptedMessageIfValid(m, existingById, currentKeySig)
-                if (reused) return reused
-                return stampMessageKeySignature(
-                  await decryptStoredMessage(m, targetRoomId, activeConv, identity),
-                  currentKeySig
-                )
-              })
+          const decryptedMsgs = await mapChatBatches(rawMsgs, async (m) => {
+            const reused = reuseDecryptedMessageIfValid(m, existingById, currentKeySig)
+            if (reused) return reused
+            return stampMessageKeySignature(
+              await decryptStoredMessage(m, targetRoomId, activeConv, identity),
+              currentKeySig
             )
-            decryptedMsgs.push(...chunkDecrypted)
-            if (i + BATCH_SIZE < rawMsgs.length) {
-              await new Promise((r) => setTimeout(r, 0))
-            }
-          }
-          if (!currentRequest()) return
+          }, currentRequest)
+          if (!decryptedMsgs || !currentRequest()) return
 
-          let merged = []
-          if (!newestId) {
+          // Keep the same array for an empty incremental response. Receipts
+          // and preview reconciliation below still run. A new key, local
+          // send, clear or concurrent update needs the regular merge.
+          const unchanged = newestId && !decryptedMsgs.length && existing === get().messages &&
+            currentKeySig === preKeySig && serverClearedUpto === prevKnownCleared &&
+            !existing.some(isOptimisticMessage)
+          let merged
+          if (unchanged) {
+            merged = existing
+            if (get().messagesLoading || get().messagesError) set({ messagesLoading: false, messagesError: null })
+          } else if (!newestId) {
             const knownIds = new Set(existing.map((m) => m.id))
             const fresh = pruneMessagesByClearWatermark(get().messages, serverClearedUpto)
             const optimistic = fresh.filter((m) => typeof m.id === 'number' && m.id < 0)
@@ -3584,19 +3604,9 @@ export const useChatStore = create((set, get) => ({
             set({ messages: merged, messagesHasMore: rawMsgs.length >= SMART_LIMIT, messagesLoading: false, messagesError: null })
           } else {
             // Re-decrypt only previously locked messages that have not failed under currentKeySig
-            const baseExisting = pruneMessagesByClearWatermark(get().messages, serverClearedUpto)
-            const redecryptedExisting = await Promise.all(
-              baseExisting.map(async (m) => {
-                if (isMessageLockedPlaceholder(m) && m._attemptedKeySig !== currentKeySig && (m.raw_message || isEncryptedMessage(m.message))) {
-                  return stampMessageKeySignature(
-                    await decryptStoredMessage(m, targetRoomId, activeConv, identity),
-                    currentKeySig
-                  )
-                }
-                return m
-              })
-            )
-            if (!currentRequest()) return
+            const unlocked = await retryLockedRows(get, targetRoomId, activeConv, identity, currentKeySig, currentRequest)
+            if (!unlocked || !currentRequest()) return
+            const redecryptedExisting = pruneMessagesByClearWatermark(unlocked, serverClearedUpto)
             const serverIds = new Set(decryptedMsgs.map((m) => m.id))
             const existingConfirmed = redecryptedExisting.filter(
               (m) => m && typeof m.id === 'number' && m.id > 0
@@ -3662,13 +3672,14 @@ export const useChatStore = create((set, get) => ({
           })
 
           const uid = get().chatUser?.id
-          if (uid) {
+          if (uid && !unchanged) {
             setCachedMessages(uid, targetRoomId, merged)
           }
           archiveRoomPage(get, set, accountId, targetRoomId, decryptedMsgs, identity)
           // If incremental fetch brought in a new peer message (e.g. poll fallback), clear active typing dots
-          if (confirmedIds.length > 0 && get().peerTyping && sameId(get().activeRoomId, targetRoomId)) {
-            const prevConfirmedSet = new Set(confirmedIds)
+          if (decryptedMsgs.length && get().peerTyping && sameId(get().activeRoomId, targetRoomId) &&
+              existing.some((m) => typeof m?.id === 'number' && m.id > 0)) {
+            const prevConfirmedSet = new Set(existing.map((m) => m?.id))
             const typingUser = get().peerTypingUser
             const arrivedPeerMsg = decryptedMsgs.some((m) => (
               m && typeof m.id === 'number' && m.id > 0 &&
@@ -3749,6 +3760,7 @@ export const useChatStore = create((set, get) => ({
         }
       } catch (e) {
         if (!currentRequest()) return
+        if (e?.isTimeout) noteChatTimeout()
         const hasCached = get().messages.length > 0
         set({
           messagesLoading: false,
@@ -3804,7 +3816,7 @@ export const useChatStore = create((set, get) => ({
     try {
       const res = await apiFetch(
         `/chat/rooms/${targetRoomId}/messages?before_id=${oldestId}&limit=${SMART_OLDER_LIMIT}`,
-        { headers: { Authorization: `Bearer ${token}` } }
+        { headers: { Authorization: `Bearer ${token}` }, timeoutMs: chatTimeoutMs('read') }
       )
       const json = await res.json()
       if (!isCurrentRequest()) return
@@ -3822,25 +3834,13 @@ export const useChatStore = create((set, get) => ({
       })
 
       // Progressive micro-batched decryption
-      const decrypted = []
-      const BATCH_SIZE = 12
-      for (let i = 0; i < rawMsgs.length; i += BATCH_SIZE) {
-        const chunk = rawMsgs.slice(i, i + BATCH_SIZE)
-        const chunkDecrypted = await Promise.all(
-          chunk.map(async (m) => stampMessageKeySignature(
-            await decryptStoredMessage(m, targetRoomId, activeConv, identity),
-            olderKeySig
-          ))
-        )
-        decrypted.push(...chunkDecrypted)
-        if (i + BATCH_SIZE < rawMsgs.length) {
-          await new Promise((r) => setTimeout(r, 0))
-        }
-      }
+      const decrypted = await mapChatBatches(rawMsgs, async (m) => stampMessageKeySignature(
+        await decryptStoredMessage(m, targetRoomId, activeConv, identity), olderKeySig
+      ), isCurrentRequest)
 
       // The room or account may have changed while the page was in flight.
       // Never merge another room's history into the current conversation.
-      if (!isCurrentRequest()) return
+      if (!decrypted || !isCurrentRequest()) return
       // Clearing history during the request invalidates its pagination cursor.
       if (!get().messages.some((message) => sameId(message.id, oldestId))) return
 
@@ -4262,7 +4262,14 @@ export const useChatStore = create((set, get) => ({
     }
 
     const run = async () => {
-      while (!controller.signal.aborted) {
+      // Without a cursor, /events downloads the oldest 100 rows in parallel
+      // with the latest page. Give that page a head start. The WebSocket is
+      // already connecting, and even a stalled page cannot block polling.
+      const opening = roomMessagesInFlightByRoom.get(String(roomId))
+      if (opening && !newestSyncedMessageId(get().messages)) {
+        await Promise.race([opening.catch(() => {}), wait(2500)])
+      }
+      while (!controller.signal.aborted && sameId(get().activeRoomId, roomId)) {
         try {
           const msgs = get().messages
           const afterId = newestSyncedMessageId(msgs)
@@ -4272,11 +4279,12 @@ export const useChatStore = create((set, get) => ({
           const res = await apiFetch(
             `/chat/rooms/${roomId}/events?after_message_id=${afterId}` +
             `&timeout=3&online=${get().peerOnline ? 1 : 0}`,
-            { headers: { Authorization: `Bearer ${token}` }, signal: controller.signal, timeoutMs: 8000 }
+            { headers: { Authorization: `Bearer ${token}` }, signal: controller.signal, timeoutMs: chatTimeoutMs('poll') }
           )
           if (controller.signal.aborted) return
 
           const json = await res.json().catch(() => null)
+          if (controller.signal.aborted || !sameId(get().activeRoomId, roomId)) return
           if (!res.ok || !json?.success) {
             if ((res.status === 403 || res.status === 404) && sameId(get().activeRoomId, roomId) && isGroupConversation(get().activeConversation)) {
               closeRemovedGroupSession(get, set, roomId)
@@ -4382,8 +4390,11 @@ export const useChatStore = create((set, get) => ({
             // switched rooms while those awaits ran, get().messages is the
             // OTHER room's list — merging here would pollute it and corrupt
             // this room's cache, so abort this cycle instead.
-            if (controller.signal.aborted || !sameId(get().activeRoomId, roomId)) return
+            const currentRoom = () => !controller.signal.aborted && sameId(get().activeRoomId, roomId) &&
+              sameId(get().chatUser?.id, myId)
+            if (!currentRoom()) return
             const identity = get().identityKeypair || await ensureLocalIdentity(get, set)
+            if (!currentRoom()) return
             let activeConv = (get().activeConversation && sameId(get().activeConversation.id, roomId))
               ? get().activeConversation
               : (get().conversations.find((c) => sameId(c.id, roomId)) || get().activeConversation)
@@ -4403,32 +4414,16 @@ export const useChatStore = create((set, get) => ({
             for (const em of get().messages || []) {
               if (em?.id != null) liveById.set(em.id, em)
             }
-            const decrypted = await Promise.all(
-              incoming.map(async (m) => {
-                const reused = reuseDecryptedMessageIfValid(m, liveById, longPollKeySig)
-                if (reused) return reused
-                return stampMessageKeySignature(
-                  await decryptStoredMessage(m, roomId, activeConv, identity),
-                  longPollKeySig
-                )
-              })
-            )
-            // Second guard: decryption is the long await — re-verify before
-            // touching the (possibly new room's) live state.
-            if (controller.signal.aborted || !sameId(get().activeRoomId, roomId)) return
-            // Also attempt to re-decrypt any previously locked messages that have not failed under this key sig
-            const redecryptedExisting = await Promise.all(
-              get().messages.map(async (m) => {
-                if (isMessageLockedPlaceholder(m) && m._attemptedKeySig !== longPollKeySig && (m.raw_message || isEncryptedMessage(m.message))) {
-                  return stampMessageKeySignature(
-                    await decryptStoredMessage(m, roomId, activeConv, identity),
-                    longPollKeySig
-                  )
-                }
-                return m
-              })
-            )
-            if (controller.signal.aborted || !sameId(get().activeRoomId, roomId)) return
+            const decrypted = await mapChatBatches(incoming, async (m) => {
+              const reused = reuseDecryptedMessageIfValid(m, liveById, longPollKeySig)
+              if (reused) return reused
+              return stampMessageKeySignature(
+                await decryptStoredMessage(m, roomId, activeConv, identity), longPollKeySig
+              )
+            }, currentRoom)
+            if (!decrypted || !currentRoom()) return
+            const redecryptedExisting = await retryLockedRows(get, roomId, activeConv, identity, longPollKeySig, currentRoom)
+            if (!redecryptedExisting || !currentRoom()) return
             // Replace-by-id so edits, deletions and reaction updates apply.
             const byId = new Map(redecryptedExisting.map((m) => [m.id, m]))
             decrypted.forEach((m) => byId.set(m.id, m))
@@ -4446,6 +4441,7 @@ export const useChatStore = create((set, get) => ({
           await wait(roomWsSubscribed ? 4000 : 350)
         } catch (err) {
           if (controller.signal.aborted) return
+          if (err?.isTimeout) noteChatTimeout()
           await wait(2000)
         }
       }
@@ -5173,9 +5169,9 @@ export const useChatStore = create((set, get) => ({
       }))
     }
 
-    const SEND_MESSAGE_TIMEOUT_MS = 20000
+    const sendTimeoutMs = chatTimeoutMs('send')
     const controller = new AbortController()
-    const timeoutId = setTimeout(() => controller.abort(), SEND_MESSAGE_TIMEOUT_MS)
+    let timeoutId
 
     try {
       const activeConv = (
@@ -5200,8 +5196,11 @@ export const useChatStore = create((set, get) => ({
       }
 
       if (!stillSender()) return accountChanged
+      // Encryption on a slower CPU must not consume the network deadline.
+      timeoutId = setTimeout(() => controller.abort(), sendTimeoutMs)
       const res = await apiFetch(`/chat/rooms/${targetRoomId}/messages`, {
         method: 'POST',
+        priority: 'high',
         signal: controller.signal,
         headers: {
           'Content-Type': 'application/json',
@@ -5216,12 +5215,14 @@ export const useChatStore = create((set, get) => ({
           client_message_id: clientMessageId
         })
       })
-      clearTimeout(timeoutId)
-
       // A non-JSON error body (Railway 502 HTML, proxy page) must not mask the
       // HTTP status: keep the status in the thrown error so the failed bubble
       // can show what actually happened.
       const json = await res.json().catch(() => null)
+      clearTimeout(timeoutId)
+      // A dropped connection can leave a 200 header with a truncated body.
+      // Retry with the same idempotency key just like a lost response.
+      if (res.ok && !json) throw new Error('Incomplete message response')
       if (res.ok && json?.success) {
         const rawMsgs = json.data || []
         const decryptedMsgs = await Promise.all(
@@ -5315,9 +5316,10 @@ export const useChatStore = create((set, get) => ({
     } catch (err) {
       clearTimeout(timeoutId)
       if (!stillSender()) return accountChanged
-      const isTimeout = err?.name === 'AbortError'
+      const isTimeout = controller.signal.aborted || err?.name === 'AbortError' || err?.isTimeout
+      if (isTimeout) noteChatTimeout()
       const failReason = isTimeout
-        ? `Timed out after ${Math.round(SEND_MESSAGE_TIMEOUT_MS / 1000)}s`
+        ? `Timed out after ${Math.round(sendTimeoutMs / 1000)}s`
         : (err?.httpStatus ? `HTTP ${err.httpStatus}: ${err.message}` : (err?.message || 'Network error'))
       console.warn('[chat] message send failed', {
         roomId: targetRoomId,
@@ -5345,12 +5347,14 @@ export const useChatStore = create((set, get) => ({
       const isTransientRetryable = !err?.nonRetryable && (!err?.httpStatus || [408, 429, 500, 502, 503, 504].includes(err.httpStatus))
       if (allowTransientRetry && isTransientRetryable) {
         console.warn('[chat] retrying message send once after transient failure', failReason)
+        if (err?.httpStatus) await wait(300)
+        await waitForChatReconnect()
+        if (!stillSender()) return accountChanged
         if (ownsTempId) {
           inFlightTempSendIds.delete(existingTempId)
           ownsTempId = false
         }
-        if (err?.httpStatus) await wait(300)
-        return get().sendRoomMessage(
+        return await get().sendRoomMessage(
           targetRoomId, text, mediaUrl, messageType, replyToId, tempId, clientMessageId, false, fromReconnect, senderId
         )
       }
@@ -5418,8 +5422,10 @@ export const useChatStore = create((set, get) => ({
             messagesHasMore: false
           }
         })
+        const opening = get().fetchRoomMessages(conv.id, { callsRequested: true })
+        get().fetchRoomCalls(conv.id).catch(() => {})
         get().startRealtime()
-        await get().fetchRoomMessages(conv.id)
+        await opening
         if (!sameId(get().chatUser?.id, accountId)) return { success: false }
         get().fetchConversations()
         return { success: true, conversation: conv }
@@ -5759,16 +5765,19 @@ export const useChatStore = create((set, get) => ({
       })
     }
 
+    const rosterSync = createRosterSync()
     const run = async () => {
       while (!controller.signal.aborted) {
         try {
+          const requested = rosterSync.requestToken(get())
           const res = await apiFetch(
-            `/chat/social/events?since=${encodeURIComponent(get().socialRealtimeRevision || '')}&timeout=3`,
-            { headers: { Authorization: `Bearer ${token}` }, signal: controller.signal, timeoutMs: 8000 }
+            `/chat/social/events?since=${encodeURIComponent(get().socialRealtimeRevision || '')}&timeout=3&roster=${requested}`,
+            { headers: { Authorization: `Bearer ${token}` }, signal: controller.signal, timeoutMs: chatTimeoutMs('poll') }
           )
           if (controller.signal.aborted) return
 
           const json = await res.json().catch(() => null)
+          if (controller.signal.aborted || (myId && !sameId(get().chatUser?.id, myId))) return
           if (!res.ok || !json?.success) {
             await wait(1500)
             continue
@@ -5776,14 +5785,8 @@ export const useChatStore = create((set, get) => ({
 
           const data = json.data || {}
           const previousRevision = get().socialRealtimeRevision
-          const filteredIncoming = (data.incoming_requests || []).filter((entry) => !isTeamSystemIdentity(entry))
-          set({
-            friends: (data.friends || []).filter((entry) => !isTeamSystemIdentity(entry)),
-            incomingRequests: filteredIncoming,
-            outgoingRequests: (data.outgoing_requests || []).filter((entry) => !isTeamSystemIdentity(entry)),
-            pendingRequestsCount: filteredIncoming.length,
-            socialRealtimeRevision: data.revision || previousRevision
-          })
+          const patch = rosterSync.apply(data, get(), requested)
+          if (patch) set(patch)
 
           // New incoming message or friendship/notification status changed: sync inbox, notifications & active chat in real-time
           if (previousRevision && data.revision && data.revision !== previousRevision) {
@@ -5801,6 +5804,7 @@ export const useChatStore = create((set, get) => ({
           await wait(userWsSubscribed ? 6000 : 500)
         } catch (err) {
           if (controller.signal.aborted) return
+          if (err?.isTimeout) noteChatTimeout()
           await wait(2000)
         }
       }
@@ -6595,7 +6599,7 @@ export const useChatStore = create((set, get) => ({
     } catch {}
   },
 
-  fetchRoomCalls: async (roomId) => {
+  fetchRoomCalls: async (roomId, { joinExisting = false } = {}) => {
     const token = get().chatToken
     const targetRoomId = roomId || get().activeRoomId
     if (!token || !targetRoomId) return []
@@ -6603,7 +6607,7 @@ export const useChatStore = create((set, get) => ({
     const roomKey = String(targetRoomId)
     const inFlight = roomCallsInFlightByRoom.get(roomKey)
     if (inFlight) {
-      roomCallsQueuedByRoom.set(roomKey, true)
+      if (!joinExisting) roomCallsQueuedByRoom.set(roomKey, true)
       return inFlight
     }
 

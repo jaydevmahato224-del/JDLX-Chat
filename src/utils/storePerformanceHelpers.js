@@ -5,6 +5,21 @@
  * and duplicate overlapping room/inbox fetches.
  */
 
+// Let the main thread service input between bursts of IndexedDB/WebCrypto
+// work. Never expose a partial page if the room or account changed.
+export async function mapChatBatches(rows, mapper, isCurrent) {
+  const device = globalThis.navigator
+  const width = device?.deviceMemory <= 4 || device?.hardwareConcurrency <= 4 ? 6 : 12
+  const result = []
+  for (let i = 0; i < rows.length; i += width) {
+    if (i) await new Promise((resolve) => setTimeout(resolve, 0))
+    if (!isCurrent()) return null
+    const batch = await Promise.all(rows.slice(i, i + width).map(mapper))
+    result.push(...batch)
+  }
+  return isCurrent() ? result : null
+}
+
 export function buildRoomDecryptKeySignature({
   roomId = '',
   myPublicKey = '',
