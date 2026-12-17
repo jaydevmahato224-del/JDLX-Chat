@@ -1,4 +1,5 @@
 import { Capacitor, registerPlugin } from '@capacitor/core'
+import { createWebCallOutput } from './webCallOutput.js'
 
 // Native counterpart: android/.../CallAudioPlugin.java. Registered lazily so
 // the web build (where the plugin does not exist) never calls into it.
@@ -19,25 +20,26 @@ export const normalizeSpeakerMode = (mode) => {
 export const isNativeCallAudioAvailable = () =>
   typeof window !== 'undefined' && Capacitor?.isNativePlatform?.() === true
 
-export const startNativeCallAudio = async ({ video = false, speakerMode, speaker = true } = {}) => {
-  if (!isNativeCallAudioAvailable()) return null
+export const startNativeCallAudio = async ({ video = false, speakerMode, speaker = true, manual = false } = {}) => {
   const mode = speakerMode !== undefined
     ? normalizeSpeakerMode(speakerMode)
     : (speaker === false ? CALL_SPEAKER_MODES.EAR : CALL_SPEAKER_MODES.LOUD)
   try {
-    return await CallAudio.start({ video, mode, speaker: mode === CALL_SPEAKER_MODES.LOUD })
+    if (!isNativeCallAudioAvailable()) return await webOutput.start(video, mode, manual)
+    return await CallAudio.start({ video, mode, manual, speaker: mode === CALL_SPEAKER_MODES.LOUD })
   } catch (e) {
     console.warn('native call audio start failed:', e)
     return null
   }
 }
 
-export const setNativeSpeakerMode = async (mode) => {
-  if (!isNativeCallAudioAvailable()) return null
+export const setNativeSpeakerMode = async (mode, { manual = false } = {}) => {
   const targetMode = normalizeSpeakerMode(mode)
   try {
+    if (!isNativeCallAudioAvailable()) return manual ? await webOutput.select(targetMode) : null
     return await CallAudio.setSpeakerMode({
       mode: targetMode,
+      reassert: !manual,
       enabled: targetMode === CALL_SPEAKER_MODES.LOUD
     })
   } catch (e) {
@@ -47,24 +49,21 @@ export const setNativeSpeakerMode = async (mode) => {
 }
 
 export const setNativeSpeaker = async (enabled) =>
-  setNativeSpeakerMode(enabled ? CALL_SPEAKER_MODES.LOUD : CALL_SPEAKER_MODES.EAR)
+  setNativeSpeakerMode(enabled ? CALL_SPEAKER_MODES.LOUD : CALL_SPEAKER_MODES.EAR, { manual: true })
 
 export const getNativeCallAudioRoutes = async () => {
-  if (!isNativeCallAudioAvailable()) {
-    return { hasHeadset: false, headsetType: '', mode: CALL_SPEAKER_MODES.LOUD }
-  }
   try {
+    if (!isNativeCallAudioAvailable()) return await webOutput.refresh()
     return await CallAudio.getAudioRoutes()
   } catch (e) {
     console.warn('native audio routes query failed:', e)
-    return { hasHeadset: false, headsetType: '', mode: CALL_SPEAKER_MODES.LOUD }
+    return null
   }
 }
 
 export const subscribeNativeAudioRoutes = (onChange) => {
-  if (!isNativeCallAudioAvailable() || typeof onChange !== 'function') {
-    return () => {}
-  }
+  if (typeof onChange !== 'function') return () => {}
+  if (!isNativeCallAudioAvailable()) return webOutput.subscribe(onChange)
   let listenerHandle = null
   let disposed = false
   Promise.resolve(CallAudio.addListener('audioRoutesChanged', (payload) => {
@@ -87,8 +86,8 @@ export const subscribeNativeAudioRoutes = (onChange) => {
 }
 
 export const stopNativeCallAudio = async () => {
-  if (!isNativeCallAudioAvailable()) return
   try {
+    if (!isNativeCallAudioAvailable()) return await webOutput.stop()
     await CallAudio.stop()
   } catch (e) {
     console.warn('native call audio stop failed:', e)
@@ -121,6 +120,8 @@ const getRemoteAudioSink = () => {
   remoteAudioSink = el
   return el
 }
+
+const webOutput = createWebCallOutput(getRemoteAudioSink)
 
 /** Unlock remote-audio playback. Call this synchronously from the tap handler. */
 export const unlockRemoteAudio = () => {

@@ -32,9 +32,9 @@ import java.util.List;
 public class CallAudioPlugin extends Plugin {
 
     private static final long ROUTE_RESYNC_DELAY_MS = 350L;
-    private static final String ROUTE_LOUD = "loud";
-    private static final String ROUTE_EAR = "ear";
-    private static final String ROUTE_HEADSET = "headset";
+    private static final String ROUTE_LOUD = CallAudioRoute.LOUD;
+    private static final String ROUTE_EAR = CallAudioRoute.EAR;
+    private static final String ROUTE_HEADSET = CallAudioRoute.HEADSET;
 
     private AudioManager audioManager;
     private PowerManager powerManager;
@@ -45,9 +45,9 @@ public class CallAudioPlugin extends Plugin {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private Runnable pendingRouteSync;
     private boolean callActive = false;
-    private boolean currentCallIsVideo = false;
     private boolean scoStarted = false;
-    private String preferredRoute = ROUTE_LOUD;
+    private final CallAudioRoute route = new CallAudioRoute();
+    private final Runnable refreshDevices = this::refreshAudioDevices;
 
     @Override
     public void load() {
@@ -80,8 +80,9 @@ public class CallAudioPlugin extends Plugin {
         pendingRouteSync = () -> {
             pendingRouteSync = null;
             if (callActive && audioManager != null) {
-                applyAudioRoute(preferredRoute);
-                updateProximityLock();
+                route.devicesChanged(detectConnectedHeadsetType());
+                applySelectedRoute();
+                notifyListeners("audioRoutesChanged", buildAudioStatePayload());
             }
         };
         mainHandler.postDelayed(pendingRouteSync, ROUTE_RESYNC_DELAY_MS);
@@ -114,14 +115,16 @@ public class CallAudioPlugin extends Plugin {
 
     private void handleAudioDevicesChanged() {
         if (audioManager == null) return;
-        String headsetType = detectConnectedHeadsetType();
-        if (callActive && ROUTE_HEADSET.equals(preferredRoute) && headsetType == null) {
-            // Headset disconnected mid-call: fall back to ear on voice calls for
-            // privacy, or loud on video calls, and re-apply cleanly.
-            preferredRoute = currentCallIsVideo ? ROUTE_LOUD : ROUTE_EAR;
-            applyAudioRoute(preferredRoute);
+        refreshAudioDevices();
+        // Some devices announce the output before the communication profile.
+        mainHandler.removeCallbacks(refreshDevices);
+        if (callActive) mainHandler.postDelayed(refreshDevices, ROUTE_RESYNC_DELAY_MS);
+    }
+
+    private void refreshAudioDevices() {
+        if (callActive && route.devicesChanged(detectConnectedHeadsetType())) {
+            applySelectedRoute();
         }
-        updateProximityLock();
         notifyListeners("audioRoutesChanged", buildAudioStatePayload());
     }
 
@@ -162,6 +165,14 @@ public class CallAudioPlugin extends Plugin {
 
     private String detectConnectedHeadsetType() {
         if (audioManager == null) return null;
+        try {
+            return findConnectedHeadsetType();
+        } catch (RuntimeException unavailable) {
+            return null;
+        }
+    }
+
+    private String findConnectedHeadsetType() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             List<AudioDeviceInfo> commDevices = audioManager.getAvailableCommunicationDevices();
             for (AudioDeviceInfo device : commDevices) {
@@ -172,9 +183,12 @@ public class CallAudioPlugin extends Plugin {
             }
         }
         AudioDeviceInfo[] outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
-        for (AudioDeviceInfo device : outputs) {
-            if (isBluetoothHeadsetDevice(device)) return "bluetooth";
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            for (AudioDeviceInfo device : outputs) {
+                if (isBluetoothHeadsetDevice(device)) return "bluetooth";
+            }
         }
+        // Headphones without a mic can be present only in the output list.
         for (AudioDeviceInfo device : outputs) {
             if (isWiredHeadsetDevice(device)) return "wired";
         }
@@ -245,14 +259,22 @@ public class CallAudioPlugin extends Plugin {
         }
     }
 
-    private void applyAudioRoute(String route) {
-        audioManager.setMode(AudioManager.MODE_IN_COMMUNICATION);
-        String effectiveRoute = normalizeRoute(route);
-
-        if (ROUTE_HEADSET.equals(effectiveRoute) && detectConnectedHeadsetType() == null) {
-            effectiveRoute = ROUTE_EAR;
-            preferredRoute = ROUTE_EAR;
+    private void applySelectedRoute() {
+        try {
+            applyAudioRoute(route.mode());
+        } catch (RuntimeException unavailable) {
+            // A device can leave between discovery and setCommunicationDevice.
+            // Keep the call alive and do not leave a failed headset selected.
+            if (ROUTE_HEADSET.equals(route.mode())) {
+                route.fallback();
+                try { applyAudioRoute(route.mode()); } catch (RuntimeException ignored) { }
+            }
         }
+        updateProximityLock();
+    }
+
+    private void applyAudioRoute(String effectiveRoute) {
+        audioManager.setMode(AudioManager.MODE_IN_COMMUNICATION);
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             AudioDeviceInfo targetDevice = null;
@@ -265,6 +287,16 @@ public class CallAudioPlugin extends Plugin {
             }
 
             if (targetDevice != null && audioManager.setCommunicationDevice(targetDevice)) {
+                return;
+            }
+            if (ROUTE_HEADSET.equals(effectiveRoute)) {
+                audioManager.clearCommunicationDevice();
+                if ("wired".equals(detectConnectedHeadsetType())) {
+                    audioManager.setSpeakerphoneOn(false);
+                    return;
+                }
+                route.fallback();
+                applyAudioRoute(route.mode());
                 return;
             }
 
@@ -283,11 +315,11 @@ public class CallAudioPlugin extends Plugin {
         } else if (ROUTE_HEADSET.equals(effectiveRoute)) {
             audioManager.setSpeakerphoneOn(false);
             if ("bluetooth".equals(detectConnectedHeadsetType())) {
-                try {
+                if (!scoStarted) {
                     audioManager.startBluetoothSco();
-                    audioManager.setBluetoothScoOn(true);
                     scoStarted = true;
-                } catch (Exception ignored) { }
+                }
+                audioManager.setBluetoothScoOn(true);
             } else {
                 stopBluetoothScoIfNeeded();
             }
@@ -298,7 +330,7 @@ public class CallAudioPlugin extends Plugin {
     }
 
     private void updateProximityLock() {
-        boolean shouldHold = callActive && ROUTE_EAR.equals(preferredRoute);
+        boolean shouldHold = callActive && ROUTE_EAR.equals(route.mode());
         if (!shouldHold) {
             releaseProximityLock();
             return;
@@ -338,10 +370,11 @@ public class CallAudioPlugin extends Plugin {
 
     private JSObject buildAudioStatePayload() {
         String headsetType = detectConnectedHeadsetType();
-        String activeRoute = normalizeRoute(preferredRoute);
+        String activeRoute = route.mode();
         boolean loud = ROUTE_LOUD.equals(activeRoute);
         JSObject ret = new JSObject();
         ret.put("mode", activeRoute);
+        ret.put("routeManaged", callActive);
         ret.put("enabled", loud);
         ret.put("speakerOn", loud);
         ret.put("hasHeadset", headsetType != null);
@@ -361,17 +394,16 @@ public class CallAudioPlugin extends Plugin {
             return;
         }
         boolean isVideo = Boolean.TRUE.equals(call.getBoolean("video", false));
-        String route = resolveRequestedRoute(call, ROUTE_LOUD);
+        String requested = resolveRequestedRoute(call, ROUTE_LOUD);
+        boolean manual = Boolean.TRUE.equals(call.getBoolean("manual", false));
 
         runOnMainThread(() -> {
             try {
                 requestCallAudioFocus();
-                currentCallIsVideo = isVideo;
-                preferredRoute = route;
+                route.start(isVideo, requested, manual, detectConnectedHeadsetType());
                 callActive = true;
                 setVolumeStream(AudioManager.STREAM_VOICE_CALL);
-                applyAudioRoute(route);
-                updateProximityLock();
+                applySelectedRoute();
                 // WebView WebRTC audio startup can reset the route right after
                 // start(); re-assert once so the chosen route sticks.
                 scheduleRouteSync();
@@ -397,21 +429,18 @@ public class CallAudioPlugin extends Plugin {
             call.reject("Audio manager unavailable");
             return;
         }
-        String route = resolveRequestedRoute(call, preferredRoute);
-
         runOnMainThread(() -> {
             try {
-                cancelPendingRouteSync();
-                if (ROUTE_HEADSET.equals(route) && detectConnectedHeadsetType() == null) {
-                    preferredRoute = ROUTE_EAR;
+                if (Boolean.TRUE.equals(call.getBoolean("reassert", false))) {
+                    // Playback may have started before the JS route state caught up.
+                    if (callActive) route.devicesChanged(detectConnectedHeadsetType());
                 } else {
-                    preferredRoute = route;
+                    route.select(resolveRequestedRoute(call, route.mode()), detectConnectedHeadsetType());
                 }
-                if (callActive) {
-                    applyAudioRoute(preferredRoute);
-                }
-                updateProximityLock();
-                call.resolve(buildAudioStatePayload());
+                if (callActive) applySelectedRoute();
+                JSObject state = buildAudioStatePayload();
+                call.resolve(state);
+                if (callActive) notifyListeners("audioRoutesChanged", state);
             } catch (Exception e) {
                 call.reject("Failed to switch audio route: " + e.getMessage());
             }
@@ -420,14 +449,12 @@ public class CallAudioPlugin extends Plugin {
 
     private void cleanupAudioState() {
         cancelPendingRouteSync();
+        mainHandler.removeCallbacks(refreshDevices);
+        callActive = false;
+        route.start(false, ROUTE_LOUD, false, null);
         releaseProximityLock();
         stopBluetoothScoIfNeeded();
-        if (audioManager == null) {
-            callActive = false;
-            currentCallIsVideo = false;
-            preferredRoute = ROUTE_LOUD;
-            return;
-        }
+        if (audioManager == null) return;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             audioManager.clearCommunicationDevice();
         }
@@ -435,9 +462,6 @@ public class CallAudioPlugin extends Plugin {
         audioManager.setMode(AudioManager.MODE_NORMAL);
         abandonCallAudioFocus();
         setVolumeStream(AudioManager.USE_DEFAULT_STREAM_TYPE);
-        callActive = false;
-        currentCallIsVideo = false;
-        preferredRoute = ROUTE_LOUD;
     }
 
     @PluginMethod

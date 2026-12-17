@@ -39,7 +39,7 @@ export default function SpeakerSwitch({
         ...BASE_SPEAKER_OPTIONS,
         {
           id: CALL_SPEAKER_MODES.HEADSET,
-          label: headsetInfo.type === 'bluetooth' ? 'BT' : 'Headset',
+          label: headsetInfo.type === 'bluetooth' ? 'Bluetooth' : 'Headset',
           ariaLabel:
             headsetInfo.type === 'bluetooth'
               ? 'Switch to Bluetooth headset'
@@ -72,7 +72,9 @@ export default function SpeakerSwitch({
             aria-label={ariaLabel}
             title={ariaLabel}
             onClick={() => onChange(id)}
-            className={`inline-flex min-h-[46px] sm:min-h-[48px] min-w-[84px] items-center justify-center gap-2 px-4 py-2.5 text-[13px] font-semibold transition-all cursor-pointer active:scale-95 ${
+            className={`inline-flex min-h-[46px] sm:min-h-[48px] items-center justify-center py-2.5 text-[13px] font-semibold transition-all cursor-pointer active:scale-95 ${
+              headsetInfo?.type === 'bluetooth' ? 'min-w-[68px] gap-1.5 px-2' : 'min-w-[84px] gap-2 px-4'
+            } ${
               isOverlay ? 'rounded-full' : 'rounded-xl'
             } ${
               selected

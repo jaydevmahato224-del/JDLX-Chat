@@ -305,6 +305,18 @@ let callAnswerApplied = false
 // initiateCall still awaiting the mic prompt / ICE fetch can tell the user
 // cancelled and must not resurrect the call when those promises resolve.
 let callStartGeneration = 0
+let callOutputRevision = 0
+let manualCallOutput = false
+
+// Ringing already exposes the route buttons. Carry an explicit choice into
+// answer/start, and ignore responses from an earlier choice or ended call.
+function startCallOutput(get, video) {
+  const revision = ++callOutputRevision
+  startNativeCallAudio({ video, speakerMode: get().callSpeakerMode, manual: manualCallOutput })
+    .then((payload) => {
+      if (revision === callOutputRevision) get().applyNativeAudioRoutesPayload(payload)
+    })
+}
 // endCall() fires its hangup request in the background. A new offer must not
 // race it, or the previous row is still 'active' and the server answers 409.
 let pendingEndCallRequest = null
@@ -6451,6 +6463,8 @@ export const useChatStore = create((set, get) => ({
     // Invalidate any initiateCall still in flight (mic prompt, ICE fetch,
     // offer POST) so a cancel cannot be undone by a late resolution.
     callStartGeneration += 1
+    callOutputRevision++
+    manualCallOutput = false
     // The call is over: let the keyguard take the app back over.
     setNativeCallLockScreenMode(false)
     stopNativeCallAudio()
@@ -6489,6 +6503,7 @@ export const useChatStore = create((set, get) => ({
       callIsMuted: false,
       callSpeakerMode: CALL_SPEAKER_MODES.LOUD,
       callIsSpeakerOn: true,
+      callHeadsetInfo: { connected: false, type: '' },
       callIsCameraOff: false,
       callCameraFacing: 'user',
       callIsMinimized: false,
@@ -6717,9 +6732,12 @@ export const useChatStore = create((set, get) => ({
     if (nextMode === CALL_SPEAKER_MODES.HEADSET && !get().callHeadsetInfo?.connected) {
       nextMode = CALL_SPEAKER_MODES.EAR
     }
+    const revision = ++callOutputRevision
+    manualCallOutput = true
     set({ callSpeakerMode: nextMode, callIsSpeakerOn: nextMode === CALL_SPEAKER_MODES.LOUD })
-    // Web cannot route output; the APK plugin switches loud / ear / headset.
-    setNativeSpeakerMode(nextMode)
+    setNativeSpeakerMode(nextMode, { manual: true }).then((payload) => {
+      if (revision === callOutputRevision) get().applyNativeAudioRoutesPayload(payload)
+    })
   },
 
   toggleSpeaker: () => {
@@ -6731,25 +6749,39 @@ export const useChatStore = create((set, get) => ({
   },
 
   applyNativeAudioRoutesPayload: (payload) => {
-    if (!payload) return
-    const connected = Boolean(payload.hasHeadset)
-    const type = typeof payload.headsetType === 'string' ? payload.headsetType : ''
-    const prev = get().callHeadsetInfo
+    const state = get()
+    if (!state.activeCall || typeof payload?.hasHeadset !== 'boolean') return
+    const connected = payload.hasHeadset
+    const type = connected && typeof payload.headsetType === 'string' ? payload.headsetType : ''
+    const prev = state.callHeadsetInfo
+    const patch = {}
     if (!prev || prev.connected !== connected || prev.type !== type) {
-      set({ callHeadsetInfo: { connected, type } })
+      patch.callHeadsetInfo = { connected, type }
     }
-    if (!connected && get().callSpeakerMode === CALL_SPEAKER_MODES.HEADSET) {
-      const fallback = payload.mode && payload.mode !== CALL_SPEAKER_MODES.HEADSET
-        ? normalizeSpeakerMode(payload.mode)
-        : (get().activeCall?.callType === 'video' ? CALL_SPEAKER_MODES.LOUD : CALL_SPEAKER_MODES.EAR)
-      set({ callSpeakerMode: fallback, callIsSpeakerOn: fallback === CALL_SPEAKER_MODES.LOUD })
-      setNativeSpeakerMode(fallback)
+    let next = state.callSpeakerMode
+    if (payload.routeManaged && Object.values(CALL_SPEAKER_MODES).includes(payload.mode)) {
+      next = payload.mode
+    } else if (!manualCallOutput && type === 'bluetooth') {
+      // Preview automatic selection while ringing. Older APKs do not manage
+      // the route and still need the explicit switch when a device connects.
+      next = CALL_SPEAKER_MODES.HEADSET
     }
+    if (!connected && next === CALL_SPEAKER_MODES.HEADSET) {
+      next = state.activeCall.callType === 'video' ? CALL_SPEAKER_MODES.LOUD : CALL_SPEAKER_MODES.EAR
+    }
+    if (state.callSpeakerMode === CALL_SPEAKER_MODES.HEADSET && !connected) manualCallOutput = false
+    if (next !== state.callSpeakerMode) {
+      patch.callSpeakerMode = next
+      patch.callIsSpeakerOn = next === CALL_SPEAKER_MODES.LOUD
+      if (payload.routeManaged === undefined) setNativeSpeakerMode(next)
+    }
+    if (Object.keys(patch).length) set(patch)
   },
 
   syncNativeAudioRoutes: async () => {
+    const revision = callOutputRevision
     const payload = await getNativeCallAudioRoutes()
-    get().applyNativeAudioRoutesPayload(payload)
+    if (revision === callOutputRevision) get().applyNativeAudioRoutesPayload(payload)
     return payload
   },
 
@@ -7068,7 +7100,7 @@ export const useChatStore = create((set, get) => ({
       callCameraFacing: 'user',
       callIsMinimized: false
     })
-    startNativeCallAudio({ video: callType === 'video', speakerMode: get().callSpeakerMode })
+    startCallOutput(get, callType === 'video')
 
     // ICE gathering starts as soon as setLocalDescription() runs, which is
     // BEFORE the offer row exists on the backend. Those early candidates used
@@ -7253,7 +7285,7 @@ export const useChatStore = create((set, get) => ({
     if (stayMuted) {
       localStream.getAudioTracks().forEach((t) => { t.enabled = false })
     }
-    startNativeCallAudio({ video: isVideo, speakerMode: get().callSpeakerMode })
+    startCallOutput(get, isVideo)
 
     try {
       const answerIceBatcher = createIceBatcher(roomId, () => chatToken, () => activeCall.callId)
