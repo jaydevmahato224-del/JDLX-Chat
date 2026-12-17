@@ -1476,7 +1476,7 @@ def _check_chat_schema(*, migrate):
             "visible_last_read_id",
         },
         "official_chat_room_clears": {
-            "cleared_upto_call_id", "cleared_upto_event_id",
+            "cleared_upto_call_id", "cleared_upto_event_id", "deleted_at",
         },
         "official_chat_calls": {
             "candidates", "callee_id", "call_type", "state", "offer_sdp",
@@ -3128,10 +3128,15 @@ def init_db():
         user_id INTEGER NOT NULL,
         cleared_upto_id INTEGER NOT NULL DEFAULT 0,
         cleared_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        deleted_at TIMESTAMP,
         PRIMARY KEY(room_id, user_id)
     )''')
     ensure_columns('official_chat_room_clears', [
         ('cleared_upto_call_id', 'INTEGER DEFAULT 0'),
+        # Per-user server-side "Delete Chat" marker (WhatsApp-style). Set only
+        # by an explicit delete-from-list clear; a newer visible message
+        # resurrects the room and clears this marker again.
+        ('deleted_at', 'TIMESTAMP'),
     ])
 
     # Realtime chat support: short-lived typing state + per-user read watermark

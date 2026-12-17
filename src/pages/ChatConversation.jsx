@@ -3473,7 +3473,7 @@ export default function ChatConversation() {
   const disappearingDialogRef = useDialogA11y(showDisappearingModal, () => setShowDisappearingModal(false))
   const pwaDialogRef = useDialogA11y(showPwaInstallModal, () => setShowPwaInstallModal(false))
 
-  const openClearConversationConfirm = useCallback((roomId, displayName, { onSuccess, errorMessage = 'Could not clear conversation', title = 'Clear conversation?', message, confirmLabel = 'Clear', successMessage = 'Conversation cleared' } = {}) => {
+  const openClearConversationConfirm = useCallback((roomId, displayName, { onSuccess, deleteFromList = false, errorMessage = 'Could not clear conversation', title = 'Clear conversation?', message, confirmLabel = 'Clear', successMessage = 'Conversation cleared' } = {}) => {
     if (!roomId || roomId === 'jdlx-team') return
     requestConfirm({
       title,
@@ -3486,7 +3486,7 @@ export default function ChatConversation() {
       checkboxLabel: 'Also delete saved Memories from this chat',
       checkboxDefaultChecked: false,
       onConfirm: async ({ checkboxChecked } = {}) => {
-        const ok = await clearChatHistory(roomId, { clearMemories: Boolean(checkboxChecked) })
+        const ok = await clearChatHistory(roomId, { clearMemories: Boolean(checkboxChecked), deleteFromList: Boolean(deleteFromList) })
         if (ok) {
           onSuccess?.()
           toast.success(successMessage)
@@ -3505,12 +3505,15 @@ export default function ChatConversation() {
   }, [getContactDisplayName, openClearConversationConfirm])
 
   // WhatsApp-style Delete Chat: clear the conversation (existing watermark
-  // flow) and drop it from every list tab until a newer message resurrects
-  // it. The friendship itself is untouched.
+  // flow, now with the server-side delete_from_list tombstone so it also
+  // survives logout/other devices) and drop it from every list tab until a
+  // newer message resurrects it. The friendship itself is untouched. The
+  // local markRoomDeleted tombstone below still hides it instantly.
   const handleDeleteChat = useCallback((conv) => {
     if (!conv?.id || conv.id === 'jdlx-team' || isTeamSystemIdentity(conv)) return
     const displayName = getContactDisplayName(conv) || (conv.contact_username ? `@${conv.contact_username}` : 'this user')
     openClearConversationConfirm(conv.id, displayName, {
+      deleteFromList: true,
       title: 'Delete this chat?',
       message: `Delete the entire conversation with ${displayName}? It will be removed from your chat list and its messages will be cleared on this device. If either of you messages again, the chat will reappear (empty).`,
       confirmLabel: 'Delete Chat',

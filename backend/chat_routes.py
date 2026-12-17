@@ -4260,6 +4260,7 @@ def _build_group_conversations_batch(cursor, user_id):
     members_by_room = {}
     read_state_by_room = {}
     cleared_by_room = {}
+    deleted_at_by_room = {}
     unread_by_room = {}
     last_msg_by_room = {}
     min_read_by_room = {}
@@ -4271,13 +4272,15 @@ def _build_group_conversations_batch(cursor, user_id):
         ph = ",".join("?" for _ in chunk_ids)
 
         cursor.execute(
-            """SELECT room_id, cleared_upto_id
+            """SELECT room_id, cleared_upto_id, deleted_at
                FROM official_chat_room_clears
                WHERE user_id = ? AND room_id IN ({ph})""".format(ph=ph),
             (user_id, *chunk_ids),
         )
         for row in cursor.fetchall():
             cleared_by_room[row['room_id']] = int(row['cleared_upto_id'] or 0)
+            if 'deleted_at' in row.keys() and row['deleted_at']:
+                deleted_at_by_room[row['room_id']] = row['deleted_at']
 
         cursor.execute(
             f"""SELECT room_id, user_id
@@ -4364,6 +4367,17 @@ def _build_group_conversations_batch(cursor, user_id):
             cursor.execute("UPDATE official_chat_rooms SET e2e_secret = ? WHERE id = ?", (e2e_secret, rid))
             needs_commit = True
         last_msg = last_msg_by_room.get(rid)
+        # Same server-side Delete Chat tombstone as direct rooms: hidden
+        # until a post-delete message (visible above the clear watermark)
+        # resurrects the group, which also drops the marker.
+        if rid in deleted_at_by_room:
+            if last_msg is None:
+                continue
+            cursor.execute(
+                "UPDATE official_chat_room_clears SET deleted_at = NULL WHERE room_id = ? AND user_id = ?",
+                (rid, user_id),
+            )
+            needs_commit = True
         last_message_is_read = False
         if last_msg and last_msg['user_id'] == user_id and not my_ghost.get('hide_read_receipts'):
             last_message_is_read = bool(
@@ -5231,6 +5245,7 @@ def get_chat_conversations():
                    CASE WHEN b_them.blocker_id IS NOT NULL THEN 1 ELSE 0 END AS blocked_me,
                    COALESCE(unread.cnt, 0) AS unread_count,
                    COALESCE(c_clear.cleared_upto_id, 0) AS cleared_upto_id,
+                   c_clear.deleted_at AS deleted_at,
                    last_msg.id AS last_msg_id,
                    last_msg.message AS last_msg_text,
                    last_msg.created_at AS last_msg_created_at,
@@ -5273,6 +5288,20 @@ def get_chat_conversations():
             (my_id, my_id, my_id, my_id, my_id, my_id, my_id, my_id, my_id, my_id)
         )
         rows = cursor.fetchall()
+        # Accepted-friend set for the caller, used only to keep never-messaged
+        # rooms of ex-friends/stale rooms out of the inbox (see loop below).
+        cursor.execute(
+            """SELECT sender_id, receiver_id FROM official_chat_friend_requests
+               WHERE status = 'accepted' AND (sender_id = ? OR receiver_id = ?)""",
+            (my_id, my_id),
+        )
+        accepted_friend_ids = set()
+        for _fr in cursor.fetchall():
+            _peer = _fr['receiver_id'] if same_id_check(_fr['sender_id'], my_id) else _fr['sender_id']
+            try:
+                accepted_friend_ids.add(int(_peer))
+            except (TypeError, ValueError):
+                accepted_friend_ids.add(_peer)
         ghost_map = get_ghost_settings_map(
             cursor,
             [my_id, *[r['other_id'] for r in rows if r['other_id'] is not None]],
@@ -5304,6 +5333,32 @@ def get_chat_conversations():
             has_last_msg = r['last_msg_id'] is not None
             raw_last_msg = r['last_msg_text'] if has_last_msg else ''
             last_msg_time = r['last_msg_created_at'] if has_last_msg else r['created_at']
+
+            # Server-side "Delete Chat" tombstone: stays out of the caller's
+            # inbox until a message newer than the clear watermark resurrects
+            # it (any visible message here is by construction post-delete,
+            # because Delete Chat advances the watermark in the same step).
+            room_deleted_at = r['deleted_at'] if 'deleted_at' in r.keys() else None
+            if room_deleted_at and not has_last_msg:
+                continue
+            if room_deleted_at and has_last_msg:
+                cursor.execute(
+                    "UPDATE official_chat_room_clears SET deleted_at = NULL WHERE room_id = ? AND user_id = ?",
+                    (room_id, my_id),
+                )
+                needs_commit = True
+            # Never-messaged rooms whose friendship no longer exists (unfriended
+            # or stale/imported rooms) must not reappear as empty inbox rows.
+            # Rooms WITH visible history stay listed after unfriend, so the
+            # existing "chat history stays available" behaviour is unchanged,
+            # and re-accepting the friendship makes an empty room list again.
+            if not has_last_msg:
+                try:
+                    _peer_key = int(other_id)
+                except (TypeError, ValueError):
+                    _peer_key = other_id
+                if _peer_key not in accepted_friend_ids:
+                    continue
             last_msg_is_mine = bool(
                 has_last_msg and r['last_msg_sender_type'] == 'user'
                 and same_id_check(r['last_msg_user_id'], my_id)
@@ -9285,6 +9340,11 @@ def clear_room_history(room_id):
     my_id = request.chat_user['user_id']
     data = request.get_json(silent=True) or {}
     clear_memories = bool(data.get('clear_memories')) if isinstance(data, dict) else False
+    # "Delete Chat" (WhatsApp-style) = clear + server-side per-user tombstone
+    # so the room stays out of the caller's list on every device / after
+    # re-login until a newer message resurrects it. Plain clears leave the
+    # room listed (empty), exactly as before.
+    delete_from_list = bool(data.get('delete_from_list') or data.get('delete_chat')) if isinstance(data, dict) else False
 
     conn = get_db()
     try:
@@ -9297,7 +9357,8 @@ def clear_room_history(room_id):
 
         cursor.execute(
             """SELECT COALESCE(cleared_upto_id, 0) AS prev_msg_id,
-                      COALESCE(cleared_upto_call_id, 0) AS prev_call_id
+                      COALESCE(cleared_upto_call_id, 0) AS prev_call_id,
+                      deleted_at AS prev_deleted_at
                FROM official_chat_room_clears
                WHERE room_id = ? AND user_id = ?""",
             (room_id, my_id),
@@ -9305,6 +9366,7 @@ def clear_room_history(room_id):
         prev_clear = cursor.fetchone()
         prev_msg_id = int(prev_clear['prev_msg_id'] or 0) if prev_clear else 0
         prev_call_id = int(prev_clear['prev_call_id'] or 0) if prev_clear else 0
+        prev_deleted_at = prev_clear['prev_deleted_at'] if prev_clear else None
 
         cursor.execute(
             "SELECT COALESCE(MAX(id), 0) AS max_id FROM official_chat_messages WHERE room_id = ?",
@@ -9316,15 +9378,33 @@ def clear_room_history(room_id):
             (room_id,)
         )
         max_call_id = max(prev_call_id, int(cursor.fetchone()['max_call_id'] or 0))
+        # Resolve the delete-from-list marker for this clear:
+        # - explicit Delete Chat: stamp deleted_at now;
+        # - plain clear after a post-delete message already resurrected the
+        #   room (a message exists above the previous watermark): drop the
+        #   marker so the emptied room stays listed, as a plain clear always
+        #   has;
+        # - otherwise preserve any existing marker untouched.
+        if delete_from_list:
+            next_deleted_at = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+        elif prev_deleted_at:
+            resurrected = cursor.execute(
+                "SELECT 1 FROM official_chat_messages WHERE room_id = ? AND id > ? LIMIT 1",
+                (room_id, prev_msg_id),
+            ).fetchone()
+            next_deleted_at = None if resurrected else prev_deleted_at
+        else:
+            next_deleted_at = None
         cursor.execute(
             """INSERT INTO official_chat_room_clears
-               (room_id, user_id, cleared_upto_id, cleared_upto_call_id, cleared_at)
-               VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+               (room_id, user_id, cleared_upto_id, cleared_upto_call_id, cleared_at, deleted_at)
+               VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP, ?)
                ON CONFLICT(room_id, user_id) DO UPDATE SET
                    cleared_upto_id = MAX(official_chat_room_clears.cleared_upto_id, excluded.cleared_upto_id),
                    cleared_upto_call_id = MAX(COALESCE(official_chat_room_clears.cleared_upto_call_id, 0), excluded.cleared_upto_call_id),
-                   cleared_at = excluded.cleared_at""",
-            (room_id, my_id, max_id, max_call_id)
+                   cleared_at = excluded.cleared_at,
+                   deleted_at = excluded.deleted_at""",
+            (room_id, my_id, max_id, max_call_id, next_deleted_at)
         )
         if room.get("room_type") == "group":
             cursor.execute(
@@ -9380,6 +9460,8 @@ def clear_room_history(room_id):
                 'deleted_memories': deleted_memories,
                 'purged_messages': purged_msgs,
                 'purged_calls': purged_calls,
+                'deleted_from_list': bool(delete_from_list),
+                'deleted_at': next_deleted_at,
             },
             "Conversation cleared"
         )

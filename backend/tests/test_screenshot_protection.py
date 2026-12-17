@@ -28,6 +28,14 @@ def _direct_room(db, user_a, user_b):
            VALUES (?, ?, ?, 'direct')""",
         (user_a, f"direct-{user_a}-{user_b}", user_b),
     )
+    # Prod invariant: a direct room only exists under an accepted friendship
+    # (created at accept time), and the inbox keeps never-messaged rooms of
+    # ex-friends out of the list.
+    db.execute(
+        """INSERT INTO official_chat_friend_requests (sender_id, receiver_id, status)
+           VALUES (?, ?, 'accepted')""",
+        (user_a, user_b),
+    )
     db.commit()
     return cursor.lastrowid
 

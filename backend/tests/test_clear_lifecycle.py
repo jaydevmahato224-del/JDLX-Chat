@@ -184,3 +184,100 @@ def test_clear_respects_ghost_receipts_removes_room_notifs_and_supports_optional
     assert res2.status_code == 200
     assert res2.get_json()["data"]["deleted_memories"] == 1
     assert db.execute("SELECT COUNT(*) FROM chat_memories WHERE user_id = ? AND room_id = ?", (bob["user"]["id"], room_id)).fetchone()[0] == 0
+
+
+def _room_ids(convs, room_id):
+    return [c["id"] for c in convs if c["id"] == room_id]
+
+
+def test_delete_from_list_hides_room_for_deleter_only_until_new_message(client, db):
+    """Reported bug: Delete Chat survived only as a device-local tombstone,
+    so logout+login (fresh GET /conversations) resurrected the chat. The
+    server-side tombstone must keep it out for the deleter only, and a newer
+    message must resurrect it (WhatsApp-style), after which a plain clear
+    again leaves the emptied room listed."""
+    alice = _register(client, "Del Alice", f"del_a_{uuid.uuid4().hex[:6]}", "9866000401")
+    bob = _register(client, "Del Bob", f"del_b_{uuid.uuid4().hex[:6]}", "9866000402")
+    auth_a = {"Authorization": f"Bearer {alice['chat_token']}"}
+    auth_b = {"Authorization": f"Bearer {bob['chat_token']}"}
+    room_id = _befriend_and_room(client, alice, bob)
+
+    client.post(f"/api/chat/rooms/{room_id}/messages", headers=auth_a, json={"message": "hello bob"})
+
+    deleted = client.post(f"/api/chat/rooms/{room_id}/clear", headers=auth_b, json={"delete_from_list": True})
+    assert deleted.status_code == 200, deleted.get_json()
+    assert deleted.get_json()["data"]["deleted_from_list"] is True
+    assert deleted.get_json()["data"]["deleted_at"]
+
+    # Bob (deleter): room gone from a fresh inbox fetch (the re-login path).
+    bob_convs = client.get("/api/chat/conversations", headers=auth_b).get_json()["data"]
+    assert _room_ids(bob_convs, room_id) == []
+    # Alice (peer): completely unaffected.
+    alice_convs = client.get("/api/chat/conversations", headers=auth_a).get_json()["data"]
+    assert _room_ids(alice_convs, room_id) == [room_id]
+    assert alice_convs[0]["last_message"] == "hello bob"
+
+    # A newer message resurrects the room for Bob and drops the marker.
+    client.post(f"/api/chat/rooms/{room_id}/messages", headers=auth_a, json={"message": "back again"})
+    bob_convs = client.get("/api/chat/conversations", headers=auth_b).get_json()["data"]
+    assert _room_ids(bob_convs, room_id) == [room_id]
+    assert bob_convs[0]["last_message"] == "back again"
+    assert db.execute(
+        "SELECT deleted_at FROM official_chat_room_clears WHERE room_id = ? AND user_id = ?",
+        (room_id, bob["user"]["id"]),
+    ).fetchone()["deleted_at"] is None
+
+    # Plain clear afterwards keeps the existing semantics: room stays listed, empty.
+    plain = client.post(f"/api/chat/rooms/{room_id}/clear", headers=auth_b)
+    assert plain.status_code == 200
+    assert plain.get_json()["data"]["deleted_from_list"] is False
+    bob_convs = client.get("/api/chat/conversations", headers=auth_b).get_json()["data"]
+    assert _room_ids(bob_convs, room_id) == [room_id]
+    assert bob_convs[0]["last_message"] == ""
+
+
+def test_unfriend_empty_room_disappears_but_room_with_history_stays(client, db):
+    """Unfriend deletes only the friendship row (history stays available),
+    but a never-messaged/cleared-empty DM room of an ex-friend must not keep
+    showing as an empty inbox row; re-accepting the friendship restores it."""
+    alice = _register(client, "Unf Alice", f"unf_a_{uuid.uuid4().hex[:6]}", "9866000501")
+    bob = _register(client, "Unf Bob", f"unf_b_{uuid.uuid4().hex[:6]}", "9866000502")
+    auth_a = {"Authorization": f"Bearer {alice['chat_token']}"}
+    auth_b = {"Authorization": f"Bearer {bob['chat_token']}"}
+    room_id = _befriend_and_room(client, alice, bob)
+
+    # Empty room shows while friends (accept creates the room up-front).
+    assert _room_ids(client.get("/api/chat/conversations", headers=auth_a).get_json()["data"], room_id) == [room_id]
+
+    assert client.delete(f"/api/chat/friends/{bob['user']['id']}", headers=auth_a).status_code == 200
+    assert _room_ids(client.get("/api/chat/conversations", headers=auth_a).get_json()["data"], room_id) == []
+    assert _room_ids(client.get("/api/chat/conversations", headers=auth_b).get_json()["data"], room_id) == []
+
+    # Re-connecting restores the empty room in the inbox.
+    req = client.post(
+        "/api/chat/friends/request", headers=auth_a, json={"target_user_id": bob["user"]["id"]}
+    )
+    assert req.status_code == 200
+    req_id = req.get_json()["data"]["request_id"]
+    acc = client.post("/api/chat/friends/respond", headers=auth_b, json={"request_id": req_id, "action": "accept"})
+    assert acc.status_code == 200
+    assert _room_ids(client.get("/api/chat/conversations", headers=auth_a).get_json()["data"], room_id) == [room_id]
+
+    # A room WITH visible history stays listed after unfriend ...
+    carol = _register(client, "Unf Carol", f"unf_c_{uuid.uuid4().hex[:6]}", "9866000503")
+    dave = _register(client, "Unf Dave", f"unf_d_{uuid.uuid4().hex[:6]}", "9866000504")
+    auth_c = {"Authorization": f"Bearer {carol['chat_token']}"}
+    auth_d = {"Authorization": f"Bearer {dave['chat_token']}"}
+    room2 = _befriend_and_room(client, carol, dave)
+    client.post(f"/api/chat/rooms/{room2}/messages", headers=auth_c, json={"message": "history stays"})
+    assert client.delete(f"/api/chat/friends/{carol['user']['id']}", headers=auth_d).status_code == 200
+    dave_convs = client.get("/api/chat/conversations", headers=auth_d).get_json()["data"]
+    assert _room_ids(dave_convs, room2) == [room2]
+    assert dave_convs[0]["last_message"] == "history stays"
+
+    # ... and the reported unfriend + Delete Chat sequence still works and
+    # persists server-side (fresh fetch = after logout+login) for Dave only.
+    deleted = client.post(f"/api/chat/rooms/{room2}/clear", headers=auth_d, json={"delete_from_list": True})
+    assert deleted.status_code == 200, deleted.get_json()
+    assert _room_ids(client.get("/api/chat/conversations", headers=auth_d).get_json()["data"], room2) == []
+    assert _room_ids(client.get("/api/chat/conversations", headers=auth_c).get_json()["data"], room2) == [room2]

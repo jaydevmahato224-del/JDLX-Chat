@@ -7724,7 +7724,7 @@ export const useChatStore = create((set, get) => ({
   // Clears ONLY the conversation the user is actually looking at. There is no
   // legacy /chat/clear fallback any more: that endpoint could resolve a DM
   // room from user_id and delete the history for both participants.
-  clearChatHistory: async (targetRoomId, { clearMemories = false } = {}) => {
+  clearChatHistory: async (targetRoomId, { clearMemories = false, deleteFromList = false } = {}) => {
     const token = get().chatToken
     // Resolve the room once: explicit id from the caller, or the conversation
     // currently open (the profile-drawer "Clear Messages" button calls this
@@ -7740,7 +7740,7 @@ export const useChatStore = create((set, get) => ({
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ clear_memories: Boolean(clearMemories) }),
+        body: JSON.stringify({ clear_memories: Boolean(clearMemories), delete_from_list: Boolean(deleteFromList) }),
       })
       const json = await res.json().catch(() => null)
       if (!res.ok || !sameId(get().chatUser?.id, uid)) return false
