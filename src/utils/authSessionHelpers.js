@@ -127,6 +127,20 @@ export function consumeLegacyAuthFromStorage(storage) {
 }
 
 export function hasSessionHintInStorage(storage, pathname = '') {
+  if (hasStoredSessionHintInStorage(storage)) return true
+  return String(pathname || '').startsWith('/chat')
+}
+
+/**
+ * Storage-only session evidence, WITHOUT the `/chat` pathname fallback above.
+ * The pathname fallback only means "worth trying a cookie refresh on boot";
+ * it is not proof a session exists. Deciding "keep the user on the reconnect
+ * screen after a transient failure" needs real evidence — otherwise a
+ * never-signed-in visitor who opened /chat directly is parked on the
+ * reconnect screen forever during any backend/network outage instead of
+ * reaching the login page.
+ */
+export function hasStoredSessionHintInStorage(storage) {
   try {
     if (storage) {
       if (storage.getItem(SESSION_HINT_KEY) === '1') return true
@@ -135,7 +149,7 @@ export function hasSessionHintInStorage(storage, pathname = '') {
   } catch {
     /* ignore */
   }
-  return String(pathname || '').startsWith('/chat')
+  return false
 }
 
 export function mapOAuthErrorMessage(errorCode) {

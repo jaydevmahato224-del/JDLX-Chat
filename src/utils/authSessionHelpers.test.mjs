@@ -13,6 +13,7 @@ import {
   createTimeoutError,
   executeAuthSubmission,
   hasSessionHintInStorage,
+  hasStoredSessionHintInStorage,
   isAuthSkipRetryEndpoint,
   isCookieAuthEndpoint,
   mapOAuthErrorMessage,
@@ -116,6 +117,18 @@ test('hasSessionHintInStorage detects explicit hint, legacy tokens, or /chat pat
   assert.equal(hasSessionHintInStorage(createMockStorage({ [SESSION_HINT_KEY]: '1' }), '/'), true)
   assert.equal(hasSessionHintInStorage(createMockStorage({ [LEGACY_REFRESH_KEY]: 'tok' }), '/'), true)
   assert.equal(hasSessionHintInStorage(createMockStorage(), '/chat'), true)
+})
+
+test('hasStoredSessionHintInStorage requires real stored evidence (no /chat pathname)', () => {
+  // A never-signed-in visitor landing on /chat has no stored evidence; the
+  // reconnect-pending decision must not treat the pathname alone as a session.
+  assert.equal(hasStoredSessionHintInStorage(createMockStorage()), false)
+  assert.equal(hasStoredSessionHintInStorage(null), false)
+  assert.equal(hasStoredSessionHintInStorage(createMockStorage({ [SESSION_HINT_KEY]: '1' })), true)
+  assert.equal(hasStoredSessionHintInStorage(createMockStorage({ [LEGACY_TOKEN_KEY]: 'tok' })), true)
+  assert.equal(hasStoredSessionHintInStorage(createMockStorage({ [LEGACY_REFRESH_KEY]: 'tok' })), true)
+  // A blocked/throwing storage is "no evidence", never a crash.
+  assert.equal(hasStoredSessionHintInStorage({ getItem() { throw new Error('blocked') } }), false)
 })
 
 test('parseOAuthCallbackParams blocks legacy URL token/user injection and requires PKCE verifier', () => {

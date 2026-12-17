@@ -2218,8 +2218,14 @@ def grant_chat_sso_code():
 @chat_bp.route('/auth/refresh', methods=['POST'])
 def chat_auth_refresh():
     """Exchange a valid refresh token for a fresh access token + rotated refresh token."""
-    client_ip = get_client_ip_address()
-    if not check_chat_rate_limit("chat_refresh", client_ip, max_requests=40, window_seconds=300):
+    # Key by device fingerprint (IP + User-Agent), not raw IP alone: mobile
+    # carriers put thousands of subscribers behind one CGNAT address, so an
+    # IP-only budget lets unrelated users exhaust each other's refresh allowance
+    # and park valid sessions on 429s. The per-device budget is unchanged
+    # (40/300s); a valid refresh token is still required for every call, so
+    # splitting the bucket by device weakens no credential protection.
+    refresh_key = get_client_fingerprint()
+    if not check_chat_rate_limit("chat_refresh", refresh_key, max_requests=40, window_seconds=300):
         return error_response("Too many session refresh attempts. Please try again later.", 429)
 
     data = request.get_json(silent=True) or {}

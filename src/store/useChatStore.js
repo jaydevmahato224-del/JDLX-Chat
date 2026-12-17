@@ -7,6 +7,7 @@ import {
   clearMemoryChatToken,
   getMemoryChatToken,
   hasChatSessionHint,
+  hasStoredChatSessionHint,
   notifyCrossTabLogout,
   persistNativeRefreshSession,
   refreshChatAccessToken,
@@ -1631,8 +1632,48 @@ export const useChatStore = create((set, get) => ({
       }
       return true
     }
+    // Real stored evidence only. hasChatSessionHint() also returns true merely
+    // because the pathname is /chat (a first-time visitor opening a chat link),
+    // which parked users with no session at all on the reconnect screen for the
+    // entire outage instead of the login page. Native app keeps the pathname
+    // behaviour: its WebView hint flag can lag while the KeyStore-held refresh
+    // token still exists, and a transient failure there must preserve the
+    // session. Bootstrap still *tries* the cookie refresh either way; this
+    // only decides what a transient failure should show.
+    const hadSessionMarker = hasStoredChatSessionHint() || (isCapacitorNative() && hasChatSessionHint())
+    // A previous attempt in this document may already hold a valid access
+    // token (refresh succeeded but the /session user lookup failed
+    // transiently). Reuse it before rotating again: re-validating the token
+    // we have is a single call, spends none of the server's refresh budget,
+    // and succeeds the moment the session endpoint recovers. An explicit
+    // rejection falls through to the bootstrap refresh below, which keeps
+    // owning the explicit-vs-transient logout decision.
+    const memoryToken = getMemoryChatToken()
+    if (memoryToken) {
+      try {
+        const res = await apiFetch('/chat/auth/session', {
+          headers: { Authorization: `Bearer ${memoryToken}` },
+          timeoutMs: AUTH_REQUEST_TIMEOUT_MS,
+        })
+        const json = await res.json().catch(() => null)
+        if (res.ok && json?.success && json.data?.user) {
+          // apiFetch may have rotated the token during its own 401 retry;
+          // sign in with the freshest memory token, not the captured one.
+          get().setChatAuth(getMemoryChatToken() || memoryToken, json.data.user)
+          return true
+        }
+        if (res.status === 401 || res.status === 403 || (res.status === 404 && json?.success === false)) {
+          // Explicitly rejected: fall through to bootstrap refresh below.
+        } else {
+          set({ authHydrating: false, sessionReconnectPending: Boolean(hadSessionMarker) })
+          return false
+        }
+      } catch {
+        set({ authHydrating: false, sessionReconnectPending: Boolean(hadSessionMarker) })
+        return false
+      }
+    }
     try {
-      const hadSessionMarker = hasChatSessionHint()
       const result = await bootstrapChatSession()
       if (result?.token) {
         let resolvedUser = result.user || null
@@ -1640,7 +1681,8 @@ export const useChatStore = create((set, get) => ({
         if (!resolvedUser) {
           try {
             const res = await apiFetch('/chat/auth/session', {
-              headers: { Authorization: `Bearer ${result.token}` }
+              headers: { Authorization: `Bearer ${result.token}` },
+              timeoutMs: AUTH_REQUEST_TIMEOUT_MS,
             })
             const json = await res.json().catch(() => null)
             if (
@@ -1686,7 +1728,7 @@ export const useChatStore = create((set, get) => ({
     } catch {
       set({
         authHydrating: false,
-        sessionReconnectPending: Boolean(hasChatSessionHint()),
+        sessionReconnectPending: Boolean(hadSessionMarker),
       })
     }
     return false

@@ -11,6 +11,7 @@ import {
   consumeLegacyAuthFromStorage,
   createTimeoutError,
   hasSessionHintInStorage,
+  hasStoredSessionHintInStorage,
   isAuthSkipRetryEndpoint,
   isCookieAuthEndpoint,
   normalizeFetchAbortError,
@@ -78,6 +79,17 @@ export function hasChatSessionHint() {
   return hasSessionHintInStorage(getLocalStorageSafe(), pathname)
 }
 
+/**
+ * Real stored session evidence only (hint key / legacy tokens), ignoring the
+ * `/chat` pathname fallback in hasChatSessionHint(). Used where a decision
+ * must reflect an actually-signed-in device — e.g. whether a transient
+ * startup failure should park the user on the reconnect screen (preserving
+ * their session) instead of routing them to /login.
+ */
+export function hasStoredChatSessionHint() {
+  return hasStoredSessionHintInStorage(getLocalStorageSafe())
+}
+
 export function scrubLegacyAuthStorage() {
   scrubAuthFromStorage(getLocalStorageSafe())
 }
@@ -109,11 +121,64 @@ export function notifyCrossTabLogout() {
 // keep full control; `timeoutMs: 0` disables the default explicitly.
 export async function persistNativeRefreshSession(data) {
   if (!isCapacitorNative() || !data?.refresh_token) return false
-  return await saveNativeRefreshToken(data.refresh_token)
+  try {
+    // A wedged native save must not wedge the surrounding refresh (lock +
+    // single-flight held across this await). Timeout degrades to the existing
+    // save-failed result (false); the server-issued cookie still applies.
+    return await withBoundedWait(saveNativeRefreshToken(data.refresh_token), NATIVE_TOKEN_WRITE_TIMEOUT_MS)
+  } catch {
+    return false
+  }
 }
 
 export const DEFAULT_API_TIMEOUT_MS = 20000
-const TOKEN_REFRESH_TIMEOUT_MS = 18000
+// The refresh endpoint performs DB reads + token rotation + commit, and the
+// production backend has been measured taking 13s+ even for trivial requests
+// when cold/loaded. An 18s client deadline aborted refreshes the server had
+// already committed (rotating the cookie the client never received), so every
+// retry re-presented the pre-rotation token until the server's 60s rotation
+// grace expired and the whole session family was revoked as a replay — the
+// user landed on a reconnect screen that could never succeed, then a forced
+// sign-in. 30s still bounds a truly hung connection while giving a slow but
+// healthy backend time to actually deliver the rotated credentials.
+const TOKEN_REFRESH_TIMEOUT_MS = 30000
+// Native bridge reads/writes (KeyStore-backed refresh token) have no deadline
+// of their own: a wedged plugin call would leave refreshInFlight (and the
+// bootstrap single-flight, the cross-tab lock, and every queued retry that
+// joins the same promise) pending forever — the reconnect screen's Retry
+// button joining that same promise would never settle either. Bound them so
+// a hang degrades to the same transient handling as a plugin error.
+const NATIVE_TOKEN_READ_TIMEOUT_MS = 4000
+const NATIVE_TOKEN_WRITE_TIMEOUT_MS = 5000
+
+function createNativeTokenTimeoutError() {
+  const err = new Error('Native refresh token operation timed out')
+  err.name = 'NativeTokenTimeoutError'
+  return err
+}
+
+function isNativeTokenTimeout(err) {
+  return err?.name === 'NativeTokenTimeoutError'
+}
+
+async function withBoundedWait(promise, timeoutMs) {
+  let timer = null
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(createNativeTokenTimeoutError()), timeoutMs)
+      }),
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+async function readNativeRefreshTokenBounded() {
+  if (!isCapacitorNative()) return null
+  return withBoundedWait(getNativeRefreshToken(), NATIVE_TOKEN_READ_TIMEOUT_MS)
+}
 const REFRESH_TRANSIENT_RETRY_DELAY_MS = 800
 const SESSION_KEEPALIVE_INTERVAL_MS = 12 * 3600 * 1000
 
@@ -122,22 +187,43 @@ const SESSION_KEEPALIVE_INTERVAL_MS = 12 * 3600 * 1000
 let refreshInFlight = null
 let bootstrapInFlight = null
 
+// Consecutive queue-wait timeouts against the cross-tab refresh lock. A
+// holder tab that freezes mid-refresh (JS timers paused, its fetch promise
+// never settling) keeps the lock until the tab is discarded, and every
+// sibling tab would otherwise fail every refresh forever behind the bounded
+// wait below — Retry / auto-retry included. After repeated timeouts one
+// caller proceeds unlocked: in-tab single-flight still applies, and the
+// server tolerates a same-family replay inside its 60s rotation grace (the
+// loser of such a race is issued a fresh token, not logged out), whereas a
+// permanently-locked caller can never recover without closing the zombie tab.
+let consecutiveLockTimeouts = 0
+const LOCK_TIMEOUT_FALLBACK_THRESHOLD = 3
+
 async function withCrossTabRefreshLock(work) {
   if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
     // A frozen tab can hold this lock indefinitely. Bound only the queue
-    // wait. Never rotate the shared cookie outside the lock on a timeout.
+    // wait. Never rotate the shared cookie outside the lock on a timeout —
+    // except as the last resort above after repeated stalls.
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), 5000)
     let acquired = false
     try {
       return await navigator.locks.request('jdlx_chat_refresh_lock', { signal: controller.signal }, () => {
         acquired = true
+        consecutiveLockTimeouts = 0
         clearTimeout(timer)
         return work()
       })
     } catch (err) {
       if (acquired) throw err
-      if (controller.signal.aborted) return { token: null, user: null, isExplicitAuthFailure: false }
+      if (controller.signal.aborted) {
+        consecutiveLockTimeouts += 1
+        if (consecutiveLockTimeouts < LOCK_TIMEOUT_FALLBACK_THRESHOLD) {
+          return { token: null, user: null, isExplicitAuthFailure: false }
+        }
+        consecutiveLockTimeouts = 0
+        return work()
+      }
       return work()
     } finally {
       clearTimeout(timer)
@@ -153,9 +239,20 @@ async function refreshChatToken(explicitRefreshToken = null, { bootstrap = false
 
   refreshInFlight = withCrossTabRefreshLock(async () => {
     const isNative = isCapacitorNative()
-    const initialNativeRefresh = !explicitRefreshToken && isNative
-      ? await getNativeRefreshToken()
-      : null
+    let initialNativeRefresh = null
+    if (!explicitRefreshToken && isNative) {
+      try {
+        initialNativeRefresh = await readNativeRefreshTokenBounded()
+      } catch (err) {
+        if (!isNativeTokenTimeout(err)) throw err
+        // Native token storage is wedged. Do NOT fall through token-less:
+        // the server would answer 400 (no refresh token), which is an
+        // explicit auth failure and would falsely sign the user out over a
+        // merely slow local read. Report transient so the reconnect
+        // scheduler retries with the session hint intact.
+        return { token: null, user: null, isExplicitAuthFailure: false }
+      }
+    }
     let refreshToSend = explicitRefreshToken || initialNativeRefresh || null
     let nativeSwappedRetryUsed = false
 
@@ -185,7 +282,12 @@ async function refreshChatToken(explicitRefreshToken = null, { bootstrap = false
           // rotated the stored refresh token while this request was in flight,
           // adopt the newer token once instead of forcing a false logout.
           if (isNative && !explicitRefreshToken && !nativeSwappedRetryUsed) {
-            const latestNative = await getNativeRefreshToken()
+            let latestNative = null
+            try {
+              latestNative = await readNativeRefreshTokenBounded()
+            } catch {
+              latestNative = null
+            }
             if (latestNative && latestNative !== refreshToSend) {
               refreshToSend = latestNative
               nativeSwappedRetryUsed = true
@@ -196,7 +298,11 @@ async function refreshChatToken(explicitRefreshToken = null, { bootstrap = false
           clearMemoryChatToken()
           setChatSessionHint(false)
           scrubLegacyAuthStorage()
-          await clearNativeRefreshToken()
+          try {
+            await withBoundedWait(clearNativeRefreshToken(), NATIVE_TOKEN_WRITE_TIMEOUT_MS)
+          } catch {
+            /* bounded: a wedged clear must not wedge the refresh lock */
+          }
           return { token: null, user: null, isExplicitAuthFailure: true }
         }
 
@@ -311,7 +417,21 @@ export async function bootstrapChatSession() {
 
   bootstrapInFlight = (async () => {
     const shouldCheckCookie = hasChatSessionHint()
-    const nativeRefresh = isCapacitorNative() ? await getNativeRefreshToken() : null
+    let nativeRefresh = null
+    if (isCapacitorNative()) {
+      try {
+        nativeRefresh = await readNativeRefreshTokenBounded()
+      } catch (err) {
+        if (!isNativeTokenTimeout(err)) throw err
+        // Wedged native token storage: preserve the session and let the
+        // reconnect scheduler retry, instead of hanging bootstrap (and every
+        // retry joining its single-flight) forever — or proceeding token-less
+        // into a server 400 that would falsely sign the user out. Legacy
+        // storage is intentionally not consumed yet, so the migration still
+        // runs on the next attempt.
+        return { token: null, user: null, isExplicitAuthFailure: false }
+      }
+    }
     const { legacyToken, legacyRefresh } = consumeLegacyAuthFromStorage(getLocalStorageSafe())
 
     if (legacyRefresh || nativeRefresh) {
