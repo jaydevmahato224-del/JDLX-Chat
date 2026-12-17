@@ -1,31 +1,32 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.31",
-  "versionCode": 34,
+  "versionName": "1.2.32",
+  "versionCode": 35,
   "channel": "production",
-  "releaseTitle": "Group Controls, Photo Wallpapers & Theme Polish",
-  "releasedAt": "2026-12-16T03:55:42Z",
-  "sizeBytes": 4378953,
-  "sha256": "a32f48f9a18bac388fed83f66c4041e363810edb97cded99c3003a52f03f3dc7",
+  "releaseTitle": "Deleted Chats Stay Deleted",
+  "releasedAt": "2026-12-17T18:23:19Z",
+  "sizeBytes": 4410056,
+  "sha256": "fcc16f10a86c30199f2c8b563dbf57ce5ac3b92c5a8015562750167c731a31cf",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
-  "summary": "Adds WhatsApp-style group controls (description, admin-only posting, member add permission), per-chat photo wallpapers saved only on your device, smooth theme switch animation and a soft status viewer close animation.",
+  "summary": "Fixes deleted chats coming back after logout and login. Delete Chat is now remembered on the server, so removed chats stay out of your list on every device until someone messages again.",
   "highlights": [
     {
-      "category": "Group Chats",
-      "title": "Group Description & Admin Controls",
-      "description": "Admins can set a group description, restrict sending to admins and choose who can add members. Members see a clear banner when posting is limited."
+      "category": "Privacy & About",
+      "description": "Updated Privacy Policy and Terms explain exactly how encryption, media, calls, contacts and ads work. The About page now lists every chat, call, sharing and privacy feature in one place."
     },
     {
-      "category": "Personalization",
-      "title": "Photo Wallpaper & Theme Animation",
-      "description": "Pick a photo from your gallery for any chat with dim and blur controls. Wallpaper stays encrypted on your device and never uploads. Theme switches now animate smoothly."
+      "category": "Chat List Fix",
+      "description": "WhatsApp-style Delete Chat now stays deleted after logout, on the website and in the app, instead of the chat reappearing when you sign in again."
     },
     {
-      "category": "Status",
-      "title": "Smooth Status Close Animation",
-      "description": "Closing a status stops playback and timers at once, then fades out softly."
+      "category": "Unfriend Cleanup",
+      "description": "Never-messaged chats of removed friends no longer show as empty rows in your chat list. Chats with real history stay available, exactly as before."
+    },
+    {
+      "category": "Messages Bring Chats Back",
+      "description": "If either person messages again, the chat reappears in the list as usual. Clear Chat History still just empties the chat and keeps it listed."
     }
   ]
 }

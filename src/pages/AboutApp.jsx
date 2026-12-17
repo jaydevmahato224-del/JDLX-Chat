@@ -4,7 +4,7 @@ import { useShallow } from 'zustand/react/shallow'
 import { useChatStore } from '../store/useChatStore'
 import { isCapacitorNative } from '../config'
 import { PLAY_LISTING, IS_PLAY_BUILD } from '../utils/androidDistribution'
-import { ArrowLeft, Info, ShieldCheck, Smartphone, RefreshCw, Sparkles } from 'lucide-react'
+import { ArrowLeft, Info, ShieldCheck, Smartphone, RefreshCw, Sparkles, MessageSquare, Phone, Users, Smile, Clock, Bell, Lock, Search, Star, Pin, Image, UserPlus, QrCode, Trash2, EyeOff, Link2, Flag, Timer, History, Sparkle } from 'lucide-react'
 import toast from 'react-hot-toast'
 import ChatAdSlot, { AdDebugBadge, useChatAds } from '../components/ChatAdSlot'
 import AdStatus from '../components/AdStatus'
@@ -21,6 +21,51 @@ import {
 
 const APP_NAME = 'JDLX Chat'
 const APP_ID = 'in.jdlxmobile.chat'
+
+const FEATURE_GROUPS = [
+  {
+    title: 'Chats & Groups',
+    items: [
+      { Icon: MessageSquare, title: 'Direct & group chats', desc: 'One-to-one and group conversations with replies, reactions and message editing.' },
+      { Icon: Image, title: 'Photos, videos & files', desc: 'Share photos, videos, documents and voice notes. Media is stored on our servers, not end-to-end encrypted.' },
+      { Icon: Clock, title: 'Disappearing messages', desc: 'Set a timer so messages in a chat disappear automatically after a set time.' },
+      { Icon: Search, title: 'Search & unread filter', desc: 'Find messages quickly, filter unread chats, and keep drafts while you type.' },
+      { Icon: Pin, title: 'Pinned chats', desc: 'Keep your most important conversations at the top of the chat list.' },
+      { Icon: Star, title: 'Starred messages', desc: 'Save messages you want to find again later.' },
+    ],
+  },
+  {
+    title: 'Calls',
+    items: [
+      { Icon: Phone, title: 'Voice & video calls', desc: 'Call friends directly over the internet, with an incoming-call screen and speaker switch.' },
+      { Icon: History, title: 'Call history', desc: 'See your recent calls and missed calls in one place.' },
+    ],
+  },
+  {
+    title: 'Friends & Sharing',
+    items: [
+      { Icon: UserPlus, title: 'Friend requests & contacts', desc: 'Send friend requests and optionally sync your phone contacts to find people on JDLX Chat.' },
+      { Icon: Users, title: 'Status updates', desc: 'Post a status for your friends that expires after 24 hours.' },
+      { Icon: Smile, title: 'Daily mood & Mood Connect', desc: 'Choose a mood at the start of your day and share it with the friends you choose.' },
+      { Icon: Sparkles, title: 'Memories', desc: 'Keep personal moments and memories protected in your account.' },
+      { Icon: Timer, title: 'Secret message capsules', desc: 'Schedule encrypted messages that unlock only at the time you choose.' },
+      { Icon: Bell, title: 'JDLX Reconnect', desc: 'Optional gentle reminders to reconnect with friends you have not talked to in a while.' },
+    ],
+  },
+  {
+    title: 'Privacy & Security',
+    items: [
+      { Icon: Lock, title: 'End-to-end encrypted text', desc: 'Message text in new versions is encrypted on your device before it is sent. We cannot read it.' },
+      { Icon: QrCode, title: 'QR & safety number check', desc: 'Verify a friend with their QR code or 60-digit safety number.' },
+      { Icon: ShieldCheck, title: 'App lock', desc: 'Protect the app with a PIN and biometric unlock.' },
+      { Icon: EyeOff, title: 'Ghost mode', desc: 'Hide your online status, last seen, read receipts and typing indicator. These settings work both ways.' },
+      { Icon: Image, title: 'Screenshot protection', desc: 'Ask the app to mask chats in screenshots and recent-app previews on supported devices.' },
+      { Icon: Link2, title: 'Privacy Shield', desc: 'Get a warning before you open an unknown or suspicious link.' },
+      { Icon: Flag, title: 'Block & report', desc: 'Block any user and report profiles, messages or groups to our moderation team.' },
+      { Icon: Trash2, title: 'Delete account anytime', desc: 'Delete your account and personal data from the app or the website.' },
+    ],
+  },
+]
 
 export default function AboutApp() {
   const navigate = useNavigate()
@@ -213,9 +258,48 @@ export default function AboutApp() {
                 <span>About</span>
               </p>
               <p className={`text-[12.5px] leading-relaxed ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
-                {chatBrandName} is a private, standalone messenger built for secure one-to-one conversations.
-                Messages are end-to-end encrypted so only you and the recipient can read them.
+                {chatBrandName} is a private, standalone messenger for chats, group conversations, voice and video calls, status updates, moods and more.
               </p>
+              <p className={`text-[12.5px] leading-relaxed ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
+                Message text in direct and group chats is encrypted on your device before it is sent, so we cannot read it. Photos, videos, voice notes and files are delivered through our servers and are not end-to-end encrypted. Older messages and chats may also be unencrypted and are marked &quot;Not E2EE&quot;. Read our Privacy Policy for full details.
+              </p>
+            </section>
+
+            <section className="space-y-3">
+              <p className={`flex items-center gap-1.5 text-[12px] font-semibold uppercase tracking-[0.14em] ${
+                isLight ? 'text-amber-700' : 'text-amber-400'
+              }`}>
+                <Sparkle className="h-3.5 w-3.5 shrink-0" />
+                <span>Features</span>
+              </p>
+              <div className="space-y-4">
+                {FEATURE_GROUPS.map((group) => (
+                  <div key={group.title} className="space-y-2">
+                    <p className={`text-[11px] font-semibold uppercase tracking-wide ${isLight ? 'text-slate-500' : 'text-zinc-500'}`}>
+                      {group.title}
+                    </p>
+                    <ul className="space-y-2">
+                      {group.items.map(({ Icon, title, desc }) => (
+                        <li key={title} className="flex items-start gap-2.5">
+                          <span className={`mt-0.5 shrink-0 w-7 h-7 rounded-lg border flex items-center justify-center ${
+                            isLight ? 'border-slate-200 bg-white text-amber-700' : 'border-white/10 bg-[#14171b] text-amber-400'
+                          }`}>
+                            <Icon className="h-3.5 w-3.5" />
+                          </span>
+                          <span className="min-w-0">
+                            <span className={`block text-[12.5px] font-semibold leading-tight ${isLight ? 'text-slate-800' : 'text-zinc-100'}`}>
+                              {title}
+                            </span>
+                            <span className={`block text-[11.5px] leading-relaxed ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                              {desc}
+                            </span>
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ))}
+              </div>
             </section>
 
             <section className="space-y-3">
