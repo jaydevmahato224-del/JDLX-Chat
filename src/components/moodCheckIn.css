@@ -10,6 +10,7 @@
   background: #000a;
   animation: mood-appear .24s ease-out;
 }
+.mood-overlay h2 { color: inherit; }
 .mood-overlay h2:focus { outline: none; }
 .mood-overlay button { cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
 .mood-overlay button:focus-visible { outline: 3px solid #fff; outline-offset: 3px; }
@@ -147,7 +148,47 @@
   background: radial-gradient(ellipse 28% 11% at 46% 95%, rgb(var(--rim) / .55),transparent),linear-gradient(0deg,#ffffff19, transparent);
   box-shadow: 0 1.6cqw 1.7cqw -1.6cqw rgb(var(--rim) / .85);
 }
-.mood-art { width: 75%; flex: none; filter: drop-shadow(0 1.2px 2px #0004); }
+.mood-art {
+  display: inline-block;
+  width: 1.85em;
+  height: auto;
+  vertical-align: middle;
+  flex: none;
+  filter: drop-shadow(0 1.2px 2px #0004);
+}
+.mood-orb .mood-art { width: 75%; }
+.mood-header-active {
+  display: inline-grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  margin-right: -6px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+@media (min-width: 768px) { .mood-header-active { margin-right: 0; } }
+.mood-header-symbol, .mood-flight {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 22px;
+  line-height: 1;
+}
+.mood-header-symbol .mood-art { width: 40px; }
+.mood-header-symbol[data-flying], .mood-options[data-flying] [data-picked] .mood-art { opacity: 0; }
+.mood-flight {
+  position: fixed;
+  z-index: 10031;
+  pointer-events: none;
+  user-select: none;
+}
+.mood-flight .mood-art { width: 100%; height: 100%; }
+/* The update stays pending while the check-in or its landing covers the header. */
+body:has(.mood-overlay, .mood-flight, #mood-connect-title) .chat-update-banner { display: none; }
 .mood-orb strong { font-size: 3.55cqw; letter-spacing: -.025em; line-height: 1.4; font-weight: 750; }
 .mood-hint { font-size: max(9px, 2.58cqw); color: #ffffffc9; letter-spacing: -.02em; line-height: 1.26; margin-top: .3cqw; }
 :is(.mood-fresh, .mood-vibing, .mood-energetic) .mood-orb strong { font-size: 4.05cqw; }

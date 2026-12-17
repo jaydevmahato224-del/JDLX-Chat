@@ -6,6 +6,7 @@ import { useChatStore } from '../store/useChatStore'
 import { checkinHandled, DAILY_MOODS } from '../utils/dailyMood'
 import AvatarImage from './AvatarImage'
 import MoodArt from './MoodArt'
+import { captureMoodFlight } from '../utils/moodFlight'
 import './moodCheckIn.css'
 
 function MorningHeader({ user, onDismiss }) {
@@ -32,12 +33,13 @@ function MorningHeader({ user, onDismiss }) {
   )
 }
 
-export default function MoodCheckIn({ morning, closing, user, onDismiss, onClose, onAdvanced }) {
+export default function MoodCheckIn({ morning, closing, user, onDismiss, onClose, onAdvanced, onFlight }) {
   const dialog = useDialogA11y(!closing, onDismiss, '#mood-heading')
   const myMood = useChatStore(s => s.myMood)
   const checkin = useChatStore(s => s.moodCheckin)
   const saving = useChatStore(s => s.moodSaving)
   const [choice, setChoice] = useState('')
+  const [inFlight, setInFlight] = useState(false)
   const closeTimer = useRef(null)
   useEffect(() => () => {
     clearTimeout(closeTimer.current)
@@ -49,19 +51,24 @@ export default function MoodCheckIn({ morning, closing, user, onDismiss, onClose
     if (morning && !closing && !choice && !saving && checkinHandled(user?.id, checkin, myMood)) onClose()
   }, [morning, closing, choice, saving, checkin, myMood, user?.id, onClose])
 
-  const choose = async item => {
+  const choose = async (item, button) => {
     if (choice || closing || saving) return
     const store = useChatStore.getState()
+    const flight = onFlight && item && captureMoodFlight(button.querySelector('.mood-art'), item)
     setChoice(item?.key || 'clear')
     const started = Date.now()
     const result = item ? store.saveMyMood({ mood_key: item.key, for_today: true }) : store.clearMyMood()
+    if (flight) {
+      setInFlight(true)
+      onFlight(flight)
+    }
     // Keep fast failures retryable in place. A slow connection cannot hold
     // the user in the picker while the optimistic save completes.
-    closeTimer.current = window.setTimeout(onClose, 1200)
+    closeTimer.current = window.setTimeout(onClose, flight ? 175 : 1200)
     const response = await result
     if (useChatStore.getState().chatUser?.id !== user?.id) return
     if (item ? response.success : response) {
-      if (closeTimer.current !== null) {
+      if (!flight && closeTimer.current !== null) {
         clearTimeout(closeTimer.current)
         const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
         const duration = reduced ? 0 : morning ? 440 : 230
@@ -70,6 +77,8 @@ export default function MoodCheckIn({ morning, closing, user, onDismiss, onClose
       toast.success(item ? `Mood set to ${item.label}` : 'Mood cleared', { id: 'mood-feedback', duration: 1800, position: 'bottom-center' })
     } else {
       clearTimeout(closeTimer.current)
+      if (flight) onFlight(current => current === flight ? null : current)
+      setInFlight(false)
       setChoice('')
       toast.error(response?.error || 'Could not update mood. Please try again.', { id: 'mood-feedback' })
     }
@@ -93,14 +102,14 @@ export default function MoodCheckIn({ morning, closing, user, onDismiss, onClose
             <button type="button" aria-label="Close mood picker" onClick={onDismiss}><X size={20} /></button>
           </header>
         )}
-        <div className="mood-options" data-chosen={choice || undefined}>
+        <div className="mood-options" data-chosen={choice || undefined} data-flying={inFlight || undefined}>
           {morning && <div aria-hidden="true" className="mood-particles"><i /><i /><i /><i /></div>}
           {DAILY_MOODS.map(item => (
             <button
               type="button" className={`mood-option mood-${item.key}`} key={item.key}
               disabled={Boolean(choice || saving)} data-picked={choice === item.key || undefined}
               aria-pressed={myMood?.mood_key === item.key}
-              onClick={() => choose(item)}
+              onClick={event => choose(item, event.currentTarget)}
             >
               <span className="mood-float">
                 <span className="mood-orb">

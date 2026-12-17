@@ -1,6 +1,15 @@
 // Small inline illustrations keep the same expressions on iOS, Android and
 // desktop, even on devices without a color emoji font.
 import { useId } from 'react'
+import { DAILY_MOODS } from '../utils/dailyMood'
+
+// Catalog entries use key, saved and friend moods use mood_key. Keep the
+// original glyph for older Mood Connect options without a daily illustration.
+export function MoodEmoji({ mood }) {
+  const key = mood?.mood_key ?? mood?.key
+  if (!DAILY_MOODS.some(item => item.key === key)) return mood?.emoji || null
+  return <MoodArt mood={key} />
+}
 
 function Coffee({ x, y }) {
   return <g transform={`translate(${x} ${y})`}>
@@ -18,7 +27,7 @@ export default function MoodArt({ mood }) {
   const fresh = mood === 'fresh', sleepy = mood === 'sleepy', chilling = mood === 'chilling'
   const vibe = mood === 'vibing', busy = mood === 'busy', fire = mood === 'energetic'
   return (
-    <svg viewBox="0 0 160 96" aria-hidden="true" className="mood-art">
+    <svg viewBox="0 0 160 96" aria-hidden="true" className="mood-art" data-mood-art={mood}>
       <defs>
         <radialGradient id={`${id}-skin`} cx=".47" cy=".26" r=".8">
           <stop stopColor="#fffec0" /><stop offset=".36" stopColor="#ffdb43" />

@@ -92,7 +92,7 @@ export default function ApkUpdatePrompt({ apkState, activeCall, isDark }) {
           role="region"
           aria-label="APK update available"
           style={{ top: 'max(0.75rem, env(safe-area-inset-top, 0px))' }}
-          className="fixed inset-x-0 z-[9999997] flex justify-center px-3 pointer-events-none"
+          className="chat-update-banner fixed inset-x-0 z-[9999997] flex justify-center px-3 pointer-events-none"
         >
           <div
             className={`pointer-events-auto flex w-full max-w-md items-center gap-1.5 rounded-2xl border p-1.5 shadow-2xl backdrop-blur-xl transition-all ${

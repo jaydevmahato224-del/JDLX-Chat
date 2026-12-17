@@ -1,4 +1,5 @@
 import { memo, useEffect, useState } from 'react'
+import { MoodEmoji } from './MoodArt'
 import {
   Ban,
   Bell,
@@ -1523,7 +1524,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                             <span>Mood Connect</span>
                           </div>
                           <div className={`text-[10.5px] font-medium mt-0.5 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                            {myMood ? `Active: ${myMood.emoji} ${myMood.label}` : 'Share your current mood with friends'}
+                            {myMood ? <>Active <MoodEmoji mood={myMood} /> {myMood.label}</> : 'Share your current mood with friends'}
                           </div>
                         </div>
                         <button type="button" onClick={onOpenMoodConnect} className={primaryBtnClass}>

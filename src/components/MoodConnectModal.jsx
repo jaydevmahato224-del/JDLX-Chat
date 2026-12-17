@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Check, Eye, HeartHandshake, Loader2, Sparkles, Trash2, Users, X } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { useShallow } from 'zustand/react/shallow'
@@ -6,6 +6,8 @@ import { useDialogA11y } from '../hooks/useDialogA11y'
 import { useChatStore } from '../store/useChatStore'
 import { sameId } from '../utils/ids'
 import { SheetGrabHandle } from './SwipeableConversationRow'
+import { MoodEmoji } from './MoodArt'
+import { captureMoodFlight } from '../utils/moodFlight'
 
 const EXPIRY_OPTIONS = [
   { value: 1, label: '1 hr' },
@@ -24,6 +26,7 @@ export default function MoodConnectModal({
   open = false,
   initialTab = 'mine',
   onClose,
+  onFlight,
   isLight = false,
 }) {
   const {
@@ -51,6 +54,8 @@ export default function MoodConnectModal({
   })))
 
   const dialogRef = useDialogA11y(open, onClose)
+  const selectionRef = useRef(null)
+  const editedSelection = useRef(false)
   const [tab, setTab] = useState(initialTab)
   const [selectedMood, setSelectedMood] = useState('happy')
   const [note, setNote] = useState('')
@@ -62,6 +67,7 @@ export default function MoodConnectModal({
 
   useEffect(() => {
     if (!open) return
+    editedSelection.current = false
     setTab(initialTab)
     fetchMoodState()
   }, [open, initialTab, fetchMoodState])
@@ -69,14 +75,15 @@ export default function MoodConnectModal({
   useEffect(() => {
     if (!open) return
     if (!myMood) {
-      setSelectedMood('happy')
+      if (!editedSelection.current) setSelectedMood('happy')
       setNote('')
       setVisibility('friends')
       setAudienceIds([])
       setExpiryHours(24)
       return
     }
-    setSelectedMood(myMood.mood_key || 'happy')
+    // A delayed catalog fetch must not reset an option the user just tapped.
+    if (!editedSelection.current) setSelectedMood(myMood.mood_key || 'happy')
     setNote(myMood.note || '')
     setVisibility(myMood.visibility || 'friends')
     setAudienceIds(Array.isArray(myMood.audience_ids) ? myMood.audience_ids : [])
@@ -107,6 +114,9 @@ export default function MoodConnectModal({
     })
     setSaving(false)
     if (res.success) {
+      const item = moodCatalog.find(entry => entry.key === selectedMood)
+      const flight = captureMoodFlight(selectionRef.current, item)
+      if (flight && res.mood?.mood_key === selectedMood) onFlight?.(flight)
       toast.success('Mood updated')
       onClose?.()
     } else {
@@ -231,7 +241,12 @@ export default function MoodConnectModal({
                     <button
                       key={item.key}
                       type="button"
-                      onClick={() => setSelectedMood(item.key)}
+                      aria-pressed={active}
+                      disabled={saving}
+                      onClick={() => {
+                        editedSelection.current = true
+                        setSelectedMood(item.key)
+                      }}
                       className={`p-3 rounded-2xl border text-left transition-all cursor-pointer flex items-center gap-2.5 ${
                         active
                           ? isLight
@@ -242,7 +257,9 @@ export default function MoodConnectModal({
                             : 'border-white/[0.08] bg-white/[0.03] hover:border-white/20'
                       }`}
                     >
-                      <span className="text-xl leading-none shrink-0">{item.emoji}</span>
+                      <span ref={active ? selectionRef : null} className="inline-flex text-xl leading-none shrink-0">
+                        <MoodEmoji mood={item} />
+                      </span>
                       <div className="min-w-0 flex-1">
                         <div className="text-xs font-black truncate">{item.label}</div>
                         <div className={`text-[10px] truncate ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
@@ -425,7 +442,7 @@ export default function MoodConnectModal({
                       )}
                     </div>
                     <span className="px-2.5 py-1 rounded-full bg-amber-500/15 border border-amber-500/30 text-[11px] font-black shrink-0">
-                      {fm.emoji} {fm.label}
+                      <MoodEmoji mood={fm} /> {fm.label}
                     </span>
                   </div>
 

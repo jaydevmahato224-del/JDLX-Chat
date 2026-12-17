@@ -766,7 +766,7 @@ function App() {
           style={{
             top: 'max(0.75rem, env(safe-area-inset-top, 0px))',
           }}
-          className="fixed inset-x-0 z-[9999998] flex justify-center px-3 pointer-events-none"
+          className="chat-update-banner fixed inset-x-0 z-[9999998] flex justify-center px-3 pointer-events-none"
         >
           <div
             className={`pointer-events-auto flex items-center gap-2.5 rounded-2xl border px-3.5 py-2 shadow-2xl backdrop-blur-xl text-xs font-medium max-w-md ${

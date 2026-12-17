@@ -266,6 +266,8 @@ import DeferredChatDialog from '../components/DeferredChatDialog'
 import CallEndedScreen from '../components/CallEndedScreen'
 import MoodConnectModal from '../components/MoodConnectModal'
 import MoodCheckIn from '../components/MoodCheckIn'
+import MoodFlight from '../components/MoodFlight'
+import { MoodEmoji } from '../components/MoodArt'
 import { useMoodCheckIn } from '../hooks/useMoodCheckIn'
 import ReconnectSuggestionsCard, { ReconnectStarter } from '../components/ReconnectSuggestionsCard'
 import PrivacyShieldModal from '../components/PrivacyShieldModal'
@@ -719,6 +721,8 @@ export default function ChatConversation() {
   const [contactMediaTab, setContactMediaTab] = useState('media') // 'media' | 'docs' | 'links'
   const [showMoodModal, setShowMoodModal] = useState(false)
   const [moodModalTab, setMoodModalTab] = useState('mine')
+  const [moodFlight, setMoodFlight] = useState(null)
+  const moodTarget = useRef(null)
   const openNotificationRoomRef = useRef(null)
   const [showCapsuleModal, setShowCapsuleModal] = useState(false)
   const [capsuleModalTab, setCapsuleModalTab] = useState('compose')
@@ -4438,6 +4442,12 @@ export default function ChatConversation() {
     myMood, friendMoods,
   })
   const moodPresence = useAnimatedPresence(dailyOpen && !moodLocked && !activeCall ? moodModalTab : null, 180)
+  const canShowMood = moodEnabled && !moodLocked && !activeCall && hasChatSession
+  const flyingMood = canShowMood && moodFlight?.mood.key === myMood?.mood_key ? moodFlight : null
+  useEffect(() => {
+    if (moodFlight && !flyingMood) setMoodFlight(null)
+  }, [moodFlight, flyingMood])
+
   const syncVisibleFeatures = useEffectEvent((refreshBadges) => {
     refreshChatFeatures(useChatStore.getState(), {
       refreshBadges,
@@ -9158,32 +9168,37 @@ export default function ChatConversation() {
           </div>
         </div>
 
+        {moodEnabled && (
+          <button
+            type="button"
+            onClick={() => {
+              triggerHaptic('light')
+              setMoodModalTab('quick')
+              setShowMoodModal(true)
+            }}
+            title={myMood ? `Mood: ${myMood.label}` : 'Share Mood (Mood Connect)'}
+            aria-label="Mood Connect"
+            className={myMood ? 'mood-header-active' : `ui-icon-btn h-9 w-9 -mr-1.5 md:mr-0 md:w-auto md:gap-1.5 md:rounded-xl md:px-2.5 ${
+              isLight
+                ? 'md:bg-white md:border-slate-200 md:text-slate-700'
+                : 'md:bg-[#18181b] md:border-white/10 md:text-zinc-300'
+            }`}
+          >
+            {myMood ? (
+              <span ref={moodTarget} className="mood-header-symbol" data-flying={Boolean(flyingMood) || undefined}>
+                <MoodEmoji mood={myMood} />
+              </span>
+            ) : (
+              <>
+                <SmilePlus className="w-[19px] h-[19px] stroke-[1.85] md:h-4 md:w-4 md:text-amber-500" />
+                <span className="hidden lg:inline text-[11px] font-bold">Mood</span>
+              </>
+            )}
+          </button>
+        )}
+
         {/* Right (Mobile < sm): Streamlined 4-Icon Classic Action Cluster + Quick Menu */}
         <div className="flex md:hidden items-center gap-0.5 shrink-0">
-          {featureFlags?.mood_connect !== false && (
-            <button
-              type="button"
-              onClick={() => {
-                triggerHaptic('light')
-                setMoodModalTab('quick')
-                setShowMoodModal(true)
-              }}
-              title={myMood ? `Mood: ${myMood.label}` : 'Share Mood (Mood Connect)'}
-              aria-label="Mood Connect"
-              className={`ui-icon-btn h-9 w-9 ${
-                myMood
-                  ? isLight ? 'bg-amber-50 text-amber-800 border-amber-200' : 'bg-amber-500/15 text-amber-300 border-amber-500/25'
-                  : ''
-              }`}
-            >
-              {myMood ? (
-                <span className="text-[17px] leading-none">{myMood.emoji}</span>
-              ) : (
-                <SmilePlus className="w-[19px] h-[19px] stroke-[1.85]" />
-              )}
-            </button>
-          )}
-
           <button
             type="button"
             onClick={() => {
@@ -9440,36 +9455,6 @@ export default function ChatConversation() {
 
         {/* Right (Desktop & Tablet sm+): Full Quick Actions */}
         <div className="hidden md:flex items-center gap-1.5 sm:gap-2 shrink-0">
-          {featureFlags?.mood_connect !== false && (
-            <button
-              type="button"
-              onClick={() => {
-                triggerHaptic('light')
-                setMoodModalTab('quick')
-                setShowMoodModal(true)
-              }}
-              title={myMood ? `Mood: ${myMood.label}` : 'Share Mood (Mood Connect)'}
-              aria-label="Mood Connect"
-              className={`ui-btn h-9 min-h-0 gap-1.5 px-2.5 text-xs border transition-colors ${
-                myMood
-                  ? isLight
-                    ? 'bg-amber-50 border-amber-200 text-amber-900'
-                    : 'bg-amber-500/15 border-amber-500/30 text-amber-300'
-                  : isLight
-                    ? 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
-                    : 'bg-[#18181b] border-white/10 text-zinc-300 hover:bg-white/5'
-              }`}
-            >
-              {myMood ? (
-                <span className="text-sm leading-none">{myMood.emoji}</span>
-              ) : (
-                <SmilePlus className="w-4 h-4 text-amber-500" />
-              )}
-              <span className="hidden lg:inline text-[11px] font-bold">
-                {myMood ? myMood.label : 'Mood'}
-              </span>
-            </button>
-          )}
           {/* Add Friend Button (+👤) */}
           <button type="button"
             onClick={() => {
@@ -10521,7 +10506,7 @@ export default function ChatConversation() {
                                     className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-amber-500/15 text-amber-500 shrink-0"
                                     title={friendMood.note || friendMood.label}
                                   >
-                                    <span>{friendMood.emoji}</span>
+                                    <MoodEmoji mood={friendMood} />
                                     <span className="hidden sm:inline">{friendMood.label}</span>
                                   </span>
                                 )}
@@ -10957,7 +10942,7 @@ export default function ChatConversation() {
                               <span className="truncate">{directChatTitle(getContactDisplayName(conv), conv, chatUser?.name)}</span>
                               {peerMood && (
                                 <span role="img" className="shrink-0 leading-none" aria-label={peerMood.label} title={peerMood.label}>
-                                  {peerMood.emoji}
+                                  <MoodEmoji mood={peerMood} />
                                 </span>
                               )}
                               {getContactCustomNickname(conv) && (
@@ -11427,7 +11412,7 @@ export default function ChatConversation() {
                             className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9.5px] font-bold bg-amber-500/15 text-amber-600 dark:text-amber-300 border border-amber-500/30 hover:bg-amber-500/25 transition-all cursor-pointer shrink-0"
                             title={activeFriendMood.note ? `${activeFriendMood.label}: ${activeFriendMood.note}` : activeFriendMood.label}
                           >
-                            <span>{activeFriendMood.emoji}</span>
+                            <MoodEmoji mood={activeFriendMood} />
                             <span className="hidden sm:inline">{activeFriendMood.label}</span>
                           </button>
                         )}
@@ -18330,18 +18315,23 @@ export default function ChatConversation() {
       />
 
       {/* ── INNOVATION ORDER 1 MODALS (MOOD, PRIVACY SHIELD, APP-ONLY FALLBACK) ── */}
+      {flyingMood && (
+        <MoodFlight flight={flyingMood} target={moodTarget} onFinish={setMoodFlight} />
+      )}
       {moodPresence.mounted && !activeCall && !moodLocked && moodEnabled && (
         <MoodCheckIn
           key={moodPresence.data}
           morning={moodPresence.data === 'morning'}
           closing={moodPresence.isClosing}
           user={chatUser}
+          onFlight={setMoodFlight}
           onDismiss={dismissMood}
           onClose={() => setShowMoodModal(false)}
           onAdvanced={() => setMoodModalTab('mine')}
         />
       )}
       <MoodConnectModal
+        onFlight={setMoodFlight}
         open={showMoodModal && !dailyOpen}
         initialTab={moodModalTab}
         onClose={() => setShowMoodModal(false)}
