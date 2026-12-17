@@ -139,10 +139,13 @@ export function hasSessionHintInStorage(storage, pathname = '') {
 }
 
 export function mapOAuthErrorMessage(errorCode) {
+  if (errorCode === 'google_not_configured' || errorCode === 'invalid_client' || errorCode === 'redirect_uri_mismatch') {
+    return 'Google sign-in is temporarily unavailable. You can still sign in with your password.'
+  }
   if (errorCode === 'account_locked') {
     return 'This account is temporarily locked. Please try again later.'
   }
-  if (errorCode === 'google_failed') {
+  if (errorCode === 'google_failed' || errorCode === 'google_auth_failed') {
     return 'Google login failed. Please try again.'
   }
   if (errorCode === 'pkce_required') {

@@ -69,12 +69,17 @@ def test_services_status_shape_and_probe_mapping(client, make_user, mint_token, 
 
 def test_services_status_down_when_probes_fail(client, make_user, mint_token, monkeypatch):
     _patch_probes(monkeypatch, http_code=None, dns_ok=False)
+    monkeypatch.setenv("CHAT_GOOGLE_CLIENT_ID", "<google-oauth-client-id>")
+    monkeypatch.setenv("CHAT_GOOGLE_CLIENT_SECRET", "<google-oauth-client-secret>")
+    monkeypatch.delenv("GOOGLE_CLIENT_ID", raising=False)
+    monkeypatch.delenv("GOOGLE_CLIENT_SECRET", raising=False)
     headers = _super_admin_headers(make_user, mint_token, email="services_down@example.com")
     data = client.get("/api/chat/admin/services-status", headers=headers).get_json()["data"]
     by_id = {s["id"]: s for s in data["services"]}
     assert by_id["vercel_frontend"]["status"] == "down"
     assert by_id["railway_backend"]["status"] == "down"
     assert by_id["dns_domains"]["status"] == "down"
+    assert by_id["google_oauth"]["status"] == "warning"
 
 
 def test_services_status_never_leaks_secret_values(client, make_user, mint_token, monkeypatch):

@@ -8,6 +8,7 @@ android
 !public/downloads/official-chat.apk
 .env
 .env.*
+**/client_secret_*.json
 backend/.env
 backend/.env.*
 backend/runtime_env.local.json*

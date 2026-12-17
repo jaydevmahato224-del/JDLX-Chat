@@ -31,6 +31,7 @@ from werkzeug.utils import secure_filename
 
 import database as _db_module
 import panel_sync
+from auth.google_config import google_credentials
 from database import get_db
 from media_signing import refresh_media_url, signed_media_url
 from utils import env_vault
@@ -516,10 +517,7 @@ def _build_services_report():
     except Exception:
         vapid_ok = False
 
-    google_oauth_ok = bool(
-        (os.environ.get('CHAT_GOOGLE_CLIENT_ID') or os.environ.get('GOOGLE_CLIENT_ID'))
-        and (os.environ.get('CHAT_GOOGLE_CLIENT_SECRET') or os.environ.get('GOOGLE_CLIENT_SECRET'))
-    )
+    google_oauth_ok = bool(google_credentials())
     fcm_ok = bool(_services_fcm_configured())
     turn_ok = bool(_services_turn_configured())
 
@@ -625,9 +623,9 @@ def _build_services_report():
             'purpose': 'Optional Google login button on the chat login screen',
             'url': 'https://accounts.google.com', 'dashboardUrl': 'https://console.cloud.google.com/apis',
             'status': 'up' if google_oauth_ok else 'warning', 'latencyMs': None,
-            'detail': 'Client ID + secret configured' if google_oauth_ok else 'Google OAuth not configured (optional feature)',
+            'detail': 'Client settings present. Google approval and callback registration are unverified.' if google_oauth_ok else 'Google OAuth credentials are missing or invalid.',
             'limits': ['Google OAuth has no JDLX-side quota; consent-screen/app limits live in Google Cloud Console.'],
-            'upgrade': 'Set CHAT_GOOGLE_CLIENT_ID/SECRET on Railway only if Google sign-in is being launched.',
+            'upgrade': 'Use a Web application client. Register the Chat callback in Google Auth Platform and configure CHAT_GOOGLE_CLIENT_ID, CHAT_GOOGLE_CLIENT_SECRET and CHAT_GOOGLE_REDIRECT_URI together.',
         },
         {
             'id': 'github', 'name': 'Source repository & deploys', 'provider': 'GitHub',

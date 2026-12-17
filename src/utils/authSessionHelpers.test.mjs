@@ -163,6 +163,15 @@ test('parseOAuthCallbackParams blocks legacy URL token/user injection and requir
   })
 })
 
+test('Google configuration failures offer password sign-in without exposing provider details', () => {
+  for (const code of ['google_not_configured', 'invalid_client', 'redirect_uri_mismatch']) {
+    const result = parseOAuthCallbackParams('?error=' + code)
+    assert.equal(result.type, 'error')
+    assert.match(result.message, /password/)
+    assert.equal(result.stripUrl, true)
+  }
+})
+
 test('Audit #13: isAuthSkipRetryEndpoint uses exact normalized pathname, never substrings', () => {
   assert.equal(isAuthSkipRetryEndpoint('/chat/auth/login'), true)
   assert.equal(isAuthSkipRetryEndpoint('/api/chat/auth/refresh?next=/chat'), true)

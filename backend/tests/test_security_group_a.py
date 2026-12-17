@@ -40,7 +40,7 @@ def _befriend_and_room(client, alice, bob):
 def test_oauth_callback_rejects_missing_or_forged_csrf_nonce(client, db, monkeypatch):
     import chat_oauth
 
-    monkeypatch.setenv("CHAT_GOOGLE_CLIENT_ID", "chat-client-id")
+    monkeypatch.setenv("CHAT_GOOGLE_CLIENT_ID", "chat-client-id.apps.googleusercontent.com")
     monkeypatch.setenv("CHAT_GOOGLE_CLIENT_SECRET", "chat-client-secret")
     monkeypatch.setenv("CHAT_GOOGLE_REDIRECT_URI", "https://jdlx-chat-production.up.railway.app/google/callback")
 

@@ -19,6 +19,7 @@ import jwt
 import requests
 from flask import Blueprint, current_app, redirect, request, session
 
+from auth.google_config import google_credentials, google_redirect_uri
 from auth.oauth_handoff import issue_handoff_code, normalize_challenge
 from chat_routes import (
     CHAT_FRONTEND_URL,
@@ -88,20 +89,8 @@ def _is_chat_account_locked(email):
         return False
 
 
-def _env(name):
-    return (os.environ.get(name) or "").strip()
-
-
-def _client_id():
-    return _env("CHAT_GOOGLE_CLIENT_ID") or _env("GOOGLE_CLIENT_ID")
-
-
-def _client_secret():
-    return _env("CHAT_GOOGLE_CLIENT_SECRET") or _env("GOOGLE_CLIENT_SECRET")
-
-
 def _redirect_uri():
-    configured = _env("CHAT_GOOGLE_REDIRECT_URI") or _env("GOOGLE_REDIRECT_URI")
+    configured = google_redirect_uri()
     if configured:
         return configured
     fallback = request.url_root.rstrip("/") + "/google/callback"
@@ -277,6 +266,9 @@ def chat_google_start():
     if not challenge and not frontend_url.startswith(("http://", "https://")):
         return _error_redirect(frontend_url, True, "pkce_required")
     native = _is_native(frontend_url, challenge)
+    credentials = google_credentials()
+    if not credentials:
+        return _error_redirect(frontend_url, native, "google_not_configured")
     ref = (request.args.get("ref") or "").strip()[:24].replace("|", "")
     nonce = _build_oauth_nonce(frontend_url, ref, challenge)
     session["chat_oauth_csrf_nonce"] = nonce
@@ -285,13 +277,8 @@ def chat_google_start():
     if challenge:
         state += f"|{challenge}"
 
-    client_id = _client_id()
-    if not client_id:
-        logger.error("CHAT_GOOGLE_CLIENT_ID/GOOGLE_CLIENT_ID is not configured")
-        return _error_redirect(frontend_url, native, "google_not_configured")
-
     params = {
-        "client_id": client_id,
+        "client_id": credentials[0],
         "redirect_uri": _redirect_uri(),
         "response_type": "code",
         "scope": "openid email profile",
@@ -329,10 +316,10 @@ def chat_google_callback():
     if not code:
         return _error_redirect(frontend_url, native, "missing_google_code")
 
-    client_id, client_secret = _client_id(), _client_secret()
-    if not client_id or not client_secret:
-        logger.error("Chat Google OAuth credentials are not configured")
+    credentials = google_credentials()
+    if not credentials:
         return _error_redirect(frontend_url, native, "google_not_configured")
+    client_id, client_secret = credentials
 
     try:
         token_response = requests.post(

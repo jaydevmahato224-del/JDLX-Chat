@@ -514,7 +514,8 @@ def test_changes_reach_another_worker_on_its_next_request(client, make_user, min
     monkeypatch.setenv('DATABASE_PATH', database.DATABASE_PATH)
     monkeypatch.setenv('FORCE_LOCAL_DB', '1')
     monkeypatch.setenv('DISABLE_RECONNECT_SCHEDULER', '1')
-    monkeypatch.setenv('CHAT_GOOGLE_CLIENT_ID', 'host-client')
+    monkeypatch.setenv('CHAT_GOOGLE_CLIENT_ID', 'host-client.apps.googleusercontent.com')
+    monkeypatch.setenv('CHAT_GOOGLE_CLIENT_SECRET', 'test-client-secret')
     monkeypatch.setenv('FCM_PROJECT_ID', 'host-project')
     monkeypatch.delenv('TURN_TTL', raising=False)
 
@@ -538,11 +539,11 @@ def test_changes_reach_another_worker_on_its_next_request(client, make_user, min
 
     try:
         assert read() == (200, None, None, 'host-project')
-        assert read('/login/google')[1] == 'host-client'
-        post('env-overrides', key='CHAT_GOOGLE_CLIENT_ID', value='panel-client')
-        assert read('/login/google')[1] == 'panel-client'
-        post('env-overrides', key='CHAT_GOOGLE_CLIENT_ID', value='edited-client')
-        assert read('/login/google')[1] == 'edited-client'
+        assert read('/login/google')[1] == 'host-client.apps.googleusercontent.com'
+        post('env-overrides', key='CHAT_GOOGLE_CLIENT_ID', value='panel-client.apps.googleusercontent.com')
+        assert read('/login/google')[1] == 'panel-client.apps.googleusercontent.com'
+        post('env-overrides', key='CHAT_GOOGLE_CLIENT_ID', value='edited-client.apps.googleusercontent.com')
+        assert read('/login/google')[1] == 'edited-client.apps.googleusercontent.com'
         post('env-overrides', key='TURN_TTL', value='450')
         assert read()[2] == '450'
         post('env-overrides', key='FCM_PROJECT_ID', value='next-project')
@@ -552,7 +553,7 @@ def test_changes_reach_another_worker_on_its_next_request(client, make_user, min
         assert env_vault.load_boot_file(boot)['FCM_PROJECT_ID'] == 'next-project'
         assert stat.S_IMODE(boot.stat().st_mode) == 0o600
         remove('env-overrides/CHAT_GOOGLE_CLIENT_ID')
-        assert read('/login/google')[1] == 'host-client'
+        assert read('/login/google')[1] == 'host-client.apps.googleusercontent.com'
         remove('env-overrides/TURN_TTL')
         assert read()[2] is None
         remove('env-overrides/FCM_PROJECT_ID')
