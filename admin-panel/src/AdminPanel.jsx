@@ -122,13 +122,9 @@ import {
   getAdminReconnectSweepStatus,
   updateAdminReconnectConfig,
   triggerAdminReconnectRun,
-} from '../utils/adminApi'
-import { isCapacitorNative } from '../config'
-import { registerNativeBackHandler } from '../utils/nativeBackHandler'
-import { DEFAULT_SUPPORT_EMAIL } from '../utils/chatWebsite'
-import { IS_PLAY_BUILD } from '../utils/androidDistribution'
-import { isTrustedApkDownloadUrl, normalizeApkSha256 } from '../utils/apkUpdateHelper'
-import { useChatStore } from '../store/useChatStore'
+} from './adminApi'
+import { isCapacitorNative, DEFAULT_SUPPORT_EMAIL, IS_PLAY_BUILD, isTrustedApkDownloadUrl, normalizeApkSha256 } from './config'
+import { registerNativeBackHandler } from './nativeBackHandler'
 
 const SECTIONS = [
   { id: 'dashboard', label: 'Dashboard', icon: BarChart3 },
@@ -1603,7 +1599,8 @@ export default function AdminPanel({
   const syncSavedSupportEmail = (trimmedValue) => {
     const resolvedEmail = trimmedValue || DEFAULT_SUPPORT_EMAIL
     setSettingsSupportEmail(resolvedEmail)
-    useChatStore.setState({ supportEmail: resolvedEmail })
+    // Standalone panel has no chat store to mirror into; the backend save
+    // already happened and this panel's own state above is in sync.
     return resolvedEmail
   }
 
@@ -2190,7 +2187,7 @@ export default function AdminPanel({
         <div className="w-full max-w-md bg-white/5 border border-white/10 rounded-3xl p-8 backdrop-blur-md shadow-2xl">
           <div className="flex items-center gap-2 mb-6">
             <Shield className="w-7 h-7 text-amber-500" />
-            <h1 className="text-2xl font-black text-white tracking-tight">JDLX Admin</h1>
+            <h1 className="text-2xl font-black text-white tracking-tight">JDLX CHAT ADMIN PANEL</h1>
           </div>
           <p className="text-slate-400 text-sm mb-8">Sign in to manage chats and security</p>
 
@@ -2249,10 +2246,10 @@ export default function AdminPanel({
     <div className="h-[100dvh] flex flex-col overflow-hidden bg-[#0a0c0f] text-slate-100">
       {/* Top bar */}
       <header className="border-b border-white/10 bg-[#0f1114]/80 backdrop-blur sticky top-0 z-40">
-        <div className="flex items-center justify-between px-6 py-4">
+        <div className="flex items-center justify-between px-4 md:px-6 py-3 md:py-4">
           <div className="flex items-center gap-3">
             <Shield className="w-6 h-6 text-amber-500" />
-            <span className="text-lg font-black text-white tracking-tight">JDLX Admin</span>
+            <span className="text-base md:text-lg font-black text-white tracking-tight truncate">JDLX CHAT ADMIN PANEL</span>
           </div>
           <div className="flex items-center gap-4">
             <button
@@ -2265,9 +2262,32 @@ export default function AdminPanel({
         </div>
       </header>
 
+      {/* Mobile section tabs (sidebar is hidden below md) */}
+      <nav className="md:hidden border-b border-white/10 bg-[#0f1114]/80 backdrop-blur">
+        <div className="flex gap-2 overflow-x-auto px-3 py-2.5">
+          {visibleSections.map((section) => {
+            const active = activeSection === section.id
+            return (
+              <button
+                key={section.id}
+                onClick={() => setActiveSection(section.id)}
+                className={`flex shrink-0 items-center gap-2 px-3.5 py-3 rounded-full text-[13px] font-bold transition-colors ${
+                  active
+                    ? 'bg-amber-500/15 border border-amber-500/40 text-amber-400'
+                    : 'border border-white/10 text-slate-400'
+                }`}
+              >
+                <section.icon className={`w-4 h-4 shrink-0 ${active ? 'text-amber-400' : 'text-slate-500'}`} />
+                <span>{section.label}</span>
+              </button>
+            )
+          })}
+        </div>
+      </nav>
+
       <div className="flex flex-1 min-h-0 overflow-hidden">
         {/* Sidebar */}
-        <nav className="w-64 shrink-0 overflow-y-auto border-r border-white/10 bg-[#0f1114]/50 flex flex-col">
+        <nav className="w-64 shrink-0 overflow-y-auto border-r border-white/10 bg-[#0f1114]/50 hidden md:flex flex-col">
           <div className="p-6">
             <p className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-6">Control Panel</p>
             {visibleSections.map((section) => {
@@ -2300,7 +2320,7 @@ export default function AdminPanel({
         </nav>
 
         {/* Main content */}
-        <main className="flex-1 min-w-0 min-h-0 overflow-y-auto p-8">
+        <main className="flex-1 min-w-0 min-h-0 overflow-y-auto p-4 md:p-8">
           {/* Alerts */}
           {error && (
             <div className="mb-6 p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-400 text-sm flex items-center gap-3">

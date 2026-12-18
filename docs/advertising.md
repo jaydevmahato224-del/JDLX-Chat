@@ -39,7 +39,7 @@ The dashboard showed **Installation error** for the optional zone check even tho
 
 ## Shared switches, privacy and timing
 
-The super-admin controls are in `src/pages/AdminPanel.jsx`. The public endpoint is [GET /api/chat/ads-config](https://jdlx-chat-production.up.railway.app/api/chat/ads-config). It returns booleans in `data`. Keep provider credentials out of this response and the client bundle.
+The super-admin controls are in the standalone panel at `admin-panel/src/AdminPanel.jsx` (deployed separately as JDLX CHAT ADMIN PANEL; the chat app itself has no `/admin` route). The public endpoint is [GET /api/chat/ads-config](https://jdlx-chat-production.up.railway.app/api/chat/ads-config). It returns booleans in `data`. Keep provider credentials out of this response and the client bundle.
 
 | Setting | Effect |
 | --- | --- |

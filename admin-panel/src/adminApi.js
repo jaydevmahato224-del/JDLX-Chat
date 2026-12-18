@@ -1,4 +1,4 @@
-import { API_BASE_URL, BACKEND_ORIGIN } from '../config'
+import { API_BASE_URL, BACKEND_ORIGIN } from './config'
 
 // The admin JWT lives in sessionStorage, not the in-memory only slot it used
 // to: a page refresh used to drop the session and show the login form again.

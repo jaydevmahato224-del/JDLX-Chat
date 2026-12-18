@@ -67,8 +67,6 @@ const ChildSafety = lazy(() => import('./pages/ChildSafety'))
 const AccountDeletionPolicy = lazy(() => import('./pages/AccountDeletionPolicy'))
 const DeleteAccount = lazy(() => import('./pages/DeleteAccount'))
 const SupportCenter = lazy(() => import('./pages/SupportCenter'))
-const AdminPanel = lazy(() => import('./pages/AdminPanel'))
-
 // Router transitions can keep the previous route visible while a chunk loads.
 // After a redirect from "/" that would leave only an empty <Navigate />.
 function RouteBoundary({ fallback, children }) {
@@ -637,7 +635,8 @@ function App() {
   )
 
   // Panel maintenance mode gate. Only chat/auth surfaces are gated below;
-  // /admin (to switch it off), legal and support pages stay reachable.
+  // legal and support pages stay reachable. (The admin panel is a separate
+  // app on its own origin, so maintenance here never locks the operator out.)
   const maintenanceScreen = (
     <div
       role="status"
@@ -743,8 +742,7 @@ function App() {
             ?ref= param itself */}
         <Route path="/chat/invite" element={gated(<ChatLogin />)} />
 
-        {/* Official Chat Admin Panel */}
-        <Route path="/admin" element={<AdminPanel />} />
+        {/* Admin panel lives in the standalone JDLX CHAT ADMIN PANEL app (admin-panel/) */}
 
         {/* Default → login */}
         <Route path="*" element={<Navigate to="/login" replace />} />

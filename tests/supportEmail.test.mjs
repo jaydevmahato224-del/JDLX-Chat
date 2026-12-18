@@ -21,7 +21,7 @@ test('Default support email is jdlxofficial@gmail.com everywhere across web, leg
     'src/pages/ChildSafety.jsx',
     'src/pages/DeleteAccount.jsx',
     'src/pages/AboutApp.jsx',
-    'src/pages/AdminPanel.jsx',
+    'admin-panel/src/AdminPanel.jsx',
     'public/.well-known/security.txt',
     'backend/chat_routes.py',
     'backend/notifications/notification_service.py',
@@ -46,8 +46,8 @@ test('Legal and About pages stay synced with live supportEmail and AdminPanel ex
   const docPage = read('src/components/LegalDocumentPage.jsx')
   const policyPage = read('src/components/LegalPolicyPage.jsx')
   const aboutPage = read('src/pages/AboutApp.jsx')
-  const adminPanel = read('src/pages/AdminPanel.jsx')
-  const adminApi = read('src/utils/adminApi.js')
+  const adminPanel = read('admin-panel/src/AdminPanel.jsx')
+  const adminApi = read('admin-panel/src/adminApi.js')
 
   assert.match(docPage, /customPolicyContent \|\| defaultContent/)
   assert.match(docPage, /useChatStore\.setState\(\{ supportEmail: data\.support_email\.trim\(\) \}\)/)

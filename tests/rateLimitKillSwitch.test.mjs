@@ -8,8 +8,8 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const read = (path) => readFileSync(join(root, path), 'utf8')
 
 test('Rate-limit kill switch requires super-admin step-up, confirmation phrase, and bounded TTL while preserving auth lockouts', () => {
-  const panel = read('src/pages/AdminPanel.jsx')
-  const api = read('src/utils/adminApi.js')
+  const panel = read('admin-panel/src/AdminPanel.jsx')
+  const api = read('admin-panel/src/adminApi.js')
   const routes = read('backend/chat_routes.py')
   const controlRoutes = read('backend/admin_control_routes.py')
 

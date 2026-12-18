@@ -18,7 +18,7 @@ test('AdminPanel Flow Health renders real JDLX Reconnect Control policy UI, stat
   })
   sessionStorage.setItem('jdlx_admin_session_v1', jwt)
 
-  const { default: AdminPanel } = await loadJsxModule('src/pages/AdminPanel.jsx')
+  const { default: AdminPanel } = await loadJsxModule('admin-panel/src/AdminPanel.jsx')
   const html = renderComponent(AdminPanel, {
     initialSection: 'flows',
     initialReconnectConfig: {
@@ -62,7 +62,7 @@ test('adminApi Reconnect Control functions issue authenticated GET, PUT, and POS
     setMemoryAdminToken,
     clearMemoryAdminToken,
   } = await loadVirtualJsxModule(
-    `export * from './src/utils/adminApi.js';`,
+    `export * from './admin-panel/src/adminApi.js';`,
     'admin-api-esm',
   )
   const calls = []

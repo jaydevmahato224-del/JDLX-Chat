@@ -1,0 +1,22 @@
+{
+  "name": "jdlx-chat-admin-panel",
+  "private": true,
+  "version": "1.0.0",
+  "description": "JDLX CHAT ADMIN PANEL — standalone administration app for JDLX Chat",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port 5179",
+    "build": "vite build",
+    "preview": "vite preview --port 5179"
+  },
+  "dependencies": {
+    "lucide-react": "^0.575.0",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.2.1",
+    "@vitejs/plugin-react": "^5.1.1",
+    "vite": "^7.3.1"
+  }
+}

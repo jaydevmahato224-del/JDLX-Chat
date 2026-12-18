@@ -11,7 +11,7 @@ test('Restart-required env overrides enforce strict boot cache persistence, roll
   const routes = read('backend/admin_control_routes.py')
   const database = read('backend/database.py')
   const migrationsBoot = read('backend/migrations_boot.py')
-  const adminPanel = read('src/pages/AdminPanel.jsx')
+  const adminPanel = read('admin-panel/src/AdminPanel.jsx')
 
   // Backend refuses silent boot cache failures and rolls back DB + runtime env + audit cleanly
   assert.match(routes, /strict_boot_write=False/)

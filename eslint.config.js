@@ -13,6 +13,7 @@ export default [
       'dist/',
       '.vercel/',
       'android/',
+      'admin-panel/',
       'node_modules/',
       'public/downloads/',
     ],

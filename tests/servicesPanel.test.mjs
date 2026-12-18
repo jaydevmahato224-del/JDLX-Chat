@@ -13,7 +13,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const read = (path) => readFileSync(join(root, path), 'utf8')
 
 test('admin API exposes the services-status endpoint', () => {
-  const api = read('src/utils/adminApi.js')
+  const api = read('admin-panel/src/adminApi.js')
   assert.match(api, /export async function getServicesStatus\(\)/)
   assert.match(api, /adminJson\('\/admin\/services-status'\)/)
 })
@@ -29,7 +29,7 @@ test('backend registers the services-status route behind admin auth', () => {
 })
 
 test('Admin Panel has a role-gated Services section with live refresh', () => {
-  const panel = read('src/pages/AdminPanel.jsx')
+  const panel = read('admin-panel/src/AdminPanel.jsx')
   assert.match(panel, /\{ id: 'services', label: 'Services', icon: Globe \}/)
   assert.match(panel, /sectionId === 'services'/)
   assert.match(panel, /SETTINGS_ROLES\.has\(role\)/)
