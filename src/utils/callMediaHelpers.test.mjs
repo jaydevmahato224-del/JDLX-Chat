@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { acquireCallMediaStream, describeCallMediaError } from './callMediaHelpers.js'
+import { CALL_VIDEO_CONSTRAINTS, acquireCallMediaStream, describeCallMediaError } from './callMediaHelpers.js'
 
 test('describeCallMediaError distinguishes video permissions, busy camera, and unsupported HTTPS context', () => {
   const unavailableErr = Object.assign(new Error('missing'), { code: 'MEDIA_UNAVAILABLE' })
@@ -34,7 +34,8 @@ test('acquireCallMediaStream falls back from ideal facingMode to plain video:tru
   })
   assert.equal(stream, fakeStream)
   assert.equal(seen.length, 2)
-  assert.deepEqual(seen[0].video, { facingMode: { ideal: 'user' } })
+  assert.deepEqual(seen[0].video, CALL_VIDEO_CONSTRAINTS)
+  assert.deepEqual(seen[0].video.facingMode, { ideal: 'user' })
   assert.equal(seen[1].video, true)
 })
 

@@ -736,6 +736,11 @@ export default function ChatConversation() {
   const [showGhostModal, setShowGhostModal] = useState(false)
   const [showStatusComposer, setShowStatusComposer] = useState(false)
   const [showViewedStatuses, setShowViewedStatuses] = useState(false)
+  const statusSectionHeaderRef = useRef(null)
+  const statusChevronRef = useRef(null)
+  const showViewedStatusesRef = useRef(showViewedStatuses)
+  showViewedStatusesRef.current = showViewedStatuses
+  const showStatusRingsRef = useRef(false)
   const [statusViewerState, setStatusViewerState] = useState(null)
   const [privacyShieldTarget, setPrivacyShieldTarget] = useState(null)
   const [isRefreshingKeys, setIsRefreshingKeys] = useState(false)
@@ -8739,6 +8744,239 @@ export default function ChatConversation() {
   const uploadingStatus = ['preparing', 'uploading', 'posting'].includes(statusUploadPhase)
   const hasStatuses = Boolean(myStatuses?.length || friendStatuses?.length || statusUploadPhase !== 'idle')
   const showStatusRings = hasStatuses && showViewedStatuses
+  showStatusRingsRef.current = showStatusRings
+
+  // Smart swipe on the Updates header: flick down to expand the stories,
+  // flick up to collapse them — the exact same toggle (and haptic) as the
+  // View/Hide button, so no state/business logic changes. Feedback is
+  // direct-DOM only (a small elastic shift on the header and the chevron
+  // rotation following the finger, then the existing CSS reveal animation
+  // takes over on release): no per-move re-renders, no fighting the
+  // stylesheet. Swipes in the page-scroll direction are left to native
+  // scrolling untouched.
+  useEffect(() => {
+    const headerEl = statusSectionHeaderRef.current
+    if (!headerEl || typeof window === 'undefined') return undefined
+    const chevronEl = statusChevronRef.current
+
+    const DECIDE_PX = 8
+    const TOGGLE_DISTANCE_PX = 48
+    const FLICK_DISTANCE_PX = 24
+    const FLICK_VELOCITY = 0.35 // px per ms
+    const PROGRESS_PX = 90
+    const MAX_HEADER_SHIFT_PX = 14
+
+    let phase = 'idle' // idle | pending | dragging | ignored
+    let intent = null // 'open' | 'close'
+    let startX = 0
+    let startY = 0
+    let lastY = 0
+    let lastTime = 0
+    let velocityY = 0
+    let dragDy = 0
+    let hasDragged = false
+    let activePointerId = null
+    let snapTimer = null
+    let clickSuppressTimer = null
+
+    const clamp = (v, min, max) => Math.min(max, Math.max(min, v))
+    const clearInlineFeedback = () => {
+      headerEl.style.transition = ''
+      headerEl.style.transform = ''
+      headerEl.style.willChange = ''
+      if (chevronEl) {
+        chevronEl.style.transition = ''
+        chevronEl.style.transform = ''
+        chevronEl.style.willChange = ''
+      }
+    }
+    const suppressNextClick = (event) => {
+      event.preventDefault()
+      event.stopPropagation()
+    }
+    const armClickSuppression = () => {
+      if (clickSuppressTimer) clearTimeout(clickSuppressTimer)
+      headerEl.addEventListener('click', suppressNextClick, true)
+      clickSuppressTimer = setTimeout(() => {
+        clickSuppressTimer = null
+        headerEl.removeEventListener('click', suppressNextClick, true)
+      }, 90)
+    }
+
+    const beginDragging = () => {
+      phase = 'dragging'
+      hasDragged = true
+      if (snapTimer) { clearTimeout(snapTimer); snapTimer = null }
+      headerEl.style.transition = 'none'
+      headerEl.style.willChange = 'transform'
+      if (chevronEl) {
+        chevronEl.style.transition = 'none'
+        chevronEl.style.willChange = 'transform'
+      }
+    }
+
+    const updateDragFrame = (clientY) => {
+      const now = performance.now()
+      const dt = now - lastTime
+      if (dt > 4) {
+        velocityY = velocityY * 0.4 + ((clientY - lastY) / dt) * 0.6
+        lastY = clientY
+        lastTime = now
+      }
+      dragDy = clientY - startY
+      const progress = clamp(Math.abs(dragDy) / PROGRESS_PX, 0, 1)
+      const shift = clamp(dragDy * 0.25, -MAX_HEADER_SHIFT_PX, MAX_HEADER_SHIFT_PX)
+      headerEl.style.transform = `translate3d(0, ${shift}px, 0)`
+      if (chevronEl) {
+        const base = showStatusRingsRef.current ? 180 : 0
+        const target = intent === 'open' ? 180 : intent === 'close' ? 0 : base
+        chevronEl.style.transform = `rotate(${base + (target - base) * progress}deg)`
+      }
+    }
+
+    const decidePhase = (clientX, clientY) => {
+      const dx = clientX - startX
+      const dy = clientY - startY
+      if (Math.abs(dx) < DECIDE_PX && Math.abs(dy) < DECIDE_PX) return
+      const open = showStatusRingsRef.current
+      const vertical = Math.abs(dy) > Math.abs(dx) * 1.15
+      intent = vertical ? (open ? (dy < 0 ? 'close' : null) : (dy > 0 ? 'open' : null)) : null
+      if (intent) beginDragging()
+      else phase = 'ignored'
+    }
+
+    const resetPending = () => {
+      phase = 'idle'
+      intent = null
+      dragDy = 0
+      velocityY = 0
+      hasDragged = false
+    }
+
+    const finishDrag = (cancelled = false) => {
+      const wasDragging = phase === 'dragging'
+      const finalDy = dragDy
+      const finalVelocity = velocityY
+      const finalIntent = intent
+      phase = 'idle'
+      intent = null
+      dragDy = 0
+      velocityY = 0
+      if (!wasDragging) return
+      if (hasDragged) armClickSuppression()
+      hasDragged = false
+
+      const dirVelocity = finalIntent === 'open' ? finalVelocity : -finalVelocity
+      const shouldToggle = !cancelled && finalIntent && (
+        Math.abs(finalDy) >= TOGGLE_DISTANCE_PX ||
+        (Math.abs(finalDy) >= FLICK_DISTANCE_PX && dirVelocity >= FLICK_VELOCITY)
+      )
+      let settledAngle = showStatusRingsRef.current ? 180 : 0
+      if (shouldToggle) {
+        triggerHaptic('light')
+        setShowViewedStatuses(!showViewedStatusesRef.current)
+        settledAngle = finalIntent === 'open' ? 180 : 0
+      }
+      headerEl.style.transition = 'transform 230ms cubic-bezier(0.22, 1, 0.36, 1)'
+      headerEl.style.transform = 'translate3d(0, 0, 0)'
+      if (chevronEl) {
+        chevronEl.style.transition = 'transform 230ms cubic-bezier(0.22, 1, 0.36, 1)'
+        chevronEl.style.transform = `rotate(${settledAngle}deg)`
+      }
+      if (snapTimer) clearTimeout(snapTimer)
+      snapTimer = setTimeout(() => { snapTimer = null; clearInlineFeedback() }, 250)
+    }
+
+    const beginPending = (clientX, clientY) => {
+      startX = clientX
+      startY = clientY
+      lastY = clientY
+      lastTime = performance.now()
+      velocityY = 0
+      dragDy = 0
+      intent = null
+      hasDragged = false
+      phase = 'pending'
+    }
+
+    const onTouchStart = (event) => {
+      if (event.touches.length !== 1) {
+        if (phase === 'dragging') finishDrag(true)
+        else resetPending()
+        return
+      }
+      const touch = event.touches[0]
+      beginPending(touch.clientX, touch.clientY)
+    }
+    const onTouchMove = (event) => {
+      if (phase === 'idle' || phase === 'ignored') return
+      if (event.touches.length !== 1) { finishDrag(true); return }
+      const touch = event.touches[0]
+      if (phase === 'pending') {
+        decidePhase(touch.clientX, touch.clientY)
+        if (phase !== 'dragging') return
+      }
+      if (phase === 'dragging') {
+        if (event.cancelable) event.preventDefault()
+        updateDragFrame(touch.clientY)
+      }
+    }
+    const onTouchEnd = () => {
+      if (phase === 'dragging') finishDrag(false)
+      else resetPending()
+    }
+    const onTouchCancel = () => {
+      if (phase === 'dragging') finishDrag(true)
+      else resetPending()
+    }
+    const onPointerMove = (event) => {
+      if (event.pointerId !== activePointerId) return
+      if (phase === 'pending') {
+        decidePhase(event.clientX, event.clientY)
+        if (phase !== 'dragging') return
+      }
+      if (phase === 'dragging') updateDragFrame(event.clientY)
+    }
+    const onPointerUp = (event) => {
+      if (event.pointerId !== activePointerId) return
+      activePointerId = null
+      window.removeEventListener('pointermove', onPointerMove)
+      window.removeEventListener('pointerup', onPointerUp)
+      window.removeEventListener('pointercancel', onPointerUp)
+      if (phase === 'dragging') finishDrag(event.type === 'pointercancel')
+      else resetPending()
+    }
+    const onPointerDown = (event) => {
+      if (event.pointerType === 'touch' || event.button !== 0) return
+      activePointerId = event.pointerId
+      beginPending(event.clientX, event.clientY)
+      window.addEventListener('pointermove', onPointerMove)
+      window.addEventListener('pointerup', onPointerUp)
+      window.addEventListener('pointercancel', onPointerUp)
+    }
+
+    headerEl.addEventListener('touchstart', onTouchStart, { passive: true })
+    headerEl.addEventListener('touchmove', onTouchMove, { passive: false })
+    headerEl.addEventListener('touchend', onTouchEnd, { passive: true })
+    headerEl.addEventListener('touchcancel', onTouchCancel, { passive: true })
+    headerEl.addEventListener('pointerdown', onPointerDown)
+    return () => {
+      if (snapTimer) clearTimeout(snapTimer)
+      if (clickSuppressTimer) clearTimeout(clickSuppressTimer)
+      headerEl.removeEventListener('click', suppressNextClick, true)
+      headerEl.removeEventListener('touchstart', onTouchStart)
+      headerEl.removeEventListener('touchmove', onTouchMove)
+      headerEl.removeEventListener('touchend', onTouchEnd)
+      headerEl.removeEventListener('touchcancel', onTouchCancel)
+      headerEl.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('pointermove', onPointerMove)
+      window.removeEventListener('pointerup', onPointerUp)
+      window.removeEventListener('pointercancel', onPointerUp)
+      clearInlineFeedback()
+    }
+    // Re-attaches only when the section mounts/unmounts; open state is read
+    // through refs so toggling never tears listeners down mid-settle.
+  }, [hasStatuses, featureFlags?.status_stories])
 
   useEffect(() => {
     if (uploadingStatus || statusUploadFailed) setShowViewedStatuses(true)
@@ -9871,15 +10109,8 @@ export default function ChatConversation() {
                   : 'border-white/[0.07] bg-[#0f1114] text-white'
               }`}
             >
-              <div className="relative z-10 flex min-h-[62px] items-center justify-between gap-3 px-3.5 py-2.5 sm:px-4">
+              <div ref={statusSectionHeaderRef} className="relative z-10 flex min-h-[62px] select-none items-center justify-between gap-3 px-3.5 py-2.5 sm:px-4">
                 <div className="flex min-w-0 items-center gap-2.5">
-                  <span className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-[13px] border shadow-sm ${
-                    isLight
-                      ? 'border-amber-200/80 bg-gradient-to-br from-amber-100 to-orange-50 text-amber-700'
-                      : 'border-amber-400/15 bg-gradient-to-br from-amber-400/20 to-orange-500/[0.07] text-amber-300'
-                  }`}>
-                    <Camera className="h-[17px] w-[17px]" strokeWidth={2.2} />
-                  </span>
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
                       <h2 className="text-[13px] font-extrabold tracking-[-0.01em]">Updates</h2>
@@ -9914,7 +10145,7 @@ export default function ChatConversation() {
                     </span>
                   )}
                   <span>{showStatusRings ? 'Hide' : 'View'}</span>
-                  <ChevronDown className={`h-3.5 w-3.5 transition-transform duration-300 ${showStatusRings ? 'rotate-180' : 'group-hover:translate-y-0.5'}`} />
+                  <ChevronDown ref={statusChevronRef} className={`h-3.5 w-3.5 transition-transform duration-300 ${showStatusRings ? 'rotate-180' : 'group-hover:translate-y-0.5'}`} />
                 </button>
               </div>
 

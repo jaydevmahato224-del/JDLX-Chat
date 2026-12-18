@@ -80,6 +80,16 @@
             android:turnScreenOn="true"
             android:theme="@style/AppTheme.NoActionBar" />
 
+        <!-- Ongoing-call foreground service: keeps the in-progress WebRTC call
+             alive when the user leaves the app or locks the screen. Started by
+             CallAudioPlugin at call start, stopped at hang-up; the type matches
+             the media the call actually uses (microphone, plus camera for
+             video) as Android 14 requires. -->
+        <service
+            android:name=".CallForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="microphone|camera" />
+
         <receiver
             android:name=".CallActionReceiver"
             android:exported="false" />
@@ -192,6 +202,12 @@
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Ongoing-call foreground service (microphone, and camera for video
+         calls) so an established call is not killed when the app goes to the
+         background or the screen locks. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
     <!-- Android 14+ screen-capture detection for the screenshot alert system. -->
     <uses-permission android:name="android.permission.DETECT_SCREEN_CAPTURE" />
 </manifest>

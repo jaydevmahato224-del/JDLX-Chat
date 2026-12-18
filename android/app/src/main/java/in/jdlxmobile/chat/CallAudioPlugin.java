@@ -39,6 +39,7 @@ public class CallAudioPlugin extends Plugin {
     private AudioManager audioManager;
     private PowerManager powerManager;
     private PowerManager.WakeLock proximityWakeLock;
+    private PowerManager.WakeLock partialWakeLock;
     private AudioManager.OnAudioFocusChangeListener focusListener;
     private AudioFocusRequest audioFocusRequest;
     private AudioDeviceCallback audioDeviceCallback;
@@ -361,6 +362,37 @@ public class CallAudioPlugin extends Plugin {
         }
     }
 
+    // Partial wakelock for the whole call (every audio route): without it the
+    // CPU suspends as soon as the screen locks or the app is backgrounded in
+    // loudspeaker/video mode, the WebView's WebRTC threads stall, and the peer
+    // hears the call cut. Timed acquire so a JS-side death can never leak the
+    // lock forever (the backend also retires active rows after four hours).
+    private void acquirePartialWakeLock() {
+        if (powerManager == null) return;
+        try {
+            if (partialWakeLock == null) {
+                partialWakeLock = powerManager.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "jdlxchat:CallActive"
+                );
+                partialWakeLock.setReferenceCounted(false);
+            }
+            if (!partialWakeLock.isHeld()) {
+                partialWakeLock.acquire(4L * 60L * 60L * 1000L);
+            }
+        } catch (Exception ignored) {
+            // Restricted device: the foreground service still protects the call.
+        }
+    }
+
+    private void releasePartialWakeLock() {
+        if (partialWakeLock != null && partialWakeLock.isHeld()) {
+            try {
+                partialWakeLock.release();
+            } catch (Exception ignored) { }
+        }
+    }
+
     private void setVolumeStream(int streamType) {
         Activity activity = getActivity();
         if (activity != null) {
@@ -404,6 +436,11 @@ public class CallAudioPlugin extends Plugin {
                 callActive = true;
                 setVolumeStream(AudioManager.STREAM_VOICE_CALL);
                 applySelectedRoute();
+                // Keep the process alive in the background for the whole call
+                // (Home button, app switch, screen lock). Both are
+                // best-effort: a refusal degrades to the previous behaviour.
+                acquirePartialWakeLock();
+                CallForegroundService.start(getContext(), isVideo);
                 // WebView WebRTC audio startup can reset the route right after
                 // start(); re-assert once so the chosen route sticks.
                 scheduleRouteSync();
@@ -453,6 +490,8 @@ public class CallAudioPlugin extends Plugin {
         callActive = false;
         route.start(false, ROUTE_LOUD, false, null);
         releaseProximityLock();
+        releasePartialWakeLock();
+        CallForegroundService.stop(getContext());
         stopBluetoothScoIfNeeded();
         if (audioManager == null) return;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {

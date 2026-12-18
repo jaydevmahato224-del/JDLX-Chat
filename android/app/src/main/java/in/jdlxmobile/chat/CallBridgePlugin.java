@@ -45,10 +45,11 @@ import javax.crypto.spec.GCMParameterSpec;
 @CapacitorPlugin(name = "CallBridge")
 public class CallBridgePlugin extends Plugin {
 
-    // ── System PiP (floating call outside the app) ──────────────────────────
+    // ── System PiP (floating video call outside the app) ────────────────────
     // JS keeps these in sync via syncCallPip while a call is on screen;
     // MainActivity reads them in onUserLeaveHint to enter PiP when the user
-    // leaves the app (Home / recents) mid-call.
+    // leaves the app (Home / recents) mid-call. Video calls only — see
+    // shouldArmSystemPip; voice calls rely on the ongoing-call notification.
     static volatile boolean pipCallActive = false;
     static volatile boolean pipIsVideo = false;
     static volatile boolean pipMuted = false;
@@ -65,6 +66,18 @@ public class CallBridgePlugin extends Plugin {
 
     public static boolean isPipCallActive() {
         return pipCallActive;
+    }
+
+    /**
+     * System PiP (the floating window outside the app) is video-only. A voice
+     * call that leaves the app shows just the ongoing-call notification from
+     * the foreground service and keeps running in the background — the PiP
+     * window, its actions and the JS PiP surface are all part of the video
+     * experience. Gating belongs here as well as in JS so no bundle version
+     * can re-arm auto-enter PiP for a voice call.
+     */
+    static boolean shouldArmSystemPip(boolean active, boolean isVideo) {
+        return active && isVideo;
     }
 
     public static PictureInPictureParams buildCallPipParams(Context context) {
@@ -169,9 +182,10 @@ public class CallBridgePlugin extends Plugin {
      */
     @PluginMethod
     public void syncCallPip(PluginCall call) {
-        pipCallActive = Boolean.TRUE.equals(call.getBoolean("active", false));
+        boolean requestedActive = Boolean.TRUE.equals(call.getBoolean("active", false));
         pipIsVideo = Boolean.TRUE.equals(call.getBoolean("isVideo", false));
         pipMuted = Boolean.TRUE.equals(call.getBoolean("muted", false));
+        pipCallActive = shouldArmSystemPip(requestedActive, pipIsVideo);
         Activity activity = getActivity();
         if (activity != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             try {

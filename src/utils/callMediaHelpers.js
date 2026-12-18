@@ -12,6 +12,18 @@ const CAMERA_OR_MIC_BUSY_ERRORS = new Set([
   'AbortError',
 ])
 
+// Ideal (never exact) capture size for calls: enough to recognise a face,
+// small enough that a weak uplink is not saturated by unconstrained 720p/1080p
+// capture before the adaptive bitrate ladder even gets a chance to react.
+// Browsers/devices that cannot meet these fall back to plain `video: true`
+// via the attempt list below.
+export const CALL_VIDEO_CONSTRAINTS = {
+  facingMode: { ideal: 'user' },
+  width: { ideal: 640, max: 1280 },
+  height: { ideal: 480, max: 720 },
+  frameRate: { ideal: 15, max: 24 },
+}
+
 const PERMISSION_DENIED_ERRORS = new Set([
   'NotAllowedError',
   'PermissionDeniedError',
@@ -95,7 +107,7 @@ export async function acquireCallMediaStream({
   if (warmMicTrack && wantVideo) {
     try {
       const videoStream = await tryGetUserMediaWithFallback(mediaDevices, [
-        { audio: false, video: { facingMode: { ideal: 'user' } } },
+        { audio: false, video: CALL_VIDEO_CONSTRAINTS },
         { audio: false, video: true },
       ])
       return createStream([warmMicTrack, ...videoStream.getVideoTracks()])
@@ -108,7 +120,7 @@ export async function acquireCallMediaStream({
   const baseAudio = { ...audioConstraints }
   const attempts = wantVideo
     ? [
-        { audio: baseAudio, video: { facingMode: { ideal: 'user' } } },
+        { audio: baseAudio, video: CALL_VIDEO_CONSTRAINTS },
         { audio: baseAudio, video: true },
         { audio: true, video: true },
       ]

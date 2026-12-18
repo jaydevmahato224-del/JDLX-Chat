@@ -1,32 +1,28 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.32",
-  "versionCode": 35,
+  "versionName": "1.2.33",
+  "versionCode": 36,
   "channel": "production",
-  "releaseTitle": "Deleted Chats Stay Deleted",
-  "releasedAt": "2026-12-17T18:23:19Z",
-  "sizeBytes": 4410056,
-  "sha256": "fcc16f10a86c30199f2c8b563dbf57ce5ac3b92c5a8015562750167c731a31cf",
+  "releaseTitle": "Calls That Keep Going",
+  "releasedAt": "2026-12-18T10:56:42Z",
+  "sizeBytes": 4413877,
+  "sha256": "8c599cedffcd2f1094b82486069f6853d9aa20b14bc0cfaa65ab56b121f88f68",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
-  "summary": "Fixes deleted chats coming back after logout and login. Delete Chat is now remembered on the server, so removed chats stay out of your list on every device until someone messages again.",
+  "summary": "Voice and video calls are now much more reliable: they keep running when the app goes into the background or the screen locks, automatically reconnect after a network drop instead of cutting, and video adapts smoothly on slow internet so conversation stays clear.",
   "highlights": [
     {
-      "category": "Privacy & About",
-      "description": "Updated Privacy Policy and Terms explain exactly how encryption, media, calls, contacts and ads work. The About page now lists every chat, call, sharing and privacy feature in one place."
+      "category": "Reliable Calls",
+      "description": "Calls stay connected in the background behind an ongoing-call notification, and a dropped network now reconnects on its own instead of ending the call. Talk in the background or on a weak connection without the call cutting."
     },
     {
-      "category": "Chat List Fix",
-      "description": "WhatsApp-style Delete Chat now stays deleted after logout, on the website and in the app, instead of the chat reappearing when you sign in again."
+      "category": "Smarter Call Windows",
+      "description": "Voice calls no longer open a floating window outside the app, and the in-app minimized voice bar can be dragged out of the way so the chat header stays reachable. Video picture-in-picture is unchanged."
     },
     {
-      "category": "Unfriend Cleanup",
-      "description": "Never-messaged chats of removed friends no longer show as empty rows in your chat list. Chats with real history stay available, exactly as before."
-    },
-    {
-      "category": "Messages Bring Chats Back",
-      "description": "If either person messages again, the chat reappears in the list as usual. Clear Chat History still just empties the chat and keeps it listed."
+      "category": "Updates Section Polish",
+      "description": "The Updates header is cleaner without the camera badge, and you can now swipe the header down to show status updates or swipe up to hide them, in addition to the View/Hide button."
     }
   ]
 }

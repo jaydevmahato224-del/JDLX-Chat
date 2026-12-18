@@ -150,7 +150,9 @@ export default function CallScreen({ nickname }) {
   const pipRemoteVideoRef = useRef(null)
   const pipLocalVideoRef = useRef(null)
   const pipTileRef = useRef(null)
+  const voiceBarRef = useRef(null)
   const pipDragRef = useRef({ active: false, pointerId: null, startX: 0, startY: 0, origX: 0, origY: 0, moved: false })
+  const voiceBarDragMovedAtRef = useRef(0)
   // Tone bookkeeping: one "picked up" cue per call, and the end cue only for a
   // call that had actually been answered.
   const connectedTonePlayedRef = useRef(false)
@@ -177,14 +179,15 @@ export default function CallScreen({ nickname }) {
 
   const isVideo = activeCall?.callType === 'video'
 
-  // Keep a dragged PiP tile reachable if the viewport shrinks (rotation,
-  // desktop resize, foldable posture change) while it is minimized: nudge the
-  // offset just enough to bring the tile back inside the visible area.
+  // Keep a dragged PiP tile (video) or minimized voice bar reachable if the
+  // viewport shrinks (rotation, desktop resize, foldable posture change)
+  // while minimized: nudge the offset just enough to bring it back inside
+  // the visible area.
   useEffect(() => {
-    if (!callIsMinimized || !isVideo) return undefined
+    if (!callIsMinimized) return undefined
     const PIP_VIEWPORT_MARGIN = 8
     const clampPipToViewport = () => {
-      const el = pipTileRef.current
+      const el = isVideo ? pipTileRef.current : voiceBarRef.current
       if (!el) return
       const rect = el.getBoundingClientRect()
       let dx = 0
@@ -222,8 +225,12 @@ export default function CallScreen({ nickname }) {
   const wasMinimizedBeforePipRef = useRef(false)
 
   useEffect(() => {
+    // System PiP (floating window outside the app) is video-only. A voice
+    // call never arms it: leaving the app shows just the ongoing-call
+    // notification (foreground service), which stays until disconnect. The
+    // native bridge enforces the same gate, so this is belt and braces.
     syncNativeCallPip({
-      active: Boolean(activeCall),
+      active: Boolean(activeCall) && Boolean(isVideo),
       isVideo: Boolean(isVideo),
       muted: Boolean(callIsMuted),
     })
@@ -320,6 +327,35 @@ export default function CallScreen({ nickname }) {
     return subscribeNativeAudioRoutes(applyNativeAudioRoutesPayload)
   }, [showCallScreen, syncNativeAudioRoutes, applyNativeAudioRoutesPayload])
 
+  // Keep the screen awake for the whole call (web/PWA path; Android uses its
+  // foreground service + partial wakelock). A screen that sleeps mid-call lets
+  // the OS throttle the WebView timers that drive signaling and stats.
+  useEffect(() => {
+    if (!showCallScreen || typeof navigator === 'undefined' || !navigator.wakeLock) return undefined
+    let lock = null
+    let cancelled = false
+    const acquire = async () => {
+      if (cancelled || lock?.released === false) return
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
+      try {
+        lock = await navigator.wakeLock.request('screen')
+      } catch {
+        lock = null
+      }
+    }
+    acquire()
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') acquire()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      cancelled = true
+      document.removeEventListener('visibilitychange', onVisibility)
+      try { lock?.release?.().catch?.(() => {}) } catch { /* ignore */ }
+      lock = null
+    }
+  }, [showCallScreen])
+
   // Poll live WebRTC transport stats when connected so signal quality bars stay accurate.
   useEffect(() => {
     if (!showCallScreen) {
@@ -341,6 +377,9 @@ export default function CallScreen({ nickname }) {
           connectionState: callConnectionState,
           ...metrics,
         }))
+        // Adaptive video bitrate from the same sample (voice-only calls are a
+        // no-op inside the store action).
+        useChatStore.getState().adaptCallVideoBitrate(metrics)
       } catch {
         if (!cancelled) {
           setCallQuality(computeCallQualityFromStats({ connectionState: callConnectionState }))
@@ -732,9 +771,76 @@ export default function CallScreen({ nickname }) {
       )
     }
 
+    // Minimized voice bar drag (same clamp rules as the video PiP tile):
+    // the bar starts parked over the app header, so it must be movable out
+    // of the way for the UI underneath to stay usable. Drags start anywhere
+    // except the control cluster; a plain tap (no movement) still hits the
+    // normal buttons, and the click trailing a real drag is swallowed.
+    const onVoiceBarPointerMove = (e) => {
+      const drag = pipDragRef.current
+      if (!drag.active || drag.pointerId !== e.pointerId) return
+      const dx = e.clientX - drag.startX
+      const dy = e.clientY - drag.startY
+      if (Math.hypot(dx, dy) > 6) drag.moved = true
+      if (!drag.moved) return
+      const margin = 8
+      const minDx = margin - drag.rectLeft
+      const maxDx = (window.innerWidth - margin) - drag.rectRight
+      const minDy = margin - drag.rectTop
+      const maxDy = (window.innerHeight - margin) - drag.rectBottom
+      const clampedDx = Math.min(maxDx, Math.max(minDx, dx))
+      const clampedDy = Math.min(maxDy, Math.max(minDy, dy))
+      setPipOffset({ x: drag.origX + clampedDx, y: drag.origY + clampedDy })
+    }
+    const onVoiceBarPointerUp = (e) => {
+      const drag = pipDragRef.current
+      if (drag.pointerId !== e.pointerId) return
+      drag.active = false
+      if (drag.moved) voiceBarDragMovedAtRef.current = Date.now()
+      window.removeEventListener('pointermove', onVoiceBarPointerMove)
+      window.removeEventListener('pointerup', onVoiceBarPointerUp)
+      window.removeEventListener('pointercancel', onVoiceBarPointerUp)
+    }
+    const onVoiceBarPointerDown = (e) => {
+      if (e.target.closest?.('[data-call-bar-controls]')) return
+      const rect = (voiceBarRef.current || e.currentTarget).getBoundingClientRect()
+      pipDragRef.current = {
+        active: true,
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        origX: pipOffset.x,
+        origY: pipOffset.y,
+        moved: false,
+        rectLeft: rect.left,
+        rectTop: rect.top,
+        rectRight: rect.right,
+        rectBottom: rect.bottom,
+      }
+      window.addEventListener('pointermove', onVoiceBarPointerMove)
+      window.addEventListener('pointerup', onVoiceBarPointerUp)
+      window.addEventListener('pointercancel', onVoiceBarPointerUp)
+    }
+    const onVoiceBarClickCapture = (e) => {
+      if (Date.now() - voiceBarDragMovedAtRef.current < 300) {
+        voiceBarDragMovedAtRef.current = 0
+        e.preventDefault()
+        e.stopPropagation()
+      }
+    }
+
     return (
       <div className="pointer-events-none fixed inset-x-3 top-[max(0.75rem,env(safe-area-inset-top,0px))] z-[105] flex justify-center">
-        <div className={`pointer-events-auto animate-popover-spring flex w-full max-w-md flex-col gap-2 rounded-2xl border px-3 py-2.5 shadow-2xl backdrop-blur-md ${isLight ? 'border-amber-500/30 bg-white/95 shadow-slate-900/15' : 'border-amber-400/30 bg-[#0c0d10]/95 shadow-black/70'}`}>
+        {/* Drag wrapper: the entrance animation's transform lives on the
+            card inside, so the drag transform here is never overridden. */}
+        <div
+          ref={voiceBarRef}
+          style={{ transform: `translate3d(${pipOffset.x}px, ${pipOffset.y}px, 0)`, touchAction: 'none' }}
+          onPointerDown={onVoiceBarPointerDown}
+          onClickCapture={onVoiceBarClickCapture}
+          className="pointer-events-auto w-full max-w-md cursor-grab select-none active:cursor-grabbing"
+        >
+        <div className={`animate-popover-spring flex w-full flex-col gap-2 rounded-2xl border px-3 py-2.5 shadow-2xl backdrop-blur-md ${isLight ? 'border-amber-500/30 bg-white/95 shadow-slate-900/15' : 'border-amber-400/30 bg-[#0c0d10]/95 shadow-black/70'}`}>
           <div className="flex items-center justify-between gap-2">
             <button
               type="button"
@@ -761,7 +867,7 @@ export default function CallScreen({ nickname }) {
               </div>
             </button>
 
-            <div className="flex shrink-0 items-center gap-1.5">
+            <div className="flex shrink-0 items-center gap-1.5" data-call-bar-controls="true">
               <button
                 type="button"
                 onClick={cycleSpeakerModeForMiniBar}
@@ -810,12 +916,14 @@ export default function CallScreen({ nickname }) {
           {audioBlocked && (
             <button
               type="button"
+              data-call-bar-controls="true"
               onClick={playRemoteAudio}
               className={`flex w-full items-center justify-center gap-1.5 rounded-xl border border-amber-400/30 bg-amber-500/15 py-2 text-xs font-semibold active:scale-[0.99] cursor-pointer ${amberText}`}
             >
               <Volume2 className="h-4 w-4" /> Tap to hear the call
             </button>
           )}
+        </div>
         </div>
       </div>
     )

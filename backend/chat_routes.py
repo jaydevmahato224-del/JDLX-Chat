@@ -12856,6 +12856,46 @@ def chat_call_offer(room_id):
         if chat_block_exists(cursor, my_id, other_id):
             return error_response("You can't call this user.", 403)
 
+        # ICE restart: the caller re-offers on the SAME live row after a
+        # network drop (fresh ICE ufrag). This branch only replaces offer_sdp
+        # and refreshes the heartbeat — state, answered_at and the candidate
+        # list are untouched, so call timing/history and the normal offer
+        # flow below are unaffected. The callee is woken with a call_offer
+        # broadcast (its /call/state poll is the fallback) but NOT push-rung:
+        # the call is already established on both phones.
+        if data.get('restart') and data.get('call_id') is not None:
+            cursor.execute(
+                """SELECT id, state, caller_id FROM official_chat_calls
+                   WHERE id = ? AND room_id = ?""",
+                (str(data.get('call_id')), room_id),
+            )
+            live_call = cursor.fetchone()
+            if not live_call or live_call['caller_id'] != my_id or live_call['state'] not in ('ringing', 'active'):
+                return error_response("No live call to restart", 404)
+            now_ts = int(time.time())
+            cursor.execute(
+                "UPDATE official_chat_calls SET offer_sdp = ?, last_seen = ? WHERE id = ?",
+                (offer_sdp, now_ts, live_call['id']),
+            )
+            conn.commit()
+            try:
+                broadcast_supabase_chat_event([(
+                    f"chat_user_{other_id}",
+                    "call_offer",
+                    {
+                        "room_id": room_id,
+                        "call_id": live_call['id'],
+                        "offer_sdp": offer_sdp,
+                        "restart": True,
+                    },
+                )])
+            except Exception as bcast_err:
+                logger.debug("Call restart broadcast failed for %s: %s", other_id, bcast_err)
+            return success_response(
+                {"call_id": live_call['id'], "call_type": call_type, "state": live_call['state'], "restart": True},
+                "Call restart offered"
+            )
+
         # Expire stale rows first: a 'ringing' row whose caller vanished
         # (closed the tab mid-ring) or an 'active' row abandoned long ago
         # would otherwise block every new offer for this room with 409 forever.
@@ -12984,6 +13024,53 @@ def chat_call_answer(room_id):
     conn = get_db()
     try:
         cursor = conn.cursor()
+        # ICE restart answer: the callee re-answers the caller's restart offer
+        # on the same ACTIVE row. Only answer_sdp + heartbeat change;
+        # answered_at (talk-time accounting) and state stay as they are. The
+        # caller is woken with the usual call_answered broadcast (now flagged
+        # restart) so it applies the new answer immediately.
+        if data.get('restart'):
+            cursor.execute(
+                """SELECT c.id, c.caller_id, c.callee_id, c.state
+                   FROM official_chat_calls c
+                   JOIN official_chat_rooms r ON r.id = c.room_id
+                   WHERE c.room_id = ? AND c.state = 'active'
+                     AND r.room_type = 'direct'
+                     AND (r.user_id = ? OR r.user_two_id = ?)
+                   AND c.id = COALESCE(?, c.id)
+                   ORDER BY c.id DESC LIMIT 1""",
+                (room_id, my_id, my_id, str(data.get('call_id')) if data.get('call_id') is not None else None),
+            )
+            active_call = cursor.fetchone()
+            if not active_call:
+                return error_response("No active call to restart", 404)
+            if active_call['caller_id'] == my_id:
+                return error_response("You cannot answer your own call", 403)
+            if chat_block_exists(cursor, my_id, active_call['caller_id']):
+                return error_response("You can't answer a call from this user.", 403)
+            cursor.execute(
+                "UPDATE official_chat_calls SET answer_sdp = ?, last_seen = ? WHERE id = ? AND state = 'active'",
+                (answer_sdp, int(time.time()), active_call['id']),
+            )
+            conn.commit()
+            try:
+                broadcast_supabase_chat_event([(
+                    f"chat_user_{active_call['caller_id']}",
+                    "call_answered",
+                    {
+                        "room_id": room_id,
+                        "call_id": active_call['id'],
+                        "answer_sdp": answer_sdp,
+                        "restart": True,
+                    },
+                )])
+            except Exception as bcast_err:
+                logger.debug("Call restart answer broadcast failed for %s: %s", active_call['caller_id'], bcast_err)
+            return success_response(
+                {"state": "active", "call_id": active_call['id'], "restart": True},
+                "Call restart answered"
+            )
+
         # Membership check and the ringing row in ONE statement: this used to be
         # two Turso round-trips (1-2.5s each) in front of the answer, which is
         # exactly the wait the callee feels as "Connecting…".

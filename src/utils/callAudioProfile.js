@@ -22,6 +22,10 @@ export const CALL_OPUS_FMTP = {
   stereo: '0',
   'sprop-stereo': '0',
   useinbandfec: '1',
+  // DTX stops sending silence packets entirely. On a weak/congested link the
+  // saved airtime goes to actual speech instead of comfort-noise frames, and
+  // speech itself is unchanged (FEC still covers lossy bursts).
+  usedtx: '1',
   minptime: '10'
 }
 

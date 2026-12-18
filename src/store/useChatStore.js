@@ -82,8 +82,18 @@ import {
   getNativeCallAudioRoutes,
   stopNativeCallAudio,
   unlockRemoteAudio,
+  playRemoteCallAudio,
   stopRemoteCallAudio
 } from '../utils/callAudio'
+import {
+  CALL_ICE_DISCONNECTED_GRACE_MS,
+  CALL_ICE_RESTART_MAX_ATTEMPTS,
+  VIDEO_BITRATE_LADDER,
+  applyCallVideoBitrate,
+  decideIceRestart,
+  iceRestartRetryDelayMs,
+  stepVideoBitrateState,
+} from '../utils/callReliability'
 import { playSound, stopAllCallSounds, unlockSounds } from '../utils/sounds'
 import {
   createBackedUpIdentityKeypair,
@@ -266,11 +276,15 @@ const createIceBatcher = (roomId, getToken, getCallId) => {
     }
 
     if (retryable) {
-      if (retries < 3) {
+      // A weak link (2G/congested tower) can stall each POST for seconds, and
+      // the old 3 strikes dropped the batch — a dropped batch is a silent call
+      // that never recovers. Six bounded strikes with a capped backoff keeps
+      // trying through a slow patch while still giving up on a dead call.
+      if (retries < 6) {
         retries += 1
         // Put them back at the FRONT: ICE candidate order matters.
         batch.unshift(...candidates)
-        schedule(600 * retries)
+        schedule(Math.min(600 * retries, 4000))
         return
       }
       retries = 0
@@ -301,6 +315,50 @@ const createIceBatcher = (roomId, getToken, getCallId) => {
 const appliedCallCandidates = new Set()
 const pendingCallCandidates = []
 let callAnswerApplied = false
+// ICE-restart bookkeeping. A transient 'failed' (network handover, tunnel,
+// background CPU throttle) used to end the call on the spot; now the caller
+// re-offers with iceRestart a bounded number of times and only then gives up.
+// The callee never offers — it re-answers the restart offer (see
+// applyCallRestartOffer). All of this resets in cleanupCallResources().
+let callRestartAttempts = 0
+let callRestartInFlight = false
+let callRestartAnswerInFlight = false
+let callRestartTimer = null
+let callDisconnectedSince = 0
+let callDisconnectedTimer = null
+// The offer SDP the callee last answered (raw, as stored by the backend), so a
+// changed offer_sdp on a later poll is recognised as a restart offer.
+let callAppliedOfferSdp = null
+// The restart answer last POSTed successfully, so a duplicate restart offer
+// (broadcast + poll) never re-answers, while a failed POST can be retried by
+// re-sending the answer that is already the local description.
+let callRestartPostedAnswerSdp = null
+// Live ICE batcher of the current call (created inside initiate/answer), so a
+// restart can flush candidates gathered by the restarted peer connection.
+let activeCallIceBatcher = null
+// Adaptive video bitrate state (see callReliability.stepVideoBitrateState).
+let callVideoBitrateLevel = 0
+let callVideoFairStreak = 0
+let callVideoGoodStreak = 0
+
+const clearCallRestartTimers = () => {
+  if (callRestartTimer) { clearTimeout(callRestartTimer); callRestartTimer = null }
+  if (callDisconnectedTimer) { clearTimeout(callDisconnectedTimer); callDisconnectedTimer = null }
+}
+
+const resetCallRestartState = () => {
+  clearCallRestartTimers()
+  callRestartAttempts = 0
+  callRestartInFlight = false
+  callRestartAnswerInFlight = false
+  callDisconnectedSince = 0
+  callAppliedOfferSdp = null
+  callRestartPostedAnswerSdp = null
+  activeCallIceBatcher = null
+  callVideoBitrateLevel = 0
+  callVideoFairStreak = 0
+  callVideoGoodStreak = 0
+}
 // Every start attempt gets a generation. cleanupCallResources() bumps it, so an
 // initiateCall still awaiting the mic prompt / ICE fetch can tell the user
 // cancelled and must not resurrect the call when those promises resolve.
@@ -683,6 +741,19 @@ const wakeCallWatcher = () => {
 const waitForCallWatcherTick = (ms) => new Promise((resolve) => {
   const timer = setTimeout(() => { callWatcherWake = null; resolve() }, ms)
   callWatcherWake = () => { clearTimeout(timer); callWatcherWake = null; resolve() }
+})
+
+// Same wake-up trick for the in-call state poller. Hidden WebViews throttle
+// timers hard, so after the user returns from background the next poll used to
+// wait out the remainder of a throttled sleep (answer/candidates/end all
+// arrive late). resumeCallTransport() wakes the sleep for an immediate poll.
+let callPollWake = null
+const wakeCallPoll = () => {
+  if (typeof callPollWake === 'function') callPollWake()
+}
+const waitForCallPollTick = (ms) => new Promise((resolve) => {
+  const timer = setTimeout(() => { callPollWake = null; resolve() }, ms)
+  callPollWake = () => { clearTimeout(timer); callPollWake = null; resolve() }
 })
 
 // ICE config rarely changes, and fetching it on every call put a network
@@ -5610,6 +5681,18 @@ export const useChatStore = create((set, get) => ({
             get().startCallTimer()
             get().applyCallAnswer(payload.answer_sdp)
           })
+          .on('broadcast', { event: 'call_offer' }, (ev) => {
+            // Caller ICE-restart offer: only the callee acts on it (re-answer),
+            // and only for the call it is actually in. The /call/state poll
+            // remains the fallback when this broadcast is missed.
+            const payload = ev?.payload || {}
+            if (!payload.restart || !payload.offer_sdp) return
+            const call = get().activeCall
+            if (!call) return
+            if (payload.room_id && String(payload.room_id) !== String(call.roomId)) return
+            if (payload.call_id && !sameId(call.callId, payload.call_id)) return
+            get().applyCallRestartOffer(payload.offer_sdp)
+          })
           .on('broadcast', { event: 'call_ice' }, (ev) => {
             const payload = ev?.payload || {}
             const call = get().activeCall
@@ -6474,6 +6557,8 @@ export const useChatStore = create((set, get) => ({
     appliedCallCandidates.clear()
     pendingCallCandidates.length = 0
     callAnswerApplied = false
+    resetCallRestartState()
+    wakeCallPoll()
     if (state.callAbortController) {
       try { state.callAbortController.abort() } catch {}
       set({ callAbortController: null })
@@ -6662,20 +6747,51 @@ export const useChatStore = create((set, get) => ({
   handleCallPeerConnectionState: (state) => {
     set({ callConnectionState: state })
     const active = get().activeCall
-    if (state === 'connected' && active) {
-      if (active.state !== 'active' || active._answering) {
-        set((s) => (
-          s.activeCall
-            ? { activeCall: { ...s.activeCall, state: 'active', _answering: false } }
-            : {}
-        ))
+    if (state === 'connected') {
+      // Media is flowing again (initial connect or a successful restart):
+      // forget the outage so a later blip gets a fresh restart budget.
+      clearCallRestartTimers()
+      callRestartAttempts = 0
+      callRestartInFlight = false
+      callDisconnectedSince = 0
+      if (active) {
+        if (active.state !== 'active' || active._answering) {
+          set((s) => (
+            s.activeCall
+              ? { activeCall: { ...s.activeCall, state: 'active', _answering: false } }
+              : {}
+          ))
+        }
+        get().startCallTimer()
       }
-      get().startCallTimer()
+      return
+    }
+    if (state === 'disconnected') {
+      // Browsers report 'disconnected' for transient trouble that often heals
+      // by itself (a tower handover, a brief stall). Restarting instantly
+      // would renegotiate on every hiccup, so wait out a grace window and
+      // only restart if the connection is still down when it expires.
+      if (!callDisconnectedSince) callDisconnectedSince = Date.now()
+      if (!callDisconnectedTimer) {
+        callDisconnectedTimer = setTimeout(() => {
+          callDisconnectedTimer = null
+          if (get().callConnectionState === 'disconnected') {
+            get().attemptCallIceRestart('disconnected')
+          }
+        }, CALL_ICE_DISCONNECTED_GRACE_MS)
+      }
       return
     }
     if (state === 'failed') {
+      callDisconnectedSince = 0
+      if (callDisconnectedTimer) { clearTimeout(callDisconnectedTimer); callDisconnectedTimer = null }
+      // 'failed' used to hang up immediately, so one network blip killed an
+      // otherwise healthy call. The caller now re-offers (ICE restart) a
+      // bounded number of times; attemptCallIceRestart ends the call only
+      // when that budget is exhausted. The callee waits for the restart
+      // offer (its own consent checks fail into the same path on the caller).
       if (get().activeCall) {
-        get().endCall({ reason: 'failed' })
+        get().attemptCallIceRestart('failed')
       } else {
         get().cleanupCallResources()
       }
@@ -6683,6 +6799,211 @@ export const useChatStore = create((set, get) => ({
     }
     if (state === 'closed' && (get().activeCall || get().callPeerConnection)) {
       get().cleanupCallResources()
+    }
+  },
+
+  // Caller-side ICE restart: re-offer with a fresh ICE ufrag and let the
+  // callee re-answer (applyCallRestartOffer). Runs only from a stable
+  // signaling state; while ringing (have-local-offer) it waits and re-checks
+  // instead of burning an attempt. Returns true when a restart offer posted.
+  attemptCallIceRestart: async (reason = 'failed') => {
+    const pc = get().callPeerConnection
+    const activeCall = get().activeCall
+    const myId = get().chatUser?.id
+    const token = get().chatToken
+    if (!pc || !activeCall || !myId || !token || !activeCall.callId) return false
+    const decision = decideIceRestart({
+      connectionState: pc.connectionState,
+      signalingState: pc.signalingState,
+      attempts: callRestartAttempts,
+      inFlight: callRestartInFlight,
+      isCaller: String(activeCall.callerId) === String(myId),
+    })
+    if (decision.action === 'none') return false
+    if (decision.action === 'wait') {
+      if (callRestartTimer) clearTimeout(callRestartTimer)
+      callRestartTimer = setTimeout(() => {
+        callRestartTimer = null
+        get().attemptCallIceRestart(reason)
+      }, decision.delayMs)
+      return false
+    }
+    if (decision.action === 'giveup') {
+      if (get().activeCall) get().endCall({ reason: 'failed' })
+      else get().cleanupCallResources()
+      return false
+    }
+
+    callRestartInFlight = true
+    callRestartAttempts += 1
+    // The answer to the restart offer must be applicable even though the
+    // first answer already was (applyCallAnswer's exactly-once guard).
+    callAnswerApplied = false
+    // Candidates gathered for the old ufrag must not block the new ones:
+    // the poll re-delivers the full stored list, and re-adding a stale
+    // candidate is harmless while a missed new one is a silent call.
+    appliedCallCandidates.clear()
+    try {
+      if (typeof pc.restartIce === 'function') pc.restartIce()
+      const offer = await pc.createOffer({ iceRestart: true })
+      const offerSdp = applyLowDataAudioSdp(offer.sdp)
+      await pc.setLocalDescription({ type: offer.type, sdp: offerSdp })
+      await applyCallAudioBitrate(pc)
+      if (activeCall.callType === 'video') {
+        await applyCallVideoBitrate(pc, VIDEO_BITRATE_LADDER[callVideoBitrateLevel])
+      }
+      if (get().callPeerConnection !== pc || !get().activeCall) return false
+      const res = await apiFetch(`/chat/rooms/${activeCall.roomId}/call/offer`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({
+          call_type: activeCall.callType || 'voice',
+          offer_sdp: offerSdp,
+          call_id: activeCall.callId,
+          restart: true,
+        }),
+        timeoutMs: 15000,
+      })
+      const json = await res.json().catch(() => null)
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.error || json?.message || 'Call restart offer failed')
+      }
+      if (get().callPeerConnection !== pc || !get().activeCall) return false
+      callAppliedOfferSdp = offerSdp
+      activeCallIceBatcher?.flush()
+      return true
+    } catch (e) {
+      console.warn('call ICE restart offer failed:', e)
+      // Transient signaling failure (weak link): retry after a backoff while
+      // budget remains and the connection is still down, instead of waiting
+      // for a state event that may never fire again.
+      callRestartInFlight = false
+      const stillDown = get().callPeerConnection === pc
+        && (pc.connectionState === 'failed' || pc.connectionState === 'disconnected')
+      if (stillDown && callRestartAttempts < CALL_ICE_RESTART_MAX_ATTEMPTS && get().activeCall) {
+        if (callRestartTimer) clearTimeout(callRestartTimer)
+        callRestartTimer = setTimeout(() => {
+          callRestartTimer = null
+          get().attemptCallIceRestart(reason)
+        }, iceRestartRetryDelayMs(callRestartAttempts))
+      } else if (stillDown && pc.connectionState === 'failed' && get().activeCall) {
+        get().endCall({ reason: 'failed' })
+      }
+      return false
+    } finally {
+      callRestartInFlight = false
+    }
+  },
+
+  // Callee-side ICE restart: answer the caller's restart offer. Reached from
+  // the 'call_offer' broadcast and from the /call/state poll (offer changed),
+  // both guarded so the same offer is answered exactly once per POST success.
+  applyCallRestartOffer: async (offerSdp) => {
+    const pc = get().callPeerConnection
+    const call = get().activeCall
+    const myId = get().chatUser?.id
+    const token = get().chatToken
+    if (!pc || !call || !offerSdp || !myId || !token || callRestartAnswerInFlight) return false
+    // Only the callee answers offers; the caller created this one.
+    if (String(call.callerId) === String(myId)) return false
+    if (call.state !== 'active') return false
+
+    const sameSdp = (a, b) => String(a || '').trim() === String(b || '').trim()
+    const remoteAlreadyThisOffer = pc.remoteDescription
+      && sameSdp(pc.remoteDescription.sdp, get().sanitizeRemoteSdp(offerSdp))
+    const hasLocalAnswer = pc.localDescription?.type === 'answer'
+    if (remoteAlreadyThisOffer && callRestartPostedAnswerSdp) return false
+
+    callRestartAnswerInFlight = true
+    try {
+      let answerSdp
+      if (remoteAlreadyThisOffer && hasLocalAnswer) {
+        // A previous POST of this answer failed transiently (weak link):
+        // the local description is already correct, just post it again.
+        answerSdp = pc.localDescription.sdp
+      } else {
+        if (pc.signalingState !== 'stable') return false
+        await pc.setRemoteDescription({ type: 'offer', sdp: get().sanitizeRemoteSdp(offerSdp) })
+        if (get().callPeerConnection !== pc) return false
+        callAppliedOfferSdp = offerSdp
+        appliedCallCandidates.clear()
+        const answer = await pc.createAnswer()
+        answerSdp = applyLowDataAudioSdp(answer.sdp)
+        await pc.setLocalDescription({ type: answer.type, sdp: answerSdp })
+        await applyCallAudioBitrate(pc)
+        if (call.callType === 'video') {
+          await applyCallVideoBitrate(pc, VIDEO_BITRATE_LADDER[callVideoBitrateLevel])
+        }
+        if (get().callPeerConnection !== pc) return false
+        for (const init of pendingCallCandidates.splice(0)) {
+          try { await pc.addIceCandidate(init) } catch { /* stale candidate */ }
+        }
+      }
+      const res = await apiFetch(`/chat/rooms/${call.roomId}/call/answer`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({ answer_sdp: answerSdp, call_id: call.callId, restart: true }),
+        timeoutMs: 15000,
+      })
+      const json = await res.json().catch(() => null)
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.error || json?.message || 'Call restart answer failed')
+      }
+      if (get().callPeerConnection !== pc) return false
+      callRestartPostedAnswerSdp = answerSdp
+      return true
+    } catch (e) {
+      console.warn('apply call restart offer failed:', e)
+      return false
+    } finally {
+      callRestartAnswerInFlight = false
+    }
+  },
+
+  // Adaptive video bitrate: called with each stats sample while connected.
+  // Voice is untouched (fixed low-data profile); only the video sender's
+  // ceiling moves, and only when the ladder step actually changes.
+  adaptCallVideoBitrate: async (metrics) => {
+    const pc = get().callPeerConnection
+    if (!pc || get().activeCall?.callType !== 'video') return
+    const stepped = stepVideoBitrateState({
+      level: callVideoBitrateLevel,
+      fairStreak: callVideoFairStreak,
+      goodStreak: callVideoGoodStreak,
+    }, metrics || {})
+    callVideoBitrateLevel = stepped.level
+    callVideoFairStreak = stepped.fairStreak
+    callVideoGoodStreak = stepped.goodStreak
+    if (!stepped.changed) return
+    await applyCallVideoBitrate(pc, VIDEO_BITRATE_LADDER[stepped.level])
+  },
+
+  // Foreground/background catch-up: wake the throttled pollers for an
+  // immediate state poll, replay remote audio the OS may have paused, and
+  // restart ICE when the connection died (or stayed down) while hidden.
+  resumeCallTransport: () => {
+    const state = get()
+    if (!state.activeCall) return
+    wakeCallPoll()
+    wakeCallWatcher()
+    if (state.callRemoteStream) {
+      playRemoteCallAudio(state.callRemoteStream).catch(() => {})
+    }
+    const pc = state.callPeerConnection
+    if (!pc) return
+    if (pc.connectionState === 'failed') {
+      state.attemptCallIceRestart('failed')
+    } else if (pc.connectionState === 'disconnected') {
+      const downFor = callDisconnectedSince ? Date.now() - callDisconnectedSince : 0
+      if (!callDisconnectedSince || downFor >= CALL_ICE_DISCONNECTED_GRACE_MS) {
+        state.attemptCallIceRestart('disconnected')
+      }
     }
   },
 
@@ -6838,13 +7159,23 @@ export const useChatStore = create((set, get) => ({
       try {
         newStream = await navigator.mediaDevices.getUserMedia({
           audio: false,
-          video: { facingMode: { exact: nextFacing } }
+          video: {
+            facingMode: { exact: nextFacing },
+            width: { ideal: 640, max: 1280 },
+            height: { ideal: 480, max: 720 },
+            frameRate: { ideal: 15, max: 24 },
+          }
         })
       } catch {
         try {
           newStream = await navigator.mediaDevices.getUserMedia({
             audio: false,
-            video: { facingMode: { ideal: nextFacing } }
+            video: {
+              facingMode: { ideal: nextFacing },
+              width: { ideal: 640, max: 1280 },
+              height: { ideal: 480, max: 720 },
+              frameRate: { ideal: 15, max: 24 },
+            }
           })
         } catch {
           newStream = null
@@ -6963,7 +7294,12 @@ export const useChatStore = create((set, get) => ({
   // Create an RTCPeerConnection with ICE + track handling wired to the store.
   createCallPeerConnection: (onTrack, onIceCandidate, onStateChange, iceServers) => {
     const pc = new RTCPeerConnection({
-      iceServers: Array.isArray(iceServers) && iceServers.length ? iceServers : get()._callStunServers
+      iceServers: Array.isArray(iceServers) && iceServers.length ? iceServers : get()._callStunServers,
+      // One ICE/DTLS transport for audio+video (the default on modern
+      // browsers, stated explicitly): fewer ports/sockets to keep alive on
+      // weak mobile NATs, which also keeps background calls leaner.
+      bundlePolicy: 'max-bundle',
+      rtcpMuxPolicy: 'require',
     })
     pc.onicecandidate = (ev) => {
       if (ev.candidate) onIceCandidate(ev.candidate)
@@ -7111,6 +7447,7 @@ export const useChatStore = create((set, get) => ({
     let offeredCallId
     let callReady = false
     const iceBatcher = createIceBatcher(roomId, () => chatToken, () => offeredCallId)
+    activeCallIceBatcher = iceBatcher
     const postIceCandidate = (candidatePayload) => {
       if (!candidatePayload) return
       if (!callReady) {
@@ -7136,6 +7473,9 @@ export const useChatStore = create((set, get) => ({
       offerSdp = applyLowDataAudioSdp(offer.sdp)
       await pc.setLocalDescription({ type: offer.type, sdp: offerSdp })
       await applyCallAudioBitrate(pc)
+      if (callType === 'video') {
+        await applyCallVideoBitrate(pc, VIDEO_BITRATE_LADDER[callVideoBitrateLevel])
+      }
     } catch (e) {
       if (startGeneration === callStartGeneration) get().cleanupCallResources()
       return { success: false, error: describeCallError(e, 'Could not start the call') }
@@ -7191,6 +7531,7 @@ export const useChatStore = create((set, get) => ({
       // The call row now exists: release the candidates gathered while the
       // offer request was in flight.
       offeredCallId = json.data?.call_id
+      callAppliedOfferSdp = offerSdp
       callReady = true
       pendingIceCandidates.splice(0).forEach(iceBatcher.add)
       iceBatcher.flush()
@@ -7289,6 +7630,7 @@ export const useChatStore = create((set, get) => ({
 
     try {
       const answerIceBatcher = createIceBatcher(roomId, () => chatToken, () => activeCall.callId)
+      activeCallIceBatcher = answerIceBatcher
       const pc = get().createCallPeerConnection(
         null,
         (candidate) => {
@@ -7325,10 +7667,14 @@ export const useChatStore = create((set, get) => ({
       }
 
       await pc.setRemoteDescription({ type: 'offer', sdp: get().sanitizeRemoteSdp(offerSdp) })
+      callAppliedOfferSdp = offerSdp
       const answer = await pc.createAnswer()
       const answerSdp = applyLowDataAudioSdp(answer.sdp)
       await pc.setLocalDescription({ type: answer.type, sdp: answerSdp })
       await applyCallAudioBitrate(pc)
+      if (isVideo) {
+        await applyCallVideoBitrate(pc, VIDEO_BITRATE_LADDER[callVideoBitrateLevel])
+      }
       if (!stillCurrent()) return { success: false, error: 'Call ended' }
       const res = await apiFetch(`/chat/rooms/${roomId}/call/answer`, {
         method: 'POST',
@@ -7407,7 +7753,7 @@ export const useChatStore = create((set, get) => ({
           // Transient failures must not kill the poller: stopping ends
           // heartbeats, the row goes stale mid-call, and busy-callers
           // then ring into a live call. Retry like the catch path below.
-          await new Promise((r) => setTimeout(r, 2000))
+          await waitForCallPollTick(2000)
           continue
         }
         const call = json.data || {}
@@ -7460,6 +7806,15 @@ export const useChatStore = create((set, get) => ({
             await get().applyCallAnswer(call.answer_sdp)
             if (abort.signal.aborted) break
           }
+          // Callee fallback for an ICE-restart offer (the broadcast is the fast
+          // path): a changed offer_sdp on an active call means the caller is
+          // renegotiating after a network drop. Re-answering is guarded inside
+          // applyCallRestartOffer, so a normal poll never triggers it.
+          if (!isCaller && call.offer_sdp && get().callPeerConnection
+            && String(call.offer_sdp) !== String(callAppliedOfferSdp || '')) {
+            await get().applyCallRestartOffer(call.offer_sdp)
+            if (abort.signal.aborted) break
+          }
           // Candidates arrive by broadcast AND in this poll; the helper dedupes.
           await get().applyCallIceCandidates(call.candidates)
         } else if (state === 'ended' || state === 'idle') {
@@ -7480,11 +7835,11 @@ export const useChatStore = create((set, get) => ({
           break
         }
 
-        await new Promise((r) => setTimeout(r, CALL_STATE_POLL_MS))
+        await waitForCallPollTick(CALL_STATE_POLL_MS)
       } catch (e) {
         if (e.name === 'AbortError') break
         console.warn('poll call state error:', e)
-        await new Promise((r) => setTimeout(r, 2000))
+        await waitForCallPollTick(2000)
       }
     }
   },
@@ -8743,4 +9098,22 @@ if (typeof window !== 'undefined') {
   window.addEventListener('jdlx:chat-session-expired', () => {
     useChatStore.getState().chatLogout()
   })
+
+  // Call transport catch-up when the app returns to the foreground (or the
+  // network comes back): hidden WebViews throttle timers, so polls and ICE
+  // state can be minutes stale. resumeCallTransport wakes the pollers,
+  // replays remote audio the OS paused, and restarts ICE if the connection
+  // died while backgrounded. No-op when no call is active.
+  const resumeCallOnForeground = () => {
+    try { useChatStore.getState().resumeCallTransport?.() } catch { /* ignore */ }
+  }
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') resumeCallOnForeground()
+    })
+  }
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('pageshow', resumeCallOnForeground)
+    window.addEventListener('online', resumeCallOnForeground)
+  }
 }
