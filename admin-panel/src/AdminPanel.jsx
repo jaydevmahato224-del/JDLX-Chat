@@ -2469,6 +2469,7 @@ export default function AdminPanel({
                 <div className="h-64 flex items-center justify-center text-slate-500">Loading rooms…</div>
               ) : (
                 <div className="bg-[#0f1114] border border-white/10 rounded-2xl overflow-hidden">
+                  <div className="overflow-x-auto">
                   <table className="w-full text-left">
                     <thead>
                       <tr className="border-b border-white/10 bg-[#0a0c0f]/50">
@@ -2538,6 +2539,7 @@ export default function AdminPanel({
                       )}
                     </tbody>
                   </table>
+                  </div>
                 </div>
               )}
             </>
