@@ -674,6 +674,8 @@ export default function ChatConversation() {
   const edgeSamplesRef = useRef([])
   const edgeOverlayCloseRef = useRef(false)
   const edgeCancelledRef = useRef(false)
+  const edgeWindowListenersActiveRef = useRef(false)
+  const edgeFinishRef = useRef(null)
   const closeTopmostOverlayRef = useRef(null)
   const hasOpenOverlayRef = useRef(null)
 
@@ -4303,6 +4305,7 @@ export default function ChatConversation() {
   }
 
   const cancelEdgeSwipe = () => {
+    removeEdgeWindowListeners()
     edgeCancelledRef.current = true
     isEdgeSwipingRef.current = false
     edgeSwipeOffsetRef.current = 0
@@ -4332,6 +4335,15 @@ export default function ChatConversation() {
     edgeSwipeOffsetRef.current = 0
     edgeVelocityRef.current = 0
     edgeSamplesRef.current = [{ x: touch.clientX, t: performance.now() }]
+    // Safety net: capture-phase window listeners guarantee the settle runs
+    // even if this touch's end never bubbles back to the pane (e.g. the pane
+    // remounts mid-drag or a child claims the gesture). Without it a lost
+    // touchend leaves the pane parked mid-swipe with the pill visible.
+    if (typeof window !== 'undefined' && !edgeWindowListenersActiveRef.current) {
+      window.addEventListener('touchend', handleEdgeWindowTouchEnd, true)
+      window.addEventListener('touchcancel', handleEdgeWindowTouchEnd, true)
+      edgeWindowListenersActiveRef.current = true
+    }
     if (!edgeOverlayCloseRef.current) {
       setIsEdgeDragging(true)
       mobileChatPaneRef.current?.classList.add('mobile-chat-dragging')
@@ -4397,6 +4409,7 @@ export default function ChatConversation() {
 
   const finishEdgeSwipe = (isCancelled) => {
     if (!isEdgeSwipingRef.current) return
+    removeEdgeWindowListeners()
     isEdgeSwipingRef.current = false
     const wasCancelled = isCancelled || edgeCancelledRef.current
     edgeCancelledRef.current = false
@@ -4432,6 +4445,21 @@ export default function ChatConversation() {
     settleEdgePane(commit ? '100%' : '0%')
     if (commit) setMobileView('list')
   }
+
+  edgeFinishRef.current = finishEdgeSwipe
+
+  const handleEdgeWindowTouchEnd = useCallback((event) => {
+    try { edgeFinishRef.current?.(event?.type === 'touchcancel') } catch {}
+  }, [])
+
+  const removeEdgeWindowListeners = useCallback(() => {
+    if (typeof window === 'undefined' || !edgeWindowListenersActiveRef.current) return
+    window.removeEventListener('touchend', handleEdgeWindowTouchEnd, true)
+    window.removeEventListener('touchcancel', handleEdgeWindowTouchEnd, true)
+    edgeWindowListenersActiveRef.current = false
+  }, [handleEdgeWindowTouchEnd])
+
+  useEffect(() => removeEdgeWindowListeners, [removeEdgeWindowListeners])
 
   const handleEdgeTouchEnd = () => finishEdgeSwipe(false)
   const handleEdgeTouchCancel = () => finishEdgeSwipe(true)
