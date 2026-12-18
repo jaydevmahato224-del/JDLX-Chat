@@ -2,8 +2,8 @@ package in.jdlxmobile.chat;
 
 import android.Manifest;
 import android.app.Activity;
-import android.content.ActivityNotFoundException;
 import android.content.ContentResolver;
+import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
@@ -74,7 +74,12 @@ public class ContactsPlugin extends Plugin {
             return;
         }
 
-        final ContentResolver resolver = getContext().getContentResolver();
+        Context context = getContext();
+        if (context == null) {
+            call.reject("Unable to read device contacts: context unavailable");
+            return;
+        }
+        final ContentResolver resolver = context.getContentResolver();
         ExecutorService executor = Executors.newSingleThreadExecutor();
         executor.execute(() -> {
             Map<String, String> deduped = new LinkedHashMap<>();
@@ -201,7 +206,9 @@ public class ContactsPlugin extends Plugin {
                 getContext().startActivity(intent);
             }
             return true;
-        } catch (ActivityNotFoundException err) {
+        } catch (Exception err) {
+            // Any launch failure (no handler app, OEM restrictions) means
+            // "not available": callers fall through to their next intent.
             return false;
         }
     }

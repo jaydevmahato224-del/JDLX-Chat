@@ -1,5 +1,6 @@
 import React from 'react'
 import { apiFetch, clearMemoryChatToken, scrubLegacyAuthStorage, setChatSessionHint } from './utils/apiFetch'
+import { captureSafeException } from './utils/sentry'
 import { useChatStore } from './store/useChatStore'
 
 function getSafeErrorCode(error) {
@@ -72,6 +73,14 @@ export class ChatErrorBoundary extends React.Component {
   }
 
   componentDidCatch(error, errorInfo) {
+    // Reporting must never interfere with the recovery UI below.
+    captureSafeException(error, {
+      source: 'react-error-boundary',
+      safe_code: getSafeErrorCode(error),
+      component_stack: typeof errorInfo?.componentStack === 'string'
+        ? errorInfo.componentStack.slice(0, 2000)
+        : '',
+    })
     if (import.meta.env.DEV) {
       console.error('JDLX Chat Uncaught Render Error:', error, errorInfo)
     } else {

@@ -16,6 +16,7 @@
 -keepclassmembers class in.jdlxmobile.chat.ReconnectNotificationHelper { *; }
 -keepclassmembers class in.jdlxmobile.chat.RoomCryptoKeys { *; }
 -keepclassmembers class in.jdlxmobile.chat.AppVisibility { *; }
+-keep class in.jdlxmobile.chat.NativeCrashReporter { *; }
 
 # Keep custom Capacitor plugins and reflection-invoked methods/callbacks
 -keep @com.getcapacitor.annotation.CapacitorPlugin public class in.jdlxmobile.chat.** { *; }

@@ -234,12 +234,27 @@ public class AppPermissionsPlugin extends Plugin {
 
     @PluginMethod
     public void openAppSettings(PluginCall call) {
-        Intent intent = new Intent(
-            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-            Uri.parse("package:" + getContext().getPackageName())
-        );
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        getContext().startActivity(intent);
-        call.resolve();
+        Context context = getContext();
+        if (context == null) {
+            call.reject("Context is unavailable");
+            return;
+        }
+        try {
+            Intent intent = new Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:" + context.getPackageName())
+            );
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            context.startActivity(intent);
+            call.resolve();
+        } catch (Throwable failed) {
+            // Settings shortcut is best-effort: reject the call (JS already
+            // handles rejection) instead of letting the failure escape.
+            try {
+                call.reject("Could not open app settings: " + failed.getMessage());
+            } catch (Throwable ignored) {
+                // Bridge already gone.
+            }
+        }
     }
 }

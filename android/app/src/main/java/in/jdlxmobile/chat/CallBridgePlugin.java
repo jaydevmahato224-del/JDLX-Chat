@@ -21,6 +21,7 @@ import android.security.keystore.KeyProperties;
 import android.util.Base64;
 import android.webkit.CookieManager;
 
+import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -503,5 +504,45 @@ public class CallBridgePlugin extends Plugin {
         boolean isTeamUpdates = Boolean.TRUE.equals(call.getBoolean("isTeamUpdates", false));
         AppVisibility.setActiveRoom(roomId, isTeamUpdates);
         call.resolve();
+    }
+
+    /**
+     * Crash-report handoff to JS: returns sanitized native crash reports
+     * saved on-device (see NativeCrashReporter). Always resolves — an
+     * empty list on any failure — so the JS flush path can never error.
+     */
+    @PluginMethod
+    public void getPendingCrashReports(PluginCall call) {
+        try {
+            JSArray reports = new JSArray();
+            for (String report : NativeCrashReporter.readPendingReports(getContext())) {
+                reports.put(report);
+            }
+            JSObject ret = new JSObject();
+            ret.put("reports", reports);
+            call.resolve(ret);
+        } catch (Throwable ignored) {
+            try {
+                JSObject ret = new JSObject();
+                ret.put("reports", new JSArray());
+                call.resolve(ret);
+            } catch (Throwable ignoredAgain) {
+                // Bridge is gone; nothing sensible left to do.
+            }
+        }
+    }
+
+    @PluginMethod
+    public void clearPendingCrashReports(PluginCall call) {
+        try {
+            NativeCrashReporter.clearPendingReports(getContext());
+        } catch (Throwable ignored) {
+            // Clearing is best-effort.
+        }
+        try {
+            call.resolve();
+        } catch (Throwable ignored) {
+            // Bridge is gone; nothing sensible left to do.
+        }
     }
 }

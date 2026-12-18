@@ -16,6 +16,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
+        NativeCrashReporter.install(this);
         registerPlugin(ScreenProtectionPlugin.class);
         registerPlugin(CallAudioPlugin.class);
         registerPlugin(CallBridgePlugin.class);

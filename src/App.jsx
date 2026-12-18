@@ -13,7 +13,7 @@ import { ensureStartupPermissions } from './utils/appPermissions'
 import { installGlobalMobileKeyboardViewportFix } from './utils/mobileKeyboardHelper'
 import { initNativePlugins, syncNativeTheme } from './utils/nativePlugins'
 import { initDeepLinkHandler } from './utils/deepLink'
-import { initSentry } from './utils/sentry'
+import { flushPendingNativeCrashes, initSentry } from './utils/sentry'
 import { initOfflineQueue } from './utils/offlineQueue'
 import {
   applySwUpdate,
@@ -430,9 +430,12 @@ function App() {
     initDeepLinkHandler()
   }, [])
 
-  // Initialize Sentry crash reporting (no-op if VITE_SENTRY_DSN not set).
+  // Initialize Sentry crash reporting (no-op if VITE_SENTRY_DSN not set),
+  // then forward any native Android crash reports saved on-device.
+  // Both are fail-safe and never block or break startup.
   useEffect(() => {
     initSentry()
+    flushPendingNativeCrashes().catch(() => {})
   }, [])
 
   // Initialize offline request queue — retries failed requests when back online.
