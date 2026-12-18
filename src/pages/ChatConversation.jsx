@@ -262,6 +262,9 @@ import AppLockPinModal from '../components/AppLockPinModal'
 import IncomingCallModal from '../components/IncomingCallModal'
 import { playSound, setSoundEnabled } from '../utils/sounds'
 import CallScreen from '../components/CallScreen'
+import GroupCallScreen from '../components/GroupCallScreen'
+import GroupCallPicker from '../components/GroupCallPicker'
+import { useGroupCallStore } from '../store/useGroupCallStore'
 import DeferredChatDialog from '../components/DeferredChatDialog'
 import CallEndedScreen from '../components/CallEndedScreen'
 import MoodConnectModal from '../components/MoodConnectModal'
@@ -626,6 +629,14 @@ export default function ChatConversation() {
   const { addNotice, clearNotices, personal } = useRoomNotices(chatUser?.id, activeRoomId, activeConversation)
   const groupPermissions = groupDetails ?? activeConversation
   const activeGroupIsAdmin = Boolean(groupPermissions?.is_creator || groupPermissions?.my_role === 'admin')
+  const [showGroupCallPicker, setShowGroupCallPicker] = useState(false)
+  const [groupCallPickerType, setGroupCallPickerType] = useState('voice')
+  const groupCallSessionActive = useGroupCallStore((s) => Boolean(s.session))
+  const openGroupCallPicker = useCallback((callType) => {
+    setGroupCallPickerType(callType === 'video' ? 'video' : 'voice')
+    setShowGroupCallPicker(true)
+    refreshGroupDetails?.()
+  }, [refreshGroupDetails])
   const activeGroupPostRestricted = Boolean(
     isGroupConversation(activeConversation) && groupPermissions?.only_admins_post && !activeGroupIsAdmin
   )
@@ -11790,29 +11801,29 @@ export default function ChatConversation() {
 
                 {/* Active Chat Header Quick Actions: Voice Call, Video Call, Search, More */}
                 <div className="relative z-10 flex items-center gap-1 sm:gap-1.5 shrink-0 ml-1.5 sm:ml-2">
-                  {/* Voice Call — direct chats only (the call signaling is 1-to-1) */}
-                  {!activeConversation?.is_group && <button
+                  {/* Voice call: 1-to-1 in direct chats, group picker in groups */}
+                  <button
                     type="button"
-                    onClick={() => startCall('voice')}
+                    onClick={() => (activeConversation?.is_group ? openGroupCallPicker('voice') : startCall('voice'))}
                     title="Start voice call"
                     aria-label="Start voice call"
-                    disabled={callStarting || Boolean(activeCall?.state === 'ringing' || activeCall?.state === 'active')}
+                    disabled={callStarting || groupCallSessionActive || Boolean(activeCall?.state === 'ringing' || activeCall?.state === 'active')}
                     className="ui-icon-btn h-9 w-9 touch-manipulation"
                   >
                     <Phone className={`w-[18px] h-[18px] sm:w-4 sm:h-4 stroke-[1.85] ${activeCall?.state === 'ringing' || activeCall?.state === 'active' ? 'opacity-50' : 'opacity-100'}`} />
-                  </button>}
+                  </button>
 
-                  {/* Video Call — direct chats only */}
-                  {!activeConversation?.is_group && <button
+                  {/* Video call: 1-to-1 in direct chats, group picker in groups */}
+                  <button
                     type="button"
-                    onClick={() => startCall('video')}
+                    onClick={() => (activeConversation?.is_group ? openGroupCallPicker('video') : startCall('video'))}
                     title="Start video call"
                     aria-label="Start video call"
-                    disabled={callStarting || Boolean(activeCall?.state === 'ringing' || activeCall?.state === 'active')}
+                    disabled={callStarting || groupCallSessionActive || Boolean(activeCall?.state === 'ringing' || activeCall?.state === 'active')}
                     className="ui-icon-btn h-9 w-9 touch-manipulation"
                   >
                     <Video className={`w-[18px] h-[18px] sm:w-4 sm:h-4 stroke-[1.85] ${activeCall?.state === 'ringing' || activeCall?.state === 'active' ? 'opacity-50' : 'opacity-100'}`} />
-                  </button>}
+                  </button>
 
                   {/* Call history — voice/video only, so direct chats only (mobile accesses via header menu) */}
                   {!activeConversation?.is_group && <button
@@ -16562,9 +16573,10 @@ export default function ChatConversation() {
                   type="button"
                   onClick={() => {
                     setShowContactInfoModal(false)
-                    startCall('voice')
+                    if (activeConversation?.is_group) openGroupCallPicker('voice')
+                    else startCall('voice')
                   }}
-                  disabled={callStarting || Boolean(activeCall?.state === 'ringing' || activeCall?.state === 'active')}
+                  disabled={callStarting || groupCallSessionActive || Boolean(activeCall?.state === 'ringing' || activeCall?.state === 'active')}
                   className={`p-2.5 sm:p-3 rounded-2xl border flex flex-col items-center gap-1.5 transition-all duration-200 hover:-translate-y-0.5 active:translate-y-0 active:scale-95 cursor-pointer group shadow-xs ${
                     isLight 
                       ? 'bg-slate-50/90 hover:bg-slate-100/90 border-slate-200/90 text-slate-800 hover:shadow-md' 
@@ -16586,9 +16598,10 @@ export default function ChatConversation() {
                   type="button"
                   onClick={() => {
                     setShowContactInfoModal(false)
-                    startCall('video')
+                    if (activeConversation?.is_group) openGroupCallPicker('video')
+                    else startCall('video')
                   }}
-                  disabled={callStarting || Boolean(activeCall?.state === 'ringing' || activeCall?.state === 'active')}
+                  disabled={callStarting || groupCallSessionActive || Boolean(activeCall?.state === 'ringing' || activeCall?.state === 'active')}
                   className={`p-2.5 sm:p-3 rounded-2xl border flex flex-col items-center gap-1.5 transition-all duration-200 hover:-translate-y-0.5 active:translate-y-0 active:scale-95 cursor-pointer group shadow-xs ${
                     isLight 
                       ? 'bg-slate-50/90 hover:bg-slate-100/90 border-slate-200/90 text-slate-800 hover:shadow-md' 
@@ -18600,6 +18613,29 @@ export default function ChatConversation() {
       {/* ── INCOMING CALL MODAL / ACTIVE CALL SCREEN ── */}
       <IncomingCallModal nickname={activeCallNickname} />
       <CallScreen nickname={activeCallNickname} />
+      <GroupCallScreen members={groupDetails?.members || []} onRefreshMembers={refreshGroupDetails} />
+      {showGroupCallPicker && (
+        <GroupCallPicker
+          members={groupDetails?.members || []}
+          selfId={chatUser?.id}
+          initialType={groupCallPickerType}
+          onOpen={() => refreshGroupDetails?.()}
+          onClose={() => setShowGroupCallPicker(false)}
+          onStart={async (callType, ids) => {
+            const res = await useGroupCallStore.getState().startGroupCall({
+              roomId: activeRoomId,
+              callType,
+              inviteeIds: ids,
+              groupName: groupDetails?.title || activeConversation?.title || 'Group',
+            })
+            if (!res?.success) {
+              toast.error(res?.error || 'Could not start group call')
+            } else {
+              setShowGroupCallPicker(false)
+            }
+          }}
+        />
+      )}
       {/* Post-call summary + the call history sheet they can open from */}
       <CallEndedScreen getCallNickname={getCallNickname} />
       <DeferredChatDialog

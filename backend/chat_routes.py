@@ -12201,8 +12201,9 @@ def chat_incoming_call():
             (my_id, now)
         )
         call = cursor.fetchone()
+        group_calls = _group_call_invites_for_user(cursor, my_id, now)
         if not call:
-            return success_response({"state": "idle"}, "No incoming call")
+            return success_response({"state": "idle", "group_calls": group_calls}, "No incoming call")
         return success_response({
             "call_id": call['id'],
             "state": "ringing",
@@ -12215,6 +12216,7 @@ def chat_incoming_call():
             "caller_name": call['caller_name'],
             "caller_username": call['caller_username'],
             "caller_avatar": refresh_media_url(call['caller_avatar']) if call['caller_avatar'] else call['caller_avatar'],
+            "group_calls": group_calls,
         }, "Incoming call")
     finally:
         conn.close()
@@ -13404,6 +13406,722 @@ def chat_call_state(room_id):
             "ended_by": call['ended_by'] if 'ended_by' in call.keys() else None,
             "end_reason": call['end_reason'] if 'end_reason' in call.keys() else None,
         }, "Call state")
+    finally:
+        conn.close()
+
+
+# ── Group calls (mesh) ──────────────────────────────────────────────────────
+# Additive, group-only signalling. Direct (1:1) calls keep using
+# official_chat_calls and the /call/* routes above, untouched. In a group
+# call every pair of joined participants holds its own RTCPeerConnection
+# (mesh); this section only relays per-pair SDP/ICE/media signals and tracks
+# participant ring/join/leave state. Participant limits are enforced at
+# INVITE time (WhatsApp-style picker): everyone who is invited can always
+# join — there is no "call full" rejection after answering.
+_GROUP_CALL_MAX_PARTICIPANTS = {'video': 4, 'voice': 6}
+_GROUP_CALL_RING_TTL_SECONDS = 120
+_GROUP_CALL_STALE_SECONDS = 90
+
+
+def _group_call_room(cursor, room_id, user_id):
+    room, allowed = get_chat_room_for_user(cursor, room_id, user_id)
+    if not allowed or not room or room.get('room_type') != 'group':
+        return None
+    return room
+
+
+def _group_call_participant_rows(cursor, group_call_id):
+    cursor.execute(
+        """SELECT p.user_id, p.state, p.last_seen, u.name, u.username, u.profile_image
+             FROM official_chat_group_call_participants p
+             LEFT JOIN chat_users u ON u.id = p.user_id
+            WHERE p.group_call_id = ?
+            ORDER BY p.id ASC""",
+        (group_call_id,),
+    )
+    participants = []
+    for row in cursor.fetchall():
+        participants.append({
+            'user_id': row['user_id'],
+            'state': row['state'],
+            'name': row['name'] or 'Member',
+            'username': row['username'] or '',
+            'avatar': refresh_media_url(row['profile_image']) if row['profile_image'] else None,
+            'last_seen': row['last_seen'],
+        })
+    return participants
+
+
+def _group_call_public(cursor, gc):
+    payload = {
+        'group_call_id': gc['id'],
+        'room_id': gc['room_id'],
+        'initiator_id': gc['initiator_id'],
+        'call_type': gc['call_type'] or 'voice',
+        'state': gc['state'],
+        'participants': _group_call_participant_rows(cursor, gc['id']),
+    }
+    if 'group_name' in gc.keys():
+        payload['group_name'] = gc['group_name'] or 'Group'
+    return payload
+
+
+def _group_call_touch(cursor, group_call_id, user_id, now_ts):
+    try:
+        cursor.execute(
+            """UPDATE official_chat_group_call_participants
+                  SET last_seen = ?
+                WHERE group_call_id = ? AND user_id = ?
+                  AND (last_seen IS NULL OR ? - last_seen >= 10)""",
+            (now_ts, group_call_id, user_id, now_ts),
+        )
+    except Exception as touch_err:
+        logger.debug("Group call heartbeat failed: %s", touch_err)
+
+
+def _group_call_expire_if_stale(cursor, gc, now_ts):
+    """Return effective state, persisting 'ended' when stale. Caller commits."""
+    state = gc['state']
+    if state == 'ended':
+        return state
+    if state == 'ringing':
+        created = _parse_epoch_seconds(gc['created_at'])
+        if created and now_ts - created > _GROUP_CALL_RING_TTL_SECONDS:
+            cursor.execute(
+                "UPDATE official_chat_group_calls SET state = 'ended', ended_at = ? WHERE id = ? AND state = 'ringing'",
+                (now_ts, gc['id']),
+            )
+            return 'ended'
+    if state == 'active':
+        cursor.execute(
+            """SELECT COUNT(*) AS n FROM official_chat_group_call_participants
+                WHERE group_call_id = ? AND state = 'joined' AND COALESCE(last_seen, 0) >= ?""",
+            (gc['id'], now_ts - _GROUP_CALL_STALE_SECONDS),
+        )
+        row = cursor.fetchone()
+        if row and not row['n']:
+            cursor.execute(
+                "UPDATE official_chat_group_calls SET state = 'ended', ended_at = ? WHERE id = ? AND state = 'active'",
+                (now_ts, gc['id']),
+            )
+            return 'ended'
+    return state
+
+
+def _group_call_maybe_end(cursor, group_call_id, now_ts):
+    """End the call when nobody is joined anymore, or (while ringing) when
+    every non-initiator has declined/left. Caller owns the commit."""
+    cursor.execute(
+        "SELECT state, initiator_id FROM official_chat_group_calls WHERE id = ?",
+        (group_call_id,),
+    )
+    gc = cursor.fetchone()
+    if not gc or gc['state'] == 'ended':
+        return
+    cursor.execute(
+        "SELECT user_id, state FROM official_chat_group_call_participants WHERE group_call_id = ?",
+        (group_call_id,),
+    )
+    parts = cursor.fetchall()
+    if not any(p['state'] == 'joined' for p in parts):
+        cursor.execute(
+            "UPDATE official_chat_group_calls SET state = 'ended', ended_at = ? WHERE id = ?",
+            (now_ts, group_call_id),
+        )
+        return
+    if gc['state'] == 'ringing':
+        others = [p for p in parts if int(p['user_id']) != int(gc['initiator_id'])]
+        if others and all(p['state'] in ('declined', 'left') for p in others):
+            cursor.execute(
+                "UPDATE official_chat_group_calls SET state = 'ended', ended_at = ? WHERE id = ?",
+                (now_ts, group_call_id),
+            )
+
+
+def _group_call_broadcast(user_ids, event, payload):
+    messages = [(f"chat_user_{uid}", event, payload) for uid in user_ids if uid]
+    if not messages:
+        return
+    try:
+        broadcast_supabase_chat_event(messages)
+    except Exception as bcast_err:
+        logger.debug("Group call broadcast failed: %s", bcast_err)
+
+
+def _group_call_notify_invitees(gc, invitee_ids, initiator_name, group_name):
+    _group_call_broadcast(invitee_ids, "group_call_invite", {
+        "group_call_id": gc['id'],
+        "room_id": gc['room_id'],
+        "call_type": gc['call_type'],
+        "initiator_id": gc['initiator_id'],
+        "initiator_name": initiator_name,
+        "group_name": group_name,
+    })
+    try:
+        import threading
+        from notifications.notification_service import send_chat_call_push
+        for uid in invitee_ids:
+            threading.Thread(
+                target=send_chat_call_push,
+                kwargs={
+                    'chat_user_id': uid,
+                    'call_id': gc['id'],
+                    'room_id': gc['room_id'],
+                    'call_type': gc['call_type'],
+                    'caller_name': initiator_name or 'Someone',
+                    'caller_id': gc['initiator_id'],
+                    'group_call_id': gc['id'],
+                    'group_name': group_name,
+                },
+                daemon=True,
+            ).start()
+    except Exception as push_err:
+        logger.warning("Group call push dispatch failed: %s", push_err)
+
+
+def _user_in_live_call(cursor, user_id, now_ts, exclude_group_call_id=None):
+    """True when the user is in a live 1:1 call or a live group call.
+
+    exclude_group_call_id lets the answer handler ignore the very invite
+    being accepted (being invited to a call is not being busy in it)."""
+    cursor.execute(
+        """SELECT state, started_at, last_seen FROM official_chat_calls
+            WHERE state IN ('ringing', 'active') AND (caller_id = ? OR callee_id = ?)
+            ORDER BY id DESC LIMIT 5""",
+        (user_id, user_id),
+    )
+    for row in cursor.fetchall():
+        probe = {'state': row['state'], 'started_at': row['started_at'], 'last_seen': row['last_seen']}
+        if not _call_is_stale(probe, now_ts):
+            return True
+    cursor.execute(
+        """SELECT gc.id AS gc_id, gc.state AS gc_state, gc.created_at AS gc_created,
+                  p.state AS p_state, p.last_seen AS p_last_seen
+             FROM official_chat_group_call_participants p
+             JOIN official_chat_group_calls gc ON gc.id = p.group_call_id
+            WHERE p.user_id = ? AND gc.state IN ('ringing', 'active')
+            ORDER BY gc.id DESC LIMIT 5""",
+        (user_id,),
+    )
+    for row in cursor.fetchall():
+        if exclude_group_call_id is not None and int(row['gc_id']) == int(exclude_group_call_id):
+            continue
+        if row['p_state'] == 'joined':
+            if row['p_last_seen'] is None or now_ts - int(row['p_last_seen']) < _GROUP_CALL_STALE_SECONDS:
+                return True
+        elif row['p_state'] == 'invited':
+            created = _parse_epoch_seconds(row['gc_created'])
+            if created and now_ts - created <= _GROUP_CALL_RING_TTL_SECONDS:
+                return True
+    return False
+
+
+def _group_call_invites_for_user(cursor, user_id, now_ts):
+    """Ringing group invites waiting for this user (for /calls/incoming)."""
+    cursor.execute(
+        """SELECT gc.id, gc.room_id, gc.call_type, gc.initiator_id, gc.created_at,
+                  r.title AS group_name, u.name AS initiator_name, u.profile_image AS initiator_avatar
+             FROM official_chat_group_call_participants p
+             JOIN official_chat_group_calls gc ON gc.id = p.group_call_id
+             JOIN official_chat_rooms r ON r.id = gc.room_id
+             LEFT JOIN chat_users u ON u.id = gc.initiator_id
+            WHERE p.user_id = ? AND p.state = 'invited' AND gc.state = 'ringing'
+            ORDER BY gc.id DESC LIMIT 5""",
+        (user_id,),
+    )
+    invites = []
+    for row in cursor.fetchall():
+        created = _parse_epoch_seconds(row['created_at'])
+        if created and now_ts - created > _GROUP_CALL_RING_TTL_SECONDS:
+            continue
+        invites.append({
+            'group_call_id': row['id'],
+            'room_id': row['room_id'],
+            'call_type': row['call_type'] or 'voice',
+            'initiator_id': row['initiator_id'],
+            'initiator_name': row['initiator_name'] or 'Someone',
+            'initiator_avatar': refresh_media_url(row['initiator_avatar']) if row['initiator_avatar'] else None,
+            'group_name': row['group_name'] or 'Group',
+            'participants': _group_call_participant_rows(cursor, row['id']),
+        })
+    return invites
+
+
+def _group_call_fetch(cursor, room_id, group_call_id):
+    cursor.execute(
+        """SELECT gc.id, gc.room_id, gc.initiator_id, gc.call_type, gc.state,
+                  gc.created_at, gc.ended_at, r.title AS group_name
+             FROM official_chat_group_calls gc
+             LEFT JOIN official_chat_rooms r ON r.id = gc.room_id
+            WHERE gc.id = ? AND gc.room_id = ?""",
+        (group_call_id, room_id),
+    )
+    return cursor.fetchone()
+
+
+def _group_call_participant_state(cursor, group_call_id, user_id):
+    cursor.execute(
+        "SELECT state FROM official_chat_group_call_participants WHERE group_call_id = ? AND user_id = ?",
+        (group_call_id, user_id),
+    )
+    row = cursor.fetchone()
+    return row['state'] if row else None
+
+
+def _group_call_parse_invitees(data, my_id):
+    raw_ids = data.get('participant_ids') or []
+    if not isinstance(raw_ids, list):
+        return None
+    invitees = []
+    for value in raw_ids:
+        try:
+            uid = int(value)
+        except (TypeError, ValueError):
+            continue
+        if uid != my_id and uid not in invitees:
+            invitees.append(uid)
+    return invitees
+
+
+@chat_bp.route('/rooms/<int:room_id>/group-call/start', methods=['POST'])
+@chat_token_required
+@db_retry_on_transient
+def chat_group_call_start(room_id):
+    """Start a mesh group call: the initiator joins at once, selected members ring.
+
+    Participant limits are enforced here, at invite time, so everyone who is
+    invited can always join when they answer.
+    """
+    my_id = request.chat_user['user_id']
+    if not check_chat_rate_limit("group_call_offer", f"user_{my_id}", **_CALL_RATE_LIMIT):
+        return error_response("Too many call attempts. Please try again later.", 429)
+    data = request.get_json(silent=True) or {}
+    call_type = str(data.get('call_type') or 'voice')
+    if call_type not in ('voice', 'video'):
+        call_type = 'voice'
+    invitees = _group_call_parse_invitees(data, my_id)
+    if invitees is None:
+        return error_response("participant_ids must be a list", 400)
+    max_participants = _GROUP_CALL_MAX_PARTICIPANTS[call_type]
+    if not invitees:
+        return error_response("Choose at least one person to call", 400)
+    if len(invitees) + 1 > max_participants:
+        return error_response(f"A {call_type} group call supports up to {max_participants} people. Choose fewer people.", 400)
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        room = _group_call_room(cursor, room_id, my_id)
+        if room is None:
+            return error_response("Group not found", 404)
+        now_ts = int(time.time())
+        if _user_in_live_call(cursor, my_id, now_ts):
+            return error_response("You are already in a call", 409)
+        member_ids = set(_group_member_ids(cursor, room_id))
+        invitees = [
+            uid for uid in invitees
+            if uid in member_ids and not chat_block_exists(cursor, my_id, uid)
+        ]
+        if not invitees:
+            return error_response("Those people can't be called right now", 400)
+
+        cursor.execute(
+            "INSERT INTO official_chat_group_calls (room_id, initiator_id, call_type, state) VALUES (?, ?, ?, 'ringing')",
+            (room_id, my_id, call_type),
+        )
+        gid = cursor.lastrowid
+        cursor.execute(
+            "INSERT INTO official_chat_group_call_participants (group_call_id, user_id, state, last_seen) VALUES (?, ?, 'joined', ?)",
+            (gid, my_id, now_ts),
+        )
+        for uid in invitees:
+            cursor.execute(
+                "INSERT INTO official_chat_group_call_participants (group_call_id, user_id, state) VALUES (?, ?, 'invited')",
+                (gid, uid),
+            )
+        conn.commit()
+
+        cursor.execute("SELECT name FROM chat_users WHERE id = ?", (my_id,))
+        me_row = cursor.fetchone()
+        initiator_name = (me_row['name'] if me_row else None) or 'Someone'
+        group_name = room.get('title') or 'Group'
+        gc = {
+            'id': gid, 'room_id': room_id, 'initiator_id': my_id,
+            'call_type': call_type, 'state': 'ringing', 'group_name': group_name,
+        }
+        _group_call_notify_invitees(gc, invitees, initiator_name, group_name)
+        return success_response(_group_call_public(cursor, gc), "Group call started")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/rooms/<int:room_id>/group-call/<int:group_call_id>/invite', methods=['POST'])
+@chat_token_required
+@db_retry_on_transient
+def chat_group_call_invite(room_id, group_call_id):
+    """Add people to a live group call (same invite-time participant limit)."""
+    my_id = request.chat_user['user_id']
+    data = request.get_json(silent=True) or {}
+    invitees = _group_call_parse_invitees(data, my_id)
+    if invitees is None:
+        return error_response("participant_ids must be a list", 400)
+    if not invitees:
+        return error_response("Choose at least one person to add", 400)
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        room = _group_call_room(cursor, room_id, my_id)
+        if room is None:
+            return error_response("Group not found", 404)
+        gc = _group_call_fetch(cursor, room_id, group_call_id)
+        if not gc:
+            return error_response("Group call not found", 404)
+        now_ts = int(time.time())
+        effective = _group_call_expire_if_stale(cursor, gc, now_ts)
+        if effective == 'ended':
+            conn.commit()
+            return error_response("This call has ended", 409)
+        if _group_call_participant_state(cursor, group_call_id, my_id) != 'joined':
+            conn.rollback()
+            return error_response("You are not in this call", 403)
+
+        max_participants = _GROUP_CALL_MAX_PARTICIPANTS[gc['call_type'] or 'voice']
+        existing = {
+            int(p['user_id']): p['state']
+            for p in _group_call_participant_rows(cursor, group_call_id)
+        }
+        active_count = sum(1 for s in existing.values() if s in ('invited', 'joined'))
+        member_ids = set(_group_member_ids(cursor, room_id))
+        new_invitees = [
+            uid for uid in invitees
+            if uid in member_ids
+            and existing.get(uid) not in ('invited', 'joined')
+            and not chat_block_exists(cursor, my_id, uid)
+        ]
+        if not new_invitees:
+            return error_response("Those people can't be added right now", 400)
+        if active_count + len(new_invitees) > max_participants:
+            return error_response(f"A {gc['call_type'] or 'voice'} group call supports up to {max_participants} people.", 400)
+
+        for uid in new_invitees:
+            if uid in existing:
+                cursor.execute(
+                    "UPDATE official_chat_group_call_participants SET state = 'invited' WHERE group_call_id = ? AND user_id = ?",
+                    (group_call_id, uid),
+                )
+            else:
+                cursor.execute(
+                    "INSERT INTO official_chat_group_call_participants (group_call_id, user_id, state) VALUES (?, ?, 'invited')",
+                    (group_call_id, uid),
+                )
+        conn.commit()
+
+        cursor.execute("SELECT name FROM chat_users WHERE id = ?", (my_id,))
+        me_row = cursor.fetchone()
+        initiator_name = (me_row['name'] if me_row else None) or 'Someone'
+        group_name = gc['group_name'] or room.get('title') or 'Group'
+        notify_gc = {
+            'id': gc['id'], 'room_id': gc['room_id'], 'initiator_id': gc['initiator_id'],
+            'call_type': gc['call_type'],
+        }
+        _group_call_notify_invitees(notify_gc, new_invitees, initiator_name, group_name)
+        fresh = _group_call_fetch(cursor, room_id, group_call_id)
+        return success_response(_group_call_public(cursor, fresh), "People added to group call")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/rooms/<int:room_id>/group-call/<int:group_call_id>/answer', methods=['POST'])
+@chat_token_required
+@db_retry_on_transient
+def chat_group_call_answer(room_id, group_call_id):
+    """Join a ringing group call (invited -> joined). Idempotent when joined."""
+    my_id = request.chat_user['user_id']
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        if _group_call_room(cursor, room_id, my_id) is None:
+            return error_response("Group not found", 404)
+        gc = _group_call_fetch(cursor, room_id, group_call_id)
+        if not gc:
+            return error_response("Group call not found", 404)
+        now_ts = int(time.time())
+        if _group_call_expire_if_stale(cursor, gc, now_ts) == 'ended':
+            conn.commit()
+            return error_response("This call has ended", 409)
+        my_state = _group_call_participant_state(cursor, group_call_id, my_id)
+        if my_state is None:
+            return error_response("You are not invited to this call", 403)
+        if my_state == 'joined':
+            return success_response(_group_call_public(cursor, gc), "Already in group call")
+        if my_state != 'invited':
+            return error_response("This invite is no longer available", 409)
+        if _user_in_live_call(cursor, my_id, now_ts, exclude_group_call_id=group_call_id):
+            return error_response("You are already in a call", 409)
+
+        cursor.execute(
+            """UPDATE official_chat_group_call_participants
+                  SET state = 'joined', joined_at = CURRENT_TIMESTAMP, last_seen = ?
+                WHERE group_call_id = ? AND user_id = ? AND state = 'invited'""",
+            (now_ts, group_call_id, my_id),
+        )
+        if cursor.rowcount == 0:
+            conn.rollback()
+            return error_response("This invite is no longer available", 409)
+        cursor.execute(
+            "UPDATE official_chat_group_calls SET state = 'active' WHERE id = ? AND state = 'ringing'",
+            (group_call_id,),
+        )
+        conn.commit()
+
+        others = [
+            p['user_id'] for p in _group_call_participant_rows(cursor, group_call_id)
+            if int(p['user_id']) != my_id
+        ]
+        _group_call_broadcast(others, "group_call_participant_joined", {
+            "group_call_id": group_call_id, "room_id": room_id, "user_id": my_id,
+        })
+        fresh = _group_call_fetch(cursor, room_id, group_call_id)
+        return success_response(_group_call_public(cursor, fresh), "Joined group call")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/rooms/<int:room_id>/group-call/<int:group_call_id>/decline', methods=['POST'])
+@chat_token_required
+@db_retry_on_transient
+def chat_group_call_decline(room_id, group_call_id):
+    """Decline a group call invite (invited -> declined)."""
+    my_id = request.chat_user['user_id']
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        if _group_call_room(cursor, room_id, my_id) is None:
+            return error_response("Group not found", 404)
+        gc = _group_call_fetch(cursor, room_id, group_call_id)
+        if not gc:
+            return error_response("Group call not found", 404)
+        now_ts = int(time.time())
+        _group_call_expire_if_stale(cursor, gc, now_ts)
+        cursor.execute(
+            """UPDATE official_chat_group_call_participants SET state = 'declined'
+                WHERE group_call_id = ? AND user_id = ? AND state = 'invited'""",
+            (group_call_id, my_id),
+        )
+        if cursor.rowcount:
+            _group_call_maybe_end(cursor, group_call_id, now_ts)
+        conn.commit()
+
+        others = [
+            p['user_id'] for p in _group_call_participant_rows(cursor, group_call_id)
+            if int(p['user_id']) != my_id
+        ]
+        _group_call_broadcast(others, "group_call_participant_declined", {
+            "group_call_id": group_call_id, "room_id": room_id, "user_id": my_id,
+        })
+        fresh = _group_call_fetch(cursor, room_id, group_call_id)
+        return success_response(_group_call_public(cursor, fresh), "Group call declined")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/rooms/<int:room_id>/group-call/<int:group_call_id>/signal', methods=['POST'])
+@chat_token_required
+@db_retry_on_transient
+def chat_group_call_signal(room_id, group_call_id):
+    """Relay one per-pair signal (offer/answer/ice/media) to its target peer."""
+    my_id = request.chat_user['user_id']
+    data = request.get_json(silent=True) or {}
+    kind = str(data.get('kind') or '')
+    if kind not in ('offer', 'answer', 'ice', 'media'):
+        return error_response("Invalid signal kind", 400)
+    payload = data.get('payload')
+    if not isinstance(payload, str) or not payload.strip():
+        return error_response("Signal payload is required", 400)
+    if len(payload) > 65536:
+        return error_response("Signal payload is too large", 400)
+    try:
+        to_user_id = int(data.get('to_user_id'))
+    except (TypeError, ValueError):
+        return error_response("to_user_id is required", 400)
+    if to_user_id == my_id:
+        return error_response("Cannot signal yourself", 400)
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        if _group_call_room(cursor, room_id, my_id) is None:
+            return error_response("Group not found", 404)
+        gc = _group_call_fetch(cursor, room_id, group_call_id)
+        if not gc:
+            return error_response("Group call not found", 404)
+        now_ts = int(time.time())
+        if _group_call_expire_if_stale(cursor, gc, now_ts) == 'ended':
+            conn.commit()
+            return error_response("This call has ended", 409)
+        if _group_call_participant_state(cursor, group_call_id, my_id) != 'joined':
+            return error_response("You are not in this call", 403)
+        if _group_call_participant_state(cursor, group_call_id, to_user_id) != 'joined':
+            return error_response("That person is not in the call yet", 409)
+
+        cursor.execute(
+            """INSERT INTO official_chat_group_call_signals
+                   (group_call_id, from_user_id, to_user_id, kind, payload)
+               VALUES (?, ?, ?, ?, ?)""",
+            (group_call_id, my_id, to_user_id, kind, payload),
+        )
+        signal_id = cursor.lastrowid
+        _group_call_touch(cursor, group_call_id, my_id, now_ts)
+        conn.commit()
+
+        _group_call_broadcast([to_user_id], "group_call_signal", {
+            "group_call_id": group_call_id,
+            "room_id": room_id,
+            "from_user_id": my_id,
+            "to_user_id": to_user_id,
+            "kind": kind,
+            "signal_id": signal_id,
+            "payload": payload,
+        })
+        return success_response({"signal_id": signal_id}, "Signal relayed")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/rooms/<int:room_id>/group-call/<int:group_call_id>/leave', methods=['POST'])
+@chat_token_required
+@db_retry_on_transient
+def chat_group_call_leave(room_id, group_call_id):
+    """Leave a group call (joined/invited -> left). Ends the call when empty."""
+    my_id = request.chat_user['user_id']
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        if _group_call_room(cursor, room_id, my_id) is None:
+            return error_response("Group not found", 404)
+        gc = _group_call_fetch(cursor, room_id, group_call_id)
+        if not gc:
+            return error_response("Group call not found", 404)
+        now_ts = int(time.time())
+        _group_call_expire_if_stale(cursor, gc, now_ts)
+        cursor.execute(
+            """UPDATE official_chat_group_call_participants SET state = 'left'
+                WHERE group_call_id = ? AND user_id = ? AND state IN ('invited', 'joined')""",
+            (group_call_id, my_id),
+        )
+        changed = cursor.rowcount > 0
+        if changed:
+            _group_call_maybe_end(cursor, group_call_id, now_ts)
+        conn.commit()
+
+        if changed:
+            others = [
+                p['user_id'] for p in _group_call_participant_rows(cursor, group_call_id)
+                if int(p['user_id']) != my_id
+            ]
+            _group_call_broadcast(others, "group_call_participant_left", {
+                "group_call_id": group_call_id, "room_id": room_id, "user_id": my_id,
+            })
+        fresh = _group_call_fetch(cursor, room_id, group_call_id)
+        return success_response(_group_call_public(cursor, fresh), "Left group call")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/rooms/<int:room_id>/group-call/<int:group_call_id>/end', methods=['POST'])
+@chat_token_required
+@db_retry_on_transient
+def chat_group_call_end(room_id, group_call_id):
+    """Initiator ends the group call for everyone."""
+    my_id = request.chat_user['user_id']
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        if _group_call_room(cursor, room_id, my_id) is None:
+            return error_response("Group not found", 404)
+        gc = _group_call_fetch(cursor, room_id, group_call_id)
+        if not gc:
+            return error_response("Group call not found", 404)
+        if int(gc['initiator_id']) != my_id:
+            return error_response("Only the call initiator can end the call for everyone", 403)
+
+        now_ts = int(time.time())
+        cursor.execute(
+            "UPDATE official_chat_group_calls SET state = 'ended', ended_at = ? WHERE id = ? AND state != 'ended'",
+            (now_ts, group_call_id),
+        )
+        cursor.execute(
+            """UPDATE official_chat_group_call_participants SET state = 'left'
+                WHERE group_call_id = ? AND state IN ('invited', 'joined')""",
+            (group_call_id,),
+        )
+        conn.commit()
+
+        everyone = [
+            p['user_id'] for p in _group_call_participant_rows(cursor, group_call_id)
+            if int(p['user_id']) != my_id
+        ]
+        _group_call_broadcast(everyone, "group_call_ended", {
+            "group_call_id": group_call_id, "room_id": room_id, "initiator_id": my_id,
+        })
+        fresh = _group_call_fetch(cursor, room_id, group_call_id)
+        return success_response(_group_call_public(cursor, fresh), "Group call ended")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/rooms/<int:room_id>/group-call/<int:group_call_id>/state', methods=['GET'])
+@chat_token_required
+@db_retry_on_transient
+def chat_group_call_state(room_id, group_call_id):
+    """Session snapshot + signals since ?since=<id> (poll fallback; join via
+    broadcast hints on the chat_user channel like 1:1 calls)."""
+    my_id = request.chat_user['user_id']
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        if _group_call_room(cursor, room_id, my_id) is None:
+            return error_response("Group not found", 404)
+        gc = _group_call_fetch(cursor, room_id, group_call_id)
+        if not gc:
+            return error_response("Group call not found", 404)
+        my_state = _group_call_participant_state(cursor, group_call_id, my_id)
+        if my_state is None:
+            return error_response("You are not part of this call", 403)
+
+        now_ts = int(time.time())
+        effective = _group_call_expire_if_stale(cursor, gc, now_ts)
+        if my_state == 'joined':
+            _group_call_touch(cursor, group_call_id, my_id, now_ts)
+        conn.commit()
+
+        try:
+            since_id = max(0, int(request.args.get('since') or 0))
+        except (TypeError, ValueError):
+            since_id = 0
+        cursor.execute(
+            """SELECT id, from_user_id, to_user_id, kind, payload
+                 FROM official_chat_group_call_signals
+                WHERE group_call_id = ? AND id > ?
+                ORDER BY id ASC LIMIT 200""",
+            (group_call_id, since_id),
+        )
+        signals = [
+            {
+                'id': row['id'],
+                'from_user_id': row['from_user_id'],
+                'to_user_id': row['to_user_id'],
+                'kind': row['kind'],
+                'payload': row['payload'],
+            }
+            for row in cursor.fetchall()
+        ]
+        payload = _group_call_public(cursor, gc)
+        payload['state'] = effective
+        payload['signals'] = signals
+        payload['server_time'] = now_ts
+        return success_response(payload, "Group call state")
     finally:
         conn.close()
 

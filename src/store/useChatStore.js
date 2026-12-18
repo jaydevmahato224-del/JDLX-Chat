@@ -7875,6 +7875,25 @@ export const useChatStore = create((set, get) => ({
       })
       const json = await res.json()
       const call = json?.data
+      const groupInvite = (Array.isArray(call?.group_calls) ? call.group_calls : [])
+        .find((g) => !callId || String(g.group_call_id) === String(callId))
+      if (groupInvite) {
+        try {
+          const { useGroupCallStore } = await import('../store/useGroupCallStore')
+          const groupStore = useGroupCallStore.getState()
+          if (action === 'decline') {
+            await groupStore.declineGroupInvite(groupInvite)
+            return { success: true }
+          }
+          if (action === 'ring' || action === 'open') {
+            groupStore.noteGroupInvites([groupInvite])
+            return { success: true }
+          }
+          return groupStore.acceptGroupInvite(groupInvite)
+        } catch {
+          return { success: false, error: 'Group call could not be handled' }
+        }
+      }
       if (!res.ok || !json.success || call?.state !== 'ringing') {
         set({ callDeepLinkHandled: null })
         setNativeCallLockScreenMode(false)
@@ -8014,6 +8033,15 @@ export const useChatStore = create((set, get) => ({
         }
         watchFailures = 0
         const call = json.data || {}
+        // Additive: group invites ride along in the same payload. Surface
+        // them to the standalone group-call store; 1:1 flow below untouched.
+        if (Array.isArray(call.group_calls) && call.group_calls.length) {
+          import('../store/useGroupCallStore')
+            .then((m) => {
+              try { m.useGroupCallStore.getState().noteGroupInvites(call.group_calls) } catch {}
+            })
+            .catch(() => {})
+        }
         if (
           call.state === 'ringing'
           && call.caller_id !== get().chatUser?.id

@@ -1,0 +1,707 @@
+// Mesh group-call store — additive alongside the 1:1 call flow in
+// useChatStore (which is untouched). Every joined pair of participants
+// holds its own RTCPeerConnection; this store relays per-pair SDP/ICE/media
+// signals through the group-call backend endpoints and polls session state
+// as the fallback (broadcast hints land in the chat store's watcher).
+//
+// Offerer rule: for the initial negotiation the lower user id offers
+// (see groupCallHelpers.isGroupCallOfferer), so glare cannot happen.
+// Renegotiation after a local track change is initiated by the side that
+// changed its tracks, only while its peer connection is stable.
+import { create } from 'zustand'
+import { apiFetch } from '../utils/apiFetch'
+import { useChatStore } from './useChatStore'
+import { sameId } from '../utils/ids'
+import { triggerHaptic } from '../utils/haptics'
+import { startNativeCallAudio, stopNativeCallAudio } from '../utils/callAudio'
+import { applyCallAudioBitrate, applyLowDataAudioSdp } from '../utils/callAudioProfile'
+import {
+  startIncomingRingtone,
+  stopAllCallSounds,
+  stopIncomingRingtone,
+  stopOutgoingRingback,
+  unlockSounds,
+} from '../utils/sounds'
+import {
+  canInviteToGroupCall,
+  extractGroupInvites,
+  groupCallMaxParticipants,
+  isGroupCallOfferer,
+} from '../utils/groupCallHelpers'
+
+const peers = new Map()
+let localStream = null
+let pollTimer = null
+let sessionSeq = 0
+let outgoingRinging = false
+
+function chatAuth() {
+  const state = useChatStore.getState()
+  return { token: state.chatToken, userId: state.chatUser?.id }
+}
+
+async function groupCallApi(roomId, path, options = {}) {
+  const { token } = chatAuth()
+  return apiFetch(`/chat/rooms/${roomId}/group-call${path}`, {
+    ...options,
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', ...(options.headers || {}) },
+  })
+}
+
+async function acquireGroupMedia(callType) {
+  const videoConstraints = callType === 'video'
+    ? {
+        facingMode: { ideal: 'user' },
+        width: { ideal: 640, max: 1280 },
+        height: { ideal: 480, max: 720 },
+        frameRate: { ideal: 15, max: 24 },
+      }
+    : false
+  try {
+    return await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      video: videoConstraints,
+    })
+  } catch {
+    // Audio-only fallback beats failing the whole call (mirror of 1:1 flow).
+    return navigator.mediaDevices.getUserMedia({ audio: true, video: false })
+  }
+}
+
+function startGroupNativeAudio(isVideo) {
+  try {
+    const chatState = useChatStore.getState()
+    startNativeCallAudio({ video: Boolean(isVideo), speakerMode: chatState.callSpeakerMode, manual: false })
+      .then((payload) => {
+        try { useChatStore.getState().applyNativeAudioRoutesPayload?.(payload) } catch {}
+      })
+      .catch(() => {})
+  } catch {}
+}
+
+function stopGroupMediaTracks() {
+  try { localStream?.getTracks().forEach((t) => { try { t.stop() } catch {} }) } catch {}
+  localStream = null
+}
+
+async function resolveIceServers() {
+  try {
+    const servers = await useChatStore.getState().fetchCallIceServers()
+    if (Array.isArray(servers) && servers.length) return servers
+  } catch {}
+  return useChatStore.getState()._callStunServers || []
+}
+
+function normalizeParticipants(serverList, selfId, get) {
+  const prev = new Map((get().participants || []).map((p) => [String(p.userId), p]))
+  const state = get()
+  return (Array.isArray(serverList) ? serverList : []).map((p) => {
+    const userId = p.user_id ?? p.userId
+    const known = prev.get(String(userId))
+    const isSelf = sameId(userId, selfId)
+    return {
+      userId,
+      name: p.name || known?.name || 'Member',
+      username: p.username || known?.username || '',
+      avatar: p.avatar ?? known?.avatar ?? null,
+      state: p.state || known?.state || 'invited',
+      audioOn: isSelf ? !state.isMuted : (known?.audioOn ?? true),
+      videoOn: isSelf ? state.isVideoOn : (known?.videoOn ?? true),
+    }
+  })
+}
+
+export const useGroupCallStore = create((set, get) => {
+  const syncRemoteStreams = () => {
+    const streams = {}
+    for (const [userId, entry] of peers.entries()) {
+      if (entry.remoteStream.getTracks().length) streams[userId] = entry.remoteStream
+    }
+    set({ remoteStreams: streams })
+  }
+
+  const sendSignal = async (toUserId, kind, payload) => {
+    const session = get().session
+    if (!session) return
+    const body = { to_user_id: toUserId, kind, payload: typeof payload === 'string' ? payload : JSON.stringify(payload) }
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const res = await groupCallApi(session.roomId, `/${session.groupCallId}/signal`, {
+          method: 'POST',
+          body: JSON.stringify(body),
+          timeoutMs: 8000,
+        })
+        if (res.ok) return
+      } catch {}
+      if (attempt === 0) await new Promise((r) => setTimeout(r, 700))
+    }
+  }
+
+  const sendMediaState = (toUserId) => {
+    const state = get()
+    sendSignal(toUserId, 'media', {
+      audio: !state.isMuted,
+      video: Boolean(localStream?.getVideoTracks().length) && state.isVideoOn,
+    }).catch(() => {})
+  }
+
+  const renegotiate = async (userId, entry) => {
+    const pc = entry?.pc
+    if (!pc || pc.signalingState !== 'stable' || entry.makingOffer) {
+      if (entry) entry.needsRenegotiation = true
+      return
+    }
+    entry.makingOffer = true
+    try {
+      const offer = await pc.createOffer()
+      const sdp = applyLowDataAudioSdp(offer.sdp)
+      await pc.setLocalDescription({ type: offer.type, sdp })
+      await applyCallAudioBitrate(pc).catch(() => {})
+      await sendSignal(userId, 'offer', sdp)
+    } catch {} finally {
+      entry.makingOffer = false
+    }
+  }
+
+  const flushIceQueue = (entry) => {
+    const pending = entry.iceQueue.splice(0, entry.iceQueue.length)
+    for (const candidate of pending) {
+      entry.pc.addIceCandidate(candidate).catch(() => {})
+    }
+  }
+
+  const addLocalTracks = (entry) => {
+    if (!localStream || entry.tracksAdded) return
+    localStream.getTracks().forEach((track) => {
+      try { entry.pc.addTrack(track, localStream) } catch {}
+    })
+    entry.tracksAdded = true
+  }
+
+  const ensurePeer = (userId) => {
+    const key = String(userId)
+    let entry = peers.get(key)
+    if (entry) return entry
+    const iceServers = get().iceServers || []
+    const pc = new RTCPeerConnection({ iceServers: iceServers.length ? iceServers : undefined })
+    entry = {
+      pc,
+      remoteStream: new MediaStream(),
+      iceQueue: [],
+      pendingOffer: null,
+      makingOffer: false,
+      needsRenegotiation: false,
+      tracksAdded: false,
+      dead: false,
+    }
+    peers.set(key, entry)
+    pc.ontrack = (event) => {
+      const stream = event.streams?.[0]
+      const tracks = stream ? event.streams[0].getTracks() : [event.track]
+      tracks.forEach((track) => {
+        if (!entry.remoteStream.getTracks().includes(track)) entry.remoteStream.addTrack(track)
+      })
+      syncRemoteStreams()
+    }
+    pc.onicecandidate = (event) => {
+      if (event.candidate) sendSignal(userId, 'ice', JSON.stringify(event.candidate.toJSON())).catch(() => {})
+    }
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        entry.dead = true
+        syncRemoteStreams()
+      }
+    }
+    pc.onsignalingstatechange = () => {
+      if (pc.signalingState !== 'stable') return
+      if (entry.pendingOffer) {
+        const pending = entry.pendingOffer
+        entry.pendingOffer = null
+        answerOffer(userId, pending).catch(() => {})
+      } else if (entry.needsRenegotiation) {
+        entry.needsRenegotiation = false
+        renegotiate(userId, entry).catch(() => {})
+      }
+    }
+    return entry
+  }
+
+  const makeOffer = async (userId) => {
+    const entry = ensurePeer(userId)
+    if (entry.dead) return
+    await renegotiate(userId, entry)
+  }
+
+  const answerOffer = async (userId, sdp) => {
+    const entry = ensurePeer(userId)
+    if (entry.dead) return
+    if (entry.pc.signalingState !== 'stable') {
+      entry.pendingOffer = sdp
+      return
+    }
+    try {
+      await entry.pc.setRemoteDescription({ type: 'offer', sdp })
+      addLocalTracks(entry)
+      flushIceQueue(entry)
+      const answer = await entry.pc.createAnswer()
+      const answerSdp = applyLowDataAudioSdp(answer.sdp)
+      await entry.pc.setLocalDescription({ type: 'answer', sdp: answerSdp })
+      await sendSignal(userId, 'answer', answerSdp)
+      sendMediaState(userId)
+    } catch {}
+  }
+
+  const applyAnswer = async (userId, sdp) => {
+    const entry = peers.get(String(userId))
+    if (!entry || entry.dead) return
+    try {
+      if (entry.pc.signalingState === 'have-local-offer') {
+        await entry.pc.setRemoteDescription({ type: 'answer', sdp })
+        flushIceQueue(entry)
+        sendMediaState(userId)
+        if (entry.needsRenegotiation) {
+          entry.needsRenegotiation = false
+          renegotiate(userId, entry).catch(() => {})
+        }
+      }
+    } catch {}
+  }
+
+  const handleIce = (userId, payload) => {
+    let candidate
+    try { candidate = JSON.parse(payload) } catch { return }
+    const entry = ensurePeer(userId)
+    if (entry.dead) return
+    if (entry.pc.remoteDescription) {
+      entry.pc.addIceCandidate(candidate).catch(() => {})
+    } else {
+      entry.iceQueue.push(candidate)
+    }
+  }
+
+  const handleMedia = (userId, payload) => {
+    let media
+    try { media = JSON.parse(payload) } catch { return }
+    set((s) => ({
+      participants: s.participants.map((p) => (
+        sameId(p.userId, userId)
+          ? { ...p, audioOn: media.audio !== false, videoOn: media.video === true }
+          : p
+      )),
+    }))
+  }
+
+  const handleSignal = (signal) => {
+    const { userId } = chatAuth()
+    if (!sameId(signal.to_user_id, userId)) return
+    const fromUserId = signal.from_user_id
+    if (signal.kind === 'offer') {
+      answerOffer(fromUserId, signal.payload).catch(() => {})
+    } else if (signal.kind === 'answer') {
+      applyAnswer(fromUserId, signal.payload).catch(() => {})
+    } else if (signal.kind === 'ice') {
+      handleIce(fromUserId, signal.payload)
+    } else if (signal.kind === 'media') {
+      handleMedia(fromUserId, signal.payload)
+    }
+  }
+
+  const teardownPeer = (userId) => {
+    const key = String(userId)
+    const entry = peers.get(key)
+    if (!entry) return
+    try { entry.pc.close() } catch {}
+    peers.delete(key)
+    syncRemoteStreams()
+  }
+
+  const processParticipants = (serverList) => {
+    const { userId: selfId } = chatAuth()
+    const merged = normalizeParticipants(serverList, selfId, get)
+    const joinedOthers = merged.filter((p) => p.state === 'joined' && !sameId(p.userId, selfId))
+
+    // Newly joined peers: the lower id offers (existing members offer to a
+    // higher-id joiner; a lower-id joiner offers to everyone above them).
+    for (const peer of joinedOthers) {
+      const existing = peers.get(String(peer.userId))
+      if (existing && !existing.dead) continue
+      if (isGroupCallOfferer(selfId, peer.userId)) {
+        makeOffer(peer.userId).catch(() => {})
+      }
+    }
+    // Peers who left/declined (or vanished) lose their connection.
+    for (const key of [...peers.keys()]) {
+      const participant = merged.find((p) => String(p.userId) === key)
+      if (!participant || (participant.state !== 'joined' && participant.state !== 'invited')) {
+        teardownPeer(key)
+      }
+    }
+
+    if (outgoingRinging && joinedOthers.length > 0) {
+      outgoingRinging = false
+      try { stopOutgoingRingback() } catch {}
+    }
+    set({ participants: merged })
+  }
+
+  const stopPolling = () => {
+    if (pollTimer) {
+      clearTimeout(pollTimer)
+      pollTimer = null
+    }
+  }
+
+  const cleanupGroupCall = () => {
+    sessionSeq += 1
+    stopPolling()
+    outgoingRinging = false
+    try { stopOutgoingRingback() } catch {}
+    try { stopIncomingRingtone() } catch {}
+    for (const entry of peers.values()) {
+      try { entry.pc.close() } catch {}
+    }
+    peers.clear()
+    stopGroupMediaTracks()
+    stopNativeCallAudio().catch(() => {})
+    try { useChatStore.getState().setNativeCallLockScreenMode?.(false) } catch {}
+    set({
+      incoming: null,
+      session: null,
+      participants: [],
+      remoteStreams: {},
+      localStream: null,
+      isMuted: false,
+      isVideoOn: false,
+      cameraFacing: 'user',
+      iceServers: [],
+      starting: false,
+    })
+  }
+
+  const pollOnce = async (seq) => {
+    const session = get().session
+    if (!session || seq !== sessionSeq) return
+    let res
+    try {
+      res = await groupCallApi(session.roomId, `/${session.groupCallId}/state?since=${get().lastSignalId || 0}`, { timeoutMs: 8000 })
+    } catch {
+      return
+    }
+    if (seq !== sessionSeq || !get().session) return
+    const json = await res.json().catch(() => null)
+    if (!res.ok || !json?.success || !json.data) return
+    const data = json.data
+    const signals = Array.isArray(data.signals) ? data.signals : []
+    let maxSignalId = get().lastSignalId || 0
+    for (const signal of signals) {
+      if (Number(signal.id) > maxSignalId) maxSignalId = Number(signal.id)
+      handleSignal(signal)
+    }
+    if (maxSignalId !== (get().lastSignalId || 0)) set({ lastSignalId: maxSignalId })
+    if (Array.isArray(data.participants)) processParticipants(data.participants)
+    if (data.state === 'ended') {
+      cleanupGroupCall()
+    }
+  }
+
+  const startPolling = () => {
+    stopPolling()
+    const seq = sessionSeq
+    const loop = async () => {
+      if (seq !== sessionSeq || !get().session) return
+      await pollOnce(seq)
+      if (seq !== sessionSeq || !get().session) return
+      pollTimer = setTimeout(loop, 1500)
+    }
+    pollTimer = setTimeout(loop, 250)
+  }
+
+  const beginSession = async ({ payload, stream }) => {
+    localStream = stream
+    const servers = await resolveIceServers()
+    const session = {
+      groupCallId: payload.group_call_id,
+      roomId: payload.room_id,
+      callType: payload.call_type === 'video' ? 'video' : 'voice',
+      initiatorId: payload.initiator_id ?? null,
+      groupName: payload.group_name || 'Group',
+      startedAt: Date.now(),
+    }
+    set({
+      session,
+      incoming: null,
+      localStream: stream,
+      iceServers: servers,
+      isMuted: stream.getAudioTracks().every((t) => !t.enabled),
+      isVideoOn: stream.getVideoTracks().length > 0,
+      lastSignalId: 0,
+    })
+    startGroupNativeAudio(session.callType === 'video')
+    processParticipants(payload.participants || [])
+    startPolling()
+    return session
+  }
+
+  return {
+    incoming: null,
+    session: null,
+    participants: [],
+    remoteStreams: {},
+    localStream: null,
+    iceServers: [],
+    lastSignalId: 0,
+    isMuted: false,
+    isVideoOn: false,
+    cameraFacing: 'user',
+    starting: false,
+
+    noteGroupInvites(rawList) {
+      const invites = extractGroupInvites({ group_calls: rawList })
+      if (!invites.length) return
+      const state = get()
+      if (state.session) return
+      const first = invites[0]
+      if (state.incoming && sameId(state.incoming.groupCallId, first.groupCallId)) return
+      set({ incoming: first })
+      try { startIncomingRingtone() } catch {}
+    },
+
+    async startGroupCall({ roomId, callType = 'voice', inviteeIds = [], groupName = 'Group' } = {}) {
+      const { token, userId } = chatAuth()
+      if (!token || !userId) return { success: false, error: 'Not signed in' }
+      if (!roomId) return { success: false, error: 'No group selected' }
+      const chatState = useChatStore.getState()
+      if (chatState.activeCall) return { success: false, error: 'You are already in a call' }
+      if (get().session) return { success: false, error: 'You are already in a group call' }
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        return { success: false, error: 'You are offline. Turn on mobile data or Wi-Fi to make a call.' }
+      }
+      const cleanInvitees = [...new Set((Array.isArray(inviteeIds) ? inviteeIds : []).map(Number).filter((n) => Number.isFinite(n) && n !== Number(userId)))]
+      if (!cleanInvitees.length) return { success: false, error: 'Choose at least one person to call' }
+      if (cleanInvitees.length + 1 > groupCallMaxParticipants(callType)) {
+        return { success: false, error: `A ${callType} group call supports up to ${groupCallMaxParticipants(callType)} people` }
+      }
+
+      set({ starting: true })
+      let stream = null
+      try {
+        unlockSounds()
+        stream = await acquireGroupMedia(callType)
+        const res = await groupCallApi(roomId, '/start', {
+          method: 'POST',
+          body: JSON.stringify({ call_type: callType, participant_ids: cleanInvitees }),
+          timeoutMs: 12000,
+        })
+        const json = await res.json().catch(() => null)
+        if (!res.ok || !json?.success) {
+          stream.getTracks().forEach((t) => { try { t.stop() } catch {} })
+          return { success: false, error: json?.message || json?.error || 'Could not start the group call' }
+        }
+        const payload = { ...json.data, group_name: json.data.group_name || groupName }
+        outgoingRinging = true
+        try { stopAllCallSounds() } catch {}
+        await beginSession({ payload, stream })
+        return { success: true }
+      } catch (err) {
+        if (stream) stream.getTracks().forEach((t) => { try { t.stop() } catch {} })
+        return { success: false, error: 'Could not start the group call. Check camera/microphone permission.' }
+      } finally {
+        set({ starting: false })
+      }
+    },
+
+    async acceptGroupInvite(invite) {
+      const normalized = extractGroupInvites({ group_calls: [invite?.groupCallId ? {
+        group_call_id: invite.groupCallId,
+        room_id: invite.roomId,
+        call_type: invite.callType,
+        initiator_id: invite.initiatorId,
+        initiator_name: invite.initiatorName,
+        initiator_avatar: invite.initiatorAvatar,
+        group_name: invite.groupName,
+        participants: invite.participants,
+      } : invite] })[0] || invite
+      if (!normalized?.groupCallId || !normalized?.roomId) {
+        return { success: false, error: 'This group call is no longer available' }
+      }
+      const { token } = chatAuth()
+      if (!token) return { success: false, error: 'Not signed in' }
+      const chatState = useChatStore.getState()
+      if (chatState.activeCall) return { success: false, error: 'You are already in a call' }
+      if (get().session) return { success: true }
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        return { success: false, error: 'You are offline. Turn on mobile data or Wi-Fi to join the call.' }
+      }
+
+      set({ starting: true })
+      let stream = null
+      try {
+        unlockSounds()
+        stream = await acquireGroupMedia(normalized.callType)
+        const res = await groupCallApi(normalized.roomId, `/${normalized.groupCallId}/answer`, {
+          method: 'POST',
+          body: JSON.stringify({}),
+          timeoutMs: 12000,
+        })
+        const json = await res.json().catch(() => null)
+        if (!res.ok || !json?.success) {
+          stream.getTracks().forEach((t) => { try { t.stop() } catch {} })
+          const message = json?.message || json?.error || 'Could not join the group call'
+          if (/ended|no longer|not invited/i.test(message)) set({ incoming: null })
+          try { stopIncomingRingtone() } catch {}
+          return { success: false, error: message }
+        }
+        try { stopIncomingRingtone() } catch {}
+        const payload = { ...json.data, group_name: json.data.group_name || normalized.groupName }
+        await beginSession({ payload, stream })
+        try { triggerHaptic('light') } catch {}
+        return { success: true }
+      } catch {
+        if (stream) stream.getTracks().forEach((t) => { try { t.stop() } catch {} })
+        return { success: false, error: 'Could not join the group call. Check camera/microphone permission.' }
+      } finally {
+        set({ starting: false })
+      }
+    },
+
+    async declineGroupInvite(invite) {
+      const groupCallId = invite?.groupCallId ?? invite?.group_call_id
+      const roomId = invite?.roomId ?? invite?.room_id
+      try { stopIncomingRingtone() } catch {}
+      if (get().incoming && sameId(get().incoming.groupCallId, groupCallId)) set({ incoming: null })
+      if (groupCallId && roomId) {
+        try {
+          await groupCallApi(roomId, `/${groupCallId}/decline`, { method: 'POST', body: JSON.stringify({}), timeoutMs: 6000 })
+        } catch {}
+      }
+      return { success: true }
+    },
+
+    async inviteMore(inviteeIds = []) {
+      const session = get().session
+      if (!session) return { success: false, error: 'You are not in a group call' }
+      const { userId } = chatAuth()
+      const clean = [...new Set((Array.isArray(inviteeIds) ? inviteeIds : []).map(Number).filter((n) => Number.isFinite(n) && n !== Number(userId)))]
+      if (!clean.length) return { success: false, error: 'Choose at least one person to add' }
+      if (!canInviteToGroupCall(get().participants, session.callType, clean.length)) {
+        return { success: false, error: `A ${session.callType} group call supports up to ${groupCallMaxParticipants(session.callType)} people` }
+      }
+      try {
+        const res = await groupCallApi(session.roomId, `/${session.groupCallId}/invite`, {
+          method: 'POST',
+          body: JSON.stringify({ participant_ids: clean }),
+          timeoutMs: 12000,
+        })
+        const json = await res.json().catch(() => null)
+        if (!res.ok || !json?.success) {
+          return { success: false, error: json?.message || json?.error || 'Could not add people to the call' }
+        }
+        processParticipants(json.data.participants || [])
+        try { triggerHaptic('light') } catch {}
+        return { success: true }
+      } catch {
+        return { success: false, error: 'Could not add people to the call' }
+      }
+    },
+
+    toggleMute() {
+      if (!localStream) return
+      const nextMuted = !get().isMuted
+      localStream.getAudioTracks().forEach((t) => { t.enabled = !nextMuted })
+      set({ isMuted: nextMuted })
+      for (const peerId of peers.keys()) sendMediaState(peerId)
+    },
+
+    async toggleVideo() {
+      if (!localStream) return { success: false, error: 'Call is not ready yet' }
+      try {
+        if (get().isVideoOn) {
+          localStream.getVideoTracks().forEach((t) => { try { t.stop() } catch {} })
+          for (const [peerId, entry] of peers.entries()) {
+            const sender = entry.pc.getSenders().find((s) => s.track?.kind === 'video')
+            if (sender) {
+              try { entry.pc.removeTrack(sender) } catch {}
+            }
+            entry.tracksAdded = Boolean(localStream.getAudioTracks().length)
+            renegotiate(peerId, entry).catch(() => {})
+          }
+          localStream = new MediaStream(localStream.getAudioTracks())
+        } else {
+          const facing = get().cameraFacing === 'environment' ? 'environment' : 'user'
+          const videoStream = await navigator.mediaDevices.getUserMedia({
+            audio: false,
+            video: {
+              facingMode: { ideal: facing },
+              width: { ideal: 640, max: 1280 },
+              height: { ideal: 480, max: 720 },
+              frameRate: { ideal: 15, max: 24 },
+            },
+          })
+          const videoTrack = videoStream.getVideoTracks()[0]
+          if (!videoTrack) return { success: false, error: 'Camera is not available on this device' }
+          localStream = new MediaStream([...localStream.getAudioTracks(), videoTrack])
+          for (const [peerId, entry] of peers.entries()) {
+            try { entry.pc.addTrack(videoTrack, localStream); entry.tracksAdded = true } catch {}
+            renegotiate(peerId, entry).catch(() => {})
+          }
+        }
+        set({
+          localStream,
+          isVideoOn: localStream.getVideoTracks().length > 0,
+        })
+        for (const peerId of peers.keys()) sendMediaState(peerId)
+        return { success: true }
+      } catch {
+        return { success: false, error: 'Could not change camera' }
+      }
+    },
+
+    async switchCamera() {
+      if (!localStream || !get().isVideoOn) return { success: false, error: 'Camera is off' }
+      const nextFacing = get().cameraFacing === 'user' ? 'environment' : 'user'
+      const oldTracks = localStream.getVideoTracks()
+      try {
+        oldTracks.forEach((t) => { try { t.stop() } catch {} })
+        const videoStream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: {
+            facingMode: { ideal: nextFacing },
+            width: { ideal: 640, max: 1280 },
+            height: { ideal: 480, max: 720 },
+            frameRate: { ideal: 15, max: 24 },
+          },
+        })
+        const newTrack = videoStream.getVideoTracks()[0]
+        if (!newTrack) throw new Error('No camera track')
+        for (const entry of peers.values()) {
+          const sender = entry.pc.getSenders().find((s) => s.track?.kind === 'video')
+          if (sender && typeof sender.replaceTrack === 'function') {
+            await sender.replaceTrack(newTrack).catch(() => {})
+          }
+        }
+        localStream = new MediaStream([...localStream.getAudioTracks(), newTrack])
+        set({ localStream, cameraFacing: nextFacing })
+        return { success: true }
+      } catch {
+        return { success: false, error: 'Could not switch camera on this device' }
+      }
+    },
+
+    async leaveGroupCall() {
+      const session = get().session
+      try { stopOutgoingRingback() } catch {}
+      try { stopIncomingRingtone() } catch {}
+      if (session) {
+        try {
+          await groupCallApi(session.roomId, `/${session.groupCallId}/leave`, {
+            method: 'POST',
+            body: JSON.stringify({}),
+            timeoutMs: 4000,
+          })
+        } catch {}
+      }
+      cleanupGroupCall()
+      return { success: true }
+    },
+  }
+})

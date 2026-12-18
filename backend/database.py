@@ -3180,6 +3180,42 @@ def init_db():
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_calls_room_state ON official_chat_calls(room_id, state)')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_calls_callee_state ON official_chat_calls(callee_id, state, id DESC)')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_calls_caller_state ON official_chat_calls(caller_id, state, id DESC)')
+
+    # Group calls (mesh): one session row per group call; participants ring
+    # and join independently, and per-pair SDP/ICE/media signals are relayed
+    # through official_chat_group_call_signals. Additive only — direct (1:1)
+    # calls keep using official_chat_calls above, untouched.
+    cursor.execute('''CREATE TABLE IF NOT EXISTS official_chat_group_calls (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        room_id INTEGER NOT NULL,
+        initiator_id INTEGER NOT NULL,
+        call_type TEXT NOT NULL DEFAULT 'voice',
+        state TEXT NOT NULL DEFAULT 'ringing',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        ended_at TIMESTAMP,
+        FOREIGN KEY(room_id) REFERENCES official_chat_rooms(id)
+    )''')
+    cursor.execute('''CREATE TABLE IF NOT EXISTS official_chat_group_call_participants (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        group_call_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        state TEXT NOT NULL DEFAULT 'invited',
+        last_seen INTEGER,
+        joined_at TIMESTAMP,
+        UNIQUE(group_call_id, user_id)
+    )''')
+    cursor.execute('''CREATE TABLE IF NOT EXISTS official_chat_group_call_signals (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        group_call_id INTEGER NOT NULL,
+        from_user_id INTEGER NOT NULL,
+        to_user_id INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )''')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_gchat_gc_room_state ON official_chat_group_calls(room_id, state)')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_gchat_part_user_state ON official_chat_group_call_participants(user_id, state)')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_gchat_sig_gc_id ON official_chat_group_call_signals(group_call_id, id)')
     ensure_columns('official_chat_calls', [
         ('candidates', 'TEXT'),
         # ICE/SDP signalling columns referenced by the call endpoints; older

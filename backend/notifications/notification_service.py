@@ -767,7 +767,7 @@ def send_chat_device_push(
     return sent
 
 
-def send_chat_call_push(chat_user_id, call_id, room_id, call_type='voice', caller_name='Someone', caller_avatar=None, caller_id=None):
+def send_chat_call_push(chat_user_id, call_id, room_id, call_type='voice', caller_name='Someone', caller_avatar=None, caller_id=None, group_call_id=None, group_name=None):
     """Wake the callee's phone for a ringing call.
 
     The push carries only identifiers; the app fetches the SDP offer from
@@ -781,6 +781,11 @@ def send_chat_call_push(chat_user_id, call_id, room_id, call_type='voice', calle
     title = 'Incoming video call' if is_video else 'Incoming voice call'
     body = f"{caller_name or 'Someone'} is calling…"
     url = f'/chat?room={room_id}&incoming_call={call_id}'
+    is_group = group_call_id is not None
+    if is_group:
+        title = group_name or 'Group call'
+        body = f"{caller_name or 'Someone'} started a group call…"
+        url = f'/chat?room={room_id}&incoming_call={group_call_id}&group_call=1'
     # Ring window shared with the FCM TTL (60s) and the caller's own ring
     # timeout. Clients drop an incoming_call push that arrives after this
     # instant (e.g. delivered late when mobile data comes back on), so a
@@ -805,6 +810,7 @@ def send_chat_call_push(chat_user_id, call_id, room_id, call_type='voice', calle
                 'expires_at': expires_at,
                 'requireInteraction': True,
                 'vibrate': [800, 600, 800, 600, 800],
+                **({'group': '1', 'group_call_id': str(group_call_id)} if is_group else {}),
             },
             ttl=60,
         )
@@ -826,6 +832,7 @@ def send_chat_call_push(chat_user_id, call_id, room_id, call_type='voice', calle
             'title': title,
             'body': body,
             'expires_at': str(expires_at),
+            **({'group': '1', 'group_call_id': str(group_call_id)} if is_group else {}),
         },
         channel_id='incoming_call',
         ttl='60s',
