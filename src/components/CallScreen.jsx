@@ -1203,8 +1203,17 @@ export default function CallScreen({ nickname }) {
           }`}
         >
           <div className="flex items-start justify-between gap-3">
-            <div className="min-w-0">
-              <p className="truncate text-[18px] font-bold text-white drop-shadow-xs">{peerName}</p>
+            <div className="flex min-w-0 items-center gap-2.5">
+              <div className="h-10 w-10 shrink-0 overflow-hidden rounded-full border border-white/30 shadow-lg">
+                <PeerAvatarCircle
+                  avatarUrl={peerAvatar}
+                  peerName={peerName}
+                  sizeClass="h-full w-full"
+                  textClass="text-sm"
+                />
+              </div>
+              <div className="min-w-0">
+              <p className="truncate text-[18px] font-bold leading-tight text-white drop-shadow-xs">{peerName}</p>
               <div className="mt-1 flex flex-wrap items-center gap-2">
                 <span className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-black/55 px-3 py-1 backdrop-blur-md">
                   <span className={`h-2 w-2 rounded-full animate-pulse ${statusDotColor}`} />
@@ -1226,8 +1235,9 @@ export default function CallScreen({ nickname }) {
                   </span>
                 )}
               </div>
+              </div>
             </div>
-            <div className="flex shrink-0 items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
               {showCallScreen && (
                 <button
                   type="button"
@@ -1260,7 +1270,7 @@ export default function CallScreen({ nickname }) {
             }}
             disabled={!canSwapFeeds}
             aria-label={canSwapFeeds ? 'Swap camera view' : 'Local camera preview'}
-            className={`absolute right-4 aspect-[3/4] w-24 overflow-hidden rounded-2xl border border-white/25 bg-black shadow-2xl transition-all sm:w-32 ${
+            className={`absolute right-4 aspect-[3/4] w-24 overflow-hidden rounded-2xl border border-white/25 bg-black shadow-2xl ring-1 ring-white/30 transition-all sm:w-32 ${
               canSwapFeeds ? 'cursor-pointer active:scale-95' : 'cursor-default'
             } ${
               controlsHidden
@@ -1369,16 +1379,16 @@ export default function CallScreen({ nickname }) {
 
   return (
     <div
-      className={`fixed inset-0 z-[115] flex items-center justify-center ${isLight ? 'bg-[#101828]/45' : 'bg-black/85'} backdrop-blur-md p-3 sm:p-4 pt-[max(1rem,env(safe-area-inset-top,0px))] pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] ${backdropMotionClass(callPresence.isClosing)}`}
+      className={`fixed inset-0 z-[115] flex flex-col ${isLight ? 'bg-[radial-gradient(ellipse_at_top,_rgba(217,119,6,0.10),_transparent_55%),radial-gradient(circle_at_center,_rgba(217,119,6,0.05),_transparent_62%),#f6f7f9]' : 'bg-[#0b0c0e] bg-[radial-gradient(ellipse_at_top,_rgba(250,204,21,0.10),_transparent_55%),radial-gradient(circle_at_center,_rgba(250,204,21,0.05),_transparent_62%)]'} pt-[max(0.75rem,env(safe-area-inset-top,0px))] pb-[max(1rem,env(safe-area-inset-bottom,0px))] ${backdropMotionClass(callPresence.isClosing)}`}
       role="dialog"
       aria-modal="true"
       aria-label="Active call"
     >
       <div
-        className={`w-full max-w-md max-h-[94dvh] rounded-3xl sm:rounded-[32px] border shadow-2xl overflow-hidden flex flex-col ${isLight ? 'border-slate-200 bg-white shadow-slate-900/20' : 'border-white/10 bg-[#090a0c]'} ${modalMotionClass(callPresence.isClosing)}`}
+        className={`flex min-h-0 flex-1 flex-col ${modalMotionClass(callPresence.isClosing)}`}
       >
         {/* Header */}
-        <div className={`flex items-center justify-between gap-3 px-5 sm:px-6 py-4 border-b ${isLight ? 'border-slate-100' : 'border-white/5'} shrink-0`}>
+        <div className="flex items-center justify-between gap-3 px-4 sm:px-6 py-3 sm:py-4 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className={`h-10 w-10 shrink-0 rounded-2xl border flex items-center justify-center ${isLight ? 'border-slate-200 bg-slate-50' : 'border-white/10 bg-white/5'}`}>
               <Phone className={`h-5 w-5 ${amberText}`} />
@@ -1420,13 +1430,17 @@ export default function CallScreen({ nickname }) {
         <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
           <div className="flex min-h-full flex-col items-center justify-center py-5 sm:py-7 px-4 sm:px-6">
           {/* Peer avatar + live connection indicator */}
-          <div className="relative w-full aspect-square max-w-[164px] sm:max-w-[200px] mx-auto mb-4 sm:mb-5">
-            <PeerAvatarCircle
-              avatarUrl={peerAvatar}
-              peerName={peerName}
-              sizeClass="w-full h-full"
-              textClass="text-5xl"
-            />
+          <div className="relative w-full aspect-square max-w-[190px] sm:max-w-[220px] mx-auto mb-4 sm:mb-5">
+            <span aria-hidden="true" className="absolute -inset-4 rounded-full border border-emerald-500/25 bg-emerald-500/5 animate-ping" style={{ animationDuration: '2.2s' }} />
+            <span aria-hidden="true" className="absolute -inset-2 rounded-full border border-amber-400/25 bg-amber-400/5 animate-pulse" />
+            <div className="relative z-10 h-full w-full overflow-hidden rounded-full shadow-2xl shadow-black/50">
+              <PeerAvatarCircle
+                avatarUrl={peerAvatar}
+                peerName={peerName}
+                sizeClass="w-full h-full"
+                textClass="text-5xl"
+              />
+            </div>
 
             <div className={`absolute right-1 bottom-1 flex h-8 w-8 items-center justify-center rounded-full border ${isLight ? 'border-slate-200 bg-white' : 'border-white/10 bg-[#090a0c]'}`}>
               <div className={`h-2.5 w-2.5 rounded-full animate-pulse ${statusDotColor}`} />
@@ -1476,7 +1490,7 @@ export default function CallScreen({ nickname }) {
               headsetInfo={callHeadsetInfo}
               variant="card"
             />
-            <div className="flex w-full justify-center gap-8">
+            <div className={`flex items-start justify-center gap-6 sm:gap-8 rounded-full border backdrop-blur-md px-6 py-3 ${isLight ? 'border-slate-200 bg-white/70 shadow-sm' : 'border-white/10 bg-white/[0.06]'}`}>
               <div className="flex flex-col items-center gap-1.5">
                 <button
                   type="button"

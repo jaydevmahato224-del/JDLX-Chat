@@ -53,7 +53,7 @@ function ParticipantTile({ participant, stream, isSelf = false }) {
   const isRinging = participant.state === 'invited'
 
   return (
-    <div className="relative h-full w-full overflow-hidden rounded-2xl border border-white/10 bg-[#0f1114]">
+    <div className="relative h-full w-full overflow-hidden rounded-xl border border-white/10 bg-[#0f1114]">
       {/* Always mounted so remote audio keeps playing even when the tile
           shows the avatar fallback (audio-only moments). */}
       <video
@@ -155,7 +155,15 @@ export default function GroupCallScreen({ members = [], onRefreshMembers }) {
       ? `With ${previewNames.slice(0, 2).join(', ')}${previewNames.length > 2 ? ` and ${previewNames.length - 2} more` : ''}`
       : 'Group voice call'
     return (
-      <div className="fixed inset-0 z-[95] flex flex-col bg-[#0a0c0f] text-slate-100">
+      <div className="fixed inset-0 z-[95] flex flex-col overflow-hidden bg-[#0a0c0f] text-slate-100">
+        {incoming.initiatorAvatar && (
+          <AvatarImage
+            src={incoming.initiatorAvatar}
+            alt=""
+            className="pointer-events-none absolute inset-0 h-full w-full scale-125 object-cover opacity-25 blur-3xl"
+          />
+        )}
+        <div className="pointer-events-none absolute inset-0 bg-[#0a0c0f]/55" />
         <div className="pointer-events-none absolute left-1/2 top-1/3 h-72 w-72 -translate-x-1/2 -translate-y-1/2 rounded-full bg-amber-500/10 blur-3xl" />
         <div className="relative flex flex-1 flex-col items-center justify-center px-6 text-center">
           <div className="relative">
@@ -242,7 +250,7 @@ export default function GroupCallScreen({ members = [], onRefreshMembers }) {
 
   return (
     <div className="fixed inset-0 z-[90] flex flex-col bg-[#0a0c0f] text-slate-100">
-      <header className="flex items-center justify-between gap-3 border-b border-white/5 px-4 py-3">
+      <header className="flex items-center justify-between gap-3 bg-gradient-to-b from-black/60 to-transparent px-4 py-3">
         <div className="min-w-0">
           <h2 className="truncate text-base font-black tracking-tight text-white">{session.groupName}</h2>
           <p className="text-xs font-medium text-slate-400">
@@ -268,11 +276,11 @@ export default function GroupCallScreen({ members = [], onRefreshMembers }) {
             <div
               className={
                 others.length === 1
-                  ? 'grid h-full grid-cols-1 gap-3 p-3'
+                  ? 'grid h-full grid-cols-1 gap-1.5 p-1.5'
                   : others.length === 2
-                    ? 'grid h-full grid-cols-1 grid-rows-2 gap-3 p-3'
+                    ? 'grid h-full grid-cols-1 grid-rows-2 gap-1.5 p-1.5'
                     : others.length === 3
-                      ? 'grid h-full grid-cols-2 grid-rows-2 gap-3 p-3'
+                      ? 'grid h-full grid-cols-2 grid-rows-2 gap-1.5 p-1.5'
                       : 'grid max-h-full grid-cols-2 content-start gap-3 overflow-y-auto p-3'
               }
             >
@@ -298,14 +306,15 @@ export default function GroupCallScreen({ members = [], onRefreshMembers }) {
                 </button>
               )}
             </div>
-            <div className="pointer-events-none absolute bottom-3 left-3 z-10 aspect-[3/4] w-24 sm:w-28">
+            <div className="pointer-events-none absolute bottom-3 left-3 z-10 aspect-[3/4] w-24 rounded-2xl shadow-2xl ring-2 ring-white/25 sm:w-28">
               <ParticipantTile participant={selfParticipant} stream={localStream} isSelf />
             </div>
           </>
         )}
       </div>
 
-      <div className="flex items-start justify-center gap-3 px-4 pb-6 pt-2 sm:gap-4">
+      <div className="flex items-start justify-center px-4 pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] pt-2">
+        <div className="flex items-start gap-3 rounded-full border border-white/10 bg-black/45 px-4 py-3 shadow-2xl backdrop-blur-md sm:gap-4">
         <ControlButton
           label={isMuted ? 'Unmute' : 'Mute'}
           onClick={() => toggleMute()}
@@ -351,6 +360,7 @@ export default function GroupCallScreen({ members = [], onRefreshMembers }) {
         >
           <Phone className="h-5 w-5 rotate-[135deg]" />
         </ControlButton>
+        </div>
       </div>
 
       {addOpen && (
