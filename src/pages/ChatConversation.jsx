@@ -3535,8 +3535,11 @@ export default function ChatConversation() {
     })
   }, [activeRoomId, getContactDisplayName, markRoomDeleted, openClearConversationConfirm])
 
-  // Pull-to-Refresh on Conversation List (Mobile touch)
-  const [pullY, setPullY] = useState(0)
+  // Pull-to-Refresh on Conversation List (Mobile touch). Drag motion goes
+  // straight to the indicator DOM (height/icon/label refs) inside rAF —
+  // never through React state — so a finger move costs a style write instead
+  // of re-rendering this entire screen. State flips only on engage/release.
+  const [pullActive, setPullActive] = useState(false)
   const [isPullRefreshing, setIsPullRefreshing] = useState(false)
   const convListRef = useRef(null)
   const pullTouchStartRef = useRef({ y: 0, x: 0 })
@@ -3544,6 +3547,11 @@ export default function ChatConversation() {
   const pullYRef = useRef(0)
   const hasTriggeredPullHapticRef = useRef(false)
   const isRefreshingRef = useRef(false)
+  const pullIndicatorRef = useRef(null)
+  const pullIconRef = useRef(null)
+  const pullLabelRef = useRef(null)
+  const pullRafRef = useRef(0)
+  const pullSettleTimerRef = useRef(0)
 
   useEffect(() => {
     isRefreshingRef.current = isPullRefreshing
@@ -3553,10 +3561,55 @@ export default function ChatConversation() {
     const listEl = convListRef.current
     if (!listEl) return
 
+    const applyPullStyles = (value) => {
+      const wrap = pullIndicatorRef.current
+      if (wrap) wrap.style.height = `${value}px`
+      if (!isRefreshingRef.current) {
+        const icon = pullIconRef.current
+        if (icon) icon.style.transform = `rotate(${value * 4.5}deg)`
+        const label = pullLabelRef.current
+        if (label) {
+          const text = value >= 52 ? 'Release to refresh' : 'Pull down to sync'
+          if (label.textContent !== text) label.textContent = text
+        }
+      }
+    }
+
+    const schedulePullApply = () => {
+      if (pullRafRef.current) return
+      pullRafRef.current = requestAnimationFrame(() => {
+        pullRafRef.current = 0
+        applyPullStyles(pullYRef.current)
+      })
+    }
+
+    const finishPullUi = (targetPx) => {
+      const wrap = pullIndicatorRef.current
+      if (wrap) {
+        // Drop the dragging class so the height transition animates the settle.
+        wrap.classList.remove('pull-dragging')
+        wrap.style.height = `${targetPx}px`
+      }
+      const icon = pullIconRef.current
+      if (icon && targetPx === 0) icon.style.transform = 'rotate(0deg)'
+      if (pullSettleTimerRef.current) {
+        clearTimeout(pullSettleTimerRef.current)
+        pullSettleTimerRef.current = 0
+      }
+      pullSettleTimerRef.current = setTimeout(() => {
+        pullSettleTimerRef.current = 0
+        setPullActive(false)
+      }, 220)
+    }
+
     const handleTouchStart = (e) => {
       if (e.touches.length !== 1) return
       // Only initiate pull-to-refresh if list is at the very top
       if (listEl.scrollTop > 2) return
+      if (pullSettleTimerRef.current) {
+        clearTimeout(pullSettleTimerRef.current)
+        pullSettleTimerRef.current = 0
+      }
       pullTouchStartRef.current = { y: e.touches[0].clientY, x: e.touches[0].clientX }
       isPullingRef.current = false
       hasTriggeredPullHapticRef.current = false
@@ -3576,7 +3629,9 @@ export default function ChatConversation() {
 
         const damped = Math.min(78, Math.pow(deltaY, 0.72) * 2.1)
         pullYRef.current = damped
-        setPullY(damped)
+        setPullActive(true)
+        pullIndicatorRef.current?.classList.add('pull-dragging')
+        schedulePullApply()
 
         if (damped >= 52 && !hasTriggeredPullHapticRef.current) {
           hasTriggeredPullHapticRef.current = true
@@ -3593,8 +3648,8 @@ export default function ChatConversation() {
 
       if (pullYRef.current >= 52 && !isRefreshingRef.current) {
         setIsPullRefreshing(true)
-        setPullY(46)
         pullYRef.current = 46
+        finishPullUi(46)
         triggerHaptic('medium')
         try {
           await Promise.all([
@@ -3606,14 +3661,14 @@ export default function ChatConversation() {
           console.warn('Pull-to-refresh sync error:', err)
         } finally {
           setIsPullRefreshing(false)
-          setPullY(0)
           pullYRef.current = 0
           hasTriggeredPullHapticRef.current = false
+          finishPullUi(0)
         }
       } else {
-        setPullY(0)
         pullYRef.current = 0
         hasTriggeredPullHapticRef.current = false
+        finishPullUi(0)
       }
     }
 
@@ -3625,6 +3680,10 @@ export default function ChatConversation() {
       listEl.removeEventListener('touchstart', handleTouchStart)
       listEl.removeEventListener('touchmove', handleTouchMove)
       listEl.removeEventListener('touchend', handleTouchEnd)
+      if (pullRafRef.current) cancelAnimationFrame(pullRafRef.current)
+      pullRafRef.current = 0
+      if (pullSettleTimerRef.current) clearTimeout(pullSettleTimerRef.current)
+      pullSettleTimerRef.current = 0
     }
   }, [fetchConversations, fetchFriendsAndRequests, fetchNotifications])
 
@@ -4214,10 +4273,12 @@ export default function ChatConversation() {
     const pill = edgePillRef.current
     if (!pill) return
     const scale = Math.min(0.7 + (offsetPx / 120) * 0.4, 1.1)
-    pill.style.left = `${Math.min(offsetPx * 0.8, 64)}px`
+    const pillX = Math.min(offsetPx * 0.8, 64)
     pill.style.opacity = String(Math.min(offsetPx / 50, 1))
     pill.style.visibility = offsetPx > 6 ? 'visible' : 'hidden'
-    pill.style.transform = `translate(-50%, -50%) scale(${scale})`
+    // Transform-only positioning (the left offset is folded into the
+    // translate) so per-move writes stay on the compositor, no layout.
+    pill.style.transform = `translate(calc(-50% + ${pillX}px), -50%) scale(${scale})`
   }
 
   const settleEdgePane = (targetVar) => {
@@ -10348,20 +10409,20 @@ export default function ChatConversation() {
             className="flex-1 overflow-y-auto divide-y divide-transparent overscroll-y-contain relative pb-24 md:pb-4"
           >
             {/* Pull-to-Refresh Visual Spring Indicator */}
-            {(pullY > 0 || isPullRefreshing) && (
+            {(pullActive || isPullRefreshing) && (
               <div
-                style={{ height: `${pullY}px` }}
-                className="w-full flex items-center justify-center overflow-hidden transition-[height] duration-150 ease-out select-none border-b border-dashed border-amber-500/20"
+                ref={pullIndicatorRef}
+                className="pull-refresh-indicator w-full flex items-center justify-center overflow-hidden select-none border-b border-dashed border-amber-500/20"
               >
                 <div className={`flex items-center gap-2 px-3 py-1 rounded-full text-xs font-bold shadow-xs ${
                   isLight ? 'bg-amber-50 border border-amber-200 text-amber-900' : 'bg-yellow-500/10 border border-yellow-500/30 text-[#facc15]'
                 }`}>
                   <RotateCw
-                    className={`w-3.5 h-3.5 transition-transform ${isPullRefreshing ? 'animate-spin' : ''}`}
-                    style={{ transform: isPullRefreshing ? undefined : `rotate(${pullY * 4.5}deg)` }}
+                    ref={pullIconRef}
+                    className={`w-3.5 h-3.5 ${isPullRefreshing ? 'animate-spin' : ''}`}
                   />
-                  <span className="text-[11px] font-mono">
-                    {isPullRefreshing ? 'Refreshing chats…' : pullY >= 52 ? 'Release to refresh' : 'Pull down to sync'}
+                  <span ref={pullLabelRef} className="text-[11px] font-mono">
+                    {isPullRefreshing ? 'Refreshing chats…' : 'Pull down to sync'}
                   </span>
                 </div>
               </div>
@@ -11473,6 +11534,7 @@ export default function ChatConversation() {
               opacity: 0,
               visibility: 'hidden',
               transform: 'translate(-50%, -50%) scale(0.7)',
+              willChange: 'transform, opacity',
             }}
             className="pointer-events-none absolute top-1/2 z-50 flex h-10 w-10 items-center justify-center rounded-full bg-amber-400 text-[#171204] shadow-lg shadow-amber-500/20"
           >

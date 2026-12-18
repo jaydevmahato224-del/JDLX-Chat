@@ -2345,6 +2345,24 @@ html, body {
   }
 }
 
+/* Pull-to-refresh indicator (conversation list): while dragging, ChatConversation
+   drives height via rAF style writes with the transition disabled
+   (.pull-dragging); on release the class drops and this transition settles
+   the height in the same task. */
+.pull-refresh-indicator {
+  height: 0;
+  transition: height 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: height;
+}
+.pull-refresh-indicator.pull-dragging {
+  transition: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .pull-refresh-indicator {
+    transition: none;
+  }
+}
+
 /* 4. Fluid Sent & Received Message Bubble Entrances (tail-anchored spring physics) */
 @keyframes bubbleUserEntrance {
   0% {
