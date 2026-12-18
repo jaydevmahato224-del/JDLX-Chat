@@ -153,10 +153,14 @@ export const useGroupCallStore = create((set, get) => {
     }
     entry.makingOffer = true
     try {
+      // Tracks must be added BEFORE createOffer or the offer carries no
+      // media at all (the peer would connect but hear/see nothing).
+      addLocalTracks(entry)
       const offer = await pc.createOffer()
       const sdp = applyLowDataAudioSdp(offer.sdp)
       await pc.setLocalDescription({ type: offer.type, sdp })
       await applyCallAudioBitrate(pc).catch(() => {})
+      entry.offerSentAt = Date.now()
       await sendSignal(userId, 'offer', sdp)
     } catch {} finally {
       entry.makingOffer = false
@@ -193,6 +197,8 @@ export const useGroupCallStore = create((set, get) => {
       needsRenegotiation: false,
       tracksAdded: false,
       dead: false,
+      offerSentAt: 0,
+      answerSentAt: 0,
     }
     peers.set(key, entry)
     pc.ontrack = (event) => {
@@ -246,6 +252,7 @@ export const useGroupCallStore = create((set, get) => {
       const answer = await entry.pc.createAnswer()
       const answerSdp = applyLowDataAudioSdp(answer.sdp)
       await entry.pc.setLocalDescription({ type: 'answer', sdp: answerSdp })
+      entry.answerSentAt = Date.now()
       await sendSignal(userId, 'answer', answerSdp)
       sendMediaState(userId)
     } catch {}
@@ -295,6 +302,11 @@ export const useGroupCallStore = create((set, get) => {
     const { userId } = chatAuth()
     if (!sameId(signal.to_user_id, userId)) return
     const fromUserId = signal.from_user_id
+    // Drop stray signals from people who are not currently joined (e.g. an
+    // offer relayed just before its sender left) instead of reviving a
+    // peer connection for someone who is no longer in the call.
+    const sender = get().participants.find((p) => sameId(p.userId, fromUserId))
+    if (!sender || sender.state !== 'joined') return
     if (signal.kind === 'offer') {
       answerOffer(fromUserId, signal.payload).catch(() => {})
     } else if (signal.kind === 'answer') {
@@ -327,6 +339,28 @@ export const useGroupCallStore = create((set, get) => {
       if (existing && !existing.dead) continue
       if (isGroupCallOfferer(selfId, peer.userId)) {
         makeOffer(peer.userId).catch(() => {})
+      }
+    }
+    // Lost-signal recovery: if we offered a while ago but no answer ever
+    // landed (or our answer never reached the offerer), retry instead of
+    // leaving the pair parked in "connecting" forever.
+    const nowMs = Date.now()
+    for (const peer of joinedOthers) {
+      const entry = peers.get(String(peer.userId))
+      if (!entry || entry.dead) continue
+      if (isGroupCallOfferer(selfId, peer.userId)) {
+        if (!entry.pc.remoteDescription && entry.offerSentAt && nowMs - entry.offerSentAt > 6000) {
+          teardownPeer(peer.userId)
+          makeOffer(peer.userId).catch(() => {})
+        }
+      } else if (entry.answerSentAt && entry.pc.remoteDescription
+        && entry.pc.connectionState !== 'connected' && entry.pc.connectionState !== 'closed'
+        && nowMs - entry.answerSentAt > 8000) {
+        const sdp = entry.pc.localDescription?.sdp
+        if (sdp) {
+          entry.answerSentAt = nowMs
+          sendSignal(peer.userId, 'answer', sdp).catch(() => {})
+        }
       }
     }
     // Peers who left/declined (or vanished) lose their connection.
@@ -391,6 +425,9 @@ export const useGroupCallStore = create((set, get) => {
     const json = await res.json().catch(() => null)
     if (!res.ok || !json?.success || !json.data) return
     const data = json.data
+    // Participants first so signal handling sees up-to-date join/leave
+    // state (sender guard) and offerer decisions use fresh membership.
+    if (Array.isArray(data.participants)) processParticipants(data.participants)
     const signals = Array.isArray(data.signals) ? data.signals : []
     let maxSignalId = get().lastSignalId || 0
     for (const signal of signals) {
@@ -398,7 +435,6 @@ export const useGroupCallStore = create((set, get) => {
       handleSignal(signal)
     }
     if (maxSignalId !== (get().lastSignalId || 0)) set({ lastSignalId: maxSignalId })
-    if (Array.isArray(data.participants)) processParticipants(data.participants)
     if (data.state === 'ended') {
       cleanupGroupCall()
     }
