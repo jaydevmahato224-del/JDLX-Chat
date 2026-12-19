@@ -139,10 +139,10 @@ export function groupChatMessages(items = []) {
   for (let i = 0; i < items.length;) {
     const first = items[i++]
     const messages = [first]
-    if (isChatImageMessage(first)) {
+    if (isChatImageMessage(first) && !first.view_once) {
       while (i < items.length) {
         const next = items[i]
-        if (!isChatImageMessage(next) || !sameChatSender(first, next) ||
+        if (!isChatImageMessage(next) || next.view_once || !sameChatSender(first, next) ||
             (next.reply_to_id ?? null) !== (first.reply_to_id ?? null)) break
         const gap = Math.abs(new Date(next.created_at) - new Date(items[i - 1].created_at))
         if (gap > 60_000) break

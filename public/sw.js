@@ -432,7 +432,10 @@ self.addEventListener('push', (event) => {
         : senderName;
 
       const showPreview = meta && typeof meta.showPreview === 'boolean' ? meta.showPreview : true;
-      if (payload.message_type === 'location' || payload.message_type === 'live_location') {
+      if (Array.isArray(meta?.lockedRoomIds) && roomId && meta.lockedRoomIds.includes(String(roomId))) {
+        // Locked chats never leak preview text into notifications.
+        body = isGroup ? `${senderName}: Sent you a chat` : 'Sent you a chat';
+      } else if (payload.message_type === 'location' || payload.message_type === 'live_location') {
         // Coordinates are encrypted JSON — never put them in a notification.
         const locationLabel = payload.message_type === 'live_location' ? '📍 Live location' : '📍 Location';
         body = isGroup ? `${senderName}: ${locationLabel}` : locationLabel;

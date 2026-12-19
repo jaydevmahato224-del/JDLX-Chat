@@ -1,0 +1,262 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { Fingerprint, Loader2, Lock, X } from 'lucide-react'
+import {
+  checkBiometricAvailable,
+  isBiometricUnlockEnabled,
+  setAppLockPin,
+  verifyAppLockPin,
+  verifyBiometric,
+} from '../utils/appLock'
+import { unlockChatInSession } from '../utils/chatLock'
+import AvatarImage from './AvatarImage'
+
+/**
+ * Full-pane gate shown instead of a locked chat's messages. Unlock uses
+ * the same credential as App Lock: biometric when the user enabled it
+ * (prompted automatically on open, WhatsApp-style), otherwise the app
+ * PIN. Success only unlocks this room for the current app session.
+ */
+export default function ChatLockGate({ conv, title, isLight }) {
+  const roomId = conv?.id
+  const [pin, setPin] = useState('')
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [biometricOffered, setBiometricOffered] = useState(false)
+  const attemptedRef = useRef(false)
+
+  const tryBiometric = useCallback(async () => {
+    if (!roomId || !isBiometricUnlockEnabled()) return false
+    const { available } = await checkBiometricAvailable()
+    if (!available) return false
+    setBiometricOffered(true)
+    const ok = await verifyBiometric('Unlock this chat')
+    if (ok) {
+      unlockChatInSession(roomId)
+    }
+    return ok
+  }, [roomId])
+
+  // Prompt fingerprint/face as soon as the gate appears (once per mount).
+  useEffect(() => {
+    if (attemptedRef.current) return undefined
+    attemptedRef.current = true
+    tryBiometric().catch(() => {})
+    return undefined
+  }, [tryBiometric])
+
+  const submitPin = async (e) => {
+    e.preventDefault()
+    if (busy || !pin) return
+    setBusy(true)
+    setError('')
+    try {
+      const ok = await verifyAppLockPin(pin)
+      if (ok) {
+        unlockChatInSession(roomId)
+        setPin('')
+      } else {
+        setError('Incorrect PIN')
+        setPin('')
+      }
+    } catch {
+      setError('Could not verify PIN. Try again.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const avatarSrc = conv?.contact_avatar || conv?.other_user?.profile_image || conv?.avatar || ''
+  const displayName = title || conv?.contact_name || conv?.other_user?.name || 'Chat'
+  const initial = displayName.trim() ? displayName.trim().charAt(0).toUpperCase() : ''
+
+  return (
+    <div
+      className={`fixed inset-0 z-[90] flex flex-col items-center justify-center px-6 ${
+        isLight ? 'bg-[#f6f7f9] text-slate-900' : 'bg-[#090a0c] text-white'
+      }`}
+      role="dialog"
+      aria-modal="true"
+      aria-label="Locked chat"
+    >
+      <div className="relative">
+        <div className={`h-24 w-24 overflow-hidden rounded-full border-2 flex items-center justify-center ${
+          isLight ? 'border-slate-200 bg-white' : 'border-white/10 bg-[#121419]'
+        }`}>
+          <AvatarImage
+            src={avatarSrc}
+            loading="eager"
+            className="h-full w-full object-cover"
+            fallback={<span className="text-3xl font-black text-amber-400">{initial || <Lock size={30} />}</span>}
+          />
+        </div>
+        <span className="absolute -bottom-1 -right-1 h-8 w-8 rounded-full bg-amber-400 text-black flex items-center justify-center shadow-lg">
+          <Lock size={15} />
+        </span>
+      </div>
+
+      <h2 className="mt-5 max-w-full truncate px-2 text-center text-xl font-black">{displayName}</h2>
+      <p className={`mt-1 text-center text-[13px] ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+        This chat is locked
+      </p>
+
+      <form onSubmit={submitPin} className="mt-6 flex w-full max-w-[280px] flex-col items-center gap-3">
+        <input
+          type="password"
+          inputMode="numeric"
+          autoComplete="off"
+          aria-label="App PIN"
+          placeholder="Enter your PIN"
+          value={pin}
+          disabled={busy}
+          onChange={(e) => { setPin(e.target.value.replace(/\D/g, '').slice(0, 6)); setError('') }}
+          className={`min-h-11 w-full rounded-xl border bg-transparent px-3 text-center text-base tracking-[0.3em] outline-none focus:border-amber-500 ${
+            isLight ? 'border-slate-300' : 'border-white/15'
+          }`}
+        />
+        {error ? (
+          <p role="alert" className="text-center text-[12px] font-semibold text-rose-500">{error}</p>
+        ) : null}
+        <button
+          type="submit"
+          disabled={busy || pin.length < 4}
+          className="min-h-11 w-full rounded-full bg-amber-400 px-4 text-[13px] font-black text-black flex items-center justify-center gap-2 active:scale-95 transition disabled:opacity-50"
+        >
+          {busy ? <Loader2 size={16} className="animate-spin" /> : <Lock size={15} />}
+          Unlock chat
+        </button>
+        {biometricOffered ? (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => { setError(''); tryBiometric().catch(() => {}) }}
+            className={`flex items-center gap-2 text-[12px] font-bold active:scale-95 transition disabled:opacity-50 ${
+              isLight ? 'text-slate-600' : 'text-zinc-300'
+            }`}
+          >
+            <Fingerprint size={16} />
+            Use fingerprint
+          </button>
+        ) : null}
+      </form>
+    </div>
+  )
+}
+
+/**
+ * One-time PIN creation for users who lock their first chat before ever
+ * setting an app-lock PIN. Stores the same salted hash App Lock verifies
+ * against (without turning the global app lock on by itself).
+ */
+export function ChatLockPinSetupSheet({ open, onClose, isLight, onSaved }) {
+  const [pin, setPin] = useState('')
+  const [confirmPin, setConfirmPin] = useState('')
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  if (!open) return null
+
+  const panelClass = isLight
+    ? 'bg-white text-slate-900 border-slate-200'
+    : 'bg-[#14161a] text-zinc-100 border-white/10'
+  const inputClass = `min-h-11 w-full rounded-xl border bg-transparent px-3 text-center text-base tracking-[0.3em] outline-none focus:border-amber-500 ${
+    isLight ? 'border-slate-300' : 'border-white/15'
+  }`
+
+  const submit = async (e) => {
+    e.preventDefault()
+    if (busy) return
+    if (!/^\d{4,6}$/.test(pin)) {
+      setError('PIN must be 4 to 6 digits')
+      return
+    }
+    if (pin !== confirmPin) {
+      setError('PINs do not match')
+      return
+    }
+    setBusy(true)
+    setError('')
+    try {
+      const ok = await setAppLockPin(pin)
+      if (!ok) {
+        setError('Could not save this PIN. Try again.')
+        return
+      }
+      setPin('')
+      setConfirmPin('')
+      onSaved?.()
+      onClose?.()
+    } catch {
+      setError('Could not save this PIN. Try again.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="fixed inset-0 z-[120] flex items-end sm:items-center justify-center" role="dialog" aria-modal="true" aria-label="Set PIN for chat lock">
+      <button
+        type="button"
+        aria-label="Close"
+        className={`absolute inset-0 ${isLight ? 'bg-black/40' : 'bg-black/70'}`}
+        onClick={() => { if (!busy) onClose?.() }}
+      />
+      <div className={`relative w-full sm:max-w-sm rounded-t-3xl sm:rounded-3xl border shadow-2xl p-5 pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] ${panelClass}`}>
+        <button
+          type="button"
+          aria-label="Close"
+          disabled={busy}
+          onClick={onClose}
+          className={`absolute right-4 top-4 h-8 w-8 rounded-full flex items-center justify-center active:scale-95 disabled:opacity-50 ${isLight ? 'bg-slate-100 text-slate-700' : 'bg-white/10 text-zinc-200'}`}
+        >
+          <X size={16} />
+        </button>
+        <div className="flex items-center gap-3">
+          <span className="h-11 w-11 shrink-0 rounded-full bg-amber-400 text-black flex items-center justify-center shadow">
+            <Lock size={20} />
+          </span>
+          <div className="min-w-0">
+            <h2 className="text-[16px] font-black leading-tight">Set a PIN to lock chats</h2>
+            <p className={`text-[12px] leading-tight ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+              You will use this PIN to unlock locked chats.
+            </p>
+          </div>
+        </div>
+        <form onSubmit={submit} className="mt-5 flex flex-col gap-3">
+          <input
+            type="password"
+            inputMode="numeric"
+            autoComplete="new-password"
+            aria-label="New PIN"
+            placeholder="New PIN (4-6 digits)"
+            value={pin}
+            disabled={busy}
+            onChange={(e) => { setPin(e.target.value.replace(/\D/g, '').slice(0, 6)); setError('') }}
+            className={inputClass}
+          />
+          <input
+            type="password"
+            inputMode="numeric"
+            autoComplete="new-password"
+            aria-label="Confirm PIN"
+            placeholder="Confirm PIN"
+            value={confirmPin}
+            disabled={busy}
+            onChange={(e) => { setConfirmPin(e.target.value.replace(/\D/g, '').slice(0, 6)); setError('') }}
+            className={inputClass}
+          />
+          {error ? (
+            <p role="alert" className="text-center text-[12px] font-semibold text-rose-500">{error}</p>
+          ) : null}
+          <button
+            type="submit"
+            disabled={busy || pin.length < 4 || confirmPin.length < 4}
+            className="min-h-11 w-full rounded-full bg-amber-400 px-4 text-[13px] font-black text-black flex items-center justify-center gap-2 active:scale-95 transition disabled:opacity-50"
+          >
+            {busy ? <Loader2 size={16} className="animate-spin" /> : null}
+            Lock chat
+          </button>
+        </form>
+      </div>
+    </div>
+  )
+}

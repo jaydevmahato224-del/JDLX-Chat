@@ -96,6 +96,8 @@ import {
 } from '../utils/callReliability'
 import { getCurrentLocation, requestLocationPermission, LOCATION_ERROR_MESSAGES } from '../utils/geolocation'
 import { buildLiveLocationPayload, buildLocationPayload } from '../utils/locationHelpers'
+import { relockAllChats } from '../utils/chatLock'
+import { encryptDirectPollPayload } from '../utils/directPoll'
 import { playSound, stopAllCallSounds, unlockSounds } from '../utils/sounds'
 import {
   createBackedUpIdentityKeypair,
@@ -1736,6 +1738,8 @@ export const useChatStore = create((set, get) => ({
   callDeepLinkHandled: null,   // dedupes answer/decline deep links from native UI
   // Active live-location share by this device: { sessionId, roomId, userId, expiresAt(ms) }.
   liveLocation: null,
+  // Current 1:1 poll for the active/last-fetched direct room: { roomId, poll }.
+  directPoll: null,
 
   fetchChatBranding: async () => {
     try {
@@ -2194,6 +2198,8 @@ export const useChatStore = create((set, get) => ({
     // End any live-location share: a signed-out device must not keep
     // publishing GPS fixes under a dead session.
     get().stopLiveLocation()
+    // Per-chat locks re-engage for the next account on this device.
+    relockAllChats()
     // Drop the mic track kept warm for the next call: a signed-out device must
     // not leave the microphone open.
     releaseIdleCallMic()
@@ -4325,6 +4331,18 @@ export const useChatStore = create((set, get) => ({
           .on('broadcast', { event: 'group_tools_updated' }, () => {
             window.dispatchEvent(new CustomEvent('jdlx:group-update', { detail: { roomId } }))
           })
+          .on('broadcast', { event: 'direct_poll_updated' }, () => {
+            get().fetchDirectPoll(roomId).catch(() => {})
+          })
+          .on('broadcast', { event: 'view_once_consumed' }, (ev) => {
+            const mid = ev?.payload?.message_id
+            if (!mid) return
+            set((s) => ({
+              messages: s.messages.map((m) => (sameId(m.id, mid)
+                ? { ...m, media_url: null, view_once_consumed_at: Date.now() }
+                : m)),
+            }))
+          })
           .on('presence', { event: 'sync' }, () => {
             if (get().ghostSettings?.hide_online_status || isGroupConversation(get().activeConversation)) {
               set({ _peerPresenceKnown: false, peerOnline: false })
@@ -5203,7 +5221,8 @@ export const useChatStore = create((set, get) => ({
     existingTempId = null, existingClientMessageId = null, allowTransientRetry = !existingTempId,
     // The user can switch rooms before encryption or a retry finishes.
     fromReconnect = sameId(get().reconnectOpenedRoomId, roomId || get().activeRoomId),
-    senderId = get().chatUser?.id
+    senderId = get().chatUser?.id,
+    sendOptions = {}
   ) => {
     const token = get().chatToken
     const targetRoomId = roomId || get().activeRoomId
@@ -5317,6 +5336,8 @@ export const useChatStore = create((set, get) => ({
         message: text,
         media_url: mediaUrl,
         message_type: messageType,
+        view_once: sendOptions?.viewOnce ? 1 : 0,
+        view_once_consumed_at: null,
         created_at: new Date().toISOString(),
         is_read: 0,
         _pending: true,
@@ -5391,7 +5412,8 @@ export const useChatStore = create((set, get) => ({
           media_url: mediaUrl,
           message_type: messageType,
           reply_to_id: replyToId || null,
-          client_message_id: clientMessageId
+          client_message_id: clientMessageId,
+          view_once: sendOptions?.viewOnce ? 1 : 0
         })
       })
       // A non-JSON error body (Railway 502 HTML, proxy page) must not mask the
@@ -8074,6 +8096,122 @@ export const useChatStore = create((set, get) => ({
       return res.ok && json?.success ? json.data : null
     } catch {
       return null
+    }
+  },
+
+  // ── Direct-chat (1:1) polls ───────────────────────────────────────────────
+  // Parallel to group polls (which ride groupDetails): direct rooms use
+  // their own endpoints/table. Payload stays encrypted with the room's
+  // normal message encryption; the server only sees counts.
+  fetchDirectPoll: async (roomId) => {
+    const token = get().chatToken
+    const targetRoomId = roomId || get().activeRoomId
+    if (!token || !targetRoomId) return null
+    try {
+      const res = await apiFetch(`/chat/rooms/${targetRoomId}/poll/state`, {
+        headers: { Authorization: `Bearer ${token}` },
+        timeoutMs: 15000,
+      })
+      const json = await res.json().catch(() => null)
+      if (!res.ok || !json?.success) return null
+      const poll = json.data?.poll || null
+      set({ directPoll: { roomId: targetRoomId, poll } })
+      return poll
+    } catch {
+      return null
+    }
+  },
+
+  createDirectPoll: async (roomId, question, options, hours) => {
+    const targetRoomId = roomId || get().activeRoomId
+    const token = get().chatToken
+    if (!targetRoomId || !token) return { success: false, error: 'Open a chat first' }
+    try {
+      const conv = (sameId(get().activeRoomId, targetRoomId) ? get().activeConversation : null)
+        || (get().conversations || []).find((c) => sameId(c.id, targetRoomId))
+        || null
+      const identityNeedsPassphrase = Boolean(get().identityNeedsPassphrase)
+      const identity = get().identityKeypair
+        || (identityNeedsPassphrase ? null : await ensureLocalIdentity(get, set))
+      const { payload, size } = await encryptDirectPollPayload({
+        roomId: targetRoomId, conv, identity, identityNeedsPassphrase, question, options,
+      })
+      const res = await apiFetch(`/chat/rooms/${targetRoomId}/poll/start`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ payload, size, hours }),
+        timeoutMs: 20000,
+      })
+      const json = await res.json().catch(() => null)
+      if (!res.ok || !json?.success) return { success: false, error: json?.error || 'Could not start this poll' }
+      await get().fetchDirectPoll(targetRoomId)
+      return { success: true }
+    } catch (e) {
+      return { success: false, error: e?.message || 'Could not start this poll' }
+    }
+  },
+
+  voteDirectPoll: async (choice) => {
+    const current = get().directPoll
+    const token = get().chatToken
+    if (!current?.poll || !token) return { success: false, error: 'No active poll' }
+    try {
+      const res = await apiFetch(`/chat/rooms/${current.roomId}/poll/vote`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ poll_id: current.poll.id, choice }),
+        timeoutMs: 15000,
+      })
+      const json = await res.json().catch(() => null)
+      if (!res.ok || !json?.success) return { success: false, error: json?.error || 'Could not record your vote' }
+      await get().fetchDirectPoll(current.roomId)
+      return { success: true }
+    } catch {
+      return { success: false, error: 'Could not record your vote' }
+    }
+  },
+
+  closeDirectPoll: async () => {
+    const current = get().directPoll
+    const token = get().chatToken
+    if (!current?.poll || !token) return { success: false, error: 'No active poll' }
+    try {
+      const res = await apiFetch(`/chat/rooms/${current.roomId}/poll/close`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ poll_id: current.poll.id }),
+        timeoutMs: 15000,
+      })
+      const json = await res.json().catch(() => null)
+      if (!res.ok || !json?.success) return { success: false, error: json?.error || 'Could not end this poll' }
+      await get().fetchDirectPoll(current.roomId)
+      return { success: true }
+    } catch {
+      return { success: false, error: 'Could not end this poll' }
+    }
+  },
+
+  // Receiver finished viewing a view-once photo/video: burn it server-side
+  // (media_url blanked for everyone) and patch the local bubble at once.
+  consumeViewOnceMessage: async (roomId, messageId) => {
+    const token = get().chatToken
+    if (!token || !roomId || !messageId) return { success: false }
+    try {
+      const res = await apiFetch(`/chat/rooms/${roomId}/messages/${messageId}/view-once-consume`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        timeoutMs: 15000,
+      })
+      const json = await res.json().catch(() => null)
+      if (!res.ok || !json?.success) return { success: false, error: json?.error }
+      set((s) => ({
+        messages: s.messages.map((m) => (sameId(m.id, messageId)
+          ? { ...m, media_url: null, view_once_consumed_at: Date.now() }
+          : m)),
+      }))
+      return { success: true }
+    } catch {
+      return { success: false }
     }
   },
 

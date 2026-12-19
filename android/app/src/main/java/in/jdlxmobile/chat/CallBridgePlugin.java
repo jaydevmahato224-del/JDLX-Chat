@@ -8,6 +8,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.ResolveInfo;
 import android.content.SharedPreferences;
 import android.graphics.drawable.Icon;
 import android.net.Uri;
@@ -28,8 +29,12 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -543,6 +548,82 @@ public class CallBridgePlugin extends Plugin {
             call.resolve();
         } catch (Throwable ignored) {
             // Bridge is gone; nothing sensible left to do.
+        }
+    }
+
+    /**
+     * Map apps installed on this device that can open a geo: location, for
+     * the chat location picker's chooser. Always resolves (empty list on any
+     * failure) so the JS picker can fall back to web maps.
+     */
+    @PluginMethod
+    public void listMapApps(PluginCall call) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0"));
+            List<ResolveInfo> resolved = getContext().getPackageManager()
+                .queryIntentActivities(intent, 0);
+            JSArray apps = new JSArray();
+            Set<String> seen = new HashSet<>();
+            for (ResolveInfo info : resolved) {
+                String pkg = info.activityInfo != null ? info.activityInfo.packageName : null;
+                if (pkg == null || pkg.isEmpty() || !seen.add(pkg)) continue;
+                String label = "";
+                try {
+                    CharSequence loaded = info.loadLabel(getContext().getPackageManager());
+                    label = loaded != null ? loaded.toString() : "";
+                } catch (Throwable ignored) {
+                    label = "";
+                }
+                JSObject app = new JSObject();
+                app.put("packageName", pkg);
+                app.put("label", label.isEmpty() ? pkg : label);
+                apps.put(app);
+            }
+            JSObject ret = new JSObject();
+            ret.put("apps", apps);
+            call.resolve(ret);
+        } catch (Throwable ignored) {
+            try {
+                JSObject ret = new JSObject();
+                ret.put("apps", new JSArray());
+                call.resolve(ret);
+            } catch (Throwable ignoredAgain) {
+                // Bridge is gone; nothing sensible left to do.
+            }
+        }
+    }
+
+    /**
+     * Open a location in a maps app: the specific package the user picked
+     * from listMapApps, or the system geo: chooser when no package is given.
+     */
+    @PluginMethod
+    public void openMapApp(PluginCall call) {
+        try {
+            Double lat = call.getDouble("lat");
+            Double lng = call.getDouble("lng");
+            if (lat == null || lng == null) {
+                call.reject("Missing coordinates");
+                return;
+            }
+            String label = call.getString("label", "");
+            String pkg = call.getString("packageName", "");
+            String query = lat + "," + lng;
+            if (label != null && !label.isEmpty()) {
+                query += "(" + URLEncoder.encode(label, StandardCharsets.UTF_8.name()) + ")";
+            }
+            Intent intent = new Intent(
+                Intent.ACTION_VIEW,
+                Uri.parse("geo:" + lat + "," + lng + "?q=" + query)
+            );
+            if (pkg != null && !pkg.isEmpty()) {
+                intent.setPackage(pkg);
+            }
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(intent);
+            call.resolve();
+        } catch (Throwable err) {
+            call.reject("Could not open maps app: " + err.getMessage());
         }
     }
 }

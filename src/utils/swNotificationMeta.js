@@ -78,6 +78,7 @@ export async function syncSwNotificationMeta({
   nicknamesByRoom = {},
   nicknamesByUser = {},
   roomSecretsByRoom = {},
+  lockedRoomIds = [],
 } = {}) {
   if (!userId) return false
   const db = await openSwMetaDb()
@@ -92,11 +93,43 @@ export async function syncSwNotificationMeta({
         nicknamesByRoom: nicknamesByRoom && typeof nicknamesByRoom === 'object' ? nicknamesByRoom : {},
         nicknamesByUser: nicknamesByUser && typeof nicknamesByUser === 'object' ? nicknamesByUser : {},
         roomSecretsByRoom: roomSecretsByRoom && typeof roomSecretsByRoom === 'object' ? roomSecretsByRoom : {},
+        lockedRoomIds: Array.isArray(lockedRoomIds) ? lockedRoomIds.map(String) : [],
         updatedAt: Date.now(),
       })
       tx.oncomplete = () => { try { db.close() } catch {}; resolve(true) }
       tx.onerror = () => { try { db.close() } catch {}; resolve(false) }
       tx.onabort = () => { try { db.close() } catch {}; resolve(false) }
+    } catch {
+      try { db.close() } catch {}
+      resolve(false)
+    }
+  })
+}
+
+/**
+ * Merge a partial patch into the stored meta (used for lockedRoomIds, which
+ * changes independently of the nickname/secret sync above). Refuses to
+ * touch another account's meta.
+ */
+export async function patchSwNotificationMeta(userId, patch = {}) {
+  if (!userId || !patch || typeof patch !== 'object' || Array.isArray(patch)) return false
+  const db = await openSwMetaDb()
+  if (!db) return false
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(SW_META_STORE, 'readwrite')
+      const store = tx.objectStore(SW_META_STORE)
+      const req = store.get(SW_META_KEY)
+      req.onsuccess = () => {
+        const current = req.result
+        if (!current || String(current.userId) !== String(userId)) {
+          resolve(false)
+          return
+        }
+        store.put({ ...current, ...patch, key: SW_META_KEY, userId: String(userId), updatedAt: Date.now() })
+      }
+      tx.oncomplete = () => { try { db.close() } catch {}; resolve(true) }
+      tx.onerror = () => { try { db.close() } catch {}; resolve(false) }
     } catch {
       try { db.close() } catch {}
       resolve(false)

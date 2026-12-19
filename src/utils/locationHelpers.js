@@ -154,12 +154,67 @@ export function getLocationPreviewLabel(type) {
   return ''
 }
 
-/** External maps link (works in browser, PWA and APK WebView). */
-export function mapsUrl(lat, lng) {
+export function buildGoogleMapsUrl(lat, lng) {
   const latitude = Number(lat)
   const longitude = Number(lng)
   if (!validLatLng(latitude, longitude)) return '#'
   return `https://www.google.com/maps/search/?api=1&query=${latitude},${longitude}`
+}
+
+export function buildAppleMapsUrl(lat, lng) {
+  const latitude = Number(lat)
+  const longitude = Number(lng)
+  if (!validLatLng(latitude, longitude)) return '#'
+  return `https://maps.apple.com/?q=${latitude},${longitude}`
+}
+
+export function buildOsmMapsUrl(lat, lng) {
+  const latitude = Number(lat)
+  const longitude = Number(lng)
+  if (!validLatLng(latitude, longitude)) return '#'
+  return `https://www.openstreetmap.org/?mlat=${latitude}&mlon=${longitude}#map=17/${latitude}/${longitude}`
+}
+
+/** Android geo: URI for map-app intents (label becomes the dropped pin name). */
+export function buildGeoUri(lat, lng, label = '') {
+  const latitude = Number(lat)
+  const longitude = Number(lng)
+  if (!validLatLng(latitude, longitude)) return ''
+  const query = label ? `${latitude},${longitude}(${encodeURIComponent(String(label))})` : `${latitude},${longitude}`
+  return `geo:${latitude},${longitude}?q=${query}`
+}
+
+/** External maps link (works in browser, PWA and APK WebView). */
+export function mapsUrl(lat, lng) {
+  return buildGoogleMapsUrl(lat, lng)
+}
+
+const KNOWN_MAP_PACKAGE_LABELS = {
+  'com.google.android.apps.maps': 'Google Maps',
+}
+
+/**
+ * Shape the native bridge's detected geo-handler list into picker entries:
+ * deduped by package, capped, with friendly names for the well-known apps
+ * (their launcher labels like "Maps" are ambiguous in a chooser list).
+ */
+export function normalizeDetectedMapApps(list, limit = 8) {
+  const seen = new Set()
+  const entries = []
+  for (const item of Array.isArray(list) ? list : []) {
+    const packageName = typeof item?.packageName === 'string' ? item.packageName.trim() : ''
+    if (!packageName || seen.has(packageName)) continue
+    seen.add(packageName)
+    const nativeLabel = typeof item?.label === 'string' ? item.label.trim() : ''
+    entries.push({
+      id: `pkg:${packageName}`,
+      type: 'android-package',
+      packageName,
+      label: KNOWN_MAP_PACKAGE_LABELS[packageName] || nativeLabel || packageName,
+    })
+    if (entries.length >= limit) break
+  }
+  return entries
 }
 
 export function formatCoordinates(lat, lng) {

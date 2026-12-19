@@ -1425,6 +1425,8 @@ def _check_chat_schema(*, migrate):
         "official_chat_group_call_participants",
         "official_chat_group_call_signals",
         "official_chat_live_locations",
+        "official_chat_direct_polls",
+        "official_chat_direct_poll_votes",
         "chat_blocks",
         "chat_reports",
         "official_chat_notifications",
@@ -1473,7 +1475,7 @@ def _check_chat_schema(*, migrate):
         "official_chat_messages": {
             "media_url", "message_type", "is_read", "receipt_hidden", "username",
             "sender_type", "reply_to_id", "deleted", "edited_at", "updated_at",
-            "client_message_id", "archived",
+            "client_message_id", "archived", "view_once", "view_once_consumed_at",
         },
         "uploaded_media": {"content_sha256", "uploader_id"},
         "official_chat_read_state": {
@@ -1536,6 +1538,8 @@ def _check_chat_schema(*, migrate):
         "idx_gchat_sig_gc_id",
         "idx_live_loc_room_user",
         "idx_live_loc_session",
+        "idx_direct_poll_room",
+        "idx_direct_poll_votes_poll",
     )
     conn = _open_connection()
     try:
@@ -3093,6 +3097,11 @@ def init_db():
         # Ghost Mode: suppresses read receipt visibility for sender while still
         # letting the reader clear their local unread counter.
         ('receipt_hidden', 'INTEGER DEFAULT 0'),
+        # View-once photo/video: flag + consumption instant. Consuming blanks
+        # media_url (and the UPDATE trigger above drops any saves), so the
+        # bytes are gone for every participant at once.
+        ('view_once', 'INTEGER NOT NULL DEFAULT 0'),
+        ('view_once_consumed_at', 'INTEGER'),
     ])
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_chat_msg_room_id ON official_chat_messages(room_id, id DESC)')
     # Covers edits, delete-for-everyone, payload removal, room clears and
@@ -3245,6 +3254,29 @@ def init_db():
     )''')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_live_loc_room_user ON official_chat_live_locations(room_id, user_id, id DESC)')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_live_loc_session ON official_chat_live_locations(session_id)')
+    # Direct-chat (1:1) polls. Groups keep their own poll storage in
+    # official_chat_group_tools untouched; this is the parallel additive
+    # pair for direct rooms: one current poll per room (row replaced only
+    # after close/expiry, votes wiped on replace) plus per-user votes.
+    cursor.execute('''CREATE TABLE IF NOT EXISTS official_chat_direct_polls (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        room_id INTEGER NOT NULL UNIQUE,
+        poll_id TEXT NOT NULL,
+        creator_id INTEGER NOT NULL,
+        payload TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        poll_until INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+    )''')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_direct_poll_room ON official_chat_direct_polls(room_id)')
+    cursor.execute('''CREATE TABLE IF NOT EXISTS official_chat_direct_poll_votes (
+        poll_row_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        choice INTEGER,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY(poll_row_id, user_id)
+    )''')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_direct_poll_votes_poll ON official_chat_direct_poll_votes(poll_row_id)')
     ensure_columns('official_chat_calls', [
         ('candidates', 'TEXT'),
         # ICE/SDP signalling columns referenced by the call endpoints; older

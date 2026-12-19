@@ -1,5 +1,6 @@
 import { ChartNoAxesColumn } from 'lucide-react'
 import { GroupBar, GroupTools, MemberOptions, GroupPersonSearch } from '../components/GroupTools'
+import { DirectPollBar, DirectPollSection } from '../components/DirectPoll'
 import { useGroupRoom } from '../hooks/useGroupRoom'
 import { useRoomNotices } from '../hooks/useRoomNotices'
 import { groupMention, insertMention, searchGroupPeople } from '../utils/groupTools'
@@ -265,6 +266,14 @@ import { playSound, setSoundEnabled } from '../utils/sounds'
 import CallScreen from '../components/CallScreen'
 import GroupCallScreen from '../components/GroupCallScreen'
 import LocationShareSheet from '../components/LocationShareSheet'
+import ChatLockGate, { ChatLockPinSetupSheet } from '../components/ChatLockGate'
+import {
+  getLockedRoomIds,
+  isChatLocked,
+  isChatUnlockedInSession,
+  setChatLocked,
+  useChatLockedRoomIds,
+} from '../utils/chatLock'
 import { LiveLocationBanner } from '../components/LocationMessageCard'
 import { buildLocationPayload, mapsUrl, parseLocationMessage } from '../utils/locationHelpers'
 import GroupCallPicker from '../components/GroupCallPicker'
@@ -790,6 +799,36 @@ export default function ChatConversation() {
     setFocusGroupPoll(true)
     setShowContactInfoModal(true)
   }
+  const [focusDirectPoll, setFocusDirectPoll] = useState(false)
+  const openDirectPollSheet = () => {
+    setShowAttachmentTray(false)
+    setFocusDirectPoll(true)
+    setShowContactInfoModal(true)
+  }
+  // Per-chat lock toggle (swipe action on a conversation row). Locking
+  // needs the app PIN to exist; without one, set it first, then lock.
+  const handleToggleChatLock = (event, convId) => {
+    const uid = useChatStore.getState().chatUser?.id
+    if (!uid || !convId) return
+    const conv = (useChatStore.getState().conversations || []).find((c) => sameId(c.id, convId))
+    if (!conv) return
+    if (isChatLocked(uid, convId)) {
+      if (isChatUnlockedInSession(convId)) {
+        setChatLocked(uid, convId, true)
+        toast.success('Chat locked')
+      } else {
+        handleSelectConversation(conv)
+      }
+      return
+    }
+    if (!hasAppLockPin()) {
+      pendingLockRoomIdRef.current = String(convId)
+      setShowChatLockPinSetup(true)
+      return
+    }
+    setChatLocked(uid, convId, true)
+    toast.success('Chat locked')
+  }
   const [showAddGroupMembers, setShowAddGroupMembers] = useState(false)
   const [addGroupMemberIds, setAddGroupMemberIds] = useState([])
   const [groupActionBusy, setGroupActionBusy] = useState(false)
@@ -913,6 +952,7 @@ export default function ChatConversation() {
       nicknamesByRoom,
       nicknamesByUser,
       roomSecretsByRoom,
+      lockedRoomIds: [...getLockedRoomIds(uid)],
     }).catch(() => {})
 
     if (isCapacitorNative()) {
@@ -3176,6 +3216,7 @@ export default function ChatConversation() {
       setMemberQuery('')
       setAdminsOnly(false)
       setFocusGroupPoll(false)
+      setFocusDirectPoll(false)
     }
   }, [showContactInfoModal])
   useEffect(() => { setFriendQuery('') }, [showCreateGroupModal, showAddGroupMembers])
@@ -3749,6 +3790,9 @@ export default function ChatConversation() {
   const isTouchRecordingRef = useRef(false)
   const [showAttachmentTray, setShowAttachmentTray] = useState(false)
   const [showLocationSheet, setShowLocationSheet] = useState(false)
+  const lockedRoomIds = useChatLockedRoomIds(chatUser?.id)
+  const [showChatLockPinSetup, setShowChatLockPinSetup] = useState(false)
+  const pendingLockRoomIdRef = useRef(null)
   const [showEmojiPicker, setShowEmojiPicker] = useState(false)
   const [showMobileListMenu, setShowMobileListMenu] = useState(false)
   const [showMobileChatMenu, setShowMobileChatMenu] = useState(false)
@@ -5154,7 +5198,10 @@ export default function ChatConversation() {
       }
 
       let displayBody = detail.body || ''
-      if (isChatMessage && (detail.message_type === 'location' || detail.message_type === 'live_location')) {
+      if (isChatMessage && roomId && recipient && isChatLocked(recipient, roomId) && !isChatUnlockedInSession(roomId)) {
+        // Locked chats never leak preview text into toasts.
+        displayBody = isGroup ? `${senderLabel}: Sent you a chat` : 'Sent you a chat'
+      } else if (isChatMessage && (detail.message_type === 'location' || detail.message_type === 'live_location')) {
         // Location payloads are encrypted JSON coordinates — never a readable
         // preview. Show the type label instead of decrypted coordinates.
         displayBody = detail.message_type === 'live_location' ? '📍 Live location' : '📍 Location'
@@ -6138,7 +6185,8 @@ export default function ChatConversation() {
                       optimisticMsg?._clientId || null,
                       true,
                       undefined,
-                      optimisticMsg.user_id
+                      optimisticMsg.user_id,
+                      { viewOnce: Boolean(optimisticMsg._viewOnce) }
                     )
                     if (sendRes?.success) {
                       scrollToBottom(true)
@@ -6217,7 +6265,7 @@ export default function ChatConversation() {
     })
   }, [API_BASE_URL, chatToken, activeConversation, sendRoomMessage, scrollToBottom, updateMessageUploadState])
 
-  const uploadChatMedia = useCallback((file, kind, customCaption = null, targetRoomId = null) => {
+  const uploadChatMedia = useCallback((file, kind, customCaption = null, targetRoomId = null, sendOptions = {}) => {
     const roomId = targetRoomId || activeRoomId
     if (!roomId) {
       toast.error('Please select a conversation first')
@@ -6256,6 +6304,9 @@ export default function ChatConversation() {
       media_url: localBlobUrl,
       _previewUrl: localBlobUrl,
       message_type: kind || 'document',
+      view_once: sendOptions?.viewOnce ? 1 : 0,
+      view_once_consumed_at: null,
+      _viewOnce: Boolean(sendOptions?.viewOnce),
       created_at: new Date().toISOString(),
       is_read: 0,
       _pending: true,
@@ -6470,6 +6521,7 @@ export default function ChatConversation() {
         activeIndex: 0,
         showEmoji: false,
         compressEnabled: false,
+        viewOnce: false,
       }
       imageSendModalRef.current = nextState
       return nextState
@@ -6778,6 +6830,9 @@ export default function ChatConversation() {
     const compressEnabled = options?.forceCompress === true || Boolean(activeModal.compressEnabled)
     const qualityKey = compressEnabled ? 'compressed' : 'original'
     const itemsToSend = [...activeModal.items]
+    // View-once is a single-photo choice (WhatsApp parity); batches always
+    // send normally even if the toggle was left on.
+    const viewOnce = Boolean(activeModal.viewOnce) && itemsToSend.length === 1
     const imageLimitBytes = CHAT_UPLOAD_LIMITS_MB.image * 1024 * 1024
     const oversizedUncompressed = !compressEnabled
       ? itemsToSend.filter((item) => (item?.file?.size || 0) > imageLimitBytes)
@@ -6843,6 +6898,9 @@ export default function ChatConversation() {
         _caption: item.caption?.trim() || '',
         _kind: 'image',
         _compressed: compressEnabled,
+        _viewOnce: viewOnce,
+        view_once: viewOnce ? 1 : 0,
+        view_once_consumed_at: null,
       }
       addOptimisticMediaMessage(optimisticMsg)
       return {
@@ -7093,8 +7151,25 @@ export default function ChatConversation() {
       })
     }
 
+    // Single videos get the WhatsApp-style view-once choice before sending;
+    // batches and other kinds always send normally.
+    let videoViewOnce = false
+    if (!imageFiles.length && mediaFiles.length === 1 && mediaFiles[0].kind === 'video') {
+      videoViewOnce = await new Promise((resolve) => {
+        requestConfirm({
+          title: 'Send as view-once?',
+          message: 'The video will disappear after your friend opens and closes it once.',
+          confirmLabel: 'View once',
+          cancelLabel: 'Send normally',
+          destructive: false,
+          onConfirm: () => resolve(true),
+          onCancel: () => resolve(false),
+        })
+      })
+    }
+
     for (const { file, kind } of mediaFiles) {
-      await uploadChatMedia(file, kind, null, targetRoomId)
+      await uploadChatMedia(file, kind, null, targetRoomId, { viewOnce: kind === 'video' ? videoViewOnce : false })
     }
   }
 
@@ -7847,6 +7922,10 @@ export default function ChatConversation() {
   const handleForwardMessage = async (targetConv) => {
     if (!forwardMessage || !targetConv?.id || forwardingToId) return
     const source = forwardMessage
+    if (source.view_once) {
+      toast.error('View-once media cannot be forwarded')
+      return
+    }
     if (source._locked || source.deleted || source.message_type === 'deleted') {
       toast.error('This message cannot be forwarded')
       return
@@ -8480,6 +8559,7 @@ export default function ChatConversation() {
     return (messages || [])
       .filter((m) => (
         isChatImageMessage(m)
+        && !m.view_once
         && Number(m.id) > 0
         && !m._uploading
         && !m._uploadFailed
@@ -11237,6 +11317,8 @@ export default function ChatConversation() {
                       onOpen={(id) => setOpenSwipeId(id)}
                       onClose={() => setOpenSwipeId(null)}
                       onTogglePin={togglePinConversation}
+                      onToggleLock={handleToggleChatLock}
+                      isLocked={lockedRoomIds.has(String(conv.id)) && !isChatUnlockedInSession(conv.id)}
                       onClear={handleSwipeClear}
                       onHide={toggleHideConversationFromList}
                       isHidden={conversationTabFilter === 'hidden'}
@@ -11392,7 +11474,14 @@ export default function ChatConversation() {
                                 )}
 
                                 {/* Rich media snippet indicator */}
-                                {conv.last_message_type === 'audio' ? (
+                                {lockedRoomIds.has(String(conv.id)) && !isChatUnlockedInSession(conv.id) ? (
+                                  <span className="inline-flex items-center gap-1 text-[13.5px] truncate">
+                                    <Lock className={`w-3.5 h-3.5 shrink-0 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
+                                    <span className={conv.unread_count > 0 ? (isLight ? 'text-slate-900 font-bold' : 'text-white font-bold') : (isLight ? 'text-slate-600' : 'text-zinc-300')}>
+                                      Locked chat
+                                    </span>
+                                  </span>
+                                ) : conv.last_message_type === 'audio' ? (
                                   <span className="inline-flex items-center gap-1 text-[13.5px] truncate">
                                     <Mic className={`w-3.5 h-3.5 shrink-0 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
                                     <span className={conv.unread_count > 0 ? (isLight ? 'text-slate-900 font-bold' : 'text-white font-bold') : (isLight ? 'text-slate-600' : 'text-zinc-300')}>
@@ -12122,6 +12211,9 @@ export default function ChatConversation() {
                 <GroupBar group={groupDetails} messages={messages} admin={activeGroupIsAdmin}
                   busy={toolBusy} onAction={groupAction} onJump={jumpToQuote} onPoll={openGroupPollSheet} light={isLight} />
               )}
+              {!groupDetails && !isSearchingChat && activeConversation?.room_type === 'direct' && (
+                <DirectPollBar roomId={activeRoomId} onPoll={openDirectPollSheet} light={isLight} />
+              )}
 
               {/* ── IN-CHAT MESSAGE SEARCH BAR (WhatsApp / Telegram Standard) ── */}
               {isSearchingChat && (
@@ -12717,6 +12809,13 @@ export default function ChatConversation() {
                           className="col-span-full flex min-h-10 items-center justify-center gap-2 rounded-xl bg-amber-500/10 text-xs font-bold">
                           <ChartNoAxesColumn size={17} className="text-amber-500" />
                           {groupDetails.poll && !groupDetails.poll.closed ? 'View group poll' : 'Create poll'}
+                        </button>
+                      )}
+                      {!groupDetails && activeConversation?.room_type === 'direct' && (
+                        <button type="button" onClick={openDirectPollSheet}
+                          className="col-span-full flex min-h-10 items-center justify-center gap-2 rounded-xl bg-amber-500/10 text-xs font-bold">
+                          <ChartNoAxesColumn size={17} className="text-amber-500" />
+                          Poll
                         </button>
                       )}
                     </div>
@@ -14881,7 +14980,7 @@ export default function ChatConversation() {
               )}
 
               {/* Action 4: Star / Unstar Message (Item 2.8) */}
-              {!isUnsentOptimistic && !actionMessage.deleted && actionMessage.message_type !== 'deleted' && (
+              {!isUnsentOptimistic && !actionMessage.deleted && !actionMessage.view_once && actionMessage.message_type !== 'deleted' && (
                 <button
                   type="button"
                   onClick={() => {
@@ -14903,7 +15002,7 @@ export default function ChatConversation() {
               )}
 
               {/* Action 4b: Save / Unsave to Our Memories (Order 2 MVP — private per-user E2EE save) */}
-              {!isUnsentOptimistic && featureFlags?.our_memories !== false && !actionMessage.deleted && actionMessage.message_type !== 'deleted' && !actionMessage._locked && Number(actionMessage.id) > 0 && (() => {
+              {!isUnsentOptimistic && featureFlags?.our_memories !== false && !actionMessage.deleted && !actionMessage.view_once && actionMessage.message_type !== 'deleted' && !actionMessage._locked && Number(actionMessage.id) > 0 && (() => {
                 const isSavedMem = (savedMemoryMessageIds || []).some((sid) => sameId(sid, actionMessage.id))
                 return (
                   <button
@@ -15128,6 +15227,13 @@ export default function ChatConversation() {
 
       {/* ── APP LOCK GATE (above chat UI, below call surfaces) ── */}
       {appLockEnabled && !appLockUnlocked && <AppLockScreen />}
+      {activeRoomId && lockedRoomIds.has(String(activeRoomId)) && !isChatUnlockedInSession(activeRoomId) && (
+        <ChatLockGate
+          conv={activeConversation}
+          title={activeConversation?.contact_name || activeConversation?.other_user?.name || activeConversation?.title || 'Chat'}
+          isLight={isLight}
+        />
+      )}
 
       {appLockPinModalMode && (
         <AppLockPinModal
@@ -15703,6 +15809,24 @@ export default function ChatConversation() {
                       <X className="w-3.5 h-3.5" />
                     </button>
                   )}
+                  {totalItems === 1 && (
+                    <button
+                      type="button"
+                      onClick={() => setImageSendModal((prev) => (prev ? { ...prev, viewOnce: !prev.viewOnce } : prev))}
+                      aria-pressed={Boolean(imageSendModal.viewOnce)}
+                      title={imageSendModal.viewOnce ? 'View once on — photo disappears after viewing' : 'View once off — tap to send a view-once photo'}
+                      className={`relative p-1.5 rounded-full transition shrink-0 cursor-pointer active:scale-90 ${
+                        imageSendModal.viewOnce
+                          ? 'bg-[#facc15] text-black'
+                          : isLight ? 'text-slate-500 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
+                      }`}
+                    >
+                      {imageSendModal.viewOnce ? <EyeOff className="w-5 h-5" /> : <Eye className="w-5 h-5" />}
+                      {imageSendModal.viewOnce && (
+                        <span className="absolute -top-1 -right-1 h-3.5 w-3.5 rounded-full bg-black text-[#facc15] text-[8px] font-black flex items-center justify-center">1</span>
+                      )}
+                    </button>
+                  )}
                 </div>
 
                 {/* Floating Yellow Send Button */}
@@ -15907,6 +16031,9 @@ export default function ChatConversation() {
                   () => { setShowContactInfoModal(false); setShowWallpaperModal(true) },
                   () => { setShowContactInfoModal(false); setShowStarredModal(true) },
                 ]} />}
+              {!groupDetails && activeConversation?.room_type === 'direct' && activeRoomId && (
+                <DirectPollSection roomId={activeRoomId} focusPoll={focusDirectPoll} confirm={requestConfirm} />
+              )}
 
               <div className={`rounded-2xl border p-3 text-left ${isLight ? 'border-slate-200 bg-slate-50' : 'border-white/[0.07] bg-white/[0.03]'}`}>
                 <div className="mb-1 flex items-center justify-between gap-2">
@@ -18702,6 +18829,20 @@ export default function ChatConversation() {
         isLight={isLight}
         onShareCurrent={() => useChatStore.getState().shareCurrentLocation(activeRoomIdRef.current || useChatStore.getState().activeRoomId)}
         onShareLive={(durationMin) => useChatStore.getState().startLiveLocation(activeRoomIdRef.current || useChatStore.getState().activeRoomId, durationMin)}
+      />
+      <ChatLockPinSetupSheet
+        open={showChatLockPinSetup}
+        onClose={() => { setShowChatLockPinSetup(false); pendingLockRoomIdRef.current = null }}
+        isLight={isLight}
+        onSaved={() => {
+          const rid = pendingLockRoomIdRef.current
+          pendingLockRoomIdRef.current = null
+          const uid = useChatStore.getState().chatUser?.id
+          if (rid && uid) {
+            setChatLocked(uid, rid, true)
+            toast.success('Chat locked')
+          }
+        }}
       />
       {showGroupCallPicker && (
         <GroupCallPicker

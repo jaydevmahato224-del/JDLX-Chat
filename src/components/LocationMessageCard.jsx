@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react'
 import { ExternalLink, MapPin, Minus, Plus } from 'lucide-react'
 import { useChatStore } from '../store/useChatStore'
+import { listAvailableMapApps, openMapAppEntry } from '../utils/mapApps'
 import { openSafeExternalUrl } from '../utils/platformCapabilities'
+import MapAppPickerSheet from './MapAppPickerSheet'
 import {
   accuracyRadiusPx,
   formatCoordinates,
@@ -16,14 +18,10 @@ const LIVE_POLL_MS = 10000
 const MIN_ZOOM = 13
 const MAX_ZOOM = 18
 
-function StaticMap({ lat, lng, accuracy, live }) {
+function StaticMap({ lat, lng, accuracy, live, onTap }) {
   const [zoom, setZoom] = useState(16)
   const tiles = tilesForView(lat, lng, zoom, VIRTUAL_W, VIRTUAL_H)
   const radiusPx = accuracyRadiusPx(lat, lng, accuracy, zoom)
-  const openMaps = (event) => {
-    event.stopPropagation()
-    openSafeExternalUrl(mapsUrl(lat, lng)).catch(() => {})
-  }
   const stepZoom = (delta) => (event) => {
     event.stopPropagation()
     setZoom((z) => Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, z + delta)))
@@ -35,7 +33,7 @@ function StaticMap({ lat, lng, accuracy, live }) {
       style={{ aspectRatio: '8 / 5' }}
       role="button"
       aria-label="Open in Maps"
-      onClick={openMaps}
+      onClick={onTap}
       onDoubleClick={(event) => event.stopPropagation()}
     >
       <div className="absolute inset-0 flex items-center justify-center">
@@ -114,7 +112,7 @@ export default function LocationMessageCard({ message, payload, isUser, isLight 
   const roomId = message?.room_id
   const sessionId = payload?.sessionId || null
 
-  const [fix, setFix] = useState({ lat: payload.lat, lng: payload.lng, accuracy: payload.accuracy })
+  const [fix, setFix] = useState({ lat: payload?.lat ?? 0, lng: payload?.lng ?? 0, accuracy: payload?.accuracy ?? null })
   // An old anchor whose window already passed starts expired — no polling.
   const [status, setStatus] = useState(() => {
     if (!isLive) return 'static'
@@ -122,6 +120,10 @@ export default function LocationMessageCard({ message, payload, isUser, isLight 
   })
   const [expiresAt, setExpiresAt] = useState(payload.expiresAt || null)
   const [nowMs, setNowMs] = useState(() => Date.now())
+
+  const [pickerOpen, setPickerOpen] = useState(false)
+  const [mapApps, setMapApps] = useState(null)
+  const [mapAppsLoading, setMapAppsLoading] = useState(false)
 
   const myLiveSession = useChatStore((s) => s.liveLocation)
   const isMyLiveSession = Boolean(isLive && sessionId && myLiveSession?.sessionId === sessionId)
@@ -184,9 +186,30 @@ export default function LocationMessageCard({ message, payload, isUser, isLight 
     ? 'expired'
     : status
   const isLiveNow = effectiveStatus === 'live'
-  const openMaps = (event) => {
-    event.stopPropagation()
-    openSafeExternalUrl(mapsUrl(fix.lat, fix.lng)).catch(() => {})
+  // Tap (map or button) opens the device's own maps chooser — detected
+  // installed apps on Android, web maps elsewhere — instead of forcing
+  // the browser. Every failure path ends at the Google Maps web URL.
+  const handleOpenPicker = (event) => {
+    event?.stopPropagation?.()
+    setPickerOpen(true)
+    if (!mapApps && !mapAppsLoading) {
+      setMapAppsLoading(true)
+      listAvailableMapApps()
+        .then((apps) => setMapApps(apps || []))
+        .catch(() => setMapApps([]))
+        .finally(() => setMapAppsLoading(false))
+    }
+  }
+  const handlePickMapApp = async (entry) => {
+    setPickerOpen(false)
+    const ok = await openMapAppEntry(entry, {
+      lat: fix.lat,
+      lng: fix.lng,
+      label: formatCoordinates(fix.lat, fix.lng),
+    }).catch(() => false)
+    if (!ok) {
+      openSafeExternalUrl(mapsUrl(fix.lat, fix.lng)).catch(() => {})
+    }
   }
   const handleStopSharing = (event) => {
     event.stopPropagation()
@@ -196,7 +219,7 @@ export default function LocationMessageCard({ message, payload, isUser, isLight 
 
   return (
     <div className="w-[min(272px,74vw)] sm:w-[300px] max-w-full">
-      <StaticMap lat={fix.lat} lng={fix.lng} accuracy={fix.accuracy} live={isLiveNow} />
+      <StaticMap lat={fix.lat} lng={fix.lng} accuracy={fix.accuracy} live={isLiveNow} onTap={handleOpenPicker} />
       <div className="flex items-start gap-2 px-1 pt-2">
         <MapPin
           size={17}
@@ -223,7 +246,7 @@ export default function LocationMessageCard({ message, payload, isUser, isLight 
         </div>
         <button
           type="button"
-          onClick={openMaps}
+          onClick={handleOpenPicker}
           aria-label="Open in Maps"
           className={`shrink-0 h-8 w-8 rounded-full flex items-center justify-center active:scale-95 transition ${
             isLight ? 'bg-slate-100 text-slate-700 hover:bg-slate-200' : 'bg-white/10 text-zinc-200 hover:bg-white/20'
@@ -241,6 +264,14 @@ export default function LocationMessageCard({ message, payload, isUser, isLight 
           Stop sharing
         </button>
       ) : null}
+      <MapAppPickerSheet
+        open={pickerOpen}
+        onClose={() => setPickerOpen(false)}
+        isLight={isLight}
+        apps={mapApps || []}
+        loading={mapAppsLoading}
+        onPick={handlePickMapApp}
+      />
     </div>
   )
 }

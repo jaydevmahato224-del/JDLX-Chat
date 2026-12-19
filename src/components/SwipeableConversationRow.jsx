@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react'
-import { Pin, Trash2, X, Eye, EyeOff } from 'lucide-react'
+import { Pin, Trash2, X, Eye, EyeOff, Lock, LockOpen } from 'lucide-react'
 import { triggerHaptic } from '../utils/haptics'
 import { useSheetSwipeDismiss } from '../hooks/useSheetSwipeDismiss'
 
@@ -43,6 +43,8 @@ const SwipeableConversationRow = memo(function SwipeableConversationRow({
   onOpen,
   onClose,
   onTogglePin,
+  onToggleLock,
+  isLocked = false,
   onClear,
   onHide,
   onSelect,
@@ -254,7 +256,7 @@ const SwipeableConversationRow = memo(function SwipeableConversationRow({
   return (
     <div ref={rowRef} className="relative overflow-hidden w-full select-none">
       <div
-        className={`absolute inset-y-px right-0 flex items-stretch w-[210px] z-0 ${
+        className={`absolute inset-y-px right-0 flex items-stretch w-[280px] z-0 ${
           showSwipeActions ? 'opacity-100 pointer-events-auto visible' : 'opacity-0 pointer-events-none invisible'
         }`}
       >
@@ -323,6 +325,35 @@ const SwipeableConversationRow = memo(function SwipeableConversationRow({
             <>
               <X className="w-4 h-4" />
               <span>Hide</span>
+            </>
+          )}
+        </button>
+
+        <button
+          type="button"
+          tabIndex={isOpen ? 0 : -1}
+          aria-hidden={!isOpen}
+          onClick={(e) => {
+            e.stopPropagation()
+            triggerHaptic('medium')
+            triggerRowSnapAnimation()
+            offsetXRef.current = 0
+            setOffsetX(0)
+            onClose?.()
+            onToggleLock?.(e, conv.id)
+          }}
+          className="flex w-[70px] cursor-pointer select-none flex-col items-center justify-center gap-1 bg-blue-600 text-[11px] font-semibold text-white transition-all hover:bg-blue-500 active:scale-95"
+          title={isLocked ? 'Open locked chat' : 'Lock chat'}
+        >
+          {isLocked ? (
+            <>
+              <LockOpen className="w-4 h-4" />
+              <span>Unlock</span>
+            </>
+          ) : (
+            <>
+              <Lock className="w-4 h-4" />
+              <span>Lock</span>
             </>
           )}
         </button>

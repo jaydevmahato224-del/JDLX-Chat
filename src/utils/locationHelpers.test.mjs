@@ -2,6 +2,11 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   accuracyRadiusPx,
+  buildAppleMapsUrl,
+  buildGeoUri,
+  buildGoogleMapsUrl,
+  buildOsmMapsUrl,
+  normalizeDetectedMapApps,
   buildLiveLocationPayload,
   buildLocationPayload,
   formatCoordinates,
@@ -148,4 +153,38 @@ test('countdown, coords, maps url and accuracy radius format safely', () => {
 
   const oneDegreeLat = haversineMeters(0, 0, 1, 0)
   assert.ok(oneDegreeLat > 110000 && oneDegreeLat < 112000)
+})
+
+test('map app urls and geo uri build per-provider links', () => {
+  assert.equal(buildGoogleMapsUrl(23.5, 87.3), 'https://www.google.com/maps/search/?api=1&query=23.5,87.3')
+  assert.equal(buildAppleMapsUrl(23.5, 87.3), 'https://maps.apple.com/?q=23.5,87.3')
+  assert.equal(buildOsmMapsUrl(23.5, 87.3), 'https://www.openstreetmap.org/?mlat=23.5&mlon=87.3#map=17/23.5/87.3')
+  assert.equal(buildGeoUri(95, 0), '')
+  assert.equal(buildGeoUri(23.5, 87.3), 'geo:23.5,87.3?q=23.5,87.3')
+  assert.equal(
+    buildGeoUri(23.5, 87.3, 'Connaught Place, Delhi'),
+    'geo:23.5,87.3?q=23.5,87.3(Connaught%20Place%2C%20Delhi)',
+  )
+  assert.equal(buildGoogleMapsUrl('x', 0), '#')
+})
+
+test('normalizeDetectedMapApps dedupes, labels known apps, and caps', () => {
+  const entries = normalizeDetectedMapApps([
+    { packageName: 'com.google.android.apps.maps', label: 'Maps' },
+    { packageName: 'org.osmand.plus', label: 'OsmAnd+' },
+    { packageName: 'com.google.android.apps.maps', label: 'Maps duplicate' },
+    { packageName: '', label: 'broken' },
+    null,
+  ])
+  assert.equal(entries.length, 2)
+  assert.deepEqual(entries[0], {
+    id: 'pkg:com.google.android.apps.maps',
+    type: 'android-package',
+    packageName: 'com.google.android.apps.maps',
+    label: 'Google Maps',
+  })
+  assert.equal(entries[1].label, 'OsmAnd+')
+  assert.equal(normalizeDetectedMapApps(undefined).length, 0)
+  const many = Array.from({ length: 20 }, (_, i) => ({ packageName: `app.${i}`, label: `App ${i}` }))
+  assert.equal(normalizeDetectedMapApps(many).length, 8)
 })

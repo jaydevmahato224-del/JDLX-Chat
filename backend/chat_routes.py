@@ -3857,7 +3857,8 @@ def get_or_create_direct_room(conn, user1_id, user2_id):
 CHAT_MESSAGE_COLUMNS = (
     "id, room_id, user_id, sender_type, sender_name, message, media_url, "
     "message_type, is_read, COALESCE(receipt_hidden, 0) AS receipt_hidden, "
-    "created_at, username, reply_to_id, deleted, edited_at, updated_at, archived"
+    "created_at, username, reply_to_id, deleted, edited_at, updated_at, archived, "
+    "COALESCE(view_once, 0) AS view_once, view_once_consumed_at"
 )
 
 CHAT_REACTION_EMOJIS = {'👍', '❤️', '😂', '😮', '😢', '🙏'}
@@ -3870,6 +3871,12 @@ def _sanitize_chat_message(m, viewer_id=None, viewer_hide_receipts=False):
         m['media_url'] = None
         m['message_type'] = 'deleted'
     else:
+        m.setdefault('view_once', 0)
+        m.setdefault('view_once_consumed_at', None)
+        if m.get('view_once_consumed_at'):
+            # View-once media is burned for everyone once consumed; never
+            # hand a fresh signed URL out for it again.
+            m['media_url'] = None
         if not m.get('archived') and m.get('sender_type') == 'user':
             m['archive_version'] = _archive_version(m)
         if m.get('media_url'):
@@ -6450,6 +6457,14 @@ def _send_room_message_impl(room_id):
             return error_response("Invalid media URL", 400)
     message_type = data.get('message_type', 'text')
     client_message_id = str(data.get('client_message_id') or '').strip()[:128]
+    # View-once only ever applies to a photo/video that actually has media;
+    # anything else silently stores as a normal message (no new error path
+    # on the send hot path for existing clients).
+    view_once = 1 if (
+        data.get('view_once') in (1, True, '1')
+        and media_url
+        and str(message_type or '') in ('image', 'photo', 'video')
+    ) else 0
 
     if not message_text and not media_url:
         return error_response("Message text or media is required", 400)
@@ -6620,11 +6635,11 @@ def _send_room_message_impl(room_id):
         # then fails with "SQL statements in progress" (a 500 on send).
         inserted_rows = cursor.execute(
             """INSERT INTO official_chat_messages 
-               (room_id, user_id, sender_type, sender_name, message, media_url, message_type, is_read, username, reply_to_id, updated_at, created_at, client_message_id)
-               VALUES (?, ?, 'user', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
+               (room_id, user_id, sender_type, sender_name, message, media_url, message_type, is_read, username, reply_to_id, updated_at, created_at, client_message_id, view_once)
+               VALUES (?, ?, 'user', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(room_id, user_id, client_message_id) DO NOTHING
                RETURNING id""",
-            (room_id, my_id, my_name, stored_message, media_url, message_type, my_username, reply_to_id, now_ts, created_at_value, client_message_id or None)
+            (room_id, my_id, my_name, stored_message, media_url, message_type, my_username, reply_to_id, now_ts, created_at_value, client_message_id or None, view_once)
         ).fetchall()
         inserted = inserted_rows[0] if inserted_rows else None
         if not inserted:
@@ -6634,7 +6649,8 @@ def _send_room_message_impl(room_id):
                 cursor.execute(
                     """SELECT id, room_id, user_id, sender_type, sender_name, message,
                               media_url, message_type, is_read, created_at, username,
-                              reply_to_id, deleted, edited_at, updated_at, archived, client_message_id
+                              reply_to_id, deleted, edited_at, updated_at, archived, client_message_id,
+                              view_once, view_once_consumed_at
                        FROM official_chat_messages
                        WHERE room_id = ? AND user_id = ? AND client_message_id = ?
                        LIMIT 1""",
@@ -6777,6 +6793,8 @@ def _send_room_message_impl(room_id):
             'edited_at': None,
             'updated_at': now_ts,
             'client_message_id': client_message_id or None,
+            'view_once': view_once,
+            'view_once_consumed_at': None,
         }
         created['reactions'] = []
         created['sender_public_key'] = my_pubkey
@@ -13671,6 +13689,310 @@ def chat_live_location_state(room_id):
         return success_response(
             _live_location_payload(row, int(time.time())),
             "Live location state",
+        )
+    finally:
+        conn.close()
+
+
+# ── View-once media ─────────────────────────────────────────────────────────
+@chat_bp.route('/rooms/<int:room_id>/messages/<int:message_id>/view-once-consume', methods=['POST'])
+@chat_token_required
+def chat_view_once_consume(room_id, message_id):
+    """Burn a view-once photo/video after a recipient finishes viewing it.
+
+    Mirrors delete-for-everyone's media cleanup: the message row keeps its
+    caption and becomes a "viewed" placeholder, media_url is blanked (which
+    also drops any saves via trigger), and the underlying upload file is
+    removed once no other message references it. Idempotent — a second
+    consume (double-close, retry) succeeds silently. The sender cannot
+    consume their own media through this route.
+    """
+    my_id = request.chat_user['user_id']
+    if not check_chat_rate_limit("view_once_consume", f"user_{my_id}", max_requests=30, window_seconds=60):
+        return error_response("Too many requests. Please try again later.", 429)
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        room, err = _live_location_room(cursor, room_id, my_id)
+        if err:
+            return err
+        cursor.execute(
+            """SELECT id, user_id, media_url, message_type, deleted,
+                      view_once, view_once_consumed_at
+               FROM official_chat_messages WHERE id = ? AND room_id = ?""",
+            (message_id, room_id),
+        )
+        msg = cursor.fetchone()
+        if not msg or msg['deleted']:
+            return error_response("Message not found", 404)
+        if not msg['view_once']:
+            return error_response("Not a view-once message", 400)
+        if msg['user_id'] == my_id:
+            return error_response("Only the recipient can consume this media", 403)
+        if msg['view_once_consumed_at']:
+            return success_response(
+                {'consumed': True, 'message_id': message_id, 'already_consumed': True},
+                "Already viewed",
+            )
+        old_filename = _extract_chat_upload_filename(msg['media_url'])
+        now_ts = int(time.time())
+        cursor.execute(
+            """UPDATE official_chat_messages
+               SET view_once_consumed_at = ?, media_url = NULL, updated_at = ?
+               WHERE id = ? AND view_once_consumed_at IS NULL""",
+            (now_ts, now_ts, message_id),
+        )
+        if not cursor.rowcount:
+            # Lost a concurrent consume race: already burned, same outcome.
+            conn.commit()
+            return success_response(
+                {'consumed': True, 'message_id': message_id, 'already_consumed': True},
+                "Already viewed",
+            )
+        cursor.execute(
+            "SELECT MAX(id) AS max_id FROM official_chat_messages WHERE room_id = ?",
+            (room_id,),
+        )
+        latest = cursor.fetchone()
+        if latest and latest['max_id'] == message_id:
+            viewed_label = 'Video (viewed once)' if msg['message_type'] == 'video' else 'Photo (viewed once)'
+            cursor.execute(
+                "UPDATE official_chat_rooms SET last_message = ? WHERE id = ?",
+                (viewed_label, room_id),
+            )
+        if old_filename:
+            upload_folder = current_app.config.get(
+                'UPLOAD_FOLDER', os.path.join(os.path.dirname(__file__), 'static', 'uploads')
+            )
+            _delete_unreferenced_chat_media_files(cursor, [old_filename], upload_folder)
+        conn.commit()
+        _notify_room_event(room_id)
+        try:
+            broadcast_supabase_chat_event([
+                (f'chat_room_{room_id}', 'view_once_consumed', {'room_id': room_id, 'message_id': message_id}),
+                (f"chat_user_{msg['user_id']}", 'view_once_consumed', {'room_id': room_id, 'message_id': message_id}),
+            ])
+        except Exception as bcast_err:
+            logger.debug("View-once broadcast failed for room %s: %s", room_id, bcast_err)
+        return success_response({'consumed': True, 'message_id': message_id}, "Media consumed")
+    finally:
+        conn.close()
+
+
+# ── Direct-chat (1:1) polls ─────────────────────────────────────────────────
+# Parallel to group polls (official_chat_group_tools, untouched): direct
+# rooms have no member rows to carry votes, so votes live in their own
+# table. The payload is the same encrypted-JSON shape as group polls,
+# encrypted with the room's message encryption (v2 ECDH for direct rooms).
+_DIRECT_POLL_PAYLOAD_RE = re.compile(r'enc:(?:v1:aad|v2:aad):[0-9a-f]{24}:(?:[0-9a-f]{2}){17,4096}')
+_DIRECT_POLL_HOURS = (1, 24, 168, 720)
+
+
+def _direct_poll_room(cursor, room_id, my_id):
+    room, allowed = get_chat_room_for_user(cursor, room_id, my_id)
+    if not room:
+        return None, error_response("Chat room not found", 404)
+    if not allowed or room.get('room_type') != 'direct':
+        return None, error_response("Direct chat not found", 404)
+    return room, None
+
+
+def _direct_poll_payload(cursor, row, my_id, now_ts):
+    cursor.execute(
+        """SELECT choice, COUNT(*) AS votes, MAX(user_id = ?) AS mine
+           FROM official_chat_direct_poll_votes
+           WHERE poll_row_id = ? AND choice IS NOT NULL GROUP BY choice""",
+        (my_id, row['id']),
+    )
+    counts = [0] * int(row['size'])
+    mine = None
+    for item in cursor.fetchall():
+        counts[item['choice']] = item['votes']
+        if item['mine']:
+            mine = item['choice']
+    return {
+        'id': row['poll_id'],
+        'creator_id': row['creator_id'],
+        'payload': row['payload'],
+        'until': row['poll_until'],
+        'closed': row['poll_until'] <= now_ts,
+        'counts': counts,
+        'mine': mine,
+        'size': int(row['size']),
+    }
+
+
+def _direct_poll_broadcast(room_id):
+    try:
+        broadcast_supabase_chat_event([
+            (f'chat_room_{room_id}', 'direct_poll_updated', {'room_id': room_id}),
+        ])
+    except Exception as bcast_err:
+        logger.debug("Direct poll broadcast failed for room %s: %s", room_id, bcast_err)
+
+
+@chat_bp.route('/rooms/<int:room_id>/poll/start', methods=['POST'])
+@chat_token_required
+def chat_direct_poll_start(room_id):
+    """Start the room's one current poll. Replacing a closed/expired poll
+    wipes its votes (same semantics as group polls)."""
+    my_id = request.chat_user['user_id']
+    if not check_chat_rate_limit("direct_poll_start", f"user_{my_id}", max_requests=10, window_seconds=60):
+        return error_response("Too many poll attempts. Please try again later.", 429)
+    data = request.get_json(silent=True) or {}
+    size = data.get('size')
+    payload = data.get('payload')
+    hours = data.get('hours')
+    if type(size) is not int or not 2 <= size <= 8:
+        return error_response("Choose between 2 and 8 answers", 400)
+    if type(hours) is not int or hours not in _DIRECT_POLL_HOURS:
+        return error_response("Choose a valid duration", 400)
+    if not isinstance(payload, str) or not _DIRECT_POLL_PAYLOAD_RE.fullmatch(payload):
+        return error_response("Invalid encrypted poll", 400)
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+        room, err = _direct_poll_room(cursor, room_id, my_id)
+        if err:
+            conn.rollback()
+            return err
+        now_ts = int(time.time())
+        cursor.execute(
+            """INSERT INTO official_chat_direct_polls
+               (room_id, poll_id, creator_id, payload, size, poll_until, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(room_id) DO UPDATE SET
+               poll_id = excluded.poll_id, creator_id = excluded.creator_id,
+               payload = excluded.payload, size = excluded.size,
+               poll_until = excluded.poll_until, created_at = excluded.created_at
+               WHERE poll_until <= ?""",
+            (room_id, secrets.token_hex(12), my_id, payload, size, now_ts + hours * 3600, now_ts, now_ts),
+        )
+        if not cursor.rowcount:
+            conn.rollback()
+            return error_response("A poll is already open", 409)
+        cursor.execute(
+            """DELETE FROM official_chat_direct_poll_votes
+               WHERE poll_row_id = (SELECT id FROM official_chat_direct_polls WHERE room_id = ?)""",
+            (room_id,),
+        )
+        conn.commit()
+        _direct_poll_broadcast(room_id)
+        return success_response({'room_id': room_id}, "Poll started")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/rooms/<int:room_id>/poll/vote', methods=['POST'])
+@chat_token_required
+def chat_direct_poll_vote(room_id):
+    """Cast/change/withdraw (choice=None) a vote on the current poll."""
+    my_id = request.chat_user['user_id']
+    if not check_chat_rate_limit("direct_poll_vote", f"user_{my_id}", max_requests=60, window_seconds=60):
+        return error_response("Too many poll updates. Please try again later.", 429)
+    data = request.get_json(silent=True) or {}
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+        room, err = _direct_poll_room(cursor, room_id, my_id)
+        if err:
+            conn.rollback()
+            return err
+        cursor.execute(
+            "SELECT * FROM official_chat_direct_polls WHERE room_id = ?",
+            (room_id,),
+        )
+        poll = cursor.fetchone()
+        now_ts = int(time.time())
+        if not poll or poll['poll_id'] != str(data.get('poll_id') or '') or poll['poll_until'] <= now_ts:
+            conn.rollback()
+            return error_response("This poll has ended or changed", 409)
+        choice = data.get('choice', -1)
+        if choice is not None and (type(choice) is not int or not 0 <= choice < poll['size']):
+            conn.rollback()
+            return error_response("Choose a valid option", 400)
+        cursor.execute(
+            """INSERT INTO official_chat_direct_poll_votes (poll_row_id, user_id, choice, updated_at)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT(poll_row_id, user_id) DO UPDATE SET
+               choice = excluded.choice, updated_at = excluded.updated_at""",
+            (poll['id'], my_id, choice, now_ts),
+        )
+        conn.commit()
+        _direct_poll_broadcast(room_id)
+        return success_response({'room_id': room_id}, "Vote recorded")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/rooms/<int:room_id>/poll/close', methods=['POST'])
+@chat_token_required
+def chat_direct_poll_close(room_id):
+    """End voting on the current poll (author only, mirroring group polls)."""
+    my_id = request.chat_user['user_id']
+    if not check_chat_rate_limit("direct_poll_close", f"user_{my_id}", max_requests=10, window_seconds=60):
+        return error_response("Too many poll attempts. Please try again later.", 429)
+    data = request.get_json(silent=True) or {}
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("BEGIN IMMEDIATE")
+        room, err = _direct_poll_room(cursor, room_id, my_id)
+        if err:
+            conn.rollback()
+            return err
+        cursor.execute(
+            "SELECT * FROM official_chat_direct_polls WHERE room_id = ?",
+            (room_id,),
+        )
+        poll = cursor.fetchone()
+        now_ts = int(time.time())
+        if not poll or poll['poll_id'] != str(data.get('poll_id') or '') or poll['poll_until'] <= now_ts:
+            conn.rollback()
+            return error_response("This poll has ended or changed", 409)
+        if poll['creator_id'] != my_id:
+            conn.rollback()
+            return error_response("Only the poll author can end this poll", 403)
+        cursor.execute(
+            "UPDATE official_chat_direct_polls SET poll_until = ? WHERE room_id = ?",
+            (now_ts, room_id),
+        )
+        conn.commit()
+        _direct_poll_broadcast(room_id)
+        return success_response({'room_id': room_id}, "Poll ended")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/rooms/<int:room_id>/poll/state', methods=['GET'])
+@chat_token_required
+def chat_direct_poll_state(room_id):
+    """Current poll for the room (participant-gated). No poll reads as
+    data.poll=None so callers never have to error-handle the common case."""
+    my_id = request.chat_user['user_id']
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        room, err = _direct_poll_room(cursor, room_id, my_id)
+        if err:
+            return err
+        cursor.execute(
+            "SELECT * FROM official_chat_direct_polls WHERE room_id = ?",
+            (room_id,),
+        )
+        row = cursor.fetchone()
+        if not row:
+            return success_response({'poll': None}, "No poll")
+        return success_response(
+            {'poll': _direct_poll_payload(cursor, row, my_id, int(time.time()))},
+            "Poll state",
         )
     finally:
         conn.close()
