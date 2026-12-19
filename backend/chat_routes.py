@@ -13617,34 +13617,44 @@ def _user_in_live_call(cursor, user_id, now_ts, exclude_group_call_id=None):
 
 
 def _group_call_invites_for_user(cursor, user_id, now_ts):
-    """Ringing group invites waiting for this user (for /calls/incoming)."""
-    cursor.execute(
-        """SELECT gc.id, gc.room_id, gc.call_type, gc.initiator_id, gc.created_at,
-                  r.title AS group_name, u.name AS initiator_name, u.profile_image AS initiator_avatar
-             FROM official_chat_group_call_participants p
-             JOIN official_chat_group_calls gc ON gc.id = p.group_call_id
-             JOIN official_chat_rooms r ON r.id = gc.room_id
-             LEFT JOIN chat_users u ON u.id = gc.initiator_id
-            WHERE p.user_id = ? AND p.state = 'invited' AND gc.state = 'ringing'
-            ORDER BY gc.id DESC LIMIT 5""",
-        (user_id,),
-    )
-    invites = []
-    for row in cursor.fetchall():
-        created = _parse_epoch_seconds(row['created_at'])
-        if created and now_ts - created > _GROUP_CALL_RING_TTL_SECONDS:
-            continue
-        invites.append({
-            'group_call_id': row['id'],
-            'room_id': row['room_id'],
-            'call_type': row['call_type'] or 'voice',
-            'initiator_id': row['initiator_id'],
-            'initiator_name': row['initiator_name'] or 'Someone',
-            'initiator_avatar': refresh_media_url(row['initiator_avatar']) if row['initiator_avatar'] else None,
-            'group_name': row['group_name'] or 'Group',
-            'participants': _group_call_participant_rows(cursor, row['id']),
-        })
-    return invites
+    """Ringing group invites waiting for this user (for /calls/incoming).
+
+    Fail-open: this additive lookup rides on the 1:1 incoming-call poll, so a
+    group-schema/DB hiccup (e.g. the group tables not migrated yet) must
+    degrade to "no group invites", never to a 500 that stops direct calls
+    from ringing on the callee.
+    """
+    try:
+        cursor.execute(
+            """SELECT gc.id, gc.room_id, gc.call_type, gc.initiator_id, gc.created_at,
+                      r.title AS group_name, u.name AS initiator_name, u.profile_image AS initiator_avatar
+                 FROM official_chat_group_call_participants p
+                 JOIN official_chat_group_calls gc ON gc.id = p.group_call_id
+                 JOIN official_chat_rooms r ON r.id = gc.room_id
+                 LEFT JOIN chat_users u ON u.id = gc.initiator_id
+                WHERE p.user_id = ? AND p.state = 'invited' AND gc.state = 'ringing'
+                ORDER BY gc.id DESC LIMIT 5""",
+            (user_id,),
+        )
+        invites = []
+        for row in cursor.fetchall():
+            created = _parse_epoch_seconds(row['created_at'])
+            if created and now_ts - created > _GROUP_CALL_RING_TTL_SECONDS:
+                continue
+            invites.append({
+                'group_call_id': row['id'],
+                'room_id': row['room_id'],
+                'call_type': row['call_type'] or 'voice',
+                'initiator_id': row['initiator_id'],
+                'initiator_name': row['initiator_name'] or 'Someone',
+                'initiator_avatar': refresh_media_url(row['initiator_avatar']) if row['initiator_avatar'] else None,
+                'group_name': row['group_name'] or 'Group',
+                'participants': _group_call_participant_rows(cursor, row['id']),
+            })
+        return invites
+    except Exception as exc:
+        logger.warning("Group call invite lookup failed for user %s: %s", user_id, exc)
+        return []
 
 
 def _group_call_fetch(cursor, room_id, group_call_id):

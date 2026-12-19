@@ -1421,6 +1421,9 @@ def _check_chat_schema(*, migrate):
         "official_chat_group_members",
         "official_chat_group_tools",
         "official_chat_group_events",
+        "official_chat_group_calls",
+        "official_chat_group_call_participants",
+        "official_chat_group_call_signals",
         "chat_blocks",
         "chat_reports",
         "official_chat_notifications",
@@ -1523,10 +1526,13 @@ def _check_chat_schema(*, migrate):
         "idx_chat_statuses_user_exp",
         "idx_chat_statuses_exp",
         "idx_chat_support_tickets_user",
-        "idx_chat_support_tickets_status",
         "idx_chat_support_tickets_number",
+        "idx_chat_support_tickets_status",
         "idx_chat_support_ticket_messages",
         "idx_chat_session_revocations_user",
+        "idx_gchat_gc_room_state",
+        "idx_gchat_part_user_state",
+        "idx_gchat_sig_gc_id",
     )
     conn = _open_connection()
     try:
