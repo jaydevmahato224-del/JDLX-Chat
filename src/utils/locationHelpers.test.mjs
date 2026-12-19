@@ -1,0 +1,118 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {
+  accuracyRadiusPx,
+  buildLiveLocationPayload,
+  buildLocationPayload,
+  formatCoordinates,
+  formatLiveCountdown,
+  getLocationPreviewLabel,
+  haversineMeters,
+  isLocationMessageType,
+  latLngToTile,
+  latLngToWorldPx,
+  mapsUrl,
+  metersPerPixel,
+  parseLiveLocationPayload,
+  parseLocationMessage,
+  parseLocationPayload,
+  tilesForView,
+} from './locationHelpers.js'
+
+test('build + parse one-time location payload round-trips and validates', () => {
+  const text = buildLocationPayload({ lat: 23.5, lng: 87.3, accuracy: 12.4 })
+  const parsed = parseLocationPayload(text)
+  assert.equal(parsed.lat, 23.5)
+  assert.equal(parsed.lng, 87.3)
+  assert.equal(parsed.accuracy, 12)
+
+  assert.equal(buildLocationPayload({ lat: 95, lng: 0 }), null)
+  assert.equal(buildLocationPayload({ lat: 0, lng: 181 }), null)
+  assert.equal(buildLocationPayload({ lat: 'x', lng: 0 }), null)
+  assert.equal(buildLocationPayload(), null)
+  assert.equal(parseLocationPayload('not json'), null)
+  assert.equal(parseLocationPayload('{"lat":"bad","lng":0}'), null)
+  assert.equal(parseLocationPayload(42), null)
+  assert.equal(parseLocationPayload(null), null)
+})
+
+test('build + parse live payload enforces session and duration allowlist', () => {
+  const text = buildLiveLocationPayload({
+    sessionId: 'll_abc123', lat: 23.5, lng: 87.3, accuracy: 9, durationMin: 60, expiresAt: 999,
+  })
+  const parsed = parseLiveLocationPayload(text)
+  assert.equal(parsed.sessionId, 'll_abc123')
+  assert.equal(parsed.durationMin, 60)
+  assert.equal(parsed.expiresAt, 999)
+
+  assert.equal(buildLiveLocationPayload({
+    sessionId: 'll_abc123', lat: 23.5, lng: 87.3, durationMin: 30,
+  }), null)
+  assert.equal(buildLiveLocationPayload({
+    sessionId: '', lat: 23.5, lng: 87.3, durationMin: 15,
+  }), null)
+  assert.equal(parseLiveLocationPayload('{"sid":"","lat":1,"lng":2}'), null)
+})
+
+test('parseLocationMessage routes by type and ignores everything else', () => {
+  const loc = buildLocationPayload({ lat: 1, lng: 2 })
+  assert.equal(parseLocationMessage({ message_type: 'location', message: loc }).lat, 1)
+  const live = buildLiveLocationPayload({
+    sessionId: 'll_x1', lat: 3, lng: 4, durationMin: 15,
+  })
+  assert.equal(parseLocationMessage({ message_type: 'live_location', message: live }).sessionId, 'll_x1')
+  assert.equal(parseLocationMessage({ message_type: 'text', message: loc }), null)
+  assert.equal(parseLocationMessage(null), null)
+
+  assert.equal(isLocationMessageType('location'), true)
+  assert.equal(isLocationMessageType('live_location'), true)
+  assert.equal(isLocationMessageType('text'), false)
+  assert.equal(getLocationPreviewLabel('live_location'), 'Live location')
+  assert.equal(getLocationPreviewLabel('location'), 'Location')
+})
+
+test('slippy tile math matches known OSM values', () => {
+  // z=0 whole world is one tile; origin is its center tile boundary.
+  assert.deepEqual(latLngToTile(0, 0, 0), { x: 0, y: 0, z: 0 })
+  // Known: lat 23.5 lng 87.3 at z16.
+  const tile = latLngToTile(23.5, 87.3, 16)
+  assert.equal(tile.z, 16)
+  const px = latLngToWorldPx(23.5, 87.3, 16)
+  assert.equal(Math.floor(px.x / 256), tile.x)
+  assert.equal(Math.floor(px.y / 256), tile.y)
+
+  const tiles = tilesForView(23.5, 87.3, 16, 300, 180)
+  assert.ok(tiles.length >= 4)
+  for (const t of tiles) {
+    assert.match(t.url, /^https:\/\/tile\.openstreetmap\.org\/16\/\d+\/\d+\.png$/)
+  }
+  // Some tile must cover the exact center point.
+  const coversCenter = tiles.some(
+    (t) => t.left <= 150 && 150 < t.left + 256 && t.top <= 90 && 90 < t.top + 256,
+  )
+  assert.equal(coversCenter, true)
+})
+
+test('longitude wraps at the antimeridian instead of rendering void tiles', () => {
+  const tiles = tilesForView(0, 179.999, 2, 600, 200)
+  assert.ok(tiles.every((t) => t.x >= 0 && t.x < 4))
+  assert.ok(tiles.length > 0)
+})
+
+test('countdown, coords, maps url and accuracy radius format safely', () => {
+  assert.equal(formatLiveCountdown(0), '00:00')
+  assert.equal(formatLiveCountdown(-5000), '00:00')
+  assert.equal(formatLiveCountdown(61_000), '01:01')
+  assert.equal(formatLiveCountdown(3_661_000), '1:01:01')
+  assert.equal(formatCoordinates(23.5, 87.3), '23.500000, 87.300000')
+  assert.equal(formatCoordinates('x', 0), '')
+  assert.match(mapsUrl(23.5, 87.3), /google\.com\/maps\/search\/\?api=1&query=23\.5,87\.3/)
+  assert.equal(mapsUrl('x', 0), '#')
+
+  assert.ok(metersPerPixel(0, 0) > 156000 && metersPerPixel(0, 0) < 157000)
+  assert.equal(accuracyRadiusPx(23.5, 87.3, null, 16), 0)
+  assert.ok(accuracyRadiusPx(23.5, 87.3, 25, 16) > 0)
+
+  const oneDegreeLat = haversineMeters(0, 0, 1, 0)
+  assert.ok(oneDegreeLat > 110000 && oneDegreeLat < 112000)
+})

@@ -90,6 +90,7 @@ import {
   AlertTriangle,
   History,
   Hourglass,
+  MapPin,
   Bookmark,
   Ghost,
   MessageSquarePlus,
@@ -263,6 +264,9 @@ import IncomingCallModal from '../components/IncomingCallModal'
 import { playSound, setSoundEnabled } from '../utils/sounds'
 import CallScreen from '../components/CallScreen'
 import GroupCallScreen from '../components/GroupCallScreen'
+import LocationShareSheet from '../components/LocationShareSheet'
+import { LiveLocationBanner } from '../components/LocationMessageCard'
+import { buildLocationPayload, mapsUrl, parseLocationMessage } from '../utils/locationHelpers'
 import GroupCallPicker from '../components/GroupCallPicker'
 import { useGroupCallStore } from '../store/useGroupCallStore'
 import DeferredChatDialog from '../components/DeferredChatDialog'
@@ -3744,6 +3748,7 @@ export default function ChatConversation() {
   const voiceTouchStartRef = useRef(null)
   const isTouchRecordingRef = useRef(false)
   const [showAttachmentTray, setShowAttachmentTray] = useState(false)
+  const [showLocationSheet, setShowLocationSheet] = useState(false)
   const [showEmojiPicker, setShowEmojiPicker] = useState(false)
   const [showMobileListMenu, setShowMobileListMenu] = useState(false)
   const [showMobileChatMenu, setShowMobileChatMenu] = useState(false)
@@ -5149,7 +5154,11 @@ export default function ChatConversation() {
       }
 
       let displayBody = detail.body || ''
-      if (isChatMessage) {
+      if (isChatMessage && (detail.message_type === 'location' || detail.message_type === 'live_location')) {
+        // Location payloads are encrypted JSON coordinates — never a readable
+        // preview. Show the type label instead of decrypted coordinates.
+        displayBody = detail.message_type === 'live_location' ? '📍 Live location' : '📍 Location'
+      } else if (isChatMessage) {
         if (!showNotificationPreviewRef.current) {
           displayBody = isGroup ? `${senderLabel}: Sent you a chat` : 'Sent you a chat'
         } else {
@@ -7844,14 +7853,25 @@ export default function ChatConversation() {
     }
     const caption = getMeaningfulMessageText(source)
     const mediaUrl = source.media_url || null
-    if (!mediaUrl && !caption) {
+    const isLocationForward = source.message_type === 'location' || source.message_type === 'live_location'
+    if (!mediaUrl && !caption && !isLocationForward) {
       toast.error('This message cannot be forwarded')
       return
     }
     setForwardingToId(targetConv.id)
     try {
       let sent
-      if (mediaUrl) {
+      if (isLocationForward) {
+        // Forward the fix, not the live session: a forwarded live anchor
+        // lands as a one-time location (its session stays bound to the
+        // original room and stops at its own expiry).
+        const parsed = parseLocationMessage(source)
+        if (!parsed) {
+          toast.error('This message cannot be forwarded')
+          return
+        }
+        sent = await sendRoomMessage(targetConv.id, buildLocationPayload(parsed), null, 'location')
+      } else if (mediaUrl) {
         const knownTypes = ['image', 'video', 'audio', 'document', 'file']
         let type = knownTypes.includes(source.message_type) ? source.message_type : 'image'
         if (!knownTypes.includes(source.message_type)) {
@@ -11400,6 +11420,20 @@ export default function ChatConversation() {
                                       Video
                                     </span>
                                   </span>
+                                ) : conv.last_message_type === 'live_location' ? (
+                                  <span className="inline-flex items-center gap-1 text-[13.5px] truncate">
+                                    <MapPin className={`w-3.5 h-3.5 shrink-0 ${isLight ? 'text-red-500' : 'text-red-400'}`} />
+                                    <span className={conv.unread_count > 0 ? (isLight ? 'text-slate-900 font-bold' : 'text-white font-bold') : (isLight ? 'text-slate-600' : 'text-zinc-300')}>
+                                      Live location
+                                    </span>
+                                  </span>
+                                ) : conv.last_message_type === 'location' ? (
+                                  <span className="inline-flex items-center gap-1 text-[13.5px] truncate">
+                                    <MapPin className={`w-3.5 h-3.5 shrink-0 ${isLight ? 'text-red-500' : 'text-red-400'}`} />
+                                    <span className={conv.unread_count > 0 ? (isLight ? 'text-slate-900 font-bold' : 'text-white font-bold') : (isLight ? 'text-slate-600' : 'text-zinc-300')}>
+                                      Location
+                                    </span>
+                                  </span>
                                 ) : conv.last_message_type === 'deleted' ? (
                                   <span className="inline-flex items-center gap-1 text-[13.5px] italic opacity-70 truncate">
                                     <Ban className="w-3 h-3 shrink-0" />
@@ -12519,6 +12553,7 @@ export default function ChatConversation() {
                     : 'border-white/[0.07] bg-[#0f1114]'
                 }`}
               >
+                <LiveLocationBanner isLight={isLight} />
                 {mention && (
                   <div className={'absolute inset-x-2 bottom-full z-40 mb-2 max-h-[32dvh] overflow-y-auto rounded-2xl border p-1.5 shadow-xl sm:left-4 sm:max-w-sm ' +
                     (isLight ? 'border-slate-200 bg-white text-slate-900' : 'border-white/10 bg-zinc-900 text-zinc-100')}>
@@ -12569,7 +12604,7 @@ export default function ChatConversation() {
                       className={`fixed inset-0 z-30 ${attachmentTrayPresence.isClosing ? 'pointer-events-none' : ''}`}
                       onClick={() => setShowAttachmentTray(false)}
                     />
-                    <div className={`absolute bottom-full inset-x-2 sm:inset-x-auto sm:left-4 sm:w-[340px] mb-3 p-3.5 sm:p-4 rounded-3xl border shadow-2xl z-40 grid ${featureFlags?.secret_capsule !== false ? 'grid-cols-4' : 'grid-cols-3'} gap-2.5 sm:gap-4 origin-bottom sm:origin-bottom-left backdrop-blur-2xl ${popoverMotionClass(attachmentTrayPresence.isClosing)} ${
+                    <div className={`absolute bottom-full inset-x-2 sm:inset-x-auto sm:left-4 sm:w-[340px] mb-3 p-3.5 sm:p-4 rounded-3xl border shadow-2xl z-40 grid ${featureFlags?.secret_capsule !== false ? 'grid-cols-5' : 'grid-cols-4'} gap-2.5 sm:gap-4 origin-bottom sm:origin-bottom-left backdrop-blur-2xl ${popoverMotionClass(attachmentTrayPresence.isClosing)} ${
                       isLight
                         ? 'bg-white/95 border-slate-200 shadow-slate-300/70'
                         : 'bg-[#18181b]/95 border-white/10 shadow-black/80'
@@ -12637,6 +12672,24 @@ export default function ChatConversation() {
                         </span>
                         <span className={`text-[11px] font-bold tracking-tight ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
                           Audio
+                        </span>
+                      </button>
+
+                      {/* Option: Location (current / live sharing) */}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          triggerHaptic('light')
+                          setShowAttachmentTray(false)
+                          setShowLocationSheet(true)
+                        }}
+                        className="flex flex-col items-center gap-1.5 group cursor-pointer active:scale-95 transition-transform"
+                      >
+                        <span className="w-12 h-12 rounded-2xl flex items-center justify-center bg-gradient-to-tr from-red-500 to-rose-500 text-white shadow-lg shadow-red-500/25 group-hover:scale-105 group-hover:shadow-red-500/40 transition-all">
+                          <MapPin className="w-5 h-5" />
+                        </span>
+                        <span className={`text-[11px] font-bold tracking-tight ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
+                          Location
                         </span>
                       </button>
 
@@ -14739,12 +14792,13 @@ export default function ChatConversation() {
               )}
 
               {/* Action 2: Copy Text */}
-              {Boolean(getMeaningfulMessageText(actionMessage)) && !actionMessage._locked && !roomScreenshotProtected && (
+              {(Boolean(getMeaningfulMessageText(actionMessage)) || parseLocationMessage(actionMessage)) && !actionMessage._locked && !roomScreenshotProtected && (
                 <button
                   type="button"
                   onClick={async () => {
                     triggerHaptic('light')
-                    const copied = await copyTextToClipboard(getMeaningfulMessageText(actionMessage))
+                    const locPayload = parseLocationMessage(actionMessage)
+                    const copied = await copyTextToClipboard(locPayload ? mapsUrl(locPayload.lat, locPayload.lng) : getMeaningfulMessageText(actionMessage))
                     if (copied) toast.success('Text copied to clipboard')
                     else toast.error('Could not copy text')
                     handleCloseActionMenu()
@@ -14755,7 +14809,7 @@ export default function ChatConversation() {
                 >
                   <div className="flex items-center gap-2.5">
                     <Copy className="w-4 h-4 text-sky-400 shrink-0" />
-                    <span>Copy Text</span>
+                    <span>{parseLocationMessage(actionMessage) ? 'Copy location link' : 'Copy Text'}</span>
                   </div>
                 </button>
               )}
@@ -14781,7 +14835,7 @@ export default function ChatConversation() {
               )}
 
               {/* Action 3: Edit Message (Own text messages only) */}
-              {!isUnsentOptimistic && isUser && !actionMessage.deleted && (
+              {!isUnsentOptimistic && isUser && !actionMessage.deleted && actionMessage.message_type !== 'location' && actionMessage.message_type !== 'live_location' && (
                 <button
                   type="button"
                   onClick={() => {
@@ -18642,6 +18696,13 @@ export default function ChatConversation() {
       <IncomingCallModal nickname={activeCallNickname} />
       <CallScreen nickname={activeCallNickname} />
       <GroupCallScreen members={groupDetails?.members || []} onRefreshMembers={refreshGroupDetails} />
+      <LocationShareSheet
+        open={showLocationSheet}
+        onClose={() => setShowLocationSheet(false)}
+        isLight={isLight}
+        onShareCurrent={() => useChatStore.getState().shareCurrentLocation(activeRoomIdRef.current || useChatStore.getState().activeRoomId)}
+        onShareLive={(durationMin) => useChatStore.getState().startLiveLocation(activeRoomIdRef.current || useChatStore.getState().activeRoomId, durationMin)}
+      />
       {showGroupCallPicker && (
         <GroupCallPicker
           members={groupDetails?.members || []}

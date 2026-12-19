@@ -168,6 +168,10 @@ export const ATTACHMENT_PLACEHOLDER_CAPTIONS = new Set([
 
 export function getMeaningfulMessageText(m) {
   if (!m || m.deleted || m.message_type === 'deleted') return ''
+  // Location payloads are JSON coordinates, never display text: previews,
+  // quotes and search use the Location label instead. Locked copies keep
+  // their raw text so the existing decrypt/lock UI still renders.
+  if ((m.message_type === 'location' || m.message_type === 'live_location') && !m._locked) return ''
   const raw = typeof m.message === 'string' ? m.message : ''
   if (!raw) return ''
   if (m.media_url && ATTACHMENT_PLACEHOLDER_CAPTIONS.has(raw.trim())) {
@@ -209,7 +213,10 @@ export function findChatSearchMatches(messages, query) {
 }
 
 export function getMessageMediaFallbackLabel(m) {
-  if (!m || !m.media_url) return ''
+  if (!m) return ''
+  if (m.message_type === 'live_location') return 'Live location'
+  if (m.message_type === 'location') return 'Location'
+  if (!m.media_url) return ''
   const kind = getChatAttachmentKind(m)
   if (kind === 'image') return 'Photo'
   if (kind === 'audio') return 'Voice note'

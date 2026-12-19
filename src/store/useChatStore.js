@@ -94,6 +94,8 @@ import {
   iceRestartRetryDelayMs,
   stepVideoBitrateState,
 } from '../utils/callReliability'
+import { getCurrentLocation, requestLocationPermission, LOCATION_ERROR_MESSAGES } from '../utils/geolocation'
+import { buildLiveLocationPayload, buildLocationPayload } from '../utils/locationHelpers'
 import { playSound, stopAllCallSounds, unlockSounds } from '../utils/sounds'
 import {
   createBackedUpIdentityKeypair,
@@ -368,6 +370,95 @@ let manualCallOutput = false
 
 // Ringing already exposes the route buttons. Carry an explicit choice into
 // answer/start, and ignore responses from an earlier choice or ended call.
+// ── Live-location publisher ─────────────────────────────────────────────────
+// One interval per device (never per component): while the user is sharing,
+// publish a fresh GPS fix every LIVE_LOCATION_UPDATE_MS. The tick re-checks
+// session + account + token every time, so logout/account-switch/manual stop
+// all terminate it quietly with no further API calls on a dead session.
+const LIVE_LOCATION_UPDATE_MS = 20000
+const LIVE_LOCATION_MAX_CONSECUTIVE_FAILURES = 5
+let liveLocationTimer = null
+let liveLocationTickInFlight = false
+let liveLocationConsecutiveFailures = 0
+
+function clearLiveLocationTimer() {
+  if (liveLocationTimer) {
+    clearInterval(liveLocationTimer)
+    liveLocationTimer = null
+  }
+}
+
+async function tickLiveLocation(get, set) {
+  const session = get().liveLocation
+  if (!session || liveLocationTickInFlight) return
+  if (!get().chatToken || !sameId(get().chatUser?.id, session.userId)) {
+    clearLiveLocationTimer()
+    set({ liveLocation: null })
+    return
+  }
+  if (Date.now() >= session.expiresAt) {
+    clearLiveLocationTimer()
+    set({ liveLocation: null })
+    apiFetch(`/chat/rooms/${session.roomId}/live-location/stop`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${get().chatToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ session_id: session.sessionId }),
+      timeoutMs: 10000,
+    }).catch(() => {})
+    return
+  }
+  liveLocationTickInFlight = true
+  try {
+    const position = await getCurrentLocation({ timeoutMs: 10000 })
+    const current = get().liveLocation
+    if (!current || current.sessionId !== session.sessionId) return
+    const res = await apiFetch(`/chat/rooms/${session.roomId}/live-location/update`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${get().chatToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        session_id: session.sessionId,
+        lat: position.lat,
+        lng: position.lng,
+        accuracy: position.accuracy,
+      }),
+      timeoutMs: 10000,
+    })
+    // 409 = ended/expired server-side: stop publishing instead of retrying.
+    if (res.status === 409) {
+      clearLiveLocationTimer()
+      set({ liveLocation: null })
+      return
+    }
+    if (!res.ok) throw new Error('Live location update failed')
+    liveLocationConsecutiveFailures = 0
+  } catch {
+    // GPS/network hiccup: sharing continues and the next tick retries — but
+    // permission revoked indoors for minutes on end must not spin forever.
+    liveLocationConsecutiveFailures += 1
+    if (liveLocationConsecutiveFailures >= LIVE_LOCATION_MAX_CONSECUTIVE_FAILURES) {
+      clearLiveLocationTimer()
+      set({ liveLocation: null })
+      try { toast.error('Live location stopped: could not get your position') } catch { /* ignore */ }
+    }
+  } finally {
+    liveLocationTickInFlight = false
+  }
+}
+
+function startLiveLocationTimer(get, set) {
+  liveLocationConsecutiveFailures = 0
+  clearLiveLocationTimer()
+  liveLocationTimer = setInterval(() => {
+    tickLiveLocation(get, set).catch(() => {})
+  }, LIVE_LOCATION_UPDATE_MS)
+}
+
 function startCallOutput(get, video) {
   const revision = ++callOutputRevision
   startNativeCallAudio({ video, speakerMode: get().callSpeakerMode, manual: manualCallOutput })
@@ -1643,6 +1734,8 @@ export const useChatStore = create((set, get) => ({
   callAbortController: null,   // in-call poller (pollCallState)
   callWatchAbortController: null, // passive incoming-call watcher (startCallWatcher)
   callDeepLinkHandled: null,   // dedupes answer/decline deep links from native UI
+  // Active live-location share by this device: { sessionId, roomId, userId, expiresAt(ms) }.
+  liveLocation: null,
 
   fetchChatBranding: async () => {
     try {
@@ -2098,6 +2191,9 @@ export const useChatStore = create((set, get) => ({
     // session and the CallScreen can outlive an account switch).
     get().stopCallWatcher()
     get().cleanupCallResources()
+    // End any live-location share: a signed-out device must not keep
+    // publishing GPS fixes under a dead session.
+    get().stopLiveLocation()
     // Drop the mic track kept warm for the next call: a signed-out device must
     // not leave the microphone open.
     releaseIdleCallMic()
@@ -7852,6 +7948,135 @@ export const useChatStore = create((set, get) => ({
     }
   },
 
+  // ── Location sharing ────────────────────────────────────────────────────
+  // One-time location rides the normal encrypted message pipeline. Live
+  // sharing anchors one 'live_location' message, then the publisher timer
+  // (module scope above) relays fresh fixes to the session endpoints.
+  shareCurrentLocation: async (roomId) => {
+    const targetRoomId = roomId || get().activeRoomId
+    if (!targetRoomId) return { success: false, error: 'Open a chat first' }
+    let position
+    try {
+      await requestLocationPermission()
+      position = await getCurrentLocation()
+    } catch (e) {
+      return { success: false, error: e?.message || LOCATION_ERROR_MESSAGES.unavailable }
+    }
+    const payload = buildLocationPayload(position)
+    if (!payload) return { success: false, error: LOCATION_ERROR_MESSAGES.unavailable }
+    return get().sendRoomMessage(targetRoomId, payload, null, 'location')
+  },
+
+  startLiveLocation: async (roomId, durationMin) => {
+    const targetRoomId = roomId || get().activeRoomId
+    const userId = get().chatUser?.id
+    const token = get().chatToken
+    if (!targetRoomId || !userId || !token) return { success: false, error: 'Open a chat first' }
+    // One live share per device: supersede anything already running.
+    get().stopLiveLocation()
+
+    let position
+    try {
+      await requestLocationPermission()
+      position = await getCurrentLocation()
+    } catch (e) {
+      return { success: false, error: e?.message || LOCATION_ERROR_MESSAGES.unavailable }
+    }
+    const sessionId = `ll_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`
+    let startJson = null
+    try {
+      const res = await apiFetch(`/chat/rooms/${targetRoomId}/live-location/start`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          session_id: sessionId,
+          lat: position.lat,
+          lng: position.lng,
+          accuracy: position.accuracy,
+          duration_min: durationMin,
+        }),
+        timeoutMs: 15000,
+      })
+      startJson = await res.json().catch(() => null)
+      if (!res.ok || !startJson?.success) {
+        return { success: false, error: startJson?.error || 'Could not start live location' }
+      }
+    } catch {
+      return { success: false, error: 'Could not start live location. Check your connection and try again.' }
+    }
+    const serverExpiresAt = Number(startJson?.data?.expires_at)
+    const expiresAt = Number.isFinite(serverExpiresAt) && serverExpiresAt > 0
+      ? serverExpiresAt * 1000
+      : Date.now() + Number(durationMin) * 60000
+    const payload = buildLiveLocationPayload({
+      sessionId,
+      lat: position.lat,
+      lng: position.lng,
+      accuracy: position.accuracy,
+      durationMin,
+      expiresAt,
+    })
+    const stopOnServer = () => {
+      apiFetch(`/chat/rooms/${targetRoomId}/live-location/stop`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: sessionId }),
+        timeoutMs: 10000,
+      }).catch(() => {})
+    }
+    if (!payload) {
+      stopOnServer()
+      return { success: false, error: LOCATION_ERROR_MESSAGES.unavailable }
+    }
+    const sendRes = await get().sendRoomMessage(targetRoomId, payload, null, 'live_location')
+    if (!sendRes?.success) {
+      // No anchor bubble reached the room: end the session so no orphan
+      // coordinates linger server-side with nobody watching them.
+      stopOnServer()
+      return { success: false, error: sendRes?.error || 'Could not send live location' }
+    }
+    if (!sameId(get().chatUser?.id, userId)) {
+      stopOnServer()
+      return { success: false, error: 'Account changed. Check your account before sharing again.' }
+    }
+    set({ liveLocation: { sessionId, roomId: targetRoomId, userId, expiresAt } })
+    startLiveLocationTimer(get, set)
+    return { success: true, sessionId }
+  },
+
+  stopLiveLocation: () => {
+    const session = get().liveLocation
+    clearLiveLocationTimer()
+    if (session) set({ liveLocation: null })
+    if (!session) return
+    const token = get().chatToken
+    if (token && sameId(get().chatUser?.id, session.userId)) {
+      apiFetch(`/chat/rooms/${session.roomId}/live-location/stop`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: session.sessionId }),
+        timeoutMs: 10000,
+      }).catch(() => {})
+    }
+  },
+
+  // Participant-gated read for the live bubble's poll. Null on any failure —
+  // the bubble keeps showing its last known fix instead of erroring.
+  fetchLiveLocationState: async (roomId, sessionId) => {
+    const token = get().chatToken
+    if (!token || !roomId || !sessionId) return null
+    try {
+      const res = await apiFetch(
+        `/chat/rooms/${roomId}/live-location/state?session_id=${encodeURIComponent(sessionId)}`,
+        { headers: { Authorization: `Bearer ${token}` }, timeoutMs: 10000 },
+      )
+      const json = await res.json().catch(() => null)
+      return res.ok && json?.success ? json.data : null
+    } catch {
+      return null
+    }
+  },
+
   // Native full-screen call screen / notification action lands here through
   // jdlxchat://call/<id>?action=answer|decline. The app may have been killed,
   // so fetch the ringing offer fresh instead of relying on in-memory state.
@@ -9134,6 +9359,9 @@ if (typeof window !== 'undefined') {
   // died while backgrounded. No-op when no call is active.
   const resumeCallOnForeground = () => {
     try { useChatStore.getState().resumeCallTransport?.() } catch { /* ignore */ }
+    // Hidden WebViews throttle the live-location interval the same way;
+    // publish a fresh fix immediately on return to the foreground.
+    try { tickLiveLocation(useChatStore.getState, useChatStore.setState).catch(() => {}) } catch { /* ignore */ }
   }
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
     document.addEventListener('visibilitychange', () => {

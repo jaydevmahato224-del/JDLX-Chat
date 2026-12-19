@@ -1,0 +1,251 @@
+/**
+ * Location-message payloads + slippy-map tile math.
+ *
+ * A location (or live-location anchor) message carries its payload as a
+ * JSON string in the normal E2EE text pipeline (message_type 'location' /
+ * 'live_location'), so sending, decryption, caching and deletion all reuse
+ * the existing message machinery untouched. Everything here is pure and
+ * fail-safe: parsers return null on anything malformed so a bad payload
+ * degrades to the ordinary text rendering instead of breaking the bubble.
+ */
+
+export const LOCATION_MESSAGE_TYPES = new Set(['location', 'live_location'])
+
+export const LIVE_LOCATION_DURATIONS_MIN = [
+  { minutes: 15, label: '15 minutes' },
+  { minutes: 60, label: '1 hour' },
+  { minutes: 480, label: '8 hours' },
+]
+
+const MAX_LAT = 85.05112878 // Web-Mercator projection limit for OSM tiles.
+
+function roundCoord(value) {
+  return Math.round(Number(value) * 1e6) / 1e6
+}
+
+function validLatLng(lat, lng) {
+  return Number.isFinite(lat) && Number.isFinite(lng)
+    && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180
+}
+
+function cleanAccuracy(value) {
+  const accuracy = Number(value)
+  return Number.isFinite(accuracy) && accuracy >= 0 && accuracy <= 100000
+    ? Math.round(accuracy)
+    : null
+}
+
+/** JSON text for a one-time location message, or null when coords invalid. */
+export function buildLocationPayload({ lat, lng, accuracy } = {}) {
+  const latitude = Number(lat)
+  const longitude = Number(lng)
+  if (!validLatLng(latitude, longitude)) return null
+  return JSON.stringify({
+    v: 1,
+    lat: roundCoord(latitude),
+    lng: roundCoord(longitude),
+    acc: cleanAccuracy(accuracy),
+    ts: Date.now(),
+  })
+}
+
+/** JSON text for a live-location anchor message, or null when invalid. */
+export function buildLiveLocationPayload({
+  sessionId, lat, lng, accuracy, durationMin, expiresAt,
+} = {}) {
+  const latitude = Number(lat)
+  const longitude = Number(lng)
+  if (!validLatLng(latitude, longitude)) return null
+  if (typeof sessionId !== 'string' || !sessionId.trim()) return null
+  if (!LIVE_LOCATION_DURATIONS_MIN.some((d) => d.minutes === Number(durationMin))) return null
+  const expiry = Number(expiresAt)
+  return JSON.stringify({
+    v: 1,
+    sid: sessionId.trim(),
+    lat: roundCoord(latitude),
+    lng: roundCoord(longitude),
+    acc: cleanAccuracy(accuracy),
+    dur: Number(durationMin),
+    exp: Number.isFinite(expiry) && expiry > 0 ? Math.round(expiry) : Date.now() + Number(durationMin) * 60000,
+    ts: Date.now(),
+  })
+}
+
+function parsePayloadObject(text) {
+  if (typeof text !== 'string' || !text.trim().startsWith('{')) return null
+  try {
+    const parsed = JSON.parse(text)
+    return parsed && typeof parsed === 'object' ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function normalizeCoords(parsed) {
+  const lat = Number(parsed.lat)
+  const lng = Number(parsed.lng)
+  if (!validLatLng(lat, lng)) return null
+  return { lat, lng, accuracy: cleanAccuracy(parsed.acc) }
+}
+
+/** Parsed one-time location payload, or null. Never throws. */
+export function parseLocationPayload(text) {
+  const parsed = parsePayloadObject(text)
+  if (!parsed) return null
+  const coords = normalizeCoords(parsed)
+  if (!coords) return null
+  return { ...coords, ts: Number(parsed.ts) || null }
+}
+
+/** Parsed live-location anchor payload, or null. Never throws. */
+export function parseLiveLocationPayload(text) {
+  const parsed = parsePayloadObject(text)
+  if (!parsed) return null
+  const coords = normalizeCoords(parsed)
+  if (!coords) return null
+  const sessionId = typeof parsed.sid === 'string' ? parsed.sid.trim() : ''
+  if (!sessionId) return null
+  const expiresAt = Number(parsed.exp)
+  return {
+    ...coords,
+    sessionId,
+    durationMin: Number(parsed.dur) || null,
+    expiresAt: Number.isFinite(expiresAt) && expiresAt > 0 ? expiresAt : null,
+    ts: Number(parsed.ts) || null,
+  }
+}
+
+/** Payload for a message, routed by its type. Null for non-location types. */
+export function parseLocationMessage(message) {
+  const type = typeof message?.message_type === 'string' ? message.message_type : ''
+  if (type === 'location') return parseLocationPayload(message.message)
+  if (type === 'live_location') return parseLiveLocationPayload(message.message)
+  return null
+}
+
+export function isLocationMessageType(type) {
+  return LOCATION_MESSAGE_TYPES.has(typeof type === 'string' ? type : '')
+}
+
+export function getLocationPreviewLabel(type) {
+  if (type === 'live_location') return 'Live location'
+  if (type === 'location') return 'Location'
+  return ''
+}
+
+/** External maps link (works in browser, PWA and APK WebView). */
+export function mapsUrl(lat, lng) {
+  const latitude = Number(lat)
+  const longitude = Number(lng)
+  if (!validLatLng(latitude, longitude)) return '#'
+  return `https://www.google.com/maps/search/?api=1&query=${latitude},${longitude}`
+}
+
+export function formatCoordinates(lat, lng) {
+  const latitude = Number(lat)
+  const longitude = Number(lng)
+  if (!validLatLng(latitude, longitude)) return ''
+  return `${latitude.toFixed(6)}, ${longitude.toFixed(6)}`
+}
+
+/** "42:10" under an hour, "2:05:33" above; never negative. */
+export function formatLiveCountdown(msLeft) {
+  const totalSeconds = Math.max(0, Math.floor(Number(msLeft || 0) / 1000))
+  const hours = Math.floor(totalSeconds / 3600)
+  const minutes = Math.floor((totalSeconds % 3600) / 60)
+  const seconds = totalSeconds % 60
+  const pad = (n) => String(n).padStart(2, '0')
+  return hours > 0
+    ? `${hours}:${pad(minutes)}:${pad(seconds)}`
+    : `${pad(minutes)}:${pad(seconds)}`
+}
+
+/** Great-circle distance in meters between two fixes (display helpers). */
+export function haversineMeters(lat1, lng1, lat2, lng2) {
+  const toRad = (deg) => (Number(deg) * Math.PI) / 180
+  const a = toRad(lat1); const b = toRad(lat2)
+  const dLat = toRad(Number(lat2) - Number(lat1))
+  const dLng = toRad(Number(lng2) - Number(lng1))
+  const h = Math.sin(dLat / 2) ** 2
+    + Math.cos(a) * Math.cos(b) * Math.sin(dLng / 2) ** 2
+  return 2 * 6371000 * Math.asin(Math.min(1, Math.sqrt(h)))
+}
+
+// ── Slippy-map tile math (OpenStreetMap tile coordinates) ───────────────────
+
+const TILE_SIZE = 256
+
+/** Fractional tile coordinates for a lat/lng at a zoom level. */
+export function latLngToTileFraction(lat, lng, zoom) {
+  const clampedLat = Math.max(-MAX_LAT, Math.min(MAX_LAT, Number(lat) || 0))
+  const n = 2 ** zoom
+  const latRad = (clampedLat * Math.PI) / 180
+  return {
+    x: ((Number(lng) || 0) + 180) / 360 * n,
+    y: (1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) / 2 * n,
+  }
+}
+
+/** Integer tile containing the lat/lng (x wraps, y clamps to the world). */
+export function latLngToTile(lat, lng, zoom) {
+  const n = 2 ** zoom
+  const frac = latLngToTileFraction(lat, lng, zoom)
+  const x = ((Math.floor(frac.x) % n) + n) % n
+  const y = Math.max(0, Math.min(n - 1, Math.floor(frac.y)))
+  return { x, y, z: zoom }
+}
+
+/** Pixel position of the lat/lng in the zoom level's world image. */
+export function latLngToWorldPx(lat, lng, zoom) {
+  const frac = latLngToTileFraction(lat, lng, zoom)
+  return { x: frac.x * TILE_SIZE, y: frac.y * TILE_SIZE }
+}
+
+export function tileUrl(x, y, z) {
+  return `https://tile.openstreetmap.org/${z}/${x}/${y}.png`
+}
+
+/**
+ * Tiles covering a viewW×viewH box centered on (lat,lng), positioned
+ * relative to the box center so the marker sits exactly in the middle.
+ */
+export function tilesForView(lat, lng, zoom, viewW, viewH) {
+  const n = 2 ** zoom
+  const center = latLngToWorldPx(lat, lng, zoom)
+  const halfW = Number(viewW) / 2
+  const halfH = Number(viewH) / 2
+  const minTileX = Math.floor((center.x - halfW) / TILE_SIZE)
+  const maxTileX = Math.floor((center.x + halfW) / TILE_SIZE)
+  const minTileY = Math.floor((center.y - halfH) / TILE_SIZE)
+  const maxTileY = Math.floor((center.y + halfH) / TILE_SIZE)
+  const tiles = []
+  for (let ty = minTileY; ty <= maxTileY; ty += 1) {
+    if (ty < 0 || ty >= n) continue
+    for (let tx = minTileX; tx <= maxTileX; tx += 1) {
+      const wrappedX = ((tx % n) + n) % n
+      tiles.push({
+        x: wrappedX,
+        y: ty,
+        z: zoom,
+        url: tileUrl(wrappedX, ty, zoom),
+        left: tx * TILE_SIZE - (center.x - halfW),
+        top: ty * TILE_SIZE - (center.y - halfH),
+      })
+    }
+  }
+  return tiles
+}
+
+/** Meters represented by one pixel at this latitude/zoom (accuracy circle). */
+export function metersPerPixel(lat, zoom) {
+  const clampedLat = Math.max(-MAX_LAT, Math.min(MAX_LAT, Number(lat) || 0))
+  return (156543.03392 * Math.cos((clampedLat * Math.PI) / 180)) / 2 ** zoom
+}
+
+export function accuracyRadiusPx(lat, lng, accuracy, zoom) {
+  const acc = cleanAccuracy(accuracy)
+  if (acc == null || !validLatLng(Number(lat), Number(lng))) return 0
+  const mpp = metersPerPixel(lat, zoom)
+  if (!mpp) return 0
+  return Math.min(160, Math.max(0, acc / mpp))
+}

@@ -46,6 +46,8 @@ import {
   getMessageMediaFallbackLabel,
   sanitizeSafeUrl,
 } from '../utils/chatUiHelpers'
+import { parseLocationMessage } from '../utils/locationHelpers'
+import LocationMessageCard from './LocationMessageCard'
 import SwipeableMessageBubble from './SwipeableMessageBubble'
 import MessageRetryButton from './MessageRetryButton'
 import VoiceNotePlayer from './VoiceNotePlayer'
@@ -662,6 +664,10 @@ const ChatMessageRow = memo(function ChatMessageRow({
 
   const isImage = isChatImageMessage(m)
   const hasText = Boolean(getMeaningfulMessageText(m))
+  // Location/live-location bubbles render the map card instead of the raw
+  // JSON payload. Locked or undecryptable copies parse to null and keep
+  // their existing lock/placeholder rendering below.
+  const locationPayload = parseLocationMessage(m)
 
   return (
     <div
@@ -1188,6 +1194,15 @@ const ChatMessageRow = memo(function ChatMessageRow({
                       </div>
                     )}
                   </div>
+                )}
+
+                {locationPayload && (
+                  <LocationMessageCard
+                    message={m}
+                    payload={locationPayload}
+                    isUser={isUser}
+                    isLight={isLight}
+                  />
                 )}
 
                 {(!isImage || hasText) && (() => {

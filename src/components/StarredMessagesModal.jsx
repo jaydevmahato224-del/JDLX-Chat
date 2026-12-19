@@ -5,7 +5,7 @@ import { SheetGrabHandle } from './SwipeableConversationRow'
 import { backdropMotionClass, sheetModalMotionClass } from '../hooks/useAnimatedPresence'
 import { resolveMediaUrl } from '../config'
 import RetryableChatImage from './RetryableChatImage'
-import { formatMessageTime, getMeaningfulMessageText } from '../utils/chatUiHelpers'
+import { formatMessageTime, getMeaningfulMessageText, getMessageMediaFallbackLabel } from '../utils/chatUiHelpers'
 import { triggerHaptic } from '../utils/haptics'
 import { copyTextToClipboard } from '../utils/clipboard'
 import { isOwnChatMessage } from '../utils/messageSender'
@@ -173,7 +173,7 @@ const StarredMessagesModal = memo(function StarredMessagesModal({
                     </div>
                   ) : (
                     <p className="text-xs leading-relaxed break-words line-clamp-4 select-text">
-                      {starredText || <span className="italic opacity-60">Empty message</span>}
+                      {starredText || getMessageMediaFallbackLabel(sMsg) || <span className="italic opacity-60">Empty message</span>}
                     </p>
                   )}
 

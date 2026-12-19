@@ -1424,6 +1424,7 @@ def _check_chat_schema(*, migrate):
         "official_chat_group_calls",
         "official_chat_group_call_participants",
         "official_chat_group_call_signals",
+        "official_chat_live_locations",
         "chat_blocks",
         "chat_reports",
         "official_chat_notifications",
@@ -1533,6 +1534,8 @@ def _check_chat_schema(*, migrate):
         "idx_gchat_gc_room_state",
         "idx_gchat_part_user_state",
         "idx_gchat_sig_gc_id",
+        "idx_live_loc_room_user",
+        "idx_live_loc_session",
     )
     conn = _open_connection()
     try:
@@ -3222,6 +3225,26 @@ def init_db():
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_gchat_gc_room_state ON official_chat_group_calls(room_id, state)')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_gchat_part_user_state ON official_chat_group_call_participants(user_id, state)')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_gchat_sig_gc_id ON official_chat_group_call_signals(group_call_id, id)')
+    # Live location sharing: one row per sharing session. Coordinates live
+    # here only for the live window (plus the final fix after ending, so the
+    # anchor bubble can keep showing where sharing stopped); reads are
+    # participant-gated in the routes. Epoch-second INTEGER timestamps, same
+    # convention as official_chat_calls.last_seen.
+    cursor.execute('''CREATE TABLE IF NOT EXISTS official_chat_live_locations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL UNIQUE,
+        room_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        lat REAL,
+        lng REAL,
+        accuracy REAL,
+        started_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        ended_at INTEGER
+    )''')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_live_loc_room_user ON official_chat_live_locations(room_id, user_id, id DESC)')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_live_loc_session ON official_chat_live_locations(session_id)')
     ensure_columns('official_chat_calls', [
         ('candidates', 'TEXT'),
         # ICE/SDP signalling columns referenced by the call endpoints; older

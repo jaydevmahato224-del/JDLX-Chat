@@ -13410,6 +13410,272 @@ def chat_call_state(room_id):
         conn.close()
 
 
+# ── Live location sharing ───────────────────────────────────────────────────
+# Additive, WhatsApp-style. The anchor bubble is an ordinary E2EE message
+# (message_type='live_location'; the JSON payload rides the encrypted text —
+# see sendRoomMessage on the client). This section only relays the moving
+# coordinates for the live window. One live session per user per room; every
+# read/write is gated by the same room-access check the message routes use,
+# so coordinates are only ever visible to room participants.
+_LIVE_LOCATION_DURATIONS_MIN = (15, 60, 480)  # WhatsApp-style 15m / 1h / 8h
+
+
+def _live_location_coords(data):
+    """(lat, lng, accuracy|None) from a request body, or None when invalid."""
+    try:
+        lat = float(data.get('lat'))
+        lng = float(data.get('lng'))
+    except (TypeError, ValueError):
+        return None
+    if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+        return None
+    raw_accuracy = data.get('accuracy')
+    if raw_accuracy is None:
+        return lat, lng, None
+    try:
+        accuracy = float(raw_accuracy)
+    except (TypeError, ValueError):
+        return None
+    if not (0 <= accuracy <= 100000):
+        return None
+    return lat, lng, accuracy
+
+
+def _live_location_payload(row, now_ts):
+    if row['ended_at']:
+        state = 'ended'
+    elif now_ts >= row['expires_at']:
+        state = 'expired'
+    else:
+        state = 'live'
+    return {
+        'session_id': row['session_id'],
+        'state': state,
+        'user_id': row['user_id'],
+        'lat': row['lat'],
+        'lng': row['lng'],
+        'accuracy': row['accuracy'],
+        'started_at': row['started_at'],
+        'updated_at': row['updated_at'],
+        'expires_at': row['expires_at'],
+        'ended_at': row['ended_at'],
+    }
+
+
+def _live_location_room(cursor, room_id, my_id):
+    """(room, error_response) — exactly one of the pair is not None."""
+    room, allowed = get_chat_room_for_user(cursor, room_id, my_id)
+    if not room:
+        return None, error_response("Chat room not found", 404)
+    if not allowed:
+        return None, error_response("Access denied to this chat room", 403)
+    return room, None
+
+
+def _live_location_session_id(data):
+    session_id = str(data.get('session_id') or '').strip()
+    if not (8 <= len(session_id) <= 80) or not re.fullmatch(r'[A-Za-z0-9_-]+', session_id):
+        return None
+    return session_id
+
+
+@chat_bp.route('/rooms/<int:room_id>/live-location/start', methods=['POST'])
+@chat_token_required
+def chat_live_location_start(room_id):
+    """Begin a live-location session. Idempotent for a retried start with the
+    same session_id (the anchor bubble it belongs to already exists)."""
+    my_id = request.chat_user['user_id']
+    if not check_chat_rate_limit("live_location_start", f"user_{my_id}", max_requests=10, window_seconds=60):
+        return error_response("Too many live location attempts. Please try again later.", 429)
+    data = request.get_json(silent=True) or {}
+    session_id = _live_location_session_id(data)
+    if not session_id:
+        return error_response("Invalid session_id", 400)
+    try:
+        duration_min = int(data.get('duration_min') or 0)
+    except (TypeError, ValueError):
+        return error_response("Invalid duration", 400)
+    if duration_min not in _LIVE_LOCATION_DURATIONS_MIN:
+        return error_response("Duration must be 15, 60 or 480 minutes", 400)
+    coords = _live_location_coords(data)
+    if not coords:
+        return error_response("Invalid coordinates", 400)
+    lat, lng, accuracy = coords
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        room, err = _live_location_room(cursor, room_id, my_id)
+        if err:
+            return err
+        now_ts = int(time.time())
+        cursor.execute(
+            "SELECT * FROM official_chat_live_locations WHERE session_id = ?",
+            (session_id,),
+        )
+        existing = cursor.fetchone()
+        if existing:
+            if existing['user_id'] != my_id or int(existing['room_id']) != room_id:
+                return error_response("This live location session already exists", 409)
+            cursor.execute(
+                "UPDATE official_chat_live_locations SET lat = ?, lng = ?, accuracy = ?, updated_at = ? WHERE session_id = ?",
+                (lat, lng, accuracy, now_ts, session_id),
+            )
+            conn.commit()
+            cursor.execute(
+                "SELECT * FROM official_chat_live_locations WHERE session_id = ?",
+                (session_id,),
+            )
+            return success_response(_live_location_payload(cursor.fetchone(), now_ts), "Live location started")
+        # One live session per user per room: supersede any previous one.
+        cursor.execute(
+            "UPDATE official_chat_live_locations SET ended_at = ? WHERE room_id = ? AND user_id = ? AND ended_at IS NULL AND expires_at > ?",
+            (now_ts, room_id, my_id, now_ts),
+        )
+        cursor.execute(
+            """INSERT INTO official_chat_live_locations
+               (session_id, room_id, user_id, lat, lng, accuracy, started_at, updated_at, expires_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (session_id, room_id, my_id, lat, lng, accuracy, now_ts, now_ts, now_ts + duration_min * 60),
+        )
+        conn.commit()
+        cursor.execute(
+            "SELECT * FROM official_chat_live_locations WHERE session_id = ?",
+            (session_id,),
+        )
+        return success_response(_live_location_payload(cursor.fetchone(), now_ts), "Live location started")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/rooms/<int:room_id>/live-location/update', methods=['POST'])
+@chat_token_required
+def chat_live_location_update(room_id):
+    """Publish the sharer's newest fix. Owner-only; 409 once ended/expired so
+    a stale sender timer stops instead of resurrecting the session."""
+    my_id = request.chat_user['user_id']
+    if not check_chat_rate_limit("live_location_update", f"user_{my_id}", max_requests=30, window_seconds=60):
+        return error_response("Too many location updates. Please try again later.", 429)
+    data = request.get_json(silent=True) or {}
+    session_id = _live_location_session_id(data)
+    if not session_id:
+        return error_response("Invalid session_id", 400)
+    coords = _live_location_coords(data)
+    if not coords:
+        return error_response("Invalid coordinates", 400)
+    lat, lng, accuracy = coords
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        room, err = _live_location_room(cursor, room_id, my_id)
+        if err:
+            return err
+        cursor.execute(
+            "SELECT * FROM official_chat_live_locations WHERE session_id = ?",
+            (session_id,),
+        )
+        row = cursor.fetchone()
+        if not row or int(row['room_id']) != room_id:
+            return error_response("Live location session not found", 404)
+        if row['user_id'] != my_id:
+            return error_response("Only the sharer can update this live location", 403)
+        now_ts = int(time.time())
+        if row['ended_at']:
+            return error_response("Live location has ended", 409)
+        if now_ts >= row['expires_at']:
+            return error_response("Live location has expired", 409)
+        cursor.execute(
+            "UPDATE official_chat_live_locations SET lat = ?, lng = ?, accuracy = ?, updated_at = ? WHERE session_id = ?",
+            (lat, lng, accuracy, now_ts, session_id),
+        )
+        conn.commit()
+        cursor.execute(
+            "SELECT * FROM official_chat_live_locations WHERE session_id = ?",
+            (session_id,),
+        )
+        return success_response(_live_location_payload(cursor.fetchone(), now_ts), "Live location updated")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/rooms/<int:room_id>/live-location/stop', methods=['POST'])
+@chat_token_required
+def chat_live_location_stop(room_id):
+    """End a live session (owner-only). Idempotent: stopping an already-ended
+    session succeeds so a lost first response never strands the sharer."""
+    my_id = request.chat_user['user_id']
+    if not check_chat_rate_limit("live_location_stop", f"user_{my_id}", max_requests=10, window_seconds=60):
+        return error_response("Too many live location attempts. Please try again later.", 429)
+    data = request.get_json(silent=True) or {}
+    session_id = _live_location_session_id(data)
+    if not session_id:
+        return error_response("Invalid session_id", 400)
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        room, err = _live_location_room(cursor, room_id, my_id)
+        if err:
+            return err
+        cursor.execute(
+            "SELECT * FROM official_chat_live_locations WHERE session_id = ?",
+            (session_id,),
+        )
+        row = cursor.fetchone()
+        if not row or int(row['room_id']) != room_id:
+            return error_response("Live location session not found", 404)
+        if row['user_id'] != my_id:
+            return error_response("Only the sharer can stop this live location", 403)
+        now_ts = int(time.time())
+        if not row['ended_at']:
+            cursor.execute(
+                "UPDATE official_chat_live_locations SET ended_at = ? WHERE session_id = ?",
+                (now_ts, session_id),
+            )
+            conn.commit()
+            cursor.execute(
+                "SELECT * FROM official_chat_live_locations WHERE session_id = ?",
+                (session_id,),
+            )
+            row = cursor.fetchone()
+        return success_response(_live_location_payload(row, now_ts), "Live location stopped")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/rooms/<int:room_id>/live-location/state', methods=['GET'])
+@chat_token_required
+def chat_live_location_state(room_id):
+    """Current state of one session, for room participants only. The bubble
+    polls this while live; an unknown/foreign session reads as not_found
+    (never leaking whether the id exists in another room)."""
+    my_id = request.chat_user['user_id']
+    session_id = str(request.args.get('session_id') or '').strip()
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        room, err = _live_location_room(cursor, room_id, my_id)
+        if err:
+            return err
+        if not _live_location_session_id({'session_id': session_id}):
+            return success_response({'session_id': session_id, 'state': 'not_found'}, "Live location state")
+        cursor.execute(
+            "SELECT * FROM official_chat_live_locations WHERE session_id = ?",
+            (session_id,),
+        )
+        row = cursor.fetchone()
+        if not row or int(row['room_id']) != room_id:
+            return success_response({'session_id': session_id, 'state': 'not_found'}, "Live location state")
+        return success_response(
+            _live_location_payload(row, int(time.time())),
+            "Live location state",
+        )
+    finally:
+        conn.close()
+
+
 # ── Group calls (mesh) ──────────────────────────────────────────────────────
 # Additive, group-only signalling. Direct (1:1) calls keep using
 # official_chat_calls and the /call/* routes above, untouched. In a group

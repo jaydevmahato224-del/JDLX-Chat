@@ -432,7 +432,11 @@ self.addEventListener('push', (event) => {
         : senderName;
 
       const showPreview = meta && typeof meta.showPreview === 'boolean' ? meta.showPreview : true;
-      if (!showPreview) {
+      if (payload.message_type === 'location' || payload.message_type === 'live_location') {
+        // Coordinates are encrypted JSON — never put them in a notification.
+        const locationLabel = payload.message_type === 'live_location' ? '📍 Live location' : '📍 Location';
+        body = isGroup ? `${senderName}: ${locationLabel}` : locationLabel;
+      } else if (!showPreview) {
         body = isGroup ? `${senderName}: Sent you a chat` : 'Sent you a chat';
       } else {
         const plain = await decryptChatPayloadSw(payload, meta);
