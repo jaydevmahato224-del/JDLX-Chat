@@ -412,7 +412,7 @@ async function tickLiveLocation(get, set) {
   }
   liveLocationTickInFlight = true
   try {
-    const position = await getCurrentLocation({ timeoutMs: 10000 })
+    const position = await getCurrentLocation({ timeoutMs: 9000, refineWindowMs: 4000, targetAccuracyM: 30 })
     const current = get().liveLocation
     if (!current || current.sessionId !== session.sessionId) return
     const res = await apiFetch(`/chat/rooms/${session.roomId}/live-location/update`, {

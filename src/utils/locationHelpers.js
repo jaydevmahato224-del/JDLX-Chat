@@ -29,6 +29,9 @@ function validLatLng(lat, lng) {
 }
 
 function cleanAccuracy(value) {
+  // Number(null) is 0 — a missing accuracy must stay missing, never
+  // silently become a perfect 0 m radius.
+  if (value == null || value === '') return null
   const accuracy = Number(value)
   return Number.isFinite(accuracy) && accuracy >= 0 && accuracy <= 100000
     ? Math.round(accuracy)
@@ -187,6 +190,33 @@ export function haversineMeters(lat1, lng1, lat2, lng2) {
   const h = Math.sin(dLat / 2) ** 2
     + Math.cos(a) * Math.cos(b) * Math.sin(dLng / 2) ** 2
   return 2 * 6371000 * Math.asin(Math.min(1, Math.sqrt(h)))
+}
+
+// ── Best-fix ranking ────────────────────────────────────────────────────────
+// A cold GPS start is often the *least* accurate fix of the bunch (cell/Wi-Fi
+// estimate before satellites lock). Location sampling therefore keeps every
+// streamed fix briefly and uses the one with the smallest reported accuracy
+// radius — fixes without an accuracy value rank below every measured fix.
+
+export function fixAccuracyValue(fix) {
+  const raw = fix?.accuracy
+  if (raw == null || raw === '') return Infinity
+  const accuracy = Number(raw)
+  return Number.isFinite(accuracy) && accuracy >= 0 ? accuracy : Infinity
+}
+
+export function isMoreAccurateFix(candidate, best) {
+  if (!candidate) return false
+  if (!best) return true
+  return fixAccuracyValue(candidate) < fixAccuracyValue(best)
+}
+
+export function pickBestFix(fixes) {
+  let best = null
+  for (const fix of fixes || []) {
+    if (isMoreAccurateFix(fix, best)) best = fix
+  }
+  return best
 }
 
 // ── Slippy-map tile math (OpenStreetMap tile coordinates) ───────────────────

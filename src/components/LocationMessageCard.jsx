@@ -208,6 +208,7 @@ export default function LocationMessageCard({ message, payload, isUser, isLight 
           </p>
           <p className={`text-[10.5px] leading-tight truncate ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
             {formatCoordinates(fix.lat, fix.lng)}
+            {typeof fix.accuracy === 'number' && fix.accuracy > 0 ? ` · ±${Math.round(fix.accuracy)} m` : ''}
           </p>
           {isLiveNow && expiresAt ? (
             <p className="text-[10.5px] font-semibold leading-tight text-blue-500">

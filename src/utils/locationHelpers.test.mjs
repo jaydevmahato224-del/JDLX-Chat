@@ -13,7 +13,10 @@ import {
   latLngToWorldPx,
   mapsUrl,
   metersPerPixel,
+  fixAccuracyValue,
+  isMoreAccurateFix,
   normalizeLocationPermissionState,
+  pickBestFix,
   parseLiveLocationPayload,
   parseLocationMessage,
   parseLocationPayload,
@@ -110,6 +113,23 @@ test('permission state normalization covers plugin and web shapes', () => {
   assert.equal(normalizeLocationPermissionState({ state: 'prompt' }), 'prompt')
   assert.equal(normalizeLocationPermissionState(null), 'prompt')
   assert.equal(normalizeLocationPermissionState(undefined), 'prompt')
+})
+
+test('best-fix ranking prefers the smallest accuracy radius', () => {
+  const cold = { lat: 1, lng: 1, accuracy: 800 }
+  const warm = { lat: 1.001, lng: 1.001, accuracy: 40 }
+  const locked = { lat: 1.002, lng: 1.002, accuracy: 9 }
+  const unknown = { lat: 2, lng: 2, accuracy: null }
+  assert.equal(pickBestFix([cold, warm, locked]), locked)
+  assert.equal(pickBestFix([unknown, cold]), cold)
+  assert.equal(pickBestFix([unknown]), unknown)
+  assert.equal(pickBestFix([]), null)
+  assert.equal(pickBestFix(null), null)
+  assert.equal(isMoreAccurateFix(warm, cold), true)
+  assert.equal(isMoreAccurateFix(cold, warm), false)
+  assert.equal(isMoreAccurateFix(null, cold), false)
+  assert.equal(fixAccuracyValue({ accuracy: 'x' }), Infinity)
+  assert.equal(fixAccuracyValue(null), Infinity)
 })
 
 test('countdown, coords, maps url and accuracy radius format safely', () => {

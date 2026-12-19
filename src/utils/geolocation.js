@@ -1,14 +1,21 @@
 /**
- * One-shot position fixes for location shares.
+ * Position fixes for location shares, tuned for accuracy.
  *
- * Native (APK): @capacitor/geolocation, which owns the Android runtime
- * permission prompt and high-accuracy fixes. Web/PWA: the same plugin's web
- * implementation (navigator.geolocation). Every failure is normalized to a
- * small typed error ({ code: 'denied'|'unavailable'|'timeout' }) so callers
- * can show one clear message and never crash the composer/chat flow.
+ * A single cold fix is often the worst one (cell/Wi-Fi estimate before GPS
+ * lock), so fetching streams fixes with watchPosition and keeps the most
+ * accurate one seen — resolving early once a fix is good enough, bounding
+ * the wait after the first fix, and falling back to a classic one-shot
+ * request when watching is unavailable. Permission handling lives here
+ * too: a permanently denied permission never re-shows its prompt, so the
+ * denied error carries the exact settings path instead of "try again".
+ *
+ * Native (APK): @capacitor/geolocation owns the runtime permission prompt.
+ * Web/PWA: navigator.geolocation (same watch/one-shot semantics).
+ * Every failure is a small typed Error ({ code }) so callers can show one
+ * clear message and never crash the composer/chat flow.
  */
 import { isCapacitorNative } from '../config'
-import { normalizeLocationPermissionState } from './locationHelpers'
+import { fixAccuracyValue, isMoreAccurateFix, normalizeLocationPermissionState } from './locationHelpers'
 
 let cachedPlugin = null
 
@@ -113,20 +120,130 @@ export async function requestLocationPermission() {
   }
 }
 
+function mapNativeError(e) {
+  if (e?.code === 'denied' || e?.code === 'unavailable' || e?.code === 'timeout') return e
+  const message = String(e?.message || '').toLowerCase()
+  if (message.includes('permission') || message.includes('denied') || message.includes('not granted')) {
+    return deniedError()
+  }
+  if (message.includes('timeout') || message.includes('timed out')) {
+    return locationError('timeout', LOCATION_ERROR_MESSAGES.timeout)
+  }
+  return locationError('unavailable', LOCATION_ERROR_MESSAGES.unavailable)
+}
+
+function mapWebError(error) {
+  if (error?.code === 1) return deniedError()
+  if (error?.code === 3) return locationError('timeout', LOCATION_ERROR_MESSAGES.timeout)
+  return locationError('unavailable', LOCATION_ERROR_MESSAGES.unavailable)
+}
+
 /**
- * One position fix. Throws a typed Error (err.code) on failure; resolves
- * { lat, lng, accuracy, timestamp } on success.
+ * Stream fixes until one is accurate enough, the refine window after the
+ * first fix elapses, or the overall deadline hits — whichever comes first.
+ * Resolves the most accurate fix seen; rejects with the last typed error
+ * when no fix ever arrived (denied settles immediately).
  */
-export async function getCurrentLocation({ timeoutMs = 15000 } = {}) {
-  // Blocked permission (permanently denied) fails here with settings
-  // guidance instead of a prompt-less generic error from the platform.
-  await ensureLocationPermission()
+function collectBestFix({ subscribe, timeoutMs, refineWindowMs, targetAccuracyM }) {
+  return new Promise((resolve, reject) => {
+    let best = null
+    let lastError = null
+    let settled = false
+    let unsubscribe = null
+    let unsubscribePromise = null
+    let deadlineTimer = null
+    let refineTimer = null
+
+    const cleanup = () => {
+      if (deadlineTimer) clearTimeout(deadlineTimer)
+      if (refineTimer) clearTimeout(refineTimer)
+      if (unsubscribe) {
+        try { unsubscribe() } catch { /* ignore */ }
+        unsubscribe = null
+      } else if (unsubscribePromise) {
+        unsubscribePromise.then((u) => { try { u?.() } catch { /* ignore */ } }).catch(() => {})
+      }
+    }
+    const finish = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      if (best) resolve(best)
+      else reject(lastError || locationError('timeout', LOCATION_ERROR_MESSAGES.timeout))
+    }
+    const onFix = (fix) => {
+      if (settled || !fix) return
+      if (isMoreAccurateFix(fix, best)) best = fix
+      if (best && fixAccuracyValue(best) <= targetAccuracyM) {
+        finish()
+        return
+      }
+      if (!refineTimer) refineTimer = setTimeout(finish, refineWindowMs)
+    }
+    const onError = (err) => {
+      if (settled) return
+      lastError = err
+      // Permission revoked mid-watch is terminal; transient errors just
+      // keep collecting until the refine/deadline timers settle.
+      if (err?.code === 'denied') finish()
+    }
+
+    deadlineTimer = setTimeout(finish, timeoutMs)
+    unsubscribePromise = Promise.resolve()
+      .then(() => subscribe(onFix, onError))
+      .then((u) => {
+        unsubscribe = u
+        if (settled) {
+          try { u?.() } catch { /* ignore */ }
+        }
+      })
+      .catch((err) => {
+        lastError = lastError || err
+        finish()
+      })
+  })
+}
+
+async function subscribeWatch(onFix, onError, timeoutMs) {
   if (isCapacitorNative()) {
-    let plugin
+    const plugin = await loadGeolocationPlugin()
+    const watchId = await plugin.watchPosition(
+      { enableHighAccuracy: true, timeout: timeoutMs },
+      (position, err) => {
+        if (err) {
+          onError(mapNativeError(err))
+          return
+        }
+        const normalized = normalizePosition(position)
+        if (normalized) onFix(normalized)
+      },
+    )
+    return () => {
+      plugin.clearWatch({ id: watchId }).catch(() => {})
+    }
+  }
+  if (typeof navigator === 'undefined' || !navigator.geolocation?.watchPosition) {
+    throw locationError('unsupported', LOCATION_ERROR_MESSAGES.unsupported)
+  }
+  const watchId = navigator.geolocation.watchPosition(
+    (position) => {
+      const normalized = normalizePosition(position)
+      if (normalized) onFix(normalized)
+    },
+    (error) => onError(mapWebError(error)),
+    { enableHighAccuracy: true, timeout: timeoutMs, maximumAge: 0 },
+  )
+  return () => navigator.geolocation.clearWatch(watchId)
+}
+
+/** Classic single fix — the fallback when streaming cannot even start. */
+async function getOneShotLocation({ timeoutMs }) {
+  if (isCapacitorNative()) {
+    let plugin = null
     try {
       plugin = await loadGeolocationPlugin()
     } catch {
-      plugin = null
+      /* fall through to the WebView API */
     }
     if (plugin) {
       try {
@@ -139,18 +256,9 @@ export async function getCurrentLocation({ timeoutMs = 15000 } = {}) {
         if (normalized) return normalized
         throw locationError('unavailable', LOCATION_ERROR_MESSAGES.unavailable)
       } catch (e) {
-        if (e?.code === 'denied' || e?.code === 'unavailable' || e?.code === 'timeout') throw e
-        const message = String(e?.message || '').toLowerCase()
-        if (message.includes('permission') || message.includes('denied') || message.includes('not granted')) {
-          throw deniedError()
-        }
-        if (message.includes('timeout') || message.includes('timed out')) {
-          throw locationError('timeout', LOCATION_ERROR_MESSAGES.timeout)
-        }
-        throw locationError('unavailable', LOCATION_ERROR_MESSAGES.unavailable)
+        throw mapNativeError(e)
       }
     }
-    // Plugin missing (should not happen): fall through to the WebView API.
   }
 
   if (typeof navigator === 'undefined' || !navigator.geolocation) {
@@ -163,12 +271,38 @@ export async function getCurrentLocation({ timeoutMs = 15000 } = {}) {
         if (normalized) resolve(normalized)
         else reject(locationError('unavailable', LOCATION_ERROR_MESSAGES.unavailable))
       },
-      (error) => {
-        if (error?.code === 1) reject(deniedError())
-        else if (error?.code === 3) reject(locationError('timeout', LOCATION_ERROR_MESSAGES.timeout))
-        else reject(locationError('unavailable', LOCATION_ERROR_MESSAGES.unavailable))
-      },
+      (error) => reject(mapWebError(error)),
       { enableHighAccuracy: true, timeout: timeoutMs, maximumAge: 0 },
     )
   })
+}
+
+/**
+ * The most accurate fix obtainable in a short window: streams fixes and
+ * keeps the best (smallest accuracy radius), resolving early once a fix
+ * is good enough. Throws a typed Error on failure; resolves
+ * { lat, lng, accuracy, timestamp } on success.
+ */
+export async function getCurrentLocation({
+  timeoutMs = 15000,
+  refineWindowMs = 9000,
+  targetAccuracyM = 25,
+} = {}) {
+  // Blocked permission (permanently denied) fails here with settings
+  // guidance instead of a prompt-less generic error from the platform.
+  await ensureLocationPermission()
+  try {
+    return await collectBestFix({
+      subscribe: (onFix, onError) => subscribeWatch(onFix, onError, timeoutMs),
+      timeoutMs,
+      refineWindowMs,
+      targetAccuracyM,
+    })
+  } catch (e) {
+    // Watching failed outright (no fix at all): a one-shot retry with a
+    // bounded budget is still better than failing the share. Denied is
+    // terminal — the same answer would just come back.
+    if (e?.code === 'denied') throw e
+    return getOneShotLocation({ timeoutMs: Math.min(timeoutMs, 8000) })
+  }
 }
