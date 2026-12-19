@@ -265,7 +265,7 @@ def _is_vapid_key_mismatch(exc):
     return any(marker in text for marker in _VAPID_MISMATCH_MARKERS)
 
 
-def send_chat_push(chat_user_id, title, body, url='/chat', tag=None, extra=None, ttl=None):
+def send_chat_push(chat_user_id, title, body, url='/chat', tag=None, extra=None, ttl=None, urgency=None):
     """Send a Web Push to every browser registered by ``chat_user_id``.
 
     ``extra`` adds fields to the notification payload (e.g. ``requireInteraction``
@@ -275,6 +275,11 @@ def send_chat_push(chat_user_id, title, body, url='/chat', tag=None, extra=None,
     for an unreachable device. ``None`` keeps the pywebpush default (0) so
     ordinary chat messages behave exactly as before; call pushes pass a
     short TTL so a ring can never be delivered long after the call ended.
+
+    ``urgency`` (``"high"``/``"normal"``/``"low"``/``"very-low"``) tells the
+    push service to deliver promptly even while the device is idle. ``None``
+    (the default) leaves pywebpush's default in place, so ordinary chat
+    messages behave exactly as before; only call pushes pass ``"high"``.
 
     Returns the number of subscriptions the push provider accepted.
     """
@@ -307,17 +312,26 @@ def send_chat_push(chat_user_id, title, body, url='/chat', tag=None, extra=None,
     sent = 0
     for sub in subscriptions:
         try:
-            webpush(
-                subscription_info={
+            # Built as a dict so the Urgency header is only ever sent when a
+            # caller explicitly asked for it — every other push keeps the
+            # exact pywebpush call it has always made. pywebpush 2.x has no
+            # `urgency` parameter (passing one raises TypeError, which the
+            # except below would swallow into a silent no-delivery); RFC
+            # 8030 urgency travels as a plain HTTP header instead.
+            webpush_kwargs = {
+                'subscription_info': {
                     'endpoint': sub['endpoint'],
                     'keys': {'p256dh': sub['p256dh'], 'auth': sub['auth']},
                 },
-                data=payload,
-                vapid_private_key=private_key,
-                vapid_claims={'sub': VAPID_SUBJECT},
-                timeout=REQUEST_TIMEOUT_SECONDS,
-                ttl=ttl or 0,
-            )
+                'data': payload,
+                'vapid_private_key': private_key,
+                'vapid_claims': {'sub': VAPID_SUBJECT},
+                'timeout': REQUEST_TIMEOUT_SECONDS,
+                'ttl': ttl or 0,
+            }
+            if urgency:
+                webpush_kwargs['headers'] = {'Urgency': urgency}
+            webpush(**webpush_kwargs)
             sent += 1
         except WebPushException as exc:
             status_code = getattr(getattr(exc, 'response', None), 'status_code', None)
@@ -813,6 +827,9 @@ def send_chat_call_push(chat_user_id, call_id, room_id, call_type='voice', calle
                 **({'group': '1', 'group_call_id': str(group_call_id)} if is_group else {}),
             },
             ttl=60,
+            # A ring must cut through idle/doze instead of waiting for the
+            # push service's normal-delivery window.
+            urgency='high',
         )
     except Exception as exc:
         logger.warning('Call web push failed for %s: %s', chat_user_id, exc)
@@ -863,6 +880,7 @@ def send_chat_call_ended_push(chat_user_id, call_id, room_id):
                 'room_id': room_id,
             },
             ttl=30,
+            urgency='high',
         )
     except Exception as exc:
         logger.warning('Call-ended web push failed for %s: %s', chat_user_id, exc)

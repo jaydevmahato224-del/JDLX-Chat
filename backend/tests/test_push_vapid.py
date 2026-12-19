@@ -85,6 +85,38 @@ def test_other_push_errors_keep_the_subscription(monkeypatch):
     assert deleted == []
 
 
+def test_ordinary_push_sends_no_urgency_header(monkeypatch):
+    """Only call pushes ask for high urgency; chat pushes keep the exact
+    pywebpush call they have always made. pywebpush 2.x has no `urgency`
+    parameter, so urgency must travel as the RFC 8030 Urgency header —
+    never as a kwarg (that would TypeError in production)."""
+    from notifications import notification_service as ns
+
+    monkeypatch.setattr(ns, "_WEBPUSH_AVAILABLE", True)
+    monkeypatch.setattr(ns, "_resolve_vapid_keys", lambda: ("public", "private"))
+    monkeypatch.setattr(
+        ns,
+        "_load_push_subscriptions",
+        lambda user_id, limit=10: [
+            {"id": 7, "endpoint": "https://push.example/abc", "p256dh": "k", "auth": "a"}
+        ],
+    )
+    captured = []
+
+    def capture(**kwargs):
+        captured.append(kwargs)
+
+    monkeypatch.setattr(ns, "webpush", capture)
+    assert ns.send_chat_push(1, "Jaydev", "Sent you a chat") == 1
+    assert "headers" not in captured[0]
+    assert "urgency" not in captured[0]
+
+    captured.clear()
+    assert ns.send_chat_push(1, "Incoming call", "Someone is calling…", urgency="high") == 1
+    assert captured[0]["headers"] == {"Urgency": "high"}
+    assert "urgency" not in captured[0]
+
+
 class _FakeFcmResponse:
     def __init__(self, status_code, payload):
         self.status_code = status_code
@@ -366,6 +398,8 @@ def test_send_chat_call_push_includes_expiry_and_web_ttl(monkeypatch):
     assert len(web_calls) == 1
     _, web_kwargs = web_calls[0]
     assert web_kwargs["ttl"] == 60
+    # High urgency so an idle PWA device is woken for the ring immediately.
+    assert web_kwargs["urgency"] == "high"
     assert web_kwargs["extra"]["type"] == "incoming_call"
     web_expires = web_kwargs["extra"]["expires_at"]
     assert before_ms + 60_000 <= web_expires <= after_ms + 60_000
@@ -404,6 +438,7 @@ def test_send_chat_call_ended_push_also_sends_web_push(monkeypatch):
     assert len(web_calls) == 1
     _, web_kwargs = web_calls[0]
     assert web_kwargs["ttl"] == 30
+    assert web_kwargs["urgency"] == "high"
     assert web_kwargs["tag"] == "call_42"
     assert web_kwargs["extra"]["type"] == "call_ended"
     assert web_kwargs["extra"]["call_id"] == 42
