@@ -1,28 +1,28 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.33",
-  "versionCode": 36,
+  "versionName": "1.2.34",
+  "versionCode": 37,
   "channel": "production",
-  "releaseTitle": "Calls That Keep Going",
-  "releasedAt": "2026-12-18T10:56:42Z",
-  "sizeBytes": 4413877,
-  "sha256": "8c599cedffcd2f1094b82486069f6853d9aa20b14bc0cfaa65ab56b121f88f68",
+  "releaseTitle": "Group Calls Are Here",
+  "releasedAt": "2026-12-19T14:01:19Z",
+  "sizeBytes": 4416080,
+  "sha256": "952f44b0d6fcd45b07ff5a08682bf65a1022db0c3621ad66a6c610c72fb7309a",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
-  "summary": "Voice and video calls are now much more reliable: they keep running when the app goes into the background or the screen locks, automatically reconnect after a network drop instead of cutting, and video adapts smoothly on slow internet so conversation stays clear.",
+  "summary": "Now call your whole circle at once: group voice and video calls with a WhatsApp-style picker and grid view that recover automatically if a connection signal goes missing. Voice calls are full-screen and immersive, everyday chat gestures are smoother than ever, and stronger crash protection keeps the app running reliably.",
   "highlights": [
     {
-      "category": "Reliable Calls",
-      "description": "Calls stay connected in the background behind an ongoing-call notification, and a dropped network now reconnects on its own instead of ending the call. Talk in the background or on a weak connection without the call cutting."
+      "category": "Group Calls",
+      "description": "Start a group voice or video call with friends in a few taps — pick people the way you know from WhatsApp, then talk face-to-face in a clean grid. If a connection signal is ever lost, the call recovers by itself instead of dropping."
     },
     {
-      "category": "Smarter Call Windows",
-      "description": "Voice calls no longer open a floating window outside the app, and the in-app minimized voice bar can be dragged out of the way so the chat header stays reachable. Video picture-in-picture is unchanged."
+      "category": "Full-Screen Voice Calls",
+      "description": "Voice calls now use the whole screen for a focused, immersive feel, with matching polish across one-to-one and group call screens. One-to-one calls and video quality work exactly as before."
     },
     {
-      "category": "Updates Section Polish",
-      "description": "The Updates header is cleaner without the camera badge, and you can now swipe the header down to show status updates or swipe up to hide them, in addition to the View/Hide button."
+      "category": "Smoother Everyday Chat",
+      "description": "Pull-to-refresh on your chat list and swipe-back gestures feel buttery smooth, and the chat screen always settles perfectly — no more panes stuck half-open. Stability fixes under the hood keep everything running reliably."
     }
   ]
 }
