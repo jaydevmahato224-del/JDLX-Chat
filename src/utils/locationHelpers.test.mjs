@@ -13,6 +13,7 @@ import {
   latLngToWorldPx,
   mapsUrl,
   metersPerPixel,
+  normalizeLocationPermissionState,
   parseLiveLocationPayload,
   parseLocationMessage,
   parseLocationPayload,
@@ -97,6 +98,18 @@ test('longitude wraps at the antimeridian instead of rendering void tiles', () =
   const tiles = tilesForView(0, 179.999, 2, 600, 200)
   assert.ok(tiles.every((t) => t.x >= 0 && t.x < 4))
   assert.ok(tiles.length > 0)
+})
+
+test('permission state normalization covers plugin and web shapes', () => {
+  assert.equal(normalizeLocationPermissionState({ fine: 'granted' }), 'granted')
+  assert.equal(normalizeLocationPermissionState({ fine: 'denied', coarse: 'granted' }), 'granted')
+  assert.equal(normalizeLocationPermissionState({ fine: 'denied', coarse: 'denied' }), 'denied')
+  assert.equal(normalizeLocationPermissionState({ fine: 'prompt', coarse: 'prompt' }), 'prompt')
+  assert.equal(normalizeLocationPermissionState({ state: 'granted' }), 'granted')
+  assert.equal(normalizeLocationPermissionState({ state: 'denied' }), 'denied')
+  assert.equal(normalizeLocationPermissionState({ state: 'prompt' }), 'prompt')
+  assert.equal(normalizeLocationPermissionState(null), 'prompt')
+  assert.equal(normalizeLocationPermissionState(undefined), 'prompt')
 })
 
 test('countdown, coords, maps url and accuracy radius format safely', () => {

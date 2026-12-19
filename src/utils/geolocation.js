@@ -8,6 +8,7 @@
  * can show one clear message and never crash the composer/chat flow.
  */
 import { isCapacitorNative } from '../config'
+import { normalizeLocationPermissionState } from './locationHelpers'
 
 let cachedPlugin = null
 
@@ -39,20 +40,74 @@ function locationError(code, message) {
 }
 
 export const LOCATION_ERROR_MESSAGES = {
-  denied: 'Location permission denied. Allow location access for JDLX Chat, then try again.',
+  denied: 'Location permission denied.',
   unavailable: 'Location is unavailable right now. Check that device location/GPS is turned on.',
   timeout: 'Could not get your location in time. Move near a window or open area and try again.',
   unsupported: 'Location sharing is not supported on this device/browser.',
 }
 
-/** Ask for the runtime permission up front (native only; web prompts on use). */
-export async function requestLocationPermission() {
-  if (!isCapacitorNative()) return true
+/**
+ * The denied error carries the exact settings path, because a permanently
+ * denied permission never re-shows its prompt — "try again" alone leaves
+ * the user stuck with no visible switch to flip.
+ */
+function deniedError() {
+  return locationError('denied', isCapacitorNative()
+    ? 'Location permission is off for JDLX Chat. Open Settings → Apps → JDLX Chat → Permissions → Location → Allow, then try again.'
+    : 'Location is blocked for this site. Click the padlock (site settings) icon in your browser address bar, set Location to Allow, reload the page, then try again.')
+}
+
+async function getPermissionState() {
+  if (isCapacitorNative()) {
+    try {
+      const plugin = await loadGeolocationPlugin()
+      return normalizeLocationPermissionState(await plugin.checkPermissions())
+    } catch {
+      return 'prompt'
+    }
+  }
   try {
-    const plugin = await loadGeolocationPlugin()
-    const result = await plugin.requestPermissions({ permissions: ['coarse', 'fine'] })
-    const state = result?.fine || result?.coarse
-    return state === 'granted'
+    if (typeof navigator !== 'undefined' && navigator.permissions?.query) {
+      const status = await navigator.permissions.query({ name: 'geolocation' })
+      return normalizeLocationPermissionState(status)
+    }
+  } catch {
+    /* older browsers: fall through to the getCurrentPosition prompt */
+  }
+  return 'prompt'
+}
+
+/**
+ * Resolve to true when a fix can be requested, or throw the denied error
+ * (with settings guidance) when permission is blocked. Native: show the
+ * system dialog when askable, including one re-ask after a soft denial.
+ * Web: a 'prompt' state is left for getCurrentPosition to prompt with,
+ * while 'denied' is permanent until site settings change.
+ */
+export async function ensureLocationPermission() {
+  const state = await getPermissionState()
+  if (state === 'granted') return true
+  if (state === 'denied' && !isCapacitorNative()) throw deniedError()
+  if (isCapacitorNative()) {
+    try {
+      const plugin = await loadGeolocationPlugin()
+      await plugin.requestPermissions({ permissions: ['coarse', 'fine'] })
+    } catch {
+      /* re-checked below */
+    }
+    if (normalizeLocationPermissionState(await getPermissionState().catch(() => null)) === 'granted') {
+      return true
+    }
+    throw deniedError()
+  }
+  // Web 'prompt': getCurrentPosition itself shows the browser prompt.
+  return true
+}
+
+/** Boolean companion kept for callers that probe before fetching. */
+export async function requestLocationPermission() {
+  try {
+    return await ensureLocationPermission()
   } catch {
     return false
   }
@@ -63,6 +118,9 @@ export async function requestLocationPermission() {
  * { lat, lng, accuracy, timestamp } on success.
  */
 export async function getCurrentLocation({ timeoutMs = 15000 } = {}) {
+  // Blocked permission (permanently denied) fails here with settings
+  // guidance instead of a prompt-less generic error from the platform.
+  await ensureLocationPermission()
   if (isCapacitorNative()) {
     let plugin
     try {
@@ -84,7 +142,7 @@ export async function getCurrentLocation({ timeoutMs = 15000 } = {}) {
         if (e?.code === 'denied' || e?.code === 'unavailable' || e?.code === 'timeout') throw e
         const message = String(e?.message || '').toLowerCase()
         if (message.includes('permission') || message.includes('denied') || message.includes('not granted')) {
-          throw locationError('denied', LOCATION_ERROR_MESSAGES.denied)
+          throw deniedError()
         }
         if (message.includes('timeout') || message.includes('timed out')) {
           throw locationError('timeout', LOCATION_ERROR_MESSAGES.timeout)
@@ -106,7 +164,7 @@ export async function getCurrentLocation({ timeoutMs = 15000 } = {}) {
         else reject(locationError('unavailable', LOCATION_ERROR_MESSAGES.unavailable))
       },
       (error) => {
-        if (error?.code === 1) reject(locationError('denied', LOCATION_ERROR_MESSAGES.denied))
+        if (error?.code === 1) reject(deniedError())
         else if (error?.code === 3) reject(locationError('timeout', LOCATION_ERROR_MESSAGES.timeout))
         else reject(locationError('unavailable', LOCATION_ERROR_MESSAGES.unavailable))
       },

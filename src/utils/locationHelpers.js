@@ -127,6 +127,24 @@ export function isLocationMessageType(type) {
   return LOCATION_MESSAGE_TYPES.has(typeof type === 'string' ? type : '')
 }
 
+/**
+ * Normalize a platform permission answer to 'granted' | 'denied' | 'prompt'.
+ * Accepts the Capacitor plugin shape ({ coarse, fine }) and the web
+ * Permissions API shape ({ state }). Anything unknown reads as 'prompt' so
+ * the caller attempts the real request instead of blocking on a guess.
+ */
+export function normalizeLocationPermissionState(result) {
+  if (!result || typeof result !== 'object') return 'prompt'
+  if (typeof result.state === 'string') {
+    if (result.state === 'granted') return 'granted'
+    if (result.state === 'denied') return 'denied'
+    return 'prompt'
+  }
+  if (result.fine === 'granted' || result.coarse === 'granted') return 'granted'
+  if (result.fine === 'denied' && result.coarse === 'denied') return 'denied'
+  return 'prompt'
+}
+
 export function getLocationPreviewLabel(type) {
   if (type === 'live_location') return 'Live location'
   if (type === 'location') return 'Location'
