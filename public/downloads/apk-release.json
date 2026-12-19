@@ -1,28 +1,32 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.34",
-  "versionCode": 37,
+  "versionName": "1.2.35",
+  "versionCode": 38,
   "channel": "production",
-  "releaseTitle": "Group Calls Are Here",
-  "releasedAt": "2026-12-19T14:01:19Z",
-  "sizeBytes": 4416080,
-  "sha256": "952f44b0d6fcd45b07ff5a08682bf65a1022db0c3621ad66a6c610c72fb7309a",
+  "releaseTitle": "Polls, Chat Lock & View-Once Arrive",
+  "releasedAt": "2026-12-19T16:49:43Z",
+  "sizeBytes": 4488603,
+  "sha256": "eede258101c0313e81b99782598be536d6d0769c2b53a8c179d7fabfb8681576",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
-  "summary": "Now call your whole circle at once: group voice and video calls with a WhatsApp-style picker and grid view that recover automatically if a connection signal goes missing. Voice calls are full-screen and immersive, everyday chat gestures are smoother than ever, and stronger crash protection keeps the app running reliably.",
+  "summary": "Chats get smarter and more private: run polls in one-to-one chats, lock any conversation behind your PIN or fingerprint, and send photos and videos that disappear after one viewing. Locations now open in your favourite maps app, and shared locations are sharper than ever.",
   "highlights": [
     {
-      "category": "Group Calls",
-      "description": "Start a group voice or video call with friends in a few taps — pick people the way you know from WhatsApp, then talk face-to-face in a clean grid. If a connection signal is ever lost, the call recovers by itself instead of dropping."
+      "category": "Polls in Every Chat",
+      "description": "Now you can run a quick poll in a one-to-one chat too — ask a question, add up to 8 options, and watch the votes roll in with live totals. Tap Poll in the attachment tray to start one."
     },
     {
-      "category": "Full-Screen Voice Calls",
-      "description": "Voice calls now use the whole screen for a focused, immersive feel, with matching polish across one-to-one and group call screens. One-to-one calls and video quality work exactly as before."
+      "category": "Lock Any Chat",
+      "description": "Swipe a chat and tap Lock to keep it behind your app PIN or fingerprint. Locked chats stay hidden behind a lock screen in your list, and their messages never appear in notification previews."
     },
     {
-      "category": "Smoother Everyday Chat",
-      "description": "Pull-to-refresh on your chat list and swipe-back gestures feel buttery smooth, and the chat screen always settles perfectly — no more panes stuck half-open. Stability fixes under the hood keep everything running reliably."
+      "category": "View-Once Media",
+      "description": "Send a photo or video that disappears after one viewing. Your friend opens it once, closes it, and it's gone for good — no forwarding, no saving to memories."
+    },
+    {
+      "category": "Smarter Locations",
+      "description": "Tap a shared location to open it in your preferred maps app on this device, and enjoy noticeably better location accuracy with the new best-fix sampling."
     }
   ]
 }
