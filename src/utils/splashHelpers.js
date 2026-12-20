@@ -3,9 +3,9 @@
  * Used across both the Web/PWA shell and the Android Capacitor APK.
  */
 
-export const SPLASH_MIN_DURATION_MS = 1050
-export const SPLASH_MAX_HOLD_MS = 3500
-export const SPLASH_EXIT_DURATION_MS = 520
+export const SPLASH_MIN_DURATION_MS = 0
+export const SPLASH_MAX_HOLD_MS = 2200
+export const SPLASH_EXIT_DURATION_MS = 180
 
 const UTILITY_DOC_ROUTES = new Set([
   '/privacy',

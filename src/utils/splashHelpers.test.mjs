@@ -8,10 +8,10 @@ import {
   shouldBypassSplashDelay,
 } from './splashHelpers.js'
 
-test('splash timing constants stay bounded and sensible', () => {
-  assert.ok(SPLASH_MIN_DURATION_MS >= 600 && SPLASH_MIN_DURATION_MS <= 1500)
-  assert.ok(SPLASH_MAX_HOLD_MS >= SPLASH_MIN_DURATION_MS)
-  assert.ok(SPLASH_EXIT_DURATION_MS >= 300 && SPLASH_EXIT_DURATION_MS <= 800)
+test('splash timing constants stay readiness-driven, fast, and bounded', () => {
+  assert.ok(SPLASH_MIN_DURATION_MS >= 0 && SPLASH_MIN_DURATION_MS <= 300)
+  assert.ok(SPLASH_MAX_HOLD_MS >= SPLASH_MIN_DURATION_MS && SPLASH_MAX_HOLD_MS <= 3000)
+  assert.ok(SPLASH_EXIT_DURATION_MS >= 100 && SPLASH_EXIT_DURATION_MS <= 300)
 })
 
 test('shouldBypassSplashDelay immediately bypasses active calls, reduced motion, and doc routes', () => {

@@ -195,7 +195,9 @@ function App() {
       ? 'done'
       : 'visible'
   })
-  const [splashMinReady, setSplashMinReady] = useState(() => splashPhase === 'done')
+  const [splashMinReady, setSplashMinReady] = useState(
+    () => splashPhase === 'done' || SPLASH_MIN_DURATION_MS <= 0
+  )
   const [splashMaxReached, setSplashMaxReached] = useState(false)
 
   useEffect(() => {
@@ -206,10 +208,12 @@ function App() {
 
   useEffect(() => {
     if (splashPhase !== 'visible') return undefined
-    const minTimer = setTimeout(() => setSplashMinReady(true), SPLASH_MIN_DURATION_MS)
+    const minTimer = SPLASH_MIN_DURATION_MS > 0
+      ? setTimeout(() => setSplashMinReady(true), SPLASH_MIN_DURATION_MS)
+      : null
     const maxTimer = setTimeout(() => setSplashMaxReached(true), SPLASH_MAX_HOLD_MS)
     return () => {
-      clearTimeout(minTimer)
+      if (minTimer) clearTimeout(minTimer)
       clearTimeout(maxTimer)
     }
   }, [splashPhase])
@@ -295,6 +299,19 @@ function App() {
   useEffect(() => {
     hydrateChatSession()
   }, [hydrateChatSession])
+
+  // Warm the landing route chunk in parallel with auth hydration so /chat (or /login)
+  // doesn't hit a second splash waterfall once authHydrating clears.
+  useEffect(() => {
+    const path = typeof window !== 'undefined'
+      ? String(window.location.pathname || '/').toLowerCase()
+      : '/'
+    if (hasChatSessionHint()) {
+      import('./pages/ChatConversation').catch(() => {})
+    } else if (path === '/' || path === '/login' || path === '/chat/login' || path === '/chat/invite') {
+      import('./pages/ChatLogin').catch(() => {})
+    }
+  }, [])
 
   // Recover session automatically when connectivity returns, app resumes, or
   // while waiting on a transient launch failure (never force-logout on offline/5xx).

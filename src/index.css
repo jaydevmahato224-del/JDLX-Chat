@@ -615,7 +615,7 @@ button,
 }
 
 .splash-screen-exit {
-  animation: splash-screen-exit 520ms cubic-bezier(0.22, 1, 0.36, 1) forwards !important;
+  animation: splash-screen-exit 180ms cubic-bezier(0.22, 1, 0.36, 1) forwards !important;
   pointer-events: none !important;
   will-change: transform, opacity;
 }

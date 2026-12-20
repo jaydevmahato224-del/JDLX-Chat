@@ -44,22 +44,22 @@ export async function initNativePlugins() {
   if (!Capacitor.isNativePlatform()) return
 
   const isDark = resolveInitialNativeDark()
-  await syncNativeTheme(isDark)
-
+  // Sync chrome and keyboard resize mode concurrently so native splash dismissal
+  // waits only for the first painted WebView frame, not sequential IPC calls.
+  syncNativeTheme(isDark).catch(() => {})
   try {
-    // Keyboard: resize body so inputs stay visible above the soft keyboard
-    await Keyboard.setResizeMode({ mode: 'body' })
+    Keyboard.setResizeMode({ mode: 'body' }).catch(() => {})
   } catch {
     /* keyboard plugin not available */
   }
 
   try {
-    // Wait a paint frame so the WebView animated splash is on-screen before
+    // Wait a paint frame so the WebView splash is on-screen before
     // cross-fading out the static native Android launch drawable.
     if (typeof requestAnimationFrame === 'function') {
       await new Promise((resolve) => requestAnimationFrame(() => resolve()))
     }
-    await SplashScreen.hide({ fadeOutDuration: 220 })
+    await SplashScreen.hide({ fadeOutDuration: 120 })
   } catch {
     /* splash screen not available */
   }
