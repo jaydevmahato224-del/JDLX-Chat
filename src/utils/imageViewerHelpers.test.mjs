@@ -9,10 +9,13 @@ import {
   clampZoom,
   classifySwipeGesture,
   computeDismissDragVisuals,
+  computeFocalZoomPan,
   computeLightboxViewportBox,
   computePinchZoom,
   computeStageMediaBounds,
   computeTapZoomTarget,
+  computeWheelZoom,
+  getRotatedMediaSize,
 } from './imageViewerHelpers.js'
 
 test('clampZoom bounds zoom values and rejects invalid input', () => {
@@ -180,4 +183,75 @@ test('computeLightboxViewportBox binds to visualViewport only when zoomed, offse
       isCompactHeight: true,
     }
   )
+})
+
+test('getRotatedMediaSize swaps dimensions on odd 90/270 degree rotations', () => {
+  assert.deepEqual(getRotatedMediaSize(400, 800, 0), { width: 400, height: 800 })
+  assert.deepEqual(getRotatedMediaSize(400, 800, 90), { width: 800, height: 400 })
+  assert.deepEqual(getRotatedMediaSize(400, 800, 180), { width: 400, height: 800 })
+  assert.deepEqual(getRotatedMediaSize(400, 800, 270), { width: 800, height: 400 })
+})
+
+test('computeWheelZoom scales smoothly including trackpad micro-scrolls and delta modes', () => {
+  const micro = computeWheelZoom(1, -2, 0)
+  assert.ok(micro > 1 && micro < 1.02)
+  assert.equal(computeWheelZoom(1, 0, 0), 1)
+  assert.equal(computeWheelZoom(1, 120, 0), VIEWER_MIN_ZOOM)
+  assert.equal(computeWheelZoom(VIEWER_MAX_ZOOM, -120, 0), VIEWER_MAX_ZOOM)
+  const lineZoom = computeWheelZoom(1, -3, 1)
+  assert.ok(lineZoom > computeWheelZoom(1, -3, 0))
+})
+
+test('computeFocalZoomPan pins the focal point and respects rotated pan limits', () => {
+  // Zooming at the right side shifts pan left so that pixel stays under the cursor.
+  const pan = computeFocalZoomPan({
+    focalX: 320,
+    focalY: 400,
+    centerX: 200,
+    centerY: 400,
+    currentZoom: 1,
+    nextZoom: 2.5,
+    currentPan: { x: 0, y: 0 },
+    mediaWidth: 400,
+    mediaHeight: 600,
+    viewportWidth: 400,
+    viewportHeight: 800,
+    rotation: 0,
+  })
+  assert.ok(pan.x < 0)
+  assert.equal(pan.y, 0)
+
+  // Resetting to 1x always clears pan offset.
+  assert.deepEqual(
+    computeFocalZoomPan({
+      focalX: 320,
+      focalY: 200,
+      centerX: 200,
+      centerY: 400,
+      currentZoom: 2,
+      nextZoom: 1,
+      currentPan: { x: -80, y: 50 },
+    }),
+    { x: 0, y: 0 }
+  )
+
+  // Simultaneous two-finger pan shifts offset in the drag direction.
+  const panned = computeFocalZoomPan({
+    focalX: 200,
+    focalY: 400,
+    centerX: 200,
+    centerY: 400,
+    currentZoom: 2,
+    nextZoom: 2,
+    currentPan: { x: 0, y: 0 },
+    panDeltaX: 40,
+    panDeltaY: -30,
+    mediaWidth: 400,
+    mediaHeight: 600,
+    viewportWidth: 400,
+    viewportHeight: 800,
+    rotation: 90,
+  })
+  assert.equal(panned.x, 40)
+  assert.equal(panned.y, -30)
 })

@@ -5,6 +5,49 @@
 export const CALL_ICE_RESTART_MAX_ATTEMPTS = 3
 export const CALL_ICE_DISCONNECTED_GRACE_MS = 6000
 export const CALL_ICE_RESTART_WAIT_MS = 3000
+export const CALL_RING_POLL_MS = 1500
+export const CALL_ACTIVE_POLL_MS = 4500
+export const CALL_POLL_MAX_BACKOFF_MS = 10000
+export const GROUP_VIDEO_MAX_BITRATE = 250000
+
+/**
+ * Strip SDP lines rejected by Firefox's strict parser and guarantee a trailing
+ * CRLF (Chrome rejects the whole description when the last line lacks a newline).
+ */
+export function sanitizeRemoteSdp(sdp) {
+  if (typeof sdp !== 'string' || !sdp.trim()) return sdp
+  const cleaned = sdp
+    .replace(/a=extmap-allow-mixed\r\n/g, '')
+    .replace(/a=extmap-allow-mixed\n/g, '')
+    .replace(/a=ssrc:\d+ msid:[^\r\n]*(\r?\n|$)/g, '')
+  return /\n$/.test(cleaned) ? cleaned : cleaned + '\r\n'
+}
+
+/**
+ * Combine connectionState and iceConnectionState so Android WebViews that report
+ * ICE failure/disconnection seconds before connectionState still recover fast.
+ */
+export function resolveEffectiveCallState(connectionState, iceConnectionState) {
+  if (connectionState === 'closed' || iceConnectionState === 'closed') return 'closed'
+  if (connectionState === 'failed' || iceConnectionState === 'failed') return 'failed'
+  if (connectionState === 'connected' && (!iceConnectionState || iceConnectionState === 'connected' || iceConnectionState === 'completed')) {
+    return 'connected'
+  }
+  if (connectionState === 'disconnected' || iceConnectionState === 'disconnected') return 'disconnected'
+  return connectionState || iceConnectionState || 'connecting'
+}
+
+/**
+ * Adaptive signaling poll interval: fast while ringing/connecting (so a dropped
+ * realtime broadcast adds minimal setup delay), calmer once media is flowing
+ * (lower DB load & radio wakeups during long calls).
+ */
+export function callStatePollDelayMs({ serverState = null, connectionState = null } = {}) {
+  if (serverState === 'active' && connectionState === 'connected') {
+    return CALL_ACTIVE_POLL_MS
+  }
+  return CALL_RING_POLL_MS
+}
 
 // Delay before the next restart attempt after a failed one (1-indexed by the
 // attempt that just failed). Bounded so a dying network still gets a prompt

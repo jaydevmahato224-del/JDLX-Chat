@@ -43,6 +43,7 @@ export function sanitizeCachedMessage(m) {
         }))
     : []
 
+  const isViewOnce = Boolean(Number(m.view_once) || m.view_once_consumed_at)
   return {
     id: m.id,
     room_id: m.room_id,
@@ -50,8 +51,10 @@ export function sanitizeCachedMessage(m) {
     sender_type: m.sender_type || 'user',
     sender_name: m.sender_name || '',
     username: m.username || '',
-    media_url: m.archive_version || /^(blob|data):/i.test(m.media_url) ? null : (m.media_url || null),
+    media_url: isViewOnce || m.archive_version || /^(blob|data):/i.test(m.media_url) ? null : (m.media_url || null),
     message_type: m.message_type || 'text',
+    view_once: isViewOnce ? 1 : 0,
+    view_once_consumed_at: m.view_once_consumed_at || null,
     is_read: Number(m.is_read) ? 1 : 0,
     is_delivered: Number(m.is_delivered) ? 1 : 0,
     receipt_hidden: Number(m.receipt_hidden) ? 1 : 0,

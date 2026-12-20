@@ -279,6 +279,11 @@ CHAT_MEDIA_EXTENSIONS = {
     'video': {'mp4', 'webm', 'mov'},
     'document': {'pdf'},
 }
+# Client-side E2EE image/video ciphertext envelope:
+# b"JDLXEM01" (8B) + AES-GCM IV (12B) + AES-256-GCM ciphertext (incl. 16B tag).
+ENCRYPTED_MEDIA_MAGIC = b"JDLXEM01"
+ENCRYPTED_MEDIA_OVERHEAD = 8 + 12 + 16
+ENCRYPTED_MEDIA_KINDS = {'image', 'video'}
 
 # Panel-controlled runtime limits, backed by system_settings rows written via
 # POST /admin/settings. Every reader is fail-safe: a missing row, garbage
@@ -8259,7 +8264,13 @@ def upload_chat_media():
         return error_response("Invalid file name", 400)
     ext = filename.rsplit('.', 1)[1].lower()
 
-    if ext not in CHAT_MEDIA_EXTENSIONS[declared_kind]:
+    wants_encrypted = str(request.form.get('encrypted') or request.args.get('encrypted') or '').strip() == '1'
+    if wants_encrypted:
+        if upload_scope or room_id is None or declared_kind not in ENCRYPTED_MEDIA_KINDS:
+            return error_response("Encrypted uploads are only supported for chat photos and videos", 400)
+        if ext != 'enc':
+            return error_response("Encrypted media uploads must use the .enc format", 400)
+    elif ext not in CHAT_MEDIA_EXTENSIONS[declared_kind]:
         return error_response(
             f"Allowed {declared_kind} formats: {', '.join(sorted(CHAT_MEDIA_EXTENSIONS[declared_kind]))}",
             400
@@ -8267,23 +8278,33 @@ def upload_chat_media():
 
     # Read one byte past the per-kind cap: never buffer an unbounded body.
     size_limit = _media_limit_bytes(declared_kind)
-    file_bytes = file.read(size_limit + 1)
-    if len(file_bytes) > size_limit:
+    effective_limit = size_limit + (ENCRYPTED_MEDIA_OVERHEAD if wants_encrypted else 0)
+    file_bytes = file.read(effective_limit + 1)
+    if len(file_bytes) > effective_limit:
         return error_response(
             f"This {declared_kind} is too large to upload. Please choose a file up to {size_limit // (1024 * 1024)} MB.",
             400
         )
 
-    # Never trust the client Content-Type or extension: sniff magic bytes and
-    # store the canonical MIME. Otherwise HTML/JS/executables renamed to a
-    # supported extension would be served as text/html from our own origin
-    # (stored XSS).
-    sniffed = sniff_chat_media_by_kind(file_bytes, declared_kind)
-    if not sniffed:
-        return error_response("File content is not a supported media type", 400)
-    sniffed_kind, mime_type, allowed_exts = sniffed
-    if ext not in allowed_exts:
-        return error_response("File extension does not match its content", 400)
+    if wants_encrypted:
+        # Ciphertext blobs are opaque to the server; verify only the JDLXEM01
+        # framing header and store as inert application/octet-stream without
+        # invoking image sniffing or PIL transcoding.
+        if len(file_bytes) < ENCRYPTED_MEDIA_OVERHEAD or not file_bytes.startswith(ENCRYPTED_MEDIA_MAGIC):
+            return error_response("Invalid encrypted media envelope", 400)
+        mime_type = 'application/octet-stream'
+        sniffed_kind = declared_kind
+    else:
+        # Never trust the client Content-Type or extension: sniff magic bytes and
+        # store the canonical MIME. Otherwise HTML/JS/executables renamed to a
+        # supported extension would be served as text/html from our own origin
+        # (stored XSS).
+        sniffed = sniff_chat_media_by_kind(file_bytes, declared_kind)
+        if not sniffed:
+            return error_response("File content is not a supported media type", 400)
+        sniffed_kind, mime_type, allowed_exts = sniffed
+        if ext not in allowed_exts:
+            return error_response("File extension does not match its content", 400)
 
     # Status-only length rule: longer than STATUS_VIDEO_MAX_SECONDS is fine
     # when the file is already compressed to STATUS_VIDEO_MAX_BYTES or less;
@@ -8316,13 +8337,14 @@ def upload_chat_media():
     unique_filename = f"{unique_prefix}_{secrets.token_hex(8)}_{filename}"
 
     # Apply server-side downscale safeguard for avatars or explicit/legacy compressed uploads;
-    # preserve original image bytes untouched when the client sends `original=1`.
+    # preserve original image bytes untouched when the client sends `original=1`
+    # or when uploading an E2EE ciphertext blob.
     wants_original = str(request.form.get('original') or request.args.get('original') or '').strip() == '1'
-    if declared_kind == 'avatar' or (
+    if not wants_encrypted and (declared_kind == 'avatar' or (
         declared_kind == 'image'
         and not wants_original
         and mime_type in ('image/jpeg', 'image/png', 'image/webp', 'image/avif', 'image/heic')
-    ):
+    )):
         try:
             from PIL import Image as PILImage, ImageOps as PILImageOps
             import io as py_io
@@ -8372,7 +8394,8 @@ def upload_chat_media():
         'url': media_url,
         'filename': unique_filename,
         'media_kind': declared_kind,
-        'mime_type': mime_type
+        'mime_type': mime_type,
+        'encrypted': wants_encrypted,
     }, "File uploaded successfully")
 
 
@@ -13170,8 +13193,14 @@ def chat_call_answer(room_id):
         conn.close()
 
 
+# Bound stored ICE candidates per call so long mobile calls with network
+# handovers and restarts cannot balloon /call/state responses indefinitely.
+_MAX_STORED_CALL_CANDIDATES = 200
+
+
 @chat_bp.route('/rooms/<int:room_id>/call/ice-candidate', methods=['POST'])
 @chat_token_required
+@db_retry_on_transient
 def chat_call_ice_candidate(room_id):
     """Exchange one or more ICE candidates (appended to the call's list).
 
@@ -13198,7 +13227,6 @@ def chat_call_ice_candidate(room_id):
     if any(len(c) > 2048 for c in cands):
         return error_response("ICE candidate is too large", 400)
 
-    placeholders = ', '.join(["'$[#]', ?"] * len(cands))
     conn = get_db()
     try:
         cursor = conn.cursor()
@@ -13243,13 +13271,32 @@ def chat_call_ice_candidate(room_id):
             except Exception as bcast_err:
                 logger.debug("ICE broadcast failed for %s: %s", peer_id, bcast_err)
 
+        # Keep the stored candidate list bounded to the most recent entries so
+        # /call/state stays lean during long calls with multiple ICE restarts.
         cursor.execute(
-            f"""UPDATE official_chat_calls
-                SET candidates = json_insert(COALESCE(candidates, '[]'), {placeholders}),
-                    last_seen = ?
-                WHERE id = ?""",
-            (*cands, int(time.time()), call_id)
+            "SELECT candidates FROM official_chat_calls WHERE id = ?",
+            (call_id,)
         )
+        existing_row = cursor.fetchone()
+        existing_cands = _parse_candidates(existing_row['candidates']) if existing_row else []
+        seen_cands = set(existing_cands)
+        merged_cands = list(existing_cands)
+        for cand in cands:
+            if cand not in seen_cands:
+                seen_cands.add(cand)
+                merged_cands.append(cand)
+        if len(merged_cands) > _MAX_STORED_CALL_CANDIDATES:
+            merged_cands = merged_cands[-_MAX_STORED_CALL_CANDIDATES:]
+        if len(merged_cands) != len(existing_cands) or len(existing_cands) >= _MAX_STORED_CALL_CANDIDATES:
+            cursor.execute(
+                "UPDATE official_chat_calls SET candidates = ?, last_seen = ? WHERE id = ?",
+                (json.dumps(merged_cands), int(time.time()), call_id)
+            )
+        else:
+            cursor.execute(
+                "UPDATE official_chat_calls SET last_seen = ? WHERE id = ?",
+                (int(time.time()), call_id)
+            )
         conn.commit()
         return success_response(None, "Candidate stored")
     finally:
@@ -14535,10 +14582,20 @@ def chat_group_call_signal(room_id, group_call_id):
     if kind not in ('offer', 'answer', 'ice', 'media'):
         return error_response("Invalid signal kind", 400)
     payload = data.get('payload')
-    if not isinstance(payload, str) or not payload.strip():
-        return error_response("Signal payload is required", 400)
-    if len(payload) > 65536:
-        return error_response("Signal payload is too large", 400)
+    raw_batch = data.get('candidates') if kind == 'ice' else None
+    batch_payloads = []
+    if kind == 'ice' and isinstance(raw_batch, list):
+        for item in raw_batch[:50]:
+            text = item if isinstance(item, str) else json.dumps(item)
+            if isinstance(text, str) and text.strip() and len(text) <= 2048:
+                batch_payloads.append(text.strip())
+        if not batch_payloads:
+            return error_response("Signal payload is required", 400)
+    else:
+        if not isinstance(payload, str) or not payload.strip():
+            return error_response("Signal payload is required", 400)
+        if len(payload) > 65536:
+            return error_response("Signal payload is too large", 400)
     try:
         to_user_id = int(data.get('to_user_id'))
     except (TypeError, ValueError):
@@ -14562,6 +14619,27 @@ def chat_group_call_signal(room_id, group_call_id):
             return error_response("You are not in this call", 403)
         if _group_call_participant_state(cursor, group_call_id, to_user_id) != 'joined':
             return error_response("That person is not in the call yet", 409)
+
+        if batch_payloads:
+            cursor.executemany(
+                """INSERT INTO official_chat_group_call_signals
+                       (group_call_id, from_user_id, to_user_id, kind, payload)
+                   VALUES (?, ?, ?, 'ice', ?)""",
+                [(group_call_id, my_id, to_user_id, item) for item in batch_payloads],
+            )
+            signal_id = cursor.lastrowid
+            _group_call_touch(cursor, group_call_id, my_id, now_ts)
+            conn.commit()
+            _group_call_broadcast([to_user_id], "group_call_signal", {
+                "group_call_id": group_call_id,
+                "room_id": room_id,
+                "from_user_id": my_id,
+                "to_user_id": to_user_id,
+                "kind": "ice",
+                "signal_id": signal_id,
+                "count": len(batch_payloads),
+            })
+            return success_response({"signal_id": signal_id, "count": len(batch_payloads)}, "Signals relayed")
 
         cursor.execute(
             """INSERT INTO official_chat_group_call_signals

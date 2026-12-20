@@ -93,7 +93,7 @@ test('only confirmed, readable, versioned messages qualify, including captionles
   assert.ok(canArchive(message, 8))
   assert.ok(canArchive(media, '8'))
   assert.ok(!canArchive(message, 9))
-  for (const flag of ['_locked', '_e2eeTampered', '_downgraded', '_pending', '_failed', '_uploading', 'deleted', 'archived']) {
+  for (const flag of ['_locked', '_e2eeTampered', '_downgraded', '_pending', '_failed', '_uploading', 'deleted', 'archived', 'view_once']) {
     assert.ok(!canArchive({ ...message, [flag]: true }, 8))
   }
   for (const override of [{ id: -2 }, { archive_version: null }, { media_url: 'blob:test' }, { media_url: 'data:test' }]) {

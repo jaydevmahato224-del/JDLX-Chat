@@ -4,6 +4,12 @@
 import { readStoredIdentity } from './chatCrypto.js'
 import { getChatAttachmentKind } from './chatUiHelpers.js'
 import { sniffChatFileHeader } from './uploadHelpers.js'
+import {
+  MEDIA_OVERHEAD_BYTES,
+  decryptMediaBytes,
+  hasEncryptedMediaMagic,
+  isEncryptedMediaUrl,
+} from './encryptedMedia.js'
 
 const DB = 'jdlx-chat-history'
 const CONTENT = ['messages', 'files']
@@ -143,7 +149,7 @@ export async function readHistoryFile(uid, row, identity) {
 export function canArchive(row, room) {
   return Boolean(row && Number.isSafeInteger(row.id) && row.id > 0 &&
     String(row.room_id) === String(room) && !row.deleted && !row.archived &&
-    !row._locked && !row._e2eeTampered && !row._downgraded && !row._failed &&
+    !row.view_once && !row._locked && !row._e2eeTampered && !row._downgraded && !row._failed &&
     !row._uploading && !row._pending && row.message_type !== 'deleted' &&
     /^[a-f0-9]{64}$/.test(row.archive_version) &&
     (row.message || row.media_url) && !/^(data|blob):/i.test(row.media_url || ''))
@@ -154,6 +160,7 @@ const FIELDS = [
   'message', 'raw_message', 'message_type', 'media_url', 'created_at', 'updated_at', 'edited_at',
   'is_read', 'is_delivered', 'reply_to_id', 'reactions', 'archive_version',
   'is_e2e_encrypted', '_unencryptedWarning', '_e2eeVersion',
+  '_encMedia', '_serverFileDigest',
 ]
 
 async function sha256(bytes) {
@@ -166,6 +173,9 @@ export async function downloadHistoryFile(row, candidates, backendOrigin) {
   const original = new URL(row.media_url, backendOrigin)
   if (original.origin !== backendOrigin || original.username || original.password) return null
   const kind = getChatAttachmentKind(row)
+  const isEncrypted = isEncryptedMediaUrl(row.media_url)
+  if (isEncrypted && !row._encMedia?.keyB64) return null
+  const maxBytes = MAX_FILE_BYTES + (isEncrypted ? MEDIA_OVERHEAD_BYTES : 0)
   for (const candidate of candidates) {
     const url = new URL(candidate, backendOrigin)
     if (url.origin !== backendOrigin || url.username || url.password ||
@@ -177,12 +187,28 @@ export async function downloadHistoryFile(row, candidates, backendOrigin) {
         credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
         signal: controller.signal, priority: 'low',
       })
-      if (res.status !== 200 || Number(res.headers.get('content-length')) > MAX_FILE_BYTES) continue
+      if (res.status !== 200 || Number(res.headers.get('content-length')) > maxBytes) continue
       const blob = await res.blob()
       const size = Number(res.headers.get('content-length'))
-      if (!blob.size || blob.size > MAX_FILE_BYTES ||
+      if (!blob.size || blob.size > maxBytes ||
           (size && !res.headers.has('content-encoding') && size !== blob.size)) continue
-      const bytes = await blob.arrayBuffer()
+      const rawBytes = await blob.arrayBuffer()
+      if (isEncrypted) {
+        if (!hasEncryptedMediaMagic(rawBytes)) continue
+        const serverDigest = await sha256(rawBytes)
+        const decrypted = await decryptMediaBytes(rawBytes, {
+          keyB64: row._encMedia.keyB64,
+          roomId: row.room_id,
+          kind: row._encMedia.kind || kind,
+          mime: row._encMedia.mime,
+        })
+        const bytes = decrypted.bytes
+        const type = decrypted.mime
+        if (sniffChatFileHeader(new Uint8Array(bytes, 0, Math.min(32, bytes.byteLength)), kind) !== kind) continue
+        if (!/^(image\/(jpeg|png|gif|webp|avif|heic|heif)|audio\/(mpeg|aac|mp4|ogg|webm)|video\/(mp4|webm|quicktime)|application\/pdf)$/.test(type)) continue
+        return { bytes, type, serverDigest }
+      }
+      const bytes = rawBytes
       if (sniffChatFileHeader(new Uint8Array(bytes, 0, Math.min(32, bytes.byteLength)), kind) !== kind) continue
       const type = blob.type.split(';')[0].toLowerCase()
       if (!/^(image\/(jpeg|png|gif|webp|avif|heic|heif)|audio\/(mpeg|aac|mp4|ogg|webm)|video\/(mp4|webm|quicktime)|application\/pdf)$/.test(type)) continue
@@ -410,6 +436,7 @@ async function saveOne(uid, identity, secret, message, download, active) {
         await readHistoryFile(uid, prior, identity)
         row._fileType = prior._fileType
         row._fileDigest = prior._fileDigest
+        if (prior._serverFileDigest) row._serverFileDigest = prior._serverFileDigest
       } catch { /* Repair a missing or corrupt local file while the server still has it. */ }
     }
     if (!row._fileType) {
@@ -417,6 +444,7 @@ async function saveOne(uid, identity, secret, message, download, active) {
       if (!data || !active()) return null
       row._fileType = data.type
       row._fileDigest = await sha256(data.bytes)
+      if (data.serverDigest) row._serverFileDigest = data.serverDigest
       file = await seal(secret, fileContext(key, row), data.bytes)
     }
   }
@@ -434,8 +462,9 @@ async function saveOne(uid, identity, secret, message, download, active) {
   const receipt = { id: row.id, version: stored.archive_version }
   if (stored.media_url) {
     const blob = await readHistoryFile(uid, stored, identity)
-    receipt.media_sha256 = await sha256(await blob.arrayBuffer())
-    if (receipt.media_sha256 !== stored._fileDigest) return null
+    const localDigest = await sha256(await blob.arrayBuffer())
+    if (localDigest !== stored._fileDigest) return null
+    receipt.media_sha256 = stored._serverFileDigest || localDigest
   }
   return { receipt, stored }
 }

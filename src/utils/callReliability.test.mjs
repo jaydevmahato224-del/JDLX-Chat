@@ -1,12 +1,17 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  CALL_ACTIVE_POLL_MS,
   CALL_ICE_RESTART_MAX_ATTEMPTS,
+  CALL_RING_POLL_MS,
   VIDEO_BITRATE_LADDER,
   applyCallVideoBitrate,
+  callStatePollDelayMs,
   classifyCallNetwork,
   decideIceRestart,
   iceRestartRetryDelayMs,
+  resolveEffectiveCallState,
+  sanitizeRemoteSdp,
   stepVideoBitrateState,
 } from './callReliability.js'
 
@@ -97,4 +102,22 @@ test('applyCallVideoBitrate caps only video senders', async () => {
   assert.deepEqual(seen, [['video', 150000]])
   await applyCallVideoBitrate(null)
   await applyCallVideoBitrate({})
+})
+
+test('sanitizeRemoteSdp strips incompatible lines and ensures trailing CRLF', () => {
+  const raw = 'v=0\r\na=extmap-allow-mixed\r\na=ssrc:123 msid:stream track\r\na=mid:0'
+  const cleaned = sanitizeRemoteSdp(raw)
+  assert.ok(!cleaned.includes('extmap-allow-mixed'))
+  assert.ok(!cleaned.includes('a=ssrc:123 msid:'))
+  assert.ok(cleaned.endsWith('\r\n'))
+})
+
+test('resolveEffectiveCallState and callStatePollDelayMs react quickly to drops', () => {
+  assert.equal(resolveEffectiveCallState('connected', 'failed'), 'failed')
+  assert.equal(resolveEffectiveCallState('connected', 'disconnected'), 'disconnected')
+  assert.equal(resolveEffectiveCallState('connected', 'connected'), 'connected')
+  assert.equal(resolveEffectiveCallState('connecting', 'closed'), 'closed')
+  assert.equal(callStatePollDelayMs({ serverState: 'ringing', connectionState: 'new' }), CALL_RING_POLL_MS)
+  assert.equal(callStatePollDelayMs({ serverState: 'active', connectionState: 'connecting' }), CALL_RING_POLL_MS)
+  assert.equal(callStatePollDelayMs({ serverState: 'active', connectionState: 'connected' }), CALL_ACTIVE_POLL_MS)
 })

@@ -90,6 +90,19 @@ test('Issue 4: sanitizeCachedMessage strips e2e_secret, peer keys, and plaintext
 
   // Plaintext-only message without ciphertext must not be cached at all
   assert.equal(sanitizeCachedMessage({ id: 502, message: 'plain only' }), null)
+
+  // View-once media must preserve view_once flag and never cache media_url
+  const vo = sanitizeCachedMessage({
+    id: 503,
+    room_id: 10,
+    raw_message: 'enc:v2:aad:iv:ct',
+    media_url: '/static/uploads/chat_vo.jpg',
+    message_type: 'image',
+    view_once: 1,
+    view_once_consumed_at: null,
+  })
+  assert.equal(vo.view_once, 1)
+  assert.equal(vo.media_url, null)
 })
 
 test('Issue 4: sanitizeCachedFriend allows only safe friend profile fields', () => {

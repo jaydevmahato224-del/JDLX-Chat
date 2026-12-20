@@ -88,16 +88,26 @@ import {
 import {
   CALL_ICE_DISCONNECTED_GRACE_MS,
   CALL_ICE_RESTART_MAX_ATTEMPTS,
+  CALL_POLL_MAX_BACKOFF_MS,
   VIDEO_BITRATE_LADDER,
   applyCallVideoBitrate,
+  callStatePollDelayMs,
   decideIceRestart,
   iceRestartRetryDelayMs,
+  resolveEffectiveCallState,
+  sanitizeRemoteSdp,
   stepVideoBitrateState,
 } from '../utils/callReliability'
 import { getCurrentLocation, requestLocationPermission, LOCATION_ERROR_MESSAGES } from '../utils/geolocation'
 import { buildLiveLocationPayload, buildLocationPayload } from '../utils/locationHelpers'
 import { relockAllChats } from '../utils/chatLock'
 import { encryptDirectPollPayload } from '../utils/directPoll'
+import {
+  buildEncryptedMediaEnvelope,
+  clearEncryptedMediaCache,
+  isEncryptedMediaUrl,
+  parseEncryptedMediaEnvelope,
+} from '../utils/encryptedMedia'
 import { playSound, stopAllCallSounds, unlockSounds } from '../utils/sounds'
 import {
   createBackedUpIdentityKeypair,
@@ -242,15 +252,18 @@ const createIceBatcher = (roomId, getToken, getCallId) => {
   let timer = null
   let retries = 0
   let inFlight = false
+  let disposed = false
 
   const schedule = (delay) => {
-    if (timer) return
+    if (disposed || timer) return
     timer = setTimeout(() => { timer = null; flush() }, delay)
   }
 
   const flush = async () => {
     if (timer) { clearTimeout(timer); timer = null }
-    if (inFlight || !batch.length) return
+    if (disposed || inFlight || !batch.length) return
+    const token = getToken()
+    if (!token) return
     inFlight = true
     const candidates = batch.splice(0)
     let retryable = true
@@ -259,9 +272,10 @@ const createIceBatcher = (roomId, getToken, getCallId) => {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${getToken()}`
+          Authorization: `Bearer ${token}`
         },
-        body: JSON.stringify({ candidates, call_id: getCallId() })
+        body: JSON.stringify({ candidates, call_id: getCallId() }),
+        timeoutMs: 10000,
       })
       if (res.ok) {
         retries = 0
@@ -274,10 +288,12 @@ const createIceBatcher = (roomId, getToken, getCallId) => {
       }
     } catch (e) {
       // Network failure / timeout: retryable below.
-      console.warn('send ice candidates error:', e)
+      if (!disposed) console.warn('send ice candidates error:', e)
     } finally {
       inFlight = false
     }
+
+    if (disposed) return
 
     if (retryable) {
       // A weak link (2G/congested tower) can stall each POST for seconds, and
@@ -302,11 +318,17 @@ const createIceBatcher = (roomId, getToken, getCallId) => {
 
   return {
     add: (payload) => {
-      if (!payload) return
+      if (disposed || !payload) return
       batch.push(payload)
       schedule(120)
     },
-    flush
+    flush,
+    dispose: () => {
+      disposed = true
+      if (timer) { clearTimeout(timer); timer = null }
+      batch.length = 0
+      retries = 0
+    },
   }
 }
 
@@ -319,6 +341,7 @@ const createIceBatcher = (roomId, getToken, getCallId) => {
 const appliedCallCandidates = new Set()
 const pendingCallCandidates = []
 let callAnswerApplied = false
+let callLastAppliedAnswerSdp = null
 // ICE-restart bookkeeping. A transient 'failed' (network handover, tunnel,
 // background CPU throttle) used to end the call on the spot; now the caller
 // re-offers with iceRestart a bounded number of times and only then gives up.
@@ -358,6 +381,7 @@ const resetCallRestartState = () => {
   callDisconnectedSince = 0
   callAppliedOfferSdp = null
   callRestartPostedAnswerSdp = null
+  callLastAppliedAnswerSdp = null
   activeCallIceBatcher = null
   callVideoBitrateLevel = 0
   callVideoFairStreak = 0
@@ -1029,9 +1053,74 @@ scrubLegacyChatCaches()
 
 // Remove this account's offline chat caches and local key-recovery markers.
 // E2EE identity deletion is handled by clearIdentity() in chatCrypto.
+const viewOnceConsumeInFlight = new Map()
+const MAX_LOCAL_VO_CONSUMED_IDS = 500
+const readLocalVoConsumedSet = (uid) => {
+  if (!uid) return new Set()
+  try {
+    const raw = localStorage.getItem(`jdlx_vo_consumed_${uid}`)
+    const arr = raw ? JSON.parse(raw) : []
+    return new Set(Array.isArray(arr) ? arr.map(String) : [])
+  } catch {
+    return new Set()
+  }
+}
+const addLocalVoConsumedId = (uid, messageId) => {
+  if (!uid || !messageId) return
+  try {
+    const key = `jdlx_vo_consumed_${uid}`
+    const raw = localStorage.getItem(key)
+    const arr = raw ? JSON.parse(raw) : []
+    const idStr = String(messageId)
+    const next = Array.isArray(arr) ? arr.map(String).filter((x) => x !== idStr) : []
+    next.push(idStr)
+    if (next.length > MAX_LOCAL_VO_CONSUMED_IDS) {
+      next.splice(0, next.length - MAX_LOCAL_VO_CONSUMED_IDS)
+    }
+    localStorage.setItem(key, JSON.stringify(next))
+  } catch { /* ignore storage errors */ }
+}
+const viewOnceConsumedMemory = new Set()
+
+const patchMessageViewOnceConsumed = (set, roomId, messageId) => {
+  set((s) => {
+    let consumedType = null
+    const messages = s.messages.map((m) => {
+      if (!sameId(m.id, messageId) || !sameId(m.room_id, roomId)) return m
+      consumedType = m.message_type
+      return { ...m, media_url: null, view_once_consumed_at: m.view_once_consumed_at || Date.now() }
+    })
+    if (!consumedType) return { messages }
+    const label = consumedType === 'video' ? 'Video (viewed once)' : 'Photo (viewed once)'
+    const conversations = (s.conversations || []).map((c) => (
+      sameId(c.id, roomId) && sameId(c.last_message_id, messageId)
+        ? { ...c, last_message: label }
+        : c
+    ))
+    return { messages, conversations }
+  })
+}
+
+const markVoConsumedEverywhere = (set, uid, roomId, messageId) => {
+  if (!messageId) return
+  const memKey = `${uid || ''}:${messageId}`
+  viewOnceConsumedMemory.add(memKey)
+  addLocalVoConsumedId(uid, messageId)
+  patchMessageViewOnceConsumed(set, roomId, messageId)
+}
+
+const isVoConsumedLocally = (uid, messageId) => {
+  if (!messageId) return false
+  if (viewOnceConsumedMemory.has(`${uid || ''}:${messageId}`)) return true
+  return readLocalVoConsumedSet(uid).has(String(messageId))
+}
+
 const clearUserChatCaches = (userId) => {
   if (!userId) return
   const uid = String(userId)
+  for (const k of [...viewOnceConsumedMemory]) {
+    if (k.startsWith(`${uid}:`)) viewOnceConsumedMemory.delete(k)
+  }
   const exactKeys = new Set([
     `jdlx_chat_cache_convs_${uid}`,
     `jdlx_chat_cache_friends_${uid}`,
@@ -1039,6 +1128,7 @@ const clearUserChatCaches = (userId) => {
     `jdlx_chat_pubkey_synced_${uid}`,
     `jdlx_chat_recovery_pin_set_${uid}`,
     `jdlx_chat_recovery_snoozed_${uid}`,
+    `jdlx_vo_consumed_${uid}`,
     'jdlx_chat_contact_custom_data',
     'jdlx_chat_drafts',
     'jdlx_chat_disappearing_settings',
@@ -1398,6 +1488,14 @@ async function decryptStoredMessage(m, roomId, activeConv, identity) {
 
   const state = useChatStore.getState()
   const currentMyId = state.chatUser?.id
+  if (m?.view_once && m.id && currentMyId && !sameId(m.user_id, currentMyId) && isVoConsumedLocally(currentMyId, m.id)) {
+    if (!m.view_once_consumed_at) {
+      setTimeout(() => {
+        useChatStore.getState().consumeViewOnceMessage(roomId, m.id).catch(() => {})
+      }, 0)
+    }
+    m = { ...m, media_url: null, view_once_consumed_at: m.view_once_consumed_at || Date.now() }
+  }
   const myPubKey = state.identityPublicKey
   const convs = state.conversations || []
   const foundConv = convs.find((c) => sameId(c.id, roomId))
@@ -1466,6 +1564,31 @@ async function decryptStoredMessage(m, roomId, activeConv, identity) {
     const sameMediaBase = (a, b) => String(a || '').split('?')[0] === String(b || '').split('?')[0]
     if (saved?.archive_version === m.archive_version && saved.raw_message === raw && sameMediaBase(saved.media_url, m.media_url)) {
       return { ...saved, ...m, message: saved.message, _locked: false }
+    }
+  }
+
+  const env = (!dec.locked && !dec.downgraded && !dec.tampered)
+    ? parseEncryptedMediaEnvelope(dec.text)
+    : null
+  if (env) {
+    return {
+      ...m,
+      is_e2e_encrypted: dec.isEncrypted,
+      message: env.caption,
+      ...(dec.isEncrypted ? { raw_message: raw } : {}),
+      _encMedia: {
+        v: env.v,
+        keyB64: env.keyB64,
+        mime: env.mime,
+        name: env.name,
+        size: env.size,
+        kind: env.kind,
+      },
+      _locked: false,
+      _downgraded: false,
+      _e2eeTampered: false,
+      _unencryptedWarning: dec.unencryptedWarning,
+      _e2eeVersion: dec.e2eeVersion,
     }
   }
 
@@ -2236,6 +2359,7 @@ export const useChatStore = create((set, get) => ({
     roomCallsInFlightByRoom.clear()
     roomCallsQueuedByRoom.clear()
     previewDecryptCache.clear()
+    clearEncryptedMediaCache()
     // Drop this APK device's FCM token before the session is cleared, so a
     // signed-out phone cannot keep receiving the previous account's messages.
     disableChatNativePush().catch(() => {})
@@ -2793,6 +2917,7 @@ export const useChatStore = create((set, get) => ({
       // Actually discard the old local identity and caches before generating a
       // new keypair; otherwise getOrCreateIdentityKeypair returns the old key.
       clearUserChatCaches(uid)
+      clearEncryptedMediaCache()
       await clearIdentity(uid)
       const identity = await getOrCreateIdentityKeypair(uid, null, { extractable: true })
       if (!identity) return { success: false, error: 'Could not create a new encryption key' }
@@ -3099,6 +3224,11 @@ export const useChatStore = create((set, get) => ({
               preview = '⚠️ Downgraded message blocked'
             } else if (dec.locked) {
               preview = '🔒 Encrypted Message'
+            } else {
+              const mediaEnv = parseEncryptedMediaEnvelope(dec.text)
+              if (mediaEnv) {
+                preview = mediaEnv.caption || (mediaEnv.kind === 'video' ? 'Video' : 'Photo')
+              }
             }
             return {
               ...c,
@@ -4355,22 +4485,7 @@ export const useChatStore = create((set, get) => ({
             const mid = ev?.payload?.message_id
             const evRoomId = ev?.payload?.room_id || roomId
             if (!mid) return
-            set((s) => {
-              let consumedType = null
-              const messages = s.messages.map((m) => {
-                if (!sameId(m.id, mid) || (evRoomId && !sameId(m.room_id, evRoomId))) return m
-                consumedType = m.message_type
-                return { ...m, media_url: null, view_once_consumed_at: m.view_once_consumed_at || Date.now() }
-              })
-              if (!consumedType) return { messages }
-              const label = consumedType === 'video' ? 'Video (viewed once)' : 'Photo (viewed once)'
-              const conversations = (s.conversations || []).map((c) => (
-                sameId(c.id, evRoomId) && sameId(c.last_message_id, mid)
-                  ? { ...c, last_message: label }
-                  : c
-              ))
-              return { messages, conversations }
-            })
+            markVoConsumedEverywhere(set, get().chatUser?.id, evRoomId, mid)
           })
           .on('presence', { event: 'sync' }, () => {
             if (get().ghostSettings?.hide_online_status || isGroupConversation(get().activeConversation)) {
@@ -4964,8 +5079,16 @@ export const useChatStore = create((set, get) => ({
       )
       const identityNeedsPin = Boolean(get().identityNeedsPassphrase)
       const identity = get().identityKeypair || (identityNeedsPin ? null : await ensureLocalIdentity(get, set))
+      const existingMsg = get().messages.find((m) => sameId(m.id, messageId))
+      if (existingMsg && isEncryptedMediaUrl(existingMsg.media_url) && !existingMsg._encMedia?.keyB64) {
+        toast.error('Unlock your encryption key before editing this caption')
+        return false
+      }
+      const plaintextForPayload = existingMsg?._encMedia?.keyB64
+        ? buildEncryptedMediaEnvelope({ ...existingMsg._encMedia, caption: trimmed })
+        : trimmed
       // Re-encrypt strictly according to room policy (direct chats MUST use v2; no silent v1/plaintext fallback).
-      const payload = await encryptMessageForRoom(trimmed, targetRoomId, activeConv, identity, {
+      const payload = await encryptMessageForRoom(plaintextForPayload, targetRoomId, activeConv, identity, {
         identityNeedsPassphrase: identityNeedsPin,
       })
 
@@ -4981,7 +5104,12 @@ export const useChatStore = create((set, get) => ({
       if (!res.ok || !json.success) return false
 
       if (!sameId(get().chatUser?.id, editor)) return true
-      const edited = { ...json.data?.[0], message: trimmed, raw_message: payload }
+      const edited = {
+        ...json.data?.[0],
+        message: trimmed,
+        raw_message: payload,
+        ...(existingMsg?._encMedia ? { _encMedia: existingMsg._encMedia } : {}),
+      }
       archiveRoomPage(get, set, editor, targetRoomId, [edited], identity)
       if (!sameId(get().activeRoomId, targetRoomId)) return true
       const updatedMessages = get().messages.map((m) => sameId(m.id, messageId)
@@ -5370,7 +5498,10 @@ export const useChatStore = create((set, get) => ({
         created_at: new Date().toISOString(),
         is_read: 0,
         _pending: true,
-        _failed: false
+        _failed: false,
+        ...(sendOptions?.encryptedMediaEnvelope
+          ? { _encryptedMediaEnvelope: sendOptions.encryptedMediaEnvelope }
+          : {}),
       }
       set((state) => ({
         sending: false,
@@ -5391,7 +5522,10 @@ export const useChatStore = create((set, get) => ({
                 _uploadProgress: 100,
                 _failed: false,
                 _failReason: null,
-                media_url: mediaUrl ?? m.media_url
+                media_url: mediaUrl ?? m.media_url,
+                ...(sendOptions?.encryptedMediaEnvelope
+                  ? { _encryptedMediaEnvelope: sendOptions.encryptedMediaEnvelope }
+                  : {}),
               }
             : m
         )
@@ -5417,9 +5551,12 @@ export const useChatStore = create((set, get) => ({
       set({ sending: true })
 
       // Strict E2EE policy: direct rooms MUST use ECDH v2; v1 only allowed on explicit group/legacy rooms.
-      let payloadMessage = text
-      if (text && typeof text === 'string') {
-        payloadMessage = await encryptMessageForRoom(text, targetRoomId, activeConv, identity, {
+      const textToEncrypt = sendOptions?.encryptedMediaEnvelope
+        || existingBubble?._encryptedMediaEnvelope
+        || text
+      let payloadMessage = textToEncrypt
+      if (textToEncrypt && typeof textToEncrypt === 'string') {
+        payloadMessage = await encryptMessageForRoom(textToEncrypt, targetRoomId, activeConv, identity, {
           identityNeedsPassphrase: identityNeedsPin,
         })
       }
@@ -5849,6 +5986,17 @@ export const useChatStore = create((set, get) => ({
             // not be added to the new peer connection.
             if (payload.call_id && !sameId(call.callId, payload.call_id)) return
             get().applyCallIceCandidates(payload.candidates)
+          })
+          .on('broadcast', { event: 'group_call_signal' }, (ev) => {
+            const payload = ev?.payload || {}
+            import('./useGroupCallStore')
+              .then((m) => {
+                const gs = m.useGroupCallStore.getState()
+                if (gs.session && (!payload.group_call_id || sameId(gs.session.groupCallId, payload.group_call_id))) {
+                  gs.wakePolling?.()
+                }
+              })
+              .catch(() => {})
           })
           .on('broadcast', { event: 'incoming_chat' }, (ev) => {
             scheduleConversationsRefresh(get, 150)
@@ -6704,6 +6852,7 @@ export const useChatStore = create((set, get) => ({
     appliedCallCandidates.clear()
     pendingCallCandidates.length = 0
     callAnswerApplied = false
+    activeCallIceBatcher?.dispose?.()
     resetCallRestartState()
     wakeCallPoll()
     if (state.callAbortController) {
@@ -6712,7 +6861,10 @@ export const useChatStore = create((set, get) => ({
     }
     if (state.callPeerConnection) {
       try {
+        state.callPeerConnection.onicecandidate = null
+        state.callPeerConnection.ontrack = null
         state.callPeerConnection.onconnectionstatechange = null
+        state.callPeerConnection.oniceconnectionstatechange = null
         state.callPeerConnection.close()
       } catch {}
       set({ callPeerConnection: null })
@@ -6959,8 +7111,9 @@ export const useChatStore = create((set, get) => ({
     const myId = get().chatUser?.id
     const token = get().chatToken
     if (!pc || !activeCall || !myId || !token || !activeCall.callId) return false
+    const effectiveState = resolveEffectiveCallState(pc.connectionState, pc.iceConnectionState)
     const decision = decideIceRestart({
-      connectionState: pc.connectionState,
+      connectionState: effectiveState,
       signalingState: pc.signalingState,
       attempts: callRestartAttempts,
       inFlight: callRestartInFlight,
@@ -6983,18 +7136,20 @@ export const useChatStore = create((set, get) => ({
 
     callRestartInFlight = true
     callRestartAttempts += 1
-    // The answer to the restart offer must be applicable even though the
-    // first answer already was (applyCallAnswer's exactly-once guard).
-    callAnswerApplied = false
-    // Candidates gathered for the old ufrag must not block the new ones:
-    // the poll re-delivers the full stored list, and re-adding a stale
-    // candidate is harmless while a missed new one is a silent call.
-    appliedCallCandidates.clear()
+    const prevAnswerApplied = callAnswerApplied
+    const prevAppliedCandidates = new Set(appliedCallCandidates)
+    let localOfferReady = false
     try {
       if (typeof pc.restartIce === 'function') pc.restartIce()
       const offer = await pc.createOffer({ iceRestart: true })
       const offerSdp = applyLowDataAudioSdp(offer.sdp)
       await pc.setLocalDescription({ type: offer.type, sdp: offerSdp })
+      localOfferReady = true
+      // Only reset answer/candidate tracking AFTER the new local offer is
+      // active; if createOffer/setLocalDescription threw, stale answers must
+      // never be re-applied to the existing stable connection.
+      callAnswerApplied = false
+      appliedCallCandidates.clear()
       await applyCallAudioBitrate(pc)
       if (activeCall.callType === 'video') {
         await applyCallVideoBitrate(pc, VIDEO_BITRATE_LADDER[callVideoBitrateLevel])
@@ -7004,7 +7159,7 @@ export const useChatStore = create((set, get) => ({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`
+          Authorization: `Bearer ${get().chatToken || token}`
         },
         body: JSON.stringify({
           call_type: activeCall.callType || 'voice',
@@ -7012,7 +7167,7 @@ export const useChatStore = create((set, get) => ({
           call_id: activeCall.callId,
           restart: true,
         }),
-        timeoutMs: 15000,
+        timeoutMs: 12000,
       })
       const json = await res.json().catch(() => null)
       if (!res.ok || !json?.success) {
@@ -7024,19 +7179,26 @@ export const useChatStore = create((set, get) => ({
       return true
     } catch (e) {
       console.warn('call ICE restart offer failed:', e)
+      if (!localOfferReady && get().callPeerConnection === pc) {
+        callAnswerApplied = prevAnswerApplied
+        appliedCallCandidates.clear()
+        prevAppliedCandidates.forEach((k) => appliedCallCandidates.add(k))
+      }
       // Transient signaling failure (weak link): retry after a backoff while
       // budget remains and the connection is still down, instead of waiting
       // for a state event that may never fire again.
       callRestartInFlight = false
-      const stillDown = get().callPeerConnection === pc
-        && (pc.connectionState === 'failed' || pc.connectionState === 'disconnected')
+      const curState = get().callPeerConnection === pc
+        ? resolveEffectiveCallState(pc.connectionState, pc.iceConnectionState)
+        : 'closed'
+      const stillDown = curState === 'failed' || curState === 'disconnected'
       if (stillDown && callRestartAttempts < CALL_ICE_RESTART_MAX_ATTEMPTS && get().activeCall) {
         if (callRestartTimer) clearTimeout(callRestartTimer)
         callRestartTimer = setTimeout(() => {
           callRestartTimer = null
           get().attemptCallIceRestart(reason)
         }, iceRestartRetryDelayMs(callRestartAttempts))
-      } else if (stillDown && pc.connectionState === 'failed' && get().activeCall) {
+      } else if (stillDown && curState === 'failed' && get().activeCall) {
         get().endCall({ reason: 'failed' })
       }
       return false
@@ -7373,28 +7535,22 @@ export const useChatStore = create((set, get) => ({
   // the same "Invalid SDP line" error. Track association is already covered
   // by the media-level `a=msid` line, so drop those redundant lines.
   // (Cross-browser calls: e.g. a Chrome caller -> Firefox callee.)
-  sanitizeRemoteSdp: (sdp) => {
-    if (typeof sdp !== 'string' || !sdp.trim()) return sdp
-    const cleaned = sdp
-      .replace(/a=extmap-allow-mixed\r\n/g, '')
-      .replace(/a=extmap-allow-mixed\n/g, '')
-      .replace(/a=ssrc:\d+ msid:[^\r\n]*(\r?\n|$)/g, '')
-    // The stored SDP lost its final CRLF (the backend stripped it, and older
-    // rows are still trimmed). Chrome rejects the WHOLE description when the
-    // last line has no line terminator — "Failed to parse SessionDescription
-    // ... Invalid SDP line" — so the caller could never apply the answer and
-    // every call sat on "Connecting…". Re-terminate the last line.
-    return /\n$/.test(cleaned) ? cleaned : cleaned + '\r\n'
-  },
+  sanitizeRemoteSdp: (sdp) => sanitizeRemoteSdp(sdp),
 
   // Apply the caller's remote answer exactly once (broadcast and poll both call
   // this). Candidates parked while the answer was missing are released here.
   applyCallAnswer: async (answerSdp) => {
     const pc = get().callPeerConnection
     if (!pc || !answerSdp || callAnswerApplied) return false
+    const trimmedAnswer = String(answerSdp).trim()
+    // After an ICE restart offer, the server may still return the previous
+    // answer_sdp until the callee posts the restart answer. Never re-apply it.
+    if (callLastAppliedAnswerSdp && trimmedAnswer === callLastAppliedAnswerSdp) return false
+    if (pc.signalingState && pc.signalingState !== 'have-local-offer') return false
     callAnswerApplied = true
     try {
       await pc.setRemoteDescription({ type: 'answer', sdp: get().sanitizeRemoteSdp(answerSdp) })
+      callLastAppliedAnswerSdp = trimmedAnswer
     } catch (e) {
       if (get().callPeerConnection === pc) callAnswerApplied = false
       console.warn('set remote answer error:', e)
@@ -7421,12 +7577,17 @@ export const useChatStore = create((set, get) => ({
       if (!pc.remoteDescription) {
         const key = JSON.stringify(init)
         if (!pendingCallCandidates.some((c) => JSON.stringify(c) === key)) {
+          if (pendingCallCandidates.length >= 100) pendingCallCandidates.shift()
           pendingCallCandidates.push(init)
         }
         continue
       }
       const key = typeof raw === 'string' ? raw : JSON.stringify(init)
       if (appliedCallCandidates.has(key)) continue
+      if (appliedCallCandidates.size >= 400) {
+        const oldest = appliedCallCandidates.values().next().value
+        if (oldest !== undefined) appliedCallCandidates.delete(oldest)
+      }
       appliedCallCandidates.add(key)
       try {
         await pc.addIceCandidate(init)
@@ -7463,7 +7624,9 @@ export const useChatStore = create((set, get) => ({
       set({ callRemoteStream: rs })
       if (typeof onTrack === 'function') onTrack(remoteTrack, rs)
     }
-    pc.onconnectionstatechange = () => onStateChange(pc.connectionState)
+    const emitState = () => onStateChange(resolveEffectiveCallState(pc.connectionState, pc.iceConnectionState))
+    pc.onconnectionstatechange = emitState
+    pc.oniceconnectionstatechange = emitState
     return pc
   },
 
@@ -7593,7 +7756,7 @@ export const useChatStore = create((set, get) => ({
     const pendingIceCandidates = []
     let offeredCallId
     let callReady = false
-    const iceBatcher = createIceBatcher(roomId, () => chatToken, () => offeredCallId)
+    const iceBatcher = createIceBatcher(roomId, () => get().chatToken || chatToken, () => offeredCallId)
     activeCallIceBatcher = iceBatcher
     const postIceCandidate = (candidatePayload) => {
       if (!candidatePayload) return
@@ -7652,9 +7815,10 @@ export const useChatStore = create((set, get) => ({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${chatToken}`
+          Authorization: `Bearer ${get().chatToken || chatToken}`
         },
-        body: JSON.stringify({ call_type: callType, offer_sdp: offerSdp })
+        body: JSON.stringify({ call_type: callType, offer_sdp: offerSdp }),
+        timeoutMs: 12000,
       })
       const json = await res.json()
       if (!res.ok || !json.success) {
@@ -7776,7 +7940,7 @@ export const useChatStore = create((set, get) => ({
     startCallOutput(get, isVideo)
 
     try {
-      const answerIceBatcher = createIceBatcher(roomId, () => chatToken, () => activeCall.callId)
+      const answerIceBatcher = createIceBatcher(roomId, () => get().chatToken || chatToken, () => activeCall.callId)
       activeCallIceBatcher = answerIceBatcher
       const pc = get().createCallPeerConnection(
         null,
@@ -7800,7 +7964,8 @@ export const useChatStore = create((set, get) => ({
       if (!offerSdp) {
         try {
           const res = await apiFetch(`/chat/rooms/${roomId}/call/state${activeCall.callId ? `?call_id=${encodeURIComponent(activeCall.callId)}` : ''}`, {
-            headers: { Authorization: `Bearer ${chatToken}` }
+            headers: { Authorization: `Bearer ${get().chatToken || chatToken}` },
+            timeoutMs: 8000,
           })
           const json = await res.json()
           offerSdp = json?.data?.offer_sdp || null
@@ -7815,6 +7980,9 @@ export const useChatStore = create((set, get) => ({
 
       await pc.setRemoteDescription({ type: 'offer', sdp: get().sanitizeRemoteSdp(offerSdp) })
       callAppliedOfferSdp = offerSdp
+      for (const init of pendingCallCandidates.splice(0)) {
+        try { await pc.addIceCandidate(init) } catch { /* stale candidate */ }
+      }
       const answer = await pc.createAnswer()
       const answerSdp = applyLowDataAudioSdp(answer.sdp)
       await pc.setLocalDescription({ type: answer.type, sdp: answerSdp })
@@ -7827,9 +7995,10 @@ export const useChatStore = create((set, get) => ({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${chatToken}`
+          Authorization: `Bearer ${get().chatToken || chatToken}`
         },
-        body: JSON.stringify({ answer_sdp: answerSdp, call_id: activeCall.callId })
+        body: JSON.stringify({ answer_sdp: answerSdp, call_id: activeCall.callId }),
+        timeoutMs: 12000,
       })
       const json = await res.json()
       if (!stillCurrent()) return { success: false, error: 'Call ended' }
@@ -7888,21 +8057,27 @@ export const useChatStore = create((set, get) => ({
     const ringingSince = Date.now()
 
     let didRefreshActiveCall = false
+    let pollFailures = 0
     while (!abort.signal.aborted) {
+      const liveToken = get().chatToken
+      if (!liveToken) break
       try {
         const res = await apiFetch(`/chat/rooms/${roomId}/call/state${callId ? `?call_id=${encodeURIComponent(callId)}` : ''}`, {
-          headers: { Authorization: `Bearer ${chatToken}` },
-          signal: abort.signal
+          headers: { Authorization: `Bearer ${liveToken}` },
+          signal: abort.signal,
+          timeoutMs: 10000,
         })
-        const json = await res.json()
+        const json = await res.json().catch(() => null)
         if (abort.signal.aborted) break
-        if (!res.ok || !json.success) {
+        if (!res.ok || !json?.success) {
           // Transient failures must not kill the poller: stopping ends
           // heartbeats, the row goes stale mid-call, and busy-callers
-          // then ring into a live call. Retry like the catch path below.
-          await waitForCallPollTick(2000)
+          // then ring into a live call. Back off smoothly without hammering.
+          pollFailures += 1
+          await waitForCallPollTick(Math.min(2000 * 2 ** Math.min(pollFailures - 1, 3), CALL_POLL_MAX_BACKOFF_MS))
           continue
         }
+        pollFailures = 0
         const call = json.data || {}
         const state = call.state || 'idle'
 
@@ -7982,11 +8157,15 @@ export const useChatStore = create((set, get) => ({
           break
         }
 
-        await waitForCallPollTick(CALL_STATE_POLL_MS)
+        await waitForCallPollTick(callStatePollDelayMs({
+          serverState: state,
+          connectionState: get().callConnectionState,
+        }))
       } catch (e) {
-        if (e.name === 'AbortError') break
+        if (abort.signal.aborted) break
+        pollFailures += 1
         console.warn('poll call state error:', e)
-        await waitForCallPollTick(2000)
+        await waitForCallPollTick(Math.min(2000 * 2 ** Math.min(pollFailures - 1, 3), CALL_POLL_MAX_BACKOFF_MS))
       }
     }
   },
@@ -8220,38 +8399,65 @@ export const useChatStore = create((set, get) => ({
     }
   },
 
-  // Receiver finished viewing a view-once photo/video: burn it server-side
-  // (media_url blanked for everyone) and patch the local bubble at once.
+  isViewOnceConsumed: (messageId) => isVoConsumedLocally(get().chatUser?.id, messageId),
+
+  markViewOnceConsumedLocally: (roomId, messageId) => {
+    markVoConsumedEverywhere(set, get().chatUser?.id, roomId, messageId)
+  },
+
+  // Receiver viewed a view-once photo/video: lock it locally IMMEDIATELY
+  // (preventing double-open on rapid taps, stale polls, or reloads) and burn
+  // it server-side with bounded retry + keepalive so transient blips never
+  // leave the file viewable a second time.
   consumeViewOnceMessage: async (roomId, messageId) => {
+    const uid = get().chatUser?.id
     const token = get().chatToken
-    if (!token || !roomId || !messageId) return { success: false }
+    if (!roomId || !messageId) return { success: false }
+    // Optimistically lock BEFORE any network await so a second tap or reload
+    // can never reopen this message even if the server POST is slow or fails.
+    markVoConsumedEverywhere(set, uid, roomId, messageId)
+    if (!token) return { success: false }
+    const dedupeKey = `${roomId}:${messageId}`
+    if (viewOnceConsumeInFlight.has(dedupeKey)) {
+      return viewOnceConsumeInFlight.get(dedupeKey)
+    }
+    const task = (async () => {
+      const delays = [0, 1000, 2500]
+      let lastError = null
+      for (let attempt = 0; attempt < delays.length; attempt += 1) {
+        if (delays[attempt]) await new Promise((r) => setTimeout(r, delays[attempt]))
+        const liveToken = get().chatToken
+        if (!liveToken) break
+        try {
+          const res = await apiFetch(`/chat/rooms/${roomId}/messages/${messageId}/view-once-consume`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${liveToken}` },
+            keepalive: true,
+            timeoutMs: 15000,
+          })
+          const json = await res.json().catch(() => null)
+          if (res.ok && json?.success) {
+            markVoConsumedEverywhere(set, uid, roomId, messageId)
+            return { success: true }
+          }
+          // Non-retryable client errors (already deleted, not recipient, etc.)
+          if (res.status >= 400 && res.status < 500 && res.status !== 429) {
+            return { success: false, error: json?.error }
+          }
+          lastError = json?.error || null
+        } catch {
+          lastError = 'Network error'
+        }
+      }
+      return { success: false, error: lastError }
+    })()
+    viewOnceConsumeInFlight.set(dedupeKey, task)
     try {
-      const res = await apiFetch(`/chat/rooms/${roomId}/messages/${messageId}/view-once-consume`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-        timeoutMs: 15000,
-      })
-      const json = await res.json().catch(() => null)
-      if (!res.ok || !json?.success) return { success: false, error: json?.error }
-      set((s) => {
-        let consumedType = null
-        const messages = s.messages.map((m) => {
-          if (!sameId(m.id, messageId) || !sameId(m.room_id, roomId)) return m
-          consumedType = m.message_type
-          return { ...m, media_url: null, view_once_consumed_at: m.view_once_consumed_at || Date.now() }
-        })
-        if (!consumedType) return { messages }
-        const label = consumedType === 'video' ? 'Video (viewed once)' : 'Photo (viewed once)'
-        const conversations = (s.conversations || []).map((c) => (
-          sameId(c.id, roomId) && sameId(c.last_message_id, messageId)
-            ? { ...c, last_message: label }
-            : c
-        ))
-        return { messages, conversations }
-      })
-      return { success: true }
-    } catch {
-      return { success: false }
+      return await task
+    } finally {
+      if (viewOnceConsumeInFlight.get(dedupeKey) === task) {
+        viewOnceConsumeInFlight.delete(dedupeKey)
+      }
     }
   },
 
@@ -9067,6 +9273,7 @@ export const useChatStore = create((set, get) => ({
               text: dec.text || '',
               note: dec.note || item.note || '',
               room_title: dec.room_title || '',
+              ...(dec._encMedia ? { _encMedia: dec._encMedia } : {}),
               locked: Boolean(dec.locked),
             }
           })
@@ -9117,6 +9324,7 @@ export const useChatStore = create((set, get) => ({
           room_title: String(roomTitle || '').trim(),
           sender_name: String(message.sender_name || message.username || '').trim(),
           message_type: message.message_type || 'text',
+          ...(message._encMedia ? { _encMedia: message._encMedia } : {}),
         },
         uid,
         identity
@@ -9126,7 +9334,7 @@ export const useChatStore = create((set, get) => ({
         ? new Date().toISOString().slice(0, 10)
         : createdIso.toISOString().slice(0, 10)
 
-      const mediaUrl = await mediaForSharing(message, roomId, uid, identity, token)
+      const mediaUrl = await mediaForSharing(message, roomId, uid, identity, token, { sameRoomMemory: true })
       if (!sameId(get().chatUser?.id, uid)) return { success: false, error: 'Session changed' }
       const res = await apiFetch('/chat/memories', {
         method: 'POST',
@@ -9180,6 +9388,7 @@ export const useChatStore = create((set, get) => ({
               room_title: existing.room_title || '',
               sender_name: existing.sender_name || '',
               message_type: existing.message_type || 'text',
+              ...(existing._encMedia ? { _encMedia: existing._encMedia } : {}),
             },
             uid,
             identity
@@ -9537,6 +9746,11 @@ if (typeof window !== 'undefined') {
   // died while backgrounded. No-op when no call is active.
   const resumeCallOnForeground = () => {
     try { useChatStore.getState().resumeCallTransport?.() } catch { /* ignore */ }
+    import('./useGroupCallStore')
+      .then((m) => {
+        try { m.useGroupCallStore.getState().resumeGroupCallTransport?.() } catch { /* ignore */ }
+      })
+      .catch(() => {})
     // Hidden WebViews throttle the live-location interval the same way;
     // publish a fresh fix immediately on return to the foreground.
     try { tickLiveLocation(useChatStore.getState, useChatStore.setState).catch(() => {}) } catch { /* ignore */ }

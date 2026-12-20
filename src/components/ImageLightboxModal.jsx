@@ -21,6 +21,12 @@ import {
   ZoomOut,
 } from 'lucide-react'
 import { getAvatarCandidates, getChatPhotoCandidates, resolveMediaUrl } from '../config'
+import { useDecryptedMediaUrl } from '../hooks/useDecryptedMediaUrl'
+import {
+  getOrDecryptMediaBlob,
+  getOrDecryptMediaUrl,
+  isEncryptedMediaMessage,
+} from '../utils/encryptedMedia'
 import { formatMessageDateDivider, formatMessageTime } from '../utils/chatUiHelpers'
 import {
   VIEWER_MAX_ZOOM,
@@ -30,13 +36,17 @@ import {
   clampZoom,
   classifySwipeGesture,
   computeDismissDragVisuals,
+  computeFocalZoomPan,
   computeLightboxViewportBox,
   computePinchZoom,
   computeStageMediaBounds,
   computeTapZoomTarget,
+  computeWheelZoom,
+  getRotatedMediaSize,
 } from '../utils/imageViewerHelpers'
 import { protectedMediaProps } from '../utils/screenProtection'
 import RetryableChatImage from './RetryableChatImage'
+import { EncryptedMediaImage } from './EncryptedMedia'
 
 function formatViewerTimestamp(isoString) {
   if (!isoString) return ''
@@ -115,8 +125,9 @@ function LightboxThumbnail({ item, index, total, isActive, isCompactHeight, isLi
           <ImageOff className="w-4 h-4" />
         </span>
       ) : (
-        <RetryableChatImage
-          src={item.url}
+        <EncryptedMediaImage
+          message={item.message}
+          fallbackSrc={item.url}
           alt=""
           onFailed={() => setFailedUrl(item.url)}
           className="w-full h-full object-cover"
@@ -178,6 +189,8 @@ function ImageLightboxContent({
   const [expandedCaptionKey, setExpandedCaptionKey] = useState(null)
   const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 })
   const [isDraggingStage, setIsDraggingStage] = useState(false)
+  const [isPinching, setIsPinching] = useState(false)
+  const [isWheeling, setIsWheeling] = useState(false)
   const [isSmoothTransforming, setIsSmoothTransforming] = useState(false)
   const [retrySeed, setRetrySeed] = useState(0)
   const [hasEntered, setHasEntered] = useState(false)
@@ -238,8 +251,30 @@ function ImageLightboxContent({
   const tapTimerRef = useRef(null)
   const copiedTimerRef = useRef(null)
   const smoothTimerRef = useRef(null)
+  const wheelTimerRef = useRef(null)
   const suppressClickRef = useRef(false)
+  const recentPinchUntilRef = useRef(0)
   const pinchStateRef = useRef(null)
+  const encMedia = useDecryptedMediaUrl(
+    isAvatarPreview ? null : (currentPreview?.message || null),
+    selectedPreviewImage,
+    { enabled: !isAvatarPreview && Boolean(currentPreview?.message) }
+  )
+  const displaySrc = !isAvatarPreview && encMedia.encrypted ? encMedia.url : selectedPreviewImage
+  const effectiveImageFailed = previewImageFailed || (!isAvatarPreview && encMedia.encrypted && (encMedia.status === 'error' || encMedia.status === 'locked'))
+  const isDecryptLocked = !isAvatarPreview && encMedia.encrypted && encMedia.status === 'locked'
+  const isDecryptLoading = !isAvatarPreview && encMedia.encrypted && encMedia.status === 'loading'
+
+  const zoomRef = useRef(previewZoom)
+  const panRef = useRef(panOffset)
+  const rotationRef = useRef(previewRotation)
+  const failedRef = useRef(effectiveImageFailed)
+  const viewportBoxRef = useRef(viewportBox)
+  zoomRef.current = previewZoom
+  panRef.current = panOffset
+  rotationRef.current = previewRotation
+  failedRef.current = effectiveImageFailed
+  viewportBoxRef.current = viewportBox
 
   const hasPrev = previewImages.length > 1 && previewIndex > 0
   const hasNext = previewImages.length > 1 && previewIndex < previewImages.length - 1
@@ -249,13 +284,13 @@ function ImageLightboxContent({
       ? currentPreview.url
       : ''
 
-  const isImageLoaded = loadedSrc === selectedPreviewImage
+  const isImageLoaded = Boolean(displaySrc && loadedSrc === displaySrc)
   const captionText = currentPreview?.caption ? String(currentPreview.caption).trim() : ''
   const captionKey = `${previewIndex}:${currentPreview?.id || selectedPreviewImage}`
   const isCaptionExpanded = expandedCaptionKey === captionKey
   const isLongCaption = captionText.length > 110 || captionText.includes('\n')
   const hasActiveTransform = previewZoom > 1.01 || ((Number(previewRotation) || 0) % 360 !== 0)
-  const effectiveChromeHidden = chromeHidden && !previewImageFailed && !isClosingPreview && previewZoom <= 1.01
+  const effectiveChromeHidden = chromeHidden && !effectiveImageFailed && !isClosingPreview && previewZoom <= 1.01
   const mediaBounds = useMemo(
     () => (stageSize
       ? computeStageMediaBounds({
@@ -278,7 +313,7 @@ function ImageLightboxContent({
   const timeOrSubtitle = currentPreview?.subtitle
     || (currentPreview?.created_at ? formatViewerTimestamp(currentPreview.created_at) : '')
     || (isAvatarPreview ? 'Profile Photo' : 'Shared Photo')
-  const resolutionBadge = !isAvatarPreview && naturalDims?.src === selectedPreviewImage && naturalDims.w > 0
+  const resolutionBadge = !isAvatarPreview && naturalDims?.src === displaySrc && naturalDims.w > 0
     ? `${naturalDims.w}×${naturalDims.h}`
     : ''
 
@@ -287,6 +322,7 @@ function ImageLightboxContent({
     if (tapTimerRef.current) clearTimeout(tapTimerRef.current)
     if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current)
     if (smoothTimerRef.current) clearTimeout(smoothTimerRef.current)
+    if (wheelTimerRef.current) clearTimeout(wheelTimerRef.current)
   }, [])
 
   // Clear entrance animation fill classes once entry finishes so tap-to-hide chrome transitions smoothly.
@@ -375,15 +411,24 @@ function ImageLightboxContent({
   useEffect(() => {
     if (isAvatarPreview || previewImages.length <= 1 || typeof window === 'undefined') return undefined
     const neighbors = [
-      previewImages[(previewIndex + 1) % previewImages.length]?.url,
-      previewImages[(previewIndex - 1 + previewImages.length) % previewImages.length]?.url,
-    ].filter((u) => u && u !== selectedPreviewImage)
+      previewImages[(previewIndex + 1) % previewImages.length],
+      previewImages[(previewIndex - 1 + previewImages.length) % previewImages.length],
+    ].filter((item) => item?.url && item.url !== selectedPreviewImage)
 
-    const preloaded = neighbors.map((url) => {
+    const preloaded = []
+    neighbors.forEach((item) => {
+      if (isEncryptedMediaMessage(item.message)) {
+        if (item.message?._encMedia?.keyB64) {
+          getOrDecryptMediaUrl(item.message, getChatPhotoCandidates(item.message.media_url), {
+            roomId: item.message.room_id,
+          }).catch(() => {})
+        }
+        return
+      }
       const img = new window.Image()
       img.referrerPolicy = 'no-referrer'
-      img.src = url
-      return img
+      img.src = item.url
+      preloaded.push(img)
     })
     return () => {
       preloaded.forEach((img) => { img.src = '' })
@@ -396,32 +441,53 @@ function ImageLightboxContent({
     smoothTimerRef.current = setTimeout(() => setIsSmoothTransforming(false), 240)
   }, [])
 
+  // Un-transformed CSS layout dimensions avoid transition distortion and
+  // rotated bounding-box inflation when clamping pan limits.
+  const getBaseMediaSize = useCallback(() => {
+    const el = imgElementRef.current
+    if (!el) return { width: 0, height: 0 }
+    if (el.offsetWidth > 0 && el.offsetHeight > 0) {
+      return { width: el.offsetWidth, height: el.offsetHeight }
+    }
+    const rect = el.getBoundingClientRect()
+    const z = Math.max(1, zoomRef.current || 1)
+    return { width: rect.width / z, height: rect.height / z }
+  }, [])
+
   const applyZoom = useCallback((nextZoomOrUpdater, nextPan = null) => {
     triggerSmoothTransform()
     setPreviewZoom((prev) => {
       const raw = typeof nextZoomOrUpdater === 'function' ? nextZoomOrUpdater(prev) : nextZoomOrUpdater
       const clamped = clampZoom(raw)
+      zoomRef.current = clamped
       if (clamped <= 1.01) {
-        setPanOffset({ x: 0, y: 0 })
+        const zero = { x: 0, y: 0 }
+        panRef.current = zero
+        setPanOffset(zero)
         return VIEWER_MIN_ZOOM
       }
       if (nextPan) {
+        panRef.current = nextPan
         setPanOffset(nextPan)
       } else {
-        const rect = imgElementRef.current?.getBoundingClientRect()
-        setPanOffset((currPan) =>
-          clampPanOffset(currPan, {
+        const base = getBaseMediaSize()
+        const rotated = getRotatedMediaSize(base.width, base.height, rotationRef.current)
+        const vp = viewportBoxRef.current
+        setPanOffset((currPan) => {
+          const clampedPan = clampPanOffset(currPan, {
             zoom: clamped,
-            mediaWidth: rect ? rect.width / Math.max(1, prev) : 0,
-            mediaHeight: rect ? rect.height / Math.max(1, prev) : 0,
-            viewportWidth: viewportBox.width || (typeof window !== 'undefined' ? window.innerWidth : 0),
-            viewportHeight: viewportBox.height || (typeof window !== 'undefined' ? window.innerHeight : 0),
+            mediaWidth: rotated.width,
+            mediaHeight: rotated.height,
+            viewportWidth: vp.width || (typeof window !== 'undefined' ? window.innerWidth : 0),
+            viewportHeight: vp.height || (typeof window !== 'undefined' ? window.innerHeight : 0),
           })
-        )
+          panRef.current = clampedPan
+          return clampedPan
+        })
       }
       return clamped
     })
-  }, [setPanOffset, setPreviewZoom, triggerSmoothTransform, viewportBox.height, viewportBox.width])
+  }, [getBaseMediaSize, setPanOffset, setPreviewZoom, triggerSmoothTransform])
 
   const resetAllTransforms = useCallback(() => {
     triggerSmoothTransform()
@@ -431,111 +497,216 @@ function ImageLightboxContent({
   }, [setPanOffset, setPreviewRotation, setPreviewZoom, triggerSmoothTransform])
 
   const handleCopyWithFeedback = useCallback(() => {
-    handleCopyMedia(selectedPreviewImage)
+    handleCopyMedia(displaySrc || selectedPreviewImage, currentPreview?.message || null)
     setCopiedNotice(true)
     if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current)
     copiedTimerRef.current = setTimeout(() => setCopiedNotice(false), 1600)
-  }, [handleCopyMedia, selectedPreviewImage])
+  }, [handleCopyMedia, displaySrc, selectedPreviewImage, currentPreview?.message])
 
   const handleRetryFailedImage = useCallback(() => {
     const originalUrl = currentPreview?.url || selectedPreviewImage
     setPreviewImageFailed(false)
     setLoadedSrc(null)
     setRetrySeed((s) => s + 1)
+    if (!isAvatarPreview && encMedia.encrypted) {
+      encMedia.retry()
+      return
+    }
     if (originalUrl) {
       setSelectedPreviewImage(originalUrl)
     }
-  }, [currentPreview?.url, selectedPreviewImage, setPreviewImageFailed, setSelectedPreviewImage])
+  }, [currentPreview?.url, encMedia, isAvatarPreview, selectedPreviewImage, setPreviewImageFailed, setSelectedPreviewImage])
 
-  // Attach non-passive wheel listener on the stage so mouse-wheel zoom prevents
-  // unwanted background scrolling without passive-listener warnings.
+  // Attach non-passive wheel and touch listeners directly on the stage so:
+  // 1. Trackpad/mouse wheel zooms smoothly toward the cursor without dropped micro-events.
+  // 2. Two-finger pinch prevents browser viewport zoom hijack, scales around the
+  //    pinch midpoint, supports simultaneous two-finger panning, and clamps bounds live.
   useEffect(() => {
     const el = stageRef.current
     if (!el) return undefined
+
+    const getCenter = () => {
+      const rect = el.getBoundingClientRect()
+      return {
+        x: rect.left + rect.width / 2,
+        y: rect.top + rect.height / 2,
+      }
+    }
+
     const onWheel = (e) => {
-      if (previewImageFailed) return
+      if (failedRef.current) return
       e.preventDefault()
-      const delta = -e.deltaY * 0.0022
-      if (Math.abs(delta) < 0.01) return
-      setIsSmoothTransforming(false)
-      setPreviewZoom((prev) => {
-        const next = clampZoom(prev + delta)
-        if (next <= 1.01) {
-          setPanOffset({ x: 0, y: 0 })
-          return VIEWER_MIN_ZOOM
-        }
-        const rect = imgElementRef.current?.getBoundingClientRect()
-        setPanOffset((currPan) =>
-          clampPanOffset(currPan, {
-            zoom: next,
-            mediaWidth: rect ? rect.width / Math.max(1, prev) : 0,
-            mediaHeight: rect ? rect.height / Math.max(1, prev) : 0,
-            viewportWidth: viewportBox.width || window.innerWidth,
-            viewportHeight: viewportBox.height || window.innerHeight,
-          })
-        )
-        return next
-      })
-    }
-    el.addEventListener('wheel', onWheel, { passive: false })
-    return () => el.removeEventListener('wheel', onWheel)
-  }, [previewImageFailed, setPanOffset, setPreviewZoom, viewportBox.height, viewportBox.width])
+      const currZoom = zoomRef.current
+      const nextZoom = computeWheelZoom(currZoom, e.deltaY, e.deltaMode)
+      if (Math.abs(nextZoom - currZoom) < 0.001 && nextZoom > VIEWER_MIN_ZOOM) return
 
-  const handleStageTouchStart = useCallback((e) => {
-    if (e.target instanceof Element && e.target.closest('button')) return
-    if (e.touches.length === 1 && previewZoom <= 1.01) {
-      swipeTouchStartRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY, active: true }
-    } else if (e.touches.length === 2) {
-      swipeTouchStartRef.current = { x: 0, y: 0, active: false }
-      isPanningRef.current = false
-      gestureStartRef.current = null
-      setIsDraggingStage(false)
-      setDragOffset({ x: 0, y: 0 })
-      const dist = Math.hypot(
-        e.touches[0].clientX - e.touches[1].clientX,
-        e.touches[0].clientY - e.touches[1].clientY
-      )
-      touchDistRef.current = dist
-      pinchStateRef.current = { startDist: dist, startZoom: previewZoom }
-    }
-  }, [isPanningRef, previewZoom, swipeTouchStartRef, touchDistRef])
-
-  const handleStageTouchMove = useCallback((e) => {
-    if (e.touches.length === 2 && pinchStateRef.current) {
-      const dist = Math.hypot(
-        e.touches[0].clientX - e.touches[1].clientX,
-        e.touches[0].clientY - e.touches[1].clientY
-      )
-      const nextZoom = computePinchZoom(
-        pinchStateRef.current.startZoom,
-        pinchStateRef.current.startDist,
-        dist,
-        VIEWER_MIN_ZOOM,
-        VIEWER_MAX_ZOOM
-      )
-      touchDistRef.current = dist
-      suppressClickRef.current = true
       setIsSmoothTransforming(false)
-      setPreviewZoom(nextZoom)
+      setIsWheeling(true)
+      if (wheelTimerRef.current) clearTimeout(wheelTimerRef.current)
+      wheelTimerRef.current = setTimeout(() => setIsWheeling(false), 140)
+
       if (nextZoom <= 1.01) {
+        zoomRef.current = VIEWER_MIN_ZOOM
+        panRef.current = { x: 0, y: 0 }
+        setPreviewZoom(VIEWER_MIN_ZOOM)
         setPanOffset({ x: 0, y: 0 })
+        return
       }
-    }
-  }, [setPanOffset, setPreviewZoom, touchDistRef])
 
-  const handleStageTouchEnd = useCallback((e) => {
-    if (e.touches.length < 2) {
-      if (pinchStateRef.current) {
+      const center = getCenter()
+      const base = getBaseMediaSize()
+      const vp = viewportBoxRef.current
+      const nextPan = computeFocalZoomPan({
+        focalX: e.clientX,
+        focalY: e.clientY,
+        centerX: center.x,
+        centerY: center.y,
+        currentZoom: currZoom,
+        nextZoom,
+        currentPan: panRef.current,
+        mediaWidth: base.width,
+        mediaHeight: base.height,
+        viewportWidth: vp.width || window.innerWidth,
+        viewportHeight: vp.height || window.innerHeight,
+        rotation: rotationRef.current,
+      })
+      zoomRef.current = nextZoom
+      panRef.current = nextPan
+      setPreviewZoom(nextZoom)
+      setPanOffset(nextPan)
+    }
+
+    const onTouchStart = (e) => {
+      if (e.target instanceof Element && e.target.closest('button')) return
+      if (e.touches.length === 1 && zoomRef.current <= 1.01) {
+        swipeTouchStartRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY, active: true }
+      } else if (e.touches.length === 2) {
+        if (failedRef.current) return
+        e.preventDefault()
+        swipeTouchStartRef.current = { x: 0, y: 0, active: false }
+        isPanningRef.current = false
+        gestureStartRef.current = null
+        setIsDraggingStage(false)
+        setIsSmoothTransforming(false)
+        setIsPinching(true)
+        setDragOffset({ x: 0, y: 0 })
+        if (tapTimerRef.current) {
+          clearTimeout(tapTimerRef.current)
+          tapTimerRef.current = null
+        }
+        const t0 = e.touches[0]
+        const t1 = e.touches[1]
+        const dist = Math.max(1, Math.hypot(t0.clientX - t1.clientX, t0.clientY - t1.clientY))
+        const midX = (t0.clientX + t1.clientX) / 2
+        const midY = (t0.clientY + t1.clientY) / 2
+        touchDistRef.current = dist
+        pinchStateRef.current = {
+          prevDist: dist,
+          prevMidX: midX,
+          prevMidY: midY,
+        }
         suppressClickRef.current = true
-        setTimeout(() => { suppressClickRef.current = false }, 80)
       }
-      pinchStateRef.current = null
-      touchDistRef.current = null
     }
-    if (e.touches.length === 0) {
-      swipeTouchStartRef.current = { x: 0, y: 0, active: false }
+
+    const onTouchMove = (e) => {
+      if (e.touches.length === 2 && pinchStateRef.current) {
+        e.preventDefault()
+        const t0 = e.touches[0]
+        const t1 = e.touches[1]
+        const dist = Math.max(1, Math.hypot(t0.clientX - t1.clientX, t0.clientY - t1.clientY))
+        const midX = (t0.clientX + t1.clientX) / 2
+        const midY = (t0.clientY + t1.clientY) / 2
+        const ps = pinchStateRef.current
+        const currZoom = zoomRef.current
+        const nextZoom = computePinchZoom(currZoom, ps.prevDist, dist, VIEWER_MIN_ZOOM, VIEWER_MAX_ZOOM)
+        const panDeltaX = midX - ps.prevMidX
+        const panDeltaY = midY - ps.prevMidY
+        const center = getCenter()
+        const base = getBaseMediaSize()
+        const vp = viewportBoxRef.current
+        const nextPan = computeFocalZoomPan({
+          focalX: midX,
+          focalY: midY,
+          centerX: center.x,
+          centerY: center.y,
+          currentZoom: currZoom,
+          nextZoom,
+          currentPan: panRef.current,
+          panDeltaX,
+          panDeltaY,
+          mediaWidth: base.width,
+          mediaHeight: base.height,
+          viewportWidth: vp.width || window.innerWidth,
+          viewportHeight: vp.height || window.innerHeight,
+          rotation: rotationRef.current,
+        })
+        ps.prevDist = dist
+        ps.prevMidX = midX
+        ps.prevMidY = midY
+        touchDistRef.current = dist
+        zoomRef.current = nextZoom
+        panRef.current = nextPan
+        setPreviewZoom(nextZoom)
+        setPanOffset(nextPan)
+      }
     }
-  }, [swipeTouchStartRef, touchDistRef])
+
+    const onTouchEnd = (e) => {
+      if (e.touches.length < 2 && pinchStateRef.current) {
+        pinchStateRef.current = null
+        touchDistRef.current = null
+        setIsPinching(false)
+        recentPinchUntilRef.current = performance.now() + 260
+        suppressClickRef.current = true
+        setTimeout(() => {
+          if (!pinchStateRef.current) suppressClickRef.current = false
+        }, 120)
+
+        if (zoomRef.current <= 1.04) {
+          triggerSmoothTransform()
+          zoomRef.current = VIEWER_MIN_ZOOM
+          panRef.current = { x: 0, y: 0 }
+          setPreviewZoom(VIEWER_MIN_ZOOM)
+          setPanOffset({ x: 0, y: 0 })
+        } else if (e.touches.length === 1) {
+          // Seamlessly hand off remaining finger to 1-finger panning.
+          const rem = e.touches[0]
+          isPanningRef.current = true
+          setIsDraggingStage(true)
+          panStartRef.current = {
+            x: rem.clientX - panRef.current.x,
+            y: rem.clientY - panRef.current.y,
+          }
+        }
+      }
+      if (e.touches.length === 0) {
+        swipeTouchStartRef.current = { x: 0, y: 0, active: false }
+      }
+    }
+
+    el.addEventListener('wheel', onWheel, { passive: false })
+    el.addEventListener('touchstart', onTouchStart, { passive: false })
+    el.addEventListener('touchmove', onTouchMove, { passive: false })
+    el.addEventListener('touchend', onTouchEnd, { passive: true })
+    el.addEventListener('touchcancel', onTouchEnd, { passive: true })
+    return () => {
+      el.removeEventListener('wheel', onWheel)
+      el.removeEventListener('touchstart', onTouchStart)
+      el.removeEventListener('touchmove', onTouchMove)
+      el.removeEventListener('touchend', onTouchEnd)
+      el.removeEventListener('touchcancel', onTouchEnd)
+    }
+  }, [
+    getBaseMediaSize,
+    isPanningRef,
+    panStartRef,
+    setPanOffset,
+    setPreviewZoom,
+    swipeTouchStartRef,
+    touchDistRef,
+    triggerSmoothTransform,
+  ])
 
   const handleStagePointerDown = useCallback((e) => {
     if (e.target instanceof Element && e.target.closest('button')) return
@@ -579,7 +750,7 @@ function ImageLightboxContent({
   const handleStagePointerMove = useCallback((e) => {
     if (!activePointersRef.current.has(e.pointerId)) return
     activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
-    if (activePointersRef.current.size >= 2) return
+    if (pinchStateRef.current || activePointersRef.current.size >= 2) return
 
     const start = gestureStartRef.current
     if (!start) return
@@ -596,23 +767,26 @@ function ImageLightboxContent({
     }
     if (!start.moved) return
 
-    if (previewZoom > 1.01 && isPanningRef.current) {
-      const rect = imgElementRef.current?.getBoundingClientRect()
+    if (zoomRef.current > 1.01 && isPanningRef.current) {
+      const base = getBaseMediaSize()
+      const rotated = getRotatedMediaSize(base.width, base.height, rotationRef.current)
+      const vp = viewportBoxRef.current
       const clamped = clampPanOffset(
         { x: e.clientX - panStartRef.current.x, y: e.clientY - panStartRef.current.y },
         {
-          zoom: previewZoom,
-          mediaWidth: rect ? rect.width / Math.max(1, previewZoom) : 0,
-          mediaHeight: rect ? rect.height / Math.max(1, previewZoom) : 0,
-          viewportWidth: viewportBox.width || (typeof window !== 'undefined' ? window.innerWidth : 0),
-          viewportHeight: viewportBox.height || (typeof window !== 'undefined' ? window.innerHeight : 0),
+          zoom: zoomRef.current,
+          mediaWidth: rotated.width,
+          mediaHeight: rotated.height,
+          viewportWidth: vp.width || (typeof window !== 'undefined' ? window.innerWidth : 0),
+          viewportHeight: vp.height || (typeof window !== 'undefined' ? window.innerHeight : 0),
         }
       )
+      panRef.current = clamped
       setPanOffset(clamped)
       return
     }
 
-    if (previewZoom <= 1.01 && !previewImageFailed) {
+    if (zoomRef.current <= 1.01 && !failedRef.current && performance.now() >= recentPinchUntilRef.current) {
       setIsDraggingStage(true)
       if (!start.axis) {
         start.axis = Math.abs(dy) > Math.abs(dx) * 1.15 ? 'y' : 'x'
@@ -624,11 +798,16 @@ function ImageLightboxContent({
         setDragOffset({ x: dx * resistance, y: 0 })
       }
     }
-  }, [isPanningRef, panStartRef, previewImageFailed, previewImages.length, previewZoom, setPanOffset, viewportBox.height, viewportBox.width])
+  }, [getBaseMediaSize, isPanningRef, panStartRef, previewImages.length, setPanOffset])
 
   const finishStagePointer = useCallback((e, isCancel = false) => {
     activePointersRef.current.delete(e.pointerId)
     try { e.currentTarget.releasePointerCapture(e.pointerId) } catch {}
+
+    if (pinchStateRef.current) {
+      setIsDraggingStage(false)
+      return
+    }
 
     const wasPanning = isPanningRef.current
     isPanningRef.current = false
@@ -639,7 +818,7 @@ function ImageLightboxContent({
       gestureStartRef.current = null
     }
 
-    if (isCancel || !start) {
+    if (isCancel || !start || performance.now() < recentPinchUntilRef.current) {
       setDragOffset({ x: 0, y: 0 })
       return
     }
@@ -650,7 +829,7 @@ function ImageLightboxContent({
       const dx = e.clientX - start.x
       const dy = e.clientY - start.y
 
-      if (!wasPanning && previewZoom <= 1.01 && !previewImageFailed) {
+      if (!wasPanning && zoomRef.current <= 1.01 && !failedRef.current) {
         const action = classifySwipeGesture({
           dx: start.axis === 'y' ? 0 : dx,
           dy: start.axis === 'x' ? 0 : dy,
@@ -689,29 +868,35 @@ function ImageLightboxContent({
       return
     }
 
-    if (previewImageFailed) return
+    if (failedRef.current) return
 
     const now = performance.now()
     const prevTap = lastTapRef.current
     if (now - prevTap.time < 260 && Math.hypot(e.clientX - prevTap.x, e.clientY - prevTap.y) < 30) {
-      // Double tap / double click: toggle smart centered zoom.
+      // Double tap / double click: toggle smart zoom anchored to stage center.
       if (tapTimerRef.current) {
         clearTimeout(tapTimerRef.current)
         tapTimerRef.current = null
       }
       lastTapRef.current = { time: 0, x: 0, y: 0 }
+      const base = getBaseMediaSize()
+      const stageRect = stageRef.current?.getBoundingClientRect() || imgElementRef.current?.getBoundingClientRect()
+      const vp = viewportBoxRef.current
       const target = computeTapZoomTarget({
         clientX: e.clientX,
         clientY: e.clientY,
-        rect: imgElementRef.current?.getBoundingClientRect(),
-        currentZoom: previewZoom,
-        viewportWidth: viewportBox.width || (typeof window !== 'undefined' ? window.innerWidth : 0),
-        viewportHeight: viewportBox.height || (typeof window !== 'undefined' ? window.innerHeight : 0),
+        rect: stageRect,
+        currentZoom: zoomRef.current,
+        viewportWidth: vp.width || (typeof window !== 'undefined' ? window.innerWidth : 0),
+        viewportHeight: vp.height || (typeof window !== 'undefined' ? window.innerHeight : 0),
+        mediaWidth: base.width,
+        mediaHeight: base.height,
+        rotation: rotationRef.current,
       })
       applyZoom(target.zoom, target.panOffset)
     } else {
       lastTapRef.current = { time: now, x: e.clientX, y: e.clientY }
-      if (previewZoom <= 1.01) {
+      if (zoomRef.current <= 1.01) {
         if (tapTimerRef.current) clearTimeout(tapTimerRef.current)
         tapTimerRef.current = setTimeout(() => {
           setChromeHidden((prev) => !prev)
@@ -721,27 +906,26 @@ function ImageLightboxContent({
     }
   }, [
     applyZoom,
+    getBaseMediaSize,
     handleClosePreview,
     handleNextPreview,
     handlePrevPreview,
     isPanningRef,
     moreMenuOpen,
-    previewImageFailed,
     previewImages.length,
-    previewZoom,
-    viewportBox.height,
-    viewportBox.width,
   ])
 
+  const isDirectGesture = isDraggingStage || isPinching || isWheeling
   const imageTransformStyle = {
     transform: previewZoom > 1.01
       ? `translate3d(${panOffset.x}px, ${panOffset.y}px, 0) scale(${previewZoom}) rotate(${rotationTracker.visual}deg)`
       : `translate3d(${dragOffset.x}px, ${dragOffset.y}px, 0) scale(${dismissVisuals.scale}) rotate(${rotationTracker.visual}deg)`,
-    transition: isDraggingStage
+    transition: isDirectGesture
       ? 'none'
       : isSmoothTransforming
         ? 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)'
         : 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1)',
+    willChange: isDirectGesture || hasActiveTransform ? 'transform' : undefined,
     cursor: previewImageFailed
       ? 'default'
       : previewZoom > 1.01
@@ -792,7 +976,7 @@ function ImageLightboxContent({
     ? 'bg-white/85 hover:bg-white text-slate-800 border border-slate-200/90 shadow-lg backdrop-blur-xl'
     : 'bg-zinc-900/75 hover:bg-white/15 text-white border border-white/15 shadow-xl backdrop-blur-xl'
 
-  const showFloatingNavArrows = (hasPrev || hasNext) && previewZoom <= 1.01 && !previewImageFailed && !effectiveChromeHidden
+  const showFloatingNavArrows = (hasPrev || hasNext) && previewZoom <= 1.01 && !effectiveImageFailed && !effectiveChromeHidden
   const showBottomDock = Boolean(captionText) || previewImages.length > 1 || !isAvatarPreview
 
   return (
@@ -835,10 +1019,6 @@ function ImageLightboxContent({
       {/* Full-Screen Edge-to-Edge Media Stage */}
       <div
         ref={stageRef}
-        onTouchStart={handleStageTouchStart}
-        onTouchMove={handleStageTouchMove}
-        onTouchEnd={handleStageTouchEnd}
-        onTouchCancel={handleStageTouchEnd}
         onPointerDown={handleStagePointerDown}
         onPointerMove={handleStagePointerMove}
         onPointerUp={(e) => finishStagePointer(e, false)}
@@ -899,7 +1079,7 @@ function ImageLightboxContent({
           )}
 
           {/* Subtle Loading Pill while fetching high-res image */}
-          {!isImageLoaded && !previewImageFailed && (
+          {!isImageLoaded && !effectiveImageFailed && (
             <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none">
               <div
                 className={`px-4 py-2.5 rounded-full border backdrop-blur-xl flex items-center gap-2 text-xs font-medium shadow-2xl whitespace-nowrap shrink-0 ${
@@ -909,12 +1089,12 @@ function ImageLightboxContent({
                 }`}
               >
                 <Loader2 className={`w-4 h-4 animate-spin shrink-0 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
-                <span>Loading photo…</span>
+                <span>{isDecryptLoading ? 'Decrypting photo…' : 'Loading photo…'}</span>
               </div>
             </div>
           )}
 
-          {previewImageFailed ? (
+          {effectiveImageFailed ? (
             <div
               style={
                 isAvatarPreview && mediaBounds
@@ -953,13 +1133,17 @@ function ImageLightboxContent({
               )}
               <div className="space-y-1">
                 <p className={`text-sm font-bold ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                  {isAvatarPreview ? 'Profile photo unavailable' : 'Could not load image'}
+                  {isAvatarPreview ? 'Profile photo unavailable' : isDecryptLocked ? 'Encryption key required' : 'Could not load image'}
                 </p>
                 <p className={`text-xs ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                  {isAvatarPreview ? 'This photo cannot be displayed right now.' : 'Check your connection and try loading again.'}
+                  {isAvatarPreview
+                    ? 'This photo cannot be displayed right now.'
+                    : isDecryptLocked
+                      ? 'Unlock your encryption key to view this photo.'
+                      : 'Check your connection and try loading again.'}
                 </p>
               </div>
-              {!isAvatarPreview && (
+              {!isAvatarPreview && !isDecryptLocked && (
                 <button
                   type="button"
                   onClick={handleRetryFailedImage}
@@ -970,25 +1154,29 @@ function ImageLightboxContent({
                 </button>
               )}
             </div>
-          ) : (
+          ) : !displaySrc ? null : (
             <div key={selectedPreviewImage} className={`flex items-center justify-center ${slideAnimationClass}`}>
               <img
                 ref={imgElementRef}
-                key={`${selectedPreviewImage}:${retrySeed}`}
-                src={selectedPreviewImage}
+                key={`${displaySrc}:${retrySeed}`}
+                src={displaySrc}
                 alt={isAvatarPreview ? 'Profile Photo' : 'Enlarged Attachment'}
                 draggable={false}
                 onDragStart={(e) => e.preventDefault()}
                 referrerPolicy="no-referrer"
                 onLoad={(e) => {
-                  setLoadedSrc(selectedPreviewImage)
+                  setLoadedSrc(displaySrc)
                   setNaturalDims({
-                    src: selectedPreviewImage,
+                    src: displaySrc,
                     w: e.currentTarget.naturalWidth || 0,
                     h: e.currentTarget.naturalHeight || 0,
                   })
                 }}
                 onError={() => {
+                  if (!isAvatarPreview && encMedia.encrypted) {
+                    setPreviewImageFailed(true)
+                    return
+                  }
                   const source = currentPreview?.url || selectedPreviewImage
                   const candidates = isAvatarPreview
                     ? getAvatarCandidates(source)
@@ -1146,7 +1334,7 @@ function ImageLightboxContent({
                 iconOnly
                 isLight={isLight}
                 onClick={() => setPreviewRotation((r) => (r + 90) % 360)}
-                disabled={previewImageFailed}
+                disabled={effectiveImageFailed}
                 title="Rotate 90° (R)"
                 ariaLabel="Rotate 90 degrees"
               >
@@ -1176,7 +1364,13 @@ function ImageLightboxContent({
                   disabled={downloadingPreview}
                   onClick={() => {
                     setMoreMenuOpen(false)
-                    handleDownloadMedia(selectedPreviewImage, '', 'JDLX_Photo', resolvedPreviewUrl)
+                    handleDownloadMedia(
+                      displaySrc || selectedPreviewImage,
+                      currentPreview?.message?._encMedia?.name || '',
+                      'JDLX_Photo',
+                      resolvedPreviewUrl,
+                      currentPreview?.message || null
+                    )
                   }}
                   title="Save photo (D)"
                   ariaLabel="Download photo"
@@ -1216,7 +1410,7 @@ function ImageLightboxContent({
               <button
                 type="button"
                 role="menuitem"
-                disabled={previewImageFailed}
+                disabled={effectiveImageFailed}
                 onClick={() => {
                   setMoreMenuOpen(false)
                   applyZoom(previewZoom > 1.01 ? VIEWER_MIN_ZOOM : 2)
@@ -1232,7 +1426,7 @@ function ImageLightboxContent({
               <button
                 type="button"
                 role="menuitem"
-                disabled={previewImageFailed}
+                disabled={effectiveImageFailed}
                 onClick={() => {
                   setMoreMenuOpen(false)
                   setPreviewRotation((r) => (r + 90) % 360)
@@ -1271,10 +1465,26 @@ function ImageLightboxContent({
                   onClick={async () => {
                     setMoreMenuOpen(false)
                     try {
-                      await navigator.share({
-                        title: 'JDLX Chat Photo',
-                        url: selectedPreviewImage,
-                      })
+                      if (currentPreview?.message && isEncryptedMediaMessage(currentPreview.message)) {
+                        const blob = await getOrDecryptMediaBlob(
+                          currentPreview.message,
+                          getChatPhotoCandidates(currentPreview.message.media_url),
+                          { roomId: currentPreview.message.room_id }
+                        )
+                        const file = new File(
+                          [blob],
+                          currentPreview.message._encMedia?.name || 'JDLX_Photo.jpg',
+                          { type: blob.type || 'image/jpeg' }
+                        )
+                        if (!navigator.canShare || navigator.canShare({ files: [file] })) {
+                          await navigator.share({ title: 'JDLX Chat Photo', files: [file] })
+                        }
+                      } else {
+                        await navigator.share({
+                          title: 'JDLX Chat Photo',
+                          url: selectedPreviewImage,
+                        })
+                      }
                     } catch {}
                   }}
                   className={`w-full px-3 py-2.5 rounded-xl text-left text-xs font-semibold flex items-center gap-2.5 cursor-pointer ${
@@ -1311,7 +1521,7 @@ function ImageLightboxContent({
               <button
                 type="button"
                 onClick={() => applyZoom((z) => +(z - 0.5).toFixed(2))}
-                disabled={previewZoom <= 1.01 || previewImageFailed}
+                disabled={previewZoom <= 1.01 || effectiveImageFailed}
                 title="Zoom out (-)"
                 aria-label="Zoom out"
                 className={`w-7 h-7 rounded-full disabled:opacity-30 disabled:cursor-not-allowed flex items-center justify-center transition cursor-pointer ${
@@ -1333,7 +1543,7 @@ function ImageLightboxContent({
               <button
                 type="button"
                 onClick={() => applyZoom((z) => +(z + 0.5).toFixed(2))}
-                disabled={previewZoom >= VIEWER_MAX_ZOOM || previewImageFailed}
+                disabled={previewZoom >= VIEWER_MAX_ZOOM || effectiveImageFailed}
                 title="Zoom in (+)"
                 aria-label="Zoom in"
                 className={`w-7 h-7 rounded-full disabled:opacity-30 disabled:cursor-not-allowed flex items-center justify-center transition cursor-pointer ${
@@ -1347,7 +1557,7 @@ function ImageLightboxContent({
             <LightboxActionButton
               isLight={isLight}
               onClick={() => setPreviewRotation((r) => (r + 90) % 360)}
-              disabled={previewImageFailed}
+              disabled={effectiveImageFailed}
               title="Rotate 90° (R)"
               label="Rotate"
             >
@@ -1387,10 +1597,26 @@ function ImageLightboxContent({
                     isLight={isLight}
                     onClick={async () => {
                       try {
-                        await navigator.share({
-                          title: 'JDLX Chat Photo',
-                          url: selectedPreviewImage,
-                        })
+                        if (currentPreview?.message && isEncryptedMediaMessage(currentPreview.message)) {
+                          const blob = await getOrDecryptMediaBlob(
+                            currentPreview.message,
+                            getChatPhotoCandidates(currentPreview.message.media_url),
+                            { roomId: currentPreview.message.room_id }
+                          )
+                          const file = new File(
+                            [blob],
+                            currentPreview.message._encMedia?.name || 'JDLX_Photo.jpg',
+                            { type: blob.type || 'image/jpeg' }
+                          )
+                          if (!navigator.canShare || navigator.canShare({ files: [file] })) {
+                            await navigator.share({ title: 'JDLX Chat Photo', files: [file] })
+                          }
+                        } else {
+                          await navigator.share({
+                            title: 'JDLX Chat Photo',
+                            url: selectedPreviewImage,
+                          })
+                        }
                       } catch {}
                     }}
                     title="Share photo"
@@ -1403,7 +1629,13 @@ function ImageLightboxContent({
                 <LightboxActionButton
                   isLight={isLight}
                   disabled={downloadingPreview}
-                  onClick={() => handleDownloadMedia(selectedPreviewImage, '', 'JDLX_Photo', resolvedPreviewUrl)}
+                  onClick={() => handleDownloadMedia(
+                    displaySrc || selectedPreviewImage,
+                    currentPreview?.message?._encMedia?.name || '',
+                    'JDLX_Photo',
+                    resolvedPreviewUrl,
+                    currentPreview?.message || null
+                  )}
                   title="Save photo (D)"
                   ariaLabel="Download photo"
                   label={downloadingPreview ? 'Saving…' : 'Save'}

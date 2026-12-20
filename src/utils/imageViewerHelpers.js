@@ -8,10 +8,83 @@ export const VIEWER_MIN_ZOOM = 1
 export const VIEWER_MAX_ZOOM = 3.5
 export const VIEWER_DOUBLE_TAP_ZOOM = 2.25
 
-export function clampZoom(zoom, min = VIEWER_MIN_ZOOM, max = VIEWER_MAX_ZOOM) {
+export function clampZoom(zoom, min = VIEWER_MIN_ZOOM, max = VIEWER_MAX_ZOOM, precision = 2) {
   const numeric = Number(zoom)
   if (!Number.isFinite(numeric)) return min
-  return Math.min(max, Math.max(min, +numeric.toFixed(2)))
+  const factor = 10 ** Math.max(0, precision)
+  const rounded = Math.round(numeric * factor) / factor
+  return Math.min(max, Math.max(min, rounded))
+}
+
+export function getRotatedMediaSize(mediaWidth = 0, mediaHeight = 0, rotation = 0) {
+  const w = Math.max(0, Number(mediaWidth) || 0)
+  const h = Math.max(0, Number(mediaHeight) || 0)
+  const normalized = ((Number(rotation) || 0) % 180 + 180) % 180
+  return normalized === 0 ? { width: w, height: h } : { width: h, height: w }
+}
+
+export function computeWheelZoom(
+  currentZoom,
+  deltaY,
+  deltaMode = 0,
+  min = VIEWER_MIN_ZOOM,
+  max = VIEWER_MAX_ZOOM
+) {
+  const safeZoom = Number(currentZoom) || min
+  const rawDelta = Number(deltaY)
+  if (!Number.isFinite(rawDelta) || rawDelta === 0) return clampZoom(safeZoom, min, max, 3)
+  const unitScale = deltaMode === 1 ? 16 : deltaMode === 2 ? 400 : 1
+  const normalizedPx = Math.max(-240, Math.min(240, rawDelta * unitScale))
+  return clampZoom(safeZoom * Math.exp(-normalizedPx * 0.0022), min, max, 3)
+}
+
+export function computeFocalZoomPan({
+  focalX,
+  focalY,
+  centerX,
+  centerY,
+  currentZoom = 1,
+  nextZoom = 1,
+  currentPan = { x: 0, y: 0 },
+  panDeltaX = 0,
+  panDeltaY = 0,
+  mediaWidth = 0,
+  mediaHeight = 0,
+  viewportWidth = 0,
+  viewportHeight = 0,
+  rotation = 0,
+} = {}) {
+  const safeNext = Number(nextZoom) || VIEWER_MIN_ZOOM
+  if (safeNext <= 1.01) return { x: 0, y: 0 }
+
+  const safeCurr = Math.max(0.01, Number(currentZoom) || 1)
+  const panX = Number(currentPan?.x) || 0
+  const panY = Number(currentPan?.y) || 0
+  const hasFocal =
+    Number.isFinite(focalX) &&
+    Number.isFinite(focalY) &&
+    Number.isFinite(centerX) &&
+    Number.isFinite(centerY)
+
+  const ratio = safeNext / safeCurr
+  const rawPan = hasFocal
+    ? {
+        x: (focalX - centerX) + (Number(panDeltaX) || 0) - ((focalX - centerX) - panX) * ratio,
+        y: (focalY - centerY) + (Number(panDeltaY) || 0) - ((focalY - centerY) - panY) * ratio,
+      }
+    : {
+        x: panX + (Number(panDeltaX) || 0),
+        y: panY + (Number(panDeltaY) || 0),
+      }
+
+  const rotated = getRotatedMediaSize(mediaWidth, mediaHeight, rotation)
+  return clampPanOffset(rawPan, {
+    zoom: safeNext,
+    mediaWidth: rotated.width,
+    mediaHeight: rotated.height,
+    viewportWidth,
+    viewportHeight,
+  })
 }
 
 export function clampPanOffset(
@@ -41,10 +114,10 @@ export function clampPanOffset(
 
 export function computePinchZoom(startZoom, startDist, currentDist, min = VIEWER_MIN_ZOOM, max = VIEWER_MAX_ZOOM) {
   if (!Number.isFinite(startDist) || startDist <= 0 || !Number.isFinite(currentDist) || currentDist <= 0) {
-    return clampZoom(startZoom, min, max)
+    return clampZoom(startZoom, min, max, 3)
   }
   const ratio = currentDist / startDist
-  return clampZoom((Number(startZoom) || min) * ratio, min, max)
+  return clampZoom((Number(startZoom) || min) * ratio, min, max, 3)
 }
 
 export function computeTapZoomTarget({
@@ -55,6 +128,9 @@ export function computeTapZoomTarget({
   targetZoom = VIEWER_DOUBLE_TAP_ZOOM,
   viewportWidth = 0,
   viewportHeight = 0,
+  mediaWidth = 0,
+  mediaHeight = 0,
+  rotation = 0,
 } = {}) {
   if (Number(currentZoom) > 1.05) {
     return { zoom: VIEWER_MIN_ZOOM, panOffset: { x: 0, y: 0 } }
@@ -67,23 +143,24 @@ export function computeTapZoomTarget({
 
   const centerX = rect.left + rect.width / 2
   const centerY = rect.top + rect.height / 2
-  const dx = clientX - centerX
-  const dy = clientY - centerY
-  const scaleFactor = nextZoom / Math.max(1, Number(currentZoom) || 1)
-
-  const desiredPan = {
-    x: dx * (1 - scaleFactor),
-    y: dy * (1 - scaleFactor),
-  }
+  const baseW = Number(mediaWidth) > 0 ? Number(mediaWidth) : rect.width / Math.max(1, Number(currentZoom) || 1)
+  const baseH = Number(mediaHeight) > 0 ? Number(mediaHeight) : rect.height / Math.max(1, Number(currentZoom) || 1)
 
   return {
     zoom: nextZoom,
-    panOffset: clampPanOffset(desiredPan, {
-      zoom: nextZoom,
-      mediaWidth: rect.width / Math.max(1, Number(currentZoom) || 1),
-      mediaHeight: rect.height / Math.max(1, Number(currentZoom) || 1),
+    panOffset: computeFocalZoomPan({
+      focalX: clientX,
+      focalY: clientY,
+      centerX,
+      centerY,
+      currentZoom,
+      nextZoom,
+      currentPan: { x: 0, y: 0 },
+      mediaWidth: baseW,
+      mediaHeight: baseH,
       viewportWidth,
       viewportHeight,
+      rotation,
     }),
   }
 }

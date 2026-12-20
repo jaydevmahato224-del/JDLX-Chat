@@ -174,7 +174,7 @@ export function getMeaningfulMessageText(m) {
   if ((m.message_type === 'location' || m.message_type === 'live_location') && !m._locked) return ''
   const raw = typeof m.message === 'string' ? m.message : ''
   if (!raw) return ''
-  if (m.media_url && ATTACHMENT_PLACEHOLDER_CAPTIONS.has(raw.trim())) {
+  if ((m.media_url || m.view_once) && ATTACHMENT_PLACEHOLDER_CAPTIONS.has(raw.trim())) {
     return ''
   }
   return raw

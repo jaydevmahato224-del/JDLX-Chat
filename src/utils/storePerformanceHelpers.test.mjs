@@ -114,6 +114,8 @@ test('Section D: chatUiHelpers URL, attachment kind, caption, and UTC date parsi
   assert.equal(getChatAttachmentKind({ media_url: '/u/a.mp4?sig=1' }), 'video')
   assert.equal(getChatAttachmentKind({ media_url: '/u/a.bin', message_type: 'document' }), 'document')
   assert.equal(getMeaningfulMessageText({ media_url: '/u/a.jpg', message: 'Sent an image attachment' }), '')
+  assert.equal(getMeaningfulMessageText({ view_once: 1, media_url: null, message: 'Sent an attachment' }), '')
+  assert.equal(getMeaningfulMessageText({ view_once: 1, media_url: null, message: 'Private caption' }), 'Private caption')
   assert.equal(getMeaningfulMessageText({ media_url: '/u/a.jpg', message: 'Trip pic' }), 'Trip pic')
   assert.equal(parseUtcDate('2026-12-01 10:00:00')?.toISOString(), '2026-12-01T10:00:00.000Z')
 })

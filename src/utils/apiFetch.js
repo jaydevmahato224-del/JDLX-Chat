@@ -524,10 +524,32 @@ export async function apiFetch(endpoint, options = {}) {
   }
   const signals = [fetchOptions.signal, timeoutController?.signal].filter(Boolean)
   let combinedSignal = fetchOptions.signal
+  let cleanupCombinedSignal = null
   if (signals.length === 1) {
     combinedSignal = signals[0]
-  } else if (signals.length > 1 && typeof AbortSignal.any === 'function') {
-    combinedSignal = AbortSignal.any(signals)
+  } else if (signals.length > 1) {
+    if (typeof AbortSignal.any === 'function') {
+      combinedSignal = AbortSignal.any(signals)
+    } else {
+      const merged = new AbortController()
+      const forwardAbort = (src) => {
+        if (!merged.signal.aborted) {
+          try { merged.abort(src.reason) } catch { merged.abort() }
+        }
+      }
+      const listeners = signals.map((src) => {
+        const handler = () => forwardAbort(src)
+        if (src.aborted) forwardAbort(src)
+        else src.addEventListener('abort', handler, { once: true })
+        return [src, handler]
+      })
+      combinedSignal = merged.signal
+      cleanupCombinedSignal = () => {
+        for (const [src, handler] of listeners) {
+          try { src.removeEventListener('abort', handler) } catch {}
+        }
+      }
+    }
   }
 
   const extraHeaders =
@@ -606,5 +628,6 @@ export async function apiFetch(endpoint, options = {}) {
     })
   } finally {
     if (timeoutId) clearTimeout(timeoutId)
+    if (cleanupCombinedSignal) cleanupCombinedSignal()
   }
 }

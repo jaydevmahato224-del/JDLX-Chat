@@ -66,10 +66,10 @@ app.secret_key = SECRET_KEY
 app.config.update(
     JWT_SECRET=SECRET_KEY,
     UPLOAD_FOLDER=UPLOAD_FOLDER,
-    # 32MB global body cap: leaves multipart headroom above the 30MB video
-    # per-kind cap so a max-size video upload is not rejected with a bare
-    # 413 before the friendly per-kind check can respond.
-    MAX_CONTENT_LENGTH=32 * 1024 * 1024,
+    # 33MB global body cap: leaves multipart + E2EE envelope headroom above
+    # the 32MB per-kind cap so a max-size encrypted video upload is not
+    # rejected with a bare 413 before the friendly per-kind check can respond.
+    MAX_CONTENT_LENGTH=33 * 1024 * 1024,
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=(
@@ -163,6 +163,8 @@ _MEDIA_MIME_TYPES = {
     "m4a": "audio/mp4",
     "aac": "audio/aac",
     "pdf": "application/pdf",
+    # End-to-end encrypted image/video ciphertext blobs (JDLXEM01 envelope).
+    "enc": "application/octet-stream",
 }
 _ALLOWED_EXTENSIONS = set(_MEDIA_MIME_TYPES)
 _PROXY_MIME_TYPES = {k: v for k, v in _MEDIA_MIME_TYPES.items() if k != "svg"}
@@ -279,7 +281,8 @@ def _apply_media_headers(response, cache_control, source_name=None):
     response.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
     if cache_control:
         response.headers["Cache-Control"] = cache_control
-    if (request.args.get("download") or "").strip().lower() in ("1", "true", "yes"):
+    is_encrypted_blob = bool(source_name and str(source_name).lower().endswith(".enc"))
+    if is_encrypted_blob or (request.args.get("download") or "").strip().lower() in ("1", "true", "yes"):
         dl_name = _build_safe_download_filename(request.args.get("filename"), source_name)
         response.headers["Content-Disposition"] = f'attachment; filename="{dl_name}"'
     return response

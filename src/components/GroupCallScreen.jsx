@@ -47,9 +47,11 @@ function ParticipantTile({ participant, stream, isSelf = false }) {
   const videoRef = useRef(null)
 
   useEffect(() => {
-    if (videoRef.current && stream) {
-      videoRef.current.srcObject = stream
-    }
+    const el = videoRef.current
+    if (!el || !stream) return
+    if (el.srcObject !== stream) el.srcObject = stream
+    const started = el.play?.()
+    if (started && typeof started.catch === 'function') started.catch(() => {})
   }, [stream])
 
   const hasLiveVideo = Boolean(
@@ -296,8 +298,8 @@ export default function GroupCallScreen({ members = [], onRefreshMembers }) {
   }
 
   return (
-    <div className="fixed inset-0 z-[90] flex flex-col bg-[#0a0c0f] text-slate-100">
-      <header className="flex items-center justify-between gap-3 bg-gradient-to-b from-black/60 to-transparent px-4 py-3">
+    <div className="fixed inset-0 z-[90] flex flex-col bg-[#0a0c0f] text-slate-100 animate-modal-enter">
+      <header className="flex items-center justify-between gap-3 bg-gradient-to-b from-black/60 to-transparent px-4 pb-3 pt-[max(0.75rem,env(safe-area-inset-top,0px))]">
         <div className="min-w-0">
           <h2 className="truncate text-base font-black tracking-tight text-white">{session.groupName}</h2>
           <p className="text-xs font-medium text-slate-400">
@@ -328,13 +330,13 @@ export default function GroupCallScreen({ members = [], onRefreshMembers }) {
                     ? 'grid h-full grid-cols-1 grid-rows-2 gap-1.5 p-1.5'
                     : others.length === 3
                       ? 'grid h-full grid-cols-2 grid-rows-2 gap-1.5 p-1.5'
-                      : 'grid max-h-full grid-cols-2 content-start gap-3 overflow-y-auto p-3'
+                      : 'grid max-h-full grid-cols-2 content-start gap-3 overflow-y-auto overscroll-contain p-3'
               }
             >
               {others.map((participant) => (
                 <div
                   key={String(participant.userId)}
-                  className={others.length >= 4 ? 'aspect-[4/5] w-full' : 'h-full min-h-0'}
+                  className={`${others.length >= 4 ? 'aspect-[4/5] w-full' : 'h-full min-h-0'} animate-fade-in`}
                 >
                   <ParticipantTile
                     participant={participant}
@@ -346,7 +348,7 @@ export default function GroupCallScreen({ members = [], onRefreshMembers }) {
                 <button
                   type="button"
                   onClick={() => setAddOpen(true)}
-                  className="flex h-full min-h-0 w-full flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-white/15 text-slate-400 transition-colors hover:border-amber-500/40 hover:text-amber-400"
+                  className="flex h-full min-h-0 w-full flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-white/15 text-slate-400 transition-[color,border-color,transform] duration-150 hover:border-amber-500/40 hover:text-amber-400 active:scale-[0.98]"
                 >
                   <UserPlus className="h-6 w-6" />
                   <span className="text-xs font-bold">Add people</span>

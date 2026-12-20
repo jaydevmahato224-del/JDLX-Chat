@@ -214,3 +214,37 @@ def test_decline_all_ends_ringing_call_and_add_people_respects_limit(client, db,
         res = client.post(f"/api/chat/rooms/{room}/group-call/{gid}/decline", headers=_headers(uid))
         assert res.status_code == 200, res.get_json()
     assert res.get_json()["data"]["state"] == "ended"
+
+
+def test_group_call_batched_ice_signals(client, db, monkeypatch):
+    import chat_routes
+
+    sent = []
+    monkeypatch.setattr(chat_routes, "broadcast_supabase_chat_event", lambda messages: sent.extend(messages))
+    owner = _chat_user(db, "BatchOwner")
+    bob = _chat_user(db, "BatchBob")
+    room = _group_room(db, [owner, bob], title="ICE Batch")
+
+    started = _start(client, _headers(owner), room, "voice", [bob])
+    assert started.status_code == 200, started.get_json()
+    gid = started.get_json()["data"]["group_call_id"]
+
+    joined = client.post(f"/api/chat/rooms/{room}/group-call/{gid}/answer", headers=_headers(bob), json={})
+    assert joined.status_code == 200, joined.get_json()
+
+    batch = [
+        '{"candidate":"candidate:1 1 udp 1 1.2.3.4 5000 typ host","sdpMid":"0","sdpMLineIndex":0}',
+        '{"candidate":"candidate:2 1 udp 1 5.6.7.8 5001 typ srflx","sdpMid":"0","sdpMLineIndex":0}',
+    ]
+    res = client.post(
+        f"/api/chat/rooms/{room}/group-call/{gid}/signal",
+        headers=_headers(owner),
+        json={"to_user_id": bob, "kind": "ice", "candidates": batch},
+    )
+    assert res.status_code == 200, res.get_json()
+    assert res.get_json()["data"]["count"] == 2
+
+    state = client.get(f"/api/chat/rooms/{room}/group-call/{gid}/state?since=0", headers=_headers(bob))
+    assert state.status_code == 200
+    ice_rows = [s for s in state.get_json()["data"]["signals"] if s["kind"] == "ice"]
+    assert [s["payload"] for s in ice_rows] == batch

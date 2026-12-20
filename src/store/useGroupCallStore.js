@@ -14,7 +14,17 @@ import { useChatStore } from './useChatStore'
 import { sameId } from '../utils/ids'
 import { triggerHaptic } from '../utils/haptics'
 import { startNativeCallAudio, stopNativeCallAudio } from '../utils/callAudio'
-import { applyCallAudioBitrate, applyLowDataAudioSdp } from '../utils/callAudioProfile'
+import { setNativeCallLockScreenMode } from '../utils/callNative'
+import { CALL_AUDIO_CONSTRAINTS, applyCallAudioBitrate, applyLowDataAudioSdp } from '../utils/callAudioProfile'
+import {
+  CALL_ICE_DISCONNECTED_GRACE_MS,
+  CALL_ICE_RESTART_MAX_ATTEMPTS,
+  GROUP_VIDEO_MAX_BITRATE,
+  applyCallVideoBitrate,
+  iceRestartRetryDelayMs,
+  resolveEffectiveCallState,
+  sanitizeRemoteSdp,
+} from '../utils/callReliability'
 import {
   startIncomingRingtone,
   stopAllCallSounds,
@@ -32,8 +42,75 @@ import {
 const peers = new Map()
 let localStream = null
 let pollTimer = null
+let pollWake = null
 let sessionSeq = 0
 let outgoingRinging = false
+
+const wakeGroupPollLoop = () => {
+  if (typeof pollWake === 'function') pollWake()
+}
+
+const waitForGroupPollTick = (ms) => new Promise((resolve) => {
+  const timer = setTimeout(() => { pollWake = null; resolve() }, ms)
+  pollWake = () => { clearTimeout(timer); pollWake = null; resolve() }
+})
+
+const createGroupIceBatcher = (sendBatch) => {
+  let queue = []
+  let timer = null
+  let inFlight = false
+  let retries = 0
+  let disposed = false
+
+  const schedule = (delay) => {
+    if (disposed || timer) return
+    timer = setTimeout(() => { timer = null; flush() }, delay)
+  }
+
+  const flush = async () => {
+    if (timer) { clearTimeout(timer); timer = null }
+    if (disposed || inFlight || !queue.length) return
+    inFlight = true
+    const batch = queue.splice(0, 50)
+    let ok = false
+    try {
+      ok = await sendBatch(batch)
+    } catch {
+      ok = false
+    } finally {
+      inFlight = false
+    }
+    if (disposed) return
+    if (ok) {
+      retries = 0
+      if (queue.length) schedule(120)
+      return
+    }
+    if (retries < 5) {
+      retries += 1
+      queue.unshift(...batch)
+      schedule(Math.min(600 * retries, 4000))
+    } else {
+      retries = 0
+    }
+  }
+
+  return {
+    add: (candidateJson) => {
+      if (disposed || !candidateJson) return
+      if (queue.length >= 100) queue.shift()
+      queue.push(candidateJson)
+      schedule(120)
+    },
+    flush,
+    dispose: () => {
+      disposed = true
+      if (timer) { clearTimeout(timer); timer = null }
+      queue.length = 0
+      retries = 0
+    },
+  }
+}
 
 function chatAuth() {
   const state = useChatStore.getState()
@@ -59,12 +136,16 @@ async function acquireGroupMedia(callType) {
     : false
   try {
     return await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      audio: { ...CALL_AUDIO_CONSTRAINTS },
       video: videoConstraints,
     })
   } catch {
     // Audio-only fallback beats failing the whole call (mirror of 1:1 flow).
-    return navigator.mediaDevices.getUserMedia({ audio: true, video: false })
+    try {
+      return await navigator.mediaDevices.getUserMedia({ audio: { ...CALL_AUDIO_CONSTRAINTS }, video: false })
+    } catch {
+      return navigator.mediaDevices.getUserMedia({ audio: true, video: false })
+    }
   }
 }
 
@@ -154,24 +235,53 @@ export const useGroupCallStore = create((set, get) => {
     }).catch(() => {})
   }
 
-  const renegotiate = async (userId, entry) => {
+  const sendIceBatch = async (toUserId, candidates) => {
+    const session = get().session
+    if (!session || !Array.isArray(candidates) || !candidates.length) return false
+    try {
+      const res = await groupCallApi(session.roomId, `/${session.groupCallId}/signal`, {
+        method: 'POST',
+        body: JSON.stringify({ to_user_id: toUserId, kind: 'ice', candidates }),
+        timeoutMs: 10000,
+      })
+      return res.ok
+    } catch {
+      return false
+    }
+  }
+
+  const clearEntryTimers = (entry) => {
+    if (!entry) return
+    if (entry.disconnectTimer) { clearTimeout(entry.disconnectTimer); entry.disconnectTimer = null }
+    if (entry.restartTimer) { clearTimeout(entry.restartTimer); entry.restartTimer = null }
+  }
+
+  const renegotiate = async (userId, entry, { iceRestart = false } = {}) => {
     const pc = entry?.pc
     if (!pc || pc.signalingState !== 'stable' || entry.makingOffer) {
-      if (entry) entry.needsRenegotiation = true
-      return
+      if (entry && !iceRestart) entry.needsRenegotiation = true
+      return false
     }
     entry.makingOffer = true
     try {
       // Tracks must be added BEFORE createOffer or the offer carries no
       // media at all (the peer would connect but hear/see nothing).
       addLocalTracks(entry)
-      const offer = await pc.createOffer()
+      if (iceRestart && typeof pc.restartIce === 'function') pc.restartIce()
+      const offer = await pc.createOffer(iceRestart ? { iceRestart: true } : undefined)
       const sdp = applyLowDataAudioSdp(offer.sdp)
       await pc.setLocalDescription({ type: offer.type, sdp })
       await applyCallAudioBitrate(pc).catch(() => {})
+      if (localStream?.getVideoTracks?.().length) {
+        await applyCallVideoBitrate(pc, GROUP_VIDEO_MAX_BITRATE).catch(() => {})
+      }
       entry.offerSentAt = Date.now()
       await sendSignal(userId, 'offer', sdp)
-    } catch {} finally {
+      if (iceRestart) entry.iceBatcher?.flush?.()
+      return true
+    } catch {
+      return false
+    } finally {
       entry.makingOffer = false
     }
   }
@@ -196,20 +306,54 @@ export const useGroupCallStore = create((set, get) => {
     let entry = peers.get(key)
     if (entry) return entry
     const iceServers = get().iceServers || []
-    const pc = new RTCPeerConnection({ iceServers: iceServers.length ? iceServers : undefined })
+    const pc = new RTCPeerConnection({
+      iceServers: iceServers.length ? iceServers : undefined,
+      bundlePolicy: 'max-bundle',
+      rtcpMuxPolicy: 'require',
+    })
     entry = {
       pc,
       remoteStream: new MediaStream(),
       iceQueue: [],
+      appliedCandidates: new Set(),
+      iceBatcher: createGroupIceBatcher((batch) => sendIceBatch(userId, batch)),
       pendingOffer: null,
       makingOffer: false,
       needsRenegotiation: false,
       tracksAdded: false,
       dead: false,
+      restartAttempts: 0,
+      disconnectTimer: null,
+      restartTimer: null,
       offerSentAt: 0,
       answerSentAt: 0,
     }
     peers.set(key, entry)
+    const attemptPeerIceRestart = () => {
+      if (entry.dead || !get().session) return
+      const { userId: selfId } = chatAuth()
+      if (!isGroupCallOfferer(selfId, userId)) return
+      if (entry.restartAttempts >= CALL_ICE_RESTART_MAX_ATTEMPTS) {
+        entry.dead = true
+        clearEntryTimers(entry)
+        entry.iceBatcher?.dispose?.()
+        syncRemoteStreams()
+        return
+      }
+      entry.restartAttempts += 1
+      entry.appliedCandidates.clear()
+      renegotiate(userId, entry, { iceRestart: true }).then((ok) => {
+        if (ok || entry.dead) return
+        const curState = resolveEffectiveCallState(pc.connectionState, pc.iceConnectionState)
+        if ((curState === 'failed' || curState === 'disconnected') && entry.restartAttempts < CALL_ICE_RESTART_MAX_ATTEMPTS) {
+          if (entry.restartTimer) clearTimeout(entry.restartTimer)
+          entry.restartTimer = setTimeout(() => {
+            entry.restartTimer = null
+            attemptPeerIceRestart()
+          }, iceRestartRetryDelayMs(entry.restartAttempts))
+        }
+      }).catch(() => {})
+    }
     pc.ontrack = (event) => {
       const stream = event.streams?.[0]
       const tracks = stream ? event.streams[0].getTracks() : [event.track]
@@ -219,14 +363,42 @@ export const useGroupCallStore = create((set, get) => {
       syncRemoteStreams()
     }
     pc.onicecandidate = (event) => {
-      if (event.candidate) sendSignal(userId, 'ice', JSON.stringify(event.candidate.toJSON())).catch(() => {})
+      if (event.candidate) entry.iceBatcher.add(JSON.stringify(event.candidate.toJSON()))
     }
-    pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+    const handlePeerState = () => {
+      const effState = resolveEffectiveCallState(pc.connectionState, pc.iceConnectionState)
+      if (effState === 'connected') {
+        clearEntryTimers(entry)
+        entry.restartAttempts = 0
+        return
+      }
+      if (effState === 'disconnected') {
+        if (!entry.disconnectTimer) {
+          entry.disconnectTimer = setTimeout(() => {
+            entry.disconnectTimer = null
+            const curState = resolveEffectiveCallState(pc.connectionState, pc.iceConnectionState)
+            if (curState === 'disconnected') attemptPeerIceRestart()
+          }, CALL_ICE_DISCONNECTED_GRACE_MS)
+        }
+        return
+      }
+      if (effState === 'failed') {
+        if (entry.disconnectTimer) { clearTimeout(entry.disconnectTimer); entry.disconnectTimer = null }
+        const { userId: selfId } = chatAuth()
+        if (isGroupCallOfferer(selfId, userId)) {
+          attemptPeerIceRestart()
+        }
+        return
+      }
+      if (effState === 'closed') {
         entry.dead = true
+        clearEntryTimers(entry)
+        entry.iceBatcher?.dispose?.()
         syncRemoteStreams()
       }
     }
+    pc.onconnectionstatechange = handlePeerState
+    pc.oniceconnectionstatechange = handlePeerState
     pc.onsignalingstatechange = () => {
       if (pc.signalingState !== 'stable') return
       if (entry.pendingOffer) {
@@ -255,12 +427,16 @@ export const useGroupCallStore = create((set, get) => {
       return
     }
     try {
-      await entry.pc.setRemoteDescription({ type: 'offer', sdp })
+      await entry.pc.setRemoteDescription({ type: 'offer', sdp: sanitizeRemoteSdp(sdp) })
       addLocalTracks(entry)
       flushIceQueue(entry)
       const answer = await entry.pc.createAnswer()
       const answerSdp = applyLowDataAudioSdp(answer.sdp)
       await entry.pc.setLocalDescription({ type: 'answer', sdp: answerSdp })
+      await applyCallAudioBitrate(entry.pc).catch(() => {})
+      if (localStream?.getVideoTracks?.().length) {
+        await applyCallVideoBitrate(entry.pc, GROUP_VIDEO_MAX_BITRATE).catch(() => {})
+      }
       entry.answerSentAt = Date.now()
       await sendSignal(userId, 'answer', answerSdp)
       sendMediaState(userId)
@@ -272,7 +448,7 @@ export const useGroupCallStore = create((set, get) => {
     if (!entry || entry.dead) return
     try {
       if (entry.pc.signalingState === 'have-local-offer') {
-        await entry.pc.setRemoteDescription({ type: 'answer', sdp })
+        await entry.pc.setRemoteDescription({ type: 'answer', sdp: sanitizeRemoteSdp(sdp) })
         flushIceQueue(entry)
         sendMediaState(userId)
         if (entry.needsRenegotiation) {
@@ -288,9 +464,17 @@ export const useGroupCallStore = create((set, get) => {
     try { candidate = JSON.parse(payload) } catch { return }
     const entry = ensurePeer(userId)
     if (entry.dead) return
+    const key = typeof payload === 'string' ? payload : JSON.stringify(candidate)
+    if (entry.appliedCandidates.has(key)) return
+    if (entry.appliedCandidates.size >= 300) {
+      const oldest = entry.appliedCandidates.values().next().value
+      if (oldest !== undefined) entry.appliedCandidates.delete(oldest)
+    }
+    entry.appliedCandidates.add(key)
     if (entry.pc.remoteDescription) {
       entry.pc.addIceCandidate(candidate).catch(() => {})
     } else {
+      if (entry.iceQueue.length >= 100) entry.iceQueue.shift()
       entry.iceQueue.push(candidate)
     }
   }
@@ -331,7 +515,16 @@ export const useGroupCallStore = create((set, get) => {
     const key = String(userId)
     const entry = peers.get(key)
     if (!entry) return
-    try { entry.pc.close() } catch {}
+    clearEntryTimers(entry)
+    entry.iceBatcher?.dispose?.()
+    try {
+      entry.pc.onicecandidate = null
+      entry.pc.ontrack = null
+      entry.pc.onconnectionstatechange = null
+      entry.pc.oniceconnectionstatechange = null
+      entry.pc.onsignalingstatechange = null
+      entry.pc.close()
+    } catch {}
     peers.delete(key)
     syncRemoteStreams()
   }
@@ -392,6 +585,7 @@ export const useGroupCallStore = create((set, get) => {
       clearTimeout(pollTimer)
       pollTimer = null
     }
+    wakeGroupPollLoop()
   }
 
   const cleanupGroupCall = () => {
@@ -401,12 +595,21 @@ export const useGroupCallStore = create((set, get) => {
     try { stopOutgoingRingback() } catch {}
     try { stopIncomingRingtone() } catch {}
     for (const entry of peers.values()) {
-      try { entry.pc.close() } catch {}
+      clearEntryTimers(entry)
+      entry.iceBatcher?.dispose?.()
+      try {
+        entry.pc.onicecandidate = null
+        entry.pc.ontrack = null
+        entry.pc.onconnectionstatechange = null
+        entry.pc.oniceconnectionstatechange = null
+        entry.pc.onsignalingstatechange = null
+        entry.pc.close()
+      } catch {}
     }
     peers.clear()
     stopGroupMediaTracks()
     stopNativeCallAudio().catch(() => {})
-    try { useChatStore.getState().setNativeCallLockScreenMode?.(false) } catch {}
+    setNativeCallLockScreenMode(false)
     set({
       incoming: null,
       session: null,
@@ -452,11 +655,23 @@ export const useGroupCallStore = create((set, get) => {
   const startPolling = () => {
     stopPolling()
     const seq = sessionSeq
+    const nextPollDelay = () => {
+      const others = (get().participants || []).filter((p) => p.state === 'joined' && !sameId(p.userId, chatAuth().userId))
+      const inviting = (get().participants || []).some((p) => p.state === 'invited')
+      if (!others.length || inviting) return 1500
+      const allConnected = others.every((p) => {
+        const entry = peers.get(String(p.userId))
+        return entry && !entry.dead && resolveEffectiveCallState(entry.pc.connectionState, entry.pc.iceConnectionState) === 'connected'
+      })
+      return allConnected ? 4000 : 1500
+    }
     const loop = async () => {
       if (seq !== sessionSeq || !get().session) return
       await pollOnce(seq)
       if (seq !== sessionSeq || !get().session) return
-      pollTimer = setTimeout(loop, 1500)
+      await waitForGroupPollTick(nextPollDelay())
+      if (seq !== sessionSeq || !get().session) return
+      pollTimer = setTimeout(loop, 0)
     }
     pollTimer = setTimeout(loop, 250)
   }
@@ -499,6 +714,23 @@ export const useGroupCallStore = create((set, get) => {
     isVideoOn: false,
     cameraFacing: 'user',
     starting: false,
+
+    wakePolling() {
+      wakeGroupPollLoop()
+    },
+
+    resumeGroupCallTransport() {
+      if (!get().session) return
+      wakeGroupPollLoop()
+      const { userId: selfId } = chatAuth()
+      for (const [key, entry] of peers.entries()) {
+        if (entry.dead) continue
+        const eff = resolveEffectiveCallState(entry.pc.connectionState, entry.pc.iceConnectionState)
+        if ((eff === 'failed' || eff === 'disconnected') && isGroupCallOfferer(selfId, key)) {
+          renegotiate(key, entry, { iceRestart: true }).catch(() => {})
+        }
+      }
+    },
 
     noteGroupInvites(rawList) {
       const invites = extractGroupInvites({ group_calls: rawList })

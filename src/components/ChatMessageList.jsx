@@ -51,6 +51,8 @@ import LocationMessageCard from './LocationMessageCard'
 import { ViewOnceBubble, ViewOnceOpenedBubble } from './ViewOnce'
 import { useChatStore } from '../store/useChatStore'
 import SwipeableMessageBubble from './SwipeableMessageBubble'
+import { useDecryptedMediaUrl } from '../hooks/useDecryptedMediaUrl'
+import { EncryptedChatVideo } from './EncryptedMedia'
 import MessageRetryButton from './MessageRetryButton'
 import VoiceNotePlayer from './VoiceNotePlayer'
 import RetryableChatImage from './RetryableChatImage'
@@ -66,6 +68,7 @@ import RetryableChatImage from './RetryableChatImage'
  */
 const ChatPhoto = memo(function ChatPhoto({
   src,
+  message = null,
   alt,
   className = '',
   onClick,
@@ -77,21 +80,31 @@ const ChatPhoto = memo(function ChatPhoto({
 }) {
   const [reloadToken, setReloadToken] = useState(0)
   const [photoState, setPhotoState] = useState({ src: '', token: 0, status: 'loading' })
+  const encMedia = useDecryptedMediaUrl(message, src)
+  const resolvedSrc = encMedia.encrypted ? encMedia.url : src
 
-  const activeStatus = !src
-    ? 'failed'
-    : (photoState.src === src && photoState.token === reloadToken ? photoState.status : 'loading')
+  const activeStatus = encMedia.encrypted && encMedia.status !== 'ready'
+    ? encMedia.status
+    : !resolvedSrc
+      ? 'failed'
+      : (photoState.src === resolvedSrc && photoState.token === reloadToken ? photoState.status : 'loading')
   const isLoaded = activeStatus === 'loaded'
-  const isFailed = activeStatus === 'failed'
+  const isFailed = activeStatus === 'failed' || activeStatus === 'error'
+  const isLocked = activeStatus === 'locked'
+  const isDecrypting = encMedia.encrypted && activeStatus === 'loading' && !resolvedSrc
   const isSingle = variant === 'single'
 
   const triggerReload = useCallback((event) => {
     event?.stopPropagation?.()
-    if (!src) return
+    if (encMedia.encrypted) {
+      encMedia.retry()
+      return
+    }
+    if (!resolvedSrc) return
     const nextToken = reloadToken + 1
     setReloadToken(nextToken)
-    setPhotoState({ src, token: nextToken, status: 'loading' })
-  }, [reloadToken, src])
+    setPhotoState({ src: resolvedSrc, token: nextToken, status: 'loading' })
+  }, [encMedia, reloadToken, resolvedSrc])
 
   const placeholderSurfaceClass = isUser
     ? 'bg-black/[0.08] border-black/15 text-[#09090b]'
@@ -105,7 +118,23 @@ const ChatPhoto = memo(function ChatPhoto({
       ? 'bg-white border border-slate-200 text-amber-600'
       : 'bg-white/10 border border-white/10 text-amber-400'
 
+  if (isLocked) {
+    return (
+      <div
+        className={`w-full h-full ${isSingle ? 'rounded-xl border px-2 pb-5' : ''} flex flex-col items-center justify-center gap-1 text-center ${placeholderSurfaceClass}`}
+      >
+        <span className={`${isSingle ? 'w-11 h-11 rounded-2xl' : 'w-9 h-9 rounded-xl'} flex items-center justify-center shadow-xs ${badgeSurfaceClass}`}>
+          <Lock className={isSingle ? 'h-5 w-5' : 'h-4 w-4'} />
+        </span>
+        {isSingle && (
+          <span className="block text-xs font-bold leading-tight">Encrypted photo</span>
+        )}
+      </div>
+    )
+  }
+
   if (isFailed) {
+    const canRetry = Boolean(resolvedSrc || (encMedia.encrypted && message?._encMedia?.keyB64))
     if (hideReloadOverlay) {
       return isSingle ? (
         <div
@@ -121,9 +150,9 @@ const ChatPhoto = memo(function ChatPhoto({
       return (
         <button
           type="button"
-          onClick={src ? triggerReload : undefined}
+          onClick={canRetry ? triggerReload : undefined}
           className={`w-full h-full rounded-xl border flex flex-col items-center justify-center gap-1 px-2 pb-5 text-center transition active:scale-[0.99] ${
-            src ? 'cursor-pointer hover:brightness-95' : 'cursor-default'
+            canRetry ? 'cursor-pointer hover:brightness-95' : 'cursor-default'
           } ${placeholderSurfaceClass}`}
         >
           <span className={`w-11 h-11 rounded-2xl flex items-center justify-center shadow-xs ${badgeSurfaceClass}`}>
@@ -153,9 +182,9 @@ const ChatPhoto = memo(function ChatPhoto({
     return (
       <button
         type="button"
-        onClick={src ? triggerReload : undefined}
+        onClick={(resolvedSrc || (encMedia.encrypted && message?._encMedia?.keyB64)) ? triggerReload : undefined}
         className={`absolute inset-0 z-10 flex flex-col items-center justify-center gap-1.5 px-2 text-center transition ${
-          src ? 'cursor-pointer' : 'cursor-default'
+          (resolvedSrc || (encMedia.encrypted && message?._encMedia?.keyB64)) ? 'cursor-pointer' : 'cursor-default'
         } ${
           isLight
             ? 'bg-slate-100/95 text-slate-700 hover:bg-slate-200/90'
@@ -168,7 +197,7 @@ const ChatPhoto = memo(function ChatPhoto({
           <ImageOff className="h-4 w-4" />
         </span>
         <span className="text-[11px] font-bold leading-tight">
-          {src ? 'Tap to reload' : 'Unavailable'}
+          {(resolvedSrc || (encMedia.encrypted && message?._encMedia?.keyB64)) ? 'Tap to reload' : 'Unavailable'}
         </span>
       </button>
     )
@@ -178,7 +207,7 @@ const ChatPhoto = memo(function ChatPhoto({
     <div
       className="relative w-full h-full"
     >
-      {!isLoaded && (
+      {(!isLoaded || isDecrypting) && (
         <div
           aria-hidden="true"
           className={`absolute inset-0 flex flex-col items-center justify-center gap-2 rounded-xl animate-pulse ${
@@ -190,19 +219,21 @@ const ChatPhoto = memo(function ChatPhoto({
           }`}
         >
           <ImageIcon className="h-6 w-6 opacity-70" />
-          {isSingle && <span className="text-[10.5px] font-semibold opacity-75">Loading photo…</span>}
+          {isSingle && <span className="text-[10.5px] font-semibold opacity-75">{isDecrypting ? 'Decrypting photo…' : 'Loading photo…'}</span>}
         </div>
       )}
-      <RetryableChatImage
-        {...rest}
-        src={src}
-        alt={alt}
-        className={`${className} transition-opacity duration-200 ${isLoaded ? 'opacity-100' : 'opacity-0'}`}
-        onClick={onClick}
-        reloadToken={reloadToken}
-        onLoad={() => setPhotoState({ src, token: reloadToken, status: 'loaded' })}
-        onFailed={() => setPhotoState({ src, token: reloadToken, status: 'failed' })}
-      />
+      {!isDecrypting && resolvedSrc && (
+        <RetryableChatImage
+          {...rest}
+          src={resolvedSrc}
+          alt={alt}
+          className={`${className} transition-opacity duration-200 ${isLoaded ? 'opacity-100' : 'opacity-0'}`}
+          onClick={onClick}
+          reloadToken={reloadToken}
+          onLoad={() => setPhotoState({ src: resolvedSrc, token: reloadToken, status: 'loaded' })}
+          onFailed={() => setPhotoState({ src: resolvedSrc, token: reloadToken, status: 'failed' })}
+        />
+      )}
     </div>
   )
 })
@@ -607,6 +638,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
       sender_name: pm.sender_name,
       created_at: pm.created_at,
       index: pIdx,
+      message: pm,
     }))
   }, [isAlbum, album])
 
@@ -804,6 +836,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                         <div key={pm.id} className={`relative aspect-square overflow-hidden group/cell ${isLight ? 'bg-slate-200/60' : 'bg-zinc-900/60'}`}>
                           <ChatPhoto
                             src={pm._previewUrl || chatMediaSource(pm)}
+                            message={pm}
                             alt={`Photo ${pIdx + 1}`}
                             variant="album"
                             isUser={isUser}
@@ -830,6 +863,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                       <div className={`col-span-2 relative aspect-[2/1] overflow-hidden group/cell ${isLight ? 'bg-slate-200/60' : 'bg-zinc-900/60'}`}>
                         <ChatPhoto
                           src={album[0]._previewUrl || chatMediaSource(album[0])}
+                          message={album[0]}
                           alt="Photo 1"
                           variant="album"
                           isUser={isUser}
@@ -853,6 +887,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                           <div key={pm.id} className={`col-span-1 relative aspect-square overflow-hidden group/cell ${isLight ? 'bg-slate-200/60' : 'bg-zinc-900/60'}`}>
                             <ChatPhoto
                               src={pm._previewUrl || chatMediaSource(pm)}
+                              message={pm}
                               alt={`Photo ${pIdx + 1}`}
                               variant="album"
                               isUser={isUser}
@@ -881,6 +916,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                         <div key={pm.id} className={`col-span-1 relative aspect-square overflow-hidden group/cell ${isLight ? 'bg-slate-200/60' : 'bg-zinc-900/60'}`}>
                           <ChatPhoto
                             src={pm._previewUrl || chatMediaSource(pm)}
+                            message={pm}
                             alt={`Photo ${pIdx + 1}`}
                             variant="album"
                             isUser={isUser}
@@ -908,6 +944,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                         <div key={pm.id} className={`col-span-1 relative aspect-square overflow-hidden group/cell ${isLight ? 'bg-slate-200/60' : 'bg-zinc-900/60'}`}>
                           <ChatPhoto
                             src={pm._previewUrl || chatMediaSource(pm)}
+                            message={pm}
                             alt={`Photo ${pIdx + 1}`}
                             variant="album"
                             isUser={isUser}
@@ -936,6 +973,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                       >
                         <ChatPhoto
                           src={album[3]._previewUrl || chatMediaSource(album[3])}
+                          message={album[3]}
                           alt="Photo 4"
                           variant="album"
                           isUser={isUser}
@@ -1076,10 +1114,11 @@ const ChatMessageRow = memo(function ChatMessageRow({
                 )}
 
                 {!isViewOnce && m.media_url && getChatAttachmentKind(m) === 'video' && (
-                  <video
-                    controls
-                    playsInline
-                    src={m._previewUrl || chatMediaSource(m)}
+                  <EncryptedChatVideo
+                    message={m}
+                    fallbackSrc={m._previewUrl || chatMediaSource(m)}
+                    isUser={isUser}
+                    isLight={isLight}
                     className="max-w-full h-auto max-h-60 rounded-xl mb-1.5"
                   />
                 )}
@@ -1170,6 +1209,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   <div className={`relative w-full aspect-[5/4] overflow-hidden rounded-xl cursor-pointer group/single select-none ${isLight ? 'bg-slate-200/70' : 'bg-black/30'} ${hasText ? 'mb-2' : ''}`}>
                     <ChatPhoto
                       src={m._previewUrl || chatMediaSource(m)}
+                      message={m}
                       alt="Attachment"
                       variant="single"
                       isUser={isUser}

@@ -198,3 +198,29 @@ def test_restart_answer_rejections(client, db):
         json={"answer_sdp": "v=0-x\r\n", "call_id": call_id},
     )
     assert res.status_code == 404, res.get_json()
+
+
+def test_ice_candidates_are_deduped_and_capped_at_200(client, db, monkeypatch):
+    import json
+    import chat_routes
+
+    alice, _bob, room, call_id, _now = _active_call(db)
+    monkeypatch.setattr(chat_routes, "broadcast_supabase_chat_event", lambda messages: None)
+
+    # Post 5 batches of 50 unique candidates plus duplicates -> capped at newest 200.
+    for batch_idx in range(5):
+        cands = [f"candidate:{batch_idx}:{i}" for i in range(50)]
+        if batch_idx == 0:
+            cands.append("candidate:seed")
+        res = client.post(
+            f"/api/chat/rooms/{room}/call/ice-candidate",
+            headers=_headers(alice),
+            json={"call_id": call_id, "candidates": cands},
+        )
+        assert res.status_code == 200, res.get_json()
+
+    row = db.execute("SELECT candidates FROM official_chat_calls WHERE id = ?", (call_id,)).fetchone()
+    stored = json.loads(row["candidates"])
+    assert len(stored) == 200
+    assert stored[-1] == "candidate:4:49"
+    assert "candidate:seed" not in stored

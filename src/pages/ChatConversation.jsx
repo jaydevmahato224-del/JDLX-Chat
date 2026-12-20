@@ -115,10 +115,21 @@ import {
   readImageDimensionsFromFile,
 } from '../utils/imageCompression'
 import { useHistoryMedia } from '../hooks/useHistoryMedia'
+import { readHistoryFile } from '../utils/chatHistory'
 import { mediaForSharing } from '../utils/historyUpload'
-import { chatMediaSource, resolveMediaUrl, mediaProxyUrl, API_BASE_URL, isCapacitorNative } from '../config'
+import {
+  ENCRYPTED_MEDIA_KINDS,
+  buildEncryptedMediaEnvelope,
+  encryptMediaFile,
+  getCachedEncryptedMediaUrl,
+  getOrDecryptMediaBlob,
+  isEncryptedMediaMessage,
+  seedEncryptedMediaCache,
+} from '../utils/encryptedMedia'
+import { EncryptedMediaImage } from '../components/EncryptedMedia'
+import { chatMediaSource, getChatPhotoCandidates, resolveMediaUrl, mediaProxyUrl, API_BASE_URL, isCapacitorNative } from '../config'
 import { CHAT_WEBSITE, getChatInviteUrl } from '../utils/chatWebsite'
-import { downloadMediaUrl, getDownloadDestination, setDownloadDestination } from '../utils/fileDownload'
+import { downloadMediaUrl, getDownloadDestination, saveBlobCrossPlatform, setDownloadDestination } from '../utils/fileDownload'
 import { buildDownloadFetchCandidates, isValidDownloadedBlob } from '../utils/fileDownloadHelpers'
 import {
   MAX_IMAGE_BATCH_COUNT,
@@ -2685,18 +2696,35 @@ export default function ChatConversation() {
     showPreviewAt(idx)
   }, [showPreviewAt])
 
-  const handleDownloadMedia = useCallback(async (url, customName = '', fallbackPrefix = 'JDLX_Photo', fallbackUrl = '') => {
+  const handleDownloadMedia = useCallback(async (url, customName = '', fallbackPrefix = 'JDLX_Photo', fallbackUrl = '', message = null) => {
     // Screenshot protection blocks screen CAPTURE (FLAG_SECURE + blank shield
     // + attempt alerts) but never blocks saving media through the app:
     // downloading a photo the user can already see is a legitimate action,
     // so it stays available in protected chats too.
     void roomScreenshotProtectedRef
-    if (!url && !fallbackUrl) return
+    if (!url && !fallbackUrl && !message?.media_url) return
     setDownloadingPreview(true)
     const isGenericPhoto = !customName && fallbackPrefix === 'JDLX_Photo'
     const toastId = toast.loading(isGenericPhoto ? 'Downloading photo...' : 'Downloading file...')
     try {
-      const result = await downloadMediaUrl({ url: url || fallbackUrl, customName, fallbackPrefix, fallbackUrl })
+      let result
+      if (message && isEncryptedMediaMessage(message)) {
+        const state = useChatStore.getState()
+        const blob = (message._fromHistory && message._fileType)
+          ? await readHistoryFile(state.chatUser?.id, message, state.identityKeypair)
+          : await getOrDecryptMediaBlob(
+              message,
+              getChatPhotoCandidates(message.media_url),
+              { roomId: message.room_id }
+            )
+        result = await saveBlobCrossPlatform({
+          blob,
+          filename: customName || message._encMedia?.name || fallbackPrefix,
+          mimeType: blob.type || message._encMedia?.mime || '',
+        })
+      } else {
+        result = await downloadMediaUrl({ url: url || fallbackUrl, customName, fallbackPrefix, fallbackUrl })
+      }
       if (result?.ok) {
         const successText = result?.savedTo === 'gallery'
           ? 'Saved to Gallery (JDLX Chat folder)'
@@ -2719,24 +2747,42 @@ export default function ChatConversation() {
     }
   }, [])
 
-  const handleCopyMedia = useCallback(async (url) => {
-    if (!url) return
-    const candidates = buildDownloadFetchCandidates(url, mediaProxyUrl(url))
+  const handleCopyMedia = useCallback(async (url, message = null) => {
+    const isEncrypted = Boolean(message && isEncryptedMediaMessage(message))
+    if (!url && !isEncrypted) return
+    const resolvedCopyUrl = (isEncrypted && message?._encMedia?.keyB64)
+      ? (getCachedEncryptedMediaUrl(message) || url)
+      : url
+    const candidates = isEncrypted && /^(blob|data):/i.test(resolvedCopyUrl || '')
+      ? [resolvedCopyUrl]
+      : buildDownloadFetchCandidates(resolvedCopyUrl, mediaProxyUrl(resolvedCopyUrl))
     try {
       if (navigator.clipboard && window.ClipboardItem) {
         let fetchedBlob = null
-        for (const candidate of candidates) {
+        if (isEncrypted && message?._encMedia?.keyB64 && !/^(blob|data):/i.test(resolvedCopyUrl || '')) {
           try {
-            const isLocal = /^(blob|data):/i.test(candidate)
-            const res = await fetch(candidate, isLocal ? undefined : { mode: 'cors', credentials: 'omit' })
-            if (!res.ok) continue
-            const ct = res.headers?.get?.('content-type') || ''
-            const b = await res.blob()
-            if (isValidDownloadedBlob(b, ct)) {
-              fetchedBlob = b
-              break
-            }
+            fetchedBlob = await getOrDecryptMediaBlob(
+              message,
+              getChatPhotoCandidates(message.media_url),
+              { roomId: message.room_id }
+            )
           } catch {}
+        }
+        if (!fetchedBlob) {
+          for (const candidate of candidates) {
+            if (!candidate) continue
+            try {
+              const isLocal = /^(blob|data):/i.test(candidate)
+              const res = await fetch(candidate, isLocal ? undefined : { mode: 'cors', credentials: 'omit' })
+              if (!res.ok) continue
+              const ct = res.headers?.get?.('content-type') || ''
+              const b = await res.blob()
+              if (isValidDownloadedBlob(b, ct)) {
+                fetchedBlob = b
+                break
+              }
+            } catch {}
+          }
         }
         if (fetchedBlob) {
           let clipboardBlob = fetchedBlob
@@ -2772,10 +2818,18 @@ export default function ChatConversation() {
           return
         }
       }
+      if (isEncrypted) {
+        toast.error('Could not copy encrypted image')
+        return
+      }
       const copied = await copyTextToClipboard(url)
       if (copied) toast.success('Image link copied!')
       else toast.error('Could not copy image')
     } catch {
+      if (isEncrypted) {
+        toast.error('Could not copy encrypted image')
+        return
+      }
       const copied = await copyTextToClipboard(url)
       if (copied) toast.success('Image link copied!')
       else toast.error('Could not copy image')
@@ -2839,9 +2893,16 @@ export default function ChatConversation() {
       } else if ((e.key === 'd' || e.key === 'D') && !isAvatar) {
         const currentItem = previewImagesRef.current?.[previewIndexRef.current]
         const fallback = currentItem?.remote_url || (currentItem?.url !== selectedPreviewImage ? currentItem?.url : '')
-        handleDownloadMedia(selectedPreviewImage, '', 'JDLX_Photo', fallback || '')
+        handleDownloadMedia(
+          selectedPreviewImage,
+          currentItem?.message?._encMedia?.name || '',
+          'JDLX_Photo',
+          fallback || '',
+          currentItem?.message || null
+        )
       } else if ((e.key === 'c' || e.key === 'C') && !isAvatar) {
-        handleCopyMedia(selectedPreviewImage)
+        const currentItem = previewImagesRef.current?.[previewIndexRef.current]
+        handleCopyMedia(selectedPreviewImage, currentItem?.message || null)
       }
     }
     window.addEventListener('keydown', handleKeyDown)
@@ -6092,14 +6153,39 @@ export default function ChatConversation() {
             return
           }
 
+          const effectiveKind = kind || 'image'
+          const roomE2EEState = resolveRoomEncryptionState(
+            targetConv,
+            storeState.identityKeypair || { privateKey: true },
+            { identityNeedsPassphrase: Boolean(storeState.identityNeedsPassphrase) }
+          )
+          const shouldEncryptMedia = ENCRYPTED_MEDIA_KINDS.has(effectiveKind) && roomE2EEState?.mode === 'v2_ready'
+          let encResult = null
           const formData = new FormData()
-          formData.append('file', file, normalizeUploadFilename(file, kind || 'image'))
+          if (shouldEncryptMedia) {
+            activeUploadsRef.current[tempId] = { abort: () => {} }
+            encResult = await encryptMediaFile(file, targetRoomId, effectiveKind)
+            delete activeUploadsRef.current[tempId]
+            if (senderChanged()) {
+              finish({ success: false, cancelled: true })
+              return
+            }
+            if (cancelledUploadsRef.current.has(tempId)) {
+              cancelledUploadsRef.current.delete(tempId)
+              finish({ success: false, cancelled: true })
+              return
+            }
+            formData.append('file', encResult.encryptedBlob, encResult.uploadFilename)
+            formData.append('encrypted', '1')
+          } else {
+            formData.append('file', file, normalizeUploadFilename(file, effectiveKind))
+            if (kind === 'image' && !optimisticMsg._compressed) {
+              formData.append('original', '1')
+            }
+          }
           formData.append('room_id', String(targetRoomId))
           formData.append('expected_sender_id', String(optimisticMsg.user_id))
-          formData.append('kind', kind || 'image')
-          if (kind === 'image' && !optimisticMsg._compressed) {
-            formData.append('original', '1')
-          }
+          formData.append('kind', effectiveKind)
 
           const startUpload = (initialToken, isRetry = false) => {
             if (senderChanged()) {
@@ -6198,15 +6284,31 @@ export default function ChatConversation() {
                       _uploadFailed: false,
                       media_url: json.data.url
                     })
+                    const trimmedCaption = (customCaption && customCaption.trim()) ? customCaption.trim() : ''
                     const defaultCaptions = {
                       image: '',
                       audio: 'Sent an audio attachment',
                       video: 'Sent a video attachment',
                       document: 'Sent a document attachment'
                     }
-                    const finalMessage = (customCaption && customCaption.trim())
-                      ? customCaption.trim()
-                      : (defaultCaptions[json.data.media_kind || kind] ?? '')
+                    let finalMessage = trimmedCaption || (defaultCaptions[json.data.media_kind || kind] ?? '')
+                    const sendOpts = { viewOnce: Boolean(optimisticMsg._viewOnce) }
+                    if (encResult) {
+                      seedEncryptedMediaCache({
+                        url: json.data.url,
+                        keyB64: encResult.keyB64,
+                        blob: file.type === encResult.mime ? file : new Blob([file], { type: encResult.mime }),
+                      })
+                      finalMessage = trimmedCaption
+                      sendOpts.encryptedMediaEnvelope = buildEncryptedMediaEnvelope({
+                        keyB64: encResult.keyB64,
+                        mime: encResult.mime,
+                        name: encResult.name,
+                        size: encResult.size,
+                        kind: encResult.kind,
+                        caption: trimmedCaption,
+                      })
+                    }
 
                     const sendRes = await sendRoomMessage(
                       targetRoomId,
@@ -6219,7 +6321,7 @@ export default function ChatConversation() {
                       true,
                       undefined,
                       optimisticMsg.user_id,
-                      { viewOnce: Boolean(optimisticMsg._viewOnce) }
+                      sendOpts
                     )
                     if (sendRes?.success) {
                       scrollToBottom(true)
@@ -7980,16 +8082,42 @@ export default function ChatConversation() {
         sent = await sendRoomMessage(targetConv.id, buildLocationPayload(parsed), null, 'location')
       } else if (mediaUrl) {
         const knownTypes = ['image', 'video', 'audio', 'document', 'file']
-        let type = knownTypes.includes(source.message_type) ? source.message_type : 'image'
-        if (!knownTypes.includes(source.message_type)) {
+        let type = knownTypes.includes(source.message_type)
+          ? source.message_type
+          : (source._encMedia?.kind || 'image')
+        if (!knownTypes.includes(source.message_type) && !source._encMedia?.kind) {
           const ext = String(mediaUrl).split('?')[0].split('.').pop()?.toLowerCase() || ''
           if (['mp4', 'webm', 'mov', 'm4v'].includes(ext)) type = 'video'
           else if (['mp3', 'ogg', 'm4a', 'aac', 'wav', 'opus'].includes(ext)) type = 'audio'
           else if (ext === 'pdf') type = 'document'
         }
-        const shared = await mediaForSharing(source, targetConv.id, chatUser?.id, identityKeypair, chatToken)
+        const targetState = useChatStore.getState()
+        const targetEncrypt = resolveRoomEncryptionState(
+          targetConv,
+          targetState.identityKeypair || { privateKey: true },
+          { identityNeedsPassphrase: Boolean(targetState.identityNeedsPassphrase) }
+        )?.mode === 'v2_ready'
+        const shared = await mediaForSharing(source, targetConv.id, chatUser?.id, identityKeypair, chatToken, {
+          encryptForTarget: targetEncrypt,
+          caption,
+          returnObject: true,
+        })
         if (!sameId(chatUser?.id, useChatStore.getState().chatUser?.id)) return
-        sent = await sendRoomMessage(targetConv.id, caption, shared, type)
+        sent = await sendRoomMessage(
+          targetConv.id,
+          caption,
+          shared?.url ?? shared,
+          type,
+          null,
+          null,
+          null,
+          true,
+          undefined,
+          undefined,
+          shared?.encryptedMediaEnvelope
+            ? { encryptedMediaEnvelope: shared.encryptedMediaEnvelope }
+            : undefined
+        )
       } else {
         sent = await sendRoomMessage(targetConv.id, caption, null, 'text')
       }
@@ -8601,6 +8729,7 @@ export default function ChatConversation() {
         sender_name: m.sender_name,
         created_at: m.created_at,
         index: idx,
+        message: m,
       }))
   }, [messages])
 
@@ -8622,6 +8751,7 @@ export default function ChatConversation() {
           sender_name: m.sender_name,
           created_at: m.created_at,
           index: idx,
+          message: m,
         }
       })
   }, [messages])
@@ -9311,7 +9441,7 @@ export default function ChatConversation() {
 
       {/* ── Tab 1 Content: Media (Photos & Videos) ── */}
       {contactMediaTab === 'media' && (
-        <div className="p-3">
+        <div className="p-3 animate-panel-fade">
           {allChatMedia.length > 0 ? (
             <div className="grid grid-cols-4 gap-2 max-h-56 overflow-y-auto pr-1 custom-scrollbar">
               {allChatMedia.map((mItem, mIdx) => {
@@ -9325,8 +9455,18 @@ export default function ChatConversation() {
                         setShowContactInfoModal(false)
                         openLightbox(mItem.url, allChatImages, imgIdx >= 0 ? imgIdx : 0)
                       } else if (mItem.type === 'video') {
-                        const safeUrl = sanitizeSafeUrl(mItem.url)
-                        if (safeUrl !== '#') window.open(safeUrl, '_blank', 'noopener,noreferrer')
+                        if (mItem.message && isEncryptedMediaMessage(mItem.message)) {
+                          handleDownloadMedia(
+                            mItem.url,
+                            mItem.message._encMedia?.name || 'JDLX_Video.mp4',
+                            'JDLX_Video',
+                            '',
+                            mItem.message
+                          )
+                        } else {
+                          const safeUrl = sanitizeSafeUrl(mItem.url)
+                          if (safeUrl !== '#') window.open(safeUrl, '_blank', 'noopener,noreferrer')
+                        }
                       }
                     }}
                     className="group/item relative aspect-square rounded-xl overflow-hidden border border-white/10 cursor-pointer hover:scale-105 active:scale-95 transition-all shadow-xs bg-black/20"
@@ -9344,8 +9484,9 @@ export default function ChatConversation() {
                         <Music className="w-6 h-6" />
                       </div>
                     ) : (
-                      <RetryableChatImage
-                        src={mItem.url}
+                      <EncryptedMediaImage
+                        message={mItem.message}
+                        fallbackSrc={mItem.url}
                         alt=""
                         className="w-full h-full object-cover group-hover/item:brightness-110 transition-all"
                         loading="lazy"
@@ -9373,13 +9514,13 @@ export default function ChatConversation() {
 
       {/* ── Tab 2 Content: Docs (PDFs & Documents) ── */}
       {contactMediaTab === 'docs' && (
-        <div className="p-3">
+        <div className="p-3 animate-panel-fade">
           {allChatDocs.length > 0 ? (
-            <div className="space-y-2 max-h-56 overflow-y-auto pr-1 custom-scrollbar">
+            <div className="space-y-2 max-h-56 overflow-y-auto overscroll-contain pr-1 custom-scrollbar">
               {allChatDocs.map((doc, dIdx) => (
                 <div
                   key={doc.id || dIdx}
-                  className={`p-2.5 rounded-xl border flex items-center justify-between gap-2.5 transition-all ${
+                  className={`p-2.5 rounded-xl border flex items-center justify-between gap-2.5 transition-colors duration-150 ${
                     isLight
                       ? 'bg-white hover:bg-slate-100 border-slate-200'
                       : 'bg-[#141417] hover:bg-[#1c1c21] border-white/[0.07]'
@@ -9445,13 +9586,13 @@ export default function ChatConversation() {
 
       {/* ── Tab 3 Content: Links (Web URLs) ── */}
       {contactMediaTab === 'links' && (
-        <div className="p-3">
+        <div className="p-3 animate-panel-fade">
           {allChatLinks.length > 0 ? (
-            <div className="space-y-2 max-h-56 overflow-y-auto pr-1 custom-scrollbar">
+            <div className="space-y-2 max-h-56 overflow-y-auto overscroll-contain pr-1 custom-scrollbar">
               {allChatLinks.map((linkItem, lIdx) => (
                 <div
                   key={linkItem.id || lIdx}
-                  className={`p-2.5 rounded-xl border flex items-center justify-between gap-2.5 transition-all ${
+                  className={`p-2.5 rounded-xl border flex items-center justify-between gap-2.5 transition-colors duration-150 ${
                     isLight
                       ? 'bg-white hover:bg-slate-100 border-slate-200'
                       : 'bg-[#141417] hover:bg-[#1c1c21] border-white/[0.07]'
@@ -12559,7 +12700,7 @@ export default function ChatConversation() {
                     </div>
                   </div>
                 ) : timelineItems.length === 0 ? (
-                  <div className="py-16 text-center space-y-3">
+                  <div className="py-16 text-center space-y-3 animate-fade-in">
                     <p className={`text-xs ${isLight ? 'text-slate-600' : 'text-zinc-300'}`}>
                       {messagesError || 'No messages here yet. Send a greeting to start chatting!'}
                     </p>
@@ -12608,7 +12749,15 @@ export default function ChatConversation() {
                     renderMessageStatusTicks={renderMessageStatusTicks}
                     renderHighlightedMessageText={renderHighlightedMessageText}
                     openLightbox={openLightbox}
-                    onOpenViewOnce={setViewOnceMsg}
+                    onOpenViewOnce={(voMsg) => {
+                      if (!voMsg) return
+                      const own = isOwnChatMessage(voMsg, chatUser?.id, chatUser?.username)
+                      if (!own && (voMsg.view_once_consumed_at || useChatStore.getState().isViewOnceConsumed?.(voMsg.id))) {
+                        toast('This media was already opened')
+                        return
+                      }
+                      setViewOnceMsg(voMsg)
+                    }}
                     handleDownloadMedia={handleDownloadMedia}
                     handleOpenActionMenu={handleOpenActionMenu}
                     handleCancelUpload={handleCancelUpload}
@@ -12802,7 +12951,7 @@ export default function ChatConversation() {
                     />
                   )}
                 {replyTo && (
-                  <div className={`max-w-4xl mx-auto mb-2 px-3 py-2 rounded-xl flex items-center justify-between gap-2.5 transition-all shadow-md animate-in fade-in slide-in-from-bottom-2 duration-150 overflow-hidden relative border ${
+                  <div className={`max-w-4xl mx-auto mb-2 px-3 py-2 rounded-xl flex items-center justify-between gap-2.5 transition-[background-color,border-color,opacity] shadow-md animate-in fade-in slide-in-from-bottom-2 duration-150 overflow-hidden relative border ${
                     isLight
                       ? 'bg-amber-50/95 border-amber-200/80 text-slate-800 shadow-slate-200/50'
                       : 'bg-[#18181b] border-white/5 text-zinc-100 shadow-black/40'
@@ -12841,7 +12990,7 @@ export default function ChatConversation() {
                 )}
 
                 {editingId && (
-                  <div className={`max-w-4xl mx-auto mb-2 px-3 py-2 rounded-xl flex items-center justify-between gap-2.5 transition-all shadow-md animate-in fade-in slide-in-from-bottom-2 duration-150 overflow-hidden relative border ${
+                  <div className={`max-w-4xl mx-auto mb-2 px-3 py-2 rounded-xl flex items-center justify-between gap-2.5 transition-[background-color,border-color,opacity] shadow-md animate-in fade-in slide-in-from-bottom-2 duration-150 overflow-hidden relative border ${
                     isLight
                       ? 'bg-amber-50/95 border-amber-200/80 text-slate-800 shadow-slate-200/50'
                       : 'bg-[#18181b] border-white/5 text-zinc-100 shadow-black/40'
@@ -12880,7 +13029,7 @@ export default function ChatConversation() {
                   </div>
                 )}
                 {isBlockedConversation && (
-                  <div className={`max-w-4xl mx-auto mb-2 px-3 py-2 rounded-xl text-[11px] font-bold text-center border flex items-center justify-center gap-2 ${
+                  <div className={`max-w-4xl mx-auto mb-2 px-3 py-2 rounded-xl text-[11px] font-bold text-center border flex items-center justify-center gap-2 animate-composer-bar ${
                     isLight
                       ? 'bg-rose-50 border-rose-200 text-rose-700'
                       : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
@@ -12909,7 +13058,7 @@ export default function ChatConversation() {
                   </div>
                 )}
                 {!isBlockedConversation && !e2eeSendBlock && activeGroupPostRestricted && (
-                  <div className={`max-w-4xl mx-auto mb-2 px-3 py-2 rounded-xl text-[11px] font-semibold border flex items-center justify-center gap-2 ${
+                  <div className={`max-w-4xl mx-auto mb-2 px-3 py-2 rounded-xl text-[11px] font-semibold border flex items-center justify-center gap-2 animate-composer-bar ${
                     isLight
                       ? 'bg-amber-50 border-amber-200 text-amber-900'
                       : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
@@ -12919,7 +13068,7 @@ export default function ChatConversation() {
                   </div>
                 )}
                 {!isBlockedConversation && e2eeSendBlock && (
-                  <div className={`max-w-4xl mx-auto mb-2 px-3 py-2 rounded-xl text-[11px] font-semibold border flex flex-wrap items-center justify-center gap-2 ${
+                  <div className={`max-w-4xl mx-auto mb-2 px-3 py-2 rounded-xl text-[11px] font-semibold border flex flex-wrap items-center justify-center gap-2 animate-composer-bar ${
                     isLight
                       ? 'bg-amber-50 border-amber-200 text-amber-900'
                       : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
@@ -13274,38 +13423,42 @@ export default function ChatConversation() {
                   {/* Send / Mic / Stop Recording Action Button */}
                   {voiceReview ? (
                     <button
+                      key="send-voice-review"
                       type="button"
                       onClick={sendReviewedVoiceNote}
                       title="Send voice note"
                       aria-label="Send voice note"
-                      className="flex h-11 w-11 shrink-0 animate-in cursor-pointer items-center justify-center rounded-full bg-amber-400 text-[#171204] shadow-md shadow-amber-500/20 transition-all zoom-in-90 fade-in duration-150 hover:bg-amber-300 active:scale-95"
+                      className="flex h-11 w-11 shrink-0 animate-in cursor-pointer items-center justify-center rounded-full bg-amber-400 text-[#171204] shadow-md shadow-amber-500/20 transition-[background-color,transform,opacity] zoom-in-90 fade-in duration-150 hover:bg-amber-300 active:scale-95"
                     >
                       <Send className="h-[19px] w-[19px] ml-0.5" />
                     </button>
                   ) : isRecording ? (
                     <button
+                      key="send-voice-live"
                       type="button"
                       onClick={() => {
                         if (!voiceTouchStartRef.current) stopVoiceRecording()
                       }}
                       title="Send immediately"
                       aria-label="Send voice note immediately"
-                      className="flex h-11 w-11 shrink-0 animate-in cursor-pointer items-center justify-center rounded-full bg-emerald-600 text-white shadow-md shadow-emerald-600/25 transition-all zoom-in-90 fade-in duration-150 hover:bg-emerald-500 active:scale-95"
+                      className="flex h-11 w-11 shrink-0 animate-in cursor-pointer items-center justify-center rounded-full bg-emerald-600 text-white shadow-md shadow-emerald-600/25 transition-[background-color,transform,opacity] zoom-in-90 fade-in duration-150 hover:bg-emerald-500 active:scale-95"
                     >
                       <Send className="w-[19px] h-[19px] ml-0.5" />
                     </button>
                   ) : inputText.trim() ? (
                     <button
+                      key="send-text"
                       type="submit"
                       disabled={isComposerSendDisabled}
                       title={e2eeSendBlock ? e2eeSendBlock.warning : 'Send message (Enter)'}
                       aria-label="Send message"
-                      className="flex h-11 w-11 shrink-0 animate-in cursor-pointer items-center justify-center rounded-full bg-amber-400 text-[#171204] shadow-md shadow-amber-500/20 transition-all zoom-in-90 fade-in duration-150 hover:bg-amber-300 active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed"
+                      className="flex h-11 w-11 shrink-0 animate-in cursor-pointer items-center justify-center rounded-full bg-amber-400 text-[#171204] shadow-md shadow-amber-500/20 transition-[background-color,transform,opacity] zoom-in-90 fade-in duration-150 hover:bg-amber-300 active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed"
                     >
                       <Send className="h-[19px] w-[19px] ml-0.5" />
                     </button>
                   ) : (
                     <button
+                      key="record-voice"
                       type="button"
                       onClick={() => {
                         if (Date.now() - lastVoiceTouchEndAtRef.current < 600) return
@@ -13316,7 +13469,7 @@ export default function ChatConversation() {
                       disabled={uploadingImage || isComposerSendDisabled}
                       title={e2eeSendBlock ? e2eeSendBlock.warning : 'Record voice note (Hold to speak, slide left to cancel, slide up to lock)'}
                       aria-label="Record voice note"
-                      className={`touch-none flex h-11 w-11 shrink-0 animate-in cursor-pointer items-center justify-center rounded-full border transition-colors zoom-in-90 fade-in duration-150 active:scale-95 ${
+                      className={`touch-none flex h-11 w-11 shrink-0 animate-in cursor-pointer items-center justify-center rounded-full border transition-[background-color,border-color,color,transform,opacity] zoom-in-90 fade-in duration-150 active:scale-95 ${
                         isLight
                           ? 'border-slate-200/90 bg-white text-slate-600 shadow-xs hover:border-amber-300 hover:bg-amber-50 hover:text-amber-700'
                           : 'border-white/[0.08] bg-[#16191e] text-zinc-300 hover:border-amber-500/30 hover:text-amber-300'
@@ -15003,7 +15156,13 @@ export default function ChatConversation() {
                   onClick={() => {
                     triggerHaptic('light')
                     handleCloseActionMenu()
-                    handleDownloadMedia(sanitizeSafeUrl(chatMediaSource(actionMessage)), actionMessage.media_name || actionMessage.file_name || '', 'JDLX_Download')
+                    handleDownloadMedia(
+                      sanitizeSafeUrl(chatMediaSource(actionMessage)),
+                      actionMessage._encMedia?.name || actionMessage.media_name || actionMessage.file_name || '',
+                      'JDLX_Download',
+                      '',
+                      actionMessage
+                    )
                   }}
                   className={`w-full text-left px-3.5 py-2.5 rounded-xl text-xs font-bold flex items-center justify-between transition-colors cursor-pointer ${
                     isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-[#25252e] text-zinc-100'
@@ -18950,6 +19109,7 @@ export default function ChatConversation() {
       />
       <ViewOnceViewer
         message={viewOnceMsg}
+        isLight={isLight}
         isUser={Boolean(viewOnceMsg && isOwnChatMessage(viewOnceMsg, chatUser?.id, chatUser?.username))}
         senderLabel={viewOnceMsg
           ? (isOwnChatMessage(viewOnceMsg, chatUser?.id, chatUser?.username)

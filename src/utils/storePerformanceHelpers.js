@@ -84,6 +84,7 @@ export function reuseDecryptedMessageIfValid(serverMsg, existingById, currentKey
     is_e2e_encrypted: prev.is_e2e_encrypted,
     message: prev.message,
     ...(prev.raw_message ? { raw_message: prev.raw_message } : {}),
+    ...(prev._encMedia ? { _encMedia: prev._encMedia } : {}),
     _locked: false,
     _downgraded: false,
     _e2eeTampered: false,
