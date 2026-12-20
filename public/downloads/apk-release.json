@@ -1,32 +1,32 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.35",
-  "versionCode": 38,
+  "versionName": "1.2.36",
+  "versionCode": 39,
   "channel": "production",
-  "releaseTitle": "Polls, Chat Lock & View-Once Arrive",
-  "releasedAt": "2026-12-19T16:49:43Z",
-  "sizeBytes": 4488603,
-  "sha256": "eede258101c0313e81b99782598be536d6d0769c2b53a8c179d7fabfb8681576",
+  "releaseTitle": "Encrypted Media, Call Stability & View-Once Fix",
+  "releasedAt": "2026-12-20T18:08:46Z",
+  "sizeBytes": 4520085,
+  "sha256": "a2d5d860217b3b9e72d1af00a59cf4dd8eb6a7292d0c232393e9299241d759f7",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
-  "summary": "Chats get smarter and more private: run polls in one-to-one chats, lock any conversation behind your PIN or fingerprint, and send photos and videos that disappear after one viewing. Locations now open in your favourite maps app, and shared locations are sharper than ever.",
+  "summary": "End-to-end encryption now covers images and videos in 1:1 chats. Voice and video calls recover more reliably on weak networks, view-once media strictly locks after a single open, image zoom is smoother, and session reconnect reliability is hardened.",
   "highlights": [
     {
-      "category": "Polls in Every Chat",
-      "description": "Now you can run a quick poll in a one-to-one chat too — ask a question, add up to 8 options, and watch the votes roll in with live totals. Tap Poll in the attachment tray to start one."
+      "category": "Encrypted Images & Videos",
+      "description": "Photos and videos sent in 1:1 encrypted chats are now encrypted on-device before upload and decrypted locally only for chat participants."
     },
     {
-      "category": "Lock Any Chat",
-      "description": "Swipe a chat and tap Lock to keep it behind your app PIN or fingerprint. Locked chats stay hidden behind a lock screen in your list, and their messages never appear in notification previews."
+      "category": "Stronger Call Reliability",
+      "description": "Improved ICE handling, adaptive polling, request timeout fallbacks on Android WebView, and smoother reconnect recovery for both 1:1 and group calls."
     },
     {
-      "category": "View-Once Media",
-      "description": "Send a photo or video that disappears after one viewing. Your friend opens it once, closes it, and it's gone for good — no forwarding, no saving to memories."
+      "category": "Strict View-Once & Smoother Viewer",
+      "description": "View-once media now locks locally and consumes immediately so it cannot be reopened a second time, and the full-screen viewer delivers smoother zoom and pan gestures."
     },
     {
-      "category": "Smarter Locations",
-      "description": "Tap a shared location to open it in your preferred maps app on this device, and enjoy noticeably better location accuracy with the new best-fix sampling."
+      "category": "UI & Session Stability",
+      "description": "Added smoother panel and composer animations, reduced layout jitter, and hardened backend database concurrency to prevent session reconnect stalls."
     }
   ]
 }

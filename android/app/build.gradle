@@ -34,8 +34,8 @@ android {
         applicationId "in.jdlxmobile.chat"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 38
-        versionName "1.2.35"
+        versionCode 39
+        versionName "1.2.36"
         buildConfigField 'boolean', 'JDLX_PLAY', playStoreBuild.toString()
         if (playStoreBuild) {
             versionCode = playVersion.versionCode

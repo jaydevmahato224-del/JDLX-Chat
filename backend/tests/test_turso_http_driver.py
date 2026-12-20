@@ -430,3 +430,114 @@ def test_send_recovers_if_rate_limiter_hits_error_with_commit_false(client, db, 
     assert payload["success"] is True
     assert payload["data"][0]["message"] == "hello resilient send"
     assert injected["done"] is True
+
+
+def test_connections_limit_error_is_marked_transient():
+    err = sqlite3.OperationalError(
+        "Hrana SQLITE_UNKNOWN: Database connections limit exceeded, try to reduce concurrency"
+    )
+    assert database.is_transient_db_error(err) is True
+
+
+def test_acquire_connection_caps_concurrency_and_releases_permits(monkeypatch):
+    import queue as _q
+
+    small_pool = _q.LifoQueue(maxsize=4)
+    monkeypatch.setattr(database, "_POOL", small_pool)
+    monkeypatch.setattr(database, "_ACTIVE_SEM", threading.BoundedSemaphore(2))
+    monkeypatch.setattr(database, "_ACTIVE_WAIT_TIMEOUT_S", 0.15)
+    monkeypatch.setattr(database, "_POOL_IDLE_KEEP", 2)
+    monkeypatch.setattr(database, "_POOL_MAX_SIZE", 4)
+    monkeypatch.setattr(database, "_destroy_raw_connection_async", lambda _c: None)
+
+    created = []
+
+    class _DummyRaw:
+        def close(self):
+            pass
+
+    def _fake_create():
+        created.append(1)
+        return database.LibsqlConnectionWrapper(_DummyRaw())
+
+    monkeypatch.setattr(database, "_create_turso_connection", _fake_create)
+
+    c1 = database._acquire_connection()
+    c2 = database._acquire_connection()
+    assert len(created) == 2
+
+    with pytest.raises(TimeoutError, match="pool busy"):
+        database._acquire_connection()
+
+    # Releasing c1 returns the permit and the healthy stream for reuse.
+    c1.close()
+    # Double close must not over-release the BoundedSemaphore.
+    c1.close()
+    c3 = database._acquire_connection()
+    assert c3 is c1
+    assert len(created) == 2
+
+    # Failing creation releases the permit instead of leaking it.
+    c2._mark_unhealthy()
+    c2.close()
+    monkeypatch.setattr(database, "_create_turso_connection", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+    with pytest.raises(RuntimeError, match="boom"):
+        database._acquire_connection()
+
+    # Permit was restored after failed create: reusing c3 succeeds once freed.
+    c3.close()
+    c4 = database._acquire_connection()
+    assert c4 is c3
+    c4.close()
+
+
+def test_active_permit_not_reacquired_during_transient_recovery(monkeypatch):
+    import queue as _q
+
+    monkeypatch.setattr(database, "_POOL", _q.LifoQueue(maxsize=2))
+    monkeypatch.setattr(database, "_ACTIVE_SEM", threading.BoundedSemaphore(1))
+    monkeypatch.setattr(database, "_ACTIVE_WAIT_TIMEOUT_S", 0.15)
+    monkeypatch.setattr(database, "_destroy_raw_handle_async", lambda _h: None)
+
+    class _Raw:
+        def __init__(self, fail_once=False):
+            self.fail_once = fail_once
+            self.closed = False
+
+        def cursor(self):
+            raw = self
+
+            class _Cur:
+                description = [("ok",)]
+
+                def execute(self, sql, params=()):
+                    if raw.fail_once:
+                        raw.fail_once = False
+                        raise sqlite3.OperationalError(
+                            "Hrana SQLITE_UNKNOWN: Database connections limit exceeded, try to reduce concurrency"
+                        )
+                    return self
+
+                def fetchone(self):
+                    return (1,)
+
+            return _Cur()
+
+        def close(self):
+            self.closed = True
+
+    first = True
+
+    def _fake_create():
+        nonlocal first
+        if first:
+            first = False
+            return database.LibsqlConnectionWrapper(_Raw(fail_once=True))
+        return database.LibsqlConnectionWrapper(_Raw(fail_once=False))
+
+    monkeypatch.setattr(database, "_create_turso_connection", _fake_create)
+
+    conn = database._acquire_connection()
+    assert conn.execute("SELECT 1").fetchone() == (1,)
+    conn.close()
+

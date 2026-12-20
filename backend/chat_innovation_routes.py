@@ -3315,12 +3315,21 @@ def _serialize_status_item(row, *, viewed_by_me=False, viewers=None):
 
 
 def _purge_expired_statuses(cursor, now_str):
+    # Check before issuing DELETEs so routine GET /statuses reads never open a
+    # write transaction (and acquire Turso's global writer lock) when empty.
+    has_expired = cursor.execute(
+        "SELECT 1 FROM chat_statuses WHERE expires_at <= ? LIMIT 1",
+        (now_str,),
+    ).fetchone()
+    if not has_expired:
+        return False
     cursor.execute(
         """DELETE FROM chat_status_views
            WHERE status_id IN (SELECT id FROM chat_statuses WHERE expires_at <= ?)""",
         (now_str,),
     )
     cursor.execute("DELETE FROM chat_statuses WHERE expires_at <= ?", (now_str,))
+    return True
 
 
 @chat_innovation_bp.route("/statuses", methods=["GET"])
@@ -3336,7 +3345,10 @@ def list_statuses():
         if denied := _require_feature_enabled(cursor, "status_stories", "Chat Status"):
             return denied
 
-        _purge_expired_statuses(cursor, now_str)
+        if _purge_expired_statuses(cursor, now_str):
+            # Release the write lock immediately instead of holding it across
+            # the five follow-up read queries below.
+            conn.commit()
 
         # 1. My active statuses + viewers (exclude blocked users)
         cursor.execute(

@@ -9,6 +9,7 @@ import sqlite3
 import sys
 import threading
 import os
+import random
 import re
 import time
 from urllib.parse import urlparse
@@ -161,6 +162,9 @@ _TRANSIENT_CONNECTION_MARKERS = (
     "http error",
     "http dispatch error",
     "temporarily unavailable",
+    "connections limit exceeded",
+    "connection limit exceeded",
+    "reduce concurrency",
     "stream closed",
     "channel closed",
     "inactive stream",
@@ -830,6 +834,7 @@ class LibsqlConnectionWrapper:
         self._in_pool = False
         self._dirty = False
         self._needs_quiesce = False
+        self._holds_permit = False
 
     def _mark_unhealthy(self):
         self._discarded = True
@@ -858,6 +863,7 @@ class LibsqlConnectionWrapper:
         replacement._conn = None
         self._dirty = False
         self._needs_quiesce = False
+        self._holds_permit = False
         _destroy_raw_handle_async(old_raw)
         return True
 
@@ -878,6 +884,7 @@ class LibsqlConnectionWrapper:
         # Transaction fully committed — nothing left to roll back at release.
         self._dirty = False
         self._needs_quiesce = False
+        self._holds_permit = False
     def rollback(self):
         try:
             self._conn.rollback()
@@ -886,23 +893,30 @@ class LibsqlConnectionWrapper:
             raise
         self._dirty = False
         self._needs_quiesce = False
+        self._holds_permit = False
     def close(self):
         # Releasing to the pool replaces the old hard close. Idempotent per
         # ownership cycle; unhealthy connections are destroyed instead.
         if self._in_pool:
             return
         self._in_pool = True
-        if self._discarded:
-            _destroy_raw_connection_async(self)
-            return
-        # A connection with an uncommitted write is never pooled: dropping it
-        # aborts the transaction server-side, exactly like the rollback this
-        # used to run inline. The inline rollback was another network call in
-        # the request path that could stall forever on a dead stream.
-        if self._dirty:
-            _destroy_raw_connection_async(self)
-            return
-        _release_connection(self)
+        had_permit = self._holds_permit
+        self._holds_permit = False
+        try:
+            if self._discarded:
+                _destroy_raw_connection_async(self)
+                return
+            # A connection with an uncommitted write is never pooled: dropping it
+            # aborts the transaction server-side, exactly like the rollback this
+            # used to run inline. The inline rollback was another network call in
+            # the request path that could stall forever on a dead stream.
+            if self._dirty:
+                _destroy_raw_connection_async(self)
+                return
+            _release_connection(self)
+        finally:
+            if had_permit:
+                _release_active_permit()
     def sync(self):
         if hasattr(self._conn, 'sync'): self._conn.sync()
 
@@ -919,21 +933,40 @@ class LibsqlConnectionWrapper:
 # ------------------------------------------------------------------------------
 _POOL = None
 _POOL_LOCK = threading.Lock()
-# Kept in step with gunicorn's threads (2 x 32 by default). Each open chat
-# holds one pooled stream for its long-poll, so a cache of only 8 made every
-# request beyond that pay a fresh TLS/Hrana handshake to Turso — a multi-second
-# stall on a distant region, which showed up as "Timed out after 35s" on sends.
-_POOL_MAX_SIZE = int(os.environ.get("DB_POOL_MAX_SIZE", "32"))
-_POOL_IDLE_KEEP = int(os.environ.get("DB_POOL_IDLE_KEEP", "24"))
-# Turso's Hrana server expires streams that sit idle for a while
-# ("stream expired due to inactivity" — tursodatabase/libsql-python#41) and
-# rolls back their idle transaction: "interactive transaction was rolled back
-# because the stream was idle for too long", which surfaced as random 500s on
-# read endpoints. So a stream that sat unused this long is not reused — it is
-# replaced. Short windows used to be painful because every request then opened
-# its own connection; the pool warmer keeps fresh connections ready, so
-# replacing an idle stream is cheap now.
-_POOL_MAX_IDLE_SECONDS = float(os.environ.get("DB_POOL_MAX_IDLE_SECONDS", "25"))
+# Bound both pooled idle streams and concurrently checked-out Turso streams.
+# Turso enforces a per-database concurrent connection limit; letting all 64
+# gthread worker threads open fresh Hrana streams simultaneously during a
+# reconnect burst triggered "Database connections limit exceeded, try to reduce
+# concurrency". Keeping 6 idle streams and capping active checkouts at 10 (both
+# env-tunable) serves bursts cleanly while keeping remote concurrency bounded.
+_POOL_MAX_SIZE = max(2, int(os.environ.get("DB_POOL_MAX_SIZE", "8")))
+_POOL_IDLE_KEEP = max(1, min(_POOL_MAX_SIZE, int(os.environ.get("DB_POOL_IDLE_KEEP", "6"))))
+_POOL_MAX_IDLE_SECONDS = float(os.environ.get("DB_POOL_MAX_IDLE_SECONDS", "20"))
+_MAX_ACTIVE_CONNS = max(2, int(os.environ.get("DB_MAX_ACTIVE_CONNS", "10")))
+_ACTIVE_WAIT_TIMEOUT_S = max(1.0, float(os.environ.get("DB_ACQUIRE_TIMEOUT_S", "10")))
+_ACTIVE_SEM = threading.BoundedSemaphore(_MAX_ACTIVE_CONNS)
+
+
+def _acquire_active_permit():
+    budget = _request_budget()
+    if budget is not None:
+        remaining = budget.deadline - time.monotonic()
+        if budget.failed or remaining <= 0:
+            budget.fail("deadline")
+        wait_s = min(_ACTIVE_WAIT_TIMEOUT_S, remaining)
+    else:
+        wait_s = _ACTIVE_WAIT_TIMEOUT_S
+    if not _ACTIVE_SEM.acquire(timeout=wait_s):
+        if budget is not None:
+            budget.fail("pool busy")
+        raise TimeoutError("Turso connection pool busy; timed out waiting for slot")
+
+
+def _release_active_permit():
+    try:
+        _ACTIVE_SEM.release()
+    except ValueError:
+        pass
 # Warm connections kept ready by the background warmer. A request that finds
 # the pool empty has to build a whole connection (DNS + TLS + Hrana) with no
 # timeout of its own, which is how a send could spend 43 of 44 seconds before
@@ -1074,7 +1107,7 @@ def _close_raw_handle(raw_handle):
 # background thread instead of a request slot.
 _DESTROY_THREADS = 0
 _DESTROY_LOCK = threading.Lock()
-_MAX_DESTROY_THREADS = 8
+_MAX_DESTROY_THREADS = 16
 
 
 def _destroy_raw_handle_async(raw_handle):
@@ -1108,7 +1141,7 @@ def _destroy_raw_connection_async(conn):
     _destroy_raw_handle_async(getattr(conn, "_conn", conn))
 
 def _create_turso_connection():
-    max_retries = 1 if _request_budget() else 3
+    max_retries = 1 if _request_budget() else 2
     for attempt in range(max_retries):
         raw_conn = None
         try:
@@ -1128,30 +1161,38 @@ def _create_turso_connection():
             if _is_turso_auth_error(e):
                 _raise_turso_config_error(e)
             if attempt < max_retries - 1:
-                time.sleep(0.4 * (attempt + 1))
+                time.sleep(0.35 * (attempt + 1) + random.uniform(0.05, 0.25))
                 continue
             _raise_turso_config_error(e)
 
 def _acquire_connection():
     """Returns a live remote connection — reused from the pool when possible."""
-    pool = _get_pool()
-    while True:
-        try:
-            conn = pool.get_nowait()
-        except queue.Empty:
-            return _create_turso_connection()
-        conn._in_pool = False
-        # Idle-age guard: the Hrana stream of a long-idle pooled connection
-        # may already be expired server-side; reusing it fails the request's
-        # first execute (random one-off 500). Re-handshake instead — same as
-        # the pre-pool behavior for quiet periods.
-        if time.monotonic() - getattr(conn, "_released_at", 0.0) > _POOL_MAX_IDLE_SECONDS:
+    _acquire_active_permit()
+    try:
+        pool = _get_pool()
+        while True:
+            try:
+                conn = pool.get_nowait()
+            except queue.Empty:
+                conn = _create_turso_connection()
+                conn._holds_permit = True
+                return conn
+            conn._in_pool = False
+            # Idle-age guard: the Hrana stream of a long-idle pooled connection
+            # may already be expired server-side; reusing it fails the request's
+            # first execute (random one-off 500). Re-handshake instead — same as
+            # the pre-pool behavior for quiet periods.
+            if time.monotonic() - getattr(conn, "_released_at", 0.0) > _POOL_MAX_IDLE_SECONDS:
+                _destroy_raw_connection_async(conn)
+                continue
+            if not conn._discarded:
+                conn._holds_permit = True
+                return conn
+            # A stale/unhealthy entry somehow sitting in the pool — drop it.
             _destroy_raw_connection_async(conn)
-            continue
-        if not conn._discarded:
-            return conn
-        # A stale/unhealthy entry somehow sitting in the pool — drop it.
-        _destroy_raw_connection_async(conn)
+    except Exception:
+        _release_active_permit()
+        raise
 
 def _release_connection(conn):
     """Returns a healthy remote connection to the pool, trimming idle excess."""
