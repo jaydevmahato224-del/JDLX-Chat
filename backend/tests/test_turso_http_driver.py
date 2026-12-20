@@ -539,5 +539,45 @@ def test_active_permit_not_reacquired_during_transient_recovery(monkeypatch):
 
     conn = database._acquire_connection()
     assert conn.execute("SELECT 1").fetchone() == (1,)
+    assert conn._holds_permit is True
     conn.close()
+    # Permit must be released after transient recovery (must not leak).
+    conn2 = database._acquire_connection()
+    conn2.close()
+
+
+def test_commit_and_rollback_preserve_active_permit_until_close(monkeypatch):
+    import queue as _q
+
+    monkeypatch.setattr(database, "_POOL", _q.LifoQueue(maxsize=2))
+    monkeypatch.setattr(database, "_ACTIVE_SEM", threading.BoundedSemaphore(1))
+    monkeypatch.setattr(database, "_ACTIVE_WAIT_TIMEOUT_S", 0.15)
+    monkeypatch.setattr(database, "_POOL_IDLE_KEEP", 2)
+
+    class _DummyRaw:
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        database,
+        "_create_turso_connection",
+        lambda: database.LibsqlConnectionWrapper(_DummyRaw()),
+    )
+
+    conn = database._acquire_connection()
+    conn.commit()
+    assert conn._holds_permit is True
+    conn.rollback()
+    assert conn._holds_permit is True
+    conn.close()
+
+    # Next acquire must succeed immediately instead of timing out with "pool busy".
+    conn2 = database._acquire_connection()
+    conn2.close()
 

@@ -863,7 +863,6 @@ class LibsqlConnectionWrapper:
         replacement._conn = None
         self._dirty = False
         self._needs_quiesce = False
-        self._holds_permit = False
         _destroy_raw_handle_async(old_raw)
         return True
 
@@ -884,7 +883,6 @@ class LibsqlConnectionWrapper:
         # Transaction fully committed — nothing left to roll back at release.
         self._dirty = False
         self._needs_quiesce = False
-        self._holds_permit = False
     def rollback(self):
         try:
             self._conn.rollback()
@@ -893,7 +891,6 @@ class LibsqlConnectionWrapper:
             raise
         self._dirty = False
         self._needs_quiesce = False
-        self._holds_permit = False
     def close(self):
         # Releasing to the pool replaces the old hard close. Idempotent per
         # ownership cycle; unhealthy connections are destroyed instead.
