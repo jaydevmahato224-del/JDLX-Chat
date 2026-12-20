@@ -69,4 +69,19 @@ public class CallAudioRouteTest {
         route.start(true, "headset", true, null);
         assertEquals("loud", route.mode());
     }
+
+    @Test
+    public void nextRouteTogglesLoudAndHandsetOrCyclesWithHeadset() {
+        assertEquals("ear", CallAudioRoute.nextRoute("loud", null));
+        assertEquals("loud", CallAudioRoute.nextRoute("ear", null));
+        assertEquals("loud", CallAudioRoute.nextRoute("headset", null));
+
+        assertEquals("loud", CallAudioRoute.nextRoute("headset", "bluetooth"));
+        assertEquals("ear", CallAudioRoute.nextRoute("loud", "bluetooth"));
+        assertEquals("headset", CallAudioRoute.nextRoute("ear", "bluetooth"));
+
+        assertEquals("loud", CallAudioRoute.nextRoute("headset", "wired"));
+        assertEquals("ear", CallAudioRoute.nextRoute("loud", "wired"));
+        assertEquals("headset", CallAudioRoute.nextRoute("ear", "wired"));
+    }
 }

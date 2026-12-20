@@ -15,7 +15,12 @@ import {
 import toast from 'react-hot-toast'
 import { useGroupCallStore } from '../store/useGroupCallStore'
 import { useChatStore } from '../store/useChatStore'
-import { CALL_SPEAKER_MODES } from '../utils/callAudio'
+import {
+  CALL_SPEAKER_MODES,
+  subscribeNativeAudioRoutes,
+  subscribeNativeCallNotificationActions,
+  updateNativeCallNotification,
+} from '../utils/callAudio'
 import { canInviteToGroupCall } from '../utils/groupCallHelpers'
 import { sameId } from '../utils/ids'
 import AvatarImage from './AvatarImage'
@@ -143,6 +148,48 @@ export default function GroupCallScreen({ members = [], onRefreshMembers }) {
     const id = setInterval(tick, 1000)
     return () => clearInterval(id)
   }, [session])
+
+  const hasGroupSession = Boolean(session)
+  const groupSessionName = session?.groupName || 'Group call'
+  const groupSessionIsVideo = session?.callType === 'video'
+  const groupSessionStartedAt = session?.startedAt || 0
+
+  useEffect(() => {
+    if (!hasGroupSession) return
+    updateNativeCallNotification({
+      peerName: groupSessionName,
+      isVideo: groupSessionIsVideo,
+      isGroup: true,
+      muted: Boolean(isMuted),
+      callState: 'active',
+      connectedAt: groupSessionStartedAt,
+    })
+  }, [hasGroupSession, groupSessionName, groupSessionIsVideo, groupSessionStartedAt, isMuted])
+
+  useEffect(() => {
+    if (!hasGroupSession) return undefined
+    const unsubActions = subscribeNativeCallNotificationActions((action) => {
+      if (!useGroupCallStore.getState().session) return
+      if (action === 'end') leaveGroupCall().catch(() => {})
+      else if (action === 'mute') toggleMute()
+    })
+    const unsubRoutes = subscribeNativeAudioRoutes((payload) => {
+      if (!useGroupCallStore.getState().session) return
+      if (!payload || typeof payload.hasHeadset !== 'boolean') return
+      const connected = payload.hasHeadset
+      const type = connected && typeof payload.headsetType === 'string' ? payload.headsetType : ''
+      const patch = { callHeadsetInfo: { connected, type } }
+      if (payload.routeManaged && Object.values(CALL_SPEAKER_MODES).includes(payload.mode)) {
+        patch.callSpeakerMode = payload.mode
+        patch.callIsSpeakerOn = payload.mode === CALL_SPEAKER_MODES.LOUD
+      }
+      useChatStore.setState(patch)
+    })
+    return () => {
+      unsubActions()
+      unsubRoutes()
+    }
+  }, [hasGroupSession, leaveGroupCall, toggleMute])
 
   if (!session && !incoming) return null
 

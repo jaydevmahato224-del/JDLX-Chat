@@ -463,7 +463,24 @@ function startLiveLocationTimer(get, set) {
 
 function startCallOutput(get, video) {
   const revision = ++callOutputRevision
-  startNativeCallAudio({ video, speakerMode: get().callSpeakerMode, manual: manualCallOutput })
+  const state = get()
+  const activeCall = state.activeCall
+  const roomConv = activeCall?.roomId
+    ? state.conversations.find((c) => sameId(c.id, activeCall.roomId))
+    : null
+  const peerName = activeCall?.peerName
+    || roomConv?.contact_name
+    || roomConv?.other_user?.name
+    || ''
+  startNativeCallAudio({
+    video,
+    speakerMode: state.callSpeakerMode,
+    manual: manualCallOutput,
+    peerName,
+    muted: Boolean(state.callIsMuted),
+    callState: activeCall?._answering ? 'connecting' : (activeCall?.state || 'active'),
+    isGroup: false,
+  })
     .then((payload) => {
       if (revision === callOutputRevision) get().applyNativeAudioRoutesPayload(payload)
     })

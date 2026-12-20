@@ -20,16 +20,84 @@ export const normalizeSpeakerMode = (mode) => {
 export const isNativeCallAudioAvailable = () =>
   typeof window !== 'undefined' && Capacitor?.isNativePlatform?.() === true
 
-export const startNativeCallAudio = async ({ video = false, speakerMode, speaker = true, manual = false } = {}) => {
+export const startNativeCallAudio = async ({
+  video = false,
+  speakerMode,
+  speaker = true,
+  manual = false,
+  peerName,
+  muted,
+  callState,
+  isGroup,
+  connectedAt
+} = {}) => {
   const mode = speakerMode !== undefined
     ? normalizeSpeakerMode(speakerMode)
     : (speaker === false ? CALL_SPEAKER_MODES.EAR : CALL_SPEAKER_MODES.LOUD)
   try {
     if (!isNativeCallAudioAvailable()) return await webOutput.start(video, mode, manual)
-    return await CallAudio.start({ video, mode, manual, speaker: mode === CALL_SPEAKER_MODES.LOUD })
+    const payload = { video, mode, manual, speaker: mode === CALL_SPEAKER_MODES.LOUD }
+    if (typeof peerName === 'string' && peerName.trim()) payload.peerName = peerName.trim()
+    if (typeof muted === 'boolean') payload.muted = muted
+    if (typeof callState === 'string' && callState.trim()) payload.callState = callState.trim()
+    if (typeof isGroup === 'boolean') payload.isGroup = isGroup
+    if (typeof connectedAt === 'number' && Number.isFinite(connectedAt) && connectedAt > 0) {
+      payload.connectedAt = Math.round(connectedAt)
+    }
+    return await CallAudio.start(payload)
   } catch (e) {
     console.warn('native call audio start failed:', e)
     return null
+  }
+}
+
+export const updateNativeCallNotification = async ({
+  peerName,
+  isVideo,
+  isGroup,
+  muted,
+  callState,
+  connectedAt
+} = {}) => {
+  if (!isNativeCallAudioAvailable()) return
+  try {
+    const payload = {}
+    if (typeof peerName === 'string' && peerName.trim()) payload.peerName = peerName.trim()
+    if (typeof isVideo === 'boolean') payload.isVideo = isVideo
+    if (typeof isGroup === 'boolean') payload.isGroup = isGroup
+    if (typeof muted === 'boolean') payload.muted = muted
+    if (typeof callState === 'string' && callState.trim()) payload.callState = callState.trim()
+    if (typeof connectedAt === 'number' && Number.isFinite(connectedAt) && connectedAt > 0) {
+      payload.connectedAt = Math.round(connectedAt)
+    }
+    await CallAudio.updateCallNotification(payload)
+  } catch {
+    /* older native shell without updateCallNotification ignores cleanly */
+  }
+}
+
+export const subscribeNativeCallNotificationActions = (onAction) => {
+  if (typeof onAction !== 'function' || !isNativeCallAudioAvailable()) return () => {}
+  let listenerHandle = null
+  let disposed = false
+  Promise.resolve(CallAudio.addListener('callNotificationAction', (payload) => {
+    if (!disposed && typeof payload?.action === 'string') {
+      onAction(payload.action)
+    }
+  }))
+    .then((handle) => {
+      if (disposed) {
+        try { handle?.remove?.() } catch { /* ignore */ }
+      } else {
+        listenerHandle = handle
+      }
+    })
+    .catch(() => {})
+  return () => {
+    disposed = true
+    if (listenerHandle && typeof listenerHandle.remove === 'function') {
+      try { listenerHandle.remove() } catch { /* ignore */ }
+    }
   }
 }
 

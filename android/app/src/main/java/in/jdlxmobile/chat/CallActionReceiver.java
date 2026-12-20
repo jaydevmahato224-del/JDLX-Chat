@@ -8,7 +8,8 @@ import android.os.Bundle;
 /**
  * Notification action target. Answer opens the app through the call deep link;
  * Decline ends the call on the backend (with an app fallback if the token is
- * missing or expired).
+ * missing or expired). Ongoing-call actions toggle mute/audio route, hang up,
+ * or re-post the pinned call notification if an OEM allowed dismissing it.
  */
 public class CallActionReceiver extends BroadcastReceiver {
 
@@ -21,6 +22,14 @@ public class CallActionReceiver extends BroadcastReceiver {
             CallNotificationHelper.launchAnswer(context, extras);
         } else if (CallNotificationHelper.ACTION_DECLINE.equals(action)) {
             CallNotificationHelper.decline(context, extras);
+        } else if (CallForegroundService.ACTION_ONGOING_MUTE.equals(action)) {
+            CallAudioPlugin.dispatchNotificationAction(context, "mute");
+        } else if (CallForegroundService.ACTION_ONGOING_SPEAKER.equals(action)) {
+            CallAudioPlugin.toggleRouteFromNotification(context);
+        } else if (CallForegroundService.ACTION_ONGOING_HANG_UP.equals(action)) {
+            CallAudioPlugin.dispatchNotificationAction(context, "end");
+        } else if (CallForegroundService.ACTION_ONGOING_REPOST.equals(action)) {
+            CallForegroundService.repostIfActive(context);
         }
     }
 }

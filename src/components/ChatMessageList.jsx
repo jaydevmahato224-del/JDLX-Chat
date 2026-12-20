@@ -774,7 +774,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
               </p>
             )}
 
-            {m.reply_to_id && (
+            {Boolean(m.reply_to_id) && (
               <button type="button"
                 aria-label="Go to original message"
                 onClick={(event) => {
@@ -1215,7 +1215,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                       } ${m.view_once && !m.view_once_consumed_at ? 'blur-md saturate-[0.55] scale-105' : ''}`}
                     />
                     <CellUploadOverlay pm={m} reserveTimestampSpace={!hasText} onRetryAnyMessage={handleRetryAnyMessage} onCompressAndRetry={handleCompressAndRetryUpload} onCancelUpload={handleCancelUpload} />
-                    {m.view_once && !m.view_once_consumed_at && (
+                    {Boolean(m.view_once) && !m.view_once_consumed_at && (
                       <div className="absolute inset-0 flex flex-col items-center justify-center gap-1 bg-black/25 pointer-events-none z-10">
                         <EyeOff className="w-7 h-7 text-white drop-shadow" />
                         <span className="text-white text-[11px] font-bold drop-shadow">View once</span>
@@ -1239,7 +1239,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   </div>
                 )}
 
-                {m.view_once && m.view_once_consumed_at && (
+                {Boolean(m.view_once) && Boolean(m.view_once_consumed_at) && (
                   <div className={`mb-1.5 flex items-center gap-2 rounded-xl border px-3 py-2.5 ${
                     isLight ? 'border-current/10 bg-black/[0.04]' : 'border-white/10 bg-white/[0.04]'
                   }`}>

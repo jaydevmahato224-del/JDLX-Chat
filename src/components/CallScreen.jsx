@@ -24,7 +24,9 @@ import {
   CALL_SPEAKER_MODES,
   playRemoteCallAudio,
   setNativeSpeakerMode,
-  subscribeNativeAudioRoutes
+  subscribeNativeAudioRoutes,
+  subscribeNativeCallNotificationActions,
+  updateNativeCallNotification
 } from '../utils/callAudio'
 import { subscribeNativePipEvents, syncNativeCallPip } from '../utils/callNative'
 import { playSound, startOutgoingRingback, stopOutgoingRingback } from '../utils/sounds'
@@ -223,6 +225,9 @@ export default function CallScreen({ nickname }) {
   const minimizedRef = useRef(callIsMinimized)
   minimizedRef.current = callIsMinimized
   const wasMinimizedBeforePipRef = useRef(false)
+  const ongoingConnectedAtRef = useRef(0)
+  const callTimerSecondsRef = useRef(callTimerSeconds)
+  callTimerSecondsRef.current = callTimerSeconds
 
   useEffect(() => {
     // System PiP (floating window outside the app) is video-only. A voice
@@ -496,6 +501,43 @@ export default function CallScreen({ nickname }) {
     callConversation?.contact_avatar ||
     callConversation?.other_user?.profile_image ||
     null
+
+  // Keep the ongoing-call notification in sync (caller name, call type,
+  // phase, mute state, and chronometer start). Only re-fires on state
+  // transitions — never on the per-second timer tick.
+  useEffect(() => {
+    if (!showCallScreen) {
+      ongoingConnectedAtRef.current = 0
+      return
+    }
+    const callState = activeCall?.state || 'active'
+    if (callState === 'active') {
+      if (!ongoingConnectedAtRef.current) {
+        ongoingConnectedAtRef.current = Date.now() - ((callTimerSecondsRef.current || 0) * 1000)
+      }
+    } else {
+      ongoingConnectedAtRef.current = 0
+    }
+    updateNativeCallNotification({
+      peerName: currentPeerName,
+      isVideo: Boolean(isVideo),
+      isGroup: false,
+      muted: Boolean(callIsMuted),
+      callState,
+      connectedAt: ongoingConnectedAtRef.current
+    })
+  }, [showCallScreen, currentPeerName, isVideo, callIsMuted, activeCall?.state])
+
+  // Notification shade Mute / Hang up actions reuse the exact same store
+  // actions as the on-screen buttons (Speaker switches natively in Java and
+  // syncs back via subscribeNativeAudioRoutes above).
+  useEffect(() => {
+    if (!showCallScreen) return undefined
+    return subscribeNativeCallNotificationActions((action) => {
+      if (action === 'end') endCall()
+      else if (action === 'mute') toggleMute()
+    })
+  }, [showCallScreen, endCall, toggleMute])
 
   const callPresence = useAnimatedPresence(
     showCallScreen
@@ -1379,7 +1421,7 @@ export default function CallScreen({ nickname }) {
 
   return (
     <div
-      className={`fixed inset-0 z-[115] flex flex-col ${isLight ? 'bg-[radial-gradient(ellipse_at_top,_rgba(217,119,6,0.10),_transparent_55%),radial-gradient(circle_at_center,_rgba(217,119,6,0.05),_transparent_62%),#f6f7f9]' : 'bg-[#0b0c0e] bg-[radial-gradient(ellipse_at_top,_rgba(250,204,21,0.10),_transparent_55%),radial-gradient(circle_at_center,_rgba(250,204,21,0.05),_transparent_62%)]'} pt-[max(0.75rem,env(safe-area-inset-top,0px))] pb-[max(1rem,env(safe-area-inset-bottom,0px))] ${backdropMotionClass(callPresence.isClosing)}`}
+      className={`fixed inset-0 z-[115] flex flex-col ${isLight ? 'bg-[#f6f7f9] bg-[radial-gradient(ellipse_at_top,_rgba(217,119,6,0.10),_transparent_55%),radial-gradient(circle_at_center,_rgba(217,119,6,0.05),_transparent_62%)]' : 'bg-[#0b0c0e] bg-[radial-gradient(ellipse_at_top,_rgba(250,204,21,0.10),_transparent_55%),radial-gradient(circle_at_center,_rgba(250,204,21,0.05),_transparent_62%)]'} pt-[max(0.75rem,env(safe-area-inset-top,0px))] pb-[max(1rem,env(safe-area-inset-bottom,0px))] ${backdropMotionClass(callPresence.isClosing)}`}
       role="dialog"
       aria-modal="true"
       aria-label="Active call"

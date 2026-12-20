@@ -68,10 +68,19 @@ async function acquireGroupMedia(callType) {
   }
 }
 
-function startGroupNativeAudio(isVideo) {
+function startGroupNativeAudio(isVideo, session, muted) {
   try {
     const chatState = useChatStore.getState()
-    startNativeCallAudio({ video: Boolean(isVideo), speakerMode: chatState.callSpeakerMode, manual: false })
+    startNativeCallAudio({
+      video: Boolean(isVideo),
+      speakerMode: chatState.callSpeakerMode,
+      manual: false,
+      peerName: session?.groupName || 'Group call',
+      muted: Boolean(muted),
+      callState: 'active',
+      isGroup: true,
+      connectedAt: session?.startedAt || Date.now(),
+    })
       .then((payload) => {
         try { useChatStore.getState().applyNativeAudioRoutesPayload?.(payload) } catch {}
       })
@@ -472,7 +481,7 @@ export const useGroupCallStore = create((set, get) => {
       isVideoOn: stream.getVideoTracks().length > 0,
       lastSignalId: 0,
     })
-    startGroupNativeAudio(session.callType === 'video')
+    startGroupNativeAudio(session.callType === 'video', session, stream.getAudioTracks().every((t) => !t.enabled))
     processParticipants(payload.participants || [])
     startPolling()
     return session

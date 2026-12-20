@@ -49,15 +49,57 @@ public class CallAudioPlugin extends Plugin {
     private boolean scoStarted = false;
     private final CallAudioRoute route = new CallAudioRoute();
     private final Runnable refreshDevices = this::refreshAudioDevices;
+    // Live instance so notification shade actions (Speaker / Mute / Hang up)
+    // can drive hardware audio routing immediately and notify the WebView.
+    static volatile CallAudioPlugin instance;
 
     @Override
     public void load() {
+        instance = this;
         Context context = getContext();
         audioManager = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
         powerManager = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
         // No-op listener: the OS call volume/mode is what matters here.
         focusListener = focusChange -> { };
         registerDeviceCallback();
+    }
+
+    static void dispatchNotificationAction(Context context, String action) {
+        CallAudioPlugin plugin = instance;
+        if (plugin == null || !plugin.callActive) {
+            if ("end".equals(action)) {
+                CallForegroundService.stop(context);
+            }
+            return;
+        }
+        plugin.mainHandler.post(() -> {
+            if (!plugin.callActive) {
+                if ("end".equals(action)) {
+                    CallForegroundService.stop(context);
+                }
+                return;
+            }
+            if ("end".equals(action) && !plugin.hasListeners("callNotificationAction")) {
+                plugin.cleanupAudioState();
+                return;
+            }
+            JSObject data = new JSObject();
+            data.put("action", action);
+            plugin.notifyListeners("callNotificationAction", data);
+        });
+    }
+
+    static void toggleRouteFromNotification(Context context) {
+        CallAudioPlugin plugin = instance;
+        if (plugin == null || !plugin.callActive) return;
+        plugin.mainHandler.post(() -> {
+            if (!plugin.callActive || plugin.audioManager == null) return;
+            String headsetType = plugin.detectConnectedHeadsetType();
+            String nextRoute = CallAudioRoute.nextRoute(plugin.route.mode(), headsetType);
+            plugin.route.select(nextRoute, headsetType);
+            plugin.applySelectedRoute();
+            plugin.notifyListeners("audioRoutesChanged", plugin.buildAudioStatePayload());
+        });
     }
 
     private void runOnMainThread(Runnable task) {
@@ -123,10 +165,23 @@ public class CallAudioPlugin extends Plugin {
     }
 
     private void refreshAudioDevices() {
-        if (callActive && route.devicesChanged(detectConnectedHeadsetType())) {
-            applySelectedRoute();
+        if (callActive) {
+            if (route.devicesChanged(detectConnectedHeadsetType())) {
+                applySelectedRoute();
+            } else {
+                syncNotificationRoute();
+            }
         }
         notifyListeners("audioRoutesChanged", buildAudioStatePayload());
+    }
+
+    private void syncNotificationRoute() {
+        String headsetType = detectConnectedHeadsetType();
+        CallForegroundService.updateAudioRoute(
+            route.mode(),
+            headsetType != null,
+            headsetType != null ? headsetType : ""
+        );
     }
 
     private String normalizeRoute(String mode) {
@@ -272,6 +327,7 @@ public class CallAudioPlugin extends Plugin {
             }
         }
         updateProximityLock();
+        if (callActive) syncNotificationRoute();
     }
 
     private void applyAudioRoute(String effectiveRoute) {
@@ -428,11 +484,17 @@ public class CallAudioPlugin extends Plugin {
         boolean isVideo = Boolean.TRUE.equals(call.getBoolean("video", false));
         String requested = resolveRequestedRoute(call, ROUTE_LOUD);
         boolean manual = Boolean.TRUE.equals(call.getBoolean("manual", false));
+        String peerName = call.getString("peerName");
+        Boolean muted = call.getBoolean("muted");
+        String callState = call.getString("callState");
+        Boolean isGroup = call.getBoolean("isGroup");
+        long connectedAtMs = call.getData() != null ? call.getData().optLong("connectedAt", 0L) : 0L;
 
         runOnMainThread(() -> {
             try {
                 requestCallAudioFocus();
-                route.start(isVideo, requested, manual, detectConnectedHeadsetType());
+                String headsetType = detectConnectedHeadsetType();
+                route.start(isVideo, requested, manual, headsetType);
                 callActive = true;
                 setVolumeStream(AudioManager.STREAM_VOICE_CALL);
                 applySelectedRoute();
@@ -440,7 +502,19 @@ public class CallAudioPlugin extends Plugin {
                 // (Home button, app switch, screen lock). Both are
                 // best-effort: a refusal degrades to the previous behaviour.
                 acquirePartialWakeLock();
-                CallForegroundService.start(getContext(), isVideo);
+                String activeHeadset = detectConnectedHeadsetType();
+                CallForegroundService.start(
+                    getContext(),
+                    isVideo,
+                    peerName,
+                    muted,
+                    callState,
+                    isGroup,
+                    connectedAtMs,
+                    route.mode(),
+                    activeHeadset != null,
+                    activeHeadset != null ? activeHeadset : ""
+                );
                 // WebView WebRTC audio startup can reset the route right after
                 // start(); re-assert once so the chosen route sticks.
                 scheduleRouteSync();
@@ -448,6 +522,40 @@ public class CallAudioPlugin extends Plugin {
             } catch (Exception e) {
                 call.reject("Failed to start call audio: " + e.getMessage());
             }
+        });
+    }
+
+    @PluginMethod
+    public void updateCallNotification(PluginCall call) {
+        String peerName = call.getString("peerName");
+        Boolean isVideo = call.getBoolean("isVideo");
+        Boolean isGroup = call.getBoolean("isGroup");
+        Boolean muted = call.getBoolean("muted");
+        String callState = call.getString("callState");
+        long connectedAtMs = call.getData() != null ? call.getData().optLong("connectedAt", 0L) : 0L;
+
+        runOnMainThread(() -> {
+            String activeRoute = null;
+            Boolean hasHeadset = null;
+            String headsetType = null;
+            if (callActive) {
+                String detected = detectConnectedHeadsetType();
+                activeRoute = route.mode();
+                hasHeadset = detected != null;
+                headsetType = detected != null ? detected : "";
+            }
+            CallForegroundService.updateMetadata(
+                peerName,
+                isVideo,
+                isGroup,
+                muted,
+                callState,
+                connectedAtMs,
+                activeRoute,
+                hasHeadset,
+                headsetType
+            );
+            call.resolve();
         });
     }
 
@@ -521,6 +629,7 @@ public class CallAudioPlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
+        if (instance == this) instance = null;
         try {
             unregisterDeviceCallback();
             cleanupAudioState();
