@@ -1,5 +1,4 @@
 import { memo, useCallback, useEffect, useMemo, useState } from 'react'
-import { createPortal } from 'react-dom'
 import {
   AlertCircle,
   AlertTriangle,
@@ -10,8 +9,6 @@ import {
   ChevronUp,
   Clock,
   Download,
-  Eye,
-  EyeOff,
   FileText,
   Hourglass,
   Image as ImageIcon,
@@ -51,6 +48,7 @@ import {
 } from '../utils/chatUiHelpers'
 import { parseLocationMessage } from '../utils/locationHelpers'
 import LocationMessageCard from './LocationMessageCard'
+import { ViewOnceBubble, ViewOnceOpenedBubble } from './ViewOnce'
 import { useChatStore } from '../store/useChatStore'
 import SwipeableMessageBubble from './SwipeableMessageBubble'
 import MessageRetryButton from './MessageRetryButton'
@@ -575,6 +573,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
   renderMessageStatusTicks,
   renderHighlightedMessageText,
   openLightbox,
+  onOpenViewOnce,
   handleDownloadMedia,
   handleOpenActionMenu,
   handleCancelUpload,
@@ -599,15 +598,6 @@ const ChatMessageRow = memo(function ChatMessageRow({
   // These hooks must run on every render. They used to sit below the
   // call-event early return, so an instance that switched between a call
   // event and a normal message changed hook order (React error / lost memo).
-  const [viewOnceMsg, setViewOnceMsg] = useState(null)
-  const closeViewOnceViewer = useCallback(() => {
-    const vm = viewOnceMsg
-    setViewOnceMsg(null)
-    // The receiver burns the media on close; the sender only previews locally.
-    if (vm && !isUser && Number(vm.id) > 0) {
-      useChatStore.getState().consumeViewOnceMessage(vm.room_id, vm.id).catch(() => {})
-    }
-  }, [viewOnceMsg, isUser])
   const albumImages = useMemo(() => {
     if (!isAlbum) return []
     return album.map((pm, pIdx) => ({
@@ -676,6 +666,10 @@ const ChatMessageRow = memo(function ChatMessageRow({
   }
 
   const isImage = isChatImageMessage(m)
+  const isViewOnce = Boolean(m.view_once)
+  const isViewOnceConsumed = isViewOnce && Boolean(m.view_once_consumed_at)
+  const isViewOnceUnopened = isViewOnce && !m.view_once_consumed_at
+  const viewOnceKind = getChatAttachmentKind(m) === 'video' ? 'video' : 'image'
   const hasText = Boolean(getMeaningfulMessageText(m))
   // Location/live-location bubbles render the map card instead of the raw
   // JSON payload. Locked or undecryptable copies parse to null and keep
@@ -1081,35 +1075,13 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   />
                 )}
 
-                {m.media_url && getChatAttachmentKind(m) === 'video' && (
-                  m.view_once && !m.view_once_consumed_at ? (
-                    <button
-                      type="button"
-                      onClick={() => setViewOnceMsg(m)}
-                      className="relative block w-full max-w-full h-40 rounded-xl mb-1.5 overflow-hidden bg-black/50 cursor-pointer"
-                      aria-label="View once video"
-                    >
-                      <video
-                        preload="metadata"
-                        muted
-                        playsInline
-                        src={m._previewUrl || chatMediaSource(m)}
-                        className="h-full w-full object-cover blur-md saturate-[0.55] scale-105"
-                      />
-                      <span className="absolute inset-0 flex flex-col items-center justify-center gap-1 bg-black/25 pointer-events-none">
-                        <EyeOff className="w-6 h-6 text-white" />
-                        <span className="text-white text-[11px] font-bold">View once</span>
-                        {!isUser && <span className="text-white/90 text-[10px]">Tap to view</span>}
-                      </span>
-                    </button>
-                  ) : (
-                    <video
-                      controls
-                      playsInline
-                      src={m._previewUrl || chatMediaSource(m)}
-                      className="max-w-full h-auto max-h-60 rounded-xl mb-1.5"
-                    />
-                  )
+                {!isViewOnce && m.media_url && getChatAttachmentKind(m) === 'video' && (
+                  <video
+                    controls
+                    playsInline
+                    src={m._previewUrl || chatMediaSource(m)}
+                    className="max-w-full h-auto max-h-60 rounded-xl mb-1.5"
+                  />
                 )}
 
                 {m.media_url && getChatAttachmentKind(m) === 'document' && (() => {
@@ -1154,7 +1126,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   )
                 })()}
 
-                {!isImage && m.media_url && (m._uploading || m._uploadFailed || m._failed) && (
+                {!isImage && !isViewOnce && m.media_url && (m._uploading || m._uploadFailed || m._failed) && (
                   <div className="mb-1.5 flex items-center justify-between gap-2 rounded-lg bg-black/15 px-2.5 py-1.5 text-[11px] font-bold">
                     {m._uploading ? (
                       <>
@@ -1194,7 +1166,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   </div>
                 )}
 
-                {isImage && (
+                {isImage && !isViewOnce && (
                   <div className={`relative w-full aspect-[5/4] overflow-hidden rounded-xl cursor-pointer group/single select-none ${isLight ? 'bg-slate-200/70' : 'bg-black/30'} ${hasText ? 'mb-2' : ''}`}>
                     <ChatPhoto
                       src={m._previewUrl || chatMediaSource(m)}
@@ -1207,21 +1179,13 @@ const ChatMessageRow = memo(function ChatMessageRow({
                       decoding="async"
                       onClick={() => {
                         if (m._uploading || m._uploadFailed || m._failed || (typeof m.id === 'number' && m.id < 0)) return
-                        if (m.view_once && !m.view_once_consumed_at) { setViewOnceMsg(m); return }
                         openLightbox(chatMediaSource(m), allChatImages, singleImageIdx >= 0 ? singleImageIdx : 0)
                       }}
                       className={`block w-full h-full rounded-xl object-cover object-center transition-[filter] duration-200 ${
                         m._uploading ? 'filter brightness-75' : ''
-                      } ${m.view_once && !m.view_once_consumed_at ? 'blur-md saturate-[0.55] scale-105' : ''}`}
+                      }`}
                     />
                     <CellUploadOverlay pm={m} reserveTimestampSpace={!hasText} onRetryAnyMessage={handleRetryAnyMessage} onCompressAndRetry={handleCompressAndRetryUpload} onCancelUpload={handleCancelUpload} />
-                    {Boolean(m.view_once) && !m.view_once_consumed_at && (
-                      <div className="absolute inset-0 flex flex-col items-center justify-center gap-1 bg-black/25 pointer-events-none z-10">
-                        <EyeOff className="w-7 h-7 text-white drop-shadow" />
-                        <span className="text-white text-[11px] font-bold drop-shadow">View once</span>
-                        {!isUser && <span className="text-white/90 text-[10px] drop-shadow">Tap to view</span>}
-                      </div>
-                    )}
 
                     {!hasText && (
                       <div className={`absolute bottom-2 right-2 px-2 py-0.5 rounded-full bg-black/60 backdrop-blur-md text-white text-[10px] flex items-center gap-1 shadow-md z-10 select-none ${
@@ -1239,13 +1203,32 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   </div>
                 )}
 
-                {Boolean(m.view_once) && Boolean(m.view_once_consumed_at) && (
-                  <div className={`mb-1.5 flex items-center gap-2 rounded-xl border px-3 py-2.5 ${
-                    isLight ? 'border-current/10 bg-black/[0.04]' : 'border-white/10 bg-white/[0.04]'
-                  }`}>
-                    <EyeOff className="w-4 h-4 shrink-0 opacity-70" />
-                    <span className="text-[11px] font-semibold opacity-80">{isUser ? 'Viewed' : 'Viewed once'}</span>
-                  </div>
+                {isViewOnceUnopened && (
+                  <ViewOnceBubble
+                    message={m}
+                    kind={viewOnceKind}
+                    isUser={isUser}
+                    isLight={isLight}
+                    hasText={hasText}
+                    isMessageStarredFlag={isMessageStarredFlag}
+                    renderMessageStatusTicks={renderMessageStatusTicks}
+                    onOpen={onOpenViewOnce}
+                    onCancelUpload={handleCancelUpload}
+                    onRetryAnyMessage={handleRetryAnyMessage}
+                    formatMessageTime={formatMessageTime}
+                  />
+                )}
+
+                {isViewOnceConsumed && (
+                  <ViewOnceOpenedBubble
+                    message={m}
+                    kind={viewOnceKind}
+                    isUser={isUser}
+                    isLight={isLight}
+                    hasText={hasText}
+                    renderMessageStatusTicks={renderMessageStatusTicks}
+                    formatMessageTime={formatMessageTime}
+                  />
                 )}
 
                 {locationPayload && (
@@ -1257,7 +1240,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   />
                 )}
 
-                {(!isImage || hasText) && (() => {
+                {((!isImage && !(isViewOnce && !m._failReason)) || hasText) && (() => {
                   const hasFailReason = Boolean(isUser && m._failed && m._failReason)
                   return (
                   <div className={`${
@@ -1434,46 +1417,6 @@ const ChatMessageRow = memo(function ChatMessageRow({
               </>
             )}
           </div>
-          {viewOnceMsg && createPortal(
-            <div className="fixed inset-0 z-[125] bg-black flex flex-col" onClick={closeViewOnceViewer}>
-              <div className="flex items-center justify-between px-4 pt-[max(1rem,env(safe-area-inset-top,0px))]">
-                <span className="inline-flex items-center gap-1.5 text-white/80 text-xs font-semibold">
-                  <EyeOff size={14} /> View once
-                </span>
-                <button
-                  type="button"
-                  aria-label="Close"
-                  onClick={closeViewOnceViewer}
-                  className="h-9 w-9 rounded-full bg-white/10 text-white flex items-center justify-center active:scale-95"
-                >
-                  <X size={18} />
-                </button>
-              </div>
-              <div className="flex flex-1 items-center justify-center p-4 min-h-0" onClick={(e) => e.stopPropagation()}>
-                {viewOnceMsg.message_type === 'video' ? (
-                  <video
-                    src={chatMediaSource(viewOnceMsg)}
-                    controls
-                    autoPlay
-                    playsInline
-                    className="max-h-full max-w-full rounded-xl"
-                  />
-                ) : (
-                  <img
-                    src={chatMediaSource(viewOnceMsg)}
-                    alt=""
-                    className="max-h-full max-w-full rounded-xl object-contain"
-                  />
-                )}
-              </div>
-              {getMeaningfulMessageText(viewOnceMsg) ? (
-                <p className="px-4 pb-[max(1.25rem,env(safe-area-inset-bottom,0px))] text-center text-white/85 text-sm">
-                  {getMeaningfulMessageText(viewOnceMsg)}
-                </p>
-              ) : null}
-            </div>,
-            document.body,
-          )}
         </SwipeableMessageBubble>
       </div>
     </div>
@@ -1551,6 +1494,7 @@ const ChatMessageList = memo(function ChatMessageList({
   renderMessageStatusTicks,
   renderHighlightedMessageText,
   openLightbox,
+  onOpenViewOnce,
   handleDownloadMedia,
   handleOpenActionMenu,
   handleCancelUpload,
@@ -1737,6 +1681,7 @@ const ChatMessageList = memo(function ChatMessageList({
             renderMessageStatusTicks={renderMessageStatusTicks}
             renderHighlightedMessageText={renderHighlightedMessageText}
             openLightbox={openLightbox}
+            onOpenViewOnce={onOpenViewOnce}
             handleDownloadMedia={handleDownloadMedia}
             handleOpenActionMenu={handleOpenActionMenu}
             handleCancelUpload={handleCancelUpload}

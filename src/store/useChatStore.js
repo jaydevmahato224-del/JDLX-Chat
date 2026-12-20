@@ -4353,12 +4353,24 @@ export const useChatStore = create((set, get) => ({
           })
           .on('broadcast', { event: 'view_once_consumed' }, (ev) => {
             const mid = ev?.payload?.message_id
+            const evRoomId = ev?.payload?.room_id || roomId
             if (!mid) return
-            set((s) => ({
-              messages: s.messages.map((m) => (sameId(m.id, mid)
-                ? { ...m, media_url: null, view_once_consumed_at: Date.now() }
-                : m)),
-            }))
+            set((s) => {
+              let consumedType = null
+              const messages = s.messages.map((m) => {
+                if (!sameId(m.id, mid) || (evRoomId && !sameId(m.room_id, evRoomId))) return m
+                consumedType = m.message_type
+                return { ...m, media_url: null, view_once_consumed_at: m.view_once_consumed_at || Date.now() }
+              })
+              if (!consumedType) return { messages }
+              const label = consumedType === 'video' ? 'Video (viewed once)' : 'Photo (viewed once)'
+              const conversations = (s.conversations || []).map((c) => (
+                sameId(c.id, evRoomId) && sameId(c.last_message_id, mid)
+                  ? { ...c, last_message: label }
+                  : c
+              ))
+              return { messages, conversations }
+            })
           })
           .on('presence', { event: 'sync' }, () => {
             if (get().ghostSettings?.hide_online_status || isGroupConversation(get().activeConversation)) {
@@ -8221,11 +8233,22 @@ export const useChatStore = create((set, get) => ({
       })
       const json = await res.json().catch(() => null)
       if (!res.ok || !json?.success) return { success: false, error: json?.error }
-      set((s) => ({
-        messages: s.messages.map((m) => (sameId(m.id, messageId)
-          ? { ...m, media_url: null, view_once_consumed_at: Date.now() }
-          : m)),
-      }))
+      set((s) => {
+        let consumedType = null
+        const messages = s.messages.map((m) => {
+          if (!sameId(m.id, messageId) || !sameId(m.room_id, roomId)) return m
+          consumedType = m.message_type
+          return { ...m, media_url: null, view_once_consumed_at: m.view_once_consumed_at || Date.now() }
+        })
+        if (!consumedType) return { messages }
+        const label = consumedType === 'video' ? 'Video (viewed once)' : 'Photo (viewed once)'
+        const conversations = (s.conversations || []).map((c) => (
+          sameId(c.id, roomId) && sameId(c.last_message_id, messageId)
+            ? { ...c, last_message: label }
+            : c
+        ))
+        return { messages, conversations }
+      })
       return { success: true }
     } catch {
       return { success: false }

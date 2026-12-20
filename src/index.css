@@ -2313,6 +2313,37 @@ html, body {
   will-change: transform, opacity;
 }
 
+/* 3b. Docked Attachment Tray Expand & Collapse (below composer) */
+@keyframes attachmentTrayExpand {
+  0% {
+    grid-template-rows: 0fr;
+    opacity: 0;
+  }
+  100% {
+    grid-template-rows: 1fr;
+    opacity: 1;
+  }
+}
+
+@keyframes attachmentTrayCollapse {
+  0% {
+    grid-template-rows: 1fr;
+    opacity: 1;
+  }
+  100% {
+    grid-template-rows: 0fr;
+    opacity: 0;
+  }
+}
+
+@utility animate-tray-expand {
+  animation: attachmentTrayExpand 0.22s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@utility animate-tray-collapse {
+  animation: attachmentTrayCollapse 0.19s cubic-bezier(0.32, 0.72, 0, 1) forwards;
+}
+
 /* Mobile Conversation Page Slide-In / Slide-Out (native push/pop motion) */
 @media (max-width: 767px) {
   /* Bind to visual viewport vars synced in ChatConversation so fixed pane never extends behind mobile keyboard */

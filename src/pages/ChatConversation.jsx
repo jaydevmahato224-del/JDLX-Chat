@@ -1,6 +1,8 @@
 import { ChartNoAxesColumn } from 'lucide-react'
 import { GroupBar, GroupTools, MemberOptions, GroupPersonSearch } from '../components/GroupTools'
 import { DirectPollBar, DirectPollSection } from '../components/DirectPoll'
+import PollSheet from '../components/PollSheet'
+import { ViewOnceIcon, ViewOnceViewer, VideoSendPreviewSheet } from '../components/ViewOnce'
 import { useGroupRoom } from '../hooks/useGroupRoom'
 import { useRoomNotices } from '../hooks/useRoomNotices'
 import { groupMention, insertMention, searchGroupPeople } from '../utils/groupTools'
@@ -790,21 +792,27 @@ export default function ChatConversation() {
   const [newGroupError, setNewGroupError] = useState(null)
   const [creatingGroup, setCreatingGroup] = useState(false)
   const newGroupNameInputRef = useRef(null)
+  const [showPollSheet, setShowPollSheet] = useState(false)
+  const [pollSheetIntent, setPollSheetIntent] = useState('create')
   const [focusGroupPoll, setFocusGroupPoll] = useState(false)
   const [memberQuery, setMemberQuery] = useState('')
   const [friendQuery, setFriendQuery] = useState('')
   const [adminsOnly, setAdminsOnly] = useState(false)
-  const openGroupPollSheet = () => {
-    setShowAttachmentTray(false)
-    setFocusGroupPoll(true)
-    setShowContactInfoModal(true)
-  }
   const [focusDirectPoll, setFocusDirectPoll] = useState(false)
-  const openDirectPollSheet = () => {
+  const refreshDirectPollSheet = useCallback(
+    (roomId) => useChatStore.getState().fetchDirectPoll(roomId),
+    []
+  )
+  const openGroupPollSheet = useCallback((intent = 'view') => {
     setShowAttachmentTray(false)
-    setFocusDirectPoll(true)
-    setShowContactInfoModal(true)
-  }
+    setPollSheetIntent(intent === 'create' ? 'create' : 'view')
+    setShowPollSheet(true)
+  }, [])
+  const openDirectPollSheet = useCallback((intent = 'view') => {
+    setShowAttachmentTray(false)
+    setPollSheetIntent(intent === 'create' ? 'create' : 'view')
+    setShowPollSheet(true)
+  }, [])
   // Per-chat lock toggle (swipe action on a conversation row). Locking
   // needs the app PIN to exist; without one, set it first, then lock.
   const handleToggleChatLock = (event, convId) => {
@@ -3209,6 +3217,12 @@ export default function ChatConversation() {
   }, [activeRoomId, teamUpdatesOpen, mobileView])
 
   useEffect(() => {
+    setShowPollSheet(false)
+    setViewOnceMsg(null)
+    setVideoSendModal(null)
+  }, [activeRoomId])
+
+  useEffect(() => {
     if (!showContactInfoModal) {
       setIsEditingGroupName(false)
       setIsEditingGroupDescription(false)
@@ -3508,6 +3522,7 @@ export default function ChatConversation() {
   // restoration. The hook only closes the top-most sheet, so Cancel in the
   // confirm sheet does not also dismiss the profile underneath it.
   const contactDialogRef = useDialogA11y(showContactInfoModal, () => setShowContactInfoModal(false))
+  const pollDialogRef = useDialogA11y(showPollSheet, () => setShowPollSheet(false))
   const createGroupDialogRef = useDialogA11y(showCreateGroupModal, () => setShowCreateGroupModal(false))
   const addGroupMembersDialogRef = useDialogA11y(showAddGroupMembers, () => setShowAddGroupMembers(false))
   const confirmDialogRef = useDialogA11y(Boolean(confirmDialog), cancelConfirmDialog)
@@ -3790,6 +3805,9 @@ export default function ChatConversation() {
   const isTouchRecordingRef = useRef(false)
   const [showAttachmentTray, setShowAttachmentTray] = useState(false)
   const [showLocationSheet, setShowLocationSheet] = useState(false)
+  const [viewOnceMsg, setViewOnceMsg] = useState(null)
+  const viewOnceCloseRef = useRef(null)
+  const [videoSendModal, setVideoSendModal] = useState(null)
   const lockedRoomIds = useChatLockedRoomIds(chatUser?.id)
   const [showChatLockPinSetup, setShowChatLockPinSetup] = useState(false)
   const pendingLockRoomIdRef = useRef(null)
@@ -3876,6 +3894,10 @@ export default function ChatConversation() {
   const contactInfoPresence = useAnimatedPresence(
     showContactInfoModal && activeConversation ? activeConversation : null,
     290
+  )
+  const pollSheetPresence = useAnimatedPresence(
+    showPollSheet && activeConversation ? activeConversation : null,
+    260
   )
   const addGroupMembersPresence = useAnimatedPresence(
     showAddGroupMembers && activeConversation?.is_group ? activeConversation : null,
@@ -5521,6 +5543,8 @@ export default function ChatConversation() {
     backHandlerStateRef.current = {
       appOnlyNoticeTitle,
       privacyShieldTarget,
+      viewOnceMsg,
+      videoSendModal,
       showCapsuleModal,
       showMemoriesModal,
       showGhostModal,
@@ -5536,6 +5560,7 @@ export default function ChatConversation() {
       friendQuickActionsTarget,
       showFriendsMenu,
       showDisappearingModal,
+      showPollSheet,
       showContactInfoModal,
       showSafetyVerificationModal,
       showAddGroupMembers,
@@ -5582,6 +5607,12 @@ export default function ChatConversation() {
     if (storeState.callHistoryOpen) { storeState.closeCallHistory(); return true }
 
     const s = backHandlerStateRef.current
+    if (s.viewOnceMsg) {
+      if (viewOnceCloseRef.current) viewOnceCloseRef.current()
+      else setViewOnceMsg(null)
+      return true
+    }
+    if (s.videoSendModal) { setVideoSendModal(null); return true }
     if (s.appOnlyNoticeTitle) {
       setAppOnlyNoticeTitle('')
       setAppOnlyNoticeMeta(null)
@@ -5612,6 +5643,7 @@ export default function ChatConversation() {
     if (s.showWallpaperModal) { setShowWallpaperModal(false); return true }
     if (s.showAddGroupMembers) { setShowAddGroupMembers(false); return true }
     if (s.showCreateGroupModal) { setShowCreateGroupModal(false); return true }
+    if (s.showPollSheet) { setShowPollSheet(false); return true }
     if (s.showContactInfoModal) { setShowContactInfoModal(false); return true }
     if (s.showPwaInstallModal) { setShowPwaInstallModal(false); return true }
     if (s.showReportModal) { setShowReportModal(false); return true }
@@ -5644,7 +5676,8 @@ export default function ChatConversation() {
     if (callFullscreen || storeState.callEndedInfo || storeState.callHistoryOpen) return true
     const s = backHandlerStateRef.current
     return Boolean(
-      s.appOnlyNoticeTitle || s.privacyShieldTarget || s.statusViewerState
+      s.viewOnceMsg || s.videoSendModal
+      || s.appOnlyNoticeTitle || s.privacyShieldTarget || s.statusViewerState
       || s.showStatusComposer || s.showCapsuleModal || s.showMemoriesModal
       || s.showGhostModal || s.showMoodModal || s.confirmDialog
       || s.imageSendModal?.items?.length || s.forwardMessage
@@ -5653,7 +5686,7 @@ export default function ChatConversation() {
       || s.showSafetyVerificationModal || s.showDisappearingModal
       || s.showStarredModal || s.showMuteModal || s.showWallpaperModal
       || s.showAddGroupMembers || s.showCreateGroupModal
-      || s.showContactInfoModal || s.showPwaInstallModal || s.showReportModal
+      || s.showPollSheet || s.showContactInfoModal || s.showPwaInstallModal || s.showReportModal
       || s.showBroadcastComposer || s.showFullScreenPromptModal
       || s.showNotificationSettings || s.showManageStorageModal
       || s.showNotificationsDrawer || s.showProfileDrawer
@@ -7151,25 +7184,20 @@ export default function ChatConversation() {
       })
     }
 
-    // Single videos get the WhatsApp-style view-once choice before sending;
-    // batches and other kinds always send normally.
-    let videoViewOnce = false
+    // Single videos open the WhatsApp-style preview sheet (caption + view-once
+    // toggle + explicit Send/Cancel so dismissing never sends accidentally).
     if (!imageFiles.length && mediaFiles.length === 1 && mediaFiles[0].kind === 'video') {
-      videoViewOnce = await new Promise((resolve) => {
-        requestConfirm({
-          title: 'Send as view-once?',
-          message: 'The video will disappear after your friend opens and closes it once.',
-          confirmLabel: 'View once',
-          cancelLabel: 'Send normally',
-          destructive: false,
-          onConfirm: () => resolve(true),
-          onCancel: () => resolve(false),
-        })
+      setVideoSendModal({
+        file: mediaFiles[0].file,
+        targetRoomId,
+        viewOnce: false,
+        caption: '',
       })
+      return
     }
 
     for (const { file, kind } of mediaFiles) {
-      await uploadChatMedia(file, kind, null, targetRoomId, { viewOnce: kind === 'video' ? videoViewOnce : false })
+      await uploadChatMedia(file, kind, null, targetRoomId, { viewOnce: false })
     }
   }
 
@@ -12209,10 +12237,10 @@ export default function ChatConversation() {
 
               {groupDetails && !isSearchingChat && (
                 <GroupBar group={groupDetails} messages={messages} admin={activeGroupIsAdmin}
-                  busy={toolBusy} onAction={groupAction} onJump={jumpToQuote} onPoll={openGroupPollSheet} light={isLight} />
+                  busy={toolBusy} onAction={groupAction} onJump={jumpToQuote} onPoll={() => openGroupPollSheet('view')} light={isLight} />
               )}
               {!groupDetails && !isSearchingChat && activeConversation?.room_type === 'direct' && (
-                <DirectPollBar roomId={activeRoomId} onPoll={openDirectPollSheet} light={isLight} />
+                <DirectPollBar roomId={activeRoomId} onPoll={() => openDirectPollSheet('view')} light={isLight} />
               )}
 
               {/* ── IN-CHAT MESSAGE SEARCH BAR (WhatsApp / Telegram Standard) ── */}
@@ -12580,6 +12608,7 @@ export default function ChatConversation() {
                     renderMessageStatusTicks={renderMessageStatusTicks}
                     renderHighlightedMessageText={renderHighlightedMessageText}
                     openLightbox={openLightbox}
+                    onOpenViewOnce={setViewOnceMsg}
                     handleDownloadMedia={handleDownloadMedia}
                     handleOpenActionMenu={handleOpenActionMenu}
                     handleCancelUpload={handleCancelUpload}
@@ -12633,6 +12662,15 @@ export default function ChatConversation() {
               </div>
 
               </div>
+
+              {/* Dismiss overlay scoped to chat pane so header/composer/tray stay clickable */}
+              {attachmentTrayPresence.mounted && (
+                <div
+                  aria-hidden="true"
+                  className={`absolute inset-0 z-[19] ${attachmentTrayPresence.isClosing ? 'pointer-events-none' : ''}`}
+                  onClick={() => setShowAttachmentTray(false)}
+                />
+              )}
 
               {/* Active Chat Message Input Bar */}
               <footer
@@ -12689,139 +12727,6 @@ export default function ChatConversation() {
                     )}
                   </button>
                 )}
-                {/* ── ATTACHMENT TRAY POPOVER (WhatsApp / Telegram 4-Tile Luxury Drawer) ── */}
-                {attachmentTrayPresence.mounted && (
-                  <>
-                    <div
-                      className={`fixed inset-0 z-30 ${attachmentTrayPresence.isClosing ? 'pointer-events-none' : ''}`}
-                      onClick={() => setShowAttachmentTray(false)}
-                    />
-                    <div className={`absolute bottom-full inset-x-2 sm:inset-x-auto sm:left-4 sm:w-[340px] mb-3 p-3.5 sm:p-4 rounded-3xl border shadow-2xl z-40 grid ${featureFlags?.secret_capsule !== false ? 'grid-cols-5' : 'grid-cols-4'} gap-2.5 sm:gap-4 origin-bottom sm:origin-bottom-left backdrop-blur-2xl ${popoverMotionClass(attachmentTrayPresence.isClosing)} ${
-                      isLight
-                        ? 'bg-white/95 border-slate-200 shadow-slate-300/70'
-                        : 'bg-[#18181b]/95 border-white/10 shadow-black/80'
-                    }`}>
-                      {/* Option 1: Gallery (Photos & Videos) */}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          triggerHaptic('light')
-                          pauseBlurShield(8000)
-                          if (fileInputRef.current) {
-                            fileInputRef.current.accept = 'image/*,video/*'
-                            fileInputRef.current.click()
-                          }
-                          setShowAttachmentTray(false)
-                        }}
-                        className="flex flex-col items-center gap-1.5 group cursor-pointer active:scale-95 transition-transform"
-                      >
-                        <span className="w-12 h-12 rounded-2xl flex items-center justify-center bg-gradient-to-tr from-purple-600 to-indigo-500 text-white shadow-lg shadow-purple-500/25 group-hover:scale-105 group-hover:shadow-purple-500/40 transition-all">
-                          <ImageIcon className="w-5 h-5" />
-                        </span>
-                        <span className={`text-[11px] font-bold tracking-tight ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
-                          Gallery
-                        </span>
-                      </button>
-
-                      {/* Option 2: Documents (PDF) */}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          triggerHaptic('light')
-                          pauseBlurShield(8000)
-                          if (fileInputRef.current) {
-                            fileInputRef.current.accept = '.pdf,application/pdf'
-                            fileInputRef.current.click()
-                          }
-                          setShowAttachmentTray(false)
-                        }}
-                        className="flex flex-col items-center gap-1.5 group cursor-pointer active:scale-95 transition-transform"
-                      >
-                        <span className="w-12 h-12 rounded-2xl flex items-center justify-center bg-gradient-to-tr from-blue-600 to-cyan-500 text-white shadow-lg shadow-blue-500/25 group-hover:scale-105 group-hover:shadow-blue-500/40 transition-all">
-                          <FileText className="w-5 h-5" />
-                        </span>
-                        <span className={`text-[11px] font-bold tracking-tight ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
-                          Document
-                        </span>
-                      </button>
-
-                      {/* Option 3: Audio (Music / Clips) */}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          triggerHaptic('light')
-                          pauseBlurShield(8000)
-                          if (fileInputRef.current) {
-                            fileInputRef.current.accept = 'audio/*'
-                            fileInputRef.current.click()
-                          }
-                          setShowAttachmentTray(false)
-                        }}
-                        className="flex flex-col items-center gap-1.5 group cursor-pointer active:scale-95 transition-transform"
-                      >
-                        <span className="w-12 h-12 rounded-2xl flex items-center justify-center bg-gradient-to-tr from-emerald-600 to-teal-500 text-white shadow-lg shadow-emerald-500/25 group-hover:scale-105 group-hover:shadow-emerald-500/40 transition-all">
-                          <Music className="w-5 h-5" />
-                        </span>
-                        <span className={`text-[11px] font-bold tracking-tight ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
-                          Audio
-                        </span>
-                      </button>
-
-                      {/* Option: Location (current / live sharing) */}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          triggerHaptic('light')
-                          setShowAttachmentTray(false)
-                          setShowLocationSheet(true)
-                        }}
-                        className="flex flex-col items-center gap-1.5 group cursor-pointer active:scale-95 transition-transform"
-                      >
-                        <span className="w-12 h-12 rounded-2xl flex items-center justify-center bg-gradient-to-tr from-red-500 to-rose-500 text-white shadow-lg shadow-red-500/25 group-hover:scale-105 group-hover:shadow-red-500/40 transition-all">
-                          <MapPin className="w-5 h-5" />
-                        </span>
-                        <span className={`text-[11px] font-bold tracking-tight ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
-                          Location
-                        </span>
-                      </button>
-
-                      {/* Option 4: Secret Message Capsule (Order 2 MVP) */}
-                      {featureFlags?.secret_capsule !== false && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            triggerHaptic('light')
-                            setShowAttachmentTray(false)
-                            openCapsuleModal('compose')
-                          }}
-                          className="flex flex-col items-center gap-1.5 group cursor-pointer active:scale-95 transition-transform"
-                        >
-                          <span className="w-12 h-12 rounded-2xl flex items-center justify-center bg-gradient-to-tr from-amber-500 to-yellow-400 text-[#09090b] shadow-lg shadow-amber-500/25 group-hover:scale-105 group-hover:shadow-amber-500/40 transition-all">
-                            <Hourglass className="w-5 h-5" />
-                          </span>
-                          <span className={`text-[11px] font-bold tracking-tight ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
-                            Capsule
-                          </span>
-                        </button>
-                      )}
-                      {groupDetails && !activeGroupPostRestricted && (
-                        <button type="button" onClick={openGroupPollSheet}
-                          className="col-span-full flex min-h-10 items-center justify-center gap-2 rounded-xl bg-amber-500/10 text-xs font-bold">
-                          <ChartNoAxesColumn size={17} className="text-amber-500" />
-                          {groupDetails.poll && !groupDetails.poll.closed ? 'View group poll' : 'Create poll'}
-                        </button>
-                      )}
-                      {!groupDetails && activeConversation?.room_type === 'direct' && (
-                        <button type="button" onClick={openDirectPollSheet}
-                          className="col-span-full flex min-h-10 items-center justify-center gap-2 rounded-xl bg-amber-500/10 text-xs font-bold">
-                          <ChartNoAxesColumn size={17} className="text-amber-500" />
-                          Poll
-                        </button>
-                      )}
-                    </div>
-                  </>
-                )}
-
                 {/* ── EMOJI PICKER DRAWER / POPOVER ── */}
                 {emojiPickerPresence.mounted && (
                   <>
@@ -13236,6 +13141,7 @@ export default function ChatConversation() {
                         enterKeyHint={enterToSend ? "send" : "enter"}
                         onSelect={e => trackMention(e.target)}
                         onFocus={e => {
+                          setShowAttachmentTray(false)
                           trackMention(e.target)
                           if (typeof window !== 'undefined') {
                             window.scrollTo(0, 0)
@@ -13315,11 +13221,24 @@ export default function ChatConversation() {
                         type="button"
                         onClick={() => {
                           triggerHaptic('light')
-                          setShowAttachmentTray((prev) => !prev)
+                          const willOpen = !showAttachmentTray
+                          if (willOpen && isKeyboardOpen) {
+                            textareaRef.current?.blur()
+                          }
+                          setShowAttachmentTray(willOpen)
                           setShowEmojiPicker(false)
+                          if (willOpen && messagesContainerRef.current) {
+                            const el = messagesContainerRef.current
+                            const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
+                            if (distFromBottom < 180) {
+                              requestAnimationFrame(() => scrollToBottom(false))
+                              setTimeout(() => scrollToBottom(false), 240)
+                            }
+                          }
                         }}
                         disabled={uploadingImage || isRecording || Boolean(voiceReview) || isComposerSendDisabled}
                         aria-expanded={showAttachmentTray}
+                        aria-controls={attachmentTrayPresence.mounted ? 'chat-attachment-tray' : undefined}
                         aria-label={isBlockedConversation ? 'Unblock this user to attach files' : (e2eeSendBlock ? e2eeSendBlock.warning : 'Attach photo, video, document or audio')}
                         title={isBlockedConversation ? 'Unblock this user to attach files' : (e2eeSendBlock ? e2eeSendBlock.warning : 'Attach photo, video, document or audio')}
                         className={`mb-0.5 flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center self-end rounded-full transition-colors active:scale-95 ${
@@ -13407,6 +13326,170 @@ export default function ChatConversation() {
                     </button>
                   )}
                 </form>
+
+                {/* ── DOCKED ATTACHMENT TRAY (Below composer, WhatsApp-style clean neutral sheet) ── */}
+                {attachmentTrayPresence.mounted && (() => {
+                  const showCapsule = featureFlags?.secret_capsule !== false
+                  const showGroupPoll = Boolean(groupDetails && !activeGroupPostRestricted)
+                  const showDirectPoll = Boolean(!groupDetails && activeConversation?.room_type === 'direct')
+                  const groupPollFullLabel = groupDetails?.poll && !groupDetails.poll.closed ? 'View group poll' : 'Create poll'
+                  const groupPollShortLabel = groupDetails?.poll && !groupDetails.poll.closed ? 'View poll' : 'Poll'
+                  const attachCount = 4 + (showCapsule ? 1 : 0) + (showGroupPoll || showDirectPoll ? 1 : 0)
+                  const gridColsClass = attachCount >= 6
+                    ? 'grid-cols-3 sm:grid-cols-6'
+                    : attachCount === 5
+                      ? 'grid-cols-3 sm:grid-cols-5'
+                      : 'grid-cols-4'
+                  const tileCircleClass = isLight
+                    ? 'w-12 h-12 sm:w-[50px] sm:h-[50px] rounded-full flex items-center justify-center bg-[#f2f4f7] border border-slate-200/80 group-hover:bg-[#e8ecf2] group-active:scale-95 transition-[transform,background-color,border-color]'
+                    : 'w-12 h-12 sm:w-[50px] sm:h-[50px] rounded-full flex items-center justify-center bg-white/[0.05] border border-white/[0.08] group-hover:bg-white/[0.1] group-hover:border-white/[0.14] group-active:scale-95 transition-[transform,background-color,border-color]'
+                  const tileLabelClass = `text-[11.5px] font-medium leading-tight tracking-normal ${isLight ? 'text-slate-600' : 'text-zinc-300/90'}`
+
+                  return (
+                    <div
+                      id="chat-attachment-tray"
+                      role="region"
+                      aria-label="Attachment options"
+                      className={`grid ${attachmentTrayPresence.isClosing ? 'animate-tray-collapse pointer-events-none' : 'animate-tray-expand'}`}
+                    >
+                      <div className="min-h-0 overflow-hidden">
+                        <div className={`mt-2.5 pt-3.5 pb-1.5 sm:pt-4 sm:pb-2 border-t ${isLight ? 'border-slate-200/80' : 'border-white/[0.06]'}`}>
+                          <div className={`max-w-4xl mx-auto grid ${gridColsClass} gap-x-2 gap-y-3.5 sm:gap-3 px-1 sm:px-2`}>
+                            {/* Option 1: Gallery (Photos & Videos) */}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                triggerHaptic('light')
+                                pauseBlurShield(8000)
+                                if (fileInputRef.current) {
+                                  fileInputRef.current.accept = 'image/*,video/*'
+                                  fileInputRef.current.click()
+                                }
+                                setShowAttachmentTray(false)
+                              }}
+                              className="flex flex-col items-center gap-1.5 py-0.5 group cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/60 rounded-2xl"
+                            >
+                              <span className={tileCircleClass}>
+                                <ImageIcon className={`w-[21px] h-[21px] stroke-[1.7] ${isLight ? 'text-indigo-600' : 'text-indigo-300/85'}`} />
+                              </span>
+                              <span className={tileLabelClass}>Gallery</span>
+                            </button>
+
+                            {/* Option 2: Documents (PDF) */}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                triggerHaptic('light')
+                                pauseBlurShield(8000)
+                                if (fileInputRef.current) {
+                                  fileInputRef.current.accept = '.pdf,application/pdf'
+                                  fileInputRef.current.click()
+                                }
+                                setShowAttachmentTray(false)
+                              }}
+                              className="flex flex-col items-center gap-1.5 py-0.5 group cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/60 rounded-2xl"
+                            >
+                              <span className={tileCircleClass}>
+                                <FileText className={`w-[21px] h-[21px] stroke-[1.7] ${isLight ? 'text-sky-600' : 'text-sky-300/85'}`} />
+                              </span>
+                              <span className={tileLabelClass}>Document</span>
+                            </button>
+
+                            {/* Option 3: Audio (Music / Clips) */}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                triggerHaptic('light')
+                                pauseBlurShield(8000)
+                                if (fileInputRef.current) {
+                                  fileInputRef.current.accept = 'audio/*'
+                                  fileInputRef.current.click()
+                                }
+                                setShowAttachmentTray(false)
+                              }}
+                              className="flex flex-col items-center gap-1.5 py-0.5 group cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/60 rounded-2xl"
+                            >
+                              <span className={tileCircleClass}>
+                                <Music className={`w-[21px] h-[21px] stroke-[1.7] ${isLight ? 'text-emerald-600' : 'text-emerald-300/85'}`} />
+                              </span>
+                              <span className={tileLabelClass}>Audio</span>
+                            </button>
+
+                            {/* Option 4: Location (current / live sharing) */}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                triggerHaptic('light')
+                                setShowAttachmentTray(false)
+                                setShowLocationSheet(true)
+                              }}
+                              className="flex flex-col items-center gap-1.5 py-0.5 group cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/60 rounded-2xl"
+                            >
+                              <span className={tileCircleClass}>
+                                <MapPin className={`w-[21px] h-[21px] stroke-[1.7] ${isLight ? 'text-rose-600' : 'text-rose-300/85'}`} />
+                              </span>
+                              <span className={tileLabelClass}>Location</span>
+                            </button>
+
+                            {/* Option 5: Secret Message Capsule (Order 2 MVP) */}
+                            {showCapsule && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  triggerHaptic('light')
+                                  setShowAttachmentTray(false)
+                                  openCapsuleModal('compose')
+                                }}
+                                className="flex flex-col items-center gap-1.5 py-0.5 group cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/60 rounded-2xl"
+                              >
+                                <span className={tileCircleClass}>
+                                  <Hourglass className={`w-[21px] h-[21px] stroke-[1.7] ${isLight ? 'text-amber-600' : 'text-amber-300/90'}`} />
+                                </span>
+                                <span className={tileLabelClass}>Capsule</span>
+                              </button>
+                            )}
+
+                            {/* Option 6: Poll (Group or Direct) */}
+                            {showGroupPoll && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  triggerHaptic('light')
+                                  openGroupPollSheet(groupDetails.poll && !groupDetails.poll.closed ? 'view' : 'create')
+                                }}
+                                aria-label={groupPollFullLabel}
+                                title={groupPollFullLabel}
+                                className="flex flex-col items-center gap-1.5 py-0.5 group cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/60 rounded-2xl"
+                              >
+                                <span className={tileCircleClass}>
+                                  <ChartNoAxesColumn className={`w-[21px] h-[21px] stroke-[1.7] ${isLight ? 'text-teal-700' : 'text-teal-300/85'}`} />
+                                </span>
+                                <span className={tileLabelClass}>{groupPollShortLabel}</span>
+                              </button>
+                            )}
+                            {showDirectPoll && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  triggerHaptic('light')
+                                  openDirectPollSheet('create')
+                                }}
+                                aria-label="Poll"
+                                title="Poll"
+                                className="flex flex-col items-center gap-1.5 py-0.5 group cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/60 rounded-2xl"
+                              >
+                                <span className={tileCircleClass}>
+                                  <ChartNoAxesColumn className={`w-[21px] h-[21px] stroke-[1.7] ${isLight ? 'text-teal-700' : 'text-teal-300/85'}`} />
+                                </span>
+                                <span className={tileLabelClass}>Poll</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )
+                })()}
               </footer>
             </>
           ) : (!conversationsLoaded ? (
@@ -14869,8 +14952,8 @@ export default function ChatConversation() {
                 </button>
               )}
 
-              {/* Action 1b: Forward (text + media; deleted/locked excluded) */}
-              {!isUnsentOptimistic && !actionMessage._locked && !actionMessage.deleted && actionMessage.message_type !== 'deleted' && (Boolean(actionMessage.media_url) || Boolean(getMeaningfulMessageText(actionMessage))) && (
+              {/* Action 1b: Forward (text + media; deleted/locked/view-once excluded) */}
+              {!isUnsentOptimistic && !actionMessage._locked && !actionMessage.deleted && !actionMessage.view_once && actionMessage.message_type !== 'deleted' && (Boolean(actionMessage.media_url) || Boolean(getMeaningfulMessageText(actionMessage))) && (
                 <button
                   type="button"
                   onClick={() => {
@@ -14913,8 +14996,8 @@ export default function ChatConversation() {
                 </button>
               )}
 
-              {/* Action 2b: Download Media (media messages; hidden in protected chats) */}
-              {!isUnsentOptimistic && actionMessage.media_url && !actionMessage.deleted && !roomScreenshotProtected && (
+              {/* Action 2b: Download Media (media messages; hidden in protected chats and view-once) */}
+              {!isUnsentOptimistic && actionMessage.media_url && !actionMessage.deleted && !actionMessage.view_once && !roomScreenshotProtected && (
                 <button
                   type="button"
                   onClick={() => {
@@ -15756,6 +15839,18 @@ export default function ChatConversation() {
               )}
 
               {/* Floating Caption Input Capsule + Send Button */}
+              {totalItems === 1 && imageSendModal.viewOnce && (
+                <div className="mb-2 flex justify-center px-3">
+                  <span className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-medium backdrop-blur-sm ${
+                    isLight
+                      ? 'border-amber-300 bg-amber-50/95 text-amber-800 shadow-xs'
+                      : 'border-amber-400/30 bg-amber-400/12 text-amber-300'
+                  }`}>
+                    <ViewOnceIcon size={13} />
+                    <span>Photo disappears after being opened once</span>
+                  </span>
+                </div>
+              )}
               <div className="w-full max-w-2xl mx-auto px-3 sm:px-4 flex items-center gap-2.5">
                 <div
                   className={`flex-1 flex items-center gap-2 border rounded-full px-3.5 py-2 backdrop-blur-xl transition-all focus-within:border-yellow-500/50 focus-within:ring-2 focus-within:ring-yellow-500/15 ${
@@ -15814,17 +15909,16 @@ export default function ChatConversation() {
                       type="button"
                       onClick={() => setImageSendModal((prev) => (prev ? { ...prev, viewOnce: !prev.viewOnce } : prev))}
                       aria-pressed={Boolean(imageSendModal.viewOnce)}
+                      aria-label={imageSendModal.viewOnce ? 'Turn off view once' : 'Send as view once'}
                       title={imageSendModal.viewOnce ? 'View once on — photo disappears after viewing' : 'View once off — tap to send a view-once photo'}
-                      className={`relative p-1.5 rounded-full transition shrink-0 cursor-pointer active:scale-90 ${
+                      style={imageSendModal.viewOnce ? { '--vo-active-fg': '#09090b' } : undefined}
+                      className={`flex h-8 w-8 items-center justify-center rounded-full transition-colors shrink-0 cursor-pointer active:scale-95 ${
                         imageSendModal.viewOnce
-                          ? 'bg-[#facc15] text-black'
-                          : isLight ? 'text-slate-500 hover:text-slate-900' : 'text-zinc-400 hover:text-white'
+                          ? 'bg-amber-400 text-[#09090b]'
+                          : isLight ? 'text-slate-500 hover:bg-slate-200/70 hover:text-slate-900' : 'text-zinc-400 hover:bg-white/10 hover:text-white'
                       }`}
                     >
-                      {imageSendModal.viewOnce ? <EyeOff className="w-5 h-5" /> : <Eye className="w-5 h-5" />}
-                      {imageSendModal.viewOnce && (
-                        <span className="absolute -top-1 -right-1 h-3.5 w-3.5 rounded-full bg-black text-[#facc15] text-[8px] font-black flex items-center justify-center">1</span>
-                      )}
+                      <ViewOnceIcon size={19} active={Boolean(imageSendModal.viewOnce)} />
                     </button>
                   )}
                 </div>
@@ -16025,15 +16119,13 @@ export default function ChatConversation() {
               {groupDetails && <GroupTools key={groupDetails.id} group={groupDetails} userId={chatUser?.id}
                 admin={activeGroupIsAdmin} busy={toolBusy || groupActionBusy} onAction={groupAction}
                 focusPoll={focusGroupPoll} confirm={requestConfirm} muted={isRoomMuted(activeRoomId)}
+                isLight={isLight}
                 shortcuts={[
                   () => { setShowContactInfoModal(false); setIsSearchingChat(true); setTimeout(() => chatSearchInputRef.current?.focus(), 180) },
                   () => { setShowContactInfoModal(false); setShowMuteModal(true) },
                   () => { setShowContactInfoModal(false); setShowWallpaperModal(true) },
                   () => { setShowContactInfoModal(false); setShowStarredModal(true) },
                 ]} />}
-              {!groupDetails && activeConversation?.room_type === 'direct' && activeRoomId && (
-                <DirectPollSection roomId={activeRoomId} focusPoll={focusDirectPoll} confirm={requestConfirm} />
-              )}
 
               <div className={`rounded-2xl border p-3 text-left ${isLight ? 'border-slate-200 bg-slate-50' : 'border-white/[0.07] bg-white/[0.03]'}`}>
                 <div className="mb-1 flex items-center justify-between gap-2">
@@ -16972,6 +17064,15 @@ export default function ChatConversation() {
                   </div>
                 </button>
               </div>
+
+              {activeConversation?.room_type === 'direct' && activeRoomId && (
+                <DirectPollSection
+                  roomId={activeRoomId}
+                  focusPoll={focusDirectPoll}
+                  confirm={requestConfirm}
+                  isLight={isLight}
+                />
+              )}
 
               {/* About / Bio Status Card */}
               <div className={`p-4 rounded-2xl border space-y-1.5 ${
@@ -18829,6 +18930,53 @@ export default function ChatConversation() {
         isLight={isLight}
         onShareCurrent={() => useChatStore.getState().shareCurrentLocation(activeRoomIdRef.current || useChatStore.getState().activeRoomId)}
         onShareLive={(durationMin) => useChatStore.getState().startLiveLocation(activeRoomIdRef.current || useChatStore.getState().activeRoomId, durationMin)}
+      />
+      <PollSheet
+        presence={pollSheetPresence}
+        mode={isGroupConversation(activeConversation || pollSheetPresence.data) ? 'group' : 'direct'}
+        initialIntent={pollSheetIntent}
+        roomId={activeRoomId || pollSheetPresence.data?.id}
+        group={groupDetails}
+        userId={chatUser?.id}
+        admin={activeGroupIsAdmin}
+        busy={toolBusy || groupActionBusy}
+        onGroupAction={groupAction}
+        onRefreshDirect={refreshDirectPollSheet}
+        onRefreshGroup={refreshGroupDetails}
+        confirm={requestConfirm}
+        isLight={isLight}
+        dialogRef={pollDialogRef}
+        onClose={() => setShowPollSheet(false)}
+      />
+      <ViewOnceViewer
+        message={viewOnceMsg}
+        isUser={Boolean(viewOnceMsg && isOwnChatMessage(viewOnceMsg, chatUser?.id, chatUser?.username))}
+        senderLabel={viewOnceMsg
+          ? (isOwnChatMessage(viewOnceMsg, chatUser?.id, chatUser?.username)
+            ? 'You'
+            : (viewOnceMsg.sender_name || getContactDisplayName(activeConversation) || 'Contact'))
+          : ''}
+        timeLabel={viewOnceMsg ? formatMessageTime(viewOnceMsg.created_at) : ''}
+        closeRef={viewOnceCloseRef}
+        onDismiss={() => setViewOnceMsg(null)}
+      />
+      <VideoSendPreviewSheet
+        modal={videoSendModal}
+        isLight={isLight}
+        onChange={(patch) => setVideoSendModal((prev) => (prev ? { ...prev, ...patch } : prev))}
+        onCancel={() => setVideoSendModal(null)}
+        onSend={() => {
+          const current = videoSendModal
+          if (!current?.file) return
+          setVideoSendModal(null)
+          uploadChatMedia(
+            current.file,
+            'video',
+            current.caption?.trim() || null,
+            current.targetRoomId,
+            { viewOnce: Boolean(current.viewOnce) },
+          )
+        }}
       />
       <ChatLockPinSetupSheet
         open={showChatLockPinSetup}
