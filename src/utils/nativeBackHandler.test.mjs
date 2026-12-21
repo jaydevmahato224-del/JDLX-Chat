@@ -122,6 +122,20 @@ test('decideNativeBackAction handles /login, /about, /privacy, /terms, /chat, an
     { type: 'exit' }
   )
 
+  // /vibe fallback returns to /chat when authed & terms accepted, /login when signed out
+  assert.deepEqual(
+    decideNativeBackAction({ pathname: '/vibe', historyIdx: 1, canGoBack: true, isChatAuthed: true, termsAccepted: true }),
+    { type: 'replace', to: '/chat' }
+  )
+  assert.deepEqual(
+    decideNativeBackAction({ pathname: '/vibe', historyIdx: 0, canGoBack: false, isChatAuthed: false }),
+    { type: 'replace', to: '/login' }
+  )
+  assert.deepEqual(
+    decideNativeBackAction({ pathname: '/vibe', historyIdx: 0, canGoBack: false, isChatAuthed: true, termsAccepted: false }),
+    { type: 'exit' }
+  )
+
   // /admin goes back when navigated from another screen, or exits when opened directly
   assert.deepEqual(
     decideNativeBackAction({ pathname: '/admin', historyIdx: 1, canGoBack: true }),

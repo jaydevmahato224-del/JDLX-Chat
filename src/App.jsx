@@ -35,6 +35,7 @@ import ApkUpdatePrompt from './components/ApkUpdatePrompt'
 import { IS_PLAY_BUILD } from './utils/androidDistribution'
 import LaunchSplashScreen from './components/LaunchSplashScreen'
 import { initAds, setAdsRoute } from './utils/adManager'
+import { isVibePathname, isWorkspaceRoute } from './vibe/vibeNavHelpers'
 import {
   SPLASH_EXIT_DURATION_MS,
   SPLASH_MAX_HOLD_MS,
@@ -69,9 +70,36 @@ const DeleteAccount = lazy(() => import('./pages/DeleteAccount'))
 const SupportCenter = lazy(() => import('./pages/SupportCenter'))
 // Router transitions can keep the previous route visible while a chunk loads.
 // After a redirect from "/" that would leave only an empty <Navigate />.
+// Keep /chat and /vibe under one boundary key so switching tabs never remounts
+// ChatConversation (preserving scroll, search, drafts, and live sockets).
 function RouteBoundary({ fallback, children }) {
   const { pathname } = useLocation()
-  return <Suspense key={pathname} fallback={fallback}>{children}</Suspense>
+  const boundaryKey = isWorkspaceRoute(pathname) ? '/__workspace__' : pathname
+  return <Suspense key={boundaryKey} fallback={fallback}>{children}</Suspense>
+}
+
+// Persistent authenticated host for /chat and /vibe. Mounted alongside <Routes>
+// so route swaps between Chats and Vibe update only the `isVibeRoute` prop.
+function WorkspaceHost({
+  isChatAuthed,
+  termsAccepted,
+  maintenanceEnabled,
+  sessionReconnectPending,
+  chatUserId,
+  maintenanceScreen,
+  sessionReconnectScreen,
+}) {
+  const { pathname } = useLocation()
+  if (!isWorkspaceRoute(pathname)) return null
+  if (isChatAuthed) {
+    if (!termsAccepted) return <Navigate to="/terms" replace />
+    if (maintenanceEnabled) return maintenanceScreen
+    return <ChatConversation key={chatUserId} isVibeRoute={isVibePathname(pathname)} />
+  }
+  if (sessionReconnectPending) {
+    return maintenanceEnabled ? maintenanceScreen : sessionReconnectScreen
+  }
+  return <Navigate to="/login" replace />
 }
 
 // Handles Android hardware Back across all routes while honoring screen-level
@@ -714,6 +742,15 @@ function App() {
 
       {authHydrating ? routeFallback : (
       <RouteBoundary fallback={routeFallback}>
+      <WorkspaceHost
+        isChatAuthed={isChatAuthed}
+        termsAccepted={termsAccepted}
+        maintenanceEnabled={maintenanceEnabled}
+        sessionReconnectPending={sessionReconnectPending}
+        chatUserId={chatUser?.id}
+        maintenanceScreen={maintenanceScreen}
+        sessionReconnectScreen={sessionReconnectScreen}
+      />
       <Routes>
         {/* Direct Root Route: instant landing on /chat when logged in, without flashing /login */}
         <Route
@@ -742,18 +779,9 @@ function App() {
         <Route path="/delete-account" element={<DeleteAccount />} />
         <Route path="/support" element={<SupportCenter />} />
 
-        <Route
-          path="/chat"
-          element={
-            isChatAuthed ? (
-              !termsAccepted ? <Navigate to="/terms" replace /> : maintenanceEnabled ? maintenanceScreen : <ChatConversation key={chatUser?.id} />
-            ) : sessionReconnectPending ? (
-              maintenanceEnabled ? maintenanceScreen : sessionReconnectScreen
-            ) : (
-              <Navigate to="/login" replace />
-            )
-          }
-        />
+        {/* Rendered persistently by WorkspaceHost above to preserve chat state */}
+        <Route path="/chat" element={null} />
+        <Route path="/vibe" element={null} />
 
         {/* Invite entry (@username deep link lands here) — login page reads the
             ?ref= param itself */}

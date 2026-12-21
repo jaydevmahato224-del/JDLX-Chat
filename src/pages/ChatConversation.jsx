@@ -7,7 +7,7 @@ import { useGroupRoom } from '../hooks/useGroupRoom'
 import { useRoomNotices } from '../hooks/useRoomNotices'
 import { groupMention, insertMention, searchGroupPeople } from '../utils/groupTools'
 import { withRoomNotices } from '../utils/roomNotices'
-import { useState, useEffect, useEffectEvent, useLayoutEffect, useRef, useCallback, useMemo, useSyncExternalStore } from 'react'
+import { lazy, Suspense, useState, useEffect, useEffectEvent, useLayoutEffect, useRef, useCallback, useMemo, useSyncExternalStore } from 'react'
 import { useNavigate, Link } from 'react-router-dom'
 import { useShallow } from 'zustand/react/shallow'
 import { 
@@ -308,6 +308,16 @@ import CapsuleComposerModal from '../components/CapsuleComposerModal'
 import GhostModeModal from '../components/GhostModeModal'
 import StatusViewerModal from '../components/StatusViewerModal'
 import StatusUploadRing from '../components/StatusUploadRing'
+import VibeBottomNav from '../vibe/VibeBottomNav'
+import {
+  CHATS_ROUTE,
+  VIBE_MOTION_MS,
+  VIBE_ROUTE,
+  readVibeNavCollapsed,
+  shouldShowVibeNav,
+  writeVibeNavCollapsed,
+} from '../vibe/vibeNavHelpers'
+const VibePage = lazy(() => import('../vibe/VibePage'))
 import { useStatusUpload } from '../store/statusUpload'
 import AvatarImage from '../components/AvatarImage'
 import MessageRetryButton from '../components/MessageRetryButton'
@@ -416,8 +426,15 @@ const readSanitizedDisappearingSettings = (storage, userId) => {
   return cleaned
 }
 
-export default function ChatConversation() {
+export default function ChatConversation({ isVibeRoute = false }) {
   const navigate = useNavigate()
+  const isVibeRouteRef = useRef(isVibeRoute)
+  isVibeRouteRef.current = isVibeRoute
+  const vibeSavedScrollTopRef = useRef(0)
+  const prevVibeRouteRef = useRef(isVibeRoute)
+  const [docKeyboardOpen, setDocKeyboardOpen] = useState(
+    () => typeof document !== 'undefined' && document.documentElement?.dataset?.keyboardOpen === 'true'
+  )
   const { 
     chatToken, 
     chatUser,
@@ -662,6 +679,7 @@ export default function ChatConversation() {
   const [groupCallPickerType, setGroupCallPickerType] = useState('voice')
   const groupCallSessionActive = useGroupCallStore((s) => Boolean(s.session))
   const groupCallIncomingActive = useGroupCallStore((s) => Boolean(s.incoming))
+  const hasCallEndedOverlay = useChatStore((s) => Boolean(s.callEndedInfo))
   const [isWideViewport, setIsWideViewport] = useState(() => isWideChatViewport())
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined
@@ -4770,7 +4788,7 @@ export default function ChatConversation() {
   const { dailyOpen, onReminder, cancelCheckin, dismiss: dismissMood } = useMoodCheckIn({
     uid: hasChatSession ? chatUser.id : null,
     enabled: moodEnabled,
-    inbox: mobileView === 'list' && !conversationFilter,
+    inbox: !isVibeRoute && mobileView === 'list' && !conversationFilter,
     locked: moodLocked,
     blocked: Boolean(
       activeCall || callHistoryOpen || showProfileDrawer || appLockPinModalMode || showNotificationsDrawer
@@ -4793,7 +4811,7 @@ export default function ChatConversation() {
   const syncVisibleFeatures = useEffectEvent((refreshBadges) => {
     refreshChatFeatures(useChatStore.getState(), {
       refreshBadges,
-      inboxVisible: mobileView === 'list' || isWideChatViewport(),
+      inboxVisible: !isVibeRoute && (mobileView === 'list' || isWideChatViewport()),
       moodOpen: showMoodModal,
       reconnectOpen: false,
       statusOpen: Boolean(statusViewerState) || showStatusComposer,
@@ -4801,7 +4819,7 @@ export default function ChatConversation() {
   })
 
   const syncVisibleRoom = useEffectEvent(({ wake = false } = {}) => {
-    if (!activeRoomId || (mobileView !== 'chat' && !isWideChatViewport())) return
+    if (!activeRoomId || isVibeRoute || (mobileView !== 'chat' && !isWideChatViewport())) return
     if (featureFlags?.secret_capsule !== false) fetchRoomCapsules(activeRoomId)
     if (wake) {
       fetchRoomMessages(activeRoomId)
@@ -5300,11 +5318,13 @@ export default function ChatConversation() {
       return
     }
     if (parsed.searchParams.get('open') === 'requests') {
+      if (isVibeRouteRef.current) navigate(CHATS_ROUTE)
       setShowAddFriendModal(true)
       setFriendModalTab('requests')
       return
     }
     if (parsed.searchParams.get('open') === 'suggestions') {
+      if (isVibeRouteRef.current) navigate(CHATS_ROUTE)
       setShowAddFriendModal(true)
       setFriendModalTab('contacts')
       fetchContactSuggestions()
@@ -5333,6 +5353,7 @@ export default function ChatConversation() {
   useEffect(() => {
     const onServiceWorkerMessage = (event) => {
       if (event.data?.type === 'JDLX_CHAT_OPEN_REQUESTS') {
+        if (isVibeRouteRef.current) navigate(CHATS_ROUTE)
         setShowAddFriendModal(true)
         setFriendModalTab('requests')
       } else if (event.data?.type === 'JDLX_CHAT_OPEN_URL') {
@@ -5554,10 +5575,81 @@ export default function ChatConversation() {
     // conversation, so the bottom slot remains eligible there; on narrow
     // screens it requires the list view exactly as before. The ad manager
     // still enforces its own wide gate for non-framed formats.
-    eligible: (mobileView === 'list' || isWideViewport) && !activeCall && !groupCallSessionActive && !groupCallIncomingActive && !adsBlockingSheetOpen,
+    eligible: !isVibeRoute && (mobileView === 'list' || isWideViewport) && !activeCall && !groupCallSessionActive && !groupCallIncomingActive && !adsBlockingSheetOpen,
     dark: !isLight,
     banner: true,
     native: true,
+  })
+
+  // Floating Chats / Vibe navigation state (per-account collapse preference,
+  // global keyboard observer, and scroll position safeguard across route swaps).
+  const [vibeNavCollapsed, setVibeNavCollapsed] = useState(() => readVibeNavCollapsed(chatUser?.id))
+  useEffect(() => {
+    setVibeNavCollapsed(readVibeNavCollapsed(chatUser?.id))
+  }, [chatUser?.id])
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return undefined
+    const root = document.documentElement
+    const sync = () => setDocKeyboardOpen(root.dataset?.keyboardOpen === 'true')
+    sync()
+    const observer = new MutationObserver(sync)
+    observer.observe(root, { attributes: true, attributeFilter: ['data-keyboard-open'] })
+    return () => observer.disconnect()
+  }, [])
+  useLayoutEffect(() => {
+    const wasVibe = prevVibeRouteRef.current
+    prevVibeRouteRef.current = isVibeRoute
+    const listEl = convListRef.current
+    if (!wasVibe && isVibeRoute && listEl) {
+      vibeSavedScrollTopRef.current = listEl.scrollTop
+    } else if (wasVibe && !isVibeRoute && listEl && listEl.scrollTop !== vibeSavedScrollTopRef.current) {
+      listEl.scrollTop = vibeSavedScrollTopRef.current
+    }
+  }, [isVibeRoute])
+  const handleSelectChatsTab = useCallback(() => {
+    if (isVibeRouteRef.current) navigate(CHATS_ROUTE)
+  }, [navigate])
+  const handleSelectVibeTab = useCallback(() => {
+    if (!isVibeRouteRef.current) navigate(VIBE_ROUTE)
+  }, [navigate])
+  const handleToggleVibeNavCollapsed = useCallback(() => {
+    setVibeNavCollapsed((prev) => {
+      const next = !prev
+      writeVibeNavCollapsed(useChatStore.getState().chatUser?.id, next)
+      return next
+    })
+  }, [])
+  const vibeNavBlockingOverlay = Boolean(
+    adsBlockingSheetOpen
+    || quitMode
+    || hasCallEndedOverlay
+    || showShield
+    || showMoodModal
+    || dailyOpen
+    || callHistoryOpen
+    || showReportModal
+    || confirmDialog
+    || forwardMessage
+    || showMobileListMenu
+    || showFriendsMenu
+    || friendQuickActionsTarget
+    || privacyShieldTarget
+    || showPwaInstallModal
+    || appOnlyNoticeTitle
+    || showMobileChatMenu
+    || showAttachmentTray
+    || showEmojiPicker
+  )
+  const vibePagePresence = useAnimatedPresence(isVibeRoute, VIBE_MOTION_MS.pageSwitchExit)
+  const showVibeNav = shouldShowVibeNav({
+    isVibeRoute,
+    isWideViewport,
+    mobileView,
+    keyboardOpen: isKeyboardOpen || docKeyboardOpen,
+    hasActiveCall: Boolean(activeCall),
+    hasGroupCall: groupCallSessionActive || groupCallIncomingActive,
+    appLocked: appLockEnabled && !appLockUnlocked,
+    hasBlockingOverlay: vibeNavBlockingOverlay,
   })
 
   // Track which conversation is actively live on screen so APK foreground
@@ -5565,7 +5657,7 @@ export default function ChatConversation() {
   useEffect(() => {
     const syncLiveRoomNotificationTarget = () => {
       const isVisible = typeof document === 'undefined' ? true : document.visibilityState === 'visible'
-      const isPaneVisible = mobileView === 'chat' || isWideChatViewport()
+      const isPaneVisible = !isVibeRoute && (mobileView === 'chat' || isWideChatViewport())
       const viewingTeam = Boolean(isVisible && isPaneVisible && teamUpdatesOpen && !activeRoomId)
       const liveRoomId =
         isVisible && isPaneVisible && !teamUpdatesOpen && activeConversation && activeRoomId != null
@@ -5605,7 +5697,7 @@ export default function ChatConversation() {
       setLiveNotificationTarget({ isVisible: false, activeChatRoomId: null, isViewingTeamUpdates: false, userId: chatUser?.id })
       syncNativeActiveRoom({ roomId: null, isTeamUpdates: false })
     }
-  }, [activeRoomId, activeConversation, mobileView, teamUpdatesOpen, chatUser?.id])
+  }, [activeRoomId, activeConversation, mobileView, teamUpdatesOpen, chatUser?.id, isVibeRoute])
 
   // 3a. Scroll on timeline updates without smooth-scrolling across rooms or yanking
   // an untouched/reading user after they already started scrolling up.
@@ -5877,10 +5969,11 @@ export default function ChatConversation() {
     if (!isCapacitorNative()) return undefined
     return registerNativeBackHandler(() => {
       if (closeTopmostOverlay()) return true
+      if (isVibeRouteRef.current) { navigate(CHATS_ROUTE, { replace: true }); return true }
       if (backHandlerStateRef.current.mobileView === 'chat') { setMobileView('list'); return true }
       return false
     })
-  }, [closeTopmostOverlay])
+  }, [closeTopmostOverlay, navigate])
 
   // Native incoming-call screen / notification action deep link:
   // jdlxchat://call/<call_id>?action=answer|decline
@@ -5997,6 +6090,7 @@ export default function ChatConversation() {
   // Push listeners outlive a render. Always switch with the current draft
   // and reply state, the same way as a tap on the inbox.
   openNotificationRoomRef.current = (conv, reconnect = false) => {
+    if (isVibeRouteRef.current) navigate(CHATS_ROUTE)
     const enabled = reconnect && featureFlags?.reconnect_mvp !== false && reconnectSettings?.enabled
     handleSelectConversation(conv, { fromReconnect: Boolean(enabled) })
     if (enabled) {
@@ -9804,7 +9898,11 @@ export default function ChatConversation() {
       }`}
     >
       {/* ── TOP APPLICATION HEADER ── */}
-      <header className={`ios-safe-header z-30 flex min-h-[58px] sm:min-h-[64px] shrink-0 items-center justify-between gap-2 border-b px-3 sm:px-5 transition-[color,background-color,border-color,transform,opacity] duration-200 select-none ${
+      <header
+        aria-hidden={isVibeRoute || undefined}
+        inert={Boolean(isVibeRoute)}
+        style={isVibeRoute ? { visibility: 'hidden' } : undefined}
+        className={`ios-safe-header z-30 flex min-h-[58px] sm:min-h-[64px] shrink-0 items-center justify-between gap-2 border-b px-3 sm:px-5 transition-[color,background-color,border-color,transform,opacity] duration-200 select-none ${
         mobileView === 'chat' ? 'max-md:-translate-x-4 max-md:opacity-90 max-md:pointer-events-none' : 'max-md:translate-x-0 max-md:opacity-100'
       } ${
         isLight 
@@ -10330,7 +10428,12 @@ export default function ChatConversation() {
       )}
 
       {/* ── MAIN WHATSAPP-STYLE DUAL-PANE BODY ── */}
-      <div className={`flex-1 flex min-h-0 min-w-0 overflow-hidden relative ${quitMode ? 'jdlx-quit-dim' : ''}`}>
+      <div
+        aria-hidden={isVibeRoute || undefined}
+        inert={Boolean(isVibeRoute)}
+        style={isVibeRoute ? { visibility: 'hidden' } : undefined}
+        className={`flex-1 flex min-h-0 min-w-0 overflow-hidden relative ${quitMode ? 'jdlx-quit-dim' : ''}`}
+      >
         {/* ══════════════════════════════════════════════════════════════ */}
         {/* LEFT PANE: CONVERSATIONS & CHATS LIST (WhatsApp Sidebar)     */}
         {/* ══════════════════════════════════════════════════════════════ */}
@@ -10802,7 +10905,9 @@ export default function ChatConversation() {
             onScroll={() => {
               if (openSwipeId) setOpenSwipeId(null)
             }}
-            className="flex-1 overflow-y-auto divide-y divide-transparent overscroll-y-contain relative pb-24 md:pb-4"
+            className={`flex-1 overflow-y-auto divide-y divide-transparent overscroll-y-contain relative pb-24 ${
+              showVibeNav && !vibeNavCollapsed && !isVibeRoute ? 'md:pb-20' : 'md:pb-4'
+            }`}
           >
             {/* Pull-to-Refresh Visual Spring Indicator */}
             {(pullActive || isPullRefreshing) && (
@@ -11977,7 +12082,7 @@ export default function ChatConversation() {
                 logo={teamUpdatesSummary?.contact_avatar || officialChatLogo}
                 isLight={isLight}
                 latestId={teamUpdatesSummary?.last_message_id}
-                isVisible={mobileView === 'chat' || isWideChatViewport()}
+                isVisible={!isVibeRoute && (mobileView === 'chat' || isWideChatViewport())}
                 onBack={() => {
                   triggerHaptic('light')
                   setMobileView('list')
@@ -19298,6 +19403,24 @@ export default function ChatConversation() {
             )}
           </div>
         </div>
+      )}
+
+      {vibePagePresence.mounted && (
+        <Suspense fallback={null}>
+          <VibePage isLight={isLight} closing={vibePagePresence.isClosing} />
+        </Suspense>
+      )}
+
+      {showVibeNav && (
+        <VibeBottomNav
+          activeRoute={isVibeRoute ? 'vibe' : 'chat'}
+          collapsed={vibeNavCollapsed}
+          isLight={isLight}
+          adSpacerPx={isVibeRoute ? 0 : (adsSnapshot?.spacerPx || 0)}
+          onSelectChats={handleSelectChatsTab}
+          onSelectVibe={handleSelectVibeTab}
+          onToggleCollapsed={handleToggleVibeNavCollapsed}
+        />
       )}
 
       <PrivacyShieldOverlay show={showShield} onDismiss={dismissShield} />

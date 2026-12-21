@@ -1,32 +1,32 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.36",
-  "versionCode": 39,
+  "versionName": "1.2.37",
+  "versionCode": 40,
   "channel": "production",
-  "releaseTitle": "Encrypted Media, Call Stability & View-Once Fix",
-  "releasedAt": "2026-12-20T18:08:46Z",
-  "sizeBytes": 4520085,
-  "sha256": "a2d5d860217b3b9e72d1af00a59cf4dd8eb6a7292d0c232393e9299241d759f7",
+  "releaseTitle": "Call Avatars, Map Viewer, Wallpaper & Mood Fixes",
+  "releasedAt": "2026-12-21T09:32:39Z",
+  "sizeBytes": 4536973,
+  "sha256": "e28f0747625d167dc4a4c65ac7fa1f8c006e22a1833d7a738123a6adf6e3d97a",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
-  "summary": "End-to-end encryption now covers images and videos in 1:1 chats. Voice and video calls recover more reliably on weak networks, view-once media strictly locks after a single open, image zoom is smoother, and session reconnect reliability is hardened.",
+  "summary": "Ongoing call notifications now display caller profile photos, location sharing includes an interactive map viewer and cleaner app picker, chat wallpapers persist reliably, unavailable media shows clear recovery options, Find tab contacts are redesigned, and daily mood check-in handles legacy timezones smoothly.",
   "highlights": [
     {
-      "category": "Encrypted Images & Videos",
-      "description": "Photos and videos sent in 1:1 encrypted chats are now encrypted on-device before upload and decrypted locally only for chat participants."
+      "category": "Call Notification Avatars",
+      "description": "Android ongoing 1:1 and group call notifications now load and display peer profile photos with safe fallback handling."
     },
     {
-      "category": "Stronger Call Reliability",
-      "description": "Improved ICE handling, adaptive polling, request timeout fallbacks on Android WebView, and smoother reconnect recovery for both 1:1 and group calls."
+      "category": "Interactive Maps & Location Flow",
+      "description": "Added an in-app map viewer with smooth pinch/zoom, refined location sharing progress and cancellation, and improved the Open in Maps sheet."
     },
     {
-      "category": "Strict View-Once & Smoother Viewer",
-      "description": "View-once media now locks locally and consumes immediately so it cannot be reopened a second time, and the full-screen viewer delivers smoother zoom and pan gestures."
+      "category": "Wallpaper & Media Reliability",
+      "description": "Fixed chat wallpapers disappearing by hardening encrypted vault reads/writes, and improved image viewer errors to detect missing local/server media with resend requests."
     },
     {
-      "category": "UI & Session Stability",
-      "description": "Added smoother panel and composer animations, reduced layout jitter, and hardened backend database concurrency to prevent session reconnect stalls."
+      "category": "Contacts Discovery & Mood Check-In",
+      "description": "Removed the chat-list contacts banner, redesigned the Find tab discovery list, and fixed daily mood check-in timezone handling for legacy IANA aliases like Asia/Calcutta."
     }
   ]
 }

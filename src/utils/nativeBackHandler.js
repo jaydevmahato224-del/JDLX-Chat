@@ -76,6 +76,18 @@ export function decideNativeBackAction({
     return { type: 'exit' }
   }
 
+  // Standalone JDLX Vibe back fallback returns to /chat when signed in so
+  // users never bounce straight out of the app or into /login.
+  if (route === '/vibe') {
+    if (isChatAuthed && termsAccepted) {
+      return { type: 'replace', to: '/chat' }
+    }
+    if (!isChatAuthed) {
+      return { type: 'replace', to: '/login' }
+    }
+    return { type: 'exit' }
+  }
+
   // Entry auth routes act as root when signed out; only Profile -> Change
   // Password (`/login?change-password=1` while signed in) returns to /chat.
   if (route === '/login' || route === '/chat/login' || route === '/chat/invite') {
