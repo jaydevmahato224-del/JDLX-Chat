@@ -194,11 +194,16 @@ export async function saveNativeRefreshToken(token) {
   }
 }
 
+export async function readNativeRefreshTokenOrThrow() {
+  if (!isNative()) return null
+  const res = await CallBridge.getRefreshToken()
+  return typeof res?.token === 'string' && res.token.trim() ? res.token.trim() : null
+}
+
 export async function getNativeRefreshToken() {
   if (!isNative()) return null
   try {
-    const res = await CallBridge.getRefreshToken()
-    return typeof res?.token === 'string' && res.token.trim() ? res.token.trim() : null
+    return await readNativeRefreshTokenOrThrow()
   } catch {
     return null
   }

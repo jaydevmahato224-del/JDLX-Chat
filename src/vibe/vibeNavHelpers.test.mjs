@@ -81,3 +81,19 @@ test('VIBE_MOTION_MS defines lightweight bounded timings for Phase 1B transition
   assert.equal(VIBE_MOTION_MS.pageEnter, 250)
   assert.equal(VIBE_MOTION_MS.handleRotate, 150)
 })
+
+test('chat/vibe switches replace history and mobile chat rooms intercept back gestures', async () => {
+  const { readFileSync } = await import('node:fs')
+  const conv = readFileSync(new URL('../pages/ChatConversation.jsx', import.meta.url), 'utf8')
+
+  // No push navigation between /chat and /vibe (prevents Back from landing on /vibe).
+  assert.doesNotMatch(conv, /navigate\(CHATS_ROUTE\)/)
+  assert.doesNotMatch(conv, /navigate\(VIBE_ROUTE\)/)
+  assert.match(conv, /navigate\(VIBE_ROUTE, \{ replace: true \}\)/)
+  assert.match(conv, /navigate\(CHATS_ROUTE, \{ replace: true \}\)/)
+
+  // Mobile web / iPhone PWA pushes a room sentinel and pops back to list on popstate.
+  assert.match(conv, /window\.addEventListener\('popstate', onPopState\)/)
+  assert.match(conv, /jdlxChatView: 'room'/)
+  assert.match(conv, /if \(typeof window === 'undefined' \|\| isCapacitorNative\(\)\) return/)
+})

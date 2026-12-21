@@ -447,7 +447,7 @@ const CallTimelineCard = memo(function CallTimelineCard({
         style={bubbleAnim?.delayMs ? { animationDelay: `${bubbleAnim.delayMs}ms` } : undefined}
         className={`flex flex-col min-w-0 ${isUser ? 'items-end' : 'items-start'} max-w-[88%] sm:max-w-[72%] ${
           isUser ? 'ml-auto' : 'mr-auto'
-        } ${isFirstInGroup ? 'mt-2.5 sm:mt-3' : 'mt-1.5'} ${isLastInGroup ? 'mb-2' : 'mb-1'} ${
+        } ${showDateDivider ? 'mt-0' : isFirstInGroup ? 'mt-3 sm:mt-3.5' : 'mt-1'} ${
           bubbleAnim?.className || ''
         }`}
       >
@@ -678,8 +678,12 @@ const ChatMessageRow = memo(function ChatMessageRow({
 
   if (m._isNotice) {
     return (
-      <div className="my-3 flex flex-col items-center gap-2 text-center" data-room-notice="">
-        {showDateDivider && <span className="rounded-full bg-zinc-800/80 px-3 py-1 text-[10px] text-white">{formatMessageDateDivider(m.created_at)}</span>}
+      <div className={`chat-message-row flex flex-col items-center text-center ${showDateDivider ? 'mt-0' : 'mt-3 sm:mt-3.5'}`} data-room-notice="">
+        {showDateDivider && (
+          <div className="flex justify-center my-3 select-none pointer-events-none">
+            <span className="rounded-full bg-zinc-800/80 px-3 py-1 text-[10px] text-white">{formatMessageDateDivider(m.created_at)}</span>
+          </div>
+        )}
         <div className={'inline-flex max-w-[88%] items-center gap-2 rounded-2xl border px-3 py-2 shadow-sm backdrop-blur-md ' +
           (isLight ? 'border-amber-200/60 bg-white/95 text-slate-700' : 'border-white/10 bg-zinc-900/95 text-zinc-200')}>
           {m.local ? <Lock className="h-3.5 w-3.5 shrink-0 text-amber-500" /> : <Info className="h-4 w-4 shrink-0 text-amber-500" />}
@@ -746,7 +750,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
         style={bubbleAnim?.delayMs ? { animationDelay: `${bubbleAnim.delayMs}ms` } : undefined}
         className={`flex flex-col min-w-0 ${isUser ? 'items-end' : 'items-start'} max-w-[85%] sm:max-w-[70%] ${
           isUser ? 'ml-auto' : 'mr-auto'
-        } ${isFirstInGroup ? 'mt-3 sm:mt-3.5' : isImage || isAlbum ? 'mt-2' : 'mt-0.5'} ${
+        } ${showDateDivider ? 'mt-0' : isFirstInGroup ? 'mt-3 sm:mt-3.5' : 'mt-1'} ${
           bubbleAnim?.className || ''
         }`}
       >

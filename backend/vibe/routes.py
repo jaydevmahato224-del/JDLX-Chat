@@ -1,0 +1,2243 @@
+"""Flask Blueprint for JDLX Vibe backend APIs & Admin Panel controls.
+
+Registered at `/api/vibe` so it stays completely decoupled from `/api/chat/*`
+database queries, maintenance checks, and messaging flows.
+
+Security model:
+- Public health endpoint returns only non-secret booleans.
+- Streaming/catalogue endpoints require a valid JDLX Chat session token
+  (`@chat_token_required`) and only expose published, dual-verified tracks.
+- Short-lived presigned Backblaze B2 GET URLs (60-300s) enable direct browser
+  Range seeking without routing full audio streams through Railway.
+- Admin routes reuse `@admin_token_required` AND enforce granular server-side
+  permissions (`vibe.view`, `vibe.import`, `vibe.verify_license`,
+  `vibe.publish`, `vibe.delete`, `vibe.settings`).
+- No user-facing download endpoint, no offline caching headers, no bulk import.
+"""
+
+from __future__ import annotations
+
+import datetime
+import hashlib
+import json as _json
+import logging
+import re
+import sqlite3
+import uuid
+from urllib.parse import urlparse
+
+from flask import Blueprint, request
+
+from chat_routes import admin_token_required, chat_token_required
+from utils.response_utils import error_response, success_response
+from vibe.b2_storage import BackblazeB2Client, VibeStorageError, validate_object_key
+from vibe.config import (
+    VibeConfigError,
+    get_vibe_b2_config,
+    get_vibe_db_config,
+    get_vibe_openverse_config,
+    missing_vibe_env_summary,
+)
+from vibe.db import (
+    VibeDatabaseUnavailable,
+    check_vibe_db_connectivity,
+    open_vibe_connection,
+    row_to_dict,
+)
+from vibe.migrations import DEFAULT_VIBE_SETTINGS, ensure_vibe_schema_once
+from vibe.openverse import (
+    CURATED_DISCOVERY_PRESETS,
+    OpenverseClient,
+    OpenverseError,
+    OpenverseLicenseError,
+    OpenverseRateLimitError,
+    OpenverseSSRFError,
+    get_openverse_quota_snapshot,
+    validate_openverse_id,
+)
+from vibe.rate_limit import check_vibe_rate_limit
+
+logger = logging.getLogger("jdlx_vibe.routes")
+
+vibe_bp = Blueprint("vibe", __name__, url_prefix="/api/vibe")
+
+_TRACK_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{8,64}$")
+_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,48}$")
+_ALLOWED_REGION_TAGS = frozenset({
+    "indian_independent",
+    "indian_folk",
+    "instrumental",
+    "relaxing",
+    "lofi",
+    "classical",
+    "electronic",
+    "international",
+    "other",
+})
+_ALLOWED_STATUS_FILTERS = frozenset({"pending_review", "approved", "published", "rejected", "archived"})
+_ALLOWED_LICENSE_STATUS_UPDATES = frozenset({"verified", "rejected", "revoked"})
+_ALLOWED_REVIEW_ACTIONS = frozenset({"approve", "publish", "unpublish", "reject", "archive"})
+_ALLOWED_SORT_MODES = {
+    "newest": "t.created_at DESC",
+    "oldest": "t.created_at ASC",
+    "title": "LOWER(t.title) ASC",
+    "duration": "COALESCE(t.duration_ms, 0) DESC",
+    "featured": "COALESCE(t.is_featured, 0) DESC, t.created_at DESC",
+}
+_NO_STORE_HEADERS = {
+    "Cache-Control": "private, no-store, max-age=0",
+    "Pragma": "no-cache",
+    "X-Content-Type-Options": "nosniff",
+}
+
+# Granular server-side RBAC matrix for JDLX Vibe admin panel operations.
+_VIBE_PERMISSION_ROLES: dict[str, frozenset[str]] = {
+    "vibe.view": frozenset({"super_admin", "admin", "manager", "support_admin"}),
+    "vibe.import": frozenset({"super_admin", "admin", "manager"}),
+    "vibe.verify_license": frozenset({"super_admin", "admin", "manager"}),
+    "vibe.publish": frozenset({"super_admin", "admin", "manager"}),
+    "vibe.delete": frozenset({"super_admin", "admin"}),
+    "vibe.settings": frozenset({"super_admin", "admin"}),
+}
+
+_DEFAULT_SETTINGS_MAP = dict(DEFAULT_VIBE_SETTINGS)
+
+
+def _utc_now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _utc_day() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+
+
+def _admin_role() -> str:
+    admin_user = getattr(request, "admin_user", None) or {}
+    return str(admin_user.get("role") or "").strip().lower()
+
+
+def _admin_id() -> int:
+    admin_user = getattr(request, "admin_user", None) or {}
+    try:
+        return int(admin_user.get("user_id") or admin_user.get("sub") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _admin_permissions(role: str | None = None) -> list[str]:
+    r = (role if role is not None else _admin_role()).strip().lower()
+    return sorted([perm for perm, roles in _VIBE_PERMISSION_ROLES.items() if r in roles])
+
+
+def _require_vibe_permission(perm: str):
+    allowed = _VIBE_PERMISSION_ROLES.get(perm, frozenset())
+    if _admin_role() not in allowed:
+        return error_response(f"Insufficient admin permissions ({perm} required)", 403)
+    return None
+
+
+def _chat_user_id() -> str:
+    chat_user = getattr(request, "chat_user", None) or {}
+    uid = chat_user.get("user_id") or chat_user.get("id")
+    return str(uid or "anon")
+
+
+def _valid_track_id(track_id: str) -> str | None:
+    raw = str(track_id or "").strip()
+    return raw if _TRACK_ID_RE.match(raw) else None
+
+
+def _valid_https_url_or_none(raw_url: str | None) -> str | None:
+    if raw_url is None:
+        return None
+    val = str(raw_url).strip()
+    if not val:
+        return None
+    if len(val) > 400:
+        raise ValueError("URL is too long")
+    parsed = urlparse(val)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError("Artwork URL must be a valid HTTPS URL")
+    return val
+
+
+def _attach_no_store(response_tuple):
+    resp, code = response_tuple
+    for key, val in _NO_STORE_HEADERS.items():
+        resp.headers[key] = val
+    return resp, code
+
+
+def _audit(
+    conn,
+    admin_id: int,
+    action_type: str,
+    target_entity: str,
+    target_id: str | None,
+    description: str,
+    status: str = "ok",
+) -> None:
+    try:
+        conn.execute(
+            """
+            INSERT INTO vibe_admin_audit_logs
+                (admin_id, action_type, target_entity, target_id, description, status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(admin_id),
+                str(action_type)[:64],
+                str(target_entity)[:64],
+                str(target_id)[:80] if target_id else None,
+                str(description)[:500],
+                str(status)[:24],
+                _utc_now_iso(),
+            ),
+        )
+        conn.commit()
+    except Exception as exc:
+        logger.debug("Vibe audit log skipped: %s", type(exc).__name__)
+
+
+def _read_settings(conn) -> dict[str, object]:
+    raw = dict(_DEFAULT_SETTINGS_MAP)
+    try:
+        rows = conn.execute("SELECT key, value FROM vibe_settings").fetchall()
+        for r in rows:
+            raw[str(r[0])] = str(r[1])
+    except Exception:
+        pass
+
+    def _int_val(key: str, default: int, lo: int, hi: int) -> int:
+        try:
+            return max(lo, min(hi, int(raw.get(key, default))))
+        except (TypeError, ValueError):
+            return default
+
+    return {
+        "vibe_enabled": raw.get("vibe_enabled", "true").lower() == "true",
+        "imports_enabled": raw.get("imports_enabled", "true").lower() == "true",
+        "catalogue_visibility": "hidden" if raw.get("catalogue_visibility") == "hidden" else "authenticated",
+        "maintenance_mode": raw.get("maintenance_mode", "false").lower() == "true",
+        "maintenance_message": str(raw.get("maintenance_message") or "")[:240],
+        "stream_rate_per_min": _int_val("stream_rate_per_min", 20, 1, 120),
+        "stream_rate_per_hour": _int_val("stream_rate_per_hour", 120, 10, 1000),
+        "daily_egress_cap_mb": _int_val("daily_egress_cap_mb", 900, 50, 10000),
+        "max_import_mb": _int_val("max_import_mb", 25, 1, 50),
+    }
+
+
+def _vibe_unavailable_response(settings: dict[str, object]):
+    if not settings["vibe_enabled"]:
+        return _attach_no_store(error_response("JDLX Vibe is temporarily disabled.", 503))
+    if settings["maintenance_mode"]:
+        msg = settings["maintenance_message"] or "JDLX Vibe is undergoing maintenance. Please try again shortly."
+        return _attach_no_store(error_response(msg, 503))
+    if settings["catalogue_visibility"] == "hidden":
+        return _attach_no_store(error_response("JDLX Vibe catalogue is temporarily hidden.", 503))
+    return None
+
+
+def _public_track_payload(row_dict: dict) -> dict:
+    """Strictly omit private B2 object keys and internal admin fields."""
+    return {
+        "id": row_dict.get("id"),
+        "title": row_dict.get("title"),
+        "artist_name": row_dict.get("artist_name"),
+        "album_title": row_dict.get("album_title"),
+        "genre": row_dict.get("genre"),
+        "mood": row_dict.get("mood"),
+        "language": row_dict.get("language"),
+        "region_tag": row_dict.get("region_tag"),
+        "category_slug": row_dict.get("category_slug"),
+        "is_featured": bool(row_dict.get("is_featured")),
+        "duration_ms": row_dict.get("duration_ms"),
+        "cover_url": row_dict.get("cover_url"),
+        "published_at": row_dict.get("published_at"),
+        "license": {
+            "code": row_dict.get("license_code"),
+            "version": row_dict.get("license_version"),
+            "url": row_dict.get("license_url"),
+            "attribution": row_dict.get("attribution_text"),
+            "source_name": row_dict.get("source_name"),
+            "source_landing_url": row_dict.get("source_landing_url"),
+        },
+        "streaming_policy": {
+            "mode": "online_only",
+            "download_allowed": False,
+            "offline_allowed": False,
+            "range_supported": True,
+        },
+    }
+
+
+def _open_ready_vibe_db():
+    ensure_vibe_schema_once()
+    return open_vibe_connection()
+
+
+def _parse_pagination(default_limit: int = 20, max_limit: int = 50) -> tuple[int, int]:
+    try:
+        page = max(1, min(200, int(request.args.get("page", 1))))
+    except (TypeError, ValueError):
+        page = 1
+    try:
+        limit = max(1, min(max_limit, int(request.args.get("limit", default_limit))))
+    except (TypeError, ValueError):
+        limit = default_limit
+    return page, limit
+
+
+def _perform_single_openverse_import(
+    conn,
+    *,
+    openverse_id: str,
+    admin_id: int,
+    region_tag: str = "other",
+    mood: str | None = None,
+    genre: str | None = None,
+    language: str | None = None,
+    category_slug: str | None = None,
+    job_id: str | None = None,
+):
+    """Shared controlled single-track import routine (used by import & safe retry)."""
+    settings = _read_settings(conn)
+    if not settings["imports_enabled"]:
+        return _attach_no_store(error_response("Music imports are currently paused in Vibe Settings.", 403))
+
+    b2_cfg = get_vibe_b2_config()
+    if not b2_cfg.is_configured:
+        return _attach_no_store(error_response("Backblaze B2 is not configured yet.", 503))
+
+    max_import_bytes = min(b2_cfg.max_import_bytes, int(settings["max_import_mb"]) * 1024 * 1024)
+    existing = conn.execute(
+        "SELECT id, status FROM vibe_tracks WHERE source_provider = 'openverse' AND source_track_id = ? LIMIT 1",
+        (openverse_id,),
+    ).fetchone()
+    if existing:
+        return _attach_no_store(
+            error_response(
+                "Track already imported",
+                409,
+                data={"track_id": existing[0], "status": existing[1]},
+            )
+        )
+
+    now = _utc_now_iso()
+    if job_id:
+        conn.execute(
+            "UPDATE vibe_import_jobs SET state = 'verifying', error_message = NULL, updated_at = ? WHERE id = ?",
+            (now, job_id),
+        )
+    else:
+        job_id = str(uuid.uuid4())
+        conn.execute(
+            """
+            INSERT INTO vibe_import_jobs
+                (id, provider, provider_track_id, requested_by_admin_id, state, bytes_downloaded, created_at, updated_at)
+            VALUES (?, 'openverse', ?, ?, 'verifying', 0, ?, ?)
+            """,
+            (job_id, openverse_id, admin_id, now, now),
+        )
+    conn.commit()
+
+    uploaded_key: str | None = None
+    b2 = BackblazeB2Client(b2_cfg)
+    try:
+        ov = OpenverseClient()
+        meta = ov.get_track(openverse_id)
+        license_check = ov.verify_source_license(meta)
+
+        conn.execute(
+            "UPDATE vibe_import_jobs SET state = 'importing', updated_at = ? WHERE id = ?",
+            (_utc_now_iso(), job_id),
+        )
+        conn.commit()
+
+        audio_bytes, ext, mime_type = ov.download_verified_audio(
+            meta["audio_url"],
+            max_bytes=max_import_bytes,
+        )
+
+        # Duplicate audio content check via SHA-256 before uploading to B2.
+        audio_sha256 = hashlib.sha256(audio_bytes).hexdigest()
+        dup_hash = conn.execute(
+            "SELECT id, status, title FROM vibe_tracks WHERE audio_sha256 = ? LIMIT 1",
+            (audio_sha256,),
+        ).fetchone()
+        if dup_hash:
+            conn.execute(
+                "UPDATE vibe_import_jobs SET state = 'rejected', error_message = ?, updated_at = ? WHERE id = ?",
+                ("Duplicate audio content detected (SHA-256 match)", _utc_now_iso(), job_id),
+            )
+            conn.commit()
+            _audit(conn, admin_id, "vibe_track_import", "vibe_track", dup_hash[0], f"Blocked duplicate SHA-256 for {openverse_id}", status="rejected")
+            return _attach_no_store(
+                error_response(
+                    "Duplicate audio content already exists in catalogue",
+                    409,
+                    data={"track_id": dup_hash[0], "status": dup_hash[1]},
+                )
+            )
+
+        track_id = str(uuid.uuid4())
+        dt = datetime.datetime.now(datetime.timezone.utc)
+        object_key = f"tracks/{dt.year:04d}/{dt.month:02d}/{track_id}.{ext}"
+        uploaded = b2.put_audio_object(
+            object_key,
+            audio_bytes,
+            mime_type,
+            metadata={
+                "vibe-track-id": track_id,
+                "source-provider": "openverse",
+                "license": license_check["license_code"],
+            },
+        )
+        uploaded_key = uploaded["object_key"]
+
+        now_done = _utc_now_iso()
+        license_id = str(uuid.uuid4())
+        safe_meta_subset = {
+            "openverse_id": meta["openverse_id"],
+            "source": meta["source"],
+            "provider": meta["provider"],
+            "license": meta["license"],
+            "license_version": meta["license_version"],
+            "license_url": meta["license_url"],
+            "foreign_landing_url": meta["foreign_landing_url"],
+            "filetype": meta["filetype"],
+            "duration_ms": meta["duration_ms"],
+            "tags": meta["tags"],
+            "landing_checked": license_check["landing_checked"],
+            "landing_mentions_pd": license_check["landing_mentions_pd"],
+        }
+
+        conn.execute(
+            """
+            INSERT INTO vibe_tracks (
+                id, title, artist_name, album_title, genre, mood, language, region_tag,
+                category_slug, is_featured, rights_holder, composition_verified, recording_verified,
+                duration_ms, audio_object_key, audio_mime_type, audio_size_bytes,
+                audio_sha256, audio_etag, cover_url, source_provider, source_track_id,
+                source_url, source_landing_url, status, is_active, submitted_by_admin_id,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, 0, ?, 0, 0, ?, ?, ?, ?, ?, ?, NULL, 'openverse', ?, ?, ?, 'pending_review', 1, ?, ?, ?)
+            """,
+            (
+                track_id,
+                meta["title"],
+                meta["creator"] or None,
+                genre,
+                mood,
+                language,
+                region_tag,
+                category_slug,
+                meta["creator"] or None,
+                meta["duration_ms"],
+                uploaded["object_key"],
+                uploaded["content_type"],
+                uploaded["size_bytes"],
+                uploaded["sha256"],
+                uploaded["etag"],
+                openverse_id,
+                f"https://api.openverse.org/v1/audio/{openverse_id}/",
+                license_check["source_landing_url"],
+                admin_id,
+                now_done,
+                now_done,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO vibe_track_licenses (
+                id, track_id, license_code, license_version, license_url, license_status,
+                source_provider, source_name, source_landing_url, source_audio_url_host,
+                creator_name, creator_url, rights_holder, composition_verified, recording_verified,
+                attribution_text, verification_notes, raw_metadata_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 'unverified', 'openverse', ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?)
+            """,
+            (
+                license_id,
+                track_id,
+                license_check["license_code"],
+                license_check["license_version"] or None,
+                license_check["license_url"],
+                meta["source"] or None,
+                license_check["source_landing_url"],
+                meta["audio_url_host"] or None,
+                meta["creator"] or None,
+                meta["creator_url"] or None,
+                meta["creator"] or None,
+                meta["attribution"] or None,
+                license_check["verification_notes"],
+                _json.dumps(safe_meta_subset),
+                now_done,
+                now_done,
+            ),
+        )
+        conn.execute(
+            """
+            UPDATE vibe_import_jobs
+            SET track_id = ?, state = 'awaiting_approval', bytes_downloaded = ?, error_message = NULL, updated_at = ?
+            WHERE id = ?
+            """,
+            (track_id, uploaded["size_bytes"], now_done, job_id),
+        )
+        conn.commit()
+        _audit(conn, admin_id, "vibe_track_import", "vibe_track", track_id, f"Imported Openverse {openverse_id} as pending_review")
+        return _attach_no_store(
+            success_response(
+                {
+                    "track_id": track_id,
+                    "job_id": job_id,
+                    "status": "pending_review",
+                    "license_status": "unverified",
+                    "size_bytes": uploaded["size_bytes"],
+                    "mime_type": uploaded["content_type"],
+                    "landing_checked": license_check["landing_checked"],
+                    "landing_mentions_pd": license_check["landing_mentions_pd"],
+                },
+                message="Track imported for admin license verification and approval",
+                code=201,
+            )
+        )
+    except (OpenverseLicenseError, OpenverseSSRFError) as exc:
+        conn.execute(
+            "UPDATE vibe_import_jobs SET state = 'rejected', error_message = ?, updated_at = ? WHERE id = ?",
+            (str(exc)[:300], _utc_now_iso(), job_id),
+        )
+        conn.commit()
+        _audit(conn, admin_id, "vibe_track_import", "openverse", openverse_id, str(exc)[:200], status="rejected")
+        return _attach_no_store(error_response(str(exc), 400))
+    except OpenverseRateLimitError as exc:
+        conn.execute(
+            "UPDATE vibe_import_jobs SET state = 'failed', error_message = ?, updated_at = ? WHERE id = ?",
+            (str(exc)[:300], _utc_now_iso(), job_id),
+        )
+        conn.commit()
+        return _attach_no_store(error_response(str(exc), 429))
+    except (OpenverseError, VibeStorageError, sqlite3.IntegrityError) as exc:
+        if uploaded_key:
+            try:
+                b2.delete_object(uploaded_key)
+            except Exception:
+                logger.warning("Failed to rollback B2 object %s after import error", uploaded_key)
+        conn.execute(
+            "UPDATE vibe_import_jobs SET state = 'failed', error_message = ?, updated_at = ? WHERE id = ?",
+            (str(exc)[:300] or type(exc).__name__, _utc_now_iso(), job_id),
+        )
+        conn.commit()
+        _audit(conn, admin_id, "vibe_track_import", "openverse", openverse_id, type(exc).__name__, status="failed")
+        return _attach_no_store(error_response(str(exc), 400))
+    except VibeDatabaseUnavailable:
+        if uploaded_key:
+            try:
+                b2.delete_object(uploaded_key)
+            except Exception:
+                logger.warning("Failed to rollback B2 object %s after DB error", uploaded_key)
+        raise
+
+
+# ---------------------------------------------------------------------------
+# Public health (non-secret booleans only)
+# ---------------------------------------------------------------------------
+
+@vibe_bp.get("/health")
+def vibe_health():
+    db_ok = False
+    b2_ok = False
+    vibe_enabled = True
+    maintenance_mode = False
+    try:
+        db_ok = get_vibe_db_config().is_configured
+    except VibeConfigError:
+        db_ok = False
+    try:
+        b2_ok = get_vibe_b2_config().is_configured
+    except VibeConfigError:
+        b2_ok = False
+    if db_ok:
+        conn = None
+        try:
+            conn = _open_ready_vibe_db()
+            settings = _read_settings(conn)
+            vibe_enabled = bool(settings["vibe_enabled"])
+            maintenance_mode = bool(settings["maintenance_mode"])
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                conn.close()
+    status = "ok" if (db_ok and b2_ok and vibe_enabled and not maintenance_mode) else ("maintenance" if maintenance_mode else ("disabled" if not vibe_enabled else "not_configured"))
+    return _attach_no_store(
+        success_response(
+            {
+                "service": "jdlx-vibe",
+                "status": status,
+                "database_configured": db_ok,
+                "storage_configured": b2_ok,
+                "vibe_enabled": vibe_enabled,
+                "maintenance_mode": maintenance_mode,
+                "streaming_mode": "online_only",
+            },
+            message="JDLX Vibe status",
+        )
+    )
+
+
+# ---------------------------------------------------------------------------
+# Authenticated listener endpoints (published, license-verified tracks only)
+# ---------------------------------------------------------------------------
+
+@vibe_bp.get("/categories")
+@chat_token_required
+def list_public_categories():
+    """Return only enabled categories that contain published, verified tracks."""
+    conn = None
+    try:
+        conn = _open_ready_vibe_db()
+        settings = _read_settings(conn)
+        blocked = _vibe_unavailable_response(settings)
+        if blocked:
+            return blocked
+        rows = conn.execute(
+            """
+            SELECT c.id, c.name, c.slug, c.region_tag, c.description, c.sort_order, c.is_featured,
+                   COUNT(t.id) AS published_count
+            FROM vibe_categories c
+            INNER JOIN vibe_tracks t
+                ON (t.category_slug = c.slug OR (t.category_slug IS NULL AND t.region_tag = c.region_tag))
+                AND t.status = 'published' AND t.is_active = 1
+            INNER JOIN vibe_track_licenses l
+                ON l.track_id = t.id AND l.license_status = 'verified'
+            WHERE c.is_enabled = 1
+            GROUP BY c.id
+            HAVING COUNT(t.id) > 0
+            ORDER BY c.is_featured DESC, c.sort_order ASC, c.name ASC
+            """
+        ).fetchall()
+        return _attach_no_store(success_response({"categories": [row_to_dict(r) for r in rows]}))
+    except (VibeConfigError, VibeDatabaseUnavailable):
+        return _attach_no_store(error_response("JDLX Vibe categories are temporarily unavailable.", 503))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@vibe_bp.get("/tracks")
+@chat_token_required
+def list_published_tracks():
+    uid = _chat_user_id()
+    if not check_vibe_rate_limit("vibe_list", uid, max_requests=60, window_seconds=60):
+        return _attach_no_store(error_response("Too many requests. Please slow down.", 429))
+
+    page, limit = _parse_pagination()
+    offset = (page - 1) * limit
+    clauses = ["t.status = 'published'", "t.is_active = 1", "l.license_status = 'verified'"]
+    params: list[object] = []
+
+    region_tag = (request.args.get("region_tag") or "").strip().lower()
+    if region_tag in _ALLOWED_REGION_TAGS:
+        clauses.append("t.region_tag = ?")
+        params.append(region_tag)
+
+    category_slug = (request.args.get("category") or "").strip().lower()
+    if _SLUG_RE.match(category_slug):
+        clauses.append("t.category_slug = ?")
+        params.append(category_slug)
+
+    genre = (request.args.get("genre") or "").strip()[:40]
+    if genre:
+        clauses.append("LOWER(COALESCE(t.genre, '')) = LOWER(?)")
+        params.append(genre)
+
+    mood = (request.args.get("mood") or "").strip()[:40]
+    if mood:
+        clauses.append("LOWER(COALESCE(t.mood, '')) = LOWER(?)")
+        params.append(mood)
+
+    q = (request.args.get("q") or "").strip()[:80]
+    if q:
+        like = f"%{q}%"
+        clauses.append("(LOWER(t.title) LIKE LOWER(?) OR LOWER(COALESCE(t.artist_name, '')) LIKE LOWER(?))")
+        params.extend([like, like])
+
+    where_sql = " AND ".join(clauses)
+    conn = None
+    try:
+        conn = _open_ready_vibe_db()
+        settings = _read_settings(conn)
+        blocked = _vibe_unavailable_response(settings)
+        if blocked:
+            return blocked
+
+        rows = conn.execute(
+            f"""
+            SELECT t.id, t.title, t.artist_name, t.album_title, t.genre, t.mood,
+                   t.language, t.region_tag, t.category_slug, COALESCE(t.is_featured, 0) AS is_featured,
+                   t.duration_ms, t.cover_url, t.published_at,
+                   l.license_code, l.license_version, l.license_url, l.attribution_text,
+                   l.source_name, l.source_landing_url
+            FROM vibe_tracks t
+            INNER JOIN vibe_track_licenses l
+                ON l.track_id = t.id AND l.license_status = 'verified'
+            WHERE {where_sql}
+            ORDER BY COALESCE(t.is_featured, 0) DESC, t.published_at DESC, t.created_at DESC
+            LIMIT ? OFFSET ?
+            """,
+            (*params, limit, offset),
+        ).fetchall()
+        items = [_public_track_payload(row_to_dict(r)) for r in rows]
+        return _attach_no_store(success_response({"tracks": items, "page": page, "limit": limit}))
+    except VibeConfigError:
+        return _attach_no_store(error_response("JDLX Vibe catalogue is not configured yet.", 503))
+    except VibeDatabaseUnavailable:
+        return _attach_no_store(error_response("JDLX Vibe catalogue is temporarily unavailable.", 503))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@vibe_bp.get("/tracks/<track_id>")
+@chat_token_required
+def get_published_track(track_id: str):
+    uid = _chat_user_id()
+    if not check_vibe_rate_limit("vibe_detail", uid, max_requests=60, window_seconds=60):
+        return _attach_no_store(error_response("Too many requests. Please slow down.", 429))
+
+    safe_id = _valid_track_id(track_id)
+    if not safe_id:
+        return _attach_no_store(error_response("Invalid track ID", 400))
+
+    conn = None
+    try:
+        conn = _open_ready_vibe_db()
+        settings = _read_settings(conn)
+        blocked = _vibe_unavailable_response(settings)
+        if blocked:
+            return blocked
+
+        row = conn.execute(
+            """
+            SELECT t.id, t.title, t.artist_name, t.album_title, t.genre, t.mood,
+                   t.language, t.region_tag, t.category_slug, COALESCE(t.is_featured, 0) AS is_featured,
+                   t.duration_ms, t.cover_url, t.published_at,
+                   l.license_code, l.license_version, l.license_url, l.attribution_text,
+                   l.source_name, l.source_landing_url
+            FROM vibe_tracks t
+            INNER JOIN vibe_track_licenses l
+                ON l.track_id = t.id AND l.license_status = 'verified'
+            WHERE t.id = ? AND t.status = 'published' AND t.is_active = 1
+            LIMIT 1
+            """,
+            (safe_id,),
+        ).fetchone()
+        if not row:
+            return _attach_no_store(error_response("Track not found", 404))
+        return _attach_no_store(success_response(_public_track_payload(row_to_dict(row))))
+    except VibeConfigError:
+        return _attach_no_store(error_response("JDLX Vibe catalogue is not configured yet.", 503))
+    except VibeDatabaseUnavailable:
+        return _attach_no_store(error_response("JDLX Vibe catalogue is temporarily unavailable.", 503))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@vibe_bp.post("/tracks/<track_id>/stream")
+@chat_token_required
+def create_stream_session(track_id: str):
+    """Issue a short-lived signed Backblaze B2 GET URL for online-only streaming."""
+    uid = _chat_user_id()
+    safe_id = _valid_track_id(track_id)
+    if not safe_id:
+        return _attach_no_store(error_response("Invalid track ID", 400))
+
+    try:
+        b2_cfg = get_vibe_b2_config()
+    except VibeConfigError:
+        return _attach_no_store(error_response("Audio storage configuration is invalid.", 503))
+    if not b2_cfg.is_configured:
+        return _attach_no_store(error_response("Audio streaming storage is not configured yet.", 503))
+
+    conn = None
+    try:
+        conn = _open_ready_vibe_db()
+        settings = _read_settings(conn)
+        blocked = _vibe_unavailable_response(settings)
+        if blocked:
+            return blocked
+
+        if not check_vibe_rate_limit("vibe_stream_min", uid, max_requests=int(settings["stream_rate_per_min"]), window_seconds=60):
+            return _attach_no_store(error_response("Streaming rate limit reached. Please wait a moment.", 429))
+        if not check_vibe_rate_limit("vibe_stream_hour", uid, max_requests=int(settings["stream_rate_per_hour"]), window_seconds=3600):
+            return _attach_no_store(error_response("Hourly streaming limit reached. Please try again later.", 429))
+
+        row = conn.execute(
+            """
+            SELECT t.id, t.title, t.duration_ms, t.audio_object_key, t.audio_mime_type,
+                   t.audio_size_bytes
+            FROM vibe_tracks t
+            INNER JOIN vibe_track_licenses l
+                ON l.track_id = t.id AND l.license_status = 'verified'
+            WHERE t.id = ? AND t.status = 'published' AND t.is_active = 1
+            LIMIT 1
+            """,
+            (safe_id,),
+        ).fetchone()
+        if not row:
+            return _attach_no_store(error_response("Track not available for streaming", 404))
+
+        track = row_to_dict(row)
+        obj_key = track.get("audio_object_key")
+        if not obj_key:
+            return _attach_no_store(error_response("Track audio is not available", 404))
+        try:
+            validate_object_key(obj_key)
+        except ValueError:
+            return _attach_no_store(error_response("Track audio reference is invalid", 500))
+
+        # Daily global egress safeguard (effective cap = min of env hard cap & admin setting).
+        effective_cap = min(b2_cfg.daily_egress_cap_bytes, int(settings["daily_egress_cap_mb"]) * 1024 * 1024)
+        today = _utc_day()
+        est_bytes = int(track.get("audio_size_bytes") or 0)
+        egress_row = conn.execute(
+            """
+            SELECT COALESCE(SUM(estimated_bytes), 0)
+            FROM vibe_stream_events
+            WHERE day_utc = ? AND event_type = 'stream_url_issued'
+            """,
+            (today,),
+        ).fetchone()
+        used_bytes = int(egress_row[0]) if egress_row and egress_row[0] is not None else 0
+        if used_bytes + est_bytes > effective_cap:
+            return _attach_no_store(
+                error_response("Daily streaming bandwidth limit reached. Please try again tomorrow.", 429)
+            )
+
+        b2 = BackblazeB2Client(b2_cfg)
+        signed = b2.generate_presigned_stream_url(
+            obj_key,
+            expires_in=b2_cfg.stream_url_ttl_s,
+            content_type=track.get("audio_mime_type"),
+        )
+
+        # Best-effort aggregate tracking without storing user IDs, IPs, or chat data.
+        try:
+            conn.execute(
+                """
+                INSERT INTO vibe_stream_events
+                    (track_id, day_utc, event_type, estimated_bytes, created_at)
+                VALUES (?, ?, 'stream_url_issued', ?, ?)
+                """,
+                (safe_id, today, max(0, est_bytes), _utc_now_iso()),
+            )
+            conn.commit()
+        except Exception as exc:
+            logger.debug("Vibe stream event metric skipped: %s", type(exc).__name__)
+
+        return _attach_no_store(
+            success_response(
+                {
+                    "track_id": safe_id,
+                    "stream_url": signed["url"],
+                    "expires_in_seconds": signed["expires_in_seconds"],
+                    "expires_at": signed["expires_at"],
+                    "mime_type": track.get("audio_mime_type"),
+                    "duration_ms": track.get("duration_ms"),
+                    "streaming_mode": "online_only",
+                    "range_supported": True,
+                    "download_allowed": False,
+                    "offline_allowed": False,
+                }
+            )
+        )
+    except VibeConfigError:
+        return _attach_no_store(error_response("JDLX Vibe is not configured yet.", 503))
+    except VibeDatabaseUnavailable:
+        return _attach_no_store(error_response("JDLX Vibe service is temporarily unavailable.", 503))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@vibe_bp.post("/tracks/<track_id>/playback-error")
+@chat_token_required
+def record_playback_error(track_id: str):
+    """Lightweight privacy-safe playback error counter (no user ID or IP stored)."""
+    uid = _chat_user_id()
+    if not check_vibe_rate_limit("vibe_err_report", uid, max_requests=10, window_seconds=60):
+        return _attach_no_store(error_response("Rate limit reached.", 429))
+    safe_id = _valid_track_id(track_id)
+    if not safe_id:
+        return _attach_no_store(error_response("Invalid track ID", 400))
+    conn = None
+    try:
+        conn = _open_ready_vibe_db()
+        conn.execute(
+            """
+            INSERT INTO vibe_stream_events
+                (track_id, day_utc, event_type, estimated_bytes, created_at)
+            VALUES (?, ?, 'playback_error', 0, ?)
+            """,
+            (safe_id, _utc_day(), _utc_now_iso()),
+        )
+        conn.commit()
+        return _attach_no_store(success_response({"recorded": True}))
+    except Exception:
+        return _attach_no_store(success_response({"recorded": False}))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Admin-only infrastructure, overview, analytics, storage & logs
+# ---------------------------------------------------------------------------
+
+@vibe_bp.get("/admin/status")
+@admin_token_required
+def admin_vibe_status():
+    denied = _require_vibe_permission("vibe.view")
+    if denied:
+        return denied
+    if not check_vibe_rate_limit("vibe_admin_status", str(_admin_id()), max_requests=20, window_seconds=60):
+        return _attach_no_store(error_response("Too many admin status requests.", 429))
+
+    db_status = check_vibe_db_connectivity()
+    try:
+        b2_status = BackblazeB2Client().check_connectivity()
+    except VibeConfigError as exc:
+        b2_status = {"configured": False, "reachable": False, "error": str(exc)}
+
+    try:
+        ov_cfg = get_vibe_openverse_config()
+        openverse_status = {
+            "api_base": ov_cfg.api_base,
+            "quota": get_openverse_quota_snapshot(),
+            "presets": list(CURATED_DISCOVERY_PRESETS.keys()),
+        }
+    except VibeConfigError as exc:
+        openverse_status = {"error": str(exc)}
+
+    return _attach_no_store(
+        success_response(
+            {
+                "database": db_status,
+                "backblaze_b2": b2_status,
+                "openverse": openverse_status,
+                "missing_env_vars": missing_vibe_env_summary(),
+                "permissions": _admin_permissions(),
+                "role": _admin_role(),
+                "streaming_policy": {
+                    "online_only": True,
+                    "download_allowed": False,
+                    "offline_playback": False,
+                    "p2p": False,
+                },
+            }
+        )
+    )
+
+
+@vibe_bp.get("/admin/overview")
+@admin_token_required
+def admin_vibe_overview():
+    denied = _require_vibe_permission("vibe.view")
+    if denied:
+        return denied
+    conn = None
+    try:
+        conn = _open_ready_vibe_db()
+        today = _utc_day()
+        counts_row = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total,
+                SUM(CASE WHEN status = 'published' AND is_active = 1 THEN 1 ELSE 0 END) AS published,
+                SUM(CASE WHEN status = 'pending_review' THEN 1 ELSE 0 END) AS pending_review,
+                SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END) AS approved,
+                SUM(CASE WHEN status = 'rejected' THEN 1 ELSE 0 END) AS rejected,
+                SUM(CASE WHEN status = 'archived' THEN 1 ELSE 0 END) AS archived,
+                COALESCE(SUM(audio_size_bytes), 0) AS storage_bytes_measured
+            FROM vibe_tracks
+            """
+        ).fetchone()
+        stream_row = conn.execute(
+            """
+            SELECT
+                SUM(CASE WHEN event_type = 'stream_url_issued' THEN 1 ELSE 0 END) AS total_streams,
+                SUM(CASE WHEN event_type = 'playback_error' THEN 1 ELSE 0 END) AS total_errors,
+                COALESCE(SUM(CASE WHEN event_type = 'stream_url_issued' THEN estimated_bytes ELSE 0 END), 0) AS est_egress_total,
+                COALESCE(SUM(CASE WHEN event_type = 'stream_url_issued' AND day_utc = ? THEN estimated_bytes ELSE 0 END), 0) AS est_egress_today
+            FROM vibe_stream_events
+            """,
+            (today,),
+        ).fetchone()
+        jobs_row = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total_jobs,
+                SUM(CASE WHEN state = 'awaiting_approval' THEN 1 ELSE 0 END) AS succeeded_jobs,
+                SUM(CASE WHEN state = 'failed' THEN 1 ELSE 0 END) AS failed_jobs,
+                SUM(CASE WHEN state = 'rejected' THEN 1 ELSE 0 END) AS rejected_jobs
+            FROM vibe_import_jobs
+            """
+        ).fetchone()
+        cache_today = conn.execute(
+            "SELECT COUNT(*) FROM vibe_openverse_cache WHERE fetched_at >= ?",
+            (int(datetime.datetime.now(datetime.timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()),),
+        ).fetchone()[0]
+        settings = _read_settings(conn)
+        return _attach_no_store(
+            success_response(
+                {
+                    "tracks": {
+                        "total": int(counts_row[0] or 0),
+                        "published": int(counts_row[1] or 0),
+                        "pending_review": int(counts_row[2] or 0),
+                        "approved": int(counts_row[3] or 0),
+                        "rejected": int(counts_row[4] or 0),
+                        "archived": int(counts_row[5] or 0),
+                        "measurement": "measured_from_vibe_db",
+                    },
+                    "streams": {
+                        "total_stream_urls_issued": int(stream_row[0] or 0),
+                        "playback_errors": int(stream_row[1] or 0),
+                        "estimated_bandwidth_total_bytes": int(stream_row[2] or 0),
+                        "estimated_bandwidth_today_bytes": int(stream_row[3] or 0),
+                        "measurement": "estimated_from_stream_url_issuance",
+                    },
+                    "storage": {
+                        "audio_bytes_measured": int(counts_row[6] or 0),
+                        "measurement": "measured_from_imported_track_sizes",
+                    },
+                    "imports": {
+                        "total": int(jobs_row[0] or 0),
+                        "awaiting_approval": int(jobs_row[1] or 0),
+                        "failed": int(jobs_row[2] or 0),
+                        "rejected": int(jobs_row[3] or 0),
+                    },
+                    "openverse": {
+                        "cached_searches_today": int(cache_today or 0),
+                        "quota": get_openverse_quota_snapshot(),
+                    },
+                    "settings": settings,
+                    "permissions": _admin_permissions(),
+                    "role": _admin_role(),
+                }
+            )
+        )
+    except VibeConfigError as exc:
+        return _attach_no_store(error_response(str(exc), 503))
+    except VibeDatabaseUnavailable:
+        return _attach_no_store(error_response("JDLX Vibe database is temporarily unavailable.", 503))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@vibe_bp.get("/admin/analytics")
+@admin_token_required
+def admin_vibe_analytics():
+    denied = _require_vibe_permission("vibe.view")
+    if denied:
+        return denied
+    conn = None
+    try:
+        conn = _open_ready_vibe_db()
+        daily_rows = conn.execute(
+            """
+            SELECT day_utc,
+                   SUM(CASE WHEN event_type = 'stream_url_issued' THEN 1 ELSE 0 END) AS streams,
+                   SUM(CASE WHEN event_type = 'playback_error' THEN 1 ELSE 0 END) AS errors,
+                   COALESCE(SUM(CASE WHEN event_type = 'stream_url_issued' THEN estimated_bytes ELSE 0 END), 0) AS est_bytes
+            FROM vibe_stream_events
+            GROUP BY day_utc
+            ORDER BY day_utc DESC
+            LIMIT 14
+            """
+        ).fetchall()
+        trending_rows = conn.execute(
+            """
+            SELECT t.id, t.title, t.artist_name, t.region_tag, t.status,
+                   COUNT(e.id) AS plays
+            FROM vibe_tracks t
+            LEFT JOIN vibe_stream_events e
+                ON e.track_id = t.id AND e.event_type = 'stream_url_issued'
+            GROUP BY t.id
+            HAVING plays > 0
+            ORDER BY plays DESC, t.title ASC
+            LIMIT 10
+            """
+        ).fetchall()
+        cat_rows = conn.execute(
+            """
+            SELECT COALESCE(t.region_tag, 'other') AS category,
+                   COUNT(DISTINCT t.id) AS tracks,
+                   SUM(CASE WHEN e.event_type = 'stream_url_issued' THEN 1 ELSE 0 END) AS plays
+            FROM vibe_tracks t
+            LEFT JOIN vibe_stream_events e ON e.track_id = t.id
+            GROUP BY COALESCE(t.region_tag, 'other')
+            ORDER BY plays DESC, tracks DESC
+            """
+        ).fetchall()
+        jobs_row = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total,
+                SUM(CASE WHEN state = 'awaiting_approval' THEN 1 ELSE 0 END) AS succeeded,
+                SUM(CASE WHEN state = 'failed' THEN 1 ELSE 0 END) AS failed,
+                SUM(CASE WHEN state = 'rejected' THEN 1 ELSE 0 END) AS rejected
+            FROM vibe_import_jobs
+            """
+        ).fetchone()
+        totals_row = conn.execute(
+            """
+            SELECT
+                SUM(CASE WHEN event_type = 'stream_url_issued' THEN 1 ELSE 0 END) AS total_plays,
+                SUM(CASE WHEN event_type = 'playback_error' THEN 1 ELSE 0 END) AS total_errors,
+                COALESCE(SUM(CASE WHEN event_type = 'stream_url_issued' THEN estimated_bytes ELSE 0 END), 0) AS est_total_bytes
+            FROM vibe_stream_events
+            """
+        ).fetchone()
+        total_jobs = int(jobs_row[0] or 0)
+        succeeded_jobs = int(jobs_row[1] or 0)
+        failed_jobs = int(jobs_row[2] or 0)
+        return _attach_no_store(
+            success_response(
+                {
+                    "summary": {
+                        "total_plays": int(totals_row[0] or 0),
+                        "total_playback_errors": int(totals_row[1] or 0),
+                        "estimated_bandwidth_bytes": int(totals_row[2] or 0),
+                        "actual_provider_bandwidth_available": False,
+                        "privacy_note": "Aggregate counts only — no personal listening history or chat data collected.",
+                    },
+                    "daily_activity": [row_to_dict(r) for r in reversed(daily_rows)],
+                    "trending_tracks": [row_to_dict(r) for r in trending_rows],
+                    "popular_categories": [row_to_dict(r) for r in cat_rows],
+                    "imports": {
+                        "total": total_jobs,
+                        "succeeded": succeeded_jobs,
+                        "failed": failed_jobs,
+                        "rejected": int(jobs_row[3] or 0),
+                        "success_rate_pct": round((succeeded_jobs / total_jobs) * 100, 1) if total_jobs > 0 else None,
+                    },
+                }
+            )
+        )
+    except VibeConfigError as exc:
+        return _attach_no_store(error_response(str(exc), 503))
+    except VibeDatabaseUnavailable:
+        return _attach_no_store(error_response("JDLX Vibe database is temporarily unavailable.", 503))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@vibe_bp.get("/admin/storage-usage")
+@admin_token_required
+def admin_vibe_storage_usage():
+    denied = _require_vibe_permission("vibe.view")
+    if denied:
+        return denied
+    conn = None
+    try:
+        conn = _open_ready_vibe_db()
+        settings = _read_settings(conn)
+        today = _utc_day()
+        b2_cfg = get_vibe_b2_config()
+        b2_status = BackblazeB2Client(b2_cfg).check_connectivity()
+        db_status = check_vibe_db_connectivity()
+
+        stor_row = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(audio_size_bytes), 0) FROM vibe_tracks WHERE audio_object_key IS NOT NULL"
+        ).fetchone()
+        egress_today = int(
+            conn.execute(
+                "SELECT COALESCE(SUM(estimated_bytes), 0) FROM vibe_stream_events WHERE day_utc = ? AND event_type = 'stream_url_issued'",
+                (today,),
+            ).fetchone()[0]
+            or 0
+        )
+        egress_total = int(
+            conn.execute(
+                "SELECT COALESCE(SUM(estimated_bytes), 0) FROM vibe_stream_events WHERE event_type = 'stream_url_issued'"
+            ).fetchone()[0]
+            or 0
+        )
+
+        table_counts = {}
+        for tbl in (
+            "vibe_tracks",
+            "vibe_track_licenses",
+            "vibe_import_jobs",
+            "vibe_openverse_cache",
+            "vibe_categories",
+            "vibe_admin_audit_logs",
+            "vibe_stream_events",
+        ):
+            try:
+                table_counts[tbl] = int(conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0] or 0)
+            except Exception:
+                table_counts[tbl] = None
+
+        effective_cap_bytes = min(b2_cfg.daily_egress_cap_bytes, int(settings["daily_egress_cap_mb"]) * 1024 * 1024)
+        warnings = []
+        if not b2_status.get("reachable"):
+            warnings.append("Backblaze B2 bucket check did not succeed.")
+        if not db_status.get("reachable"):
+            warnings.append("Vibe Turso database connectivity check did not succeed.")
+        if effective_cap_bytes > 0 and egress_today / effective_cap_bytes >= 0.8:
+            warnings.append("Estimated daily streaming egress is above 80% of the configured app safeguard.")
+        storage_bytes = int(stor_row[1] or 0)
+        if storage_bytes >= 8 * 1024 * 1024 * 1024:
+            warnings.append("Imported audio storage is approaching the Backblaze B2 10 GB free tier.")
+
+        return _attach_no_store(
+            success_response(
+                {
+                    "backblaze_b2": {
+                        **b2_status,
+                        "objects_tracked_in_db": int(stor_row[0] or 0),
+                        "audio_bytes_measured": storage_bytes,
+                        "free_tier_storage_reference_bytes": 10 * 1024 * 1024 * 1024,
+                        "free_tier_daily_egress_reference_bytes": 1 * 1024 * 1024 * 1024,
+                        "measurement": "measured_from_db_object_sizes",
+                    },
+                    "turso_db": {
+                        **db_status,
+                        "table_row_counts": table_counts,
+                        "provider_disk_bytes_available": False,
+                    },
+                    "bandwidth": {
+                        "estimated_today_bytes": egress_today,
+                        "estimated_total_bytes": egress_total,
+                        "daily_safeguard_cap_bytes": effective_cap_bytes,
+                        "measurement": "estimated_from_stream_url_issuance",
+                    },
+                    "limits": {
+                        "daily_egress_cap_mb": settings["daily_egress_cap_mb"],
+                        "max_import_mb": settings["max_import_mb"],
+                        "stream_rate_per_min": settings["stream_rate_per_min"],
+                        "stream_rate_per_hour": settings["stream_rate_per_hour"],
+                    },
+                    "openverse_quota": get_openverse_quota_snapshot(),
+                    "warnings": warnings,
+                }
+            )
+        )
+    except VibeConfigError as exc:
+        return _attach_no_store(error_response(str(exc), 503))
+    except VibeDatabaseUnavailable:
+        return _attach_no_store(error_response("JDLX Vibe database is temporarily unavailable.", 503))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@vibe_bp.get("/admin/audit-logs")
+@admin_token_required
+def admin_vibe_audit_logs():
+    denied = _require_vibe_permission("vibe.view")
+    if denied:
+        return denied
+    page, limit = _parse_pagination(default_limit=30, max_limit=100)
+    offset = (page - 1) * limit
+    action_filter = (request.args.get("action_type") or "").strip()[:64]
+    clauses = []
+    params: list[object] = []
+    if action_filter:
+        clauses.append("action_type = ?")
+        params.append(action_filter)
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    conn = None
+    try:
+        conn = _open_ready_vibe_db()
+        total = int(conn.execute(f"SELECT COUNT(*) FROM vibe_admin_audit_logs {where_sql}", tuple(params)).fetchone()[0] or 0)
+        rows = conn.execute(
+            f"""
+            SELECT id, admin_id, action_type, target_entity, target_id, description,
+                   COALESCE(status, 'ok') AS status, created_at
+            FROM vibe_admin_audit_logs
+            {where_sql}
+            ORDER BY id DESC
+            LIMIT ? OFFSET ?
+            """,
+            (*params, limit, offset),
+        ).fetchall()
+        return _attach_no_store(success_response({"logs": [row_to_dict(r) for r in rows], "total": total, "page": page, "limit": limit}))
+    except VibeConfigError as exc:
+        return _attach_no_store(error_response(str(exc), 503))
+    except VibeDatabaseUnavailable:
+        return _attach_no_store(error_response("JDLX Vibe database is temporarily unavailable.", 503))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Openverse discovery & controlled single-track import
+# ---------------------------------------------------------------------------
+
+@vibe_bp.get("/admin/openverse/search")
+@admin_token_required
+def admin_openverse_search():
+    denied = _require_vibe_permission("vibe.import")
+    if denied:
+        return denied
+    if not check_vibe_rate_limit("vibe_admin_ov_search", str(_admin_id()), max_requests=10, window_seconds=60):
+        return _attach_no_store(error_response("Too many Openverse search requests.", 429))
+
+    query = (request.args.get("q") or "").strip() or None
+    preset = (request.args.get("preset") or "").strip().lower() or None
+    source = (request.args.get("source") or "").strip().lower() or None
+    try:
+        page = max(1, min(20, int(request.args.get("page", 1))))
+        page_size = max(1, min(10, int(request.args.get("page_size", 5))))
+        min_dur = int(request.args.get("min_duration_s", 0) or 0)
+        max_dur = int(request.args.get("max_duration_s", 0) or 0)
+    except (TypeError, ValueError):
+        return _attach_no_store(error_response("Invalid pagination or duration parameters", 400))
+
+    conn = None
+    try:
+        try:
+            conn = _open_ready_vibe_db()
+        except (VibeConfigError, VibeDatabaseUnavailable):
+            conn = None
+        client = OpenverseClient()
+        result = client.search_audio(
+            query=query,
+            preset=preset,
+            page=page,
+            page_size=page_size,
+            source=source,
+            db_conn=conn,
+        )
+        if min_dur > 0 or max_dur > 0:
+            filtered = []
+            for item in result.get("results") or []:
+                dur_s = (item.get("duration_ms") or 0) / 1000.0
+                if min_dur > 0 and dur_s < min_dur:
+                    continue
+                if max_dur > 0 and dur_s > max_dur:
+                    continue
+                filtered.append(item)
+            result = {**result, "results": filtered}
+        return _attach_no_store(success_response(result))
+    except OpenverseRateLimitError as exc:
+        resp, code = error_response(str(exc), 429)
+        if exc.retry_after:
+            resp.headers["Retry-After"] = str(exc.retry_after)
+        return _attach_no_store((resp, code))
+    except OpenverseError as exc:
+        return _attach_no_store(error_response(str(exc), 400))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@vibe_bp.get("/admin/openverse/tracks/<openverse_id>")
+@admin_token_required
+def admin_openverse_track_detail(openverse_id: str):
+    denied = _require_vibe_permission("vibe.import")
+    if denied:
+        return denied
+    if not check_vibe_rate_limit("vibe_admin_ov_detail", str(_admin_id()), max_requests=20, window_seconds=60):
+        return _attach_no_store(error_response("Too many Openverse lookup requests.", 429))
+
+    try:
+        ov = OpenverseClient()
+        meta = ov.get_track(openverse_id)
+        verification = None
+        if meta.get("license_valid_pd"):
+            verification = ov.verify_source_license(meta)
+        safe_meta = {k: v for k, v in meta.items() if k != "audio_url"}
+        return _attach_no_store(success_response({"track": safe_meta, "license_check": verification}))
+    except OpenverseRateLimitError as exc:
+        return _attach_no_store(error_response(str(exc), 429))
+    except (OpenverseLicenseError, OpenverseError) as exc:
+        return _attach_no_store(error_response(str(exc), 400))
+
+
+@vibe_bp.post("/admin/openverse/import")
+@admin_token_required
+def admin_openverse_import_single():
+    """Import ONE verified CC0/PDM Openverse track into private B2 as pending_review."""
+    denied = _require_vibe_permission("vibe.import")
+    if denied:
+        return denied
+    admin_id = _admin_id()
+    if not check_vibe_rate_limit("vibe_admin_import", str(admin_id), max_requests=6, window_seconds=60):
+        return _attach_no_store(error_response("Import rate limit reached. Please slow down.", 429))
+
+    body = request.get_json(silent=True) or {}
+    if any(k in body for k in ("url", "audio_url", "source_url", "remote_url")):
+        return _attach_no_store(
+            error_response("Arbitrary remote URL imports are forbidden. Supply openverse_id only.", 400)
+        )
+
+    try:
+        openverse_id = validate_openverse_id(body.get("openverse_id") or "")
+    except OpenverseError as exc:
+        return _attach_no_store(error_response(str(exc), 400))
+
+    region_tag = str(body.get("region_tag") or "other").strip().lower()
+    if region_tag not in _ALLOWED_REGION_TAGS:
+        region_tag = "other"
+    mood = str(body.get("mood") or "").strip()[:40] or None
+    genre = str(body.get("genre") or "").strip()[:40] or None
+    language = str(body.get("language") or "").strip()[:40] or None
+    cat_slug = str(body.get("category_slug") or "").strip().lower()
+    category_slug = cat_slug if _SLUG_RE.match(cat_slug) else None
+
+    conn = None
+    try:
+        conn = _open_ready_vibe_db()
+        return _perform_single_openverse_import(
+            conn,
+            openverse_id=openverse_id,
+            admin_id=admin_id,
+            region_tag=region_tag,
+            mood=mood,
+            genre=genre,
+            language=language,
+            category_slug=category_slug,
+        )
+    except VibeConfigError as exc:
+        return _attach_no_store(error_response(str(exc), 503))
+    except VibeDatabaseUnavailable:
+        return _attach_no_store(error_response("JDLX Vibe database is temporarily unavailable.", 503))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@vibe_bp.get("/admin/import-jobs")
+@admin_token_required
+def admin_list_import_jobs():
+    denied = _require_vibe_permission("vibe.view")
+    if denied:
+        return denied
+    page, limit = _parse_pagination(default_limit=25, max_limit=100)
+    offset = (page - 1) * limit
+    conn = None
+    try:
+        conn = _open_ready_vibe_db()
+        rows = conn.execute(
+            """
+            SELECT j.id, j.provider, j.provider_track_id, j.track_id, j.requested_by_admin_id,
+                   j.state, j.bytes_downloaded, j.error_message, j.created_at, j.updated_at,
+                   t.title AS track_title, t.status AS track_status
+            FROM vibe_import_jobs j
+            LEFT JOIN vibe_tracks t ON t.id = j.track_id
+            ORDER BY j.created_at DESC
+            LIMIT ? OFFSET ?
+            """,
+            (limit, offset),
+        ).fetchall()
+        total = int(conn.execute("SELECT COUNT(*) FROM vibe_import_jobs").fetchone()[0] or 0)
+        return _attach_no_store(success_response({"jobs": [row_to_dict(r) for r in rows], "total": total, "page": page, "limit": limit}))
+    except VibeConfigError as exc:
+        return _attach_no_store(error_response(str(exc), 503))
+    except VibeDatabaseUnavailable:
+        return _attach_no_store(error_response("JDLX Vibe database is temporarily unavailable.", 503))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@vibe_bp.post("/admin/import-jobs/<job_id>/retry")
+@admin_token_required
+def admin_retry_import_job(job_id: str):
+    denied = _require_vibe_permission("vibe.import")
+    if denied:
+        return denied
+    safe_job = _valid_track_id(job_id)
+    if not safe_job:
+        return _attach_no_store(error_response("Invalid job ID", 400))
+    conn = None
+    try:
+        conn = _open_ready_vibe_db()
+        row = conn.execute(
+            "SELECT id, provider, provider_track_id, state FROM vibe_import_jobs WHERE id = ? LIMIT 1",
+            (safe_job,),
+        ).fetchone()
+        if not row:
+            return _attach_no_store(error_response("Import job not found", 404))
+        if row[1] != "openverse":
+            return _attach_no_store(error_response("Only Openverse import jobs can be retried", 400))
+        if row[3] not in ("failed",):
+            return _attach_no_store(error_response("Only failed import jobs can be retried safely", 409))
+        oid = validate_openverse_id(row[2])
+        return _perform_single_openverse_import(conn, openverse_id=oid, admin_id=_admin_id(), job_id=safe_job)
+    except (OpenverseError, VibeConfigError) as exc:
+        return _attach_no_store(error_response(str(exc), 400))
+    except VibeDatabaseUnavailable:
+        return _attach_no_store(error_response("JDLX Vibe database is temporarily unavailable.", 503))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Track management, preview, dual-rights verification & safe deletion
+# ---------------------------------------------------------------------------
+
+@vibe_bp.get("/admin/tracks")
+@admin_token_required
+def admin_list_tracks():
+    denied = _require_vibe_permission("vibe.view")
+    if denied:
+        return denied
+
+    page, limit = _parse_pagination()
+    offset = (page - 1) * limit
+    clauses = []
+    params: list[object] = []
+
+    status_filter = (request.args.get("status") or "").strip().lower()
+    if status_filter in _ALLOWED_STATUS_FILTERS:
+        clauses.append("t.status = ?")
+        params.append(status_filter)
+
+    lic_filter = (request.args.get("license_status") or "").strip().lower()
+    if lic_filter in ("unverified", "verified", "rejected", "revoked"):
+        clauses.append("l.license_status = ?")
+        params.append(lic_filter)
+
+    cat_slug = (request.args.get("category_slug") or "").strip().lower()
+    if _SLUG_RE.match(cat_slug):
+        clauses.append("t.category_slug = ?")
+        params.append(cat_slug)
+
+    if (request.args.get("featured") or "").strip().lower() in ("1", "true"):
+        clauses.append("COALESCE(t.is_featured, 0) = 1")
+
+    q = (request.args.get("q") or "").strip()[:80]
+    if q:
+        like = f"%{q}%"
+        clauses.append("(LOWER(t.title) LIKE LOWER(?) OR LOWER(COALESCE(t.artist_name, '')) LIKE LOWER(?))")
+        params.extend([like, like])
+
+    sort_key = (request.args.get("sort") or "newest").strip().lower()
+    order_sql = _ALLOWED_SORT_MODES.get(sort_key, _ALLOWED_SORT_MODES["newest"])
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+    conn = None
+    try:
+        conn = _open_ready_vibe_db()
+        total = int(
+            conn.execute(
+                f"SELECT COUNT(*) FROM vibe_tracks t LEFT JOIN vibe_track_licenses l ON l.track_id = t.id {where_sql}",
+                tuple(params),
+            ).fetchone()[0]
+            or 0
+        )
+        rows = conn.execute(
+            f"""
+            SELECT t.id, t.title, t.artist_name, t.genre, t.mood, t.language, t.region_tag,
+                   t.category_slug, COALESCE(t.is_featured, 0) AS is_featured,
+                   COALESCE(t.rights_holder, l.rights_holder) AS rights_holder,
+                   COALESCE(t.composition_verified, l.composition_verified, 0) AS composition_verified,
+                   COALESCE(t.recording_verified, l.recording_verified, 0) AS recording_verified,
+                   t.cover_url, t.duration_ms, t.audio_mime_type, t.audio_size_bytes,
+                   t.source_provider, t.source_track_id, t.source_landing_url, t.status, t.is_active,
+                   t.approved_by_admin_id, t.approved_at, t.published_at, t.rejection_reason,
+                   t.created_at, t.updated_at,
+                   l.id AS license_id, l.license_code, l.license_version, l.license_url,
+                   l.license_status, l.source_name, l.verified_by_admin_id, l.verified_at,
+                   l.verification_notes, l.attribution_text
+            FROM vibe_tracks t
+            LEFT JOIN vibe_track_licenses l ON l.track_id = t.id
+            {where_sql}
+            ORDER BY {order_sql}
+            LIMIT ? OFFSET ?
+            """,
+            (*params, limit, offset),
+        ).fetchall()
+        return _attach_no_store(
+            success_response({"tracks": [row_to_dict(r) for r in rows], "total": total, "page": page, "limit": limit})
+        )
+    except VibeConfigError as exc:
+        return _attach_no_store(error_response(str(exc), 503))
+    except VibeDatabaseUnavailable:
+        return _attach_no_store(error_response("JDLX Vibe database is temporarily unavailable.", 503))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@vibe_bp.patch("/admin/tracks/<track_id>")
+@admin_token_required
+def admin_update_track_metadata(track_id: str):
+    denied = _require_vibe_permission("vibe.publish")
+    if denied:
+        return denied
+    safe_id = _valid_track_id(track_id)
+    if not safe_id:
+        return _attach_no_store(error_response("Invalid track ID", 400))
+
+    body = request.get_json(silent=True) or {}
+    updates: list[str] = []
+    params: list[object] = []
+
+    if "title" in body:
+        title = str(body.get("title") or "").strip()[:180]
+        if not title:
+            return _attach_no_store(error_response("Title cannot be empty", 400))
+        updates.append("title = ?")
+        params.append(title)
+    if "artist_name" in body:
+        updates.append("artist_name = ?")
+        params.append(str(body.get("artist_name") or "").strip()[:140] or None)
+    if "rights_holder" in body:
+        updates.append("rights_holder = ?")
+        params.append(str(body.get("rights_holder") or "").strip()[:140] or None)
+    if "genre" in body:
+        updates.append("genre = ?")
+        params.append(str(body.get("genre") or "").strip()[:40] or None)
+    if "mood" in body:
+        updates.append("mood = ?")
+        params.append(str(body.get("mood") or "").strip()[:40] or None)
+    if "language" in body:
+        updates.append("language = ?")
+        params.append(str(body.get("language") or "").strip()[:40] or None)
+    if "region_tag" in body:
+        rt = str(body.get("region_tag") or "other").strip().lower()
+        if rt not in _ALLOWED_REGION_TAGS:
+            return _attach_no_store(error_response("Invalid region_tag", 400))
+        updates.append("region_tag = ?")
+        params.append(rt)
+    if "category_slug" in body:
+        cs = str(body.get("category_slug") or "").strip().lower()
+        if cs and not _SLUG_RE.match(cs):
+            return _attach_no_store(error_response("Invalid category_slug", 400))
+        updates.append("category_slug = ?")
+        params.append(cs or None)
+    if "cover_url" in body:
+        try:
+            cover = _valid_https_url_or_none(body.get("cover_url"))
+        except ValueError as exc:
+            return _attach_no_store(error_response(str(exc), 400))
+        updates.append("cover_url = ?")
+        params.append(cover)
+    if "is_featured" in body:
+        updates.append("is_featured = ?")
+        params.append(1 if body.get("is_featured") else 0)
+
+    if not updates:
+        return _attach_no_store(error_response("No valid metadata fields provided", 400))
+
+    now = _utc_now_iso()
+    updates.append("updated_at = ?")
+    params.append(now)
+    params.append(safe_id)
+
+    conn = None
+    try:
+        conn = _open_ready_vibe_db()
+        cur = conn.execute(f"UPDATE vibe_tracks SET {', '.join(updates)} WHERE id = ?", tuple(params))
+        conn.commit()
+        if cur.rowcount == 0:
+            return _attach_no_store(error_response("Track not found", 404))
+        _audit(conn, _admin_id(), "vibe_track_update", "vibe_track", safe_id, f"Updated fields: {', '.join(k for k in body.keys() if k != 'confirm')[:120]}")
+        return _attach_no_store(success_response({"track_id": safe_id, "updated": True}))
+    except VibeConfigError as exc:
+        return _attach_no_store(error_response(str(exc), 503))
+    except VibeDatabaseUnavailable:
+        return _attach_no_store(error_response("JDLX Vibe database is temporarily unavailable.", 503))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@vibe_bp.post("/admin/tracks/<track_id>/preview")
+@admin_token_required
+def admin_preview_track(track_id: str):
+    """Short-lived (120s) presigned B2 GET URL for admin track preview (no downloads)."""
+    denied = _require_vibe_permission("vibe.view")
+    if denied:
+        return denied
+    admin_id = _admin_id()
+    if not check_vibe_rate_limit("vibe_admin_preview", str(admin_id), max_requests=30, window_seconds=60):
+        return _attach_no_store(error_response("Too many preview requests.", 429))
+    safe_id = _valid_track_id(track_id)
+    if not safe_id:
+        return _attach_no_store(error_response("Invalid track ID", 400))
+
+    try:
+        b2_cfg = get_vibe_b2_config()
+    except VibeConfigError as exc:
+        return _attach_no_store(error_response(str(exc), 503))
+    if not b2_cfg.is_configured:
+        return _attach_no_store(error_response("Backblaze B2 is not configured yet.", 503))
+
+    conn = None
+    try:
+        conn = _open_ready_vibe_db()
+        row = conn.execute(
+            "SELECT id, audio_object_key, audio_mime_type, duration_ms FROM vibe_tracks WHERE id = ? LIMIT 1",
+            (safe_id,),
+        ).fetchone()
+        if not row or not row[1]:
+            return _attach_no_store(error_response("Track audio not found", 404))
+        validate_object_key(row[1])
+        signed = BackblazeB2Client(b2_cfg).generate_presigned_stream_url(
+            row[1],
+            expires_in=120,
+            content_type=row[2],
+        )
+        return _attach_no_store(
+            success_response(
+                {
+                    "track_id": safe_id,
+                    "stream_url": signed["url"],
+                    "expires_in_seconds": signed["expires_in_seconds"],
+                    "expires_at": signed["expires_at"],
+                    "mime_type": row[2],
+                    "duration_ms": row[3],
+                    "download_allowed": False,
+                }
+            )
+        )
+    except (ValueError, VibeConfigError) as exc:
+        return _attach_no_store(error_response(str(exc), 400))
+    except VibeDatabaseUnavailable:
+        return _attach_no_store(error_response("JDLX Vibe database is temporarily unavailable.", 503))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@vibe_bp.post("/admin/tracks/<track_id>/verify-license")
+@admin_token_required
+def admin_verify_track_license(track_id: str):
+    denied = _require_vibe_permission("vibe.verify_license")
+    if denied:
+        return denied
+    safe_id = _valid_track_id(track_id)
+    if not safe_id:
+        return _attach_no_store(error_response("Invalid track ID", 400))
+
+    body = request.get_json(silent=True) or {}
+    new_status = str(body.get("license_status") or "").strip().lower()
+    if new_status not in _ALLOWED_LICENSE_STATUS_UPDATES:
+        return _attach_no_store(error_response("license_status must be verified, rejected, or revoked", 400))
+
+    notes = str(body.get("notes") or "").strip()[:500] or None
+    rights_holder = str(body.get("rights_holder") or "").strip()[:140] or None
+    comp_ok = bool(body.get("composition_verified", False))
+    rec_ok = bool(body.get("recording_verified", False))
+
+    # Never verify solely from provider metadata: when explicit booleans are sent
+    # or missing in dual-rights mode, require BOTH composition and recording flags + notes.
+    if new_status == "verified" and not (comp_ok and rec_ok and notes):
+        return _attach_no_store(
+            error_response(
+                "Confirm both composition_verified=true and recording_verified=true with verification notes before marking verified.",
+                400,
+            )
+        )
+
+    admin_id = _admin_id()
+    conn = None
+    try:
+        conn = _open_ready_vibe_db()
+        row = conn.execute(
+            "SELECT id, license_code FROM vibe_track_licenses WHERE track_id = ? LIMIT 1",
+            (safe_id,),
+        ).fetchone()
+        if not row:
+            return _attach_no_store(error_response("Track license metadata not found", 404))
+        now = _utc_now_iso()
+        conn.execute(
+            """
+            UPDATE vibe_track_licenses
+            SET license_status = ?, verified_by_admin_id = ?, verified_at = ?,
+                verification_notes = COALESCE(?, verification_notes),
+                rights_holder = COALESCE(?, rights_holder),
+                composition_verified = ?, recording_verified = ?, updated_at = ?
+            WHERE track_id = ?
+            """,
+            (
+                new_status,
+                admin_id,
+                now,
+                notes,
+                rights_holder,
+                1 if (new_status == "verified" and comp_ok) else 0,
+                1 if (new_status == "verified" and rec_ok) else 0,
+                now,
+                safe_id,
+            ),
+        )
+        conn.execute(
+            """
+            UPDATE vibe_tracks
+            SET rights_holder = COALESCE(?, rights_holder),
+                composition_verified = ?, recording_verified = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                rights_holder,
+                1 if (new_status == "verified" and comp_ok) else 0,
+                1 if (new_status == "verified" and rec_ok) else 0,
+                now,
+                safe_id,
+            ),
+        )
+        if new_status in ("rejected", "revoked"):
+            conn.execute(
+                """
+                UPDATE vibe_tracks
+                SET status = 'rejected', is_active = 0, rejection_reason = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (notes or f"License {new_status}", now, safe_id),
+            )
+        conn.commit()
+        _audit(conn, admin_id, "vibe_license_update", "vibe_track", safe_id, f"license_status={new_status} comp={int(comp_ok)} rec={int(rec_ok)}")
+        return _attach_no_store(
+            success_response(
+                {
+                    "track_id": safe_id,
+                    "license_status": new_status,
+                    "composition_verified": new_status == "verified" and comp_ok,
+                    "recording_verified": new_status == "verified" and rec_ok,
+                }
+            )
+        )
+    except VibeConfigError as exc:
+        return _attach_no_store(error_response(str(exc), 503))
+    except VibeDatabaseUnavailable:
+        return _attach_no_store(error_response("JDLX Vibe database is temporarily unavailable.", 503))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@vibe_bp.post("/admin/tracks/<track_id>/review")
+@admin_token_required
+def admin_review_track(track_id: str):
+    denied = _require_vibe_permission("vibe.publish")
+    if denied:
+        return denied
+    safe_id = _valid_track_id(track_id)
+    if not safe_id:
+        return _attach_no_store(error_response("Invalid track ID", 400))
+
+    body = request.get_json(silent=True) or {}
+    action = str(body.get("action") or "").strip().lower()
+    if action not in _ALLOWED_REVIEW_ACTIONS:
+        return _attach_no_store(error_response("action must be approve, publish, unpublish, reject, or archive", 400))
+    reason = str(body.get("reason") or "").strip()[:300] or None
+
+    admin_id = _admin_id()
+    conn = None
+    try:
+        conn = _open_ready_vibe_db()
+        row = conn.execute(
+            """
+            SELECT t.id, t.status, t.audio_object_key, l.license_status,
+                   COALESCE(l.composition_verified, 0) AS comp_v,
+                   COALESCE(l.recording_verified, 0) AS rec_v
+            FROM vibe_tracks t
+            LEFT JOIN vibe_track_licenses l ON l.track_id = t.id
+            WHERE t.id = ?
+            LIMIT 1
+            """,
+            (safe_id,),
+        ).fetchone()
+        if not row:
+            return _attach_no_store(error_response("Track not found", 404))
+        track = row_to_dict(row)
+        now = _utc_now_iso()
+
+        if action in ("approve", "publish"):
+            if track.get("license_status") != "verified" or not track.get("comp_v") or not track.get("rec_v"):
+                return _attach_no_store(
+                    error_response(
+                        "Both composition and recording rights must be verified by an admin before approval or publishing.",
+                        409,
+                    )
+                )
+        if action == "publish" and not track.get("audio_object_key"):
+            return _attach_no_store(error_response("Cannot publish track without verified private audio object.", 409))
+
+        if action == "approve":
+            conn.execute(
+                """
+                UPDATE vibe_tracks
+                SET status = 'approved', is_active = 1, approved_by_admin_id = ?,
+                    approved_at = ?, rejection_reason = NULL, updated_at = ?
+                WHERE id = ?
+                """,
+                (admin_id, now, now, safe_id),
+            )
+            new_status = "approved"
+        elif action == "publish":
+            conn.execute(
+                """
+                UPDATE vibe_tracks
+                SET status = 'published', is_active = 1, approved_by_admin_id = COALESCE(approved_by_admin_id, ?),
+                    approved_at = COALESCE(approved_at, ?), published_at = ?, rejection_reason = NULL, updated_at = ?
+                WHERE id = ?
+                """,
+                (admin_id, now, now, now, safe_id),
+            )
+            new_status = "published"
+        elif action == "unpublish":
+            conn.execute(
+                """
+                UPDATE vibe_tracks
+                SET status = 'approved', is_active = 0, updated_at = ?
+                WHERE id = ?
+                """,
+                (now, safe_id),
+            )
+            new_status = "approved"
+        elif action == "reject":
+            conn.execute(
+                """
+                UPDATE vibe_tracks
+                SET status = 'rejected', is_active = 0, rejection_reason = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (reason, now, safe_id),
+            )
+            new_status = "rejected"
+        else:
+            conn.execute(
+                "UPDATE vibe_tracks SET status = 'archived', is_active = 0, updated_at = ? WHERE id = ?",
+                (now, safe_id),
+            )
+            new_status = "archived"
+
+        conn.commit()
+        _audit(conn, admin_id, f"vibe_track_{action}", "vibe_track", safe_id, f"status={new_status}")
+        return _attach_no_store(success_response({"track_id": safe_id, "status": new_status}))
+    except VibeConfigError as exc:
+        return _attach_no_store(error_response(str(exc), 503))
+    except VibeDatabaseUnavailable:
+        return _attach_no_store(error_response("JDLX Vibe database is temporarily unavailable.", 503))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@vibe_bp.delete("/admin/tracks/<track_id>")
+@admin_token_required
+def admin_delete_track(track_id: str):
+    denied = _require_vibe_permission("vibe.delete")
+    if denied:
+        return denied
+    safe_id = _valid_track_id(track_id)
+    if not safe_id:
+        return _attach_no_store(error_response("Invalid track ID", 400))
+
+    body = request.get_json(silent=True) or {}
+    if body.get("confirm") is False:
+        return _attach_no_store(error_response("Track deletion cancelled (confirmation required).", 400))
+
+    admin_id = _admin_id()
+    conn = None
+    try:
+        conn = _open_ready_vibe_db()
+        row = conn.execute(
+            "SELECT id, status, audio_object_key FROM vibe_tracks WHERE id = ? LIMIT 1",
+            (safe_id,),
+        ).fetchone()
+        if not row:
+            return _attach_no_store(error_response("Track not found", 404))
+        track = row_to_dict(row)
+        if track.get("status") == "published":
+            return _attach_no_store(error_response("Unpublish or archive the track before deleting it.", 409))
+
+        obj_key = track.get("audio_object_key")
+        if obj_key:
+            try:
+                BackblazeB2Client().delete_object(obj_key)
+            except (VibeConfigError, VibeStorageError) as exc:
+                logger.warning("Could not delete B2 object during track delete: %s", type(exc).__name__)
+
+        conn.execute("DELETE FROM vibe_track_licenses WHERE track_id = ?", (safe_id,))
+        conn.execute("DELETE FROM vibe_tracks WHERE id = ?", (safe_id,))
+        conn.commit()
+        _audit(conn, admin_id, "vibe_track_delete", "vibe_track", safe_id, "Deleted non-published track")
+        return _attach_no_store(success_response({"track_id": safe_id, "deleted": True}))
+    except VibeConfigError as exc:
+        return _attach_no_store(error_response(str(exc), 503))
+    except VibeDatabaseUnavailable:
+        return _attach_no_store(error_response("JDLX Vibe database is temporarily unavailable.", 503))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Category management
+# ---------------------------------------------------------------------------
+
+@vibe_bp.get("/admin/categories")
+@admin_token_required
+def admin_list_categories():
+    denied = _require_vibe_permission("vibe.view")
+    if denied:
+        return denied
+    conn = None
+    try:
+        conn = _open_ready_vibe_db()
+        rows = conn.execute(
+            """
+            SELECT c.id, c.name, c.slug, c.region_tag, c.description, c.sort_order,
+                   c.is_enabled, c.is_featured, c.created_at, c.updated_at,
+                   COUNT(DISTINCT CASE WHEN t.status = 'published' AND t.is_active = 1 THEN t.id END) AS published_count,
+                   COUNT(DISTINCT t.id) AS total_count
+            FROM vibe_categories c
+            LEFT JOIN vibe_tracks t
+                ON t.category_slug = c.slug OR (t.category_slug IS NULL AND t.region_tag = c.region_tag)
+            GROUP BY c.id
+            ORDER BY c.sort_order ASC, c.name ASC
+            """
+        ).fetchall()
+        return _attach_no_store(success_response({"categories": [row_to_dict(r) for r in rows]}))
+    except VibeConfigError as exc:
+        return _attach_no_store(error_response(str(exc), 503))
+    except VibeDatabaseUnavailable:
+        return _attach_no_store(error_response("JDLX Vibe database is temporarily unavailable.", 503))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@vibe_bp.post("/admin/categories")
+@admin_token_required
+def admin_create_category():
+    denied = _require_vibe_permission("vibe.publish")
+    if denied:
+        return denied
+    body = request.get_json(silent=True) or {}
+    name = str(body.get("name") or "").strip()[:60]
+    slug = str(body.get("slug") or re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")).strip().lower()
+    region_tag = str(body.get("region_tag") or "other").strip().lower()
+    description = str(body.get("description") or "").strip()[:200] or None
+    if not name or not _SLUG_RE.match(slug):
+        return _attach_no_store(error_response("Valid category name and slug are required", 400))
+    if region_tag not in _ALLOWED_REGION_TAGS:
+        region_tag = "other"
+
+    conn = None
+    try:
+        conn = _open_ready_vibe_db()
+        max_order = int(conn.execute("SELECT COALESCE(MAX(sort_order), 0) FROM vibe_categories").fetchone()[0] or 0)
+        now = _utc_now_iso()
+        conn.execute(
+            """
+            INSERT INTO vibe_categories
+                (id, name, slug, region_tag, description, sort_order, is_enabled, is_featured, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+            """,
+            (slug, name, slug, region_tag, description, max_order + 1, 1 if body.get("is_featured") else 0, now, now),
+        )
+        conn.commit()
+        _audit(conn, _admin_id(), "vibe_category_create", "vibe_category", slug, f"Created category '{name}'")
+        return _attach_no_store(success_response({"id": slug, "slug": slug, "name": name}, code=201))
+    except sqlite3.IntegrityError:
+        return _attach_no_store(error_response("Category slug already exists", 409))
+    except VibeConfigError as exc:
+        return _attach_no_store(error_response(str(exc), 503))
+    except VibeDatabaseUnavailable:
+        return _attach_no_store(error_response("JDLX Vibe database is temporarily unavailable.", 503))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@vibe_bp.patch("/admin/categories/<cat_id>")
+@admin_token_required
+def admin_update_category(cat_id: str):
+    denied = _require_vibe_permission("vibe.publish")
+    if denied:
+        return denied
+    safe_id = str(cat_id or "").strip().lower()
+    if not _SLUG_RE.match(safe_id):
+        return _attach_no_store(error_response("Invalid category ID", 400))
+
+    body = request.get_json(silent=True) or {}
+    updates = []
+    params: list[object] = []
+    if "name" in body:
+        name = str(body.get("name") or "").strip()[:60]
+        if not name:
+            return _attach_no_store(error_response("Category name cannot be empty", 400))
+        updates.append("name = ?")
+        params.append(name)
+    if "description" in body:
+        updates.append("description = ?")
+        params.append(str(body.get("description") or "").strip()[:200] or None)
+    if "region_tag" in body:
+        rt = str(body.get("region_tag") or "other").strip().lower()
+        if rt not in _ALLOWED_REGION_TAGS:
+            return _attach_no_store(error_response("Invalid region_tag", 400))
+        updates.append("region_tag = ?")
+        params.append(rt)
+    if "is_enabled" in body:
+        updates.append("is_enabled = ?")
+        params.append(1 if body.get("is_enabled") else 0)
+    if "is_featured" in body:
+        updates.append("is_featured = ?")
+        params.append(1 if body.get("is_featured") else 0)
+    if "sort_order" in body:
+        try:
+            updates.append("sort_order = ?")
+            params.append(max(0, min(999, int(body.get("sort_order")))))
+        except (TypeError, ValueError):
+            return _attach_no_store(error_response("Invalid sort_order", 400))
+    if not updates:
+        return _attach_no_store(error_response("No valid category fields provided", 400))
+
+    updates.append("updated_at = ?")
+    params.append(_utc_now_iso())
+    params.append(safe_id)
+    conn = None
+    try:
+        conn = _open_ready_vibe_db()
+        cur = conn.execute(f"UPDATE vibe_categories SET {', '.join(updates)} WHERE id = ?", tuple(params))
+        conn.commit()
+        if cur.rowcount == 0:
+            return _attach_no_store(error_response("Category not found", 404))
+        _audit(conn, _admin_id(), "vibe_category_update", "vibe_category", safe_id, "Updated category")
+        return _attach_no_store(success_response({"id": safe_id, "updated": True}))
+    except VibeConfigError as exc:
+        return _attach_no_store(error_response(str(exc), 503))
+    except VibeDatabaseUnavailable:
+        return _attach_no_store(error_response("JDLX Vibe database is temporarily unavailable.", 503))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@vibe_bp.post("/admin/categories/reorder")
+@admin_token_required
+def admin_reorder_categories():
+    denied = _require_vibe_permission("vibe.publish")
+    if denied:
+        return denied
+    body = request.get_json(silent=True) or {}
+    order_ids = body.get("order")
+    if not isinstance(order_ids, list) or not order_ids:
+        return _attach_no_store(error_response("order must be a non-empty list of category IDs", 400))
+
+    conn = None
+    try:
+        conn = _open_ready_vibe_db()
+        now = _utc_now_iso()
+        for idx, cid in enumerate(order_ids[:100]):
+            safe = str(cid or "").strip().lower()
+            if _SLUG_RE.match(safe):
+                conn.execute(
+                    "UPDATE vibe_categories SET sort_order = ?, updated_at = ? WHERE id = ?",
+                    (idx + 1, now, safe),
+                )
+        conn.commit()
+        _audit(conn, _admin_id(), "vibe_category_reorder", "vibe_category", None, f"Reordered {len(order_ids)} categories")
+        return _attach_no_store(success_response({"reordered": len(order_ids)}))
+    except VibeConfigError as exc:
+        return _attach_no_store(error_response(str(exc), 503))
+    except VibeDatabaseUnavailable:
+        return _attach_no_store(error_response("JDLX Vibe database is temporarily unavailable.", 503))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Isolated Vibe Settings (never affects JDLX Chat!)
+# ---------------------------------------------------------------------------
+
+@vibe_bp.get("/admin/settings")
+@admin_token_required
+def admin_get_vibe_settings():
+    denied = _require_vibe_permission("vibe.view")
+    if denied:
+        return denied
+    conn = None
+    try:
+        conn = _open_ready_vibe_db()
+        return _attach_no_store(success_response({"settings": _read_settings(conn), "can_edit": _admin_role() in _VIBE_PERMISSION_ROLES["vibe.settings"]}))
+    except VibeConfigError as exc:
+        return _attach_no_store(error_response(str(exc), 503))
+    except VibeDatabaseUnavailable:
+        return _attach_no_store(error_response("JDLX Vibe database is temporarily unavailable.", 503))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@vibe_bp.patch("/admin/settings")
+@admin_token_required
+def admin_update_vibe_settings():
+    denied = _require_vibe_permission("vibe.settings")
+    if denied:
+        return denied
+    body = request.get_json(silent=True) or {}
+    now = _utc_now_iso()
+    admin_id = _admin_id()
+    to_save: dict[str, str] = {}
+
+    for bkey in ("vibe_enabled", "imports_enabled", "maintenance_mode"):
+        if bkey in body:
+            to_save[bkey] = "true" if body.get(bkey) else "false"
+    if "catalogue_visibility" in body:
+        vis = str(body.get("catalogue_visibility") or "").strip().lower()
+        if vis not in ("authenticated", "hidden"):
+            return _attach_no_store(error_response("catalogue_visibility must be authenticated or hidden", 400))
+        to_save["catalogue_visibility"] = vis
+    if "maintenance_message" in body:
+        to_save["maintenance_message"] = str(body.get("maintenance_message") or "").strip()[:240]
+
+    int_bounds = {
+        "stream_rate_per_min": (1, 120),
+        "stream_rate_per_hour": (10, 1000),
+        "daily_egress_cap_mb": (50, 10000),
+        "max_import_mb": (1, 50),
+    }
+    for ikey, (lo, hi) in int_bounds.items():
+        if ikey in body:
+            try:
+                val = int(body.get(ikey))
+            except (TypeError, ValueError):
+                return _attach_no_store(error_response(f"{ikey} must be an integer", 400))
+            to_save[ikey] = str(max(lo, min(hi, val)))
+
+    if not to_save:
+        return _attach_no_store(error_response("No valid settings provided", 400))
+
+    conn = None
+    try:
+        conn = _open_ready_vibe_db()
+        for key, value in to_save.items():
+            conn.execute(
+                """
+                INSERT INTO vibe_settings (key, value, updated_by_admin_id, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_by_admin_id = excluded.updated_by_admin_id,
+                    updated_at = excluded.updated_at
+                """,
+                (key, value, admin_id, now),
+            )
+        conn.commit()
+        _audit(conn, admin_id, "vibe_settings_update", "vibe_settings", None, f"Updated keys: {', '.join(sorted(to_save.keys()))}")
+        return _attach_no_store(success_response({"settings": _read_settings(conn)}))
+    except VibeConfigError as exc:
+        return _attach_no_store(error_response(str(exc), 503))
+    except VibeDatabaseUnavailable:
+        return _attach_no_store(error_response("JDLX Vibe database is temporarily unavailable.", 503))
+    finally:
+        if conn is not None:
+            conn.close()

@@ -1,0 +1,639 @@
+/**
+ * Centralized, isolated singleton audio playback controller for JDLX Vibe.
+ *
+ * Guarantees:
+ * - Strictly ONE HTMLAudioElement instance exists across the app.
+ * - Online streaming only (no downloads, no offline playback, no persistent
+ *   audio file caching in localStorage/IndexedDB/Service Worker).
+ * - In-flight request deduplication prevents repeated `/stream` token calls.
+ * - Short-lived signed URLs stay strictly in memory and refresh once on expiry
+ *   or stream error, restoring the exact seek position.
+ * - Stops immediately and wipes references on `jdlx:chat-session-expired`.
+ *
+ * Kept React-free with injectable dependencies so Node unit tests can verify
+ * every state transition cleanly.
+ */
+
+const STREAM_REUSE_MARGIN_MS = 25_000
+const STREAM_RESUME_MARGIN_MS = 10_000
+const PREV_RESTART_THRESHOLD_S = 3
+
+const INITIAL_STATE = Object.freeze({
+  queue: [],
+  currentIndex: -1,
+  currentTrack: null,
+  status: 'idle', // idle | loading | buffering | playing | paused | error
+  currentTime: 0,
+  duration: 0,
+  error: null,
+  offline: false,
+  isRefreshingUrl: false,
+  sheetOpen: false,
+})
+
+function defaultCreateAudio() {
+  if (typeof Audio === 'undefined') return null
+  const audio = new Audio()
+  // Allow only necessary temporary buffering during active playback; avoid
+  // pre-fetching audio bytes when idle and never advertise download controls.
+  audio.preload = 'none'
+  try {
+    audio.setAttribute('controlslist', 'nodownload noplaybackrate')
+  } catch {
+    /* ignore unsupported attribute */
+  }
+  return audio
+}
+
+function defaultGetOnline() {
+  if (typeof navigator === 'undefined') return true
+  return navigator.onLine !== false
+}
+
+export class VibePlayerController {
+  constructor({
+    createAudio = defaultCreateAudio,
+    requestStream = null,
+    getOnline = defaultGetOnline,
+    now = () => Date.now(),
+    addWindowListener = (evt, fn) => {
+      if (typeof window !== 'undefined') window.addEventListener(evt, fn)
+    },
+    removeWindowListener = (evt, fn) => {
+      if (typeof window !== 'undefined') window.removeEventListener(evt, fn)
+    },
+    getMediaSession = () => (typeof navigator !== 'undefined' ? navigator.mediaSession || null : null),
+  } = {}) {
+    this._createAudio = createAudio
+    this._requestStream = requestStream
+    this._getOnline = getOnline
+    this._now = now
+    this._addWindowListener = addWindowListener
+    this._removeWindowListener = removeWindowListener
+    this._getMediaSession = getMediaSession
+
+    this._audio = null
+    this._audioBound = false
+    this._listeners = new Set()
+    this._streamCache = new Map() // trackId -> { url, expiresAtMs, durationMs }
+    this._inFlightStream = new Map() // trackId -> Promise<streamInfo>
+    this._playToken = 0
+    this._refreshedForAttempt = new Set()
+    this._pendingSeekSeconds = null
+    this._activeUrlExpiresAtMs = 0
+    this._windowListenersBound = false
+    this._state = { ...INITIAL_STATE, offline: !this._getOnline() }
+
+    this._onOnline = () => this._handleOnline()
+    this._onOffline = () => this._handleOffline()
+    this._onSessionExpired = () => this.stopAndReset()
+    this._bindWindowListeners()
+  }
+
+  _setRequestStream(fn) {
+    this._requestStream = fn
+  }
+
+  _bindWindowListeners() {
+    if (this._windowListenersBound) return
+    this._windowListenersBound = true
+    this._addWindowListener('online', this._onOnline)
+    this._addWindowListener('offline', this._onOffline)
+    this._addWindowListener('jdlx:chat-session-expired', this._onSessionExpired)
+  }
+
+  destroy() {
+    this.stopAndReset()
+    if (this._windowListenersBound) {
+      this._windowListenersBound = false
+      this._removeWindowListener('online', this._onOnline)
+      this._removeWindowListener('offline', this._onOffline)
+      this._removeWindowListener('jdlx:chat-session-expired', this._onSessionExpired)
+    }
+    this._listeners.clear()
+  }
+
+  getState() {
+    return this._state
+  }
+
+  subscribe(listener) {
+    this._listeners.add(listener)
+    return () => this._listeners.delete(listener)
+  }
+
+  _emit(patch) {
+    this._state = { ...this._state, ...patch }
+    this._listeners.forEach((fn) => {
+      try {
+        fn(this._state)
+      } catch {
+        /* isolate subscriber errors */
+      }
+    })
+  }
+
+  _ensureAudio() {
+    if (!this._audio) {
+      this._audio = this._createAudio()
+    }
+    if (this._audio && !this._audioBound) {
+      this._audioBound = true
+      try {
+        this._audio.preload = 'none'
+        this._audio.setAttribute?.('controlslist', 'nodownload noplaybackrate')
+      } catch {
+        /* ignore unsupported attribute */
+      }
+      this._audio.addEventListener('loadedmetadata', () => this._onLoadedMetadata())
+      this._audio.addEventListener('timeupdate', () => this._onTimeUpdate())
+      this._audio.addEventListener('durationchange', () => this._onDurationChange())
+      this._audio.addEventListener('waiting', () => {
+        if (this._state.currentTrack && this._state.status === 'playing') {
+          this._emit({ status: 'buffering' })
+        }
+      })
+      this._audio.addEventListener('playing', () => {
+        if (this._state.currentTrack) {
+          this._emit({ status: 'playing', error: null, isRefreshingUrl: false })
+        }
+      })
+      this._audio.addEventListener('pause', () => {
+        if (
+          this._state.currentTrack &&
+          this._state.status !== 'idle' &&
+          this._state.status !== 'loading' &&
+          this._state.status !== 'error'
+        ) {
+          this._emit({ status: 'paused' })
+        }
+      })
+      this._audio.addEventListener('ended', () => this._onEnded())
+      this._audio.addEventListener('error', () => {
+        this._handleAudioError()
+      })
+    }
+    return this._audio
+  }
+
+  _syncMediaSession(track) {
+    const ms = this._getMediaSession()
+    if (!ms || !track) return
+    try {
+      if (typeof MediaMetadata !== 'undefined') {
+        ms.metadata = new MediaMetadata({
+          title: track.title,
+          artist: track.artist_name || 'JDLX Vibe',
+          album: 'JDLX Vibe',
+          artwork: track.cover_url ? [{ src: track.cover_url, sizes: '512x512' }] : [],
+        })
+      }
+      ms.setActionHandler?.('play', () => this.togglePlayPause())
+      ms.setActionHandler?.('pause', () => this.pause())
+      ms.setActionHandler?.('previoustrack', () => this.playPrevious())
+      ms.setActionHandler?.('nexttrack', () => this.playNext())
+      ms.setActionHandler?.('seekto', (details) => {
+        if (typeof details?.seekTime === 'number') this.seekTo(details.seekTime)
+      })
+    } catch {
+      /* MediaSession unavailable */
+    }
+  }
+
+  _onLoadedMetadata() {
+    const audio = this._audio
+    if (!audio) return
+    const dur = Number.isFinite(audio.duration) && audio.duration > 0
+      ? audio.duration
+      : this._state.duration
+    if (this._pendingSeekSeconds !== null) {
+      const target = dur > 0
+        ? Math.max(0, Math.min(dur, this._pendingSeekSeconds))
+        : Math.max(0, this._pendingSeekSeconds)
+      this._pendingSeekSeconds = null
+      try {
+        audio.currentTime = target
+      } catch {
+        /* ignore seek error before seekable */
+      }
+      this._emit({ duration: dur, currentTime: target })
+      return
+    }
+    this._emit({ duration: dur })
+  }
+
+  _onTimeUpdate() {
+    const audio = this._audio
+    if (!audio || !this._state.currentTrack) return
+    const nextTime = Number.isFinite(audio.currentTime) ? audio.currentTime : 0
+    if (Math.abs(nextTime - this._state.currentTime) >= 0.25) {
+      this._emit({ currentTime: nextTime })
+    }
+  }
+
+  _onDurationChange() {
+    const audio = this._audio
+    if (!audio) return
+    if (Number.isFinite(audio.duration) && audio.duration > 0) {
+      this._emit({ duration: audio.duration })
+    }
+  }
+
+  _onEnded() {
+    if (this._state.currentIndex + 1 < this._state.queue.length) {
+      this.playNext()
+      return
+    }
+    this._emit({ status: 'paused', currentTime: 0 })
+    if (this._audio) {
+      try {
+        this._audio.currentTime = 0
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  _handleOffline() {
+    const audio = this._audio
+    if (audio && (this._state.status === 'playing' || this._state.status === 'buffering')) {
+      try {
+        audio.pause()
+      } catch {
+        /* ignore */
+      }
+    }
+    this._emit({
+      offline: true,
+      status: this._state.currentTrack ? 'paused' : 'idle',
+      error: this._state.currentTrack
+        ? 'You are offline. Online streaming needs an internet connection.'
+        : null,
+    })
+  }
+
+  _handleOnline() {
+    const hadOfflineErr = this._state.offline
+    this._emit({
+      offline: false,
+      error: hadOfflineErr ? null : this._state.error,
+    })
+  }
+
+  async _fetchSignedStream(trackId, { forceRefresh = false } = {}) {
+    if (!forceRefresh) {
+      const cached = this._streamCache.get(trackId)
+      if (cached && cached.expiresAtMs - this._now() > STREAM_REUSE_MARGIN_MS) {
+        return cached
+      }
+    } else {
+      this._streamCache.delete(trackId)
+    }
+
+    const inFlight = this._inFlightStream.get(trackId)
+    if (inFlight) return inFlight
+
+    if (typeof this._requestStream !== 'function') {
+      throw new Error('Streaming service is not initialized.')
+    }
+
+    const promise = Promise.resolve()
+      .then(() => this._requestStream(trackId))
+      .then((info) => {
+        this._streamCache.set(trackId, info)
+        return info
+      })
+      .finally(() => {
+        if (this._inFlightStream.get(trackId) === promise) {
+          this._inFlightStream.delete(trackId)
+        }
+      })
+
+    this._inFlightStream.set(trackId, promise)
+    return promise
+  }
+
+  async _handleAudioError() {
+    const track = this._state.currentTrack
+    if (!track) return
+    const token = this._playToken
+    if (!this._getOnline()) {
+      this._handleOffline()
+      return
+    }
+    // Attempt exactly ONE automatic refresh of an expired/rejected signed URL.
+    if (!this._refreshedForAttempt.has(track.id)) {
+      this._refreshedForAttempt.add(track.id)
+      const resumeAt = Math.max(0, this._state.currentTime || 0)
+      this._emit({ status: 'loading', isRefreshingUrl: true, error: null })
+      try {
+        const fresh = await this._fetchSignedStream(track.id, { forceRefresh: true })
+        if (token !== this._playToken) return
+        await this._loadAndPlay(track, fresh, resumeAt, token)
+        return
+      } catch (err) {
+        if (token !== this._playToken) return
+        this._emit({
+          status: 'error',
+          isRefreshingUrl: false,
+          error: err?.message || 'Could not refresh audio stream. Tap retry.',
+        })
+        return
+      }
+    }
+
+    this._streamCache.delete(track.id)
+    this._emit({
+      status: 'error',
+      isRefreshingUrl: false,
+      error: 'Unable to play this track right now. Check your connection and retry.',
+    })
+  }
+
+  async _loadAndPlay(track, streamInfo, startSeconds, token) {
+    const audio = this._ensureAudio()
+    if (!audio) {
+      throw new Error('Audio playback is not supported on this device.')
+    }
+    this._activeUrlExpiresAtMs = streamInfo.expiresAtMs || 0
+    this._pendingSeekSeconds = startSeconds > 0 ? startSeconds : null
+
+    const knownDuration =
+      typeof streamInfo.durationMs === 'number' && streamInfo.durationMs > 0
+        ? streamInfo.durationMs / 1000
+        : typeof track.duration_ms === 'number' && track.duration_ms > 0
+          ? track.duration_ms / 1000
+          : 0
+
+    audio.src = streamInfo.url
+    try {
+      audio.load?.()
+    } catch {
+      /* ignore */
+    }
+    this._syncMediaSession(track)
+    this._emit({
+      duration: knownDuration || this._state.duration,
+      currentTime: startSeconds > 0 ? startSeconds : 0,
+      isRefreshingUrl: false,
+    })
+
+    try {
+      const maybePromise = audio.play()
+      if (maybePromise && typeof maybePromise.then === 'function') {
+        await maybePromise
+      }
+      if (token !== this._playToken) return
+      this._emit({ status: 'playing', error: null, isRefreshingUrl: false })
+    } catch (err) {
+      if (token !== this._playToken) return
+      if (err?.name === 'NotAllowedError') {
+        this._emit({
+          status: 'paused',
+          error: 'Tap play to start streaming.',
+          isRefreshingUrl: false,
+        })
+        return
+      }
+      if (err?.name === 'AbortError') return
+      this._emit({
+        status: 'error',
+        error: err?.message || 'Playback interrupted. Tap retry.',
+        isRefreshingUrl: false,
+      })
+    }
+  }
+
+  setSheetOpen(open) {
+    this._emit({ sheetOpen: Boolean(open) })
+  }
+
+  async playTrack(track, queue = null, { startSeconds = 0 } = {}) {
+    if (!track?.id) return
+    const nextQueue = Array.isArray(queue) && queue.length > 0
+      ? queue.filter((item) => item && item.id)
+      : this._state.queue.some((item) => item.id === track.id)
+        ? this._state.queue
+        : [track, ...this._state.queue]
+    const nextIndex = nextQueue.findIndex((item) => item.id === track.id)
+
+    this._playToken += 1
+    const token = this._playToken
+    this._refreshedForAttempt.delete(track.id)
+
+    const knownDur =
+      typeof track.duration_ms === 'number' && track.duration_ms > 0 ? track.duration_ms / 1000 : 0
+
+    if (!this._getOnline()) {
+      this._emit({
+        queue: nextQueue,
+        currentIndex: nextIndex,
+        currentTrack: track,
+        duration: knownDur,
+        currentTime: startSeconds,
+        offline: true,
+        status: 'paused',
+        error: 'You are offline. Online streaming needs an internet connection.',
+      })
+      return
+    }
+
+    this._emit({
+      queue: nextQueue,
+      currentIndex: nextIndex,
+      currentTrack: track,
+      duration: knownDur,
+      currentTime: startSeconds,
+      status: 'loading',
+      error: null,
+      offline: false,
+    })
+
+    // Pause any existing playback on the single shared audio instance immediately.
+    if (this._audio) {
+      try {
+        this._audio.pause()
+      } catch {
+        /* ignore */
+      }
+    }
+
+    try {
+      const streamInfo = await this._fetchSignedStream(track.id)
+      if (token !== this._playToken) return
+      await this._loadAndPlay(track, streamInfo, startSeconds, token)
+    } catch (err) {
+      if (token !== this._playToken) return
+      this._emit({
+        status: 'error',
+        isRefreshingUrl: false,
+        error: err?.message || 'Could not start streaming this track.',
+      })
+    }
+  }
+
+  pause() {
+    if (!this._audio) return
+    try {
+      this._audio.pause()
+    } catch {
+      /* ignore */
+    }
+    this._emit({ status: this._state.currentTrack ? 'paused' : 'idle' })
+  }
+
+  async togglePlayPause() {
+    const track = this._state.currentTrack
+    if (!track) return
+    if (this._state.status === 'playing' || this._state.status === 'buffering') {
+      this.pause()
+      return
+    }
+    if (!this._getOnline()) {
+      this._handleOffline()
+      return
+    }
+    const audio = this._audio
+    const needsFreshUrl =
+      !audio?.src ||
+      this._state.status === 'error' ||
+      this._activeUrlExpiresAtMs - this._now() <= STREAM_RESUME_MARGIN_MS
+    if (needsFreshUrl) {
+      await this.playTrack(track, this._state.queue, {
+        startSeconds: Math.max(0, this._state.currentTime || 0),
+      })
+      return
+    }
+    this._playToken += 1
+    const token = this._playToken
+    try {
+      const maybePromise = audio.play()
+      if (maybePromise && typeof maybePromise.then === 'function') {
+        await maybePromise
+      }
+      if (token !== this._playToken) return
+      this._emit({ status: 'playing', error: null })
+    } catch (err) {
+      if (token !== this._playToken) return
+      if (err?.name === 'AbortError') return
+      await this.playTrack(track, this._state.queue, {
+        startSeconds: Math.max(0, this._state.currentTime || 0),
+      })
+    }
+  }
+
+  async seekTo(targetSeconds) {
+    const track = this._state.currentTrack
+    if (!track) return
+    const dur = this._state.duration || 0
+    const raw = Number(targetSeconds)
+    if (!Number.isFinite(raw)) return
+    const clamped = dur > 0 ? Math.max(0, Math.min(dur, raw)) : Math.max(0, raw)
+    this._emit({ currentTime: clamped })
+
+    const audio = this._audio
+    if (!audio?.src || this._activeUrlExpiresAtMs - this._now() <= STREAM_RESUME_MARGIN_MS) {
+      if (!this._getOnline()) {
+        this._handleOffline()
+        return
+      }
+      this._pendingSeekSeconds = clamped
+      await this.playTrack(track, this._state.queue, { startSeconds: clamped })
+      return
+    }
+    try {
+      audio.currentTime = clamped
+    } catch {
+      this._pendingSeekSeconds = clamped
+    }
+  }
+
+  playNext() {
+    const { queue, currentIndex } = this._state
+    if (!queue.length) return
+    const nextIdx = currentIndex + 1
+    if (nextIdx < queue.length) {
+      this.playTrack(queue[nextIdx], queue)
+    }
+  }
+
+  playPrevious() {
+    const { queue, currentIndex, currentTime } = this._state
+    if (!queue.length) return
+    if (currentTime > PREV_RESTART_THRESHOLD_S) {
+      this.seekTo(0)
+      return
+    }
+    const prevIdx = currentIndex - 1
+    if (prevIdx >= 0) {
+      this.playTrack(queue[prevIdx], queue)
+    } else {
+      this.seekTo(0)
+    }
+  }
+
+  retryCurrent() {
+    const track = this._state.currentTrack
+    if (!track) return
+    this._streamCache.delete(track.id)
+    this._refreshedForAttempt.delete(track.id)
+    this.playTrack(track, this._state.queue, {
+      startSeconds: Math.max(0, this._state.currentTime || 0),
+    })
+  }
+
+  enqueueTrack(track) {
+    if (!track?.id) return
+    const exists = this._state.queue.some((item) => item.id === track.id)
+    if (exists) return
+    const nextQueue = [...this._state.queue, track]
+    this._emit({ queue: nextQueue })
+  }
+
+  removeFromQueue(trackId) {
+    const idx = this._state.queue.findIndex((item) => item.id === trackId)
+    if (idx === -1) return
+    const nextQueue = this._state.queue.filter((item) => item.id !== trackId)
+    if (this._state.currentTrack?.id === trackId) {
+      if (nextQueue.length === 0) {
+        this.stopAndReset()
+        return
+      }
+      const nextIdx = Math.min(idx, nextQueue.length - 1)
+      this.playTrack(nextQueue[nextIdx], nextQueue)
+      return
+    }
+    const adjustedIndex = idx < this._state.currentIndex
+      ? this._state.currentIndex - 1
+      : this._state.currentIndex
+    this._emit({ queue: nextQueue, currentIndex: adjustedIndex })
+  }
+
+  clearQueue() {
+    this.stopAndReset()
+  }
+
+  stopAndReset() {
+    this._playToken += 1
+    this._pendingSeekSeconds = null
+    this._activeUrlExpiresAtMs = 0
+    this._refreshedForAttempt.clear()
+    this._streamCache.clear()
+    this._inFlightStream.clear()
+    if (this._audio) {
+      try {
+        this._audio.pause()
+        this._audio.removeAttribute('src')
+        this._audio.load?.()
+      } catch {
+        /* ignore */
+      }
+    }
+    this._emit({
+      ...INITIAL_STATE,
+      offline: !this._getOnline(),
+    })
+  }
+}
+
+export const vibePlayer = new VibePlayerController()

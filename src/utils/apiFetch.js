@@ -1,7 +1,7 @@
 import { API_BASE_URL, isCapacitorNative } from '../config'
 import {
   clearNativeRefreshToken,
-  getNativeRefreshToken,
+  readNativeRefreshTokenOrThrow,
   saveNativeRefreshToken,
 } from './callNative'
 import {
@@ -121,14 +121,22 @@ export function notifyCrossTabLogout() {
 // keep full control; `timeoutMs: 0` disables the default explicitly.
 export async function persistNativeRefreshSession(data) {
   if (!isCapacitorNative() || !data?.refresh_token) return false
-  try {
-    // A wedged native save must not wedge the surrounding refresh (lock +
-    // single-flight held across this await). Timeout degrades to the existing
-    // save-failed result (false); the server-issued cookie still applies.
-    return await withBoundedWait(saveNativeRefreshToken(data.refresh_token), NATIVE_TOKEN_WRITE_TIMEOUT_MS)
-  } catch {
-    return false
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      // A wedged native save must not wedge the surrounding refresh (lock +
+      // single-flight held across this await). Retry once on transient KeyStore
+      // failure so a rotated token is not dropped (leaving stale r1 behind to
+      // trigger replay revocation on the next restart).
+      const saved = await withBoundedWait(saveNativeRefreshToken(data.refresh_token), NATIVE_TOKEN_WRITE_TIMEOUT_MS)
+      if (saved) return true
+    } catch {
+      /* retry once below */
+    }
+    if (attempt === 0) {
+      await new Promise((r) => setTimeout(r, 150))
+    }
   }
+  return false
 }
 
 export const DEFAULT_API_TIMEOUT_MS = 20000
@@ -157,10 +165,6 @@ function createNativeTokenTimeoutError() {
   return err
 }
 
-function isNativeTokenTimeout(err) {
-  return err?.name === 'NativeTokenTimeoutError'
-}
-
 async function withBoundedWait(promise, timeoutMs) {
   let timer = null
   try {
@@ -177,7 +181,7 @@ async function withBoundedWait(promise, timeoutMs) {
 
 async function readNativeRefreshTokenBounded() {
   if (!isCapacitorNative()) return null
-  return withBoundedWait(getNativeRefreshToken(), NATIVE_TOKEN_READ_TIMEOUT_MS)
+  return withBoundedWait(readNativeRefreshTokenOrThrow(), NATIVE_TOKEN_READ_TIMEOUT_MS)
 }
 const REFRESH_TRANSIENT_RETRY_DELAY_MS = 800
 const SESSION_KEEPALIVE_INTERVAL_MS = 12 * 3600 * 1000
@@ -243,13 +247,12 @@ async function refreshChatToken(explicitRefreshToken = null, { bootstrap = false
     if (!explicitRefreshToken && isNative) {
       try {
         initialNativeRefresh = await readNativeRefreshTokenBounded()
-      } catch (err) {
-        if (!isNativeTokenTimeout(err)) throw err
-        // Native token storage is wedged. Do NOT fall through token-less:
+      } catch {
+        // Native token storage is wedged or transiently unreadable (e.g.
+        // KeyStore unavailable during wake/lock). Do NOT fall through token-less:
         // the server would answer 400 (no refresh token), which is an
-        // explicit auth failure and would falsely sign the user out over a
-        // merely slow local read. Report transient so the reconnect
-        // scheduler retries with the session hint intact.
+        // explicit auth failure and would falsely sign the user out and wipe
+        // the stored token. Report transient so the reconnect scheduler retries.
         return { token: null, user: null, isExplicitAuthFailure: false }
       }
     }
@@ -325,7 +328,7 @@ async function refreshChatToken(explicitRefreshToken = null, { bootstrap = false
         if (memoryAccessToken !== originalToken) return superseded
         await persistNativeRefreshSession(data)
         if (memoryAccessToken !== originalToken) return superseded
-        setMemoryChatToken(data.chat_token, data.user?.id)
+        setMemoryChatToken(data.chat_token, data.user?.id ?? memoryAccountId)
         setChatSessionHint(true)
         scrubLegacyAuthStorage()
 
@@ -421,26 +424,35 @@ export async function bootstrapChatSession() {
     if (isCapacitorNative()) {
       try {
         nativeRefresh = await readNativeRefreshTokenBounded()
-      } catch (err) {
-        if (!isNativeTokenTimeout(err)) throw err
-        // Wedged native token storage: preserve the session and let the
-        // reconnect scheduler retry, instead of hanging bootstrap (and every
-        // retry joining its single-flight) forever — or proceeding token-less
-        // into a server 400 that would falsely sign the user out. Legacy
-        // storage is intentionally not consumed yet, so the migration still
-        // runs on the next attempt.
+      } catch {
+        // Wedged or transiently unreadable native token storage: preserve the
+        // session and let the reconnect scheduler retry, instead of hanging
+        // bootstrap or proceeding token-less into a server 400 that would
+        // falsely sign the user out. Legacy storage is intentionally not
+        // consumed yet, so migration still runs on the next attempt.
         return { token: null, user: null, isExplicitAuthFailure: false }
       }
     }
     const { legacyToken, legacyRefresh } = consumeLegacyAuthFromStorage(getLocalStorageSafe())
 
-    if (legacyRefresh || nativeRefresh) {
-      const migrated = await refreshChatToken(legacyRefresh || nativeRefresh, { bootstrap: !legacyRefresh })
+    if (legacyRefresh) {
+      const migrated = await refreshChatToken(legacyRefresh, { bootstrap: false })
       if (migrated?.token || migrated?.isExplicitAuthFailure) return migrated
       if (legacyToken) {
         return await verifyLegacyAccessToken(legacyToken)
       }
       return migrated
+    }
+
+    if (nativeRefresh) {
+      // Pass null so refreshChatToken reads KeyStore under the lock and can
+      // adopt a newer token if ChatReplyReceiver rotated it mid-flight.
+      const refreshed = await refreshChatToken(null, { bootstrap: true })
+      if (refreshed?.token || refreshed?.isExplicitAuthFailure) return refreshed
+      if (legacyToken) {
+        return await verifyLegacyAccessToken(legacyToken)
+      }
+      return refreshed
     }
 
     if (shouldCheckCookie) {
@@ -620,8 +632,10 @@ export async function apiFetch(endpoint, options = {}) {
 
       // 3. ONLY log the user out if the server explicitly rejected the refresh session.
       // Transient network drops, timeouts, and server 5xx errors will NEVER log the user out!
+      // Note: refreshChatToken() clears memoryAccountId to null on explicit rejection,
+      // so only bail out if a DIFFERENT account signed in while refresh was in flight.
       if (refreshResult?.isExplicitAuthFailure) {
-        if (requestAccountId !== memoryAccountId) return response
+        if (memoryAccountId !== null && memoryAccountId !== requestAccountId) return response
         clearMemoryChatToken()
         setChatSessionHint(false)
         scrubLegacyAuthStorage()

@@ -3,9 +3,9 @@ import { Pin, Trash2, X, Eye, EyeOff, Lock, LockOpen } from 'lucide-react'
 import { triggerHaptic } from '../utils/haptics'
 import { useSheetSwipeDismiss } from '../hooks/useSheetSwipeDismiss'
 
-const ACTIONS_PANEL_WIDTH = 210
+const ACTIONS_PANEL_WIDTH = 280
 const SWIPE_OPEN_THRESHOLD = -75
-const SWIPE_CLOSE_THRESHOLD = -145
+const SWIPE_CLOSE_THRESHOLD = -195
 const HAPTIC_THRESHOLD = -75
 
 export const SheetGrabHandle = memo(function SheetGrabHandle({
@@ -45,6 +45,7 @@ const SwipeableConversationRow = memo(function SwipeableConversationRow({
   onTogglePin,
   onToggleLock,
   isLocked = false,
+  isPersistedLocked = false,
   onClear,
   onHide,
   onSelect,
@@ -343,7 +344,7 @@ const SwipeableConversationRow = memo(function SwipeableConversationRow({
             onToggleLock?.(e, conv.id)
           }}
           className="flex w-[70px] cursor-pointer select-none flex-col items-center justify-center gap-1 bg-blue-600 text-[11px] font-semibold text-white transition-all hover:bg-blue-500 active:scale-95"
-          title={isLocked ? 'Open locked chat' : 'Lock chat'}
+          title={isLocked ? 'Open locked chat' : (isPersistedLocked ? 'Re-lock chat' : 'Lock chat')}
         >
           {isLocked ? (
             <>
@@ -353,7 +354,7 @@ const SwipeableConversationRow = memo(function SwipeableConversationRow({
           ) : (
             <>
               <Lock className="w-4 h-4" />
-              <span>Lock</span>
+              <span>{isPersistedLocked ? 'Re-lock' : 'Lock'}</span>
             </>
           )}
         </button>

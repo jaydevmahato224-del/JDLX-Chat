@@ -100,7 +100,7 @@ import {
 } from '../utils/callReliability'
 import { getCurrentLocation, LOCATION_ERROR_MESSAGES } from '../utils/geolocation'
 import { buildLiveLocationPayload, buildLocationPayload } from '../utils/locationHelpers'
-import { relockAllChats } from '../utils/chatLock'
+import { isChatLocked, isChatUnlockedInSession, relockAllChats } from '../utils/chatLock'
 import { encryptDirectPollPayload } from '../utils/directPoll'
 import {
   buildEncryptedMediaEnvelope,
@@ -2027,6 +2027,13 @@ export const useChatStore = create((set, get) => ({
           return true
         }
         if (res.status === 401 || res.status === 403 || (res.status === 404 && json?.success === false)) {
+          // If apiFetch's own 401 refresh explicitly rejected and wiped the
+          // session, do not fall through into bootstrapChatSession() (which
+          // would see no hint/token and re-arm sessionReconnectPending=true).
+          if (res.status === 401 && !getMemoryChatToken() && !hasStoredChatSessionHint()) {
+            set({ chatToken: null, chatUser: null, authHydrating: false, sessionReconnectPending: false })
+            return false
+          }
           // Explicitly rejected: fall through to bootstrap refresh below.
         } else {
           set({ authHydrating: false, sessionReconnectPending: Boolean(hadSessionMarker) })
@@ -2176,6 +2183,9 @@ export const useChatStore = create((set, get) => ({
         cachedActiveConv = cachedConvs.find((c) => sameId(c.id, cachedRoomId)) || null
       }
       if (!cachedActiveConv) cachedActiveConv = cachedConvs[0]
+      if (cachedActiveConv && isChatLocked(uid, cachedActiveConv.id) && !isChatUnlockedInSession(cachedActiveConv.id)) {
+        cachedActiveConv = null
+      }
       if (cachedActiveConv) {
         cachedMsgs = getCachedMessages(uid, cachedActiveConv.id)
       }
@@ -3746,8 +3756,9 @@ export const useChatStore = create((set, get) => ({
         roomCalls: [], roomCallsRoomId: null, peerTyping: false, peerOnline: false, derivedRoomKey: null })
       return
     }
+    const isRoomLocked = Boolean(uid && isChatLocked(uid, conv.id) && !isChatUnlockedInSession(conv.id))
     const savedDelivered = getStoredDeliveredId(uid, conv.id)
-    const rawCachedMsgs = uid ? getCachedMessages(uid, conv.id) : []
+    const rawCachedMsgs = (uid && !isRoomLocked) ? getCachedMessages(uid, conv.id) : []
     // Smart Chat Load: slice to the most recent 35 cached messages for instantaneous 0ms initial paint
     const recentCached = rawCachedMsgs.length > 35 ? rawCachedMsgs.slice(-35) : rawCachedMsgs
     const cachedMsgs = recentCached.map((m) => {
@@ -3756,24 +3767,24 @@ export const useChatStore = create((set, get) => ({
       }
       return m
     })
-    if (uid) setCachedActiveRoomId(uid, conv.id)
+    if (uid && !isRoomLocked) setCachedActiveRoomId(uid, conv.id)
     // Warm the ICE config while the user is reading, so a call tap does not
     // wait on it (fire-and-forget; failures fall back to STUN).
-    get().fetchCallIceServers().catch(() => {})
+    if (!isRoomLocked) get().fetchCallIceServers().catch(() => {})
     set((state) => ({
       teamUpdatesOpen: false,
-      activeConversation: { ...conv, unread_count: 0 },
+      activeConversation: isRoomLocked ? { ...conv } : { ...conv, unread_count: 0 },
       activeRoomId: conv.id,
       reconnectOpenedRoomId: fromReconnect ? conv.id : null,
       messages: cachedMsgs,
-      messagesLoading: cachedMsgs.length === 0,
-      messagesHasMore: cachedMsgs.length > 0,
+      messagesLoading: !isRoomLocked && cachedMsgs.length === 0,
+      messagesHasMore: !isRoomLocked && cachedMsgs.length > 0,
       loadingOlderMessages: false,
-      roomCalls: sameId(state.roomCallsRoomId, conv.id) ? state.roomCalls : [],
-      roomCallsRoomId: conv.id,
+      roomCalls: (!isRoomLocked && sameId(state.roomCallsRoomId, conv.id)) ? state.roomCalls : [],
+      roomCallsRoomId: isRoomLocked ? null : conv.id,
       peerTyping: false,
       peerTypingUser: null,
-      peerOnline: (get().ghostSettings?.hide_online_status || isGroupConversation(conv))
+      peerOnline: (isRoomLocked || get().ghostSettings?.hide_online_status || isGroupConversation(conv))
         ? false
         : Boolean(conv.contact_online || conv.other_user?.is_online),
       _peerPresenceKnown: false,
@@ -3781,10 +3792,15 @@ export const useChatStore = create((set, get) => ({
       peerLastDeliveredId: savedDelivered,
       // Clear any previous room's pre-derived key
       derivedRoomKey: null,
-      conversations: state.conversations.map((c) => (
-        sameId(c.id, conv.id) ? { ...c, unread_count: 0 } : c
-      ))
+      conversations: isRoomLocked
+        ? state.conversations
+        : state.conversations.map((c) => (
+            sameId(c.id, conv.id) ? { ...c, unread_count: 0 } : c
+          ))
     }))
+    // Defer loading messages, marking read, and opening room realtime until
+    // the user unlocks this chat via ChatLockGate (no DOM/receipt leak).
+    if (isRoomLocked) return
     // Non-blocking fetch so UI view switches instantaneously in 0ms:
     get().fetchRoomMessages(conv.id, { callsRequested: true }).catch(() => {})
     get().fetchRoomCalls(conv.id).catch(() => {})
@@ -4073,9 +4089,10 @@ export const useChatStore = create((set, get) => ({
             set({ peerLastDeliveredId: savedDelivered })
           }
           const isPageVisible = typeof document === 'undefined' || document.visibilityState === 'visible'
+          const roomStillLocked = Boolean(uid && isChatLocked(uid, targetRoomId) && !isChatUnlockedInSession(targetRoomId))
           const peerMsgs = merged.filter((m) => m && m.id > 0 && !isOwnChatMessage(m, uid))
           const peerId = getConversationPeerId(activeConv, uid)
-          if (peerMsgs.length > 0) {
+          if (peerMsgs.length > 0 && !roomStillLocked) {
             const maxPeerMsgId = Math.max(...peerMsgs.map((m) => m.id))
             const roomChannel = get().supabaseRoomChannel
             if (maxPeerMsgId > 0) {

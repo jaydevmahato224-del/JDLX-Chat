@@ -809,6 +809,7 @@ _ALLOWED_CHAT_HOSTS = frozenset({
     '127.0.0.1',
     'jdlx-chat.vercel.app',
     'chat.jdlxmobile.in',
+    'www.chat.jdlxmobile.in',
 })
 try:
     _CONFIGURED_FRONTEND_HOST = (urlparse(CHAT_FRONTEND_URL).hostname or '').lower()
@@ -2312,7 +2313,7 @@ def chat_auth_refresh():
                     "Session expired after 3 months of inactivity. Please sign in again.",
                     401,
                 )
-            if tok_row['revoked'] or tok_row['user_id'] != user_id:
+            if tok_row['revoked'] or str(tok_row['user_id']) != str(user_id):
                 cursor.execute(
                     "UPDATE chat_refresh_tokens SET revoked = 1 WHERE family_id = ?",
                     (family_id,),

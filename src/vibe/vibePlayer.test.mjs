@@ -1,0 +1,253 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+
+import {
+  buildVibeCategoryParams,
+  formatDurationMs,
+  formatSeconds,
+  getCategoryDisplayLabel,
+  normalizeVibeTrack,
+  sanitizeHttpsUrl,
+} from './vibeHelpers.js'
+import { VibePlayerController } from './vibePlayerController.js'
+
+function createFakeAudio() {
+  const listeners = new Map()
+  return {
+    src: '',
+    preload: 'none',
+    currentTime: 0,
+    duration: 180,
+    paused: true,
+    loadCalls: 0,
+    playCalls: 0,
+    pauseCalls: 0,
+    attributes: {},
+    setAttribute(k, v) {
+      this.attributes[k] = v
+    },
+    removeAttribute(k) {
+      if (k === 'src') this.src = ''
+      delete this.attributes[k]
+    },
+    addEventListener(name, fn) {
+      const list = listeners.get(name) || []
+      list.push(fn)
+      listeners.set(name, list)
+    },
+    emit(name) {
+      for (const fn of listeners.get(name) || []) fn()
+    },
+    load() {
+      this.loadCalls += 1
+    },
+    async play() {
+      this.playCalls += 1
+      this.paused = false
+    },
+    pause() {
+      this.pauseCalls += 1
+      this.paused = true
+    },
+  }
+}
+
+function makeHarness({ initialOnline = true, startNow = 1_000_000 } = {}) {
+  let online = initialOnline
+  let clock = startNow
+  let audioCreatedCount = 0
+  const audio = createFakeAudio()
+  const winListeners = new Map()
+  const streamCalls = []
+
+  const ctrl = new VibePlayerController({
+    createAudio: () => {
+      audioCreatedCount += 1
+      return audio
+    },
+    getOnline: () => online,
+    now: () => clock,
+    addWindowListener: (evt, fn) => {
+      const arr = winListeners.get(evt) || []
+      arr.push(fn)
+      winListeners.set(evt, arr)
+    },
+    removeWindowListener: (evt, fn) => {
+      const arr = (winListeners.get(evt) || []).filter((f) => f !== fn)
+      winListeners.set(evt, arr)
+    },
+    requestStream: async (trackId) => {
+      streamCalls.push({ trackId, at: clock })
+      return {
+        trackId,
+        url: `https://s3.eu-central-003.backblazeb2.com/jdlx-vibe-audio/tracks/${trackId}.mp3?sig=${streamCalls.length}`,
+        expiresAtMs: clock + 180_000,
+        mimeType: 'audio/mpeg',
+        durationMs: 180_000,
+      }
+    },
+  })
+
+  return {
+    ctrl,
+    audio,
+    streamCalls,
+    getAudioCreatedCount: () => audioCreatedCount,
+    advanceTime: (ms) => {
+      clock += ms
+    },
+    setOnline: (val) => {
+      online = val
+      for (const fn of winListeners.get(val ? 'online' : 'offline') || []) fn()
+    },
+    expireSession: () => {
+      for (const fn of winListeners.get('jdlx:chat-session-expired') || []) fn()
+    },
+  }
+}
+
+const TRACK_A = normalizeVibeTrack({
+  id: 'track-aaa',
+  title: 'Evening Bansuri',
+  artist_name: 'Independent Artist',
+  region_tag: 'instrumental',
+  duration_ms: 180_000,
+  cover_url: 'https://example.com/cover.jpg',
+  audio_object_key: 'MUST_NOT_PASS_THROUGH',
+  license: { code: 'cc0', version: '1.0', url: 'https://creativecommons.org/publicdomain/zero/1.0/' },
+})
+
+const TRACK_B = normalizeVibeTrack({
+  id: 'track-bbb',
+  title: 'Monsoon Tanpura',
+  artist_name: 'Folk Collective',
+  region_tag: 'relaxing',
+  duration_ms: 120_000,
+  cover_url: 'http://insecure.example/cover.jpg',
+  license: { code: 'pdm', version: '1.0', url: 'https://creativecommons.org/publicdomain/mark/1.0/' },
+})
+
+test('vibeApi helpers map categories, sanitize URLs, and strip private fields', () => {
+  assert.deepEqual(buildVibeCategoryParams('all'), {})
+  assert.deepEqual(buildVibeCategoryParams('indian_instrumental'), { region_tag: 'instrumental' })
+  assert.deepEqual(buildVibeCategoryParams('indian_independent'), { region_tag: 'indian_independent' })
+  assert.deepEqual(buildVibeCategoryParams('relaxing'), { region_tag: 'relaxing' })
+  assert.deepEqual(buildVibeCategoryParams('lofi'), { region_tag: 'lofi' })
+  assert.deepEqual(buildVibeCategoryParams('classical'), { region_tag: 'classical' })
+  assert.deepEqual(buildVibeCategoryParams('international'), { region_tag: 'international' })
+
+  assert.equal(sanitizeHttpsUrl('http://example.com/a.jpg'), null)
+  assert.equal(sanitizeHttpsUrl('javascript:alert(1)'), null)
+  assert.equal(sanitizeHttpsUrl('https://example.com/a.jpg'), 'https://example.com/a.jpg')
+
+  assert.equal('audio_object_key' in TRACK_A, false)
+  assert.equal(TRACK_B.cover_url, null)
+  assert.equal(TRACK_A.streaming_policy.mode, 'online_only')
+  assert.equal(TRACK_A.streaming_policy.download_allowed, false)
+  assert.equal(TRACK_A.streaming_policy.offline_allowed, false)
+
+  assert.equal(formatSeconds(0), '0:00')
+  assert.equal(formatSeconds(65.9), '1:05')
+  assert.equal(formatSeconds(3661), '1:01:01')
+  assert.equal(formatDurationMs(125_000), '2:05')
+  assert.equal(formatDurationMs(null), '--:--')
+  assert.equal(getCategoryDisplayLabel('lofi', null), 'Lo-Fi')
+})
+
+test('controller keeps a single audio instance and deduplicates concurrent stream calls', async () => {
+  const h = makeHarness()
+  await Promise.all([
+    h.ctrl.playTrack(TRACK_A, [TRACK_A, TRACK_B]),
+    h.ctrl.playTrack(TRACK_A, [TRACK_A, TRACK_B]),
+  ])
+  assert.equal(h.getAudioCreatedCount(), 1)
+  assert.equal(h.streamCalls.length, 1)
+  assert.equal(h.audio.preload, 'none')
+  assert.equal(h.audio.attributes.controlslist, 'nodownload noplaybackrate')
+  assert.equal(h.ctrl.getState().status, 'playing')
+
+  // Switching track reuses the same single audio instance.
+  await h.ctrl.playTrack(TRACK_B, [TRACK_A, TRACK_B])
+  assert.equal(h.getAudioCreatedCount(), 1)
+  assert.equal(h.ctrl.getState().currentTrack.id, 'track-bbb')
+
+  // Playing Track A again within TTL reuses the short-lived memory signed URL.
+  await h.ctrl.playTrack(TRACK_A, [TRACK_A, TRACK_B])
+  assert.equal(h.streamCalls.length, 2)
+  h.ctrl.destroy()
+})
+
+test('controller refreshes expired signed URL once on stream error and restores seek time', async () => {
+  const h = makeHarness()
+  await h.ctrl.playTrack(TRACK_A, [TRACK_A])
+  await h.ctrl.seekTo(42)
+  assert.equal(h.ctrl.getState().currentTime, 42)
+  assert.equal(h.streamCalls.length, 1)
+
+  // Simulate B2 rejecting expired signed URL mid-playback.
+  h.advanceTime(175_000)
+  h.audio.emit('error')
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(h.streamCalls.length, 2)
+  h.audio.emit('loadedmetadata')
+  assert.equal(h.audio.currentTime, 42)
+  assert.equal(h.ctrl.getState().status, 'playing')
+
+  // A second consecutive error for the same attempt does NOT loop forever.
+  h.audio.emit('error')
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(h.streamCalls.length, 2)
+  assert.equal(h.ctrl.getState().status, 'error')
+  h.ctrl.destroy()
+})
+
+test('controller handles queue next/prev/restart, offline/online, and logout cleanup', async () => {
+  const h = makeHarness()
+  await h.ctrl.playTrack(TRACK_A, [TRACK_A, TRACK_B])
+  h.ctrl.playNext()
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(h.ctrl.getState().currentTrack.id, 'track-bbb')
+
+  // Past 3s -> Previous restarts current track instead of jumping back.
+  await h.ctrl.seekTo(12)
+  h.ctrl.playPrevious()
+  assert.equal(h.ctrl.getState().currentTrack.id, 'track-bbb')
+  assert.equal(h.ctrl.getState().currentTime, 0)
+
+  // At 0s -> Previous goes to Track A.
+  h.ctrl.playPrevious()
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(h.ctrl.getState().currentTrack.id, 'track-aaa')
+
+  // Offline pauses gracefully without offline playback.
+  h.setOnline(false)
+  assert.equal(h.ctrl.getState().offline, true)
+  assert.equal(h.ctrl.getState().status, 'paused')
+  assert.match(h.ctrl.getState().error, /offline/i)
+
+  // Back online clears offline error.
+  h.setOnline(true)
+  assert.equal(h.ctrl.getState().offline, false)
+  assert.equal(h.ctrl.getState().error, null)
+
+  // Session expiry wipes active audio source, queue, and memory URL cache.
+  h.expireSession()
+  assert.equal(h.ctrl.getState().currentTrack, null)
+  assert.equal(h.ctrl.getState().queue.length, 0)
+  assert.equal(h.audio.src, '')
+  h.ctrl.destroy()
+})
+
+test('service worker never caches audio streams and Vibe UI has no download controls', () => {
+  const sw = readFileSync(new URL('../../public/sw.js', import.meta.url), 'utf8')
+  assert.match(sw, /event\.request\.destination === 'audio'/)
+  assert.match(sw, /mp3\|ogg\|opus\|m4a\|aac\|flac\|wav\|webm/)
+
+  for (const file of ['VibePage.jsx', 'VibeMiniPlayer.jsx', 'VibePlayerSheet.jsx']) {
+    const src = readFileSync(new URL(`./${file}`, import.meta.url), 'utf8')
+    assert.doesNotMatch(src, /\bdownload\s*=/i, `${file} must not expose download attribute`)
+    assert.doesNotMatch(src, /Save offline|Download track|Download audio/i, `${file} must stay online-only`)
+    assert.doesNotMatch(src, /localStorage|indexedDB|caches\.open/i, `${file} must not persist audio`)
+  }
+})

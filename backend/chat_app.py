@@ -37,6 +37,7 @@ from admin_control_routes import admin_control_bp, refresh_env_overrides
 from chat_oauth import chat_oauth_bp
 from chat_routes import chat_bp
 from chat_innovation_routes import chat_innovation_bp, start_reconnect_scheduler_if_needed
+from vibe.routes import vibe_bp
 from database import (
     TursoRequestBudget,
     TursoRequestUnavailable,
@@ -90,7 +91,7 @@ default_cors_origins = [
     # with supports_credentials=True below that turns the prefix list into an
     # account-takeover chain via /auth/refresh. Preview deployments that must
     # call this backend are added explicitly via CHAT_CORS_ORIGINS.
-    r"^https?://chat\.jdlxmobile\.in$",
+    r"^https?://(www\.)?chat\.jdlxmobile\.in$",
     r"^https?://(www\.)?jdlxmobile\.in$",
     r"^https?://jdlx-mobile-admin\.vercel\.app$",
     r"^https?://jdlx-official-admin\.vercel\.app$",
@@ -126,6 +127,7 @@ app.register_blueprint(chat_bp)
 app.register_blueprint(chat_oauth_bp)
 app.register_blueprint(chat_innovation_bp)
 app.register_blueprint(admin_control_bp)
+app.register_blueprint(vibe_bp)
 refresh_env_overrides(startup=True)
 start_reconnect_scheduler_if_needed(app)
 

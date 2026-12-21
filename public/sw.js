@@ -67,6 +67,11 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/downloads/')) return;
+  // Never cache streamed audio responses (e.g. JDLX Vibe online-only playback).
+  if (
+    event.request.destination === 'audio' ||
+    /\.(mp3|ogg|opus|m4a|aac|flac|wav|webm)$/i.test(url.pathname)
+  ) return;
   // The sponsored document is not an SPA route. A slow or offline request
   // must never put the cached messenger inside the chat list's own frame.
   if (url.pathname === '/sponsored.html' || url.pathname === '/sponsored' ||

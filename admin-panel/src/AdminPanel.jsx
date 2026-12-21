@@ -1,5 +1,6 @@
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { useState, useEffect, useCallback, useRef, lazy, Suspense } from 'react'
 import {
+  AudioWaveform,
   Shield,
   Users,
   MessageCircle,
@@ -126,6 +127,8 @@ import {
 import { isCapacitorNative, DEFAULT_SUPPORT_EMAIL, IS_PLAY_BUILD, isTrustedApkDownloadUrl, normalizeApkSha256, resolveAdminMediaUrl } from './config'
 import { registerNativeBackHandler } from './nativeBackHandler'
 
+const VibeAdminSection = lazy(() => import('./vibe/VibeAdminSection'))
+
 const SECTIONS = [
   { id: 'dashboard', label: 'Dashboard', icon: BarChart3 },
   { id: 'rooms', label: 'Chats', icon: MessageCircle },
@@ -139,6 +142,7 @@ const SECTIONS = [
   { id: 'flows', label: 'Flow Health', icon: Activity },
   { id: 'services', label: 'Services', icon: Globe },
   { id: 'staff', label: 'Staff', icon: ShieldCheck },
+  { id: 'vibe', label: 'JDLX Vibe', icon: AudioWaveform },
   { id: 'system', label: 'System', icon: Server },
   { id: 'settings', label: 'Settings', icon: Settings },
 ]
@@ -155,7 +159,7 @@ const canUseSection = (sectionId, role) => {
   if (sectionId === 'settings' || sectionId === 'system' || sectionId === 'services') return SETTINGS_ROLES.has(role)
   if (sectionId === 'broadcast') return BROADCAST_ROLES.has(role)
   if (sectionId === 'flows') return FLOWS_ROLES.has(role)
-  if (sectionId === 'support') return SUPPORT_ROLES.has(role)
+  if (sectionId === 'support' || sectionId === 'vibe') return SUPPORT_ROLES.has(role)
   if (sectionId === 'staff') return role === 'super_admin'
   return true
 }
@@ -5575,6 +5579,13 @@ export default function AdminPanel({
                 </div>
               </div>
             </>
+          )}
+
+          {/* ── JDLX Vibe ── */}
+          {activeSection === 'vibe' && (
+            <Suspense fallback={<div className="p-8 text-center text-xs text-slate-400">Loading JDLX Vibe Admin…</div>}>
+              <VibeAdminSection />
+            </Suspense>
           )}
 
           {activeSection === 'services' && (

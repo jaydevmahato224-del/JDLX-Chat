@@ -615,3 +615,1018 @@
     animation: none !important;
   }
 }
+
+/* ==========================================================================
+   JDLX Vibe — Phase 3 Music Discovery, Mini Player & Queue Sheet Styles
+   Strictly scoped to `.jdlx-vibe-*`, Yellow / White / Black palette,
+   lightweight for low-end mobile devices, GPU-friendly transforms only.
+   ========================================================================== */
+
+.jdlx-vibe-offline-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.3rem 0.65rem;
+  border-radius: 9999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: #facc15;
+  background: rgba(250, 204, 21, 0.12);
+  border: 1px solid rgba(250, 204, 21, 0.3);
+  flex-shrink: 0;
+}
+
+.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-offline-chip {
+  color: #92400e;
+  background: rgba(250, 204, 21, 0.22);
+  border-color: rgba(217, 119, 6, 0.28);
+}
+
+.jdlx-vibe-toolbar {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  width: 100%;
+  max-width: 68rem;
+  margin: 0 auto;
+  padding: 0.875rem 1rem 0.5rem;
+}
+
+@media (min-width: 640px) {
+  .jdlx-vibe-toolbar {
+    padding: 1rem 1.5rem 0.625rem;
+  }
+}
+
+.jdlx-vibe-search-box {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.jdlx-vibe-search-icon {
+  position: absolute;
+  left: 0.9rem;
+  color: #a1a1aa;
+  pointer-events: none;
+}
+
+.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-search-icon {
+  color: #64748b;
+}
+
+.jdlx-vibe-search-input {
+  width: 100%;
+  height: 2.75rem;
+  padding: 0 2.5rem 0 2.55rem;
+  border-radius: 0.95rem;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #13161b;
+  color: #f4f5f7;
+  font-size: 0.9rem;
+  outline: none;
+  transition: border-color 140ms ease;
+}
+
+.jdlx-vibe-search-input::placeholder {
+  color: #71717a;
+}
+
+.jdlx-vibe-search-input:focus {
+  border-color: #facc15;
+}
+
+.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-search-input {
+  border-color: #d8dde6;
+  background: #ffffff;
+  color: #0f172a;
+}
+
+.jdlx-vibe-search-clear {
+  position: absolute;
+  right: 0.45rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  color: #a1a1aa;
+  cursor: pointer;
+}
+
+.jdlx-vibe-chips {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  overflow-x: auto;
+  padding-bottom: 0.2rem;
+  scrollbar-width: none;
+}
+
+.jdlx-vibe-chips::-webkit-scrollbar {
+  display: none;
+}
+
+.jdlx-vibe-chip {
+  flex-shrink: 0;
+  min-height: 34px;
+  padding: 0 0.85rem;
+  border-radius: 9999px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #14171c;
+  color: #d4d4d8;
+  font-size: 0.78rem;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-chip {
+  border-color: #d8dde6;
+  background: #ffffff;
+  color: #334155;
+}
+
+.jdlx-vibe-chip[data-active="true"],
+.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-chip[data-active="true"] {
+  border-color: #facc15;
+  background: #facc15;
+  color: #171204;
+}
+
+.jdlx-vibe-chip:focus-visible,
+.jdlx-vibe-cta-btn:focus-visible,
+.jdlx-vibe-play-pill:focus-visible,
+.jdlx-vibe-icon-btn:focus-visible,
+.jdlx-vibe-ctrl-primary:focus-visible,
+.jdlx-vibe-ctrl-secondary:focus-visible,
+.jdlx-vibe-mini-play:focus-visible,
+.jdlx-vibe-mini-info:focus-visible {
+  outline: 2px solid #eab308;
+  outline-offset: 2px;
+}
+
+.jdlx-vibe-discover {
+  flex: 1 1 auto;
+  width: 100%;
+  max-width: 68rem;
+  margin: 0 auto;
+  padding: 0.5rem 1rem calc(6.75rem + env(safe-area-inset-bottom, 0px));
+}
+
+.jdlx-vibe-page[data-has-player="true"] .jdlx-vibe-discover {
+  padding-bottom: calc(11.5rem + env(safe-area-inset-bottom, 0px));
+}
+
+@media (min-width: 640px) {
+  .jdlx-vibe-discover {
+    padding-left: 1.5rem;
+    padding-right: 1.5rem;
+  }
+}
+
+.jdlx-vibe-state-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2rem 0;
+}
+
+.jdlx-vibe-cta-btn {
+  margin-top: 1.25rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  min-height: 40px;
+  padding: 0 1.2rem;
+  border: 0;
+  border-radius: 9999px;
+  background: #facc15;
+  color: #171204;
+  font-size: 0.85rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+/* Discovery Grid */
+.jdlx-vibe-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0.65rem;
+}
+
+@media (min-width: 640px) {
+  .jdlx-vibe-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.8rem;
+  }
+}
+
+@media (min-width: 1024px) {
+  .jdlx-vibe-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0.9rem;
+  }
+}
+
+.jdlx-vibe-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.65rem;
+  border-radius: 1rem;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: #13161b;
+  transition: border-color 140ms ease, transform 120ms ease;
+}
+
+.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-card {
+  border-color: #e4e7ec;
+  background: #ffffff;
+  box-shadow: 0 6px 18px -16px rgba(15, 23, 42, 0.2);
+}
+
+.jdlx-vibe-card[data-active="true"],
+.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-card[data-active="true"] {
+  border-color: #facc15;
+}
+
+.jdlx-vibe-card-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.jdlx-vibe-card-info {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.jdlx-vibe-card-title {
+  margin: 0;
+  font-size: 0.9rem;
+  font-weight: 700;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.jdlx-vibe-card-artist {
+  margin: 0.15rem 0 0;
+  font-size: 0.78rem;
+  color: #a1a1aa;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-card-artist {
+  color: #475569;
+}
+
+.jdlx-vibe-card-tags {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin-top: 0.35rem;
+  flex-wrap: nowrap;
+  overflow: hidden;
+}
+
+.jdlx-vibe-card-tag,
+.jdlx-vibe-card-license {
+  font-size: 0.67rem;
+  font-weight: 600;
+  padding: 0.12rem 0.42rem;
+  border-radius: 9999px;
+  white-space: nowrap;
+  background: rgba(255, 255, 255, 0.08);
+  color: #d4d4d8;
+}
+
+.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-card-tag,
+.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-card-license {
+  background: #f1f5f9;
+  color: #334155;
+}
+
+.jdlx-vibe-card-license {
+  color: #facc15;
+  background: rgba(250, 204, 21, 0.12);
+}
+
+.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-card-license {
+  color: #92400e;
+  background: rgba(250, 204, 21, 0.22);
+}
+
+.jdlx-vibe-card-duration {
+  font-size: 0.7rem;
+  color: #a1a1aa;
+  font-variant-numeric: tabular-nums;
+}
+
+.jdlx-vibe-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.2rem;
+  flex-shrink: 0;
+}
+
+.jdlx-vibe-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  color: #a1a1aa;
+  cursor: pointer;
+}
+
+.jdlx-vibe-icon-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-icon-btn {
+  color: #475569;
+}
+
+.jdlx-vibe-play-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border: 0;
+  border-radius: 9999px;
+  background: #facc15;
+  color: #171204;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+/* Artwork */
+.jdlx-vibe-art {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-radius: 0.75rem;
+  background: linear-gradient(135deg, #27220a 0%, #14171c 100%);
+  color: #facc15;
+  border: 1px solid rgba(250, 204, 21, 0.22);
+  flex-shrink: 0;
+}
+
+.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-art,
+[data-theme="light"] .jdlx-vibe-art {
+  background: linear-gradient(135deg, #fef3c7 0%, #f1f5f9 100%);
+  color: #92400e;
+  border-color: rgba(217, 119, 6, 0.22);
+}
+
+.jdlx-vibe-art--card {
+  width: 56px;
+  height: 56px;
+}
+
+.jdlx-vibe-art--mini {
+  width: 40px;
+  height: 40px;
+  border-radius: 0.65rem;
+}
+
+.jdlx-vibe-art--hero {
+  width: min(220px, 56vw);
+  height: min(220px, 56vw);
+  border-radius: 1.5rem;
+}
+
+.jdlx-vibe-art-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.jdlx-vibe-art-fallback {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Lightweight static skeletons */
+.jdlx-vibe-skeleton-card {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.65rem;
+  border-radius: 1rem;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: #13161b;
+}
+
+.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-skeleton-card {
+  border-color: #e4e7ec;
+  background: #ffffff;
+}
+
+.jdlx-vibe-skeleton-art {
+  width: 56px;
+  height: 56px;
+  border-radius: 0.75rem;
+  background: rgba(255, 255, 255, 0.06);
+  flex-shrink: 0;
+}
+
+.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-skeleton-art,
+.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-skeleton-line {
+  background: #e9edf3;
+}
+
+.jdlx-vibe-skeleton-lines {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.jdlx-vibe-skeleton-line {
+  height: 12px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.jdlx-vibe-skeleton-line--title {
+  width: 68%;
+}
+
+.jdlx-vibe-skeleton-line--sub {
+  width: 44%;
+  height: 10px;
+}
+
+/* Floating Mini Player (sits cleanly above centered VibeBottomNav) */
+.jdlx-vibe-mini-anchor {
+  position: fixed;
+  z-index: 47;
+  left: max(0.75rem, env(safe-area-inset-left, 0px));
+  right: max(0.75rem, env(safe-area-inset-right, 0px));
+  bottom: calc(max(1.125rem, env(safe-area-inset-bottom, 1.125rem)) + 64px);
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.jdlx-vibe-mini {
+  position: relative;
+  pointer-events: auto;
+  width: 100%;
+  max-width: 34rem;
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  padding: 0.45rem 0.55rem 0.45rem 0.5rem;
+  border-radius: 1rem;
+  overflow: hidden;
+  border: 1px solid rgba(250, 204, 21, 0.25);
+  background: rgba(15, 17, 20, 0.94);
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
+  box-shadow: 0 14px 32px -12px rgba(0, 0, 0, 0.72);
+  color: #f4f5f7;
+}
+
+.jdlx-vibe-mini-anchor[data-theme="light"] .jdlx-vibe-mini {
+  border-color: rgba(217, 119, 6, 0.28);
+  background: rgba(255, 255, 255, 0.95);
+  color: #0f172a;
+  box-shadow: 0 14px 30px -14px rgba(15, 23, 42, 0.26);
+}
+
+.jdlx-vibe-mini-progress-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.jdlx-vibe-mini-anchor[data-theme="light"] .jdlx-vibe-mini-progress-track {
+  background: #e2e8f0;
+}
+
+.jdlx-vibe-mini-progress-fill {
+  height: 100%;
+  width: 100%;
+  background: #facc15;
+  transform-origin: left center;
+}
+
+.jdlx-vibe-mini-info {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.jdlx-vibe-mini-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.jdlx-vibe-mini-title {
+  font-size: 0.85rem;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.jdlx-vibe-mini-artist {
+  font-size: 0.72rem;
+  color: #a1a1aa;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.jdlx-vibe-mini-anchor[data-theme="light"] .jdlx-vibe-mini-artist {
+  color: #475569;
+}
+
+.jdlx-vibe-mini-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  flex-shrink: 0;
+}
+
+.jdlx-vibe-mini-play {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border: 0;
+  border-radius: 9999px;
+  background: #facc15;
+  color: #171204;
+  cursor: pointer;
+}
+
+.jdlx-vibe-mini-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.jdlx-vibe-mini-icon-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+/* Full Player & Queue Sheet */
+.jdlx-vibe-sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.68);
+  padding: 0;
+}
+
+@media (min-width: 640px) {
+  .jdlx-vibe-sheet-backdrop {
+    align-items: center;
+    padding: 1.25rem;
+  }
+}
+
+.jdlx-vibe-sheet {
+  width: 100%;
+  max-width: 28rem;
+  max-height: 90dvh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 1.5rem 1.5rem 0 0;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #0f1114;
+  color: #f4f5f7;
+  padding-bottom: max(1rem, env(safe-area-inset-bottom, 1rem));
+}
+
+@media (min-width: 640px) {
+  .jdlx-vibe-sheet {
+    border-radius: 1.5rem;
+  }
+}
+
+.jdlx-vibe-sheet-backdrop[data-theme="light"] .jdlx-vibe-sheet {
+  border-color: #e2e8f0;
+  background: #ffffff;
+  color: #0f172a;
+}
+
+.jdlx-vibe-sheet-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.75rem 0.9rem;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.jdlx-vibe-sheet-backdrop[data-theme="light"] .jdlx-vibe-sheet-topbar {
+  border-bottom-color: #e4e7ec;
+}
+
+.jdlx-vibe-sheet-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.2rem;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.jdlx-vibe-sheet-backdrop[data-theme="light"] .jdlx-vibe-sheet-switch {
+  background: #f1f5f9;
+}
+
+.jdlx-vibe-sheet-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  min-height: 30px;
+  padding: 0 0.75rem;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  color: #a1a1aa;
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.jdlx-vibe-sheet-tab[data-active="true"] {
+  background: #facc15;
+  color: #171204;
+}
+
+.jdlx-vibe-sheet-body {
+  padding: 1.25rem 1.25rem 0.5rem;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1rem;
+  overflow-y: auto;
+}
+
+.jdlx-vibe-hero-wrap {
+  display: flex;
+  justify-content: center;
+}
+
+.jdlx-vibe-sheet-meta {
+  width: 100%;
+  text-align: center;
+}
+
+.jdlx-vibe-policy-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.2rem 0.65rem;
+  border-radius: 9999px;
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: #facc15;
+  background: rgba(250, 204, 21, 0.12);
+  margin-bottom: 0.6rem;
+}
+
+.jdlx-vibe-sheet-backdrop[data-theme="light"] .jdlx-vibe-policy-pill {
+  color: #92400e;
+  background: rgba(250, 204, 21, 0.22);
+}
+
+.jdlx-vibe-sheet-title {
+  margin: 0;
+  font-size: 1.15rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.jdlx-vibe-sheet-artist {
+  margin: 0.25rem 0 0;
+  font-size: 0.84rem;
+  color: #a1a1aa;
+}
+
+.jdlx-vibe-sheet-backdrop[data-theme="light"] .jdlx-vibe-sheet-artist {
+  color: #475569;
+}
+
+.jdlx-vibe-sheet-error {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.6rem 0.8rem;
+  border-radius: 0.85rem;
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  color: #fca5a5;
+  font-size: 0.78rem;
+}
+
+.jdlx-vibe-sheet-backdrop[data-theme="light"] .jdlx-vibe-sheet-error {
+  color: #991b1b;
+}
+
+.jdlx-vibe-retry-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.28rem 0.65rem;
+  border: 0;
+  border-radius: 9999px;
+  background: #facc15;
+  color: #171204;
+  font-size: 0.72rem;
+  font-weight: 700;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.jdlx-vibe-seek-wrap {
+  width: 100%;
+}
+
+.jdlx-vibe-seek {
+  width: 100%;
+  accent-color: #facc15;
+  cursor: pointer;
+}
+
+.jdlx-vibe-seek-times {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.72rem;
+  color: #a1a1aa;
+  font-variant-numeric: tabular-nums;
+  margin-top: 0.25rem;
+}
+
+.jdlx-vibe-controls {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 1.5rem;
+  padding: 0.25rem 0;
+}
+
+.jdlx-vibe-ctrl-secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 9999px;
+  background: #171a21;
+  color: #f4f5f7;
+  cursor: pointer;
+}
+
+.jdlx-vibe-sheet-backdrop[data-theme="light"] .jdlx-vibe-ctrl-secondary {
+  border-color: #d8dde6;
+  background: #f8fafc;
+  color: #0f172a;
+}
+
+.jdlx-vibe-ctrl-secondary:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.jdlx-vibe-ctrl-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 62px;
+  height: 62px;
+  border: 0;
+  border-radius: 9999px;
+  background: #facc15;
+  color: #171204;
+  cursor: pointer;
+}
+
+.jdlx-vibe-license-box {
+  width: 100%;
+  padding: 0.7rem 0.85rem;
+  border-radius: 0.9rem;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 0.74rem;
+}
+
+.jdlx-vibe-sheet-backdrop[data-theme="light"] .jdlx-vibe-license-box {
+  background: #f8fafc;
+  border-color: #e2e8f0;
+}
+
+.jdlx-vibe-license-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.jdlx-vibe-license-badge {
+  font-weight: 700;
+  color: #facc15;
+}
+
+.jdlx-vibe-sheet-backdrop[data-theme="light"] .jdlx-vibe-license-badge {
+  color: #92400e;
+}
+
+.jdlx-vibe-license-source {
+  color: #a1a1aa;
+}
+
+.jdlx-vibe-license-text {
+  margin: 0.35rem 0 0;
+  color: #d4d4d8;
+  line-height: 1.4;
+}
+
+.jdlx-vibe-sheet-backdrop[data-theme="light"] .jdlx-vibe-license-text {
+  color: #334155;
+}
+
+.jdlx-vibe-license-links {
+  display: flex;
+  gap: 1rem;
+  margin-top: 0.45rem;
+}
+
+.jdlx-vibe-license-links a {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  color: #facc15;
+  text-decoration: none;
+  font-weight: 600;
+}
+
+.jdlx-vibe-sheet-backdrop[data-theme="light"] .jdlx-vibe-license-links a {
+  color: #a16207;
+}
+
+/* Queue Tab */
+.jdlx-vibe-queue-body {
+  padding: 0.75rem 1rem 0.5rem;
+  overflow-y: auto;
+}
+
+.jdlx-vibe-queue-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: #a1a1aa;
+  margin-bottom: 0.6rem;
+}
+
+.jdlx-vibe-queue-clear {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.25rem 0.6rem;
+  border-radius: 9999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: transparent;
+  color: inherit;
+  font-size: 0.72rem;
+  cursor: pointer;
+}
+
+.jdlx-vibe-queue-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.jdlx-vibe-queue-item {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.4rem;
+  border-radius: 0.85rem;
+  border: 1px solid transparent;
+}
+
+.jdlx-vibe-queue-item[data-active="true"] {
+  border-color: rgba(250, 204, 21, 0.45);
+  background: rgba(250, 204, 21, 0.08);
+}
+
+.jdlx-vibe-queue-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.jdlx-vibe-queue-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.jdlx-vibe-queue-title {
+  font-size: 0.84rem;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.jdlx-vibe-queue-artist {
+  font-size: 0.72rem;
+  color: #a1a1aa;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Loading spinner */
+@keyframes jdlx-vibe-spin {
+  to { transform: rotate(360deg); }
+}
+
+.jdlx-vibe-spin {
+  animation: jdlx-vibe-spin 0.9s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .jdlx-vibe-spin {
+    animation: none !important;
+  }
+}

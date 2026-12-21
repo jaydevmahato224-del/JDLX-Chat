@@ -130,3 +130,13 @@ try {
 } catch {
   /* app lock unavailable in this context */
 }
+
+// Keep locked-room state synchronized across open browser tabs.
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('storage', (event) => {
+    if (event?.key && event.key.startsWith(LOCKED_KEY_PREFIX)) {
+      cachedParse = { key: '', value: new Set() }
+      notifyChatLocksChanged()
+    }
+  })
+}

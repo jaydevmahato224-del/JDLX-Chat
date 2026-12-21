@@ -108,3 +108,31 @@ test('mobile media keeps WhatsApp-style compact widths', () => {
   assert.match(source, /openLightbox\(chatMediaSource\(m\), allChatImages, singleImageIdx/)
   assert.equal(source.includes('max-h-72'), false)
 })
+
+test('message timeline uses a single consistent vertical spacing rhythm', () => {
+  const conversation = readFileSync(new URL('../src/pages/ChatConversation.jsx', import.meta.url), 'utf8')
+  const css = readFileSync(new URL('../src/index.css', import.meta.url), 'utf8')
+  const swipeable = readFileSync(new URL('../src/components/SwipeableMessageBubble.jsx', import.meta.url), 'utf8')
+
+  // No competing space-y-1.5 margin-block-end + :has(+ .chat-message-row) reset.
+  assert.match(
+    conversation,
+    /ref=\{messagesContentRef\} className="relative z-10 flex w-full min-w-0 max-w-full flex-col overflow-x-clip px-3 py-4 sm:px-6"/
+  )
+  assert.doesNotMatch(css, /\.chat-message-row:has\(\+ \.chat-message-row\)/)
+
+  // Every row uses 4px intra-group (mt-1), 12px/14px group break (mt-3 sm:mt-3.5),
+  // and mt-0 right after a date divider's my-3 so spacing stays symmetrical.
+  const marginExpr = /\$\{showDateDivider \? 'mt-0' : isFirstInGroup \? 'mt-3 sm:mt-3\.5' : 'mt-1'\}/g
+  assert.equal((source.match(marginExpr) || []).length, 2)
+  assert.doesNotMatch(source, /isImage \|\| isAlbum \? 'mt-2' : 'mt-0\.5'/)
+  assert.doesNotMatch(source, /isLastInGroup \? 'mb-2' : 'mb-1'/)
+  assert.match(source, /data-room-notice=""/)
+  assert.match(source, /chat-message-row flex flex-col items-center text-center \$\{showDateDivider \? 'mt-0' : 'mt-3 sm:mt-3\.5'\}/)
+
+  // Resting bubbles do not hold permanent composited transform layers.
+  assert.match(swipeable, /const isTransforming = offsetX !== 0 \|\| isAnimating \|\| isPressed \|\| isHighlighted/)
+  assert.match(swipeable, /isTransforming \? 'will-change-transform' : ''/)
+  assert.match(css, /\.animate-bubble-user \{[^}]*backwards;/)
+  assert.match(css, /\.animate-bubble-peer \{[^}]*backwards;/)
+})

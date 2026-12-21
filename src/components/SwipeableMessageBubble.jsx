@@ -233,6 +233,9 @@ const SwipeableMessageBubble = memo(function SwipeableMessageBubble({
   const isSwipingRight = offsetX > 0
   const isThresholdMet = Math.abs(offsetX) >= 30
   const showIndicator = Math.abs(offsetX) >= 8
+  // Promote bubbles to a compositing layer only during active gestures or highlights
+  // so resting bubbles do not trigger subpixel WebKit layer shifts inside the scroller.
+  const isTransforming = offsetX !== 0 || isAnimating || isPressed || isHighlighted
 
   return (
     <div
@@ -282,12 +285,16 @@ const SwipeableMessageBubble = memo(function SwipeableMessageBubble({
 
       <div
         style={{
-          transform: `translateX(${offsetX}px) scale(${isHighlighted ? 1.03 : isPressed ? 0.96 : 1})`,
+          transform: isTransforming
+            ? `translateX(${offsetX}px) scale(${isHighlighted ? 1.03 : isPressed ? 0.96 : 1})`
+            : undefined,
           transition: isAnimating || isPressed || isHighlighted
             ? 'transform 0.22s cubic-bezier(0.175, 0.885, 0.32, 1.275), box-shadow 0.2s ease, filter 0.2s ease'
             : 'none',
         }}
-        className={`relative z-10 will-change-transform min-w-0 max-w-full rounded-2xl transition-all duration-200 ${
+        className={`relative z-10 min-w-0 max-w-full rounded-2xl transition-all duration-200 ${
+          isTransforming ? 'will-change-transform' : ''
+        } ${
           isHighlighted ? 'ring-2 ring-yellow-400/60 shadow-lg shadow-yellow-500/20 brightness-105' : ''
         }`}
       >

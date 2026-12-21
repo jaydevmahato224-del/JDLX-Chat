@@ -66,3 +66,49 @@ test('engaging the app lock re-locks every chat', async () => {
   appLock.lockAppLock()
   assert.equal(chatLock.isChatUnlockedInSession(5), false)
 })
+
+test('chat lock UI flows, privacy guards, and swipe width stay consistent', async () => {
+  const { readFileSync } = await import('node:fs')
+  const swipeRow = readFileSync(new URL('../components/SwipeableConversationRow.jsx', import.meta.url), 'utf8')
+  const gate = readFileSync(new URL('../components/ChatLockGate.jsx', import.meta.url), 'utf8')
+  const conv = readFileSync(new URL('../pages/ChatConversation.jsx', import.meta.url), 'utf8')
+  const store = readFileSync(new URL('../store/useChatStore.js', import.meta.url), 'utf8')
+  const chatLockSrc = readFileSync(new URL('./chatLock.js', import.meta.url), 'utf8')
+
+  // All 4 swipe buttons (4 * 70px = 280px) must fit inside ACTIONS_PANEL_WIDTH.
+  assert.match(swipeRow, /const ACTIONS_PANEL_WIDTH = 280/)
+  assert.match(swipeRow, /w-\[280px\]/)
+  assert.match(swipeRow, /isPersistedLocked \? 'Re-lock' : 'Lock'/)
+
+  // Gate provides a back button, Escape handler, orphaned-PIN recovery, and lockout biometric guard.
+  assert.match(gate, /aria-label="Back to chats"/)
+  assert.match(gate, /e\.key === 'Escape'/)
+  assert.match(gate, /!pinConfigured/)
+  assert.match(gate, /Set a new PIN/)
+  assert.match(gate, /Remove lock/)
+  assert.match(gate, /disabled=\{busy \|\| lockedOut\}/)
+  assert.match(gate, /if \(ok && mountedRef\.current\)/)
+
+  // Setup sheet resets state on close, supports Escape/a11y, and syncs store appLockPin.
+  assert.match(gate, /useDialogA11y\(open,/)
+  assert.match(gate, /if \(!open\) \{\s*setPin\(''\)\s*setConfirmPin\(''\)\s*setError\(''\)\s*setBusy\(false\)\s*\}/)
+  assert.match(gate, /const setAppLockPinInStore = useChatStore\(\(s\) => s\.setAppLockPin\)/)
+
+  // Conversation screen supports Lock, Re-lock, and Remove Chat Lock, and blocks preview leaks.
+  assert.match(conv, /setChatLocked\(uid, activeRoomId, false\)/)
+  assert.match(conv, /Remove Chat Lock/)
+  assert.match(conv, /Re-lock Chat/)
+  assert.match(conv, /const isPeerTypingThisRoom = !isRowLocked &&/)
+  assert.match(conv, /hasDraft && !isRowLocked/)
+  assert.match(conv, /isSentByMe && !isRowLocked/)
+  assert.match(conv, /groupSenderPrefix && !isRowLocked/)
+  assert.match(conv, /if \(s\.isActiveChatLocked\)/)
+
+  // Store hides cached messages, preserves unread_count, and suppresses read receipts while locked.
+  assert.match(store, /if \(isRoomLocked\) return/)
+  assert.match(store, /if \(peerMsgs\.length > 0 && !roomStillLocked\)/)
+  assert.match(store, /if \(cachedActiveConv && isChatLocked\(uid, cachedActiveConv\.id\) && !isChatUnlockedInSession\(cachedActiveConv\.id\)\)/)
+
+  // Cross-tab lock changes invalidate the parsed cache.
+  assert.match(chatLockSrc, /window\.addEventListener\('storage'/)
+})

@@ -467,15 +467,28 @@ public class CallBridgePlugin extends Plugin {
         }
     }
 
-    static void saveStoredRefreshToken(android.content.Context context, String token) {
-        if (context == null || token == null || token.trim().isEmpty()) return;
+    static boolean saveStoredRefreshToken(android.content.Context context, String token) {
+        if (context == null || token == null || token.trim().isEmpty()) return false;
+        String trimmed = token.trim();
         synchronized (NATIVE_REFRESH_LOCK) {
-            String encoded = encryptRefreshToken(token.trim());
-            if (encoded == null) return;
-            CallNotificationHelper.prefs(context)
-                .edit()
-                .putString(PREF_REFRESH_TOKEN, encoded)
-                .commit();
+            for (int attempt = 0; attempt < 2; attempt++) {
+                String encoded = encryptRefreshToken(trimmed);
+                if (encoded != null) {
+                    return CallNotificationHelper.prefs(context)
+                        .edit()
+                        .putString(PREF_REFRESH_TOKEN, encoded)
+                        .commit();
+                }
+                if (attempt == 0) {
+                    try {
+                        Thread.sleep(100);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                        return false;
+                    }
+                }
+            }
+            return false;
         }
     }
 
@@ -511,10 +524,18 @@ public class CallBridgePlugin extends Plugin {
 
     @PluginMethod
     public void getRefreshToken(PluginCall call) {
+        String stored;
         String token;
         synchronized (NATIVE_REFRESH_LOCK) {
-            String stored = CallNotificationHelper.prefs(getContext()).getString(PREF_REFRESH_TOKEN, null);
+            stored = CallNotificationHelper.prefs(getContext()).getString(PREF_REFRESH_TOKEN, null);
             token = decryptRefreshToken(stored);
+        }
+        // Distinguish a transient KeyStore decrypt failure from an empty store
+        // so JS treats it as transient instead of sending a token-less refresh
+        // request that returns 400 and wipes the stored credential.
+        if (stored != null && !stored.isEmpty() && token == null) {
+            call.reject("Secure storage temporarily unavailable");
+            return;
         }
         JSObject result = new JSObject();
         result.put("token", token);

@@ -35,6 +35,7 @@ import {
   Palette,
   Phone,
   Lock,
+  LockOpen,
   UserPlus,
   Users,
   Share2,
@@ -869,6 +870,9 @@ export default function ChatConversation({ isVibeRoute = false }) {
     if (isChatLocked(uid, convId)) {
       if (isChatUnlockedInSession(convId)) {
         setChatLocked(uid, convId, true)
+        if (sameId(useChatStore.getState().activeRoomId, convId)) {
+          handleCloseLockedChat()
+        }
         toast.success('Chat locked')
       } else {
         handleSelectConversation(conv)
@@ -881,6 +885,9 @@ export default function ChatConversation({ isVibeRoute = false }) {
       return
     }
     setChatLocked(uid, convId, true)
+    if (sameId(useChatStore.getState().activeRoomId, convId)) {
+      handleCloseLockedChat()
+    }
     toast.success('Chat locked')
   }
   const [showAddGroupMembers, setShowAddGroupMembers] = useState(false)
@@ -3992,6 +3999,28 @@ export default function ChatConversation({ isVibeRoute = false }) {
   const lockedRoomIds = useChatLockedRoomIds(chatUser?.id)
   const [showChatLockPinSetup, setShowChatLockPinSetup] = useState(false)
   const pendingLockRoomIdRef = useRef(null)
+  const isActiveChatLocked = Boolean(
+    activeRoomId && lockedRoomIds.has(String(activeRoomId)) && !isChatUnlockedInSession(activeRoomId)
+  )
+  const handleCloseLockedChat = useCallback(() => {
+    setMobileView('list')
+    useChatStore.setState({
+      activeRoomId: null,
+      activeConversation: null,
+      messages: [],
+      roomCalls: [],
+      roomCallsRoomId: null,
+      peerTyping: false,
+      peerTypingUser: null,
+      derivedRoomKey: null,
+    })
+  }, [])
+  const handleLockedChatUnlocked = useCallback((conv) => {
+    const target = conv || useChatStore.getState().activeConversation
+    if (!target) return
+    const fromReconnect = sameId(useChatStore.getState().reconnectOpenedRoomId, target.id)
+    useChatStore.getState().selectConversation(target, { fromReconnect })
+  }, [])
   const [showEmojiPicker, setShowEmojiPicker] = useState(false)
   const [showMobileListMenu, setShowMobileListMenu] = useState(false)
   const [showMobileChatMenu, setShowMobileChatMenu] = useState(false)
@@ -5318,13 +5347,13 @@ export default function ChatConversation({ isVibeRoute = false }) {
       return
     }
     if (parsed.searchParams.get('open') === 'requests') {
-      if (isVibeRouteRef.current) navigate(CHATS_ROUTE)
+      if (isVibeRouteRef.current) navigate(CHATS_ROUTE, { replace: true })
       setShowAddFriendModal(true)
       setFriendModalTab('requests')
       return
     }
     if (parsed.searchParams.get('open') === 'suggestions') {
-      if (isVibeRouteRef.current) navigate(CHATS_ROUTE)
+      if (isVibeRouteRef.current) navigate(CHATS_ROUTE, { replace: true })
       setShowAddFriendModal(true)
       setFriendModalTab('contacts')
       fetchContactSuggestions()
@@ -5353,7 +5382,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
   useEffect(() => {
     const onServiceWorkerMessage = (event) => {
       if (event.data?.type === 'JDLX_CHAT_OPEN_REQUESTS') {
-        if (isVibeRouteRef.current) navigate(CHATS_ROUTE)
+        if (isVibeRouteRef.current) navigate(CHATS_ROUTE, { replace: true })
         setShowAddFriendModal(true)
         setFriendModalTab('requests')
       } else if (event.data?.type === 'JDLX_CHAT_OPEN_URL') {
@@ -5563,6 +5592,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
     || Boolean(imageSendModal?.items?.length)
     || Boolean(selectedPreviewImage)
     || showChatLockPinSetup
+    || isActiveChatLocked
     || showGroupCallPicker
     || showContactInfoModal
     || showWallpaperModal
@@ -5606,12 +5636,74 @@ export default function ChatConversation({ isVibeRoute = false }) {
       listEl.scrollTop = vibeSavedScrollTopRef.current
     }
   }, [isVibeRoute])
+  // Use replace navigation for /chat <-> /vibe so toggling Vibe never leaves
+  // a /vibe entry behind /chat in browser/iOS PWA history.
   const handleSelectChatsTab = useCallback(() => {
-    if (isVibeRouteRef.current) navigate(CHATS_ROUTE)
+    if (isVibeRouteRef.current) navigate(CHATS_ROUTE, { replace: true })
   }, [navigate])
   const handleSelectVibeTab = useCallback(() => {
-    if (!isVibeRouteRef.current) navigate(VIBE_ROUTE)
+    if (!isVibeRouteRef.current) navigate(VIBE_ROUTE, { replace: true })
   }, [navigate])
+
+  // On mobile web / iPhone PWA, push a same-URL history sentinel when opening
+  // a chat room so native left-edge swipe / browser Back returns to the chat
+  // list instead of popping to an earlier route (e.g. /vibe or /login).
+  // Android APK already handles hardware Back via registerNativeBackHandler.
+  const pushedChatRoomHistoryRef = useRef(false)
+  const skipNextPopRef = useRef(false)
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || isCapacitorNative()) return undefined
+    const onPopState = () => {
+      if (skipNextPopRef.current) {
+        skipNextPopRef.current = false
+        return
+      }
+      if (isVibeRouteRef.current) return
+      if (backHandlerStateRef.current.mobileView === 'chat') {
+        pushedChatRoomHistoryRef.current = false
+        if (closeTopmostOverlayRef.current?.()) {
+          try {
+            window.history.pushState(
+              { ...(window.history.state || {}), jdlxChatView: 'room' },
+              ''
+            )
+            pushedChatRoomHistoryRef.current = true
+          } catch {}
+          return
+        }
+        setMobileView('list')
+      }
+    }
+    window.addEventListener('popstate', onPopState)
+    return () => window.removeEventListener('popstate', onPopState)
+  }, [])
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || isCapacitorNative()) return
+    const isMobilePane = !isWideChatViewport() && !isVibeRoute
+    if (isMobilePane && mobileView === 'chat') {
+      if (!window.history.state?.jdlxChatView && !pushedChatRoomHistoryRef.current) {
+        try {
+          window.history.pushState(
+            { ...(window.history.state || {}), jdlxChatView: 'room' },
+            ''
+          )
+          pushedChatRoomHistoryRef.current = true
+        } catch {}
+      }
+    } else if (mobileView === 'list' && pushedChatRoomHistoryRef.current) {
+      pushedChatRoomHistoryRef.current = false
+      if (window.history.state?.jdlxChatView === 'room') {
+        skipNextPopRef.current = true
+        try {
+          window.history.back()
+        } catch {
+          skipNextPopRef.current = false
+        }
+      }
+    }
+  }, [mobileView, isVibeRoute])
   const handleToggleVibeNavCollapsed = useCallback(() => {
     setVibeNavCollapsed((prev) => {
       const next = !prev
@@ -5851,6 +5943,8 @@ export default function ChatConversation({ isVibeRoute = false }) {
       actionMessage,
       editingId,
       showMenu,
+      showChatLockPinSetup,
+      isActiveChatLocked,
       mobileView
     }
   })
@@ -5925,9 +6019,18 @@ export default function ChatConversation({ isVibeRoute = false }) {
     if (s.showEmojiPicker) { setShowEmojiPicker(false); return true }
     if (s.actionMessage) { setActionMessage(null); return true }
     if (s.editingId) { setEditingId(null); return true }
+    if (s.showChatLockPinSetup) {
+      pendingLockRoomIdRef.current = null
+      setShowChatLockPinSetup(false)
+      return true
+    }
+    if (s.isActiveChatLocked) {
+      handleCloseLockedChat()
+      return true
+    }
     if (s.showMenu) { setShowMenu(false); return true }
     return false
-  }, [handleClosePreview, cancelConfirmDialog])
+  }, [handleClosePreview, cancelConfirmDialog, handleCloseLockedChat])
 
   // True while any layer above the chat pane is open. The edge swipe checks
   // this at touchstart (via ref) to decide between "drag pane" and
@@ -5959,6 +6062,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
       || s.showNotificationsDrawer || s.showProfileDrawer
       || s.showAddFriendModal || s.showAttachmentTray || s.showEmojiPicker
       || s.actionMessage || s.editingId || s.showMenu
+      || s.showChatLockPinSetup || s.isActiveChatLocked
     )
   }, [])
 
@@ -6090,7 +6194,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
   // Push listeners outlive a render. Always switch with the current draft
   // and reply state, the same way as a tap on the inbox.
   openNotificationRoomRef.current = (conv, reconnect = false) => {
-    if (isVibeRouteRef.current) navigate(CHATS_ROUTE)
+    if (isVibeRouteRef.current) navigate(CHATS_ROUTE, { replace: true })
     const enabled = reconnect && featureFlags?.reconnect_mvp !== false && reconnectSettings?.enabled
     handleSelectConversation(conv, { fromReconnect: Boolean(enabled) })
     if (enabled) {
@@ -11667,7 +11771,9 @@ export default function ChatConversation({ isVibeRoute = false }) {
                     ? formatGroupSenderPrefix(conv.last_message_sender_name)
                     : ''
                   const isPinned = pinnedRoomIds.some((id) => sameId(id, conv.id))
-                  const isPeerTypingThisRoom = !ghostSettings?.hide_typing_indicator && Boolean(sameId(activeRoomId, conv.id) && peerTyping)
+                  const isPersistedLocked = lockedRoomIds.has(String(conv.id))
+                  const isRowLocked = isPersistedLocked && !isChatUnlockedInSession(conv.id)
+                  const isPeerTypingThisRoom = !isRowLocked && !ghostSettings?.hide_typing_indicator && Boolean(sameId(activeRoomId, conv.id) && peerTyping)
                   const friendTarget = getFriendForConversation(conv)
 
                   return (
@@ -11680,7 +11786,8 @@ export default function ChatConversation({ isVibeRoute = false }) {
                       onClose={() => setOpenSwipeId(null)}
                       onTogglePin={togglePinConversation}
                       onToggleLock={handleToggleChatLock}
-                      isLocked={lockedRoomIds.has(String(conv.id)) && !isChatUnlockedInSession(conv.id)}
+                      isLocked={isRowLocked}
+                      isPersistedLocked={isPersistedLocked}
                       onClear={handleSwipeClear}
                       onHide={toggleHideConversationFromList}
                       isHidden={conversationTabFilter === 'hidden'}
@@ -11799,7 +11906,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
                                     : 'typing…'}
                                 </span>
                               </div>
-                            ) : hasDraft ? (
+                            ) : hasDraft && !isRowLocked ? (
                               <p className="text-[13.5px] truncate font-medium flex items-center gap-1 min-w-0">
                                 <span className="text-rose-500 font-bold shrink-0 text-xs sm:text-[11px]">Draft:</span>
                                 <span className={`truncate text-[13.5px] ${isLight ? 'text-slate-600' : 'text-zinc-300'}`}>
@@ -11809,7 +11916,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
                             ) : (
                               <div className="flex items-center gap-1.5 min-w-0 flex-1">
                                 {/* Sent by me delivery / read receipts */}
-                                {isSentByMe && (() => {
+                                {isSentByMe && !isRowLocked && (() => {
                                   const convIsRead = !ghostSettings?.hide_read_receipts && Boolean(conv.last_message_is_read)
                                   const convIsDelivered = !ghostSettings?.hide_online_status && Boolean(conv.peer_online || conv.contact_online || conv.last_msg_is_delivered)
                                   return (
@@ -11825,7 +11932,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
                                   )
                                 })()}
 
-                                {groupSenderPrefix && (
+                                {groupSenderPrefix && !isRowLocked && (
                                   <span className={`shrink-0 text-[13.5px] font-semibold ${
                                     conv.unread_count > 0
                                       ? (isLight ? 'text-slate-900' : 'text-white')
@@ -11836,7 +11943,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
                                 )}
 
                                 {/* Rich media snippet indicator */}
-                                {lockedRoomIds.has(String(conv.id)) && !isChatUnlockedInSession(conv.id) ? (
+                                {isRowLocked ? (
                                   <span className="inline-flex items-center gap-1 text-[13.5px] truncate">
                                     <Lock className={`w-3.5 h-3.5 shrink-0 ${isLight ? 'text-slate-500' : 'text-zinc-400'}`} />
                                     <span className={conv.unread_count > 0 ? (isLight ? 'text-slate-900 font-bold' : 'text-white font-bold') : (isLight ? 'text-slate-600' : 'text-zinc-300')}>
@@ -12573,6 +12680,65 @@ export default function ChatConversation({ isVibeRoute = false }) {
                             </span>
                           )}
                         </button>
+
+                        {activeRoomId && !isTeamSystemIdentity(activeConversation) && (
+                          lockedRoomIds.has(String(activeRoomId)) ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  triggerHaptic('light')
+                                  setShowMobileChatMenu(false)
+                                  const uid = useChatStore.getState().chatUser?.id
+                                  if (uid && activeRoomId) {
+                                    setChatLocked(uid, activeRoomId, true)
+                                    handleCloseLockedChat()
+                                    toast.success('Chat locked')
+                                  }
+                                }}
+                                className={`w-full px-3 py-2.5 text-left rounded-xl text-xs font-semibold flex items-center gap-3 transition-colors cursor-pointer ${
+                                  isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-white/[0.06] text-zinc-100'
+                                }`}
+                              >
+                                <Lock className="w-4 h-4 text-blue-500 shrink-0 stroke-[1.85]" />
+                                <span>Re-lock Chat</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  triggerHaptic('light')
+                                  setShowMobileChatMenu(false)
+                                  const uid = useChatStore.getState().chatUser?.id
+                                  if (uid && activeRoomId) {
+                                    setChatLocked(uid, activeRoomId, false)
+                                    toast.success('Chat lock removed')
+                                  }
+                                }}
+                                className={`w-full px-3 py-2.5 text-left rounded-xl text-xs font-semibold flex items-center gap-3 transition-colors cursor-pointer ${
+                                  isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-white/[0.06] text-zinc-100'
+                                }`}
+                              >
+                                <LockOpen className="w-4 h-4 text-emerald-500 shrink-0 stroke-[1.85]" />
+                                <span>Remove Chat Lock</span>
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                triggerHaptic('light')
+                                setShowMobileChatMenu(false)
+                                handleToggleChatLock(e, activeRoomId)
+                              }}
+                              className={`w-full px-3 py-2.5 text-left rounded-xl text-xs font-semibold flex items-center gap-3 transition-colors cursor-pointer ${
+                                isLight ? 'hover:bg-slate-100 text-slate-800' : 'hover:bg-white/[0.06] text-zinc-100'
+                              }`}
+                            >
+                              <Lock className="w-4 h-4 text-blue-500 shrink-0 stroke-[1.85]" />
+                              <span>Lock Chat</span>
+                            </button>
+                          )
+                        )}
                       </div>
                     )}
                   </div>
@@ -12725,7 +12891,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
                 }}
                 className="relative flex-1 min-h-0 min-w-0 overflow-x-hidden overflow-y-auto overscroll-contain"
               >
-                <div ref={messagesContentRef} className="relative z-10 w-full min-w-0 max-w-full overflow-x-clip px-3 py-4 sm:px-6 space-y-1.5">
+                <div ref={messagesContentRef} className="relative z-10 flex w-full min-w-0 max-w-full flex-col overflow-x-clip px-3 py-4 sm:px-6">
 
                 {/* Sealed Secret Message Capsule Countdown Strip */}
                 {featureFlags?.secret_capsule !== false && activeScheduledCapsules.length > 0 && (() => {
@@ -12983,7 +13149,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
                     role="status"
                     aria-live="polite"
                     aria-label={peerTypingUser?.name ? `${peerTypingUser.name} is typing` : 'Typing'}
-                    className="flex flex-col items-start mt-1.5 mb-2 animate-typing-bubble select-none"
+                    className="flex flex-col items-start mt-3 mb-2 animate-typing-bubble select-none"
                   >
                     {(activeConversation?.is_group || activeConversation?.room_type === 'group') && peerTypingUser?.name && (
                       <span className={`mb-1 ml-1 text-[10.5px] font-bold tracking-tight ${
@@ -15771,12 +15937,27 @@ export default function ChatConversation({ isVibeRoute = false }) {
 
       {/* ── APP LOCK GATE (above chat UI, below call surfaces) ── */}
       {appLockEnabled && !appLockUnlocked && <AppLockScreen />}
-      {activeRoomId && lockedRoomIds.has(String(activeRoomId)) && !isChatUnlockedInSession(activeRoomId) && (
+      {isActiveChatLocked && (
         <ChatLockGate
           key={String(activeRoomId)}
           conv={activeConversation}
-          title={activeConversation?.contact_name || activeConversation?.other_user?.name || activeConversation?.title || 'Chat'}
+          title={getContactDisplayName(activeConversation) || activeConversation?.contact_name || activeConversation?.other_user?.name || activeConversation?.title || 'Chat'}
           isLight={isLight}
+          onClose={handleCloseLockedChat}
+          onUnlocked={handleLockedChatUnlocked}
+          onSetupPin={() => {
+            pendingLockRoomIdRef.current = null
+            setShowChatLockPinSetup(true)
+          }}
+          onRemoveLock={(conv) => {
+            const uid = useChatStore.getState().chatUser?.id
+            const rid = conv?.id ?? activeRoomId
+            if (uid && rid != null) {
+              setChatLocked(uid, rid, false)
+              toast.success('Chat lock removed')
+              handleLockedChatUnlocked(conv)
+            }
+          }}
         />
       )}
 
@@ -19488,13 +19669,19 @@ export default function ChatConversation({ isVibeRoute = false }) {
         open={showChatLockPinSetup}
         onClose={() => { setShowChatLockPinSetup(false); pendingLockRoomIdRef.current = null }}
         isLight={isLight}
+        submitLabel={pendingLockRoomIdRef.current ? 'Lock chat' : 'Save PIN'}
         onSaved={() => {
           const rid = pendingLockRoomIdRef.current
           pendingLockRoomIdRef.current = null
           const uid = useChatStore.getState().chatUser?.id
           if (rid && uid) {
             setChatLocked(uid, rid, true)
+            if (sameId(useChatStore.getState().activeRoomId, rid)) {
+              handleCloseLockedChat()
+            }
             toast.success('Chat locked')
+          } else {
+            toast.success('PIN saved')
           }
         }}
       />

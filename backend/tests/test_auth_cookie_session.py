@@ -88,6 +88,24 @@ def test_cookie_mode_sets_httponly_refresh_cookie_omits_body_token_and_rotates(c
     assert "refresh_token" not in ref_data
     assert any(c.startswith("chat_refresh_token=") for c in _cookie_headers(ref))
 
+    # www.chat.jdlxmobile.in must be allowed for same-origin cookie refresh & CORS
+    # so visitors on the www subdomain are never force-logged-out with 403.
+    www_ref = client.post(
+        "/api/chat/auth/refresh",
+        headers={
+            "X-Requested-With": "JDLXChat-Cookie",
+            "X-Forwarded-Proto": "https",
+            "Origin": "https://www.chat.jdlxmobile.in",
+        },
+        json={},
+    )
+    assert www_ref.status_code == 200, www_ref.get_json()
+    www_cors = client.get(
+        "/api/chat/branding",
+        headers={"Origin": "https://www.chat.jdlxmobile.in"},
+    )
+    assert www_cors.headers.get("Access-Control-Allow-Origin") == "https://www.chat.jdlxmobile.in"
+
     # Cross-origin cookie refresh / logout from untrusted Origin is blocked with 403.
     evil_ref = client.post(
         "/api/chat/auth/refresh",

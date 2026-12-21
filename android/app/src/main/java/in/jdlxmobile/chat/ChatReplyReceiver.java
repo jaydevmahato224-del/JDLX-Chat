@@ -62,8 +62,8 @@ public class ChatReplyReceiver extends BroadcastReceiver {
                 URL url = new URL(base + "/chat/auth/refresh");
                 connection = (HttpURLConnection) url.openConnection();
                 connection.setRequestMethod("POST");
-                connection.setConnectTimeout(10000);
-                connection.setReadTimeout(10000);
+                connection.setConnectTimeout(15000);
+                connection.setReadTimeout(30000);
                 connection.setDoOutput(true);
                 connection.setRequestProperty("Content-Type", "application/json");
                 connection.setRequestProperty("X-JDLX-Platform", "apk");
