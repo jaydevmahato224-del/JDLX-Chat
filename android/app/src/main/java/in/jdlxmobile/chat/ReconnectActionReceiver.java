@@ -17,9 +17,11 @@ public class ReconnectActionReceiver extends BroadcastReceiver {
         String roomId = extras != null ? extras.getString(ReconnectNotificationHelper.EXTRA_ROOM_ID, "") : "";
         String action = intent.getAction();
         if (ReconnectNotificationHelper.ACTION_SNOOZE.equals(action)) {
-            ReconnectNotificationHelper.handleAction(context, roomId, true);
+            PendingResult pending = goAsync();
+            ReconnectNotificationHelper.handleAction(context, roomId, true, pending);
         } else if (ReconnectNotificationHelper.ACTION_DISMISS.equals(action)) {
-            ReconnectNotificationHelper.handleAction(context, roomId, false);
+            PendingResult pending = goAsync();
+            ReconnectNotificationHelper.handleAction(context, roomId, false, pending);
         }
     }
 }

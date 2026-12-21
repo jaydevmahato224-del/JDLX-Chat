@@ -160,6 +160,7 @@ def _chat_handoff(frontend_url, native, challenge, google_sub, email, name, pict
         # Match Google identity first; only fall back to email when no google_sub
         # match exists. This prevents two different Google accounts sharing one
         # email from being merged into a single chat identity.
+        user = None
         if google_sub:
             cursor.execute(
                 "SELECT * FROM chat_users WHERE google_sub = ? ORDER BY id LIMIT 1",
@@ -168,8 +169,8 @@ def _chat_handoff(frontend_url, native, challenge, google_sub, email, name, pict
             user = cursor.fetchone()
         if not user and email:
             cursor.execute(
-                "SELECT * FROM chat_users WHERE email = ? ORDER BY id LIMIT 1",
-                (email,),
+                "SELECT * FROM chat_users WHERE LOWER(email) = ? ORDER BY id LIMIT 1",
+                (email.lower(),),
             )
             user = cursor.fetchone()
 
@@ -353,6 +354,8 @@ def chat_google_callback():
     email = str(userinfo.get("email") or "").strip().lower()
     if not google_sub or not email:
         return _error_redirect(frontend_url, native, "google_email_missing")
+    if userinfo.get("email_verified") is not True:
+        return _error_redirect(frontend_url, native, "google_email_unverified")
 
     if _is_chat_account_locked(email):
         return _error_redirect(frontend_url, native, "account_locked")

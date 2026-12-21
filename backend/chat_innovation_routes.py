@@ -612,10 +612,16 @@ def get_friends_moods():
                FROM chat_user_mood_responses r
                JOIN chat_users u ON u.id = r.sender_id
                WHERE r.target_user_id = ?
+                 AND u.is_active = 1 AND COALESCE(u.role, '') != 'team_system'
+                 AND NOT EXISTS(
+                     SELECT 1 FROM chat_blocks b
+                     WHERE (b.blocker_id = ? AND b.blocked_id = r.sender_id)
+                        OR (b.blocker_id = r.sender_id AND b.blocked_id = ?)
+                 )
                  AND r.created_at >= datetime('now', '-24 hours')
                ORDER BY r.id DESC
                LIMIT 10""",
-            (my_id,),
+            (my_id, my_id, my_id),
         )
         recent_responses = []
         for resp in cursor.fetchall():
@@ -1455,43 +1461,44 @@ def dispatch_reconnect_reminders_for_user(cursor, user_id, *, now_utc=None, send
 
         if send_push:
             try:
+                from concurrent.futures import ThreadPoolExecutor
                 from notifications.notification_service import send_chat_device_push, send_chat_push
 
-                threading.Thread(
-                    target=send_chat_push,
-                    kwargs={
-                        "chat_user_id": user_id,
+                web_kwargs = {
+                    "chat_user_id": user_id,
+                    "title": push_title,
+                    "body": push_body,
+                    "url": push_url,
+                    "tag": f"reconnect-{item['room_id']}",
+                    "extra": {"type": "reconnect_nudge", "room_id": item["room_id"]},
+                }
+                apk_kwargs = {
+                    "chat_user_id": user_id,
+                    "title": push_title,
+                    "body": push_body,
+                    "url": push_url,
+                    "data": {
+                        "type": "reconnect_nudge",
+                        "room_id": str(item["room_id"]),
+                        "friend_name": "" if privacy_hidden else item["friend_name"],
+                        "lock_screen_privacy": "1" if privacy_hidden else "0",
                         "title": push_title,
                         "body": push_body,
-                        "url": push_url,
-                        "tag": f"reconnect-{item['room_id']}",
-                        "extra": {"type": "reconnect_nudge", "room_id": item["room_id"]},
                     },
-                    daemon=True,
-                ).start()
-                # Send data-only payload for APK so native CallMessagingService renders
-                # interactive Message / Later / Dismiss actions & respects lock-screen privacy.
-                threading.Thread(
-                    target=send_chat_device_push,
-                    kwargs={
-                        "chat_user_id": user_id,
-                        "title": push_title,
-                        "body": push_body,
-                        "url": push_url,
-                        "data": {
-                            "type": "reconnect_nudge",
-                            "room_id": str(item["room_id"]),
-                            "friend_name": "" if privacy_hidden else item["friend_name"],
-                            "lock_screen_privacy": "1" if privacy_hidden else "0",
-                            "title": push_title,
-                            "body": push_body,
-                        },
-                        "channel_id": "reconnect",
-                        "tag": f"reconnect-{item['room_id']}",
-                        "include_notification": False,
-                    },
-                    daemon=True,
-                ).start()
+                    "channel_id": "reconnect",
+                    "tag": f"reconnect-{item['room_id']}",
+                    "include_notification": False,
+                }
+                if getattr(threading.Thread, "__module__", "") == "threading":
+                    _pool = globals().get("_INNOVATION_PUSH_POOL")
+                    if _pool is None:
+                        _pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="jdlx-innov-push")
+                        globals()["_INNOVATION_PUSH_POOL"] = _pool
+                    _pool.submit(send_chat_push, **web_kwargs)
+                    _pool.submit(send_chat_device_push, **apk_kwargs)
+                else:
+                    threading.Thread(target=send_chat_push, kwargs=web_kwargs, daemon=True).start()
+                    threading.Thread(target=send_chat_device_push, kwargs=apk_kwargs, daemon=True).start()
             except Exception as exc:
                 logger.warning("Reconnect push delivery error for user=%s: %s", user_id, exc)
 
@@ -1563,6 +1570,7 @@ def _run_reconnect_cycle_locked(
                        FROM chat_users u
                        LEFT JOIN chat_reconnect_settings s ON s.user_id = u.id
                        WHERE u.is_active = 1
+                         AND COALESCE(u.role, '') != 'team_system'
                          AND COALESCE(s.enabled, 1) = 1
                          AND u.id > ?
                        ORDER BY u.id ASC
@@ -1594,6 +1602,8 @@ def _run_reconnect_cycle_locked(
         return total_delivered
     except Exception as exc:
         logger.warning("Reconnect cycle failed: %s", exc)
+        if progress_cb is not None:
+            raise
         return total_delivered
     finally:
         conn.close()
@@ -1800,6 +1810,7 @@ def update_reconnect_settings():
     my_id = request.chat_user["user_id"]
     data = request.get_json(silent=True) or {}
 
+    has_enabled = "enabled" in data
     enabled = 1 if bool(data.get("enabled")) else 0
     milestones = _parse_milestones(data.get("milestones", [7]))
     quiet_start = _validate_hhmm(data.get("quiet_start"), "22:00")
@@ -1818,6 +1829,12 @@ def update_reconnect_settings():
         admin_cfg = _load_admin_reconnect_config(cursor)
         if admin_cfg and admin_cfg.get("locked"):
             return error_response("JDLX Reconnect is managed by JDLX Admin.", 403)
+        if not has_enabled:
+            cur_row = cursor.execute(
+                "SELECT enabled FROM chat_reconnect_settings WHERE user_id = ? LIMIT 1",
+                (my_id,),
+            ).fetchone()
+            enabled = int(cur_row["enabled"]) if cur_row is not None else 1
 
         cursor.execute(
             """INSERT INTO chat_reconnect_settings
@@ -2028,6 +2045,13 @@ def _verify_capsule_room_write_access(cursor, room_id, my_id):
         return None, is_group, None, error_response("Sender account is inactive", 403)
 
     if is_group:
+        if room.get("only_admins_post"):
+            mem = cursor.execute(
+                "SELECT role FROM official_chat_group_members WHERE room_id = ? AND user_id = ? LIMIT 1",
+                (room_id, my_id),
+            ).fetchone()
+            if not mem or (mem["role"] or "").lower() not in ("admin", "creator"):
+                return None, True, None, error_response("Only group admins can schedule capsules in this group", 403)
         return room, True, None, None
 
     recipient_id = room["user_two_id"] if room.get("user_id") == my_id else room.get("user_id")
@@ -2223,7 +2247,9 @@ def _unlock_due_capsules_with_cursor(cursor, conn=None, *, now_utc=None, send_pu
     if room_id is not None:
         cursor.execute(
             """SELECT id FROM chat_message_capsules
-               WHERE room_id = ? AND status = 'scheduled' AND unlock_at_utc <= ?
+               WHERE room_id = ?
+                 AND ((status = 'scheduled' AND unlock_at_utc <= ?)
+                   OR (status = 'unlocking' AND updated_at <= datetime('now', '-5 minutes')))
                ORDER BY unlock_at_utc ASC, id ASC
                LIMIT 50""",
             (int(room_id), now_sql),
@@ -2231,7 +2257,8 @@ def _unlock_due_capsules_with_cursor(cursor, conn=None, *, now_utc=None, send_pu
     else:
         cursor.execute(
             """SELECT id FROM chat_message_capsules
-               WHERE status = 'scheduled' AND unlock_at_utc <= ?
+               WHERE (status = 'scheduled' AND unlock_at_utc <= ?)
+                  OR (status = 'unlocking' AND updated_at <= datetime('now', '-5 minutes'))
                ORDER BY unlock_at_utc ASC, id ASC
                LIMIT 50""",
             (now_sql,),
@@ -2245,7 +2272,9 @@ def _unlock_due_capsules_with_cursor(cursor, conn=None, *, now_utc=None, send_pu
         claimed_rows = cursor.execute(
             """UPDATE chat_message_capsules
                SET status = 'unlocking', updated_at = CURRENT_TIMESTAMP
-               WHERE id = ? AND status = 'scheduled' AND unlock_at_utc <= ?
+               WHERE id = ?
+                 AND ((status = 'scheduled' AND unlock_at_utc <= ?)
+                   OR (status = 'unlocking' AND updated_at <= datetime('now', '-5 minutes')))
                RETURNING *""",
             (capsule_id, now_sql),
         ).fetchall()
@@ -2277,10 +2306,13 @@ def _unlock_due_capsules_with_cursor(cursor, conn=None, *, now_utc=None, send_pu
             is_group = room.get("room_type") == "group"
             if is_group:
                 is_still_member = cursor.execute(
-                    "SELECT 1 FROM official_chat_group_members WHERE room_id = ? AND user_id = ? LIMIT 1",
+                    "SELECT role FROM official_chat_group_members WHERE room_id = ? AND user_id = ? LIMIT 1",
                     (cap_room_id, sender_id),
                 ).fetchone()
-                if not is_still_member:
+                if not is_still_member or (
+                    room.get("only_admins_post")
+                    and (is_still_member["role"] or "").lower() not in ("admin", "creator")
+                ):
                     should_expire = True
                 else:
                     member_rows = cursor.execute(
@@ -2462,7 +2494,7 @@ def list_room_capsules(room_id):
             return error_response("Access denied to this chat room", 403)
 
         # Opportunistically unlock any due capsule for this room on room view/refresh.
-        _unlock_due_capsules_with_cursor(cursor, conn=conn, now_utc=now_utc, send_push=False, room_id=room_id)
+        _unlock_due_capsules_with_cursor(cursor, conn=conn, now_utc=now_utc, send_push=True, room_id=room_id)
 
         cursor.execute(
             """SELECT c.*, u.name AS sender_name, u.username AS sender_username
@@ -2646,6 +2678,9 @@ def update_capsule(capsule_id):
                WHERE id = ? AND sender_id = ? AND status = 'scheduled'""",
             (new_title, new_preset, new_payload, new_unlock_sql, new_tz, capsule_id, my_id),
         )
+        if (cursor.rowcount or 0) != 1:
+            conn.rollback()
+            return error_response("Capsule has already started unlocking or completed", 409)
         record_feature_analytics(cursor, "secret_capsule", "capsule_edited", platform=_request_platform())
         conn.commit()
 
@@ -2696,6 +2731,9 @@ def cancel_capsule(capsule_id):
                WHERE id = ? AND sender_id = ? AND status = 'scheduled'""",
             (capsule_id, my_id),
         )
+        if (cursor.rowcount or 0) != 1:
+            conn.rollback()
+            return error_response("Capsule has already started unlocking or completed", 409)
         record_feature_analytics(cursor, "secret_capsule", "capsule_cancelled", platform=_request_platform())
         conn.commit()
         _notify_room_event(int(existing["room_id"]))
@@ -2884,13 +2922,15 @@ def save_memory():
         orig_created = data.get("original_created_at")
         if source_message_id is not None:
             msg_row = cursor.execute(
-                """SELECT id, sender_name, message_type, created_at, deleted
+                """SELECT id, sender_name, message_type, created_at, deleted, COALESCE(view_once, 0) AS view_once
                    FROM official_chat_messages
                    WHERE id = ? AND room_id = ? LIMIT 1""",
                 (source_message_id, room_id),
             ).fetchone()
-            if not msg_row or msg_row["deleted"]:
+            if not msg_row or msg_row["deleted"] or msg_row["message_type"] == "deleted":
                 return error_response("Source message not found in this chat", 404)
+            if msg_row["view_once"]:
+                return error_response("View-once messages cannot be saved to Memories", 400)
             orig_created = orig_created or msg_row["created_at"]
             if not sender_name:
                 sender_name = str(msg_row["sender_name"] or "")[:100]
@@ -2939,6 +2979,8 @@ def save_memory():
             "SELECT * FROM chat_memories WHERE id = ? AND user_id = ? LIMIT 1",
             (memory_id, my_id),
         ).fetchone()
+        if not saved_row:
+            return error_response("Memory could not be saved; please retry", 409)
         return success_response(
             {"memory": _serialize_memory_row(saved_row), "already_saved": already_saved},
             "Already saved in Our Memories" if already_saved else "Saved privately to Our Memories",
@@ -3543,17 +3585,30 @@ def create_status():
             return error_response("Could not publish status", 500)
 
         record_feature_analytics(cursor, "status_stories", "status_posted", platform=_request_platform())
-        friend_ids = sorted(_accepted_friend_ids(cursor, my_id) - {int(my_id)})
+        raw_friend_ids = sorted(_accepted_friend_ids(cursor, my_id) - {int(my_id)})
+        blocked_rows = cursor.execute(
+            "SELECT blocker_id, blocked_id FROM chat_blocks WHERE blocker_id = ? OR blocked_id = ?",
+            (my_id, my_id),
+        ).fetchall()
+        blocked_ids = {
+            int(b["blocked_id"] if int(b["blocker_id"]) == int(my_id) else b["blocker_id"])
+            for b in blocked_rows
+        }
+        friend_ids = [
+            fid for fid in raw_friend_ids
+            if fid not in blocked_ids and _can_viewer_see_status(row, fid)
+        ]
         conn.commit()
 
         # Notify friends asynchronously/lightweight so their Status strip updates live
         try:
             _notify_user_social_event(*friend_ids)
             if friend_ids:
-                broadcast_supabase_chat_event([
-                    (f"chat_user_{fid}", "status_event", {"user_id": my_id, "action": "posted"})
-                    for fid in friend_ids
-                ])
+                for i in range(0, len(friend_ids), 100):
+                    broadcast_supabase_chat_event([
+                        (f"chat_user_{fid}", "status_event", {"user_id": my_id, "action": "posted"})
+                        for fid in friend_ids[i:i + 100]
+                    ])
         except Exception:
             pass
 
@@ -3624,7 +3679,7 @@ def delete_status(status_id):
         if denied := _require_feature_enabled(cursor, "status_stories", "Chat Status"):
             return denied
 
-        cursor.execute("SELECT id, user_id FROM chat_statuses WHERE id = ? LIMIT 1", (status_id,))
+        cursor.execute("SELECT id, user_id, visibility, audience_ids_json FROM chat_statuses WHERE id = ? LIMIT 1", (status_id,))
         row = cursor.fetchone()
         if not row:
             return error_response("Status not found", 404)
@@ -3634,16 +3689,29 @@ def delete_status(status_id):
         cursor.execute("DELETE FROM chat_status_views WHERE status_id = ?", (status_id,))
         cursor.execute("DELETE FROM chat_statuses WHERE id = ? AND user_id = ?", (status_id, my_id))
         record_feature_analytics(cursor, "status_stories", "status_deleted", platform=_request_platform())
-        friend_ids = sorted(_accepted_friend_ids(cursor, my_id) - {int(my_id)})
+        raw_friend_ids = sorted(_accepted_friend_ids(cursor, my_id) - {int(my_id)})
+        blocked_rows = cursor.execute(
+            "SELECT blocker_id, blocked_id FROM chat_blocks WHERE blocker_id = ? OR blocked_id = ?",
+            (my_id, my_id),
+        ).fetchall()
+        blocked_ids = {
+            int(b["blocked_id"] if int(b["blocker_id"]) == int(my_id) else b["blocker_id"])
+            for b in blocked_rows
+        }
+        friend_ids = [
+            fid for fid in raw_friend_ids
+            if fid not in blocked_ids and _can_viewer_see_status(row, fid)
+        ]
         conn.commit()
 
         try:
             _notify_user_social_event(*friend_ids)
             if friend_ids:
-                broadcast_supabase_chat_event([
-                    (f"chat_user_{fid}", "status_event", {"user_id": my_id, "action": "deleted"})
-                    for fid in friend_ids
-                ])
+                for i in range(0, len(friend_ids), 100):
+                    broadcast_supabase_chat_event([
+                        (f"chat_user_{fid}", "status_event", {"user_id": my_id, "action": "deleted"})
+                        for fid in friend_ids[i:i + 100]
+                    ])
         except Exception:
             pass
 

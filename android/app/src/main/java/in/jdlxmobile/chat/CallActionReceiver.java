@@ -21,7 +21,8 @@ public class CallActionReceiver extends BroadcastReceiver {
         if (CallNotificationHelper.ACTION_ANSWER.equals(action)) {
             CallNotificationHelper.launchAnswer(context, extras);
         } else if (CallNotificationHelper.ACTION_DECLINE.equals(action)) {
-            CallNotificationHelper.decline(context, extras);
+            PendingResult pending = goAsync();
+            CallNotificationHelper.decline(context, extras, pending);
         } else if (CallForegroundService.ACTION_ONGOING_MUTE.equals(action)) {
             CallAudioPlugin.dispatchNotificationAction(context, "mute");
         } else if (CallForegroundService.ACTION_ONGOING_SPEAKER.equals(action)) {

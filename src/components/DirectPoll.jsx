@@ -40,6 +40,7 @@ function useDecryptedDirectPoll(roomId, poll) {
       identity: identityKeypair,
       identityNeedsPassphrase,
     }).then((value) => { if (live) setDecoded(value) })
+      .catch(() => { if (live) setDecoded(null) })
     return () => { live = false }
   }, [roomId, poll, payload, size, activeConversation, conversations, identityKeypair, identityNeedsPassphrase])
 

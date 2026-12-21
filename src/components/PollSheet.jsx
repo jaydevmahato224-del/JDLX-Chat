@@ -544,6 +544,7 @@ function PollSheetBody({
     if (isGroup) {
       openGroupPoll({ id: roomId, e2e_secret: groupSecret, poll: { payload, counts: Array(size) } })
         .then((value) => { if (live) setDecoded(value) })
+        .catch(() => { if (live) setDecoded(null) })
     } else {
       const conv = (activeConversation && sameId(activeConversation.id, roomId) ? activeConversation : null)
         || (conversations || []).find((c) => sameId(c.id, roomId))
@@ -553,6 +554,7 @@ function PollSheetBody({
         identity: identityKeypair,
         identityNeedsPassphrase,
       }).then((value) => { if (live) setDecoded(value) })
+        .catch(() => { if (live) setDecoded(null) })
     }
     return () => { live = false }
   }, [

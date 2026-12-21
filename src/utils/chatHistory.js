@@ -31,6 +31,7 @@ function openHistory() {
       }
     }
     request.onerror = () => reject(request.error)
+    request.onblocked = () => reject(new Error('History DB blocked by another tab'))
     request.onsuccess = () => resolve(request.result)
   })
 }

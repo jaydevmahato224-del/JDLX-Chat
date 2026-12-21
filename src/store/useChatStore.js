@@ -456,6 +456,7 @@ async function tickLiveLocation(get, set) {
       timeoutMs: 10000,
     })
     // 409 = ended/expired server-side: stop publishing instead of retrying.
+    if (get().liveLocation?.sessionId !== session.sessionId) return
     if (res.status === 409) {
       clearLiveLocationTimer()
       set({ liveLocation: null })
@@ -464,6 +465,7 @@ async function tickLiveLocation(get, set) {
     if (!res.ok) throw new Error('Live location update failed')
     liveLocationConsecutiveFailures = 0
   } catch {
+    if (get().liveLocation?.sessionId !== session.sessionId) return
     // GPS/network hiccup: sharing continues and the next tick retries — but
     // permission revoked indoors for minutes on end must not spin forever.
     liveLocationConsecutiveFailures += 1
@@ -2165,6 +2167,15 @@ export const useChatStore = create((set, get) => ({
       get().stopSocialRealtime()
       get().stopCallWatcher()
       get().cleanupCallResources()
+      import('./useGroupCallStore')
+        .then((m) => m.useGroupCallStore.getState().forceCleanup?.())
+        .catch(() => {})
+      get().stopLiveLocation()
+      relockAllChats()
+      releaseIdleCallMic()
+      previewDecryptCache.clear()
+      clearEncryptedMediaCache()
+      clearSwNotificationMeta().catch(() => {})
       resetSupabaseRealtimeAuth()
       resetRealtimePrivateFallback()
     }
@@ -2335,6 +2346,9 @@ export const useChatStore = create((set, get) => ({
     // session and the CallScreen can outlive an account switch).
     get().stopCallWatcher()
     get().cleanupCallResources()
+    import('./useGroupCallStore')
+      .then((m) => m.useGroupCallStore.getState().forceCleanup?.())
+      .catch(() => {})
     // End any live-location share: a signed-out device must not keep
     // publishing GPS fixes under a dead session.
     get().stopLiveLocation()
@@ -2362,8 +2376,8 @@ export const useChatStore = create((set, get) => ({
     clearEncryptedMediaCache()
     // Drop this APK device's FCM token before the session is cleared, so a
     // signed-out phone cannot keep receiving the previous account's messages.
-    disableChatNativePush().catch(() => {})
     const token = getMemoryChatToken() || get().chatToken
+    disableChatNativePush(token).catch(() => {})
     if (isManual && uid) {
       // A user-initiated logout removes offline chat data and the local E2EE
       // private key. Automatic session expiry keeps the key so re-login can
@@ -2518,8 +2532,9 @@ export const useChatStore = create((set, get) => ({
     if (!roomId || !peerKey) return
     let identity = get().identityKeypair
     if (!identity) {
+      if (get().identityNeedsPassphrase) return
       const uid = get().chatUser?.id
-      identity = uid ? await getOrCreateIdentityKeypair(uid, null, { extractable: true }) : null
+      identity = uid ? await ensureLocalIdentity(get, set) : null
       if (identity) {
         set({
           identityKeypair: identity,
@@ -2734,14 +2749,16 @@ export const useChatStore = create((set, get) => ({
               }
             }
             // Initial backup on a device whose identity was born non-extractable:
-            // mint a backed-up pair atomically, seal it under PIN, and keep only
-            // the non-extractable hardened copy locally.
-            const minted = await createBackedUpIdentityKeypair(uid, pin)
+            // mint a backed-up pair and seal it under PIN, but only persist the
+            // hardened copy locally AFTER POST /chat/keys succeeds.
+            const minted = await createBackedUpIdentityKeypair(uid, pin, { persist: false })
             if (!minted?.identity || !minted?.encryptedBackup) {
               return { success: false, error: 'Could not create encrypted recovery backup' }
             }
             nextIdentity = minted.identity
-            targetPublicKeyB64 = minted.identity.publicKeyB64
+            jwkPrivate = minted.jwkPrivate
+            jwkPublic = minted.jwkPublic
+            targetPublicKeyB64 = minted.publicKeyB64 || minted.identity.publicKeyB64
             encryptedBackup = minted.encryptedBackup
           }
         }
@@ -4336,6 +4353,8 @@ export const useChatStore = create((set, get) => ({
             const lastDeliveredId = Number(payload?.last_delivered_id)
             if (!payload || !Number.isFinite(lastDeliveredId) || lastDeliveredId <= 0) return
             if (currentMyId && sameId(payload.user_id, currentMyId)) return
+            if (payload.room_id != null && !sameId(payload.room_id, roomId)) return
+            if (payload.user_id != null && !isAuthorizedRoomBroadcastSender(get().activeConversation, currentMyId, payload.user_id)) return
 
             if (currentMyId && roomId) {
               setStoredDeliveredId(currentMyId, roomId, lastDeliveredId)
@@ -4484,7 +4503,8 @@ export const useChatStore = create((set, get) => ({
           .on('broadcast', { event: 'view_once_consumed' }, (ev) => {
             const mid = ev?.payload?.message_id
             const evRoomId = ev?.payload?.room_id || roomId
-            if (!mid) return
+            if (!mid || !sameId(evRoomId, roomId)) return
+            if (ev?.payload?.user_id != null && !isAuthorizedRoomBroadcastSender(get().activeConversation, get().chatUser?.id, ev.payload.user_id)) return
             markVoConsumedEverywhere(set, get().chatUser?.id, evRoomId, mid)
           })
           .on('presence', { event: 'sync' }, () => {
@@ -4768,8 +4788,20 @@ export const useChatStore = create((set, get) => ({
             // Replace-by-id so edits, deletions and reaction updates apply.
             const byId = new Map(redecryptedExisting.map((m) => [m.id, m]))
             decrypted.forEach((m) => byId.set(m.id, m))
-            const merged = [...byId.values()].sort(sortChatMessages)
-            set({ messages: merged })
+            const merged = pruneMessagesByClearWatermark(
+              [...byId.values()].sort(sortChatMessages),
+              get().clearedUptoByRoom?.[String(roomId)]
+            )
+            const myIdForPoll = get().chatUser?.id
+            const typingPeerId = get().peerTypingUserId
+            const clearPeerTyping = decrypted.some((m) => (
+              m && !isOwnChatMessage(m, myIdForPoll)
+              && (!typingPeerId || sameId(m.user_id, typingPeerId))
+            ))
+            set({
+              messages: merged,
+              ...(clearPeerTyping ? { peerTyping: false, peerTypingUserId: null, peerTypingName: '' } : {}),
+            })
             const uid = get().chatUser?.id
             if (uid) {
               setCachedMessages(uid, roomId, merged)
@@ -4871,10 +4903,11 @@ export const useChatStore = create((set, get) => ({
     const now = Date.now()
     if (now - (get()._lastTypingSentAt || 0) < 1500) return
 
-    // Instant Supabase WebSocket broadcast (<10ms); only advance throttle once channel exists
+    // Instant Supabase WebSocket broadcast (<10ms); advance throttle for both
+    // WS and REST /typing fallback so keystrokes never flood POST /typing.
+    set({ _lastTypingSentAt: now })
     const roomChannel = get().supabaseRoomChannel
     if (roomChannel && sameId(get().realtimeRoomId, target)) {
-      set({ _lastTypingSentAt: now })
       const me = get().chatUser
       roomChannel.send({
         type: 'broadcast',
@@ -5310,13 +5343,18 @@ export const useChatStore = create((set, get) => ({
       })
       const json = await res.json()
       if (!res.ok || !json.success) {
-        // Revert on error — only while the same room is still on screen;
-        // prevMessages is a snapshot of that room, never of the current one.
+        // Revert only this message's reactions so concurrent messages/edits survive.
         if (sameId(get().activeRoomId, reactionRoomId)) {
-          set({ messages: prevMessages })
+          const origReactions = prevMessages.find((m) => sameId(m.id, messageId))?.reactions || []
+          set({
+            messages: get().messages.map((m) =>
+              sameId(m.id, messageId) ? { ...m, reactions: origReactions } : m
+            )
+          })
         }
         return false
       }
+      if (!sameId(get().activeRoomId, reactionRoomId)) return true
       const serverReactions = json.data?.reactions || optimisticReactions
       set({
         messages: get().messages.map((m) =>
@@ -5325,9 +5363,14 @@ export const useChatStore = create((set, get) => ({
       })
       return true
     } catch (e) {
-      // Revert on network failure (same room guard as above)
+      // Revert only this message's reactions (same room guard as above)
       if (sameId(get().activeRoomId, reactionRoomId)) {
-        set({ messages: prevMessages })
+        const origReactions = prevMessages.find((m) => sameId(m.id, messageId))?.reactions || []
+        set({
+          messages: get().messages.map((m) =>
+            sameId(m.id, messageId) ? { ...m, reactions: origReactions } : m
+          )
+        })
       }
       console.warn('Reaction error:', e)
       return false
@@ -5455,9 +5498,13 @@ export const useChatStore = create((set, get) => ({
       if (failedDuplicate) {
         inFlightSendKeys.delete(sendKey)
         ownsSendKey = false
+        const effectiveOptions = {
+          ...sendOptions,
+          viewOnce: sendOptions?.viewOnce ?? Boolean(failedDuplicate.view_once),
+        }
         return get().sendRoomMessage(
           roomId, text, mediaUrl, messageType, replyToId,
-          failedDuplicate.id, failedDuplicate._clientId, false, fromReconnect, senderId
+          failedDuplicate.id, failedDuplicate._clientId, false, fromReconnect, senderId, effectiveOptions
         )
       }
     }
@@ -5721,8 +5768,12 @@ export const useChatStore = create((set, get) => ({
           inFlightTempSendIds.delete(existingTempId)
           ownsTempId = false
         }
+        const effectiveOptions = {
+          ...sendOptions,
+          viewOnce: sendOptions?.viewOnce ?? Boolean(existingBubble?.view_once),
+        }
         return await get().sendRoomMessage(
-          targetRoomId, text, mediaUrl, messageType, replyToId, tempId, clientMessageId, false, fromReconnect, senderId
+          targetRoomId, text, mediaUrl, messageType, replyToId, tempId, clientMessageId, false, fromReconnect, senderId, effectiveOptions
         )
       }
 
@@ -7221,8 +7272,8 @@ export const useChatStore = create((set, get) => ({
     if (call.state !== 'active') return false
 
     const sameSdp = (a, b) => String(a || '').trim() === String(b || '').trim()
-    const remoteAlreadyThisOffer = pc.remoteDescription
-      && sameSdp(pc.remoteDescription.sdp, get().sanitizeRemoteSdp(offerSdp))
+    const remoteAlreadyThisOffer = (callAppliedOfferSdp && sameSdp(callAppliedOfferSdp, offerSdp))
+      || (pc.remoteDescription && sameSdp(pc.remoteDescription.sdp, get().sanitizeRemoteSdp(offerSdp)))
     const hasLocalAnswer = pc.localDescription?.type === 'answer'
     if (remoteAlreadyThisOffer && callRestartPostedAnswerSdp) return false
 
@@ -7235,6 +7286,7 @@ export const useChatStore = create((set, get) => ({
         answerSdp = pc.localDescription.sdp
       } else {
         if (pc.signalingState !== 'stable') return false
+        callRestartPostedAnswerSdp = null
         await pc.setRemoteDescription({ type: 'offer', sdp: get().sanitizeRemoteSdp(offerSdp) })
         if (get().callPeerConnection !== pc) return false
         callAppliedOfferSdp = offerSdp
@@ -8474,6 +8526,7 @@ export const useChatStore = create((set, get) => ({
     const actionKey = `${callId || 'latest'}:${action}`
     if (get().callDeepLinkHandled === actionKey) return { success: true }
     if (get().activeCall?.state === 'active' || get().activeCall?.state === 'connecting') {
+      setNativeCallLockScreenMode(false)
       return { success: true }
     }
     set({ callDeepLinkHandled: actionKey })
@@ -8507,6 +8560,11 @@ export const useChatStore = create((set, get) => ({
         set({ callDeepLinkHandled: null })
         setNativeCallLockScreenMode(false)
         return { success: false, error: 'This call is no longer ringing.' }
+      }
+      if ((action === 'answer' || action === 'decline') && !callId) {
+        set({ callDeepLinkHandled: null })
+        setNativeCallLockScreenMode(false)
+        return { success: false, error: 'Missing call identifier.' }
       }
       if (callId && String(call.call_id) !== String(callId)) {
         set({ callDeepLinkHandled: null })
@@ -8630,7 +8688,7 @@ export const useChatStore = create((set, get) => ({
         // by polling again. Everything else (500, 502, 429, a proxy error page
         // that is not even JSON) is transient — breaking on it used to kill
         // incoming calls for the rest of the session after one bad response.
-        if (res.status === 401 || res.status === 403) break
+        if (res.status === 403 || (res.status === 401 && !get().chatToken)) break
         const json = await res.json().catch(() => null)
         if (abort.signal.aborted || currentCall !== get().activeCall) continue
         if (!res.ok || !json || !json.success) {
@@ -8653,7 +8711,7 @@ export const useChatStore = create((set, get) => ({
         }
         if (
           call.state === 'ringing'
-          && call.caller_id !== get().chatUser?.id
+          && !sameId(call.caller_id, get().chatUser?.id)
           && !get().activeCall
         ) {
           set({
@@ -9063,6 +9121,7 @@ export const useChatStore = create((set, get) => ({
   // ── Innovation Order 2 Actions (#1 Secret Message Capsule, #5 Our Memories) ──
   fetchRoomCapsules: async (roomId) => {
     const token = get().chatToken
+    const accountId = get().chatUser?.id
     if (!token || !roomId) return []
     const prevList = get().capsulesByRoom?.[roomId]?.capsules || []
     set({ capsulesLoading: true })
@@ -9072,6 +9131,7 @@ export const useChatStore = create((set, get) => ({
         timeoutMs: 12000,
       })
       const json = await res.json().catch(() => null)
+      if (!sameId(get().chatUser?.id, accountId)) return []
       if (res.ok && json?.success && json.data) {
         const rawList = Array.isArray(json.data.capsules) ? json.data.capsules : []
         const activeConv = (
@@ -9097,6 +9157,7 @@ export const useChatStore = create((set, get) => ({
             }
           })
         )
+        if (!sameId(get().chatUser?.id, accountId)) return []
         const hadPending = prevList.some((c) => c.status === 'scheduled')
         const newlyUnlocked = decryptedList.some(
           (c) => c.status === 'unlocked' && c.unlocked_message_id && !get().messages.some((m) => sameId(m.id, c.unlocked_message_id))
@@ -9243,6 +9304,7 @@ export const useChatStore = create((set, get) => ({
 
   fetchMemories: async (filters = {}) => {
     const token = get().chatToken
+    const accountId = get().chatUser?.id
     if (!token) return []
     set({ memoriesLoading: true })
     try {
@@ -9258,8 +9320,9 @@ export const useChatStore = create((set, get) => ({
         timeoutMs: 12000,
       })
       const json = await res.json().catch(() => null)
+      const uid = get().chatUser?.id
+      if (!sameId(uid, accountId)) return []
       if (res.ok && json?.success && json.data) {
-        const uid = get().chatUser?.id
         let identity = get().identityKeypair
         if (!identity && uid) {
           identity = await readIdentity(uid).catch(() => null)
@@ -9278,6 +9341,7 @@ export const useChatStore = create((set, get) => ({
             }
           })
         )
+        if (!sameId(get().chatUser?.id, accountId)) return []
         set({
           memoriesLoading: false,
           memories: decrypted,
@@ -9305,7 +9369,10 @@ export const useChatStore = create((set, get) => ({
         if (get().identityNeedsPassphrase) {
           return { success: false, error: 'Please unlock your E2EE Recovery PIN first to encrypt saved memories.' }
         }
-        identity = await getOrCreateIdentityKeypair(uid, null, { extractable: true })
+        identity = await ensureLocalIdentity(get, set)
+        if (!identity) {
+          return { success: false, error: 'Please unlock your E2EE Recovery PIN first to encrypt saved memories.' }
+        }
         if (identity) {
           set({
             identityKeypair: identity,

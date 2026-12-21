@@ -98,11 +98,11 @@ export async function ensureLocationPermission() {
   if (isCapacitorNative()) {
     try {
       const plugin = await loadGeolocationPlugin()
-      await plugin.requestPermissions({ permissions: ['coarse', 'fine'] })
+      await plugin.requestPermissions({ permissions: ['location', 'coarseLocation'] })
     } catch {
       /* re-checked below */
     }
-    if (normalizeLocationPermissionState(await getPermissionState().catch(() => null)) === 'granted') {
+    if ((await getPermissionState().catch(() => 'prompt')) === 'granted') {
       return true
     }
     throw deniedError()

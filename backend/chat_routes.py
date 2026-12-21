@@ -3797,6 +3797,11 @@ def chat_change_password():
             "UPDATE chat_refresh_tokens SET revoked = 1 WHERE user_id = ?",
             (user_id,),
         )
+        # Also remove FCM push tokens so a password change stops pushes on all devices immediately.
+        cursor.execute(
+            "DELETE FROM chat_push_tokens WHERE chat_user_id = ?",
+            (user_id,),
+        )
         invalidate_chat_auth_cache(user_id)
         log_chat_security_event(
             conn,
@@ -4583,8 +4588,18 @@ def edit_chat_message(message_id):
             return error_response("You can only edit your own messages", 403)
         if msg.get('deleted'):
             return error_response("Deleted messages cannot be edited", 400)
-        if msg.get('message_type') != 'text':
-            return error_response("Only text messages can be edited", 400)
+        msg_type = msg.get('message_type') or 'text'
+        if msg_type != 'text':
+            # Allow caption-only edits on encrypted (enc:v2:) photo/video messages;
+            # media_url stays untouched on the server.
+            is_enc_caption_edit = (
+                msg_type in ('image', 'video')
+                and not msg.get('view_once')
+                and isinstance(new_text, str)
+                and new_text.startswith('enc:v2:')
+            )
+            if not is_enc_caption_edit:
+                return error_response("Only text messages can be edited", 400)
 
         try:
             created = datetime.datetime.fromisoformat(
@@ -4604,7 +4619,7 @@ def edit_chat_message(message_id):
             """UPDATE official_chat_messages
                SET message = ?, edited_at = CURRENT_TIMESTAMP, updated_at = ?
                WHERE id = ?""",
-            (new_text, datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S'), message_id)
+            (new_text, int(time.time()), message_id)
         )
 
         # Keep the inbox preview in sync when the edited message is the latest.
@@ -6080,8 +6095,26 @@ def remove_chat_group_member(room_id, member_id):
              f"You were removed from the group \"{group['title']}\"")
         )
         remaining_ids = _group_member_ids(cursor, room_id)
+        now_gc_ts = int(time.time())
+        left_group_calls = cursor.execute(
+            """UPDATE official_chat_group_call_participants
+                  SET state = 'left'
+                WHERE user_id = ? AND state IN ('invited', 'joined')
+                  AND group_call_id IN (
+                      SELECT id FROM official_chat_group_calls WHERE room_id = ? AND state != 'ended'
+                  )
+               RETURNING group_call_id""",
+            (member_id, room_id),
+        ).fetchall()
+        affected_calls = {int(r['group_call_id']) for r in left_group_calls}
+        for gcid in affected_calls:
+            _group_call_maybe_end(cursor, gcid, now_gc_ts)
         record_group_event(cursor, room_id, 'member_removed')
         conn.commit()
+        for gcid in affected_calls:
+            _group_call_broadcast(remaining_ids, "group_call_participant_left", {
+                "group_call_id": gcid, "room_id": room_id, "user_id": member_id,
+            })
         _broadcast_group_metadata_update(room_id, [*remaining_ids, member_id], action='member_removed', actor_id=my_id)
         return success_response(_group_details(cursor, room_id, my_id), "Member removed")
     finally:
@@ -6164,11 +6197,29 @@ def leave_chat_group(room_id):
                     (room_id,)
                 )
         remaining_ids = _group_member_ids(cursor, room_id)
+        now_gc_ts = int(time.time())
+        left_group_calls = cursor.execute(
+            """UPDATE official_chat_group_call_participants
+                  SET state = 'left'
+                WHERE user_id = ? AND state IN ('invited', 'joined')
+                  AND group_call_id IN (
+                      SELECT id FROM official_chat_group_calls WHERE room_id = ? AND state != 'ended'
+                  )
+               RETURNING group_call_id""",
+            (my_id, room_id),
+        ).fetchall()
+        affected_calls = {int(r['group_call_id']) for r in left_group_calls}
+        for gcid in affected_calls:
+            _group_call_maybe_end(cursor, gcid, now_gc_ts)
         if remaining_ids:
             record_group_event(cursor, room_id, 'member_left')
         else:
             cursor.execute('DELETE FROM official_chat_group_events WHERE room_id=?', (room_id,))
         conn.commit()
+        for gcid in affected_calls:
+            _group_call_broadcast(remaining_ids, "group_call_participant_left", {
+                "group_call_id": gcid, "room_id": room_id, "user_id": my_id,
+            })
         _broadcast_group_metadata_update(room_id, [*remaining_ids, my_id], action='member_left', actor_id=my_id)
         return success_response(
             {'room_id': room_id, 'new_creator_id': new_creator_id},
@@ -7351,7 +7402,7 @@ def remove_chat_friend(target_id):
     conn = get_db()
     try:
         cursor = conn.cursor()
-        cursor.execute(
+        removed_rows = cursor.execute(
             """DELETE FROM official_chat_friend_requests
                WHERE status = 'accepted'
                  AND ? NOT IN (SELECT id FROM chat_users WHERE role = 'team_system')
@@ -7359,8 +7410,8 @@ def remove_chat_friend(target_id):
                    OR (sender_id = ? AND receiver_id = ?))
                RETURNING id""",
             (target_id, my_id, target_id, target_id, my_id),
-        )
-        removed = cursor.fetchone()
+        ).fetchall()
+        removed = removed_rows[0] if removed_rows else None
         if not removed:
             return error_response("Friendship not found", 404)
 
@@ -7558,6 +7609,7 @@ def _delete_chat_room_scope(cursor, room_id):
         "official_chat_read_state",
         "chat_typing",
         "official_chat_calls",
+        "official_chat_live_locations",
         "chat_message_capsules",
         "chat_reconnect_room_state",
         "chat_reconnect_deliveries",
@@ -7565,6 +7617,23 @@ def _delete_chat_room_scope(cursor, room_id):
         "chat_safety_domain_reports",
     ):
         cursor.execute(f"DELETE FROM {table} WHERE room_id = ?", (room_id,))
+    cursor.execute(
+        """DELETE FROM official_chat_direct_poll_votes
+           WHERE poll_row_id IN (SELECT id FROM official_chat_direct_polls WHERE room_id = ?)""",
+        (room_id,),
+    )
+    cursor.execute("DELETE FROM official_chat_direct_polls WHERE room_id = ?", (room_id,))
+    cursor.execute(
+        """DELETE FROM official_chat_group_call_signals
+           WHERE group_call_id IN (SELECT id FROM official_chat_group_calls WHERE room_id = ?)""",
+        (room_id,),
+    )
+    cursor.execute(
+        """DELETE FROM official_chat_group_call_participants
+           WHERE group_call_id IN (SELECT id FROM official_chat_group_calls WHERE room_id = ?)""",
+        (room_id,),
+    )
+    cursor.execute("DELETE FROM official_chat_group_calls WHERE room_id = ?", (room_id,))
     cursor.execute("DELETE FROM official_chat_group_members WHERE room_id = ?", (room_id,))
     cursor.execute("DELETE FROM official_chat_rooms WHERE id = ?", (room_id,))
 
@@ -7651,6 +7720,20 @@ def delete_chat_account_data(cursor, user_id):
     cursor.execute("DELETE FROM official_chat_read_state WHERE user_id = ?", (user_id,))
     cursor.execute("DELETE FROM chat_typing WHERE user_id = ?", (user_id,))
     cursor.execute("DELETE FROM official_chat_calls WHERE caller_id = ? OR callee_id = ?", (user_id, user_id))
+    cursor.execute("DELETE FROM official_chat_live_locations WHERE user_id = ?", (user_id,))
+    cursor.execute("DELETE FROM official_chat_direct_poll_votes WHERE user_id = ?", (user_id,))
+    cursor.execute(
+        """DELETE FROM official_chat_direct_poll_votes
+           WHERE poll_row_id IN (SELECT id FROM official_chat_direct_polls WHERE creator_id = ?)""",
+        (user_id,),
+    )
+    cursor.execute("DELETE FROM official_chat_direct_polls WHERE creator_id = ?", (user_id,))
+    cursor.execute(
+        "DELETE FROM official_chat_group_call_signals WHERE from_user_id = ? OR to_user_id = ?",
+        (user_id, user_id),
+    )
+    cursor.execute("DELETE FROM official_chat_group_call_participants WHERE user_id = ?", (user_id,))
+    cursor.execute("UPDATE official_chat_group_calls SET initiator_id = 0 WHERE initiator_id = ?", (user_id,))
     cursor.execute("DELETE FROM chat_message_capsules WHERE sender_id = ? OR recipient_id = ?", (user_id, user_id))
     cursor.execute("DELETE FROM chat_reconnect_room_state WHERE user_id = ?", (user_id,))
     cursor.execute("DELETE FROM chat_reconnect_deliveries WHERE user_id = ?", (user_id,))
@@ -7668,6 +7751,7 @@ def delete_chat_account_data(cursor, user_id):
     cursor.execute("DELETE FROM chat_push_subscriptions WHERE chat_user_id = ?", (user_id,))
     cursor.execute("DELETE FROM chat_push_tokens WHERE chat_user_id = ?", (user_id,))
     cursor.execute("DELETE FROM chat_refresh_tokens WHERE user_id = ?", (user_id,))
+    cursor.execute("DELETE FROM chat_session_revocations WHERE user_id = ?", (user_id,))
     cursor.execute("DELETE FROM chat_user_contacts WHERE user_id = ?", (user_id,))
     cursor.execute(
         "DELETE FROM chat_contact_suggestion_alerts WHERE user_id = ? OR suggested_user_id = ?",
@@ -10566,6 +10650,8 @@ def get_chat_admin_rooms():
 @admin_token_required
 def get_chat_admin_room_messages(room_id):
     """Retrieve full message history for a specific room and mark user messages as read."""
+    if denied := _require_chat_support_admin():
+        return denied
     conn = get_db()
     try:
         cursor = conn.cursor()
@@ -10581,13 +10667,20 @@ def get_chat_admin_room_messages(room_id):
         room_row = cursor.fetchone()
         if not room_row:
             return error_response("Chat room not found", 404)
-
-        # Mark user messages as read by admin/specialist
-        cursor.execute(
-            "UPDATE official_chat_messages SET is_read = 1 WHERE room_id = ? AND sender_type = 'user'",
-            (room_id,)
+        room_dict = dict(room_row)
+        room_dict.pop('e2e_secret', None)
+        is_support_room = (
+            (room_dict.get('room_type') or 'direct') != 'group'
+            and room_dict.get('user_two_id') is None
         )
-        conn.commit()
+
+        # Mark user messages as read only for official support rooms (never mutate DM/group reads on GET).
+        if is_support_room:
+            cursor.execute(
+                "UPDATE official_chat_messages SET is_read = 1 WHERE room_id = ? AND sender_type = 'user'",
+                (room_id,)
+            )
+            conn.commit()
 
         # Fetch messages
         cursor.execute(
@@ -10603,9 +10696,13 @@ def get_chat_admin_room_messages(room_id):
                 m['created_at'] = format_utc_iso(m['created_at'])
             if m.get('media_url'):
                 m['media_url'] = refresh_media_url(m['media_url'])
+            raw_msg = m.get('message') or ''
+            is_enc = isinstance(raw_msg, str) and raw_msg.startswith(('enc:v1:', 'enc:v2:'))
+            m['is_encrypted'] = is_enc
+            m['display_message'] = '[End-to-End Encrypted Message]' if is_enc else raw_msg
 
         return success_response({
-            'room': dict(room_row),
+            'room': room_dict,
             'messages': messages
         }, "Room messages retrieved")
     finally:
@@ -10615,7 +10712,9 @@ def get_chat_admin_room_messages(room_id):
 @chat_bp.route('/admin/rooms/<int:room_id>/reply', methods=['POST'])
 @admin_token_required
 def post_chat_admin_reply(room_id):
-    """Send an official admin/specialist reply into customer room."""
+    """Send an official admin/specialist reply into customer support room."""
+    if denied := _require_chat_support_admin():
+        return denied
     data = request.get_json(silent=True) or {}
     message_text = (data.get('message') or '').strip()
     specialist_name = (data.get('specialist_name') or 'JDLX Senior Specialist (Verified)').strip()[:120]
@@ -10631,10 +10730,15 @@ def post_chat_admin_reply(room_id):
     conn = get_db()
     try:
         cursor = conn.cursor()
-        cursor.execute("SELECT id, user_id FROM official_chat_rooms WHERE id = ?", (room_id,))
+        cursor.execute(
+            "SELECT id, user_id, user_two_id, COALESCE(room_type, 'direct') AS room_type FROM official_chat_rooms WHERE id = ?",
+            (room_id,),
+        )
         room = cursor.fetchone()
         if not room:
             return error_response("Room not found", 404)
+        if room['room_type'] == 'group' or room['user_two_id'] is not None:
+            return error_response("Specialist replies are only allowed in official support rooms", 403)
 
         user_id = room['user_id']
 
@@ -10688,6 +10792,8 @@ CHAT_ROOM_STATUSES = {'active', 'closed', 'flagged'}
 @admin_token_required
 def update_chat_admin_room_status(room_id):
     """Update room status ('active' | 'closed' | 'flagged') or assign specialist."""
+    if denied := _require_chat_support_admin():
+        return denied
     data = request.get_json(silent=True) or {}
     new_status = data.get('status')
     specialist = data.get('assigned_specialist')
@@ -10732,6 +10838,7 @@ def update_chat_admin_room_status(room_id):
 
         cursor.execute("SELECT * FROM official_chat_rooms WHERE id = ?", (room_id,))
         updated_room = dict(cursor.fetchone())
+        updated_room.pop('e2e_secret', None)
         return success_response(updated_room, "Room status updated")
     finally:
         conn.close()
@@ -11250,6 +11357,29 @@ def update_chat_admin_settings():
     conn = get_db()
     try:
         cursor = conn.cursor()
+        # Changing ads toggles or placements is super-admin only; compare
+        # against stored values so non-super config admins saving unrelated
+        # fields (with unchanged ads values echoed back) are not blocked.
+        _admin_role = str((getattr(request, 'admin_user', None) or {}).get('role') or '').strip().lower()
+        _ads_check_keys = [
+            *ads_updates.keys(),
+            *(k for k in (_ADS_SMARTLINK_SETTING_KEY, _ADS_INPAGE_ZONE_SETTING_KEY) if k in panel_updates),
+        ]
+        if _ads_check_keys and _admin_role != 'super_admin':
+            _ph = ','.join('?' for _ in _ads_check_keys)
+            _existing_ads = {
+                r['key']: str(r['value'] if r['value'] is not None else '')
+                for r in cursor.execute(
+                    f"SELECT key, value FROM system_settings WHERE key IN ({_ph})",
+                    _ads_check_keys,
+                ).fetchall()
+            }
+            for _ak in _ads_check_keys:
+                _new_v = ads_updates[_ak] if _ak in ads_updates else panel_updates[_ak]
+                _default_v = 'false' if _ak in _ADS_SETTING_KEYS else ''
+                _old_v = _existing_ads.get(_ak, _default_v)
+                if str(_new_v) != _old_v:
+                    return error_response("Advertising settings require a super admin", 403)
         # Cross-check panel SHA-256 against the local served APK whenever
         # apk_download_url points directly to /api/chat/download/apk.
         if 'apk_sha256' in panel_updates or 'apk_download_url' in panel_updates:
@@ -11836,6 +11966,8 @@ def get_chat_admin_retention_status():
 @admin_token_required
 def run_chat_admin_retention():
     """Force the retention sweep now (same policy the daily auto-sweep uses)."""
+    if denied := _require_chat_config_admin():
+        return denied
     summary = _run_chat_retention_sweep(force=True)
     if summary is None:
         return error_response("Retention sweep could not be completed", 500)
@@ -11904,6 +12036,8 @@ def get_chat_admin_security_events():
 @admin_token_required
 def resolve_chat_admin_security_event(event_id):
     """Mark a security event as resolved and record who did it."""
+    if denied := _require_chat_config_admin():
+        return denied
     admin_user = getattr(request, 'admin_user', None) or {}
     admin_id = admin_user.get('user_id') or admin_user.get('sub')
     conn = get_db()
@@ -11975,6 +12109,8 @@ def get_chat_admin_blocked_users():
 @admin_token_required
 def admin_unblock_user(user_id):
     """Admin-wide unblock: remove all block rows involving this user as blocked."""
+    if denied := _require_chat_config_admin():
+        return denied
     conn = get_db()
     try:
         cursor = conn.cursor()
@@ -12625,6 +12761,7 @@ _CONFIRMED_PAYLOADS = """
     JOIN devices d ON d.user_id = s.user_id AND d.family_id = s.family_id
     JOIN official_chat_messages m ON m.id = s.message_id AND m.room_id = s.room_id
     WHERE s.room_id = ? AND m.archived = 0 AND COALESCE(m.deleted, 0) = 0
+      AND COALESCE(m.view_once, 0) = 0
       AND unixepoch(m.created_at) < unixepoch() - ?
     GROUP BY s.message_id, s.version HAVING COUNT(*) = (SELECT COUNT(*) FROM devices)
 """
@@ -12695,7 +12832,7 @@ def confirm_room_saves(room_id):
         rows = cursor.execute(
             f"""SELECT id, room_id, message, media_url FROM official_chat_messages
                 WHERE room_id = ? AND id IN ({marks}) AND archived = 0
-                AND COALESCE(deleted, 0) = 0 AND sender_type = 'user'
+                AND COALESCE(deleted, 0) = 0 AND COALESCE(view_once, 0) = 0 AND sender_type = 'user'
                 AND id NOT IN (SELECT message_id FROM chat_message_hides WHERE user_id = ?)
                 AND id > COALESCE((SELECT cleared_upto_id FROM official_chat_room_clears
                                    WHERE room_id = ? AND user_id = ?), 0)""",
@@ -13271,8 +13408,12 @@ def chat_call_ice_candidate(room_id):
             except Exception as bcast_err:
                 logger.debug("ICE broadcast failed for %s: %s", peer_id, bcast_err)
 
-        # Keep the stored candidate list bounded to the most recent entries so
-        # /call/state stays lean during long calls with multiple ICE restarts.
+        # Atomically merge candidates under BEGIN IMMEDIATE so concurrent
+        # caller/callee trickle ICE writes cannot overwrite each other.
+        try:
+            cursor.execute("BEGIN IMMEDIATE")
+        except Exception:
+            pass
         cursor.execute(
             "SELECT candidates FROM official_chat_calls WHERE id = ?",
             (call_id,)
@@ -13412,7 +13553,8 @@ def chat_call_state(room_id):
                              )
                            AND c.id = COALESCE(?, c.id)
                            ORDER BY c.id DESC LIMIT 1"""
-        cursor.execute(call_state_sql, (room_id, my_id, my_id, request.args.get("call_id")))
+        requested_call_id = request.args.get("call_id") or None
+        cursor.execute(call_state_sql, (room_id, my_id, my_id, requested_call_id))
         call = cursor.fetchone()
         if not call:
             return success_response({"state": "idle"}, "No call")
@@ -13451,7 +13593,8 @@ def chat_call_state(room_id):
                 # offer/state call retires the row.
                 logger.warning("Call expiry update failed, reporting idle: %s", expiry_err)
                 return success_response({"state": "idle"}, "Call expired")
-            cursor.execute(call_state_sql, (room_id, my_id, my_id, request.args.get("call_id")))
+            requested_call_id = request.args.get("call_id") or None
+            cursor.execute(call_state_sql, (room_id, my_id, my_id, requested_call_id))
             call = cursor.fetchone()
             if not call:
                 return success_response({"state": "idle"}, "No call")
@@ -13573,6 +13716,13 @@ def chat_live_location_start(room_id):
         room, err = _live_location_room(cursor, room_id, my_id)
         if err:
             return err
+        if (room.get('room_type') or 'direct') == 'group':
+            if room.get('only_admins_post') and not _group_member_is_admin(cursor, room_id, my_id):
+                return error_response("Only group admins can share live location in this group", 403)
+        elif room.get('user_two_id') is not None:
+            peer_id = room['user_two_id'] if int(room['user_id']) == my_id else room['user_id']
+            if chat_block_exists(cursor, my_id, peer_id):
+                return error_response("You cannot share live location with this user", 403)
         now_ts = int(time.time())
         cursor.execute(
             "SELECT * FROM official_chat_live_locations WHERE session_id = ?",
@@ -13842,6 +13992,10 @@ def _direct_poll_room(cursor, room_id, my_id):
         return None, error_response("Chat room not found", 404)
     if not allowed or room.get('room_type') != 'direct':
         return None, error_response("Direct chat not found", 404)
+    if room.get('user_two_id') is not None:
+        peer_id = room['user_two_id'] if int(room['user_id']) == my_id else room['user_id']
+        if chat_block_exists(cursor, my_id, peer_id):
+            return None, error_response("You cannot use polls with this user", 403)
     return room, None
 
 
@@ -14406,6 +14560,8 @@ def chat_group_call_start(room_id):
 def chat_group_call_invite(room_id, group_call_id):
     """Add people to a live group call (same invite-time participant limit)."""
     my_id = request.chat_user['user_id']
+    if not check_chat_rate_limit("group_call_invite", f"user_{my_id}", max_requests=20, window_seconds=60):
+        return error_response("Too many invite attempts. Please wait a moment.", 429)
     data = request.get_json(silent=True) or {}
     invitees = _group_call_parse_invitees(data, my_id)
     if invitees is None:
@@ -14577,6 +14733,8 @@ def chat_group_call_decline(room_id, group_call_id):
 def chat_group_call_signal(room_id, group_call_id):
     """Relay one per-pair signal (offer/answer/ice/media) to its target peer."""
     my_id = request.chat_user['user_id']
+    if not check_chat_rate_limit("group_call_signal", f"user_{my_id}", max_requests=240, window_seconds=60):
+        return error_response("Too many call signals. Please wait a moment.", 429)
     data = request.get_json(silent=True) or {}
     kind = str(data.get('kind') or '')
     if kind not in ('offer', 'answer', 'ice', 'media'):
@@ -14621,13 +14779,18 @@ def chat_group_call_signal(room_id, group_call_id):
             return error_response("That person is not in the call yet", 409)
 
         if batch_payloads:
-            cursor.executemany(
-                """INSERT INTO official_chat_group_call_signals
+            placeholders = ", ".join("(?, ?, ?, 'ice', ?)" for _ in batch_payloads)
+            flat_params = []
+            for item in batch_payloads:
+                flat_params.extend((group_call_id, my_id, to_user_id, item))
+            inserted_rows = cursor.execute(
+                f"""INSERT INTO official_chat_group_call_signals
                        (group_call_id, from_user_id, to_user_id, kind, payload)
-                   VALUES (?, ?, ?, 'ice', ?)""",
-                [(group_call_id, my_id, to_user_id, item) for item in batch_payloads],
-            )
-            signal_id = cursor.lastrowid
+                   VALUES {placeholders}
+                   RETURNING id""",
+                tuple(flat_params),
+            ).fetchall()
+            signal_id = max(int(r['id']) for r in inserted_rows) if inserted_rows else None
             _group_call_touch(cursor, group_call_id, my_id, now_ts)
             conn.commit()
             _group_call_broadcast([to_user_id], "group_call_signal", {
@@ -14776,23 +14939,27 @@ def chat_group_call_state(room_id, group_call_id):
             since_id = max(0, int(request.args.get('since') or 0))
         except (TypeError, ValueError):
             since_id = 0
-        cursor.execute(
-            """SELECT id, from_user_id, to_user_id, kind, payload
-                 FROM official_chat_group_call_signals
-                WHERE group_call_id = ? AND id > ?
-                ORDER BY id ASC LIMIT 200""",
-            (group_call_id, since_id),
-        )
-        signals = [
-            {
-                'id': row['id'],
-                'from_user_id': row['from_user_id'],
-                'to_user_id': row['to_user_id'],
-                'kind': row['kind'],
-                'payload': row['payload'],
-            }
-            for row in cursor.fetchall()
-        ]
+        if my_state in ('joined', 'invited'):
+            cursor.execute(
+                """SELECT id, from_user_id, to_user_id, kind, payload
+                     FROM official_chat_group_call_signals
+                    WHERE group_call_id = ? AND id > ?
+                      AND (to_user_id = ? OR from_user_id = ?)
+                    ORDER BY id ASC LIMIT 200""",
+                (group_call_id, since_id, my_id, my_id),
+            )
+            signals = [
+                {
+                    'id': row['id'],
+                    'from_user_id': row['from_user_id'],
+                    'to_user_id': row['to_user_id'],
+                    'kind': row['kind'],
+                    'payload': row['payload'],
+                }
+                for row in cursor.fetchall()
+            ]
+        else:
+            signals = []
         payload = _group_call_public(cursor, gc)
         payload['state'] = effective
         payload['signals'] = signals

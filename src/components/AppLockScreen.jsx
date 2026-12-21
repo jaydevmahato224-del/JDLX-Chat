@@ -2,15 +2,16 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { Delete, KeyRound, Loader2, Lock, LogOut } from 'lucide-react'
 import { useChatStore } from '../store/useChatStore'
 import {
+  APP_LOCK_MAX_ATTEMPTS,
   checkBiometricAvailable,
+  getPinLockoutState,
   isBiometricUnlockEnabled,
+  recordPinFailure,
+  resetPinLockout,
   unlockAppLock,
   verifyAppLockPin,
   verifyBiometric,
 } from '../utils/appLock'
-
-const MAX_ATTEMPTS = 5
-const LOCKOUT_MS = 30000
 
 /**
  * Shared PIN dots + numeric keypad used by the lock screen and the PIN
@@ -73,8 +74,8 @@ export default function AppLockScreen() {
   const disableAppLock = useChatStore((s) => s.disableAppLock)
   const [pin, setPin] = useState('')
   const [error, setError] = useState('')
-  const [attempts, setAttempts] = useState(0)
-  const [lockoutUntil, setLockoutUntil] = useState(0)
+  const [attempts, setAttempts] = useState(() => getPinLockoutState().attempts)
+  const [lockoutUntil, setLockoutUntil] = useState(() => getPinLockoutState().lockoutUntil)
   const [nowTick, setNowTick] = useState(() => Date.now())
   const [submitting, setSubmitting] = useState(false)
   const [biometricBusy, setBiometricBusy] = useState(false)
@@ -112,12 +113,13 @@ export default function AppLockScreen() {
   }, [resetArmed])
 
   const handleUnlocked = useCallback(() => {
+    resetPinLockout()
     unlockAppLock()
     setAppLockUnlocked(true)
   }, [setAppLockUnlocked])
 
   const submitPin = useCallback(async (candidate) => {
-    if (submitting || lockoutUntil > Date.now()) return
+    if (submitting || Math.max(lockoutUntil, getPinLockoutState().lockoutUntil) > Date.now()) return
     if (!candidate || candidate.length < 4) {
       setError('Enter your 4–6 digit PIN')
       return
@@ -130,21 +132,20 @@ export default function AppLockScreen() {
         handleUnlocked()
         return
       }
-      const nextAttempts = attempts + 1
-      setAttempts(nextAttempts)
+      const res = recordPinFailure()
+      setAttempts(res.attempts)
       setPin('')
-      if (nextAttempts >= MAX_ATTEMPTS) {
-        setLockoutUntil(Date.now() + LOCKOUT_MS)
+      if (res.lockedOut) {
+        setLockoutUntil(res.lockoutUntil)
         setNowTick(Date.now())
-        setAttempts(0)
         setError('Too many incorrect attempts. Wait 30 seconds and try again.')
       } else {
-        setError(`Incorrect PIN. ${MAX_ATTEMPTS - nextAttempts} attempt${MAX_ATTEMPTS - nextAttempts === 1 ? '' : 's'} left.`)
+        setError(`Incorrect PIN. ${APP_LOCK_MAX_ATTEMPTS - res.attempts} attempt${APP_LOCK_MAX_ATTEMPTS - res.attempts === 1 ? '' : 's'} left.`)
       }
     } finally {
       setSubmitting(false)
     }
-  }, [attempts, handleUnlocked, lockoutUntil, submitting])
+  }, [handleUnlocked, lockoutUntil, submitting])
 
   const handleKey = useCallback((key) => {
     if (lockedOut || submitting) return
@@ -212,7 +213,7 @@ export default function AppLockScreen() {
         ) : error ? (
           <p className="text-xs font-semibold text-rose-400">{error}</p>
         ) : attempts > 0 ? (
-          <p className="text-xs text-zinc-500">{MAX_ATTEMPTS - attempts} attempts remaining</p>
+          <p className="text-xs text-zinc-500">{APP_LOCK_MAX_ATTEMPTS - attempts} attempts remaining</p>
         ) : null}
       </div>
 

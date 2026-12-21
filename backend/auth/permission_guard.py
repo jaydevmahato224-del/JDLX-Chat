@@ -6,19 +6,21 @@ from auth.role_guard import _current_user_claims, ADMIN_ROLES
 
 def _has_permission(user_id, permission_name):
     conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute(
-        '''
-        SELECT 1
-        FROM admin_permissions
-        WHERE admin_id = ? AND permission = ?
-        LIMIT 1
-        ''',
-        (user_id, permission_name),
-    )
-    row = cursor.fetchone()
-    conn.close()
-    return row is not None
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            '''
+            SELECT 1
+            FROM admin_permissions
+            WHERE admin_id = ? AND permission = ?
+            LIMIT 1
+            ''',
+            (user_id, permission_name),
+        )
+        row = cursor.fetchone()
+        return row is not None
+    finally:
+        conn.close()
 
 
 def require_permission(permission_name):

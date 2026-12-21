@@ -44,7 +44,13 @@ def normalize_role(role):
 # Same rule as app._decode_candidate_tokens: warehouse/partner tokens share
 # the signing secret but are a different session domain (claims carry `type`
 # instead of `user_id`) and must never authenticate a storefront/admin route.
-NON_STOREFRONT_TOKEN_TYPES = ("warehouse", "warehouse_staff")
+NON_STOREFRONT_TOKEN_TYPES = (
+    "warehouse",
+    "warehouse_staff",
+    "official_chat",
+    "official_chat_refresh",
+    "official_chat_google_signup",
+)
 
 
 def _is_non_storefront_token(payload):
@@ -78,7 +84,12 @@ def _decode_bearer_token():
     secret = get_jwt_secret()
     for token in candidates:
         try:
-            payload = jwt.decode(token, secret, algorithms=["HS256"])
+            payload = jwt.decode(
+                token,
+                secret,
+                algorithms=["HS256"],
+                options={"require": ["exp"]},
+            )
         except Exception:
             continue
         if _is_non_storefront_token(payload):
@@ -126,11 +137,17 @@ def _current_user_claims():
                 conn = get_db()
                 try:
                     row = conn.execute("SELECT role, min_token_iat FROM users WHERE id = ?", (user_id,)).fetchone()
-                    if row:
-                        if normalize_role(row["role"]) != claims["role"]:
-                            # Role change ho gaya hai — naya token issue karo, purana reject
-                            return None, ("Session expired. Please login again.", 401)
-                        if row["min_token_iat"] and claims.get("iat") and claims["iat"] < row["min_token_iat"]:
+                    if not row:
+                        return None, ("Session expired. Please login again.", 401)
+                    if normalize_role(row["role"]) != claims["role"]:
+                        # Role change ho gaya hai — naya token issue karo, purana reject
+                        return None, ("Session expired. Please login again.", 401)
+                    if row["min_token_iat"]:
+                        try:
+                            issued_at = claims.get("iat")
+                            if not issued_at or int(issued_at) < int(row["min_token_iat"]):
+                                return None, ("Session invalidated. Please login again.", 401)
+                        except (TypeError, ValueError):
                             return None, ("Session invalidated. Please login again.", 401)
                 finally:
                     conn.close()
@@ -155,10 +172,16 @@ def _current_user_claims():
             conn = get_db()
             try:
                 row = conn.execute("SELECT role, min_token_iat FROM users WHERE id = ?", (user_id,)).fetchone()
-                if row:
-                    if normalize_role(row["role"]) != payload["role"]:
-                        return None, ("Session expired. Please login again.", 401)
-                    if row["min_token_iat"] and payload.get("iat") and payload["iat"] < row["min_token_iat"]:
+                if not row:
+                    return None, ("Session expired. Please login again.", 401)
+                if normalize_role(row["role"]) != payload["role"]:
+                    return None, ("Session expired. Please login again.", 401)
+                if row["min_token_iat"]:
+                    try:
+                        issued_at = payload.get("iat")
+                        if not issued_at or int(issued_at) < int(row["min_token_iat"]):
+                            return None, ("Session invalidated. Please login again.", 401)
+                    except (TypeError, ValueError):
                         return None, ("Session invalidated. Please login again.", 401)
             finally:
                 conn.close()

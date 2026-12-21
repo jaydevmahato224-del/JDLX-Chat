@@ -105,6 +105,7 @@ def test_chat_oauth_handoff_returns_code_not_url_tokens(
         lambda *args, **kwargs: FakeGoogleResponse({
             "sub": f"google-{email}",
             "email": email,
+            "email_verified": True,
             "name": "Web OAuth User",
             "picture": "",
         }),

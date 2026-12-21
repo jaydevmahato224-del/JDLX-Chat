@@ -44,35 +44,31 @@
                 <data android:scheme="jdlxchat" android:host="auth" />
             </intent-filter>
 
-            <!-- Answer/Decline from the native incoming-call screen. -->
+            <!-- Answer/Decline from the native incoming-call screen (internal only, not browsable). -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="jdlxchat" android:host="call" />
             </intent-filter>
 
-            <!-- Open specific chat room from native chat notification. -->
+            <!-- Open specific chat room from native chat notification (internal only). -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="jdlxchat" android:host="room" />
             </intent-filter>
 
-            <!-- Open specific friend chat from JDLX Reconnect notification action. -->
+            <!-- Open specific friend chat from JDLX Reconnect notification action (internal only). -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="jdlxchat" android:host="reconnect" />
             </intent-filter>
 
-            <!-- Open specific chat when a Secret Message Capsule unlocks. -->
+            <!-- Open specific chat when a Secret Message Capsule unlocks (internal only). -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="jdlxchat" android:host="capsule" />
             </intent-filter>
 

@@ -125,7 +125,7 @@ function emitSnapshot() {
   const next = {
     visibleFormat: state.shownFormat,
     spacerPx: state.shownFormat === 'inpage' && !panelVisible ? 0 : spacerPxForFormat(state.shownFormat),
-    sponsoredLink: state.shownFormat === 'smartlink' ? (state.smartlinkUrl || websiteLink) : undefined,
+    sponsoredLink: state.shownFormat === 'smartlink' && websiteLink ? (state.smartlinkUrl || websiteLink) : undefined,
     inpageZone: state.shownFormat === 'inpage' ? (state.inpageZone || '') : '',
   }
   if (
@@ -330,9 +330,9 @@ export async function evaluateAds() {
   }
   if (websiteAdsEnabled) {
     const nextFormat = inpagePushEnabled && !frameUnavailable ? 'inpage' : 'smartlink'
-    // Never render a smartlink row with no href (build link empty and the
-    // panel has not set one): wait for the next config cycle instead.
-    if (nextFormat === 'smartlink' && !(state.smartlinkUrl || websiteLink)) {
+    // Never fall back to the Direct Link when build-time MONETAG_SMARTLINK was
+    // explicitly disabled (keep Direct Link independent of In-Page Push).
+    if (nextFormat === 'smartlink' && !websiteLink) {
       scheduleEvaluation(timeUntilConfigExpires())
       await hideAds()
       return

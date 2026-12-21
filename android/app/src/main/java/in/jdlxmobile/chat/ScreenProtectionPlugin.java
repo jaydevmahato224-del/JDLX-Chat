@@ -29,13 +29,18 @@ public class ScreenProtectionPlugin extends Plugin {
 
     @PluginMethod
     public void enable(PluginCall call) {
-        if (getActivity() == null) {
+        Activity host = getActivity();
+        if (host == null) {
             call.reject("Activity is null");
             return;
         }
-        getActivity().runOnUiThread(() -> {
+        host.runOnUiThread(() -> {
             try {
                 Activity activity = getActivity();
+                if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+                    call.reject("Activity is unavailable");
+                    return;
+                }
                 activity.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
                 nativeEnabled = true;
                 registerCaptureCallback(activity);
@@ -50,13 +55,18 @@ public class ScreenProtectionPlugin extends Plugin {
 
     @PluginMethod
     public void disable(PluginCall call) {
-        if (getActivity() == null) {
+        Activity host = getActivity();
+        if (host == null) {
             call.reject("Activity is null");
             return;
         }
-        getActivity().runOnUiThread(() -> {
+        host.runOnUiThread(() -> {
             try {
                 Activity activity = getActivity();
+                if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+                    call.reject("Activity is unavailable");
+                    return;
+                }
                 activity.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
                 nativeEnabled = false;
                 unregisterCaptureCallback(activity);
@@ -71,14 +81,22 @@ public class ScreenProtectionPlugin extends Plugin {
 
     @PluginMethod
     public void isEnabled(PluginCall call) {
-        if (getActivity() == null) {
+        Activity host = getActivity();
+        if (host == null) {
             call.reject("Activity is null");
             return;
         }
-        boolean isSecure = (getActivity().getWindow().getAttributes().flags & WindowManager.LayoutParams.FLAG_SECURE) != 0;
-        JSObject ret = new JSObject();
-        ret.put("enabled", isSecure);
-        call.resolve(ret);
+        host.runOnUiThread(() -> {
+            Activity activity = getActivity();
+            if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+                call.reject("Activity is unavailable");
+                return;
+            }
+            boolean isSecure = (activity.getWindow().getAttributes().flags & WindowManager.LayoutParams.FLAG_SECURE) != 0;
+            JSObject ret = new JSObject();
+            ret.put("enabled", isSecure);
+            call.resolve(ret);
+        });
     }
 
     @Override

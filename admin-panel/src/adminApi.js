@@ -648,13 +648,22 @@ export async function uploadAdminLogoFile(file) {
   const headers = {}
   const token = getMemoryAdminToken()
   if (token) headers.Authorization = `Bearer ${token}`
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+  const timer = controller ? setTimeout(() => controller.abort(), 30000) : null
   try {
-    const res = await fetch(`${base}/api/chat/admin/upload-logo`, { method: 'POST', headers, body: form })
+    const res = await fetch(`${base}/api/chat/admin/upload-logo`, {
+      method: 'POST',
+      headers,
+      body: form,
+      ...(controller ? { signal: controller.signal } : {}),
+    })
     const json = await res.json().catch(() => null)
     if (!res.ok) return { success: false, error: json?.message || 'Logo upload failed' }
     return { success: true, data: json?.data || json }
-  } catch (_) {
-    return { success: false, error: 'Logo upload failed' }
+  } catch (err) {
+    return { success: false, error: err?.name === 'AbortError' ? 'Logo upload timed out' : 'Logo upload failed' }
+  } finally {
+    if (timer) clearTimeout(timer)
   }
 }
 

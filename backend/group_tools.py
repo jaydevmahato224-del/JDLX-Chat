@@ -104,6 +104,10 @@ def apply_group_action(cursor, room, uid, data):
         if cursor.rowcount != 1:
             raise GroupActionError('Choose a current admin in this group', 409)
         cursor.execute(
+            "UPDATE official_chat_group_members SET role='admin' WHERE room_id=? AND user_id=? AND role='creator'",
+            (room_id, uid),
+        )
+        cursor.execute(
             """INSERT INTO official_chat_notifications (user_id,room_id,title,message)
                VALUES (?,?,'Group ownership transferred','You are now the group owner.')""", (target, room_id)
         )

@@ -658,6 +658,20 @@ export default function ChatConversation() {
   const [showGroupCallPicker, setShowGroupCallPicker] = useState(false)
   const [groupCallPickerType, setGroupCallPickerType] = useState('voice')
   const groupCallSessionActive = useGroupCallStore((s) => Boolean(s.session))
+  const groupCallIncomingActive = useGroupCallStore((s) => Boolean(s.incoming))
+  const [isWideViewport, setIsWideViewport] = useState(() => isWideChatViewport())
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined
+    const mq = window.matchMedia('(min-width: 768px)')
+    const sync = () => setIsWideViewport(isWideChatViewport())
+    sync()
+    mq.addEventListener?.('change', sync)
+    window.addEventListener('resize', sync)
+    return () => {
+      mq.removeEventListener?.('change', sync)
+      window.removeEventListener('resize', sync)
+    }
+  }, [])
   const openGroupCallPicker = useCallback((callType) => {
     setGroupCallPickerType(callType === 'video' ? 'video' : 'voice')
     setShowGroupCallPicker(true)
@@ -2414,8 +2428,10 @@ export default function ChatConversation() {
   const handleToggleLockScreenCall = (enabled) => {
     const next = setLockScreenCallEnabled(enabled)
     setLockScreenCall(next)
-    if (isCapacitorNative()) {
-      setNativeCallLockScreenMode(next)
+    if (isCapacitorNative() && !next) {
+      // Only clear lock-screen window flags here; never expose the whole chat
+      // UI over the lock screen while no incoming call is ringing.
+      setNativeCallLockScreenMode(false)
     }
     toast.success(
       next
@@ -5433,6 +5449,18 @@ export default function ChatConversation() {
     || showNotificationSettings
     || showManageStorageModal
     || statusViewerState
+    || showLocationSheet
+    || showPollSheet
+    || Boolean(viewOnceMsg)
+    || Boolean(videoSendModal)
+    || Boolean(imageSendModal?.items?.length)
+    || Boolean(selectedPreviewImage)
+    || showChatLockPinSetup
+    || showGroupCallPicker
+    || showContactInfoModal
+    || showWallpaperModal
+    || showStarredModal
+    || showMuteModal
   )
   useChatAds({
     placement: 'chat_list',
@@ -5440,7 +5468,7 @@ export default function ChatConversation() {
     // conversation, so the bottom slot remains eligible there; on narrow
     // screens it requires the list view exactly as before. The ad manager
     // still enforces its own wide gate for non-framed formats.
-    eligible: (mobileView === 'list' || isWideChatViewport()) && !activeCall && !adsBlockingSheetOpen,
+    eligible: (mobileView === 'list' || isWideViewport) && !activeCall && !groupCallSessionActive && !groupCallIncomingActive && !adsBlockingSheetOpen,
     dark: !isLight,
     banner: true,
     native: true,
@@ -15471,6 +15499,7 @@ export default function ChatConversation() {
       {appLockEnabled && !appLockUnlocked && <AppLockScreen />}
       {activeRoomId && lockedRoomIds.has(String(activeRoomId)) && !isChatUnlockedInSession(activeRoomId) && (
         <ChatLockGate
+          key={String(activeRoomId)}
           conv={activeConversation}
           title={activeConversation?.contact_name || activeConversation?.other_user?.name || activeConversation?.title || 'Chat'}
           isLight={isLight}

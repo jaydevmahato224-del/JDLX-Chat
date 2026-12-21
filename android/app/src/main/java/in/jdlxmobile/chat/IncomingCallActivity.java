@@ -103,10 +103,21 @@ public class IncomingCallActivity extends Activity {
 
         handler.postDelayed(() -> {
             if (!isFinishing()) {
-                CallNotificationHelper.decline(this, extras);
+                // Unanswered ring timeout: dismiss/cancel locally without falsely
+                // launching MainActivity in the background or marking as declined.
+                CallNotificationHelper.cancel(this);
                 finish();
             }
         }, RING_TIMEOUT_MS);
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (intent != null && intent.getExtras() != null) {
+            recreate();
+        }
     }
 
     private int dp(int value) {

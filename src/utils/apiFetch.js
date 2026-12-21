@@ -555,7 +555,18 @@ export async function apiFetch(endpoint, options = {}) {
   const extraHeaders =
     fetchOptions.headers instanceof Headers
       ? Object.fromEntries(fetchOptions.headers.entries())
-      : fetchOptions.headers
+      : (fetchOptions.headers ? { ...fetchOptions.headers } : undefined)
+  const hasAuthHeader = Boolean(
+    extraHeaders && Object.keys(extraHeaders).some((k) => k.toLowerCase() === 'authorization')
+  )
+  const stripAuthHeaders = (headers) => {
+    if (!headers) return {}
+    const out = {}
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() !== 'authorization') out[k] = v
+    }
+    return out
+  }
 
   const isFormData = typeof FormData !== 'undefined' && fetchOptions.body instanceof FormData
   const isAuthCookieCall = isCookieAuthEndpoint(endpoint)
@@ -564,7 +575,7 @@ export async function apiFetch(endpoint, options = {}) {
     ...(isAuthCookieCall && shouldSendCookieOnlyAuthHeader({ isNative: isCapacitorNative() })
       ? { 'X-Requested-With': AUTH_COOKIE_REQUEST_HEADER }
       : {}),
-    ...(chatToken && !extraHeaders?.Authorization ? { 'Authorization': `Bearer ${chatToken}` } : {}),
+    ...(chatToken && !hasAuthHeader ? { 'Authorization': `Bearer ${chatToken}` } : {}),
     ...(extraHeaders || {}),
   }
 
@@ -592,24 +603,25 @@ export async function apiFetch(endpoint, options = {}) {
         return apiFetch(endpoint, {
           ...options,
           _chatRetried: true,
-          headers: { ...(extraHeaders || {}), Authorization: `Bearer ${currentMemToken}` },
+          headers: { ...stripAuthHeaders(extraHeaders), Authorization: `Bearer ${currentMemToken}` },
         })
       }
 
       // 2. Perform safe single-flight cookie token refresh
       const refreshResult = await refreshChatToken()
-      if (requestAccountId !== memoryAccountId && refreshResult?.token) return response
+      if (requestAccountId !== memoryAccountId) return response
       if (refreshResult?.token) {
         return apiFetch(endpoint, {
           ...options,
           _chatRetried: true,
-          headers: { ...(extraHeaders || {}), Authorization: `Bearer ${refreshResult.token}` },
+          headers: { ...stripAuthHeaders(extraHeaders), Authorization: `Bearer ${refreshResult.token}` },
         })
       }
 
       // 3. ONLY log the user out if the server explicitly rejected the refresh session.
       // Transient network drops, timeouts, and server 5xx errors will NEVER log the user out!
       if (refreshResult?.isExplicitAuthFailure) {
+        if (requestAccountId !== memoryAccountId) return response
         clearMemoryChatToken()
         setChatSessionHint(false)
         scrubLegacyAuthStorage()

@@ -54,7 +54,7 @@ def verify_media_signature(filename, provided, max_age_seconds=_MEDIA_MAX_AGE_S)
             return False
         if max_age_seconds is not None:
             now = int(time.time())
-            if now - issued_at > max_age_seconds:
+            if now - issued_at > max_age_seconds or issued_at > now + 300:
                 return False
         expected = media_signature(filename, issued_at)
         _, expected_sig = expected.split(":", 1)

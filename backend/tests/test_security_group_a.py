@@ -102,7 +102,7 @@ def test_oauth_callback_rejects_missing_or_forged_csrf_nonce(client, db, monkeyp
     monkeypatch.setattr(
         chat_oauth.requests,
         "get",
-        lambda *a, **k: FakeGoogleResp({"sub": f"sub-{email}", "email": email, "name": "OAuth User"}),
+        lambda *a, **k: FakeGoogleResp({"sub": f"sub-{email}", "email": email, "email_verified": True, "name": "OAuth User"}),
     )
 
     with client.application.test_client() as clean_client:

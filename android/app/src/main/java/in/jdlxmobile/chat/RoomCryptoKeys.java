@@ -176,6 +176,9 @@ final class RoomCryptoKeys {
 
         try {
             String[] parts = cipherMessage.split(":");
+            if (parts.length < 4 || !"enc".equals(parts[0])) {
+                return null;
+            }
             String ivHex;
             String cipherHex;
             String aadVersion = null;
@@ -184,6 +187,10 @@ final class RoomCryptoKeys {
                 cipherHex = parts[4];
                 aadVersion = parts[1];
             } else if (parts.length == 4) {
+                if (!parts[1].equals(rk.mode) || "v2".equals(rk.mode)) {
+                    // v2 room envelopes require AAD; never accept downgraded non-AAD ciphertext.
+                    return null;
+                }
                 ivHex = parts[2];
                 cipherHex = parts[3];
             } else {

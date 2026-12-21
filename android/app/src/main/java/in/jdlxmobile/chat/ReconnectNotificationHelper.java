@@ -43,7 +43,7 @@ public final class ReconnectNotificationHelper {
 
     private static int notificationIdForRoom(String roomId) {
         try {
-            return BASE_NOTIFICATION_ID + (Math.abs(Integer.parseInt(roomId)) % 500);
+            return BASE_NOTIFICATION_ID + ((Integer.parseInt(roomId) & 0x7fffffff) % 500);
         } catch (NumberFormatException ignored) {
             return BASE_NOTIFICATION_ID;
         }
@@ -171,14 +171,28 @@ public final class ReconnectNotificationHelper {
     }
 
     public static void handleAction(Context context, String roomId, boolean snooze) {
+        handleAction(context, roomId, snooze, null);
+    }
+
+    public static void handleAction(Context context, String roomId, boolean snooze, final android.content.BroadcastReceiver.PendingResult pendingResult) {
         cancelForRoom(context, roomId);
-        if (roomId == null || roomId.isEmpty()) return;
+        if (roomId == null || roomId.isEmpty()) {
+            if (pendingResult != null) {
+                try { pendingResult.finish(); } catch (Exception ignored) { }
+            }
+            return;
+        }
 
         final String token = CallNotificationHelper.prefs(context)
             .getString(CallNotificationHelper.PREF_TOKEN, "");
         final String apiBase = CallNotificationHelper.prefs(context)
             .getString(CallNotificationHelper.PREF_API_BASE, CallNotificationHelper.DEFAULT_API_BASE);
-        if (token.isEmpty()) return;
+        if (token.isEmpty()) {
+            if (pendingResult != null) {
+                try { pendingResult.finish(); } catch (Exception ignored) { }
+            }
+            return;
+        }
 
         new Thread(() -> {
             HttpURLConnection connection = null;
@@ -205,13 +219,16 @@ public final class ReconnectNotificationHelper {
                 // Best-effort offline/token-expired cleanup
             } finally {
                 if (connection != null) connection.disconnect();
+                if (pendingResult != null) {
+                    try { pendingResult.finish(); } catch (Exception ignored) { }
+                }
             }
         }, "jdlx-reconnect-action").start();
     }
 
     private static int capsuleNotificationIdForRoom(String roomId) {
         try {
-            return CAPSULE_BASE_NOTIFICATION_ID + (Math.abs(Integer.parseInt(roomId)) % 500);
+            return CAPSULE_BASE_NOTIFICATION_ID + ((Integer.parseInt(roomId) & 0x7fffffff) % 500);
         } catch (NumberFormatException ignored) {
             return CAPSULE_BASE_NOTIFICATION_ID;
         }

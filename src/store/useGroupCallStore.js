@@ -462,6 +462,7 @@ export const useGroupCallStore = create((set, get) => {
   const handleIce = (userId, payload) => {
     let candidate
     try { candidate = JSON.parse(payload) } catch { return }
+    if (!candidate || typeof candidate !== 'object' || !candidate.candidate) return
     const entry = ensurePeer(userId)
     if (entry.dead) return
     const key = typeof payload === 'string' ? payload : JSON.stringify(candidate)
@@ -482,6 +483,7 @@ export const useGroupCallStore = create((set, get) => {
   const handleMedia = (userId, payload) => {
     let media
     try { media = JSON.parse(payload) } catch { return }
+    if (!media || typeof media !== 'object') return
     set((s) => ({
       participants: s.participants.map((p) => (
         sameId(p.userId, userId)
@@ -637,6 +639,10 @@ export const useGroupCallStore = create((set, get) => {
     const json = await res.json().catch(() => null)
     if (!res.ok || !json?.success || !json.data) return
     const data = json.data
+    if (data.state === 'ended') {
+      cleanupGroupCall()
+      return
+    }
     // Participants first so signal handling sees up-to-date join/leave
     // state (sender guard) and offerer decisions use fresh membership.
     if (Array.isArray(data.participants)) processParticipants(data.participants)
@@ -647,9 +653,6 @@ export const useGroupCallStore = create((set, get) => {
       handleSignal(signal)
     }
     if (maxSignalId !== (get().lastSignalId || 0)) set({ lastSignalId: maxSignalId })
-    if (data.state === 'ended') {
-      cleanupGroupCall()
-    }
   }
 
   const startPolling = () => {
@@ -677,8 +680,13 @@ export const useGroupCallStore = create((set, get) => {
   }
 
   const beginSession = async ({ payload, stream }) => {
+    const seq = sessionSeq
     localStream = stream
     const servers = await resolveIceServers()
+    if (seq !== sessionSeq) {
+      try { stream.getTracks().forEach((t) => { try { t.stop() } catch {} }) } catch {}
+      return null
+    }
     const session = {
       groupCallId: payload.group_call_id,
       roomId: payload.room_id,
@@ -904,6 +912,7 @@ export const useGroupCallStore = create((set, get) => {
           }
           localStream = new MediaStream(localStream.getAudioTracks())
         } else {
+          const seq = sessionSeq
           const facing = get().cameraFacing === 'environment' ? 'environment' : 'user'
           const videoStream = await navigator.mediaDevices.getUserMedia({
             audio: false,
@@ -914,6 +923,10 @@ export const useGroupCallStore = create((set, get) => {
               frameRate: { ideal: 15, max: 24 },
             },
           })
+          if (seq !== sessionSeq || !localStream || !get().session) {
+            videoStream.getTracks().forEach((t) => { try { t.stop() } catch {} })
+            return { success: false, error: 'Call ended' }
+          }
           const videoTrack = videoStream.getVideoTracks()[0]
           if (!videoTrack) return { success: false, error: 'Camera is not available on this device' }
           localStream = new MediaStream([...localStream.getAudioTracks(), videoTrack])
@@ -935,19 +948,26 @@ export const useGroupCallStore = create((set, get) => {
 
     async switchCamera() {
       if (!localStream || !get().isVideoOn) return { success: false, error: 'Camera is off' }
-      const nextFacing = get().cameraFacing === 'user' ? 'environment' : 'user'
+      const seq = sessionSeq
+      const prevFacing = get().cameraFacing === 'environment' ? 'environment' : 'user'
+      const nextFacing = prevFacing === 'user' ? 'environment' : 'user'
       const oldTracks = localStream.getVideoTracks()
+      const constraintsFor = (facing) => ({
+        audio: false,
+        video: {
+          facingMode: { ideal: facing },
+          width: { ideal: 640, max: 1280 },
+          height: { ideal: 480, max: 720 },
+          frameRate: { ideal: 15, max: 24 },
+        },
+      })
       try {
         oldTracks.forEach((t) => { try { t.stop() } catch {} })
-        const videoStream = await navigator.mediaDevices.getUserMedia({
-          audio: false,
-          video: {
-            facingMode: { ideal: nextFacing },
-            width: { ideal: 640, max: 1280 },
-            height: { ideal: 480, max: 720 },
-            frameRate: { ideal: 15, max: 24 },
-          },
-        })
+        const videoStream = await navigator.mediaDevices.getUserMedia(constraintsFor(nextFacing))
+        if (seq !== sessionSeq || !localStream || !get().session) {
+          videoStream.getTracks().forEach((t) => { try { t.stop() } catch {} })
+          return { success: false, error: 'Call ended' }
+        }
         const newTrack = videoStream.getVideoTracks()[0]
         if (!newTrack) throw new Error('No camera track')
         for (const entry of peers.values()) {
@@ -960,24 +980,63 @@ export const useGroupCallStore = create((set, get) => {
         set({ localStream, cameraFacing: nextFacing })
         return { success: true }
       } catch {
+        // Restore previous facing camera so a failed switch does not kill video.
+        try {
+          if (seq === sessionSeq && localStream && get().session) {
+            const restoreStream = await navigator.mediaDevices.getUserMedia(constraintsFor(prevFacing))
+            if (seq !== sessionSeq || !localStream || !get().session) {
+              restoreStream.getTracks().forEach((t) => { try { t.stop() } catch {} })
+            } else {
+              const restoreTrack = restoreStream.getVideoTracks()[0]
+              if (restoreTrack) {
+                for (const entry of peers.values()) {
+                  const sender = entry.pc.getSenders().find((s) => s.track?.kind === 'video')
+                  if (sender && typeof sender.replaceTrack === 'function') {
+                    await sender.replaceTrack(restoreTrack).catch(() => {})
+                  }
+                }
+                localStream = new MediaStream([...localStream.getAudioTracks(), restoreTrack])
+                set({ localStream, cameraFacing: prevFacing, isVideoOn: true })
+              }
+            }
+          }
+        } catch {}
         return { success: false, error: 'Could not switch camera on this device' }
+      }
+    },
+
+    forceCleanup() {
+      const session = get().session
+      const { token } = chatAuth()
+      cleanupGroupCall()
+      if (session?.roomId && session?.groupCallId && token) {
+        apiFetch(`/chat/rooms/${encodeURIComponent(session.roomId)}/group-call/${encodeURIComponent(session.groupCallId)}/leave`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({}),
+          timeoutMs: 4000,
+        }).catch(() => {})
       }
     },
 
     async leaveGroupCall() {
       const session = get().session
-      try { stopOutgoingRingback() } catch {}
-      try { stopIncomingRingtone() } catch {}
-      if (session) {
-        try {
-          await groupCallApi(session.roomId, `/${session.groupCallId}/leave`, {
-            method: 'POST',
-            body: JSON.stringify({}),
-            timeoutMs: 4000,
-          })
-        } catch {}
-      }
+      const { token } = chatAuth()
       cleanupGroupCall()
+      if (session?.roomId && session?.groupCallId) {
+        apiFetch(`/chat/rooms/${encodeURIComponent(session.roomId)}/group-call/${encodeURIComponent(session.groupCallId)}/leave`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({}),
+          timeoutMs: 4000,
+        }).catch(() => {})
+      }
       return { success: true }
     },
   }

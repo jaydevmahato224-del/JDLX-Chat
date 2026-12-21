@@ -457,12 +457,14 @@ class TursoHttpConnection:
         self._timeout = timeout or (_TURSO_CONNECT_TIMEOUT, _TURSO_READ_TIMEOUT)
         self._baton = None
         self._in_tx = False
+        self._needs_fk_pragma = False
         self._closed = False
         self.row_factory = None
 
     def _invalidate_stream(self):
         self._baton = None
         self._in_tx = False
+        self._needs_fk_pragma = True
         self._base_url = self._initial_base_url
 
     def _post_pipeline(self, requests_list, timeout=None):
@@ -523,12 +525,26 @@ class TursoHttpConnection:
 
         next_base = data.get("base_url")
         if next_base:
-            self._base_url = _normalize_turso_http_url(next_base)
+            candidate_base = _normalize_turso_http_url(next_base)
+            init_p = urlparse(self._initial_base_url)
+            next_p = urlparse(candidate_base)
+            if init_p.scheme == "https" and next_p.scheme != "https":
+                raise ConnectionError("Turso HTTP refused non-HTTPS base_url redirect")
+            init_host = (init_p.hostname or "").lower()
+            next_host = (next_p.hostname or "").lower()
+            init_suffix = ".".join(init_host.split(".")[-2:]) if init_host.count(".") >= 1 else init_host
+            if not next_host or (
+                next_host != init_host
+                and not (init_suffix and (next_host == init_suffix or next_host.endswith("." + init_suffix)))
+            ):
+                raise ConnectionError("Turso HTTP refused unexpected base_url redirect host")
+            self._base_url = candidate_base
         next_baton = data.get("baton")
         self._baton = next_baton
         if next_baton is None:
             self._base_url = self._initial_base_url
             self._in_tx = False
+            self._needs_fk_pragma = True
         return data.get("results") or []
 
     def _pipeline(self, requests_list, timeout=None):
@@ -590,25 +606,42 @@ class TursoHttpConnection:
             stmt["args"] = [_encode_hrana_arg(p) for p in parameters]
 
         needs_tx = (kw not in _READ_SQL_KEYWORDS) and (kw != "ROLLBACK")
+        prefix_reqs = []
+        if self._needs_fk_pragma and not self._in_tx:
+            prefix_reqs.append({"type": "execute", "stmt": {"sql": "PRAGMA foreign_keys = ON"}})
         if needs_tx and not self._in_tx:
-            results = self._pipeline([
-                {"type": "execute", "stmt": {"sql": "BEGIN"}},
-                {"type": "execute", "stmt": stmt},
-            ])
-            if len(results) < 2:
-                if results and results[0].get("type") == "error":
-                    self._handle_item_error(results[0])
+            prefix_reqs.append({"type": "execute", "stmt": {"sql": "BEGIN"}})
+            results = self._pipeline([*prefix_reqs, {"type": "execute", "stmt": stmt}])
+            fk_offset = 1 if (len(prefix_reqs) == 2) else 0
+            if len(results) < fk_offset + 2:
+                if results and results[fk_offset if len(results) > fk_offset else 0].get("type") == "error":
+                    self._handle_item_error(results[fk_offset if len(results) > fk_offset else 0])
                 raise ConnectionError("Turso returned unexpected pipeline response")
-            if results[0].get("type") == "error":
-                self._handle_item_error(results[0])
+            if fk_offset and results[0].get("type") != "error":
+                self._needs_fk_pragma = False
+            if results[fk_offset].get("type") == "error":
+                self._handle_item_error(results[fk_offset])
             self._in_tx = True
-            self._apply_exec_result(cursor, results[1])
+            try:
+                self._apply_exec_result(cursor, results[fk_offset + 1])
+            except Exception:
+                # Roll back the auto-begun single-statement tx on pure SQL errors
+                # so the connection is not left holding an unexpected open transaction.
+                if self._in_tx and not self._closed:
+                    try:
+                        self.rollback()
+                    except Exception:
+                        pass
+                raise
             return cursor
 
-        results = self._pipeline([{"type": "execute", "stmt": stmt}])
-        if not results:
+        results = self._pipeline([*prefix_reqs, {"type": "execute", "stmt": stmt}])
+        stmt_idx = len(prefix_reqs)
+        if len(results) <= stmt_idx:
             raise ConnectionError("Turso returned unexpected empty response")
-        self._apply_exec_result(cursor, results[0])
+        if prefix_reqs and results[0].get("type") != "error":
+            self._needs_fk_pragma = False
+        self._apply_exec_result(cursor, results[stmt_idx])
         return cursor
 
     def _executemany_stmt(self, sql, params_list, cursor):
@@ -793,10 +826,16 @@ class LibsqlCursorWrapper:
             _raise_turso_config_error(e)
     def execute(self, sql, parameters=()):
         if isinstance(parameters, list): parameters = tuple(parameters)
-        is_read = _leading_sql_keyword(sql) in self._READ_ONLY_PREFIXES
+        kw = _leading_sql_keyword(sql)
+        is_tx_end = kw in ("COMMIT", "END") or (kw == "ROLLBACK" and "TO " not in (sql or "").upper())
+        is_read = kw in self._READ_ONLY_PREFIXES
         self._run('execute', sql, parameters)
-        if self._conn is not None and not is_read:
-            self._conn._dirty = True
+        if self._conn is not None:
+            if is_tx_end:
+                self._conn._dirty = False
+                self._conn._needs_quiesce = False
+            elif not is_read:
+                self._conn._dirty = True
         self._rows_fetched = 0
         self._last_read = (sql, parameters) if is_read else None
         return self
@@ -1044,15 +1083,28 @@ def _warm_pool_once():
             _destroy_raw_connection_async(conn)
 
     for _ in range(max(0, _POOL_WARM_MIN - fresh)):
+        if not _ACTIVE_SEM.acquire(blocking=False):
+            return
         try:
             conn = _create_turso_connection()
         except Exception as exc:
+            _release_active_permit()
             logger.warning("Pool warmer could not create a connection: %s", exc)
             return
         conn._released_at = time.monotonic()
-        try:
-            pool.put_nowait(conn)
-        except queue.Full:
+        conn._holds_permit = False
+        _release_active_permit()
+        overflow = False
+        with _POOL_LOCK:
+            if pool.qsize() >= _POOL_IDLE_KEEP:
+                overflow = True
+            else:
+                try:
+                    pool.put_nowait(conn)
+                    conn._in_pool = True
+                except queue.Full:
+                    overflow = True
+        if overflow:
             _destroy_raw_connection_async(conn)
             return
 
@@ -1506,6 +1558,7 @@ def _check_chat_schema(*, migrate):
             "status", "assigned_specialist", "last_message", "last_message_at",
             "username", "user_two_id", "room_type", "e2e_secret", "avatar",
             "screenshot_protection", "profile_screenshot_protection",
+            "description", "only_admins_post", "members_can_add",
         },
         "official_chat_security_events": {
             "resolved", "resolved_at", "resolved_by",
@@ -1604,6 +1657,14 @@ def _check_chat_schema(*, migrate):
         found_indexes = {row[0] for row in cur.fetchall()}
         missing_indexes = set(required_indexes) - found_indexes
         if missing_indexes and not (migrate and missing_indexes == {"idx_chat_mood_zone"}):
+            return False
+        required_triggers = ("chat_reset_saves_changed", "chat_reset_saves_removed")
+        cur.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name IN (?, ?)",
+            required_triggers,
+        )
+        found_triggers = {row[0] for row in cur.fetchall()}
+        if not set(required_triggers).issubset(found_triggers):
             return False
         cur.execute(
             "SELECT COUNT(*) FROM system_settings WHERE key IN ('official_chat_logo', 'official_chat_name')"
@@ -4896,8 +4957,9 @@ def _is_ghost_mode_feature_enabled(cursor):
         ).fetchone()
         if row is not None:
             return bool(row[0])
-    except Exception:
-        pass
+    except Exception as exc:
+        if is_transient_db_error(exc):
+            raise
     return True
 
 
@@ -4947,8 +5009,11 @@ def get_ghost_settings_map(cursor, user_ids):
                         "hide_typing_indicator": bool(r[4]),
                         "updated_at": r[5],
                     }
-    except Exception:
-        pass
+    except Exception as exc:
+        if is_transient_db_error(exc):
+            raise
+        if "no such table" not in str(exc).lower():
+            raise
     return result
 
 

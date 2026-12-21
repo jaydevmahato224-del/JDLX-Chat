@@ -33,7 +33,7 @@ public final class ChatNotificationHelper {
 
     private static int requestCodeForRoom(String roomId) {
         if (roomId == null || roomId.isEmpty()) return BASE_REQUEST_CODE;
-        return BASE_REQUEST_CODE + (Math.abs(roomId.hashCode()) % 500);
+        return BASE_REQUEST_CODE + ((roomId.hashCode() & 0x7fffffff) % 500);
     }
 
     private static String formatMediaLabel(String messageType) {
@@ -157,16 +157,17 @@ public final class ChatNotificationHelper {
             builder.setVisibility(NotificationCompat.VISIBILITY_PUBLIC);
         }
 
-        if (previewEnabled && !roomId.isEmpty() && RoomCryptoKeys.forRoomKey(context, roomId, recipientId) != null) {
+        if (previewEnabled && !roomId.isEmpty() && !recipientId.isEmpty() && RoomCryptoKeys.forRoomKey(context, roomId, recipientId) != null) {
             RemoteInput remoteInput = new RemoteInput.Builder(KEY_TEXT_REPLY)
                 .setLabel("Reply")
                 .build();
             Intent replyIntent = new Intent(context, ChatReplyReceiver.class);
             replyIntent.setAction(ACTION_REPLY);
+            // Distinct URI per room prevents PendingIntent identity collisions when
+            // two rooms share the same hashCode() % 500 bucket.
+            replyIntent.setData(Uri.parse("jdlxchat://room/" + Uri.encode(roomId)));
             replyIntent.putExtra(EXTRA_ROOM_ID, roomId);
-            if (!recipientId.isEmpty()) {
-                replyIntent.putExtra(EXTRA_RECIPIENT_ID, recipientId);
-            }
+            replyIntent.putExtra(EXTRA_RECIPIENT_ID, recipientId);
             int replyFlags = PendingIntent.FLAG_UPDATE_CURRENT;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 replyFlags |= PendingIntent.FLAG_MUTABLE;

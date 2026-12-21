@@ -73,7 +73,7 @@ self.addEventListener('fetch', (event) => {
       url.pathname === '/monetag-inpage.js') return;
 
   // Bypass SW cache completely on localhost/dev to ensure 100% fresh live Vite HMR
-  if (url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.port === '5175' || url.port === '5173') {
+  if (url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.port === '5175' || url.port === '5173' || url.port === '5177') {
     return;
   }
 
@@ -490,6 +490,14 @@ self.addEventListener('notificationclick', (event) => {
     });
 
     for (const client of windowClients) {
+      if (client.url) {
+        try {
+          const clientPath = new URL(client.url).pathname;
+          if (clientPath === '/sponsored.html' || clientPath === '/sponsored') continue;
+        } catch {
+          // Ignore malformed client URL and fall through to focus.
+        }
+      }
       if ('focus' in client) {
         client.postMessage({ type: 'JDLX_CHAT_OPEN_URL', url: targetUrl });
         return client.focus();

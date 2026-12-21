@@ -280,6 +280,7 @@ function openDbEnsuringStore(name, storeName, keyPath) {
             done(null)
           }
         }
+        request.onblocked = () => done(null)
       } catch {
         done(null)
       }
@@ -592,7 +593,7 @@ export async function getOrCreateIdentityKeypair(userId, serverBackupJwk = null,
  * seals its JWK inside the PBKDF2-600k AES-GCM backup, and persists ONLY the
  * hardened non-extractable CryptoKey copy in IndexedDB/memory.
  */
-export async function createBackedUpIdentityKeypair(userId, passphrase) {
+export async function createBackedUpIdentityKeypair(userId, passphrase, options = {}) {
   const uid = String(userId || 'anonymous')
   const cryptoObj = getCrypto()
   if (!cryptoObj || !passphrase) return null
@@ -611,6 +612,16 @@ export async function createBackedUpIdentityKeypair(userId, passphrase) {
 
     const encryptedBackup = await encryptIdentityBackup(jwkPayload, passphrase)
     if (!encryptedBackup) return null
+
+    if (options?.persist === false) {
+      return {
+        identity: { publicKeyB64, publicKey: pair.publicKey, privateKey: pair.privateKey },
+        jwkPrivate,
+        jwkPublic,
+        publicKeyB64,
+        encryptedBackup,
+      }
+    }
 
     const hardened = await hardenIdentityNonExtractable(uid, jwkPrivate, jwkPublic, publicKeyB64)
     if (!hardened) return null

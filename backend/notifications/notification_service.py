@@ -540,8 +540,8 @@ def _is_fcm_token_error(status_code, error_payload):
         return True
 
     if 'INVALID_ARGUMENT' in fcm_error_codes and (
-        'token' in message or 'unknown name' not in message
-    ):
+        'token' in message or 'registration' in message
+    ) and 'unknown name' not in message:
         return True
 
     return False

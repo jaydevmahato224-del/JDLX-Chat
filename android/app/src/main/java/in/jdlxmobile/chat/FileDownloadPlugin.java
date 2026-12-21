@@ -83,7 +83,13 @@ public class FileDownloadPlugin extends Plugin {
         }
         base = base.replaceAll("[^A-Za-z0-9._-]+", "_").replaceAll("^[._]+|[._]+$", "");
         if (base.isEmpty()) {
-            base = (fallback == null || fallback.isEmpty()) ? "JDLX_File" : fallback;
+            String fb = fallback == null ? "" : fallback.trim();
+            int fbSlash = Math.max(fb.lastIndexOf('/'), fb.lastIndexOf('\\'));
+            if (fbSlash >= 0 && fbSlash + 1 < fb.length()) {
+                fb = fb.substring(fbSlash + 1);
+            }
+            fb = fb.replaceAll("[^A-Za-z0-9._-]+", "_").replaceAll("^[._]+|[._]+$", "");
+            base = fb.isEmpty() ? "JDLX_File" : fb;
         }
         if (base.length() > 120) {
             int dot = base.lastIndexOf('.');
@@ -538,10 +544,15 @@ public class FileDownloadPlugin extends Plugin {
         String url = call.getString("url", "").trim();
         String filename = call.getString("filename", "");
         String mimeType = call.getString("mimeType", "");
-        String expectedSha256 = normalizeSha256Hex(call.getString("expectedSha256", ""));
+        String rawExpectedSha = call.getString("expectedSha256", "");
+        String expectedSha256 = normalizeSha256Hex(rawExpectedSha);
 
         if (url.isEmpty()) {
             call.reject("URL is required");
+            return;
+        }
+        if (rawExpectedSha != null && !rawExpectedSha.trim().isEmpty() && expectedSha256.isEmpty()) {
+            call.reject("Download verification failed: invalid checksum metadata");
             return;
         }
 
@@ -552,10 +563,12 @@ public class FileDownloadPlugin extends Plugin {
         String destination = DESTINATION_GALLERY;
         try {
             String destinationParam = call.getString("destination", "");
-            destination = destinationParam != null && !destinationParam.isEmpty()
-                ? (DESTINATION_APP.equals(destinationParam) ? DESTINATION_APP : DESTINATION_GALLERY)
-                : readDestination(getContext());
-            writeDestination(getContext(), destination);
+            if (destinationParam != null && !destinationParam.isEmpty()) {
+                destination = DESTINATION_APP.equals(destinationParam) ? DESTINATION_APP : DESTINATION_GALLERY;
+                writeDestination(getContext(), destination);
+            } else {
+                destination = readDestination(getContext());
+            }
         } catch (Throwable ignored) {
             destination = DESTINATION_GALLERY;
         }
@@ -589,8 +602,15 @@ public class FileDownloadPlugin extends Plugin {
                     ret.put("verified", true);
                     ret.put("sha256", actualSha);
                     call.resolve(ret);
-                } catch (Exception e) {
+                } catch (SecurityException e) {
                     call.reject("Download verification failed: " + e.getMessage());
+                } catch (Exception e) {
+                    String msg = e.getMessage() == null ? "Network error" : e.getMessage();
+                    if (msg.toLowerCase(Locale.US).contains("checksum") || msg.toLowerCase(Locale.US).contains("integrity")) {
+                        call.reject("Download verification failed: " + msg);
+                    } else {
+                        call.reject("Download failed: " + msg);
+                    }
                 }
             });
             return;
@@ -708,6 +728,9 @@ public class FileDownloadPlugin extends Plugin {
                             }
                             out.write(data);
                             out.flush();
+                        } catch (Exception writeErr) {
+                            try { resolver.delete(itemUri, null, null); } catch (Throwable ignored) {}
+                            throw writeErr;
                         }
                         values.clear();
                         values.put(MediaStore.MediaColumns.IS_PENDING, 0);
@@ -762,6 +785,9 @@ public class FileDownloadPlugin extends Plugin {
                         }
                         out.write(data);
                         out.flush();
+                    } catch (Exception writeErr) {
+                        try { resolver.delete(itemUri, null, null); } catch (Throwable ignored) {}
+                        throw writeErr;
                     }
                     values.clear();
                     values.put(MediaStore.Downloads.IS_PENDING, 0);
@@ -958,7 +984,7 @@ public class FileDownloadPlugin extends Plugin {
                     org.json.JSONObject entry = (org.json.JSONObject) rawObj;
                     String bucket = entry.optString("bucket", "");
                     String name = entry.optString("name", "");
-                    if (name.isEmpty() || name.contains("/") || name.contains("\\") || name.contains("..")) continue;
+                    if (name.isEmpty() || ".".equals(name) || "..".equals(name) || name.contains("/") || name.contains("\\")) continue;
                     File dir = resolvePrivateBucketDir(ctx, bucket);
                     if (dir == null || !dir.isDirectory()) continue;
                     File target = new File(dir, name);

@@ -116,9 +116,9 @@ export default function LocationMessageCard({ message, payload, isUser, isLight 
   // An old anchor whose window already passed starts expired — no polling.
   const [status, setStatus] = useState(() => {
     if (!isLive) return 'static'
-    return payload.expiresAt && Date.now() >= payload.expiresAt ? 'expired' : 'live'
+    return payload?.expiresAt && Date.now() >= payload.expiresAt ? 'expired' : 'live'
   })
-  const [expiresAt, setExpiresAt] = useState(payload.expiresAt || null)
+  const [expiresAt, setExpiresAt] = useState(payload?.expiresAt || null)
   const [nowMs, setNowMs] = useState(() => Date.now())
 
   const [pickerOpen, setPickerOpen] = useState(false)

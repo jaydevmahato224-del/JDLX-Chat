@@ -129,10 +129,12 @@ def consume_handoff_code(cursor, code, verifier):
     if not row:
         return None, "unknown_code"
 
-    # Single-use: burn it first so two racing callers cannot both succeed.
-    cursor.execute("UPDATE oauth_handoff_codes SET used = 1 WHERE code = ?", (code,))
-
-    if row["used"]:
+    # Single-use atomic claim: only one racing caller can flip used 0 -> 1.
+    cursor.execute(
+        "UPDATE oauth_handoff_codes SET used = 1 WHERE code = ? AND used = 0",
+        (code,),
+    )
+    if (cursor.rowcount or 0) != 1 or row["used"]:
         return None, "already_used"
 
     expires_at = row["expires_at"]

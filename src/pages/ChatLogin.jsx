@@ -587,14 +587,6 @@ export default function ChatLogin() {
     }
   }, [navigate, setChatAuth, chatBrandName])
 
-  // 2. If already authenticated in Chat, auto-redirect to active conversation
-  //    (unless the user explicitly opened the change-password screen).
-  useEffect(() => {
-    if (chatToken && chatUser && !wantsPasswordChange) {
-      navigate('/chat', { replace: true })
-    }
-  }, [chatToken, chatUser, navigate, wantsPasswordChange])
-
   // Username live sanitizer: strips email domains safely when `@` or `.tld` is pasted
   const handleUsernameChange = (inputVal) => {
     setErrorMsg('')

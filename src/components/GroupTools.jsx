@@ -23,6 +23,7 @@ function useDecryptedGroupPoll(roomId, secret, poll) {
     let live = true
     openGroupPoll({ id: roomId, e2e_secret: secret, poll: { payload, counts: Array(size) } })
       .then((value) => { if (live) setDecoded(value) })
+      .catch(() => { if (live) setDecoded(null) })
     return () => { live = false }
   }, [roomId, secret, poll, payload, size])
   return decoded

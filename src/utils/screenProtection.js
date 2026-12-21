@@ -188,10 +188,15 @@ function attachNativeCaptureListener() {
     const pending = ScreenProtectionNative.addListener('screenCapture', () => {
       triggerCaptureProtection('android_system_capture')
     })
-    // The plugin only exists in the APK; on web this rejects and used to
-    // surface as an uncaught promise in the console on every page load.
-    if (pending && typeof pending.catch === 'function') pending.catch(() => {})
-  } catch {}
+    // Reset flag on rejection so a transient startup failure can retry later.
+    if (pending && typeof pending.catch === 'function') {
+      pending.catch(() => {
+        nativeCaptureListenerAdded = false
+      })
+    }
+  } catch {
+    nativeCaptureListenerAdded = false
+  }
 }
 
 // ── BLANK CAPTURE SHIELD ─────────────────────────────────────────────
@@ -361,11 +366,13 @@ function updateNativeProtection(enable) {
   if (!Capacitor.isNativePlatform() || !ScreenProtectionNative) return
   try {
     if (enable && !isNativeProtectionActive) {
-      isNativeProtectionActive = true
-      ScreenProtectionNative.enable().catch(() => {})
+      Promise.resolve(ScreenProtectionNative.enable())
+        .then(() => { isNativeProtectionActive = true })
+        .catch(() => { isNativeProtectionActive = false })
     } else if (!enable && isNativeProtectionActive) {
-      isNativeProtectionActive = false
-      ScreenProtectionNative.disable().catch(() => {})
+      Promise.resolve(ScreenProtectionNative.disable())
+        .then(() => { isNativeProtectionActive = false })
+        .catch(() => { isNativeProtectionActive = true })
     }
   } catch {}
 }

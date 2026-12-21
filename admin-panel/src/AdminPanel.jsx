@@ -123,7 +123,7 @@ import {
   updateAdminReconnectConfig,
   triggerAdminReconnectRun,
 } from './adminApi'
-import { isCapacitorNative, DEFAULT_SUPPORT_EMAIL, IS_PLAY_BUILD, isTrustedApkDownloadUrl, normalizeApkSha256 } from './config'
+import { isCapacitorNative, DEFAULT_SUPPORT_EMAIL, IS_PLAY_BUILD, isTrustedApkDownloadUrl, normalizeApkSha256, resolveAdminMediaUrl } from './config'
 import { registerNativeBackHandler } from './nativeBackHandler'
 
 const SECTIONS = [
@@ -486,12 +486,15 @@ export default function AdminPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSection])
 
+  const openRoomReqRef = useRef(0)
   const openRoom = async (room) => {
+    const reqId = ++openRoomReqRef.current
     setSelectedRoom(room)
     setRoomMessages([])
     setRoomMessagesLoading(true)
     try {
       const result = await getAdminRoomMessages(room.id)
+      if (reqId !== openRoomReqRef.current) return
       if (result.success) {
         setRoomMessages(result.data?.messages || [])
         const roomData = result.data?.room || room
@@ -500,13 +503,15 @@ export default function AdminPanel({
         setError(result.error || 'Failed to load messages')
       }
     } catch (err) {
+      if (reqId !== openRoomReqRef.current) return
       setError(err.message || 'Failed to load messages')
     } finally {
-      setRoomMessagesLoading(false)
+      if (reqId === openRoomReqRef.current) setRoomMessagesLoading(false)
     }
   }
 
   const closeRoom = () => {
+    openRoomReqRef.current += 1
     setSelectedRoom(null)
     setRoomMessages([])
   }
@@ -544,7 +549,7 @@ export default function AdminPanel({
         setSuccess('Room updated')
         loadRooms()
         if (selectedRoom && selectedRoom.id === roomId) {
-          setSelectedRoom(result.data || selectedRoom)
+          setSelectedRoom((prev) => (prev && prev.id === roomId ? { ...prev, ...(result.data || {}) } : prev))
         }
       } else {
         setError(result.error || 'Failed to update room')
@@ -2605,7 +2610,13 @@ export default function AdminPanel({
                               ? 'bg-amber-500 text-black text-right'
                               : 'bg-white/5 text-slate-200'
                           } border border-white/10`}>
-                            <p className="whitespace-pre-wrap">{msg.message}</p>
+                            <p className="whitespace-pre-wrap">
+                              {msg.display_message ?? (
+                                typeof msg.message === 'string' && (msg.message.startsWith('enc:v1:') || msg.message.startsWith('enc:v2:'))
+                                  ? '[End-to-End Encrypted Message]'
+                                  : msg.message
+                              )}
+                            </p>
                             <div className="flex items-center justify-between gap-2 mt-1">
                               <p className="text-[10px] opacity-50">
                                 {msg.sender_name || 'Specialist'} · {formatDate(msg.created_at)}
@@ -2803,13 +2814,15 @@ export default function AdminPanel({
                             <td className="px-6 py-3 text-right">
                               {evt.resolved ? (
                                 <span className="text-xs font-bold text-emerald-400/70">✓ Resolved</span>
-                              ) : (
+                              ) : canWriteSettings ? (
                                 <button
                                   onClick={() => handleResolveEvent(evt.id)}
                                   className="text-xs font-bold text-emerald-400 hover:text-emerald-300"
                                 >
                                   Resolve
                                 </button>
+                              ) : (
+                                <span className="text-xs text-slate-600">Open</span>
                               )}
                             </td>
                           </tr>
@@ -2850,7 +2863,7 @@ export default function AdminPanel({
                       </thead>
                       <tbody className="divide-y divide-white/10">
                         {blockedUsers.map((u) => (
-                          <tr key={u.user_id}>
+                          <tr key={`${u.blocker_id}-${u.user_id}`}>
                             <td className="px-6 py-3">
                               <div className="flex items-center gap-3">
                                 <div className="w-8 h-8 rounded-full bg-white/10 flex items-center justify-center text-xs font-bold text-slate-400">
@@ -2867,12 +2880,14 @@ export default function AdminPanel({
                               <span className="text-xs text-slate-500 font-mono">{formatDate(u.created_at)}</span>
                             </td>
                             <td className="px-6 py-3 text-right">
-                              <button
-                                onClick={() => handleUnblock(u.user_id)}
-                                className="text-xs font-bold text-emerald-400 hover:text-emerald-300"
-                              >
-                                Unblock
-                              </button>
+                              {canWriteSettings && (
+                                <button
+                                  onClick={() => handleUnblock(u.user_id)}
+                                  className="text-xs font-bold text-emerald-400 hover:text-emerald-300"
+                                >
+                                  Unblock
+                                </button>
+                              )}
                             </td>
                           </tr>
                         ))}
@@ -3456,21 +3471,27 @@ export default function AdminPanel({
                             <textarea value={manageForm.bio} onChange={(e) => setManageForm((p) => ({ ...p, bio: e.target.value }))} rows={2} className="w-full bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none" />
                           </div>
                           <div className="flex flex-wrap gap-2">
-                            <button type="submit" disabled={userActionLoading} className="px-5 py-2.5 text-xs font-bold rounded-xl bg-amber-500 hover:bg-amber-600 text-black disabled:opacity-60">Save Changes</button>
-                            <button type="button" onClick={() => handleUserToggleActive(manageUser.user)} disabled={userActionLoading} className="px-5 py-2.5 text-xs font-bold rounded-xl border border-rose-500/30 text-rose-300 hover:bg-rose-500/10 disabled:opacity-60">
-                              {(manageUser.user?.is_active === 1 || manageUser.user?.is_active === true) ? 'Disable Account' : 'Enable Account'}
-                            </button>
-                            <button type="button" onClick={() => handleForceLogoutUser(manageUser.user.id)} disabled={userActionLoading} className="px-5 py-2.5 text-xs font-bold rounded-xl border border-white/10 text-slate-300 hover:bg-white/5 disabled:opacity-60">Force Logout</button>
+                            {canWriteSettings && (
+                              <>
+                                <button type="submit" disabled={userActionLoading} className="px-5 py-2.5 text-xs font-bold rounded-xl bg-amber-500 hover:bg-amber-600 text-black disabled:opacity-60">Save Changes</button>
+                                <button type="button" onClick={() => handleUserToggleActive(manageUser.user)} disabled={userActionLoading} className="px-5 py-2.5 text-xs font-bold rounded-xl border border-rose-500/30 text-rose-300 hover:bg-rose-500/10 disabled:opacity-60">
+                                  {(manageUser.user?.is_active === 1 || manageUser.user?.is_active === true) ? 'Disable Account' : 'Enable Account'}
+                                </button>
+                                <button type="button" onClick={() => handleForceLogoutUser(manageUser.user.id)} disabled={userActionLoading} className="px-5 py-2.5 text-xs font-bold rounded-xl border border-white/10 text-slate-300 hover:bg-white/5 disabled:opacity-60">Force Logout</button>
+                              </>
+                            )}
                           </div>
                         </form>
 
-                        <form onSubmit={handleResetUserPassword} className="border-t border-white/10 pt-5">
-                          <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">Reset Password (8+ chars, Aa1)</label>
-                          <div className="flex gap-2">
-                            <input type="text" value={resetPasswordValue} onChange={(e) => setResetPasswordValue(e.target.value)} placeholder="New password" className="flex-1 bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none" />
-                            <button type="submit" disabled={userActionLoading || !resetPasswordValue} className="px-5 py-3 text-xs font-bold rounded-xl border border-amber-500/30 text-amber-300 hover:bg-amber-500/10 disabled:opacity-50">Reset</button>
-                          </div>
-                        </form>
+                        {canWriteSettings && (
+                          <form onSubmit={handleResetUserPassword} className="border-t border-white/10 pt-5">
+                            <label className="block text-xs font-bold text-slate-400 mb-2 uppercase tracking-wider">Reset Password (8+ chars, Aa1)</label>
+                            <div className="flex gap-2">
+                              <input type="text" value={resetPasswordValue} onChange={(e) => setResetPasswordValue(e.target.value)} placeholder="New password" className="flex-1 bg-[#0a0c0f] border border-white/10 rounded-xl px-4 py-3 text-sm text-slate-100 focus:border-amber-500 focus:outline-none" />
+                              <button type="submit" disabled={userActionLoading || !resetPasswordValue} className="px-5 py-3 text-xs font-bold rounded-xl border border-amber-500/30 text-amber-300 hover:bg-amber-500/10 disabled:opacity-50">Reset</button>
+                            </div>
+                          </form>
+                        )}
 
                         <div>
                           <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3">Rooms ({manageUser.rooms?.length || 0})</h4>
@@ -3495,12 +3516,14 @@ export default function AdminPanel({
                           </div>
                         </div>
 
-                        <div className="border-t border-rose-500/20 pt-5 flex items-center justify-between">
-                          <p className="text-xs text-slate-500 max-w-sm">Deleting removes this account, its direct chats and devices. Group rooms survive without them.</p>
-                          <button onClick={() => handleDeleteChatUser(manageUser.user)} disabled={userActionLoading} className="px-5 py-2.5 text-xs font-bold rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-300 hover:bg-rose-500/25 disabled:opacity-50">
-                            Delete User
-                          </button>
-                        </div>
+                        {canWriteSettings && (
+                          <div className="border-t border-rose-500/20 pt-5 flex items-center justify-between">
+                            <p className="text-xs text-slate-500 max-w-sm">Deleting removes this account, its direct chats and devices. Group rooms survive without them.</p>
+                            <button onClick={() => handleDeleteChatUser(manageUser.user)} disabled={userActionLoading} className="px-5 py-2.5 text-xs font-bold rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-300 hover:bg-rose-500/25 disabled:opacity-50">
+                              Delete User
+                            </button>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
@@ -4249,8 +4272,8 @@ export default function AdminPanel({
                             {mediaList.map((m) => (
                               <tr key={m.id} className="hover:bg-white/[0.02]">
                                 <td className="px-6 py-3">
-                                  {m.preview_url ? (
-                                    <img src={m.preview_url} alt="" className="h-10 w-10 rounded-lg object-cover border border-white/10 bg-white/5" />
+                                  {resolveAdminMediaUrl(m.preview_url) ? (
+                                    <img src={resolveAdminMediaUrl(m.preview_url)} alt="" className="h-10 w-10 rounded-lg object-cover border border-white/10 bg-white/5" />
                                   ) : (
                                     <span className="text-xs text-slate-600">DB only</span>
                                   )}
@@ -4992,9 +5015,9 @@ export default function AdminPanel({
                           {' · '}{supportTicket.category.replace('_', ' ')}
                           {' · '}{formatDate(supportTicket.created_at)}
                         </p>
-                        {supportTicket.evidence_url && (
+                        {resolveAdminMediaUrl(supportTicket.evidence_url) && (
                           <a
-                            href={supportTicket.evidence_url}
+                            href={resolveAdminMediaUrl(supportTicket.evidence_url)}
                             target="_blank"
                             rel="noreferrer"
                             className="mt-2 inline-flex items-center gap-1.5 text-[11px] font-bold text-amber-400 hover:text-amber-300"
@@ -5200,7 +5223,7 @@ export default function AdminPanel({
                         <div
                           className="h-full"
                           style={{
-                            width: f.enabled ? Math.min(100, Math.max(0, (f.hits / 50) * 100)) : 0,
+                            width: `${f.enabled ? Math.min(100, Math.max(0, (f.hits / 50) * 100)) : 0}%`,
                             backgroundColor: f.enabled ? (f.status === 'working' ? '#22c55e' : '#f59e0b') : '#64748b',
                           }}
                         />

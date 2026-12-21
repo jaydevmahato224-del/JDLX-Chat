@@ -48,7 +48,11 @@ function ParticipantTile({ participant, stream, isSelf = false }) {
 
   useEffect(() => {
     const el = videoRef.current
-    if (!el || !stream) return
+    if (!el) return
+    if (!stream) {
+      if (el.srcObject) el.srcObject = null
+      return
+    }
     if (el.srcObject !== stream) el.srcObject = stream
     const started = el.play?.()
     if (started && typeof started.catch === 'function') started.catch(() => {})
@@ -204,7 +208,7 @@ export default function GroupCallScreen({ members = [], onRefreshMembers }) {
       ? `With ${previewNames.slice(0, 2).join(', ')}${previewNames.length > 2 ? ` and ${previewNames.length - 2} more` : ''}`
       : 'Group voice call'
     return (
-      <div className="fixed inset-0 z-[95] flex flex-col overflow-hidden bg-[#0a0c0f] text-slate-100">
+      <div className="fixed inset-0 z-[110] flex flex-col overflow-hidden bg-[#0a0c0f] text-slate-100">
         {incoming.initiatorAvatar && (
           <AvatarImage
             src={incoming.initiatorAvatar}
@@ -298,7 +302,7 @@ export default function GroupCallScreen({ members = [], onRefreshMembers }) {
   }
 
   return (
-    <div className="fixed inset-0 z-[90] flex flex-col bg-[#0a0c0f] text-slate-100 animate-modal-enter">
+    <div className="fixed inset-0 z-[115] flex flex-col bg-[#0a0c0f] text-slate-100 animate-modal-enter">
       <header className="flex items-center justify-between gap-3 bg-gradient-to-b from-black/60 to-transparent px-4 pb-3 pt-[max(0.75rem,env(safe-area-inset-top,0px))]">
         <div className="min-w-0">
           <h2 className="truncate text-base font-black tracking-tight text-white">{session.groupName}</h2>

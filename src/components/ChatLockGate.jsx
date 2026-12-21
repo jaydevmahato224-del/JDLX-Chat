@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Fingerprint, Loader2, Lock, X } from 'lucide-react'
 import {
+  APP_LOCK_MAX_ATTEMPTS,
   checkBiometricAvailable,
+  getPinLockoutState,
   isBiometricUnlockEnabled,
+  recordPinFailure,
+  resetPinLockout,
   setAppLockPin,
   verifyAppLockPin,
   verifyBiometric,
@@ -22,7 +26,17 @@ export default function ChatLockGate({ conv, title, isLight }) {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [biometricOffered, setBiometricOffered] = useState(false)
+  const [lockoutUntil, setLockoutUntil] = useState(() => getPinLockoutState().lockoutUntil)
+  const [nowTick, setNowTick] = useState(() => Date.now())
   const attemptedRef = useRef(false)
+  const lockedOut = lockoutUntil > nowTick
+  const lockoutSeconds = lockedOut ? Math.ceil((lockoutUntil - nowTick) / 1000) : 0
+
+  useEffect(() => {
+    if (!lockedOut) return undefined
+    const id = setInterval(() => setNowTick(Date.now()), 250)
+    return () => clearInterval(id)
+  }, [lockedOut])
 
   const tryBiometric = useCallback(async () => {
     if (!roomId || !isBiometricUnlockEnabled()) return false
@@ -46,17 +60,25 @@ export default function ChatLockGate({ conv, title, isLight }) {
 
   const submitPin = async (e) => {
     e.preventDefault()
-    if (busy || !pin) return
+    if (busy || !pin || Math.max(lockoutUntil, getPinLockoutState().lockoutUntil) > Date.now()) return
     setBusy(true)
     setError('')
     try {
       const ok = await verifyAppLockPin(pin)
       if (ok) {
+        resetPinLockout()
         unlockChatInSession(roomId)
         setPin('')
       } else {
-        setError('Incorrect PIN')
+        const res = recordPinFailure()
         setPin('')
+        if (res.lockedOut) {
+          setLockoutUntil(res.lockoutUntil)
+          setNowTick(Date.now())
+          setError('Too many incorrect attempts. Wait 30 seconds and try again.')
+        } else {
+          setError(`Incorrect PIN. ${APP_LOCK_MAX_ATTEMPTS - res.attempts} attempt${APP_LOCK_MAX_ATTEMPTS - res.attempts === 1 ? '' : 's'} left.`)
+        }
       }
     } catch {
       setError('Could not verify PIN. Try again.')
@@ -107,7 +129,7 @@ export default function ChatLockGate({ conv, title, isLight }) {
           aria-label="App PIN"
           placeholder="Enter your PIN"
           value={pin}
-          disabled={busy}
+          disabled={busy || lockedOut}
           onChange={(e) => { setPin(e.target.value.replace(/\D/g, '').slice(0, 6)); setError('') }}
           className={`min-h-11 w-full rounded-xl border bg-transparent px-3 text-center text-base tracking-[0.3em] outline-none focus:border-amber-500 ${
             isLight ? 'border-slate-300' : 'border-white/15'
@@ -118,11 +140,11 @@ export default function ChatLockGate({ conv, title, isLight }) {
         ) : null}
         <button
           type="submit"
-          disabled={busy || pin.length < 4}
+          disabled={busy || lockedOut || pin.length < 4}
           className="min-h-11 w-full rounded-full bg-amber-400 px-4 text-[13px] font-black text-black flex items-center justify-center gap-2 active:scale-95 transition disabled:opacity-50"
         >
           {busy ? <Loader2 size={16} className="animate-spin" /> : <Lock size={15} />}
-          Unlock chat
+          {lockedOut ? `Wait ${lockoutSeconds}s` : 'Unlock chat'}
         </button>
         {biometricOffered ? (
           <button

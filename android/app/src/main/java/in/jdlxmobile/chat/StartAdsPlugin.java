@@ -155,7 +155,7 @@ public class StartAdsPlugin extends Plugin {
                 }
                 StartAppSDK.initParams(ctx, STARTIO_APP_ID)
                     .setReturnAdsEnabled(false)
-                    .setCallback(() -> {
+                    .setCallback(() -> mainHandler.post(() -> {
                         initialized = true;
                         initializing = false;
                         dbgInit = "callback";
@@ -174,7 +174,7 @@ public class StartAdsPlugin extends Plugin {
                             ret.put("ready", true);
                             pending.resolve(ret);
                         }
-                    })
+                    }))
                     .init();
                 // Apply test mode immediately too (not only in the callback)
                 // so early load attempts in debug builds already serve test
@@ -367,7 +367,7 @@ public class StartAdsPlugin extends Plugin {
                 @Override
                 public void onReceiveAd(Ad ad) {
                     mainHandler.post(() -> {
-                        if (currentNativeAd != nativeAd || resolved.get()) {
+                        if (currentNativeAd != nativeAd || resolved.get() || activity.isFinishing() || activity.isDestroyed()) {
                             resolveOnce(call, resolved, false);
                             return;
                         }
@@ -399,6 +399,11 @@ public class StartAdsPlugin extends Plugin {
                             listCard.finish("filled");
                             resolveOnce(call, resolved, true);
                         } catch (Exception e) {
+                            if (currentNativeDetails != null) {
+                                try { currentNativeDetails.unregisterView(); } catch (Exception ignored) {}
+                                currentNativeDetails = null;
+                            }
+                            if (currentNativeAd == nativeAd) currentNativeAd = null;
                             listCard.finish("error");
                             resolveOnce(call, resolved, false);
                         }

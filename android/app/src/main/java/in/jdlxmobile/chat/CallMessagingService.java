@@ -31,7 +31,9 @@ public class CallMessagingService extends MessagingService {
             try {
                 Uri parsed = Uri.parse(url.trim());
                 if ("jdlxchat".equals(parsed.getScheme())
-                    && ("reconnect".equals(parsed.getHost()) || "capsule".equals(parsed.getHost()))) {
+                    && ("room".equals(parsed.getHost())
+                        || "reconnect".equals(parsed.getHost())
+                        || "capsule".equals(parsed.getHost()))) {
                     String path = parsed.getPath();
                     if (path != null) {
                         return path.replaceFirst("^/+", "").trim();

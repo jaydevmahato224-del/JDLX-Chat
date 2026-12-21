@@ -194,16 +194,20 @@ public class CallBridgePlugin extends Plugin {
         pipCallActive = shouldArmSystemPip(requestedActive, pipIsVideo);
         Activity activity = getActivity();
         if (activity != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            try {
-                if (pipCallActive) {
-                    activity.setPictureInPictureParams(buildCallPipParams(activity));
-                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    activity.setPictureInPictureParams(
-                        new PictureInPictureParams.Builder().setAutoEnterEnabled(false).build());
+            final boolean armed = pipCallActive;
+            activity.runOnUiThread(() -> {
+                if (activity.isFinishing() || activity.isDestroyed()) return;
+                try {
+                    if (armed) {
+                        activity.setPictureInPictureParams(buildCallPipParams(activity));
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        activity.setPictureInPictureParams(
+                            new PictureInPictureParams.Builder().setAutoEnterEnabled(false).build());
+                    }
+                } catch (Exception ignored) {
+                    /* PiP params are best-effort; in-app call continues regardless */
                 }
-            } catch (Exception ignored) {
-                /* PiP params are best-effort; in-app call continues regardless */
-            }
+            });
         }
         call.resolve();
     }
@@ -213,6 +217,7 @@ public class CallBridgePlugin extends Plugin {
         String token = call.getString("token", "");
         String apiBaseUrl = call.getString("apiBaseUrl", "");
         Boolean fullScreenCallUi = call.getBoolean("fullScreenCallUi");
+        Boolean lockScreenCall = call.getBoolean("lockScreenCall");
         Boolean notificationPreview = call.getBoolean("notificationPreview");
         String chatTheme = call.getString("chatTheme");
         SharedPreferences.Editor editor = CallNotificationHelper.prefs(getContext()).edit();
@@ -223,6 +228,9 @@ public class CallBridgePlugin extends Plugin {
         }
         if (fullScreenCallUi != null) {
             editor.putBoolean(CallNotificationHelper.PREF_FULLSCREEN_CALL_UI, fullScreenCallUi);
+        }
+        if (lockScreenCall != null) {
+            editor.putBoolean("lockscreen_call_enabled", lockScreenCall);
         }
         if (notificationPreview != null) {
             editor.putBoolean(RoomCryptoKeys.PREF_NOTIFICATION_PREVIEW, notificationPreview);
@@ -351,12 +359,22 @@ public class CallBridgePlugin extends Plugin {
                 try {
                     activity.startActivity(fallback);
                 } catch (Exception unused) {
-                    fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    getContext().startActivity(fallback);
+                    try {
+                        fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        getContext().startActivity(fallback);
+                    } catch (Exception ignored2) {
+                        call.reject("Could not open app settings");
+                        return;
+                    }
                 }
             } else {
-                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                getContext().startActivity(fallback);
+                try {
+                    fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    getContext().startActivity(fallback);
+                } catch (Exception ignored2) {
+                    call.reject("Could not open app settings");
+                    return;
+                }
             }
         }
         call.resolve();
@@ -402,7 +420,8 @@ public class CallBridgePlugin extends Plugin {
                 + ":"
                 + Base64.encodeToString(encrypted, Base64.NO_WRAP);
         } catch (Exception ignored) {
-            return PREFIX_PLAIN + token;
+            // Fail closed: never persist a long-lived refresh token in plaintext.
+            return null;
         }
     }
 
@@ -452,6 +471,7 @@ public class CallBridgePlugin extends Plugin {
         if (context == null || token == null || token.trim().isEmpty()) return;
         synchronized (NATIVE_REFRESH_LOCK) {
             String encoded = encryptRefreshToken(token.trim());
+            if (encoded == null) return;
             CallNotificationHelper.prefs(context)
                 .edit()
                 .putString(PREF_REFRESH_TOKEN, encoded)
@@ -466,13 +486,23 @@ public class CallBridgePlugin extends Plugin {
             call.reject("Refresh token is empty");
             return;
         }
+        boolean saved;
         synchronized (NATIVE_REFRESH_LOCK) {
             String encoded = encryptRefreshToken(token.trim());
-            CallNotificationHelper.prefs(getContext())
-                .edit()
-                .putString(PREF_REFRESH_TOKEN, encoded)
-                .commit();
-            flushWebViewCookies();
+            if (encoded == null) {
+                saved = false;
+            } else {
+                CallNotificationHelper.prefs(getContext())
+                    .edit()
+                    .putString(PREF_REFRESH_TOKEN, encoded)
+                    .commit();
+                flushWebViewCookies();
+                saved = true;
+            }
+        }
+        if (!saved) {
+            call.reject("Device secure storage is unavailable");
+            return;
         }
         JSObject result = new JSObject();
         result.put("saved", true);
@@ -602,7 +632,8 @@ public class CallBridgePlugin extends Plugin {
         try {
             Double lat = call.getDouble("lat");
             Double lng = call.getDouble("lng");
-            if (lat == null || lng == null) {
+            if (lat == null || lng == null || !Double.isFinite(lat) || !Double.isFinite(lng)
+                    || lat < -90.0 || lat > 90.0 || lng < -180.0 || lng > 180.0) {
                 call.reject("Missing coordinates");
                 return;
             }
@@ -610,7 +641,7 @@ public class CallBridgePlugin extends Plugin {
             String pkg = call.getString("packageName", "");
             String query = lat + "," + lng;
             if (label != null && !label.isEmpty()) {
-                query += "(" + URLEncoder.encode(label, StandardCharsets.UTF_8.name()) + ")";
+                query += "(" + Uri.encode(label) + ")";
             }
             Intent intent = new Intent(
                 Intent.ACTION_VIEW,

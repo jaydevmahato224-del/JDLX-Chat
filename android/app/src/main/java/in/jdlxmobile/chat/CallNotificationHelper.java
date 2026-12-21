@@ -292,6 +292,10 @@ public final class CallNotificationHelper {
     }
 
     public static void decline(Context context, Bundle extras) {
+        decline(context, extras, null);
+    }
+
+    public static void decline(Context context, Bundle extras, final android.content.BroadcastReceiver.PendingResult pendingResult) {
         cancel(context);
         sendDismiss(context, extras);
 
@@ -301,7 +305,13 @@ public final class CallNotificationHelper {
         final String apiBase = prefs(context).getString(PREF_API_BASE, DEFAULT_API_BASE);
 
         if (callId.isEmpty() || roomId.isEmpty() || token.isEmpty()) {
-            launchDeepLink(context, extras, "decline");
+            if (pendingResult != null) {
+                try { pendingResult.finish(); } catch (Exception ignored) { }
+            }
+            // Avoid background activity launch after cancelling when invoked from BroadcastReceiver.
+            if (pendingResult == null) {
+                launchDeepLink(context, extras, "decline");
+            }
             return;
         }
 
@@ -311,13 +321,14 @@ public final class CallNotificationHelper {
             HttpURLConnection connection = null;
             try {
                 String base = apiBase.endsWith("/") ? apiBase.substring(0, apiBase.length() - 1) : apiBase;
-                URL url = new URL(base + "/chat/rooms/" + roomId + "/call/end");
+                URL url = new URL(base + "/chat/rooms/" + Uri.encode(roomId) + "/call/end");
                 connection = (HttpURLConnection) url.openConnection();
                 connection.setRequestMethod("POST");
                 connection.setConnectTimeout(8000);
                 connection.setReadTimeout(8000);
                 connection.setDoOutput(true);
                 connection.setRequestProperty("Content-Type", "application/json");
+                connection.setRequestProperty("X-JDLX-Platform", "apk");
                 connection.setRequestProperty("Authorization", "Bearer " + token);
                 try (OutputStream out = connection.getOutputStream()) {
                     out.write(new JSONObject().put("call_id", callId).toString().getBytes("UTF-8"));
@@ -325,11 +336,14 @@ public final class CallNotificationHelper {
                 int code = connection.getResponseCode();
                 ended = code >= 200 && code < 300;
             } catch (Exception ignored) {
-                // Fall through to opening the app, where JS can refresh the token.
+                // Fall through only for foreground callers; BroadcastReceiver avoids BAL.
             } finally {
                 if (connection != null) connection.disconnect();
+                if (pendingResult != null) {
+                    try { pendingResult.finish(); } catch (Exception ignored) { }
+                }
             }
-            if (!ended) {
+            if (!ended && pendingResult == null) {
                 launchDeepLink(appContext, extras, "decline");
             }
         }, "jdlx-call-decline").start();

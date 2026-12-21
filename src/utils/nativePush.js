@@ -122,7 +122,7 @@ export async function syncChatPushToken({ force = false, userId = null } = {}) {
 }
 
 /** Remove this device from the signed-out chat account's push targets. */
-export async function disableChatNativePush() {
+export async function disableChatNativePush(explicitToken = '') {
   if (!isCapacitorNative()) return false
   // Allow the next login to register with FCM again, and drop this session's
   // listeners so re-registration cannot create duplicate handlers.
@@ -137,7 +137,10 @@ export async function disableChatNativePush() {
   try {
     const res = await apiFetch('/chat/push/device', {
       method: 'DELETE',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(explicitToken ? { Authorization: `Bearer ${explicitToken}` } : {}),
+      },
       body: JSON.stringify({ token }),
       timeoutMs: 15000
     })
@@ -240,11 +243,15 @@ export async function enableChatNativePush({ userId = null } = {}) {
         error: 'Notification permission denied. Allow notifications for JDLX Chat in Android settings.'
       }
     }
+    const wasStarted = started
     await initChatNativePush({ userId })
     const cached = readCachedToken()
     if (cached) {
-      await syncChatPushToken({ force: true, userId })
-    } else {
+      const ok = await syncChatPushToken({ force: true, userId })
+      if (!ok) {
+        return { success: false, error: 'Could not register this device right now. Please try again.' }
+      }
+    } else if (wasStarted) {
       await PushNotifications.register()
     }
     return { success: true }

@@ -10,6 +10,8 @@ import android.net.Uri;
 import android.os.Build;
 import android.provider.Settings;
 
+import androidx.core.app.NotificationManagerCompat;
+
 import com.getcapacitor.JSObject;
 import com.getcapacitor.PermissionState;
 import com.getcapacitor.Plugin;
@@ -141,7 +143,7 @@ public class AppPermissionsPlugin extends Plugin {
 
     private String resolveAliasState(String alias) {
         if (ALIAS_NOTIFICATIONS.equals(alias) && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            return "granted";
+            return NotificationManagerCompat.from(getContext()).areNotificationsEnabled() ? "granted" : "denied";
         }
         PermissionState state = getPermissionState(alias);
         return state == null ? "prompt" : state.toString();
@@ -149,7 +151,7 @@ public class AppPermissionsPlugin extends Plugin {
 
     private boolean isAliasGranted(String alias) {
         if (ALIAS_NOTIFICATIONS.equals(alias) && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            return true;
+            return NotificationManagerCompat.from(getContext()).areNotificationsEnabled();
         }
         return getPermissionState(alias) == PermissionState.GRANTED;
     }

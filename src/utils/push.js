@@ -87,7 +87,10 @@ async function getVapidPublicKey() {
   if (cachedPublicKey !== null) return cachedPublicKey
   try {
     const res = await apiFetch('/chat/push/public-key')
-    const json = await res.json()
+    const json = await res.json().catch(() => null)
+    if (!res.ok || json?.success !== true) {
+      return ''
+    }
     cachedPublicKey = json?.data?.enabled ? String(json.data.public_key || '') : ''
     return cachedPublicKey
   } catch {

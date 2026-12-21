@@ -23,6 +23,7 @@ import {
 import toast from 'react-hot-toast'
 import { useChatStore } from '../store/useChatStore'
 import { apiFetch } from '../utils/apiFetch'
+import { resolveMediaUrl } from '../config'
 import { DEFAULT_SUPPORT_EMAIL } from '../utils/chatWebsite'
 import { normalizeUploadFilename, validateChatUploadFile } from '../utils/uploadHelpers'
 
@@ -469,7 +470,7 @@ export default function SupportCenter() {
           </p>
           {activeTicket.evidence_url && (
             <a
-              href={activeTicket.evidence_url}
+              href={resolveMediaUrl(activeTicket.evidence_url)}
               target="_blank"
               rel="noreferrer"
               className="mt-2 inline-flex items-center gap-1.5 text-[11px] font-semibold text-amber-500 hover:underline"
@@ -820,7 +821,7 @@ export default function SupportCenter() {
         <div className="mx-auto flex w-full max-w-[440px] items-center justify-between gap-2.5">
           <button
             type="button"
-            onClick={() => (window.history.length > 1 ? navigate(-1) : navigate(isAuthed ? '/chat' : '/login'))}
+            onClick={() => ((window.history.state?.idx ?? 0) > 0 ? navigate(-1) : navigate(isAuthed ? '/chat' : '/login'))}
             aria-label="Go back"
             className={`ui-icon-btn h-9 w-9 border rounded-full flex items-center justify-center transition-colors ${
               isLight ? 'border-slate-200 bg-white text-slate-700 shadow-xs' : 'border-white/10 bg-[#14171b] text-zinc-200'

@@ -25,7 +25,42 @@ const APP_LOCK_PIN_HASH_KEY = 'jdlx_app_lock_pin_hash'
 const APP_LOCK_SALT_KEY = 'jdlx_app_lock_salt'
 const APP_LOCK_BIOMETRIC_KEY = 'jdlx_app_lock_biometric'
 const APP_LOCK_LAST_ACTIVE_KEY = 'jdlx_app_lock_last_active'
+const APP_LOCK_FAILURES_KEY = 'jdlx_app_lock_failures'
+const APP_LOCK_LOCKOUT_UNTIL_KEY = 'jdlx_app_lock_lockout_until'
 const APP_LOCK_TIMEOUT_MS = 30000 // 30 seconds before re-lock
+export const APP_LOCK_MAX_ATTEMPTS = 5
+export const APP_LOCK_LOCKOUT_MS = 30000
+
+export function getPinLockoutState() {
+  const attempts = parseInt(storageGet(APP_LOCK_FAILURES_KEY) || '0', 10)
+  const lockoutUntil = parseInt(storageGet(APP_LOCK_LOCKOUT_UNTIL_KEY) || '0', 10)
+  return {
+    attempts: Number.isFinite(attempts) && attempts > 0 ? attempts : 0,
+    lockoutUntil: Number.isFinite(lockoutUntil) && lockoutUntil > Date.now() ? lockoutUntil : 0,
+  }
+}
+
+export function recordPinFailure() {
+  const cur = getPinLockoutState()
+  if (cur.lockoutUntil > Date.now()) {
+    return { attempts: 0, lockoutUntil: cur.lockoutUntil, lockedOut: true }
+  }
+  const next = cur.attempts + 1
+  if (next >= APP_LOCK_MAX_ATTEMPTS) {
+    const until = Date.now() + APP_LOCK_LOCKOUT_MS
+    storageSet(APP_LOCK_FAILURES_KEY, '0')
+    storageSet(APP_LOCK_LOCKOUT_UNTIL_KEY, String(until))
+    return { attempts: 0, lockoutUntil: until, lockedOut: true }
+  }
+  storageSet(APP_LOCK_FAILURES_KEY, String(next))
+  storageSet(APP_LOCK_LOCKOUT_UNTIL_KEY, null)
+  return { attempts: next, lockoutUntil: 0, lockedOut: false }
+}
+
+export function resetPinLockout() {
+  storageSet(APP_LOCK_FAILURES_KEY, null)
+  storageSet(APP_LOCK_LOCKOUT_UNTIL_KEY, null)
+}
 
 let isUnlocked = false
 let unlockListeners = []

@@ -358,6 +358,7 @@ public class CallAudioPlugin extends Plugin {
             }
 
             if (ROUTE_LOUD.equals(effectiveRoute)) {
+                audioManager.clearCommunicationDevice();
                 audioManager.setSpeakerphoneOn(true);
             } else {
                 audioManager.clearCommunicationDevice();
@@ -603,12 +604,12 @@ public class CallAudioPlugin extends Plugin {
         stopBluetoothScoIfNeeded();
         if (audioManager == null) return;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            audioManager.clearCommunicationDevice();
+            try { audioManager.clearCommunicationDevice(); } catch (Exception ignored) {}
         }
-        audioManager.setSpeakerphoneOn(false);
-        audioManager.setMode(AudioManager.MODE_NORMAL);
-        abandonCallAudioFocus();
-        setVolumeStream(AudioManager.USE_DEFAULT_STREAM_TYPE);
+        try { audioManager.setSpeakerphoneOn(false); } catch (Exception ignored) {}
+        try { audioManager.setMode(AudioManager.MODE_NORMAL); } catch (Exception ignored) {}
+        try { abandonCallAudioFocus(); } catch (Exception ignored) {}
+        try { setVolumeStream(AudioManager.USE_DEFAULT_STREAM_TYPE); } catch (Exception ignored) {}
     }
 
     @PluginMethod

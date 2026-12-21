@@ -408,24 +408,24 @@ export default function CallScreen({ nickname }) {
     const pipStream = videoSwapped ? callRemoteStream : callLocalStream
 
     if (callIsMinimized) {
-      if (pipRemoteVideoRef.current && mainStream) {
-        pipRemoteVideoRef.current.srcObject = mainStream
-        pipRemoteVideoRef.current.play().catch(() => {})
+      if (pipRemoteVideoRef.current) {
+        pipRemoteVideoRef.current.srcObject = mainStream || null
+        if (mainStream) pipRemoteVideoRef.current.play().catch(() => {})
       }
-      if (pipLocalVideoRef.current && pipStream) {
-        pipLocalVideoRef.current.srcObject = pipStream
-        pipLocalVideoRef.current.play().catch(() => {})
+      if (pipLocalVideoRef.current) {
+        pipLocalVideoRef.current.srcObject = pipStream || null
+        if (pipStream) pipLocalVideoRef.current.play().catch(() => {})
       }
       return
     }
 
-    if (remoteVideoRef.current && mainStream) {
-      remoteVideoRef.current.srcObject = mainStream
-      remoteVideoRef.current.play().catch(() => {})
+    if (remoteVideoRef.current) {
+      remoteVideoRef.current.srcObject = mainStream || null
+      if (mainStream) remoteVideoRef.current.play().catch(() => {})
     }
-    if (localVideoRef.current && pipStream) {
-      localVideoRef.current.srcObject = pipStream
-      localVideoRef.current.play().catch(() => {})
+    if (localVideoRef.current) {
+      localVideoRef.current.srcObject = pipStream || null
+      if (pipStream) localVideoRef.current.play().catch(() => {})
     }
   }, [
     callRemoteStream,

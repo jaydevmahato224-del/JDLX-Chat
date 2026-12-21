@@ -143,8 +143,10 @@ export function normalizeLocationPermissionState(result) {
     if (result.state === 'denied') return 'denied'
     return 'prompt'
   }
-  if (result.fine === 'granted' || result.coarse === 'granted') return 'granted'
-  if (result.fine === 'denied' && result.coarse === 'denied') return 'denied'
+  const fine = result.location ?? result.fine
+  const coarse = result.coarseLocation ?? result.coarse
+  if (fine === 'granted' || coarse === 'granted') return 'granted'
+  if (fine === 'denied' && coarse === 'denied') return 'denied'
   return 'prompt'
 }
 

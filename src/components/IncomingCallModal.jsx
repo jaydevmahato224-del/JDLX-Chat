@@ -74,13 +74,16 @@ export default function IncomingCallModal({ nickname }) {
   // guard lives INSIDE the effect so the hook order stays stable across renders
   // (early returns must come after all hooks — rules of hooks).
   useEffect(() => {
-    if (!activeCall || activeCall.state !== 'ringing') return undefined
+    const isIncoming = Boolean(
+      activeCall && activeCall.state === 'ringing' && !sameId(activeCall.callerId, chatUser?.id)
+    )
+    if (!isIncoming) return undefined
     const t = setTimeout(() => {
       toast('Call timed out')
       endCall()
     }, CALL_RING_TIMEOUT_MS)
     return () => clearTimeout(t)
-  }, [activeCall?.callerId, activeCall?.state, endCall])
+  }, [activeCall?.id, activeCall?.callId, activeCall?.roomId, activeCall?.callerId, activeCall?.state, chatUser?.id, endCall])
 
   // Ring the phone while the prompt is up. Stops on answer/decline, when the
   // caller hangs up (activeCall cleared) or when this modal unmounts.

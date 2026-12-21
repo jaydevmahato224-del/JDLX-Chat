@@ -359,6 +359,7 @@ def _execute_ignoring_missing_schema(conn, sql, params=()):
             raise
         err_text = str(exc).lower()
         if "no such table" in err_text or "no such column" in err_text:
+            logger.warning("Schema probe returned empty for %s: %s", (sql or "")[:120], exc)
             return []
         raise
 
@@ -471,6 +472,8 @@ def _is_valid_admin_token(conn, payload, *, from_header):
 def _resolve_valid_chat_user_id(conn, payload):
     if payload.get("type") != "official_chat":
         return None
+    if "exp" not in payload:
+        return None
     user_id = payload.get("user_id") or payload.get("id")
     try:
         user_id = int(user_id)
@@ -493,9 +496,13 @@ def _resolve_valid_chat_user_id(conn, payload):
     if not rows or not _row_value(rows[0], "is_active", 0):
         return None
     min_iat = _row_value(rows[0], "min_token_iat", 1)
-    issued_at = payload.get("iat")
-    if min_iat and issued_at and int(issued_at) < int(min_iat):
-        return None
+    if min_iat:
+        try:
+            issued_at = payload.get("iat")
+            if not issued_at or int(issued_at) < int(min_iat):
+                return None
+        except (TypeError, ValueError):
+            return None
     return user_id
 
 
@@ -682,15 +689,15 @@ def _query_uploaded_media_with_retry(rel_path, base_name, *, provided_sig=None):
             is_public_logo = False
             if not sig_valid:
                 is_public_logo = _is_public_brand_logo(conn, base_name)
-                if provided_sig:
-                    # Expired/rotated-key ?m= signatures still load active avatars/logos or authorized caller files.
+                if provided_sig and verify_media_signature(base_name, provided_sig, max_age_seconds=None):
+                    # Structurally valid, HMAC-verified expired ?m= signatures still load active avatars/logos.
                     allowed = (
                         is_public_logo
                         or _is_persistent_avatar_or_logo(conn, base_name)
                         or _is_authorized_media_caller(conn, base_name)
                     )
                 else:
-                    # Unsigned requests NEVER bypass auth: only public brand logo or verified owner/participant/admin.
+                    # Unsigned or forged ?m= requests NEVER bypass auth: only public brand logo or verified owner/participant/admin.
                     allowed = is_public_logo or _is_authorized_media_caller(conn, base_name)
                 if not allowed:
                     return None, None, False, False

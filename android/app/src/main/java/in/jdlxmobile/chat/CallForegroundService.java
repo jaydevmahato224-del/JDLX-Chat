@@ -534,11 +534,17 @@ public class CallForegroundService extends Service {
                 }
                 started = true;
             } catch (Exception ignoredAgain) {
-                try {
-                    startForeground(NOTIFICATION_ID, notification);
-                    started = true;
-                } catch (Exception ignoredLast) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    // API 34+ requires an explicit foreground service type; an untyped
+                    // startForeground() always throws MissingForegroundServiceTypeException.
                     stopSelf();
+                } else {
+                    try {
+                        startForeground(NOTIFICATION_ID, notification);
+                        started = true;
+                    } catch (Exception ignoredLast) {
+                        stopSelf();
+                    }
                 }
             }
         }

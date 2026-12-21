@@ -431,7 +431,37 @@ export async function fetchEncryptedMediaBytes(
         lastError = new Error('Encrypted media exceeds size limit')
         continue
       }
-      const buffer = await res.arrayBuffer()
+      let buffer
+      if (res.body?.getReader) {
+        const reader = res.body.getReader()
+        const chunks = []
+        let total = 0
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          const chunk = value instanceof Uint8Array ? value : new Uint8Array(value)
+          total += chunk.byteLength
+          if (total > maxBytes) {
+            try { await reader.cancel() } catch {}
+            total = -1
+            break
+          }
+          chunks.push(chunk)
+        }
+        if (total < 0) {
+          lastError = new Error('Encrypted media exceeds size limit')
+          continue
+        }
+        const merged = new Uint8Array(total)
+        let offset = 0
+        for (const chunk of chunks) {
+          merged.set(chunk, offset)
+          offset += chunk.byteLength
+        }
+        buffer = merged.buffer
+      } else {
+        buffer = await res.arrayBuffer()
+      }
       if (!buffer.byteLength || buffer.byteLength > maxBytes) {
         lastError = new Error('Encrypted media payload invalid')
         continue
@@ -513,15 +543,13 @@ export async function getOrDecryptMediaUrl(
   candidates,
   { roomId, force = false } = {}
 ) {
-  const blob = await getOrDecryptMediaBlob(message, candidates, { roomId, force })
+  const genAtStart = cacheGeneration
+  await getOrDecryptMediaBlob(message, candidates, { roomId, force })
+  if (genAtStart !== cacheGeneration) return ''
   const meta = message?._encMedia
   const key = canonicalMediaCacheKey(message?.media_url, meta?.keyB64)
   if (key && mediaCache.has(key)) {
     return ensureEntryUrl(mediaCache.get(key))
-  }
-  // Account cleared/switched during decrypt: do not leak into cache.
-  if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
-    return URL.createObjectURL(blob)
   }
   return ''
 }

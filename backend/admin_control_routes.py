@@ -41,6 +41,7 @@ from utils.response_utils import error_response, success_response
 from chat_routes import (
     CHAT_ADMIN_PANEL_ROLES,
     IMAGE_EXTENSIONS_BY_TYPE,
+    _delete_chat_room_scope,
     _db_namespace,
     _emit_contact_joined_events,
     _invalidate_maintenance_cache,
@@ -51,11 +52,13 @@ from chat_routes import (
     admin_token_required,
     chat_password_policy_error,
     clean_and_validate_chat_username,
+    delete_chat_account_data,
     format_utc_iso,
     get_client_ip_address,
     get_or_create_chat_room,
     get_or_create_direct_room,
     get_secret_key,
+    invalidate_chat_auth_cache,
     is_valid_chat_email,
     log_chat_security_event,
     normalize_chat_phone,
@@ -78,11 +81,35 @@ _LEGAL_PAGE_KEYS = {
     'account_deletion': 'official_chat_account_deletion_text',
 }
 
-# Security-critical kill-switch keys must only change through the step-up
-# verified /admin/settings handler, never via the generic key/value endpoint.
+# Security-critical and validated settings must only change through their
+# dedicated /admin/settings handler (with role checks, validation and cache
+# invalidation), never via the generic key/value side-door.
+# Note: construction_mode and construction_mode_message remain allowed here
+# because /admin/system-settings already invalidates maintenance cache for them.
 _PROTECTED_SECURITY_SETTING_KEYS = frozenset({
     'rate_limits_disabled',
     'rate_limits_disabled_until',
+    'ads_enabled',
+    'ads_banner_enabled',
+    'ads_native_enabled',
+    'ads_smartlink_url',
+    'ads_inpage_zone',
+    'apk_download_url',
+    'apk_sha256',
+    'apk_version_code',
+    'apk_min_version_code',
+    'apk_force_update',
+    'apk_version_name',
+    'official_chat_logo',
+    'support_email',
+    'registration_enabled',
+    'session_access_ttl_hours',
+    'session_refresh_ttl_days',
+    'media_image_max_mb',
+    'media_avatar_max_mb',
+    'media_audio_max_mb',
+    'media_video_max_mb',
+    'media_document_max_mb',
 })
 
 # Chat-realm roles that confer chat-admin powers (_require_chat_admin in
@@ -298,7 +325,14 @@ def admin_control_health_probe():
     except Exception:
         db_label = 'unknown'
     remote = None
-    health_url = f"{request.scheme}://{request.host}/health"
+    _port = os.environ.get('PORT') or '5000'
+    try:
+        _port_num = int(_port)
+        if not (1 <= _port_num <= 65535):
+            _port_num = 5000
+    except (TypeError, ValueError):
+        _port_num = 5000
+    health_url = f"http://127.0.0.1:{_port_num}/health"
     r0 = time.monotonic()
     try:
         with _urlreq.urlopen(health_url, timeout=4) as resp:
@@ -323,7 +357,12 @@ def admin_control_maintenance(action):
         if denied:
             return denied
         _db_module.init_db()
-        _log_chat_admin_audit(get_db(), 'ADMIN_MAINTENANCE_INIT_DB', 'database', None, 'Schema verified & initialized')
+        _m_conn = get_db()
+        try:
+            _log_chat_admin_audit(_m_conn, 'ADMIN_MAINTENANCE_INIT_DB', 'database', None, 'Schema verified & initialized')
+            _m_conn.commit()
+        finally:
+            _m_conn.close()
         try:
             current = bool(_db_module.chat_schema_is_current())
         except Exception:
@@ -433,16 +472,15 @@ def _services_probe_http(url, timeout=5):
 def _services_dns(host, timeout=3):
     import socket
 
+    # Never mutate process-global socket.setdefaulttimeout() inside worker threads;
+    # callers enforce the wall-clock timeout via ThreadPoolExecutor future.result().
     started = time.monotonic()
     try:
-        socket.setdefaulttimeout(timeout)
         socket.gethostbyname(host)
         return {'ok': True, 'latency_ms': round((time.monotonic() - started) * 1000), 'error': None}
     except Exception as exc:
         return {'ok': False, 'latency_ms': round((time.monotonic() - started) * 1000),
                 'error': type(exc).__name__}
-    finally:
-        socket.setdefaulttimeout(None)
 
 
 def _services_fcm_configured():
@@ -949,8 +987,12 @@ def admin_control_patch_user(uid):
                WHERE id = ?""",
             (name, username, phone, email, bio, gender, role, is_active, min_token_iat, uid),
         )
+        if int(row['is_active']) == 1 and is_active == 0:
+            c.execute("UPDATE chat_refresh_tokens SET revoked = 1 WHERE user_id = ?", (uid,))
         _log_chat_admin_audit(conn, 'ADMIN_UPDATE_USER', 'chat_users', uid, f"is_active={is_active},role={role}")
         conn.commit()
+        if int(row['is_active']) == 1 and is_active == 0:
+            invalidate_chat_auth_cache(uid)
         user = dict(c.execute(
             "SELECT id, name, username, phone, email, bio, gender, role, is_active, min_token_iat FROM chat_users WHERE id = ?", (uid,),
         ).fetchone())
@@ -975,8 +1017,10 @@ def admin_control_force_logout_user(uid):
             return error_response("This account cannot be modified from the admin panel", 403)
         now_ts = int(time.time())
         c.execute("UPDATE chat_users SET min_token_iat = ? WHERE id = ?", (now_ts, uid))
+        c.execute("UPDATE chat_refresh_tokens SET revoked = 1 WHERE user_id = ?", (uid,))
         _log_chat_admin_audit(conn, 'ADMIN_FORCE_LOGOUT', 'chat_users', uid, 'Forced logout (min_token_iat bump)')
         conn.commit()
+        invalidate_chat_auth_cache(uid)
         return success_response({'min_token_iat': now_ts}, 'User forced to sign out')
     finally:
         conn.close()
@@ -1005,8 +1049,10 @@ def admin_control_reset_user_password(uid):
             "UPDATE chat_users SET password_hash = ?, min_token_iat = ? WHERE id = ?",
             (generate_password_hash(data.get('password') or ''), now_ts, uid),
         )
+        c.execute("UPDATE chat_refresh_tokens SET revoked = 1 WHERE user_id = ?", (uid,))
         _log_chat_admin_audit(conn, 'ADMIN_PASSWORD_RESET', 'chat_users', uid, 'Password reset by admin')
         conn.commit()
+        invalidate_chat_auth_cache(uid)
         return success_response(None, 'Password reset; user must sign in again')
     finally:
         conn.close()
@@ -1029,40 +1075,15 @@ def admin_control_delete_user(uid):
         if _target_is_protected(row['role']):
             return error_response("This account cannot be modified from the admin panel", 403)
 
-        room_ids = [r[0] for r in c.execute(
-            "SELECT id FROM official_chat_rooms WHERE (user_id = ? OR user_two_id = ?) AND COALESCE(room_type, 'direct') != 'group'",
-            (uid, uid),
-        ).fetchall()]
-        for rid in room_ids:
-            for tbl, col in (
-                ('official_chat_messages', 'room_id'),
-                ('official_chat_calls', 'room_id'),
-                ('official_chat_read_state', 'room_id'),
-                ('official_chat_room_clears', 'room_id'),
-            ):
-                c.execute(f"DELETE FROM {tbl} WHERE {col} = ?", (rid,))
-            c.execute("DELETE FROM official_chat_rooms WHERE id = ?", (rid,))
-        for sql, params in (
-            ("DELETE FROM official_chat_group_members WHERE user_id = ?", (uid,)),
-            ("DELETE FROM official_chat_friend_requests WHERE sender_id = ? OR receiver_id = ?", (uid, uid)),
-            ("DELETE FROM chat_blocks WHERE blocker_id = ? OR blocked_id = ?", (uid, uid)),
-            ("DELETE FROM chat_user_contacts WHERE user_id = ?", (uid,)),
-            ("DELETE FROM chat_contact_suggestion_alerts WHERE user_id = ? OR suggested_user_id = ?", (uid, uid)),
-            ("DELETE FROM chat_push_tokens WHERE chat_user_id = ?", (uid,)),
-            ("DELETE FROM chat_push_subscriptions WHERE chat_user_id = ?", (uid,)),
-            ("DELETE FROM official_chat_notifications WHERE user_id = ?", (uid,)),
-            ("DELETE FROM official_chat_sso_codes WHERE user_id = ?", (uid,)),
-            ("DELETE FROM chat_message_hides WHERE user_id = ?", (uid,)),
-            ("DELETE FROM chat_message_reactions WHERE user_id = ?", (uid,)),
-            ("DELETE FROM chat_typing WHERE user_id = ?", (uid,)),
-            ("DELETE FROM chat_users WHERE id = ?", (uid,)),
-        ):
-            try:
-                c.execute(sql, params)
-            except Exception:
-                pass
+        try:
+            deleted = delete_chat_account_data(c, uid)
+        except PermissionError as exc:
+            return error_response(str(exc), 400)
+        if not deleted:
+            return error_response("Chat user not found", 404)
         _log_chat_admin_audit(conn, 'ADMIN_DELETE_USER', 'chat_users', uid, f"Deleted @{row['username']}")
         conn.commit()
+        invalidate_chat_auth_cache(uid)
         return success_response({'deleted_user_id': uid}, 'Chat user deleted')
     finally:
         conn.close()
@@ -1171,8 +1192,16 @@ def admin_control_patch_staff(uid):
         if status not in ('active', 'disabled', 'suspended'):
             return error_response("Invalid account status", 400)
         c.execute("UPDATE users SET role = ?, account_status = ? WHERE id = ?", (role, status, uid))
-        if _admin_table_exists(c, 'admins') and role in ('admin', 'super_admin'):
-            c.execute("UPDATE admins SET role = ?, status = ? WHERE user_id = ?", (role, status, uid))
+        if _admin_table_exists(c, 'admins'):
+            if role in ('admin', 'super_admin'):
+                c.execute(
+                    """INSERT INTO admins (user_id, role, status) VALUES (?, ?, ?)
+                       ON CONFLICT(user_id) DO UPDATE SET role = excluded.role, status = excluded.status""",
+                    (uid, role, status),
+                )
+            else:
+                admin_status = 'disabled' if role == 'user' else status
+                c.execute("UPDATE admins SET role = ?, status = ? WHERE user_id = ?", (role, admin_status, uid))
         _log_chat_admin_audit(conn, 'ADMIN_STAFF_PATCH', 'users', uid, f"role={role},status={status}")
         conn.commit()
         return success_response({'id': uid, 'role': role, 'account_status': status}, 'Staff admin updated')
@@ -1271,7 +1300,7 @@ def admin_control_room_detail(room_id):
                    FROM official_chat_group_members gm
                    LEFT JOIN chat_users u ON u.id = gm.user_id
                    WHERE gm.room_id = ?
-                   ORDER BY (gm.role = 'admin') DESC, gm.joined_at ASC""",
+                   ORDER BY (gm.role IN ('admin', 'creator')) DESC, gm.joined_at ASC""",
                 (room_id,),
             ).fetchall()], 'joined_at')
         except Exception:
@@ -1391,6 +1420,28 @@ def admin_control_remove_room_member(room_id, member_id):
     conn = get_db()
     try:
         c = conn.cursor()
+        room_row = c.execute(
+            "SELECT id, user_id, COALESCE(room_type, 'direct') AS room_type FROM official_chat_rooms WHERE id = ?",
+            (room_id,),
+        ).fetchone()
+        if room_row and room_row['room_type'] == 'group' and int(room_row['user_id'] or 0) == int(member_id):
+            successor = c.execute(
+                """SELECT user_id FROM official_chat_group_members
+                   WHERE room_id = ? AND user_id != ?
+                   ORDER BY CASE WHEN role IN ('admin', 'creator') THEN 0 ELSE 1 END, joined_at ASC, user_id ASC
+                   LIMIT 1""",
+                (room_id, member_id),
+            ).fetchone()
+            if not successor:
+                return error_response("Cannot remove the sole owner from a group; delete the room instead", 400)
+            c.execute(
+                "UPDATE official_chat_group_members SET role = 'admin' WHERE room_id = ? AND user_id = ?",
+                (room_id, successor['user_id']),
+            )
+            c.execute(
+                "UPDATE official_chat_rooms SET user_id = ? WHERE id = ?",
+                (successor['user_id'], room_id),
+            )
         c.execute("DELETE FROM official_chat_group_members WHERE room_id = ? AND user_id = ?", (room_id, member_id))
         _log_chat_admin_audit(conn, 'ADMIN_ROOM_MEMBER_REMOVE', 'official_chat_rooms', room_id, f"user={member_id}")
         conn.commit()
@@ -1438,20 +1489,7 @@ def admin_control_delete_room(room_id):
         c = conn.cursor()
         if not c.execute("SELECT id FROM official_chat_rooms WHERE id = ?", (room_id,)).fetchone():
             return error_response("Room not found", 404)
-        for tbl, col in (
-            ('official_chat_messages', 'room_id'),
-            ('official_chat_group_members', 'room_id'),
-            ('official_chat_calls', 'room_id'),
-            ('official_chat_read_state', 'room_id'),
-            ('official_chat_room_clears', 'room_id'),
-            ('chat_typing', 'room_id'),
-            ('official_chat_notifications', 'room_id'),
-        ):
-            try:
-                c.execute(f"DELETE FROM {tbl} WHERE {col} = ?", (room_id,))
-            except Exception:
-                pass
-        c.execute("DELETE FROM official_chat_rooms WHERE id = ?", (room_id,))
+        _delete_chat_room_scope(c, room_id)
         _log_chat_admin_audit(conn, 'ADMIN_DELETE_ROOM', 'official_chat_rooms', room_id, 'Room deleted')
         conn.commit()
         return success_response({'deleted_room_id': room_id}, 'Room deleted')
@@ -1583,13 +1621,16 @@ def admin_control_patch_report(report_id):
             if target and _target_is_protected(target['role']):
                 return error_response("This account cannot be modified from the admin panel", 403)
         c.execute("UPDATE chat_reports SET status = ? WHERE id = ?", (status, report_id))
+        banned_uid = None
         if data.get('ban_reported') and row['reported_id']:
             now_ts = int(time.time())
+            banned_uid = int(row['reported_id'])
             c.execute(
                 "UPDATE chat_users SET is_active = 0, min_token_iat = ? WHERE id = ?",
-                (now_ts, row['reported_id']),
+                (now_ts, banned_uid),
             )
-            _log_chat_admin_audit(conn, 'ADMIN_BAN_FROM_REPORT', 'chat_users', int(row['reported_id']), f"report={report_id}")
+            c.execute("UPDATE chat_refresh_tokens SET revoked = 1 WHERE user_id = ?", (banned_uid,))
+            _log_chat_admin_audit(conn, 'ADMIN_BAN_FROM_REPORT', 'chat_users', banned_uid, f"report={report_id}")
         if data.get('block_pair') and row['reporter_id'] and row['reported_id']:
             c.execute(
                 "INSERT OR IGNORE INTO chat_blocks (blocker_id, blocked_id) VALUES (?, ?)",
@@ -1597,6 +1638,8 @@ def admin_control_patch_report(report_id):
             )
         _log_chat_admin_audit(conn, 'ADMIN_PATCH_REPORT', 'chat_reports', report_id, f"status={status}")
         conn.commit()
+        if banned_uid is not None:
+            invalidate_chat_auth_cache(banned_uid)
         return success_response({'id': report_id, 'status': status}, 'Report updated')
     finally:
         conn.close()
@@ -1629,10 +1672,17 @@ def admin_control_delete_block():
     if denied:
         return denied
     data = request.get_json(silent=True) or {}
-    blocker_id = data.get('blocker_id')
-    blocked_id = data.get('blocked_id')
-    if not blocker_id or not blocked_id:
+    raw_blocker = data.get('blocker_id')
+    raw_blocked = data.get('blocked_id')
+    if isinstance(raw_blocker, bool) or isinstance(raw_blocked, bool):
+        return error_response("blocker_id and blocked_id must be valid integers", 400)
+    try:
+        blocker_id = int(raw_blocker)
+        blocked_id = int(raw_blocked)
+    except (TypeError, ValueError):
         return error_response("blocker_id and blocked_id are required", 400)
+    if blocker_id <= 0 or blocked_id <= 0:
+        return error_response("blocker_id and blocked_id must be positive integers", 400)
     conn = get_db()
     try:
         c = conn.cursor()
@@ -1889,10 +1939,11 @@ def admin_control_upsert_system_settings():
             key = str(raw_key or '').strip()[:120]
             if not key:
                 continue
+            str_val = '' if raw_value is None else (str(raw_value).lower() if isinstance(raw_value, bool) else str(raw_value))
             c.execute(
                 """INSERT INTO system_settings (key, value) VALUES (?, ?)
                    ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
-                (key, str(raw_value or '')),
+                (key, str_val),
             )
             written.append(key)
         _log_chat_admin_audit(conn, 'ADMIN_SYSTEM_SETTINGS', 'system_settings', None, f"Keys: {', '.join(written)[:400]}")
@@ -2091,10 +2142,11 @@ _DB_REDACTED = '[REDACTED]'
 
 _DB_SENSITIVE_EXACT_COLUMNS = frozenset({
     'password_hash', 'password_salt', 'security_pin_hash', 'pin_hash',
-    'private_key', 'secret', 'jwt_fallback_secret', 'fcm_token', 'token',
+    'private_key', 'secret', 'e2e_secret', 'jwt_fallback_secret', 'fcm_token', 'token',
     'auth_token', 'access_token', 'refresh_token', 'id_token',
     'setup_token', 'share_token', 'otp_hash', 'otp_salt', 'env_value',
-    'previous_value', 'user_json', 'jti',
+    'previous_value', 'user_json', 'jti', 'code', 'challenge',
+    'identity_backup', 'identity_backup_verifier', 'p256dh', 'auth', 'endpoint',
 })
 
 _DB_SENSITIVE_BY_TABLE = {
@@ -2104,11 +2156,25 @@ _DB_SENSITIVE_BY_TABLE = {
 
 _DB_KV_VALUE_TABLES = frozenset({'chat_system_config', 'system_settings'})
 
+_DB_NON_SUPER_BLOCKED_TABLES_RE = re.compile(
+    r'\b(oauth_handoff_codes|admin_env_overrides|chat_vapid_keys|'
+    r'chat_push_subscriptions|chat_push_tokens|chat_refresh_tokens|'
+    r'chat_session_revocations|official_chat_sso_codes)\b',
+    re.I,
+)
+
+_SQL_READ_ONLY_PRAGMAS = frozenset({
+    'table_info', 'table_list', 'table_xinfo', 'index_list', 'index_info',
+    'foreign_key_list', 'compile_options', 'database_list', 'collation_list',
+    'function_list', 'pragma_list',
+})
+
 _DB_SENSITIVE_SQL_REF_RE = re.compile(
     r'\b(password_hash|password_salt|security_pin_hash|pin_hash|private_key'
     r'|jwt_fallback_secret|fcm_token|otp_hash|otp_salt|env_value|previous_value'
     r'|auth_token|access_token|refresh_token|id_token|setup_token|share_token'
-    r'|secret_key)\b|\btoken\b|\botp\b',
+    r'|secret_key|e2e_secret|identity_backup|identity_backup_verifier'
+    r'|p256dh|user_json|challenge)\b|\btoken\b|\botp\b|\bsecret\b',
     re.I,
 )
 
@@ -2157,17 +2223,22 @@ def _db_mask_sensitive_row(row, table_name=None):
     """
     out = dict(row)
     key_val = None
+    has_key_col = False
     for key_col in ('key', 'setting_key', 'env_key', 'flag_key'):
         if key_col in out:
             key_val = out[key_col]
+            has_key_col = True
             break
     kv_sensitive = _db_kv_key_is_sensitive(key_val) if key_val is not None else False
+    # Fail closed on free-form SQL queries (table_name is None) when a KV value
+    # column is selected without its identifying key column.
+    kv_blind_value = table_name is None and not has_key_col
     table_sensitive_kv = str(table_name or '').strip().lower() in _DB_KV_VALUE_TABLES
     for col in list(out.keys()):
         c = str(col).strip().lower()
         if _db_column_is_sensitive(table_name, col):
             out[col] = _DB_REDACTED
-        elif kv_sensitive and (table_sensitive_kv or table_name is None) and c in (
+        elif (kv_sensitive or kv_blind_value) and (table_sensitive_kv or table_name is None) and c in (
             'value', 'env_value', 'previous_value', 'setting_value', 'config_value',
         ):
             out[col] = _DB_REDACTED
@@ -2252,6 +2323,20 @@ def admin_control_db_table_rows(table_name):
 _SQL_WRITE_RE = re.compile(r'\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|VACUUM|ATTACH|DETACH|REINDEX)\b', re.I)
 
 
+def _strip_sql_comments_and_strings(sql):
+    text = re.sub(r'--[^\n]*', ' ', sql)
+    text = re.sub(r'/\*[\s\S]*?\*/', ' ', text)
+    return re.sub(r"'(?:''|[^'])*'", "''", text)
+
+
+def _is_read_only_pragma(sql):
+    cleaned = _strip_sql_comments_and_strings(sql).strip()
+    if '=' in cleaned:
+        return False
+    m = re.match(r'PRAGMA\s+(?:[A-Za-z_][A-Za-z0-9_]*\.)?([A-Za-z_][A-Za-z0-9_]*)\b', cleaned, re.I)
+    return bool(m and m.group(1).lower() in _SQL_READ_ONLY_PRAGMAS)
+
+
 def _leading_sql_keyword(sql):
     text = sql.lstrip()
     while text:
@@ -2284,11 +2369,15 @@ def admin_control_db_query():
     if not sql:
         return error_response("SQL is required", 400)
     stripped = sql.rstrip(';').strip()
-    if ';' in stripped:
+    if ';' in _strip_sql_comments_and_strings(stripped):
         return error_response("Only one SQL statement is allowed", 400)
     first_word = _leading_sql_keyword(stripped)
-    has_write_kw = bool(_SQL_WRITE_RE.search(stripped))
-    is_read = first_word in ('SELECT', 'PRAGMA', 'EXPLAIN') or (first_word == 'WITH' and not has_write_kw)
+    stripped_no_literals = _strip_sql_comments_and_strings(stripped)
+    has_write_kw = bool(_SQL_WRITE_RE.search(stripped_no_literals))
+    if first_word == 'PRAGMA':
+        is_read = _is_read_only_pragma(stripped)
+    else:
+        is_read = first_word in ('SELECT', 'EXPLAIN') or (first_word == 'WITH' and not has_write_kw)
     if not is_read:
         if not allow_write:
             return error_response(f"{first_word or 'Write'} query blocked — enable Allow Write SQL (super-admin only)", 403)
@@ -2296,13 +2385,17 @@ def admin_control_db_query():
         if denied:
             return denied
     # Non-super config-admins keep read access, but must never pull secrets
-    # through the console: referencing a sensitive column (even aliased) is
-    # blocked, and SELECT * results are masked by column name below.
+    # through the console: secret-bearing tables and sensitive column names
+    # (even aliased) are blocked, and SELECT * results are masked below.
     # Super-admin output is unchanged (already audit-logged per query).
     is_super_admin = _requester_role() == 'super_admin'
-    if not is_super_admin and is_read and _DB_SENSITIVE_SQL_REF_RE.search(stripped):
+    if not is_super_admin and is_read and (
+        _DB_NON_SUPER_BLOCKED_TABLES_RE.search(stripped_no_literals)
+        or _DB_SENSITIVE_SQL_REF_RE.search(stripped_no_literals)
+        or re.search(r'\b(chat_system_config|system_settings)\b', stripped_no_literals, re.I)
+    ):
         return error_response(
-            "Sensitive columns (passwords, tokens, secrets, private keys) can only be queried by a super admin",
+            "Sensitive tables and columns (passwords, tokens, secrets, private keys) can only be queried by a super admin",
             403,
         )
     conn = get_db()
@@ -2332,8 +2425,7 @@ def admin_control_db_query():
                 if not is_super_admin and is_read:
                     row = _db_mask_sensitive_row(row, None)
                 rows.append(row)
-            if not is_read:
-                conn.commit()
+            conn.commit()
             return success_response(
                 {'kind': 'rows', 'columns': columns, 'rows': rows, 'truncated': len(fetched) == 250, 'elapsed_ms': elapsed_ms},
                 'Query executed',

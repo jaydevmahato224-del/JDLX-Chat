@@ -1104,7 +1104,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
               </div>
             ) : (
               <>
-                {m.media_url && getChatAttachmentKind(m) === 'audio' && (
+                {!isViewOnce && m.media_url && getChatAttachmentKind(m) === 'audio' && (
                   <VoiceNotePlayer
                     audioUrl={m._previewUrl || chatMediaSource(m)}
                     isUser={isUser}
@@ -1123,7 +1123,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   />
                 )}
 
-                {m.media_url && getChatAttachmentKind(m) === 'document' && (() => {
+                {!isViewOnce && m.media_url && getChatAttachmentKind(m) === 'document' && (() => {
                   const isUnsentMedia = Boolean(m._uploading || m._uploadFailed || m._failed || (typeof m.id === 'number' && m.id < 0))
                   const docUrl = isUnsentMedia ? '#' : sanitizeSafeUrl(chatMediaSource(m))
                   const docPath = String(m.media_url).split('#')[0].split('?')[0]

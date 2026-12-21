@@ -139,7 +139,7 @@ export default function AboutApp() {
         <div className="mx-auto flex w-full max-w-[440px] items-center justify-between gap-2.5">
           <button
             type="button"
-            onClick={() => navigate(-1)}
+            onClick={() => ((window.history.state?.idx ?? 0) > 0 ? navigate(-1) : navigate('/chat'))}
             aria-label="Go back"
             className={`ui-icon-btn h-9 w-9 border rounded-full flex items-center justify-center transition-colors ${
               isLight ? 'border-slate-200 bg-white text-slate-700 shadow-xs' : 'border-white/10 bg-[#14171b] text-zinc-200'

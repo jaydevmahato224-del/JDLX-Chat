@@ -78,10 +78,11 @@ function monetagInPageIsolatedPagePlugin() {
         }
         const hash = createHash('sha256').update(loader).digest('base64')
         const csp = JSON.parse(readFileSync('vercel.json', 'utf8')).headers
+        const cfHeaders = readFileSync('public/_headers', 'utf8')
         for (const route of ['/sponsored.html', '/sponsored']) {
           const rule = csp.find(entry => entry.source === route)
           const policy = rule?.headers.find(h => h.key === 'Content-Security-Policy')?.value
-          if (!policy?.includes(`'sha256-${hash}'`)) {
+          if (!policy?.includes(`'sha256-${hash}'`) || !cfHeaders.includes(`'sha256-${hash}'`)) {
             throw new Error(`Pin the sponsored loader 'sha256-${hash}' on ${route} in vercel.json and public/_headers`)
           }
         }
@@ -163,13 +164,14 @@ export default defineConfig({
           const html = readFileSync('dist/index.html', 'utf8')
           const inline = /<script>([\s\S]*?)<\/script>/.exec(html)
           const csp = readFileSync('vercel.json', 'utf8')
+          const cfHeaders = readFileSync('public/_headers', 'utf8')
           const pinned = /sha256-([A-Za-z0-9+/=]+)/.exec(csp)
           if (inline && pinned) {
             const actual = createHash('sha256').update(inline[1]).digest('base64')
-            if (actual !== pinned[1]) {
+            if (actual !== pinned[1] || !cfHeaders.includes(`sha256-${actual}`)) {
               throw new Error(
                 `CSP hash mismatch: inline theme script hashes to sha256-${actual}. ` +
-                  'Update the Content-Security-Policy in vercel.json.'
+                  'Update the Content-Security-Policy in vercel.json and public/_headers.'
               )
             }
           }

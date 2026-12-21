@@ -41,6 +41,16 @@ function getBackendOrigin() {
 
 export const BACKEND_ORIGIN = getBackendOrigin()
 
+export function resolveAdminMediaUrl(value) {
+  if (!value || typeof value !== 'string') return ''
+  const raw = value.trim()
+  if (!raw) return ''
+  if (/^https?:\/\//i.test(raw)) return raw
+  if (raw.startsWith('/static/')) return `${BACKEND_ORIGIN}${raw}`
+  if (raw.startsWith('static/')) return `${BACKEND_ORIGIN}/${raw}`
+  return ''
+}
+
 // The standalone panel is always a web build (never a Play-store build).
 export const IS_PLAY_BUILD = false
 
