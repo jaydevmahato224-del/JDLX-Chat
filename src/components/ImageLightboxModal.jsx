@@ -11,6 +11,7 @@ import {
   Loader2,
   Lock,
   Maximize2,
+  MessageSquare,
   Minimize2,
   MoreVertical,
   RotateCcw,
@@ -27,6 +28,11 @@ import {
   getOrDecryptMediaUrl,
   isEncryptedMediaMessage,
 } from '../utils/encryptedMedia'
+import { isOwnChatMessage } from '../utils/messageSender'
+import {
+  describeMediaFailure,
+  probeMediaUrlAvailability,
+} from '../utils/mediaAvailability'
 import { formatMessageDateDivider, formatMessageTime } from '../utils/chatUiHelpers'
 import {
   VIEWER_MAX_ZOOM,
@@ -98,9 +104,9 @@ function LightboxActionButton({
   )
 }
 
-function LightboxThumbnail({ item, index, total, isActive, isCompactHeight, isLight, onSelect }) {
-  const [failedUrl, setFailedUrl] = useState(null)
-  const isFailed = !item?.url || failedUrl === item.url
+function LightboxThumbnail({ item, index, total, isActive, isCompactHeight, isLight, retryVersion = 0, onSelect }) {
+  const [failedState, setFailedState] = useState(null)
+  const isFailed = !item?.url || (failedState?.url === item.url && failedState?.retryVersion === retryVersion)
   return (
     <button
       type="button"
@@ -129,7 +135,8 @@ function LightboxThumbnail({ item, index, total, isActive, isCompactHeight, isLi
           message={item.message}
           fallbackSrc={item.url}
           alt=""
-          onFailed={() => setFailedUrl(item.url)}
+          externalRetryTick={retryVersion}
+          onFailed={() => setFailedState({ url: item.url, retryVersion })}
           className="w-full h-full object-cover"
         />
       )}
@@ -168,6 +175,8 @@ function ImageLightboxContent({
   handleCopyMedia,
   handleDownloadMedia,
   onForwardPreviewImage,
+  onRequestResendMedia,
+  onCheckLocalArchive,
   isLight = false,
 }) {
   const currentPreview = previewImages[previewIndex]
@@ -193,6 +202,12 @@ function ImageLightboxContent({
   const [isWheeling, setIsWheeling] = useState(false)
   const [isSmoothTransforming, setIsSmoothTransforming] = useState(false)
   const [retrySeed, setRetrySeed] = useState(0)
+  const [thumbRetryVersions, setThumbRetryVersions] = useState({})
+  const [recoveredLocal, setRecoveredLocal] = useState({ key: '', url: '', failed: false })
+  const [availabilityState, setAvailabilityState] = useState({ key: '', checking: false, code: '' })
+  const recoveredUrlRef = useRef('')
+  const checkLocalArchiveRef = useRef(onCheckLocalArchive)
+  checkLocalArchiveRef.current = onCheckLocalArchive
   const [hasEntered, setHasEntered] = useState(false)
   const [stageSize, setStageSize] = useState(null)
   const [viewportBox, setViewportBox] = useState(() => (
@@ -258,12 +273,45 @@ function ImageLightboxContent({
   const encMedia = useDecryptedMediaUrl(
     isAvatarPreview ? null : (currentPreview?.message || null),
     selectedPreviewImage,
-    { enabled: !isAvatarPreview && Boolean(currentPreview?.message) }
+    { enabled: !isAvatarPreview && Boolean(currentPreview?.message), externalRetryTick: retrySeed }
   )
-  const displaySrc = !isAvatarPreview && encMedia.encrypted ? encMedia.url : selectedPreviewImage
-  const effectiveImageFailed = previewImageFailed || (!isAvatarPreview && encMedia.encrypted && (encMedia.status === 'error' || encMedia.status === 'locked'))
-  const isDecryptLocked = !isAvatarPreview && encMedia.encrypted && encMedia.status === 'locked'
-  const isDecryptLoading = !isAvatarPreview && encMedia.encrypted && encMedia.status === 'loading'
+  const availabilityKey = `${previewIndex}:${currentPreview?.id || ''}:${currentPreview?.url || ''}:${retrySeed}`
+  const hasRecoveredLocal = Boolean(
+    !isAvatarPreview &&
+    recoveredLocal.key === availabilityKey &&
+    recoveredLocal.url &&
+    !recoveredLocal.failed
+  )
+  const displaySrc = hasRecoveredLocal
+    ? recoveredLocal.url
+    : (!isAvatarPreview && encMedia.encrypted ? encMedia.url : selectedPreviewImage)
+  const rawImageFailed = previewImageFailed || (!isAvatarPreview && encMedia.encrypted && (encMedia.status === 'error' || encMedia.status === 'locked'))
+  const effectiveImageFailed = hasRecoveredLocal ? false : rawImageFailed
+  const isDecryptLocked = !isAvatarPreview && !hasRecoveredLocal && encMedia.encrypted && encMedia.status === 'locked'
+  const isDecryptLoading = !isAvatarPreview && !hasRecoveredLocal && encMedia.encrypted && encMedia.status === 'loading'
+  const isOwnPreviewMessage = isOwnChatMessage(currentPreview?.message, chatUser?.id, chatUser?.username)
+  const previewMessageSender = currentPreview?.sender_name
+    || (!activeConversation?.is_group ? (activeConversation?.contact_name || activeConversation?.other_user?.name || '') : '')
+  const resolvedFailureCode = isDecryptLocked
+    ? 'locked'
+    : (availabilityState.key === availabilityKey && availabilityState.code)
+      ? availabilityState.code
+      : (!isAvatarPreview && encMedia.encrypted && encMedia.errorCode ? encMedia.errorCode : (currentPreview?.error_code || ''))
+  const isCheckingAvailability = Boolean(
+    effectiveImageFailed &&
+    !isAvatarPreview &&
+    !isDecryptLocked &&
+    availabilityState.key === availabilityKey &&
+    availabilityState.checking
+  )
+  const failureInfo = describeMediaFailure({
+    code: resolvedFailureCode,
+    isOwn: isOwnPreviewMessage,
+    senderName: previewMessageSender,
+    isAvatar: isAvatarPreview,
+    isOnline: typeof navigator === 'undefined' ? true : navigator.onLine !== false,
+  })
+  const canUseMediaActions = !effectiveImageFailed && Boolean(displaySrc)
 
   const zoomRef = useRef(previewZoom)
   const panRef = useRef(panOffset)
@@ -317,13 +365,95 @@ function ImageLightboxContent({
     ? `${naturalDims.w}×${naturalDims.h}`
     : ''
 
-  // Cleanup transient timers on unmount.
+  // Cleanup transient timers and any recovered local blob URL on unmount.
   useEffect(() => () => {
     if (tapTimerRef.current) clearTimeout(tapTimerRef.current)
     if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current)
     if (smoothTimerRef.current) clearTimeout(smoothTimerRef.current)
     if (wheelTimerRef.current) clearTimeout(wheelTimerRef.current)
+    if (recoveredUrlRef.current) {
+      try { URL.revokeObjectURL(recoveredUrlRef.current) } catch { /* ignore */ }
+      recoveredUrlRef.current = ''
+    }
   }, [])
+
+  // Real device + server availability check when a photo fails to load:
+  // 1. Check local encrypted archive on this device (recover immediately if found).
+  // 2. For plaintext URLs (where <img> onError hides HTTP status), probe HEAD / Range GET.
+  useEffect(() => {
+    if (isAvatarPreview || isDecryptLocked || !rawImageFailed || hasRecoveredLocal) return undefined
+    let cancelled = false
+
+    const remoteCandidates = (() => {
+      const seeds = [
+        currentPreview?.remote_url,
+        currentPreview?.message?.media_url ? resolveMediaUrl(currentPreview.message.media_url) : '',
+        currentPreview?.url,
+        selectedPreviewImage,
+      ].filter(Boolean)
+      const list = []
+      const seen = new Set()
+      for (const seed of seeds) {
+        for (const c of getChatPhotoCandidates(seed)) {
+          if (c && !seen.has(c)) {
+            seen.add(c)
+            list.push(c)
+          }
+        }
+      }
+      return list
+    })()
+
+    setAvailabilityState({ key: availabilityKey, checking: true, code: '' })
+
+    ;(async () => {
+      const checkArchive = checkLocalArchiveRef.current
+      if (typeof checkArchive === 'function' && currentPreview?.message) {
+        try {
+          const blob = await checkArchive(currentPreview.message)
+          if (cancelled) return
+          if (blob && blob.size > 0 && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+            if (recoveredUrlRef.current) {
+              try { URL.revokeObjectURL(recoveredUrlRef.current) } catch { /* ignore */ }
+            }
+            const nextUrl = URL.createObjectURL(blob)
+            recoveredUrlRef.current = nextUrl
+            setRecoveredLocal({ key: availabilityKey, url: nextUrl, failed: false })
+            setPreviewImageFailed(false)
+            setAvailabilityState({ key: availabilityKey, checking: false, code: '' })
+            return
+          }
+        } catch {
+          /* local archive copy unavailable — continue with server check */
+        }
+      }
+      if (cancelled) return
+      if (encMedia.encrypted && encMedia.errorCode) {
+        setAvailabilityState({ key: availabilityKey, checking: false, code: encMedia.errorCode })
+        return
+      }
+      const probe = await probeMediaUrlAvailability(remoteCandidates)
+      if (cancelled) return
+      setAvailabilityState({ key: availabilityKey, checking: false, code: probe.code || 'network' })
+    })()
+
+    return () => {
+      cancelled = true
+    }
+  }, [
+    availabilityKey,
+    currentPreview?.message,
+    currentPreview?.remote_url,
+    currentPreview?.url,
+    encMedia.encrypted,
+    encMedia.errorCode,
+    hasRecoveredLocal,
+    isAvatarPreview,
+    isDecryptLocked,
+    rawImageFailed,
+    selectedPreviewImage,
+    setPreviewImageFailed,
+  ])
 
   // Clear entrance animation fill classes once entry finishes so tap-to-hide chrome transitions smoothly.
   useEffect(() => {
@@ -497,17 +627,27 @@ function ImageLightboxContent({
   }, [setPanOffset, setPreviewRotation, setPreviewZoom, triggerSmoothTransform])
 
   const handleCopyWithFeedback = useCallback(() => {
+    if (!canUseMediaActions) return
     handleCopyMedia(displaySrc || selectedPreviewImage, currentPreview?.message || null)
     setCopiedNotice(true)
     if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current)
     copiedTimerRef.current = setTimeout(() => setCopiedNotice(false), 1600)
-  }, [handleCopyMedia, displaySrc, selectedPreviewImage, currentPreview?.message])
+  }, [canUseMediaActions, handleCopyMedia, displaySrc, selectedPreviewImage, currentPreview?.message])
 
   const handleRetryFailedImage = useCallback(() => {
-    const originalUrl = currentPreview?.url || selectedPreviewImage
+    const fallbackRemote = currentPreview?.remote_url
+      || (currentPreview?.message?.media_url ? resolveMediaUrl(currentPreview.message.media_url) : '')
+    const originalUrl = fallbackRemote || currentPreview?.url || selectedPreviewImage
+    if (recoveredUrlRef.current) {
+      try { URL.revokeObjectURL(recoveredUrlRef.current) } catch { /* ignore */ }
+      recoveredUrlRef.current = ''
+    }
+    setRecoveredLocal({ key: '', url: '', failed: false })
+    setAvailabilityState({ key: '', checking: false, code: '' })
     setPreviewImageFailed(false)
     setLoadedSrc(null)
     setRetrySeed((s) => s + 1)
+    setThumbRetryVersions((prev) => ({ ...prev, [previewIndex]: (prev[previewIndex] || 0) + 1 }))
     if (!isAvatarPreview && encMedia.encrypted) {
       encMedia.retry()
       return
@@ -515,7 +655,17 @@ function ImageLightboxContent({
     if (originalUrl) {
       setSelectedPreviewImage(originalUrl)
     }
-  }, [currentPreview?.url, encMedia, isAvatarPreview, selectedPreviewImage, setPreviewImageFailed, setSelectedPreviewImage])
+  }, [
+    currentPreview?.message?.media_url,
+    currentPreview?.remote_url,
+    currentPreview?.url,
+    encMedia,
+    isAvatarPreview,
+    previewIndex,
+    selectedPreviewImage,
+    setPreviewImageFailed,
+    setSelectedPreviewImage,
+  ])
 
   // Attach non-passive wheel and touch listeners directly on the stage so:
   // 1. Trackpad/mouse wheel zooms smoothly toward the cursor without dropped micro-events.
@@ -1113,7 +1263,7 @@ function ImageLightboxContent({
                         ? 'bg-white text-amber-700 border-amber-400/50 ring-4 sm:ring-8 ring-slate-200/70'
                         : 'bg-[#14151a] text-amber-300 border-[#facc15]/30 ring-4 sm:ring-8 ring-black/60'
                     }`
-                  : `px-5 py-6 sm:px-8 sm:py-10 rounded-3xl flex flex-col items-center justify-center gap-3 border shadow-2xl backdrop-blur-xl max-w-[min(20rem,100%)] max-h-full overflow-y-auto text-center ${
+                  : `px-6 py-7 sm:px-8 sm:py-9 rounded-3xl flex flex-col items-center justify-center gap-3.5 border shadow-2xl backdrop-blur-xl max-w-[min(22rem,92vw)] max-h-full overflow-y-auto text-center ${
                       isLight
                         ? 'bg-white/95 text-slate-700 border-slate-200'
                         : 'bg-[#14151a]/95 text-zinc-300 border-white/12'
@@ -1124,34 +1274,65 @@ function ImageLightboxContent({
                 <span className={`text-5xl font-black ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`}>{senderInitial}</span>
               ) : (
                 <div
-                  className={`w-12 h-12 rounded-2xl border flex items-center justify-center shrink-0 ${
-                    isLight ? 'bg-slate-100 border-slate-200 text-slate-500' : 'bg-white/5 border-white/10 text-zinc-400'
+                  className={`w-13 h-13 rounded-2xl border flex items-center justify-center shrink-0 ${
+                    failureInfo.kind === 'unavailable_on_device' || failureInfo.kind === 'decrypt_failed'
+                      ? (isLight ? 'bg-amber-50 border-amber-200 text-amber-600' : 'bg-[#facc15]/10 border-[#facc15]/25 text-[#facc15]')
+                      : (isLight ? 'bg-slate-100 border-slate-200 text-slate-500' : 'bg-white/5 border-white/10 text-zinc-400')
                   }`}
                 >
-                  <ImageOff className="w-6 h-6" />
+                  {isCheckingAvailability ? (
+                    <Loader2 className={`w-6 h-6 animate-spin ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
+                  ) : isDecryptLocked ? (
+                    <Lock className="w-6 h-6" />
+                  ) : (
+                    <ImageOff className="w-6 h-6" />
+                  )}
                 </div>
               )}
-              <div className="space-y-1">
-                <p className={`text-sm font-bold ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                  {isAvatarPreview ? 'Profile photo unavailable' : isDecryptLocked ? 'Encryption key required' : 'Could not load image'}
+              <div className="space-y-1.5">
+                <p className={`text-[15px] font-bold leading-snug ${isLight ? 'text-slate-900' : 'text-white'}`}>
+                  {isCheckingAvailability ? 'Checking image availability…' : failureInfo.title}
                 </p>
-                <p className={`text-xs ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
-                  {isAvatarPreview
-                    ? 'This photo cannot be displayed right now.'
-                    : isDecryptLocked
-                      ? 'Unlock your encryption key to view this photo.'
-                      : 'Check your connection and try loading again.'}
+                <p className={`text-xs leading-relaxed ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
+                  {isCheckingAvailability
+                    ? 'Checking your device storage and server copy.'
+                    : failureInfo.message}
                 </p>
+                {!isCheckingAvailability && failureInfo.detail ? (
+                  <p className={`pt-0.5 text-[10.5px] font-semibold tracking-wide ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>
+                    {failureInfo.detail}
+                  </p>
+                ) : null}
               </div>
-              {!isAvatarPreview && !isDecryptLocked && (
-                <button
-                  type="button"
-                  onClick={handleRetryFailedImage}
-                  className="mt-1 px-4 py-2 rounded-full bg-[#facc15] hover:bg-yellow-300 text-[#09090b] text-xs font-bold flex items-center gap-1.5 transition active:scale-95 cursor-pointer shadow-lg shrink-0"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>Try again</span>
-                </button>
+              {!isAvatarPreview && !isDecryptLocked && !isCheckingAvailability && (
+                <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+                  {failureInfo.canRequestResend && onRequestResendMedia && currentPreview?.message && (
+                    <button
+                      type="button"
+                      onClick={() => onRequestResendMedia(currentPreview.message, previewMessageSender)}
+                      className="px-4 py-2 rounded-full bg-[#facc15] hover:bg-yellow-300 text-[#09090b] text-xs font-bold flex items-center gap-1.5 transition active:scale-95 cursor-pointer shadow-lg shrink-0"
+                    >
+                      <MessageSquare className="w-3.5 h-3.5" />
+                      <span>{previewMessageSender ? `Ask ${previewMessageSender} to resend` : 'Ask sender to resend'}</span>
+                    </button>
+                  )}
+                  {failureInfo.canRetry && (
+                    <button
+                      type="button"
+                      onClick={handleRetryFailedImage}
+                      className={`px-4 py-2 rounded-full text-xs font-bold flex items-center gap-1.5 transition active:scale-95 cursor-pointer shrink-0 ${
+                        failureInfo.canRequestResend && onRequestResendMedia && currentPreview?.message
+                          ? (isLight
+                            ? 'bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200'
+                            : 'bg-white/[0.08] hover:bg-white/[0.14] text-zinc-100 border border-white/12')
+                          : 'bg-[#facc15] hover:bg-yellow-300 text-[#09090b] shadow-lg'
+                      }`}
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>{failureInfo.retryLabel || 'Try again'}</span>
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           ) : !displaySrc ? null : (
@@ -1173,14 +1354,33 @@ function ImageLightboxContent({
                   })
                 }}
                 onError={() => {
+                  if (hasRecoveredLocal) {
+                    setRecoveredLocal({ key: availabilityKey, url: '', failed: true })
+                    setPreviewImageFailed(true)
+                    return
+                  }
                   if (!isAvatarPreview && encMedia.encrypted) {
                     setPreviewImageFailed(true)
                     return
                   }
-                  const source = currentPreview?.url || selectedPreviewImage
-                  const candidates = isAvatarPreview
-                    ? getAvatarCandidates(source)
-                    : getChatPhotoCandidates(source)
+                  const seeds = isAvatarPreview
+                    ? [currentPreview?.url || selectedPreviewImage]
+                    : [
+                        currentPreview?.url,
+                        currentPreview?.remote_url,
+                        currentPreview?.message?.media_url ? resolveMediaUrl(currentPreview.message.media_url) : '',
+                      ].filter(Boolean)
+                  const candidates = []
+                  const seen = new Set()
+                  for (const seed of seeds) {
+                    const expanded = isAvatarPreview ? getAvatarCandidates(seed) : getChatPhotoCandidates(seed)
+                    for (const url of expanded) {
+                      if (url && !seen.has(url)) {
+                        seen.add(url)
+                        candidates.push(url)
+                      }
+                    }
+                  }
                   const currentIdx = candidates.indexOf(selectedPreviewImage)
                   const nextCandidate = currentIdx >= 0
                     ? candidates[currentIdx + 1]
@@ -1347,6 +1547,7 @@ function ImageLightboxContent({
                     iconOnly
                     accent
                     isLight={isLight}
+                    disabled={!canUseMediaActions}
                     onClick={() => {
                       setMoreMenuOpen(false)
                       onForwardPreviewImage()
@@ -1361,7 +1562,7 @@ function ImageLightboxContent({
                 <LightboxActionButton
                   iconOnly
                   isLight={isLight}
-                  disabled={downloadingPreview}
+                  disabled={downloadingPreview || !canUseMediaActions}
                   onClick={() => {
                     setMoreMenuOpen(false)
                     handleDownloadMedia(
@@ -1442,11 +1643,12 @@ function ImageLightboxContent({
               <button
                 type="button"
                 role="menuitem"
+                disabled={!canUseMediaActions}
                 onClick={() => {
                   setMoreMenuOpen(false)
                   handleCopyWithFeedback()
                 }}
-                className={`w-full px-3 py-2.5 rounded-xl text-left text-xs font-semibold flex items-center gap-2.5 cursor-pointer ${
+                className={`w-full px-3 py-2.5 rounded-xl text-left text-xs font-semibold flex items-center gap-2.5 cursor-pointer disabled:opacity-50 ${
                   isLight ? 'hover:bg-slate-100' : 'hover:bg-white/10'
                 }`}
               >
@@ -1462,6 +1664,7 @@ function ImageLightboxContent({
                 <button
                   type="button"
                   role="menuitem"
+                  disabled={!canUseMediaActions}
                   onClick={async () => {
                     setMoreMenuOpen(false)
                     try {
@@ -1487,7 +1690,7 @@ function ImageLightboxContent({
                       }
                     } catch {}
                   }}
-                  className={`w-full px-3 py-2.5 rounded-xl text-left text-xs font-semibold flex items-center gap-2.5 cursor-pointer ${
+                  className={`w-full px-3 py-2.5 rounded-xl text-left text-xs font-semibold flex items-center gap-2.5 cursor-pointer disabled:opacity-50 ${
                     isLight ? 'hover:bg-slate-100' : 'hover:bg-white/10'
                   }`}
                 >
@@ -1568,6 +1771,7 @@ function ImageLightboxContent({
               <>
                 <LightboxActionButton
                   isLight={isLight}
+                  disabled={!canUseMediaActions}
                   onClick={handleCopyWithFeedback}
                   active={copiedNotice}
                   title="Copy image (C)"
@@ -1583,6 +1787,7 @@ function ImageLightboxContent({
                 {onForwardPreviewImage && (
                   <LightboxActionButton
                     isLight={isLight}
+                    disabled={!canUseMediaActions}
                     onClick={() => onForwardPreviewImage()}
                     accent
                     title="Forward photo"
@@ -1595,6 +1800,7 @@ function ImageLightboxContent({
                 {typeof navigator !== 'undefined' && navigator.share && (
                   <LightboxActionButton
                     isLight={isLight}
+                    disabled={!canUseMediaActions}
                     onClick={async () => {
                       try {
                         if (currentPreview?.message && isEncryptedMediaMessage(currentPreview.message)) {
@@ -1628,7 +1834,7 @@ function ImageLightboxContent({
 
                 <LightboxActionButton
                   isLight={isLight}
-                  disabled={downloadingPreview}
+                  disabled={downloadingPreview || !canUseMediaActions}
                   onClick={() => handleDownloadMedia(
                     displaySrc || selectedPreviewImage,
                     currentPreview?.message?._encMedia?.name || '',
@@ -1753,6 +1959,7 @@ function ImageLightboxContent({
                   isActive={pIdx === previewIndex}
                   isCompactHeight={viewportBox.isCompactHeight}
                   isLight={isLight}
+                  retryVersion={thumbRetryVersions[pIdx] || 0}
                   onSelect={handleJumpToPreview}
                 />
               ))}

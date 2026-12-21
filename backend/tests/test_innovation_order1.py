@@ -764,3 +764,52 @@ def test_mood_skip_and_reminder_are_local_and_do_not_create_unread_items(client,
     mood_checkins.run_mood_reminders(now + datetime.timedelta(days=3))
     assert len(calls) == 2
     assert client.put(path, headers=headers, json=zone).status_code == 403
+
+
+def test_mood_timezone_aliases_and_legacy_rows(client, db, monkeypatch):
+    import chat_innovation_routes as routes
+    import mood_checkins
+    from notifications import notification_service
+
+    now = datetime.datetime(2026, 3, 8, 6, tzinfo=datetime.timezone.utc)
+    monkeypatch.setattr(routes, "_utc_now", lambda: now)
+    monkeypatch.setattr(routes, "broadcast_supabase_chat_event", lambda events: None)
+    calls = []
+    monkeypatch.setattr(notification_service, "send_chat_push", lambda *args, **kwargs: calls.append((args, kwargs)))
+    monkeypatch.setattr(notification_service, "send_chat_device_push", lambda *args, **kwargs: calls.append((args, kwargs)))
+
+    token, user = _register_chat_user(client, "calcutta", "9811110094")
+    uid = user["id"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Reject empty/whitespace/invalid values strictly.
+    assert client.put("/api/chat/mood/check-in", headers=headers, json={"timezone": ""}).status_code == 400
+    assert client.put("/api/chat/mood/check-in", headers=headers, json={"timezone": "   "}).status_code == 400
+    assert client.put("/api/chat/mood/check-in", headers=headers, json={"timezone": "invalid"}).status_code == 400
+
+    # Accept legacy alias on both check-in and daily mood save, storing canonical IANA key.
+    res = client.put("/api/chat/mood/check-in", headers=headers, json={"timezone": "  asia/calcutta  "})
+    assert res.status_code == 200
+    saved_mood = client.put(
+        "/api/chat/mood",
+        headers=headers,
+        json={"mood_key": "fresh", "for_today": True, "timezone": "Asia/Calcutta"},
+    )
+    assert saved_mood.status_code == 200
+    # 2026-03-08 06:00 UTC is 11:30 IST; IST midnight is 2026-03-08T18:30:00Z.
+    assert saved_mood.get_json()["data"]["mood"]["expires_at"] == "2026-03-08T18:30:00Z"
+    state = client.get("/api/chat/mood", headers=headers).get_json()["data"]
+    assert state["checkin"]["timezone"] == "Asia/Kolkata"
+    assert state["checkin"]["handled_day"] == "2026-03-08"
+
+    # Existing DB rows written with a legacy timezone string still trigger 8 AM IST reminders.
+    db.execute("DELETE FROM chat_user_moods WHERE user_id = ?", (uid,))
+    db.execute(
+        "UPDATE chat_mood_checkins SET timezone = 'Asia/Calcutta', handled_day = '', reminded_day = '' WHERE user_id = ?",
+        (uid,),
+    )
+    db.execute("INSERT INTO chat_push_tokens (chat_user_id, fcm_token) VALUES (?, 'legacy-tz-token')", (uid,))
+    db.commit()
+    mood_checkins.run_mood_reminders(datetime.datetime(2026, 3, 9, 2, 30, tzinfo=datetime.timezone.utc))
+    assert len(calls) == 2
+    assert all(args[0] == uid for args, _ in calls)

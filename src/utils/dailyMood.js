@@ -12,8 +12,31 @@ export function localDay(date = new Date()) {
     .map(value => String(value).padStart(2, '0')).join('-')
 }
 
+const TIMEZONE_ALIASES = {
+  'asia/calcutta': 'Asia/Kolkata',
+  calcutta: 'Asia/Kolkata',
+  'asia/katmandu': 'Asia/Kathmandu',
+  'asia/rangoon': 'Asia/Yangon',
+  'asia/saigon': 'Asia/Ho_Chi_Minh',
+  'europe/kiev': 'Europe/Kyiv',
+  'us/eastern': 'America/New_York',
+  'us/central': 'America/Chicago',
+  'us/mountain': 'America/Denver',
+  'us/pacific': 'America/Los_Angeles',
+  gmt: 'UTC',
+  'etc/utc': 'UTC',
+  'etc/gmt': 'UTC',
+}
+
+export function normalizeTimezone(value) {
+  if (typeof value !== 'string') return 'UTC'
+  const trimmed = value.trim()
+  if (!trimmed) return 'UTC'
+  return TIMEZONE_ALIASES[trimmed.toLowerCase()] || trimmed
+}
+
 export function localZone() {
-  try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC' } catch { return 'UTC' }
+  try { return normalizeTimezone(Intl.DateTimeFormat().resolvedOptions().timeZone) } catch { return 'UTC' }
 }
 
 export function isMorning(date = new Date()) {

@@ -2,15 +2,21 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   accuracyRadiusPx,
+  clampZoom,
+  buildAppleMapsDirectionsUrl,
   buildAppleMapsUrl,
   buildGeoUri,
+  buildGoogleMapsDirectionsUrl,
   buildGoogleMapsUrl,
+  buildOsmDirectionsUrl,
   buildOsmMapsUrl,
   normalizeDetectedMapApps,
   buildLiveLocationPayload,
   buildLocationPayload,
+  formatAccuracyLabel,
   formatCoordinates,
   formatLiveCountdown,
+  formatRelativeUpdated,
   getLocationPreviewLabel,
   haversineMeters,
   isLocationMessageType,
@@ -26,6 +32,7 @@ import {
   parseLocationMessage,
   parseLocationPayload,
   tilesForView,
+  worldPxToLatLng,
 } from './locationHelpers.js'
 
 test('build + parse one-time location payload round-trips and validates', () => {
@@ -187,4 +194,37 @@ test('normalizeDetectedMapApps dedupes, labels known apps, and caps', () => {
   assert.equal(normalizeDetectedMapApps(undefined).length, 0)
   const many = Array.from({ length: 20 }, (_, i) => ({ packageName: `app.${i}`, label: `App ${i}` }))
   assert.equal(normalizeDetectedMapApps(many).length, 8)
+})
+
+test('directions urls, inverse mercator, accuracy/updated formatters, and clampZoom', () => {
+  assert.equal(buildGoogleMapsDirectionsUrl(23.5, 87.3), 'https://www.google.com/maps/dir/?api=1&destination=23.5,87.3')
+  assert.equal(buildAppleMapsDirectionsUrl(23.5, 87.3), 'https://maps.apple.com/?daddr=23.5,87.3')
+  assert.equal(buildOsmDirectionsUrl(23.5, 87.3), 'https://www.openstreetmap.org/directions?to=23.5,87.3')
+  assert.equal(buildGoogleMapsDirectionsUrl('x', 0), '#')
+
+  const worldPx = latLngToWorldPx(23.5, 87.3, 16)
+  const roundTrip = worldPxToLatLng(worldPx.x, worldPx.y, 16)
+  assert.ok(Math.abs(roundTrip.lat - 23.5) < 1e-6)
+  assert.ok(Math.abs(roundTrip.lng - 87.3) < 1e-6)
+
+  assert.equal(accuracyRadiusPx(23.5, 87.3, 500, 18), 160)
+  assert.ok(accuracyRadiusPx(23.5, 87.3, 500, 18, 1200) > 500)
+
+  assert.equal(formatAccuracyLabel(12.4), '±12 m')
+  assert.equal(formatAccuracyLabel(1440), '±1.4 km')
+  assert.equal(formatAccuracyLabel(1450), '±1.5 km')
+  assert.equal(formatAccuracyLabel(12400), '±12 km')
+  assert.equal(formatAccuracyLabel(null), '')
+  assert.equal(formatAccuracyLabel(0), '')
+
+  assert.equal(formatRelativeUpdated(100_000, 105_000), 'Updated just now')
+  assert.equal(formatRelativeUpdated(100_000, 125_000), 'Updated 25s ago')
+  assert.equal(formatRelativeUpdated(100_000, 280_000), 'Updated 3m ago')
+  assert.equal(formatRelativeUpdated(100_000, 7_300_000), 'Updated 2h ago')
+  assert.equal(formatRelativeUpdated(null, 100_000), '')
+
+  assert.equal(clampZoom(25, 3, 19), 19)
+  assert.equal(clampZoom(1, 3, 19), 3)
+  assert.equal(clampZoom(15.4, 3, 19), 15.4)
+  assert.equal(clampZoom('bad', 3, 19), 3)
 })

@@ -46,6 +46,10 @@ function locationError(code, message) {
   return err
 }
 
+function cancelledError() {
+  return locationError('cancelled', 'Location request cancelled.')
+}
+
 export const LOCATION_ERROR_MESSAGES = {
   denied: 'Location permission denied.',
   unavailable: 'Location is unavailable right now. Check that device location/GPS is turned on.',
@@ -144,19 +148,31 @@ function mapWebError(error) {
  * Resolves the most accurate fix seen; rejects with the last typed error
  * when no fix ever arrived (denied settles immediately).
  */
-function collectBestFix({ subscribe, timeoutMs, refineWindowMs, targetAccuracyM }) {
+function collectBestFix({ subscribe, timeoutMs, refineWindowMs, targetAccuracyM, signal, onProgress }) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(cancelledError())
+      return
+    }
     let best = null
     let lastError = null
     let settled = false
+    let reportedRefining = false
     let unsubscribe = null
     let unsubscribePromise = null
     let deadlineTimer = null
     let refineTimer = null
 
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(cancelledError())
+    }
     const cleanup = () => {
       if (deadlineTimer) clearTimeout(deadlineTimer)
       if (refineTimer) clearTimeout(refineTimer)
+      signal?.removeEventListener?.('abort', onAbort)
       if (unsubscribe) {
         try { unsubscribe() } catch { /* ignore */ }
         unsubscribe = null
@@ -178,6 +194,10 @@ function collectBestFix({ subscribe, timeoutMs, refineWindowMs, targetAccuracyM 
         finish()
         return
       }
+      if (!reportedRefining) {
+        reportedRefining = true
+        onProgress?.('refining')
+      }
       if (!refineTimer) refineTimer = setTimeout(finish, refineWindowMs)
     }
     const onError = (err) => {
@@ -188,6 +208,7 @@ function collectBestFix({ subscribe, timeoutMs, refineWindowMs, targetAccuracyM 
       if (err?.code === 'denied') finish()
     }
 
+    signal?.addEventListener?.('abort', onAbort, { once: true })
     deadlineTimer = setTimeout(finish, timeoutMs)
     unsubscribePromise = Promise.resolve()
       .then(() => subscribe(onFix, onError))
@@ -237,43 +258,69 @@ async function subscribeWatch(onFix, onError, timeoutMs) {
 }
 
 /** Classic single fix — the fallback when streaming cannot even start. */
-async function getOneShotLocation({ timeoutMs }) {
-  if (isCapacitorNative()) {
-    let plugin = null
-    try {
-      plugin = await loadGeolocationPlugin()
-    } catch {
-      /* fall through to the WebView API */
-    }
-    if (plugin) {
+async function getOneShotLocation({ timeoutMs, signal }) {
+  if (signal?.aborted) throw cancelledError()
+  const runRequest = async () => {
+    if (isCapacitorNative()) {
+      let plugin = null
       try {
-        const position = await plugin.getCurrentPosition({
-          enableHighAccuracy: true,
-          timeout: timeoutMs,
-          maximumAge: 0,
-        })
-        const normalized = normalizePosition(position)
-        if (normalized) return normalized
-        throw locationError('unavailable', LOCATION_ERROR_MESSAGES.unavailable)
-      } catch (e) {
-        throw mapNativeError(e)
+        plugin = await loadGeolocationPlugin()
+      } catch {
+        /* fall through to the WebView API */
+      }
+      if (plugin) {
+        try {
+          const position = await plugin.getCurrentPosition({
+            enableHighAccuracy: true,
+            timeout: timeoutMs,
+            maximumAge: 0,
+          })
+          const normalized = normalizePosition(position)
+          if (normalized) return normalized
+          throw locationError('unavailable', LOCATION_ERROR_MESSAGES.unavailable)
+        } catch (e) {
+          throw mapNativeError(e)
+        }
       }
     }
-  }
 
-  if (typeof navigator === 'undefined' || !navigator.geolocation) {
-    throw locationError('unsupported', LOCATION_ERROR_MESSAGES.unsupported)
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      throw locationError('unsupported', LOCATION_ERROR_MESSAGES.unsupported)
+    }
+    return new Promise((resolve, reject) => {
+      navigator.geolocation.getCurrentPosition(
+        (position) => {
+          const normalized = normalizePosition(position)
+          if (normalized) resolve(normalized)
+          else reject(locationError('unavailable', LOCATION_ERROR_MESSAGES.unavailable))
+        },
+        (error) => reject(mapWebError(error)),
+        { enableHighAccuracy: true, timeout: timeoutMs, maximumAge: 0 },
+      )
+    })
   }
+  if (!signal) return runRequest()
   return new Promise((resolve, reject) => {
-    navigator.geolocation.getCurrentPosition(
-      (position) => {
-        const normalized = normalizePosition(position)
-        if (normalized) resolve(normalized)
-        else reject(locationError('unavailable', LOCATION_ERROR_MESSAGES.unavailable))
-      },
-      (error) => reject(mapWebError(error)),
-      { enableHighAccuracy: true, timeout: timeoutMs, maximumAge: 0 },
-    )
+    let done = false
+    const onAbort = () => {
+      if (done) return
+      done = true
+      reject(cancelledError())
+    }
+    signal.addEventListener?.('abort', onAbort, { once: true })
+    runRequest()
+      .then((res) => {
+        if (done) return
+        done = true
+        signal.removeEventListener?.('abort', onAbort)
+        resolve(res)
+      })
+      .catch((err) => {
+        if (done) return
+        done = true
+        signal.removeEventListener?.('abort', onAbort)
+        reject(err)
+      })
   })
 }
 
@@ -287,22 +334,30 @@ export async function getCurrentLocation({
   timeoutMs = 15000,
   refineWindowMs = 9000,
   targetAccuracyM = 25,
+  signal,
+  onProgress,
 } = {}) {
+  if (signal?.aborted) throw cancelledError()
   // Blocked permission (permanently denied) fails here with settings
   // guidance instead of a prompt-less generic error from the platform.
+  onProgress?.('permission')
   await ensureLocationPermission()
+  if (signal?.aborted) throw cancelledError()
+  onProgress?.('locating')
   try {
     return await collectBestFix({
       subscribe: (onFix, onError) => subscribeWatch(onFix, onError, timeoutMs),
       timeoutMs,
       refineWindowMs,
       targetAccuracyM,
+      signal,
+      onProgress,
     })
   } catch (e) {
     // Watching failed outright (no fix at all): a one-shot retry with a
-    // bounded budget is still better than failing the share. Denied is
-    // terminal — the same answer would just come back.
-    if (e?.code === 'denied') throw e
-    return getOneShotLocation({ timeoutMs: Math.min(timeoutMs, 8000) })
+    // bounded budget is still better than failing the share. Denied and
+    // cancelled are terminal — never keep probing after refusal/cancel.
+    if (e?.code === 'denied' || e?.code === 'cancelled') throw e
+    return getOneShotLocation({ timeoutMs: Math.min(timeoutMs, 8000), signal })
   }
 }

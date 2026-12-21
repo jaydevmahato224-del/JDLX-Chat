@@ -115,6 +115,28 @@ test('ImageLightboxModal renders broken-image recovery card and protected avatar
   assert.match(failedHtml, /Try again/)
   assert.doesNotMatch(failedHtml, /View photo 1 of 1/)
 
+  // Confirmed missing media shows honest device+server wording and resend CTA.
+  const unavailableHtml = renderComponent(
+    ImageLightboxModal,
+    baseLightboxProps({
+      previewImages: [{
+        id: 1,
+        url: 'https://cdn.example.com/photo-1.jpg',
+        sender_name: 'Ravindra',
+        error_code: 'not_found',
+        message: { id: 1, user_id: 99, sender_type: 'user', sender_name: 'Ravindra', media_url: 'https://cdn.example.com/photo-1.jpg' },
+      }],
+      previewImageFailed: true,
+      onRequestResendMedia: () => {},
+      isLight: false,
+    }),
+  )
+  assert.match(unavailableHtml, /Image unavailable on this device/)
+  assert.match(unavailableHtml, /Ask Ravindra to resend/)
+  assert.match(unavailableHtml, /Check again/)
+  assert.match(unavailableHtml, /disabled=""[^>]*aria-label="Forward photo"/)
+  assert.match(unavailableHtml, /disabled=""[^>]*aria-label="Download photo"/)
+
   const avatarHtml = renderComponent(
     ImageLightboxModal,
     baseLightboxProps({

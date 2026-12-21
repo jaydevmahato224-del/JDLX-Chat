@@ -50,7 +50,7 @@ from chat_routes import (
 )
 from database import get_db, get_ghost_settings_for_user
 from media_signing import refresh_media_url
-from mood_checkins import mood_reminder_loop, mood_zone, record_checkin
+from mood_checkins import TIMEZONE_ALIASES, canonicalize_timezone, mood_reminder_loop, mood_zone, record_checkin
 from utils.response_utils import error_response, success_response
 
 logger = logging.getLogger(__name__)
@@ -1030,26 +1030,11 @@ def _validate_hhmm(val, default):
     return s if _HHMM_RE.match(s) else default
 
 
-_TIMEZONE_ALIASES = {
-    "asia/calcutta": "Asia/Kolkata",
-    "calcutta": "Asia/Kolkata",
-    "asia/katmandu": "Asia/Kathmandu",
-    "asia/rangoon": "Asia/Yangon",
-    "asia/saigon": "Asia/Ho_Chi_Minh",
-    "europe/kiev": "Europe/Kyiv",
-    "us/eastern": "America/New_York",
-    "us/central": "America/Chicago",
-    "us/mountain": "America/Denver",
-    "us/pacific": "America/Los_Angeles",
-    "gmt": "UTC",
-    "etc/utc": "UTC",
-    "etc/gmt": "UTC",
-}
+_TIMEZONE_ALIASES = TIMEZONE_ALIASES
 
 
 def _canonicalize_timezone(tz_name):
-    s = str(tz_name or "").strip() or "Asia/Kolkata"
-    return _TIMEZONE_ALIASES.get(s.lower(), s)
+    return canonicalize_timezone(str(tz_name or "")) or "Asia/Kolkata"
 
 
 def _validate_timezone(tz_name):

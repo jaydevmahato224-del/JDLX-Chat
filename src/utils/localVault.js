@@ -30,6 +30,16 @@ function makeVaultKey(userId, kind) {
   return `${String(userId)}:${String(kind)}`
 }
 
+// Serialize writes per vaultKey so rapid back-to-back updates (e.g. changing
+// wallpaper then editing a note) never commit out of order. A clear epoch per
+// user prevents a queued pre-logout write from resurrecting cleared entries.
+const writeChainByKey = new Map()
+const clearEpochByUser = new Map()
+
+function getUserClearEpoch(userId) {
+  return clearEpochByUser.get(String(userId)) || 0
+}
+
 function openLocalVaultDb() {
   // Self-healing open (same pattern as chatCrypto): if a store-less open
   // ever poisoned this DB (empty at the right version, upgrade never fires
@@ -58,6 +68,13 @@ function openLocalVaultDb() {
         }
         request.onsuccess = () => {
           const db = request.result
+          try {
+            db.onversionchange = () => {
+              try { db.close() } catch { /* ignore */ }
+            }
+          } catch {
+            /* ignore */
+          }
           let hasStore = false
           try {
             hasStore = db.objectStoreNames.contains(VAULT_STORE_NAME)
@@ -82,6 +99,7 @@ function openLocalVaultDb() {
             done(null)
           }
         }
+        request.onblocked = () => done(null)
       } catch {
         done(null)
       }
@@ -90,19 +108,35 @@ function openLocalVaultDb() {
   })
 }
 
-async function idbGetVaultRecord(vaultKey) {
+async function idbGetVaultRecordDetailed(vaultKey) {
   const db = await openLocalVaultDb()
-  if (!db) return null
+  if (!db) return { status: 'error', record: null }
   return new Promise((resolve) => {
+    let settled = false
+    const finish = (result) => {
+      if (settled) return
+      settled = true
+      try { db.close() } catch { /* ignore */ }
+      resolve(result)
+    }
     try {
       const tx = db.transaction(VAULT_STORE_NAME, 'readonly')
       const req = tx.objectStore(VAULT_STORE_NAME).get(vaultKey)
-      req.onsuccess = () => resolve(req.result || null)
-      req.onerror = () => resolve(null)
-      tx.oncomplete = () => { try { db.close() } catch {} }
+      let hasResult = false
+      let value = null
+      req.onsuccess = () => {
+        hasResult = true
+        value = req.result || null
+      }
+      req.onerror = () => finish({ status: 'error', record: null })
+      tx.oncomplete = () => finish({
+        status: hasResult && value ? 'ok' : 'missing',
+        record: value,
+      })
+      tx.onerror = () => finish({ status: 'error', record: null })
+      tx.onabort = () => finish({ status: 'error', record: null })
     } catch {
-      try { db.close() } catch {}
-      resolve(null)
+      finish({ status: 'error', record: null })
     }
   })
 }
@@ -185,35 +219,51 @@ function consumeLegacyLocalStorageJson(kind) {
 }
 
 /**
+ * Detailed vault reader that distinguishes a genuinely empty slot (`missing`)
+ * from a transient IndexedDB failure (`error`), missing key (`locked`), or an
+ * existing ciphertext that failed decryption (`decrypt_failed`). Callers can
+ * avoid overwriting intact saved wallpapers/notes when a read only failed.
+ */
+export async function readEncryptedVaultEntryDetailed(userId, identity, kind) {
+  if (!userId || !kind) return { status: 'missing', data: {} }
+  if (!identity?.privateKey) return { status: 'locked', data: {} }
+
+  const vaultKey = makeVaultKey(userId, kind)
+  const { status, record } = await idbGetVaultRecordDetailed(vaultKey)
+  if (status === 'error') {
+    return { status: 'error', data: {} }
+  }
+  if (record?.ciphertext) {
+    // Scrub any remaining legacy plaintext key cleanly.
+    consumeLegacyLocalStorageJson(kind)
+    const decrypted = await decryptLocalVaultData(record.ciphertext, userId, identity, kind)
+    if (!decrypted) return { status: 'decrypt_failed', data: {} }
+    return { status: 'ok', data: decrypted }
+  }
+
+  const migrated = consumeLegacyLocalStorageJson(kind)
+  if (migrated) {
+    await writeEncryptedVaultEntry(userId, identity, kind, migrated)
+    return { status: 'ok', data: migrated }
+  }
+  return { status: 'missing', data: {} }
+}
+
+/**
  * Loads one per-user vault dictionary from IndexedDB, decrypting with the user's
  * non-extractable identity key. If no vault entry exists yet and a legacy global
  * localStorage entry is present, migrates it once into encrypted IndexedDB and
  * removes the plaintext localStorage copy immediately.
  */
 export async function readEncryptedVaultEntry(userId, identity, kind) {
-  if (!userId || !kind) return {}
-  if (!identity?.privateKey) return {}
-
-  const vaultKey = makeVaultKey(userId, kind)
-  const record = await idbGetVaultRecord(vaultKey)
-  if (record?.ciphertext) {
-    // Scrub any remaining legacy plaintext key cleanly.
-    consumeLegacyLocalStorageJson(kind)
-    const decrypted = await decryptLocalVaultData(record.ciphertext, userId, identity, kind)
-    return decrypted || {}
-  }
-
-  const migrated = consumeLegacyLocalStorageJson(kind)
-  if (migrated) {
-    await writeEncryptedVaultEntry(userId, identity, kind, migrated)
-    return migrated
-  }
-  return {}
+  const res = await readEncryptedVaultEntryDetailed(userId, identity, kind)
+  return res.data || {}
 }
 
 /**
  * Encrypts and stores one per-user dictionary into IndexedDB, deleting the record
  * cleanly when empty and ensuring legacy plaintext localStorage keys stay removed.
+ * Writes are serialized per vaultKey so rapid edits never commit out of order.
  */
 export async function writeEncryptedVaultEntry(userId, identity, kind, dataObj) {
   if (!userId || !kind) return false
@@ -223,14 +273,32 @@ export async function writeEncryptedVaultEntry(userId, identity, kind, dataObj) 
   }
 
   const clean = dataObj && typeof dataObj === 'object' ? dataObj : {}
-  const vaultKey = makeVaultKey(userId, kind)
-  if (Object.keys(clean).length === 0) {
-    return idbDeleteVaultRecord(vaultKey)
-  }
-  if (!identity?.privateKey) return false
+  const isDelete = Object.keys(clean).length === 0
+  if (!isDelete && !identity?.privateKey) return false
 
-  const ciphertext = await encryptLocalVaultData(clean, userId, identity, kind)
-  return idbPutVaultRecord(vaultKey, userId, kind, ciphertext)
+  const vaultKey = makeVaultKey(userId, kind)
+  const expectedEpoch = getUserClearEpoch(userId)
+
+  const prev = writeChainByKey.get(vaultKey) || Promise.resolve()
+  const run = prev
+    .catch(() => {})
+    .then(async () => {
+      if (getUserClearEpoch(userId) !== expectedEpoch) return false
+      if (isDelete) {
+        return idbDeleteVaultRecord(vaultKey)
+      }
+      const ciphertext = await encryptLocalVaultData(clean, userId, identity, kind)
+      if (getUserClearEpoch(userId) !== expectedEpoch) return false
+      return idbPutVaultRecord(vaultKey, userId, kind, ciphertext)
+    })
+
+  const guarded = run.finally(() => {
+    if (writeChainByKey.get(vaultKey) === guarded) {
+      writeChainByKey.delete(vaultKey)
+    }
+  })
+  writeChainByKey.set(vaultKey, guarded)
+  return guarded
 }
 
 /**
@@ -239,6 +307,8 @@ export async function writeEncryptedVaultEntry(userId, identity, kind, dataObj) 
 export async function clearUserLocalVault(userId) {
   scrubLegacyLocalVaultStorage()
   if (!userId) return
+  const uid = String(userId)
+  clearEpochByUser.set(uid, getUserClearEpoch(uid) + 1)
   const keys = LOCAL_VAULT_KINDS.map((kind) => makeVaultKey(userId, kind))
   if (typeof IDBKeyRange !== 'undefined') {
     const prefix = makeVaultKey(userId, 'wallpaper:')

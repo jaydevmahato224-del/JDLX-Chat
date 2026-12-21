@@ -10,11 +10,40 @@ from database import get_db
 logger = logging.getLogger(__name__)
 
 
+TIMEZONE_ALIASES = {
+    "asia/calcutta": "Asia/Kolkata",
+    "calcutta": "Asia/Kolkata",
+    "asia/katmandu": "Asia/Kathmandu",
+    "asia/rangoon": "Asia/Yangon",
+    "asia/saigon": "Asia/Ho_Chi_Minh",
+    "europe/kiev": "Europe/Kyiv",
+    "us/eastern": "America/New_York",
+    "us/central": "America/Chicago",
+    "us/mountain": "America/Denver",
+    "us/pacific": "America/Los_Angeles",
+    "gmt": "UTC",
+    "etc/utc": "UTC",
+    "etc/gmt": "UTC",
+}
+
+
+def canonicalize_timezone(value):
+    if not isinstance(value, str):
+        return ""
+    trimmed = value.strip()
+    if not trimmed:
+        return ""
+    return TIMEZONE_ALIASES.get(trimmed.lower(), trimmed)
+
+
 def mood_zone(value):
-    if not isinstance(value, str) or not value or len(value) > 80:
+    if not isinstance(value, str) or len(value) > 80:
+        return None
+    canonical = canonicalize_timezone(value)
+    if not canonical or len(canonical) > 80:
         return None
     try:
-        return ZoneInfo(value)
+        return ZoneInfo(canonical)
     except (ValueError, ZoneInfoNotFoundError):
         return None
 
@@ -38,7 +67,8 @@ def _claim_reminders(now):
         cursor.execute("SELECT DISTINCT timezone FROM chat_mood_checkins")
         recipients = []
         for row in cursor.fetchall():
-            zone = mood_zone(row["timezone"])
+            raw_tz = row["timezone"]
+            zone = mood_zone(raw_tz)
             if not zone or now.astimezone(zone).hour != 8:
                 continue
             day = now.astimezone(zone).date().isoformat()
@@ -56,7 +86,7 @@ def _claim_reminders(now):
                              OR EXISTS (SELECT 1 FROM chat_push_tokens WHERE chat_user_id = u.id))
                          LIMIT 100)
                    RETURNING user_id""",
-                (day, zone.key, day, day, zone.key, day, day, now.strftime("%Y-%m-%d %H:%M:%S")),
+                (day, raw_tz, day, day, raw_tz, day, day, now.strftime("%Y-%m-%d %H:%M:%S")),
             )
             ids = [r["user_id"] for r in cursor.fetchall()]
             conn.commit()

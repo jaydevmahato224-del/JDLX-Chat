@@ -150,7 +150,10 @@ import {
   isLegacyV1Room,
   resolveRoomEncryptionState,
 } from '../utils/chatCrypto'
-import { readEncryptedVaultEntry, writeEncryptedVaultEntry } from '../utils/localVault'
+import {
+  readEncryptedVaultEntryDetailed,
+  writeEncryptedVaultEntry,
+} from '../utils/localVault'
 import { isTeamSystemIdentity } from '../utils/cacheSanitizers'
 import {
   isGroupConversation,
@@ -877,7 +880,9 @@ export default function ChatConversation() {
   const chatSearchInputRef = useRef(null)
 
   // ── CUSTOM CONTACT NICKNAME & PRIVATE NOTES (Item 2.5 — encrypted per-user IndexedDB vault) ──
-  const activeVaultRef = useRef({ uid: null, identity: null })
+  const activeVaultRef = useRef({ uid: null, identity: null, identityKey: '' })
+  const contactVaultStatusRef = useRef({ uid: null, identityKey: '', status: 'idle' })
+  const contactCustomDataRef = useRef({})
   const draftPersistTimerRef = useRef(null)
   const localVaultEditsRef = useRef({
     contact_custom: { set: {}, deleted: new Set() },
@@ -885,6 +890,7 @@ export default function ChatConversation() {
     drafts: { set: {}, deleted: new Set() },
   })
   const [contactCustomData, setContactCustomData] = useState({})
+  contactCustomDataRef.current = contactCustomData
   const [loadedContactOwner, setLoadedContactOwner] = useState(null)
   const [isEditingNickname, setIsEditingNickname] = useState(false)
   const [nicknameDraft, setNicknameDraft] = useState('')
@@ -1050,51 +1056,64 @@ export default function ChatConversation() {
     if (keys.length === 0) return
     if (editingNickname) addNotice(conv.id, updates.nickname.trim() ? 'You changed the contact name' : 'You restored the contact name')
     if (typeof updates.note === 'string') addNotice(conv.id, updates.note.trim() ? 'You updated your private note' : 'You removed your private note')
-    setContactCustomData((prev) => {
-      let current = {}
-      for (const k of keys) {
-        if (prev[k]) {
-          current = { ...prev[k] }
-          break
-        }
+
+    // Compute the next snapshot outside React's state updater so StrictMode
+    // re-invocations never double-write, and only write through to IndexedDB
+    // once the existing vault record has hydrated (never clobbering saved
+    // wallpapers/notes with a partial `{}` snapshot on early or failed reads).
+    const prev = contactCustomDataRef.current || {}
+    let current = {}
+    for (const k of keys) {
+      if (prev[k]) {
+        current = { ...prev[k] }
+        break
       }
-      const sanitizedUpdates = { ...updates }
-      if (typeof sanitizedUpdates.nickname === 'string') {
-        sanitizedUpdates.nickname = sanitizedUpdates.nickname
-          // eslint-disable-next-line no-control-regex -- stripping control chars is the point
-          .replace(/[\u0000-\u001F\u007F-\u009F]/g, '')
-          .trim()
-          .slice(0, 32)
+    }
+    const sanitizedUpdates = { ...updates }
+    if (typeof sanitizedUpdates.nickname === 'string') {
+      sanitizedUpdates.nickname = sanitizedUpdates.nickname
+        // eslint-disable-next-line no-control-regex -- stripping control chars is the point
+        .replace(/[\u0000-\u001F\u007F-\u009F]/g, '')
+        .trim()
+        .slice(0, 32)
+    }
+    if (typeof sanitizedUpdates.note === 'string') {
+      sanitizedUpdates.note = sanitizedUpdates.note
+        // eslint-disable-next-line no-control-regex -- stripping control chars is the point
+        .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '')
+        .trim()
+        .slice(0, 500)
+    }
+    const nextForContact = { ...current, ...sanitizedUpdates, updatedAt: new Date().toISOString() }
+    // An explicit reset takes precedence over nicknames in older vaults.
+    const isCleared = !editingNickname && !nextForContact.nickname?.trim() && !nextForContact.note?.trim() && !nextForContact.wallpaper?.trim()
+    const next = { ...prev }
+    const editLog = localVaultEditsRef.current.contact_custom
+    for (const k of keys) {
+      if (isCleared) {
+        delete next[k]
+        delete editLog.set[k]
+        editLog.deleted.add(k)
+      } else {
+        next[k] = nextForContact
+        editLog.set[k] = nextForContact
+        editLog.deleted.delete(k)
       }
-      if (typeof sanitizedUpdates.note === 'string') {
-        sanitizedUpdates.note = sanitizedUpdates.note
-          // eslint-disable-next-line no-control-regex -- stripping control chars is the point
-          .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '')
-          .trim()
-          .slice(0, 500)
-      }
-      const nextForContact = { ...current, ...sanitizedUpdates, updatedAt: new Date().toISOString() }
-      // An explicit reset takes precedence over nicknames in older vaults.
-      const isCleared = !editingNickname && !nextForContact.nickname?.trim() && !nextForContact.note?.trim() && !nextForContact.wallpaper?.trim()
-      const next = { ...prev }
-      const editLog = localVaultEditsRef.current.contact_custom
-      for (const k of keys) {
-        if (isCleared) {
-          delete next[k]
-          delete editLog.set[k]
-          editLog.deleted.add(k)
-        } else {
-          next[k] = nextForContact
-          editLog.set[k] = nextForContact
-          editLog.deleted.delete(k)
-        }
-      }
-      const { uid, identity } = activeVaultRef.current
-      if (uid && identity?.privateKey) {
-        writeEncryptedVaultEntry(uid, identity, 'contact_custom', next).catch(() => {})
-      }
-      return next
-    })
+    }
+    contactCustomDataRef.current = next
+    setContactCustomData(next)
+
+    const { uid, identity, identityKey } = activeVaultRef.current
+    const hydrated = contactVaultStatusRef.current
+    if (
+      uid
+      && identity?.privateKey
+      && hydrated.status === 'ready'
+      && sameId(hydrated.uid, uid)
+      && hydrated.identityKey === identityKey
+    ) {
+      writeEncryptedVaultEntry(uid, identity, 'contact_custom', next).catch(() => {})
+    }
   }, [addNotice])
 
   const editingContactId = showContactInfoModal ? activeConversation?.id : null
@@ -2903,10 +2922,10 @@ export default function ChatConversation() {
         setPanOffset({ x: 0, y: 0 })
         setPreviewRotation(0)
       } else if (e.key === 'r' || e.key === 'R') {
-        setPreviewRotation((r) => (r + 90) % 360)
+        if (!previewImageFailed) setPreviewRotation((r) => (r + 90) % 360)
       } else if (e.key === 'f' || e.key === 'F') {
         toggleFullscreen()
-      } else if ((e.key === 'd' || e.key === 'D') && !isAvatar) {
+      } else if ((e.key === 'd' || e.key === 'D') && !isAvatar && !previewImageFailed) {
         const currentItem = previewImagesRef.current?.[previewIndexRef.current]
         const fallback = currentItem?.remote_url || (currentItem?.url !== selectedPreviewImage ? currentItem?.url : '')
         handleDownloadMedia(
@@ -2916,7 +2935,7 @@ export default function ChatConversation() {
           fallback || '',
           currentItem?.message || null
         )
-      } else if ((e.key === 'c' || e.key === 'C') && !isAvatar) {
+      } else if ((e.key === 'c' || e.key === 'C') && !isAvatar && !previewImageFailed) {
         const currentItem = previewImagesRef.current?.[previewIndexRef.current]
         handleCopyMedia(selectedPreviewImage, currentItem?.message || null)
       }
@@ -2926,6 +2945,7 @@ export default function ChatConversation() {
   }, [
     selectedPreviewImage,
     forwardMessage,
+    previewImageFailed,
     activeConversation?.contact_avatar,
     chatUser?.profile_image,
     handleClosePreview,
@@ -2970,11 +2990,17 @@ export default function ChatConversation() {
 
   useEffect(() => {
     const uid = chatUser?.id || null
+    const identityKey = identityKeypair?.publicKeyB64 || ''
     const prevUid = activeVaultRef.current.uid
-    activeVaultRef.current = { uid, identity: identityKeypair || null }
+    const prevIdentityKey = activeVaultRef.current.identityKey
+    activeVaultRef.current = { uid, identity: identityKeypair || null, identityKey }
 
-    if (!uid || (prevUid && !sameId(prevUid, uid))) {
+    const userChanged = !uid || (prevUid && !sameId(prevUid, uid))
+    const keyChanged = Boolean(prevIdentityKey && identityKey && prevIdentityKey !== identityKey)
+
+    if (userChanged || keyChanged) {
       draftRecovery.clear()
+      contactVaultStatusRef.current = { uid, identityKey, status: 'idle' }
       localVaultEditsRef.current = {
         contact_custom: { set: {}, deleted: new Set() },
         starred: { set: {}, deleted: new Set() },
@@ -2984,6 +3010,7 @@ export default function ChatConversation() {
         clearTimeout(draftPersistTimerRef.current)
         draftPersistTimerRef.current = null
       }
+      contactCustomDataRef.current = {}
       Promise.resolve().then(() => {
         setContactCustomData({})
         setLoadedContactOwner(null)
@@ -2994,6 +3021,9 @@ export default function ChatConversation() {
 
     if (!uid || !identityKeypair?.privateKey) return undefined
     let cancelled = false
+    let retryTimer = null
+    let attempt = 0
+    const RETRY_DELAYS = [500, 1500, 3500]
 
     const applyVaultMerge = (loaded, editLog) => {
       const merged = { ...(loaded || {}), ...(editLog?.set || {}) }
@@ -3001,35 +3031,91 @@ export default function ChatConversation() {
       return merged
     }
 
-    Promise.all([
-      readEncryptedVaultEntry(uid, identityKeypair, 'contact_custom'),
-      readEncryptedVaultEntry(uid, identityKeypair, 'starred'),
-      readEncryptedVaultEntry(uid, identityKeypair, 'drafts'),
-    ]).then(([loadedCustom, loadedStarred, loadedDrafts]) => {
+    const loadVault = () => {
       if (cancelled) return
-      const edits = localVaultEditsRef.current
-      const mergedCustom = applyVaultMerge(loadedCustom, edits.contact_custom)
-      const mergedStarred = applyVaultMerge(loadedStarred, edits.starred)
-      const mergedDrafts = applyVaultMerge(loadedDrafts, edits.drafts)
-      setContactCustomData(mergedCustom)
-      setLoadedContactOwner(uid)
-      setStarredMessages(mergedStarred)
-      setDrafts(mergedDrafts)
+      if (contactVaultStatusRef.current.status !== 'ready' || !sameId(contactVaultStatusRef.current.uid, uid) || contactVaultStatusRef.current.identityKey !== identityKey) {
+        contactVaultStatusRef.current = { uid, identityKey, status: 'loading' }
+      }
+      Promise.all([
+        readEncryptedVaultEntryDetailed(uid, identityKeypair, 'contact_custom'),
+        readEncryptedVaultEntryDetailed(uid, identityKeypair, 'starred'),
+        readEncryptedVaultEntryDetailed(uid, identityKeypair, 'drafts'),
+      ]).then(([customRes, starredRes, draftsRes]) => {
+        if (cancelled) return
+        const edits = localVaultEditsRef.current
+        let shouldRetry = false
 
-      // Persist immediately if edits occurred before IndexedDB unlocked.
-      if (Object.keys(edits.contact_custom.set).length > 0 || edits.contact_custom.deleted.size > 0) {
-        writeEncryptedVaultEntry(uid, identityKeypair, 'contact_custom', mergedCustom).catch(() => {})
+        if (customRes.status === 'ok' || customRes.status === 'missing') {
+          const mergedCustom = applyVaultMerge(customRes.data, edits.contact_custom)
+          contactVaultStatusRef.current = { uid, identityKey, status: 'ready' }
+          contactCustomDataRef.current = mergedCustom
+          setContactCustomData(mergedCustom)
+          setLoadedContactOwner(uid)
+          // Persist immediately if edits occurred before IndexedDB unlocked/hydrated.
+          if (Object.keys(edits.contact_custom.set).length > 0 || edits.contact_custom.deleted.size > 0) {
+            writeEncryptedVaultEntry(uid, identityKeypair, 'contact_custom', mergedCustom).catch(() => {})
+          }
+        } else if (customRes.status === 'error') {
+          contactVaultStatusRef.current = { uid, identityKey, status: 'error' }
+          shouldRetry = true
+        } else {
+          // decrypt_failed or locked: keep existing encrypted record intact on disk.
+          contactVaultStatusRef.current = { uid, identityKey, status: customRes.status }
+        }
+
+        if (starredRes.status === 'ok' || starredRes.status === 'missing') {
+          const mergedStarred = applyVaultMerge(starredRes.data, edits.starred)
+          setStarredMessages(mergedStarred)
+          if (Object.keys(edits.starred.set).length > 0 || edits.starred.deleted.size > 0) {
+            writeEncryptedVaultEntry(uid, identityKeypair, 'starred', mergedStarred).catch(() => {})
+          }
+        } else if (starredRes.status === 'error') {
+          shouldRetry = true
+        }
+
+        if (draftsRes.status === 'ok' || draftsRes.status === 'missing') {
+          const mergedDrafts = applyVaultMerge(draftsRes.data, edits.drafts)
+          setDrafts(mergedDrafts)
+          if (Object.keys(edits.drafts.set).length > 0 || edits.drafts.deleted.size > 0) {
+            writeEncryptedVaultEntry(uid, identityKeypair, 'drafts', mergedDrafts).catch(() => {})
+          }
+        } else if (draftsRes.status === 'error') {
+          shouldRetry = true
+        }
+
+        if (shouldRetry && attempt < RETRY_DELAYS.length) {
+          const delay = RETRY_DELAYS[attempt++]
+          if (retryTimer) clearTimeout(retryTimer)
+          retryTimer = setTimeout(loadVault, delay)
+        }
+      }).catch(() => {
+        if (cancelled) return
+        contactVaultStatusRef.current = { uid, identityKey, status: 'error' }
+        if (attempt < RETRY_DELAYS.length) {
+          const delay = RETRY_DELAYS[attempt++]
+          if (retryTimer) clearTimeout(retryTimer)
+          retryTimer = setTimeout(loadVault, delay)
+        }
+      })
+    }
+
+    loadVault()
+
+    const handleResume = () => {
+      if (typeof document !== 'undefined' && document.hidden) return
+      if (contactVaultStatusRef.current.status === 'error') {
+        attempt = 0
+        loadVault()
       }
-      if (Object.keys(edits.starred.set).length > 0 || edits.starred.deleted.size > 0) {
-        writeEncryptedVaultEntry(uid, identityKeypair, 'starred', mergedStarred).catch(() => {})
-      }
-      if (Object.keys(edits.drafts.set).length > 0 || edits.drafts.deleted.size > 0) {
-        writeEncryptedVaultEntry(uid, identityKeypair, 'drafts', mergedDrafts).catch(() => {})
-      }
-    }).catch(() => {})
+    }
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', handleResume)
+    if (typeof window !== 'undefined') window.addEventListener('pageshow', handleResume)
 
     return () => {
       cancelled = true
+      if (retryTimer) clearTimeout(retryTimer)
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', handleResume)
+      if (typeof window !== 'undefined') window.removeEventListener('pageshow', handleResume)
     }
   }, [chatUser?.id, identityKeypair, draftRecovery])
 
@@ -10710,32 +10796,6 @@ export default function ChatConversation() {
             </section>
           )}
 
-          {/* Phonebook Contact Suggestions Strip (Contacts already on JDLX Chat) */}
-          {unconnectedContactSuggestions.length > 0 && (
-            <div
-              onClick={() => {
-                triggerHaptic('light')
-                setShowAddFriendModal(true)
-                setFriendModalTab('contacts')
-              }}
-              className={`flex cursor-pointer items-center justify-between border-b px-3 py-2.5 transition-colors ${
-                isLight
-                  ? 'border-emerald-200/70 bg-emerald-50/70 text-emerald-900 hover:bg-emerald-50'
-                  : 'border-emerald-500/15 bg-emerald-500/[0.06] text-emerald-200 hover:bg-emerald-500/10'
-              }`}
-            >
-              <div className="flex items-center gap-2 min-w-0">
-                <Phone className="w-3.5 h-3.5 shrink-0 text-emerald-500" />
-                <span className="text-[11px] font-bold truncate">
-                  {unconnectedContactSuggestions.length} contact{unconnectedContactSuggestions.length > 1 ? 's' : ''} using {chatBrandName}
-                </span>
-              </div>
-              <span className="text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full bg-emerald-600 text-white shrink-0">
-                Connect
-              </span>
-            </div>
-          )}
-
           {/* Conversation Threads Scroll List */}
           <div
             ref={convListRef}
@@ -11848,6 +11908,16 @@ export default function ChatConversation() {
               className="tap-bounce relative flex h-14 w-14 animate-fab-spring cursor-pointer items-center justify-center rounded-2xl bg-amber-400 text-[#171204] shadow-xl shadow-amber-500/25 transition-all hover:bg-amber-300 active:scale-95"
             >
               <MessageSquarePlus className="w-6 h-6 stroke-[2]" />
+              {unconnectedContactSuggestions.length > 0 && (
+                <span
+                  aria-hidden="true"
+                  className={`absolute -top-1 -right-1 flex h-5 min-w-5 items-center justify-center rounded-full border-2 bg-emerald-500 px-1 text-[10px] font-black leading-none text-white shadow-sm ${
+                    isLight ? 'border-white' : 'border-[#0f1114]'
+                  }`}
+                >
+                  {unconnectedContactSuggestions.length > 99 ? '99+' : unconnectedContactSuggestions.length}
+                </span>
+              )}
             </button>
           </div>
         </aside>
@@ -13889,11 +13959,11 @@ export default function ChatConversation() {
                     }`}>@</span>
                     <input
                       type="text"
-                      placeholder="Search @username, name, email or 10-digit number..."
+                      placeholder="@username, name, email or phone"
                       value={globalSearchQuery}
                       onChange={(e) => setGlobalSearchQuery(e.target.value)}
                       aria-label="Search people by username, name, email or phone"
-                      className="ui-input pl-8 pr-9 text-xs"
+                      className="ui-input h-10 rounded-xl pl-8 pr-9 text-xs"
                     />
                     {searchingGlobal ? (
                       <Loader2 className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 animate-spin text-amber-500" />
@@ -13914,7 +13984,7 @@ export default function ChatConversation() {
                   <button
                     type="submit"
                     disabled={searchingGlobal || !globalSearchQuery.trim()}
-                    className="ui-btn ui-btn-primary h-11 shrink-0 px-4 text-xs"
+                    className="ui-btn ui-btn-primary h-10 shrink-0 rounded-xl px-4 text-xs"
                   >
                     {searchingGlobal ? (
                       <>
@@ -14000,80 +14070,179 @@ export default function ChatConversation() {
                           </button>
                         </div>
                       </div>
-                    ) : !globalSearchQuery.trim() && contactSuggestions && contactSuggestions.length > 0 ? (
-                      <div className="space-y-2">
-                        <div className="flex items-center justify-between px-0.5">
-                          <span className={`text-[10px] font-black uppercase tracking-wider ${
-                            isLight ? 'text-slate-500' : 'text-zinc-400'
-                          }`}>
-                            Contacts Using {chatBrandName}
-                          </span>
+                    ) : !globalSearchQuery.trim() && contactSuggestions && contactSuggestions.length > 0 ? (() => {
+                      const statusRank = { pending_received: 0, none: 1, pending_sent: 2, friends: 3 }
+                      const prioritizedContacts = [...contactSuggestions].sort((a, b) => (
+                        (statusRank[a.friend_status] ?? 1) - (statusRank[b.friend_status] ?? 1)
+                      ))
+                      const previewContacts = prioritizedContacts.slice(0, 5)
+                      const remainingCount = Math.max(0, contactSuggestions.length - previewContacts.length)
+                      const unconnectedCount = unconnectedContactSuggestions.length
+
+                      return (
+                        <div className="space-y-2.5">
+                          {/* Contacts on JDLX Chat summary card (moved from chat list) */}
                           <button
                             type="button"
-                            onClick={() => setFriendModalTab('contacts')}
-                            className={`text-[10px] font-bold hover:underline cursor-pointer ${
-                              isLight ? 'text-amber-700' : 'text-[#facc15]'
+                            onClick={() => {
+                              triggerHaptic('light')
+                              setFriendModalTab('contacts')
+                            }}
+                            className={`w-full rounded-2xl border px-3.5 py-2.5 flex items-center justify-between gap-3 text-left transition active:scale-[0.99] cursor-pointer ${
+                              isLight
+                                ? 'border-emerald-200/80 bg-emerald-50/80 hover:bg-emerald-50'
+                                : 'border-emerald-500/20 bg-emerald-500/[0.08] hover:bg-emerald-500/[0.12]'
                             }`}
                           >
-                            See all contacts →
-                          </button>
-                        </div>
-                        {contactSuggestions.slice(0, 5).map((u) => {
-                          const isFriend = u.friend_status === 'friends'
-                          const isPendingSent = u.friend_status === 'pending_sent'
-                          const isPendingRecv = u.friend_status === 'pending_received'
-                          const isActionBusy = requestActionLoading === u.id
-                          return (
-                            <div
-                              key={`sugg-preview-${u.id}`}
-                              className={`p-2.5 rounded-2xl border flex items-center justify-between gap-2.5 ${
-                                isLight ? 'bg-slate-50 border-slate-200' : 'bg-[#18181b] border-white/[0.07]'
-                              }`}
-                            >
-                              <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                                <div className={`w-8 h-8 rounded-xl overflow-hidden font-black text-xs flex items-center justify-center shrink-0 border ${
-                                  isLight ? 'bg-emerald-100 text-emerald-700 border-emerald-300' : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30'
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <span className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
+                                isLight ? 'bg-emerald-500/15 text-emerald-700' : 'bg-emerald-500/20 text-emerald-400'
+                              }`}>
+                                <Users className="h-4 w-4" />
+                              </span>
+                              <div className="min-w-0">
+                                <p className={`text-[12.5px] font-bold leading-tight truncate ${
+                                  isLight ? 'text-emerald-950' : 'text-emerald-100'
                                 }`}>
-                                  <AvatarImage
-                                    src={u.profile_image}
-                                    className="w-full h-full object-cover rounded-xl"
-                                    fallback={(u.contact_name || u.name || 'U')[0].toUpperCase()}
-                                  />
-                                </div>
-                                <div className="min-w-0">
-                                  <div className={`text-xs font-bold truncate ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                                    {u.contact_name || u.name}
-                                  </div>
-                                  <div className={`text-[10px] font-mono truncate ${isLight ? 'text-emerald-700' : 'text-emerald-400'}`}>
-                                    @{u.username} · Uses {chatBrandName}
-                                  </div>
-                                </div>
-                              </div>
-                              <div className="shrink-0">
-                                {isFriend ? (
-                                  <button type="button" onClick={() => handleDirectChatStart(u)} className="px-2.5 py-1 rounded-xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-[#09090b] text-[10px] font-black cursor-pointer">
-                                    Message
-                                  </button>
-                                ) : isPendingSent ? (
-                                  <span className={`px-2 py-1 rounded-xl text-[10px] font-bold border ${isLight ? 'bg-slate-200 text-slate-600 border-slate-300' : 'bg-[#27272a] text-zinc-300 border-[#3f3f46]'}`}>
-                                    Sent
-                                  </span>
-                                ) : isPendingRecv ? (
-                                  <button type="button" disabled={requestActionLoading === u.friend_request_id} onClick={() => handleRespondRequest(u.friend_request_id, 'accept')} className="px-2.5 py-1 rounded-xl bg-emerald-500 text-white text-[10px] font-black cursor-pointer">
-                                    Accept
-                                  </button>
-                                ) : (
-                                  <button type="button" disabled={isActionBusy} onClick={() => handleSendFriendRequest(u)} className={`px-2.5 py-1 rounded-xl border text-[10px] font-black flex items-center gap-1 cursor-pointer ${isLight ? 'bg-amber-100 text-amber-800 border-amber-300' : 'bg-yellow-500/10 text-[#facc15] border-yellow-500/30'}`}>
-                                    <UserPlus className="w-3 h-3" />
-                                    <span>{isActionBusy ? '...' : 'Add'}</span>
-                                  </button>
-                                )}
+                                  {unconnectedCount > 0
+                                    ? `${unconnectedCount} contact${unconnectedCount > 1 ? 's' : ''} using ${chatBrandName}`
+                                    : `Contacts on ${chatBrandName}`}
+                                </p>
+                                <p className={`text-[11px] leading-snug truncate ${
+                                  isLight ? 'text-emerald-800/75' : 'text-emerald-300/75'
+                                }`}>
+                                  {unconnectedCount > 0
+                                    ? 'From your phonebook · tap to manage'
+                                    : 'All matched contacts are connected'}
+                                </p>
                               </div>
                             </div>
-                          )
-                        })}
-                      </div>
-                    ) : (
+                            <span className={`inline-flex items-center gap-0.5 shrink-0 rounded-full px-2.5 py-1 text-[10.5px] font-bold ${
+                              isLight ? 'bg-white text-emerald-700 shadow-xs border border-emerald-200/70' : 'bg-emerald-500/20 text-emerald-300'
+                            }`}>
+                              <span>See all</span>
+                              <ChevronRight className="h-3 w-3" />
+                            </span>
+                          </button>
+
+                          {/* Clean grouped contact list */}
+                          <div className={`rounded-2xl border overflow-hidden divide-y ${
+                            isLight
+                              ? 'border-slate-200/90 bg-slate-50/70 divide-slate-200/70'
+                              : 'border-white/[0.08] bg-white/[0.025] divide-white/[0.06]'
+                          }`}>
+                            {previewContacts.map((u) => {
+                              const isFriend = u.friend_status === 'friends'
+                              const isPendingSent = u.friend_status === 'pending_sent'
+                              const isPendingRecv = u.friend_status === 'pending_received'
+                              const isActionBusy = requestActionLoading === u.id
+                              const isRecvBusy = requestActionLoading === u.friend_request_id
+                              const displayName = u.contact_name || u.name || 'User'
+                              return (
+                                <div
+                                  key={`sugg-preview-${u.id}`}
+                                  className={`px-3 py-2.5 flex items-center justify-between gap-2.5 transition-colors ${
+                                    isLight ? 'hover:bg-slate-100/80' : 'hover:bg-white/[0.04]'
+                                  }`}
+                                >
+                                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                                    <div className="relative shrink-0">
+                                      <div className={`w-9 h-9 rounded-full overflow-hidden font-bold text-xs flex items-center justify-center border ${
+                                        isLight
+                                          ? 'bg-emerald-100 text-emerald-700 border-emerald-200/90'
+                                          : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/25'
+                                      }`}>
+                                        <AvatarImage
+                                          src={u.profile_image}
+                                          className="w-full h-full object-cover rounded-full"
+                                          fallback={displayName[0].toUpperCase()}
+                                        />
+                                      </div>
+                                      {u.is_online && (
+                                        <span className={`absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-emerald-500 border-2 ${
+                                          isLight ? 'border-slate-50' : 'border-[#121418]'
+                                        }`} />
+                                      )}
+                                    </div>
+                                    <div className="min-w-0">
+                                      <div className={`text-[13px] font-semibold leading-tight truncate ${
+                                        isLight ? 'text-slate-900' : 'text-zinc-100'
+                                      }`}>
+                                        {displayName}
+                                      </div>
+                                      <div className={`text-[11px] truncate mt-0.5 ${
+                                        isLight ? 'text-slate-500' : 'text-zinc-400'
+                                      }`}>
+                                        @{u.username}
+                                      </div>
+                                    </div>
+                                  </div>
+                                  <div className="shrink-0">
+                                    {isFriend ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleDirectChatStart(u)}
+                                        className="min-h-8 px-3 rounded-full bg-[#facc15] hover:bg-yellow-300 text-[#171204] text-[11px] font-bold cursor-pointer active:scale-95 transition"
+                                      >
+                                        Message
+                                      </button>
+                                    ) : isPendingSent ? (
+                                      <span className={`inline-flex items-center min-h-8 px-3 rounded-full text-[11px] font-semibold border ${
+                                        isLight
+                                          ? 'bg-white text-slate-500 border-slate-200'
+                                          : 'bg-white/[0.06] text-zinc-400 border-white/[0.08]'
+                                      }`}>
+                                        Sent
+                                      </span>
+                                    ) : isPendingRecv ? (
+                                      <button
+                                        type="button"
+                                        disabled={isRecvBusy}
+                                        onClick={() => handleRespondRequest(u.friend_request_id, 'accept')}
+                                        className="min-h-8 px-3 rounded-full bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold cursor-pointer active:scale-95 transition disabled:opacity-60"
+                                      >
+                                        {isRecvBusy ? '…' : 'Accept'}
+                                      </button>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        disabled={isActionBusy}
+                                        onClick={() => handleSendFriendRequest(u)}
+                                        className={`min-h-8 px-3 rounded-full border text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer active:scale-95 transition disabled:opacity-60 ${
+                                          isLight
+                                            ? 'bg-amber-100 hover:bg-amber-200/80 text-amber-900 border-amber-300/80'
+                                            : 'bg-[#facc15]/12 hover:bg-[#facc15]/20 text-[#facc15] border-[#facc15]/30'
+                                        }`}
+                                      >
+                                        <UserPlus className="w-3 h-3" />
+                                        <span>{isActionBusy ? '…' : 'Add'}</span>
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              )
+                            })}
+                            {remainingCount > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  triggerHaptic('light')
+                                  setFriendModalTab('contacts')
+                                }}
+                                className={`w-full py-2.5 text-[11.5px] font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+                                  isLight
+                                    ? 'text-amber-700 hover:bg-amber-50/70'
+                                    : 'text-[#facc15] hover:bg-white/[0.04]'
+                                }`}
+                              >
+                                <span>View {remainingCount} more contact{remainingCount > 1 ? 's' : ''}</span>
+                                <ChevronRight className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )
+                    })() : (
                       <div className="py-8 text-center space-y-2">
                         <p className={`text-xs ${isLight ? 'text-slate-400' : 'text-[#71717a]'}`}>
                           {globalSearchQuery ? 'No users found matching that query.' : 'Type @username, name, or a 10-digit mobile number to find or invite anyone.'}
@@ -15133,8 +15302,8 @@ export default function ChatConversation() {
                 </button>
               )}
 
-              {/* Action 1b: Forward (text + media; deleted/locked/view-once excluded) */}
-              {!isUnsentOptimistic && !actionMessage._locked && !actionMessage.deleted && !actionMessage.view_once && actionMessage.message_type !== 'deleted' && (Boolean(actionMessage.media_url) || Boolean(getMeaningfulMessageText(actionMessage))) && (
+              {/* Action 1b: Forward (text + media + location; deleted/locked/view-once excluded) */}
+              {!isUnsentOptimistic && !actionMessage._locked && !actionMessage.deleted && !actionMessage.view_once && actionMessage.message_type !== 'deleted' && (Boolean(actionMessage.media_url) || Boolean(getMeaningfulMessageText(actionMessage)) || Boolean(parseLocationMessage(actionMessage))) && (
                 <button
                   type="button"
                   onClick={() => {
@@ -15162,8 +15331,8 @@ export default function ChatConversation() {
                     triggerHaptic('light')
                     const locPayload = parseLocationMessage(actionMessage)
                     const copied = await copyTextToClipboard(locPayload ? mapsUrl(locPayload.lat, locPayload.lng) : getMeaningfulMessageText(actionMessage))
-                    if (copied) toast.success('Text copied to clipboard')
-                    else toast.error('Could not copy text')
+                    if (copied) toast.success(locPayload ? 'Location link copied' : 'Text copied to clipboard')
+                    else toast.error(locPayload ? 'Could not copy location link' : 'Could not copy text')
                     handleCloseActionMenu()
                   }}
                   className={`w-full text-left px-3.5 py-2.5 rounded-xl text-xs font-bold flex items-center justify-between transition-colors cursor-pointer ${
@@ -16157,6 +16326,31 @@ export default function ChatConversation() {
         handleJumpToPreview={handleJumpToPreview}
         handleCopyMedia={handleCopyMedia}
         handleDownloadMedia={handleDownloadMedia}
+        onCheckLocalArchive={async (msg) => {
+          const state = useChatStore.getState()
+          if (!state.chatUser?.id || !state.identityKeypair?.privateKey || !msg?.archive_version) return null
+          try {
+            return await readHistoryFile(state.chatUser.id, msg, state.identityKeypair)
+          } catch {
+            return null
+          }
+        }}
+        onRequestResendMedia={(msg, senderLabel) => {
+          handleClosePreview()
+          if (!msg) return
+          setReplyTo(msg)
+          const requestText = 'This image is unavailable on my device. Could you please send it again?'
+          setInputText((prev) => (prev && prev.trim() ? prev : requestText))
+          setTimeout(() => {
+            textareaRef.current?.focus?.()
+            adjustTextareaHeight?.()
+          }, 80)
+          toast.success(
+            senderLabel
+              ? `Reply ready — tap Send to ask ${senderLabel} to resend`
+              : 'Reply ready — tap Send to request resend'
+          )
+        }}
         onForwardPreviewImage={() => {
           const current = previewImages[previewIndex]
           const found = current?.id != null
@@ -19116,8 +19310,8 @@ export default function ChatConversation() {
         open={showLocationSheet}
         onClose={() => setShowLocationSheet(false)}
         isLight={isLight}
-        onShareCurrent={() => useChatStore.getState().shareCurrentLocation(activeRoomIdRef.current || useChatStore.getState().activeRoomId)}
-        onShareLive={(durationMin) => useChatStore.getState().startLiveLocation(activeRoomIdRef.current || useChatStore.getState().activeRoomId, durationMin)}
+        onShareCurrent={(options) => useChatStore.getState().shareCurrentLocation(activeRoomIdRef.current || useChatStore.getState().activeRoomId, options)}
+        onShareLive={(durationMin, options) => useChatStore.getState().startLiveLocation(activeRoomIdRef.current || useChatStore.getState().activeRoomId, durationMin, options)}
       />
       <PollSheet
         presence={pollSheetPresence}

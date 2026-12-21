@@ -256,6 +256,34 @@ public final class CallNotificationHelper {
         } catch (SecurityException ignored) {
             // Notification permission revoked: nothing else we can do natively.
         }
+
+        final String callerAvatar = extras.getString(EXTRA_CALLER_AVATAR, "");
+        if (callerAvatar != null && !callerAvatar.trim().isEmpty() && callId != null && !callId.isEmpty()) {
+            final Context appContext = context.getApplicationContext();
+            Thread avatarThread = new Thread(() -> {
+                android.graphics.Bitmap avatar = CallAvatarLoader.loadCircularBitmap(appContext, callerAvatar, 256);
+                if (avatar == null) return;
+                String activeId = prefs(appContext).getString(PREF_ACTIVE_CALL_ID, "");
+                if (!callId.equals(activeId)) return;
+                NotificationManager mgr =
+                    (NotificationManager) appContext.getSystemService(Context.NOTIFICATION_SERVICE);
+                if (mgr == null) return;
+                builder.setLargeIcon(avatar).setOnlyAlertOnce(true);
+                Notification updated = builder.build();
+                if (!fullScreenAllowed) {
+                    updated.flags |= Notification.FLAG_INSISTENT;
+                }
+                try {
+                    if (callId.equals(prefs(appContext).getString(PREF_ACTIVE_CALL_ID, ""))) {
+                        mgr.notify(TAG, NOTIFICATION_ID, updated);
+                    }
+                } catch (SecurityException ignored) {
+                    /* Notification permission revoked */
+                }
+            }, "jdlx-incoming-call-avatar");
+            avatarThread.setDaemon(true);
+            avatarThread.start();
+        }
     }
 
     public static void cancel(Context context) {

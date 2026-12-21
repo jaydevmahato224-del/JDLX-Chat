@@ -31,7 +31,7 @@ import {
   Video,
   X,
 } from 'lucide-react'
-import { chatMediaSource } from '../config'
+import { chatMediaSource, resolveMediaUrl } from '../config'
 import { triggerHaptic } from '../utils/haptics'
 import { sameId } from '../utils/ids'
 import { isOwnChatMessage, sameChatSender } from '../utils/messageSender'
@@ -147,6 +147,7 @@ const ChatPhoto = memo(function ChatPhoto({
     }
 
     if (isSingle) {
+      const isMissingOnDevice = encMedia.errorCode === 'not_found' || encMedia.errorCode === 'invalid_payload'
       return (
         <button
           type="button"
@@ -160,9 +161,14 @@ const ChatPhoto = memo(function ChatPhoto({
           </span>
           <span className="space-y-1">
             <span className="block text-xs font-bold leading-tight">
-              Photo didn&apos;t load
+              {isMissingOnDevice ? 'Unavailable on device' : <>Photo didn&apos;t load</>}
             </span>
-            {src && (
+            {isMissingOnDevice && !isUser && (
+              <span className="block text-[10px] opacity-75 leading-tight">
+                Not found on device or server
+              </span>
+            )}
+            {canRetry && (
               <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10.5px] font-semibold ${
                 isUser
                   ? 'bg-[#09090b]/12 text-[#09090b]'
@@ -171,7 +177,7 @@ const ChatPhoto = memo(function ChatPhoto({
                     : 'bg-white/10 text-zinc-200'
               }`}>
                 <RotateCcw className="h-3 w-3" />
-                <span>Tap to reload</span>
+                <span>{isMissingOnDevice ? 'Check again' : 'Tap to reload'}</span>
               </span>
             )}
           </span>
@@ -179,6 +185,7 @@ const ChatPhoto = memo(function ChatPhoto({
       )
     }
 
+    const isMissingCell = encMedia.errorCode === 'not_found' || encMedia.errorCode === 'invalid_payload'
     return (
       <button
         type="button"
@@ -197,7 +204,9 @@ const ChatPhoto = memo(function ChatPhoto({
           <ImageOff className="h-4 w-4" />
         </span>
         <span className="text-[11px] font-bold leading-tight">
-          {(resolvedSrc || (encMedia.encrypted && message?._encMedia?.keyB64)) ? 'Tap to reload' : 'Unavailable'}
+          {isMissingCell
+            ? 'Unavailable'
+            : (resolvedSrc || (encMedia.encrypted && message?._encMedia?.keyB64)) ? 'Tap to reload' : 'Unavailable'}
         </span>
       </button>
     )
@@ -633,6 +642,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
     if (!isAlbum) return []
     return album.map((pm, pIdx) => ({
       url: chatMediaSource(pm),
+      remote_url: pm._localMediaUrl && pm.media_url ? resolveMediaUrl(pm.media_url) : undefined,
       id: pm.id,
       caption: getMeaningfulMessageText(pm),
       sender_name: pm.sender_name,

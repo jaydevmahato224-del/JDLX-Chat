@@ -20,12 +20,21 @@ export const normalizeSpeakerMode = (mode) => {
 export const isNativeCallAudioAvailable = () =>
   typeof window !== 'undefined' && Capacitor?.isNativePlatform?.() === true
 
+const sanitizeCallAvatarUrl = (raw) => {
+  if (typeof raw !== 'string') return ''
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  if (/^(https?:\/\/|\/)/i.test(trimmed)) return trimmed
+  return ''
+}
+
 export const startNativeCallAudio = async ({
   video = false,
   speakerMode,
   speaker = true,
   manual = false,
   peerName,
+  peerAvatar,
   muted,
   callState,
   isGroup,
@@ -38,6 +47,8 @@ export const startNativeCallAudio = async ({
     if (!isNativeCallAudioAvailable()) return await webOutput.start(video, mode, manual)
     const payload = { video, mode, manual, speaker: mode === CALL_SPEAKER_MODES.LOUD }
     if (typeof peerName === 'string' && peerName.trim()) payload.peerName = peerName.trim()
+    const cleanAvatar = sanitizeCallAvatarUrl(peerAvatar)
+    if (cleanAvatar) payload.peerAvatar = cleanAvatar
     if (typeof muted === 'boolean') payload.muted = muted
     if (typeof callState === 'string' && callState.trim()) payload.callState = callState.trim()
     if (typeof isGroup === 'boolean') payload.isGroup = isGroup
@@ -53,6 +64,7 @@ export const startNativeCallAudio = async ({
 
 export const updateNativeCallNotification = async ({
   peerName,
+  peerAvatar,
   isVideo,
   isGroup,
   muted,
@@ -63,6 +75,8 @@ export const updateNativeCallNotification = async ({
   try {
     const payload = {}
     if (typeof peerName === 'string' && peerName.trim()) payload.peerName = peerName.trim()
+    const cleanAvatar = sanitizeCallAvatarUrl(peerAvatar)
+    if (cleanAvatar) payload.peerAvatar = cleanAvatar
     if (typeof isVideo === 'boolean') payload.isVideo = isVideo
     if (typeof isGroup === 'boolean') payload.isGroup = isGroup
     if (typeof muted === 'boolean') payload.muted = muted

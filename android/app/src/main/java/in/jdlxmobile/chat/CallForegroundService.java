@@ -8,12 +8,14 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.graphics.Bitmap;
 import android.os.Build;
 import android.os.IBinder;
 
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.Person;
 import androidx.core.content.ContextCompat;
+import androidx.core.graphics.drawable.IconCompat;
 
 /**
  * Ongoing-call foreground service.
@@ -38,6 +40,7 @@ public class CallForegroundService extends Service {
     private static final String CHANNEL_ID = "call_ongoing_v2";
     private static final int NOTIFICATION_ID = 48150;
     private static final int ACCENT_COLOR_AMBER = 0xFFF59E0B;
+    private static final int AVATAR_SIZE_PX = 256;
     private static final long REPOST_DEBOUNCE_MS = 800L;
 
     public static final String ACTION_ONGOING_MUTE = "in.jdlxmobile.chat.ONGOING_CALL_MUTE";
@@ -48,6 +51,7 @@ public class CallForegroundService extends Service {
     private static final String EXTRA_IS_VIDEO = "isVideo";
     private static final String EXTRA_IS_GROUP = "isGroup";
     private static final String EXTRA_PEER_NAME = "peerName";
+    private static final String EXTRA_PEER_AVATAR = "peerAvatar";
     private static final String EXTRA_MUTED = "muted";
     private static final String EXTRA_CALL_STATE = "callState";
     private static final String EXTRA_CONNECTED_AT = "connectedAt";
@@ -67,6 +71,12 @@ public class CallForegroundService extends Service {
     private static long lastRepostMs = 0L;
 
     private static String statePeerName = "";
+    private static String statePeerAvatarUrl = "";
+    private static String stateAvatarLoadedUrl = "";
+    private static String stateAvatarInFlightUrl = "";
+    private static String stateAvatarFailedUrl = "";
+    private static Bitmap stateAvatarBitmap = null;
+    private static int avatarGeneration = 0;
     private static boolean stateIsVideo = false;
     private static boolean stateIsGroup = false;
     private static boolean stateMuted = false;
@@ -78,6 +88,7 @@ public class CallForegroundService extends Service {
 
     private static final class Snapshot {
         final String peerName;
+        final Bitmap avatarBitmap;
         final boolean isVideo;
         final boolean isGroup;
         final boolean muted;
@@ -89,6 +100,7 @@ public class CallForegroundService extends Service {
 
         Snapshot(
             String peerName,
+            Bitmap avatarBitmap,
             boolean isVideo,
             boolean isGroup,
             boolean muted,
@@ -99,6 +111,7 @@ public class CallForegroundService extends Service {
             String headsetType
         ) {
             this.peerName = peerName;
+            this.avatarBitmap = avatarBitmap;
             this.isVideo = isVideo;
             this.isGroup = isGroup;
             this.muted = muted;
@@ -114,6 +127,7 @@ public class CallForegroundService extends Service {
         synchronized (STATE_LOCK) {
             return new Snapshot(
                 statePeerName,
+                stateAvatarBitmap,
                 stateIsVideo,
                 stateIsGroup,
                 stateMuted,
@@ -126,8 +140,33 @@ public class CallForegroundService extends Service {
         }
     }
 
+    private static void resetAvatarStateLocked() {
+        avatarGeneration++;
+        statePeerAvatarUrl = "";
+        stateAvatarLoadedUrl = "";
+        stateAvatarInFlightUrl = "";
+        stateAvatarFailedUrl = "";
+        stateAvatarBitmap = null;
+    }
+
+    private static void applyPeerAvatarLocked(String peerAvatar, boolean clearWhenEmpty) {
+        String trimmed = peerAvatar == null ? "" : peerAvatar.trim();
+        if (trimmed.isEmpty()) {
+            if (clearWhenEmpty) resetAvatarStateLocked();
+            return;
+        }
+        if (trimmed.equals(statePeerAvatarUrl)) return;
+        avatarGeneration++;
+        statePeerAvatarUrl = trimmed;
+        stateAvatarLoadedUrl = "";
+        stateAvatarInFlightUrl = "";
+        stateAvatarFailedUrl = "";
+        stateAvatarBitmap = null;
+    }
+
     private static void resetStateLocked() {
         statePeerName = "";
+        resetAvatarStateLocked();
         stateIsVideo = false;
         stateIsGroup = false;
         stateMuted = false;
@@ -137,6 +176,47 @@ public class CallForegroundService extends Service {
         stateHasHeadset = false;
         stateHeadsetType = "";
         lastRepostMs = 0L;
+    }
+
+    private static void scheduleAvatarLoadIfNeeded(Context context) {
+        if (context == null) return;
+        final String targetUrl;
+        final int gen;
+        synchronized (STATE_LOCK) {
+            if (statePeerAvatarUrl.isEmpty()
+                || statePeerAvatarUrl.equals(stateAvatarLoadedUrl)
+                || statePeerAvatarUrl.equals(stateAvatarInFlightUrl)
+                || statePeerAvatarUrl.equals(stateAvatarFailedUrl)) {
+                return;
+            }
+            targetUrl = statePeerAvatarUrl;
+            stateAvatarInFlightUrl = targetUrl;
+            gen = ++avatarGeneration;
+        }
+        final Context appContext = context.getApplicationContext();
+        Thread worker = new Thread(() -> {
+            Bitmap loaded = CallAvatarLoader.loadCircularBitmap(appContext, targetUrl, AVATAR_SIZE_PX);
+            boolean shouldRefresh = false;
+            synchronized (STATE_LOCK) {
+                if (gen != avatarGeneration || !targetUrl.equals(statePeerAvatarUrl)) {
+                    return;
+                }
+                stateAvatarInFlightUrl = "";
+                if (loaded != null) {
+                    stateAvatarBitmap = loaded;
+                    stateAvatarLoadedUrl = targetUrl;
+                    stateAvatarFailedUrl = "";
+                    shouldRefresh = true;
+                } else {
+                    stateAvatarFailedUrl = targetUrl;
+                }
+            }
+            if (shouldRefresh) {
+                refreshRunningInstance();
+            }
+        }, "jdlx-call-avatar");
+        worker.setDaemon(true);
+        worker.start();
     }
 
     private static String normalizeRouteOrDefault(String routeMode) {
@@ -172,13 +252,43 @@ public class CallForegroundService extends Service {
         Boolean hasHeadset,
         String headsetType
     ) {
+        return start(
+            context,
+            isVideo,
+            peerName,
+            muted,
+            callState,
+            isGroup,
+            connectedAtMs,
+            routeMode,
+            hasHeadset,
+            headsetType,
+            null
+        );
+    }
+
+    public static boolean start(
+        Context context,
+        boolean isVideo,
+        String peerName,
+        Boolean muted,
+        String callState,
+        Boolean isGroup,
+        long connectedAtMs,
+        String routeMode,
+        Boolean hasHeadset,
+        String headsetType,
+        String peerAvatar
+    ) {
         if (context == null) return false;
         try {
             synchronized (STATE_LOCK) {
+                boolean freshCall = !running;
                 stateIsVideo = isVideo;
                 if (peerName != null && !peerName.trim().isEmpty()) {
                     statePeerName = peerName.trim();
                 }
+                applyPeerAvatarLocked(peerAvatar, freshCall);
                 if (muted != null) stateMuted = muted;
                 if (isGroup != null) stateIsGroup = isGroup;
                 if (callState != null && !callState.trim().isEmpty()) {
@@ -195,10 +305,14 @@ public class CallForegroundService extends Service {
                 if (hasHeadset != null) stateHasHeadset = hasHeadset;
                 if (headsetType != null) stateHeadsetType = headsetType;
             }
+            scheduleAvatarLoadIfNeeded(context);
             Intent intent = new Intent(context, CallForegroundService.class);
             intent.putExtra(EXTRA_IS_VIDEO, isVideo);
             if (peerName != null && !peerName.trim().isEmpty()) {
                 intent.putExtra(EXTRA_PEER_NAME, peerName.trim());
+            }
+            if (peerAvatar != null && !peerAvatar.trim().isEmpty()) {
+                intent.putExtra(EXTRA_PEER_AVATAR, peerAvatar.trim());
             }
             if (muted != null) intent.putExtra(EXTRA_MUTED, muted);
             if (isGroup != null) intent.putExtra(EXTRA_IS_GROUP, isGroup);
@@ -235,10 +349,37 @@ public class CallForegroundService extends Service {
         Boolean hasHeadset,
         String headsetType
     ) {
+        updateMetadata(
+            peerName,
+            isVideo,
+            isGroup,
+            muted,
+            callState,
+            connectedAtMs,
+            routeMode,
+            hasHeadset,
+            headsetType,
+            null
+        );
+    }
+
+    public static void updateMetadata(
+        String peerName,
+        Boolean isVideo,
+        Boolean isGroup,
+        Boolean muted,
+        String callState,
+        long connectedAtMs,
+        String routeMode,
+        Boolean hasHeadset,
+        String headsetType,
+        String peerAvatar
+    ) {
         synchronized (STATE_LOCK) {
             if (peerName != null && !peerName.trim().isEmpty()) {
                 statePeerName = peerName.trim();
             }
+            applyPeerAvatarLocked(peerAvatar, false);
             if (isVideo != null) stateIsVideo = isVideo;
             if (isGroup != null) stateIsGroup = isGroup;
             if (muted != null) stateMuted = muted;
@@ -255,6 +396,10 @@ public class CallForegroundService extends Service {
             }
             if (hasHeadset != null) stateHasHeadset = hasHeadset;
             if (headsetType != null) stateHeadsetType = headsetType;
+        }
+        CallForegroundService service = activeInstance;
+        if (service != null) {
+            scheduleAvatarLoadIfNeeded(service);
         }
         refreshRunningInstance();
     }
@@ -406,10 +551,13 @@ public class CallForegroundService extends Service {
             .setAuthenticationRequired(false)
             .build();
 
-        Person caller = new Person.Builder()
+        Person.Builder callerBuilder = new Person.Builder()
             .setName(displayName)
-            .setImportant(true)
-            .build();
+            .setImportant(true);
+        if (s.avatarBitmap != null) {
+            callerBuilder.setIcon(IconCompat.createWithBitmap(s.avatarBitmap));
+        }
+        Person caller = callerBuilder.build();
 
         NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(s.isVideo ? R.drawable.ic_notif_videocam : R.drawable.ic_notif_call)
@@ -428,6 +576,10 @@ public class CallForegroundService extends Service {
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE);
+
+        if (s.avatarBitmap != null) {
+            builder.setLargeIcon(s.avatarBitmap);
+        }
 
         if (s.connectedAtMs > 0L) {
             builder.setWhen(s.connectedAtMs)
@@ -472,6 +624,9 @@ public class CallForegroundService extends Service {
                 if (peerName != null && !peerName.trim().isEmpty()) {
                     statePeerName = peerName.trim();
                 }
+            }
+            if (intent.hasExtra(EXTRA_PEER_AVATAR)) {
+                applyPeerAvatarLocked(intent.getStringExtra(EXTRA_PEER_AVATAR), false);
             }
             if (intent.hasExtra(EXTRA_MUTED)) {
                 stateMuted = intent.getBooleanExtra(EXTRA_MUTED, stateMuted);
@@ -551,6 +706,7 @@ public class CallForegroundService extends Service {
         if (started) {
             activeInstance = this;
             running = true;
+            scheduleAvatarLoadIfNeeded(this);
         }
         return START_NOT_STICKY;
     }

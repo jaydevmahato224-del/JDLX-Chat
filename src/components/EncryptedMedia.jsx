@@ -16,9 +16,10 @@ export const EncryptedMediaImage = memo(function EncryptedMediaImage({
   onFailed,
   loading = 'lazy',
   decoding = 'async',
+  externalRetryTick = 0,
   ...rest
 }) {
-  const media = useDecryptedMediaUrl(message, fallbackSrc)
+  const media = useDecryptedMediaUrl(message, fallbackSrc, { externalRetryTick })
 
   if (media.encrypted && media.status === 'loading') {
     return (

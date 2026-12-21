@@ -15,6 +15,7 @@ import {
 import toast from 'react-hot-toast'
 import { useGroupCallStore } from '../store/useGroupCallStore'
 import { useChatStore } from '../store/useChatStore'
+import { resolveMediaUrl } from '../config'
 import {
   CALL_SPEAKER_MODES,
   subscribeNativeAudioRoutes,
@@ -159,18 +160,25 @@ export default function GroupCallScreen({ members = [], onRefreshMembers }) {
   const groupSessionName = session?.groupName || 'Group call'
   const groupSessionIsVideo = session?.callType === 'video'
   const groupSessionStartedAt = session?.startedAt || 0
+  const groupSessionRoomId = session?.roomId || null
+  const groupConvAvatar = useChatStore((s) => {
+    if (!groupSessionRoomId) return ''
+    const conv = (s.conversations || []).find((c) => sameId(c.id, groupSessionRoomId))
+    return conv?.contact_avatar || conv?.avatar || ''
+  })
 
   useEffect(() => {
     if (!hasGroupSession) return
     updateNativeCallNotification({
       peerName: groupSessionName,
+      peerAvatar: groupConvAvatar ? resolveMediaUrl(groupConvAvatar) : '',
       isVideo: groupSessionIsVideo,
       isGroup: true,
       muted: Boolean(isMuted),
       callState: 'active',
       connectedAt: groupSessionStartedAt,
     })
-  }, [hasGroupSession, groupSessionName, groupSessionIsVideo, groupSessionStartedAt, isMuted])
+  }, [hasGroupSession, groupSessionName, groupConvAvatar, groupSessionIsVideo, groupSessionStartedAt, isMuted])
 
   useEffect(() => {
     if (!hasGroupSession) return undefined

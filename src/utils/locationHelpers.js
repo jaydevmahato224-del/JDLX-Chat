@@ -177,6 +177,27 @@ export function buildOsmMapsUrl(lat, lng) {
   return `https://www.openstreetmap.org/?mlat=${latitude}&mlon=${longitude}#map=17/${latitude}/${longitude}`
 }
 
+export function buildGoogleMapsDirectionsUrl(lat, lng) {
+  const latitude = Number(lat)
+  const longitude = Number(lng)
+  if (!validLatLng(latitude, longitude)) return '#'
+  return `https://www.google.com/maps/dir/?api=1&destination=${latitude},${longitude}`
+}
+
+export function buildAppleMapsDirectionsUrl(lat, lng) {
+  const latitude = Number(lat)
+  const longitude = Number(lng)
+  if (!validLatLng(latitude, longitude)) return '#'
+  return `https://maps.apple.com/?daddr=${latitude},${longitude}`
+}
+
+export function buildOsmDirectionsUrl(lat, lng) {
+  const latitude = Number(lat)
+  const longitude = Number(lng)
+  if (!validLatLng(latitude, longitude)) return '#'
+  return `https://www.openstreetmap.org/directions?to=${latitude},${longitude}`
+}
+
 /** Android geo: URI for map-app intents (label becomes the dropped pin name). */
 export function buildGeoUri(lat, lng, label = '') {
   const latitude = Number(lat)
@@ -224,6 +245,35 @@ export function formatCoordinates(lat, lng) {
   const longitude = Number(lng)
   if (!validLatLng(latitude, longitude)) return ''
   return `${latitude.toFixed(6)}, ${longitude.toFixed(6)}`
+}
+
+export function formatAccuracyLabel(accuracy) {
+  const acc = cleanAccuracy(accuracy)
+  if (acc == null || acc <= 0) return ''
+  if (acc >= 1000) {
+    const km = acc / 1000
+    return `±${km >= 10 ? Math.round(km) : (Math.round(acc / 100) / 10).toFixed(1)} km`
+  }
+  return `±${Math.round(acc)} m`
+}
+
+export function formatRelativeUpdated(updatedAtMs, nowMs = Date.now()) {
+  const ts = Number(updatedAtMs)
+  if (!Number.isFinite(ts) || ts <= 0) return ''
+  const diffSec = Math.max(0, Math.floor((Number(nowMs) - ts) / 1000))
+  if (diffSec < 10) return 'Updated just now'
+  if (diffSec < 60) return `Updated ${diffSec}s ago`
+  const diffMin = Math.floor(diffSec / 60)
+  if (diffMin < 60) return `Updated ${diffMin}m ago`
+  const diffHr = Math.floor(diffMin / 60)
+  if (diffHr < 24) return `Updated ${diffHr}h ago`
+  return `Updated ${Math.floor(diffHr / 24)}d ago`
+}
+
+export function clampZoom(zoom, minZoom = 3, maxZoom = 19) {
+  const value = Number(zoom)
+  if (!Number.isFinite(value)) return minZoom
+  return Math.max(minZoom, Math.min(maxZoom, value))
 }
 
 /** "42:10" under an hour, "2:05:33" above; never negative. */
@@ -306,6 +356,21 @@ export function latLngToWorldPx(lat, lng, zoom) {
   return { x: frac.x * TILE_SIZE, y: frac.y * TILE_SIZE }
 }
 
+/** Inverse Web-Mercator: world pixel coordinates at zoom back to lat/lng. */
+export function worldPxToLatLng(worldX, worldY, zoom) {
+  const worldSize = TILE_SIZE * 2 ** zoom
+  if (!Number.isFinite(worldSize) || worldSize <= 0) return { lat: 0, lng: 0 }
+  const wrappedX = ((Number(worldX) % worldSize) + worldSize) % worldSize
+  const clampedY = Math.max(0, Math.min(worldSize, Number(worldY) || 0))
+  const lng = (wrappedX / worldSize) * 360 - 180
+  const n = Math.PI - (2 * Math.PI * clampedY) / worldSize
+  const lat = (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)))
+  return {
+    lat: Math.max(-MAX_LAT, Math.min(MAX_LAT, lat)),
+    lng,
+  }
+}
+
 export function tileUrl(x, y, z) {
   return `https://tile.openstreetmap.org/${z}/${x}/${y}.png`
 }
@@ -347,10 +412,10 @@ export function metersPerPixel(lat, zoom) {
   return (156543.03392 * Math.cos((clampedLat * Math.PI) / 180)) / 2 ** zoom
 }
 
-export function accuracyRadiusPx(lat, lng, accuracy, zoom) {
+export function accuracyRadiusPx(lat, lng, accuracy, zoom, maxRadius = 160) {
   const acc = cleanAccuracy(accuracy)
   if (acc == null || !validLatLng(Number(lat), Number(lng))) return 0
   const mpp = metersPerPixel(lat, zoom)
   if (!mpp) return 0
-  return Math.min(160, Math.max(0, acc / mpp))
+  return Math.min(maxRadius, Math.max(0, acc / mpp))
 }

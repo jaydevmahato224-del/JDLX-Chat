@@ -28,7 +28,7 @@ import {
 import { sameId } from '../utils/ids'
 import { isOwnChatMessage, sameChatSender } from '../utils/messageSender'
 import { supabase, setSupabaseRealtimeAuth } from '../utils/supabaseClient'
-import { BACKEND_ORIGIN, getChatPhotoCandidates, SUPABASE_PRIVATE_CHANNELS, isCapacitorNative } from '../config'
+import { BACKEND_ORIGIN, getChatPhotoCandidates, resolveMediaUrl, SUPABASE_PRIVATE_CHANNELS, isCapacitorNative } from '../config'
 import { getClientPlatform, isIOSDevice } from '../utils/platformCapabilities'
 import { DEFAULT_SUPPORT_EMAIL } from '../utils/chatWebsite'
 import { inspectUrlLocally } from '../utils/privacyShield'
@@ -98,7 +98,7 @@ import {
   sanitizeRemoteSdp,
   stepVideoBitrateState,
 } from '../utils/callReliability'
-import { getCurrentLocation, requestLocationPermission, LOCATION_ERROR_MESSAGES } from '../utils/geolocation'
+import { getCurrentLocation, LOCATION_ERROR_MESSAGES } from '../utils/geolocation'
 import { buildLiveLocationPayload, buildLocationPayload } from '../utils/locationHelpers'
 import { relockAllChats } from '../utils/chatLock'
 import { encryptDirectPollPayload } from '../utils/directPoll'
@@ -464,8 +464,23 @@ async function tickLiveLocation(get, set) {
     }
     if (!res.ok) throw new Error('Live location update failed')
     liveLocationConsecutiveFailures = 0
-  } catch {
+  } catch (err) {
     if (get().liveLocation?.sessionId !== session.sessionId) return
+    if (err?.code === 'denied') {
+      clearLiveLocationTimer()
+      set({ liveLocation: null })
+      apiFetch(`/chat/rooms/${session.roomId}/live-location/stop`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${get().chatToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ session_id: session.sessionId }),
+        timeoutMs: 10000,
+      }).catch(() => {})
+      try { toast.error('Live location stopped: location permission is off') } catch { /* ignore */ }
+      return
+    }
     // GPS/network hiccup: sharing continues and the next tick retries — but
     // permission revoked indoors for minutes on end must not spin forever.
     liveLocationConsecutiveFailures += 1
@@ -498,11 +513,24 @@ function startCallOutput(get, video) {
     || roomConv?.contact_name
     || roomConv?.other_user?.name
     || ''
+  const peerId = sameId(activeCall?.callerId, state.chatUser?.id)
+    ? activeCall?.calleeId
+    : activeCall?.callerId
+  const friendMatch = peerId != null
+    ? (state.friends || []).find((f) => sameId(f.friend_id, peerId) || sameId(f.id, peerId))
+    : null
+  const rawPeerAvatar = activeCall?.peerAvatar
+    || roomConv?.contact_avatar
+    || roomConv?.other_user?.profile_image
+    || friendMatch?.profile_image
+    || friendMatch?.avatar
+    || ''
   startNativeCallAudio({
     video,
     speakerMode: state.callSpeakerMode,
     manual: manualCallOutput,
     peerName,
+    peerAvatar: rawPeerAvatar ? resolveMediaUrl(rawPeerAvatar) : '',
     muted: Boolean(state.callIsMuted),
     callState: activeCall?._answering ? 'connecting' : (activeCall?.state || 'active'),
     isGroup: false,
@@ -8234,36 +8262,47 @@ export const useChatStore = create((set, get) => ({
   // One-time location rides the normal encrypted message pipeline. Live
   // sharing anchors one 'live_location' message, then the publisher timer
   // (module scope above) relays fresh fixes to the session endpoints.
-  shareCurrentLocation: async (roomId) => {
+  shareCurrentLocation: async (roomId, options = {}) => {
     const targetRoomId = roomId || get().activeRoomId
     if (!targetRoomId) return { success: false, error: 'Open a chat first' }
+    const { signal, onProgress } = options || {}
     let position
     try {
-      await requestLocationPermission()
-      position = await getCurrentLocation()
+      position = await getCurrentLocation({ signal, onProgress })
     } catch (e) {
+      if (e?.code === 'cancelled' || signal?.aborted) {
+        return { success: false, cancelled: true, error: '' }
+      }
       return { success: false, error: e?.message || LOCATION_ERROR_MESSAGES.unavailable }
     }
+    if (signal?.aborted) return { success: false, cancelled: true, error: '' }
     const payload = buildLocationPayload(position)
     if (!payload) return { success: false, error: LOCATION_ERROR_MESSAGES.unavailable }
+    onProgress?.('sending')
     return get().sendRoomMessage(targetRoomId, payload, null, 'location')
   },
 
-  startLiveLocation: async (roomId, durationMin) => {
+  startLiveLocation: async (roomId, durationMin, options = {}) => {
     const targetRoomId = roomId || get().activeRoomId
     const userId = get().chatUser?.id
     const token = get().chatToken
     if (!targetRoomId || !userId || !token) return { success: false, error: 'Open a chat first' }
-    // One live share per device: supersede anything already running.
-    get().stopLiveLocation()
+    const { signal, onProgress } = options || {}
+    const previousSession = get().liveLocation
 
+    // Acquire a fresh fix before touching any running share so a denied
+    // permission, timeout, or cancel never kills the existing live session.
     let position
     try {
-      await requestLocationPermission()
-      position = await getCurrentLocation()
+      position = await getCurrentLocation({ signal, onProgress })
     } catch (e) {
+      if (e?.code === 'cancelled' || signal?.aborted) {
+        return { success: false, cancelled: true, error: '' }
+      }
       return { success: false, error: e?.message || LOCATION_ERROR_MESSAGES.unavailable }
     }
+    if (signal?.aborted) return { success: false, cancelled: true, error: '' }
+    onProgress?.('sending')
     const sessionId = `ll_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`
     let startJson = null
     try {
@@ -8286,6 +8325,18 @@ export const useChatStore = create((set, get) => ({
     } catch {
       return { success: false, error: 'Could not start live location. Check your connection and try again.' }
     }
+    const stopOnServer = (sid = sessionId, rid = targetRoomId) => {
+      apiFetch(`/chat/rooms/${rid}/live-location/stop`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: sid }),
+        timeoutMs: 10000,
+      }).catch(() => {})
+    }
+    if (signal?.aborted) {
+      stopOnServer()
+      return { success: false, cancelled: true, error: '' }
+    }
     const serverExpiresAt = Number(startJson?.data?.expires_at)
     const expiresAt = Number.isFinite(serverExpiresAt) && serverExpiresAt > 0
       ? serverExpiresAt * 1000
@@ -8298,14 +8349,6 @@ export const useChatStore = create((set, get) => ({
       durationMin,
       expiresAt,
     })
-    const stopOnServer = () => {
-      apiFetch(`/chat/rooms/${targetRoomId}/live-location/stop`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ session_id: sessionId }),
-        timeoutMs: 10000,
-      }).catch(() => {})
-    }
     if (!payload) {
       stopOnServer()
       return { success: false, error: LOCATION_ERROR_MESSAGES.unavailable }
@@ -8320,6 +8363,11 @@ export const useChatStore = create((set, get) => ({
     if (!sameId(get().chatUser?.id, userId)) {
       stopOnServer()
       return { success: false, error: 'Account changed. Check your account before sharing again.' }
+    }
+    // Same-room superseding is atomic in /live-location/start; stop a
+    // previous session in a different room so only one share stays active.
+    if (previousSession && previousSession.sessionId !== sessionId && !sameId(previousSession.roomId, targetRoomId) && sameId(previousSession.userId, userId)) {
+      stopOnServer(previousSession.sessionId, previousSession.roomId)
     }
     set({ liveLocation: { sessionId, roomId: targetRoomId, userId, expiresAt } })
     startLiveLocationTimer(get, set)

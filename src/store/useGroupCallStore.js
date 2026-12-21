@@ -11,6 +11,7 @@
 import { create } from 'zustand'
 import { apiFetch } from '../utils/apiFetch'
 import { useChatStore } from './useChatStore'
+import { resolveMediaUrl } from '../config'
 import { sameId } from '../utils/ids'
 import { triggerHaptic } from '../utils/haptics'
 import { startNativeCallAudio, stopNativeCallAudio } from '../utils/callAudio'
@@ -152,11 +153,16 @@ async function acquireGroupMedia(callType) {
 function startGroupNativeAudio(isVideo, session, muted) {
   try {
     const chatState = useChatStore.getState()
+    const groupConv = session?.roomId
+      ? (chatState.conversations || []).find((c) => sameId(c.id, session.roomId))
+      : null
+    const rawGroupAvatar = groupConv?.contact_avatar || groupConv?.avatar || ''
     startNativeCallAudio({
       video: Boolean(isVideo),
       speakerMode: chatState.callSpeakerMode,
       manual: false,
       peerName: session?.groupName || 'Group call',
+      peerAvatar: rawGroupAvatar ? resolveMediaUrl(rawGroupAvatar) : '',
       muted: Boolean(muted),
       callState: 'active',
       isGroup: true,

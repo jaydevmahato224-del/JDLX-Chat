@@ -15,6 +15,8 @@
  * Server stores only opaque `enc:v2:aad:...` text and opaque `JDLXEM01...` bytes.
  */
 
+import { classifyCandidateStatuses, createMediaError } from './mediaAvailability.js'
+
 const textEncoder = new TextEncoder()
 
 export const MEDIA_MAGIC_STR = 'JDLXEM01'
@@ -294,11 +296,16 @@ export async function decryptMediaBytes(cipherBuffer, { keyB64, roomId, kind, mi
     false,
     ['decrypt']
   )
-  const plainBuffer = await crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv, additionalData: aad },
-    cryptoKey,
-    ciphertext
-  )
+  let plainBuffer
+  try {
+    plainBuffer = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv, additionalData: aad },
+      cryptoKey,
+      ciphertext
+    )
+  } catch {
+    throw createMediaError('decrypt_failed', 'Could not decrypt media')
+  }
   return { bytes: plainBuffer, mime: safeMime }
 }
 
@@ -410,7 +417,19 @@ export async function fetchEncryptedMediaBytes(
   { timeoutMs = 90000, maxBytes = MAX_ENCRYPTED_MEDIA_BYTES } = {}
 ) {
   const list = Array.isArray(candidates) ? candidates.filter(Boolean) : []
+  const isOnline = typeof navigator === 'undefined' ? true : navigator.onLine !== false
+  if (!isOnline) {
+    throw createMediaError('offline', 'You are offline')
+  }
+  if (list.length === 0) {
+    throw createMediaError('not_found', 'Media URL is unavailable')
+  }
+
   let lastError = null
+  const statuses = []
+  let hadNetworkError = false
+  let hadTimeout = false
+  let hadInvalidPayload = false
 
   for (const candidate of list) {
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
@@ -423,12 +442,18 @@ export async function fetchEncryptedMediaBytes(
         ...(controller ? { signal: controller.signal } : {}),
       })
       if (!res.ok) {
-        lastError = new Error(`Encrypted media fetch failed (${res.status})`)
+        statuses.push(res.status)
+        lastError = createMediaError(
+          res.status === 404 || res.status === 410 ? 'not_found' : (res.status === 401 || res.status === 403 ? 'forbidden' : (res.status >= 500 ? 'server_error' : 'network')),
+          `Encrypted media fetch failed (${res.status})`,
+          { status: res.status, statuses: [...statuses] },
+        )
         continue
       }
       const lenHeader = Number(res.headers?.get?.('content-length'))
       if (Number.isFinite(lenHeader) && lenHeader > maxBytes) {
-        lastError = new Error('Encrypted media exceeds size limit')
+        hadInvalidPayload = true
+        lastError = createMediaError('invalid_payload', 'Encrypted media exceeds size limit', { status: res.status })
         continue
       }
       let buffer
@@ -449,7 +474,8 @@ export async function fetchEncryptedMediaBytes(
           chunks.push(chunk)
         }
         if (total < 0) {
-          lastError = new Error('Encrypted media exceeds size limit')
+          hadInvalidPayload = true
+          lastError = createMediaError('invalid_payload', 'Encrypted media exceeds size limit', { status: res.status })
           continue
         }
         const merged = new Uint8Array(total)
@@ -463,22 +489,38 @@ export async function fetchEncryptedMediaBytes(
         buffer = await res.arrayBuffer()
       }
       if (!buffer.byteLength || buffer.byteLength > maxBytes) {
-        lastError = new Error('Encrypted media payload invalid')
+        hadInvalidPayload = true
+        statuses.push(res.status)
+        lastError = createMediaError('invalid_payload', 'Encrypted media payload invalid', { status: res.status })
         continue
       }
       if (!hasEncryptedMediaMagic(buffer)) {
-        lastError = new Error('Invalid encrypted media header')
+        hadInvalidPayload = true
+        statuses.push(res.status)
+        lastError = createMediaError('invalid_payload', 'Invalid encrypted media header', { status: res.status })
         continue
       }
       return buffer
     } catch (err) {
+      if (err?.name === 'AbortError') hadTimeout = true
+      else hadNetworkError = true
       lastError = err
     } finally {
       if (timer) clearTimeout(timer)
     }
   }
 
-  throw lastError || new Error('Could not fetch encrypted media')
+  const code = classifyCandidateStatuses(statuses, {
+    isOnline: typeof navigator === 'undefined' ? true : navigator.onLine !== false,
+    hadNetworkError,
+    hadTimeout,
+    hadInvalidPayload,
+  })
+  throw createMediaError(
+    code,
+    lastError?.message || 'Could not fetch encrypted media',
+    { status: statuses[statuses.length - 1] ?? null, statuses },
+  )
 }
 
 export async function getOrDecryptMediaBlob(

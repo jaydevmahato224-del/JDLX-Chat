@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { activeMood, checkinHandled, dailySelection, DAILY_MOODS, isMorning, localDay } from './dailyMood.js'
+import { activeMood, checkinHandled, dailySelection, DAILY_MOODS, isMorning, localDay, localZone, normalizeTimezone } from './dailyMood.js'
 import { createMoodActions } from '../store/moodActions.js'
 
 function fixture(apiFetch) {
@@ -98,4 +98,18 @@ test('late responses from another account are ignored', async () => {
   assert.equal(state.myMood, null)
   assert.deepEqual(state.friendMoods, [])
   assert.equal(state.moodCheckin, undefined)
+})
+
+test('normalizeTimezone and localZone canonicalize legacy IANA aliases', () => {
+  assert.equal(normalizeTimezone('Asia/Calcutta'), 'Asia/Kolkata')
+  assert.equal(normalizeTimezone('  asia/calcutta  '), 'Asia/Kolkata')
+  assert.equal(normalizeTimezone('Europe/Kiev'), 'Europe/Kyiv')
+  assert.equal(normalizeTimezone('US/Eastern'), 'America/New_York')
+  assert.equal(normalizeTimezone('GMT'), 'UTC')
+  assert.equal(normalizeTimezone(''), 'UTC')
+  assert.equal(normalizeTimezone('   '), 'UTC')
+  assert.equal(normalizeTimezone(null), 'UTC')
+  assert.equal(normalizeTimezone('America/New_York'), 'America/New_York')
+  assert.equal(localZone(), normalizeTimezone(Intl.DateTimeFormat().resolvedOptions().timeZone))
+  assert.notEqual(localZone(), 'Asia/Calcutta')
 })

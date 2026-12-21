@@ -486,6 +486,7 @@ public class CallAudioPlugin extends Plugin {
         String requested = resolveRequestedRoute(call, ROUTE_LOUD);
         boolean manual = Boolean.TRUE.equals(call.getBoolean("manual", false));
         String peerName = call.getString("peerName");
+        String peerAvatar = call.getString("peerAvatar");
         Boolean muted = call.getBoolean("muted");
         String callState = call.getString("callState");
         Boolean isGroup = call.getBoolean("isGroup");
@@ -514,7 +515,8 @@ public class CallAudioPlugin extends Plugin {
                     connectedAtMs,
                     route.mode(),
                     activeHeadset != null,
-                    activeHeadset != null ? activeHeadset : ""
+                    activeHeadset != null ? activeHeadset : "",
+                    peerAvatar
                 );
                 // WebView WebRTC audio startup can reset the route right after
                 // start(); re-assert once so the chosen route sticks.
@@ -529,6 +531,7 @@ public class CallAudioPlugin extends Plugin {
     @PluginMethod
     public void updateCallNotification(PluginCall call) {
         String peerName = call.getString("peerName");
+        String peerAvatar = call.getString("peerAvatar");
         Boolean isVideo = call.getBoolean("isVideo");
         Boolean isGroup = call.getBoolean("isGroup");
         Boolean muted = call.getBoolean("muted");
@@ -554,7 +557,8 @@ public class CallAudioPlugin extends Plugin {
                 connectedAtMs,
                 activeRoute,
                 hasHeadset,
-                headsetType
+                headsetType,
+                peerAvatar
             );
             call.resolve();
         });

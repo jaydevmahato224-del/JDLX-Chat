@@ -5,6 +5,7 @@ import {
   LEGACY_LOCAL_VAULT_KEYS,
   clearUserLocalVault,
   readEncryptedVaultEntry,
+  readEncryptedVaultEntryDetailed,
   scrubLegacyLocalVaultStorage,
   writeEncryptedVaultEntry,
 } from './localVault.js'
@@ -139,4 +140,104 @@ test('Issue 6: localVault encrypts starred/drafts/custom data per user with non-
 
   await clearIdentity('vault_alice')
   await clearIdentity('vault_bob')
+})
+
+test('localVault detailed reader distinguishes missing, locked, decrypt_failed, error and serializes writes', async () => {
+  const { stores } = installMockStorageAndVaultIdb()
+  const alice = await getOrCreateIdentityKeypair('vault_detail_alice')
+  const bob = await getOrCreateIdentityKeypair('vault_detail_bob')
+
+  assert.deepEqual(await readEncryptedVaultEntryDetailed('vault_detail_alice', null, 'contact_custom'), {
+    status: 'locked',
+    data: {},
+  })
+  assert.deepEqual(await readEncryptedVaultEntryDetailed('vault_detail_alice', alice, 'contact_custom'), {
+    status: 'missing',
+    data: {},
+  })
+
+  // Concurrent writes on the same key must commit in call order (latest wins).
+  await Promise.all([
+    writeEncryptedVaultEntry('vault_detail_alice', alice, 'contact_custom', { 'wallpaper:10': { wallpaper: 'midnight' } }),
+    writeEncryptedVaultEntry('vault_detail_alice', alice, 'contact_custom', { 'wallpaper:10': { wallpaper: 'emerald' }, 'wallpaper:11': { wallpaper: 'sunset' } }),
+  ])
+  const okRes = await readEncryptedVaultEntryDetailed('vault_detail_alice', alice, 'contact_custom')
+  assert.equal(okRes.status, 'ok')
+  assert.deepEqual(okRes.data, {
+    'wallpaper:10': { wallpaper: 'emerald' },
+    'wallpaper:11': { wallpaper: 'sunset' },
+  })
+
+  // Corrupt/foreign ciphertext reports decrypt_failed instead of missing.
+  const vaultMap = stores.get('jdlx-chat-local-vault')
+  const raw = vaultMap.get('vault_detail_alice:contact_custom')
+  vaultMap.set('vault_detail_bob:contact_custom', { ...raw, vaultKey: 'vault_detail_bob:contact_custom' })
+  assert.deepEqual(await readEncryptedVaultEntryDetailed('vault_detail_bob', bob, 'contact_custom'), {
+    status: 'decrypt_failed',
+    data: {},
+  })
+
+  // Blocked open or aborted readonly tx reports error instead of missing/hanging.
+  const prevIdb = globalThis.indexedDB
+  globalThis.indexedDB = {
+    open() {
+      const req = { onsuccess: null, onerror: null, onupgradeneeded: null, onblocked: null }
+      queueMicrotask(() => req.onblocked?.())
+      return req
+    },
+  }
+  assert.deepEqual(await readEncryptedVaultEntryDetailed('vault_detail_alice', alice, 'contact_custom'), {
+    status: 'error',
+    data: {},
+  })
+  globalThis.indexedDB = {
+    open() {
+      const req = {
+        result: {
+          objectStoreNames: { contains: () => true },
+          close: () => {},
+          transaction() {
+            const tx = {
+              oncomplete: null,
+              onerror: null,
+              onabort: null,
+              objectStore() {
+                return {
+                  get() {
+                    const getReq = { onsuccess: null, onerror: null, result: undefined }
+                    queueMicrotask(() => tx.onabort?.())
+                    return getReq
+                  },
+                }
+              },
+            }
+            return tx
+          },
+        },
+        onsuccess: null,
+        onerror: null,
+        onupgradeneeded: null,
+        onblocked: null,
+      }
+      queueMicrotask(() => req.onsuccess?.())
+      return req
+    },
+  }
+  assert.deepEqual(await readEncryptedVaultEntryDetailed('vault_detail_alice', alice, 'contact_custom'), {
+    status: 'error',
+    data: {},
+  })
+  globalThis.indexedDB = prevIdb
+
+  // clearUserLocalVault cancels any queued write from the pre-clear epoch.
+  const queuedWrite = writeEncryptedVaultEntry('vault_detail_alice', alice, 'contact_custom', { 'wallpaper:10': { wallpaper: 'oled' } })
+  const clearing = clearUserLocalVault('vault_detail_alice')
+  await Promise.all([queuedWrite, clearing])
+  assert.deepEqual(await readEncryptedVaultEntryDetailed('vault_detail_alice', alice, 'contact_custom'), {
+    status: 'missing',
+    data: {},
+  })
+
+  await clearIdentity('vault_detail_alice')
+  await clearIdentity('vault_detail_bob')
 })

@@ -14,26 +14,32 @@ const noop = () => {}
  * Resolves a displayable URL for chat image/video messages.
  *
  * - Plaintext media: returns `fallbackUrl` synchronously with zero overhead.
- * - Optimistic / local history URLs (`_previewUrl`, `_localMediaUrl`): returns immediately.
+ * - Optimistic / local history URLs (`_previewUrl`, `_localMediaUrl`): returns immediately,
+ *   unless `retryTick > 0` (caller explicitly retried after a stale/revoked local blob).
  * - Encrypted `.enc` media with `_encMedia` key: decrypts in memory via WebCrypto,
- *   caches & ref-counts the `blob:` URL, and exposes loading/error/retry states.
+ *   caches & ref-counts the `blob:` URL, and exposes loading/error/errorCode/retry states.
  * - Encrypted `.enc` media without its key (e.g. locked PIN): returns `status: 'locked'`
  *   and never passes raw ciphertext bytes to `<img>` or `<video>`.
  */
-export function useDecryptedMediaUrl(message, fallbackUrl = '', { enabled = true } = {}) {
+export function useDecryptedMediaUrl(message, fallbackUrl = '', { enabled = true, externalRetryTick = 0 } = {}) {
   const [retryTick, setRetryTick] = useState(0)
-  const [asyncState, setAsyncState] = useState({ key: '', url: '', status: 'idle', error: '' })
+  const effectiveRetryTick = retryTick + externalRetryTick
+  const [asyncState, setAsyncState] = useState({ key: '', url: '', status: 'idle', error: '', errorCode: '' })
 
   const mediaUrl = message?.media_url || ''
   const encMeta = message?._encMedia || null
   const keyB64 = encMeta?.keyB64 || ''
   const isEncrypted = isEncryptedMediaMessage(message)
-  const localUrl = message?._previewUrl || message?._localMediaUrl || ''
+  // After an explicit retry, ignore a potentially revoked local blob so the
+  // remote copy can actually be re-fetched.
+  const localUrl = effectiveRetryTick === 0
+    ? (message?._previewUrl || message?._localMediaUrl || '')
+    : ''
   const cacheKey = isEncrypted && mediaUrl && keyB64
-    ? `${mediaUrl.split('#')[0].split('?')[0]}|${keyB64}|${retryTick}`
+    ? `${mediaUrl.split('#')[0].split('?')[0]}|${keyB64}|${effectiveRetryTick}`
     : ''
 
-  const cachedUrl = (isEncrypted && !localUrl && mediaUrl && keyB64 && retryTick === 0)
+  const cachedUrl = (isEncrypted && !localUrl && mediaUrl && keyB64 && effectiveRetryTick === 0)
     ? getCachedEncryptedMediaUrl(message)
     : ''
 
@@ -49,7 +55,7 @@ export function useDecryptedMediaUrl(message, fallbackUrl = '', { enabled = true
 
   useEffect(() => {
     if (!enabled || !isEncrypted || localUrl || !mediaUrl || !keyB64) return undefined
-    const existing = retryTick === 0 ? getCachedEncryptedMediaUrl(message) : ''
+    const existing = effectiveRetryTick === 0 ? getCachedEncryptedMediaUrl(message) : ''
     if (existing) {
       return retainEncryptedMediaUrl(mediaUrl, keyB64)
     }
@@ -60,7 +66,7 @@ export function useDecryptedMediaUrl(message, fallbackUrl = '', { enabled = true
 
     getOrDecryptMediaUrl(message, getChatPhotoCandidates(mediaUrl), {
       roomId: message.room_id,
-      force: retryTick > 0,
+      force: effectiveRetryTick > 0,
     })
       .then((blobUrl) => {
         if (cancelled) return
@@ -70,6 +76,7 @@ export function useDecryptedMediaUrl(message, fallbackUrl = '', { enabled = true
           url: blobUrl,
           status: blobUrl ? 'ready' : 'error',
           error: blobUrl ? '' : 'Could not decrypt media',
+          errorCode: blobUrl ? '' : 'decrypt_failed',
         })
       })
       .catch((err) => {
@@ -79,6 +86,7 @@ export function useDecryptedMediaUrl(message, fallbackUrl = '', { enabled = true
           url: '',
           status: 'error',
           error: err?.message || 'Could not decrypt media',
+          errorCode: err?.code || 'network',
         })
       })
 
@@ -86,7 +94,7 @@ export function useDecryptedMediaUrl(message, fallbackUrl = '', { enabled = true
       cancelled = true
       release()
     }
-  }, [enabled, isEncrypted, localUrl, mediaUrl, keyB64, cacheKey, retryTick, message])
+  }, [enabled, isEncrypted, localUrl, mediaUrl, keyB64, cacheKey, effectiveRetryTick, message])
 
   const retry = useCallback(() => {
     if (!isEncrypted || !keyB64) return
@@ -100,6 +108,7 @@ export function useDecryptedMediaUrl(message, fallbackUrl = '', { enabled = true
       encrypted: false,
       locked: false,
       error: '',
+      errorCode: fallbackUrl ? '' : 'not_found',
       retry: noop,
     }
   }
@@ -111,7 +120,8 @@ export function useDecryptedMediaUrl(message, fallbackUrl = '', { enabled = true
       encrypted: isEncrypted,
       locked: false,
       error: '',
-      retry: noop,
+      errorCode: '',
+      retry: isEncrypted && keyB64 ? retry : noop,
     }
   }
 
@@ -122,6 +132,7 @@ export function useDecryptedMediaUrl(message, fallbackUrl = '', { enabled = true
       encrypted: false,
       locked: false,
       error: '',
+      errorCode: fallbackUrl ? '' : 'not_found',
       retry: noop,
     }
   }
@@ -133,6 +144,7 @@ export function useDecryptedMediaUrl(message, fallbackUrl = '', { enabled = true
       encrypted: true,
       locked: true,
       error: 'Encryption key required to view this media',
+      errorCode: 'locked',
       retry: noop,
     }
   }
@@ -144,6 +156,7 @@ export function useDecryptedMediaUrl(message, fallbackUrl = '', { enabled = true
       encrypted: true,
       locked: false,
       error: '',
+      errorCode: fallbackUrl ? '' : 'not_found',
       retry: noop,
     }
   }
@@ -155,6 +168,7 @@ export function useDecryptedMediaUrl(message, fallbackUrl = '', { enabled = true
       encrypted: true,
       locked: false,
       error: '',
+      errorCode: '',
       retry,
     }
   }
@@ -166,6 +180,7 @@ export function useDecryptedMediaUrl(message, fallbackUrl = '', { enabled = true
       encrypted: true,
       locked: false,
       error: asyncState.error,
+      errorCode: asyncState.errorCode,
       retry,
     }
   }
@@ -177,6 +192,7 @@ export function useDecryptedMediaUrl(message, fallbackUrl = '', { enabled = true
       encrypted: true,
       locked: false,
       error: '',
+      errorCode: '',
       retry,
     }
   }
@@ -187,6 +203,7 @@ export function useDecryptedMediaUrl(message, fallbackUrl = '', { enabled = true
     encrypted: true,
     locked: false,
     error: '',
+    errorCode: '',
     retry,
   }
 }

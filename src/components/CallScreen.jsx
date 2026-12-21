@@ -18,6 +18,7 @@ import {
 import { useShallow } from 'zustand/react/shallow'
 import toast from 'react-hot-toast'
 import { useChatStore } from '../store/useChatStore'
+import { resolveMediaUrl } from '../config'
 import { sameId } from '../utils/ids'
 import AvatarImage from './AvatarImage'
 import {
@@ -518,15 +519,17 @@ export default function CallScreen({ nickname }) {
     } else {
       ongoingConnectedAtRef.current = 0
     }
+    const resolvedPeerAvatar = currentPeerAvatar ? resolveMediaUrl(currentPeerAvatar) : ''
     updateNativeCallNotification({
       peerName: currentPeerName,
+      peerAvatar: resolvedPeerAvatar,
       isVideo: Boolean(isVideo),
       isGroup: false,
       muted: Boolean(callIsMuted),
       callState,
       connectedAt: ongoingConnectedAtRef.current
     })
-  }, [showCallScreen, currentPeerName, isVideo, callIsMuted, activeCall?.state])
+  }, [showCallScreen, currentPeerName, currentPeerAvatar, isVideo, callIsMuted, activeCall?.state])
 
   // Notification shade Mute / Hang up actions reuse the exact same store
   // actions as the on-screen buttons (Speaker switches natively in Java and
