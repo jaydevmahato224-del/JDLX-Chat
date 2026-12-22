@@ -4822,7 +4822,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
     blocked: Boolean(
       activeCall || callHistoryOpen || showProfileDrawer || appLockPinModalMode || showNotificationsDrawer
       || showAddFriendModal || showBroadcastComposer || showCreateGroupModal || showStatusComposer
-      || showViewedStatuses || statusViewerState || showCapsuleModal || showMemoriesModal || showGhostModal
+      || statusViewerState || showCapsuleModal || showMemoriesModal || showGhostModal
       || showNotificationSettings || showManageStorageModal || showPwaInstallModal || confirmDialog
       || showMobileListMenu || showFriendsMenu || friendQuickActionsTarget || imageSendModal || forwardMessage
       || selectedPreviewImage || showContactInfoModal || showReportModal || privacyShieldTarget
@@ -5649,7 +5649,9 @@ export default function ChatConversation({ isVibeRoute = false }) {
   // a chat room so native left-edge swipe / browser Back returns to the chat
   // list instead of popping to an earlier route (e.g. /vibe or /login).
   // Android APK already handles hardware Back via registerNativeBackHandler.
+  const hasAnyActiveCall = Boolean(activeCall || groupCallSessionActive || groupCallIncomingActive)
   const pushedChatRoomHistoryRef = useRef(false)
+  const pushedCallGuardHistoryRef = useRef(false)
   const skipNextPopRef = useRef(false)
 
   useEffect(() => {
@@ -5657,6 +5659,28 @@ export default function ChatConversation({ isVibeRoute = false }) {
     const onPopState = () => {
       if (skipNextPopRef.current) {
         skipNextPopRef.current = false
+        return
+      }
+      const groupSt = useGroupCallStore.getState()
+      const callActiveNow = Boolean(useChatStore.getState().activeCall || groupSt?.session || groupSt?.incoming)
+      if (callActiveNow) {
+        pushedCallGuardHistoryRef.current = false
+        const handledOverlay = closeTopmostOverlayRef.current?.()
+        const nextState = { ...(window.history.state || {}) }
+        if (!handledOverlay && !isVibeRouteRef.current && backHandlerStateRef.current.mobileView === 'chat') {
+          pushedChatRoomHistoryRef.current = false
+          delete nextState.jdlxChatView
+          setMobileView('list')
+        } else if (!handledOverlay && isVibeRouteRef.current) {
+          navigate(CHATS_ROUTE, { replace: true })
+        } else if (!handledOverlay) {
+          toast('Call is active. Tap End to hang up.', { id: 'active-call-back-guard' })
+        }
+        try {
+          nextState.jdlxCallGuard = true
+          window.history.pushState(nextState, '')
+          pushedCallGuardHistoryRef.current = true
+        } catch {}
         return
       }
       if (isVibeRouteRef.current) return
@@ -5677,7 +5701,32 @@ export default function ChatConversation({ isVibeRoute = false }) {
     }
     window.addEventListener('popstate', onPopState)
     return () => window.removeEventListener('popstate', onPopState)
-  }, [])
+  }, [navigate])
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || isCapacitorNative()) return
+    if (hasAnyActiveCall) {
+      if (!window.history.state?.jdlxCallGuard && !pushedCallGuardHistoryRef.current) {
+        try {
+          window.history.pushState(
+            { ...(window.history.state || {}), jdlxCallGuard: true },
+            ''
+          )
+          pushedCallGuardHistoryRef.current = true
+        } catch {}
+      }
+    } else if (pushedCallGuardHistoryRef.current) {
+      pushedCallGuardHistoryRef.current = false
+      if (window.history.state?.jdlxCallGuard) {
+        skipNextPopRef.current = true
+        try {
+          window.history.back()
+        } catch {
+          skipNextPopRef.current = false
+        }
+      }
+    }
+  }, [hasAnyActiveCall])
 
   useEffect(() => {
     if (typeof window === 'undefined' || isCapacitorNative()) return

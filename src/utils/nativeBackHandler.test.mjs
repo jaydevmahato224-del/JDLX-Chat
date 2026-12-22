@@ -121,6 +121,45 @@ test('decideNativeBackAction handles /login, /about, /privacy, /terms, /chat, an
     decideNativeBackAction({ pathname: '/chat', historyIdx: 2, canGoBack: true, isChatAuthed: true }),
     { type: 'exit' }
   )
+  // During an active call, Back MUST background the app instead of exiting and cutting the call
+  assert.deepEqual(
+    decideNativeBackAction({
+      pathname: '/chat',
+      historyIdx: 2,
+      canGoBack: true,
+      isChatAuthed: true,
+      hasActiveCall: true,
+    }),
+    { type: 'background' }
+  )
+  assert.deepEqual(
+    decideNativeBackAction({
+      pathname: '/chat',
+      handlerOutcome: 'exit',
+      hasActiveCall: true,
+    }),
+    { type: 'background' }
+  )
+  assert.deepEqual(
+    decideNativeBackAction({
+      pathname: '/login',
+      historyIdx: 0,
+      canGoBack: false,
+      hasActiveCall: true,
+    }),
+    { type: 'background' }
+  )
+  assert.deepEqual(
+    decideNativeBackAction({
+      pathname: '/vibe',
+      historyIdx: 1,
+      canGoBack: true,
+      isChatAuthed: true,
+      termsAccepted: true,
+      hasActiveCall: true,
+    }),
+    { type: 'replace', to: '/chat' }
+  )
 
   // /vibe fallback returns to /chat when authed & terms accepted, /login when signed out
   assert.deepEqual(

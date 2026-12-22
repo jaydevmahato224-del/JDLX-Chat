@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Phone, PhoneOff, Mic, MicOff, X, Loader2, Video, Lock } from 'lucide-react'
+import { Phone, PhoneOff, Mic, MicOff, Loader2, Video, Lock } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
 import { useChatStore, CALL_RING_TIMEOUT_MS } from '../store/useChatStore'
 import { sameId } from '../utils/ids'
@@ -293,21 +293,12 @@ export default function IncomingCallModal({ nickname }) {
           aria-hidden="true"
           className={`pointer-events-none absolute inset-x-0 top-0 h-56 ${isLight ? 'bg-[radial-gradient(ellipse_at_top,_rgba(217,119,6,0.12),_transparent_65%)]' : 'bg-[radial-gradient(ellipse_at_top,_rgba(250,204,21,0.10),_transparent_65%)]'}`}
         />
-        {/* Top row: E2EE pill (centered) + close (decline) */}
+        {/* Top row: E2EE pill (centered) */}
         <div className="relative z-10 flex items-center justify-center px-5 sm:px-6 pt-4 sm:pt-5 shrink-0">
           <div className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[10px] font-bold uppercase tracking-widest ${isLight ? 'border-amber-600/30 bg-amber-500/10 text-[#b45309]' : 'border-amber-400/25 bg-amber-400/10 text-[#facc15]'}`}>
             <Lock className="h-3 w-3" />
             <span>End-to-End Encrypted</span>
           </div>
-          <button
-            type="button"
-            onClick={endCall}
-            disabled={answering}
-            className={`absolute right-3.5 top-3.5 h-9 w-9 shrink-0 rounded-full border flex items-center justify-center active:scale-95 transition cursor-pointer disabled:cursor-not-allowed disabled:opacity-60 ${isLight ? 'border-slate-200 bg-white/80 text-slate-700 hover:bg-slate-100' : 'border-white/10 bg-white/5 text-white hover:bg-white/10'}`}
-            aria-label="Decline call"
-          >
-            <X className="h-4 w-4" />
-          </button>
         </div>
 
         {/* Body */}

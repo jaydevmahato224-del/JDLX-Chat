@@ -13,7 +13,6 @@ import {
   Video,
   VideoOff,
   Volume2,
-  X
 } from 'lucide-react'
 import { useShallow } from 'zustand/react/shallow'
 import toast from 'react-hot-toast'
@@ -1294,14 +1293,6 @@ export default function CallScreen({ nickname }) {
                   <Minimize2 className="h-4.5 w-4.5" />
                 </button>
               )}
-              <button
-                type="button"
-                onClick={endCall}
-                className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-black/45 text-white backdrop-blur-sm transition active:scale-95 cursor-pointer"
-                aria-label="End call"
-              >
-                <X className="h-5 w-5" />
-              </button>
             </div>
           </div>
         </div>
@@ -1460,14 +1451,6 @@ export default function CallScreen({ nickname }) {
                 <Minimize2 className="h-4.5 w-4.5" />
               </button>
             )}
-            <button
-              type="button"
-              onClick={endCall}
-              className={`h-11 w-11 rounded-full border flex items-center justify-center active:scale-95 transition cursor-pointer ${isLight ? 'border-slate-200 text-slate-700 hover:bg-slate-100' : 'border-white/10 text-white hover:bg-white/10'}`}
-              aria-label="End call"
-            >
-              <X className="h-5 w-5" />
-            </button>
           </div>
         </div>
 

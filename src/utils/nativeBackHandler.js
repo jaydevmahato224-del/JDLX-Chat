@@ -45,6 +45,7 @@ export function normalizeRoutePath(pathname) {
  *
  * Returns one of:
  * - `{ type: 'noop' }`            // consumed by active overlay/view handler
+ * - `{ type: 'background' }`      // move app to background (active call must stay alive)
  * - `{ type: 'exit' }`            // exit the app via App.exitApp()
  * - `{ type: 'back' }`            // navigate(-1) to previous in-app screen
  * - `{ type: 'replace', to }`     // fallback replace navigation from standalone subpage
@@ -56,13 +57,16 @@ export function decideNativeBackAction({
   historyIdx = null,
   isChatAuthed = false,
   termsAccepted = true,
+  hasActiveCall = false,
   handlerOutcome = 'unhandled',
 } = {}) {
+  const safeExit = hasActiveCall ? { type: 'background' } : { type: 'exit' }
+
   if (handlerOutcome === 'handled' || handlerOutcome === true) {
     return { type: 'noop' }
   }
   if (handlerOutcome === 'exit') {
-    return { type: 'exit' }
+    return safeExit
   }
 
   const route = normalizeRoutePath(pathname)
@@ -70,10 +74,10 @@ export function decideNativeBackAction({
   const hasHistory = hasRouterIdx ? historyIdx > 0 : Boolean(canGoBack)
 
   // Once on the main chat workspace (with any chat room / overlays already
-  // handled by ChatConversation's interceptor), Back exits the app rather
-  // than traversing backwards into login, /about, or /terms.
+  // handled by ChatConversation's interceptor), Back exits the app — or
+  // backgrounds it when a call is active so the call is never dropped.
   if (route === '/chat') {
-    return { type: 'exit' }
+    return safeExit
   }
 
   // Standalone JDLX Vibe back fallback returns to /chat when signed in so
@@ -85,7 +89,7 @@ export function decideNativeBackAction({
     if (!isChatAuthed) {
       return { type: 'replace', to: '/login' }
     }
-    return { type: 'exit' }
+    return safeExit
   }
 
   // Entry auth routes act as root when signed out; only Profile -> Change
@@ -96,13 +100,13 @@ export function decideNativeBackAction({
     if (isPasswordChange && isChatAuthed) {
       return hasHistory ? { type: 'back' } : { type: 'replace', to: '/chat' }
     }
-    return { type: 'exit' }
+    return safeExit
   }
 
   // When Terms gate is blocking an authenticated session with no prior screen,
   // Back must exit rather than looping into /chat (which redirects right back).
   if (route === '/terms' && isChatAuthed && !termsAccepted && !hasHistory) {
-    return { type: 'exit' }
+    return safeExit
   }
 
   if (hasHistory) {
@@ -127,8 +131,8 @@ export function decideNativeBackAction({
     if (!isChatAuthed) {
       return { type: 'replace', to: '/login' }
     }
-    return { type: 'exit' }
+    return safeExit
   }
 
-  return { type: 'exit' }
+  return safeExit
 }

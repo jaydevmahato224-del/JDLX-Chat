@@ -3,6 +3,7 @@ import { BrowserRouter as Router, Routes, Route, Navigate, useLocation, useNavig
 import toast, { Toaster } from 'react-hot-toast'
 import { useShallow } from 'zustand/react/shallow'
 import { useChatStore } from './store/useChatStore'
+import { useGroupCallStore } from './store/useGroupCallStore'
 import { useStatusUpload } from './store/statusUpload'
 import { hasChatSessionHint, maybeKeepChatSessionAlive } from './utils/apiFetch'
 import { initChatNativePush, syncChatPushToken } from './utils/nativePush'
@@ -135,6 +136,10 @@ function NativeBackHandler({ isChatAuthed, termsAccepted }) {
           const handlerOutcome = dispatchRegisteredNativeBackHandlers(event)
           const rawIdx = typeof window !== 'undefined' ? window.history?.state?.idx : null
           const historyIdx = typeof rawIdx === 'number' && Number.isFinite(rawIdx) ? rawIdx : null
+          const groupState = useGroupCallStore.getState()
+          const hasActiveCall = Boolean(
+            useChatStore.getState().activeCall || groupState?.session || groupState?.incoming
+          )
           const action = decideNativeBackAction({
             pathname: cur.pathname,
             search: cur.search,
@@ -142,9 +147,14 @@ function NativeBackHandler({ isChatAuthed, termsAccepted }) {
             historyIdx,
             isChatAuthed: cur.isChatAuthed,
             termsAccepted: cur.termsAccepted,
+            hasActiveCall,
             handlerOutcome,
           })
           if (action.type === 'noop') return
+          if (action.type === 'background') {
+            App.minimizeApp?.().catch(() => {})
+            return
+          }
           if (action.type === 'back') {
             cur.navigate(-1)
             return
