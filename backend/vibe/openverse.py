@@ -41,18 +41,23 @@ ALLOWED_LICENSE_PATHS = {
     "pdm": ("/publicdomain/mark/",),
 }
 
-# Verified Openverse audio CDN / source hostnames allowed for server-side import.
+# Commercial-friendly open-license audio hostnames allowed for automated import.
+# Freesound and Jamendo are intentionally EXCLUDED because their API/portal
+# terms restrict commercial (including ad-supported) apps without separate
+# paid/negotiated agreements. Openverse remains discovery-only for those sources.
 DEFAULT_ALLOWED_AUDIO_HOSTS = frozenset({
-    "cdn.freesound.org",
-    "freesound.org",
-    "prod-1.storage.jamendo.com",
-    "storage.jamendo.com",
-    "archive.org",
     "upload.wikimedia.org",
+    "archive.org",
+    "incompetech.com",
+})
+EXCLUDED_AUTOMATED_IMPORT_SOURCES = frozenset({
+    "freesound",
+    "jamendo",
 })
 _ARCHIVE_SUBDOMAIN_RE = re.compile(r"^ia\d+\.us\.archive\.org$")
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_NAT64_NET = ipaddress.ip_network("64:ff9b::/96")
 
 # Curated discovery presets aligned with JDLX Vibe priorities.
 CURATED_DISCOVERY_PRESETS: dict[str, dict[str, str]] = {
@@ -149,6 +154,12 @@ def _is_public_ip(ip_str: str) -> bool:
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
         return False
+    # RFC 6052 NAT64 well-known prefix (64:ff9b::/96) wraps an IPv4 address in the
+    # low 32 bits; Python marks it is_reserved=True. Validate the embedded IPv4 so
+    # DNS64 hosts like archive.org work while wrapped private/metadata IPs stay blocked.
+    if ip.version == 6 and ip in _NAT64_NET:
+        embedded_v4 = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+        return _is_public_ip(str(embedded_v4))
     if ip.version == 4 and ip in _CGNAT_NET:
         return False
     return bool(ip.is_global and not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified))
@@ -244,17 +255,31 @@ def _sanitize_track_metadata(raw: dict) -> dict:
         if len(tags) >= 12:
             break
 
+    source_name = str(raw.get("source") or "").strip().lower()[:60]
+    audio_host = (urlparse(audio_url).hostname or "").lower() if audio_url else ""
+    auto_import_ok = (
+        source_name not in EXCLUDED_AUTOMATED_IMPORT_SOURCES
+        and _is_allowed_audio_host(audio_host)
+        and is_verified_pd_license(license_code, license_url)
+    )
+
     return {
         "openverse_id": str(raw.get("id") or "").strip().lower(),
         "title": str(raw.get("title") or "").strip()[:180] or "Untitled",
         "creator": str(raw.get("creator") or "").strip()[:140],
         "creator_url": str(raw.get("creator_url") or "").strip()[:300],
-        "source": str(raw.get("source") or "").strip().lower()[:60],
-        "provider": str(raw.get("provider") or raw.get("source") or "").strip().lower()[:60],
+        "source": source_name,
+        "provider": str(raw.get("provider") or source_name).strip().lower()[:60],
         "license": license_code,
         "license_version": str(raw.get("license_version") or "").strip()[:20],
         "license_url": license_url[:300],
         "license_valid_pd": is_verified_pd_license(license_code, license_url),
+        "automated_import_allowed": auto_import_ok,
+        "commercial_source_policy": (
+            "commercial_import_allowed"
+            if source_name not in EXCLUDED_AUTOMATED_IMPORT_SOURCES and _is_allowed_audio_host(audio_host)
+            else "excluded_noncommercial_api"
+        ),
         "filetype": str(raw.get("filetype") or "").strip().lower()[:16],
         "duration_ms": int(raw["duration"]) if isinstance(raw.get("duration"), (int, float)) and raw["duration"] >= 0 else None,
         "audio_url": audio_url,
@@ -459,9 +484,6 @@ class OpenverseClient:
             if not meta["license_valid_pd"] or meta["mature"]:
                 skipped_unverified += 1
                 continue
-            if not _is_allowed_audio_host(meta["audio_url_host"], self.config.extra_allowed_audio_hosts):
-                skipped_unverified += 1
-                continue
             results.append({k: v for k, v in meta.items() if k != "audio_url"})
 
         payload = {
@@ -502,7 +524,12 @@ class OpenverseClient:
         return _sanitize_track_metadata(raw)
 
     def verify_source_license(self, track_meta: dict) -> dict:
-        """Verify license code/URL and attempt non-destructive landing-page confirmation."""
+        """Verify license code/URL, commercial provider policy, and landing page."""
+        source_name = str(track_meta.get("source") or "").strip().lower()
+        if source_name in EXCLUDED_AUTOMATED_IMPORT_SOURCES:
+            raise OpenverseLicenseError(
+                f"Automated imports from '{source_name}' are disabled because its API/portal terms restrict commercial (ad-supported) apps. Use Wikimedia Commons, Archive.org, or direct artist-licensed files."
+            )
         if not is_verified_pd_license(track_meta.get("license"), track_meta.get("license_url")):
             raise OpenverseLicenseError(
                 "Only verified CC0 or Public Domain Mark tracks with official creativecommons.org URLs are permitted."

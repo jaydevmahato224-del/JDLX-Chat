@@ -35,9 +35,10 @@ from vibe.config import (
 
 logger = logging.getLogger("jdlx_vibe.b2")
 
-_CONNECT_TIMEOUT_S = 5.0
+_CONNECT_TIMEOUT_S = 10.0
 _READ_TIMEOUT_S = 20.0
-_UPLOAD_TIMEOUT_S = 60.0
+_UPLOAD_TIMEOUT_S = 180.0
+_UPLOAD_MAX_ATTEMPTS = 3
 _OBJECT_KEY_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9/_\-.]{0,254}$")
 _SAFE_META_KEY_RE = re.compile(r"^[a-z0-9-]{1,40}$")
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
@@ -351,16 +352,46 @@ class BackblazeB2Client:
             extra_headers,
             sha256_hex,
         )
-        try:
-            resp = self._session.put(
-                url,
-                headers=headers,
-                data=data,
-                timeout=(_CONNECT_TIMEOUT_S, _UPLOAD_TIMEOUT_S),
-                allow_redirects=False,
-            )
-        except requests.exceptions.RequestException as exc:
-            raise VibeStorageError(f"B2 upload failed: {type(exc).__name__}") from exc
+        resp = None
+        last_exc: Exception | None = None
+        for attempt in range(_UPLOAD_MAX_ATTEMPTS):
+            req_headers = dict(headers)
+            if attempt > 0:
+                req_headers["Connection"] = "close"
+            try:
+                # Pass a single float timeout so urllib3 applies the full upload
+                # window to socket sendall() writes, not just connect timeout.
+                resp = self._session.put(
+                    url,
+                    headers=req_headers,
+                    data=data,
+                    timeout=_UPLOAD_TIMEOUT_S,
+                    allow_redirects=False,
+                )
+                break
+            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
+                last_exc = exc
+                logger.warning(
+                    "B2 upload attempt %d/%d failed (%s)",
+                    attempt + 1,
+                    _UPLOAD_MAX_ATTEMPTS,
+                    type(exc).__name__,
+                )
+                if attempt + 1 < _UPLOAD_MAX_ATTEMPTS:
+                    import time as _time
+                    _time.sleep(1.5 * (attempt + 1))
+                    # Re-sign fresh timestamp on retry so clock skew never triggers 403.
+                    url, headers = self._sign_headers(
+                        "PUT",
+                        self._path_uri(safe_key),
+                        None,
+                        extra_headers,
+                        sha256_hex,
+                    )
+            except requests.exceptions.RequestException as exc:
+                raise VibeStorageError(f"B2 upload failed: {type(exc).__name__}") from exc
+        if resp is None:
+            raise VibeStorageError(f"B2 upload failed: {type(last_exc).__name__ if last_exc else 'RequestException'}")
         if resp.status_code not in (200, 201):
             raise VibeStorageError(f"B2 upload rejected with HTTP {resp.status_code}")
 

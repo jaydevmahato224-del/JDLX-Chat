@@ -67,10 +67,10 @@ function Badge({ value }) {
 
 function StatCard({ label, value, hint, accent = 'text-white' }) {
   return (
-    <div className={CARD_CLS}>
-      <p className="text-xs font-bold uppercase tracking-wider text-slate-400">{label}</p>
-      <p className={`mt-2 text-2xl font-black tabular-nums ${accent}`}>{value}</p>
-      {hint && <p className="mt-1 text-[11px] text-slate-500">{hint}</p>}
+    <div className={`${CARD_CLS} min-w-0`}>
+      <p className="text-[11px] sm:text-xs font-bold uppercase tracking-wider text-slate-400 break-words">{label}</p>
+      <p className={`mt-2 text-xl sm:text-2xl font-black tabular-nums break-words ${accent}`}>{value}</p>
+      {hint && <p className="mt-1 text-[11px] text-slate-500 break-words">{hint}</p>}
     </div>
   )
 }
@@ -113,12 +113,12 @@ export function VibeOverviewTab({ overview, statusData, loading, onRefresh, onNa
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <div className={CARD_CLS}>
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
-              <Database className="w-5 h-5 text-amber-400" />
-              <div>
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <Database className="w-5 h-5 shrink-0 text-amber-400" />
+              <div className="min-w-0">
                 <p className="text-sm font-bold text-white">Vibe Turso Database</p>
-                <p className="text-xs text-slate-400">Isolated from JDLX Chat DB</p>
+                <p className="text-xs text-slate-400 break-words">Isolated from JDLX Chat DB</p>
               </div>
             </div>
             <Badge value={dbOk === true ? 'verified' : dbOk === false ? 'failed' : 'unverified'} />
@@ -126,12 +126,12 @@ export function VibeOverviewTab({ overview, statusData, loading, onRefresh, onNa
         </div>
 
         <div className={CARD_CLS}>
-          <div className="flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
-              <HardDrive className="w-5 h-5 text-amber-400" />
-              <div>
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <HardDrive className="w-5 h-5 shrink-0 text-amber-400" />
+              <div className="min-w-0">
                 <p className="text-sm font-bold text-white">Private Backblaze B2</p>
-                <p className="text-xs text-slate-400">
+                <p className="text-xs text-slate-400 break-words">
                   {statusData?.backblaze_b2?.bucket || 'jdlx-vibe-audio'} ({statusData?.backblaze_b2?.region || 'eu-central-003'})
                 </p>
               </div>
@@ -142,7 +142,8 @@ export function VibeOverviewTab({ overview, statusData, loading, onRefresh, onNa
       </div>
 
       <div className="flex flex-wrap gap-2">
-        <button type="button" className={BTN_PRIMARY} onClick={() => onNavigateTab('discover')}>Discover CC0 Music</button>
+        <button type="button" className={BTN_PRIMARY} onClick={() => onNavigateTab('upload')}>Upload Music</button>
+        <button type="button" className={BTN_SECONDARY} onClick={() => onNavigateTab('discover')}>Discover CC0 Music</button>
         <button type="button" className={BTN_SECONDARY} onClick={() => onNavigateTab('licenses')}>Verify Licenses</button>
         <button type="button" className={BTN_SECONDARY} onClick={() => onNavigateTab('tracks')}>Manage Tracks</button>
       </div>
@@ -244,15 +245,15 @@ export function VibeDiscoverTab({ canImport, categories, onImported, onNotify })
         <div className="mt-2.5 flex flex-wrap items-center gap-2.5 text-xs text-slate-400">
           <label className="flex items-center gap-1.5">
             Min sec
-            <input className="w-16 rounded-lg border border-white/10 bg-[#0a0c0f] px-2 py-1 text-xs text-white" value={minDur} onChange={(e) => setMinDur(e.target.value)} />
+            <input type="number" inputMode="numeric" className="w-16 rounded-lg border border-white/10 bg-[#0a0c0f] px-2 py-1 text-xs text-white" value={minDur} onChange={(e) => setMinDur(e.target.value)} />
           </label>
           <label className="flex items-center gap-1.5">
             Max sec
-            <input className="w-16 rounded-lg border border-white/10 bg-[#0a0c0f] px-2 py-1 text-xs text-white" value={maxDur} onChange={(e) => setMaxDur(e.target.value)} />
+            <input type="number" inputMode="numeric" className="w-16 rounded-lg border border-white/10 bg-[#0a0c0f] px-2 py-1 text-xs text-white" value={maxDur} onChange={(e) => setMaxDur(e.target.value)} />
           </label>
-          <label className="flex items-center gap-1.5">
+          <label className="flex min-w-0 max-w-full items-center gap-1.5">
             Import tag
-            <select className="rounded-lg border border-white/10 bg-[#0a0c0f] px-2 py-1 text-xs text-white" value={targetRegion} onChange={(e) => setTargetRegion(e.target.value)}>
+            <select className="min-w-0 max-w-[calc(100%-5rem)] rounded-lg border border-white/10 bg-[#0a0c0f] px-2 py-1 text-xs text-white" value={targetRegion} onChange={(e) => setTargetRegion(e.target.value)}>
               <option value="instrumental">instrumental</option>
               <option value="indian_independent">indian_independent</option>
               <option value="indian_folk">indian_folk</option>
@@ -263,9 +264,9 @@ export function VibeDiscoverTab({ canImport, categories, onImported, onNotify })
               <option value="international">international</option>
             </select>
           </label>
-          <label className="flex items-center gap-1.5">
+          <label className="flex min-w-0 max-w-full items-center gap-1.5">
             Category
-            <select className="rounded-lg border border-white/10 bg-[#0a0c0f] px-2 py-1 text-xs text-white" value={targetCategory} onChange={(e) => setTargetCategory(e.target.value)}>
+            <select className="min-w-0 max-w-[calc(100%-5rem)] rounded-lg border border-white/10 bg-[#0a0c0f] px-2 py-1 text-xs text-white" value={targetCategory} onChange={(e) => setTargetCategory(e.target.value)}>
               <option value="">(none)</option>
               {(categories || []).map((c) => (
                 <option key={c.slug} value={c.slug}>{c.name}</option>
@@ -288,19 +289,19 @@ export function VibeDiscoverTab({ canImport, categories, onImported, onNotify })
 
       {selectedDetail && (
         <div className={`${CARD_CLS} border-amber-500/40`}>
-          <div className="flex items-start justify-between gap-3">
-            <div>
+          <div className="flex flex-wrap items-start justify-between gap-2 sm:gap-3">
+            <div className="min-w-0">
               <p className="text-xs font-bold text-amber-400 uppercase">Source License Check</p>
-              <p className="text-base font-black text-white mt-0.5">{selectedDetail.track?.title}</p>
-              <p className="text-xs text-slate-400">
+              <p className="text-base font-black text-white mt-0.5 break-words">{selectedDetail.track?.title}</p>
+              <p className="text-xs text-slate-400 break-words">
                 {selectedDetail.track?.creator || 'Unknown artist'} · {selectedDetail.track?.license?.toUpperCase()} {selectedDetail.track?.license_version}
               </p>
             </div>
-            <button type="button" className={BTN_SECONDARY} onClick={() => setSelectedDetail(null)}>
+            <button type="button" className={`${BTN_SECONDARY} shrink-0`} onClick={() => setSelectedDetail(null)}>
               <X className="w-3.5 h-3.5" /> Close
             </button>
           </div>
-          <p className="mt-2 text-xs text-slate-300">{selectedDetail.license_check?.verification_notes}</p>
+          <p className="mt-2 text-xs text-slate-300 break-words">{selectedDetail.license_check?.verification_notes}</p>
           <div className="mt-3 flex flex-wrap gap-3 text-xs">
             {selectedDetail.track?.foreign_landing_url && (
               <a className="inline-flex items-center gap-1 text-amber-400 hover:underline" href={selectedDetail.track.foreign_landing_url} target="_blank" rel="noopener noreferrer">
@@ -337,7 +338,7 @@ export function VibeDiscoverTab({ canImport, categories, onImported, onNotify })
                 )}
               </div>
             </div>
-            <div className="flex shrink-0 flex-wrap gap-2">
+            <div className="flex w-full shrink-0 flex-wrap gap-2 sm:w-auto">
               <button type="button" className={BTN_SECONDARY} onClick={() => handleInspect(item.openverse_id)}>
                 Check Source
               </button>
@@ -451,8 +452,8 @@ export function VibeImporterTab({ canImport, categories, onNotify }) {
           </button>
         </div>
 
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
+        <div className="-mx-1 overflow-x-auto px-1">
+          <table className="w-full min-w-[620px] text-left text-xs">
             <thead>
               <tr className="border-b border-white/10 text-slate-400">
                 <th className="py-2 pr-3">Openverse ID / Track</th>
@@ -641,7 +642,7 @@ export function VibeTracksTab({ canPublish, canDelete, categories, onNotify }) {
                 {track.artist_name || 'Unknown'} · {formatDurationMs(track.duration_ms)} · {formatBytes(track.audio_size_bytes)} · {track.category_slug || track.region_tag || 'other'}
               </p>
             </div>
-            <div className="flex flex-wrap gap-1.5 shrink-0">
+            <div className="flex w-full flex-wrap gap-1.5 shrink-0 lg:w-auto">
               <button type="button" className={BTN_SECONDARY} onClick={() => handlePreview(track)}>
                 {preview?.trackId === track.id ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />} Preview
               </button>
@@ -683,7 +684,7 @@ export function VibeTracksTab({ canPublish, canDelete, categories, onNotify }) {
       </div>
 
       {total > 20 && (
-        <div className="flex items-center justify-between text-xs text-slate-400">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
           <span>Total: {total}</span>
           <div className="flex gap-2">
             <button type="button" className={BTN_SECONDARY} disabled={page <= 1} onClick={() => { setPage(page - 1); load(page - 1) }}>Prev</button>
@@ -693,8 +694,8 @@ export function VibeTracksTab({ canPublish, canDelete, categories, onNotify }) {
       )}
 
       {editing && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-          <form onSubmit={handleSaveEdit} className="w-full max-w-md rounded-2xl border border-white/10 bg-[#0f1114] p-5 space-y-3">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 sm:p-4">
+          <form onSubmit={handleSaveEdit} className="max-h-[90dvh] w-full max-w-md overflow-y-auto rounded-2xl border border-white/10 bg-[#0f1114] p-4 sm:p-5 space-y-3">
             <div className="flex items-center justify-between">
               <h4 className="text-base font-black text-white">Edit Track Metadata</h4>
               <button type="button" onClick={() => setEditing(null)} className="text-slate-400 hover:text-white"><X className="w-4 h-4" /></button>
@@ -718,8 +719,8 @@ export function VibeTracksTab({ canPublish, canDelete, categories, onNotify }) {
       )}
 
       {confirmDelete && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-          <div className="w-full max-w-sm rounded-2xl border border-rose-500/30 bg-[#0f1114] p-5 space-y-3">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 sm:p-4">
+          <div className="max-h-[90dvh] w-full max-w-sm overflow-y-auto rounded-2xl border border-rose-500/30 bg-[#0f1114] p-4 sm:p-5 space-y-3">
             <h4 className="text-base font-black text-white">Delete Track?</h4>
             <p className="text-xs text-slate-300">
               Permanently remove <strong>{confirmDelete.title}</strong> and its private Backblaze B2 audio file? This cannot be undone.
@@ -785,12 +786,12 @@ export function VibeLicensesTab({ canVerify, onNotify }) {
 
   return (
     <div className="space-y-4">
-      <div className={`${CARD_CLS} flex flex-wrap items-center justify-between gap-3`}>
-        <div>
+      <div className={`${CARD_CLS} flex flex-wrap items-start justify-between gap-3`}>
+        <div className="min-w-0">
           <h3 className="text-lg font-black text-white">Copyright & License Verification</h3>
           <p className="text-xs text-slate-400">Both composition AND sound recording rights must be manually verified before publishing.</p>
         </div>
-        <select className="rounded-xl border border-white/10 bg-[#0a0c0f] px-3 py-2 text-xs text-white" value={filter} onChange={(e) => setFilter(e.target.value)}>
+        <select className="max-w-full rounded-xl border border-white/10 bg-[#0a0c0f] px-3 py-2 text-xs text-white" value={filter} onChange={(e) => setFilter(e.target.value)}>
           <option value="unverified">Unverified</option>
           <option value="verified">Verified</option>
           <option value="revoked">Revoked</option>
@@ -804,9 +805,9 @@ export function VibeLicensesTab({ canVerify, onNotify }) {
         return (
           <div key={track.id} className={`${CARD_CLS} space-y-3`}>
             <div className="flex flex-wrap items-start justify-between gap-2">
-              <div>
-                <p className="text-sm font-black text-white">{track.title}</p>
-                <p className="text-xs text-slate-400">
+              <div className="min-w-0 flex-1">
+                <p className="text-sm font-black text-white break-words">{track.title}</p>
+                <p className="text-xs text-slate-400 break-words">
                   Artist: {track.artist_name || 'Unknown'} · License: {String(track.license_code || '').toUpperCase()} {track.license_version || ''}
                 </p>
                 {track.verified_at && (
@@ -836,14 +837,14 @@ export function VibeLicensesTab({ canVerify, onNotify }) {
               <input className={INPUT_CLS} placeholder="Verification notes (required to verify)" value={d.notes} disabled={!canVerify} onChange={(e) => setDraftField(track.id, { ...d, notes: e.target.value })} />
             </div>
 
-            <div className="flex flex-wrap items-center gap-4 text-xs text-slate-200">
-              <label className="inline-flex items-center gap-2 cursor-pointer">
-                <input type="checkbox" checked={Boolean(d.composition_verified)} disabled={!canVerify} onChange={(e) => setDraftField(track.id, { ...d, composition_verified: e.target.checked })} />
-                Composition rights verified (CC0 / PD)
+            <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-4 text-xs text-slate-200">
+              <label className="inline-flex items-start gap-2 cursor-pointer">
+                <input type="checkbox" className="mt-0.5 shrink-0" checked={Boolean(d.composition_verified)} disabled={!canVerify} onChange={(e) => setDraftField(track.id, { ...d, composition_verified: e.target.checked })} />
+                <span>Composition rights verified (CC0 / PD)</span>
               </label>
-              <label className="inline-flex items-center gap-2 cursor-pointer">
-                <input type="checkbox" checked={Boolean(d.recording_verified)} disabled={!canVerify} onChange={(e) => setDraftField(track.id, { ...d, recording_verified: e.target.checked })} />
-                Sound recording rights verified (CC0 / PD)
+              <label className="inline-flex items-start gap-2 cursor-pointer">
+                <input type="checkbox" className="mt-0.5 shrink-0" checked={Boolean(d.recording_verified)} disabled={!canVerify} onChange={(e) => setDraftField(track.id, { ...d, recording_verified: e.target.checked })} />
+                <span>Sound recording rights verified (CC0 / PD)</span>
               </label>
             </div>
 

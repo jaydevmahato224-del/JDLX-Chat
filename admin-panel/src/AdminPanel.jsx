@@ -2192,11 +2192,19 @@ export default function AdminPanel({
 
   if (!isAuthenticated) {
     return (
-      <div className="min-h-screen bg-[#0f1114] flex items-center justify-center p-4">
-        <div className="w-full max-w-md bg-white/5 border border-white/10 rounded-3xl p-8 backdrop-blur-md shadow-2xl">
-          <div className="flex items-center gap-2 mb-6">
-            <Shield className="w-7 h-7 text-amber-500" />
-            <h1 className="text-2xl font-black text-white tracking-tight">JDLX CHAT ADMIN PANEL</h1>
+      <div
+        className="min-h-[100dvh] bg-[#0f1114] flex items-center justify-center p-4"
+        style={{
+          paddingTop: 'calc(1rem + env(safe-area-inset-top))',
+          paddingBottom: 'calc(1rem + env(safe-area-inset-bottom))',
+          paddingLeft: 'calc(1rem + env(safe-area-inset-left))',
+          paddingRight: 'calc(1rem + env(safe-area-inset-right))',
+        }}
+      >
+        <div className="w-full max-w-md bg-white/5 border border-white/10 rounded-3xl p-6 sm:p-8 backdrop-blur-md shadow-2xl">
+          <div className="flex items-start gap-2 mb-6">
+            <Shield className="w-7 h-7 shrink-0 text-amber-500" />
+            <h1 className="min-w-0 text-xl sm:text-2xl leading-tight font-black text-white tracking-tight break-words">JDLX CHAT ADMIN PANEL</h1>
           </div>
           <p className="text-slate-400 text-sm mb-8">Sign in to manage chats and security</p>
 
@@ -2252,28 +2260,36 @@ export default function AdminPanel({
   // ── Render: Admin Panel ──
 
   return (
-    <div className="h-[100dvh] flex flex-col overflow-hidden bg-[#0a0c0f] text-slate-100">
+    <div
+      className="h-[100dvh] flex flex-col overflow-hidden bg-[#0a0c0f] text-slate-100"
+      style={{
+        paddingTop: 'env(safe-area-inset-top)',
+        paddingLeft: 'env(safe-area-inset-left)',
+        paddingRight: 'env(safe-area-inset-right)',
+      }}
+    >
       {/* Top bar */}
-      <header className="border-b border-white/10 bg-[#0f1114]/80 backdrop-blur sticky top-0 z-40">
-        <div className="flex items-center justify-between px-4 md:px-6 py-3 md:py-4">
-          <div className="flex items-center gap-3">
-            <Shield className="w-6 h-6 text-amber-500" />
-            <span className="text-base md:text-lg font-black text-white tracking-tight truncate">JDLX CHAT ADMIN PANEL</span>
+      <header className="shrink-0 border-b border-white/10 bg-[#0f1114]/80 backdrop-blur z-40">
+        <div className="flex items-center justify-between gap-2 px-3 sm:px-4 md:px-6 py-2.5 md:py-4">
+          <div className="flex min-w-0 items-center gap-2 sm:gap-3">
+            <Shield className="w-5 h-5 sm:w-6 sm:h-6 shrink-0 text-amber-500" />
+            <span className="min-w-0 text-sm sm:text-base md:text-lg font-black text-white tracking-tight truncate">JDLX CHAT ADMIN PANEL</span>
           </div>
-          <div className="flex items-center gap-4">
+          <div className="flex shrink-0 items-center gap-4">
             <button
               onClick={handleLogout}
-              className="flex items-center gap-2 text-xs font-bold text-slate-400 hover:text-white transition-colors"
+              className="flex shrink-0 items-center gap-1.5 sm:gap-2 whitespace-nowrap rounded-lg px-1.5 py-1.5 text-xs font-bold text-slate-400 hover:text-white transition-colors"
+              aria-label="Sign out"
             >
-              <LogOut className="w-4 h-4" /> Sign out
+              <LogOut className="w-4 h-4 shrink-0" /> Sign out
             </button>
           </div>
         </div>
       </header>
 
       {/* Mobile section tabs (sidebar is hidden below md) */}
-      <nav className="md:hidden border-b border-white/10 bg-[#0f1114]/80 backdrop-blur">
-        <div className="flex gap-2 overflow-x-auto px-3 py-2.5">
+      <nav className="md:hidden shrink-0 border-b border-white/10 bg-[#0f1114]/80 backdrop-blur">
+        <div className="flex gap-2 overflow-x-auto px-3 py-2.5 overscroll-x-contain">
           {visibleSections.map((section) => {
             const active = activeSection === section.id
             return (
@@ -2329,7 +2345,7 @@ export default function AdminPanel({
         </nav>
 
         {/* Main content */}
-        <main className="flex-1 min-w-0 min-h-0 overflow-y-auto p-4 md:p-8">
+        <main className="flex-1 min-w-0 min-h-0 overflow-y-auto p-3 sm:p-4 md:p-8 pb-[calc(1rem+env(safe-area-inset-bottom))] sm:pb-[calc(1.5rem+env(safe-area-inset-bottom))] md:pb-[calc(2rem+env(safe-area-inset-bottom))]">
           {/* Alerts */}
           {error && (
             <div className="mb-6 p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-400 text-sm flex items-center gap-3">

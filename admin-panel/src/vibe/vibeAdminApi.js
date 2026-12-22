@@ -9,8 +9,9 @@ function buildVibeAdminUrl(endpoint) {
 async function vibeAdminFetch(endpoint, options = {}) {
   const { timeoutMs = 25000, ...fetchOptions } = options
   const token = getMemoryAdminToken()
+  const isFormData = typeof FormData !== 'undefined' && fetchOptions.body instanceof FormData
   const headers = {
-    'Content-Type': 'application/json',
+    ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
     ...(fetchOptions.headers || {}),
   }
@@ -149,3 +150,63 @@ export const getVibeAuditLogs = ({ page = 1, limit = 30, action_type = '' } = {}
 export const getVibeSettings = () => vibeAdminFetch('/settings')
 export const updateVibeSettings = (payload) =>
   vibeAdminFetch('/settings', { method: 'PATCH', body: JSON.stringify(payload) })
+
+/**
+ * Multipart audio upload with real XHR progress reporting.
+ * Never exposes B2 credentials — uploads through the protected admin backend,
+ * which verifies magic bytes, SHA-256 deduplication, and stores as pending_review.
+ */
+export function uploadVibeTrack(formData, { onProgress, timeoutMs = 240000 } = {}) {
+  return new Promise((resolve) => {
+    const token = getMemoryAdminToken()
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', buildVibeAdminUrl('/tracks/upload'), true)
+    xhr.timeout = timeoutMs
+    if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`)
+
+    if (xhr.upload && typeof onProgress === 'function') {
+      xhr.upload.onprogress = (event) => {
+        if (!event.lengthComputable) return
+        const percent = Math.min(100, Math.round((event.loaded / event.total) * 100))
+        onProgress({ loaded: event.loaded, total: event.total, percent })
+      }
+    }
+
+    xhr.onload = () => {
+      let json = null
+      try {
+        json = JSON.parse(xhr.responseText || 'null')
+      } catch {
+        json = null
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && json?.success) {
+        resolve({ success: true, status: xhr.status, data: json.data, message: json.message })
+        return
+      }
+      const fallbackError =
+        xhr.status === 413
+          ? 'Audio file is too large for the configured server limit.'
+          : `Upload failed (HTTP ${xhr.status})`
+      resolve({
+        success: false,
+        status: xhr.status,
+        error: json?.message || json?.error || fallbackError,
+        data: json?.data || null,
+      })
+    }
+
+    xhr.onerror = () => {
+      resolve({ success: false, status: 0, error: 'Network error while uploading audio file.' })
+    }
+
+    xhr.ontimeout = () => {
+      resolve({ success: false, status: 0, error: 'Upload timed out. Check your connection and try again.' })
+    }
+
+    xhr.onabort = () => {
+      resolve({ success: false, status: 0, error: 'Upload cancelled.' })
+    }
+
+    xhr.send(formData)
+  })
+}

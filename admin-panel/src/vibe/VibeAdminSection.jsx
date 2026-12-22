@@ -11,9 +11,11 @@ import {
   Search,
   Settings,
   ShieldCheck,
+  Upload,
   AlertTriangle,
 } from 'lucide-react'
 import { getVibeCategories, getVibeOverview, getVibeStatus } from './vibeAdminApi'
+import VibeUploadTab from './VibeUploadTab'
 import {
   VibeDiscoverTab,
   VibeImporterTab,
@@ -31,6 +33,7 @@ import {
 
 const VIBE_TABS = [
   { id: 'overview', label: 'Overview', icon: BarChart3 },
+  { id: 'upload', label: 'Upload Music', icon: Upload },
   { id: 'discover', label: 'Discover Music', icon: Search },
   { id: 'importer', label: 'Music Importer', icon: Download },
   { id: 'tracks', label: 'Track Management', icon: ListMusic },
@@ -84,21 +87,21 @@ export default function VibeAdminSection() {
   const canDelete = permissions.has('vibe.delete')
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-400">
+    <div className="min-w-0 space-y-4 sm:space-y-5">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex min-w-0 items-start gap-2.5 sm:gap-3">
+          <div className="flex h-9 w-9 sm:h-10 sm:w-10 shrink-0 items-center justify-center rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-400">
             <AudioWaveform className="w-5 h-5" />
           </div>
-          <div>
-            <h2 className="text-2xl font-black text-white">JDLX Vibe</h2>
-            <p className="text-xs text-slate-400">
+          <div className="min-w-0">
+            <h2 className="text-xl sm:text-2xl font-black text-white">JDLX Vibe</h2>
+            <p className="text-xs text-slate-400 break-words">
               Isolated music catalogue, licensing, private B2 storage, and online-only streaming controls
             </p>
           </div>
         </div>
         {overview?.role && (
-          <span className="rounded-full border border-white/10 bg-white/5 px-3 py-1 text-[11px] font-bold text-slate-300">
+          <span className="shrink-0 rounded-full border border-white/10 bg-white/5 px-3 py-1 text-[11px] font-bold text-slate-300">
             Role: {overview.role}
           </span>
         )}
@@ -106,21 +109,21 @@ export default function VibeAdminSection() {
 
       {notice && (
         <div
-          className={`flex items-center justify-between gap-3 rounded-xl border p-3 text-xs ${
+          className={`flex items-start justify-between gap-2 sm:gap-3 rounded-xl border p-3 text-xs ${
             notice.type === 'error'
               ? 'border-rose-500/30 bg-rose-500/10 text-rose-300'
               : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
           }`}
         >
-          <span className="flex items-center gap-2">
-            {notice.type === 'error' ? <AlertTriangle className="w-4 h-4 shrink-0" /> : <CheckCircle2 className="w-4 h-4 shrink-0" />}
-            {notice.text}
+          <span className="flex min-w-0 items-start gap-2 break-words">
+            {notice.type === 'error' ? <AlertTriangle className="w-4 h-4 shrink-0 mt-px" /> : <CheckCircle2 className="w-4 h-4 shrink-0 mt-px" />}
+            <span className="min-w-0">{notice.text}</span>
           </span>
-          <button type="button" onClick={() => setNotice(null)} className="text-xs font-bold opacity-80 hover:opacity-100">Dismiss</button>
+          <button type="button" onClick={() => setNotice(null)} className="shrink-0 whitespace-nowrap text-xs font-bold opacity-80 hover:opacity-100">Dismiss</button>
         </div>
       )}
 
-      <nav className="flex gap-1.5 overflow-x-auto pb-1" aria-label="JDLX Vibe admin sections">
+      <nav className="-mx-1 flex gap-1.5 overflow-x-auto px-1 pb-1 overscroll-x-contain" aria-label="JDLX Vibe admin sections">
         {VIBE_TABS.map((tab) => {
           const active = activeTab === tab.id
           return (
@@ -148,6 +151,17 @@ export default function VibeAdminSection() {
           loading={loading}
           onRefresh={loadCore}
           onNavigateTab={setActiveTab}
+        />
+      )}
+      {activeTab === 'upload' && (
+        <VibeUploadTab
+          canImport={canImport}
+          categories={categories}
+          maxImportMb={overview?.settings?.max_import_mb ?? 25}
+          importsEnabled={overview?.settings?.imports_enabled !== false}
+          onUploaded={loadCore}
+          onNavigateTab={setActiveTab}
+          onNotify={notify}
         />
       )}
       {activeTab === 'discover' && (

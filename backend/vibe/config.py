@@ -33,7 +33,7 @@ DEFAULT_MAX_IMPORT_BYTES = 25 * 1024 * 1024  # 25 MiB cap per audio file
 DEFAULT_DAILY_EGRESS_CAP_BYTES = 900 * 1024 * 1024
 
 DEFAULT_OPENVERSE_API_BASE = "https://api.openverse.org/v1"
-DEFAULT_OPENVERSE_USER_AGENT = "JDLX-Vibe/1.0 (+https://chat.jdlxmobile.in)"
+DEFAULT_OPENVERSE_USER_AGENT = "JDLX-Vibe/1.0 (https://chat.jdlxmobile.in; contact: jdlxofficial@gmail.com)"
 DEFAULT_OPENVERSE_CACHE_TTL_S = 24 * 3600
 # Live anonymous header reports 10/day for search; leave headroom.
 DEFAULT_OPENVERSE_ANON_DAILY_SEARCH_CAP = 8

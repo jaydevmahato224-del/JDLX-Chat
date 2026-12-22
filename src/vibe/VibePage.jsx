@@ -15,7 +15,7 @@ import VibeArtwork from './VibeArtwork'
 import VibeMiniPlayer from './VibeMiniPlayer'
 import VibePlayerSheet from './VibePlayerSheet'
 import {
-  VIBE_CATEGORIES,
+  fetchVibeCategories,
   fetchVibeTracks,
   formatDurationMs,
   getCategoryDisplayLabel,
@@ -32,6 +32,7 @@ function VibePage({ isLight = false, closing = false }) {
   const { currentTrack, status, offline, isRefreshingUrl, queue } = useVibePlayerState()
 
   const [category, setCategory] = useState('all')
+  const [dynamicCategories, setDynamicCategories] = useState([])
   const [searchInput, setSearchInput] = useState('')
   const [debouncedQuery, setDebouncedQuery] = useState('')
   const [tracks, setTracks] = useState([])
@@ -47,6 +48,27 @@ function VibePage({ isLight = false, closing = false }) {
     }, 300)
     return () => window.clearTimeout(timer)
   }, [searchInput])
+
+  useEffect(() => {
+    if (closing || offline) return undefined
+    const controller = new AbortController()
+    let active = true
+    fetchVibeCategories({ signal: controller.signal })
+      .then((cats) => {
+        if (!active) return
+        setDynamicCategories(cats)
+        if (category !== 'all' && cats.length > 0 && !cats.some((c) => c.id === category)) {
+          setCategory('all')
+        }
+      })
+      .catch(() => {
+        /* non-fatal: All chip stays available */
+      })
+    return () => {
+      active = false
+      controller.abort()
+    }
+  }, [closing, offline, reloadNonce]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (closing) return undefined
@@ -167,7 +189,7 @@ function VibePage({ isLight = false, closing = false }) {
         </div>
 
         <div className="jdlx-vibe-chips" role="tablist" aria-label="Music categories">
-          {VIBE_CATEGORIES.map((item) => {
+          {[{ id: 'all', label: 'All' }, ...dynamicCategories].map((item) => {
             const active = category === item.id
             return (
               <button

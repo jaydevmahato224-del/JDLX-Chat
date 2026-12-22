@@ -300,11 +300,14 @@ def test_openverse_license_and_magic_bytes():
 
 
 def test_openverse_ssrf_blocks_private_and_unlisted_hosts(monkeypatch):
+    # Freesound and Jamendo are intentionally excluded from automated imports.
     for bad_url in (
-        "http://cdn.freesound.org/a.mp3",
+        "http://upload.wikimedia.org/a.mp3",
+        "https://cdn.freesound.org/a.mp3",
+        "https://prod-1.storage.jamendo.com/a.mp3",
         "https://evil.example.com/a.mp3",
-        "https://user:pass@cdn.freesound.org/a.mp3",
-        "https://cdn.freesound.org:8443/a.mp3",
+        "https://user:pass@upload.wikimedia.org/a.mp3",
+        "https://upload.wikimedia.org:8443/a.mp3",
     ):
         with pytest.raises(openverse.OpenverseSSRFError):
             openverse.validate_safe_remote_audio_url(bad_url, resolve_dns=False)
@@ -315,7 +318,7 @@ def test_openverse_ssrf_blocks_private_and_unlisted_hosts(monkeypatch):
         lambda *_a, **_kw: [(2, 1, 6, "", ("169.254.169.254", 443))],
     )
     with pytest.raises(openverse.OpenverseSSRFError):
-        openverse.validate_safe_remote_audio_url("https://cdn.freesound.org/a.mp3", resolve_dns=True)
+        openverse.validate_safe_remote_audio_url("https://upload.wikimedia.org/a.mp3", resolve_dns=True)
 
     monkeypatch.setattr(
         openverse.socket,
@@ -323,7 +326,43 @@ def test_openverse_ssrf_blocks_private_and_unlisted_hosts(monkeypatch):
         lambda *_a, **_kw: [(2, 1, 6, "", ("100.64.0.10", 443))],
     )
     with pytest.raises(openverse.OpenverseSSRFError):
-        openverse.validate_safe_remote_audio_url("https://cdn.freesound.org/a.mp3", resolve_dns=True)
+        openverse.validate_safe_remote_audio_url("https://archive.org/download/item/a.mp3", resolve_dns=True)
+
+    # RFC 6052 NAT64 well-known prefix (64:ff9b::/96): allow public embedded IPv4,
+    # block loopback/link-local/private/CGNAT embedded IPv4.
+    monkeypatch.setattr(
+        openverse.socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [(10, 1, 6, "", ("64:ff9b::cff1:e002", 443, 0, 0))],
+    )
+    assert (
+        openverse.validate_safe_remote_audio_url("https://archive.org/download/item/a.mp3", resolve_dns=True)
+        == "https://archive.org/download/item/a.mp3"
+    )
+    for bad_nat64 in (
+        "64:ff9b::7f00:1",     # 127.0.0.1
+        "64:ff9b::a9fe:a9fe",  # 169.254.169.254
+        "64:ff9b::6440:a",     # 100.64.0.10
+        "64:ff9b::a00:1",      # 10.0.0.1
+    ):
+        monkeypatch.setattr(
+            openverse.socket,
+            "getaddrinfo",
+            lambda *_a, _ip=bad_nat64, **_kw: [(10, 1, 6, "", (_ip, 443, 0, 0))],
+        )
+        with pytest.raises(openverse.OpenverseSSRFError):
+            openverse.validate_safe_remote_audio_url("https://archive.org/download/item/a.mp3", resolve_dns=True)
+
+    # Non-commercial API providers must be rejected even if passed to verify_source_license.
+    ov = openverse.OpenverseClient()
+    for excluded in ("freesound", "jamendo"):
+        with pytest.raises(openverse.OpenverseLicenseError):
+            ov.verify_source_license({
+                "source": excluded,
+                "license": "cc0",
+                "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+                "foreign_landing_url": f"https://{excluded}.org/item/1",
+            })
 
 
 def test_openverse_search_caches_and_enforces_daily_cap(monkeypatch):
@@ -333,29 +372,30 @@ def test_openverse_search_caches_and_enforces_daily_cap(monkeypatch):
         status_code=200,
         headers={"x-ratelimit-limit-anon_search": "10/day", "x-ratelimit-available-anon_search": "9"},
     )
+    # Mock Openverse discovery result from commercial-friendly Wikimedia source.
     resp.json.return_value = {
         "result_count": 2,
         "results": [
             {
                 "id": "26836818-9f74-4e9a-bede-82be33e61e89",
-                "title": "Indian Flute",
+                "title": "Indian Veena",
                 "creator": "artist1",
-                "source": "freesound",
+                "source": "wikimedia",
                 "license": "cc0",
                 "license_version": "1.0",
                 "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
-                "url": "https://cdn.freesound.org/previews/1/flute.mp3",
-                "foreign_landing_url": "https://freesound.org/people/artist1/sounds/1",
+                "url": "https://upload.wikimedia.org/wikipedia/commons/1/11/veena.mp3",
+                "foreign_landing_url": "https://commons.wikimedia.org/wiki/File:Veena.mp3",
                 "duration": 65000,
                 "filetype": "mp3",
             },
             {
                 "id": "11111111-1111-1111-1111-111111111111",
                 "title": "Copyrighted Track",
-                "source": "freesound",
+                "source": "wikimedia",
                 "license": "by-nc",
                 "license_url": "https://creativecommons.org/licenses/by-nc/4.0/",
-                "url": "https://cdn.freesound.org/previews/2/bad.mp3",
+                "url": "https://upload.wikimedia.org/wikipedia/commons/2/22/bad.mp3",
             },
         ],
     }
@@ -418,22 +458,22 @@ def test_vibe_routes_auth_import_approval_stream_and_revoke(
     oid = "26836818-9f74-4e9a-bede-82be33e61e89"
     fake_meta = {
         "openverse_id": oid,
-        "title": "Tanpura Drone",
-        "creator": "marvman",
-        "creator_url": "https://freesound.org/people/marvman/",
-        "source": "freesound",
-        "provider": "freesound",
+        "title": "Raga Kiravani",
+        "creator": "L Ramakrishnan",
+        "creator_url": "https://commons.wikimedia.org/wiki/File:Kiravani-L_Ramakrishnan.ogg",
+        "source": "wikimedia",
+        "provider": "wikimedia",
         "license": "cc0",
         "license_version": "1.0",
         "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
         "license_valid_pd": True,
         "filetype": "mp3",
-        "duration_ms": 65920,
-        "audio_url": "https://cdn.freesound.org/previews/35/tanpura.mp3",
-        "audio_url_host": "cdn.freesound.org",
-        "foreign_landing_url": "https://freesound.org/people/marvman/sounds/35394",
+        "duration_ms": 812430,
+        "audio_url": "https://archive.org/download/LR_kIravANI/kiravani_64kb.mp3",
+        "audio_url_host": "archive.org",
+        "foreign_landing_url": "https://archive.org/details/LR_kIravANI",
         "attribution": "CC0 1.0",
-        "tags": ["tanpura", "indian"],
+        "tags": ["veena", "indian"],
         "mature": False,
     }
     monkeypatch.setattr(openverse.OpenverseClient, "get_track", lambda _self, _oid: fake_meta)
@@ -658,4 +698,204 @@ def test_vibe_admin_rbac_settings_categories_analytics_and_isolation(
     assert client.get("/api/vibe/tracks", headers=chat_hdr).status_code == 200
     logs = client.get("/api/vibe/admin/audit-logs", headers=admin_hdr).get_json()["data"]["logs"]
     assert len(logs) >= 3
+
+
+def test_wikimedia_and_archive_commercial_license_filters():
+    from vibe import wikimedia
+
+    assert wikimedia.is_commons_pd_license("CC0") is True
+    assert wikimedia.is_commons_pd_license("Public domain") is True
+    assert wikimedia.is_commons_pd_license("CC BY-SA 4.0") is False
+    assert wikimedia.is_commons_pd_license("CC BY-NC 4.0") is False
+
+    assert wikimedia.is_archive_pd_license_url("http://creativecommons.org/publicdomain/zero/1.0/") is True
+    assert wikimedia.is_archive_pd_license_url("http://creativecommons.org/licenses/publicdomain/") is True
+    assert wikimedia.is_archive_pd_license_url("http://creativecommons.org/licenses/by-nc-nd/2.5/") is False
+    assert wikimedia.is_archive_pd_license_url("") is False
+
+
+def test_incompetech_cc_by_attribution_and_filename_validation():
+    from vibe import incompetech
+
+    attr = incompetech.build_incompetech_attribution("Vadodora Chill Mix")
+    assert "Kevin MacLeod (incompetech.com)" in attr
+    assert "https://creativecommons.org/licenses/by/4.0/" in attr
+    assert incompetech._parse_length_ms("00:03:43") == 223000
+
+    with pytest.raises(openverse.OpenverseError):
+        incompetech.IncompetechClient().get_track_by_filename("../evil.mp3")
+    with pytest.raises(openverse.OpenverseError):
+        incompetech.IncompetechClient().get_track_by_filename("track.exe")
+
+
+def test_b2_upload_uses_single_float_timeout(vibe_b2_env):
+    session = MagicMock()
+    session.put.return_value = MagicMock(status_code=200, headers={"ETag": '"etag-single"'})
+    client = b2_storage.BackblazeB2Client(session=session)
+    client.put_audio_object("tracks/2026/12/timeout_test.mp3", _fake_mp3_bytes(), "audio/mpeg")
+    timeout_arg = session.put.call_args.kwargs["timeout"]
+    assert isinstance(timeout_arg, (int, float))
+    assert timeout_arg >= 60.0
+
+
+def test_admin_manual_audio_upload_security_dedup_and_approval(
+    client, db, make_user, mint_token, vibe_sqlite, vibe_b2_env, monkeypatch
+):
+    import io
+
+    support_id = make_user(role="support_admin")
+    admin_id = make_user(role="admin")
+    _grant_chat_perm(db, support_id)
+    _grant_chat_perm(db, admin_id)
+    support_hdr = {"Authorization": f"Bearer {mint_token(support_id, role='support_admin')}"}
+    admin_hdr = {"Authorization": f"Bearer {mint_token(admin_id, role='admin')}"}
+
+    chat_user = _register_chat_user(client)
+    chat_hdr = {"Authorization": f"Bearer {chat_user['chat_token']}"}
+
+    monkeypatch.setattr(
+        b2_storage.BackblazeB2Client,
+        "put_audio_object",
+        lambda _self, key, data, ct, metadata=None: {
+            "object_key": key,
+            "size_bytes": len(data),
+            "sha256": __import__("hashlib").sha256(data).hexdigest(),
+            "etag": "etag-manual",
+            "content_type": ct,
+        },
+    )
+
+    # RBAC: chat user and support_admin cannot upload.
+    assert client.post(
+        "/api/vibe/admin/tracks/upload",
+        headers=chat_hdr,
+        data={"file": (io.BytesIO(_fake_mp3_bytes()), "song.mp3"), "title": "Song", "artist_name": "Art", "license_code": "cc0"},
+        content_type="multipart/form-data",
+    ).status_code in (401, 403)
+    assert client.post(
+        "/api/vibe/admin/tracks/upload",
+        headers=support_hdr,
+        data={"file": (io.BytesIO(_fake_mp3_bytes()), "song.mp3"), "title": "Song", "artist_name": "Art", "license_code": "cc0"},
+        content_type="multipart/form-data",
+    ).status_code == 403
+
+    # Spoofed HTML disguised as .mp3 is rejected via magic-byte sniffing.
+    bad_file = client.post(
+        "/api/vibe/admin/tracks/upload",
+        headers=admin_hdr,
+        data={
+            "file": (io.BytesIO(b"<!DOCTYPE html><html>fake</html>"), "fake.mp3"),
+            "title": "Fake",
+            "artist_name": "Art",
+            "license_code": "cc0",
+        },
+        content_type="multipart/form-data",
+    )
+    assert bad_file.status_code == 400
+
+    # Invalid license_code rejected.
+    bad_lic = client.post(
+        "/api/vibe/admin/tracks/upload",
+        headers=admin_hdr,
+        data={
+            "file": (io.BytesIO(_fake_mp3_bytes()), "song.mp3"),
+            "title": "Song",
+            "artist_name": "Art",
+            "license_code": "copyrighted-bollywood",
+        },
+        content_type="multipart/form-data",
+    )
+    assert bad_lic.status_code == 400
+
+    # Oversized upload rejected with 413.
+    monkeypatch.setenv("VIBE_MAX_IMPORT_BYTES", str(1024 * 1024))
+    too_big = client.post(
+        "/api/vibe/admin/tracks/upload",
+        headers=admin_hdr,
+        data={
+            "file": (io.BytesIO(_fake_mp3_bytes(1024 * 1024 + 128)), "big.mp3"),
+            "title": "Big",
+            "artist_name": "Art",
+            "license_code": "cc0",
+        },
+        content_type="multipart/form-data",
+    )
+    assert too_big.status_code == 413
+    monkeypatch.delenv("VIBE_MAX_IMPORT_BYTES", raising=False)
+
+    # Valid CC BY 4.0 upload enters strictly as pending_review / unverified.
+    audio_payload = _fake_mp3_bytes(4096)
+    res = client.post(
+        "/api/vibe/admin/tracks/upload",
+        headers=admin_hdr,
+        data={
+            "file": (io.BytesIO(audio_payload), "my_indie_song.mp3"),
+            "title": "Evening Flute",
+            "artist_name": "Indie Artist",
+            "license_code": "cc-by",
+            "region_tag": "instrumental",
+            "category_slug": "desi-instrumental",
+            "duration_ms": "185000",
+            "composition_confirmed": "true",
+            "recording_confirmed": "true",
+        },
+        content_type="multipart/form-data",
+    )
+    assert res.status_code == 201, res.get_json()
+    data = res.get_json()["data"]
+    track_id = data["track_id"]
+    assert data["status"] == "pending_review"
+    assert data["license_status"] == "unverified"
+    assert data["duration_ms"] == 185000
+
+    # Duplicate SHA-256 upload is blocked with 409.
+    dup = client.post(
+        "/api/vibe/admin/tracks/upload",
+        headers=admin_hdr,
+        data={
+            "file": (io.BytesIO(audio_payload), "copy.mp3"),
+            "title": "Copy",
+            "artist_name": "Indie Artist",
+            "license_code": "cc-by",
+        },
+        content_type="multipart/form-data",
+    )
+    assert dup.status_code == 409
+
+    # Not visible to listeners until dual-rights verified + published.
+    assert client.get("/api/vibe/tracks", headers=chat_hdr).get_json()["data"]["tracks"] == []
+
+    # Verify both rights -> publish -> listener sees auto-generated CC BY attribution + streams.
+    assert client.post(
+        f"/api/vibe/admin/tracks/{track_id}/verify-license",
+        headers=admin_hdr,
+        json={
+            "license_status": "verified",
+            "composition_verified": True,
+            "recording_verified": True,
+            "rights_holder": "Indie Artist",
+            "notes": "Verified original recording & CC BY 4.0 release",
+        },
+    ).status_code == 200
+    assert client.post(
+        f"/api/vibe/admin/tracks/{track_id}/review",
+        headers=admin_hdr,
+        json={"action": "publish"},
+    ).status_code == 200
+
+    listed = client.get("/api/vibe/tracks?category=desi-instrumental", headers=chat_hdr).get_json()["data"]["tracks"]
+    assert len(listed) == 1
+    assert listed[0]["id"] == track_id
+    assert "CC BY 4.0" in (listed[0]["license"]["attribution"] or "")
+    assert "audio_object_key" not in listed[0]
+
+    stream_res = client.post(f"/api/vibe/tracks/{track_id}/stream", headers=chat_hdr)
+    assert stream_res.status_code == 200
+    assert stream_res.get_json()["data"]["download_allowed"] is False
+
+    # Audit log & import jobs recorded manual_upload.
+    jobs = client.get("/api/vibe/admin/import-jobs", headers=admin_hdr).get_json()["data"]["jobs"]
+    assert any(j["provider"] == "manual_upload" and j["state"] == "awaiting_approval" for j in jobs)
+    logs = client.get("/api/vibe/admin/audit-logs", headers=admin_hdr).get_json()["data"]["logs"]
+    assert any(log["action_type"] == "vibe_track_upload" for log in logs)
 

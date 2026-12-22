@@ -32,6 +32,8 @@ from chat_routes import admin_token_required, chat_token_required
 from utils.response_utils import error_response, success_response
 from vibe.b2_storage import BackblazeB2Client, VibeStorageError, validate_object_key
 from vibe.config import (
+    ALLOWED_AUDIO_MIME_TYPES,
+    EXT_TO_CANONICAL_MIME,
     VibeConfigError,
     get_vibe_b2_config,
     get_vibe_db_config,
@@ -53,8 +55,11 @@ from vibe.openverse import (
     OpenverseRateLimitError,
     OpenverseSSRFError,
     get_openverse_quota_snapshot,
+    sniff_audio_extension,
     validate_openverse_id,
 )
+from vibe.incompetech import IncompetechClient
+from vibe.wikimedia import ArchiveOrgClient, WikimediaCommonsClient
 from vibe.rate_limit import check_vibe_rate_limit
 
 logger = logging.getLogger("jdlx_vibe.routes")
@@ -75,6 +80,14 @@ _ALLOWED_REGION_TAGS = frozenset({
     "other",
 })
 _ALLOWED_STATUS_FILTERS = frozenset({"pending_review", "approved", "published", "rejected", "archived"})
+_ALLOWED_MANUAL_LICENSES = {
+    "cc0": ("1.0", "https://creativecommons.org/publicdomain/zero/1.0/"),
+    "pdm": ("1.0", "https://creativecommons.org/publicdomain/mark/1.0/"),
+    "cc-by": ("4.0", "https://creativecommons.org/licenses/by/4.0/"),
+    "original": ("1.0", ""),
+}
+_DEFAULT_MANUAL_LANDING_URL = "https://chat.jdlxmobile.in"
+_MAX_MANUAL_DURATION_MS = 6 * 3600 * 1000
 _ALLOWED_LICENSE_STATUS_UPDATES = frozenset({"verified", "rejected", "revoked"})
 _ALLOWED_REVIEW_ACTIONS = frozenset({"approve", "publish", "unpublish", "reject", "archive"})
 _ALLOWED_SORT_MODES = {
@@ -643,8 +656,11 @@ def list_published_tracks():
 
     category_slug = (request.args.get("category") or "").strip().lower()
     if _SLUG_RE.match(category_slug):
-        clauses.append("t.category_slug = ?")
-        params.append(category_slug)
+        clauses.append(
+            "(t.category_slug = ? OR (t.category_slug IS NULL AND t.region_tag = "
+            "(SELECT region_tag FROM vibe_categories WHERE slug = ? LIMIT 1)))"
+        )
+        params.extend([category_slug, category_slug])
 
     genre = (request.args.get("genre") or "").strip()[:40]
     if genre:
@@ -1409,6 +1425,698 @@ def admin_openverse_import_single():
     except VibeConfigError as exc:
         return _attach_no_store(error_response(str(exc), 503))
     except VibeDatabaseUnavailable:
+        return _attach_no_store(error_response("JDLX Vibe database is temporarily unavailable.", 503))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _store_verified_pending_track(
+    conn,
+    *,
+    provider: str,
+    source_track_id: str,
+    title: str,
+    creator: str,
+    license_code: str,
+    license_version: str,
+    license_url: str,
+    source_url: str,
+    source_landing_url: str,
+    audio_url: str,
+    audio_host: str,
+    duration_ms: int | None,
+    admin_id: int,
+    region_tag: str = "other",
+    category_slug: str | None = None,
+    genre: str | None = None,
+    mood: str | None = None,
+    language: str | None = None,
+    attribution: str | None = None,
+    verification_notes: str = "Source verified by API metadata. Manual dual-rights check required before publishing.",
+    extra_meta: dict | None = None,
+):
+    """Shared safe single-track importer for commercial-friendly providers."""
+    settings = _read_settings(conn)
+    if not settings["imports_enabled"]:
+        return _attach_no_store(error_response("Music imports are currently paused in Vibe Settings.", 403))
+
+    b2_cfg = get_vibe_b2_config()
+    if not b2_cfg.is_configured:
+        return _attach_no_store(error_response("Backblaze B2 is not configured yet.", 503))
+
+    existing = conn.execute(
+        "SELECT id, status FROM vibe_tracks WHERE source_provider = ? AND source_track_id = ? LIMIT 1",
+        (provider, source_track_id),
+    ).fetchone()
+    if existing:
+        return _attach_no_store(
+            error_response("Track already imported", 409, data={"track_id": existing[0], "status": existing[1]})
+        )
+
+    max_import_bytes = min(b2_cfg.max_import_bytes, int(settings["max_import_mb"]) * 1024 * 1024)
+    job_id = str(uuid.uuid4())
+    now = _utc_now_iso()
+    conn.execute(
+        """
+        INSERT INTO vibe_import_jobs
+            (id, provider, provider_track_id, requested_by_admin_id, state, bytes_downloaded, created_at, updated_at)
+        VALUES (?, ?, ?, ?, 'importing', 0, ?, ?)
+        """,
+        (job_id, provider, source_track_id, admin_id, now, now),
+    )
+    conn.commit()
+
+    uploaded_key: str | None = None
+    b2 = BackblazeB2Client(b2_cfg)
+    try:
+        audio_bytes, ext, mime_type = OpenverseClient().download_verified_audio(audio_url, max_bytes=max_import_bytes)
+        audio_sha256 = hashlib.sha256(audio_bytes).hexdigest()
+        dup_hash = conn.execute(
+            "SELECT id, status FROM vibe_tracks WHERE audio_sha256 = ? LIMIT 1",
+            (audio_sha256,),
+        ).fetchone()
+        if dup_hash:
+            conn.execute(
+                "UPDATE vibe_import_jobs SET state = 'rejected', error_message = ?, updated_at = ? WHERE id = ?",
+                ("Duplicate audio content detected (SHA-256 match)", _utc_now_iso(), job_id),
+            )
+            conn.commit()
+            return _attach_no_store(
+                error_response("Duplicate audio content already exists in catalogue", 409, data={"track_id": dup_hash[0]})
+            )
+
+        track_id = str(uuid.uuid4())
+        dt = datetime.datetime.now(datetime.timezone.utc)
+        object_key = f"tracks/{dt.year:04d}/{dt.month:02d}/{track_id}.{ext}"
+        uploaded = b2.put_audio_object(
+            object_key,
+            audio_bytes,
+            mime_type,
+            metadata={"vibe-track-id": track_id, "source-provider": provider, "license": license_code},
+        )
+        uploaded_key = uploaded["object_key"]
+
+        now_done = _utc_now_iso()
+        conn.execute(
+            """
+            INSERT INTO vibe_tracks (
+                id, title, artist_name, album_title, genre, mood, language, region_tag,
+                category_slug, is_featured, rights_holder, composition_verified, recording_verified,
+                duration_ms, audio_object_key, audio_mime_type, audio_size_bytes,
+                audio_sha256, audio_etag, cover_url, source_provider, source_track_id,
+                source_url, source_landing_url, status, is_active, submitted_by_admin_id,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, 0, ?, 0, 0, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'pending_review', 1, ?, ?, ?)
+            """,
+            (
+                track_id,
+                title[:180],
+                creator[:140] or None,
+                genre,
+                mood,
+                language,
+                region_tag,
+                category_slug,
+                creator[:140] or None,
+                duration_ms,
+                uploaded["object_key"],
+                uploaded["content_type"],
+                uploaded["size_bytes"],
+                uploaded["sha256"],
+                uploaded["etag"],
+                provider,
+                source_track_id,
+                source_url,
+                source_landing_url,
+                admin_id,
+                now_done,
+                now_done,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO vibe_track_licenses (
+                id, track_id, license_code, license_version, license_url, license_status,
+                source_provider, source_name, source_landing_url, source_audio_url_host,
+                creator_name, creator_url, rights_holder, composition_verified, recording_verified,
+                attribution_text, verification_notes, raw_metadata_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 'unverified', ?, ?, ?, ?, ?, NULL, ?, 0, 0, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(uuid.uuid4()),
+                track_id,
+                license_code,
+                license_version or None,
+                license_url,
+                provider,
+                provider,
+                source_landing_url,
+                audio_host,
+                creator[:140] or None,
+                creator[:140] or None,
+                attribution,
+                verification_notes[:500],
+                _json.dumps(extra_meta or {}),
+                now_done,
+                now_done,
+            ),
+        )
+        conn.execute(
+            "UPDATE vibe_import_jobs SET track_id = ?, state = 'awaiting_approval', bytes_downloaded = ?, error_message = NULL, updated_at = ? WHERE id = ?",
+            (track_id, uploaded["size_bytes"], now_done, job_id),
+        )
+        conn.commit()
+        _audit(conn, admin_id, "vibe_track_import", "vibe_track", track_id, f"Imported {provider} {source_track_id} as pending_review")
+        return _attach_no_store(
+            success_response(
+                {
+                    "track_id": track_id,
+                    "job_id": job_id,
+                    "status": "pending_review",
+                    "license_status": "unverified",
+                    "size_bytes": uploaded["size_bytes"],
+                    "mime_type": uploaded["content_type"],
+                    "provider": provider,
+                },
+                message="Track imported for admin dual-rights verification and approval",
+                code=201,
+            )
+        )
+    except (OpenverseLicenseError, OpenverseSSRFError) as exc:
+        conn.execute(
+            "UPDATE vibe_import_jobs SET state = 'rejected', error_message = ?, updated_at = ? WHERE id = ?",
+            (str(exc)[:300], _utc_now_iso(), job_id),
+        )
+        conn.commit()
+        return _attach_no_store(error_response(str(exc), 400))
+    except (OpenverseError, VibeStorageError, sqlite3.IntegrityError) as exc:
+        if uploaded_key:
+            try:
+                b2.delete_object(uploaded_key)
+            except Exception:
+                logger.warning("Failed to rollback B2 object %s", uploaded_key)
+        conn.execute(
+            "UPDATE vibe_import_jobs SET state = 'failed', error_message = ?, updated_at = ? WHERE id = ?",
+            (str(exc)[:300] or type(exc).__name__, _utc_now_iso(), job_id),
+        )
+        conn.commit()
+        return _attach_no_store(error_response(str(exc), 400))
+    except VibeDatabaseUnavailable:
+        if uploaded_key:
+            try:
+                b2.delete_object(uploaded_key)
+            except Exception:
+                logger.warning("Failed to rollback B2 object %s", uploaded_key)
+        raise
+
+
+@vibe_bp.get("/admin/sources/wikimedia/search")
+@admin_token_required
+def admin_wikimedia_search():
+    denied = _require_vibe_permission("vibe.import")
+    if denied:
+        return denied
+    q = (request.args.get("q") or "").strip()
+    if not q:
+        return _attach_no_store(error_response("Search query 'q' is required", 400))
+    try:
+        limit = max(1, min(20, int(request.args.get("limit", 10))))
+        results = WikimediaCommonsClient().search_audio(q, limit=limit)
+        return _attach_no_store(success_response({"results": results, "source": "wikimedia"}))
+    except OpenverseError as exc:
+        return _attach_no_store(error_response(str(exc), 400))
+
+
+@vibe_bp.post("/admin/sources/wikimedia/import")
+@admin_token_required
+def admin_wikimedia_import_single():
+    denied = _require_vibe_permission("vibe.import")
+    if denied:
+        return denied
+    body = request.get_json(silent=True) or {}
+    if any(k in body for k in ("url", "audio_url", "source_url", "remote_url")):
+        return _attach_no_store(error_response("Arbitrary URL imports are forbidden. Supply file_title only.", 400))
+    file_title = str(body.get("file_title") or "").strip()
+    region_tag = str(body.get("region_tag") or "classical").strip().lower()
+    if region_tag not in _ALLOWED_REGION_TAGS:
+        region_tag = "other"
+    cat_slug = str(body.get("category_slug") or "").strip().lower()
+    category_slug = cat_slug if _SLUG_RE.match(cat_slug) else None
+    conn = None
+    try:
+        info = WikimediaCommonsClient().get_file_info(file_title)
+        conn = _open_ready_vibe_db()
+        return _store_verified_pending_track(
+            conn,
+            provider="wikimedia",
+            source_track_id=info["file_title"],
+            title=str(body.get("title") or info["title"]),
+            creator=str(body.get("artist_name") or info["creator"]),
+            license_code=info["license_code"],
+            license_version="1.0",
+            license_url=info["license_url"],
+            source_url=info["source_landing_url"],
+            source_landing_url=info["source_landing_url"],
+            audio_url=info["audio_url"],
+            audio_host=info["audio_url_host"],
+            duration_ms=None,
+            admin_id=_admin_id(),
+            region_tag=region_tag,
+            category_slug=category_slug,
+            genre=str(body.get("genre") or "").strip()[:40] or None,
+            mood=str(body.get("mood") or "").strip()[:40] or None,
+            attribution=f"{info['title']} — {info['creator']} ({info['license_short']}, Wikimedia Commons)",
+            verification_notes="Fetched from Wikimedia Commons API; verify composition & recording tags before publishing.",
+            extra_meta={"wikitext_snippet": info["wikitext_snippet"], "credit": info["credit"]},
+        )
+    except (OpenverseLicenseError, OpenverseError) as exc:
+        return _attach_no_store(error_response(str(exc), 400))
+    except (VibeConfigError, VibeDatabaseUnavailable) as exc:
+        return _attach_no_store(error_response(str(exc), 503))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@vibe_bp.post("/admin/sources/archive/import")
+@admin_token_required
+def admin_archive_import_single():
+    denied = _require_vibe_permission("vibe.import")
+    if denied:
+        return denied
+    body = request.get_json(silent=True) or {}
+    if any(k in body for k in ("url", "audio_url", "source_url", "remote_url")):
+        return _attach_no_store(error_response("Arbitrary URL imports are forbidden. Supply identifier and filename only.", 400))
+    identifier = str(body.get("identifier") or "").strip()
+    filename = str(body.get("filename") or "").strip()
+    region_tag = str(body.get("region_tag") or "instrumental").strip().lower()
+    if region_tag not in _ALLOWED_REGION_TAGS:
+        region_tag = "other"
+    cat_slug = str(body.get("category_slug") or "").strip().lower()
+    category_slug = cat_slug if _SLUG_RE.match(cat_slug) else None
+    conn = None
+    try:
+        info = ArchiveOrgClient().get_verified_audio_file(identifier, filename)
+        conn = _open_ready_vibe_db()
+        return _store_verified_pending_track(
+            conn,
+            provider="archive.org",
+            source_track_id=info["source_track_id"],
+            title=str(body.get("title") or info["title"]),
+            creator=str(body.get("artist_name") or info["creator"]),
+            license_code=info["license_code"],
+            license_version="1.0",
+            license_url=info["license_url"],
+            source_url=info["source_landing_url"],
+            source_landing_url=info["source_landing_url"],
+            audio_url=info["audio_url"],
+            audio_host=info["audio_url_host"],
+            duration_ms=info["duration_ms"],
+            admin_id=_admin_id(),
+            region_tag=region_tag,
+            category_slug=category_slug,
+            genre=str(body.get("genre") or "").strip()[:40] or None,
+            mood=str(body.get("mood") or "").strip()[:40] or None,
+            attribution=f"{body.get('title') or info['title']} — {body.get('artist_name') or info['creator']} (Archive.org {info['license_code'].upper()})",
+            verification_notes="Fetched from Archive.org API metadata; verify composition & recording rights before publishing.",
+            extra_meta={"identifier": identifier, "filename": filename},
+        )
+    except (OpenverseLicenseError, OpenverseError) as exc:
+        return _attach_no_store(error_response(str(exc), 400))
+    except (VibeConfigError, VibeDatabaseUnavailable) as exc:
+        return _attach_no_store(error_response(str(exc), 503))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@vibe_bp.post("/admin/sources/incompetech/import")
+@admin_token_required
+def admin_incompetech_import_single():
+    """Controlled single-track CC BY 4.0 import from Kevin MacLeod's Incompetech catalog."""
+    denied = _require_vibe_permission("vibe.import")
+    if denied:
+        return denied
+    body = request.get_json(silent=True) or {}
+    if any(k in body for k in ("url", "audio_url", "source_url", "remote_url")):
+        return _attach_no_store(error_response("Arbitrary URL imports are forbidden. Supply filename only.", 400))
+    filename = str(body.get("filename") or "").strip()
+    region_tag = str(body.get("region_tag") or "relaxing").strip().lower()
+    if region_tag not in _ALLOWED_REGION_TAGS:
+        region_tag = "other"
+    cat_slug = str(body.get("category_slug") or "").strip().lower()
+    category_slug = cat_slug if _SLUG_RE.match(cat_slug) else None
+    conn = None
+    try:
+        info = IncompetechClient().get_track_by_filename(filename)
+        conn = _open_ready_vibe_db()
+        return _store_verified_pending_track(
+            conn,
+            provider="incompetech",
+            source_track_id=info["source_track_id"],
+            title=str(body.get("title") or info["title"]),
+            creator=info["creator"],
+            license_code=info["license_code"],
+            license_version=info["license_version"],
+            license_url=info["license_url"],
+            source_url=info["source_landing_url"],
+            source_landing_url=info["source_landing_url"],
+            audio_url=info["audio_url"],
+            audio_host=info["audio_url_host"],
+            duration_ms=info["duration_ms"],
+            admin_id=_admin_id(),
+            region_tag=region_tag,
+            category_slug=category_slug,
+            genre=str(body.get("genre") or "").strip()[:40] or None,
+            mood=str(body.get("mood") or info["feel"].split(",")[0]).strip()[:40] or None,
+            attribution=info["attribution"],
+            verification_notes="CC BY 4.0 original work by Kevin MacLeod (incompetech.com). Attribution mandatory; verify before publishing.",
+            extra_meta={"feel": info["feel"], "instruments": info["instruments"], "filename": filename},
+        )
+    except (OpenverseLicenseError, OpenverseError) as exc:
+        return _attach_no_store(error_response(str(exc), 400))
+    except (VibeConfigError, VibeDatabaseUnavailable) as exc:
+        return _attach_no_store(error_response(str(exc), 503))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@vibe_bp.post("/admin/tracks/upload")
+@admin_token_required
+def admin_upload_audio_track():
+    """Upload a single audio file from the Admin Panel into private Backblaze B2.
+
+    Security & licensing rules:
+    - Requires `vibe.import` permission server-side.
+    - Reads file bytes up to the effective size cap and verifies audio magic bytes.
+    - Blocks duplicate SHA-256 audio payloads.
+    - Always stores the uploaded track as `pending_review` / `unverified` so dual
+      rights verification (composition + recording) and publish remain separate steps.
+    """
+    denied = _require_vibe_permission("vibe.import")
+    if denied:
+        return denied
+    admin_id = _admin_id()
+    if not check_vibe_rate_limit("vibe_admin_upload", str(admin_id), max_requests=10, window_seconds=60):
+        return _attach_no_store(error_response("Upload rate limit reached. Please wait a moment.", 429))
+
+    upload_file = request.files.get("file")
+    if upload_file is None or not str(upload_file.filename or "").strip():
+        return _attach_no_store(error_response("Select an audio file to upload.", 400))
+
+    form = request.form
+    title = str(form.get("title") or "").strip()[:180]
+    artist_name = str(form.get("artist_name") or "").strip()[:140]
+    if not title:
+        return _attach_no_store(error_response("Track title is required.", 400))
+    if not artist_name:
+        return _attach_no_store(error_response("Artist name is required.", 400))
+
+    rights_holder = str(form.get("rights_holder") or artist_name).strip()[:140] or artist_name
+    license_code = str(form.get("license_code") or "").strip().lower()
+    if license_code not in _ALLOWED_MANUAL_LICENSES:
+        return _attach_no_store(
+            error_response("license_code must be cc0, pdm, cc-by, or original.", 400)
+        )
+    default_ver, default_lic_url = _ALLOWED_MANUAL_LICENSES[license_code]
+    license_version = str(form.get("license_version") or default_ver).strip()[:20] or default_ver
+
+    raw_lic_url = str(form.get("license_url") or default_lic_url).strip()
+    if raw_lic_url:
+        try:
+            license_url = _valid_https_url_or_none(raw_lic_url) or ""
+        except ValueError:
+            return _attach_no_store(error_response("License URL must be a valid HTTPS URL.", 400))
+    else:
+        license_url = ""
+    if license_code in ("cc0", "pdm", "cc-by") and not license_url:
+        license_url = default_lic_url
+
+    raw_source_url = str(form.get("source_landing_url") or "").strip()
+    if raw_source_url:
+        try:
+            source_landing_url = _valid_https_url_or_none(raw_source_url) or _DEFAULT_MANUAL_LANDING_URL
+        except ValueError:
+            return _attach_no_store(error_response("Source URL must be a valid HTTPS URL.", 400))
+    else:
+        source_landing_url = _DEFAULT_MANUAL_LANDING_URL
+
+    try:
+        cover_url = _valid_https_url_or_none(form.get("cover_url"))
+    except ValueError as exc:
+        return _attach_no_store(error_response(str(exc), 400))
+
+    region_tag = str(form.get("region_tag") or "other").strip().lower()
+    if region_tag not in _ALLOWED_REGION_TAGS:
+        region_tag = "other"
+    cat_slug = str(form.get("category_slug") or "").strip().lower()
+    category_slug = cat_slug if _SLUG_RE.match(cat_slug) else None
+    genre = str(form.get("genre") or "").strip()[:40] or None
+    mood = str(form.get("mood") or "").strip()[:40] or None
+    language = str(form.get("language") or "").strip()[:40] or None
+    rights_notes = str(form.get("rights_notes") or "").strip()[:400]
+
+    attribution = str(form.get("attribution_text") or "").strip()[:400] or None
+    if license_code == "cc-by" and not attribution:
+        attribution = f'"{title}" by {artist_name} — Licensed under CC BY {license_version} ({license_url})'
+    elif not attribution and license_code in ("cc0", "pdm"):
+        attribution = f"{title} — {artist_name} ({license_code.upper()} {license_version})"
+    elif not attribution:
+        attribution = f"{title} — {artist_name}"
+
+    comp_declared = str(form.get("composition_confirmed") or "").strip().lower() in ("1", "true", "yes", "on")
+    rec_declared = str(form.get("recording_confirmed") or "").strip().lower() in ("1", "true", "yes", "on")
+
+    duration_ms = None
+    raw_duration = str(form.get("duration_ms") or "").strip()
+    if raw_duration:
+        try:
+            parsed_dur = int(float(raw_duration))
+            if 0 <= parsed_dur <= _MAX_MANUAL_DURATION_MS:
+                duration_ms = parsed_dur
+        except (TypeError, ValueError):
+            duration_ms = None
+
+    conn = None
+    uploaded_key: str | None = None
+    b2 = None
+    job_id = None
+    try:
+        conn = _open_ready_vibe_db()
+        settings = _read_settings(conn)
+        if not settings["imports_enabled"]:
+            return _attach_no_store(error_response("Music uploads are currently paused in Vibe Settings.", 403))
+
+        b2_cfg = get_vibe_b2_config()
+        if not b2_cfg.is_configured:
+            return _attach_no_store(error_response("Backblaze B2 is not configured yet.", 503))
+
+        max_import_bytes = min(b2_cfg.max_import_bytes, int(settings["max_import_mb"]) * 1024 * 1024)
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = upload_file.stream.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_import_bytes:
+                max_mb = max(1, int(max_import_bytes // (1024 * 1024)))
+                return _attach_no_store(error_response(f"Audio file exceeds the {max_mb} MB upload limit.", 413))
+            chunks.append(chunk)
+        audio_bytes = b"".join(chunks)
+        if not audio_bytes:
+            return _attach_no_store(error_response("Uploaded audio file is empty.", 400))
+
+        ext = sniff_audio_extension(audio_bytes[:32])
+        if not ext:
+            return _attach_no_store(
+                error_response(
+                    "Invalid audio file. Upload a valid MP3, M4A, OGG, FLAC, WAV, AAC, or WEBM file.",
+                    400,
+                )
+            )
+
+        client_ct = str(upload_file.mimetype or "").split(";", 1)[0].strip().lower()
+        canonical_mime = EXT_TO_CANONICAL_MIME[ext]
+        if client_ct in ALLOWED_AUDIO_MIME_TYPES and ALLOWED_AUDIO_MIME_TYPES[client_ct] == ext:
+            canonical_mime = client_ct
+
+        audio_sha256 = hashlib.sha256(audio_bytes).hexdigest()
+        safe_orig_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(upload_file.filename or f"track.{ext}"))[:80]
+        source_track_id = f"{safe_orig_name}:{audio_sha256[:12]}"
+
+        dup_hash = conn.execute(
+            "SELECT id, status, title FROM vibe_tracks WHERE audio_sha256 = ? LIMIT 1",
+            (audio_sha256,),
+        ).fetchone()
+        if dup_hash:
+            return _attach_no_store(
+                error_response(
+                    f"This audio file already exists in catalogue ({dup_hash[2]}).",
+                    409,
+                    data={"track_id": dup_hash[0], "status": dup_hash[1]},
+                )
+            )
+
+        job_id = str(uuid.uuid4())
+        now = _utc_now_iso()
+        conn.execute(
+            """
+            INSERT INTO vibe_import_jobs
+                (id, provider, provider_track_id, requested_by_admin_id, state, bytes_downloaded, created_at, updated_at)
+            VALUES (?, 'manual_upload', ?, ?, 'importing', ?, ?, ?)
+            """,
+            (job_id, source_track_id, admin_id, len(audio_bytes), now, now),
+        )
+        conn.commit()
+
+        track_id = str(uuid.uuid4())
+        dt = datetime.datetime.now(datetime.timezone.utc)
+        object_key = f"tracks/{dt.year:04d}/{dt.month:02d}/{track_id}.{ext}"
+        b2 = BackblazeB2Client(b2_cfg)
+        uploaded = b2.put_audio_object(
+            object_key,
+            audio_bytes,
+            canonical_mime,
+            metadata={
+                "vibe-track-id": track_id,
+                "source-provider": "manual_upload",
+                "license": license_code,
+            },
+        )
+        uploaded_key = uploaded["object_key"]
+
+        note_parts = ["Uploaded via Admin Panel."]
+        if comp_declared and rec_declared:
+            note_parts.append("Uploader declared both composition and recording commercial rights.")
+        if rights_notes:
+            note_parts.append(rights_notes)
+        note_parts.append("Review in License Verification before publishing.")
+        verification_notes = " ".join(note_parts)[:500]
+
+        safe_meta = {
+            "upload_filename": safe_orig_name,
+            "uploader_admin_id": admin_id,
+            "composition_declared": comp_declared,
+            "recording_declared": rec_declared,
+        }
+        now_done = _utc_now_iso()
+        conn.execute(
+            """
+            INSERT INTO vibe_tracks (
+                id, title, artist_name, album_title, genre, mood, language, region_tag,
+                category_slug, is_featured, rights_holder, composition_verified, recording_verified,
+                duration_ms, audio_object_key, audio_mime_type, audio_size_bytes,
+                audio_sha256, audio_etag, cover_url, source_provider, source_track_id,
+                source_url, source_landing_url, status, is_active, submitted_by_admin_id,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, 0, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, 'manual_upload', ?, ?, ?, 'pending_review', 1, ?, ?, ?)
+            """,
+            (
+                track_id,
+                title,
+                artist_name,
+                genre,
+                mood,
+                language,
+                region_tag,
+                category_slug,
+                rights_holder,
+                duration_ms,
+                uploaded["object_key"],
+                uploaded["content_type"],
+                uploaded["size_bytes"],
+                uploaded["sha256"],
+                uploaded["etag"],
+                cover_url,
+                source_track_id,
+                source_landing_url,
+                source_landing_url,
+                admin_id,
+                now_done,
+                now_done,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO vibe_track_licenses (
+                id, track_id, license_code, license_version, license_url, license_status,
+                source_provider, source_name, source_landing_url, source_audio_url_host,
+                creator_name, creator_url, rights_holder, composition_verified, recording_verified,
+                attribution_text, verification_notes, raw_metadata_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 'unverified', 'manual_upload', 'admin_panel', ?, 'admin-upload', ?, NULL, ?, 0, 0, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(uuid.uuid4()),
+                track_id,
+                license_code,
+                license_version,
+                license_url,
+                source_landing_url,
+                artist_name,
+                rights_holder,
+                attribution,
+                verification_notes,
+                _json.dumps(safe_meta),
+                now_done,
+                now_done,
+            ),
+        )
+        conn.execute(
+            "UPDATE vibe_import_jobs SET track_id = ?, state = 'awaiting_approval', bytes_downloaded = ?, error_message = NULL, updated_at = ? WHERE id = ?",
+            (track_id, uploaded["size_bytes"], now_done, job_id),
+        )
+        conn.commit()
+        _audit(
+            conn,
+            admin_id,
+            "vibe_track_upload",
+            "vibe_track",
+            track_id,
+            f"Uploaded {safe_orig_name} ({uploaded['size_bytes']} B, {license_code}) as pending_review",
+        )
+        return _attach_no_store(
+            success_response(
+                {
+                    "track_id": track_id,
+                    "job_id": job_id,
+                    "title": title,
+                    "status": "pending_review",
+                    "license_status": "unverified",
+                    "size_bytes": uploaded["size_bytes"],
+                    "mime_type": uploaded["content_type"],
+                    "duration_ms": duration_ms,
+                },
+                message="Music file uploaded for license verification and approval",
+                code=201,
+            )
+        )
+    except (VibeStorageError, sqlite3.IntegrityError) as exc:
+        if uploaded_key and b2 is not None:
+            try:
+                b2.delete_object(uploaded_key)
+            except Exception:
+                logger.warning("Failed to rollback B2 object %s after upload error", uploaded_key)
+        if conn is not None and job_id:
+            try:
+                conn.execute(
+                    "UPDATE vibe_import_jobs SET state = 'failed', error_message = ?, updated_at = ? WHERE id = ?",
+                    (str(exc)[:300] or type(exc).__name__, _utc_now_iso(), job_id),
+                )
+                conn.commit()
+            except Exception:
+                pass
+        return _attach_no_store(error_response(str(exc) or "Audio upload failed.", 400))
+    except VibeConfigError as exc:
+        return _attach_no_store(error_response(str(exc), 503))
+    except VibeDatabaseUnavailable:
+        if uploaded_key and b2 is not None:
+            try:
+                b2.delete_object(uploaded_key)
+            except Exception:
+                logger.warning("Failed to rollback B2 object %s after DB error", uploaded_key)
         return _attach_no_store(error_response("JDLX Vibe database is temporarily unavailable.", 503))
     finally:
         if conn is not None:

@@ -29,6 +29,30 @@ export {
   sanitizeHttpsUrl,
 }
 
+export async function fetchVibeCategories({ signal } = {}) {
+  const res = await apiFetch('/vibe/categories', { signal })
+  let payload = null
+  try {
+    payload = await res.json()
+  } catch {
+    payload = null
+  }
+  if (!res.ok || !payload?.success) {
+    return []
+  }
+  const rows = Array.isArray(payload?.data?.categories) ? payload.data.categories : []
+  return rows
+    .filter((c) => c && typeof c.slug === 'string' && typeof c.name === 'string')
+    .map((c) => ({
+      id: c.slug,
+      slug: c.slug,
+      label: c.name,
+      region_tag: c.region_tag || null,
+      published_count: Number(c.published_count || 0),
+      is_featured: Boolean(c.is_featured),
+    }))
+}
+
 export async function fetchVibeTracks({
   q = '',
   category = 'all',
@@ -41,10 +65,17 @@ export async function fetchVibeTracks({
   params.set('limit', String(Math.max(1, Math.min(50, limit))))
   const cleanQ = String(q || '').trim()
   if (cleanQ) params.set('q', cleanQ)
-  const catParams = buildVibeCategoryParams(category)
-  Object.entries(catParams).forEach(([k, v]) => {
-    if (v) params.set(k, v)
-  })
+  const cleanCat = String(category || 'all').trim().toLowerCase()
+  if (cleanCat && cleanCat !== 'all') {
+    const catParams = buildVibeCategoryParams(cleanCat)
+    if (Object.keys(catParams).length > 0) {
+      Object.entries(catParams).forEach(([k, v]) => {
+        if (v) params.set(k, v)
+      })
+    } else {
+      params.set('category', cleanCat)
+    }
+  }
 
   const res = await apiFetch(`/vibe/tracks?${params.toString()}`, { signal })
   let payload = null

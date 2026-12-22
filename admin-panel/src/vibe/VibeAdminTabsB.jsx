@@ -92,9 +92,9 @@ export function VibeCategoriesTab({ categories, canPublish, onReloadCategories, 
       <div className="space-y-2">
         {(categories || []).map((cat, idx) => (
           <div key={cat.id} className={`${CARD_CLS} flex flex-col sm:flex-row sm:items-center justify-between gap-3`}>
-            <div>
+            <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
-                <p className="text-sm font-bold text-white">{cat.name}</p>
+                <p className="text-sm font-bold text-white break-words">{cat.name}</p>
                 <span className="text-[11px] font-mono text-slate-500">/{cat.slug}</span>
                 <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${cat.is_enabled ? 'bg-emerald-500/15 text-emerald-300' : 'bg-rose-500/15 text-rose-300'}`}>
                   {cat.is_enabled ? 'Enabled' : 'Disabled'}
@@ -105,13 +105,13 @@ export function VibeCategoriesTab({ categories, canPublish, onReloadCategories, 
                   </span>
                 )}
               </div>
-              <p className="text-xs text-slate-400 mt-1">
+              <p className="text-xs text-slate-400 mt-1 break-words">
                 {cat.description || '—'} · Published: <strong>{cat.published_count ?? 0}</strong> / Total: {cat.total_count ?? 0}
                 {(cat.published_count ?? 0) === 0 ? ' (hidden from listeners until populated)' : ''}
               </p>
             </div>
             {canPublish && (
-              <div className="flex flex-wrap gap-1.5 shrink-0">
+              <div className="flex w-full flex-wrap gap-1.5 shrink-0 sm:w-auto">
                 <button type="button" className={BTN_SECONDARY} disabled={idx === 0} onClick={() => handleMove(idx, -1)} aria-label="Move up"><ArrowUp className="w-3.5 h-3.5" /></button>
                 <button type="button" className={BTN_SECONDARY} disabled={idx === categories.length - 1} onClick={() => handleMove(idx, 1)} aria-label="Move down"><ArrowDown className="w-3.5 h-3.5" /></button>
                 <button type="button" className={BTN_SECONDARY} onClick={() => handleToggle(cat, 'is_featured')}>
@@ -160,25 +160,25 @@ export function VibeAnalyticsTab({ onNotify }) {
       </div>
 
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className={CARD_CLS}>
-          <p className="text-xs uppercase font-bold text-slate-400">Stream URLs Issued</p>
-          <p className="mt-1.5 text-2xl font-black text-white tabular-nums">{data?.summary?.total_plays ?? '—'}</p>
+        <div className={`${CARD_CLS} min-w-0`}>
+          <p className="text-[11px] sm:text-xs uppercase font-bold text-slate-400 break-words">Stream URLs Issued</p>
+          <p className="mt-1.5 text-xl sm:text-2xl font-black text-white tabular-nums break-words">{data?.summary?.total_plays ?? '—'}</p>
         </div>
-        <div className={CARD_CLS}>
-          <p className="text-xs uppercase font-bold text-slate-400">Playback Errors</p>
-          <p className="mt-1.5 text-2xl font-black text-rose-400 tabular-nums">{data?.summary?.total_playback_errors ?? '—'}</p>
+        <div className={`${CARD_CLS} min-w-0`}>
+          <p className="text-[11px] sm:text-xs uppercase font-bold text-slate-400 break-words">Playback Errors</p>
+          <p className="mt-1.5 text-xl sm:text-2xl font-black text-rose-400 tabular-nums break-words">{data?.summary?.total_playback_errors ?? '—'}</p>
         </div>
-        <div className={CARD_CLS}>
-          <p className="text-xs uppercase font-bold text-slate-400">Estimated Bandwidth</p>
-          <p className="mt-1.5 text-2xl font-black text-amber-400 tabular-nums">{formatBytes(data?.summary?.estimated_bandwidth_bytes)}</p>
-          <p className="text-[11px] text-slate-500 mt-0.5">Actual B2 egress requires dashboard</p>
+        <div className={`${CARD_CLS} min-w-0`}>
+          <p className="text-[11px] sm:text-xs uppercase font-bold text-slate-400 break-words">Estimated Bandwidth</p>
+          <p className="mt-1.5 text-xl sm:text-2xl font-black text-amber-400 tabular-nums break-words">{formatBytes(data?.summary?.estimated_bandwidth_bytes)}</p>
+          <p className="text-[11px] text-slate-500 mt-0.5 break-words">Actual B2 egress requires dashboard</p>
         </div>
-        <div className={CARD_CLS}>
-          <p className="text-xs uppercase font-bold text-slate-400">Import Success Rate</p>
-          <p className="mt-1.5 text-2xl font-black text-emerald-400 tabular-nums">
+        <div className={`${CARD_CLS} min-w-0`}>
+          <p className="text-[11px] sm:text-xs uppercase font-bold text-slate-400 break-words">Import Success Rate</p>
+          <p className="mt-1.5 text-xl sm:text-2xl font-black text-emerald-400 tabular-nums break-words">
             {data?.imports?.success_rate_pct != null ? `${data.imports.success_rate_pct}%` : '—'}
           </p>
-          <p className="text-[11px] text-slate-500 mt-0.5">
+          <p className="text-[11px] text-slate-500 mt-0.5 break-words">
             {data?.imports?.succeeded ?? 0} ok / {data?.imports?.failed ?? 0} failed / {data?.imports?.rejected ?? 0} rejected
           </p>
         </div>
@@ -189,17 +189,19 @@ export function VibeAnalyticsTab({ onNotify }) {
         {daily.length === 0 ? (
           <p className="text-xs text-slate-500 py-6 text-center">No streaming activity recorded yet.</p>
         ) : (
-          <div className="flex items-end gap-2 h-36 pt-2">
-            {daily.map((d) => {
-              const pct = Math.max(6, Math.round((Number(d.streams || 0) / maxStream) * 100))
-              return (
-                <div key={d.day_utc} className="flex-1 flex flex-col items-center gap-1 min-w-0">
-                  <span className="text-[10px] text-slate-400 tabular-nums">{d.streams}</span>
-                  <div className="w-full rounded-t-md bg-amber-500/80" style={{ height: `${pct}%` }} title={`${d.day_utc}: ${d.streams} streams, ${d.errors} errors`} />
-                  <span className="text-[9px] text-slate-500 truncate w-full text-center">{String(d.day_utc).slice(5)}</span>
-                </div>
-              )
-            })}
+          <div className="overflow-x-auto">
+            <div className="flex items-end gap-2 h-36 min-w-[420px] pt-2">
+              {daily.map((d) => {
+                const pct = Math.max(6, Math.round((Number(d.streams || 0) / maxStream) * 100))
+                return (
+                  <div key={d.day_utc} className="flex-1 flex flex-col items-center gap-1 min-w-0">
+                    <span className="text-[10px] text-slate-400 tabular-nums">{d.streams}</span>
+                    <div className="w-full rounded-t-md bg-amber-500/80" style={{ height: `${pct}%` }} title={`${d.day_utc}: ${d.streams} streams, ${d.errors} errors`} />
+                    <span className="text-[9px] text-slate-500 truncate w-full text-center">{String(d.day_utc).slice(5)}</span>
+                  </div>
+                )
+              })}
+            </div>
           </div>
         )}
       </div>
@@ -212,9 +214,9 @@ export function VibeAnalyticsTab({ onNotify }) {
           ) : (
             <ul className="space-y-1.5 text-xs">
               {data.trending_tracks.map((t) => (
-                <li key={t.id} className="flex items-center justify-between border-b border-white/5 pb-1.5">
-                  <span className="truncate text-white font-semibold">{t.title}</span>
-                  <span className="text-amber-400 font-bold tabular-nums">{t.plays}</span>
+                <li key={t.id} className="flex items-center justify-between gap-2 border-b border-white/5 pb-1.5">
+                  <span className="min-w-0 truncate text-white font-semibold">{t.title}</span>
+                  <span className="shrink-0 text-amber-400 font-bold tabular-nums">{t.plays}</span>
                 </li>
               ))}
             </ul>
@@ -227,9 +229,9 @@ export function VibeAnalyticsTab({ onNotify }) {
           ) : (
             <ul className="space-y-1.5 text-xs">
               {data.popular_categories.map((c) => (
-                <li key={c.category} className="flex items-center justify-between border-b border-white/5 pb-1.5">
-                  <span className="text-white font-semibold">{c.category}</span>
-                  <span className="text-slate-400 tabular-nums">{c.tracks} tracks · {c.plays} streams</span>
+                <li key={c.category} className="flex items-center justify-between gap-2 border-b border-white/5 pb-1.5">
+                  <span className="min-w-0 truncate text-white font-semibold">{c.category}</span>
+                  <span className="shrink-0 text-right text-slate-400 tabular-nums">{c.tracks} tracks · {c.plays} streams</span>
                 </li>
               ))}
             </ul>
@@ -266,12 +268,12 @@ export function VibeStorageTab({ onNotify }) {
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
-        <div>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
           <h3 className="text-lg font-black text-white">Storage & Usage</h3>
           <p className="text-xs text-slate-400">Free-tier safeguards only. Never auto-upgrades billing or provider spending caps.</p>
         </div>
-        <button type="button" className={BTN_SECONDARY} onClick={load} disabled={loading}>
+        <button type="button" className={`${BTN_SECONDARY} shrink-0`} onClick={load} disabled={loading}>
           <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} /> Refresh
         </button>
       </div>
@@ -293,7 +295,7 @@ export function VibeStorageTab({ onNotify }) {
           <div className="mt-2 h-2 w-full rounded-full bg-white/10 overflow-hidden">
             <div className="h-full bg-amber-500" style={{ width: `${storPct}%` }} />
           </div>
-          <p className="mt-2 text-xs text-slate-400">
+          <p className="mt-2 text-xs text-slate-400 break-words">
             Bucket: {b2.bucket || 'jdlx-vibe-audio'} ({b2.region || 'eu-central-003'}) · Objects tracked: {b2.objects_tracked_in_db ?? 0} · Reachable: {String(Boolean(b2.reachable))}
           </p>
         </div>
@@ -306,7 +308,7 @@ export function VibeStorageTab({ onNotify }) {
           <div className="mt-2 h-2 w-full rounded-full bg-white/10 overflow-hidden">
             <div className={`h-full ${egressPct >= 80 ? 'bg-rose-500' : 'bg-emerald-500'}`} style={{ width: `${egressPct}%` }} />
           </div>
-          <p className="mt-2 text-xs text-slate-400">
+          <p className="mt-2 text-xs text-slate-400 break-words">
             Total estimated egress: {formatBytes(bw.estimated_total_bytes)} · Rate limit: {data?.limits?.stream_rate_per_min ?? '—'}/min, {data?.limits?.stream_rate_per_hour ?? '—'}/hr
           </p>
         </div>
@@ -318,9 +320,9 @@ export function VibeStorageTab({ onNotify }) {
           <p className="text-[11px] text-slate-500 mb-2">Provider disk size requires Turso dashboard; exact row counts shown below.</p>
           <ul className="space-y-1 text-xs">
             {Object.entries(data?.turso_db?.table_row_counts || {}).map(([tbl, count]) => (
-              <li key={tbl} className="flex justify-between border-b border-white/5 pb-1">
-                <span className="font-mono text-slate-300">{tbl}</span>
-                <span className="font-bold text-white tabular-nums">{count ?? '—'}</span>
+              <li key={tbl} className="flex justify-between gap-2 border-b border-white/5 pb-1">
+                <span className="min-w-0 break-all font-mono text-slate-300">{tbl}</span>
+                <span className="shrink-0 font-bold text-white tabular-nums">{count ?? '—'}</span>
               </li>
             ))}
           </ul>
@@ -364,8 +366,8 @@ export function VibeLogsTab({ onNotify }) {
     <div className="space-y-4">
       <div className={`${CARD_CLS} flex flex-wrap items-center justify-between gap-3`}>
         <h3 className="text-lg font-black text-white">Vibe Activity Logs</h3>
-        <div className="flex gap-2">
-          <select className="rounded-xl border border-white/10 bg-[#0a0c0f] px-3 py-2 text-xs text-white" value={actionType} onChange={(e) => setActionType(e.target.value)}>
+        <div className="flex max-w-full flex-wrap gap-2">
+          <select className="min-w-0 max-w-full flex-1 rounded-xl border border-white/10 bg-[#0a0c0f] px-3 py-2 text-xs text-white sm:flex-none" value={actionType} onChange={(e) => setActionType(e.target.value)}>
             <option value="">All Actions</option>
             <option value="vibe_track_import">Imports</option>
             <option value="vibe_license_update">License Updates</option>
@@ -382,7 +384,7 @@ export function VibeLogsTab({ onNotify }) {
       </div>
 
       <div className={`${CARD_CLS} overflow-x-auto`}>
-        <table className="w-full text-left text-xs">
+        <table className="w-full min-w-[620px] text-left text-xs">
           <thead>
             <tr className="border-b border-white/10 text-slate-400">
               <th className="py-2 pr-3">Timestamp</th>
@@ -410,7 +412,7 @@ export function VibeLogsTab({ onNotify }) {
       </div>
 
       {total > 30 && (
-        <div className="flex items-center justify-between text-xs text-slate-400">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
           <span>Total: {total}</span>
           <div className="flex gap-2">
             <button type="button" className={BTN_SECONDARY} disabled={page <= 1} onClick={() => { setPage(page - 1); load(page - 1) }}>Prev</button>
@@ -464,27 +466,27 @@ export function VibeSettingsTab({ onNotify }) {
 
         <div className="mt-4 space-y-3 text-sm">
           <label className="flex items-center justify-between gap-3 rounded-xl border border-white/10 p-3">
-            <span>
+            <span className="min-w-0">
               <strong className="block text-white">JDLX Vibe Available</strong>
               <span className="text-xs text-slate-400">Master toggle for music catalogue and streaming</span>
             </span>
-            <input type="checkbox" disabled={!canEdit} checked={Boolean(settings.vibe_enabled)} onChange={(e) => setSettings({ ...settings, vibe_enabled: e.target.checked })} />
+            <input type="checkbox" className="shrink-0" disabled={!canEdit} checked={Boolean(settings.vibe_enabled)} onChange={(e) => setSettings({ ...settings, vibe_enabled: e.target.checked })} />
           </label>
 
           <label className="flex items-center justify-between gap-3 rounded-xl border border-white/10 p-3">
-            <span>
+            <span className="min-w-0">
               <strong className="block text-white">Music Imports Enabled</strong>
               <span className="text-xs text-slate-400">Allow authorized admins to import verified CC0 Openverse tracks</span>
             </span>
-            <input type="checkbox" disabled={!canEdit} checked={Boolean(settings.imports_enabled)} onChange={(e) => setSettings({ ...settings, imports_enabled: e.target.checked })} />
+            <input type="checkbox" className="shrink-0" disabled={!canEdit} checked={Boolean(settings.imports_enabled)} onChange={(e) => setSettings({ ...settings, imports_enabled: e.target.checked })} />
           </label>
 
           <label className="flex items-center justify-between gap-3 rounded-xl border border-white/10 p-3">
-            <span>
+            <span className="min-w-0">
               <strong className="block text-white">Vibe Maintenance Mode</strong>
               <span className="text-xs text-slate-400">Pause listener access cleanly without affecting chat</span>
             </span>
-            <input type="checkbox" disabled={!canEdit} checked={Boolean(settings.maintenance_mode)} onChange={(e) => setSettings({ ...settings, maintenance_mode: e.target.checked })} />
+            <input type="checkbox" className="shrink-0" disabled={!canEdit} checked={Boolean(settings.maintenance_mode)} onChange={(e) => setSettings({ ...settings, maintenance_mode: e.target.checked })} />
           </label>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -501,7 +503,7 @@ export function VibeSettingsTab({ onNotify }) {
             </label>
           </div>
 
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 pt-1">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
             <label className="text-xs text-slate-400 space-y-1">
               <span>Stream / min</span>
               <input type="number" min={1} max={120} className={INPUT_CLS} disabled={!canEdit} value={settings.stream_rate_per_min} onChange={(e) => setSettings({ ...settings, stream_rate_per_min: Number(e.target.value) })} />
@@ -521,8 +523,8 @@ export function VibeSettingsTab({ onNotify }) {
           </div>
         </div>
 
-        <div className="mt-4 flex items-center justify-between gap-3">
-          {!canEdit && <span className="text-xs text-amber-300">Read-only (requires <code>vibe.settings</code> permission).</span>}
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
+          {!canEdit && <span className="min-w-0 text-xs text-amber-300">Read-only (requires <code>vibe.settings</code> permission).</span>}
           <button type="submit" className={`${BTN_PRIMARY} ml-auto`} disabled={!canEdit || saving}>
             <Save className="w-3.5 h-3.5" /> {saving ? 'Saving…' : 'Save Vibe Settings'}
           </button>
