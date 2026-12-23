@@ -2792,6 +2792,18 @@ html, body {
     max-height: calc(var(--app-vv-height, 100dvh) - 0.5rem) !important;
   }
 
+  /* Full-screen lock gates are the exception: shrinking them above the
+     keyboard would expose the locked chat behind the gate. They stay
+     full-screen/opaque and shift their content up via --app-keyboard-inset
+     padding instead (see ChatLockGate). */
+  html[data-keyboard-open="true"] [role="dialog"].fixed.inset-0.vv-fullscreen-lock,
+  html[data-keyboard-open="true"] [role="alertdialog"].fixed.inset-0.vv-fullscreen-lock {
+    top: 0 !important;
+    bottom: 0 !important;
+    height: auto !important;
+    max-height: none !important;
+  }
+
   /* Inputs ---------------------------------------------------------------- */
   .ui-input {
     width: 100%;

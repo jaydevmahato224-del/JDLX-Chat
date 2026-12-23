@@ -192,6 +192,7 @@ import {
   syncNativeNotificationDisplayNames,
   syncNativeNotificationPreview,
   syncNativeRoomCryptoKeys,
+  syncNativeLockedRooms,
 } from '../utils/callNative'
 import { syncSwNotificationMeta } from '../utils/swNotificationMeta'
 import {
@@ -4005,6 +4006,13 @@ export default function ChatConversation({ isVibeRoute = false }) {
   const isActiveChatLocked = Boolean(
     activeRoomId && lockedRoomIds.has(String(activeRoomId)) && !isChatUnlockedInSession(activeRoomId)
   )
+  useEffect(() => {
+    if (!isCapacitorNative() || !loadedContactOwner) return
+    const uid = String(loadedContactOwner)
+    const lockedMap = {}
+    for (const id of getLockedRoomIds(uid)) lockedMap[String(id)] = true
+    syncNativeLockedRooms(uid, JSON.stringify(lockedMap)).catch(() => {})
+  }, [loadedContactOwner, lockedRoomIds])
   const handleCloseLockedChat = useCallback(() => {
     setMobileView('list')
     useChatStore.setState({
@@ -4024,6 +4032,27 @@ export default function ChatConversation({ isVibeRoute = false }) {
     const fromReconnect = sameId(useChatStore.getState().reconnectOpenedRoomId, target.id)
     useChatStore.getState().selectConversation(target, { fromReconnect })
   }, [])
+
+  // Invariant: a locked room holds no decrypted content in state/DOM behind
+  // the gate. Covers locks that engage while the room is already open
+  // (App Lock relock, cross-tab lock, locking from the list on desktop);
+  // the open-path already starts empty via selectConversation. Unlocking
+  // refetches through selectConversation, so nothing here is lost.
+  useEffect(() => {
+    if (!isActiveChatLocked) return
+    useChatStore.setState((state) => {
+      if (!state.messages?.length && !state.roomCalls?.length && !state.peerTyping && !state.peerOnline) return state
+      return {
+        messages: [],
+        roomCalls: [],
+        roomCallsRoomId: null,
+        peerTyping: false,
+        peerTypingUser: null,
+        peerOnline: false,
+        _peerPresenceKnown: false,
+      }
+    })
+  }, [isActiveChatLocked])
   const [showEmojiPicker, setShowEmojiPicker] = useState(false)
   const [showMobileListMenu, setShowMobileListMenu] = useState(false)
   const [showMobileChatMenu, setShowMobileChatMenu] = useState(false)
@@ -4852,7 +4881,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
   })
 
   const syncVisibleRoom = useEffectEvent(({ wake = false } = {}) => {
-    if (!activeRoomId || isVibeRoute || (mobileView !== 'chat' && !isWideChatViewport())) return
+    if (!activeRoomId || isActiveChatLocked || isVibeRoute || (mobileView !== 'chat' && !isWideChatViewport())) return
     if (featureFlags?.secret_capsule !== false) fetchRoomCapsules(activeRoomId)
     if (wake) {
       fetchRoomMessages(activeRoomId)
@@ -5223,6 +5252,14 @@ export default function ChatConversation({ isVibeRoute = false }) {
   // 2a. Synchronize active room messages when activeRoomId initializes or changes
   const initialRoomFetchedRef = useRef(null)
   useEffect(() => {
+    if (isActiveChatLocked) {
+      // Do not fetch or hydrate while the lock gate is up. Reset so the
+      // unlocked room loads once the user passes the gate.
+      if (activeRoomId && initialRoomFetchedRef.current === activeRoomId) {
+        initialRoomFetchedRef.current = null
+      }
+      return
+    }
     if (
       activeRoomId
       && initialRoomFetchedRef.current !== activeRoomId
@@ -5233,17 +5270,18 @@ export default function ChatConversation({ isVibeRoute = false }) {
       fetchRoomMessages(activeRoomId, { joinExisting: true, callsRequested: true })
       fetchRoomCalls(activeRoomId, { joinExisting: true }).catch(() => {})
     }
-  }, [activeRoomId, mobileView, fetchRoomMessages, fetchRoomCalls, hydrateCachedMessages])
+  }, [activeRoomId, mobileView, isActiveChatLocked, fetchRoomMessages, fetchRoomCalls, hydrateCachedMessages])
 
   // 2b. Realtime for the open room: messages, typing, presence, read receipts.
   // On a phone, do not subscribe until the conversation pane is actually open;
   // otherwise realtime read receipts mark messages read from the list screen.
   useEffect(() => {
     if (!activeRoomId) return undefined
+    if (isActiveChatLocked) return undefined
     if (!isWideChatViewport() && mobileView !== 'chat') return undefined
     startRealtime()
     return () => stopRealtime()
-  }, [activeRoomId, mobileView, startRealtime, stopRealtime])
+  }, [activeRoomId, mobileView, isActiveChatLocked, startRealtime, stopRealtime])
 
   // 2b-1. Incoming-call watcher: polls for a ringing call in ANY of this
   // user's chats, so a call rings even when its conversation (or no
@@ -6439,6 +6477,48 @@ export default function ChatConversation({ isVibeRoute = false }) {
     }
   }, [applyRotationToFile, compressImageFile])
 
+  // Optimistic bubbles only ever render at ~300px, but they pointed at the
+  // full-resolution original: iOS/Android kept that full-size decoded raster
+  // alive for the whole upload (and in the decode cache after a cancel),
+  // which could get the PWA process killed when the room re-rendered.
+  // Swap the bubble to a small thumbnail blob instead. The upload payload
+  // (_rawFile), preview modal, encryption and retry all keep the original
+  // file untouched; this only changes what the bubble <img> decodes.
+  const createBubbleThumbUrl = useCallback(async (file) => {
+    try {
+      if (!file || file.type === 'image/gif' || typeof createImageBitmap !== 'function') return null
+      const dims = await readImageDimensionsFromFile(file)
+      const longest = Math.max(Number(dims?.width) || 0, Number(dims?.height) || 0)
+      if (!longest || longest <= 720) return null
+      const scale = 720 / longest
+      const targetW = Math.max(1, Math.round(dims.width * scale))
+      const targetH = Math.max(1, Math.round(dims.height * scale))
+      let bmp = null
+      try {
+        bmp = await createImageBitmap(file, {
+          imageOrientation: 'from-image',
+          resizeWidth: targetW,
+          resizeHeight: targetH,
+          resizeQuality: 'high',
+        })
+        const canvas = document.createElement('canvas')
+        canvas.width = bmp.width || targetW
+        canvas.height = bmp.height || targetH
+        const ctx = canvas.getContext('2d', { alpha: false })
+        if (!ctx) return null
+        ctx.fillStyle = '#ffffff'
+        ctx.fillRect(0, 0, canvas.width, canvas.height)
+        ctx.drawImage(bmp, 0, 0)
+        const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.82))
+        return blob ? URL.createObjectURL(blob) : null
+      } finally {
+        try { bmp?.close?.() } catch {}
+      }
+    } catch {
+      return null
+    }
+  }, [])
+
   // Pass the room explicitly for batch uploads so switching conversations
   // mid-upload cannot redirect later files into the new room.
   // Size-aware upload deadline (min 60s, max 10m, assumes >= ~64 KB/s).
@@ -7458,6 +7538,32 @@ export default function ChatConversation({ isVibeRoute = false }) {
                   try { URL.revokeObjectURL(oldUrl) } catch {}
                 }, 120)
               }
+            }
+          }
+          // Show a small thumbnail in the bubble instead of decoding the
+          // full-resolution original for the whole upload (see
+          // createBubbleThumbUrl). Payload (_rawFile) is untouched.
+          if (cancelledUploadsRef.current.has(entry.tempId)) {
+            cancelledUploadsRef.current.delete(entry.tempId)
+            return
+          }
+          const thumbUrl = await createBubbleThumbUrl(finalMsg._rawFile)
+          if (thumbUrl) {
+            if (cancelledUploadsRef.current.has(entry.tempId)) {
+              cancelledUploadsRef.current.delete(entry.tempId)
+              try { URL.revokeObjectURL(thumbUrl) } catch {}
+              return
+            }
+            const previousPreviewUrl = finalMsg._previewUrl
+            updateMessageUploadState(entry.tempId, {
+              _previewUrl: thumbUrl,
+              media_url: thumbUrl,
+            })
+            finalMsg = { ...finalMsg, _previewUrl: thumbUrl, media_url: thumbUrl }
+            if (previousPreviewUrl && previousPreviewUrl !== thumbUrl && previousPreviewUrl.startsWith('blob:')) {
+              setTimeout(() => {
+                try { URL.revokeObjectURL(previousPreviewUrl) } catch {}
+              }, 300)
             }
           }
           await uploadSingleMediaWithProgress(finalMsg, {

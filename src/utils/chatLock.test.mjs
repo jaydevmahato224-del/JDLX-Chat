@@ -89,6 +89,15 @@ test('chat lock UI flows, privacy guards, and swipe width stay consistent', asyn
   assert.match(gate, /disabled=\{busy \|\| lockedOut\}/)
   assert.match(gate, /if \(ok && mountedRef\.current\)/)
 
+  // Keyboard-open viewport shrink must never shrink the lock gate (that
+  // exposed the locked chat behind it): gate carries the exemption marker,
+  // shifts content via --app-keyboard-inset padding, and index.css exempts it.
+  assert.match(gate, /vv-fullscreen-lock/)
+  assert.match(gate, /--app-keyboard-inset/)
+  const indexCss = readFileSync(new URL('../index.css', import.meta.url), 'utf8')
+  assert.match(indexCss, /\[role="dialog"\]\.fixed\.inset-0\.vv-fullscreen-lock/)
+  assert.match(indexCss, /\[role="alertdialog"\]\.fixed\.inset-0\.vv-fullscreen-lock/)
+
   // Setup sheet resets state on close, supports Escape/a11y, and syncs store appLockPin.
   assert.match(gate, /useDialogA11y\(open,/)
   assert.match(gate, /if \(!open\) \{\s*setPin\(''\)\s*setConfirmPin\(''\)\s*setError\(''\)\s*setBusy\(false\)\s*\}/)
@@ -108,6 +117,33 @@ test('chat lock UI flows, privacy guards, and swipe width stay consistent', asyn
   assert.match(store, /if \(isRoomLocked\) return/)
   assert.match(store, /if \(peerMsgs\.length > 0 && !roomStillLocked\)/)
   assert.match(store, /if \(cachedActiveConv && isChatLocked\(uid, cachedActiveConv\.id\) && !isChatUnlockedInSession\(cachedActiveConv\.id\)\)/)
+
+  // Defense in depth: the store itself refuses to hydrate, fetch, subscribe,
+  // merge, or emit receipts/typing/presence for a locked room, even if a
+  // caller effect bypasses selectConversation's early return.
+  assert.match(store, /function isRoomLockedForSession\(get, roomId\) \{[\s\S]{0,220}isChatLocked\(uid, roomId\) && !isChatUnlockedInSession\(roomId\)/)
+  assert.match(store, /hydrateCachedMessages: async[\s\S]{0,300}if \(isRoomLockedForSession\(get, roomId\)\) return/)
+  assert.match(store, /fetchRoomMessages: async[\s\S]{0,300}if \(isRoomLockedForSession\(get, targetRoomId\)\) return/)
+  assert.match(store, /fetchRoomCalls: async[\s\S]{0,300}if \(isRoomLockedForSession\(get, targetRoomId\)\) return \[\]/)
+  assert.match(store, /loadOlderMessages: async[\s\S]{0,400}if \(isRoomLockedForSession\(get, targetRoomId\)\) return/)
+  assert.match(store, /startRealtime: \(\) => \{[\s\S]{0,320}if \(isRoomLockedForSession\(get, roomId\)\) return/)
+  assert.match(store, /event: 'new_message'[\s\S]{0,400}if \(isRoomLockedForSession\(get, roomId\)\) return/)
+  assert.match(store, /event: 'delivery_receipt'[\s\S]{0,160}if \(isRoomLockedForSession\(get, roomId\)\) return/)
+  assert.match(store, /event: 'typing'[\s\S]{0,160}if \(isRoomLockedForSession\(get, roomId\)\) return/)
+  assert.match(store, /event: 'read_receipt'[\s\S]{0,160}if \(isRoomLockedForSession\(get, roomId\)\) return/)
+  assert.match(store, /event: 'reaction'[\s\S]{0,160}if \(isRoomLockedForSession\(get, roomId\)\) return/)
+  assert.match(store, /event: 'message_deleted'[\s\S]{0,160}if \(isRoomLockedForSession\(get, roomId\)\) return/)
+  assert.match(store, /event: 'view_once_consumed'[\s\S]{0,160}if \(isRoomLockedForSession\(get, roomId\)\) return/)
+  assert.match(store, /event: 'sync'[\s\S]{0,160}if \(isRoomLockedForSession\(get, roomId\)\) return/)
+  assert.match(store, /event: 'leave'[\s\S]{0,160}if \(isRoomLockedForSession\(get, roomId\)\) return/)
+  assert.match(store, /status === 'SUBSCRIBED' && myId && !isRoomLockedForSession\(get, roomId\)/)
+  assert.match(store, /while \(!controller\.signal\.aborted && sameId\(get\(\)\.activeRoomId, roomId\) && !isRoomLockedForSession\(get, roomId\)\)/)
+
+  // Conversation effects must not fetch/subscribe while the gate is up, and
+  // engaging a lock mid-session clears any already-loaded content.
+  assert.match(conv, /if \(isActiveChatLocked\) \{\s*\/\/ Do not fetch or hydrate while the lock gate is up/)
+  assert.match(conv, /if \(isActiveChatLocked\) return undefined/)
+  assert.match(conv, /if \(!isActiveChatLocked\) return\s+useChatStore\.setState\(\(state\) => \{[\s\S]{0,420}messages: \[\]/)
 
   // Cross-tab lock changes invalidate the parsed cache.
   assert.match(chatLockSrc, /window\.addEventListener\('storage'/)

@@ -190,7 +190,7 @@ export default function AppLockScreen() {
     <div
       role="alertdialog"
       aria-label="JDLX Chat is locked"
-      className="fixed inset-0 z-[100] flex flex-col items-center justify-center bg-[#090a0c] px-6 py-8 font-sans text-white select-none overflow-y-auto"
+      className="fixed inset-0 z-[100] vv-fullscreen-lock flex flex-col items-center justify-center bg-[#090a0c] px-6 py-8 font-sans text-white select-none overflow-y-auto"
     >
       <div className="mb-5 flex h-14 w-14 items-center justify-center overflow-hidden rounded-2xl border border-white/10 bg-[#14171b] shadow-2xl">
         <img src={officialChatLogo || '/logo192.png'} alt="JDLX Chat" className="h-full w-full object-contain" />

@@ -28,6 +28,7 @@ final class RoomCryptoKeys {
 
     static final String PREF_ROOM_KEYS_DATA = "chat_room_keys_snapshot";
     static final String PREF_DISPLAY_NAMES_DATA = "chat_display_names_snapshot";
+    static final String PREF_LOCKED_ROOMS_DATA = "chat_locked_rooms_snapshot";
     static final String PREF_NOTIFICATION_PREVIEW = "notification_preview_enabled";
 
     private static final String KEY_ALIAS = "jdlx_chat_room_keys_v1";
@@ -120,6 +121,17 @@ final class RoomCryptoKeys {
 
     static void saveDisplayNames(Context context, String userId, String displayNamesJson) throws Exception {
         saveEncrypted(context, PREF_DISPLAY_NAMES_DATA, userId, displayNamesJson);
+    }
+
+    static void saveLockedRooms(Context context, String userId, String lockedRoomsJson) throws Exception {
+        saveEncrypted(context, PREF_LOCKED_ROOMS_DATA, userId, lockedRoomsJson);
+    }
+
+    static boolean isRoomLocked(Context context, String roomId, String recipientId) {
+        if (roomId == null || roomId.isEmpty()) return false;
+        JSONObject map = loadEncrypted(context, PREF_LOCKED_ROOMS_DATA, recipientId);
+        if (map == null) return false;
+        return map.optBoolean(roomId, false);
     }
 
     static boolean isNotificationPreviewEnabled(Context context) {

@@ -121,6 +121,11 @@ public class ChatReplyReceiver extends BroadcastReceiver {
         final String cleanRoomId = roomId.trim();
         final String cleanRecipientId = recipientId != null ? recipientId.trim() : null;
         final Context appContext = context.getApplicationContext();
+        // A locked chat never accepts an inline reply from the notification shade.
+        if (RoomCryptoKeys.isRoomLocked(appContext, cleanRoomId, cleanRecipientId)) {
+            ChatNotificationHelper.cancelForRoom(appContext, cleanRoomId);
+            return;
+        }
         final PendingResult pendingResult = goAsync();
 
         new Thread(() -> {

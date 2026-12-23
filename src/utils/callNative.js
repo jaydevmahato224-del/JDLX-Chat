@@ -65,6 +65,19 @@ export async function syncNativeRoomCryptoKeys(userId, roomKeys) {
   }
 }
 
+/**
+ * Mirror the per-user locked room map to Android so background chat
+ * notifications can hide sender, preview and Reply for locked chats.
+ */
+export async function syncNativeLockedRooms(userId, lockedRooms) {
+  if (!isNative() || !userId) return
+  try {
+    await CallBridge.setLockedRooms({ userId: String(userId), lockedRooms })
+  } catch {
+    /* ignore older native shell */
+  }
+}
+
 export async function syncNativeFullScreenCallUi(enabled) {
   if (!isNative()) return false
   try {

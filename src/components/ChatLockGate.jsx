@@ -129,13 +129,15 @@ export default function ChatLockGate({
 
   return (
     <div
-      className={`fixed inset-0 z-[90] flex flex-col items-center justify-center px-6 ${
+      className={`fixed inset-0 z-[90] vv-fullscreen-lock overflow-y-auto ${
         isLight ? 'bg-[#f6f7f9] text-slate-900' : 'bg-[#090a0c] text-white'
       }`}
+      style={{ paddingBottom: 'var(--app-keyboard-inset, 0px)' }}
       role="dialog"
       aria-modal="true"
       aria-label="Locked chat"
     >
+      <div className="relative flex min-h-full w-full flex-col items-center justify-center px-6 py-10">
       {onClose && (
         <button
           type="button"
@@ -242,6 +244,7 @@ export default function ChatLockGate({
           </form>
         </>
       )}
+      </div>
     </div>
   )
 }

@@ -288,6 +288,20 @@ public class CallBridgePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void setLockedRooms(PluginCall call) {
+        try {
+            RoomCryptoKeys.saveLockedRooms(
+                getContext(),
+                call.getString("userId", ""),
+                call.getString("lockedRooms", "{}")
+            );
+            call.resolve();
+        } catch (Exception e) {
+            call.reject("Could not save locked rooms", e);
+        }
+    }
+
+    @PluginMethod
     public void setFullScreenCallUi(PluginCall call) {
         boolean enabled = Boolean.TRUE.equals(call.getBoolean("enabled", true));
         CallNotificationHelper.prefs(getContext())
@@ -316,6 +330,7 @@ public class CallBridgePlugin extends Plugin {
             editor.remove(CallNicknames.PREF_DATA);
             editor.remove(RoomCryptoKeys.PREF_DISPLAY_NAMES_DATA);
             editor.remove(RoomCryptoKeys.PREF_ROOM_KEYS_DATA);
+            editor.remove(RoomCryptoKeys.PREF_LOCKED_ROOMS_DATA);
         }
         editor.apply();
         call.resolve();

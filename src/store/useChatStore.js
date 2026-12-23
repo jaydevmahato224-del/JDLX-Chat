@@ -1384,6 +1384,14 @@ const previewDecryptCache = new Map()
 // fire two extra API calls on the same small server thread pool.
 let postSendRefreshTimer = null
 
+// A locked room must not fetch, hydrate, subscribe, or send receipts until
+// the user unlocks it for this session via ChatLockGate.
+function isRoomLockedForSession(get, roomId) {
+  const uid = get().chatUser?.id
+  if (!uid || roomId == null) return false
+  return isChatLocked(uid, roomId) && !isChatUnlockedInSession(roomId)
+}
+
 function scheduleConversationsRefresh(get, delayMs = 150) {
   if (conversationsDebounceTimer) return
   conversationsDebounceTimer = setTimeout(() => {
@@ -3826,6 +3834,7 @@ export const useChatStore = create((set, get) => ({
     const uid = get().chatUser?.id
     const roomId = get().activeRoomId
     if (!uid || !roomId) return
+    if (isRoomLockedForSession(get, roomId)) return
 
     const activeConv = get().activeConversation
       || (get().conversations || []).find((c) => sameId(c.id, roomId))
@@ -3854,7 +3863,8 @@ export const useChatStore = create((set, get) => ({
     }
     const combined = pruneMessagesByClearWatermark([...byId.values()], watermark).sort(sortChatMessages)
     const stillHydrating = () => get().messages === snapshot &&
-      sameId(get().chatUser?.id, uid) && sameId(get().activeRoomId, roomId)
+      sameId(get().chatUser?.id, uid) && sameId(get().activeRoomId, roomId) &&
+      !isRoomLockedForSession(get, roomId)
     const decrypted = await mapChatBatches(
       combined, async (m) => {
         if (m && m.raw_message && isMessageLockedPlaceholder(m) && m._attemptedKeySig !== currentKeySig) {
@@ -3873,6 +3883,7 @@ export const useChatStore = create((set, get) => ({
     const token = get().chatToken
     const targetRoomId = roomId || get().activeRoomId
     if (!token || !targetRoomId) return
+    if (isRoomLockedForSession(get, targetRoomId)) return
 
     const roomKey = String(targetRoomId)
     const inFlight = roomMessagesInFlightByRoom.get(roomKey)
@@ -3885,7 +3896,8 @@ export const useChatStore = create((set, get) => ({
 
     const accountId = get().chatUser?.id
     const currentRequest = () => sameId(get().chatUser?.id, accountId) &&
-      sameId(get().activeRoomId, targetRoomId) && roomMessagesInFlightByRoom.get(roomKey) === fetchTask
+      sameId(get().activeRoomId, targetRoomId) && roomMessagesInFlightByRoom.get(roomKey) === fetchTask &&
+      !isRoomLockedForSession(get, targetRoomId)
     const fetchTask = (async () => {
       const existing = sameId(get().activeRoomId, targetRoomId) ? get().messages : []
       const preConv = (
@@ -4187,6 +4199,7 @@ export const useChatStore = create((set, get) => ({
     const targetUserId = get().chatUser?.id
     const current = get().messages
     if (!token || !targetRoomId || !current.length) return
+    if (isRoomLockedForSession(get, targetRoomId)) return
     // Ignore repeated taps while a page is already being fetched.
     if (get().loadingOlderMessages) return
 
@@ -4195,7 +4208,8 @@ export const useChatStore = create((set, get) => ({
     const oldestId = Math.min(...realMsgs.map((m) => m.id))
     const requestVersion = ++olderMessagesRequestVersion
     const isCurrentRequest = () => requestVersion === olderMessagesRequestVersion &&
-      sameId(get().activeRoomId, targetRoomId) && sameId(get().chatUser?.id, targetUserId)
+      sameId(get().activeRoomId, targetRoomId) && sameId(get().chatUser?.id, targetUserId) &&
+      !isRoomLockedForSession(get, targetRoomId)
     set({ loadingOlderMessages: true })
     const SMART_OLDER_LIMIT = 35
     const localOlder = async () => {
@@ -4262,6 +4276,7 @@ export const useChatStore = create((set, get) => ({
     const token = get().chatToken
     const roomId = get().activeRoomId
     if (!token || !roomId) return
+    if (isRoomLockedForSession(get, roomId)) return
     if (get().realtimeAbort && sameId(get().realtimeRoomId, roomId)) return
 
     get().stopRealtime()
@@ -4316,6 +4331,7 @@ export const useChatStore = create((set, get) => ({
             // Anyone who knows a room id can publish here, so ignore the
             // payload and fetch the authoritative message through the API.
             if (!payload || !payload.id) return
+            if (isRoomLockedForSession(get, roomId)) return
             const preFetchMyId = get().chatUser?.id
             const payloadIdNum = Number(payload.id)
             const isFromSelf = isOwnChatMessage(payload, preFetchMyId)
@@ -4394,6 +4410,7 @@ export const useChatStore = create((set, get) => ({
             get().fetchUnreadCount().catch(() => {})
           })
           .on('broadcast', { event: 'delivery_receipt' }, ({ payload }) => {
+            if (isRoomLockedForSession(get, roomId)) return
             const currentMyId = get().chatUser?.id
             const lastDeliveredId = Number(payload?.last_delivered_id)
             if (!payload || !Number.isFinite(lastDeliveredId) || lastDeliveredId <= 0) return
@@ -4413,6 +4430,7 @@ export const useChatStore = create((set, get) => ({
             }))
           })
           .on('broadcast', { event: 'typing' }, ({ payload }) => {
+            if (isRoomLockedForSession(get, roomId)) return
             if (get().ghostSettings?.hide_typing_indicator) return
             const currentMyId = get().chatUser?.id
             if (!payload || payload.user_id == null) return
@@ -4454,6 +4472,7 @@ export const useChatStore = create((set, get) => ({
             })
           })
           .on('broadcast', { event: 'read_receipt' }, ({ payload }) => {
+            if (isRoomLockedForSession(get, roomId)) return
             if (get().ghostSettings?.hide_read_receipts) return
             const currentMyId = get().chatUser?.id
             const lastReadId = Number(payload?.last_read_id)
@@ -4497,6 +4516,7 @@ export const useChatStore = create((set, get) => ({
             }
           })
           .on('broadcast', { event: 'reaction' }, ({ payload }) => {
+            if (isRoomLockedForSession(get, roomId)) return
             const target = get().messages.find(
               (m) => sameId(m.id, payload?.message_id)
             )
@@ -4516,6 +4536,7 @@ export const useChatStore = create((set, get) => ({
             }))
           })
           .on('broadcast', { event: 'message_deleted' }, ({ payload }) => {
+            if (isRoomLockedForSession(get, roomId)) return
             const target = get().messages.find(
               (m) => sameId(m.id, payload?.message_id)
             )
@@ -4546,6 +4567,7 @@ export const useChatStore = create((set, get) => ({
             get().fetchDirectPoll(roomId).catch(() => {})
           })
           .on('broadcast', { event: 'view_once_consumed' }, (ev) => {
+            if (isRoomLockedForSession(get, roomId)) return
             const mid = ev?.payload?.message_id
             const evRoomId = ev?.payload?.room_id || roomId
             if (!mid || !sameId(evRoomId, roomId)) return
@@ -4553,6 +4575,7 @@ export const useChatStore = create((set, get) => ({
             markVoConsumedEverywhere(set, get().chatUser?.id, evRoomId, mid)
           })
           .on('presence', { event: 'sync' }, () => {
+            if (isRoomLockedForSession(get, roomId)) return
             if (get().ghostSettings?.hide_online_status || isGroupConversation(get().activeConversation)) {
               set({ _peerPresenceKnown: false, peerOnline: false })
               return
@@ -4577,6 +4600,7 @@ export const useChatStore = create((set, get) => ({
             })
           })
           .on('presence', { event: 'leave' }, ({ key }) => {
+            if (isRoomLockedForSession(get, roomId)) return
             const activeConv = get().activeConversation
             if (isGroupConversation(activeConv)) return
             const currentMyId = get().chatUser?.id
@@ -4591,7 +4615,7 @@ export const useChatStore = create((set, get) => ({
           })
           .subscribe((status) => {
             roomWsSubscribed = (status === 'SUBSCRIBED')
-            if (status === 'SUBSCRIBED' && myId) {
+            if (status === 'SUBSCRIBED' && myId && !isRoomLockedForSession(get, roomId)) {
               realtimePrivateFailures = 0
               const hideOnline = Boolean(get().ghostSettings?.hide_online_status)
               if (!hideOnline && (typeof document === 'undefined' || document.visibilityState === 'visible')) {
@@ -4675,7 +4699,7 @@ export const useChatStore = create((set, get) => ({
       if (opening && !newestSyncedMessageId(get().messages)) {
         await Promise.race([opening.catch(() => {}), wait(2500)])
       }
-      while (!controller.signal.aborted && sameId(get().activeRoomId, roomId)) {
+      while (!controller.signal.aborted && sameId(get().activeRoomId, roomId) && !isRoomLockedForSession(get, roomId)) {
         try {
           const msgs = get().messages
           const afterId = newestSyncedMessageId(msgs)
@@ -4690,7 +4714,7 @@ export const useChatStore = create((set, get) => ({
           if (controller.signal.aborted) return
 
           const json = await res.json().catch(() => null)
-          if (controller.signal.aborted || !sameId(get().activeRoomId, roomId)) return
+          if (controller.signal.aborted || !sameId(get().activeRoomId, roomId) || isRoomLockedForSession(get, roomId)) return
           if (!res.ok || !json?.success) {
             if ((res.status === 403 || res.status === 404) && sameId(get().activeRoomId, roomId) && isGroupConversation(get().activeConversation)) {
               closeRemovedGroupSession(get, set, roomId)
@@ -4797,7 +4821,7 @@ export const useChatStore = create((set, get) => ({
             // OTHER room's list — merging here would pollute it and corrupt
             // this room's cache, so abort this cycle instead.
             const currentRoom = () => !controller.signal.aborted && sameId(get().activeRoomId, roomId) &&
-              sameId(get().chatUser?.id, myId)
+              sameId(get().chatUser?.id, myId) && !isRoomLockedForSession(get, roomId)
             if (!currentRoom()) return
             const identity = get().identityKeypair || await ensureLocalIdentity(get, set)
             if (!currentRoom()) return
@@ -6175,6 +6199,7 @@ export const useChatStore = create((set, get) => ({
             const lastReadId = Number(payload?.last_read_id)
             const roomId = payload?.room_id
             if (!payload || !lastReadId) return
+            if (isRoomLockedForSession(get, roomId)) return
             const targetConv = (get().conversations || []).find((c) => sameId(c.id, roomId))
             if (isGroupConversation(targetConv)) {
               scheduleConversationsRefresh(get, 250)
@@ -7103,6 +7128,7 @@ export const useChatStore = create((set, get) => ({
     const token = get().chatToken
     const targetRoomId = roomId || get().activeRoomId
     if (!token || !targetRoomId) return []
+    if (isRoomLockedForSession(get, targetRoomId)) return []
 
     const roomKey = String(targetRoomId)
     const inFlight = roomCallsInFlightByRoom.get(roomKey)

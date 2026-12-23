@@ -60,59 +60,70 @@ public final class ChatNotificationHelper {
         if (recipientId == null) recipientId = "";
         boolean isGroup = "1".equals(data.get("is_group")) || "true".equalsIgnoreCase(data.get("is_group"));
 
-        String senderName = "";
-        if (!isGroup) {
-            senderName = CallNicknames.forRoom(context, roomId);
-        }
-        if (senderName.isEmpty()) {
-            senderName = RoomCryptoKeys.displayNameFor(context, isGroup ? "" : roomId, senderId, recipientId);
-        }
-        if (senderName.isEmpty()) {
-            String rawSender = data.get("sender_name");
-            if (rawSender != null && !rawSender.trim().isEmpty()) {
-                senderName = rawSender.trim();
-            } else {
-                String fallbackTitle = data.get("title");
-                senderName = (fallbackTitle != null && !fallbackTitle.trim().isEmpty()) ? fallbackTitle.trim() : "Friend";
-            }
-        }
-
-        String roomTitle = data.get("room_title");
-        String title = isGroup
-            ? ((roomTitle != null && !roomTitle.trim().isEmpty()) ? roomTitle.trim() : "Group")
-            : senderName;
-
+        // A locked chat must never show its sender, group name, decrypted
+        // preview or a Reply action until the user unlocks it in the app.
+        boolean roomLocked = !roomId.isEmpty()
+            && RoomCryptoKeys.isRoomLocked(context, roomId, recipientId);
         boolean previewEnabled = RoomCryptoKeys.isNotificationPreviewEnabled(context);
-        String cipherMessage = data.get("cipher_message");
-        boolean hasMedia = "1".equals(data.get("has_media")) || "true".equalsIgnoreCase(data.get("has_media"));
-        // FCM reserves the data key `message_type`, so the server sends it as
-        // `chat_message_type`; the old key is still read for safety.
-        String messageType = data.get("chat_message_type");
-        if (messageType == null || messageType.trim().isEmpty()) {
-            messageType = data.get("message_type");
-        }
 
+        String title;
         String body;
-        if (!previewEnabled) {
-            body = isGroup ? (senderName + ": Sent you a chat") : "Sent you a chat";
+        if (roomLocked) {
+            title = "JDLX Chat";
+            body = isGroup ? "New group message" : "New chat message";
         } else {
-            String plain = RoomCryptoKeys.decryptMessage(context, roomId, cipherMessage, recipientId);
-            if (plain != null && !plain.isEmpty()) {
-                String clipped = plain.length() > 220 ? (plain.substring(0, 217) + "…") : plain;
-                body = isGroup ? (senderName + ": " + clipped) : clipped;
-            } else if (hasMedia) {
-                String mediaLabel = formatMediaLabel(messageType);
-                body = isGroup ? (senderName + ": " + mediaLabel) : mediaLabel;
-            } else {
-                String rawBody = data.get("body");
-                if ((cipherMessage == null || cipherMessage.isEmpty())
-                    && rawBody != null
-                    && !rawBody.trim().isEmpty()
-                    && !"Sent you a chat".equals(rawBody.trim())
-                    && !"Sent an encrypted message".equals(rawBody.trim())) {
-                    body = rawBody.trim();
+            String senderName = "";
+            if (!isGroup) {
+                senderName = CallNicknames.forRoom(context, roomId);
+            }
+            if (senderName.isEmpty()) {
+                senderName = RoomCryptoKeys.displayNameFor(context, isGroup ? "" : roomId, senderId, recipientId);
+            }
+            if (senderName.isEmpty()) {
+                String rawSender = data.get("sender_name");
+                if (rawSender != null && !rawSender.trim().isEmpty()) {
+                    senderName = rawSender.trim();
                 } else {
-                    body = isGroup ? (senderName + ": Sent you a chat") : "Sent you a chat";
+                    String fallbackTitle = data.get("title");
+                    senderName = (fallbackTitle != null && !fallbackTitle.trim().isEmpty()) ? fallbackTitle.trim() : "Friend";
+                }
+            }
+
+            String roomTitle = data.get("room_title");
+            title = isGroup
+                ? ((roomTitle != null && !roomTitle.trim().isEmpty()) ? roomTitle.trim() : "Group")
+                : senderName;
+
+            String cipherMessage = data.get("cipher_message");
+            boolean hasMedia = "1".equals(data.get("has_media")) || "true".equalsIgnoreCase(data.get("has_media"));
+            // FCM reserves the data key `message_type`, so the server sends it as
+            // `chat_message_type`; the old key is still read for safety.
+            String messageType = data.get("chat_message_type");
+            if (messageType == null || messageType.trim().isEmpty()) {
+                messageType = data.get("message_type");
+            }
+
+            if (!previewEnabled) {
+                body = isGroup ? (senderName + ": Sent you a chat") : "Sent you a chat";
+            } else {
+                String plain = RoomCryptoKeys.decryptMessage(context, roomId, cipherMessage, recipientId);
+                if (plain != null && !plain.isEmpty()) {
+                    String clipped = plain.length() > 220 ? (plain.substring(0, 217) + "…") : plain;
+                    body = isGroup ? (senderName + ": " + clipped) : clipped;
+                } else if (hasMedia) {
+                    String mediaLabel = formatMediaLabel(messageType);
+                    body = isGroup ? (senderName + ": " + mediaLabel) : mediaLabel;
+                } else {
+                    String rawBody = data.get("body");
+                    if ((cipherMessage == null || cipherMessage.isEmpty())
+                        && rawBody != null
+                        && !rawBody.trim().isEmpty()
+                        && !"Sent you a chat".equals(rawBody.trim())
+                        && !"Sent an encrypted message".equals(rawBody.trim())) {
+                        body = rawBody.trim();
+                    } else {
+                        body = isGroup ? (senderName + ": Sent you a chat") : "Sent you a chat";
+                    }
                 }
             }
         }
@@ -145,19 +156,21 @@ public final class ChatNotificationHelper {
             .setAutoCancel(true)
             .setContentIntent(openPending);
 
-        if (!previewEnabled) {
+        if (roomLocked || !previewEnabled) {
+            String publicTitle = roomLocked ? "JDLX Chat" : title;
+            String publicText = roomLocked ? "New chat message" : "Sent you a chat";
             builder.setVisibility(NotificationCompat.VISIBILITY_PRIVATE);
             Notification publicVersion = new NotificationCompat.Builder(context, CallNotificationHelper.CHANNEL_CHAT)
                 .setSmallIcon(android.R.drawable.sym_action_chat)
-                .setContentTitle(title)
-                .setContentText("Sent you a chat")
+                .setContentTitle(publicTitle)
+                .setContentText(publicText)
                 .build();
             builder.setPublicVersion(publicVersion);
         } else {
             builder.setVisibility(NotificationCompat.VISIBILITY_PUBLIC);
         }
 
-        if (previewEnabled && !roomId.isEmpty() && !recipientId.isEmpty() && RoomCryptoKeys.forRoomKey(context, roomId, recipientId) != null) {
+        if (!roomLocked && previewEnabled && !roomId.isEmpty() && !recipientId.isEmpty() && RoomCryptoKeys.forRoomKey(context, roomId, recipientId) != null) {
             RemoteInput remoteInput = new RemoteInput.Builder(KEY_TEXT_REPLY)
                 .setLabel("Reply")
                 .build();
