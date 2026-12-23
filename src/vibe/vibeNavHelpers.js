@@ -1,14 +1,13 @@
 /**
- * Pure navigation, visibility, and per-account collapse preference helpers for
- * JDLX Vibe. No DOM/React dependencies outside optional injected storage so
- * every rule is directly unit-testable in Node.
+ * Workspace navigation, scroll behaviour and legacy account preferences.
  */
 
 export const CHATS_ROUTE = '/chat'
 export const VIBE_ROUTE = '/vibe'
 export const VIBE_NAV_COLLAPSED_PREFIX = 'jdlx_vibe_nav_collapsed_'
 
-// Shared Phase 1B motion timings (kept in sync with src/vibe/vibe.css).
+// Keep the original timing exports for existing clients. The glass
+// indicator and its reflection are CSS transitions with no JS timers.
 export const VIBE_MOTION_MS = Object.freeze({
   tabSlide: 220,
   tabPress: 100,
@@ -58,6 +57,43 @@ export function shouldShowVibeNav({
   return true
 }
 
+// Accumulate small movements from touch and trackpads. Clamp iOS rubber-band
+// overscroll so bouncing at the ends doesn't reverse the navigation.
+export function createNavAutoHide(onChange, initialTop = 0) {
+  let anchor = Math.max(0, initialTop)
+  let last = anchor
+  let hidden = false
+  let timer
+
+  function show() {
+    clearTimeout(timer)
+    anchor = last
+    if (!hidden) return
+    hidden = false
+    onChange(false)
+  }
+
+  function scroll({ scrollTop, scrollHeight, clientHeight }) {
+    const top = Math.max(0, Math.min(scrollTop, scrollHeight - clientHeight))
+    if (top === last) return
+    last = top
+    if (top <= 4) return show()
+    if (!hidden) {
+      anchor = Math.min(anchor, top)
+      if (top - anchor < 24) return
+      hidden = true
+      onChange(true)
+    }
+    anchor = Math.max(anchor, top)
+    if (anchor - top >= 10) return show()
+    clearTimeout(timer)
+    timer = setTimeout(show, 1100)
+  }
+
+  return { scroll, show, dispose: () => clearTimeout(timer) }
+}
+
+// Keep older clients' manual preference intact. Auto-hide is session-only.
 function getDefaultStorage() {
   try {
     return typeof localStorage !== 'undefined' ? localStorage : null

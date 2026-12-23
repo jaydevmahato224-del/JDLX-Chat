@@ -4,6 +4,7 @@ import {
   CHATS_ROUTE,
   VIBE_MOTION_MS,
   VIBE_ROUTE,
+  createNavAutoHide,
   isVibePathname,
   isWorkspaceRoute,
   readVibeNavCollapsed,
@@ -11,6 +12,49 @@ import {
   vibeNavCollapsedKey,
   writeVibeNavCollapsed,
 } from './vibeNavHelpers.js'
+
+test('auto-hide ignores jitter, follows an upward swipe and comes back on reversal or idle', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const changes = []
+  const nav = createNavAutoHide(value => changes.push(value))
+  const move = scrollTop => nav.scroll({ scrollTop, scrollHeight: 1200, clientHeight: 400 })
+  for (const y of [-35, 0, 5, 11, 9, 22]) move(y)
+  assert.deepEqual(changes, [])
+  for (const y of [28, 39, 56, 53, 55]) move(y)
+  assert.deepEqual(changes, [true])
+  move(44)
+  assert.deepEqual(changes, [true, false])
+  move(90)
+  t.mock.timers.tick(900)
+  move(122)
+  t.mock.timers.tick(900)
+  assert.deepEqual(changes, [true, false, true])
+  t.mock.timers.tick(200)
+  assert.deepEqual(changes, [true, false, true, false])
+  nav.dispose()
+})
+
+test('restored scroll, short lists, edge bounce and route cleanup keep the bar reachable', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const changes = []
+  const nav = createNavAutoHide(value => changes.push(value), 150)
+  const move = scrollTop => nav.scroll({ scrollTop, scrollHeight: 700, clientHeight: 400 })
+  move(150)
+  move(155)
+  assert.deepEqual(changes, [])
+  move(320)
+  move(300)
+  assert.deepEqual(changes, [true])
+  move(0)
+  nav.scroll({ scrollTop: 90, scrollHeight: 400, clientHeight: 400 })
+  assert.deepEqual(changes, [true, false])
+  move(55)
+  nav.show()
+  move(105)
+  nav.dispose()
+  t.mock.timers.tick(2000)
+  assert.deepEqual(changes, [true, false, true, false, true])
+})
 
 test('workspace path helpers classify /chat and /vibe cleanly', () => {
   assert.equal(isWorkspaceRoute(CHATS_ROUTE), true)

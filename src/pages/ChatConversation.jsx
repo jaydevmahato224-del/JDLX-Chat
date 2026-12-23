@@ -318,9 +318,7 @@ import {
   CHATS_ROUTE,
   VIBE_MOTION_MS,
   VIBE_ROUTE,
-  readVibeNavCollapsed,
   shouldShowVibeNav,
-  writeVibeNavCollapsed,
 } from '../vibe/vibeNavHelpers'
 const VibePage = lazy(() => import('../vibe/VibePage'))
 import { useStatusUpload } from '../store/statusUpload'
@@ -5653,12 +5651,12 @@ export default function ChatConversation({ isVibeRoute = false }) {
     native: true,
   })
 
-  // Floating Chats / Vibe navigation state (per-account collapse preference,
-  // global keyboard observer, and scroll position safeguard across route swaps).
-  const [vibeNavCollapsed, setVibeNavCollapsed] = useState(() => readVibeNavCollapsed(chatUser?.id))
-  useEffect(() => {
-    setVibeNavCollapsed(readVibeNavCollapsed(chatUser?.id))
-  }, [chatUser?.id])
+  // Forward only the active list's scrolls. Message history, sheets and
+  // horizontal chip swipes must leave the workspace navigation alone.
+  const navScrollRef = useRef(null)
+  const handleNavScroll = useCallback(event => {
+    navScrollRef.current?.scroll(event.currentTarget)
+  }, [])
   useEffect(() => {
     if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return undefined
     const root = document.documentElement
@@ -5795,13 +5793,6 @@ export default function ChatConversation({ isVibeRoute = false }) {
       }
     }
   }, [mobileView, isVibeRoute])
-  const handleToggleVibeNavCollapsed = useCallback(() => {
-    setVibeNavCollapsed((prev) => {
-      const next = !prev
-      writeVibeNavCollapsed(useChatStore.getState().chatUser?.id, next)
-      return next
-    })
-  }, [])
   const vibeNavBlockingOverlay = Boolean(
     adsBlockingSheetOpen
     || quitMode
@@ -11181,11 +11172,12 @@ export default function ChatConversation({ isVibeRoute = false }) {
           {/* Conversation Threads Scroll List */}
           <div
             ref={convListRef}
-            onScroll={() => {
+            onScroll={event => {
               if (openSwipeId) setOpenSwipeId(null)
+              if (!isVibeRoute) handleNavScroll(event)
             }}
             className={`flex-1 overflow-y-auto divide-y divide-transparent overscroll-y-contain relative pb-24 ${
-              showVibeNav && !vibeNavCollapsed && !isVibeRoute ? 'md:pb-20' : 'md:pb-4'
+              showVibeNav ? 'md:pb-20' : 'md:pb-4'
             }`}
           >
             {/* Pull-to-Refresh Visual Spring Indicator */}
@@ -19772,19 +19764,20 @@ export default function ChatConversation({ isVibeRoute = false }) {
         light={isLight} targets={musicTargets} />
       {vibePagePresence.mounted && (
         <Suspense fallback={null}>
-          <VibePage isLight={isLight} closing={vibePagePresence.isClosing} />
+          <VibePage isLight={isLight} closing={vibePagePresence.isClosing}
+            onCatalogueScroll={isVibeRoute ? handleNavScroll : undefined} />
         </Suspense>
       )}
 
       {showVibeNav && (
         <VibeBottomNav
           activeRoute={isVibeRoute ? 'vibe' : 'chat'}
-          collapsed={vibeNavCollapsed}
+          scrollHandlerRef={navScrollRef}
+          chatListRef={convListRef}
           isLight={isLight}
           adSpacerPx={isVibeRoute ? 0 : (adsSnapshot?.spacerPx || 0)}
           onSelectChats={handleSelectChatsTab}
           onSelectVibe={handleSelectVibeTab}
-          onToggleCollapsed={handleToggleVibeNavCollapsed}
         />
       )}
 

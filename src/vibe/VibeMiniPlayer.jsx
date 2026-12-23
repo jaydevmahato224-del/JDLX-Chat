@@ -5,7 +5,7 @@ import VibeArtwork from './VibeArtwork'
 import { useVibePlayerState, vibePlayer } from './useVibePlayerStore'
 
 /**
- * Floating mini-player docked above the centered Vibe bottom navigation.
+ * Floating mini-player docked above the shared bottom navigation.
  * Online streaming only — intentionally provides no download or offline actions.
  */
 function VibeMiniPlayer({ isLight = false }) {

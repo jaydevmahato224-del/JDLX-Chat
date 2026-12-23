@@ -34,7 +34,7 @@ import './vibe.css'
  * JDLX Vibe — Phase 3 Music Discovery & Online-Only Streaming Experience.
  * Social actions use the existing authenticated workspace and singleton player.
  */
-function VibePage({ isLight = false, closing = false }) {
+function VibePage({ isLight = false, closing = false, onCatalogueScroll }) {
   const theme = isLight ? 'light' : 'dark'
   const { currentTrack, status, offline, isRefreshingUrl, queue, sheetOpen } = useVibeCatalogueState()
 
@@ -158,7 +158,7 @@ function VibePage({ isLight = false, closing = false }) {
       aria-hidden={closing || undefined}
       inert={closing}
     >
-      <div className="jdlx-vibe-scroll" inert={Boolean(sheetOpen && currentTrack)}>
+      <div className="jdlx-vibe-scroll" onScroll={onCatalogueScroll} inert={Boolean(sheetOpen && currentTrack)}>
       <header className="jdlx-vibe-header">
         <div className="jdlx-vibe-brand">
           <div className="jdlx-vibe-brand-mark" aria-hidden="true">

@@ -1,386 +1,166 @@
-/* ==========================================================================
-   JDLX Vibe — Phase 1B Isolated Styles & Lightweight Motion
-   Scoped strictly to `.jdlx-vibe-*` so zero existing styles are touched.
-   Only GPU-friendly `transform` and `opacity` (plus tab label `color`) are
-   animated; blur stays static, no permanent `will-change`, no infinite loops,
-   and `prefers-reduced-motion` collapses all motion to instant state swaps.
-   ========================================================================== */
+/* Both workspace routes share the same footprint. The sidebar stays mounted
+   behind Vibe, so switching tabs only moves the selection inside the dock. */
+.jdlx-vibe-nav-anchor,
+.jdlx-vibe-page {
+  --vibe-dock-bottom: calc(max(1.5rem, env(safe-area-inset-bottom, 0px)) + 1px);
+  --vibe-dock-clearance: calc(var(--vibe-dock-bottom) + 66px);
+}
 
 .jdlx-vibe-nav-anchor {
   position: fixed;
   z-index: 48;
   pointer-events: none;
   display: flex;
-  align-items: center;
-  --vibe-ad-spacer: 0px;
-  --vibe-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
-  --vibe-ease-in: cubic-bezier(0.4, 0, 1, 1);
-  --vibe-tab-slide-ms: 220ms;
-  --vibe-tab-press-ms: 100ms;
-  --vibe-nav-collapse-ms: 220ms;
-  --vibe-nav-expand-ms: 250ms;
-  --vibe-page-enter-ms: 250ms;
-  --vibe-page-exit-ms: 200ms;
-  --vibe-handle-rotate-ms: 150ms;
-}
-
-/* Mobile /chat list: sit cleanly beside the bottom-right yellow New Chat FAB
-   (right: 20px + width: 56px + 12px gap = 88px reserved) and vertically align
-   with the FAB's midline so both controls read as one balanced bar. */
-.jdlx-vibe-nav-anchor[data-route="chat"] {
   left: max(1rem, env(safe-area-inset-left, 0px));
+  /* Reserve the New Chat button's width and gap on both tabs. */
   right: calc(88px + env(safe-area-inset-right, 0px));
-  bottom: calc(max(1.5rem, env(safe-area-inset-bottom, 1.5rem)) + 4px + var(--vibe-ad-spacer));
-  justify-content: flex-start;
+  bottom: calc(var(--vibe-dock-bottom) + var(--vibe-ad-spacer, 0px));
 }
 
-.jdlx-vibe-nav-anchor[data-route="chat"][data-collapsed="true"] {
-  bottom: calc(max(1.5rem, env(safe-area-inset-bottom, 1.5rem)) + 4px + var(--vibe-ad-spacer));
-}
-
-/* Desktop /chat: anchor centered inside the left sidebar pane (md: 320px,
-   lg: 384px) so the navigation never overlaps the active conversation or composer. */
 @media (min-width: 768px) {
-  .jdlx-vibe-nav-anchor[data-route="chat"],
-  .jdlx-vibe-nav-anchor[data-route="chat"][data-collapsed="true"] {
+  .jdlx-vibe-nav-anchor,
+  .jdlx-vibe-page {
+    --vibe-dock-bottom: max(1rem, env(safe-area-inset-bottom, 0px));
+  }
+
+  .jdlx-vibe-nav-anchor {
     left: 0;
     right: auto;
     width: 20rem;
-    bottom: calc(max(1rem, env(safe-area-inset-bottom, 1rem)) + var(--vibe-ad-spacer));
     justify-content: center;
   }
 }
 
 @media (min-width: 1024px) {
-  .jdlx-vibe-nav-anchor[data-route="chat"],
-  .jdlx-vibe-nav-anchor[data-route="chat"][data-collapsed="true"] {
+  .jdlx-vibe-nav-anchor {
     width: 24rem;
   }
 }
 
-/* /vibe page (mobile & desktop): centered floating pill, no FAB or ad slot. */
-.jdlx-vibe-nav-anchor[data-route="vibe"],
-.jdlx-vibe-nav-anchor[data-route="vibe"][data-collapsed="true"] {
-  left: max(1rem, env(safe-area-inset-left, 0px));
-  right: max(1rem, env(safe-area-inset-right, 0px));
-  bottom: max(1.125rem, env(safe-area-inset-bottom, 1.125rem));
-  justify-content: center;
-}
-
-/* Shared container so entering and exiting nav surfaces overlap without shift */
-.jdlx-vibe-nav-slot {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  max-width: 100%;
-}
-
-.jdlx-vibe-nav-anchor[data-route="vibe"] .jdlx-vibe-nav-slot {
-  justify-content: center;
-}
-
-@media (min-width: 768px) {
-  .jdlx-vibe-nav-anchor[data-route="chat"] .jdlx-vibe-nav-slot {
-    justify-content: center;
-  }
-}
-
-/* Floating glass container — Yellow / White / Black JDLX Chat palette */
 .jdlx-vibe-nav {
+  --dock-curve: cubic-bezier(0.22, 1, 0.36, 1);
+  --dock-stroke: rgb(255 255 255 / 16%);
+  --dock-surface: rgb(19 21 25 / 87%);
+  --dock-shadow: rgb(0 0 0 / 38%);
+  --dock-muted: #c5c8d0;
   pointer-events: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 0.25rem;
-  max-width: 100%;
-  padding: 0.25rem;
-  border-radius: 9999px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: rgba(15, 17, 20, 0.86);
-  -webkit-backdrop-filter: blur(18px);
-  backdrop-filter: blur(18px);
-  box-shadow: 0 12px 32px -12px rgba(0, 0, 0, 0.65);
-  color: #f4f5f7;
+  box-sizing: border-box;
+  width: min(100%, 14rem);
+  padding: 4px;
+  border-radius: 999px;
+  border: 1px solid var(--dock-stroke);
+  background: linear-gradient(155deg, rgb(255 255 255 / 9%), transparent 60%), var(--dock-surface);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+  backdrop-filter: blur(12px) saturate(140%);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 10%), 0 8px 24px -8px var(--dock-shadow);
   user-select: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
   transform-origin: center bottom;
+  transition: transform 250ms var(--dock-curve), opacity 160ms ease-out;
 }
 
 .jdlx-vibe-nav[data-theme="light"] {
-  border-color: rgba(15, 23, 42, 0.11);
-  background: rgba(255, 255, 255, 0.88);
-  box-shadow: 0 12px 30px -14px rgba(15, 23, 42, 0.24);
-  color: #0f172a;
+  --dock-stroke: rgb(15 23 42 / 13%);
+  --dock-surface: rgb(255 255 255 / 87%);
+  --dock-shadow: rgb(15 23 42 / 24%);
+  --dock-muted: #414858;
 }
 
-.jdlx-vibe-nav[data-collapsed="true"] {
-  padding: 0.1875rem;
-  gap: 0.125rem;
-}
-
-.jdlx-vibe-nav[data-state="closing"] {
-  position: absolute;
-  bottom: 0;
+.jdlx-vibe-nav[data-hidden="true"] {
   pointer-events: none;
+  opacity: 0;
+  transform: translateY(22px) scale(0.96);
+  transition: transform 220ms ease-in, opacity 150ms ease-in;
 }
 
-.jdlx-vibe-nav-anchor[data-route="chat"] .jdlx-vibe-nav[data-state="closing"] {
-  left: 0;
+/* Keep the route controls reachable by keyboard even mid-scroll. */
+.jdlx-vibe-nav:has(:focus-visible) {
+  pointer-events: auto;
+  transform: none;
+  opacity: 1;
+  transition: none;
 }
 
-.jdlx-vibe-nav-anchor[data-route="vibe"] .jdlx-vibe-nav[data-state="closing"] {
-  left: 50%;
-}
-
-@media (min-width: 768px) {
-  .jdlx-vibe-nav-anchor[data-route="chat"] .jdlx-vibe-nav[data-state="closing"] {
-    left: 50%;
-  }
-}
-
-/* Collapse / expand one-shot animations (run only after user toggle) */
-@keyframes jdlx-vibe-nav-expand {
-  from {
-    opacity: 0;
-    transform: translate3d(0, 10px, 0) scale(0.98);
-  }
-  to {
-    opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
-  }
-}
-
-@keyframes jdlx-vibe-nav-collapse {
-  from {
-    opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
-  }
-  to {
-    opacity: 0;
-    transform: translate3d(0, 12px, 0) scale(0.97);
-  }
-}
-
-@keyframes jdlx-vibe-nav-expand-centered {
-  from {
-    opacity: 0;
-    transform: translate3d(-50%, 10px, 0) scale(0.98);
-  }
-  to {
-    opacity: 1;
-    transform: translate3d(-50%, 0, 0) scale(1);
-  }
-}
-
-@keyframes jdlx-vibe-nav-collapse-centered {
-  from {
-    opacity: 1;
-    transform: translate3d(-50%, 0, 0) scale(1);
-  }
-  to {
-    opacity: 0;
-    transform: translate3d(-50%, 12px, 0) scale(0.97);
-  }
-}
-
-@keyframes jdlx-vibe-restore-enter {
-  from {
-    opacity: 0;
-    transform: translate3d(0, 6px, 0);
-  }
-  to {
-    opacity: 1;
-    transform: translate3d(0, 0, 0);
-  }
-}
-
-.jdlx-vibe-nav-bar[data-animated="true"][data-state="open"] {
-  animation: jdlx-vibe-nav-expand var(--vibe-nav-expand-ms) var(--vibe-ease-out) both;
-}
-
-.jdlx-vibe-nav-bar[data-state="closing"] {
-  animation: jdlx-vibe-nav-collapse var(--vibe-nav-collapse-ms) var(--vibe-ease-in) both;
-}
-
-.jdlx-vibe-nav-anchor[data-route="vibe"] .jdlx-vibe-nav-bar[data-state="closing"] {
-  animation-name: jdlx-vibe-nav-collapse-centered;
-}
-
-@media (min-width: 768px) {
-  .jdlx-vibe-nav-anchor[data-route="chat"] .jdlx-vibe-nav-bar[data-state="closing"] {
-    animation-name: jdlx-vibe-nav-collapse-centered;
-  }
-}
-
-.jdlx-vibe-nav-restore[data-animated="true"][data-state="open"] {
-  animation: jdlx-vibe-restore-enter 180ms var(--vibe-ease-out) both;
-}
-
-/* Equal two-column track backing the sliding Yellow active-tab indicator */
 .jdlx-vibe-nav-tabs {
   position: relative;
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  align-items: center;
-  min-width: 0;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
 .jdlx-vibe-nav-indicator {
   position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 0;
+  inset: 0 auto 0 0;
   width: 50%;
-  border-radius: 9999px;
-  background: #facc15;
+  border-radius: 999px;
+  overflow: hidden;
+  background: linear-gradient(175deg, #ffdf4e, #facc15 60%, #f8bf0b);
+  box-shadow: inset 0 1px 1px rgb(255 255 255 / 68%), 0 2px 9px rgb(250 204 21 / 18%);
   pointer-events: none;
-  z-index: 0;
-  transform: translate3d(0%, 0, 0);
-  transition: transform var(--vibe-tab-slide-ms) var(--vibe-ease-out);
+  transition: transform 280ms cubic-bezier(0.22, 0.86, 0.28, 1.06);
 }
 
 .jdlx-vibe-nav-tabs[data-active-tab="vibe"] .jdlx-vibe-nav-indicator {
-  transform: translate3d(100%, 0, 0);
+  transform: translateX(100%);
 }
 
-/* Navigation tab button */
+/* A single reflection crosses the selection as it moves, with no idle loop. */
+.jdlx-vibe-nav-indicator::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(112deg, transparent 24%, rgb(255 255 255 / 34%) 47%, transparent 70%);
+  transform: translateX(-100%);
+  transition: transform 360ms ease-in-out;
+}
+
+.jdlx-vibe-nav-tabs[data-active-tab="vibe"] .jdlx-vibe-nav-indicator::after {
+  transform: translateX(100%);
+}
+
 .jdlx-vibe-nav-tab {
   position: relative;
-  z-index: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 0.45rem;
-  min-height: 42px;
-  padding: 0 0.9rem;
+  min-height: 44px;
   border: 0;
-  border-radius: 9999px;
+  border-radius: 999px;
   background: transparent;
-  color: #a1a1aa;
+  color: var(--dock-muted);
   font-size: 0.8125rem;
-  font-weight: 600;
+  font-weight: 650;
   letter-spacing: -0.01em;
   line-height: 1;
-  white-space: nowrap;
   cursor: pointer;
-  transform: scale(1);
-  transition:
-    transform var(--vibe-tab-press-ms) cubic-bezier(0.2, 0, 0, 1),
-    color 180ms ease;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition: transform 100ms ease-out, color 160ms ease;
 }
 
-.jdlx-vibe-nav[data-theme="light"] .jdlx-vibe-nav-tab {
-  color: #475569;
-}
-
-.jdlx-vibe-nav-tab[data-active="true"],
-.jdlx-vibe-nav[data-theme="light"] .jdlx-vibe-nav-tab[data-active="true"] {
+.jdlx-vibe-nav-tab[aria-current="page"] {
   color: #171204;
 }
 
 .jdlx-vibe-nav-tab:active {
-  transform: scale(0.96);
+  transform: scale(0.95);
 }
 
-.jdlx-vibe-nav-tab:focus-visible,
-.jdlx-vibe-nav-handle:focus-visible {
+.jdlx-vibe-nav-tab:focus-visible {
   outline: 2px solid #eab308;
   outline-offset: 2px;
 }
 
-/* Tight phones (320px): keep comfortable touch targets with zero clipping */
 @media (max-width: 359px) {
-  .jdlx-vibe-nav-anchor[data-route="chat"] {
+  .jdlx-vibe-nav-anchor {
     left: max(0.75rem, env(safe-area-inset-left, 0px));
-    right: calc(82px + env(safe-area-inset-right, 0px));
   }
 
   .jdlx-vibe-nav-tab {
     gap: 0.35rem;
-    padding: 0 0.6rem;
     font-size: 0.75rem;
   }
-}
-
-.jdlx-vibe-nav-divider {
-  width: 1px;
-  height: 20px;
-  background: rgba(255, 255, 255, 0.12);
-  flex-shrink: 0;
-}
-
-.jdlx-vibe-nav[data-theme="light"] .jdlx-vibe-nav-divider {
-  background: rgba(15, 23, 42, 0.1);
-}
-
-/* Collapse / expand handle */
-.jdlx-vibe-nav-handle {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.35rem;
-  min-width: 36px;
-  min-height: 36px;
-  padding: 0 0.45rem;
-  border: 0;
-  border-radius: 9999px;
-  background: transparent;
-  color: #a1a1aa;
-  cursor: pointer;
-  flex-shrink: 0;
-  transform: scale(1);
-  transition:
-    transform var(--vibe-tab-press-ms) cubic-bezier(0.2, 0, 0, 1),
-    color 150ms ease;
-}
-
-.jdlx-vibe-nav-handle:active {
-  transform: scale(0.94);
-}
-
-.jdlx-vibe-nav[data-theme="light"] .jdlx-vibe-nav-handle {
-  color: #475569;
-}
-
-.jdlx-vibe-nav[data-collapsed="true"] .jdlx-vibe-nav-handle {
-  min-width: 44px;
-  min-height: 36px;
-  padding: 0 0.7rem;
-  color: #f4f5f7;
-}
-
-.jdlx-vibe-nav[data-theme="light"][data-collapsed="true"] .jdlx-vibe-nav-handle {
-  color: #0f172a;
-}
-
-/* Smooth chevron rotation between down (collapse) and up (expand) */
-@keyframes jdlx-vibe-chevron-to-up {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(180deg); }
-}
-
-@keyframes jdlx-vibe-chevron-to-down {
-  from { transform: rotate(180deg); }
-  to { transform: rotate(0deg); }
-}
-
-.jdlx-vibe-nav-chevron {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  transform: rotate(0deg);
-}
-
-.jdlx-vibe-nav-chevron[data-dir="up"] {
-  transform: rotate(180deg);
-}
-
-.jdlx-vibe-nav[data-animated="true"] .jdlx-vibe-nav-chevron[data-dir="up"] {
-  animation: jdlx-vibe-chevron-to-up var(--vibe-handle-rotate-ms) var(--vibe-ease-out) both;
-}
-
-.jdlx-vibe-nav[data-animated="true"] .jdlx-vibe-nav-chevron[data-dir="down"] {
-  animation: jdlx-vibe-chevron-to-down var(--vibe-handle-rotate-ms) var(--vibe-ease-out) both;
 }
 
 /* Independent JDLX Vibe page surface */
@@ -431,17 +211,17 @@
   padding-right: env(safe-area-inset-right, 0px);
 }
 
-/* The page transform creates a containing block for the fixed player.
-   Scroll only the catalogue so the transport never scrolls offscreen. */
+/* Reserve the transport area outside the scrollport so a song cannot
+   settle under a control. Keep the list height steady during auto-hide. */
 .jdlx-vibe-scroll {
   overflow-y: auto;
   overscroll-behavior-y: contain;
   flex: 1;
-  margin-bottom: calc(4rem + max(1.125rem, env(safe-area-inset-bottom, 0px)));
+  margin-bottom: var(--vibe-dock-clearance);
 }
 
 .jdlx-vibe-page[data-has-player="true"] .jdlx-vibe-scroll {
-  margin-bottom: calc(8.25rem + max(1.125rem, env(safe-area-inset-bottom, 0px)));
+  margin-bottom: calc(var(--vibe-dock-clearance) + 68px);
 }
 
 .jdlx-vibe-page[data-expanded="true"] ~ .jdlx-vibe-nav-anchor[data-route="vibe"] {
@@ -619,17 +399,13 @@
 
 /* Full reduced-motion support: instant state swaps, zero motion */
 @media (prefers-reduced-motion: reduce) {
+  .jdlx-vibe-nav,
   .jdlx-vibe-nav-indicator,
-  .jdlx-vibe-nav-tab,
-  .jdlx-vibe-nav-handle {
-    transition-duration: 0.01ms !important;
+  .jdlx-vibe-nav-indicator::after,
+  .jdlx-vibe-nav-tab {
+    transition: none !important;
   }
 
-  .jdlx-vibe-nav-bar[data-animated="true"][data-state="open"],
-  .jdlx-vibe-nav-bar[data-state="closing"],
-  .jdlx-vibe-nav-restore[data-animated="true"][data-state="open"],
-  .jdlx-vibe-nav[data-animated="true"] .jdlx-vibe-nav-chevron[data-dir="up"],
-  .jdlx-vibe-nav[data-animated="true"] .jdlx-vibe-nav-chevron[data-dir="down"],
   .jdlx-vibe-page[data-state="open"],
   .jdlx-vibe-page[data-state="closing"],
   .jdlx-vibe-page[data-state="open"] .jdlx-vibe-empty {
@@ -1105,13 +881,13 @@
   height: 10px;
 }
 
-/* Floating Mini Player (sits cleanly above centered VibeBottomNav) */
+/* Mini player stays above the dock even during tab transitions. */
 .jdlx-vibe-mini-anchor {
   position: fixed;
   z-index: 47;
   left: max(0.75rem, env(safe-area-inset-left, 0px));
   right: max(0.75rem, env(safe-area-inset-right, 0px));
-  bottom: calc(max(1.125rem, env(safe-area-inset-bottom, 1.125rem)) + 64px);
+  bottom: var(--vibe-dock-clearance);
   display: flex;
   justify-content: center;
   pointer-events: none;
