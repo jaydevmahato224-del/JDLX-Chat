@@ -1,3 +1,5 @@
+import { MusicMessage } from '../vibe/MusicCard'
+import { musicReference } from '../vibe/socialCore'
 import { memo, useCallback, useEffect, useMemo, useState } from 'react'
 import {
   AlertCircle,
@@ -717,6 +719,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
   const isViewOnceUnopened = isViewOnce && !m.view_once_consumed_at
   const viewOnceKind = getChatAttachmentKind(m) === 'video' ? 'video' : 'image'
   const hasText = Boolean(getMeaningfulMessageText(m))
+  const music = hasText && !m._unencryptedWarning && !m.media_url && m.message_type === 'text' && musicReference(m.message)
   // Location/live-location bubbles render the map card instead of the raw
   // JSON payload. Locked or undecryptable copies parse to null and keep
   // their existing lock/placeholder rendering below.
@@ -1352,6 +1355,8 @@ const ChatMessageRow = memo(function ChatMessageRow({
                           Tap to decrypt
                         </button>
                       </div>
+                    ) : music ? (
+                      <MusicMessage reference={music} light={isLight} />
                     ) : hasText ? (
                       <div className="text-[15px] leading-[1.5] min-w-0 max-w-full break-words [overflow-wrap:anywhere] select-none md:select-text">
                         <CollapsibleMessageText

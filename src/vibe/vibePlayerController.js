@@ -81,17 +81,24 @@ export class VibePlayerController {
     this._refreshedForAttempt = new Set()
     this._pendingSeekSeconds = null
     this._activeUrlExpiresAtMs = 0
+    this._socialSuspended = false
+    this._beforeStatus = null
     this._windowListenersBound = false
     this._state = { ...INITIAL_STATE, offline: !this._getOnline() }
 
     this._onOnline = () => this._handleOnline()
     this._onOffline = () => this._handleOffline()
-    this._onSessionExpired = () => this.stopAndReset()
+    this._onSessionExpired = () => {
+      this._parked = null
+      this._room = null
+      this.stopAndReset()
+    }
     this._bindWindowListeners()
   }
 
-  _setRequestStream(fn) {
+  _setRequestStream(fn, authorize) {
     this._requestStream = fn
+    this._authorize = authorize
   }
 
   _bindWindowListeners() {
@@ -154,6 +161,11 @@ export class VibePlayerController {
         }
       })
       this._audio.addEventListener('playing', () => {
+        if (this._state.offline || (this._socialSuspended && this._state.currentTrack?.social)) {
+          this.pause()
+          return
+        }
+        if (this._audio.paused) return
         if (this._state.currentTrack) {
           this._emit({ status: 'playing', error: null, isRefreshingUrl: false })
         }
@@ -189,7 +201,10 @@ export class VibePlayerController {
         })
       }
       ms.setActionHandler?.('play', () => this.togglePlayPause())
-      ms.setActionHandler?.('pause', () => this.pause())
+      ms.setActionHandler?.('pause', () => {
+        if (this._room) this._room.interrupt()
+        this.pause()
+      })
       ms.setActionHandler?.('previoustrack', () => this.playPrevious())
       ms.setActionHandler?.('nexttrack', () => this.playNext())
       ms.setActionHandler?.('seekto', (details) => {
@@ -224,7 +239,8 @@ export class VibePlayerController {
 
   _onTimeUpdate() {
     const audio = this._audio
-    if (!audio || !this._state.currentTrack) return
+    // A queued timeupdate from removing src must not overwrite a restored position.
+    if (!audio?.src || !this._state.currentTrack || this._pendingSeekSeconds !== null) return
     const nextTime = Number.isFinite(audio.currentTime) ? audio.currentTime : 0
     if (Math.abs(nextTime - this._state.currentTime) >= 0.25) {
       this._emit({ currentTime: nextTime })
@@ -239,7 +255,56 @@ export class VibePlayerController {
     }
   }
 
+  _queueSnapshot() {
+    const { currentTrack, currentIndex, currentTime, duration, queue } = this._state
+    return { currentTrack, currentIndex, currentTime, duration, queue }
+  }
+
+  closeStatus(id) {
+    const context = this._state.currentTrack?.social
+    if (context?.use !== 'status' || context.subject !== id) return
+    const previous = this._beforeStatus
+    this.stopAndReset()
+    if (previous) this._emit({ ...previous, status: previous.currentTrack ? 'paused' : 'idle' })
+  }
+
+  setSocialSuspended(value) {
+    this._socialSuspended = Boolean(value)
+    if (value && this._state.currentTrack?.social) {
+      // Invalidate a pending authorization even if the player still looks paused.
+      this._gestureRetryUntil = 0
+      this.pause()
+    }
+  }
+
+  // Listen Together owns transport only while joined. Keep the local queue
+  // parked and restore it paused without requesting any audio on exit.
+  setRoom(room) {
+    if (room) {
+      if (this._room) return
+      this._parked = this._beforeStatus || this._queueSnapshot()
+      this.stopAndReset()
+      this._room = room
+    } else if (this._room) {
+      this._room = null
+      this.stopAndReset()
+      if (this._parked) this._emit({ ...this._parked, status: this._parked.currentTrack ? 'paused' : 'idle' })
+      this._parked = null
+    }
+  }
+
+  setRate(rate = 1) {
+    if (this._audio && this._audio.playbackRate !== rate) {
+      try { this._audio.playbackRate = rate } catch { /* unsupported */ }
+    }
+  }
+
   _onEnded() {
+    if (this._room) {
+      this._emit({ status: 'paused' })
+      this._room.ended()
+      return
+    }
     if (this._state.currentIndex + 1 < this._state.queue.length) {
       this.playNext()
       return
@@ -255,16 +320,15 @@ export class VibePlayerController {
   }
 
   _handleOffline() {
-    const audio = this._audio
-    if (audio && (this._state.status === 'playing' || this._state.status === 'buffering')) {
-      try {
-        audio.pause()
-      } catch {
-        /* ignore */
-      }
-    }
+    // A signed URL or audio.play() can resolve after the network comes back.
+    this._playToken += 1
+    this._inFlightStream.clear()
+    this._gestureRetryUntil = 0
+    this.setRate()
+    try { this._audio?.pause() } catch { /* unsupported */ }
     this._emit({
       offline: true,
+      isRefreshingUrl: false,
       status: this._state.currentTrack ? 'paused' : 'idle',
       error: this._state.currentTrack
         ? 'You are offline. Online streaming needs an internet connection.'
@@ -280,17 +344,25 @@ export class VibePlayerController {
     })
   }
 
+  _streamKey(trackId) {
+    const social = this._state.currentTrack?.social
+    return social ? JSON.stringify([trackId, social.use, social.subject]) : trackId
+  }
+
   async _fetchSignedStream(trackId, { forceRefresh = false } = {}) {
+    const social = this._state.currentTrack?.social
+    const key = this._streamKey(trackId)
     if (!forceRefresh) {
-      const cached = this._streamCache.get(trackId)
+      const cached = this._streamCache.get(key)
       if (cached && cached.expiresAtMs - this._now() > STREAM_REUSE_MARGIN_MS) {
+        if (social) await this._authorize(trackId, social)
         return cached
       }
     } else {
-      this._streamCache.delete(trackId)
+      this._streamCache.delete(key)
     }
 
-    const inFlight = this._inFlightStream.get(trackId)
+    const inFlight = this._inFlightStream.get(key)
     if (inFlight) return inFlight
 
     if (typeof this._requestStream !== 'function') {
@@ -298,24 +370,29 @@ export class VibePlayerController {
     }
 
     const promise = Promise.resolve()
-      .then(() => this._requestStream(trackId))
+      .then(() => this._requestStream(trackId, { social }))
       .then((info) => {
-        this._streamCache.set(trackId, info)
+        if (this._inFlightStream.get(key) === promise) this._streamCache.set(key, info)
         return info
       })
       .finally(() => {
-        if (this._inFlightStream.get(trackId) === promise) {
-          this._inFlightStream.delete(trackId)
+        if (this._inFlightStream.get(key) === promise) {
+          this._inFlightStream.delete(key)
         }
       })
 
-    this._inFlightStream.set(trackId, promise)
+    this._inFlightStream.set(key, promise)
     return promise
   }
 
   async _handleAudioError() {
     const track = this._state.currentTrack
     if (!track) return
+    if (this._state.status === 'paused' && track.social) {
+      this._activeUrlExpiresAtMs = 0
+      this._streamCache.delete(this._streamKey(track.id))
+      return
+    }
     const token = this._playToken
     if (!this._getOnline()) {
       this._handleOffline()
@@ -342,7 +419,7 @@ export class VibePlayerController {
       }
     }
 
-    this._streamCache.delete(track.id)
+    this._streamCache.delete(this._streamKey(track.id))
     this._emit({
       status: 'error',
       isRefreshingUrl: false,
@@ -356,6 +433,7 @@ export class VibePlayerController {
       throw new Error('Audio playback is not supported on this device.')
     }
     this._activeUrlExpiresAtMs = streamInfo.expiresAtMs || 0
+    this._gestureRetryUntil = 0
     this._pendingSeekSeconds = startSeconds > 0 ? startSeconds : null
 
     const knownDuration =
@@ -388,6 +466,9 @@ export class VibePlayerController {
     } catch (err) {
       if (token !== this._playToken) return
       if (err?.name === 'NotAllowedError') {
+        // A direct second tap can reuse a just-authorized source synchronously
+        // on browsers that discard activation during the stream request.
+        this._gestureRetryUntil = this._now() + 8000
         this._emit({
           status: 'paused',
           error: 'Tap play to start streaming.',
@@ -409,7 +490,12 @@ export class VibePlayerController {
   }
 
   async playTrack(track, queue = null, { startSeconds = 0 } = {}) {
-    if (!track?.id) return
+    if (this._room && track?.social?.subject !== this._room.id) return this._room.open()
+    if (!track?.id || (track.social && this._socialSuspended)) return
+    if (track.social?.use === 'status') this._beforeStatus ||= this._queueSnapshot()
+    else this._beforeStatus = null
+    this.setRate()
+    this._activeUrlExpiresAtMs = 0
     const nextQueue = Array.isArray(queue) && queue.length > 0
       ? queue.filter((item) => item && item.id)
       : this._state.queue.some((item) => item.id === track.id)
@@ -425,6 +511,7 @@ export class VibePlayerController {
       typeof track.duration_ms === 'number' && track.duration_ms > 0 ? track.duration_ms / 1000 : 0
 
     if (!this._getOnline()) {
+      this._audio?.pause()
       this._emit({
         queue: nextQueue,
         currentIndex: nextIndex,
@@ -473,18 +560,20 @@ export class VibePlayerController {
   }
 
   pause() {
-    if (!this._audio) return
+    this._playToken += 1
+    this.setRate()
     try {
-      this._audio.pause()
+      this._audio?.pause()
     } catch {
       /* ignore */
     }
-    this._emit({ status: this._state.currentTrack ? 'paused' : 'idle' })
+    this._emit({ status: this._state.currentTrack ? 'paused' : 'idle', isRefreshingUrl: false })
   }
 
-  async togglePlayPause() {
+  async togglePlayPause(fromRoom = false, roomPosition = null) {
+    if (this._room && !fromRoom) return this._room.open()
     const track = this._state.currentTrack
-    if (!track) return
+    if (!track || (track.social && this._socialSuspended)) return
     if (this._state.status === 'playing' || this._state.status === 'buffering') {
       this.pause()
       return
@@ -494,18 +583,30 @@ export class VibePlayerController {
       return
     }
     const audio = this._audio
+    const target = fromRoom && Number.isFinite(roomPosition)
+      ? Math.max(0, roomPosition) : Math.max(0, this._state.currentTime || 0)
     const needsFreshUrl =
       !audio?.src ||
       this._state.status === 'error' ||
       this._activeUrlExpiresAtMs - this._now() <= STREAM_RESUME_MARGIN_MS
     if (needsFreshUrl) {
-      await this.playTrack(track, this._state.queue, {
-        startSeconds: Math.max(0, this._state.currentTime || 0),
-      })
+      await this.playTrack(track, this._state.queue, { startSeconds: target })
       return
     }
     this._playToken += 1
     const token = this._playToken
+    if (track.social && !fromRoom && !(this._gestureRetryUntil > this._now())) {
+      try {
+        await this._authorize(track.id, track.social)
+      } catch (err) {
+        if (token === this._playToken) this._emit({ status: 'error', error: err.message })
+        return
+      }
+      if (token !== this._playToken) return
+    }
+    if (fromRoom && Math.abs(audio.currentTime - target) > 0.25) {
+      try { audio.currentTime = target } catch { this._pendingSeekSeconds = target }
+    }
     try {
       const maybePromise = audio.play()
       if (maybePromise && typeof maybePromise.then === 'function') {
@@ -516,13 +617,12 @@ export class VibePlayerController {
     } catch (err) {
       if (token !== this._playToken) return
       if (err?.name === 'AbortError') return
-      await this.playTrack(track, this._state.queue, {
-        startSeconds: Math.max(0, this._state.currentTime || 0),
-      })
+      await this.playTrack(track, this._state.queue, { startSeconds: target })
     }
   }
 
-  async seekTo(targetSeconds) {
+  async seekTo(targetSeconds, fromRoom = false) {
+    if (this._room && !fromRoom) return this._room.open()
     const track = this._state.currentTrack
     if (!track) return
     const dur = this._state.duration || 0
@@ -575,7 +675,7 @@ export class VibePlayerController {
   retryCurrent() {
     const track = this._state.currentTrack
     if (!track) return
-    this._streamCache.delete(track.id)
+    this._streamCache.delete(this._streamKey(track.id))
     this._refreshedForAttempt.delete(track.id)
     this.playTrack(track, this._state.queue, {
       startSeconds: Math.max(0, this._state.currentTime || 0),
@@ -583,6 +683,7 @@ export class VibePlayerController {
   }
 
   enqueueTrack(track) {
+    if (this._room) return this._room.open()
     if (!track?.id) return
     const exists = this._state.queue.some((item) => item.id === track.id)
     if (exists) return
@@ -614,9 +715,12 @@ export class VibePlayerController {
   }
 
   stopAndReset() {
+    this._beforeStatus = null
+    this.setRate()
     this._playToken += 1
     this._pendingSeekSeconds = null
     this._activeUrlExpiresAtMs = 0
+    this._gestureRetryUntil = 0
     this._refreshedForAttempt.clear()
     this._streamCache.clear()
     this._inFlightStream.clear()

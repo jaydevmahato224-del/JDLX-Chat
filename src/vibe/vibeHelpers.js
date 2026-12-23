@@ -74,6 +74,7 @@ export function normalizeVibeTrack(raw) {
       source_name: licenseRaw.source_name ? String(licenseRaw.source_name).trim() : null,
       source_landing_url: sanitizeHttpsUrl(licenseRaw.source_landing_url),
     },
+    permissions: raw.permissions && typeof raw.permissions === "object" ? raw.permissions : {},
     streaming_policy: {
       mode: 'online_only',
       download_allowed: false,

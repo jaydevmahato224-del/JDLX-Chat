@@ -38,6 +38,7 @@ from chat_oauth import chat_oauth_bp
 from chat_routes import chat_bp
 from chat_innovation_routes import chat_innovation_bp, start_reconnect_scheduler_if_needed
 from vibe.routes import vibe_bp
+from listening import music_bp
 from database import (
     TursoRequestBudget,
     TursoRequestUnavailable,
@@ -128,6 +129,7 @@ app.register_blueprint(chat_oauth_bp)
 app.register_blueprint(chat_innovation_bp)
 app.register_blueprint(admin_control_bp)
 app.register_blueprint(vibe_bp)
+app.register_blueprint(music_bp)
 refresh_env_overrides(startup=True)
 start_reconnect_scheduler_if_needed(app)
 

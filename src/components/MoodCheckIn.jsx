@@ -1,3 +1,4 @@
+import { openMusic } from '../vibe/socialStore'
 import { useEffect, useRef, useState } from 'react'
 import { ChevronRight, SmilePlus, Trash2, X } from 'lucide-react'
 import toast from 'react-hot-toast'
@@ -74,6 +75,7 @@ export default function MoodCheckIn({ morning, closing, user, onDismiss, onClose
         const duration = reduced ? 0 : morning ? 440 : 230
         closeTimer.current = window.setTimeout(onClose, Math.max(0, duration - (Date.now() - started)))
       }
+      if (item && useChatStore.getState().featureFlags.music_mood) openMusic('mood', { mood: response.mood })
       toast.success(item ? `Mood set to ${item.label}` : 'Mood cleared', { id: 'mood-feedback', duration: 1800, position: 'bottom-center' })
     } else {
       clearTimeout(closeTimer.current)

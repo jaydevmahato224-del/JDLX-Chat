@@ -1,0 +1,260 @@
+import { useEffect, useState } from 'react'
+import { Check, ChevronDown, ChevronRight, Headphones, Heart, ListMusic, Music, Radio, Search, Send, Smile, UserRound, X } from 'lucide-react'
+import toast from 'react-hot-toast'
+import { useDialogA11y } from '../hooks/useDialogA11y'
+import { useChatStore } from '../store/useChatStore'
+import AvatarImage from '../components/AvatarImage'
+import { musicApi, resolveMusic, formatDurationMs } from './vibeApi'
+import { vibePlayer } from './useVibePlayerStore'
+import { availableUses, musicMessage } from './socialCore'
+import { closeMusic, command, favouriteIds, openMusic, profileChanged, startRoom, useSocial } from './socialStore'
+import { HeartButton, MusicCard } from './MusicCard'
+import TrackPicker from './TrackPicker'
+import ListeningRoom from './ListeningRoom'
+import VibeArtwork from './VibeArtwork'
+
+const titles = {
+  chat: 'Music in chat', share: 'Share in Chat', listen: 'Listen Together', mood: 'Mood song',
+  profile: 'Profile song', actions: 'Song details', settings: 'Music & visibility', room: 'Listen Together',
+  send: 'Share in Chat', invite: 'Invite friends', invitation: 'Listening invitation',
+  enqueue: 'Add to queue', change: 'Change song', favourites: 'Favourites', choose: 'Select a song',
+}
+const actions = {
+  share: [Send, 'Share in Chat'], mood: [Smile, 'Set as Mood Song'], profile: [UserRound, 'Set as Profile Song'],
+  listen: [Headphones, 'Listen Together'], status: [Radio, 'Add to Music Status'],
+}
+const fail = err => toast.error(err.message || 'Unable to complete this action.')
+
+function Option({ icon: Icon, children, ...props }) {
+  return <button type="button" className="vs-option" {...props}>
+    <span className="vs-disc"><Icon size={18} /></span><span className="vs-copy">{children}</span>
+    <ChevronRight size={16} />
+  </button>
+}
+
+function Summary({ track, heart = false }) {
+  return <div className="vs-summary vs-row">
+    <VibeArtwork size="card" src={track.cover_url} title={track.title} />
+    <div className="vs-copy"><strong>{track.title}</strong><small>{track.artist_name} · {formatDurationMs(track.duration_ms)}</small></div>
+    {heart && <HeartButton id={track.id} />}
+  </div>
+}
+
+function Recipients({ panel, targets }) {
+  const [query, setQuery] = useState('')
+  const [selected, select] = useState(() => targets('').filter(row => String(row.id) === String(panel.roomId)).map(row => row.id))
+  const [note, setNote] = useState('')
+  const [sending, setSending] = useState(false)
+  const [granted, setGranted] = useState([])
+  const invite = panel.view === 'invite'
+  const rows = targets(query)
+  const send = async () => {
+    if (sending) return
+    setSending(true)
+    const uid = useChatStore.getState().chatUser?.id
+    const session = useSocial.getState().room
+    let sent = 0
+    try {
+      if (!invite) await resolveMusic(panel.track.id, { use: 'share' })
+      for (const id of selected) {
+        if (!targets('').some(row => row.id === id)) throw new Error('Chat no longer available.')
+        if (uid !== useChatStore.getState().chatUser?.id || useSocial.getState().panel !== panel) return
+        if (invite && !granted.includes(id)) {
+          await command('invite', { room_id: Number(id) })
+          setGranted(prev => [...prev, id])
+        }
+        const store = useChatStore.getState()
+        if (uid !== store.chatUser?.id) return
+        const text = musicMessage(panel.track, note, invite ? session.id : '')
+        const result = await store.sendRoomMessage(id, text, null, 'text')
+        if (!result?.success) throw new Error(result?.error || 'Could not send to this chat.')
+        select(prev => prev.filter(x => x !== id))
+        sent++
+      }
+      if (useSocial.getState().panel === panel) {
+        toast.success(invite ? 'Invitations sent' : 'Music shared')
+        openMusic(invite ? 'room' : null)
+      }
+    } catch (err) {
+      toast.error((sent ? sent + ' sent. ' : '') + err.message)
+    } finally { setSending(false) }
+  }
+  return <>
+    {panel.track && <Summary track={panel.track} />}
+    <label className="vs-field"><Search size={17} /><input type="search" placeholder="Search chats and groups"
+      value={query} onChange={e => setQuery(e.target.value)} /></label>
+    <div className="vs-recipients">
+      {!rows.length && <small>No eligible chats found. Check your contacts and chat locks.</small>}
+      {rows.map(row => {
+        const active = selected.includes(row.id)
+        return <button key={row.id} type="button" className="vs-option" aria-pressed={active} disabled={sending || (!active && selected.length >= 10)}
+          onClick={() => select(active ? selected.filter(id => id !== row.id) : [...selected, row.id])}>
+          <AvatarImage src={row.avatar} className="vs-avatar" fallback={<span className="vs-disc">{row.name[0]}</span>} />
+          <span className="vs-copy"><strong>{row.name}</strong><small>{row.group ? 'Group' : 'Private chat'}</small></span>
+          {active && <Check size={18} />}
+        </button>
+      })}
+    </div>
+    <input className="vs-field" value={note} maxLength={1000} placeholder="Add a message (optional)" onChange={e => setNote(e.target.value)} />
+    <button type="button" className="vs-primary" disabled={!selected.length || sending} onClick={send}>
+      <Send size={16} />{sending ? 'Sending…' : (invite ? 'Invite' : 'Send') + ' · ' + selected.length}
+    </button>
+  </>
+}
+
+function Invitation({ sid }) {
+  const [result, setResult] = useState(null)
+  const [declined, setDeclined] = useState(false)
+  const room = useSocial(s => s.room)
+  useEffect(() => {
+    const ctrl = new AbortController()
+    musicApi('/sessions/' + sid, {}, 'POST', ctrl.signal)
+      .then(setResult).catch(err => { if (!ctrl.signal.aborted) setResult({ error: err.message }) })
+    return () => ctrl.abort()
+  }, [sid])
+  if (declined) return <p>Invitation declined.</p>
+  if (!result) return <small role="status">Checking invitation…</small>
+  if (result.error) return <p>{result.error}</p>
+  if (room && room.id !== sid) return <Option icon={Headphones} onClick={() => openMusic('room')}>Leave your current room first</Option>
+  const decline = async () => {
+    try {
+      const current = await musicApi('/sessions/' + sid, {})
+      await musicApi('/sessions/' + sid, { action: 'decline', revision: current.revision })
+      setDeclined(true)
+    } catch (err) { fail(err) }
+  }
+  return <>
+    {result.track ? <Summary track={result.track} /> : <small>Current track unavailable.</small>}
+    <p>Joining shares your name and avatar with listeners. Music follows the host on this device.</p>
+    <button type="button" className="vs-primary" disabled={!result.track && result.state === 'invited'}
+      onClick={() => startRoom(null, sid).catch(fail)}>{room ? 'Open room' : 'Join & listen'}</button>
+    {result.state === 'invited' && <button type="button" className="vs-secondary" onClick={decline}>Decline</button>}
+  </>
+}
+
+function Associations({ panel, light, uses, uid, mood }) {
+  const [mine, setMine] = useState(null)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  const use = panel.view
+  const version = useSocial(s => s.profileVersion)
+  useEffect(() => {
+    const ctrl = new AbortController()
+    musicApi('/profiles/' + uid, null, 'GET', ctrl.signal).then(setMine)
+      .catch(e => { if (!ctrl.signal.aborted) setError(e.message) })
+    return () => ctrl.abort()
+  }, [uid, version])
+  const save = async (kind, fields) => {
+    if (saving) return
+    setSaving(true)
+    try {
+      const data = await musicApi('/profile', { use: kind, ...fields }, 'PUT')
+      if (useChatStore.getState().chatUser?.id !== uid) return
+      setMine(data)
+      profileChanged()
+      if (kind === 'status') useChatStore.getState().fetchStatuses()
+      else openMusic(null)
+      toast.success(kind === 'status' ? 'Visibility saved' : fields.track_id ? 'Song saved' : 'Song removed')
+    } catch (err) { fail(err) } finally { setSaving(false) }
+  }
+  if (error) return <p>{error}</p>
+  if (!mine) return <small>Loading settings…</small>
+  if (use === 'settings') return <>
+    {uses.includes('mood') && !mood && <p>Choose a mood in Chats to attach a song.</p>}
+    {uses.includes('mood') && mood && <Option icon={Smile} onClick={() => openMusic('mood', { back: panel })}>{mood.emoji} Mood song</Option>}
+    {uses.includes('profile') && <Option icon={Music} onClick={() => openMusic('profile', { back: panel })}>{mine.profile ? 'Change profile song' : 'Choose profile song'}</Option>}
+    {uses.includes('status') && <label className="vs-option">
+      <input type="checkbox" checked={!mine.hide_statuses} disabled={saving} onChange={e => save('status', { hide_statuses: !e.target.checked })} />
+      Show friends’ music statuses
+    </label>}
+  </>
+  if (use === 'mood' && (!mood || (panel.mood && mood.mood_key !== panel.mood.mood_key))) return <p>Choose your current mood in Chats first.</p>
+  const set = id => save(use, { track_id: id, mood_key: mood?.mood_key })
+  return <>
+    <p>{use === 'mood' ? mood.emoji + ' ' + mood.label + ' · Uses the same audience and expiry as your mood.' : 'Visible to unblocked friends until removed.'}</p>
+    {mine[use] && <MusicCard id={mine[use]} use={use} subject={uid} light={light} label="Current song" />}
+    {panel.track ? <>
+      <Summary track={panel.track} />
+      <button type="button" className="vs-primary" disabled={saving} onClick={() => set(panel.track.id)}>Set as {use} song</button>
+    </> : <Option icon={Music} onClick={() => openMusic('choose', { use, back: panel })}>Select a song</Option>}
+    {mine[use] && <button type="button" className="vs-link" disabled={saving} onClick={() => set(null)}>Remove song</button>}
+    {use === 'mood' && <button className="vs-secondary" type="button" onClick={() => openMusic(null)}>Skip</button>}
+  </>
+}
+
+export default function MusicSheet({ panel, light, targets }) {
+  const { view, track } = panel
+  const ref = useDialogA11y(true, closeMusic, 'h2')
+  const flags = useChatStore(s => s.featureFlags)
+  const uid = useChatStore(s => s.chatUser?.id)
+  const mood = useChatStore(s => s.myMood)
+  const room = useSocial(s => s.room)
+  const busy = useSocial(s => s.busy)
+  const uses = availableUses(flags, track)
+  const back = { back: panel }
+  const [favourites] = useState(() => view === 'favourites' ? favouriteIds(uid) : null)
+  const choose = t => {
+    if (view === 'share') openMusic('send', { ...back, track: t, roomId: panel.roomId })
+    else if (view === 'listen') startRoom(t.id).then(() => {
+      if (panel.roomId && useSocial.getState().room) openMusic('invite', { roomId: panel.roomId, back: { view: 'room' } })
+    }).catch(fail)
+    else if (view === 'choose') openMusic(panel.use, { track: t, ...back, mood: panel.use === 'mood' ? mood : null })
+    else if (view === 'favourites') openMusic('actions', { track: t, ...back })
+    else command(view, { track_id: t.id }).then(() => openMusic('room')).catch(fail)
+  }
+  const launch = use => {
+    if (use === 'listen') return startRoom(track.id).catch(fail)
+    openMusic(use === 'share' ? 'send' : use, { track, ...back })
+  }
+  return <div className="vs-backdrop" onClick={e => { if (e.target === e.currentTarget) closeMusic() }}>
+    <section ref={ref} className="vs-sheet vs-theme" data-theme={light ? 'light' : 'dark'} data-view={view}
+      role="dialog" aria-modal="true" aria-labelledby="vs-heading" tabIndex={-1}>
+      <header className="vs-row">
+        <span className="vs-disc"><Headphones size={18} /></span>
+        <h2 className="vs-copy" id="vs-heading" tabIndex={-1}>{titles[view]}</h2>
+        <button type="button" className="vs-icon" aria-label={view === 'room' ? 'Minimize room' : 'Close music menu'} onClick={closeMusic}>
+          {view === 'room' ? <ChevronDown /> : <X size={19} />}
+        </button>
+      </header>
+      <div className="vs-body">
+        {view === 'actions' && <>
+          <Summary track={track} heart />
+          {track.license?.attribution && <small>{track.license.attribution}</small>}
+          {!room && <Option icon={Music} onClick={() => {
+            openMusic(null)
+            const current = vibePlayer.getState()
+            if (current.currentTrack?.id !== track.id) vibePlayer.playTrack(track, [track])
+            else if (current.status !== 'playing') vibePlayer.togglePlayPause()
+            vibePlayer.setSheetOpen(true)
+          }}>Play in Vibe</Option>}
+          {uses.map(use => {
+            const [Icon, label] = actions[use]
+            if (use === 'listen' && room && room.host_id === uid && room.track_id !== track.id) {
+              return <Option key={use} icon={Headphones} disabled={busy} onClick={() =>
+                command('change', { track_id: track.id }).then(() => openMusic('room')).catch(fail)
+              }>Change room song</Option>
+            }
+            if (use === 'listen' && room) return <Option key={use} icon={ListMusic} onClick={() => openMusic('room')}>Open room</Option>
+            return <Option key={use} icon={Icon} disabled={busy || (use === 'mood' && !mood)} onClick={() => launch(use)}>
+              {label}{use === 'mood' && !mood && <small>Choose your mood in Chats first</small>}
+            </Option>
+          })}
+          {!uses.length && <small>Social uses are unavailable for this song.</small>}
+        </>}
+        {view === 'chat' && <>
+          {uses.includes('share') && <Option icon={Send} onClick={() => openMusic('share', { ...back, roomId: panel.roomId })}>Share in Chat</Option>}
+          {uses.includes('listen') && <Option icon={Headphones} onClick={() => openMusic(room ? 'room' : 'listen', room ? {} : { ...back, roomId: panel.roomId })}>{room ? 'Open listening room' : 'Listen Together'}</Option>}
+        </>}
+        {['send','invite'].includes(view) && <Recipients panel={panel} targets={targets} />}
+        {view === 'invitation' && <Invitation sid={panel.sid} />}
+        {['settings','mood','profile'].includes(view) && <Associations {...{ panel, light, uses, uid, mood }} />}
+        {view === 'room' && room && <ListeningRoom room={room} uid={uid} busy={busy} />}
+        {['choose','listen','share','enqueue','change','favourites'].includes(view) && (
+          favourites && !favourites.length ? <p><Heart size={18} /> Save songs with the heart on a music card. Favourites stay on this device.</p> :
+            <TrackPicker use={view === 'choose' ? panel.use : view === 'share' ? 'share' : favourites ? undefined : 'listen'}
+              favourites={favourites} mood={panel.use === 'mood' ? mood : null} light={light} choose={choose} />
+        )}
+      </div>
+    </section>
+  </div>
+}

@@ -1,3 +1,4 @@
+import { TrackMenu } from './MusicCard'
 import { memo, useEffect, useState } from 'react'
 import {
   ChevronDown,
@@ -148,6 +149,7 @@ function VibePlayerSheet({ isLight = false }) {
                 )}
               </span>
 
+              <TrackMenu track={currentTrack} />
               <h2 id="jdlx-vibe-sheet-title" className="jdlx-vibe-sheet-title">
                 {currentTrack.title}
               </h2>

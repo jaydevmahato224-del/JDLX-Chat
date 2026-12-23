@@ -60,6 +60,7 @@ from vibe.openverse import (
 )
 from vibe.incompetech import IncompetechClient
 from vibe.wikimedia import ArchiveOrgClient, WikimediaCommonsClient
+from vibe.permissions import USES, grants, encode_grants, permitted_sql
 from vibe.rate_limit import check_vibe_rate_limit
 
 logger = logging.getLogger("jdlx_vibe.routes")
@@ -275,6 +276,8 @@ def _public_track_payload(row_dict: dict) -> dict:
             "source_name": row_dict.get("source_name"),
             "source_landing_url": row_dict.get("source_landing_url"),
         },
+        "permissions": grants(row_dict.get("usage_mask", 1) if row_dict.get("dual_verified")
+                              else row_dict.get("usage_mask", 1) & 1),
         "streaming_policy": {
             "mode": "online_only",
             "download_allowed": False,
@@ -648,6 +651,18 @@ def list_published_tracks():
     offset = (page - 1) * limit
     clauses = ["t.status = 'published'", "t.is_active = 1", "l.license_status = 'verified'"]
     params: list[object] = []
+    if "ids" in request.args:
+        ids = request.args.get("ids", "").split(",")
+        if len(ids) > 100 or not all(_valid_track_id(i) for i in ids):
+            return _attach_no_store(error_response("Invalid track list", 400))
+        clauses.append("t.id IN (" + ",".join("?" for _ in ids) + ")")
+        params.extend(ids)
+    use = request.args.get("use")
+    if use:
+        if use not in USES:
+            return _attach_no_store(error_response("Unsupported music use", 400))
+        clauses.append(permitted_sql(use))
+    clauses.append("(l.usage_mask & 1) = 1")
 
     region_tag = (request.args.get("region_tag") or "").strip().lower()
     if region_tag in _ALLOWED_REGION_TAGS:
@@ -678,6 +693,12 @@ def list_published_tracks():
         clauses.append("(LOWER(t.title) LIKE LOWER(?) OR LOWER(COALESCE(t.artist_name, '')) LIKE LOWER(?))")
         params.extend([like, like])
 
+    # Rank tagged recommendations without excluding the rest of the catalogue.
+    recommendation = (request.args.get("recommend") or "").lower().strip()[:40]
+    rank = ""
+    if recommendation:
+        rank = "CASE WHEN LOWER(t.mood) LIKE ? OR LOWER(t.genre) LIKE ? OR t.region_tag = ? THEN 0 ELSE 1 END,"
+        params.extend((f"%{recommendation}%", f"%{recommendation}%", recommendation))
     where_sql = " AND ".join(clauses)
     conn = None
     try:
@@ -693,12 +714,13 @@ def list_published_tracks():
                    t.language, t.region_tag, t.category_slug, COALESCE(t.is_featured, 0) AS is_featured,
                    t.duration_ms, t.cover_url, t.published_at,
                    l.license_code, l.license_version, l.license_url, l.attribution_text,
-                   l.source_name, l.source_landing_url
+                   l.source_name, l.source_landing_url, l.usage_mask,
+                   (l.composition_verified AND l.recording_verified) AS dual_verified
             FROM vibe_tracks t
             INNER JOIN vibe_track_licenses l
                 ON l.track_id = t.id AND l.license_status = 'verified'
             WHERE {where_sql}
-            ORDER BY COALESCE(t.is_featured, 0) DESC, t.published_at DESC, t.created_at DESC
+            ORDER BY {rank} COALESCE(t.is_featured, 0) DESC, t.published_at DESC, t.created_at DESC
             LIMIT ? OFFSET ?
             """,
             (*params, limit, offset),
@@ -739,11 +761,12 @@ def get_published_track(track_id: str):
                    t.language, t.region_tag, t.category_slug, COALESCE(t.is_featured, 0) AS is_featured,
                    t.duration_ms, t.cover_url, t.published_at,
                    l.license_code, l.license_version, l.license_url, l.attribution_text,
-                   l.source_name, l.source_landing_url
+                   l.source_name, l.source_landing_url, l.usage_mask,
+                   (l.composition_verified AND l.recording_verified) AS dual_verified
             FROM vibe_tracks t
             INNER JOIN vibe_track_licenses l
                 ON l.track_id = t.id AND l.license_status = 'verified'
-            WHERE t.id = ? AND t.status = 'published' AND t.is_active = 1
+            WHERE t.id = ? AND t.status = 'published' AND t.is_active = 1 AND (l.usage_mask & 1) = 1
             LIMIT 1
             """,
             (safe_id,),
@@ -769,6 +792,20 @@ def create_stream_session(track_id: str):
     if not safe_id:
         return _attach_no_store(error_response("Invalid track ID", 400))
 
+    body = request.get_json(silent=True) if request.data else {}
+    if not isinstance(body, dict):
+        return _attach_no_store(error_response("Invalid stream request", 400))
+    usage_check = "(l.usage_mask & 1) = 1"
+    if "social" in body:
+        if not check_vibe_rate_limit("social_stream", uid, max_requests=60, window_seconds=60):
+            return _attach_no_store(error_response("Please slow down.", 429))
+        from social_music import authorize_stream, MusicError
+        try:
+            use = authorize_stream(int(uid), safe_id, body["social"])
+            usage_check = permitted_sql(use)
+        except MusicError as exc:
+            return _attach_no_store(error_response(str(exc), exc.code))
+
     try:
         b2_cfg = get_vibe_b2_config()
     except VibeConfigError:
@@ -790,13 +827,13 @@ def create_stream_session(track_id: str):
             return _attach_no_store(error_response("Hourly streaming limit reached. Please try again later.", 429))
 
         row = conn.execute(
-            """
+            f"""
             SELECT t.id, t.title, t.duration_ms, t.audio_object_key, t.audio_mime_type,
                    t.audio_size_bytes
             FROM vibe_tracks t
             INNER JOIN vibe_track_licenses l
                 ON l.track_id = t.id AND l.license_status = 'verified'
-            WHERE t.id = ? AND t.status = 'published' AND t.is_active = 1
+            WHERE t.id = ? AND t.status = 'published' AND t.is_active = 1 AND {usage_check}
             LIMIT 1
             """,
             (safe_id,),
@@ -2257,7 +2294,7 @@ def admin_list_tracks():
                    t.created_at, t.updated_at,
                    l.id AS license_id, l.license_code, l.license_version, l.license_url,
                    l.license_status, l.source_name, l.verified_by_admin_id, l.verified_at,
-                   l.verification_notes, l.attribution_text
+                   l.verification_notes, l.attribution_text, l.usage_mask
             FROM vibe_tracks t
             LEFT JOIN vibe_track_licenses l ON l.track_id = t.id
             {where_sql}
@@ -2267,7 +2304,7 @@ def admin_list_tracks():
             (*params, limit, offset),
         ).fetchall()
         return _attach_no_store(
-            success_response({"tracks": [row_to_dict(r) for r in rows], "total": total, "page": page, "limit": limit})
+            success_response({"tracks": [dict(row_to_dict(r), permissions=grants(r["usage_mask"])) for r in rows], "total": total, "page": page, "limit": limit})
         )
     except VibeConfigError as exc:
         return _attach_no_store(error_response(str(exc), 503))
@@ -2437,8 +2474,12 @@ def admin_verify_track_license(track_id: str):
 
     notes = str(body.get("notes") or "").strip()[:500] or None
     rights_holder = str(body.get("rights_holder") or "").strip()[:140] or None
-    comp_ok = bool(body.get("composition_verified", False))
-    rec_ok = bool(body.get("recording_verified", False))
+    comp_ok = body.get("composition_verified") is True
+    rec_ok = body.get("recording_verified") is True
+    try:
+        usage_mask = encode_grants(body.get("permissions", {"stream": True})) if new_status == "verified" else 0
+    except ValueError:
+        return _attach_no_store(error_response("Invalid usage permissions", 400))
 
     # Never verify solely from provider metadata: when explicit booleans are sent
     # or missing in dual-rights mode, require BOTH composition and recording flags + notes.
@@ -2464,7 +2505,7 @@ def admin_verify_track_license(track_id: str):
         conn.execute(
             """
             UPDATE vibe_track_licenses
-            SET license_status = ?, verified_by_admin_id = ?, verified_at = ?,
+            SET license_status = ?, usage_mask = ?, verified_by_admin_id = ?, verified_at = ?,
                 verification_notes = COALESCE(?, verification_notes),
                 rights_holder = COALESCE(?, rights_holder),
                 composition_verified = ?, recording_verified = ?, updated_at = ?
@@ -2472,6 +2513,7 @@ def admin_verify_track_license(track_id: str):
             """,
             (
                 new_status,
+                usage_mask,
                 admin_id,
                 now,
                 notes,
@@ -2507,7 +2549,7 @@ def admin_verify_track_license(track_id: str):
                 (notes or f"License {new_status}", now, safe_id),
             )
         conn.commit()
-        _audit(conn, admin_id, "vibe_license_update", "vibe_track", safe_id, f"license_status={new_status} comp={int(comp_ok)} rec={int(rec_ok)}")
+        _audit(conn, admin_id, "vibe_license_update", "vibe_track", safe_id, f"license_status={new_status} usage_mask={usage_mask} comp={int(comp_ok)} rec={int(rec_ok)}")
         return _attach_no_store(
             success_response(
                 {

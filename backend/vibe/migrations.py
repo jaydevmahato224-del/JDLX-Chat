@@ -327,6 +327,17 @@ def apply_migrations(conn=None) -> list[str]:
             conn.commit()
             applied_names.append("2:vibe_admin_categories_settings_and_dual_rights")
             logger.info("Applied JDLX Vibe migration 2 (vibe_admin_categories_settings_and_dual_rights)")
+        if 3 not in done:
+            # Existing verification permits catalogue streaming only. New uses
+            # require an explicit grant, even on a previously verified track.
+            if not _column_exists(conn, "vibe_track_licenses", "usage_mask"):
+                conn.execute("ALTER TABLE vibe_track_licenses ADD COLUMN usage_mask INTEGER NOT NULL DEFAULT 1")
+            conn.execute(
+                "INSERT OR IGNORE INTO vibe_schema_migrations (version,name,applied_at) VALUES (3,?,?)",
+                ("vibe_usage_permissions", now),
+            )
+            conn.commit()
+            applied_names.append("3:vibe_usage_permissions")
         return applied_names
     finally:
         if owns_conn:

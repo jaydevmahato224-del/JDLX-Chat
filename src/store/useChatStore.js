@@ -5984,6 +5984,11 @@ export const useChatStore = create((set, get) => ({
           channelPolicy.isPrivate ? { config: { private: true } } : undefined
         )
         userChannel
+          .on('broadcast', { event: 'music_changed' }, () => {
+            if (channelPolicy.isPrivate && sameId(get().chatUser?.id, myId)) {
+              window.dispatchEvent(new Event('jdlx:music-changed'))
+            }
+          })
           .on('broadcast', { event: 'incoming_call' }, (ev) => {
             // Backend hint only: the watcher re-reads /calls/incoming, so the
             // payload can never inject a fake call.

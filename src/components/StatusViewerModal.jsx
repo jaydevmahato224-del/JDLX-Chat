@@ -1,3 +1,5 @@
+import { MusicCard } from '../vibe/MusicCard'
+import { vibePlayer } from '../vibe/useVibePlayerStore'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ChevronLeft,
@@ -49,6 +51,7 @@ export default function StatusViewerModal({
   const [bundleIdx, setBundleIdx] = useState(initialBundleIndex)
   const [statusIdx, setStatusIdx] = useState(initialStatusIndex)
   const [progress, setProgress] = useState(0) // 0..100
+  const [songPlaying, setSongPlaying] = useState(false)
   const [paused, setPaused] = useState(false)
   const [muted, setMuted] = useState(false)
   const [showViewersSheet, setShowViewersSheet] = useState(false)
@@ -140,7 +143,21 @@ export default function StatusViewerModal({
   }, [open, currentBundle, currentStatus, markStatusViewed])
 
   // Auto-advance timer for text/image statuses
-  const isEffectivelyPaused = paused || showViewersSheet || deleting || sendingReply
+  const songClose = useRef(onClose)
+  songClose.current = onClose
+  const songId = currentStatus?.music_track_id
+  const statusId = currentStatus?.id
+  const minutesLeft = songId ? Math.max(1, Math.ceil((Date.parse(currentStatus.expires_at) - Date.now()) / 60000)) : 0
+  useEffect(() => {
+    if (!open || !songId) return
+    const expiry = Date.parse(currentStatus.expires_at) - Date.now()
+    const timer = setTimeout(() => songClose.current?.(), Math.max(expiry, 0))
+    return () => {
+      clearTimeout(timer)
+      vibePlayer.closeStatus(statusId)
+    }
+  }, [open, songId, statusId, currentStatus?.expires_at])
+  const isEffectivelyPaused = songPlaying || paused || showViewersSheet || deleting || sendingReply
   useEffect(() => {
     if (!open || !currentStatus) return undefined
     if (currentStatus.status_type === 'video') return undefined
@@ -345,7 +362,16 @@ export default function StatusViewerModal({
             />
           )}
 
-          {currentStatus.status_type === 'text' && (
+          {songId && (
+            <div className="vs-story" onPointerDown={e => e.stopPropagation()} onPointerUp={e => e.stopPropagation()}>
+              <MusicCard key={statusId} id={songId} use="status" subject={statusId}
+                label={'JDLX Vibe · ' + (minutesLeft >= 60 ? Math.floor(minutesLeft / 60) + 'h ' : '') +
+                  (minutesLeft % 60 ? minutesLeft % 60 + 'm ' : '') + 'left'}
+                onPlaying={setSongPlaying} />
+              {currentStatus.text_content !== '♫ JDLX Vibe' && <p>{currentStatus.text_content}</p>}
+            </div>
+          )}
+          {!songId && currentStatus.status_type === 'text' && (
             <div className="px-7 py-10 text-center max-h-full overflow-y-auto">
               <p
                 className={`text-xl sm:text-2xl leading-relaxed whitespace-pre-wrap break-words ${getStatusFontClass(

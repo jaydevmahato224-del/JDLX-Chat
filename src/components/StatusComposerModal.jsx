@@ -1,3 +1,5 @@
+import TrackPicker from '../vibe/TrackPicker'
+import VibeArtwork from '../vibe/VibeArtwork'
 import { useEffect, useRef, useState } from 'react'
 import {
   Camera,
@@ -30,13 +32,15 @@ export default function StatusComposerModal({ open, ...props }) {
   return open ? <StatusDraft {...props} /> : null
 }
 
-function StatusDraft({ onClose, isLight = false }) {
+function StatusDraft({ onClose, isLight = false, initialTrack }) {
+  const musicEnabled = useChatStore(s => s.featureFlags.music_status)
   const friends = useChatStore((s) => s.friends)
   const dialogRef = useDialogA11y(true, onClose)
   const fileInputRef = useRef(null)
   const [retry] = useState(getFailedStatusDraft)
   const original = retry?.payload
-  const [mode, setMode] = useState(retry?.file ? 'media' : 'text')
+  const [song, setSong] = useState(retry?.song || initialTrack)
+  const [mode, setMode] = useState(retry?.file ? 'media' : song && musicEnabled ? 'music' : 'text')
   const [textContent, setTextContent] = useState(original?.text_content || '')
   const [bgGradient, setBgGradient] = useState(original?.bg_gradient || 'amber_gold')
   const [fontStyle, setFontStyle] = useState(original?.font_style || 'sans')
@@ -99,12 +103,15 @@ function StatusDraft({ onClose, isLight = false }) {
       return
     }
 
+    if (mode === 'music' && !song) return toast.error('Select a song first.')
     const started = startStatusUpload({
+      song: mode === 'music' ? song : undefined,
       file: mode === 'media' ? selectedFile : null,
       clip,
       crop,
       payload: {
-        status_type: mode === 'text' ? 'text' : mediaKind,
+        status_type: mode === 'media' ? mediaKind : 'text',
+        music_track_id: mode === 'music' ? song.id : undefined,
         text_content: textContent.trim(),
         bg_gradient: bgGradient,
         font_style: fontStyle,
@@ -194,6 +201,10 @@ function StatusDraft({ onClose, isLight = false }) {
             <ImageIcon className="w-3.5 h-3.5" />
             <span>Photo / Video</span>
           </button>
+          {musicEnabled && <button type="button" onClick={() => setMode('music')}
+            aria-pressed={mode === 'music'} className="flex-1 rounded-xl py-2 text-xs font-bold aria-pressed:bg-amber-400 aria-pressed:text-black">
+            ♫ Music
+          </button>}
           <input
             ref={fileInputRef}
             type="file"
@@ -206,7 +217,16 @@ function StatusDraft({ onClose, isLight = false }) {
         {/* Scrollable Body */}
         <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 sm:p-5 space-y-4">
           {retry && <div role="alert" className="text-xs rounded-xl p-3 bg-amber-500/15">Post didn’t finish. Check your updates before retrying.</div>}
-          {mode === 'text' ? (
+          {mode === 'music' ? song ? (
+            <div className="vs-preview">
+              <div className="vs-label">Music status · 24h</div>
+              <VibeArtwork size="card" src={song.cover_url} title={song.title} />
+              <strong>{song.title}</strong><small>{song.artist_name}</small>
+              <textarea rows={2} maxLength={700} value={textContent} placeholder="Add a note or emoji…"
+                onChange={e => setTextContent(e.target.value)} aria-label="Music status caption" />
+              <button type="button" className="vs-link" onClick={() => setSong(null)}>Change song</button>
+            </div>
+          ) : <TrackPicker use="status" light={isLight} choose={setSong} /> : mode === 'text' ? (
             <>
               {/* Live Gradient Card Preview + Input */}
               <div

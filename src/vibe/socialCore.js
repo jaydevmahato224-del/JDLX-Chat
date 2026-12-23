@@ -1,0 +1,55 @@
+// The whole message is normal encrypted text. Old clients show the first line
+// and note. No URL, artwork or playback metadata is trusted from a message.
+const marker = /^🎧 JDLX Vibe · ([^\r\n]{1,210})\n\[vibe:(track|room):([a-zA-Z0-9_-]{8,64})\](?:\n([\s\S]{0,1000}))?$/u
+
+export function musicMessage(track, note = '', sessionId = '') {
+  const title = sessionId ? 'Listen Together · Open in the latest app to join'
+    : [track.title, track.artist_name].join(' — ').replace(/[\r\n]/g, ' ').slice(0, 200)
+  const tag = sessionId ? 'room:' + sessionId : 'track:' + track.id
+  return ['🎧 JDLX Vibe · ' + title, '[vibe:' + tag + ']', note.trim().slice(0, 1000)].filter(Boolean).join('\n')
+}
+
+export function musicReference(text) {
+  if (typeof text !== 'string' || !text.startsWith('🎧 JDLX Vibe · ')) return null
+  const match = marker.exec(text)
+  if (!match || (match[2] === 'room' && !/^[a-f0-9]{32}$/.test(match[3]))) return null
+  return { kind: match[2], id: match[3], note: match[4] || '' }
+}
+
+export function availableUses(flags, track) {
+  const rights = track?.permissions
+  return ['share', 'mood', 'profile', 'listen', 'status'].filter(use =>
+    flags?.['music_' + use] && (use !== 'mood' || flags.mood_connect !== false)
+    && (use !== 'status' || flags.status_stories !== false)
+    && (!track || (rights?.stream && rights.reference && (use === 'share' || rights[use]))))
+}
+
+export function roomPosition(room, localNow) {
+  const elapsed = room.playing ? Math.max(0, localNow + room.offset - room.anchor_ms) : 0
+  return Math.min(room.track?.duration_ms || Infinity, room.position_ms + elapsed) / 1000
+}
+
+export function driftCorrection(delta, threshold = 1.2) {
+  if (Math.abs(delta) >= threshold) return { seek: true, rate: 1 }
+  if (Math.abs(delta) < 0.25) return { seek: false, rate: 1 }
+  return { seek: false, rate: 1 + Math.sign(delta) * 0.035 }
+}
+
+// A join can race a host gesture. Retry once only when all the transport
+// fields still match the timeline that the host actually saw.
+export function canRetryTransport(action, before, after) {
+  return ['play', 'pause', 'seek'].includes(action) && after.state === 'joined'
+    && after.revision > before.revision && Boolean(after.track)
+    && ['id', 'host_id', 'track_id', 'playing', 'anchor_ms', 'position_ms'].every(
+      field => before[field] === after[field])
+}
+
+export function clockSample(previous, start, finish, data) {
+  // Server timestamps are sampled after processing. Subtract server work
+  // before estimating one-way transport time. Never mix device wall clocks.
+  const rtt = Math.max(0, finish - start - (data.processing_ms || 0))
+  const offset = data.server_ms + Math.min(1500, rtt / 2) - finish
+  if (!previous || Math.abs(previous.offset - offset) > 3000) return { offset, rtt }
+  const weight = rtt > previous.rtt + 300 ? 0.05 : 0.35
+  return { offset: previous.offset + weight * (offset - previous.offset), rtt: previous.rtt * 0.8 + rtt * 0.2 }
+}

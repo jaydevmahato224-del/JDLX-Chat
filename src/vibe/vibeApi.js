@@ -56,6 +56,9 @@ export async function fetchVibeCategories({ signal } = {}) {
 export async function fetchVibeTracks({
   q = '',
   category = 'all',
+  use,
+  ids,
+  recommend,
   page = 1,
   limit = 24,
   signal,
@@ -63,6 +66,9 @@ export async function fetchVibeTracks({
   const params = new URLSearchParams()
   params.set('page', String(Math.max(1, page)))
   params.set('limit', String(Math.max(1, Math.min(50, limit))))
+  if (ids) params.set('ids', ids.join(','))
+  if (use) params.set('use', use)
+  if (recommend) params.set('recommend', recommend)
   const cleanQ = String(q || '').trim()
   if (cleanQ) params.set('q', cleanQ)
   const cleanCat = String(category || 'all').trim().toLowerCase()
@@ -97,11 +103,12 @@ export async function fetchVibeTracks({
   }
 }
 
-export async function requestVibeStreamUrl(trackId, { signal } = {}) {
+export async function requestVibeStreamUrl(trackId, { signal, social } = {}) {
   const safeId = String(trackId || '').trim()
   if (!safeId) throw new Error('Invalid track identifier.')
   const res = await apiFetch(`/vibe/tracks/${encodeURIComponent(safeId)}/stream`, {
     method: 'POST',
+    ...(social ? { body: JSON.stringify({ social }) } : {}),
     signal,
   })
   let payload = null
@@ -122,9 +129,9 @@ export async function requestVibeStreamUrl(trackId, { signal } = {}) {
   }
   const ttlSec = Number(data.expires_in_seconds)
   const parsedExpiry = data.expires_at ? Date.parse(data.expires_at) : NaN
-  const expiresAtMs = Number.isFinite(parsedExpiry)
-    ? parsedExpiry
-    : Date.now() + (Number.isFinite(ttlSec) && ttlSec > 0 ? ttlSec * 1000 : 180_000)
+  const expiresAtMs = Number.isFinite(ttlSec) && ttlSec > 0
+    ? Date.now() + ttlSec * 1000
+    : Number.isFinite(parsedExpiry) ? parsedExpiry : Date.now() + 180_000
 
   return {
     trackId: safeId,
@@ -133,4 +140,21 @@ export async function requestVibeStreamUrl(trackId, { signal } = {}) {
     mimeType: data.mime_type || null,
     durationMs: typeof data.duration_ms === 'number' ? data.duration_ms : null,
   }
+}
+
+export async function musicApi(path, body, method = body ? 'POST' : 'GET', signal) {
+  const res = await apiFetch('/chat/music' + path, {
+    method, signal, timeoutMs: 12000,
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  })
+  const json = await res.json().catch(() => null)
+  if (!res.ok || !json?.success) {
+    throw Object.assign(new Error(json?.message || 'Could not reach JDLX Vibe.'), { status: res.status })
+  }
+  return json.data
+}
+
+export async function resolveMusic(trackId, social, signal) {
+  const raw = await musicApi('/resolve', { track_id: trackId, ...social }, 'POST', signal)
+  return { ...normalizeVibeTrack(raw), social }
 }

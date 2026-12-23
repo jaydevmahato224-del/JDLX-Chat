@@ -739,21 +739,26 @@ export function VibeTracksTab({ canPublish, canDelete, categories, onNotify }) {
 // ── 5. License Verification Tab ──
 export function VibeLicensesTab({ canVerify, onNotify }) {
   const [tracks, setTracks] = useState([])
+  const [page, setPage] = useState(1)
+  const [total, setTotal] = useState(0)
   const [filter, setFilter] = useState('unverified')
   const [drafts, setDrafts] = useState({})
   const [loading, setLoading] = useState(false)
 
   const load = async () => {
     setLoading(true)
-    const res = await getVibeTracks({ license_status: filter || undefined, page: 1, limit: 30 })
+    const res = await getVibeTracks({ license_status: filter || undefined, page, limit: 30 })
     setLoading(false)
-    if (res.success) setTracks(res.data?.tracks || [])
+    if (res.success) {
+      setTracks(res.data?.tracks || [])
+      setTotal(res.data?.total || 0)
+    }
     else onNotify('error', res.error)
   }
 
   useEffect(() => {
     load()
-  }, [filter]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [filter, page]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const getDraft = (track) =>
     drafts[track.id] || {
@@ -761,6 +766,7 @@ export function VibeLicensesTab({ canVerify, onNotify }) {
       recording_verified: Boolean(track.recording_verified),
       rights_holder: track.rights_holder || track.artist_name || '',
       notes: track.verification_notes || '',
+      permissions: track.permissions || { stream: true },
     }
 
   const setDraftField = (trackId, patch) => {
@@ -775,11 +781,17 @@ export function VibeLicensesTab({ canVerify, onNotify }) {
       recording_verified: d.recording_verified,
       rights_holder: d.rights_holder,
       notes: d.notes,
+      permissions: d.permissions,
     })
     if (!res.success) {
       onNotify('error', res.error)
       return
     }
+    setDrafts(prev => {
+      const next = { ...prev }
+      delete next[track.id]
+      return next
+    })
     onNotify('success', `License marked "${newStatus}".`)
     load()
   }
@@ -791,7 +803,7 @@ export function VibeLicensesTab({ canVerify, onNotify }) {
           <h3 className="text-lg font-black text-white">Copyright & License Verification</h3>
           <p className="text-xs text-slate-400">Both composition AND sound recording rights must be manually verified before publishing.</p>
         </div>
-        <select className="max-w-full rounded-xl border border-white/10 bg-[#0a0c0f] px-3 py-2 text-xs text-white" value={filter} onChange={(e) => setFilter(e.target.value)}>
+        <select className="max-w-full rounded-xl border border-white/10 bg-[#0a0c0f] px-3 py-2 text-xs text-white" value={filter} onChange={(e) => { setFilter(e.target.value); setPage(1) }}>
           <option value="unverified">Unverified</option>
           <option value="verified">Verified</option>
           <option value="revoked">Revoked</option>
@@ -800,6 +812,11 @@ export function VibeLicensesTab({ canVerify, onNotify }) {
         </select>
       </div>
 
+      {(page > 1 || total > 30) && <div className="flex items-center gap-4 text-sm">
+        <button type="button" className={BTN_SECONDARY} disabled={loading || page === 1} onClick={() => setPage(page - 1)}>Previous</button>
+        <span>Page {page}</span>
+        <button type="button" className={BTN_SECONDARY} disabled={loading || page * 30 >= total} onClick={() => setPage(page + 1)}>Next</button>
+      </div>}
       {tracks.map((track) => {
         const d = getDraft(track)
         return (
@@ -848,6 +865,21 @@ export function VibeLicensesTab({ canVerify, onNotify }) {
               </label>
             </div>
 
+            <fieldset className="grid grid-cols-2 gap-2 rounded-xl border border-white/10 p-3 text-xs">
+              <legend>Permitted uses</legend>
+              <p className="col-span-2 text-slate-400">Grant only documented rights. Social playback requires streaming, references and its specific use. Save with Mark Verified.</p>
+              {Object.entries({
+                stream: 'On-demand streaming', reference: 'In-app references', mood: 'Mood songs',
+                profile: 'Profile songs', listen: 'Listen Together', status: 'Music statuses',
+                excerpt: 'Preview clips', promotion: 'Promotional use', modify: 'Modification', visual_sync: 'Sync with visuals',
+              }).map(([key, label]) => (
+                <label key={key} className="flex items-center gap-2">
+                  <input type="checkbox" disabled={!canVerify} checked={!!d.permissions[key]}
+                    onChange={e => setDraftField(track.id, { ...d, permissions: { ...d.permissions, [key]: e.target.checked } })} />
+                  {label}
+                </label>
+              ))}
+            </fieldset>
             {canVerify && (
               <div className="flex flex-wrap gap-2">
                 <button type="button" className={BTN_PRIMARY} onClick={() => submit(track, 'verified')}>

@@ -1,3 +1,4 @@
+import { useSocial, openMusic } from './socialStore'
 import { memo } from 'react'
 import { Loader2, Pause, Play, SkipForward } from 'lucide-react'
 import VibeArtwork from './VibeArtwork'
@@ -11,6 +12,18 @@ function VibeMiniPlayer({ isLight = false }) {
   const { currentTrack, status, currentTime, duration, error, isRefreshingUrl, queue, currentIndex } =
     useVibePlayerState()
 
+  const room = useSocial(s => s.room)
+  const connection = useSocial(s => s.connection)
+  if (room) return (
+    <div className="jdlx-vibe-mini-anchor" data-theme={isLight ? 'light' : 'dark'}>
+      <button type="button" className="jdlx-vibe-mini vs-room-mini" onClick={() => openMusic('room')}>
+        <VibeArtwork src={room.track?.cover_url} size="mini" />
+        <span className="vs-copy"><strong>{room.track?.title || 'Choose a song'}</strong>
+          <small>Listen Together · {connection}</small></span>
+        <span>Open</span>
+      </button>
+    </div>
+  )
   if (!currentTrack) return null
 
   const isBusy = status === 'loading' || status === 'buffering' || isRefreshingUrl

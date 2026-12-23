@@ -309,6 +309,9 @@ import CapsuleComposerModal from '../components/CapsuleComposerModal'
 import GhostModeModal from '../components/GhostModeModal'
 import StatusViewerModal from '../components/StatusViewerModal'
 import StatusUploadRing from '../components/StatusUploadRing'
+import SocialHost from '../vibe/SocialHost'
+import { ProfileMusic } from '../vibe/MusicCard'
+import { closeMusic, openMusic, useSocial } from '../vibe/socialStore'
 import VibeBottomNav from '../vibe/VibeBottomNav'
 import {
   CHATS_ROUTE,
@@ -4814,13 +4817,14 @@ export default function ChatConversation({ isVibeRoute = false }) {
   const hasChatSession = Boolean(chatToken && chatUser?.id)
   const moodEnabled = featureFlags?.mood_connect !== false
   const moodLocked = (appLockEnabled && !appLockUnlocked) || showFullScreenPromptModal
+  const socialOpen = useSocial(s => Boolean(s.panel))
   const { dailyOpen, onReminder, cancelCheckin, dismiss: dismissMood } = useMoodCheckIn({
     uid: hasChatSession ? chatUser.id : null,
     enabled: moodEnabled,
     inbox: !isVibeRoute && mobileView === 'list' && !conversationFilter,
     locked: moodLocked,
     blocked: Boolean(
-      activeCall || callHistoryOpen || showProfileDrawer || appLockPinModalMode || showNotificationsDrawer
+      socialOpen || activeCall || callHistoryOpen || showProfileDrawer || appLockPinModalMode || showNotificationsDrawer
       || showAddFriendModal || showBroadcastComposer || showCreateGroupModal || showStatusComposer
       || statusViewerState || showCapsuleModal || showMemoriesModal || showGhostModal
       || showNotificationSettings || showManageStorageModal || showPwaInstallModal || confirmDialog
@@ -5567,7 +5571,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
   // gate, and opt-out are enforced centrally in adManager/ads-config.
   const adsSnapshot = useSyncExternalStore(subscribeAds, getAdsSnapshot, getAdsSnapshot)
   const adsBlockingSheetOpen = Boolean(
-    showProfileDrawer
+    socialOpen || showProfileDrawer
     || (appLockEnabled && !appLockUnlocked)
     || appLockPinModalMode
     || showNotificationsDrawer
@@ -5577,7 +5581,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
     || showBroadcastComposer
     || showCreateGroupModal
     || showStatusComposer
-    || showViewedStatuses
+    || (showViewedStatuses && !isVibeRoute)
     || showMoodModal
     || showCapsuleModal
     || showMemoriesModal
@@ -6030,6 +6034,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
     }
     if (s.privacyShieldTarget) { setPrivacyShieldTarget(null); return true }
     if (s.statusViewerState) { setStatusViewerState(null); return true }
+    if (useSocial.getState().panel) { closeMusic(); return true }
     if (s.showStatusComposer) { setShowStatusComposer(false); return true }
     if (s.showCapsuleModal) { setShowCapsuleModal(false); return true }
     if (s.showMemoriesModal) { setShowMemoriesModal(false); return true }
@@ -9334,6 +9339,21 @@ export default function ChatConversation({ isVibeRoute = false }) {
     setSelectedSearchId(null)
   }, [activeRoomId])
 
+  const selectChatTargets = useCallback((query = '') => (conversations || []).filter((c) => {
+    if (!c?.id || c.is_system || isTeamSystemIdentity(c)) return false
+    if ((hiddenRoomIds || []).some((id) => sameId(id, c.id))) return false
+    const q = query.trim().toLowerCase()
+    return !q || getContactDisplayName(c).toLowerCase().includes(q)
+      || (c.contact_username || c.other_user?.username || '').toLowerCase().includes(q)
+  }), [conversations, hiddenRoomIds, getContactDisplayName])
+  const musicTargets = useCallback(query => selectChatTargets(query).filter(c =>
+    !c.blocked_me && !c.blocked_by_me && !isConversationDeleted(c)
+    && (!lockedRoomIds.has(String(c.id)) || isChatUnlockedInSession(c.id))
+    && (!c.only_admins_post || c.is_creator || ['admin', 'creator'].includes(c.my_role ?? c.group_role))
+  ).map(c => ({ id: c.id, name: getContactDisplayName(c), group: isGroupConversation(c),
+    avatar: c.contact_avatar || c.other_user?.profile_image || c.avatar })),
+  [selectChatTargets, lockedRoomIds, isConversationDeleted, getContactDisplayName])
+
   const friendMoodByUserId = useMemo(() => {
     const map = new Map()
     if (!moodEnabled) return map
@@ -11897,6 +11917,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
                               {peerMood && (
                                 <span role="img" className="shrink-0 leading-none" aria-label={peerMood.label} title={peerMood.label}>
                                   <MoodEmoji mood={peerMood} />
+                                  {peerMood.music_track_id && featureFlags.music_mood && <small aria-label="Mood song">♫</small>}
                                 </span>
                               )}
                               {getContactCustomNickname(conv) && (
@@ -13905,8 +13926,9 @@ export default function ChatConversation({ isVibeRoute = false }) {
                   const showDirectPoll = Boolean(!groupDetails && activeConversation?.room_type === 'direct')
                   const groupPollFullLabel = groupDetails?.poll && !groupDetails.poll.closed ? 'View group poll' : 'Create poll'
                   const groupPollShortLabel = groupDetails?.poll && !groupDetails.poll.closed ? 'View poll' : 'Poll'
-                  const attachCount = 4 + (showCapsule ? 1 : 0) + (showGroupPoll || showDirectPoll ? 1 : 0)
-                  const gridColsClass = attachCount >= 6
+                  const withMusic = !isTeamSystemIdentity(activeConversation) && (featureFlags.music_share || featureFlags.music_listen)
+                  const attachCount = 4 + (withMusic ? 1 : 0) + (showCapsule ? 1 : 0) + (showGroupPoll || showDirectPoll ? 1 : 0)
+                  const gridColsClass = attachCount > 6 ? 'grid-cols-4 sm:grid-cols-7' : attachCount >= 6
                     ? 'grid-cols-3 sm:grid-cols-6'
                     : attachCount === 5
                       ? 'grid-cols-3 sm:grid-cols-5'
@@ -13926,6 +13948,15 @@ export default function ChatConversation({ isVibeRoute = false }) {
                       <div className="min-h-0 overflow-hidden">
                         <div className={`mt-2.5 pt-3.5 pb-1.5 sm:pt-4 sm:pb-2 border-t ${isLight ? 'border-slate-200/80' : 'border-white/[0.06]'}`}>
                           <div className={`max-w-4xl mx-auto grid ${gridColsClass} gap-x-2 gap-y-3.5 sm:gap-3 px-1 sm:px-2`}>
+                            {withMusic && (
+                              <button type="button" className="flex flex-col items-center gap-1.5 py-0.5 group" onClick={() => {
+                                setShowAttachmentTray(false)
+                                openMusic('chat', { roomId: activeRoomId })
+                              }}>
+                                <span className={tileCircleClass}><Music size={20} /></span>
+                                <span className={tileLabelClass}>Vibe</span>
+                              </button>
+                            )}
                             {/* Option 1: Gallery (Photos & Videos) */}
                             <button
                               type="button"
@@ -15877,15 +15908,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
           setForwardMessage(null)
           setForwardSearch('')
         }
-        const q = forwardSearch.trim().toLowerCase()
-        const targets = (conversations || []).filter((c) => {
-          if (!c?.id || c.is_system || isTeamSystemIdentity(c)) return false
-          if ((hiddenRoomIds || []).some((id) => sameId(id, c.id))) return false
-          if (!q) return true
-          const name = getContactDisplayName(c).toLowerCase()
-          const uname = (c.contact_username || c.other_user?.username || '').toLowerCase()
-          return name.includes(q) || uname.includes(q)
-        })
+        const targets = selectChatTargets(forwardSearch)
         return (
           <div
             onClick={closePicker}
@@ -15942,7 +15965,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
               <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain custom-scrollbar space-y-0.5 -mx-1 px-1">
                 {targets.length === 0 ? (
                   <div className={`py-8 text-center text-sm ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>
-                    {q ? 'No chats match your search' : 'No conversations to forward to yet'}
+                    {forwardSearch.trim() ? 'No chats match your search' : 'No conversations to forward to yet'}
                   </div>
                 ) : (
                   targets.map((c) => {
@@ -17705,6 +17728,10 @@ export default function ChatConversation({ isVibeRoute = false }) {
                 </button>
               </div>
 
+              {!isBlockedConversation && !isGroupConversation(activeConversation) && (
+                <ProfileMusic owner={resolveConversationPeerId(activeConversation, chatUser?.id) ?? activeConversation?.contact_id}
+                  mood={activeFriendMood} light={isLight} />
+              )}
               {/* Secondary Action Tiles: Starred Messages & Share Contact */}
               <div className="grid grid-cols-2 gap-2 sm:gap-2.5">
                 {/* Starred Messages */}
@@ -19635,6 +19662,8 @@ export default function ChatConversation({ isVibeRoute = false }) {
         </div>
       )}
 
+      <SocialHost suspended={Boolean(moodLocked || showShield || hasAnyActiveCall || (!isVibeRoute && isActiveChatLocked))}
+        light={isLight} targets={musicTargets} />
       {vibePagePresence.mounted && (
         <Suspense fallback={null}>
           <VibePage isLight={isLight} closing={vibePagePresence.isClosing} />

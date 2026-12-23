@@ -1,7 +1,10 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react'
+import toast from 'react-hot-toast'
 import {
   AudioWaveform,
   Headphones,
+  Heart,
+  SlidersHorizontal,
   ListPlus,
   Loader2,
   Pause,
@@ -11,6 +14,10 @@ import {
   WifiOff,
   X,
 } from 'lucide-react'
+import { useChatStore } from '../store/useChatStore'
+import { TrackMenu } from './MusicCard'
+import { command, openMusic, useSocial } from './socialStore'
+import { availableUses } from './socialCore'
 import VibeArtwork from './VibeArtwork'
 import VibeMiniPlayer from './VibeMiniPlayer'
 import VibePlayerSheet from './VibePlayerSheet'
@@ -20,16 +27,16 @@ import {
   formatDurationMs,
   getCategoryDisplayLabel,
 } from './vibeApi'
-import { useVibePlayerState, vibePlayer } from './useVibePlayerStore'
+import { useVibeCatalogueState, vibePlayer } from './useVibePlayerStore'
 import './vibe.css'
 
 /**
  * JDLX Vibe — Phase 3 Music Discovery & Online-Only Streaming Experience.
- * Strictly isolated from JDLX Chat state, messaging, and navigation logic.
+ * Social actions use the existing authenticated workspace and singleton player.
  */
 function VibePage({ isLight = false, closing = false }) {
   const theme = isLight ? 'light' : 'dark'
-  const { currentTrack, status, offline, isRefreshingUrl, queue } = useVibePlayerState()
+  const { currentTrack, status, offline, isRefreshingUrl, queue, sheetOpen } = useVibeCatalogueState()
 
   const [category, setCategory] = useState('all')
   const [dynamicCategories, setDynamicCategories] = useState([])
@@ -121,6 +128,7 @@ function VibePage({ isLight = false, closing = false }) {
 
   const handlePlayCard = useCallback(
     (track) => {
+      if (useSocial.getState().room) return openMusic('actions', { track })
       if (currentTrack?.id === track.id) {
         if (status === 'error') vibePlayer.retryCurrent()
         else vibePlayer.togglePlayPause()
@@ -132,7 +140,12 @@ function VibePage({ isLight = false, closing = false }) {
   )
 
   const hasFilters = Boolean(debouncedQuery || category !== 'all')
-  const hasMiniPlayer = Boolean(currentTrack)
+  const flags = useChatStore(s => s.featureFlags)
+  const socialUses = availableUses(flags)
+  const uid = useChatStore(s => s.chatUser?.id)
+  const room = useSocial(s => s.room)
+  const roomBusy = useSocial(s => s.busy)
+  const hasMiniPlayer = Boolean(currentTrack || room)
 
   return (
     <section
@@ -140,10 +153,12 @@ function VibePage({ isLight = false, closing = false }) {
       data-theme={theme}
       data-state={closing ? 'closing' : 'open'}
       data-has-player={hasMiniPlayer ? 'true' : 'false'}
+      data-expanded={Boolean(sheetOpen && currentTrack)}
       aria-labelledby="jdlx-vibe-heading"
       aria-hidden={closing || undefined}
       inert={closing}
     >
+      <div className="jdlx-vibe-scroll" inert={Boolean(sheetOpen && currentTrack)}>
       <header className="jdlx-vibe-header">
         <div className="jdlx-vibe-brand">
           <div className="jdlx-vibe-brand-mark" aria-hidden="true">
@@ -153,10 +168,17 @@ function VibePage({ isLight = false, closing = false }) {
             <h1 id="jdlx-vibe-heading" className="jdlx-vibe-title">
               JDLX Vibe
             </h1>
-            <p className="jdlx-vibe-subtitle">Online music · CC0 &amp; public domain</p>
+            <p className="jdlx-vibe-subtitle">Online music · Verified catalogue</p>
           </div>
         </div>
 
+        {socialUses.length > 0 && !offline && <div className="vs-row vs-tools">
+          <button type="button" className="vs-icon" aria-label="Favourites" onClick={() => openMusic('favourites')}><Heart size={17} /></button>
+          {socialUses.includes('listen') && <button type="button" className="vs-icon" aria-label="Listen Together"
+            onClick={() => openMusic(room ? 'room' : 'listen')}><Headphones size={18} /></button>}
+          {socialUses.some(u => ['mood','profile','status'].includes(u)) &&
+            <button type="button" className="vs-icon" aria-label="Music settings" onClick={() => openMusic('settings')}><SlidersHorizontal size={17} /></button>}
+        </div>}
         {offline && (
           <span className="jdlx-vibe-offline-chip" role="status">
             <WifiOff size={13} strokeWidth={2.2} aria-hidden="true" />
@@ -264,7 +286,8 @@ function VibePage({ isLight = false, closing = false }) {
               const isCurrent = currentTrack?.id === track.id
               const isPlaying = isCurrent && status === 'playing'
               const isBusy = isCurrent && (status === 'loading' || status === 'buffering' || isRefreshingUrl)
-              const inQueue = queue.some((qItem) => qItem.id === track.id)
+              const inQueue = (room?.queue || queue).some((qItem) => qItem.id === track.id)
+              const canQueue = room?.host_id === uid && availableUses(flags, track).includes('listen')
 
               return (
                 <article
@@ -277,7 +300,7 @@ function VibePage({ isLight = false, closing = false }) {
                     type="button"
                     className="jdlx-vibe-card-main"
                     onClick={() => handlePlayCard(track)}
-                    aria-label={`${isPlaying ? 'Pause' : 'Play'} ${track.title} by ${track.artist_name}`}
+                    aria-label={`${room ? 'Details for' : isPlaying ? 'Pause' : 'Play'} ${track.title} by ${track.artist_name}`}
                   >
                     <VibeArtwork src={track.cover_url} title={track.title} size="card" active={isPlaying} />
                     <div className="jdlx-vibe-card-info">
@@ -298,18 +321,21 @@ function VibePage({ isLight = false, closing = false }) {
                   </button>
 
                   <div className="jdlx-vibe-card-actions">
-                    <button
+                    <TrackMenu track={track} />
+                    {(!room || canQueue) && <button
                       type="button"
                       className="jdlx-vibe-icon-btn"
-                      onClick={() => vibePlayer.enqueueTrack(track)}
-                      disabled={inQueue}
-                      aria-label={inQueue ? `${track.title} is in queue` : `Add ${track.title} to queue`}
-                      title={inQueue ? 'In queue' : 'Add to queue'}
+                      onClick={() => room ? command('enqueue', { track_id: track.id })
+                        .then(() => toast.success('Added to room queue')).catch(e => toast.error(e.message))
+                        : vibePlayer.enqueueTrack(track)}
+                      disabled={inQueue || roomBusy}
+                      aria-label={inQueue ? `${track.title} is in queue` : `Add ${track.title} to ${room ? 'room ' : ''}queue`}
+                      title={inQueue ? 'In queue' : room ? 'Add to room queue' : 'Add to queue'}
                     >
                       <ListPlus size={17} strokeWidth={2} />
-                    </button>
+                    </button>}
 
-                    <button
+                    {!room && <button
                       type="button"
                       className="jdlx-vibe-play-pill"
                       onClick={() => handlePlayCard(track)}
@@ -322,7 +348,7 @@ function VibePage({ isLight = false, closing = false }) {
                       ) : (
                         <Play size={16} strokeWidth={2.2} aria-hidden="true" />
                       )}
-                    </button>
+                    </button>}
                   </div>
                 </article>
               )
@@ -330,8 +356,9 @@ function VibePage({ isLight = false, closing = false }) {
           </div>
         )}
       </main>
+      </div>
 
-      <VibeMiniPlayer isLight={isLight} />
+      {!sheetOpen && <VibeMiniPlayer isLight={isLight} />}
       <VibePlayerSheet isLight={isLight} />
     </section>
   )

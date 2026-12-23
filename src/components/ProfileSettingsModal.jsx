@@ -1,3 +1,4 @@
+import { ProfileMusic } from '../vibe/MusicCard'
 import { memo, useEffect, useState } from 'react'
 import { MoodEmoji } from './MoodArt'
 import {
@@ -890,6 +891,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                 </SettingsGroup>
               </div>
 
+              <ProfileMusic mine owner={chatUser?.id} light={isLight} mood={myMood} />
               {/* Save Profile CTA */}
               <button
                 type="submit"

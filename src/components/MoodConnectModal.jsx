@@ -1,3 +1,4 @@
+import { openMusic } from '../vibe/socialStore'
 import { useEffect, useRef, useState } from 'react'
 import { Check, Eye, HeartHandshake, Loader2, Sparkles, Trash2, Users, X } from 'lucide-react'
 import toast from 'react-hot-toast'
@@ -118,6 +119,7 @@ export default function MoodConnectModal({
       const flight = captureMoodFlight(selectionRef.current, item)
       if (flight && res.mood?.mood_key === selectedMood) onFlight?.(flight)
       toast.success('Mood updated')
+      if (useChatStore.getState().featureFlags.music_mood) openMusic('mood', { mood: res.mood })
       onClose?.()
     } else {
       toast.error(res.error || 'Could not update mood')

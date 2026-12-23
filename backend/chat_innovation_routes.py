@@ -48,6 +48,7 @@ from chat_routes import (
     format_utc_iso,
     get_chat_room_for_user,
 )
+from music_schema import FLAGS as MUSIC_FLAGS
 from database import get_db, get_ghost_settings_for_user
 from media_signing import refresh_media_url
 from mood_checkins import TIMEZONE_ALIASES, canonicalize_timezone, mood_reminder_loop, mood_zone, record_checkin
@@ -61,6 +62,7 @@ chat_innovation_bp = Blueprint("chat_innovation", __name__, url_prefix="/api/cha
 # Feature Flags & Privacy-Preserving Aggregate Analytics
 # ---------------------------------------------------------------------------
 DEFAULT_FEATURE_FLAGS = {
+    **dict.fromkeys(MUSIC_FLAGS, False),
     "reconnect_mvp": True,
     "mood_connect": True,
     "privacy_shield": True,
@@ -135,8 +137,8 @@ def _is_feature_enabled(cursor, flag_key):
     return bool(flags.get(flag_key, False))
 
 
-def _require_feature_enabled(cursor, flag_key, label="This feature"):
-    if not _is_feature_enabled(cursor, flag_key):
+def _require_feature_enabled(cursor, flag_key, label="This feature", *, flags=None):
+    if not (flags.get(flag_key) if flags is not None else _is_feature_enabled(cursor, flag_key)):
         return error_response(f"{label} is currently unavailable.", 403)
     return None
 
@@ -337,7 +339,7 @@ def _are_friends_unblocked(cursor, user_a, user_b):
     return bool(row and row["friends"] and not row["blocked"])
 
 
-def _serialize_mood_row(row):
+def _serialize_mood_row(row, *, include_song=True):
     if not row:
         return None
     expires_dt = _parse_utc_dt(row["expires_at"])
@@ -353,6 +355,7 @@ def _serialize_mood_row(row):
     return {
         "user_id": row["user_id"],
         "mood_key": row["mood_key"],
+        "music_track_id": row["music_track_id"] if include_song else None,
         "label": meta["label"],
         "emoji": meta["emoji"],
         "hint": meta["hint"],
@@ -419,11 +422,12 @@ def get_my_mood():
     conn = get_db()
     try:
         cursor = conn.cursor()
-        if denied := _require_feature_enabled(cursor, "mood_connect", "Mood Connect"):
+        flags = _load_feature_flags(cursor)
+        if denied := _require_feature_enabled(cursor, "mood_connect", "Mood Connect", flags=flags):
             return denied
         cursor.execute("SELECT * FROM chat_user_moods WHERE user_id = ? LIMIT 1", (my_id,))
         row = cursor.fetchone()
-        mood = _serialize_mood_row(row)
+        mood = _serialize_mood_row(row, include_song=flags["music_mood"])
         if row and mood is None:
             # Do not delete a fresh selection made between this read and cleanup.
             cursor.execute(
@@ -492,7 +496,8 @@ def upsert_my_mood():
     conn = get_db()
     try:
         cursor = conn.cursor()
-        if denied := _require_feature_enabled(cursor, "mood_connect", "Mood Connect"):
+        flags = _load_feature_flags(cursor)
+        if denied := _require_feature_enabled(cursor, "mood_connect", "Mood Connect", flags=flags):
             return denied
 
         cursor.execute("SELECT * FROM chat_user_moods WHERE user_id = ?", (my_id,))
@@ -518,6 +523,9 @@ def upsert_my_mood():
                  (user_id, mood_key, note, visibility, audience_ids_json, expires_at, created_at, updated_at)
                VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
                ON CONFLICT(user_id) DO UPDATE SET
+                 music_track_id = CASE WHEN chat_user_moods.mood_key = excluded.mood_key
+                    AND (chat_user_moods.expires_at IS NULL OR chat_user_moods.expires_at > CURRENT_TIMESTAMP)
+                    THEN chat_user_moods.music_track_id END,
                  mood_key = excluded.mood_key,
                  note = excluded.note,
                  visibility = excluded.visibility,
@@ -532,7 +540,7 @@ def upsert_my_mood():
         conn.commit()
 
         cursor.execute("SELECT * FROM chat_user_moods WHERE user_id = ? LIMIT 1", (my_id,))
-        saved = _serialize_mood_row(cursor.fetchone())
+        saved = _serialize_mood_row(cursor.fetchone(), include_song=flags["music_mood"])
 
         _notify_mood_change(cursor, my_id, previous, saved)
 
@@ -572,7 +580,8 @@ def get_friends_moods():
     conn = get_db()
     try:
         cursor = conn.cursor()
-        if denied := _require_feature_enabled(cursor, "mood_connect", "Mood Connect"):
+        flags = _load_feature_flags(cursor)
+        if denied := _require_feature_enabled(cursor, "mood_connect", "Mood Connect", flags=flags):
             return denied
 
         cursor.execute(
@@ -595,7 +604,7 @@ def get_friends_moods():
         )
         friend_moods = []
         for row in cursor.fetchall():
-            serialized = _serialize_mood_row(row)
+            serialized = _serialize_mood_row(row, include_song=flags["music_mood"])
             if not serialized:
                 continue
             if serialized["visibility"] == "selected" and my_id not in serialized["audience_ids"]:
@@ -3325,6 +3334,7 @@ def _serialize_status_item(row, *, viewed_by_me=False, viewers=None):
         "id": int(row["id"]),
         "user_id": int(row["user_id"]),
         "status_type": row["status_type"] or "text",
+        "music_track_id": row["music_track_id"],
         "text_content": row["text_content"] or "",
         "media_url": refresh_media_url(row["media_url"]) if row["media_url"] else None,
         "bg_gradient": row["bg_gradient"] or "amber_gold",
@@ -3335,6 +3345,8 @@ def _serialize_status_item(row, *, viewed_by_me=False, viewers=None):
         "expires_at": format_utc_iso(row["expires_at"]) if row["expires_at"] else None,
         "viewed_by_me": bool(viewed_by_me),
     }
+    if row["music_track_id"] and viewers is None:
+        data.pop("audience_ids", None)
     if viewers is not None:
         data["viewers"] = viewers
         data["views_count"] = len(viewers)
@@ -3369,7 +3381,8 @@ def list_statuses():
     conn = get_db()
     try:
         cursor = conn.cursor()
-        if denied := _require_feature_enabled(cursor, "status_stories", "Chat Status"):
+        flags = _load_feature_flags(cursor)
+        if denied := _require_feature_enabled(cursor, "status_stories", "Chat Status", flags=flags):
             return denied
 
         if _purge_expired_statuses(cursor, now_str):
@@ -3385,6 +3398,13 @@ def list_statuses():
             (my_id, now_str),
         )
         my_rows = cursor.fetchall()
+        music_enabled = flags["music_status"]
+        if not music_enabled:
+            my_rows = [r for r in my_rows if not r["music_track_id"]]
+        else:
+            cursor.execute("SELECT hide_statuses FROM chat_music_profiles WHERE user_id=?", (my_id,))
+            preference = cursor.fetchone()
+            music_enabled = not (preference and preference[0])
         my_ids = [int(r["id"]) for r in my_rows]
 
         viewers_by_status = {sid: [] for sid in my_ids}
@@ -3451,6 +3471,8 @@ def list_statuses():
                     (my_id, *eligible_friend_ids, now_str),
                 )
                 for row in cursor.fetchall():
+                    if row["music_track_id"] and not music_enabled:
+                        continue
                     if not _can_viewer_see_status(row, my_id):
                         continue
                     uid = int(row["user_id"])
@@ -3521,6 +3543,17 @@ def create_status():
         visibility = "friends"
     audience_ids = _parse_status_audience(data.get("audience_ids"))
 
+    music_id = data.get("music_track_id")
+    if music_id is not None:
+        # Text fallback keeps existing status clients readable. Audio is never
+        # mixed into user images, footage or generated clips.
+        if status_type != "text" or media_url or str(data.get("visibility", "friends")) not in ALLOWED_STATUS_VISIBILITY:
+            return error_response("Choose a text-only music status and valid audience.", 400)
+        raw = data.get("audience_ids", [])
+        if (not isinstance(raw, list) or len(raw) > 200 or any(type(x) is not int or x < 1 or x >= 2**53 for x in raw)
+                or (visibility == "only" and not audience_ids)):
+            return error_response("Choose a valid audience.", 400)
+        text_content = text_content or "♫ JDLX Vibe"
     if status_type == "text":
         if not text_content:
             return error_response("Please enter status text", 400)
@@ -3542,6 +3575,16 @@ def create_status():
         cursor = conn.cursor()
         if denied := _require_feature_enabled(cursor, "status_stories", "Chat Status"):
             return denied
+        if music_id is not None:
+            if denied := _require_feature_enabled(cursor, "music_status", "Music status"):
+                return denied
+            from social_music import checked_track, MusicError, VibeConfigError, VibeDatabaseUnavailable
+            try:
+                checked_track(music_id, "status")
+            except MusicError as exc:
+                return error_response(str(exc), exc.code)
+            except (VibeConfigError, VibeDatabaseUnavailable):
+                return error_response("Music service temporarily unavailable.", 503)
         if media_url:
             ok, media_err = _validate_media_ref_ownership(cursor, media_url, my_id)
             if not ok:
@@ -3549,8 +3592,8 @@ def create_status():
 
         rows = cursor.execute(
             """INSERT INTO chat_statuses
-                 (user_id, status_type, text_content, media_url, bg_gradient, font_style, visibility, audience_ids_json, created_at, expires_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 (user_id, status_type, text_content, media_url, bg_gradient, font_style, visibility, audience_ids_json, created_at, expires_at, music_track_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                RETURNING *""",
             (
                 my_id,
@@ -3563,6 +3606,7 @@ def create_status():
                 json.dumps(audience_ids),
                 created_str,
                 expires_str,
+                music_id,
             ),
         ).fetchall()
         row = rows[0] if rows else None
@@ -3625,6 +3669,10 @@ def mark_status_viewed(status_id):
         if not row:
             return error_response("Status not found or expired", 404)
 
+        if row["music_track_id"]:
+            from social_music import status_visible
+            if not status_visible(cursor, row, my_id):
+                return error_response("Music status unavailable.", 403)
         owner_id = int(row["user_id"])
         if owner_id == int(my_id):
             return success_response({"viewed": True}, "Own status")

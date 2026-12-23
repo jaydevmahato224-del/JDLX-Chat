@@ -842,6 +842,8 @@ def _dispatch_supabase_broadcast_worker(messages_payload):
         # short-lived service-role token with the project JWT secret instead;
         # without the secret we keep the legacy public-channel behaviour.
         jwt_secret = (os.environ.get('SUPABASE_JWT_SECRET') or '').strip()
+        if not jwt_secret and any(message.get("private") for message in messages_payload):
+            return
         if jwt_secret:
             now = int(time.time())
             auth_token = jwt.encode({
@@ -872,7 +874,7 @@ def _dispatch_supabase_broadcast_worker(messages_payload):
         logger.debug("Supabase broadcast dispatch error (non-fatal): %s", e)
 
 
-def broadcast_supabase_chat_event(messages):
+def broadcast_supabase_chat_event(messages, *, private_only=False):
     """Dispatch Supabase Realtime broadcast in a non-blocking background thread.
 
     messages: list of tuples (topic_name, event_name, payload_dict)
@@ -883,11 +885,15 @@ def broadcast_supabase_chat_event(messages):
     for item in messages:
         if len(item) == 3:
             topic, event, payload = item
-            topic_name = topic if topic.startswith('realtime:') else f"realtime:{topic}"
+            # The REST batch API takes the subtopic. Keep legacy callers'
+            # channel formatting unchanged during the private music rollout.
+            topic_name = (topic.removeprefix('realtime:') if private_only else
+                          topic if topic.startswith('realtime:') else f"realtime:{topic}")
             formatted.append({
                 'topic': topic_name,
                 'event': event,
-                'payload': payload
+                'payload': payload,
+                **({'private': True} if private_only else {}),
             })
     if not formatted:
         return

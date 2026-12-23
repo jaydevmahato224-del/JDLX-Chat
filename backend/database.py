@@ -18,6 +18,8 @@ from requests.adapters import HTTPAdapter
 from urllib3.util import Timeout
 from dotenv import load_dotenv
 
+import music_schema
+
 # Prefer IPv4 over broken/unreachable IPv6/NAT64 routes.
 # On networks where IPv6 is configured but blackholed, glibc's default IPv6-first
 # resolution causes a 10-30 second timeout on every outbound connection (Turso, Google OAuth, SMTP).
@@ -1496,6 +1498,7 @@ def _check_chat_schema(*, migrate):
     storefront+chat DDL pass when the schema is already up to date.
     """
     required_tables = (
+        *music_schema.TABLES,
         "uploaded_media",
         "official_chat_rooms",
         "official_chat_friend_requests",
@@ -1611,6 +1614,7 @@ def _check_chat_schema(*, migrate):
         "idx_chat_notif_user_created",
         "idx_chat_mood_resp_target",
         "idx_chat_mood_zone",
+        *music_schema.INDEXES,
         "idx_chat_reconnect_deliv_user",
         "idx_chat_safety_domain",
         "idx_chat_capsules_due",
@@ -1642,7 +1646,7 @@ def _check_chat_schema(*, migrate):
         )
         found_tables = {row[0] for row in cur.fetchall()}
         missing_tables = set(required_tables) - found_tables
-        if missing_tables and not (migrate and missing_tables == {"chat_mood_checkins"}):
+        if missing_tables and not (migrate and missing_tables <= {"chat_mood_checkins", *music_schema.TABLES}):
             return False
         for table, cols in required_columns.items():
             cur.execute(f"PRAGMA table_info({table})")
@@ -1656,7 +1660,7 @@ def _check_chat_schema(*, migrate):
         )
         found_indexes = {row[0] for row in cur.fetchall()}
         missing_indexes = set(required_indexes) - found_indexes
-        if missing_indexes and not (migrate and missing_indexes == {"idx_chat_mood_zone"}):
+        if missing_indexes and not (migrate and missing_indexes <= {"idx_chat_mood_zone", *music_schema.INDEXES}):
             return False
         required_triggers = ("chat_reset_saves_changed", "chat_reset_saves_removed")
         cur.execute(
@@ -1672,12 +1676,15 @@ def _check_chat_schema(*, migrate):
         row = cur.fetchone()
         if not row or int(row[0]) < 2:
             return False
-        # Only the check-in table/index can be missing here. Avoid holding a
+        # Apply independent additive upgrades on the fast path. Avoid holding a
         # remote write transaction across hundreds of unrelated startup queries.
         if missing_tables or missing_indexes:
-            _ensure_mood_checkins(cur)
+            if "chat_mood_checkins" in missing_tables or "idx_chat_mood_zone" in missing_indexes:
+                _ensure_mood_checkins(cur)
+            if missing_tables.intersection(music_schema.TABLES) or missing_indexes.intersection(music_schema.INDEXES):
+                music_schema.migrate_music(cur)
             conn.commit()
-            logger.info("Applied mood check-in schema upgrade")
+            logger.info("Applied incremental chat schema upgrade")
         return True
     finally:
         try:
@@ -3890,6 +3897,8 @@ def init_db():
         viewed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         PRIMARY KEY(status_id, viewer_id)
     )''')
+
+    music_schema.migrate_music(cursor)
 
     cursor.execute('''CREATE TABLE IF NOT EXISTS complaints (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
