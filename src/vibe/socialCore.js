@@ -1,6 +1,21 @@
 // The whole message is normal encrypted text. Old clients show the first line
 // and note. No URL, artwork or playback metadata is trusted from a message.
-const marker = /^🎧 JDLX Vibe · ([^\r\n]{1,210})\n\[vibe:(track|room):([a-zA-Z0-9_-]{8,64})\](?:\n([\s\S]{0,1000}))?$/u
+const marker = /^🎧 JDLX Vibe · ([^\r\n]{1,210})\n\[vibe:(track|room|together):([a-zA-Z0-9_-]{8,64})\](?:\n([\s\S]{0,1000}))?$/u
+
+export function togetherMessage(sid) {
+  return '🎧 JDLX Vibe · Vibe Together · Open in the latest app to join\n[vibe:together:' + sid + ']'
+}
+
+export function cueIndex(cues, ms) {
+  let low = 0
+  let high = cues.length
+  while (low < high) {
+    const mid = (low + high) >>> 1
+    if (cues[mid][0] <= ms) low = mid + 1
+    else high = mid
+  }
+  return low - 1
+}
 
 export function musicMessage(track, note = '', sessionId = '') {
   const title = sessionId ? 'Listen Together · Open in the latest app to join'
@@ -12,7 +27,7 @@ export function musicMessage(track, note = '', sessionId = '') {
 export function musicReference(text) {
   if (typeof text !== 'string' || !text.startsWith('🎧 JDLX Vibe · ')) return null
   const match = marker.exec(text)
-  if (!match || (match[2] === 'room' && !/^[a-f0-9]{32}$/.test(match[3]))) return null
+  if (!match || (match[2] !== 'track' && !/^[a-f0-9]{32}$/.test(match[3]))) return null
   return { kind: match[2], id: match[3], note: match[4] || '' }
 }
 
@@ -40,7 +55,7 @@ export function driftCorrection(delta, threshold = 1.2) {
 export function canRetryTransport(action, before, after) {
   return ['play', 'pause', 'seek'].includes(action) && after.state === 'joined'
     && after.revision > before.revision && Boolean(after.track)
-    && ['id', 'host_id', 'track_id', 'playing', 'anchor_ms', 'position_ms'].every(
+    && ['id', 'host_id', 'control_version', 'track_id', 'playing', 'anchor_ms', 'position_ms'].every(
       field => before[field] === after[field])
 }
 

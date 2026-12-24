@@ -35,7 +35,12 @@ def session_access(db, uid, sid):
     require(isinstance(sid, str) and re.fullmatch("[0-9a-f]{32}", sid))
     room = db.execute("""SELECT s.* FROM chat_music_sessions s JOIN chat_music_members m
         ON m.session_id=s.id AND m.user_id=? WHERE s.id=? AND m.state IN ('invited','joined')
-        AND s.ended=0 AND s.expires_ms>?""", (uid, sid, now_ms())).fetchone()
+        AND s.ended=0 AND s.expires_ms>?
+        AND (s.direct_room_id IS NULL OR EXISTS (
+            SELECT 1 FROM official_chat_rooms r WHERE r.id=s.direct_room_id
+            AND r.room_type='direct' AND r.status!='deleted'
+            AND m.room_id=r.id AND m.user_id IN (r.user_id,r.user_two_id)
+            AND s.host_id IN (r.user_id,r.user_two_id)))""", (uid, sid, now_ms())).fetchone()
     require(room, "This invitation or room is no longer available.", 404)
     # Re-check the original invitation path, including both sides of a group
     # membership. Check blocks between joined listeners before filtering the
@@ -104,6 +109,9 @@ def create(db, uid, body):
     require(enabled(_load_feature_flags(db.cursor()), "listen"))
     require(check_vibe_rate_limit("listen_create", str(uid), 6, 600), "Too many new rooms.", 429)
     tid = track_id(body.get("track_id"))
+    if "mode" in body:
+        from vibe_together import create_pair
+        return create_pair(db, uid, body, tid)
     track = checked_track(tid, "listen")
     sid = uuid.uuid4().hex
     now = now_ms()
@@ -198,9 +206,14 @@ def apply_host_action(room, body, members, tracks, now):
 def session(db, uid, body, sid):
     action = body.get("action", "sync")
     require(isinstance(action, str), "Invalid command.", 400)
+    flags = _load_feature_flags(db.cursor())
     if action not in ("leave", "end", "decline"):
-        require(enabled(_load_feature_flags(db.cursor()), "listen"))
+        require(enabled(flags, "listen"))
     room, me, members = session_access(db, uid, sid)
+    if room.get("direct_room_id") is not None:
+        from vibe_together import pair_action
+        return pair_action(db, uid, body, room, me, members, action, flags)
+    require("mode" not in body)
     if action != "sync":
         require(integer(body.get("revision")) == room["revision"], "Room changed. Please retry.", 409)
         require(check_vibe_rate_limit("listen_action", str(uid), 60, 60), "Too many room actions.", 429)

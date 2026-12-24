@@ -56,7 +56,7 @@ function getLicensePreset(code) {
 export default function VibeUploadTab({
   canImport,
   categories,
-  maxImportMb = 25,
+  maxImportMb = 50,
   importsEnabled = true,
   onUploaded,
   onNavigateTab,
@@ -95,7 +95,7 @@ export default function VibeUploadTab({
   const [recentUploads, setRecentUploads] = useState([])
   const [loadingJobs, setLoadingJobs] = useState(false)
 
-  const maxBytes = Math.max(1, Number(maxImportMb) || 25) * 1024 * 1024
+  const maxBytes = Math.max(1, Number(maxImportMb) || 50) * 1024 * 1024
 
   const revokePreview = () => {
     if (previewUrlRef.current) {

@@ -203,6 +203,10 @@
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <!-- Android 13+ runtime permission for FCM notifications. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Device-audio picker (Send from device): requested at runtime only
+         when the user opens the audio picker; the SAF document picker
+         grants per-file access regardless of this permission. -->
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
     <!-- Android 14+ full-screen incoming-call screen. -->
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <!-- Location sharing (one-time + live): requested at runtime only when

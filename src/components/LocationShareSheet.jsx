@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Check, Info, Loader2, LocateFixed, MapPin, Radio, X } from 'lucide-react'
 import { LIVE_LOCATION_DURATIONS_MIN } from '../utils/locationHelpers'
+import { openNativeAppSettings } from '../utils/appPermissions'
+import { isCapacitorNative } from '../config'
 import { useChatStore } from '../store/useChatStore'
 import {
   backdropMotionClass,
@@ -38,6 +40,7 @@ export default function LocationShareSheet({
   const [busy, setBusy] = useState(false)
   const [phase, setPhase] = useState('')
   const [error, setError] = useState('')
+  const [denied, setDenied] = useState(false)
   const abortRef = useRef(null)
 
   // Reset transient error/progress whenever the sheet opens or closes.
@@ -101,6 +104,7 @@ export default function LocationShareSheet({
     abortRef.current = controller
     setBusy(true)
     setError('')
+    setDenied(false)
     setPhase('permission')
     const options = {
       signal: controller.signal,
@@ -116,6 +120,7 @@ export default function LocationShareSheet({
       if (res?.success) {
         onClose()
       } else {
+        setDenied(Boolean(res?.denied))
         setError(res?.error || 'Could not share location. Please try again.')
       }
     } catch {
@@ -295,6 +300,11 @@ export default function LocationShareSheet({
           </p>
         ) : null}
 
+        {error && denied && isCapacitorNative() && (
+          <button type="button" onClick={openNativeAppSettings} className="mt-2 w-full min-h-10 rounded-xl text-sm font-bold border border-amber-400/50">
+            Open settings
+          </button>
+        )}
         <div className="mt-4 flex gap-2.5">
           <button
             type="button"
@@ -317,9 +327,11 @@ export default function LocationShareSheet({
             <span className="truncate">
               {busy
                 ? statusLabel
-                : mode === 'live'
-                  ? `Share live${durationShort ? ` · ${durationShort}` : ''}`
-                  : 'Send location'}
+                : error && denied
+                  ? 'Allow and share'
+                  : mode === 'live'
+                    ? `Share live${durationShort ? ` · ${durationShort}` : ''}`
+                    : 'Send location'}
             </span>
           </button>
         </div>

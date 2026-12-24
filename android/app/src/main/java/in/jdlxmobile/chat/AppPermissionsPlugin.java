@@ -25,7 +25,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Coordinates runtime Android permissions (Contacts, Mic, Camera, Notifications)
+ * Coordinates runtime Android permissions (Contacts, Mic, Camera, Notifications,
+ * and media-audio access when the in-app audio picker is opened)
  * from a single place on app open and from the in-app Permissions/Contacts UI.
  */
 @CapacitorPlugin(
@@ -34,7 +35,8 @@ import java.util.List;
         @Permission(strings = { Manifest.permission.READ_CONTACTS }, alias = AppPermissionsPlugin.ALIAS_CONTACTS),
         @Permission(strings = { Manifest.permission.RECORD_AUDIO }, alias = AppPermissionsPlugin.ALIAS_MICROPHONE),
         @Permission(strings = { Manifest.permission.CAMERA }, alias = AppPermissionsPlugin.ALIAS_CAMERA),
-        @Permission(strings = { Manifest.permission.POST_NOTIFICATIONS }, alias = AppPermissionsPlugin.ALIAS_NOTIFICATIONS)
+        @Permission(strings = { Manifest.permission.POST_NOTIFICATIONS }, alias = AppPermissionsPlugin.ALIAS_NOTIFICATIONS),
+        @Permission(strings = { Manifest.permission.READ_MEDIA_AUDIO }, alias = AppPermissionsPlugin.ALIAS_MEDIA_AUDIO)
     }
 )
 public class AppPermissionsPlugin extends Plugin {
@@ -43,6 +45,7 @@ public class AppPermissionsPlugin extends Plugin {
     static final String ALIAS_MICROPHONE = "microphone";
     static final String ALIAS_CAMERA = "camera";
     static final String ALIAS_NOTIFICATIONS = "notifications";
+    static final String ALIAS_MEDIA_AUDIO = "mediaAudio";
 
     private static final String PREFS_NAME = "jdlx_app_permissions";
     private static final String KEY_ASKED_PREFIX = "asked_";
@@ -142,6 +145,11 @@ public class AppPermissionsPlugin extends Plugin {
     }
 
     private String resolveAliasState(String alias) {
+        if (ALIAS_MEDIA_AUDIO.equals(alias) && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            // READ_MEDIA_AUDIO does not exist before Android 13; device audio
+            // files reach the picker through SAF per-file grants instead.
+            return "unsupported";
+        }
         if (ALIAS_NOTIFICATIONS.equals(alias) && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
             return NotificationManagerCompat.from(getContext()).areNotificationsEnabled() ? "granted" : "denied";
         }
@@ -150,10 +158,20 @@ public class AppPermissionsPlugin extends Plugin {
     }
 
     private boolean isAliasGranted(String alias) {
+        if (ALIAS_MEDIA_AUDIO.equals(alias) && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            return false;
+        }
         if (ALIAS_NOTIFICATIONS.equals(alias) && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
             return NotificationManagerCompat.from(getContext()).areNotificationsEnabled();
         }
         return getPermissionState(alias) == PermissionState.GRANTED;
+    }
+
+    static boolean canRequestAtStartup(String alias, int sdk, boolean force) {
+        if (ALIAS_NOTIFICATIONS.equals(alias)) return sdk >= Build.VERSION_CODES.TIRAMISU;
+        // The WebView requests capture access when a voice note or call starts.
+        // Keep all four aliases above for the legacy setup history check.
+        return ALIAS_CONTACTS.equals(alias) || force;
     }
 
     private JSObject buildStatus() {
@@ -162,6 +180,7 @@ public class AppPermissionsPlugin extends Plugin {
         result.put(ALIAS_MICROPHONE, resolveAliasState(ALIAS_MICROPHONE));
         result.put(ALIAS_CAMERA, resolveAliasState(ALIAS_CAMERA));
         result.put(ALIAS_NOTIFICATIONS, resolveAliasState(ALIAS_NOTIFICATIONS));
+        result.put(ALIAS_MEDIA_AUDIO, resolveAliasState(ALIAS_MEDIA_AUDIO));
         boolean allowed = CallNotificationHelper.canUseFullScreenIntent(getContext());
         result.put("fullScreenIntent", allowed);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -185,6 +204,7 @@ public class AppPermissionsPlugin extends Plugin {
         List<String> toRequest = new ArrayList<>();
 
         for (String alias : STARTUP_ALIASES) {
+            if (!canRequestAtStartup(alias, Build.VERSION.SDK_INT, force)) continue;
             if (isAliasGranted(alias)) continue;
             if (force || !sp.getBoolean(KEY_ASKED_PREFIX + alias, false)) {
                 toRequest.add(alias);
@@ -215,12 +235,15 @@ public class AppPermissionsPlugin extends Plugin {
         if (!ALIAS_CONTACTS.equals(alias)
             && !ALIAS_MICROPHONE.equals(alias)
             && !ALIAS_CAMERA.equals(alias)
-            && !ALIAS_NOTIFICATIONS.equals(alias)) {
+            && !ALIAS_NOTIFICATIONS.equals(alias)
+            && !ALIAS_MEDIA_AUDIO.equals(alias)) {
             call.reject("Unsupported permission alias: " + alias);
             return;
         }
 
-        if (isAliasGranted(alias)) {
+        if (isAliasGranted(alias)
+            || (ALIAS_MEDIA_AUDIO.equals(alias) && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU)
+            || (ALIAS_NOTIFICATIONS.equals(alias) && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU)) {
             call.resolve(buildStatus());
             return;
         }

@@ -199,10 +199,9 @@ export async function syncNativeActiveRoom({ roomId = null, isTeamUpdates = fals
 export async function saveNativeRefreshToken(token) {
   if (!isNative() || !token) return false
   try {
-    await CallBridge.saveRefreshToken({ token: String(token) })
-    return true
-  } catch (e) {
-    console.warn('native refresh token save failed:', e)
+    const result = await CallBridge.saveRefreshToken({ token: String(token) })
+    return result?.saved !== false
+  } catch {
     return false
   }
 }

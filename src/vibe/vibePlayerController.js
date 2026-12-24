@@ -91,6 +91,8 @@ export class VibePlayerController {
     this._pendingSeekSeconds = null
     this._activeUrlExpiresAtMs = 0
     this._socialSuspended = false
+    this._fadeTimer = null
+    this._roomVolume = 1
     this._beforeStatus = null
     this._windowListenersBound = false
     this._state = { ...INITIAL_STATE, offline: !this._getOnline() }
@@ -99,6 +101,7 @@ export class VibePlayerController {
     this._onOffline = () => this._handleOffline()
     this._onSessionExpired = () => {
       this._parked = null
+      this._clearRoomAudio()
       this._room = null
       this.stopAndReset()
     }
@@ -175,6 +178,7 @@ export class VibePlayerController {
           return
         }
         if (this._audio.paused) return
+        if (this._room?.together) this._ramp(this._roomVolume, 400)
         if (this._state.currentTrack) {
           this._emit({ status: 'playing', error: null, isRefreshingUrl: false })
         }
@@ -201,6 +205,7 @@ export class VibePlayerController {
     // On iOS Home Screen apps, custom MediaMetadata can make a Now Playing
     // tap reopen a different installed web app. Let WebKit supply the app
     // identity and read the track label from the audio element instead.
+    if (this._room?.together) track = { title: 'Vibe Together', artist_name: 'JDLX Vibe' }
     const useElementTitle = isIOSHomeScreenApp()
     if (useElementTitle) {
       this._audio.title = [track.title, track.artist_name, 'JDLX Chat'].filter(Boolean).join(' · ')
@@ -290,11 +295,61 @@ export class VibePlayerController {
     if (previous) this._emit({ ...previous, status: previous.currentTrack ? 'paused' : 'idle' })
   }
 
-  setSocialSuspended(value) {
+  // Some mobile engines keep volume under hardware control. Always run the
+  // pause callback, even if the media element rejects a volume change.
+  _ramp(target, duration, done) {
+    clearInterval(this._fadeTimer)
+    const audio = this._audio
+    const from = audio?.volume
+    if (!Number.isFinite(from) || from === target) return done?.()
+    const started = this._now()
+    this._fadeTimer = setInterval(() => {
+      const t = Math.min(1, Math.max(0, (this._now() - started) / duration))
+      try { audio.volume = from + (target - from) * t * t * (3 - 2 * t) } catch { /* hardware volume */ }
+      if (t >= 1) {
+        clearInterval(this._fadeTimer)
+        done?.()
+      }
+    }, 16)
+  }
+
+  _prepareRoomAudio(audio) {
+    if (!this._room?.together || !audio) return
+    clearInterval(this._fadeTimer)
+    audio.muted = Boolean(this._room.muted)
+    try { audio.volume = 0 } catch { /* hardware volume */ }
+  }
+
+  muteRoom(value) {
+    if (!this._room?.together) return
+    this._room.muted = Boolean(value)
+    if (this._audio) this._audio.muted = Boolean(value)
+  }
+
+  _clearRoomAudio() {
+    clearInterval(this._fadeTimer)
+    if (!this._room?.together || !this._audio) return
+    this._audio.pause()
+    this._audio.muted = false
+    try { this._audio.volume = this._roomVolume } catch { /* hardware volume */ }
+    const ms = this._getMediaSession()
+    if (ms) { try { ms.metadata = null } catch { /* optional */ } }
+  }
+
+  setSocialSuspended(value, fade = false) {
+    if (!value && !this._socialSuspended) return
     this._socialSuspended = Boolean(value)
+    if (this._room?.together) {
+      clearInterval(this._fadeTimer)
+      if (!value && this._state.status === 'playing') this.pause()
+    }
     if (value && this._state.currentTrack?.social) {
       // Invalidate a pending authorization even if the player still looks paused.
       this._gestureRetryUntil = 0
+      if (fade && this._room?.together && this._state.status === 'playing') {
+        this._playToken++
+        return this._ramp(0, 280, () => this.pause())
+      }
       this.pause()
     }
   }
@@ -307,7 +362,9 @@ export class VibePlayerController {
       this._parked = this._beforeStatus || this._queueSnapshot()
       this.stopAndReset()
       this._room = room
+      if (room.together) this._roomVolume = this._audio?.volume ?? 1
     } else if (this._room) {
+      this._clearRoomAudio()
       this._room = null
       this.stopAndReset()
       if (this._parked) this._emit({ ...this._parked, status: this._parked.currentTrack ? 'paused' : 'idle' })
@@ -449,7 +506,7 @@ export class VibePlayerController {
     })
   }
 
-  async _loadAndPlay(track, streamInfo, startSeconds, token) {
+  async _loadAndPlay(track, streamInfo, startSeconds, token, startAt = null) {
     const audio = this._ensureAudio()
     if (!audio) {
       throw new Error('Audio playback is not supported on this device.')
@@ -472,11 +529,26 @@ export class VibePlayerController {
       /* ignore */
     }
     this._syncMediaSession(track)
+    this._prepareRoomAudio(audio)
     this._emit({
       duration: knownDuration || this._state.duration,
       currentTime: startSeconds > 0 ? startSeconds : 0,
       isRefreshingUrl: false,
     })
+
+    // Load the authorized recording during the lead-in. A lock, room switch,
+    // pause or newer track invalidates this start even if the timer fires late.
+    if (startAt !== null && this._room?.together) {
+      const delay = startAt - performance.now()
+      if (delay > 0) await new Promise(resolve => setTimeout(resolve, Math.ceil(delay)))
+      if (token !== this._playToken || this._socialSuspended || !this._getOnline()) return
+      const late = (performance.now() - startAt) / 1000
+      if (late > .1) {
+        const position = startSeconds + late
+        if (this._pendingSeekSeconds !== null || !audio.readyState) this._pendingSeekSeconds = position
+        else try { audio.currentTime = position } catch { this._pendingSeekSeconds = position }
+      }
+    }
 
     try {
       const maybePromise = audio.play()
@@ -511,7 +583,7 @@ export class VibePlayerController {
     this._emit({ sheetOpen: Boolean(open) })
   }
 
-  async playTrack(track, queue = null, { startSeconds = 0 } = {}) {
+  async playTrack(track, queue = null, { startSeconds = 0, startAt = null } = {}) {
     if (this._room && track?.social?.subject !== this._room.id) return this._room.open()
     if (!track?.id || (track.social && this._socialSuspended)) return
     if (track.social?.use === 'status') this._beforeStatus ||= this._queueSnapshot()
@@ -570,7 +642,7 @@ export class VibePlayerController {
     try {
       const streamInfo = await this._fetchSignedStream(track.id)
       if (token !== this._playToken) return
-      await this._loadAndPlay(track, streamInfo, startSeconds, token)
+      await this._loadAndPlay(track, streamInfo, startSeconds, token, startAt)
     } catch (err) {
       if (token !== this._playToken) return
       this._emit({
@@ -582,6 +654,7 @@ export class VibePlayerController {
   }
 
   pause() {
+    clearInterval(this._fadeTimer)
     this._playToken += 1
     this.setRate()
     try {
@@ -629,6 +702,7 @@ export class VibePlayerController {
     if (fromRoom && Math.abs(audio.currentTime - target) > 0.25) {
       try { audio.currentTime = target } catch { this._pendingSeekSeconds = target }
     }
+    this._prepareRoomAudio(audio)
     try {
       const maybePromise = audio.play()
       if (maybePromise && typeof maybePromise.then === 'function') {
@@ -737,6 +811,7 @@ export class VibePlayerController {
   }
 
   stopAndReset() {
+    clearInterval(this._fadeTimer)
     this._beforeStatus = null
     this.setRate()
     this._playToken += 1

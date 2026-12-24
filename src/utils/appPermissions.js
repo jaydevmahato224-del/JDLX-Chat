@@ -1,5 +1,6 @@
 import { Capacitor, registerPlugin } from '@capacitor/core'
 import { withBlurShieldPaused } from './screenProtection'
+import { retryDeniedAccess } from './permissionRecovery'
 
 // Native counterpart: android/.../AppPermissionsPlugin.java. No-op on Web.
 const AppPermissions = registerPlugin('AppPermissions')
@@ -20,7 +21,7 @@ const WEB_FALLBACK_STATUS = {
 const NATIVE_UNKNOWN_STATUS = { ...WEB_FALLBACK_STATUS, fullScreenIntent: null }
 
 /**
- * Request all runtime Android permissions once on app open using a single shared
+ * Request startup Android permissions once per launch using a single shared
  * promise so other startup hooks (e.g. FCM registration) never fire a colliding
  * Android permission dialog on top of this one.
  */
@@ -73,6 +74,7 @@ export async function getAppPermissionsStatus() {
 
 export async function requestSingleAppPermission(alias) {
   if (!isNative()) return { ...WEB_FALLBACK_STATUS }
+  await waitForStartupPermissions()
   try {
     const status = await withBlurShieldPaused(
       () => AppPermissions.requestPermission({ alias }),
@@ -83,6 +85,24 @@ export async function requestSingleAppPermission(alias) {
     console.warn(`[permissions] request for ${alias} failed:`, err)
     return await getAppPermissionsStatus()
   }
+}
+
+// The Capacitor WebView forwards these same capture requests to Android.
+// Avoid a second native prompt and preserve the tap on mobile browsers.
+export async function captureOnce(constraints, isCurrent) {
+  if (isNative()) await waitForStartupPermissions()
+  if (isCurrent && !isCurrent()) throw new DOMException('Capture cancelled', 'AbortError')
+  const stream = await withBlurShieldPaused(() => navigator.mediaDevices.getUserMedia(constraints))
+  if (isCurrent && !isCurrent()) {
+    stream.getTracks().forEach(track => track.stop())
+    throw new DOMException('Capture cancelled', 'AbortError')
+  }
+  return stream
+}
+
+export function requestCapture(constraints, options) {
+  const kind = constraints.video ? (constraints.audio ? 'video' : 'camera') : 'microphone'
+  return retryDeniedAccess(() => captureOnce(constraints, options?.isCurrent), kind, options)
 }
 
 export async function openNativeAppSettings() {

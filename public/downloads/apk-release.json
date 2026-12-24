@@ -1,28 +1,28 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.38",
-  "versionCode": 41,
+  "versionName": "1.2.39",
+  "versionCode": 42,
   "channel": "production",
-  "releaseTitle": "JDLX Vibe Music & Stability Fixes",
+  "releaseTitle": "Chat Lock, Music Picker & UX Fixes",
   "releasedAt": "2026-12-22T03:41:11Z",
   "sizeBytes": 4553419,
   "sha256": "c1971cda71dc659cfa91b2c3d1cfd000a300a20eece43f2edf4b3edade30e8b5",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
-  "summary": "JDLX Vibe adds a built-in music section with online-only streaming, search, dynamic categories, and a persistent mini player. This update also fixes the silent Mood picker block, removes extra call close buttons, and guards Android Back during active calls.",
+  "summary": "Faster, smoother chat opening with instant lock-screen PIN unlock, plus music, album and layout fixes throughout the app.",
   "highlights": [
     {
-      "category": "JDLX Vibe Music",
-      "description": "Browse and stream music inside the app with search, category chips, a mini player, and full-screen player. Audio streams online only and never stores downloads on the device."
+      "category": "Instant Chat Opening",
+      "description": "Chats now open instantly with messages decrypting automatically in the background — no more Tap to decrypt, sync banners or blocked sending while encryption keys load. Typing and sending work right away, like WhatsApp."
     },
     {
-      "category": "Dynamic Categories & Artist View",
-      "description": "Music categories now load from the server, so new catalogue categories appear without an app update."
+      "category": "Chat Lock Made Simple",
+      "description": "Locked chats now open automatically as soon as the correct PIN is entered, wrong PINs shake with a clear attempts message, and removing a chat lock is available right from the lock screen and Contact Info."
     },
     {
-      "category": "Mood & Call Fixes",
-      "description": "Fixed the silent Mood picker block, removed unnecessary call close buttons, and stopped Android Back from closing the wrong screen during active calls."
+      "category": "Music & Media Fixes",
+      "description": "The Music tile now opens the in-app music list with a Send from device option (with media permission handling on Android), photos sent separately no longer merge into one album, and the photo send button stays inside the screen on small phones."
     }
   ]
 }

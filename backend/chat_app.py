@@ -68,10 +68,12 @@ app.secret_key = SECRET_KEY
 app.config.update(
     JWT_SECRET=SECRET_KEY,
     UPLOAD_FOLDER=UPLOAD_FOLDER,
-    # 33MB global body cap: leaves multipart + E2EE envelope headroom above
-    # the 32MB per-kind cap so a max-size encrypted video upload is not
-    # rejected with a bare 413 before the friendly per-kind check can respond.
-    MAX_CONTENT_LENGTH=33 * 1024 * 1024,
+    # 52MB global body cap: leaves multipart headroom above the largest
+    # per-route file caps (50MB Vibe audio imports, 32MB chat media) so a
+    # max-size upload is not rejected with a bare 413 before the friendly
+    # per-route check can respond. Chat media per-kind caps (1-32MB) are
+    # enforced in their handlers unchanged.
+    MAX_CONTENT_LENGTH=52 * 1024 * 1024,
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=(

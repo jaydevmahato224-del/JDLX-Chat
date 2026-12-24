@@ -16,6 +16,7 @@ from utils.response_utils import error_response, success_response
 from vibe.config import VibeConfigError
 from vibe.db import VibeDatabaseUnavailable, row_to_dict
 from vibe.permissions import USES, permitted_sql
+from vibe.lyrics import VERSION_SQL
 from vibe.rate_limit import check_vibe_rate_limit
 from vibe.routes import (_open_ready_vibe_db, _public_track_payload, _read_settings,
                          _vibe_unavailable_response)
@@ -84,7 +85,7 @@ def enabled(flags, use):
             and (use != "status" or flags.get("status_stories")))
 
 
-def licensed(ids, use):
+def licensed(ids, use, *, lyrics=False):
     """One bounded catalogue lookup. Never join identities to stream metrics."""
     if not ids:
         return {}
@@ -93,13 +94,15 @@ def licensed(ids, use):
         markers = ",".join("?" for _ in ids)
         rows = conn.execute(f"""
             SELECT t.id,t.title,t.artist_name,t.album_title,t.genre,t.mood,t.language,t.region_tag,
+                   {VERSION_SQL if lyrics else 'NULL'} AS lyrics_version,
                    t.category_slug,t.is_featured,t.duration_ms,t.cover_url,t.published_at,
                    l.usage_mask, 1 AS dual_verified, l.license_code, l.license_version,
                    l.license_url, l.attribution_text, l.source_name, l.source_landing_url
             FROM vibe_tracks t JOIN vibe_track_licenses l ON l.track_id=t.id
             WHERE t.id IN ({markers}) AND t.status='published' AND t.is_active=1
               AND l.license_status='verified' AND {permitted_sql(use)}""", tuple(ids)).fetchall()
-        return {r["id"]: _public_track_payload(row_to_dict(r)) for r in rows}
+        return {r["id"]: {**_public_track_payload(row_to_dict(r)),
+                **({"lyrics_version": r["lyrics_version"]} if lyrics else {})} for r in rows}
 
 
 def checked_track(tid, use):
@@ -155,8 +158,11 @@ def authorize_stream(uid, tid, context):
             require(row and status_visible(db.cursor(), row, uid))
         elif use == "listen":
             from listening import session_access
-            room, member, _ = session_access(db, uid, subject)
+            room, member, members = session_access(db, uid, subject)
             require(member["state"] == "joined" and room["track_id"] == tid and room["playing"])
+            if room.get("direct_room_id") is not None:
+                from vibe_together import check_stream
+                check_stream(uid, room, members, flags, context)
         # A share is an encrypted, transferable reference to a catalogue track.
         # No recipient, room, ciphertext or caption is sent to Vibe.
     return use

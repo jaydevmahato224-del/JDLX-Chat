@@ -7,6 +7,15 @@ import org.junit.Test;
 
 public class AppPermissionsPluginTest {
     @Test
+    public void captureIsOnDemandAndOnlyAndroid13HasNotificationPrompts() {
+        assertFalse(AppPermissionsPlugin.canRequestAtStartup("camera", 35, false));
+        assertFalse(AppPermissionsPlugin.canRequestAtStartup("microphone", 28, false));
+        assertTrue(AppPermissionsPlugin.canRequestAtStartup("contacts", 28, false));
+        assertFalse(AppPermissionsPlugin.canRequestAtStartup("notifications", 32, true));
+        assertTrue(AppPermissionsPlugin.canRequestAtStartup("notifications", 33, false));
+    }
+
+    @Test
     public void freshInstallDeniedDoesNotMarkSetupCompleted() {
         assertFalse(AppPermissionsPlugin.resolveFullScreenSetupCompleted(false, false, false));
     }

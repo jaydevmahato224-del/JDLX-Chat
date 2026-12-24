@@ -1,6 +1,7 @@
 """Explicit rights per licence. Bit assignments are persistent storage format."""
 RIGHTS = {"stream": 1, "reference": 2, "profile": 4, "mood": 8, "listen": 16,
-          "status": 32, "excerpt": 64, "promotion": 128, "modify": 256, "visual_sync": 512}
+          "status": 32, "excerpt": 64, "promotion": 128, "modify": 256, "visual_sync": 512,
+          "lyrics": 1024}
 USES = {"share": "reference", "profile": "profile", "mood": "mood",
         "listen": "listen", "status": "status"}
 

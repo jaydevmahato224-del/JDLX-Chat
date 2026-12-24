@@ -6,6 +6,7 @@ import { useChatStore } from '../store/useChatStore'
 import { command, openMusic, resumeRoom, useSocial } from './socialStore'
 import { roomPosition } from './socialCore'
 import { formatSeconds } from './vibeHelpers'
+import { TogetherOptions } from './VibeTogether'
 import VibeArtwork from './VibeArtwork'
 
 function Timeline({ room, host, run }) {
@@ -59,7 +60,10 @@ function RoomArt({ track }) {
 }
 
 export default function ListeningRoom({ room, uid, busy }) {
-  const host = uid === room.host_id
+  const host = String(uid) === String(room.host_id)
+  const pair = room.mode === 'together'
+  const controls = host && !room.held && !room.waiting
+  const [confirmEnd, setConfirmEnd] = useState(false)
   const connection = useSocial(s => s.connection)
   const [report, setReport] = useState(null)
   const run = (action, params) => command(action, params).catch(e => toast.error(e.message))
@@ -72,25 +76,26 @@ export default function ListeningRoom({ room, uid, busy }) {
   return <>
     <RoomArt key={room.track_id} track={room.track} />
     <div className="vs-sync" role="status" data-live={connection === 'In sync'}>{connection} · {room.members.length} listening</div>
-    <Timeline room={room} host={host} run={run} />
+    <Timeline room={room} host={controls} run={run} />
     {connection === 'Tap to resume' && <button className="vs-primary" type="button" onClick={resumeRoom}>Tap to resume audio</button>}
-    {host && <div className="vs-row vs-transport">
+    {controls && <div className="vs-row vs-transport">
       <button className="vs-link" type="button" onClick={() => panel('change')}>Change song</button>
       <button className="vs-play" type="button" disabled={busy || !room.track} aria-label={room.playing ? 'Pause room' : 'Play room'}
         onClick={() => run(room.playing ? 'pause' : 'play')}>{room.playing ? <Pause /> : <Play />}</button>
       <button type="button" className="vs-icon" aria-label="Next in queue" disabled={busy || !room.queue.length}
         onClick={() => run('next')}><SkipForward size={20} /></button>
     </div>}
+    {pair && <TogetherOptions room={room} uid={uid} busy={busy} />}
     {room.track?.license?.attribution && <small>{room.track.license.attribution}</small>}
     <div className="vs-row">
       <h3 className="vs-copy">Listeners</h3>
-      {host && <button className="vs-link" type="button" onClick={() => panel('invite')}><UserPlus size={16} /> Invite friends</button>}
+      {host && !pair && <button className="vs-link" type="button" onClick={() => panel('invite')}><UserPlus size={16} /> Invite friends</button>}
     </div>
     {room.members.map(m => <div className="vs-row" key={m.id}>
       <AvatarImage src={m.avatar} className="vs-avatar" fallback={<span className="vs-disc">{m.name?.[0]}</span>} />
       <span className="vs-copy"><strong>{m.name}{uid === m.id && ' · You'}</strong></span>
-      {m.id === room.host_id && <span className="vs-label"><Crown size={14} /> Host</span>}
-      {host && m.id !== uid && <button type="button" className="vs-link" disabled={busy} onClick={() => run('transfer', { user_id: m.id })}>Make host</button>}
+      {m.id === room.host_id && <span className="vs-label"><Crown size={14} /> {pair ? 'Admin' : 'Host'}</span>}
+      {host && !pair && m.id !== uid && <button type="button" className="vs-link" disabled={busy} onClick={() => run('transfer', { user_id: m.id })}>Make host</button>}
       {m.id !== uid && <button type="button" className="vs-icon" aria-label={'Report '+m.name} onClick={() => setReport(m)}><Flag size={15} /></button>}
     </div>)}
     {report && <div className="vs-row"><span className="vs-copy">Report {report.name} to moderators?</span>
@@ -99,18 +104,26 @@ export default function ListeningRoom({ room, uid, busy }) {
     </div>}
     <div className="vs-row">
       <h3 className="vs-copy">Up next · {room.queue.length}</h3>
-      {host && <button type="button" className="vs-link" onClick={() => panel('enqueue')}><Plus size={16} /> Add song</button>}
+      {controls && <button type="button" className="vs-link" onClick={() => panel('enqueue')}><Plus size={16} /> Add song</button>}
     </div>
     {!room.queue.length && <small>The queue is empty.</small>}
     {room.queue.map(t => <div key={t.id} className="vs-row">
       <VibeArtwork size="mini" title={t.title} src={t.cover_url} />
       <div className="vs-copy"><strong>{t.title || 'Track unavailable'}</strong><small>{t.artist_name}</small></div>
-      {host && <button type="button" className="vs-icon" aria-label={'Remove ' + (t.title || 'unavailable track')} disabled={busy}
+      {controls && <button type="button" className="vs-icon" aria-label={'Remove ' + (t.title || 'unavailable track')} disabled={busy}
         onClick={() => run('remove', { track_id: t.id })}><X size={18} /></button>}
     </div>)}
-    <div className="vs-row">
+    {pair ? confirmEnd ? <>
+      <p>End Vibe Together for both of you?</p>
+      <div className="vs-row">
+        <button type="button" className="vs-secondary vs-end" disabled={busy} onClick={() => run('leave')}>End for both</button>
+        <button type="button" className="vs-secondary" onClick={() => setConfirmEnd(false)}>Cancel</button>
+      </div>
+    </> : <button type="button" className="vs-secondary vs-end" disabled={busy}
+      onClick={() => room.waiting ? run('end') : setConfirmEnd(true)}>{room.waiting ? 'Cancel invitation' : 'Leave session'}</button>
+    : <div className="vs-row">
       <button type="button" className="vs-secondary" disabled={busy} onClick={() => run('leave')}>Leave session</button>
       {host && <button type="button" className="vs-secondary vs-end" disabled={busy} onClick={() => run('end')}>End for all</button>}
-    </div>
+    </div>}
   </>
 }

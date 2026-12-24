@@ -1,0 +1,253 @@
+<div id="jdlx-vibe-duet" aria-label="Vibe in a private chat">
+  <div class="j-intro"><strong>Listen together</strong><small>Silent demo · Sample lyrics timing</small></div>
+  <div class="viz-dotted-background">
+    <div class="j-pair" aria-label="Two phones in the same chat">
+      <section aria-label="Aarav's phone"></section>
+      <section aria-label="Meera's phone"></section>
+    </div>
+  </div>
+  <div class="j-sr" aria-live="polite"></div>
+</div>
+<style>
+#jdlx-vibe-duet {
+  --ink:light-dark(#1c2634,#e7eef6);
+  --hint:light-dark(#556579,#a7b6c7);
+  --pane:light-dark(#fff,#1b2530);
+  --paper:light-dark(#eef3f5,#101923);
+  --edge:light-dark(#dbe4e9,#314050);
+  --teal:light-dark(#066a60,#77e0ce);
+  --foam:light-dark(#d9f6ed,#15463e);
+  --lyric:light-dark(#e9f8f3,#18362f);
+  --warn:light-dark(#a03639,#ffada9);
+  --gap:12px;
+  color:var(--ink);
+  font:14px/1.38 system-ui,sans-serif;
+  text-align:left;
+}
+#jdlx-vibe-duet * {box-sizing:border-box}
+#jdlx-vibe-duet .j-sr {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+#jdlx-vibe-duet .j-intro {padding:0 85px 12px 0}
+#jdlx-vibe-duet strong {font-weight:600}
+#jdlx-vibe-duet small {font-size:12px;display:block;color:var(--hint)}
+#jdlx-vibe-duet .j-pair {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,294px),1fr));gap:16px;padding:12px 6px}
+#jdlx-vibe-duet section {min-width:0}
+#jdlx-vibe-duet .j-cap {display:flex;gap:8px;align-items:center;justify-content:center;padding:0 0 9px}
+#jdlx-vibe-duet .j-cap small {color:var(--teal);font-weight:550}
+#jdlx-vibe-duet .j-phone {
+  background:var(--paper);
+  border:1px solid var(--edge);
+  border-radius:22px;
+  display:flex;
+  flex-direction:column;
+  min-height:456px;
+  box-shadow:0 5px 16px light-dark(#0b31300a,#04090e29);
+  overflow:hidden;
+}
+#jdlx-vibe-duet .j-head,#jdlx-vibe-duet .j-row {display:flex;align-items:center;gap:9px}
+#jdlx-vibe-duet .j-head {background:var(--pane);padding:11px var(--gap);border-bottom:1px solid var(--edge)}
+#jdlx-vibe-duet .j-avatar {display:grid;place-items:center;width:36px;height:36px;border-radius:50%;font-weight:650}
+#jdlx-vibe-duet .j-purple {background:light-dark(#e9e2ff,#3d335d);color:light-dark(#6947ad,#dfd1ff)}
+#jdlx-vibe-duet .j-peach {background:light-dark(#ffe5d7,#59372c);color:light-dark(#984d28,#ffc4a6)}
+#jdlx-vibe-duet .j-fill {flex:1;min-width:0}
+#jdlx-vibe-duet svg {display:block;flex:none;width:18px;height:18px}
+#jdlx-vibe-duet button {
+  font:inherit;font-size:13px;font-weight:550;cursor:pointer;
+  border:0;border-radius:12px;padding:8px 12px;
+  min-height:36px;color:var(--ink);background:var(--paper);
+  display:inline-flex;align-items:center;justify-content:center;gap:6px;
+}
+#jdlx-vibe-duet button:hover {box-shadow:inset 0 0 0 1px var(--teal)}
+#jdlx-vibe-duet .j-primary {background:var(--teal);color:var(--pane)}
+#jdlx-vibe-duet .j-quiet {background:transparent;color:var(--teal)}
+#jdlx-vibe-duet .j-end {color:var(--warn);background:transparent}
+#jdlx-vibe-duet .j-round {border-radius:50%;padding:0;width:36px;flex:none}
+#jdlx-vibe-duet .j-bar {background:var(--lyric);border-bottom:1px solid var(--edge)}
+#jdlx-vibe-duet .j-track {padding:6px 8px 6px var(--gap);gap:4px}
+#jdlx-vibe-duet .j-song {text-align:left;justify-content:flex-start;padding:2px 0;gap:8px}
+#jdlx-vibe-duet .j-song small {font-size:11px;font-weight:500}
+#jdlx-vibe-duet .j-cover {
+  flex:none;width:34px;height:34px;border-radius:9px;
+  background:radial-gradient(circle at 68% 38%,#ffe3b3 0 10%,transparent 12%),
+    radial-gradient(ellipse 140% 70% at 80% 115%,#174957 0 65%,transparent 67%),
+    linear-gradient(146deg,#344766,#978dc7 40%,#ebb090 68%,#065451);
+}
+#jdlx-vibe-duet .j-c1 {filter:hue-rotate(96deg)}
+#jdlx-vibe-duet .j-c2 {filter:hue-rotate(192deg)}
+#jdlx-vibe-duet .j-caption {padding:0 var(--gap) 8px;gap:6px;font-size:12px;color:var(--teal)}
+#jdlx-vibe-duet .j-caption svg {width:14px;height:14px}
+#jdlx-vibe-duet .j-clock {font-variant-numeric:tabular-nums;font-size:11px;color:var(--hint)}
+#jdlx-vibe-duet .j-meter {height:2px;background:var(--edge)}
+#jdlx-vibe-duet .j-meter span {display:block;background:var(--teal);height:100%}
+#jdlx-vibe-duet .j-chats {flex:1;display:flex;flex-direction:column;gap:8px;justify-content:flex-end;padding:14px var(--gap)}
+#jdlx-vibe-duet .j-bubble {width:fit-content;max-width:88%;border-radius:14px 14px 14px 4px;font-size:13px;background:var(--pane);padding:9px 11px}
+#jdlx-vibe-duet .j-mine {align-self:flex-end;border-radius:14px 14px 4px 14px;background:var(--foam)}
+#jdlx-vibe-duet .j-bubble time {display:inline-block;margin-left:8px;color:var(--hint);font-size:11px}
+#jdlx-vibe-duet .j-composer {background:var(--pane);padding:12px;margin:0 10px 10px;border-radius:24px;color:var(--hint)}
+#jdlx-vibe-duet .j-sheet {background:var(--pane);padding:12px;border-top:1px solid var(--edge);border-radius:18px 18px 0 0}
+#jdlx-vibe-duet .j-sheet strong {font-size:13px}
+#jdlx-vibe-duet .j-actions {display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+#jdlx-vibe-duet .j-actions button {flex:auto}
+#jdlx-vibe-duet .j-note {margin:10px;padding:12px;border-radius:14px;background:var(--pane)}
+#jdlx-vibe-duet .j-note small {margin-top:3px}
+@media (pointer:coarse){
+  #jdlx-vibe-duet button {min-height:44px}
+  #jdlx-vibe-duet .j-round {width:44px}
+}
+</style>
+<script>
+(() => {
+  const root = document.getElementById('jdlx-vibe-duet')
+  const phones = root.querySelectorAll('section')
+  const pair = root.querySelector('.j-pair')
+  const names = ['Aarav','Meera']
+  const titles = ['City Lights','Rainy Walk','Blue Horizon']
+  const icons = {
+    music:'M9 18V5l12-2v13 M9 18a3 3 0 1 1-3-3h3 M21 16a3 3 0 1 1-3-3h3',
+    pause:'M8 5v14M16 5v14',
+    play:'M6 4l14 8-14 8z',
+    next:'M5 5l10 7-10 7zM19 5v14',
+    sound:'M11 4L5 9H2v6h3l6 5zM15 8q4 4 0 8M18 5q7 7 0 14',
+    muted:'M11 4L5 9H2v6h3l6 5zM16 9l6 6M22 9l-6 6',
+    open:'M6 9l6 6 6-6',
+    close:'M6 6l12 12M18 6L6 18',
+    plus:'M12 5v14M5 12h14',
+    mic:'M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 10v2a7 7 0 0 0 14 0v-2M12 19v3',
+    crown:'M3 6l5 4 4-7 4 7 5-4-2 11H5zM6 21h12',
+    lock:'M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3'
+  }
+  const icon = key => '<svg aria-hidden="true" viewBox="0 0 24 24" stroke="currentColor" stroke-width="'+(key==='pause'?4:1.8)+'" stroke-linecap="round" stroke-linejoin="round" fill="'+(key==='play'||key==='next'?'currentColor':'none')+'"><path d="'+icons[key]+'"/></svg>'
+  let state
+  const isUser = v => v===0 || v===1
+  const bools = v => Array.isArray(v) && v.length===2 && v.every(x => typeof x==='boolean')
+  function restore(s) {
+    state = {mode:'live',host:0,song:0,time:42,playing:true,muted:[false,false],hidden:[false,false],sheet:[true,false],offer:null,until:0}
+    if (!s || s.version!==1 || !isUser(s.host) || ![0,1,2].includes(s.song) || !['live','invited','ended'].includes(s.mode)) return
+    state.host=s.host
+    state.mode=s.mode
+    state.song=s.song
+    state.playing=s.playing===true
+    state.time=Number.isInteger(s.time) && s.time>=0 && s.time<180 ? s.time : 0
+    for (const k of ['muted','hidden','sheet']) if (bools(s[k])) state[k]=s[k].slice()
+    if (s.mode==='live' && isUser(s.offer) && s.until>Date.now() && s.until<=Date.now()+30000) {
+      state.offer=s.offer
+      state.until=s.until
+    }
+  }
+  restore(window.openai?.widgetState?.privateContent)
+  let lastSaved=''
+  function save() {
+    lastSaved=JSON.stringify({...state,version:1})
+    if (window.openai?.setWidgetState) window.openai.setWidgetState({
+      modelContent:null,privateContent:JSON.parse(lastSaved)
+    }).catch(()=>{})
+  }
+  const btn = (action,label,style='',symbol='',only=false) =>
+    '<button type="button" data-action="'+action+'" aria-label="'+label+'" title="'+label+'" class="'+style+'">'+(symbol?icon(symbol):'')+(only?'':label)+'</button>'
+  function bar(i) {
+    const s=state
+    const who = s.host===i
+    const title = '<button type="button" data-action="sheet" aria-expanded="'+s.sheet[i]+'" class="j-song j-quiet j-fill"><span class="j-cover j-c'+s.song+'"></span><span class="j-fill">'+titles[s.song]+'<small>'+(who?'You':names[s.host])+' · Host</small></span>'+icon('open')+'</button>'
+    const play = who?btn('play',s.playing?'Pause both':'Play both','j-round j-primary',s.playing?'pause':'play',true):''
+    const mute = btn('mute',s.muted[i]?'Unmute here':'Mute here','j-round j-quiet',s.muted[i]?'muted':'sound',true)
+    return '<div class="j-bar"><div class="j-track j-row">'+title+play+mute+'</div><div class="j-row j-caption">'+icon('music')+'<span class="j-fill">'+(s.hidden[i]?'Lyrics hidden':'Lyrics · Line <span data-line></span>')+'</span>'+(s.playing?'':'Paused · ')+(s.muted[i]?'Muted · ':'')+'<span class="j-clock" data-time></span></div><div class="j-meter"><span data-progress></span></div></div>'
+  }
+  function panel(i) {
+    const s=state
+    const mine = s.host===i
+    const other = names[1-i]
+    const note = (title,caption,actions) => '<div class="j-note"><strong>'+title+'</strong><small>'+caption+'</small><div class="j-actions">'+actions+'</div></div>'
+    if (s.mode==='ended') return note('Session ended','Music stopped for both of you.',btn('invite','Invite '+other,'j-primary','music'))
+    if (s.mode==='invited') return mine ? note('Invitation sent','Waiting for '+other+' to join.',btn('exit','Cancel invite')) :
+      note('Listen together · '+titles[s.song],other+' will control the shared music.',btn('join','Join & listen','j-primary')+btn('exit','Decline'))
+    if (s.offer!==null) {
+      const request=s.offer!==s.host
+      const candidate=names[1-s.host]
+      return s.offer===i ? note(request?'Host requested':'Host offered','Waiting for '+other+' · <span data-ttl></span>s',btn('cancel','Cancel')) :
+        note(request?candidate+' requested control':other+' offered you control','Music keeps playing · <span data-ttl></span>s',btn('accept',request?'Approve':'Accept','j-primary')+btn('cancel','Decline'))
+    }
+    if (!s.sheet[i]) return '<div class="j-row j-composer" aria-hidden="true">'+icon('plus')+'<span class="j-fill">Message</span>'+icon('mic')+'</div>'
+    const change = mine ? btn('next','Next song','j-primary','next') : ''
+    const host = btn('offer',mine?'Pass host':'Request host',mine?'':'j-primary','crown')
+    return '<div class="j-sheet"><div class="j-row"><span class="j-fill"><strong>Listening together</strong><small>Up next · '+titles[(s.song+1)%3]+'</small></span>'+btn('sheet','Close controls','j-round j-quiet','close',true)+'</div><div class="j-actions">'+change+host+'</div><div class="j-actions">'+btn('lyrics',s.hidden[i]?'Show lyrics':'Hide lyrics','j-quiet')+btn('confirm',mine?'End for both':'Leave','j-end')+'</div></div>'
+  }
+  let confirming=null
+  function updateClock() {
+    const pad = n => String(n).padStart(2,'0')
+    root.querySelectorAll('[data-time]').forEach(el=>el.textContent=Math.floor(state.time/60)+':'+pad(state.time%60)+' / 3:00')
+    root.querySelectorAll('[data-line]').forEach(el=>el.textContent=pad(1+Math.floor(state.time/6)))
+    root.querySelectorAll('[data-progress]').forEach(el=>el.style.width=(state.time/1.8)+'%')
+    root.querySelectorAll('[data-ttl]').forEach(el=>el.textContent=Math.max(0,Math.ceil((state.until-Date.now())/1000)))
+  }
+  function render(message='') {
+    const s=state
+    const live=s.mode==='live'
+    phones.forEach((el,i)=>{
+      const who = names[1-i]
+      const label=live?(s.host===i?'Host':'Listener'):''
+      const messages=[['Ek saath sunein?',0],['Haan, tum pehle choose karo',1]]
+      const bubbles=messages.map(([msg,owner])=>'<div class="j-bubble '+(owner===i?'j-mine':'')+'">'+msg+'<time>8:32</time></div>').join('')
+      const confirm='<div class="j-note"><strong>Stop music for both?</strong><div class="j-actions">'+btn('exit','Stop listening','j-end')+btn('stay','Keep listening')+'</div></div>'
+      el.innerHTML='<div class="j-cap"><strong>'+names[i]+'’s phone</strong><small>'+label+'</small></div>'+
+        '<div class="j-phone"><div class="j-head"><span class="j-avatar '+(i?'j-peach':'j-purple')+'">'+who[0]+'</span><span class="j-fill"><strong>'+who+'</strong><small>Online</small></span>'+icon('lock')+'</div>'+
+        (live?bar(i):'')+'<div class="j-chats">'+bubbles+'</div>'+(confirming===i?confirm:panel(i))+'</div>'
+    })
+    updateClock()
+    if(message) root.querySelector('.j-sr').textContent=message
+  }
+  function next() {state.song=(state.song+1)%3;state.time=0}
+  root.addEventListener('click',e=>{
+    const trigger=e.target.closest('button[data-action]')
+    if (!trigger) return
+    const i=phones[0].contains(trigger)?0:1
+    const s=state
+    const action=trigger.dataset.action
+    const host=i===s.host
+    let message=trigger.getAttribute('aria-label')
+    confirming=null
+    if(action==='sheet') s.sheet[i]=!s.sheet[i]
+    if(action==='play' && host) s.playing=!s.playing
+    if(action==='mute') s.muted[i]=!s.muted[i]
+    if(action==='lyrics') s.hidden[i]=!s.hidden[i]
+    if(action==='next' && host) {next();message=titles[s.song]}
+    if(action==='offer') {s.offer=i;s.until=Date.now()+30000}
+    if(action==='cancel') s.offer=null
+    if(action==='accept' && s.offer!==null && i!==s.offer && Date.now()<s.until) {
+      s.host=1-s.host
+      s.offer=null
+      s.sheet=[s.host===0,s.host===1]
+      message=names[s.host]+' is now host'
+    }
+    if(action==='confirm') confirming=i
+    if(action==='exit') {s.mode='ended';s.offer=null;s.playing=false}
+    if(action==='invite') {s.host=i;s.mode='invited';s.time=0}
+    if(action==='join') {s.mode='live';s.playing=true;s.sheet=[s.host===0,s.host===1]}
+    render(message)
+    if (action!=='stay' && action!=='confirm') save()
+    const target=phones[i].querySelector('[data-action="'+action+'"]') || phones[i].querySelector('.j-note button') || phones[i].querySelector('button')
+    target?.focus({preventScroll:true})
+  })
+  window.addEventListener('openai:set_globals',e=>{
+    const globals=e.detail?.globals
+    if (globals && 'widgetState' in globals) {
+      const incoming = globals.widgetState?.privateContent
+      if (JSON.stringify(incoming)===lastSaved) return
+      confirming=null
+      restore(incoming)
+      render()
+    }
+  })
+  render()
+  const timer=setInterval(()=>{
+    if (!root.isConnected) return clearInterval(timer)
+    if (state.mode!=='live') return
+    if (state.offer!==null && Date.now()>=state.until) {state.offer=null;render('Request expired')}
+    if (state.playing && !document.hidden && ++state.time>=180) {next();render(titles[state.song])}
+    updateClock()
+  },1000)
+  if (globalThis.Tweak) {
+    const style={spacing:12}
+    const tweak=new Tweak({container:pair,onChange:()=>root.style.setProperty('--gap',style.spacing+'px')})
+    tweak.addSlider(style,'spacing',{min:8,max:16,step:2,unit:'px',label:'Chat padding'})
+  }
+})()
+</script>

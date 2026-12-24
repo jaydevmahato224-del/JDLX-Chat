@@ -782,6 +782,7 @@ export function VibeLicensesTab({ canVerify, onNotify }) {
       rights_holder: d.rights_holder,
       notes: d.notes,
       permissions: d.permissions,
+      timed_lyrics: d.timed_lyrics || undefined,
     })
     if (!res.success) {
       onNotify('error', res.error)
@@ -872,6 +873,7 @@ export function VibeLicensesTab({ canVerify, onNotify }) {
                 stream: 'On-demand streaming', reference: 'In-app references', mood: 'Mood songs',
                 profile: 'Profile songs', listen: 'Listen Together', status: 'Music statuses',
                 excerpt: 'Preview clips', promotion: 'Promotional use', modify: 'Modification', visual_sync: 'Sync with visuals',
+                lyrics: 'Timed lyrics display',
               }).map(([key, label]) => (
                 <label key={key} className="flex items-center gap-2">
                   <input type="checkbox" disabled={!canVerify} checked={!!d.permissions[key]}
@@ -880,6 +882,15 @@ export function VibeLicensesTab({ canVerify, onNotify }) {
                 </label>
               ))}
             </fieldset>
+            {d.permissions.lyrics && <label className="block space-y-2 text-xs text-slate-300">
+              <span>Vibe Together · Reviewed timed lyrics for this recording</span>
+              <textarea className={INPUT_CLS} rows={5} value={d.timed_lyrics || ''} disabled={!canVerify}
+                placeholder="[00:01.50] First line of approved text"
+                onChange={e => setDraftField(track.id, { ...d, timed_lyrics: e.target.value })} />
+              <span className="block">One timestamp per line. An empty timed line clears the text.
+                Leave this field blank to keep existing cues. Document display rights in verification notes.
+                Removing this grant or revoking the license deletes the cues.</span>
+            </label>}
             {canVerify && (
               <div className="flex flex-wrap gap-2">
                 <button type="button" className={BTN_PRIMARY} onClick={() => submit(track, 'verified')}>

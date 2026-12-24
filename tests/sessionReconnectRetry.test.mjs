@@ -40,9 +40,7 @@ test('explicit refresh failures do not leave zombie sessions, false logouts, or 
     'utf8'
   )
 
-  // apiFetch must dispatch jdlx:chat-session-expired after refreshChatToken() clears memoryAccountId to null.
-  assert.match(apiFetch, /if \(memoryAccountId !== null && memoryAccountId !== requestAccountId\) return response/)
-  assert.doesNotMatch(apiFetch, /if \(refreshResult\?\.isExplicitAuthFailure\) \{\s*if \(requestAccountId !== memoryAccountId\)/)
+  // The real expiry event and store state are exercised by chatSessionLifecycle.test.mjs.
 
   // Native bootstrap delegates reading KeyStore to refreshChatToken(null, ...) so concurrent rotation swap-retry works.
   assert.match(apiFetch, /if \(nativeRefresh\) \{[\s\S]{0,220}refreshChatToken\(null, \{ bootstrap: true \}\)/)

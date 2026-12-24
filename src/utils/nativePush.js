@@ -11,7 +11,7 @@ import { PushNotifications } from '@capacitor/push-notifications'
 import toast from 'react-hot-toast'
 import { apiFetch } from './apiFetch'
 import { isCapacitorNative } from '../config'
-import { waitForStartupPermissions } from './appPermissions'
+import { getAppPermissionsStatus, requestSingleAppPermission, waitForStartupPermissions } from './appPermissions'
 import {
   getLiveNotificationTarget,
   readMutedRoomsFromStorage,
@@ -201,12 +201,9 @@ export async function getNativePushStatus() {
       serverConfigured: false,
     }
   }
-  let permission = 'prompt'
-  try {
-    permission = (await PushNotifications.checkPermissions()).receive || 'prompt'
-  } catch {
-    permission = 'prompt'
-  }
+  // The push plugin always reports granted on Android 12 and earlier,
+  // even when the user disabled alerts in system settings.
+  const permission = (await getAppPermissionsStatus()).notifications
   const cached = readCachedToken()
   const serverConfigured = await getServerNativePushConfigured()
   return {
@@ -225,21 +222,21 @@ export async function getNativePushStatus() {
  * request the OS notification permission and register with FCM instead. This
  * is what the settings button calls on native; it never touches VAPID.
  */
-export async function enableChatNativePush({ userId = null } = {}) {
+export async function enableChatNativePush({ userId = null, requestPermission = true } = {}) {
   if (!isCapacitorNative()) {
     return { success: false, error: 'Device notifications are only available in the app.' }
   }
   try {
     await waitForStartupPermissions()
 
-    let permission = (await PushNotifications.checkPermissions()).receive
-    if (permission === 'prompt' || permission === 'prompt-with-rationale') {
-      permission = (await PushNotifications.requestPermissions()).receive
+    let permission = (await getAppPermissionsStatus()).notifications
+    if (permission !== 'granted' && requestPermission) {
+      permission = (await requestSingleAppPermission('notifications')).notifications
     }
     if (permission !== 'granted') {
       return {
         success: false,
-        denied: permission === 'denied',
+        denied: true,
         error: 'Notification permission denied. Allow notifications for JDLX Chat in Android settings.'
       }
     }
@@ -261,7 +258,7 @@ export async function enableChatNativePush({ userId = null } = {}) {
   }
 }
 
-/** Ask for notification permission and register this device with FCM once. */
+/** Background FCM setup must never re-prompt after a startup denial. */
 export async function initChatNativePush({ userId = null } = {}) {
   if (!isCapacitorNative()) return
   if (userId != null) {
@@ -275,7 +272,7 @@ export async function initChatNativePush({ userId = null } = {}) {
     // Already wired up for listeners: if permission was just granted or token
     // has not been synced for this account yet, ensure FCM registration runs.
     try {
-      const permission = (await PushNotifications.checkPermissions()).receive
+      const permission = (await getAppPermissionsStatus()).notifications
       if (permission === 'granted') {
         const cached = readCachedToken()
         if (cached) {
@@ -295,10 +292,7 @@ export async function initChatNativePush({ userId = null } = {}) {
   try {
     await waitForStartupPermissions()
 
-    let permission = (await PushNotifications.checkPermissions()).receive
-    if (permission === 'prompt' || permission === 'prompt-with-rationale') {
-      permission = (await PushNotifications.requestPermissions()).receive
-    }
+    const permission = (await getAppPermissionsStatus()).notifications
     if (permission !== 'granted') {
       // Allow a later retry if the user grants permission in settings.
       if (generation === initGeneration) started = false

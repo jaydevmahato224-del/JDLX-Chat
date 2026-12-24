@@ -1,4 +1,5 @@
 @import './chatPlayer.css';
+@import './sleeves.css';
 
 /* Both workspace routes share the same footprint. The sidebar stays mounted
    behind Vibe, so switching tabs only moves the selection inside the dock. */
@@ -188,17 +189,6 @@
   }
 }
 
-@keyframes jdlx-vibe-empty-enter {
-  from {
-    opacity: 0;
-    transform: translate3d(0, 6px, 0);
-  }
-  to {
-    opacity: 1;
-    transform: translate3d(0, 0, 0);
-  }
-}
-
 .jdlx-vibe-page {
   position: absolute;
   inset: 0;
@@ -248,157 +238,6 @@
   color: #0f172a;
 }
 
-.jdlx-vibe-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
-  flex-shrink: 0;
-  min-height: 60px;
-  padding: max(0.75rem, env(safe-area-inset-top, 0px)) 1rem 0.75rem;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgba(15, 17, 20, 0.92);
-}
-
-.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-header {
-  border-bottom-color: #e4e7ec;
-  background: rgba(255, 255, 255, 0.96);
-}
-
-@media (min-width: 640px) {
-  .jdlx-vibe-header {
-    min-height: 64px;
-    padding-left: 1.5rem;
-    padding-right: 1.5rem;
-  }
-}
-
-.jdlx-vibe-brand {
-  display: flex;
-  align-items: center;
-  gap: 0.75rem;
-  min-width: 0;
-}
-
-.jdlx-vibe-brand-mark {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 2.375rem;
-  height: 2.375rem;
-  border-radius: 0.875rem;
-  background: #facc15;
-  color: #171204;
-  flex-shrink: 0;
-}
-
-.jdlx-vibe-title {
-  margin: 0;
-  font-size: 1rem;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  line-height: 1.2;
-  color: inherit;
-}
-
-.jdlx-vibe-subtitle {
-  margin: 0.125rem 0 0;
-  font-size: 0.75rem;
-  font-weight: 500;
-  line-height: 1.25;
-  color: #a1a1aa;
-}
-
-.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-subtitle {
-  color: #475569;
-}
-
-.jdlx-vibe-main {
-  flex: 1 1 auto;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 2rem 1.25rem calc(6.25rem + env(safe-area-inset-bottom, 0px));
-}
-
-.jdlx-vibe-empty {
-  width: 100%;
-  max-width: 26rem;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  text-align: center;
-  padding: 2.25rem 1.5rem;
-  border-radius: 1.5rem;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgba(20, 23, 27, 0.78);
-  -webkit-backdrop-filter: blur(14px);
-  backdrop-filter: blur(14px);
-}
-
-.jdlx-vibe-page[data-state="open"] .jdlx-vibe-empty {
-  animation: jdlx-vibe-empty-enter 250ms cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
-.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-empty {
-  border-color: #e4e7ec;
-  background: rgba(255, 255, 255, 0.92);
-  box-shadow: 0 18px 40px -28px rgba(15, 23, 42, 0.25);
-}
-
-.jdlx-vibe-empty-icon {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 4rem;
-  height: 4rem;
-  border-radius: 1.25rem;
-  border: 1px solid rgba(250, 204, 21, 0.32);
-  background: rgba(250, 204, 21, 0.12);
-  color: #facc15;
-  margin-bottom: 1.25rem;
-}
-
-.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-empty-icon {
-  border-color: rgba(217, 119, 6, 0.25);
-  background: rgba(250, 204, 21, 0.18);
-  color: #92400e;
-}
-
-.jdlx-vibe-empty-heading {
-  margin: 0;
-  font-size: 1.25rem;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  line-height: 1.3;
-  color: inherit;
-}
-
-.jdlx-vibe-empty-copy {
-  margin: 0.625rem 0 0;
-  max-width: 21rem;
-  font-size: 0.875rem;
-  font-weight: 400;
-  line-height: 1.55;
-  color: #a1a1aa;
-}
-
-.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-empty-copy {
-  color: #475569;
-}
-
-/* Keep short viewports (e.g. small phones / landscape) unclipped */
-@media (max-height: 540px) {
-  .jdlx-vibe-main {
-    padding-top: 1.25rem;
-    padding-bottom: calc(5.25rem + env(safe-area-inset-bottom, 0px));
-  }
-
-  .jdlx-vibe-empty {
-    padding: 1.5rem 1.25rem;
-  }
-}
-
 /* Full reduced-motion support: instant state swaps, zero motion */
 @media (prefers-reduced-motion: reduce) {
   .jdlx-vibe-nav,
@@ -409,340 +248,9 @@
   }
 
   .jdlx-vibe-page[data-state="open"],
-  .jdlx-vibe-page[data-state="closing"],
-  .jdlx-vibe-page[data-state="open"] .jdlx-vibe-empty {
+  .jdlx-vibe-page[data-state="closing"] {
     animation: none !important;
   }
-}
-
-/* ==========================================================================
-   JDLX Vibe — Phase 3 Music Discovery, Mini Player & Queue Sheet Styles
-   Strictly scoped to `.jdlx-vibe-*`, Yellow / White / Black palette,
-   lightweight for low-end mobile devices, GPU-friendly transforms only.
-   ========================================================================== */
-
-.jdlx-vibe-offline-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.35rem;
-  padding: 0.3rem 0.65rem;
-  border-radius: 9999px;
-  font-size: 0.72rem;
-  font-weight: 600;
-  color: #facc15;
-  background: rgba(250, 204, 21, 0.12);
-  border: 1px solid rgba(250, 204, 21, 0.3);
-  flex-shrink: 0;
-}
-
-.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-offline-chip {
-  color: #92400e;
-  background: rgba(250, 204, 21, 0.22);
-  border-color: rgba(217, 119, 6, 0.28);
-}
-
-.jdlx-vibe-toolbar {
-  flex-shrink: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 0.75rem;
-  width: 100%;
-  max-width: 68rem;
-  margin: 0 auto;
-  padding: 0.875rem 1rem 0.5rem;
-}
-
-@media (min-width: 640px) {
-  .jdlx-vibe-toolbar {
-    padding: 1rem 1.5rem 0.625rem;
-  }
-}
-
-.jdlx-vibe-search-box {
-  position: relative;
-  display: flex;
-  align-items: center;
-}
-
-.jdlx-vibe-search-icon {
-  position: absolute;
-  left: 0.9rem;
-  color: #a1a1aa;
-  pointer-events: none;
-}
-
-.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-search-icon {
-  color: #64748b;
-}
-
-.jdlx-vibe-search-input {
-  width: 100%;
-  height: 2.75rem;
-  padding: 0 2.5rem 0 2.55rem;
-  border-radius: 0.95rem;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: #13161b;
-  color: #f4f5f7;
-  font-size: 0.9rem;
-  outline: none;
-  transition: border-color 140ms ease;
-}
-
-.jdlx-vibe-search-input::placeholder {
-  color: #71717a;
-}
-
-.jdlx-vibe-search-input:focus {
-  border-color: #facc15;
-}
-
-.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-search-input {
-  border-color: #d8dde6;
-  background: #ffffff;
-  color: #0f172a;
-}
-
-.jdlx-vibe-search-clear {
-  position: absolute;
-  right: 0.45rem;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 2rem;
-  height: 2rem;
-  border: 0;
-  border-radius: 9999px;
-  background: transparent;
-  color: #a1a1aa;
-  cursor: pointer;
-}
-
-.jdlx-vibe-chips {
-  display: flex;
-  align-items: center;
-  gap: 0.45rem;
-  overflow-x: auto;
-  padding-bottom: 0.2rem;
-  scrollbar-width: none;
-}
-
-.jdlx-vibe-chips::-webkit-scrollbar {
-  display: none;
-}
-
-.jdlx-vibe-chip {
-  flex-shrink: 0;
-  min-height: 34px;
-  padding: 0 0.85rem;
-  border-radius: 9999px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: #14171c;
-  color: #d4d4d8;
-  font-size: 0.78rem;
-  font-weight: 600;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
-}
-
-.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-chip {
-  border-color: #d8dde6;
-  background: #ffffff;
-  color: #334155;
-}
-
-.jdlx-vibe-chip[data-active="true"],
-.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-chip[data-active="true"] {
-  border-color: #facc15;
-  background: #facc15;
-  color: #171204;
-}
-
-.jdlx-vibe-chip:focus-visible,
-.jdlx-vibe-cta-btn:focus-visible,
-.jdlx-vibe-play-pill:focus-visible,
-.jdlx-vibe-icon-btn:focus-visible,
-.jdlx-vibe-ctrl-primary:focus-visible,
-.jdlx-vibe-ctrl-secondary:focus-visible,
-.jdlx-vibe-mini-play:focus-visible,
-.jdlx-vibe-mini-info:focus-visible {
-  outline: 2px solid #eab308;
-  outline-offset: 2px;
-}
-
-.jdlx-vibe-discover {
-  flex: 1 1 auto;
-  width: 100%;
-  max-width: 68rem;
-  margin: 0 auto;
-  padding: 0.5rem 1rem 1rem;
-}
-
-@media (min-width: 640px) {
-  .jdlx-vibe-discover {
-    padding-left: 1.5rem;
-    padding-right: 1.5rem;
-  }
-}
-
-.jdlx-vibe-state-wrap {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 2rem 0;
-}
-
-.jdlx-vibe-cta-btn {
-  margin-top: 1.25rem;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.45rem;
-  min-height: 40px;
-  padding: 0 1.2rem;
-  border: 0;
-  border-radius: 9999px;
-  background: #facc15;
-  color: #171204;
-  font-size: 0.85rem;
-  font-weight: 700;
-  cursor: pointer;
-}
-
-/* Discovery Grid */
-.jdlx-vibe-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 0.65rem;
-}
-
-@media (min-width: 640px) {
-  .jdlx-vibe-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 0.8rem;
-  }
-}
-
-@media (min-width: 1024px) {
-  .jdlx-vibe-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 0.9rem;
-  }
-}
-
-.jdlx-vibe-card {
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-  padding: 0.65rem;
-  border-radius: 1rem;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  background: #13161b;
-  transition: border-color 140ms ease, transform 120ms ease;
-}
-
-.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-card {
-  border-color: #e4e7ec;
-  background: #ffffff;
-  box-shadow: 0 6px 18px -16px rgba(15, 23, 42, 0.2);
-}
-
-.jdlx-vibe-card[data-active="true"],
-.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-card[data-active="true"] {
-  border-color: #facc15;
-}
-
-.jdlx-vibe-card-main {
-  flex: 1 1 auto;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 0.75rem;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-
-.jdlx-vibe-card-info {
-  min-width: 0;
-  flex: 1 1 auto;
-}
-
-.jdlx-vibe-card-title {
-  margin: 0;
-  font-size: 0.9rem;
-  font-weight: 700;
-  line-height: 1.25;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.jdlx-vibe-card-artist {
-  margin: 0.15rem 0 0;
-  font-size: 0.78rem;
-  color: #a1a1aa;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-card-artist {
-  color: #475569;
-}
-
-.jdlx-vibe-card-tags {
-  display: flex;
-  align-items: center;
-  gap: 0.4rem;
-  margin-top: 0.35rem;
-  flex-wrap: nowrap;
-  overflow: hidden;
-}
-
-.jdlx-vibe-card-tag,
-.jdlx-vibe-card-license {
-  font-size: 0.67rem;
-  font-weight: 600;
-  padding: 0.12rem 0.42rem;
-  border-radius: 9999px;
-  white-space: nowrap;
-  background: rgba(255, 255, 255, 0.08);
-  color: #d4d4d8;
-}
-
-.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-card-tag,
-.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-card-license {
-  background: #f1f5f9;
-  color: #334155;
-}
-
-.jdlx-vibe-card-license {
-  color: #facc15;
-  background: rgba(250, 204, 21, 0.12);
-}
-
-.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-card-license {
-  color: #92400e;
-  background: rgba(250, 204, 21, 0.22);
-}
-
-.jdlx-vibe-card-duration {
-  font-size: 0.7rem;
-  color: #a1a1aa;
-  font-variant-numeric: tabular-nums;
-}
-
-.jdlx-vibe-card-actions {
-  display: flex;
-  align-items: center;
-  gap: 0.2rem;
-  flex-shrink: 0;
 }
 
 .jdlx-vibe-icon-btn {
@@ -765,20 +273,6 @@
 
 .jdlx-vibe-page[data-theme="light"] .jdlx-vibe-icon-btn {
   color: #475569;
-}
-
-.jdlx-vibe-play-pill {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 36px;
-  height: 36px;
-  border: 0;
-  border-radius: 9999px;
-  background: #facc15;
-  color: #171204;
-  cursor: pointer;
-  flex-shrink: 0;
 }
 
 /* Artwork */
@@ -832,58 +326,6 @@
   justify-content: center;
 }
 
-/* Lightweight static skeletons */
-.jdlx-vibe-skeleton-card {
-  display: flex;
-  align-items: center;
-  gap: 0.75rem;
-  padding: 0.65rem;
-  border-radius: 1rem;
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  background: #13161b;
-}
-
-.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-skeleton-card {
-  border-color: #e4e7ec;
-  background: #ffffff;
-}
-
-.jdlx-vibe-skeleton-art {
-  width: 56px;
-  height: 56px;
-  border-radius: 0.75rem;
-  background: rgba(255, 255, 255, 0.06);
-  flex-shrink: 0;
-}
-
-.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-skeleton-art,
-.jdlx-vibe-page[data-theme="light"] .jdlx-vibe-skeleton-line {
-  background: #e9edf3;
-}
-
-.jdlx-vibe-skeleton-lines {
-  flex: 1 1 auto;
-  display: flex;
-  flex-direction: column;
-  gap: 0.45rem;
-}
-
-.jdlx-vibe-skeleton-line {
-  height: 12px;
-  border-radius: 9999px;
-  background: rgba(255, 255, 255, 0.06);
-}
-
-.jdlx-vibe-skeleton-line--title {
-  width: 68%;
-}
-
-.jdlx-vibe-skeleton-line--sub {
-  width: 44%;
-  height: 10px;
-}
-
-/* Mini player stays above the dock even during tab transitions. */
 .jdlx-vibe-mini-anchor {
   position: fixed;
   z-index: 47;
@@ -1412,6 +854,86 @@
   text-overflow: ellipsis;
 }
 
+/* The full player can open from chat before discovery has ever mounted. */
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop)[data-theme] {
+  --vd-bg: #0d0e12;
+  --vd-text: #f6f5f2;
+  --vd-secondary: #a8a9b5;
+  --vd-card: #1b1c22;
+  --vd-line: #ffffff17;
+  --vd-hover: #ffffff0e;
+  --vd-gold: #ffda49;
+  --vd-width: 1216px;
+  --vd-padding: clamp(16px, 4.4vw, 68px);
+  color: var(--vd-text);
+  color-scheme: dark;
+}
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop)[data-theme="light"] {
+  --vd-bg: #f9f9fb;
+  --vd-card: #fff;
+  --vd-text: #191923;
+  --vd-secondary: #606070;
+  --vd-line: #1515291c;
+  --vd-hover: #2119350b;
+  --vd-gold: #825209;
+  color-scheme: light;
+}
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) :is(button, input):focus-visible { outline: 2px solid var(--vd-gold); outline-offset: 2px; }
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) button { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) button:not(:disabled) { cursor: pointer; }
+.jdlx-vibe-sheet-backdrop { background: #070713a8; backdrop-filter: blur(10px); }
+.jdlx-vibe-sheet-backdrop[data-theme] .jdlx-vibe-sheet {
+  border-radius: 30px;
+  border: 1px solid var(--vd-line);
+  background: radial-gradient(ellipse 88% 50% at 50% 12%, #f7bc3321, transparent), var(--vd-card);
+  color: var(--vd-text);
+  box-shadow: 0 32px 92px -32px #030409a8;
+}
+.jdlx-vibe-sheet-backdrop .jdlx-vibe-hero-wrap { position: relative; width: 100%; }
+.jdlx-vibe-sheet-backdrop .jdlx-vibe-hero-wrap .jdlx-vibe-art {
+  border: none;
+  width: min(58vw, 31dvh, 260px);
+  height: auto;
+  aspect-ratio: 1;
+  border-radius: 18px;
+  box-shadow: 0 16px 34px -9px #03031555;
+}
+.jdlx-vibe-sheet-backdrop .jdlx-vibe-sheet-title { font-weight: 760; font-size: 23px; line-height: 1.2; letter-spacing: -.04em; overflow-wrap: anywhere; }
+.jdlx-vibe-sheet-backdrop .jdlx-vibe-sheet-artist { font-size: 14px; overflow-wrap: anywhere; }
+.jdlx-vibe-sheet-backdrop .jdlx-vibe-sheet-meta { align-items: center; }
+.jdlx-vibe-sheet-backdrop .jdlx-vibe-sheet-meta .jdlx-vibe-icon-btn { vertical-align: middle; }
+.jdlx-vibe-sheet-backdrop .jdlx-vibe-policy-pill { vertical-align: middle; margin: 0; }
+.vd-player-tools { display: flex; align-items: center; width: 100%; justify-content: space-between; }
+.vd-player-tools .jdlx-vibe-policy-pill:only-child { margin: 0 auto 10px; }
+.vd-player-tools .vs-icon { width: 40px; height: 40px; }
+.vd-player-tools .vs-icon[aria-pressed=true] { color: var(--vd-gold); }
+.jdlx-vibe-sheet-backdrop .jdlx-vibe-sheet-topbar { padding: 14px; }
+.jdlx-vibe-sheet-backdrop .jdlx-vibe-sheet-body { gap: 14px; overscroll-behavior: contain; }
+.jdlx-vibe-sheet-backdrop .jdlx-vibe-sheet-tab { font-weight: 650; min-height: 35px; }
+.jdlx-vibe-sheet-backdrop[data-theme=light] .jdlx-vibe-sheet-tab[data-active=false],
+.jdlx-vibe-sheet-backdrop .jdlx-vibe-queue-header,
+.jdlx-vibe-sheet-backdrop .jdlx-vibe-queue-artist { color: var(--vd-secondary); }
+.jdlx-vibe-sheet-backdrop .jdlx-vibe-queue-title { color: var(--vd-text); font-size: 14px; }
+.jdlx-vibe-sheet-backdrop .jdlx-vibe-queue-item[data-active=true] .jdlx-vibe-queue-title { color: var(--vd-gold); }
+.jdlx-vibe-sheet-backdrop .jdlx-vibe-queue-clear { border-color: var(--vd-line); padding: 8px 14px; }
+.jdlx-vibe-sheet-backdrop .jdlx-vibe-seek-times { color: var(--vd-secondary); font-variant-numeric: tabular-nums; }
+.jdlx-vibe-sheet-backdrop .jdlx-vibe-seek { height: 24px; }
+.jdlx-vibe-sheet-backdrop .jdlx-vibe-license-box { overflow-wrap: anywhere; }
+@media (max-width: 639px) {
+  .jdlx-vibe-sheet-backdrop[data-theme] .jdlx-vibe-sheet { border-radius: 26px 26px 0 0; }
+}
+@media (max-width: 360px) {
+  .jdlx-vibe-sheet-backdrop .jdlx-vibe-sheet-topbar { padding: 10px 5px; gap: 1px; }
+  .jdlx-vibe-sheet-backdrop .jdlx-vibe-sheet-tab { padding: 0 8px; }
+}
+@keyframes vd-in {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .jdlx-vibe-sheet, .jdlx-vibe-hero-wrap { animation: vd-in .26s ease-out both; }
+}
+
 /* Loading spinner */
 @keyframes jdlx-vibe-spin {
   to { transform: rotate(360deg); }
@@ -1425,12 +947,4 @@
   .jdlx-vibe-spin {
     animation: none !important;
   }
-}
-
-/* Keep the third catalogue action inside the card even on a 320px handset. */
-@media (max-width: 400px), (min-width: 640px) and (max-width: 760px) {
-  .jdlx-vibe-card-license { display: none; }
-  .jdlx-vibe-card .jdlx-vibe-art { width: 44px; height: 44px; }
-  .jdlx-vibe-card-main { gap: 8px; }
-  .jdlx-vibe-card-tag { min-width: 0; text-overflow: ellipsis; overflow: hidden; }
 }

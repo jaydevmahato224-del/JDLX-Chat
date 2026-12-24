@@ -15,6 +15,8 @@
  * clear message and never crash the composer/chat flow.
  */
 import { isCapacitorNative } from '../config'
+import { waitForStartupPermissions } from './appPermissions'
+import { withBlurShieldPaused } from './screenProtection'
 import { fixAccuracyValue, isMoreAccurateFix, normalizeLocationPermissionState } from './locationHelpers'
 
 let cachedPlugin = null
@@ -64,8 +66,8 @@ export const LOCATION_ERROR_MESSAGES = {
  */
 function deniedError() {
   return locationError('denied', isCapacitorNative()
-    ? 'Location permission is off for JDLX Chat. Open Settings → Apps → JDLX Chat → Permissions → Location → Allow, then try again.'
-    : 'Location is blocked for this site. Click the padlock (site settings) icon in your browser address bar, set Location to Allow, reload the page, then try again.')
+    ? 'Location access is off. Tap Allow to retry. If no prompt appears, enable Location in Android settings.'
+    : 'Location access is off. Tap Allow to retry. If no prompt appears, enable Location in your browser’s site settings or device settings.')
 }
 
 async function getPermissionState() {
@@ -73,8 +75,8 @@ async function getPermissionState() {
     try {
       const plugin = await loadGeolocationPlugin()
       return normalizeLocationPermissionState(await plugin.checkPermissions())
-    } catch {
-      return 'prompt'
+    } catch (err) {
+      throw mapNativeError(err)
     }
   }
   try {
@@ -85,7 +87,7 @@ async function getPermissionState() {
   } catch {
     /* older browsers: fall through to the getCurrentPosition prompt */
   }
-  return 'prompt'
+  return 'unknown'
 }
 
 /**
@@ -95,18 +97,22 @@ async function getPermissionState() {
  * Web: a 'prompt' state is left for getCurrentPosition to prompt with,
  * while 'denied' is permanent until site settings change.
  */
-export async function ensureLocationPermission() {
+export async function ensureLocationPermission({ requestPermission = true } = {}) {
+  if (isCapacitorNative() && requestPermission) await waitForStartupPermissions()
   const state = await getPermissionState()
   if (state === 'granted') return true
+  // A live share's timer must not launch a new permission request after
+  // revocation. Older browsers without a query API still need the GPS call.
+  if (!requestPermission && state !== 'unknown') throw deniedError()
   if (state === 'denied' && !isCapacitorNative()) throw deniedError()
   if (isCapacitorNative()) {
     try {
       const plugin = await loadGeolocationPlugin()
-      await plugin.requestPermissions({ permissions: ['location', 'coarseLocation'] })
-    } catch {
-      /* re-checked below */
+      await withBlurShieldPaused(() => plugin.requestPermissions({ permissions: ['location', 'coarseLocation'] }))
+    } catch (err) {
+      throw mapNativeError(err)
     }
-    if ((await getPermissionState().catch(() => 'prompt')) === 'granted') {
+    if (await getPermissionState() === 'granted') {
       return true
     }
     throw deniedError()
@@ -126,6 +132,10 @@ export async function requestLocationPermission() {
 
 function mapNativeError(e) {
   if (e?.code === 'denied' || e?.code === 'unavailable' || e?.code === 'timeout') return e
+  if (e?.code === 'OS-PLUG-GLOC-0003') return deniedError()
+  if (['OS-PLUG-GLOC-0007', 'OS-PLUG-GLOC-0009'].includes(e?.code)) {
+    return locationError('unavailable', LOCATION_ERROR_MESSAGES.unavailable)
+  }
   const message = String(e?.message || '').toLowerCase()
   if (message.includes('permission') || message.includes('denied') || message.includes('not granted')) {
     return deniedError()
@@ -205,7 +215,10 @@ function collectBestFix({ subscribe, timeoutMs, refineWindowMs, targetAccuracyM,
       lastError = err
       // Permission revoked mid-watch is terminal; transient errors just
       // keep collecting until the refine/deadline timers settle.
-      if (err?.code === 'denied') finish()
+      if (err?.code === 'denied') {
+        best = null
+        finish()
+      }
     }
 
     signal?.addEventListener?.('abort', onAbort, { once: true })
@@ -336,12 +349,13 @@ export async function getCurrentLocation({
   targetAccuracyM = 25,
   signal,
   onProgress,
+  requestPermission = true,
 } = {}) {
   if (signal?.aborted) throw cancelledError()
   // Blocked permission (permanently denied) fails here with settings
   // guidance instead of a prompt-less generic error from the platform.
   onProgress?.('permission')
-  await ensureLocationPermission()
+  await ensureLocationPermission({ requestPermission })
   if (signal?.aborted) throw cancelledError()
   onProgress?.('locating')
   try {

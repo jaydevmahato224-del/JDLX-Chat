@@ -61,6 +61,7 @@ from vibe.openverse import (
 from vibe.incompetech import IncompetechClient
 from vibe.wikimedia import ArchiveOrgClient, WikimediaCommonsClient
 from vibe.permissions import USES, grants, encode_grants, permitted_sql
+from vibe.lyrics import VERSION_SQL, update_lyrics
 from vibe.rate_limit import check_vibe_rate_limit
 
 logger = logging.getLogger("jdlx_vibe.routes")
@@ -237,7 +238,7 @@ def _read_settings(conn) -> dict[str, object]:
         "stream_rate_per_min": _int_val("stream_rate_per_min", 20, 1, 120),
         "stream_rate_per_hour": _int_val("stream_rate_per_hour", 120, 10, 1000),
         "daily_egress_cap_mb": _int_val("daily_egress_cap_mb", 900, 50, 10000),
-        "max_import_mb": _int_val("max_import_mb", 25, 1, 50),
+        "max_import_mb": _int_val("max_import_mb", 50, 1, 50),
     }
 
 
@@ -662,6 +663,8 @@ def list_published_tracks():
         if use not in USES:
             return _attach_no_store(error_response("Unsupported music use", 400))
         clauses.append(permitted_sql(use))
+    if use == "listen" and request.args.get("lyrics") == "1":
+        clauses.append(f"{VERSION_SQL} IS NOT NULL")
     clauses.append("(l.usage_mask & 1) = 1")
 
     region_tag = (request.args.get("region_tag") or "").strip().lower()
@@ -2501,6 +2504,10 @@ def admin_verify_track_license(track_id: str):
         ).fetchone()
         if not row:
             return _attach_no_store(error_response("Track license metadata not found", 404))
+        try:
+            update_lyrics(conn, safe_id, usage_mask, body.get("timed_lyrics"))
+        except ValueError as exc:
+            return _attach_no_store(error_response(str(exc), 400))
         now = _utc_now_iso()
         conn.execute(
             """

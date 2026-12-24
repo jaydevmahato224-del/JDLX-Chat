@@ -1,5 +1,5 @@
 import React from 'react'
-import { apiFetch, clearMemoryChatToken, scrubLegacyAuthStorage, setChatSessionHint } from './utils/apiFetch'
+import { endChatSession, getMemoryChatToken, notifyCrossTabLogout } from './utils/apiFetch'
 import { captureSafeException } from './utils/sentry'
 import { useChatStore } from './store/useChatStore'
 
@@ -100,10 +100,8 @@ export class ChatErrorBoundary extends React.Component {
     this.setState({ isRecovering: true })
     await clearStaleShellCaches()
     try {
-      apiFetch('/chat/auth/logout', { method: 'POST', body: JSON.stringify({}) }).catch(() => {})
-      clearMemoryChatToken()
-      setChatSessionHint(false)
-      scrubLegacyAuthStorage()
+      endChatSession(getMemoryChatToken(), 'device').catch(() => {})
+      notifyCrossTabLogout()
       sessionStorage.clear()
     } catch {}
     window.location.href = '/login'

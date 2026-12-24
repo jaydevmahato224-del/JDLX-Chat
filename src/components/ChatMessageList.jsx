@@ -629,6 +629,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
   onJumpToQuote,
   onRetryDecryptRoom,
   onCallBack,
+  keysSyncing = false,
   expandedMessageIds,
   onToggleMessageExpanded,
 }) {
@@ -1341,22 +1342,30 @@ const ChatMessageRow = memo(function ChatMessageRow({
                         <span className="opacity-85 select-none md:select-text">
                           {m._e2eeTampered ? 'Unverified encrypted message' : 'Encrypted message'}
                         </span>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            onRetryDecryptRoom?.()
-                          }}
-                          className={`text-[11px] font-bold underline cursor-pointer px-1 py-0.5 ${
-                            isUser ? 'text-[#09090b] hover:opacity-80' : 'text-amber-500 hover:text-amber-400'
-                          }`}
-                          title="Click to retry decrypting message"
-                        >
-                          Tap to decrypt
-                        </button>
+                        {keysSyncing && !m._e2eeTampered ? (
+                          <span className={`text-[11px] font-bold px-1 py-0.5 animate-pulse ${
+                            isUser ? 'text-[#09090b]/70' : 'text-amber-500/80'
+                          }`}>
+                            Decrypting…
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              onRetryDecryptRoom?.()
+                            }}
+                            className={`text-[11px] font-bold underline cursor-pointer px-1 py-0.5 ${
+                              isUser ? 'text-[#09090b] hover:opacity-80' : 'text-amber-500 hover:text-amber-400'
+                            }`}
+                            title="Click to retry decrypting message"
+                          >
+                            Tap to decrypt
+                          </button>
+                        )}
                       </div>
                     ) : music ? (
-                      <MusicMessage reference={music} light={isLight} />
+                      <MusicMessage reference={music} light={isLight} roomId={activeRoomId} />
                     ) : hasText ? (
                       <div className="text-[15px] leading-[1.5] min-w-0 max-w-full break-words [overflow-wrap:anywhere] select-none md:select-text">
                         <CollapsibleMessageText
@@ -1567,6 +1576,7 @@ const ChatMessageList = memo(function ChatMessageList({
   onJumpToQuote,
   onRetryDecryptRoom,
   onCallBack,
+  keysSyncing = false,
 }) {
   const totalGroups = groupedMessages?.length || 0
   const start = Math.max(0, Math.min(windowRange?.start ?? 0, totalGroups))
@@ -1754,6 +1764,7 @@ const ChatMessageList = memo(function ChatMessageList({
             onJumpToQuote={onJumpToQuote}
             onRetryDecryptRoom={onRetryDecryptRoom}
             onCallBack={onCallBack}
+            keysSyncing={keysSyncing}
             expandedMessageIds={expandedMessageIds}
             onToggleMessageExpanded={toggleMessageExpanded}
           />

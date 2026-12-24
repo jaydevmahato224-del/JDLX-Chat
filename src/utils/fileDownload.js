@@ -1,9 +1,14 @@
 import { Capacitor, registerPlugin } from '@capacitor/core'
 import { isCapacitorNative, mediaProxyUrl, resolveMediaUrl } from '../config'
+import { waitForStartupPermissions } from './appPermissions'
+import { askForAccess, isPermissionError } from './permissionRecovery'
+import { withBlurShieldPaused } from './screenProtection'
+import { saveWebMedia } from './webMediaSave'
 import {
   buildDownloadFetchCandidates,
   buildForcedDownloadUrl,
   dataUrlToBlob,
+  downloadMediaType,
   inferDownloadFilename,
   isBackendMediaPathUrl,
   isValidDownloadedBlob,
@@ -44,6 +49,45 @@ function hasNativeFileDownloadPlugin() {
     typeof Capacitor?.isPluginAvailable === 'function' &&
     Capacitor.isPluginAvailable('FileDownload')
   )
+}
+
+// Both remote downloads and in-memory files (including decrypted photos)
+// must stop here on denial, before any share, Downloads or browser fallback.
+async function saveNativeFile(destination, mediaType, save) {
+  let needsAccess = destination === 'gallery' && Boolean(mediaType)
+  for (;;) {
+    if (needsAccess) {
+      await waitForStartupPermissions()
+      let permission
+      try {
+        permission = await withBlurShieldPaused(() => NativeFileDownload.requestGalleryPermission())
+      } catch (err) {
+        if (!isPermissionError(err) && err?.code !== 'GALLERY_PERMISSION_DENIED') {
+          return { permissionError: true, error: 'Could not check gallery access. Please try again.' }
+        }
+      }
+      if (!permission?.granted) {
+        if (!await retryGalleryAccess()) return { cancelled: true }
+        continue
+      }
+    }
+    try {
+      return await save()
+    } catch (err) {
+      // Android may recognize more media extensions, or access may have
+      // changed between the JS check and the actual write.
+      if (err?.code !== 'GALLERY_PERMISSION_DENIED' && !(needsAccess && isPermissionError(err))) throw err
+      if (needsAccess && !await retryGalleryAccess()) return { cancelled: true }
+      needsAccess = true
+    }
+  }
+}
+
+async function retryGalleryAccess() {
+  const choice = await askForAccess('gallery', {
+    checkGranted: async () => (await NativeFileDownload.checkGalleryPermission()).granted === true,
+  })
+  return choice === 'allow'
 }
 
 function triggerAnchorDownload(href, filename, { newTab = false } = {}) {
@@ -139,24 +183,26 @@ async function fetchMediaBlob(resolvedUrl) {
  * across Web browsers, Desktop PWAs, and Capacitor Android builds.
  */
 export async function saveBlobCrossPlatform({ blob, filename, mimeType = '' }) {
-  if (!blob) return { ok: false, error: 'Nothing to save' }
+  if (!blob?.size) return { ok: false, error: 'Nothing to save' }
   const finalMime = mimeType || blob.type || 'application/octet-stream'
   const finalName = inferDownloadFilename({
     customName: filename,
     mimeType: finalMime,
     fallbackPrefix: 'JDLX_Export',
   })
+  const mediaType = downloadMediaType(finalMime, finalName)
 
   if (isCapacitorNative()) {
     if (hasNativeFileDownloadPlugin()) {
+      const destination = getDownloadDestination()
       try {
-        const base64 = await blobToBase64(blob)
-        const res = await NativeFileDownload.saveBase64File({
-          base64,
+        const res = await saveNativeFile(destination, mediaType, async () => NativeFileDownload.saveBase64File({
+          base64: await blobToBase64(blob),
           filename: finalName,
-          mimeType: finalMime,
-          destination: getDownloadDestination(),
-        })
+          mimeType: mediaType || finalMime,
+          destination,
+        }))
+        if (res?.cancelled || res?.error) return { ok: false, ...res }
         return { ok: true, method: 'native_base64', filename: finalName, savedTo: res?.savedTo, detail: res }
       } catch (err) {
         console.warn('Native base64 save failed:', err)
@@ -178,6 +224,12 @@ export async function saveBlobCrossPlatform({ blob, filename, mimeType = '' }) {
     return { ok: false, error: 'File export requires an updated app build on Android' }
   }
 
+  const download = () => downloadBrowserBlob(blob, finalName)
+  if (mediaType) return saveWebMedia({ blob, filename: finalName, mimeType: mediaType, download })
+  return download()
+}
+
+function downloadBrowserBlob(blob, finalName) {
   const blobUrl = URL.createObjectURL(blob)
   try {
     triggerAnchorDownload(blobUrl, finalName)
@@ -237,13 +289,9 @@ export async function downloadMediaUrl({
         mimeType,
         fallbackPrefix,
       })
-      return await saveBlobCrossPlatform({ blob, filename: exactName, mimeType })
+      return saveBlobCrossPlatform({ blob, filename: exactName, mimeType })
     } catch {
       const hasLiveImage = Boolean(findLoadedImageElement(resolvedUrl))
-      if (!isCapacitorNative() && hasLiveImage) {
-        triggerAnchorDownload(resolvedUrl, initialName, { newTab: false })
-        return { ok: true, method: 'blob_anchor', filename: initialName }
-      }
       if (hasLiveImage) {
         const renderedBlob = await extractRenderedImageBlob(resolvedUrl)
         if (renderedBlob) {
@@ -277,27 +325,21 @@ export async function downloadMediaUrl({
     const forcedUrl = buildForcedDownloadUrl(resolvedUrl, initialName)
     if (hasNativeFileDownloadPlugin()) {
       const destination = getDownloadDestination()
-      if (destination === 'gallery') {
-        // Android 10+ needs no permission for MediaStore writes; older
-        // versions ask once for WRITE_EXTERNAL_STORAGE (plugin falls back
-        // to app-local storage when denied — never blocks the download).
-        try {
-          await NativeFileDownload.requestGalleryPermission()
-        } catch {
-          /* permission flow is best-effort; native falls back gracefully */
-        }
-      }
       try {
-        const result = await NativeFileDownload.downloadUrl({
+        const mediaType = downloadMediaType('', initialName)
+        const result = await saveNativeFile(destination, mediaType, () => NativeFileDownload.downloadUrl({
           url: forcedUrl,
           filename: initialName,
+          mimeType: mediaType,
           destination,
-        })
+        }))
+        if (result?.cancelled || result?.error) return { ok: false, ...result }
         return {
           ok: true,
           method: 'native_download_manager',
           filename: result?.filename || initialName,
           savedTo: result?.savedTo,
+          queued: result?.queued,
         }
       } catch (err) {
         console.warn('Native DownloadManager fallback to fetch:', err)
@@ -314,7 +356,7 @@ export async function downloadMediaUrl({
         fallbackPrefix,
       })
       const saved = await saveBlobCrossPlatform({ blob, filename: exactName, mimeType })
-      if (saved.ok || saved.cancelled) return saved
+      if (saved.ok || saved.cancelled || saved.permissionError) return saved
     } catch {
       /* ignore and fall back to external browser */
     }
@@ -339,7 +381,9 @@ export async function downloadMediaUrl({
       mimeType,
       fallbackPrefix,
     })
-    return await saveBlobCrossPlatform({ blob, filename: exactName, mimeType })
+    // Only fetch failures may fall back to a URL. A rejected save must
+    // never start a separate browser download.
+    return saveBlobCrossPlatform({ blob, filename: exactName, mimeType })
   } catch (err) {
     // CORS or upstream restriction fallback:
     // For first-party backend URLs or proxy-able URLs, `?download=1` returns

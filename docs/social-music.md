@@ -18,13 +18,29 @@ The messenger and the Capacitor app share the persistent React workspace for `/c
 
 Closing a playing music story restores the previous queue and position paused. Calls and privacy locks pause social playback and cancel pending starts. Outside a listening room, tap play to resume. In a room, the client refreshes the host's timeline before resuming.
 
+## Vibe Together in direct chats
+
+Use **Attach → Vibe → Vibe Together** in an eligible direct chat. Choose a recording, confirm the invitation and wait for the other person to tap **Join & listen**. The first person is the music admin. Open the strip to manage the queue, request or pass control, change local mute or lyrics visibility, or leave. Requests expire after 30 seconds. Ending this two-person session restores the previous queue paused. Group Listen Together retains its existing controls and host succession.
+
+**Auto-play on chat entry** defaults on for an already joined session and is saved per account, chat and device. Leaving the chat sends a hold. When both return, music that was playing can resume. A manually paused song stays paused. With auto-play off use **Resume**. The player ramps volume over 400 ms on entry and 280 ms on ordinary navigation out where media volume is writable. Calls, recording, locks and backgrounding interrupt playback immediately. Browser gesture restrictions may require a tap.
+
+### Pilot setup
+
+1. Apply the normal Chat migration and Vibe migration 4 before serving the new clients. Chat adds nullable direct session fields and enforces one live session per chat. Vibe keeps reviewed text separate from Chat. Upgrade all API workers before enabling the pilot. Older workers do not enforce the direct session rules.
+2. In **Flow Health → Vibe social features** enable **Listen Together** and **Vibe Together**. The new direct and lyrics flags are off on migration. Existing settings are preserved.
+3. Confirm the recording has the stream, reference and listen grants. In **License Verification** enable **Timed lyrics display** only for approved text. Document the grant and submit ordered UTF-8 LRC lines with a single timestamp such as `[00:01.50]` per line. Empty timed lines clear the display. The maximum is 800 lines, 240 characters per cue and 64 KB total. Leaving the field blank keeps the existing version. Removing the grant or revoking the licence removes the cues.
+4. Turn on **Synced lyrics**. Test a reviewed track with the picker filter and a track without lyrics. Verify each participant can hide lyrics independently. Test both transfer directions, blocked access, interrupted starts, old invitations, a second device, manual pause, rapid navigation and both auto-play settings.
+5. To disable timed text, turn off **Synced lyrics**. To stop private listening, turn off **Vibe Together**. Keep the current server and additive schema. Clients recheck on sync. A signed media URL already issued can continue until it expires.
+
+The session endpoints use `mode=together` and bind the canonical room and device lease. The encrypted invite contains a bounded reference. Membership, role and timeline remain server-visible. The private refresh event carries no track or chat content. The `lyrics` action verifies a joined member, recording, active grant and cue version. Invitations expire after two minutes. Missing presence holds playback after 15 seconds and ends access after 90 seconds. A new invitation releases an expired slot.
+
 ## Interfaces and boundaries
 
 All music routes below require a Chat session, except the existing public feature discovery endpoint. Admin operations require existing admin permissions.
 
 | Method and route | Purpose |
 | --- | --- |
-| GET `/api/chat/features`, POST `/api/chat/admin/features` | Discover or administer the five switches below |
+| GET `/api/chat/features`, POST `/api/chat/admin/features` | Discover or administer the music switches below |
 | GET `/api/vibe/tracks` | Optional `use`, `recommend` and bounded `ids` filters. List and detail include a permissions map |
 | POST `/api/vibe/admin/tracks/<id>/verify-license` | Optional boolean `permissions` map, existing dual verification, reviewer notes and audit log |
 | POST `/api/vibe/tracks/<id>/stream` | Original no-body request for catalogue playback. Optional `social` object containing `use` and, when required, `subject` |
@@ -59,7 +75,7 @@ The device can suspend scripts, networking or the media element. Foreground and 
 2. From `backend/`, the normal `python3 migrations_boot.py` path adds nullable `music_track_id` to `chat_user_moods` and `chat_statuses`, plus `chat_music_profiles`, `chat_music_sessions`, `chat_music_members`, their indexes and disabled feature rows. The ordered queue is stored in the session row. User and room references have cascading foreign keys. Cross-database track references are resolved by the service. Run `python3 -m vibe.migrations` for Vibe version 3 or allow the existing lazy initializer. This adds `vibe_track_licenses.usage_mask` with legacy streaming-only default. Both paths are repeatable.
 3. Build with `npm run build` and `npm --prefix admin-panel run build`. Ship authorized backend, admin and web releases through their normal pipelines. Native release signing and distribution are separate.
 4. In Vibe License Verification, confirm composition and recording rights with evidence. Grant only covered uses. All social playback requires `stream` and `reference`. Mood, profile, rooms and stories also require `mood`, `profile`, `listen` or `status`, respectively. `excerpt`, `promotion`, `modify` and `visual_sync` are reserved grants and enable no editing features. Old verification requests without permissions grant only streaming. Revocation removes the rights and follows the existing unpublish flow.
-5. In Flow Health turn on the desired switches individually. The keys are `music_share`, `music_mood`, `music_profile`, `music_listen`, and `music_status`. Existing `mood_connect` and `status_stories` must also be enabled for the dependent features. Check a blocked pair, group removal, expiry, artwork and an actual signed stream before expanding rollout.
+5. In Flow Health turn on the desired switches individually. The keys are `music_share`, `music_mood`, `music_profile`, `music_listen`, `music_status`, `music_chat_listen` and `music_lyrics`. Existing `mood_connect` and `status_stories` must also be enabled for the dependent features. Check a blocked pair, group removal, expiry, artwork and an actual signed stream before expanding rollout.
 6. Roll back by turning off the relevant flags. Refresh clients. Keep the added schema and data in place. A previous client can display the fallback text. Keep the rights-aware streaming service deployed while any normal streaming grants are denied. An older server cannot enforce the new usage mask. No data removal or restoration is needed.
 
 ## Implementation inventory

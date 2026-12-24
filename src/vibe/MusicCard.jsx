@@ -119,14 +119,16 @@ export function MusicCard({ id, use, subject, label, light, onPlaying, details =
   </div>
 }
 
-export function MusicMessage({ reference, light }) {
-  const enabled = useChatStore(s => s.featureFlags[reference.kind === 'room' ? 'music_listen' : 'music_share'])
+export function MusicMessage({ reference, light, roomId }) {
+  const together = reference.kind === 'together'
+  const enabled = useChatStore(s => reference.kind === 'track' ? s.featureFlags.music_share
+    : s.featureFlags.music_listen && (!together || s.featureFlags.music_chat_listen))
   return <div className="vs-message">
-    {!enabled ? <small>JDLX Vibe · Music feature unavailable</small> : reference.kind === 'room'
+    {!enabled ? <small>JDLX Vibe · Music feature unavailable</small> : reference.kind !== 'track'
       ? <button type="button" className="vs-invitation" onClick={e => {
         e.stopPropagation()
-        openMusic('invitation', { sid: reference.id })
-      }}><Headphones size={21} /> Listen Together <ArrowUpRight size={16} /></button>
+        openMusic('invitation', { sid: reference.id, together, roomId })
+      }}><Headphones size={21} /> {together ? 'Vibe Together' : 'Listen Together'} <ArrowUpRight size={16} /></button>
       : <MusicCard id={reference.id} use="share" light={light} details />}
     {reference.note && <p className="whitespace-pre-wrap break-words">{reference.note}</p>}
   </div>

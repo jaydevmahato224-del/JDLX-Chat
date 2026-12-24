@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Check, ChevronDown, ChevronRight, Headphones, Heart, ListMusic, Music, Radio, Search, Send, Smile, UserRound, X } from 'lucide-react'
+import { Check, ChevronDown, ChevronRight, FolderOpen, Headphones, Heart, ListMusic, Music, Radio, Search, Send, Smile, UserRound, X } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { useDialogA11y } from '../hooks/useDialogA11y'
 import { useChatStore } from '../store/useChatStore'
@@ -7,13 +7,16 @@ import AvatarImage from '../components/AvatarImage'
 import { musicApi, resolveMusic, formatDurationMs } from './vibeApi'
 import { vibePlayer } from './useVibePlayerStore'
 import { availableUses, musicMessage } from './socialCore'
-import { closeMusic, command, favouriteIds, openMusic, profileChanged, startRoom, useSocial } from './socialStore'
+import { closeMusic, command, favouriteIds, openMusic, profileChanged, startRoom, startTogether, useSocial } from './socialStore'
+import { pairContext } from './together'
+import { EntryToggle } from './VibeTogether'
 import { HeartButton, MusicCard } from './MusicCard'
 import TrackPicker from './TrackPicker'
 import ListeningRoom from './ListeningRoom'
 import VibeArtwork from './VibeArtwork'
 
 const titles = {
+  together: 'Vibe Together', togetherConfirm: 'Vibe Together', switch: 'Switch listening sessions?',
   chat: 'Music in chat', share: 'Share in Chat', listen: 'Listen Together', mood: 'Mood song',
   profile: 'Profile song', actions: 'Song details', settings: 'Music & visibility', room: 'Listen Together',
   send: 'Share in Chat', invite: 'Invite friends', invitation: 'Listening invitation',
@@ -102,32 +105,39 @@ function Recipients({ panel, targets }) {
   </>
 }
 
-function Invitation({ sid }) {
+function Invitation({ panel }) {
+  const { sid, together, roomId } = panel
   const [result, setResult] = useState(null)
   const [declined, setDeclined] = useState(false)
   const room = useSocial(s => s.room)
+  const busy = useSocial(s => s.busy)
   useEffect(() => {
     const ctrl = new AbortController()
-    musicApi('/sessions/' + sid, {}, 'POST', ctrl.signal)
+    musicApi('/sessions/' + sid, together ? { ...pairContext(roomId), action: 'preview' } : {}, 'POST', ctrl.signal)
       .then(setResult).catch(err => { if (!ctrl.signal.aborted) setResult({ error: err.message }) })
     return () => ctrl.abort()
-  }, [sid])
+  }, [sid, roomId, together])
   if (declined) return <p>Invitation declined.</p>
   if (!result) return <small role="status">Checking invitation…</small>
   if (result.error) return <p>{result.error}</p>
-  if (room && room.id !== sid) return <Option icon={Headphones} onClick={() => openMusic('room')}>Leave your current room first</Option>
+  if (room && room.id !== sid) return <Option icon={Headphones}
+    onClick={() => openMusic('switch', { back: panel })}>Leave your current room first</Option>
   const decline = async () => {
     try {
-      const current = await musicApi('/sessions/' + sid, {})
-      await musicApi('/sessions/' + sid, { action: 'decline', revision: current.revision })
+      const context = together ? pairContext(roomId) : {}
+      const current = together ? result : await musicApi('/sessions/' + sid, {})
+      await musicApi('/sessions/' + sid, { ...context, action: 'decline', revision: current.revision })
       setDeclined(true)
     } catch (err) { fail(err) }
   }
   return <>
     {result.track ? <Summary track={result.track} /> : <small>Current track unavailable.</small>}
-    <p>Joining shares your name and avatar with listeners. Music follows the host on this device.</p>
-    <button type="button" className="vs-primary" disabled={!result.track && result.state === 'invited'}
-      onClick={() => startRoom(null, sid).catch(fail)}>{room ? 'Open room' : 'Join & listen'}</button>
+    <p>{together ? 'Only you and your chat partner can join. The music admin controls both players. You can mute or leave anytime.'
+      : 'Joining shares your name and avatar with listeners. Music follows the host on this device.'}</p>
+    {together && <EntryToggle roomId={roomId} />}
+    <button type="button" className="vs-primary" disabled={busy || (!result.track && result.state === 'invited')}
+      onClick={() => (together ? startTogether(roomId, null, result) : startRoom(null, sid)).catch(fail)}>
+      {room ? 'Open room' : together && result.state === 'joined' ? 'Continue on this device' : 'Join & listen'}</button>
     {result.state === 'invited' && <button type="button" className="vs-secondary" onClick={decline}>Decline</button>}
   </>
 }
@@ -191,10 +201,15 @@ export default function MusicSheet({ panel, light, targets }) {
   const room = useSocial(s => s.room)
   const busy = useSocial(s => s.busy)
   const uses = availableUses(flags, track)
+  const pair = room?.mode === 'together'
+  const together = panel.together || view === 'together' || view === 'togetherConfirm' || (view === 'room' && pair)
+  const target = view === 'chat' && flags.music_chat_listen && flags.music_listen &&
+    targets('').find(row => !row.group && String(row.id) === String(panel.roomId))
   const back = { back: panel }
   const [favourites] = useState(() => view === 'favourites' ? favouriteIds(uid) : null)
   const choose = t => {
-    if (view === 'share') openMusic('send', { ...back, track: t, roomId: panel.roomId })
+    if (view === 'together') openMusic('togetherConfirm', { ...back, track: t, roomId: panel.roomId, name: panel.name })
+    else if (view === 'share') openMusic('send', { ...back, track: t, roomId: panel.roomId })
     else if (view === 'listen') startRoom(t.id).then(() => {
       if (panel.roomId && useSocial.getState().room) openMusic('invite', { roomId: panel.roomId, back: { view: 'room' } })
     }).catch(fail)
@@ -211,14 +226,27 @@ export default function MusicSheet({ panel, light, targets }) {
       role="dialog" aria-modal="true" aria-labelledby="vs-heading" tabIndex={-1}>
       <header className="vs-row">
         <span className="vs-disc"><Headphones size={18} /></span>
-        <h2 className="vs-copy" id="vs-heading" tabIndex={-1}>{titles[view]}</h2>
+        <h2 className="vs-copy" id="vs-heading" tabIndex={-1}>{together ? 'Vibe Together' : titles[view]}</h2>
         <button type="button" className="vs-icon" aria-label={view === 'room' ? 'Minimize room' : 'Close music menu'} onClick={closeMusic}>
           {view === 'room' ? <ChevronDown /> : <X size={19} />}
         </button>
       </header>
       <div className="vs-body">
+        {view === 'switch' && <>
+          <p>Leave the current session first? A private session ends for both listeners.</p>
+          <button type="button" className="vs-primary" disabled={busy} onClick={async () => {
+            try {
+              await command('leave')
+              if (useChatStore.getState().chatUser?.id !== uid || useSocial.getState().room) return
+              if (panel.track) vibePlayer.playTrack(panel.track, [panel.track])
+              else if (panel.back) openMusic(panel.back.view, panel.back)
+            } catch (err) { fail(err) }
+          }}>{panel.track ? 'Leave & play privately' : 'Leave session'}</button>
+          <button type="button" className="vs-secondary" onClick={closeMusic}>Cancel</button>
+        </>}
         {view === 'actions' && <>
           <Summary track={track} heart />
+          {pair && <Option icon={Music} onClick={() => openMusic('switch', { track, ...back })}>Play privately</Option>}
           {track.license?.attribution && <small>{track.license.attribution}</small>}
           {!room && <Option icon={Music} onClick={() => {
             openMusic(null)
@@ -229,6 +257,7 @@ export default function MusicSheet({ panel, light, targets }) {
           }}>Play in Vibe</Option>}
           {uses.map(use => {
             const [Icon, label] = actions[use]
+            if (use === 'listen' && pair) return null
             if (use === 'listen' && room && room.host_id === uid && room.track_id !== track.id) {
               return <Option key={use} icon={Headphones} disabled={busy} onClick={() =>
                 command('change', { track_id: track.id }).then(() => openMusic('room')).catch(fail)
@@ -242,17 +271,37 @@ export default function MusicSheet({ panel, light, targets }) {
           {!uses.length && <small>Social uses are unavailable for this song.</small>}
         </>}
         {view === 'chat' && <>
+          {typeof panel.onDeviceAudio === 'function' && (
+            <Option icon={FolderOpen} onClick={() => panel.onDeviceAudio()}>
+              Send from device<small>MP3, M4A, OGG, FLAC, WAV, AAC, WEBM</small>
+            </Option>
+          )}
+          {target && <Option icon={Headphones} onClick={() => {
+            if (room) return pair && String(room.room_id) === String(panel.roomId)
+              ? openMusic('room') : openMusic('switch', back)
+            openMusic('together', { ...back, roomId: panel.roomId, name: target.name })
+          }}><strong>Vibe Together</strong><small>Private listening · {target.name}</small></Option>}
+          {target && !room && <EntryToggle key={panel.roomId} roomId={panel.roomId} />}
           {uses.includes('share') && <Option icon={Send} onClick={() => openMusic('share', { ...back, roomId: panel.roomId })}>Share in Chat</Option>}
-          {uses.includes('listen') && <Option icon={Headphones} onClick={() => openMusic(room ? 'room' : 'listen', room ? {} : { ...back, roomId: panel.roomId })}>{room ? 'Open listening room' : 'Listen Together'}</Option>}
+          {uses.includes('listen') && !pair && <Option icon={Headphones} onClick={() => openMusic(room ? 'room' : 'listen', room ? {} : { ...back, roomId: panel.roomId })}>{room ? 'Open listening room' : 'Listen Together'}</Option>}
+        </>}
+        {view === 'together' && <p>Choose a song to listen to with {panel.name}.</p>}
+        {view === 'togetherConfirm' && <>
+          <Summary track={track} />
+          <p>Invite {panel.name} to listen in this chat. Music starts when they join. You control the shared queue until you pass control.</p>
+          <EntryToggle roomId={panel.roomId} />
+          <button type="button" className="vs-primary" disabled={busy}
+            onClick={() => startTogether(panel.roomId, track.id).catch(fail)}>{busy ? 'Starting…' : 'Send invitation'}</button>
         </>}
         {['send','invite'].includes(view) && <Recipients panel={panel} targets={targets} />}
-        {view === 'invitation' && <Invitation sid={panel.sid} />}
+        {view === 'invitation' && <Invitation key={panel.sid} panel={panel} />}
         {['settings','mood','profile'].includes(view) && <Associations {...{ panel, light, uses, uid, mood }} />}
         {view === 'room' && room && <ListeningRoom room={room} uid={uid} busy={busy} />}
-        {['choose','listen','share','enqueue','change','favourites'].includes(view) && (
+        {['choose','listen','share','enqueue','change','favourites','together'].includes(view) && (
           favourites && !favourites.length ? <p><Heart size={18} /> Save songs with the heart on a music card. Favourites stay on this device.</p> :
             <TrackPicker use={view === 'choose' ? panel.use : view === 'share' ? 'share' : favourites ? undefined : 'listen'}
-              favourites={favourites} mood={panel.use === 'mood' ? mood : null} light={light} choose={choose} />
+              together={flags.music_lyrics && (view === 'together' || (pair && ['change','enqueue'].includes(view)))}
+              busy={busy} favourites={favourites} mood={panel.use === 'mood' ? mood : null} light={light} choose={choose} />
         )}
       </div>
     </section>

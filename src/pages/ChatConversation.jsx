@@ -178,7 +178,10 @@ import {
   isWebContactPickerSupported,
   pickWebContacts
 } from '../utils/contacts'
+import PermissionDialog from '../components/PermissionDialog'
+import { askForAccess, usePermissionPrompt } from '../utils/permissionRecovery'
 import {
+  requestCapture,
   waitForStartupPermissions,
   getAppPermissionsStatus,
   requestSingleAppPermission,
@@ -312,6 +315,7 @@ import GhostModeModal from '../components/GhostModeModal'
 import StatusViewerModal from '../components/StatusViewerModal'
 import StatusUploadRing from '../components/StatusUploadRing'
 import SocialHost from '../vibe/SocialHost'
+import TogetherBar from '../vibe/VibeTogether'
 import { ProfileMusic } from '../vibe/MusicCard'
 import { closeMusic, openMusic, useSocial } from '../vibe/socialStore'
 import VibeBottomNav from '../vibe/VibeBottomNav'
@@ -707,6 +711,17 @@ export default function ChatConversation({ isVibeRoute = false }) {
     isGroupConversation(activeConversation) && groupPermissions?.only_admins_post && !activeGroupIsAdmin
   )
   const isComposerSendDisabled = isBlockedConversation || Boolean(e2eeSendBlock) || activeGroupPostRestricted
+  // Transient cache sync (conversation restored from the ciphertext-only
+  // local cache before the live inbox lands) must not freeze the composer:
+  // typing stays enabled and text sends queue as pending bubbles that flush
+  // through the normal encrypted path once keys arrive. Hard blocks (PIN
+  // required, peer key confirmed missing from the live conversation) keep
+  // the old behaviour, including the Refresh keys action.
+  const isSyncingEncryptionKeys = e2eeSendBlock?.reason === 'syncing_keys'
+  const isHardE2eeBlock = Boolean(e2eeSendBlock) && !isSyncingEncryptionKeys
+  const isTextComposerDisabled = isBlockedConversation || isHardE2eeBlock || activeGroupPostRestricted
+  const pendingKeySyncSendsRef = useRef([])
+  const flushingKeySyncSendsRef = useRef(false)
 
   // View state: 'list' (WhatsApp chat list) or 'chat' (active room) on small screens
   const [mobileView, setMobileView] = useState('list')
@@ -750,6 +765,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
   const [showAddFriendModal, setShowAddFriendModal] = useState(false)
   const [friendModalTab, setFriendModalTab] = useState('search') // 'search' | 'contacts' | 'requests' | 'invite'
   const [contactsTabFilter, setContactsTabFilter] = useState('')
+  const permissionRequest = usePermissionPrompt()
   const [appPermissions, setAppPermissions] = useState(null)
   const appPermissionsRef = useRef(null)
   appPermissionsRef.current = appPermissions
@@ -2349,7 +2365,8 @@ export default function ChatConversation({ isVibeRoute = false }) {
       const json = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(json?.error || json?.message || 'Could not sign out this device.')
       if (json?.data?.current) {
-        chatLogout(true)
+        // Device management already revoked this family on the server.
+        chatLogout(true, 'local')
         navigate('/chat/login', { replace: true })
         return
       }
@@ -2761,6 +2778,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
     showPreviewAt(idx)
   }, [showPreviewAt])
 
+  const pendingDownloads = useRef(new Set())
   const handleDownloadMedia = useCallback(async (url, customName = '', fallbackPrefix = 'JDLX_Photo', fallbackUrl = '', message = null) => {
     // Screenshot protection blocks screen CAPTURE (FLAG_SECURE + blank shield
     // + attempt alerts) but never blocks saving media through the app:
@@ -2768,6 +2786,9 @@ export default function ChatConversation({ isVibeRoute = false }) {
     // so it stays available in protected chats too.
     void roomScreenshotProtectedRef
     if (!url && !fallbackUrl && !message?.media_url) return
+    const key = message?.media_url || url || fallbackUrl
+    if (pendingDownloads.current.has(key)) return
+    pendingDownloads.current.add(key)
     setDownloadingPreview(true)
     const isGenericPhoto = !customName && fallbackPrefix === 'JDLX_Photo'
     const toastId = toast.loading(isGenericPhoto ? 'Downloading photo...' : 'Downloading file...')
@@ -2791,14 +2812,18 @@ export default function ChatConversation({ isVibeRoute = false }) {
         result = await downloadMediaUrl({ url: url || fallbackUrl, customName, fallbackPrefix, fallbackUrl })
       }
       if (result?.ok) {
-        const successText = result?.savedTo === 'gallery'
-          ? 'Saved to Gallery (JDLX Chat folder)'
-          : result?.savedTo === 'app'
-            ? 'Saved inside JDLX Chat'
-            : isCapacitorNative()
-              ? (result.method === 'capacitor_browser' ? 'Download started!' : 'Saved to Downloads!')
-              : (isGenericPhoto ? 'Photo downloaded!' : 'File downloaded!')
-        toast.success(successText, { id: toastId })
+        if (result.method === 'web_share' || result.method === 'native_share' || result.savedTo === 'shared') {
+          // The receiving app owns the final save and does not report it back.
+          toast.dismiss(toastId)
+        } else {
+          let successText = 'Download started'
+          if (result.method === 'web_picker') successText = 'Saved to the selected folder'
+          else if (result.method === 'external_tab') successText = 'Opened in browser'
+          else if (!result.queued && result.savedTo === 'gallery') successText = 'Saved to Gallery (JDLX Chat folder)'
+          else if (!result.queued && result.savedTo === 'app') successText = 'Saved inside JDLX Chat'
+          else if (!result.queued && result.savedTo === 'downloads') successText = 'Saved to Downloads'
+          toast.success(successText, { id: toastId })
+        }
       } else if (result?.cancelled) {
         toast.dismiss(toastId)
       } else {
@@ -2808,7 +2833,8 @@ export default function ChatConversation({ isVibeRoute = false }) {
       console.warn('Download error:', err)
       toast.error('Could not download file', { id: toastId })
     } finally {
-      setDownloadingPreview(false)
+      pendingDownloads.current.delete(key)
+      setDownloadingPreview(pendingDownloads.current.size > 0)
     }
   }, [])
 
@@ -4007,6 +4033,16 @@ export default function ChatConversation({ isVibeRoute = false }) {
   const isActiveChatLocked = Boolean(
     activeRoomId && lockedRoomIds.has(String(activeRoomId)) && !isChatUnlockedInSession(activeRoomId)
   )
+  // A system settings trip can re-lock the app. Do not leave an export
+  // action above the PIN gate. Incoming calls remain answerable as before.
+  useLayoutEffect(() => {
+    if (!permissionRequest) return
+    const appLocked = appLockEnabled && !appLockUnlocked
+    if ((permissionRequest.kind === 'gallery' && isActiveChatLocked)
+      || (appLocked && !['microphone', 'camera', 'video'].includes(permissionRequest.kind))) {
+      permissionRequest.finish('cancel')
+    }
+  }, [appLockEnabled, appLockUnlocked, isActiveChatLocked, permissionRequest])
   useEffect(() => {
     if (!isCapacitorNative() || !loadedContactOwner) return
     const uid = String(loadedContactOwner)
@@ -5262,6 +5298,21 @@ export default function ChatConversation({ isVibeRoute = false }) {
     }
   }, [activeRoomId, mobileView, isActiveChatLocked, fetchRoomMessages, fetchRoomCalls, hydrateCachedMessages])
 
+  // A conversation restored from the ciphertext-only cache has no peer key
+  // until the live inbox lands. Kick that fetch (deduped with the login
+  // fetch inside the store) as soon as its room opens so keys and the
+  // auto-decrypt retry arrive without the user tapping Refresh keys.
+  const keySyncKickRef = useRef(null)
+  useEffect(() => {
+    if (!activeRoomId || isActiveChatLocked || keySyncKickRef.current === activeRoomId) return
+    const conv = (activeConversation && sameId(activeConversation.id, activeRoomId))
+      ? activeConversation
+      : (conversations || []).find((c) => sameId(c.id, activeRoomId))
+    if (!conv?._fromCache) return
+    keySyncKickRef.current = activeRoomId
+    refreshEncryptionKeys(activeRoomId).catch(() => {})
+  }, [activeRoomId, activeConversation, conversations, isActiveChatLocked, refreshEncryptionKeys])
+
   // 2b. Realtime for the open room: messages, typing, presence, read receipts.
   // On a phone, do not subscribe until the conversation pane is actually open;
   // otherwise realtime read receipts mark messages read from the list screen.
@@ -5351,7 +5402,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
       enablePushNotifications({ silent: true }).finally(() => {
         refreshPushRuntimeState().catch(() => {})
       })
-    } else if (Notification.permission === 'default') {
+    } else if (Notification.permission === 'default' && !paused) {
       setShowPushPrompt(true)
     }
   }, [enablePushNotifications, chatUser?.id, refreshPushRuntimeState])
@@ -5599,7 +5650,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
   // gate, and opt-out are enforced centrally in adManager/ads-config.
   const adsSnapshot = useSyncExternalStore(subscribeAds, getAdsSnapshot, getAdsSnapshot)
   const adsBlockingSheetOpen = Boolean(
-    socialOpen || showProfileDrawer
+    socialOpen || showProfileDrawer || permissionRequest
     || (appLockEnabled && !appLockUnlocked)
     || appLockPinModalMode
     || showNotificationsDrawer
@@ -5809,6 +5860,11 @@ export default function ChatConversation({ isVibeRoute = false }) {
   const vibePagePresence = useAnimatedPresence(isVibeRoute, VIBE_MOTION_MS.pageSwitchExit)
   const hideChatPlayer = vibeNavBlockingOverlay || hasAnyActiveCall
   const inChatRoom = mobileView === 'chat' && Boolean(activeConversation || teamUpdatesOpen)
+  const directChat = !isVibeRoute && (mobileView === 'chat' || isWideViewport) && activeConversation &&
+    !teamUpdatesOpen && !isGroupConversation(activeConversation) && !activeConversation.is_system &&
+    !isTeamSystemIdentity(activeConversation) && !activeConversation.blocked_me && !activeConversation.blocked_by_me &&
+    !isConversationDeleted(activeConversation) && !hiddenRoomIds?.some(id => sameId(id, activeRoomId))
+    ? activeRoomId : null
   const chatPlayer = !isVibeRoute && (
     <VibeChatPlayer isLight={isLight} hidden={hideChatPlayer} placement={inChatRoom ? 'floating' : 'header'}
       dismissRef={dismissChatPlayerRef} />
@@ -5980,6 +6036,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
   const backHandlerStateRef = useRef({})
   useEffect(() => {
     backHandlerStateRef.current = {
+      permissionRequest,
       appOnlyNoticeTitle,
       privacyShieldTarget,
       viewOnceMsg,
@@ -6036,6 +6093,10 @@ export default function ChatConversation({ isVibeRoute = false }) {
   // sheets / popovers, then editing, then leaving the chat) and is unchanged
   // from the original hardware-back handler.
   const closeTopmostOverlay = useCallback(() => {
+    if (backHandlerStateRef.current.permissionRequest) {
+      backHandlerStateRef.current.permissionRequest.finish('cancel')
+      return true
+    }
     const storeState = useChatStore.getState()
     const c = storeState.activeCall
     const uid = storeState.chatUser?.id
@@ -6118,6 +6179,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
   // this at touchstart (via ref) to decide between "drag pane" and
   // "dismiss topmost layer on release", mirroring hardware Back exactly.
   const hasOpenOverlay = useCallback(() => {
+    if (backHandlerStateRef.current.permissionRequest) return true
     const storeState = useChatStore.getState()
     const c = storeState.activeCall
     const uid = storeState.chatUser?.id
@@ -6243,6 +6305,32 @@ export default function ChatConversation({ isVibeRoute = false }) {
   }, [activeRoomId, chatUser?.id, drafts, adjustTextareaHeight])
 
   // 5. Select a conversation thread
+  // Device-audio picker used from the music menu ("Send from device").
+  // On the web/PWA the browser file picker needs no permission and opens
+  // directly. In the Android APK the system SAF picker grants per-file
+  // access without a broad media permission, but we still request the
+  // media-audio runtime permission first where the platform supports it so
+  // OEM pickers that query MediaStore directly can see device audio; the
+  // picker then opens regardless of the outcome — a denial never blocks
+  // the SAF flow.
+  const handleDeviceAudioPick = useCallback(async () => {
+    closeMusic()
+    setShowAttachmentTray(false)
+    if (isCapacitorNative()) {
+      try {
+        await requestSingleAppPermission('mediaAudio')
+      } catch {
+        /* SAF picker below is the fallback and must still open */
+      }
+    }
+    pauseBlurShield(8000)
+    if (fileInputRef.current) {
+      fileInputRef.current.accept = 'audio/*'
+      fileInputRef.current.value = ''
+      fileInputRef.current.click()
+    }
+  }, [])
+
   const handleSelectConversation = (conv, { fromReconnect = false } = {}) => {
     if (!conv) return
     triggerHaptic('light')
@@ -6320,6 +6408,45 @@ export default function ChatConversation({ isVibeRoute = false }) {
 
     if (!activeRoomId) {
       toast.error('Please select a conversation first')
+      return
+    }
+    if (e2eeSendBlock && isSyncingEncryptionKeys && !editingId && !isBlockedConversation && !activeGroupPostRestricted) {
+      // Keys are still syncing from the cached conversation. Like WhatsApp,
+      // accept the message instantly as a pending bubble and flush it
+      // through the normal encrypted send path as soon as keys land. The
+      // bubble stays local-only until then; nothing is ever sent plaintext.
+      const queueReplyToId = replyTo?.id || null
+      const tempId = nextLocalMessageId()
+      addOptimisticMediaMessage({
+        id: tempId,
+        room_id: activeRoomId,
+        user_id: chatUser?.id,
+        sender_type: 'user',
+        sender_name: chatUser?.name || 'You',
+        username: chatUser?.username,
+        message: trimmed,
+        media_url: null,
+        message_type: 'text',
+        view_once: 0,
+        view_once_consumed_at: null,
+        reply_to_id: queueReplyToId,
+        created_at: new Date().toISOString(),
+        is_read: 0,
+        _pending: true,
+        _failed: false,
+      })
+      const queuedBubble = useChatStore.getState().messages.find((m) => sameId(m.id, tempId))
+      pendingKeySyncSendsRef.current = [...pendingKeySyncSendsRef.current, {
+        roomId: activeRoomId, tempId, clientId: queuedBubble?._clientId || null, text: trimmed, replyToId: queueReplyToId,
+      }]
+      stopTyping(activeRoomId)
+      setInputText('')
+      setReplyTo(null)
+      updateDraft(activeRoomId, '')
+      setShowAttachmentTray(false)
+      if (textareaRef.current) textareaRef.current.style.height = 'auto'
+      refreshEncryptionKeys(activeRoomId).catch(() => {})
+      scrollToBottom(true)
       return
     }
     if (e2eeSendBlock) {
@@ -7466,7 +7593,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
     scrollToBottom(true)
 
     // Upload concurrently for speed, while strictly serializing server commits
-    // (0 -> 1 -> ... -> N-1) so album order and <=60s grouping stay intact.
+    // (0 -> 1 -> ... -> N-1) so album order and <=15s grouping stay intact.
     let prevCommitPromise = Promise.resolve()
     batchEntries.forEach((entry) => {
       const waitForPrevCommit = prevCommitPromise
@@ -7951,7 +8078,15 @@ export default function ChatConversation({ isVibeRoute = false }) {
     let stream = null
     recordingStartInFlightRef.current = true
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      stream = await requestCapture({ audio: true }, {
+        isCurrent: () => {
+          const state = useChatStore.getState()
+          return isConversationMountedRef.current && sameId(voiceRecordingRoomRef.current, activeRoomId)
+            && sameId(activeRoomIdRef.current, activeRoomId)
+            && (!state.appLockEnabled || state.appLockUnlocked)
+            && (!isChatLocked(state.chatUser?.id, activeRoomId) || isChatUnlockedInSession(activeRoomId))
+        },
+      })
       if (!isConversationMountedRef.current || !sameId(voiceRecordingRoomRef.current, activeRoomId) ||
           !sameId(activeRoomIdRef.current, activeRoomId)) {
         stream.getTracks().forEach((track) => track.stop())
@@ -8031,9 +8166,10 @@ export default function ChatConversation({ isVibeRoute = false }) {
     } catch (err) {
       try { stream?.getTracks().forEach((track) => track.stop()) } catch {}
       if (activeRecordingStreamRef.current === stream) activeRecordingStreamRef.current = null
+      if (!isConversationMountedRef.current || !sameId(voiceRecordingRoomRef.current, activeRoomId)) return
       const name = err?.name || ''
       if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {
-        toast.error('Microphone permission denied')
+        setIsVoiceLocked(false)
       } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
         toast.error('No microphone found on this device')
       } else if (name === 'NotSupportedError' || name === 'NotReadableError') {
@@ -8729,13 +8865,14 @@ export default function ChatConversation({ isVibeRoute = false }) {
       return
     }
 
-    const res = await syncDeviceContacts({ requestPermission })
-    const nextStatus = await getAppPermissionsStatus()
-    setAppPermissions(nextStatus)
-    if (res.needsPermission) {
-      toast.error('Contacts permission is needed to find friends from your phonebook')
-      return
-    }
+    let res
+    do {
+      res = await syncDeviceContacts({ requestPermission })
+      setAppPermissions(await getAppPermissionsStatus())
+      if (!res.needsPermission) break
+      if (!requestPermission || await askForAccess('contacts') !== 'allow') return
+    } while (isConversationMountedRef.current)
+    if (!isConversationMountedRef.current) return
     if (res.success) {
       toast.success(
         res.registered_count > 0
@@ -8749,26 +8886,24 @@ export default function ChatConversation({ isVibeRoute = false }) {
 
   const handleRequestPermissionFromSettings = async (alias) => {
     setRequestingPermAlias(alias)
-    const startedAt = Date.now()
     try {
-      const updated = await requestSingleAppPermission(alias)
-      setAppPermissions(updated)
-      if (updated?.[alias] === 'granted') {
+      while (isConversationMountedRef.current) {
+        const updated = await requestSingleAppPermission(alias)
+        setAppPermissions(updated)
+        if (updated?.[alias] !== 'granted') {
+          if (await askForAccess(alias) !== 'allow') return
+          continue
+        }
         toast.success('Permission granted!')
         if (alias === 'contacts') {
           syncDeviceContacts({ requestPermission: false }).catch(() => {})
-        } else if (alias === 'notifications') {
+        } else if (alias === 'notifications' && !pushPausedByUser) {
           initChatNativePush({ userId: chatUser?.id })
             .then(() => syncChatPushToken({ force: true, userId: chatUser?.id }))
             .then(() => refreshPushRuntimeState())
             .catch(() => {})
         }
-      } else if (Date.now() - startedAt < 200) {
-        // Android suppressed the popup (permanently denied): take user straight to App Settings.
-        toast('Opening Android App Settings to allow this permission…', { icon: '⚙️' })
-        await openNativeAppSettings()
-      } else {
-        toast('Enable the permission in Android Settings to use this feature', { icon: '⚙️' })
+        return
       }
     } finally {
       setRequestingPermAlias('')
@@ -8776,7 +8911,13 @@ export default function ChatConversation({ isVibeRoute = false }) {
   }
 
   const handleEnablePush = async () => {
-    const res = await enablePushNotifications()
+    let res = await enablePushNotifications()
+    while (res?.denied && isConversationMountedRef.current) {
+      setShowPushPrompt(false)
+      if (await askForAccess('notifications') !== 'allow') break
+      res = await enablePushNotifications()
+    }
+    if (!isConversationMountedRef.current) return
     if (isCapacitorNative()) {
       getAppPermissionsStatus().then((status) => {
         appPermissionsRef.current = status
@@ -8787,10 +8928,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
     if (res?.success) {
       setShowPushPrompt(false)
       toast.success('Push notifications enabled!')
-    } else if (res?.denied && isCapacitorNative()) {
-      toast('Opening Android App Settings to allow notifications…', { icon: '⚙️' })
-      await openNativeAppSettings()
-    } else {
+    } else if (!res?.denied) {
       toast.error(res?.error || 'Could not enable notifications')
     }
   }
@@ -8876,14 +9014,10 @@ export default function ChatConversation({ isVibeRoute = false }) {
       } else {
         toast('Notification status refreshed', { icon: '🔔' })
       }
+    } else if (typeof Notification !== 'undefined' && !pushPausedByUser) {
+      return handleEnablePush()
     } else {
-      if (typeof Notification !== 'undefined' && Notification.permission === 'granted' && !pushPausedByUser) {
-        const res = await enablePushNotifications({ silent: false })
-        if (res?.success) toast.success('Notifications enabled')
-        else toast.error(res?.error || 'Could not enable notifications')
-      } else {
-        toast('Notification status refreshed', { icon: '🔔' })
-      }
+      toast('Notification status refreshed', { icon: '🔔' })
     }
     await refreshPushRuntimeState().catch(() => {})
   }
@@ -9366,6 +9500,43 @@ export default function ChatConversation({ isVibeRoute = false }) {
     if (activeRoomId) fetchRoomMessages(activeRoomId)
     fetchConversations()
   }, [activeRoomId, fetchRoomMessages, fetchConversations])
+
+  // Flush text queued while encryption keys were syncing (see
+  // handleSendMessage). Runs only once this room's keys are ready; if the
+  // live conversation confirms a hard block, queued bubbles fail honestly
+  // instead of spinning forever (their Retry button resends later).
+  useEffect(() => {
+    if (!activeRoomId || isBlockedConversation) return
+    const queue = pendingKeySyncSendsRef.current
+    if (!queue.length) return
+    if (isHardE2eeBlock) {
+      const mine = queue.filter((entry) => sameId(entry.roomId, activeRoomId))
+      if (!mine.length) return
+      pendingKeySyncSendsRef.current = queue.filter((entry) => !sameId(entry.roomId, activeRoomId))
+      mine.forEach((entry) => updateMessageUploadState(entry.tempId, {
+        _pending: false, _failed: true, _failReason: e2eeSendBlock?.warning || 'Encryption key unavailable',
+      }))
+      return
+    }
+    if (e2eeSendBlock || flushingKeySyncSendsRef.current) return
+    flushingKeySyncSendsRef.current = true
+    ;(async () => {
+      try {
+        for (;;) {
+          const next = pendingKeySyncSendsRef.current.find((entry) => sameId(entry.roomId, activeRoomId))
+          if (!next) break
+          pendingKeySyncSendsRef.current = pendingKeySyncSendsRef.current.filter((entry) => entry !== next)
+          if (!sameId(useChatStore.getState().activeRoomId, activeRoomId)) {
+            pendingKeySyncSendsRef.current = [next, ...pendingKeySyncSendsRef.current]
+            break
+          }
+          await sendRoomMessage(next.roomId, next.text, null, 'text', next.replyToId, next.tempId, next.clientId, false)
+        }
+      } finally {
+        flushingKeySyncSendsRef.current = false
+      }
+    })()
+  }, [activeRoomId, e2eeSendBlock, isHardE2eeBlock, isBlockedConversation, sendRoomMessage, updateMessageUploadState])
 
   const handleCloseWallpaperModal = useCallback(() => setShowWallpaperModal(false), [])
   const handleCloseStarredModal = useCallback(() => setShowStarredModal(false), [])
@@ -10136,6 +10307,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
         isLight ? 'light bg-[#f6f7f9] text-slate-900' : 'official-chat-dark dark bg-[#090a0c] text-white'
       }`}
     >
+      {permissionRequest && <PermissionDialog request={permissionRequest} isLight={isLight} />}
       {/* ── TOP APPLICATION HEADER ── */}
       <header
         aria-hidden={isVibeRoute || undefined}
@@ -13012,6 +13184,8 @@ export default function ChatConversation({ isVibeRoute = false }) {
                 </div>
               )}
 
+              {directChat && !isSearchingChat && !isActiveChatLocked && !showShield && !moodLocked && !hasAnyActiveCall &&
+                <TogetherBar roomId={directChat} light={isLight} compact={isKeyboardOpen || docKeyboardOpen || isRecording} />}
               <div className="relative flex min-h-0 min-w-0 flex-1 flex-col" data-chat-wallpaper={activeWallpaperPreset.id}>
                 <ChatWallpaper key={activeConversation.id} background={activeWallpaperClass} photo={wallpaperPhoto} />
                 {inChatRoom && !isSearchingChat && chatPlayer}
@@ -13280,6 +13454,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
                     onJumpToQuote={jumpToQuote}
                     onRetryDecryptRoom={handleRetryDecryptRoom}
                     onCallBack={startCall}
+                    keysSyncing={isSyncingEncryptionKeys}
                   />
                 )}
 
@@ -13576,7 +13751,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
                     <span className="text-center">Only admins can send messages in this group.</span>
                   </div>
                 )}
-                {!isBlockedConversation && e2eeSendBlock && (
+                {!isBlockedConversation && isHardE2eeBlock && (
                   <div className={`max-w-4xl mx-auto mb-2 px-3 py-2 rounded-xl text-[11px] font-semibold border flex flex-wrap items-center justify-center gap-2 animate-composer-bar ${
                     isLight
                       ? 'bg-amber-50 border-amber-200 text-amber-900'
@@ -13848,7 +14023,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
                             }
                           }
                         }}
-                        disabled={isComposerSendDisabled}
+                        disabled={isTextComposerDisabled}
                         className={`flex-1 w-full min-w-0 px-2 py-1.5 sm:py-2 bg-transparent border-0 focus:outline-none focus-visible:outline-none focus:ring-0 focus-visible:ring-0 no-focus-outline text-[14.5px] sm:text-sm font-medium resize-none overflow-x-hidden overflow-y-auto max-h-[120px] leading-relaxed ${
                           isLight ? 'text-slate-900 placeholder:text-slate-400' : 'text-white placeholder:text-zinc-400'
                         }`}
@@ -13958,8 +14133,8 @@ export default function ChatConversation({ isVibeRoute = false }) {
                     <button
                       key="send-text"
                       type="submit"
-                      disabled={isComposerSendDisabled}
-                      title={e2eeSendBlock ? e2eeSendBlock.warning : 'Send message (Enter)'}
+                      disabled={isTextComposerDisabled}
+                      title={isHardE2eeBlock ? e2eeSendBlock.warning : 'Send message (Enter)'}
                       aria-label="Send message"
                       className="flex h-11 w-11 shrink-0 animate-in cursor-pointer items-center justify-center rounded-full bg-amber-400 text-[#171204] shadow-md shadow-amber-500/20 transition-[background-color,transform,opacity] zoom-in-90 fade-in duration-150 hover:bg-amber-300 active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed"
                     >
@@ -14067,24 +14242,21 @@ export default function ChatConversation({ isVibeRoute = false }) {
                               <span className={tileLabelClass}>Document</span>
                             </button>
 
-                            {/* Option 3: Audio (Music / Clips) */}
+                            {/* Option 3: Music (in-app list; device file picker inside the menu) */}
                             <button
                               type="button"
                               onClick={() => {
                                 triggerHaptic('light')
-                                pauseBlurShield(8000)
-                                if (fileInputRef.current) {
-                                  fileInputRef.current.accept = 'audio/*'
-                                  fileInputRef.current.click()
-                                }
                                 setShowAttachmentTray(false)
+                                openMusic('chat', { roomId: activeRoomId, onDeviceAudio: handleDeviceAudioPick })
                               }}
+                              title="Music"
                               className="flex flex-col items-center gap-1.5 py-0.5 group cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/60 rounded-2xl"
                             >
                               <span className={tileCircleClass}>
                                 <Music className={`w-[21px] h-[21px] stroke-[1.7] ${isLight ? 'text-emerald-600' : 'text-emerald-300/85'}`} />
                               </span>
-                              <span className={tileLabelClass}>Audio</span>
+                              <span className={tileLabelClass}>Music</span>
                             </button>
 
                             {/* Option 4: Location (current / live sharing) */}
@@ -15373,7 +15545,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
         }}
         onLogout={() => {
           requestConfirm({
-            title: 'Log out?',
+            title: 'Log out of this device?',
             message: 'Logging out removes local messages and media from this device. History already removed from the server cannot be restored by your Recovery PIN.',
             confirmLabel: 'Log out',
             destructive: true,
@@ -15426,6 +15598,17 @@ export default function ChatConversation({ isVibeRoute = false }) {
         onRefreshSessions={loadChatSessions}
         onRevokeSession={revokeChatSession}
         onRevokeOtherSessions={revokeOtherChatSessions}
+        onLogoutEverywhere={() => requestConfirm({
+          title: 'Log out of all devices?',
+          message: 'This signs you out everywhere and removes local messages and media from this device. History removed from the server cannot be restored by your Recovery PIN.',
+          confirmLabel: 'Log out everywhere',
+          destructive: true,
+          icon: 'logout',
+          onConfirm: () => {
+            chatLogout(true, 'all')
+            setShowProfileDrawer(false)
+          },
+        })}
         formatSessionTime={formatSessionTime}
         onNavigateChangePassword={() => {
           triggerHaptic('light')
@@ -16638,7 +16821,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
               )}
               <div className="w-full max-w-2xl mx-auto px-3 sm:px-4 flex items-center gap-2.5">
                 <div
-                  className={`flex-1 flex items-center gap-2 border rounded-full px-3.5 py-2 backdrop-blur-xl transition-all focus-within:border-yellow-500/50 focus-within:ring-2 focus-within:ring-yellow-500/15 ${
+                  className={`flex-1 min-w-0 flex items-center gap-2 border rounded-full px-3.5 py-2 backdrop-blur-xl transition-all focus-within:border-yellow-500/50 focus-within:ring-2 focus-within:ring-yellow-500/15 ${
                     isLight
                       ? 'bg-white/95 border-slate-200 shadow-lg'
                       : 'bg-[#18181b]/90 border-white/15 shadow-2xl'
@@ -16673,7 +16856,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
                       }
                     }}
                     maxLength={1000}
-                    className={`flex-1 bg-transparent text-sm focus:outline-none focus-visible:outline-none focus:ring-0 focus-visible:ring-0 no-focus-outline ${
+                    className={`flex-1 min-w-0 bg-transparent text-sm focus:outline-none focus-visible:outline-none focus:ring-0 focus-visible:ring-0 no-focus-outline ${
                       isLight ? 'text-slate-900 placeholder:text-slate-400' : 'text-white placeholder:text-zinc-500'
                     }`}
                   />
@@ -16681,7 +16864,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
                     <button
                       type="button"
                       onClick={() => handleCaptionChange('')}
-                      className={`p-1 rounded-full transition cursor-pointer ${
+                      className={`p-1 rounded-full shrink-0 transition cursor-pointer ${
                         isLight ? 'text-slate-400 hover:text-slate-700' : 'text-zinc-500 hover:text-white'
                       }`}
                       title="Clear caption"
@@ -18041,6 +18224,75 @@ export default function ChatConversation({ isVibeRoute = false }) {
                   </span>
                   <span className="text-[9.5px] font-mono opacity-50">Saved for this friend</span>
                 </div>
+
+                {/* ── CHAT LOCK CARD (device-local PIN lock for this chat) ── */}
+                {activeRoomId && !isTeamSystemIdentity(activeConversation) && (
+                  <div
+                    className={`p-3.5 rounded-2xl border transition-all shadow-xs ${
+                      lockedRoomIds.has(String(activeRoomId))
+                        ? isLight
+                          ? 'bg-amber-50/90 border-amber-300 text-amber-950 shadow-amber-500/10'
+                          : 'bg-yellow-500/10 border-yellow-500/30 text-amber-200 shadow-yellow-500/10'
+                        : isLight
+                          ? 'bg-slate-50 border-slate-200 text-slate-800'
+                          : 'bg-[#18181b] border-white/[0.07] text-zinc-200'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border ${
+                          lockedRoomIds.has(String(activeRoomId))
+                            ? 'bg-yellow-500/20 text-[#facc15] border-yellow-500/40'
+                            : isLight ? 'bg-slate-200/80 text-slate-600 border-slate-300' : 'bg-white/10 text-zinc-400 border-white/10'
+                        }`}>
+                          {lockedRoomIds.has(String(activeRoomId)) ? <Lock className="w-4.5 h-4.5" /> : <LockOpen className="w-4.5 h-4.5" />}
+                        </div>
+                        <div className="min-w-0">
+                          <span className="text-xs font-bold block truncate">
+                            Chat Lock
+                          </span>
+                          <span className="text-[11px] opacity-70 block">
+                            {lockedRoomIds.has(String(activeRoomId))
+                              ? 'On — this chat needs your PIN to open on this device'
+                              : 'Off — this chat opens freely on this device'}
+                          </span>
+                        </div>
+                      </div>
+                      {lockedRoomIds.has(String(activeRoomId)) ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            triggerHaptic('light')
+                            const uid = useChatStore.getState().chatUser?.id
+                            if (uid && activeRoomId) {
+                              setChatLocked(uid, activeRoomId, false)
+                              toast.success('Chat lock removed')
+                            }
+                          }}
+                          className="shrink-0 inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3 py-2 text-[11px] font-black text-black transition active:scale-95 cursor-pointer"
+                          title="Remove Chat Lock"
+                        >
+                          <LockOpen className="w-3.5 h-3.5" />
+                          Remove
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            triggerHaptic('light')
+                            setShowContactInfoModal(false)
+                            handleToggleChatLock(e, activeRoomId)
+                          }}
+                          className="shrink-0 inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-3 py-2 text-[11px] font-black text-black transition active:scale-95 cursor-pointer"
+                          title="Lock Chat"
+                        >
+                          <Lock className="w-3.5 h-3.5" />
+                          Lock
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
 
                 {/* ── SCREENSHOT PROTECTION CARD (per-chat, both participants) ── */}
                 {!activeConversation?.is_group && (
@@ -19733,6 +19985,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
       )}
 
       <SocialHost suspended={Boolean(moodLocked || showShield || hasAnyActiveCall || (!isVibeRoute && isActiveChatLocked))}
+        activeChat={directChat} recording={isRecording || Boolean(voiceReview)}
         light={isLight} targets={musicTargets} />
       {!isVibeRoute && !hideChatPlayer && <VibeChatSheet isLight={isLight} dismissRef={dismissChatPlayerRef} />}
       {vibePagePresence.mounted && (

@@ -132,7 +132,14 @@ export function isChatImageMessage(m) {
 }
 
 // Consecutive photos form an album only within one author's reply thread.
-// The 60-second window applies to each pair of adjacent photos.
+// The window applies to each pair of adjacent photos. It is deliberately
+// short: photos sent together from the preview sheet commit back-to-back
+// (a few seconds apart), while photos sent as separate messages — each with
+// its own caption after attaching/previewing — land well outside it and must
+// stay separate bubbles instead of merging into one album with joined
+// captions.
+export const ALBUM_GROUP_WINDOW_MS = 15_000
+
 export function groupChatMessages(items = []) {
   const groups = []
   if (!items?.length) return groups
@@ -145,7 +152,7 @@ export function groupChatMessages(items = []) {
         if (!isChatImageMessage(next) || next.view_once || !sameChatSender(first, next) ||
             (next.reply_to_id ?? null) !== (first.reply_to_id ?? null)) break
         const gap = Math.abs(new Date(next.created_at) - new Date(items[i - 1].created_at))
-        if (gap > 60_000) break
+        if (gap > ALBUM_GROUP_WINDOW_MS) break
         messages.push(next)
         i++
       }

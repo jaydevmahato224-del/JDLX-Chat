@@ -157,7 +157,7 @@ export default function VibeAdminSection() {
         <VibeUploadTab
           canImport={canImport}
           categories={categories}
-          maxImportMb={overview?.settings?.max_import_mb ?? 25}
+          maxImportMb={overview?.settings?.max_import_mb ?? 50}
           importsEnabled={overview?.settings?.imports_enabled !== false}
           onUploaded={loadCore}
           onNavigateTab={setActiveTab}

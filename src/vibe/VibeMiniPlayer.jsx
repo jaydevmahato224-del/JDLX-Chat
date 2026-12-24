@@ -9,11 +9,12 @@ import { useVibePlayerState, vibePlayer } from './useVibePlayerStore'
  * Online streaming only — intentionally provides no download or offline actions.
  */
 function VibeMiniPlayer({ isLight = false }) {
-  const { currentTrack, status, currentTime, duration, error, isRefreshingUrl, queue, currentIndex } =
+  const { currentTrack, status, currentTime, duration, error, offline, isRefreshingUrl, queue, currentIndex } =
     useVibePlayerState()
 
   const room = useSocial(s => s.room)
   const connection = useSocial(s => s.connection)
+  if (room?.mode === 'together') return null
   if (room) return (
     <div className="jdlx-vibe-mini-anchor" data-theme={isLight ? 'light' : 'dark'}>
       <button type="button" className="jdlx-vibe-mini vs-room-mini" onClick={() => openMusic('room')}>
@@ -21,6 +22,16 @@ function VibeMiniPlayer({ isLight = false }) {
         <span className="vs-copy"><strong>{room.track?.title || 'Choose a song'}</strong>
           <small>Listen Together · {connection}</small></span>
         <span>Open</span>
+      </button>
+    </div>
+  )
+  if (!currentTrack && queue.length) return (
+    <div className="jdlx-vibe-mini-anchor" data-theme={isLight ? 'light' : 'dark'}>
+      <button type="button" className="jdlx-vibe-mini vd-pending" onClick={() => vibePlayer.playNext()} disabled={offline}>
+        <VibeArtwork src={queue[0].cover_url} title={queue[0].title} size="mini" />
+        <span className="vs-copy"><strong>Play queue · {queue.length}</strong>
+          <small>{offline ? 'Connect to play' : queue[0].title}</small></span>
+        <span className="jdlx-vibe-mini-play"><Play size={16} fill="currentColor" /></span>
       </button>
     </div>
   )

@@ -50,12 +50,10 @@ import java.util.concurrent.Executors;
  *   Pictures/JDLX Chat (or Movies/JDLX Chat) collection via MediaStore so
  *   they appear in the system Gallery/Photos app. Android 10+ needs no
  *   runtime permission for this; older versions use the public directory
- *   after WRITE_EXTERNAL_STORAGE is granted, else fall back gracefully.
+ *   after WRITE_EXTERNAL_STORAGE is granted. A denial stops the save.
  * - "app": images/videos are saved into the app-private external files
  *   area (JDLX Chat folder) — invisible to Gallery apps.
- * Non-media files and any failure on the gallery path keep the legacy
- * behavior (DownloadManager to public Downloads), so downloads never
- * regress below what worked before.
+ * Non-media files keep their existing Downloads/share behavior.
  */
 @CapacitorPlugin(
     name = "FileDownload",
@@ -232,11 +230,8 @@ public class FileDownloadPlugin extends Plugin {
             // App-private files: created by us, invisible to Gallery apps.
             req.setDestinationInExternalFilesDir(context, mediaPublicDir(resolvedMime), GALLERY_SUBDIR + "/" + safeName);
         } else if (wantsGallery) {
-            try {
-                req.setDestinationInExternalPublicDir(mediaPublicDir(resolvedMime), GALLERY_SUBDIR + "/" + safeName);
-            } catch (SecurityException se) {
-                req.setDestinationInExternalFilesDir(context, mediaPublicDir(resolvedMime), GALLERY_SUBDIR + "/" + safeName);
-            }
+            if (!hasGalleryWritePermission(context)) throw new SecurityException("Gallery access required");
+            req.setDestinationInExternalPublicDir(mediaPublicDir(resolvedMime), GALLERY_SUBDIR + "/" + safeName);
         } else {
             try {
                 req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, safeName);
@@ -249,21 +244,16 @@ public class FileDownloadPlugin extends Plugin {
         return safeName;
     }
 
-    /**
-     * Streams a URL straight into the public Gallery collection (API 29+
-     * MediaStore) or the public Pictures/Movies directory (pre-29, with a
-     * media scan so Gallery apps pick it up). Routing every gallery-bound
-     * image/video through here — instead of DownloadManager's Downloads
-     * folder — is what makes downloaded media actually appear in Photos.
-     * Throws on failure; callers fall back to the DownloadManager path.
-     */
-    private static String downloadToGallery(
-        Context context,
-        String url,
-        String safeName,
-        String mimeType,
-        String userAgent
+    private interface GalleryWriter {
+        void write(OutputStream out) throws Exception;
+    }
+
+    // A photo is visible only after the stream closes and the pending row
+    // is published. URL and in-memory downloads must use the same checks.
+    private static void writeToGallery(
+        Context context, String safeName, String mimeType, GalleryWriter writer
     ) throws Exception {
+        if (!hasGalleryWritePermission(context)) throw new SecurityException("Gallery access required");
         String dirName = mediaPublicDir(mimeType);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ContentResolver resolver = context.getContentResolver();
@@ -280,23 +270,34 @@ public class FileDownloadPlugin extends Plugin {
                 throw new IllegalStateException("Could not create gallery entry");
             }
             try {
-                copyUrlToStream(context, url, userAgent, resolver.openOutputStream(itemUri));
+                try (OutputStream out = resolver.openOutputStream(itemUri)) {
+                    if (out == null) throw new IllegalStateException("Could not open output stream");
+                    writer.write(out);
+                }
+                values.clear();
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                if (resolver.update(itemUri, values, null, null) != 1) {
+                    throw new IllegalStateException("Could not publish gallery entry");
+                }
             } catch (Exception e) {
                 try { resolver.delete(itemUri, null, null); } catch (Throwable ignored) {}
                 throw e;
             }
-            values.clear();
-            values.put(MediaStore.MediaColumns.IS_PENDING, 0);
-            resolver.update(itemUri, values, null, null);
-            return DESTINATION_GALLERY;
+            return;
         }
 
         @SuppressWarnings("deprecation")
         File dir = new File(Environment.getExternalStoragePublicDirectory(dirName), GALLERY_SUBDIR);
-        if (!dir.exists()) dir.mkdirs();
+        if (!dir.exists() && !dir.mkdirs()) throw new IllegalStateException("Could not create gallery folder");
         File outFile = new File(dir, safeName);
+        if (!outFile.createNewFile()) {
+            outFile = File.createTempFile("JDLX_", "_" + safeName, dir);
+        }
         try (OutputStream out = new FileOutputStream(outFile)) {
-            copyUrlToStream(context, url, userAgent, out);
+            writer.write(out);
+        } catch (Exception e) {
+            outFile.delete();
+            throw e;
         }
         try {
             android.media.MediaScannerConnection.scanFile(
@@ -304,13 +305,9 @@ public class FileDownloadPlugin extends Plugin {
         } catch (Throwable ignored) {
             /* scan is best-effort; the file is saved either way */
         }
-        return DESTINATION_GALLERY;
     }
 
-    private static void copyUrlToStream(Context context, String url, String userAgent, OutputStream out) throws Exception {
-        if (out == null) {
-            throw new IllegalStateException("Could not open output stream");
-        }
+    private static void copyUrlToStream(String url, String userAgent, OutputStream out) throws Exception {
         HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
         connection.setInstanceFollowRedirects(true);
         connection.setConnectTimeout(20000);
@@ -329,12 +326,19 @@ public class FileDownloadPlugin extends Plugin {
             if (code < 200 || code >= 300) {
                 throw new IllegalStateException("Download failed (HTTP " + code + ")");
             }
+            String type = connection.getContentType();
+            if (type != null && type.toLowerCase(Locale.US).startsWith("text/html")) {
+                throw new IllegalStateException("Expected media");
+            }
             try (InputStream in = connection.getInputStream()) {
                 byte[] buffer = new byte[64 * 1024];
                 int read;
+                long written = 0;
                 while ((read = in.read(buffer)) != -1) {
                     out.write(buffer, 0, read);
+                    written += read;
                 }
+                if (written == 0) throw new IllegalStateException("Empty file");
                 out.flush();
             }
         } finally {
@@ -356,6 +360,13 @@ public class FileDownloadPlugin extends Plugin {
     public void getDownloadDestination(PluginCall call) {
         JSObject ret = new JSObject();
         ret.put("destination", readDestination(getContext()));
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void checkGalleryPermission(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("granted", hasGalleryWritePermission(getContext()));
         call.resolve(ret);
     }
 
@@ -616,9 +627,8 @@ public class FileDownloadPlugin extends Plugin {
             return;
         }
 
-        // Gallery-bound media streams into MediaStore (guaranteed visible in
-        // Photos/Gallery). Any failure falls back to the DownloadManager
-        // path below, so behavior is never worse than before this change.
+        // DownloadManager can enqueue a fallback for an I/O failure. Never
+        // bypass a permission denial or report a queued request as saved.
         if (DESTINATION_GALLERY.equals(destination) && isMediaMime(resolvedMime)) {
             final Context ctx = getContext();
             final String finalMime = resolvedMime;
@@ -627,20 +637,28 @@ public class FileDownloadPlugin extends Plugin {
             final String finalUa = userAgent;
             IO_EXECUTOR.execute(() -> {
                 try {
-                    downloadToGallery(ctx, finalUrl, finalName, finalMime, finalUa);
+                    writeToGallery(ctx, finalName, finalMime, out -> copyUrlToStream(finalUrl, finalUa, out));
                     JSObject ret = new JSObject();
                     ret.put("filename", finalName);
                     ret.put("savedTo", DESTINATION_GALLERY);
                     call.resolve(ret);
                 } catch (Exception e) {
+                    if (!hasGalleryWritePermission(ctx)) {
+                        call.reject("Gallery access required", "GALLERY_PERMISSION_DENIED");
+                        return;
+                    }
                     try {
                         String savedName = enqueueUrlDownload(ctx, finalUrl, finalName, finalMime, finalUa, null, DESTINATION_GALLERY);
                         JSObject ret = new JSObject();
                         ret.put("filename", savedName);
-                        ret.put("savedTo", DESTINATION_GALLERY);
+                        ret.put("queued", true);
                         call.resolve(ret);
                     } catch (Exception fallbackError) {
-                        call.reject("Download failed: " + fallbackError.getMessage());
+                        if (!hasGalleryWritePermission(ctx)) {
+                            call.reject("Gallery access required", "GALLERY_PERMISSION_DENIED");
+                        } else {
+                            call.reject("Download failed: " + fallbackError.getMessage());
+                        }
                     }
                 }
             });
@@ -651,6 +669,7 @@ public class FileDownloadPlugin extends Plugin {
             String savedName = enqueueUrlDownload(getContext(), url, filename, mimeType, userAgent, null, destination);
             JSObject ret = new JSObject();
             ret.put("filename", savedName);
+            ret.put("queued", true);
             ret.put("savedTo", DESTINATION_APP.equals(destination) && isMediaMime(resolvedMime) ? DESTINATION_APP : "downloads");
             call.resolve(ret);
         } catch (Exception e) {
@@ -708,63 +727,20 @@ public class FileDownloadPlugin extends Plugin {
 
                 // Gallery mode for media: public Pictures/Movies collection.
                 if (media && DESTINATION_GALLERY.equals(destination)) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        ContentResolver resolver = ctx.getContentResolver();
-                        ContentValues values = new ContentValues();
-                        values.put(MediaStore.MediaColumns.DISPLAY_NAME, safeName);
-                        values.put(MediaStore.MediaColumns.MIME_TYPE, mimeType);
-                        values.put(MediaStore.MediaColumns.RELATIVE_PATH, mediaPublicDir(mimeType) + "/" + GALLERY_SUBDIR);
-                        values.put(MediaStore.MediaColumns.IS_PENDING, 1);
-                        Uri collection = isVideoMime(mimeType)
-                            ? MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-                            : MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
-                        Uri itemUri = resolver.insert(collection, values);
-                        if (itemUri == null) {
-                            throw new IllegalStateException("Could not create gallery entry");
+                    try {
+                        writeToGallery(ctx, safeName, mimeType, out -> out.write(data));
+                    } catch (Exception e) {
+                        if (!hasGalleryWritePermission(ctx)) {
+                            call.reject("Gallery access required", "GALLERY_PERMISSION_DENIED");
+                            return;
                         }
-                        try (OutputStream out = resolver.openOutputStream(itemUri)) {
-                            if (out == null) {
-                                throw new IllegalStateException("Could not open output stream");
-                            }
-                            out.write(data);
-                            out.flush();
-                        } catch (Exception writeErr) {
-                            try { resolver.delete(itemUri, null, null); } catch (Throwable ignored) {}
-                            throw writeErr;
-                        }
-                        values.clear();
-                        values.put(MediaStore.MediaColumns.IS_PENDING, 0);
-                        resolver.update(itemUri, values, null, null);
-
-                        JSObject ret = new JSObject();
-                        ret.put("filename", safeName);
-                        ret.put("savedTo", DESTINATION_GALLERY);
-                        call.resolve(ret);
-                        return;
+                        throw e;
                     }
-                    if (hasGalleryWritePermission(ctx)) {
-                        @SuppressWarnings("deprecation")
-                        File dir = new File(Environment.getExternalStoragePublicDirectory(mediaPublicDir(mimeType)), GALLERY_SUBDIR);
-                        if (!dir.exists()) dir.mkdirs();
-                        File outFile = new File(dir, safeName);
-                        try (FileOutputStream fos = new FileOutputStream(outFile)) {
-                            fos.write(data);
-                            fos.flush();
-                        }
-                        try {
-                            android.media.MediaScannerConnection.scanFile(
-                                ctx, new String[] { outFile.getAbsolutePath() }, new String[] { mimeType }, null);
-                        } catch (Throwable ignored) {
-                            /* scan is best-effort */
-                        }
-                        JSObject ret = new JSObject();
-                        ret.put("filename", safeName);
-                        ret.put("savedTo", DESTINATION_GALLERY);
-                        call.resolve(ret);
-                        return;
-                    }
-                    // No gallery permission on a pre-Android-10 device: fall
-                    // through to the legacy Downloads/share behavior below.
+                    JSObject ret = new JSObject();
+                    ret.put("filename", safeName);
+                    ret.put("savedTo", DESTINATION_GALLERY);
+                    call.resolve(ret);
+                    return;
                 }
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

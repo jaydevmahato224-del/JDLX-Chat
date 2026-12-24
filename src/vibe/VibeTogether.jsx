@@ -1,0 +1,134 @@
+import { useEffect, useState } from 'react'
+import { ChevronDown, Crown, Headphones, Music2, Pause, Play, Volume2, VolumeX } from 'lucide-react'
+import toast from 'react-hot-toast'
+import { useChatStore } from '../store/useChatStore'
+import { useVibePlayerState } from './useVibePlayerStore'
+import { musicApi } from './vibeApi'
+import { cueIndex } from './socialCore'
+import { command, deliverTogether, muteTogether, openMusic, resumeRoom, useSocial } from './socialStore'
+import { entryPlayback, pairContext } from './together'
+import VibeArtwork from './VibeArtwork'
+
+const run = action => command(action).catch(err => toast.error(err.message))
+
+export function EntryToggle({ roomId }) {
+  const uid = useChatStore(s => s.chatUser?.id)
+  const [enabled, setEnabled] = useState(() => entryPlayback(uid, roomId))
+  return <label className="vt-option">
+    <span className="vs-copy">Auto-play on chat entry<small>Resume a joined session on this device</small></span>
+    <input type="checkbox" role="switch" checked={enabled}
+      onChange={e => setEnabled(entryPlayback(uid, roomId, e.target.checked))} />
+  </label>
+}
+
+function useTimedText(room) {
+  const { id, room_id, track_id, lyricsVersion, waiting } = room
+  const [retry, setRetry] = useState(0)
+  const [text, setText] = useState(null)
+  useEffect(() => {
+    if (!lyricsVersion || waiting) return
+    const ctrl = new AbortController()
+    const load = async () => {
+      try {
+        const data = await musicApi('/sessions/' + id, { ...pairContext(room_id), action: 'lyrics',
+          track_id, version: lyricsVersion }, 'POST', ctrl.signal)
+        if (!ctrl.signal.aborted && data.version === lyricsVersion && data.track_id === track_id) {
+          setText({ ...data, id })
+        }
+      } catch {
+        if (!ctrl.signal.aborted) setText({ id, version: lyricsVersion, track_id, failed: true })
+      }
+    }
+    load()
+    return () => ctrl.abort()
+  }, [id, room_id, track_id, lyricsVersion, waiting, retry])
+  const current = text?.id === id && text.version === lyricsVersion && text.track_id === track_id
+  return { cues: current ? text.cues : null, failed: current && text.failed,
+    retry: () => { setText(null); setRetry(n => n + 1) } }
+}
+
+function Lyrics({ room, expanded }) {
+  const { cues, failed, retry } = useTimedText(room)
+  const player = useVibePlayerState()
+  if (!room.lyricsVersion) return expanded ? <small>Synced lyrics unavailable for this recording.</small> : null
+  if (failed) return expanded ? <button type="button" className="vs-link" onClick={retry}>Lyrics unavailable · Retry</button> : null
+  const same = player.currentTrack?.social?.subject === room.id && player.currentTrack?.id === room.track_id
+  const time = same && room.playing ? player.currentTime * 1000 : room.position_ms
+  const index = cueIndex(cues || [], time)
+  const line = cues?.[index]?.[1]
+  if (!expanded) return <div className="vt-line"><Music2 size={13} />
+    <span dir="auto">{line || (cues ? 'Instrumental' : 'Loading lyrics…')}</span></div>
+  return <div className="vt-lyrics" aria-label="Synced lyrics">
+    <small dir="auto">{cues?.[index - 1]?.[1]}</small>
+    <strong dir="auto">{line || (cues ? 'Instrumental' : 'Loading lyrics…')}</strong>
+    <small dir="auto">{cues?.[index + 1]?.[1]}</small>
+  </div>
+}
+
+export function TogetherOptions({ room, uid, busy }) {
+  const hidden = useSocial(s => s.lyricsHidden)
+  const muted = useSocial(s => s.muted)
+  const failed = useSocial(s => s.deliveryFailed)
+  const admin = String(uid) === String(room.host_id)
+  const pending = room.pending
+  const incoming = pending && String(pending.from) !== String(uid)
+  return <>
+    {room.waiting ? <div className="vt-notice">
+      <Headphones size={18} />{failed ? 'Invitation could not be delivered.' : 'Waiting for your partner to join.'}
+      {failed && <button type="button" className="vs-link" onClick={deliverTogether}>Retry invite</button>}
+    </div> : <>
+      {!hidden && <Lyrics room={room} expanded />}
+      {room.needs_ready && <button className="vs-primary" type="button" disabled={busy} onClick={() => run('ready')}>Resume together</button>}
+      {!room.held && (pending ? <div className="vs-summary vt-transfer">
+        <strong>{incoming ? (admin ? 'Your partner requested music control' : 'Take over music control?') : 'Waiting for a response'}</strong>
+        <small>The song and queue stay in place. Requests expire after 30 seconds.</small>
+        <div className="vs-row">
+          {incoming && <button type="button" className="vs-primary" disabled={busy} onClick={() => run('accept')}>{admin ? 'Approve' : 'Accept'}</button>}
+          <button type="button" className="vs-secondary" disabled={busy} onClick={() => run('cancel')}>{incoming ? 'Decline' : 'Cancel request'}</button>
+        </div>
+      </div> : <button type="button" className="vs-secondary" disabled={busy}
+        onClick={() => run(admin ? 'offer' : 'request')}><Crown size={16} />{admin ? 'Pass music control' : 'Request music control'}</button>)}
+      <div className="vs-row">
+        <button type="button" className="vs-secondary" onClick={muteTogether}>{muted ? 'Unmute here' : 'Mute here'}</button>
+        {room.lyricsVersion && <button type="button" className="vs-secondary" onClick={() => useSocial.setState({ lyricsHidden: !hidden })}>
+          {hidden ? 'Show lyrics' : 'Hide lyrics'}</button>}
+      </div>
+    </>}
+    <EntryToggle roomId={room.room_id} />
+  </>
+}
+
+function ActiveBar({ room, light, compact }) {
+  const uid = useChatStore(s => s.chatUser?.id)
+  const admin = String(room.host_id) === String(uid)
+  const owner = room.members.find(m => m.id === room.host_id)
+  const { muted, lyricsHidden, connection, busy, deliveryFailed } = useSocial()
+  const incoming = room.pending && String(room.pending.from) !== String(uid)
+  const special = incoming ? (admin ? 'Control requested' : 'Control offered') :
+    deliveryFailed && room.waiting ? 'Retry invitation' : connection
+  const needsTap = connection === 'Tap to resume'
+  return <section className="vt-strip vs-theme" data-theme={light ? 'light' : 'dark'} aria-label="Vibe Together">
+    <div className="vt-top">
+      <button className="vt-info" type="button" onClick={() => openMusic('room')} aria-label="Open Vibe Together">
+        <VibeArtwork src={room.track?.cover_url} size="mini" title={room.track?.title} />
+        <span className="vs-copy"><strong>{room.track?.title || 'Vibe Together'}</strong>
+          <small>{special} · {admin ? 'You' : owner?.name || 'Partner'} · Admin</small></span>
+        <ChevronDown size={16} />
+      </button>
+      {room.needs_ready || needsTap ? <button className="vs-link" type="button" disabled={busy}
+        onClick={needsTap ? resumeRoom : () => run('ready')}>Resume</button>
+        : admin && !room.waiting && !room.held && <button type="button" className="vs-play"
+          disabled={busy || !room.track} aria-label={room.playing ? 'Pause for both' : 'Play for both'}
+          onClick={() => run(room.playing ? 'pause' : 'play')}>{room.playing ? <Pause /> : <Play />}</button>}
+      <button type="button" className="vs-icon" aria-label={muted ? 'Unmute here' : 'Mute here'}
+        aria-pressed={muted} onClick={muteTogether}>{muted ? <VolumeX size={19} /> : <Volume2 size={19} />}</button>
+    </div>
+    {!compact && !lyricsHidden && !room.waiting && <Lyrics room={room} />}
+  </section>
+}
+
+export default function TogetherBar({ roomId, ...props }) {
+  const room = useSocial(s => s.room)
+  if (room?.mode !== 'together' || String(room.room_id) !== String(roomId)) return null
+  return <ActiveBar key={room.id} room={room} {...props} />
+}

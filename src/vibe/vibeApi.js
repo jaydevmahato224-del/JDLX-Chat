@@ -56,9 +56,11 @@ export async function fetchVibeCategories({ signal } = {}) {
 export async function fetchVibeTracks({
   q = '',
   category = 'all',
+  categorySlug,
   use,
   ids,
   recommend,
+  lyrics,
   page = 1,
   limit = 24,
   signal,
@@ -68,11 +70,16 @@ export async function fetchVibeTracks({
   params.set('limit', String(Math.max(1, Math.min(50, limit))))
   if (ids) params.set('ids', ids.join(','))
   if (use) params.set('use', use)
+  if (lyrics) params.set('lyrics', '1')
   if (recommend) params.set('recommend', recommend)
   const cleanQ = String(q || '').trim()
   if (cleanQ) params.set('q', cleanQ)
   const cleanCat = String(category || 'all').trim().toLowerCase()
-  if (cleanCat && cleanCat !== 'all') {
+  // Server-managed categories can share names with legacy region filters.
+  // The category endpoint also finds older tracks with only a region tag.
+  if (categorySlug && categorySlug !== 'all') {
+    params.set('category', categorySlug)
+  } else if (cleanCat && cleanCat !== 'all') {
     const catParams = buildVibeCategoryParams(cleanCat)
     if (Object.keys(catParams).length > 0) {
       Object.entries(catParams).forEach(([k, v]) => {

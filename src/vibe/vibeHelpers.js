@@ -56,6 +56,7 @@ export function normalizeVibeTrack(raw) {
 
   return {
     id,
+    is_featured: raw.is_featured === true || raw.is_featured === 1,
     title: String(raw.title || 'Untitled Track').trim() || 'Untitled Track',
     artist_name: String(raw.artist_name || 'Independent Artist').trim() || 'Independent Artist',
     album_title: raw.album_title ? String(raw.album_title).trim() : null,

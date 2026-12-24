@@ -203,7 +203,7 @@ DEFAULT_VIBE_SETTINGS = (
     ("stream_rate_per_min", "20"),
     ("stream_rate_per_hour", "120"),
     ("daily_egress_cap_mb", "900"),
-    ("max_import_mb", "25"),
+    ("max_import_mb", "50"),
 )
 
 
@@ -338,6 +338,31 @@ def apply_migrations(conn=None) -> list[str]:
             )
             conn.commit()
             applied_names.append("3:vibe_usage_permissions")
+        if 4 not in done:
+            conn.execute("""CREATE TABLE IF NOT EXISTS vibe_track_lyrics (
+                track_id TEXT PRIMARY KEY REFERENCES vibe_tracks(id) ON DELETE CASCADE,
+                recording_key TEXT NOT NULL, version TEXT NOT NULL, cues_json TEXT NOT NULL
+            )""")
+            conn.execute(
+                "INSERT OR IGNORE INTO vibe_schema_migrations (version,name,applied_at) VALUES (4,?,?)",
+                ("vibe_timed_lyrics", now),
+            )
+            conn.commit()
+            applied_names.append("4:vibe_timed_lyrics")
+        if 5 not in done:
+            # Raise the default per-file import cap from 25 MB to 50 MB.
+            # Only rows still holding the old default are bumped; a value an
+            # admin deliberately set in Vibe Settings is preserved.
+            conn.execute(
+                "UPDATE vibe_settings SET value = '50', updated_at = ? WHERE key = 'max_import_mb' AND value = '25'",
+                (now,),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO vibe_schema_migrations (version,name,applied_at) VALUES (5,?,?)",
+                ("vibe_max_import_50mb_default", now),
+            )
+            conn.commit()
+            applied_names.append("5:vibe_max_import_50mb_default")
         return applied_names
     finally:
         if owns_conn:

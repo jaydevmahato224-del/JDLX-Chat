@@ -56,14 +56,43 @@ test('albums preserve ordering, reply boundaries and separate incoming photos fr
   })
   const groups = groupChatMessages([
     photo(1, mine, 0), photo(2, peer, 1, { username: mine.username }),
-    photo(3, peer, 61), photo(4, peer, 121), photo(5, peer, 182),
-    photo(6, peer, 183, { reply_to_id: 1 }), photo(7, peer, 184, { _locked: true }),
-    photo(8, mine, 185), photo(9, mine, 186, { sender_type: 'specialist' }),
+    photo(3, peer, 16), photo(4, peer, 32), photo(5, peer, 40),
+    photo(6, peer, 41, { reply_to_id: 1 }), photo(7, peer, 42, { _locked: true }),
+    photo(8, mine, 43), photo(9, mine, 44, { sender_type: 'specialist' }),
   ])
-  assert.deepEqual(groups.map(g => g.id), [1, 'album-2', 5, 6, 7, 8, 9])
+  // 2->3 gap is exactly the 15s window (joins); 3->4 gap of 16s breaks the
+  // album; 4->5 gap of 8s starts a new one. Reply/locked/sender boundaries
+  // behave as before.
+  assert.deepEqual(groups.map(g => g.id), [1, 'album-2', 'album-4', 6, 7, 8, 9])
   assert.deepEqual(groups.map(g => fromMe(g.message)), [true, false, false, false, false, true, false])
-  assert.deepEqual(groups[1].messages.map(m => m.id), [2, 3, 4])
-  assert.equal(groups[1].lastMessage.id, 4)
+  assert.deepEqual(groups[1].messages.map(m => m.id), [2, 3])
+  assert.equal(groups[1].lastMessage.id, 3)
+  assert.deepEqual(groups[2].messages.map(m => m.id), [4, 5])
+})
+
+test('separately sent captioned photos stay separate; one batch still forms an album', () => {
+  const photo = (id, seconds, caption) => ({
+    ...mine, id, media_url: '/test.png', message_type: 'image', message: caption,
+    created_at: new Date(seconds * 1000).toISOString(),
+  })
+  // Two individual sends ~45s apart (attach -> caption -> send each time)
+  // must not merge into one album with joined captions.
+  const separate = groupChatMessages([
+    photo(10, 100, 'first photo comment'),
+    photo(11, 145, 'second photo comment'),
+  ])
+  assert.deepEqual(separate.map(g => g.id), [10, 11])
+  assert.deepEqual(separate.map(g => g.type), ['single', 'single'])
+
+  // Photos sent together from one preview sheet commit back-to-back and
+  // still form a single album.
+  const batch = groupChatMessages([
+    photo(20, 200, 'batch one'),
+    photo(21, 202, 'batch two'),
+    photo(22, 205, ''),
+  ])
+  assert.deepEqual(batch.map(g => g.id), ['album-20'])
+  assert.deepEqual(batch[0].messages.map(m => m.id), [20, 21, 22])
 })
 
 test('direct chats resolve by id and disambiguate equal display names only', () => {

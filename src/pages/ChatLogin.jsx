@@ -34,7 +34,7 @@ import { useShallow } from 'zustand/react/shallow'
 import { useChatStore } from '../store/useChatStore'
 import { API_BASE_URL, isCapacitorNative } from '../config'
 import { CHAT_WEBSITE } from '../utils/chatWebsite'
-import { apiFetch, persistNativeRefreshSession } from '../utils/apiFetch'
+import { apiFetch, prepareChatSignIn } from '../utils/apiFetch'
 import {
   executeAuthSubmission,
   mapOAuthErrorMessage,
@@ -79,7 +79,7 @@ async function exchangeOAuthHandoff(code, verifier) {
     'Could not complete Google sign-in.',
     { retryOnTransient: false }
   )
-  await persistNativeRefreshSession(data)
+  await prepareChatSignIn(data)
   return data
 }
 

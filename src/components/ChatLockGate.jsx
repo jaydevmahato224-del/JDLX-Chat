@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ArrowLeft, Fingerprint, Loader2, Lock, X } from 'lucide-react'
+import { AlertCircle, ArrowLeft, Fingerprint, Loader2, Lock, LockOpen, X } from 'lucide-react'
 import {
   APP_LOCK_MAX_ATTEMPTS,
   checkBiometricAvailable,
@@ -37,6 +37,8 @@ export default function ChatLockGate({
   const [pin, setPin] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [shaking, setShaking] = useState(false)
+  const pinCheckInFlightRef = useRef(false)
   const [biometricOffered, setBiometricOffered] = useState(false)
   const [lockoutUntil, setLockoutUntil] = useState(() => getPinLockoutState().lockoutUntil)
   const [nowTick, setNowTick] = useState(() => Date.now())
@@ -92,35 +94,103 @@ export default function ChatLockGate({
     return undefined
   }, [pinConfigured, tryBiometric])
 
-  const submitPin = async (e) => {
-    e.preventDefault()
-    if (!pinConfigured || busy || !pin || Math.max(lockoutUntil, getPinLockoutState().lockoutUntil) > Date.now()) return
+  // Shared PIN verification for both gate actions (session unlock and
+  // permanent lock removal). Removal is never offered without the same
+  // credential check — including lockout accounting — as unlocking.
+  // `candidatePin` is explicit so auto-submit from the change handler can
+  // verify the just-typed value before React state has committed it.
+  const verifyEnteredPin = async (candidatePin = pin) => {
+    if (!pinConfigured || busy || pinCheckInFlightRef.current || !candidatePin || Math.max(lockoutUntil, getPinLockoutState().lockoutUntil) > Date.now()) return false
+    pinCheckInFlightRef.current = true
     setBusy(true)
     setError('')
     try {
-      const ok = await verifyAppLockPin(pin)
-      if (!mountedRef.current) return
+      const ok = await verifyAppLockPin(candidatePin)
+      if (!mountedRef.current) return false
       if (ok) {
         resetPinLockout()
-        unlockChatInSession(roomId)
-        setPin('')
-        onUnlocked?.(conv)
-      } else {
-        const res = recordPinFailure()
-        setPin('')
-        if (res.lockedOut) {
-          setLockoutUntil(res.lockoutUntil)
-          setNowTick(Date.now())
-          setError('Too many incorrect attempts. Wait 30 seconds and try again.')
-        } else {
-          setError(`Incorrect PIN. ${APP_LOCK_MAX_ATTEMPTS - res.attempts} attempt${APP_LOCK_MAX_ATTEMPTS - res.attempts === 1 ? '' : 's'} left.`)
-        }
+        return true
       }
+      const res = recordPinFailure()
+      setPin((cur) => (cur === candidatePin ? '' : cur))
+      setShaking(true)
+      if (res.lockedOut) {
+        setLockoutUntil(res.lockoutUntil)
+        setNowTick(Date.now())
+        setError('Too many incorrect attempts. Wait 30 seconds and try again.')
+      } else {
+        setError(`Incorrect PIN. ${APP_LOCK_MAX_ATTEMPTS - res.attempts} attempt${APP_LOCK_MAX_ATTEMPTS - res.attempts === 1 ? '' : 's'} left.`)
+      }
+      return false
     } catch {
-      if (mountedRef.current) setError('Could not verify PIN. Try again.')
+      if (mountedRef.current) {
+        setError('Could not verify PIN. Try again.')
+        setShaking(true)
+      }
+      return false
     } finally {
+      pinCheckInFlightRef.current = false
       if (mountedRef.current) setBusy(false)
     }
+  }
+
+  const completeSessionUnlock = () => {
+    unlockChatInSession(roomId)
+    setPin('')
+    onUnlocked?.(conv)
+  }
+
+  // Auto-submit for a complete entry (manual tap shares this path). If a
+  // silent probe is mid-flight, retry once it settles instead of dropping
+  // the submission.
+  const autoSubmitPin = async (candidatePin) => {
+    if (pinCheckInFlightRef.current) {
+      setTimeout(() => { if (mountedRef.current) void autoSubmitPin(candidatePin) }, 40)
+      return
+    }
+    if (!(await verifyEnteredPin(candidatePin))) return
+    completeSessionUnlock()
+  }
+
+  // Silent check while the user may still be typing a 5–6 digit PIN: a match
+  // opens the chat instantly; a mismatch is ignored (no attempt recorded, no
+  // error shown) because the entry is not finished yet. Recorded lockout
+  // accounting is unchanged — it applies to auto-submit at 6 digits and to
+  // every manual Unlock tap.
+  const probeEnteredPin = async (candidatePin) => {
+    if (!pinConfigured || pinCheckInFlightRef.current || busy || lockedOut) return
+    pinCheckInFlightRef.current = true
+    try {
+      const ok = await verifyAppLockPin(candidatePin)
+      if (!ok || !mountedRef.current) return
+      if (getPinLockoutState().lockoutUntil > Date.now()) return
+      resetPinLockout()
+      completeSessionUnlock()
+    } catch {
+      /* silent probe: manual unlock remains available */
+    } finally {
+      pinCheckInFlightRef.current = false
+    }
+  }
+
+  const handlePinChange = (e) => {
+    const next = e.target.value.replace(/\D/g, '').slice(0, 6)
+    setPin(next)
+    setError('')
+    if (!pinConfigured || next.length < 4 || lockedOut) return
+    if (next.length === 6) void autoSubmitPin(next)
+    else void probeEnteredPin(next)
+  }
+
+  const submitPin = async (e) => {
+    e.preventDefault()
+    void autoSubmitPin(pin)
+  }
+
+  const removeLockWithPin = async () => {
+    if (!(await verifyEnteredPin())) return
+    setPin('')
+    onRemoveLock?.(conv)
   }
 
   const avatarSrc = conv?.contact_avatar || conv?.other_user?.profile_image || conv?.avatar || ''
@@ -212,13 +282,17 @@ export default function ChatLockGate({
               placeholder="Enter your PIN"
               value={pin}
               disabled={busy || lockedOut}
-              onChange={(e) => { setPin(e.target.value.replace(/\D/g, '').slice(0, 6)); setError('') }}
-              className={`min-h-11 w-full rounded-xl border bg-transparent px-3 text-center text-base tracking-[0.3em] outline-none focus:border-amber-500 ${
+              onChange={handlePinChange}
+              onAnimationEnd={() => setShaking(false)}
+              className={`min-h-11 w-full rounded-xl border bg-transparent px-3 text-center text-base tracking-[0.3em] outline-none focus:border-amber-500 ${shaking ? 'animate-shake ' : ''}${
                 isLight ? 'border-slate-300' : 'border-white/15'
               }`}
             />
             {error ? (
-              <p role="alert" className="text-center text-[12px] font-semibold text-rose-500">{error}</p>
+              <p role="alert" className="flex items-center justify-center gap-1.5 text-center text-[12px] font-semibold text-rose-500">
+                <AlertCircle size={13} className="shrink-0" />
+                <span>{error}</span>
+              </p>
             ) : null}
             <button
               type="submit"
@@ -242,6 +316,20 @@ export default function ChatLockGate({
               </button>
             ) : null}
           </form>
+          {onRemoveLock && (
+            <button
+              type="button"
+              disabled={busy || lockedOut || pin.length < 4}
+              onClick={removeLockWithPin}
+              title="Enter your PIN above, then remove this chat's lock permanently"
+              className={`mt-3 flex items-center gap-1.5 text-[12px] font-bold active:scale-95 transition disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer ${
+                isLight ? 'text-slate-600 hover:text-slate-900' : 'text-zinc-300 hover:text-white'
+              }`}
+            >
+              <LockOpen size={14} />
+              Remove lock
+            </button>
+          )}
         </>
       )}
       </div>

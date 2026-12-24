@@ -1,0 +1,246 @@
+"""Vibe Together. Direct sessions have fixed participants and explicit handover."""
+import json
+import re
+import uuid
+from contextlib import closing
+
+from chat_innovation_routes import _are_friends_unblocked, _load_feature_flags
+from chat_routes import get_chat_room_for_user
+from listening import (LEASE, LIFETIME, apply_host_action, now_ms, session_access,
+                       signal, snapshot)
+from social_music import integer, licensed, require, track_id
+from vibe.permissions import RIGHTS, permitted_sql
+from vibe.rate_limit import check_vibe_rate_limit
+from vibe.routes import _open_ready_vibe_db, _read_settings, _vibe_unavailable_response
+
+INVITE_MS = 120000
+STALE_MS = 15000
+START_MS = 1500
+OFFER_MS = 30000
+TRANSPORT = ("play", "pause", "seek", "change", "enqueue", "remove", "next", "finished")
+EXIT = ("leave", "decline", "end")
+
+
+def _device(body):
+    key = body.get("device")
+    require(isinstance(key, str) and re.fullmatch("[a-f0-9]{32}", key))
+    return key
+
+
+def _scope(body, room_id):
+    require(body.get("mode") == "together" and integer(body.get("room_id")) == room_id,
+            "Open Vibe Together in the original chat.")
+
+
+def _live(room, members, now):
+    require(len(members) == 2, "This chat is unavailable.")
+    for member in members.values():
+        if member["state"] == "invited":
+            require(now - member["invited_ms"] < INVITE_MS, "Invitation expired.", 410)
+        else:
+            require(now - member["seen_ms"] < LEASE, "Session expired.", 410)
+
+
+def _lease(state, uid, body):
+    require(state["devices"].get(str(uid)) == _device(body),
+            "Vibe Together is active on another device.", 403)
+
+
+def check_stream(uid, room, members, flags, context):
+    now = now_ms()
+    require(flags.get("music_chat_listen"))
+    _scope(context, room["direct_room_id"])
+    _live(room, members, now)
+    state = json.loads(room["together_json"])
+    _lease(state, uid, context)
+    require(not state["hold"] and all(m["state"] == "joined" and now - m["seen_ms"] < STALE_MS
+                                     for m in members.values()))
+
+
+def _lyrics(tid, version):
+    with closing(_open_ready_vibe_db()) as conn:
+        require(not _vibe_unavailable_response(_read_settings(conn)), "Music unavailable.", 503)
+        row = conn.execute(f"""SELECT y.cues_json FROM vibe_track_lyrics y
+            JOIN vibe_tracks t ON t.id=y.track_id AND t.audio_object_key=y.recording_key
+            JOIN vibe_track_licenses l ON l.track_id=t.id
+            WHERE t.id=? AND y.version=? AND t.status='published' AND t.is_active=1
+              AND l.license_status='verified' AND (l.usage_mask & {RIGHTS['lyrics']})!=0
+              AND {permitted_sql('listen')}""", (tid, version)).fetchone()
+        require(row, "Lyrics unavailable.", 404)
+        return {"track_id": tid, "version": version, "cues": json.loads(row["cues_json"])}
+
+
+def _preview(room, me, tracks):
+    return {"id": room["id"], "state": me["state"], "mode": "together",
+            "room_id": room["direct_room_id"], "revision": room["revision"],
+            "track": tracks.get(room["track_id"])}
+
+
+def _result(room, uid, members, state, tracks):
+    result = snapshot(room, members[uid], members, tracks)
+    pending = state.get("pending")
+    waiting = any(m["state"] == "invited" for m in members.values())
+    result.update(mode="together", room_id=room["direct_room_id"], waiting=waiting,
+                  held=bool(state["hold"]), needs_ready=uid in state["hold"],
+                  pending=pending if pending and pending["until"] > now_ms() else None,
+                  control_version=state["control_version"])
+    return result
+
+
+def create_pair(db, uid, body, tid):
+    flags = _load_feature_flags(db.cursor())
+    require(flags.get("music_chat_listen"))
+    rid = integer(body.get("room_id"))
+    _scope(body, rid)
+    device = _device(body)
+    chat, allowed = get_chat_room_for_user(db.cursor(), rid, uid)
+    require(allowed and chat["room_type"] == "direct" and chat["status"] != "deleted")
+    peer = chat["user_two_id"] if chat["user_id"] == uid else chat["user_id"]
+    require(peer and peer != uid and _are_friends_unblocked(db.cursor(), uid, peer))
+    require(db.execute("SELECT 1 FROM chat_users WHERE id=? AND is_active=1", (peer,)).fetchone())
+    now = now_ms()
+    # Expiry releases the partial unique index without ever changing the scope.
+    db.execute("""UPDATE chat_music_sessions SET ended=1,playing=0,together_json=NULL,revision=revision+1
+        WHERE direct_room_id=? AND ended=0 AND (expires_ms<=? OR EXISTS (
+        SELECT 1 FROM chat_music_members m WHERE m.session_id=chat_music_sessions.id AND (
+        (m.state='joined' AND m.seen_ms<=?) OR (m.state='invited' AND m.invited_ms<=?))))""",
+        (rid, now, now-LEASE, now-INVITE_MS))
+    active = db.execute("SELECT id FROM chat_music_sessions WHERE direct_room_id=? AND ended=0", (rid,)).fetchone()
+    if active:
+        room, me, members = session_access(db, uid, active["id"])
+        _live(room, members, now)
+        return dict(_preview(room, me, licensed([room["track_id"]], "listen")), existing=True)
+    require(check_vibe_rate_limit("together_invite", f"{uid}:{rid}", 2, 120),
+            "Wait before inviting again.", 429)
+    tracks = licensed([tid], "listen", lyrics=flags.get("music_lyrics"))
+    require(tid in tracks, "Song unavailable.", 404)
+    sid = uuid.uuid4().hex
+    state = {"devices": {str(uid): device}, "hold": [], "control_version": 1}
+    created = db.execute("""INSERT OR IGNORE INTO chat_music_sessions
+        (id,host_id,track_id,anchor_ms,expires_ms,direct_room_id,together_json)
+        VALUES (?,?,?,?,?,?,?) RETURNING id""",
+        (sid, uid, tid, now, now+LIFETIME, rid, json.dumps(state))).fetchone()
+    require(created, "An invitation already exists. Open it in this chat.", 409)
+    db.execute("""INSERT INTO chat_music_members(session_id,user_id,invited_by,room_id,state,seen_ms,invited_ms)
+        VALUES(?,?,NULL,?,'joined',?,?),(?,?,?,?,'invited',0,?)""",
+        (sid, uid, rid, now, now, sid, peer, uid, rid, now))
+    room, _, members = session_access(db, uid, sid)
+    return _result(room, uid, members, state, tracks)
+
+
+def _hold(room, state, uid, now):
+    if uid not in state["hold"]:
+        state["hold"].append(uid)
+    state.pop("pending", None)
+    if room["playing"]:
+        state["resume"] = True
+        room["position_ms"] += max(0, now - room["anchor_ms"])
+        room.update(playing=0, anchor_ms=now)
+
+
+def pair_action(db, uid, body, room, me, members, action, flags):
+    require(flags.get("music_chat_listen") or action in EXIT)
+    _scope(body, room["direct_room_id"])
+    now = now_ms()
+    _live(room, members, now)
+    sid = room["id"]
+    state = json.loads(room["together_json"])
+    peer = next(i for i in members if i != uid)
+    host = uid == room["host_id"]
+    joined = me["state"] == "joined"
+    both = joined and members[peer]["state"] == "joined"
+    tid = room["track_id"]
+    if action == "preview":
+        return _preview(room, me, licensed([tid], "listen"))
+    if action in ("join", "decline"):
+        require(not joined)
+    else:
+        require(joined)
+        if action != "claim":
+            _lease(state, uid, body)
+    if action == "lyrics":
+        require(both and flags.get("music_lyrics") and body.get("track_id") == tid)
+        version = body.get("version")
+        require(isinstance(version, str) and re.fullmatch("[a-f0-9]{32}", version))
+        return _lyrics(tid, version)
+    if action != "sync":
+        require(integer(body.get("revision")) == room["revision"], "Room changed. Please retry.", 409)
+        require(check_vibe_rate_limit("listen_action", str(uid), 60, 60), "Too many room actions.", 429)
+    ids = {tid, *json.loads(room["queue_json"])}
+    if action in ("change", "enqueue"):
+        ids.add(track_id(body.get("track_id")))
+    tracks = {} if action in EXIT else licensed(ids, "listen", lyrics=flags.get("music_lyrics"))
+    change = action != "sync"
+    if action in EXIT:
+        require(action != "end" or host)
+        room.update(ended=1, playing=0)
+    else:
+        for user, member in members.items():
+            if member["state"] == "joined" and now-member["seen_ms"] >= STALE_MS and user not in state["hold"]:
+                _hold(room, state, user, now)
+                change = True
+        if action in ("join", "claim"):
+            require(action != "join" or tid in tracks, "Song unavailable.", 404)
+            state["devices"][str(uid)] = _device(body)
+            if action == "claim":
+                _hold(room, state, uid, now)
+            elif not state["hold"]:
+                room.update(playing=1, anchor_ms=now+START_MS)
+            else:
+                state["resume"] = True
+            me["state"] = "joined"
+        elif action == "hold":
+            _hold(room, state, uid, now)
+        elif action == "ready":
+            require(uid in state["hold"], "Already ready.", 409)
+            state["hold"] = [i for i in state["hold"] if i != uid]
+            if not state["hold"] and state.pop("resume", False) and both and tid in tracks:
+                room.update(playing=1, anchor_ms=now+START_MS)
+        elif action in ("offer", "request", "accept", "cancel"):
+            require(both and not state["hold"], "Wait for both listeners.", 409)
+            pending = state.get("pending")
+            valid = pending and pending["until"] > now
+            if action in ("offer", "request"):
+                require(host == (action == "offer"))
+                require(not valid, "A request is already pending.", 409)
+                require(check_vibe_rate_limit("together_control", str(uid), 5, 60),
+                        "Wait before requesting control again.", 429)
+                state["pending"] = {"from": uid, "until": now+OFFER_MS}
+            else:
+                require(valid, "Request expired.", 409)
+                if action == "accept":
+                    require(pending["from"] == peer)
+                    room["host_id"] = peer if host else uid
+                    state["control_version"] += 1
+                state.pop("pending")
+        elif action in TRANSPORT:
+            require(host and body.get("control_version") == state["control_version"])
+            require(both and not state["hold"], "Wait for both listeners.", 409)
+            apply_host_action(room, body, members, tracks, now)
+            if room["playing"] and action in ("play", "change", "next", "finished"):
+                room["anchor_ms"] = now+START_MS
+        else:
+            require(action == "sync", "Invalid command.", 400)
+        if room["track_id"] not in tracks and room["playing"]:
+            room.update(playing=0, position_ms=0, anchor_ms=now)
+            change = True
+
+    if change:
+        changed = db.execute("""UPDATE chat_music_sessions SET host_id=?,track_id=?,playing=?,
+            position_ms=?,anchor_ms=?,queue_json=?,queue_version=?,ended=?,together_json=?,revision=revision+1
+            WHERE id=? AND revision=? AND ended=0 AND expires_ms>? RETURNING revision""",
+            (room["host_id"], room["track_id"], room["playing"], room["position_ms"], room["anchor_ms"],
+             room["queue_json"], room["queue_version"], room["ended"], None if room["ended"] else json.dumps(state),
+             sid, room["revision"], now)).fetchone()
+        require(changed, "Room changed. Please retry.", 409)
+        room["revision"] += 1
+    if not room["ended"] and (action in ("join", "claim") or now-me["seen_ms"] >= 3000):
+        me["seen_ms"] = now
+        db.execute("""UPDATE chat_music_members SET state='joined',seen_ms=?
+            WHERE session_id=? AND user_id=? AND seen_ms<?""", (now, sid, uid, now))
+    db.commit()
+    if change:
+        signal([peer, uid] if action == "claim" else [peer])
+    if room["ended"]:
+        return {"state": "ended"}
+    return _result(room, uid, members, state, tracks)

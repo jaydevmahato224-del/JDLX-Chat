@@ -5202,14 +5202,16 @@ export default function AdminPanel({
 
               <section className="mb-8 rounded-2xl border border-white/10 bg-[#0f1114] p-5">
                 <h3 className="font-bold text-white">Vibe social features</h3>
-                <p className="mt-1 text-xs text-slate-400">Only tracks with matching grants in License Verification are eligible.</p>
+                <p className="mt-1 text-xs text-slate-400">Only tracks with matching grants in License Verification are eligible. Vibe Together requires Listen Together. Synced lyrics also require approved timed text.</p>
                 <div className="mt-4 flex flex-wrap gap-2">
-                  {['share', 'profile', 'mood', 'listen', 'status'].map((use, i) => {
+                  {Object.entries({ share: 'Chat sharing', profile: 'Profile song', mood: 'Mood song',
+                    listen: 'Listen Together', status: 'Music status', chat_listen: 'Vibe Together',
+                    lyrics: 'Synced lyrics' }).map(([use, label]) => {
                     const key = 'music_' + use
                     return <button key={key} disabled={featureFlagsLoading || !(key in featureFlags)}
                       className="rounded-xl border border-white/15 px-3 py-2 text-xs font-bold text-white aria-pressed:bg-amber-400 aria-pressed:text-black"
                       aria-pressed={!!featureFlags[key]} onClick={() => toggleFeatureFlag(key, !!featureFlags[key])}>
-                      {['Chat sharing','Profile song','Mood song','Listen Together','Music status'][i]} · {featureFlags[key] ? 'ON' : 'OFF'}
+                      {label} · {featureFlags[key] ? 'ON' : 'OFF'}
                     </button>
                   })}
                 </div>

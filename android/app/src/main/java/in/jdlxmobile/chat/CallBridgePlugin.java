@@ -488,11 +488,11 @@ public class CallBridgePlugin extends Plugin {
         synchronized (NATIVE_REFRESH_LOCK) {
             for (int attempt = 0; attempt < 2; attempt++) {
                 String encoded = encryptRefreshToken(trimmed);
-                if (encoded != null) {
-                    return CallNotificationHelper.prefs(context)
+                if (encoded != null && CallNotificationHelper.prefs(context)
                         .edit()
                         .putString(PREF_REFRESH_TOKEN, encoded)
-                        .commit();
+                        .commit()) {
+                    return true;
                 }
                 if (attempt == 0) {
                     try {
@@ -503,6 +503,9 @@ public class CallBridgePlugin extends Plugin {
                     }
                 }
             }
+            // The previous value was rotated. Do not let quick replies submit
+            // it after the replay grace period if the replacement write failed.
+            CallNotificationHelper.prefs(context).edit().remove(PREF_REFRESH_TOKEN).commit();
             return false;
         }
     }
@@ -514,20 +517,9 @@ public class CallBridgePlugin extends Plugin {
             call.reject("Refresh token is empty");
             return;
         }
-        boolean saved;
-        synchronized (NATIVE_REFRESH_LOCK) {
-            String encoded = encryptRefreshToken(token.trim());
-            if (encoded == null) {
-                saved = false;
-            } else {
-                CallNotificationHelper.prefs(getContext())
-                    .edit()
-                    .putString(PREF_REFRESH_TOKEN, encoded)
-                    .commit();
-                flushWebViewCookies();
-                saved = true;
-            }
-        }
+        boolean saved = saveStoredRefreshToken(getContext(), token);
+        // Keep the server-issued HttpOnly cookie durable as a fallback too.
+        flushWebViewCookies();
         if (!saved) {
             call.reject("Device secure storage is unavailable");
             return;

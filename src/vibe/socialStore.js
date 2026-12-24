@@ -4,9 +4,11 @@ import { useChatStore } from '../store/useChatStore'
 import { buildAccountPrefKey } from '../utils/accountPrefsStorage'
 import { vibePlayer } from './useVibePlayerStore'
 import { musicApi, normalizeVibeTrack } from './vibeApi'
-import { canRetryTransport, clockSample, driftCorrection, roomPosition } from './socialCore'
+import { canRetryTransport, clockSample, driftCorrection, roomPosition, togetherMessage } from './socialCore'
+import { entryPlayback, pairContext } from './together'
 
-const initial = { panel: null, room: null, connection: '', busy: false, profileVersion: 0 }
+const initial = { panel: null, room: null, connection: '', busy: false, profileVersion: 0,
+  muted: false, lyricsHidden: false, away: false, deliveryFailed: false }
 export const useSocial = create(() => initial)
 const get = useSocial.getState
 const set = useSocial.setState
@@ -22,6 +24,7 @@ export function favouriteIds(uid) {
 
 export function openMusic(view, options = {}) {
   if (view === 'room' && !get().room) return
+  if (view === 'room' && get().away) view = 'switch'
   set({ panel: view ? { ...options, view } : null })
 }
 
@@ -47,13 +50,27 @@ let lastAligned = 0
 let stalledSince = 0
 let suspended = false
 let reconnecting = false
+let scheduledStart
+let holdPending = false
+let autoReady = false
+let leftChat = false
+const scoped = room => room.mode === 'together' ? pairContext(room.room_id) : {}
+
+export function muteTogether() {
+  const muted = !get().muted
+  vibePlayer.muteRoom(muted)
+  set({ muted })
+}
 
 function disconnect() {
   generation++
+  clearTimeout(scheduledStart)
+  holdPending = autoReady = leftChat = false
   syncing = refreshPending = finishing = needTap = reconnecting = false
   lastSync = lastAligned = stalledSince = 0
   vibePlayer.setRoom(null)
-  set({ room: null, busy: false, connection: '', panel: null })
+  set({ room: null, busy: false, connection: '', panel: null, away: false, muted: false,
+    lyricsHidden: false, deliveryFailed: false })
 }
 
 export function resetSocial() {
@@ -74,7 +91,8 @@ function ended() {
 
 function align() {
   const { room } = get()
-  if (!room || suspended) return
+  clearTimeout(scheduledStart)
+  if (!room || suspended || holdPending) return
   if (performance.now() + room.offset >= room.expires_ms) {
     disconnect()
     toast('Listening room expired.')
@@ -85,7 +103,8 @@ function align() {
   const setConnection = connection => {
     if (get().connection !== connection) set({ connection })
   }
-  const stale = !navigator.onLine || performance.now() - lastSync > MAX_SYNC_AGE_MS
+  const direct = room.mode === 'together'
+  const stale = !navigator.onLine || performance.now() - lastSync > (direct ? 15000 : MAX_SYNC_AGE_MS)
   if (!room.playing || !room.track || stale) {
     if (state.status !== 'paused' && state.currentTrack) vibePlayer.pause()
     if (!room.track || !same) {
@@ -93,7 +112,22 @@ function align() {
     }
     if (!room.track) setConnection('Track unavailable')
     else if (stale) setConnection('Reconnecting')
+    else if (room.waiting) setConnection('Invitation pending')
+    else if (room.needs_ready) setConnection('Tap to return')
+    else if (room.held) setConnection('Waiting for partner')
     else setConnection('Paused')
+    return
+  }
+  const playNew = (startSeconds, startAt = null) => {
+    const track = { ...room.track, social: { use: 'listen', subject: room.id, ...scoped(room) } }
+    vibePlayer.playTrack(track, [track], { startSeconds, startAt })
+  }
+  const delay = room.anchor_ms - (performance.now() + room.offset)
+  if (direct && delay > 0) {
+    if (!same && !needTap) playNew(room.position_ms / 1000, room.anchor_ms - room.offset)
+    else if (state.status === 'playing' || state.status === 'buffering') vibePlayer.pause()
+    setConnection('Starting together')
+    scheduledStart = setTimeout(align, Math.ceil(delay))
     return
   }
   if (finishing) {
@@ -112,8 +146,7 @@ function align() {
   }
   if (!same) {
     setConnection('Synchronizing')
-    const track = { ...room.track, social: { use: 'listen', subject: room.id } }
-    vibePlayer.playTrack(track, [track], { startSeconds: target })
+    playNew(target, direct ? performance.now() : null)
     return
   }
   if (state.error) {
@@ -131,7 +164,7 @@ function align() {
       lastAligned = performance.now()
       vibePlayer.seekTo(target, true)
     }
-    setConnection(reconnecting ? 'Reconnecting' : seek ? 'Synchronizing' : 'In sync')
+    setConnection(reconnecting ? 'Reconnecting' : seek || (direct && Math.abs(delta) >= 0.25) ? 'Synchronizing' : 'In sync')
   } else {
     setConnection('Buffering')
     stalledSince ||= performance.now()
@@ -172,15 +205,68 @@ function receive(data, start) {
   lastSync = performance.now()
   const room = {
     ...data, requested: start, ...clockSample(prev, start, lastSync, data),
+    lyricsVersion: data.track?.lyrics_version,
     track: normalizeVibeTrack(data.track),
     queue: data.queue.map(t => t.unavailable ? t : normalizeVibeTrack(t)),
   }
   if (!prev) vibePlayer.setRoom({
-    id: room.id, ended, open: () => openMusic('room'),
+    id: room.id, together: room.mode === 'together', ended, open: () => openMusic('room'),
     interrupt: () => { needTap = true; set({ connection: 'Tap to resume' }) },
   })
-  set({ room, ...(!prev ? { panel: { view: 'room' } } : {}) })
+  set({ room, ...(!prev ? { panel: room.mode === 'together' ? null : { view: 'room' } } : {}) })
   align()
+}
+
+export async function deliverTogether() {
+  const { room } = get()
+  if (room?.mode !== 'together' || !room.waiting) return
+  const epoch = generation
+  set({ deliveryFailed: false })
+  try {
+    const result = await useChatStore.getState().sendRoomMessage(room.room_id, togetherMessage(room.id), null, 'text')
+    if (!result?.success) throw new Error(result?.error || 'Could not send invitation.')
+  } catch (err) {
+    if (epoch === generation) {
+      set({ deliveryFailed: true })
+      toast.error(err.message)
+    }
+  }
+}
+
+export async function startTogether(roomId, trackId, invitation) {
+  if (get().busy) return
+  if (get().room) return openMusic('room')
+  const epoch = generation
+  const uid = account()
+  const panel = get().panel
+  const context = pairContext(roomId)
+  const active = () => epoch === generation && uid === account() && get().panel === panel &&
+    String(useChatStore.getState().activeRoomId) === String(roomId) && !suspended
+  if (!active()) return
+  const start = performance.now()
+  set({ busy: true })
+  try {
+    const data = invitation
+      ? await musicApi('/sessions/' + invitation.id, { ...context, revision: invitation.revision,
+        action: invitation.state === 'joined' ? 'claim' : 'join' })
+      : await musicApi('/sessions', { ...context, track_id: trackId })
+    if (data.existing) {
+      if (active()) openMusic('invitation', { sid: data.id, together: true, roomId })
+      return
+    }
+    if (!active()) {
+      if (uid === account()) musicApi('/sessions/' + data.id, { ...context,
+        action: invitation ? 'hold' : 'end', revision: data.revision }).catch(() => {})
+      return
+    }
+    receive(data, start)
+    if (!invitation) await deliverTogether()
+  } finally {
+    if (epoch === generation) {
+      set({ busy: false })
+      flushRefresh()
+    }
+  }
 }
 
 export async function startRoom(trackId, sid) {
@@ -215,6 +301,18 @@ export async function startRoom(trackId, sid) {
 // Collapse hints received during a request into one trailing refresh. A hint
 // can describe a change committed just after the server read our snapshot.
 function flushRefresh() {
+  if (get().busy || syncing) return
+  if (holdPending && get().room?.mode === 'together') {
+    holdPending = false
+    command('hold').catch(() => {})
+    return
+  }
+  if (autoReady && !suspended && get().room?.needs_ready) {
+    autoReady = false
+    command('ready').catch(() => {})
+    return
+  }
+  if (!refreshPending && !suspended) autoReady = false
   if (refreshPending && !syncing && !get().busy) syncRoom()
 }
 
@@ -230,13 +328,13 @@ export async function syncRoom() {
   const epoch = generation
   const start = performance.now()
   try {
-    const data = await musicApi('/sessions/' + room.id, {})
+    const data = await musicApi('/sessions/' + room.id, scoped(room))
     if (epoch === generation && data.state === 'joined') receive(data, start)
   } catch (err) {
     if (epoch !== generation) return
     if ([401, 403, 404, 410].includes(err.status)) {
       disconnect()
-      toast(err.message)
+      toast(room.mode === 'together' && err.status === 404 ? 'Vibe Together ended' : err.message)
     } else {
       reconnecting = true
       set({ connection: 'Reconnecting' })
@@ -254,7 +352,11 @@ export async function command(action, params = {}) {
   if (!room || busy) throw new Error('Wait for the room to sync.')
   const epoch = generation
   const path = '/sessions/' + room.id
-  const send = revision => musicApi(path, { ...params, action, revision })
+  if (room.mode === 'together' && suspended && !['hold','leave','end'].includes(action)) {
+    throw new Error('Return to the original chat to use Vibe Together.')
+  }
+  const send = revision => musicApi(path, { ...params, ...scoped(room), action, revision,
+    control_version: room.control_version })
   let start = performance.now()
   set({ busy: true })
   try {
@@ -262,17 +364,25 @@ export async function command(action, params = {}) {
     try {
       data = await send(room.revision)
     } catch (error) {
-      if (epoch !== generation || error.status !== 409 || !['play', 'pause', 'seek'].includes(action)) throw error
-      const latest = await musicApi(path, {})
-      if (epoch !== generation || !canRetryTransport(action, room, latest)) throw error
+      const directExit = room.mode === 'together' && ['hold', 'leave'].includes(action)
+      if (epoch !== generation || error.status !== 409 || (!directExit && !['play', 'pause', 'seek'].includes(action))) throw error
+      const latest = await musicApi(path, scoped(room))
+      if (epoch !== generation || (!directExit && !canRetryTransport(action, room, latest))) throw error
       start = performance.now()
       data = await send(latest.revision)
     }
     if (epoch !== generation) return
     if (data.state !== 'joined') disconnect()
-    else receive(data, start)
+    else {
+      if (action === 'ready') needTap = false
+      receive(data, start)
+    }
   } catch (err) {
     if (epoch === generation) {
+      if (room.mode === 'together' && ['leave', 'end'].includes(action) && [401,403,404,410].includes(err.status)) {
+        disconnect()
+        return
+      }
       if (action === 'leave' && !err.status) {
         disconnect()
         toast('Left locally. Presence will time out.')
@@ -298,7 +408,8 @@ export function monitorRoom() {
     timeout = setTimeout(() => {
       if (navigator.onLine) syncRoom()
       schedule()
-    }, document.hidden ? 24000 : privateLive ? 16000 : 5000)
+    }, get().room?.mode === 'together' ? (privateLive ? 4000 : 2000)
+      : document.hidden ? 24000 : privateLive ? 16000 : 5000)
   }
   const wake = () => {
     clearTimeout(hint)
@@ -323,10 +434,29 @@ export function monitorRoom() {
   }
 }
 
-export function suspendRoom(value) {
+export function suspendRoom(value, away = false, smooth = false) {
+  const { room } = get()
+  const direct = room?.mode === 'together'
+  const returning = suspended && !value
+  const leaving = !suspended && value
   suspended = value
-  vibePlayer.setSocialSuspended(value)
-  if (value && get().room) {
+  vibePlayer.setSocialSuspended(value, smooth)
+  if (direct) {
+    set({ away, ...(value ? { panel: null } : {}) })
+    if (leaving) {
+      leftChat = smooth && away
+      autoReady = false
+      holdPending = true
+      flushRefresh()
+    } else if (returning) {
+      autoReady = leftChat && smooth && entryPlayback(account(), room.room_id)
+      if (!autoReady) needTap = true
+      leftChat = false
+    } else if (!smooth) {
+      leftChat = false
+    }
+  }
+  if (value && room) {
     lastSync = -Infinity
     set({ connection: 'Interrupted' })
   } else if (!value) syncRoom()

@@ -1618,7 +1618,7 @@ export function VideoSendPreviewSheet({
           </div>
         )}
         <div className="mx-auto flex w-full max-w-lg items-center gap-2">
-          <div className={`flex flex-1 items-center gap-1.5 rounded-full border py-1.5 pl-4 pr-2 ${
+          <div className={`flex flex-1 min-w-0 items-center gap-1.5 rounded-full border py-1.5 pl-4 pr-2 ${
             isLight
               ? 'border-white/15 bg-zinc-900/95 text-white'
               : 'border-white/12 bg-[#16191e] text-white'
@@ -1635,14 +1635,14 @@ export function VideoSendPreviewSheet({
                   onSend?.()
                 }
               }}
-              className="flex-1 bg-transparent text-sm text-white placeholder:text-zinc-500 focus:outline-none"
+              className="flex-1 min-w-0 bg-transparent text-sm text-white placeholder:text-zinc-500 focus:outline-none"
             />
             {caption && (
               <button
                 type="button"
                 aria-label="Clear caption"
                 onClick={() => onChange?.({ caption: '' })}
-                className="cursor-pointer rounded-full p-1 text-zinc-400 hover:text-white"
+                className="shrink-0 cursor-pointer rounded-full p-1 text-zinc-400 hover:text-white"
               >
                 <X className="h-3.5 w-3.5" />
               </button>

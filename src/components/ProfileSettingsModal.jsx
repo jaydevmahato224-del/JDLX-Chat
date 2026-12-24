@@ -312,6 +312,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
   onRefreshSessions,
   onRevokeSession,
   onRevokeOtherSessions,
+  onLogoutEverywhere,
   formatSessionTime,
   onNavigateChangePassword,
   friends,
@@ -2270,6 +2271,12 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                       className="w-full py-2 rounded-xl bg-rose-500/10 text-rose-500 border border-rose-500/30 text-[10.5px] font-black uppercase tracking-wider hover:bg-rose-500/20 transition-all cursor-pointer disabled:opacity-50"
                     >
                       {sessionActionBusy === 'others' ? 'Signing out other devices…' : 'Sign out all other devices'}
+                    </button>
+                  )}
+                  {onLogoutEverywhere && (
+                    <button type="button" onClick={onLogoutEverywhere} disabled={Boolean(sessionActionBusy)}
+                      className="w-full py-2 rounded-xl text-xs font-semibold text-rose-500 disabled:opacity-50">
+                      Log out of all devices
                     </button>
                   )}
                 </div>

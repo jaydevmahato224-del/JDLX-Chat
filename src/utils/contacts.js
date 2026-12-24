@@ -1,5 +1,7 @@
 import { Capacitor, registerPlugin } from '@capacitor/core'
 import { withBlurShieldPaused } from './screenProtection'
+import { waitForStartupPermissions } from './appPermissions'
+import { retryDeniedAccess } from './permissionRecovery'
 import { getChatInviteUrl } from './chatWebsite'
 
 // Native counterpart: android/.../ContactsPlugin.java.
@@ -63,6 +65,7 @@ export async function requestNativeContactsPermission() {
     return { state: 'unsupported', granted: false }
   }
   try {
+    await waitForStartupPermissions()
     const res = await withBlurShieldPaused(() => Contacts.requestPermission(), 15000)
     return {
       state: res?.state || (res?.granted ? 'granted' : 'denied'),
@@ -115,7 +118,10 @@ export async function pickWebContacts() {
   if (!isWebContactPickerSupported()) {
     return []
   }
-  const selected = await navigator.contacts.select(['name', 'tel'], { multiple: true })
+  const selected = await retryDeniedAccess(
+    () => withBlurShieldPaused(() => navigator.contacts.select(['name', 'tel'], { multiple: true })),
+    'contacts'
+  )
   const flat = []
   for (const entry of selected || []) {
     const label = Array.isArray(entry?.name) ? (entry.name[0] || '') : (entry?.name || '')

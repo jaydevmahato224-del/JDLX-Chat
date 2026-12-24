@@ -145,6 +145,7 @@ function ChatControls({ track, room, isLight, placement, dismissRef }) {
 function VibeChatPlayer({ isLight, placement, hidden, dismissRef }) {
   const { currentTrack, sheetOpen } = useVibeCatalogueState()
   const room = useSocial(s => s.room)
+  if (room?.mode === 'together') return null
   if (!room && !currentTrack) return null
   // Keep the overflow menu anchored to the same button while it is open.
   if (hidden || sheetOpen) {

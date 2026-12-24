@@ -27,6 +27,18 @@ export function extensionFromMimeType(mimeType) {
   return MIME_TO_EXTENSION[normalized] || ''
 }
 
+export function downloadMediaType(mimeType, filename) {
+  const type = String(mimeType || '').split(';')[0].trim().toLowerCase()
+  if (type && type !== 'application/octet-stream') {
+    return /^(image|video)\//.test(type) ? type : ''
+  }
+  const ext = filename.split('.').pop().toLowerCase()
+  if (ext === 'jpeg') return 'image/jpeg'
+  return Object.keys(MIME_TO_EXTENSION).find((key) =>
+    /^(image|video)\//.test(key) && MIME_TO_EXTENSION[key] === ext
+  ) || ''
+}
+
 export function sanitizeDownloadFilename(rawName, fallback = 'JDLX_File') {
   const leaf = String(rawName || '')
     .split(/[\\/]/)

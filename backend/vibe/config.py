@@ -28,7 +28,7 @@ DEFAULT_STREAM_URL_TTL_S = 180
 MIN_STREAM_URL_TTL_S = 60
 MAX_STREAM_URL_TTL_S = 300
 
-DEFAULT_MAX_IMPORT_BYTES = 25 * 1024 * 1024  # 25 MiB cap per audio file
+DEFAULT_MAX_IMPORT_BYTES = 50 * 1024 * 1024  # 50 MiB cap per audio file
 # Conservative daily safeguard below Backblaze B2 free-tier 1 GB/day egress.
 DEFAULT_DAILY_EGRESS_CAP_BYTES = 900 * 1024 * 1024
 

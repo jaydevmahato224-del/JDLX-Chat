@@ -86,8 +86,8 @@ public class ChatReplyReceiver extends BroadcastReceiver {
                 if (data == null) return null;
                 String newAccess = data.optString("chat_token", "");
                 String newRefresh = data.optString("refresh_token", "");
-                if (!newRefresh.isEmpty()) {
-                    CallBridgePlugin.saveStoredRefreshToken(appContext, newRefresh);
+                if (newRefresh.isEmpty() || !CallBridgePlugin.saveStoredRefreshToken(appContext, newRefresh)) {
+                    return null;
                 }
                 if (!newAccess.isEmpty()) {
                     CallNotificationHelper.prefs(appContext)

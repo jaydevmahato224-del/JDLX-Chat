@@ -1,0 +1,109 @@
+/* Original decorative sleeves for catalogue entries without usable artwork.
+   Used by the catalogue and full player. Message previews keep their small icon. */
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback {
+  position: absolute;
+  inset: 0;
+  isolation: isolate;
+  overflow: hidden;
+}
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback > svg { display: none; }
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback::before,
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback::after { content: ''; position: absolute; inset: 0; }
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback[data-sleeve="0"],
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback[data-sleeve="6"] {
+  --peak: #823650;
+  --valley: #371f43;
+  background: radial-gradient(circle at 59% 40%, #ffe9a4 0 21%, #ffb95766 21.5%, transparent 41%),
+    linear-gradient(15deg, #e26445, #fd9c63 48%, #ae3565 86%, #5c254b);
+}
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback[data-sleeve="6"] {
+  --peak: #4764a7;
+  --valley: #142b57;
+  background: radial-gradient(circle at 59% 37%,#fff3e7 0 16%, transparent 16.5%),
+    linear-gradient(#4878c1, #b3ccec 38%,#ffa778 55%, #bca0da);
+}
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback:is([data-sleeve="0"],[data-sleeve="6"])::before {
+  background: var(--peak);
+  clip-path: polygon(0% 34%, 14% 46%, 22% 43%, 34% 54%, 40% 52%, 54% 63%, 66% 57%, 71% 59%, 88% 42%, 94% 44%, 100% 39%,100% 100%,0 100%);
+}
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback:is([data-sleeve="0"],[data-sleeve="6"])::after {
+  background: linear-gradient(154deg,var(--valley) 62%,transparent 62.5%), linear-gradient(15deg,#130e26 30%,var(--valley) 30.5%);
+  clip-path: polygon(0 48%, 10% 55%, 14% 54%, 22% 60%, 40% 65%, 59% 72%, 76% 60%, 100% 53%, 100% 100%, 0 100%);
+}
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback[data-sleeve="1"],
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback[data-sleeve="7"] {
+  --foil: #ffe4b3;
+  background: linear-gradient(120deg,#ef6b44, #ff9868 55%,#ed4557);
+}
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback[data-sleeve="7"] { --foil: #a5fae7; background: linear-gradient(135deg,#006466,#161d40); }
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback:is([data-sleeve="1"],[data-sleeve="7"])::before {
+  background: repeating-radial-gradient(ellipse at 50% 105%,transparent 0% 5%, var(--foil) 5.4% 6.5%);
+  transform: rotate(32deg) scale(1.6);
+}
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback:is([data-sleeve="1"],[data-sleeve="7"])::after {
+  background: radial-gradient(circle at 38% 27%,#56467d,#15102d 48%,#080a16 64%,#201334 69%);
+  inset: 26%;
+  border-radius: 50%;
+  box-shadow: 7px 16px 25px #10022f63;
+}
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback[data-sleeve="2"],
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback[data-sleeve="8"] {
+  --tile: #172e58;
+  --key: #ffad3b;
+  background: linear-gradient(30deg,#f4dbaf, #feedd2);
+}
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback[data-sleeve="8"] { --tile: #243e3b; --key: #a6ee66; background: #fa754c; }
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback:is([data-sleeve="2"],[data-sleeve="8"])::before {
+  background: radial-gradient(ellipse 100% 100% at bottom left,var(--tile) 0 99%,transparent 100%) 50% 50% / 33.4% 33.4%;
+}
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback:is([data-sleeve="2"],[data-sleeve="8"])::after {
+  background: radial-gradient(circle at 50% 50%,var(--key) 0 14%,transparent 14.5%), radial-gradient(circle at 83.33% 16.66%,var(--key) 0 11%,transparent 11.5%);
+}
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback[data-sleeve="3"],
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback[data-sleeve="9"] {
+  background: radial-gradient(ellipse 72% 50% at 100% 10%, #ffdd7a, transparent),
+    radial-gradient(ellipse 59% 70% at 35% 105%, #ea527b,transparent),linear-gradient(50deg,#350f64,#d43ba1);
+}
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback[data-sleeve="9"] { background: linear-gradient(20deg,#002c42,#5580b4,#ffba9e); }
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback:is([data-sleeve="3"],[data-sleeve="9"])::before {
+  background: repeating-radial-gradient(ellipse 70% 105% at 90% 120%,transparent 0 2%,#f9d6ed80 2.35%,transparent 2.7%);
+}
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback:is([data-sleeve="3"],[data-sleeve="9"])::after {
+  inset: 21%;
+  border-radius: 50%;
+  background: linear-gradient(156deg, #ffe8a8, #ffefa7 35%, #f895a7 66%, #ea568100);
+  mask-image: linear-gradient(black 52%,transparent 53%), repeating-linear-gradient(transparent 0% 3%, black 3% 5%);
+}
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback[data-sleeve="4"],
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback[data-sleeve="10"] {
+  --dusk: #e4bcff;
+  --orbit: #9676e6;
+  background: radial-gradient(ellipse at 40% 4%,#4a388b, #191332 65%, #0e1023);
+}
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback[data-sleeve="10"] { --dusk: #fff39c; --orbit: #e96859; background: #340e26; }
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback:is([data-sleeve="4"],[data-sleeve="10"])::before {
+  background: radial-gradient(circle at 14% 28%,#fff 0 .55%,transparent .8%),radial-gradient(circle at 78% 17%,#fff 0 .5%,transparent .8%),
+    radial-gradient(circle at 30% 80%,#ffecb5 0 .65%,transparent 1%), radial-gradient(circle at 70% 70%,#fff 0 .55%,transparent .9%),
+    radial-gradient(circle at 52% 45%,var(--dusk),var(--orbit) 18%,#131126 29%,transparent 29.4%);
+}
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback:is([data-sleeve="4"],[data-sleeve="10"])::after {
+  background: repeating-radial-gradient(ellipse 49% 12%, transparent 0 68%, var(--dusk) 70% 72%,transparent 74% 76%);
+  mask-image: radial-gradient(ellipse 49% 12%,black 97%, transparent 99%);
+  transform: rotate(-31deg);
+}
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback[data-sleeve="5"],
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback[data-sleeve="11"] {
+  --stripe: #ffb931;
+  background: linear-gradient(130deg, #f94840 10%, #8c1739 90%);
+}
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback[data-sleeve="11"] { --stripe: #82f7c4; background: linear-gradient(100deg,#186684,#1b1855); }
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback:is([data-sleeve="5"],[data-sleeve="11"])::before {
+  background: repeating-linear-gradient(90deg, var(--stripe) 0 7%,transparent 7% 11%);
+  clip-path: ellipse(38% 62% at 50% 50%);
+  transform: skew(32deg) rotate(-28deg);
+}
+:is(.jdlx-vibe-page, .jdlx-vibe-sheet-backdrop) .jdlx-vibe-art-fallback:is([data-sleeve="5"],[data-sleeve="11"])::after {
+  inset: 15%;
+  background: #17182b;
+  clip-path: polygon(50% 0,56% 34%,85% 15%,66% 43%,100% 50%,66% 57%,85% 85%,56% 66%,50% 100%,44% 66%,15% 85%,34% 57%,0 50%,34% 43%,15% 15%,44% 34%);
+}

@@ -2245,14 +2245,14 @@ def chat_auth_refresh():
     cookie_refresh = request.cookies.get(CHAT_REFRESH_COOKIE_NAME)
     using_cookie = (not body_refresh) and bool(cookie_refresh)
     if using_cookie and not _is_allowed_cookie_auth_origin():
-        return error_response("Cross-origin session refresh denied", 403)
+        return error_response("Cross-origin session refresh denied", 403, {"auth_error": "origin_denied"})
 
     refresh_token = body_refresh or cookie_refresh
     if not refresh_token:
-        return error_response("Refresh token required", 400)
+        return error_response("Refresh token required", 400, {"auth_error": "missing_refresh"})
 
     def _cookie_aware_error(msg, code=401):
-        resp = make_response(error_response(msg, code))
+        resp = make_response(error_response(msg, code, {"auth_error": "session_rejected"}))
         if using_cookie and code in (401, 404):
             _clear_chat_refresh_cookie(resp)
         return resp
@@ -2611,6 +2611,54 @@ def chat_exchange_handoff():
         message="Signed in",
         include_room=False,
     )
+
+
+@chat_bp.route('/auth/logout-device', methods=['POST'])
+def chat_logout_device():
+    """End one signed session, including its live access tokens. Never fall back to all devices."""
+    if not check_chat_rate_limit("chat_logout", get_client_ip_address(), max_requests=20, window_seconds=300):
+        return error_response("Too many logout requests. Please try again later.", 429)
+    cookie = request.cookies.get(CHAT_REFRESH_COOKIE_NAME)
+    if cookie and not _is_allowed_cookie_auth_origin():
+        return error_response("Cross-origin logout denied", 403)
+    data = request.get_json(silent=True) or {}
+    auth = request.headers.get('Authorization', '')
+    secret = get_secret_key()
+
+    def session_for(token, expected):
+        if not token:
+            return None
+        try:
+            claims = jwt.decode(token, secret, algorithms=["HS256"])
+        except jwt.InvalidTokenError:
+            return None
+        fid = claims.get('fid')
+        if (claims.get('type') == expected and claims.get('user_id')
+                and isinstance(fid, str) and _CHAT_SESSION_ID_RE.fullmatch(fid)):
+            return claims['user_id'], fid
+        return None
+
+    cookie_session = session_for(cookie, 'official_chat_refresh')
+    access = auth[7:].strip() if auth.startswith('Bearer ') else None
+    session = (session_for(access, 'official_chat')
+               or session_for(data.get('refresh_token'), 'official_chat_refresh')
+               or cookie_session)
+    if not session:
+        return error_response("Invalid chat session", 401)
+    user_id, fid = session
+    conn = get_db()
+    try:
+        _revoke_chat_session_rows(conn.cursor(), user_id, [fid], reason='logout_device',
+                                  revoked_by='user', now_ts=int(time.time()))
+        log_chat_security_event(conn, user_id, 'SESSION_REVOKED', 'Signed out this device', commit=False)
+        conn.commit()
+        _invalidate_chat_session_revocation_cache(fid)
+        response = make_response(success_response(None, "Signed out this device"))
+        if cookie_session == session:
+            _clear_chat_refresh_cookie(response)
+        return response
+    finally:
+        conn.close()
 
 
 @chat_bp.route('/auth/logout', methods=['POST'])

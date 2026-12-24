@@ -7,12 +7,15 @@ import toast from 'react-hot-toast'
 import {
   apiFetch,
   bootstrapChatSession,
+  chatRestoreBlocked,
   clearMemoryChatToken,
+  endChatSession,
+  getChatSessionEpoch,
   getMemoryChatToken,
   hasChatSessionHint,
   hasStoredChatSessionHint,
   notifyCrossTabLogout,
-  persistNativeRefreshSession,
+  prepareChatSignIn,
   refreshChatAccessToken,
   scrubLegacyAuthStorage,
   setChatSessionHint,
@@ -20,7 +23,6 @@ import {
 } from '../utils/apiFetch'
 import {
   clearNativeRefreshToken,
-  getNativeRefreshToken,
   setNativeCallLockScreenMode,
 } from '../utils/callNative'
 import {
@@ -76,6 +78,8 @@ import {
   applyCallAudioBitrate,
   applyLowDataAudioSdp
 } from '../utils/callAudioProfile'
+import { captureOnce, requestCapture } from '../utils/appPermissions'
+import { isPermissionError, retryDeniedAccess } from '../utils/permissionRecovery'
 import { acquireCallMediaStream, describeCallMediaError } from '../utils/callMediaHelpers'
 import {
   CALL_SPEAKER_MODES,
@@ -177,7 +181,7 @@ async function performStoreAuth(
       options
     )
     const { chat_token, user, room } = data
-    await persistNativeRefreshSession(data)
+    await prepareChatSignIn(data)
     get().setChatAuth(chat_token, user, room)
     set({ loading: false })
     return { success: true, user }
@@ -441,7 +445,7 @@ async function tickLiveLocation(get, set) {
   }
   liveLocationTickInFlight = true
   try {
-    const position = await getCurrentLocation({ timeoutMs: 9000, refineWindowMs: 4000, targetAccuracyM: 30 })
+    const position = await getCurrentLocation({ timeoutMs: 9000, refineWindowMs: 4000, targetAccuracyM: 30, requestPermission: false })
     const current = get().liveLocation
     if (!current || current.sessionId !== session.sessionId) return
     const res = await apiFetch(`/chat/rooms/${session.roomId}/live-location/update`, {
@@ -649,13 +653,17 @@ if (typeof document !== 'undefined' && typeof document.addEventListener === 'fun
 
 // Single place both call paths get their local media from, so a warm mic track
 // and fallback getUserMedia constraints stay in sync across desktop and mobile PWA.
-const acquireCallMedia = (wantVideo) =>
-  acquireCallMediaStream({
+// Retry the whole acquisition, so a parked mic is released on camera
+// denial before the user spends time in the dialog or system settings.
+const acquireCallMedia = (wantVideo, isCurrent) =>
+  retryDeniedAccess(() => acquireCallMediaStream({
     wantVideo,
     warmMicTrack: takeIdleCallMicTrack(),
-    mediaDevices: typeof navigator !== 'undefined' ? navigator.mediaDevices : null,
+    mediaDevices: typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia
+      ? { getUserMedia: (constraints) => captureOnce(constraints, isCurrent) }
+      : null,
     audioConstraints: CALL_AUDIO_CONSTRAINTS,
-  })
+  }), wantVideo ? 'video' : 'microphone', { isCurrent })
 
 let realtimeAuthReady = false
 let realtimeAuthExpiresAt = 0
@@ -2011,21 +2019,21 @@ export const useChatStore = create((set, get) => ({
   },
 
   hydrateChatSession: async () => {
+    const epoch = getChatSessionEpoch()
+    const stale = () => epoch !== getChatSessionEpoch() || chatRestoreBlocked()
+    if (chatRestoreBlocked()) {
+      set({ authHydrating: false, sessionReconnectPending: false })
+      return false
+    }
     if (get().chatToken && get().chatUser) {
       if (get().authHydrating || get().sessionReconnectPending) {
         set({ authHydrating: false, sessionReconnectPending: false })
       }
       return true
     }
-    // Real stored evidence only. hasChatSessionHint() also returns true merely
-    // because the pathname is /chat (a first-time visitor opening a chat link),
-    // which parked users with no session at all on the reconnect screen for the
-    // entire outage instead of the login page. Native app keeps the pathname
-    // behaviour: its WebView hint flag can lag while the KeyStore-held refresh
-    // token still exists, and a transient failure there must preserve the
-    // session. Bootstrap still *tries* the cookie refresh either way; this
-    // only decides what a transient failure should show.
-    const hadSessionMarker = hasStoredChatSessionHint() || (isCapacitorNative() && hasChatSessionHint())
+    // The PWA entry route is worth a cookie check, but is not evidence of
+    // prior sign-in. Native storage can independently signal a pending retry.
+    const hadSessionMarker = hasStoredChatSessionHint()
     // A previous attempt in this document may already hold a valid access
     // token (refresh succeeded but the /session user lookup failed
     // transiently). Reuse it before rotating again: re-validating the token
@@ -2041,10 +2049,13 @@ export const useChatStore = create((set, get) => ({
           timeoutMs: AUTH_REQUEST_TIMEOUT_MS,
         })
         const json = await res.json().catch(() => null)
+        if (stale()) return false
         if (res.ok && json?.success && json.data?.user) {
           // apiFetch may have rotated the token during its own 401 retry;
           // sign in with the freshest memory token, not the captured one.
-          get().setChatAuth(getMemoryChatToken() || memoryToken, json.data.user)
+          const fresh = getMemoryChatToken()
+          if (!fresh) return false
+          get().setChatAuth(fresh, json.data.user)
           return true
         }
         if (res.status === 401 || res.status === 403 || (res.status === 404 && json?.success === false)) {
@@ -2061,12 +2072,14 @@ export const useChatStore = create((set, get) => ({
           return false
         }
       } catch {
+        if (stale()) return false
         set({ authHydrating: false, sessionReconnectPending: Boolean(hadSessionMarker) })
         return false
       }
     }
     try {
       const result = await bootstrapChatSession()
+      if (stale()) return false
       if (result?.token) {
         let resolvedUser = result.user || null
         let userLookupExplicitFailure = false
@@ -2090,8 +2103,9 @@ export const useChatStore = create((set, get) => ({
             /* keep null */
           }
         }
-        if (resolvedUser) {
-          get().setChatAuth(result.token, resolvedUser)
+        if (stale()) return false
+        if (resolvedUser && getMemoryChatToken()) {
+          get().setChatAuth(getMemoryChatToken(), resolvedUser)
           return true
         }
         if (userLookupExplicitFailure) {
@@ -2114,10 +2128,11 @@ export const useChatStore = create((set, get) => ({
       } else {
         set({
           authHydrating: false,
-          sessionReconnectPending: Boolean(hadSessionMarker),
+          sessionReconnectPending: Boolean(hadSessionMarker || result?.retryNative),
         })
       }
     } catch {
+      if (stale()) return false
       set({
         authHydrating: false,
         sessionReconnectPending: Boolean(hadSessionMarker),
@@ -2396,7 +2411,7 @@ export const useChatStore = create((set, get) => ({
     set({ appLockUnlocked: unlocked })
   },
 
-  chatLogout: (isManual = false) => {
+  chatLogout: (isManual = false, scope = isManual ? 'device' : 'local') => {
     const uid = get().chatUser?.id
     clearPendingMedia()
     get().stopRealtime()
@@ -2447,29 +2462,8 @@ export const useChatStore = create((set, get) => ({
       clearIdentity(uid).catch(() => {})
     }
     clearSwNotificationMeta().catch(() => {})
-    if (isManual) {
-      // Server-side revocation: only when the user explicitly clicks logout,
-      // bumping chat_users.min_token_iat revokes this session on the server and
-      // clears the HttpOnly refresh cookie + native KeyStore refresh backup.
-      ;(async () => {
-        const nativeRefresh = isCapacitorNative() ? await getNativeRefreshToken() : null
-        await clearNativeRefreshToken()
-        await apiFetch('/chat/auth/logout', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-          },
-          body: JSON.stringify(nativeRefresh ? { refresh_token: nativeRefresh } : {})
-        }).catch(() => {})
-      })().catch(() => {})
-      notifyCrossTabLogout()
-    } else {
-      clearNativeRefreshToken().catch(() => {})
-    }
-    clearMemoryChatToken()
-    setChatSessionHint(false)
-    scrubLegacyAuthStorage()
+    endChatSession(token, scope).catch(() => {})
+    if (isManual || scope !== 'local') notifyCrossTabLogout()
     scrubLegacyLocalVaultStorage()
     set({
       chatToken: null,
@@ -2566,8 +2560,9 @@ export const useChatStore = create((set, get) => ({
   // Refresh in-memory access token using HttpOnly refresh cookie rotation
   refreshChatSession: async () => {
     try {
+      const epoch = getChatSessionEpoch()
       const result = await refreshChatAccessToken()
-      if (result?.token) {
+      if (epoch === getChatSessionEpoch() && result?.token && result.token === getMemoryChatToken()) {
         const nextUser = userFromTokenRefresh(get().chatUser, result.user)
         if (nextUser) {
           get().setChatAuth(result.token, nextUser)
@@ -4046,6 +4041,41 @@ export const useChatStore = create((set, get) => ({
             merged = pruneMessagesByClearWatermark([...cleanedExisting, ...decryptedMsgs], serverClearedUpto)
             merged.sort(sortChatMessages)
             set({ messages: merged, messagesLoading: false, messagesError: null })
+          }
+
+          // A successfully decrypted v2 message cryptographically proves the
+          // peer key that produced it (sender key on incoming rows, recipient
+          // key on own rows). If this room was restored from the key-less
+          // cache and the inbox fetch has not landed yet, adopt that proven
+          // key so sending unlocks immediately instead of waiting on the
+          // conversations fetch. A key already present is never overwritten,
+          // and legacy/group rooms are untouched.
+          if (identity && !get().identityNeedsPassphrase && !isLegacyV1Room(activeConv) && !isGroupConversation(activeConv)) {
+            const currentConv = get().activeConversation || activeConv
+            const existingPeerKey = currentConv?.contact_public_key || currentConv?.other_user?.public_key || ''
+            if (!existingPeerKey) {
+              const myPubKey = String(identity.publicKeyB64 || get().identityPublicKey || '').trim()
+              const candidateKeyOf = (m) => {
+                if (!m || m._locked || m._downgraded || m._e2eeVersion !== 'v2') return ''
+                const candidate = (accountId && sameId(m.user_id, accountId))
+                  ? m.recipient_public_key
+                  : m.sender_public_key
+                const key = typeof candidate === 'string' ? candidate.trim() : ''
+                return key && key !== myPubKey ? key : ''
+              }
+              const proven = merged.find((m) => candidateKeyOf(m))
+              const provenKey = proven ? candidateKeyOf(proven) : ''
+              if (provenKey) {
+                set((state) => ({
+                  conversations: state.conversations.map((c) => (
+                    sameId(c.id, targetRoomId) ? { ...c, contact_public_key: provenKey } : c
+                  )),
+                  activeConversation: state.activeConversation && sameId(state.activeConversation.id, targetRoomId)
+                    ? { ...state.activeConversation, contact_public_key: provenKey }
+                    : state.activeConversation,
+                }))
+              }
+            }
           }
 
           // Reconcile conversation preview snippet with verified confirmed messages
@@ -6554,6 +6584,12 @@ export const useChatStore = create((set, get) => ({
         }
 
         const nativeRead = await readNativeDeviceContacts()
+        if (!nativeRead.granted) {
+          // Access can be revoked between the permission check and read.
+          // Do not replace synced contacts with an empty phonebook.
+          set({ contactsSyncing: false, contactsPermission: nativeRead.permission })
+          return { success: false, needsPermission: true, permission: nativeRead.permission }
+        }
         contactsList = nativeRead.contacts || []
       }
 
@@ -6680,7 +6716,7 @@ export const useChatStore = create((set, get) => ({
     if (!silent) {
       writePushPausedPref(typeof localStorage !== 'undefined' ? localStorage : null, uid, false)
     }
-    if (isCapacitorNative()) return enableChatNativePush({ userId: uid })
+    if (isCapacitorNative()) return enableChatNativePush({ userId: uid, requestPermission: !silent })
     return subscribeToChatPush({ requestPermission: !silent })
   },
 
@@ -7564,8 +7600,15 @@ export const useChatStore = create((set, get) => ({
     const prevFacing = callCameraFacing === 'environment' ? 'environment' : 'user'
     const nextFacing = prevFacing === 'user' ? 'environment' : 'user'
     const oldVideoTracks = callLocalStream.getVideoTracks()
+    const generation = callStartGeneration
+    const isCurrent = () => generation === callStartGeneration && Boolean(get().activeCall)
+    const captureCamera = (constraints) => requestCapture(constraints, { isCurrent })
 
     const attachVideoTrack = async (newTrack, facing) => {
+      if (!isCurrent()) {
+        newTrack.stop()
+        return
+      }
       newTrack.enabled = !get().callIsCameraOff
       const pc = get().callPeerConnection
       if (pc) {
@@ -7579,7 +7622,7 @@ export const useChatStore = create((set, get) => ({
         }
       }
       const currentStream = get().callLocalStream
-      if (!currentStream) {
+      if (!currentStream || !isCurrent()) {
         try { newTrack.stop() } catch {}
         return
       }
@@ -7594,7 +7637,7 @@ export const useChatStore = create((set, get) => ({
 
       let newStream = null
       try {
-        newStream = await navigator.mediaDevices.getUserMedia({
+        newStream = await captureCamera({
           audio: false,
           video: {
             facingMode: { exact: nextFacing },
@@ -7603,9 +7646,10 @@ export const useChatStore = create((set, get) => ({
             frameRate: { ideal: 15, max: 24 },
           }
         })
-      } catch {
+      } catch (err) {
+        if (isPermissionError(err) || !isCurrent()) throw err
         try {
-          newStream = await navigator.mediaDevices.getUserMedia({
+          newStream = await captureCamera({
             audio: false,
             video: {
               facingMode: { ideal: nextFacing },
@@ -7614,12 +7658,13 @@ export const useChatStore = create((set, get) => ({
               frameRate: { ideal: 15, max: 24 },
             }
           })
-        } catch {
+        } catch (err) {
+          if (isPermissionError(err)) throw err
           newStream = null
         }
       }
 
-      if (!get().activeCall) {
+      if (!isCurrent()) {
         if (newStream) newStream.getTracks().forEach((t) => { try { t.stop() } catch {} })
         return { success: false, error: 'Call ended' }
       }
@@ -7628,7 +7673,7 @@ export const useChatStore = create((set, get) => ({
       if (!newTrack) {
         // Restore previous camera if this device only has a single lens.
         try {
-          const fallbackStream = await navigator.mediaDevices.getUserMedia({
+          const fallbackStream = await captureCamera({
             audio: false,
             video: { facingMode: prevFacing }
           })
@@ -7847,9 +7892,10 @@ export const useChatStore = create((set, get) => ({
 
     let localStream
     try {
-      localStream = await acquireCallMedia(callType === 'video')
+      localStream = await acquireCallMedia(callType === 'video', () => startGeneration === callStartGeneration)
     } catch (e) {
       iceServersPromise.catch(() => {})
+      if (startGeneration !== callStartGeneration) return { success: false, error: 'Call cancelled' }
       const errorMsg = describeCallMediaError(e, callType === 'video')
       console.warn('Call media access failed:', e)
       // The ringing screen is shown optimistically before the permission
@@ -8034,9 +8080,10 @@ export const useChatStore = create((set, get) => ({
 
     let localStream
     try {
-      localStream = await acquireCallMedia(isVideo)
+      localStream = await acquireCallMedia(isVideo, stillCurrent)
     } catch (e) {
       iceServersPromise.catch(() => {})
+      if (!stillCurrent()) return { success: false, error: 'Call ended' }
       if (stillCurrent() && get().activeCall?._answering) {
         set((s) => (
           s.activeCall
@@ -8321,7 +8368,7 @@ export const useChatStore = create((set, get) => ({
       if (e?.code === 'cancelled' || signal?.aborted) {
         return { success: false, cancelled: true, error: '' }
       }
-      return { success: false, error: e?.message || LOCATION_ERROR_MESSAGES.unavailable }
+      return { success: false, denied: e?.code === 'denied', error: e?.message || LOCATION_ERROR_MESSAGES.unavailable }
     }
     if (signal?.aborted) return { success: false, cancelled: true, error: '' }
     const payload = buildLocationPayload(position)
@@ -8347,7 +8394,7 @@ export const useChatStore = create((set, get) => ({
       if (e?.code === 'cancelled' || signal?.aborted) {
         return { success: false, cancelled: true, error: '' }
       }
-      return { success: false, error: e?.message || LOCATION_ERROR_MESSAGES.unavailable }
+      return { success: false, denied: e?.code === 'denied', error: e?.message || LOCATION_ERROR_MESSAGES.unavailable }
     }
     if (signal?.aborted) return { success: false, cancelled: true, error: '' }
     onProgress?.('sending')

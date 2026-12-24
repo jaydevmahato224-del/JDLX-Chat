@@ -110,7 +110,14 @@ def test_grants_and_catalogue(client, music, make_user, mint_token, db):
     assert "audio_object_key" not in resolve().json["data"]
     assert client.post(f"/api/vibe/tracks/{A}/stream", headers=hb, json=social).status_code == 200
     assert client.post(ROOT+"/sessions", headers=ha, json={"track_id": A}).status_code == 404
+    payload["permissions"]["lyrics"] = True
+    assert client.post(endpoint, headers=headers, json=payload).status_code == 400
+    payload["timed_lyrics"] = "[00:01.10] Test line"
+    assert client.post(endpoint, headers=headers, json=payload).status_code == 200
+    assert cat.execute("SELECT count(*) FROM vibe_track_lyrics").fetchone()[0] == 1
+    assert "Test line" not in str(resolve().json)
     assert client.post(endpoint, headers=headers, json={"license_status": "revoked"}).status_code == 200
+    assert cat.execute("SELECT count(*) FROM vibe_track_lyrics").fetchone()[0] == 0
     assert resolve().status_code == 404
     assert not {"user_id", "room_id", "session_id", "message"} & {r[1] for r in cat.execute("PRAGMA table_info(vibe_stream_events)")}
 
@@ -276,7 +283,7 @@ def test_additive_music_upgrade_and_repeat():
         music_schema.migrate_music(conn.cursor())
         conn.execute("UPDATE chat_feature_flags SET enabled=1 WHERE flag_key='music_mood'")
         music_schema.migrate_music(conn.cursor())
-        assert conn.execute("SELECT sum(enabled), count(*) FROM chat_feature_flags").fetchone() == (1,5)
+        assert conn.execute("SELECT sum(enabled), count(*) FROM chat_feature_flags").fetchone() == (1,7)
         for name in ("chat_statuses", "chat_user_moods"):
             assert conn.execute(f"SELECT original,music_track_id FROM {name}").fetchone() == ("keep me", None)
 
@@ -303,3 +310,128 @@ def test_authorized_stream_and_kill_switch(client, music, db):
     assert stream(hb).status_code == 403
     assert client.post(f"/api/vibe/tracks/{A}/stream", headers=hb).status_code == 200
     assert client.post(path, headers=hb, json=dict(action="leave",revision=4)).status_code == 200
+
+
+def test_together_pair_consent_handover_leases_and_exit(client, music, db):
+    a, ha, b, hb, c, hc, rid, _ = music
+    base = {"mode": "together", "room_id": rid}
+    root = ROOT+"/sessions"
+
+    def call(h, action, rev=None, code=200, **kwargs):
+        response = client.post(path, headers=h, json={**base, "device": ("a" if h == ha else "b")*32,
+                               "action": action, "revision": rev, "control_version": 1, **kwargs})
+        assert response.status_code == code, response.json
+        return response.json.get("data")
+
+    def create(h):
+        return client.post(root, headers=h, json=dict(base, track_id=A, device="a"*32))
+
+    assert create(hc).status_code == 403
+    room = create(ha).json["data"]
+    path = root+"/"+room["id"]
+    assert room["waiting"] and not room["playing"]
+    assert create(hb).json["data"]["id"] == room["id"]
+    assert client.post(path, headers=ha).status_code == 403
+    call(hc, "preview", code=404)
+    call(hb, "preview", room_id=rid+1, code=403)
+    call(ha, "invite", 1, 400)
+    call(ha, "play", 1, 409)
+    assert call(hb, "preview")["state"] == "invited"
+    joined = call(hb, "join", 1)
+    assert joined["playing"] and joined["anchor_ms"] > joined["server_ms"]
+    assert "device" not in str(joined)
+    call(hb, "change", 2, 403, track_id=B)
+    call(ha, "transfer", 2, 400, user_id=b)
+    call(hb, "request", 2)
+    call(hb, "accept", 3, 403)
+    moved = call(ha, "accept", 3)
+    assert moved["host_id"] == b and moved["anchor_ms"] == joined["anchor_ms"]
+    call(ha, "pause", 4, 403)
+    call(hb, "offer", 4)
+    back = call(ha, "accept", 5)
+    assert back["host_id"] == a and back["control_version"] == 3
+    call(ha, "next", 6, 403)
+    queued = call(ha, "enqueue", 6, control_version=3, track_id=B)
+    assert queued["queue"][0]["id"] == B
+    held = call(hb, "hold", 7)
+    assert held["held"] and not held["playing"]
+    call(ha, "play", 8, 409, control_version=3)
+    assert call(hb, "ready", 8)["playing"]
+    call(ha, "play", 9, control_version=3)
+    call(ha, "next", 9, 409, control_version=3)
+    assert call(ha, "next", 10, control_version=3)["track_id"] == B
+    call(hb, "claim", 11, device="d"*32)
+    call(hb, "sync", code=403)
+    assert call(ha, "leave", 12)["state"] == "ended"
+    call(hb, "preview", code=404)
+    assert create(ha).json["data"]["id"] != room["id"]
+
+
+def test_together_timed_text_authorization_and_block(client, music, db):
+    from vibe.lyrics import update_lyrics, parse_lrc
+    a, ha, b, hb, _, _, rid, cat = music
+    cat.row_factory = sqlite3.Row
+    for bad in ("abc", "[03:01] Test", "[00:04] <script>", "[00:02] A\n[00:01] B"):
+        with pytest.raises(ValueError):
+            parse_lrc(bad, 180000)
+    update_lyrics(cat, A, RIGHTS["lyrics"], "[00:00.25] Sample A\n[00:02.500] Sample B\n[00:05]")
+    cat.commit()
+    available = client.get("/api/vibe/tracks?use=listen&lyrics=1", headers=ha)
+    assert [t["id"] for t in available.json["data"]["tracks"]] == [A]
+    ctx = {"mode": "together", "room_id": rid, "device": "a"*32}
+    room = client.post(ROOT+"/sessions", headers=ha, json=dict(ctx, track_id=A)).json["data"]
+    path = ROOT+"/sessions/"+room["id"]
+    ctx["device"] = "b"*32
+    body = dict(ctx, action="lyrics", track_id=A, version=room["track"]["lyrics_version"])
+    assert client.post(path, headers=hb, json=body).status_code == 403
+    assert client.post(path, headers=hb, json=dict(ctx, action="join", revision=1)).status_code == 200
+    assert client.post(path, headers=hb, json=body).json["data"]["cues"] == [[250, "Sample A"], [2500, "Sample B"], [5000, ""]]
+    def resolve(**fields):
+        return client.post(ROOT+"/resolve", headers=hb, json={**ctx, "use":"listen",
+            "subject":room["id"], "track_id":A, **fields})
+    assert resolve().status_code == 200
+    assert resolve(device="d"*32).status_code == 403
+    cat.execute("UPDATE vibe_tracks SET audio_object_key='replacement' WHERE id=?", (A,))
+    cat.commit()
+    assert client.post(path, headers=hb, json=body).status_code == 404
+    db.execute("INSERT INTO chat_blocks(blocker_id,blocked_id) VALUES(?,?)", (a,b))
+    db.commit()
+    assert resolve().status_code == 403
+    assert client.post(path, headers=ha, json=dict(ctx, action="sync", device="a"*32)).status_code == 403
+
+
+def test_together_pause_timeout_and_feature_rollback(client, music, db, monkeypatch):
+    import vibe_together
+    a, ha, b, hb, _, _, rid, _ = music
+    host = dict(mode="together", room_id=rid, device="a"*32, control_version=1)
+    guest = dict(host, device="b"*32)
+    start = lambda: client.post(ROOT+"/sessions", headers=ha, json=dict(host, track_id=A))
+    room = start().json["data"]
+    path = ROOT+"/sessions/"+room["id"]
+
+    def send(ctx, action, rev=None, expected=200):
+        res = client.post(path, headers=ha if ctx == host else hb, json=dict(ctx, action=action, revision=rev))
+        assert res.status_code == expected, res.json
+        return res.json.get("data")
+
+    send(guest, "join", 1)
+    send(host, "pause", 2)
+    send(guest, "hold", 3)
+    assert not send(guest, "ready", 4)["playing"]
+    send(host, "offer", 5)
+    with monkeypatch.context() as patch:
+        patch.setattr(vibe_together, "now_ms", lambda: room["server_ms"]+32000)
+        send(guest, "accept", 6, 409)
+    send(guest, "cancel", 6)
+    send(host, "play", 7)
+    db.execute("UPDATE chat_music_members SET seen_ms=seen_ms-20000 WHERE session_id=? AND user_id=?",
+               (room["id"], b))
+    db.commit()
+    stale = send(host, "sync")
+    assert stale["held"] and not stale["playing"] and stale["host_id"] == a
+    db.execute("UPDATE chat_feature_flags SET enabled=0 WHERE flag_key='music_chat_listen'")
+    db.commit()
+    send(host, "sync", expected=403)
+    assert start().status_code == 403
+    assert send(guest, "leave", stale["revision"])["state"] == "ended"
+    assert client.post(ROOT+"/sessions", headers=ha, json={"track_id": A}).status_code == 200

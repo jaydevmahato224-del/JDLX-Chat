@@ -5,7 +5,8 @@ import { useShallow } from 'zustand/react/shallow'
 import { useChatStore } from './store/useChatStore'
 import { useGroupCallStore } from './store/useGroupCallStore'
 import { useStatusUpload } from './store/statusUpload'
-import { hasChatSessionHint, maybeKeepChatSessionAlive } from './utils/apiFetch'
+import { chatRestoreBlocked, hasChatSessionHint, hasStoredChatSessionHint, maybeKeepChatSessionAlive } from './utils/apiFetch'
+import { SESSION_HINT_KEY } from './utils/authSessionHelpers'
 import { initChatNativePush, syncChatPushToken } from './utils/nativePush'
 import { readNotificationPreviewPref, readPushPausedPref } from './utils/accountPrefsStorage'
 import { configureNativeCalls, clearNativeCalls, syncNativeFullScreenCallUi } from './utils/callNative'
@@ -357,7 +358,7 @@ function App() {
     if (typeof window === 'undefined') return undefined
     const tryRecover = () => {
       const st = useChatStore.getState()
-      if (!st.chatToken && (hasChatSessionHint() || isCapacitorNative())) {
+      if (!st.chatToken && !chatRestoreBlocked() && (hasChatSessionHint() || isCapacitorNative())) {
         st.hydrateChatSession()
       } else if (st.chatToken) {
         maybeKeepChatSessionAlive().catch(() => {})
@@ -420,19 +421,27 @@ function App() {
 
   // Cross-tab logout propagation (no tokens ever travel over BroadcastChannel).
   useEffect(() => {
-    if (typeof BroadcastChannel === 'undefined') return undefined
     let channel = null
+    const onLogout = () => {
+      const state = useChatStore.getState()
+      if (!hasStoredChatSessionHint() && (state.chatToken || state.authHydrating || state.sessionReconnectPending)) {
+        chatLogout(false)
+      }
+    }
+    const onStorage = event => {
+      if (event.key === SESSION_HINT_KEY && event.newValue === '0') onLogout()
+    }
+    window.addEventListener('storage', onStorage)
     try {
       channel = new BroadcastChannel('jdlx_chat_auth')
       channel.onmessage = (event) => {
-        if (event?.data?.type === 'logout') {
-          chatLogout(false)
-        }
+        if (event?.data?.type === 'logout') onLogout()
       }
     } catch {
-      return undefined
+      /* storage events still propagate logout */
     }
     return () => {
+      window.removeEventListener('storage', onStorage)
       try {
         channel?.close()
       } catch {
@@ -456,12 +465,12 @@ function App() {
     return () => clearInterval(timer)
   }, [maintenanceEnabled, fetchChatBranding])
 
-  // Request required Android runtime permissions (Contacts, Mic, Camera, Notifications)
-  // once cleanly on app open before FCM registration asks separately.
+  // Start contact discovery and alerts only for a signed-in chat session.
+  // The WebView asks for camera/mic when the user actually starts capture.
   useEffect(() => {
-    if (!isCapacitorNative()) return
+    if (!isCapacitorNative() || !chatToken || !chatUser?.id || !termsAccepted) return
     ensureStartupPermissions().catch(() => {})
-  }, [])
+  }, [chatToken, chatUser?.id, termsAccepted])
 
   // Initialize native Capacitor plugins (splash screen, status bar, keyboard).
   // Runs once on app open; no-op on web.
@@ -507,7 +516,7 @@ function App() {
   // Native FCM registration (no-op on the web). The token is re-reported on
   // every login/account switch so pushes always target the current chat user.
   useEffect(() => {
-    if (!chatToken || !chatUser?.id) return undefined
+    if (!chatToken || !chatUser?.id || !termsAccepted) return undefined
     let cancelled = false
     const uid = chatUser.id
     const isPaused = () =>
@@ -529,7 +538,7 @@ function App() {
       cancelled = true
       window.removeEventListener('online', onOnline)
     }
-  }, [chatToken, chatUser?.id])
+  }, [chatToken, chatUser?.id, termsAccepted])
 
   // The native incoming-call screen can answer/decline while the WebView is
   // dead, so keep the current token, API base, and UI preference synced natively.
@@ -678,7 +687,7 @@ function App() {
             type="button"
             onClick={() => {
               setConfirmReconnectSignOut(false)
-              chatLogout(false)
+              chatLogout(false, 'device')
             }}
             className="ui-btn text-xs px-4 py-2 min-h-[38px] bg-rose-500 text-white hover:bg-rose-600"
           >

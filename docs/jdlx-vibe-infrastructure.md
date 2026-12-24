@@ -27,7 +27,7 @@ Configure these ONLY on the backend (Railway service variables or local shell/`b
 | `VIBE_B2_ENDPOINT` | Optional | `https://s3.eu-central-003.backblazeb2.com` | B2 S3-compatible HTTPS endpoint |
 | `VIBE_B2_CORS_EXTRA_ORIGINS` | Optional | `http://localhost:5173,http://localhost:5177` | Extra exact origins for local dev CORS XML |
 | `VIBE_STREAM_URL_TTL_S` | Optional | `180` | Presigned URL lifetime in seconds (clamped `60-300`) |
-| `VIBE_MAX_IMPORT_BYTES` | Optional | `26214400` (25 MiB) | Max single audio file import size |
+| `VIBE_MAX_IMPORT_BYTES` | Optional | `52428800` (50 MiB) | Max single audio file import size |
 | `VIBE_DAILY_EGRESS_CAP_BYTES` | Optional | `943718400` (900 MiB) | Daily estimated egress safeguard under B2 free tier |
 | `VIBE_OPENVERSE_ACCESS_TOKEN` | Optional | unset (anonymous) | Future OAuth token if exceeding anonymous limits |
 | `VIBE_OPENVERSE_ANON_DAILY_SEARCH_CAP` | Optional | `8` | Local daily safeguard below Openverse's `10/day` anonymous search cap |

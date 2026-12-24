@@ -1,0 +1,92 @@
+import { useEffect, useState } from 'react'
+import { fetchVibeCategories, fetchVibeTracks } from './vibeApi'
+import { mergeTracks } from './catalogue'
+
+const PAGE_SIZE = 24
+const empty = { tracks: [], loading: true, error: '', more: false, pending: false, page: 0 }
+
+export function useVibeCatalogue({ offline, closing }) {
+  const [categories, setCategories] = useState([])
+  const [category, setCategory] = useState('all')
+  const [input, setInput] = useState('')
+  const [query, setQuery] = useState('')
+  const [reload, setReload] = useState(0)
+  const [request, setRequest] = useState(null)
+  const [result, setResult] = useState(empty)
+
+  useEffect(() => {
+    const value = input.trim()
+    if (!value || value === query) return
+    const timer = setTimeout(() => { setRequest(null); setQuery(value) }, 300)
+    return () => clearTimeout(timer)
+  }, [input, query])
+
+  useEffect(() => {
+    if (closing || offline) {
+      setRequest(null)
+      return
+    }
+    const ctrl = new AbortController()
+    fetchVibeCategories({ signal: ctrl.signal }).then(items => {
+      if (ctrl.signal.aborted) return
+      setCategories(items)
+      setCategory(old => items.some(c => c.id === old) ? old : 'all')
+    }).catch(() => { /* The all-tracks catalogue works without category metadata. */ })
+    return () => ctrl.abort()
+  }, [offline, closing, reload])
+
+  // Every filter change starts a fresh generation, even if a previous page
+  // finishes after cancellation. A failed append keeps the playable rows.
+  useEffect(() => {
+    if (closing || offline) return
+    const ctrl = new AbortController()
+    const page = request?.category === category && request?.query === query &&
+      request?.reload === reload ? request.page : 1
+    if (page === 1) setResult(empty)
+    else setResult(old => ({ ...old, pending: true, appendError: '' }))
+    fetchVibeTracks({ q: query, categorySlug: category, page, limit: PAGE_SIZE, signal: ctrl.signal })
+      .then(({ tracks }) => {
+        if (ctrl.signal.aborted) return
+        setResult(old => ({
+          ...empty, page, loading: false,
+          tracks: mergeTracks(page === 1 ? [] : old.tracks, tracks),
+          more: tracks.length === PAGE_SIZE && page < 200,
+        }))
+      })
+      .catch(err => {
+        if (ctrl.signal.aborted) return
+        const message = err.message || 'Could not load music right now.'
+        setResult(old => page === 1 ? { ...empty, loading: false, error: message }
+          : { ...old, pending: false, appendError: message })
+      })
+    return () => ctrl.abort()
+  }, [category, query, reload, offline, closing, request])
+
+  const resetPages = () => setRequest(null)
+  const select = id => {
+    if (category === id) return
+    resetPages()
+    setCategory(id)
+  }
+  const search = text => {
+    setInput(text)
+    if (!text.trim() && query) {
+      resetPages()
+      setQuery('')
+    }
+  }
+  const clear = () => {
+    resetPages()
+    search('')
+    setCategory('all')
+  }
+  return {
+    ...result, categories, category, input, query, search, select, clear,
+    retry: () => setReload(n => n + 1),
+    loadMore: () => {
+      if (!result.pending && result.more && input.trim() === query) {
+        setRequest({ category, query, page: result.page + 1, reload })
+      }
+    },
+  }
+}

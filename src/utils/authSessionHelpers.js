@@ -17,6 +17,7 @@ export const COOKIE_AUTH_PATHS = [
   '/chat/auth/google/complete',
   '/chat/auth/exchange-handoff',
   '/chat/auth/refresh',
+  '/chat/auth/logout-device',
   '/chat/auth/logout',
 ]
 
@@ -27,6 +28,7 @@ export const AUTH_SKIP_RETRY_PATHS = [
   '/chat/auth/google/complete',
   '/chat/auth/exchange-handoff',
   '/chat/auth/refresh',
+  '/chat/auth/logout-device',
   '/chat/auth/logout',
 ]
 
@@ -80,6 +82,17 @@ export function classifyRefreshFailureStatus(status) {
   return status === 400 || status === 401 || status === 403 || status === 404
 }
 
+// A gateway can return an HTML 403/404 while the actual cookie is still valid.
+// Accept the earlier backend's JSON envelope during a rolling deployment.
+export function isRefreshRejection(status, payload) {
+  if (!classifyRefreshFailureStatus(status) || payload?.success !== false) return false
+  const reason = payload.data?.auth_error
+  if (reason) return ['session_rejected', 'missing_refresh'].includes(reason)
+  if (status === 401) return true
+  return (status === 400 && payload.message === 'Refresh token required') ||
+    (status === 404 && payload.message === 'Chat account not found. Please sign in again.')
+}
+
 export function resolveChatRequestUrl(
   endpoint,
   { apiBaseUrl, hostname = '', isNative = false } = {}
@@ -127,8 +140,11 @@ export function consumeLegacyAuthFromStorage(storage) {
 }
 
 export function hasSessionHintInStorage(storage, pathname = '') {
+  try {
+    if (storage?.getItem(SESSION_HINT_KEY) === '0') return false
+  } catch { /* cookie recovery still works when storage is unavailable */ }
   if (hasStoredSessionHintInStorage(storage)) return true
-  return String(pathname || '').startsWith('/chat')
+  return pathname === '/' || pathname === '/vibe' || String(pathname || '').startsWith('/chat')
 }
 
 /**

@@ -47,8 +47,8 @@ export function describeCallMediaError(err, wantVideo = false) {
   const name = String(err.name || '')
   if (PERMISSION_DENIED_ERRORS.has(name)) {
     return wantVideo
-      ? 'Camera or microphone permission denied. Please allow access in your browser settings.'
-      : 'Microphone permission denied. Please allow access in your browser settings.'
+      ? 'Camera or microphone permission denied. Check your device or browser settings.'
+      : 'Microphone permission denied. Check your device or browser settings.'
   }
   if (CAMERA_OR_MIC_BUSY_ERRORS.has(name)) {
     return wantVideo

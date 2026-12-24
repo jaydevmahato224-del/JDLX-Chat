@@ -1,4 +1,6 @@
-import { TrackMenu } from './MusicCard'
+import { HeartButton, TrackMenu } from './MusicCard'
+import { useChatStore } from '../store/useChatStore'
+import { availableUses } from './socialCore'
 import { memo, useEffect, useState } from 'react'
 import {
   ChevronDown,
@@ -24,6 +26,35 @@ function dismissPlayerSheet() {
   vibePlayer.setSheetOpen(false)
 }
 
+function SeekBar({ duration, current, durationMs }) {
+  const [draft, setDraft] = useState(null)
+  const position = draft ?? current
+  return <div className="jdlx-vibe-seek-wrap">
+    <input type="range" className="jdlx-vibe-seek" min={0} max={duration || 1} step={0.5}
+      value={position} disabled={!duration} aria-label="Seek playback position"
+      aria-valuetext={formatSeconds(position) + ' of ' + formatSeconds(duration)}
+      onPointerDown={event => {
+        event.currentTarget.setPointerCapture?.(event.pointerId)
+        setDraft(current)
+      }}
+      onChange={event => {
+        const value = Number(event.target.value)
+        if (draft === null) vibePlayer.seekTo(value)
+        else setDraft(value)
+      }}
+      onPointerUp={event => {
+        if (draft !== null) vibePlayer.seekTo(Number(event.currentTarget.value))
+        setDraft(null)
+      }}
+      onLostPointerCapture={() => setDraft(null)}
+      onPointerCancel={() => setDraft(null)} onBlur={() => setDraft(null)} />
+    <div className="jdlx-vibe-seek-times">
+      <span>{formatSeconds(position)}</span>
+      <span>{duration > 0 ? formatSeconds(duration) : formatDurationMs(durationMs)}</span>
+    </div>
+  </div>
+}
+
 /**
  * Full-screen/bottom-sheet player with interactive seek bar, queue manager,
  * verified license attribution, and explicit online-only streaming state.
@@ -43,6 +74,7 @@ function VibePlayerSheet({ isLight = false }) {
   } = useVibePlayerState()
 
   const [tab, setTab] = useState('player') // player | queue
+  const flags = useChatStore(s => s.featureFlags)
 
   const dialogRef = useDialogA11y(Boolean(sheetOpen && currentTrack), dismissPlayerSheet)
 
@@ -121,8 +153,8 @@ function VibePlayerSheet({ isLight = false }) {
         </div>
 
         {tab === 'player' ? (
-          <div className="jdlx-vibe-sheet-body">
-            <div className="jdlx-vibe-hero-wrap">
+          <div className="jdlx-vibe-sheet-body" key="player">
+            <div className="jdlx-vibe-hero-wrap" key={'art-' + currentTrack.id}>
               <VibeArtwork
                 src={currentTrack.cover_url}
                 title={currentTrack.title}
@@ -132,6 +164,8 @@ function VibePlayerSheet({ isLight = false }) {
             </div>
 
             <div className="jdlx-vibe-sheet-meta">
+              <div className="vd-player-tools">
+              {availableUses(flags).length > 0 && <HeartButton id={currentTrack.id} />}
               <span className="jdlx-vibe-policy-pill">
                 {offline ? (
                   <>
@@ -147,6 +181,7 @@ function VibePlayerSheet({ isLight = false }) {
               </span>
 
               <TrackMenu track={currentTrack} />
+              </div>
               <h2 id="jdlx-vibe-sheet-title" className="jdlx-vibe-sheet-title">
                 {currentTrack.title}
               </h2>
@@ -169,23 +204,7 @@ function VibePlayerSheet({ isLight = false }) {
               </div>
             )}
 
-            <div className="jdlx-vibe-seek-wrap">
-              <input
-                type="range"
-                className="jdlx-vibe-seek"
-                min={0}
-                max={safeDuration || 1}
-                step={0.5}
-                value={safeCurrent}
-                disabled={safeDuration <= 0}
-                aria-label="Seek playback position"
-                onChange={(event) => vibePlayer.seekTo(Number(event.target.value))}
-              />
-              <div className="jdlx-vibe-seek-times">
-                <span>{formatSeconds(safeCurrent)}</span>
-                <span>{safeDuration > 0 ? formatSeconds(safeDuration) : formatDurationMs(currentTrack.duration_ms)}</span>
-              </div>
-            </div>
+            <SeekBar key={currentTrack.id} duration={safeDuration} current={safeCurrent} durationMs={currentTrack.duration_ms} />
 
             <div className="jdlx-vibe-controls">
               <button
@@ -257,7 +276,7 @@ function VibePlayerSheet({ isLight = false }) {
             )}
           </div>
         ) : (
-          <div className="jdlx-vibe-queue-body">
+          <div className="jdlx-vibe-queue-body" key="queue">
             <div className="jdlx-vibe-queue-header">
               <span id="jdlx-vibe-sheet-title">Up next in queue</span>
               <button

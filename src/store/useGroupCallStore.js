@@ -9,6 +9,8 @@
 // Renegotiation after a local track change is initiated by the side that
 // changed its tracks, only while its peer connection is stable.
 import { create } from 'zustand'
+import { requestCapture } from '../utils/appPermissions'
+import { isPermissionError } from '../utils/permissionRecovery'
 import { apiFetch } from '../utils/apiFetch'
 import { useChatStore } from './useChatStore'
 import { resolveMediaUrl } from '../config'
@@ -135,18 +137,27 @@ async function acquireGroupMedia(callType) {
         frameRate: { ideal: 15, max: 24 },
       }
     : false
+  const seq = sessionSeq
+  const isCurrent = () => seq === sessionSeq && !useChatStore.getState().activeCall
+  const audioOnly = async () => {
+    try {
+      return await requestCapture({ audio: { ...CALL_AUDIO_CONSTRAINTS }, video: false }, { isCurrent })
+    } catch (err) {
+      if (isPermissionError(err) || !isCurrent()) throw err
+      return requestCapture({ audio: true, video: false }, { isCurrent })
+    }
+  }
+  if (!videoConstraints) return audioOnly()
   try {
-    return await navigator.mediaDevices.getUserMedia({
+    return await requestCapture({
       audio: { ...CALL_AUDIO_CONSTRAINTS },
       video: videoConstraints,
-    })
-  } catch {
-    // Audio-only fallback beats failing the whole call (mirror of 1:1 flow).
-    try {
-      return await navigator.mediaDevices.getUserMedia({ audio: { ...CALL_AUDIO_CONSTRAINTS }, video: false })
-    } catch {
-      return navigator.mediaDevices.getUserMedia({ audio: true, video: false })
-    }
+    }, { isCurrent, audioOnly })
+  } catch (err) {
+    // Keep the automatic audio fallback for unavailable cameras. When
+    // access was denied, only the dialog's audio-only action can do this.
+    if (isPermissionError(err) || !isCurrent()) throw err
+    return audioOnly()
   }
 }
 
@@ -920,7 +931,7 @@ export const useGroupCallStore = create((set, get) => {
         } else {
           const seq = sessionSeq
           const facing = get().cameraFacing === 'environment' ? 'environment' : 'user'
-          const videoStream = await navigator.mediaDevices.getUserMedia({
+          const videoStream = await requestCapture({
             audio: false,
             video: {
               facingMode: { ideal: facing },
@@ -928,7 +939,7 @@ export const useGroupCallStore = create((set, get) => {
               height: { ideal: 480, max: 720 },
               frameRate: { ideal: 15, max: 24 },
             },
-          })
+          }, { isCurrent: () => seq === sessionSeq && Boolean(get().session) })
           if (seq !== sessionSeq || !localStream || !get().session) {
             videoStream.getTracks().forEach((t) => { try { t.stop() } catch {} })
             return { success: false, error: 'Call ended' }
@@ -969,7 +980,7 @@ export const useGroupCallStore = create((set, get) => {
       })
       try {
         oldTracks.forEach((t) => { try { t.stop() } catch {} })
-        const videoStream = await navigator.mediaDevices.getUserMedia(constraintsFor(nextFacing))
+        const videoStream = await requestCapture(constraintsFor(nextFacing), { isCurrent: () => seq === sessionSeq && Boolean(get().session) })
         if (seq !== sessionSeq || !localStream || !get().session) {
           videoStream.getTracks().forEach((t) => { try { t.stop() } catch {} })
           return { success: false, error: 'Call ended' }
@@ -985,11 +996,15 @@ export const useGroupCallStore = create((set, get) => {
         localStream = new MediaStream([...localStream.getAudioTracks(), newTrack])
         set({ localStream, cameraFacing: nextFacing })
         return { success: true }
-      } catch {
+      } catch (err) {
+        if (isPermissionError(err)) {
+          if (seq === sessionSeq && get().session) set({ isVideoOn: false })
+          return { success: false, error: 'Camera access denied' }
+        }
         // Restore previous facing camera so a failed switch does not kill video.
         try {
           if (seq === sessionSeq && localStream && get().session) {
-            const restoreStream = await navigator.mediaDevices.getUserMedia(constraintsFor(prevFacing))
+            const restoreStream = await requestCapture(constraintsFor(prevFacing), { isCurrent: () => seq === sessionSeq && Boolean(get().session) })
             if (seq !== sessionSeq || !localStream || !get().session) {
               restoreStream.getTracks().forEach((t) => { try { t.stop() } catch {} })
             } else {

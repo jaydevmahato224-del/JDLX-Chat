@@ -1,8 +1,10 @@
 """Additive Chat migration. Audio, licences and analytics stay in Vibe."""
 
-FLAGS = ("music_share", "music_profile", "music_mood", "music_listen", "music_status")
+FLAGS = ("music_share", "music_profile", "music_mood", "music_listen", "music_status",
+         "music_chat_listen", "music_lyrics")
 TABLES = ("chat_music_profiles", "chat_music_sessions", "chat_music_members")
-INDEXES = ("idx_music_member_user", "idx_music_session_expiry", "idx_music_invites")
+INDEXES = ("idx_music_member_user", "idx_music_session_expiry", "idx_music_invites",
+           "idx_music_direct_active")
 
 
 def migrate_music(cursor):
@@ -31,6 +33,14 @@ def migrate_music(cursor):
         state TEXT NOT NULL CHECK(state IN ('invited','joined','left','declined')),
         seen_ms INTEGER NOT NULL, invited_ms INTEGER NOT NULL,
         PRIMARY KEY(session_id,user_id))""")
+    cursor.execute("PRAGMA table_info(chat_music_sessions)")
+    columns = {row[1] for row in cursor.fetchall()}
+    if "direct_room_id" not in columns:
+        cursor.execute("ALTER TABLE chat_music_sessions ADD COLUMN direct_room_id INTEGER REFERENCES official_chat_rooms(id) ON DELETE CASCADE")
+    if "together_json" not in columns:
+        cursor.execute("ALTER TABLE chat_music_sessions ADD COLUMN together_json TEXT")
+    cursor.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_music_direct_active
+        ON chat_music_sessions(direct_room_id) WHERE ended=0 AND direct_room_id IS NOT NULL""")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_music_member_user ON chat_music_members(user_id,state)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_music_invites ON chat_music_members(invited_by,invited_ms)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_music_session_expiry ON chat_music_sessions(expires_ms)")

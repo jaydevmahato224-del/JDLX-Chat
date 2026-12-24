@@ -51,6 +51,37 @@ def test_describe_chat_device_labels():
     assert _describe_chat_device('') == 'Unknown device'
 
 
+def test_device_logout_is_scoped_with_a_different_browser_cookie(client, db):
+    phone = _register(client, 'Phone Test', 'phone_test', '9865000481')
+    browser = _login(client, 'phone_test', 'Browser fixture')
+    route = '/api/chat/auth/logout-device'
+    result = client.post(route, json={'refresh_token': phone['refresh_token']},
+                         headers=_auth(phone['chat_token']))
+    assert result.status_code == 200
+    assert not result.headers.getlist('Set-Cookie')
+    assert client.get('/api/chat/auth/session', headers=_auth(phone['chat_token'])).status_code == 401
+    denied = client.post('/api/chat/auth/refresh', json={'refresh_token': phone['refresh_token']})
+    assert denied.status_code == 401
+    assert denied.get_json()['data']['auth_error'] == 'session_rejected'
+    assert client.get('/api/chat/auth/session', headers=_auth(browser['chat_token'])).status_code == 200
+    assert client.post('/api/chat/auth/refresh', json={}).status_code == 200
+
+
+def test_cookie_device_logout_clears_cookie_and_preserves_another_login(client, db):
+    other = _register(client, 'Tablet Test', 'tablet_test', '9865000482')
+    browser = _login(client, 'tablet_test', 'Browser fixture')
+    route = '/api/chat/auth/logout-device'
+    assert client.post(route, headers={'Origin': 'https://untrusted.invalid'}, json={}).status_code == 403
+    response = client.post(route, headers={'Origin': 'https://chat.jdlxmobile.in'}, json={})
+    assert response.status_code == 200
+    assert any('Max-Age=0' in value for value in response.headers.getlist('Set-Cookie'))
+    assert client.get('/api/chat/auth/session', headers=_auth(browser['chat_token'])).status_code == 401
+    missing = client.post('/api/chat/auth/refresh', json={})
+    assert missing.status_code == 400
+    assert missing.get_json()['data']['auth_error'] == 'missing_refresh'
+    assert client.post('/api/chat/auth/refresh', json={'refresh_token': other['refresh_token']}).status_code == 200
+
+
 def test_session_list_revoke_others_and_access_token_kill(client, db):
     alice = _register(client, 'Session Alice', 'session_alice', '9865000401')
     auth_one = _auth(alice['chat_token'])

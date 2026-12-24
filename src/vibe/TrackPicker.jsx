@@ -6,7 +6,8 @@ import { fetchVibeTracks } from './vibeApi'
 const tags = { fresh: 'fresh', chilling: 'chill', sleepy: 'relaxing', busy: 'focus', energetic: 'energetic',
   stressed: 'calm', need_space: 'lofi', happy: 'happy', low: 'relaxing', celebrating: 'dance', vibing: 'groove' }
 
-export default function TrackPicker({ use, mood, choose, light, favourites }) {
+export default function TrackPicker({ use, mood, choose, light, favourites, together, busy }) {
+  const [lyrics, setLyrics] = useState(false)
   const [query, setQuery] = useState('')
   const [page, setPage] = useState(1)
   const [result, setResult] = useState({})
@@ -17,22 +18,24 @@ export default function TrackPicker({ use, mood, choose, light, favourites }) {
     setResult({})
     const timer = setTimeout(async () => {
       try {
-        const data = await fetchVibeTracks({ q: query, use, recommend: tag, ids: favourites, limit: 12, page, signal: ctrl.signal })
+        const data = await fetchVibeTracks({ q: query, use, lyrics, recommend: tag, ids: favourites, limit: 12, page, signal: ctrl.signal })
         if (!ctrl.signal.aborted) setResult(data)
       } catch (e) {
         if (!ctrl.signal.aborted) setResult({ error: e.message })
       }
     }, query ? 280 : 0)
     return () => { clearTimeout(timer); ctrl.abort() }
-  }, [use, query, page, tag, reload, favourites])
+  }, [use, query, page, tag, reload, favourites, lyrics])
   return <div className="vs-picker vs-theme" data-theme={light ? 'light' : 'dark'}>
     <label className="vs-field"><Search size={17} /><input type="search" placeholder="Search music" aria-label="Search music"
       value={query} onChange={e => { setQuery(e.target.value); setPage(1) }} /></label>
+    {together && <label className="vt-option"><input type="checkbox" checked={lyrics}
+      onChange={e => { setLyrics(e.target.checked); setPage(1) }} /> Only songs with synced lyrics</label>}
     {tag && <div className="vs-label">{mood.emoji} For {mood.label} · {tag} first</div>}
     {result.error ? <button type="button" className="vs-link" onClick={() => setReload(n => n+1)}>{result.error} · Retry</button>
       : !result.tracks ? <small role="status">Finding music…</small> : !result.tracks.length
         ? <small>No matching songs available for this use.</small> : result.tracks.map(t =>
-          <button key={t.id} type="button" className="vs-option" onClick={() => choose(t)}>
+          <button key={t.id} type="button" className="vs-option" disabled={busy} onClick={() => choose(t)}>
             <VibeArtwork size="mini" title={t.title} src={t.cover_url} />
             <span className="vs-copy"><strong>{t.title}</strong><small>{t.artist_name}{t.mood && ' · ' + t.mood}</small></span>
             <ChevronRight size={16} />
