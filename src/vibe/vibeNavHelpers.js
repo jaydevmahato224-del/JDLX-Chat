@@ -1,10 +1,22 @@
 /**
  * Workspace navigation, scroll behaviour and legacy account preferences.
  */
+import { registerNativeBackHandler } from '../utils/nativeBackHandler.js'
 
 export const CHATS_ROUTE = '/chat'
 export const VIBE_ROUTE = '/vibe'
 export const VIBE_NAV_COLLAPSED_PREFIX = 'jdlx_vibe_nav_collapsed_'
+
+// Browser Back and the room's edge swipe use the chat overlay stack.
+// Keep them in sync with Android Back without subscribing the chat to playback.
+export function registerVibeOverlay(dismissRef, dismiss) {
+  if (dismissRef) dismissRef.current = dismiss
+  const unregister = registerNativeBackHandler(dismiss)
+  return () => {
+    if (dismissRef?.current === dismiss) dismissRef.current = null
+    unregister()
+  }
+}
 
 // Keep the original timing exports for existing clients. The glass
 // indicator and its reflection are CSS transitions with no JS timers.

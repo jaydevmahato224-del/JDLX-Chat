@@ -1,3 +1,5 @@
+@import './chatPlayer.css';
+
 /* Both workspace routes share the same footprint. The sidebar stays mounted
    behind Vibe, so switching tabs only moves the selection inside the dock. */
 .jdlx-vibe-nav-anchor,

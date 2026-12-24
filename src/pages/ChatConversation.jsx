@@ -106,6 +106,7 @@ import {
 } from 'lucide-react'
 import QRCode from 'qrcode'
 import { useChatStore } from '../store/useChatStore'
+import { getPendingUpload, nextLocalMessageId } from '../store/pendingMedia'
 import { apiFetch, getMemoryChatToken, refreshChatAccessToken } from '../utils/apiFetch'
 import {
   compressImageForChat,
@@ -314,6 +315,7 @@ import SocialHost from '../vibe/SocialHost'
 import { ProfileMusic } from '../vibe/MusicCard'
 import { closeMusic, openMusic, useSocial } from '../vibe/socialStore'
 import VibeBottomNav from '../vibe/VibeBottomNav'
+import VibeChatPlayer, { VibeChatSheet } from '../vibe/VibeChatPlayer'
 import {
   CHATS_ROUTE,
   VIBE_MOTION_MS,
@@ -742,6 +744,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
   const edgeFinishRef = useRef(null)
   const closeTopmostOverlayRef = useRef(null)
   const hasOpenOverlayRef = useRef(null)
+  const dismissChatPlayerRef = useRef(null)
 
   // Modals & Drawers
   const [showAddFriendModal, setShowAddFriendModal] = useState(false)
@@ -4215,17 +4218,6 @@ export default function ChatConversation({ isVibeRoute = false }) {
   const currentDurationRef = useRef(0)
   const recordingTimerRef = useRef(null)
   const reviewAudioRef = useRef(null)
-  const activeUploadsRef = useRef({})
-  // Tracks uploads cancelled while a token refresh was in flight, so the
-  // retried XHR cannot upload an orphan after the bubble was removed.
-  const cancelledUploadsRef = useRef(new Set())
-
-  useEffect(() => () => {
-    Object.values(activeUploadsRef.current || {}).forEach((xhr) => {
-      try { xhr?.abort?.() } catch {}
-    })
-    activeUploadsRef.current = {}
-  }, [])
   const [voiceReview, setVoiceReview] = useState(null)
   const [reviewPlaybackRate, setReviewPlaybackRate] = useState(1)
 
@@ -5815,6 +5807,12 @@ export default function ChatConversation({ isVibeRoute = false }) {
     || showEmojiPicker
   )
   const vibePagePresence = useAnimatedPresence(isVibeRoute, VIBE_MOTION_MS.pageSwitchExit)
+  const hideChatPlayer = vibeNavBlockingOverlay || hasAnyActiveCall
+  const inChatRoom = mobileView === 'chat' && Boolean(activeConversation || teamUpdatesOpen)
+  const chatPlayer = !isVibeRoute && (
+    <VibeChatPlayer isLight={isLight} hidden={hideChatPlayer} placement={inChatRoom ? 'floating' : 'header'}
+      dismissRef={dismissChatPlayerRef} />
+  )
   const showVibeNav = shouldShowVibeNav({
     isVibeRoute,
     isWideViewport,
@@ -6064,6 +6062,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
     if (s.privacyShieldTarget) { setPrivacyShieldTarget(null); return true }
     if (s.statusViewerState) { setStatusViewerState(null); return true }
     if (useSocial.getState().panel) { closeMusic(); return true }
+    if (dismissChatPlayerRef.current?.()) return true
     if (s.showStatusComposer) { setShowStatusComposer(false); return true }
     if (s.showCapsuleModal) { setShowCapsuleModal(false); return true }
     if (s.showMemoriesModal) { setShowMemoriesModal(false); return true }
@@ -6126,7 +6125,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
       c && !storeState.callIsMinimized
       && (c.state === 'active' || (c.state === 'ringing' && String(c.callerId) === String(uid)))
     )
-    if (callFullscreen || storeState.callEndedInfo || storeState.callHistoryOpen) return true
+    if (callFullscreen || storeState.callEndedInfo || storeState.callHistoryOpen || dismissChatPlayerRef.current) return true
     const s = backHandlerStateRef.current
     return Boolean(
       s.viewOnceMsg || s.videoSendModal
@@ -6520,25 +6519,29 @@ export default function ChatConversation({ isVibeRoute = false }) {
 
   const uploadSingleMediaWithProgress = useCallback((optimisticMsg, { beforeCommitSend = null } = {}) => {
     return new Promise((resolve) => {
+      const job = getPendingUpload(optimisticMsg?.id)
+      if (!job || job.busy) {
+        resolve({ success: false, cancelled: !job, duplicate: Boolean(job) })
+        return
+      }
+      job.busy = true
       let settled = false
       const finish = (result) => {
         if (!settled) {
           settled = true
+          job.busy = false
+          job.xhr = null
           resolve(result)
         }
       }
 
-      if (!optimisticMsg) {
-        finish({ success: false })
-        return
-      }
       const { id: tempId, _rawFile: file, _kind: kind, _caption: customCaption, room_id: targetRoomId } = optimisticMsg
-      const senderChanged = () => !isOwnChatMessage(optimisticMsg, useChatStore.getState().chatUser?.id)
+      const cancelled = () => getPendingUpload(tempId) !== job ||
+        !isOwnChatMessage(optimisticMsg, useChatStore.getState().chatUser?.id)
       const canOfferCompressRetry = kind === 'image' && !optimisticMsg._compressed
 
       const markFailed = (message, { canCompressRetry = false } = {}) => {
-        if (cancelledUploadsRef.current.has(tempId)) {
-          cancelledUploadsRef.current.delete(tempId)
+        if (cancelled()) {
           finish({ success: false, cancelled: true })
           return
         }
@@ -6556,7 +6559,8 @@ export default function ChatConversation({ isVibeRoute = false }) {
       ;(async () => {
         try {
           const storeState = useChatStore.getState()
-          const targetConv = (storeState.conversations || []).find((c) => sameId(c.id, targetRoomId)) || activeConversation
+          const targetConv = (storeState.conversations || []).find((c) => sameId(c.id, targetRoomId)) ||
+            (sameId(activeConversation?.id, targetRoomId) ? activeConversation : null)
           const targetBlocked = Boolean(targetConv?.blocked_by_me || targetConv?.blocked_me)
           if (targetBlocked) {
             markFailed('Unblock this user to send attachments')
@@ -6566,20 +6570,12 @@ export default function ChatConversation({ isVibeRoute = false }) {
             markFailed('Attachment unavailable. Please re-select the file.')
             return
           }
-          if (activeUploadsRef.current[tempId]) {
-            finish({ success: false, duplicate: true })
-            return
-          }
-
           // Defense-in-depth validation right before XHR send so spoofed headers or
           // oversized files can never bypass selection handlers.
-          activeUploadsRef.current[tempId] = { abort: () => {} }
           const validation = await validateChatUploadFile(file, {
             allowedKinds: kind ? [kind] : ['image', 'audio', 'video', 'document']
           })
-          delete activeUploadsRef.current[tempId]
-          if (cancelledUploadsRef.current.has(tempId)) {
-            cancelledUploadsRef.current.delete(tempId)
+          if (cancelled()) {
             finish({ success: false, cancelled: true })
             return
           }
@@ -6596,19 +6592,16 @@ export default function ChatConversation({ isVibeRoute = false }) {
             storeState.identityKeypair || { privateKey: true },
             { identityNeedsPassphrase: Boolean(storeState.identityNeedsPassphrase) }
           )
+          if (!roomE2EEState.canSend) {
+            markFailed(roomE2EEState.warning)
+            return
+          }
           const shouldEncryptMedia = ENCRYPTED_MEDIA_KINDS.has(effectiveKind) && roomE2EEState?.mode === 'v2_ready'
           let encResult = null
           const formData = new FormData()
           if (shouldEncryptMedia) {
-            activeUploadsRef.current[tempId] = { abort: () => {} }
             encResult = await encryptMediaFile(file, targetRoomId, effectiveKind)
-            delete activeUploadsRef.current[tempId]
-            if (senderChanged()) {
-              finish({ success: false, cancelled: true })
-              return
-            }
-            if (cancelledUploadsRef.current.has(tempId)) {
-              cancelledUploadsRef.current.delete(tempId)
+            if (cancelled()) {
               finish({ success: false, cancelled: true })
               return
             }
@@ -6625,12 +6618,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
           formData.append('kind', effectiveKind)
 
           const startUpload = (initialToken, isRetry = false) => {
-            if (senderChanged()) {
-              finish({ success: false, cancelled: true })
-              return
-            }
-            if (cancelledUploadsRef.current.has(tempId)) {
-              cancelledUploadsRef.current.delete(tempId)
+            if (cancelled()) {
               finish({ success: false, cancelled: true })
               return
             }
@@ -6653,22 +6641,22 @@ export default function ChatConversation({ isVibeRoute = false }) {
 
             const xhr = new XMLHttpRequest()
             xhr.withCredentials = true
-            activeUploadsRef.current[tempId] = xhr
+            job.xhr = xhr
 
             // Hard deadline per upload attempt. Without it a stalled connection left
             // the bubble "uploading" forever (the only way out was manual cancel).
             xhr.timeout = getUploadTimeoutMs(file)
 
             xhr.upload.onprogress = (event) => {
-              if (event.lengthComputable) {
+              if (event.lengthComputable && job.xhr === xhr && !cancelled()) {
                 const percent = Math.min(98, Math.round((event.loaded / event.total) * 100))
                 updateMessageUploadState(tempId, { _uploadProgress: percent })
               }
             }
 
             xhr.onload = async () => {
-              delete activeUploadsRef.current[tempId]
-              if (senderChanged()) {
+              job.xhr = null
+              if (cancelled()) {
                 finish({ success: false, cancelled: true })
                 return
               }
@@ -6684,8 +6672,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
                   latestToken = refreshResult?.token || null
                 }
 
-                if (cancelledUploadsRef.current.has(tempId)) {
-                  cancelledUploadsRef.current.delete(tempId)
+                if (cancelled()) {
                   finish({ success: false, cancelled: true })
                   return
                 }
@@ -6706,12 +6693,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
                         await beforeCommitSend()
                       } catch { /* never block subsequent commit */ }
                     }
-                    if (senderChanged()) {
-                      finish({ success: false, cancelled: true })
-                      return
-                    }
-                    if (cancelledUploadsRef.current.has(tempId)) {
-                      cancelledUploadsRef.current.delete(tempId)
+                    if (cancelled()) {
                       finish({ success: false, cancelled: true })
                       return
                     }
@@ -6760,10 +6742,10 @@ export default function ChatConversation({ isVibeRoute = false }) {
                       optimisticMsg.user_id,
                       sendOpts
                     )
-                    if (sendRes?.success) {
-                      scrollToBottom(true)
-                    } else if (sendRes?.error) {
-                      toast.error(sendRes.error)
+                    const current = useChatStore.getState()
+                    if (isConversationMountedRef.current && sameId(current.chatUser?.id, optimisticMsg.user_id)) {
+                      if (sendRes?.success && sameId(current.activeRoomId, targetRoomId)) scrollToBottom(true)
+                      else if (sendRes?.error) toast.error(sendRes.error)
                     }
                     finish(sendRes || { success: true })
                     return
@@ -6797,7 +6779,6 @@ export default function ChatConversation({ isVibeRoute = false }) {
             }
 
             xhr.onerror = () => {
-              delete activeUploadsRef.current[tempId]
               const isHeavyOriginalImage = canOfferCompressRetry && (file?.size || 0) >= 2 * 1024 * 1024
               markFailed(
                 isHeavyOriginalImage
@@ -6808,7 +6789,6 @@ export default function ChatConversation({ isVibeRoute = false }) {
             }
 
             xhr.ontimeout = () => {
-              delete activeUploadsRef.current[tempId]
               const isHeavyOriginalImage = canOfferCompressRetry && (file?.size || 0) >= 2 * 1024 * 1024
               markFailed(
                 isHeavyOriginalImage
@@ -6818,10 +6798,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
               )
             }
 
-            xhr.onabort = () => {
-              delete activeUploadsRef.current[tempId]
-              finish({ success: false, aborted: true })
-            }
+            xhr.onabort = () => markFailed('Upload interrupted. Tap Retry.')
 
             xhr.open('POST', `${API_BASE_URL}/chat/upload`)
             xhr.setRequestHeader('Authorization', `Bearer ${authToken}`)
@@ -6844,7 +6821,8 @@ export default function ChatConversation({ isVibeRoute = false }) {
       return false
     }
     const storeState = useChatStore.getState()
-    const targetConv = (storeState.conversations || []).find((c) => sameId(c.id, roomId)) || activeConversation
+    const targetConv = (storeState.conversations || []).find((c) => sameId(c.id, roomId)) ||
+      (sameId(activeConversation?.id, roomId) ? activeConversation : null)
     if (targetConv?.blocked_by_me || targetConv?.blocked_me) {
       toast.error('Unblock this user to send attachments')
       return false
@@ -6864,7 +6842,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
     if (!file) return false
 
     const localBlobUrl = URL.createObjectURL(file)
-    const tempId = -Date.now() - Math.floor(Math.random() * 100000)
+    const tempId = nextLocalMessageId()
     const optimisticMsg = {
       id: tempId,
       room_id: roomId,
@@ -6901,7 +6879,6 @@ export default function ChatConversation({ isVibeRoute = false }) {
       toast.error('Cannot retry. Please re-select the file.')
       return
     }
-    cancelledUploadsRef.current.delete(msg.id)
     uploadSingleMediaWithProgress(msg)
   }, [uploadSingleMediaWithProgress])
 
@@ -6910,8 +6887,9 @@ export default function ChatConversation({ isVibeRoute = false }) {
       toast.error('Cannot compress & retry. Please re-select the photo.')
       return
     }
-    if (activeUploadsRef.current[msg.id]) return
-    cancelledUploadsRef.current.delete(msg.id)
+    const job = getPendingUpload(msg.id)
+    if (!job || job.busy) return
+    job.busy = true
     const oldPreviewUrl = msg._previewUrl
     updateMessageUploadState(msg.id, {
       _uploading: true,
@@ -6924,6 +6902,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
     })
     try {
       const compressedFile = await compressImageFile(msg._rawFile)
+      if (getPendingUpload(msg.id) !== job) return
       const nextFile = compressedFile || msg._rawFile
       const nextPreviewUrl = nextFile !== msg._rawFile ? URL.createObjectURL(nextFile) : msg._previewUrl
       const nextMsg = {
@@ -6948,8 +6927,11 @@ export default function ChatConversation({ isVibeRoute = false }) {
           try { URL.revokeObjectURL(oldPreviewUrl) } catch {}
         }, 120)
       }
+      job.busy = false
       uploadSingleMediaWithProgress(nextMsg)
     } catch (err) {
+      job.busy = false
+      if (getPendingUpload(msg.id) !== job) return
       console.warn('Compress & retry failed:', err)
       updateMessageUploadState(msg.id, {
         _uploading: false,
@@ -6981,11 +6963,6 @@ export default function ChatConversation({ isVibeRoute = false }) {
   }, [handleRetryAnyMessage])
 
   const handleCancelUpload = useCallback((tempId) => {
-    cancelledUploadsRef.current.add(tempId)
-    if (activeUploadsRef.current[tempId]) {
-      try { activeUploadsRef.current[tempId].abort() } catch {}
-      delete activeUploadsRef.current[tempId]
-    }
     removeOptimisticMessage(tempId)
     toast('Removed unsent message', { icon: '🗑️' })
   }, [removeOptimisticMessage])
@@ -7444,7 +7421,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
         item.preparedKey === expectedKey && item.preparedFile ? item.preparedFile : null
       const previewSource = cachedFile || item.file
       const previewUrl = URL.createObjectURL(previewSource)
-      const tempId = -(baseNow + idx * 1000 + Math.floor(Math.random() * 900))
+      const tempId = nextLocalMessageId()
       const clientId = `c_${baseNow}_${idx}_${Math.random().toString(36).slice(2, 9)}`
       const optimisticMsg = {
         id: tempId,
@@ -7495,20 +7472,14 @@ export default function ChatConversation({ isVibeRoute = false }) {
       const waitForPrevCommit = prevCommitPromise
       const taskPromise = (async () => {
         try {
-          if (cancelledUploadsRef.current.has(entry.tempId)) {
-            cancelledUploadsRef.current.delete(entry.tempId)
-            return
-          }
+          if (!getPendingUpload(entry.tempId)) return
           let finalMsg = entry.optimisticMsg
           if (!entry.cachedFile) {
             const prepared = await prepareImageForSend(entry.item.file, {
               rotation: entry.normalizedRotation,
               compress: compressEnabled,
             })
-            if (cancelledUploadsRef.current.has(entry.tempId)) {
-              cancelledUploadsRef.current.delete(entry.tempId)
-              return
-            }
+            if (!getPendingUpload(entry.tempId)) return
             const compressedFile = prepared.file
             if (compressedFile && compressedFile !== entry.item.file) {
               const nextPreviewUrl = URL.createObjectURL(compressedFile)
@@ -7534,14 +7505,10 @@ export default function ChatConversation({ isVibeRoute = false }) {
           // Show a small thumbnail in the bubble instead of decoding the
           // full-resolution original for the whole upload (see
           // createBubbleThumbUrl). Payload (_rawFile) is untouched.
-          if (cancelledUploadsRef.current.has(entry.tempId)) {
-            cancelledUploadsRef.current.delete(entry.tempId)
-            return
-          }
+          if (!getPendingUpload(entry.tempId)) return
           const thumbUrl = await createBubbleThumbUrl(finalMsg._rawFile)
           if (thumbUrl) {
-            if (cancelledUploadsRef.current.has(entry.tempId)) {
-              cancelledUploadsRef.current.delete(entry.tempId)
+            if (!getPendingUpload(entry.tempId)) {
               try { URL.revokeObjectURL(thumbUrl) } catch {}
               return
             }
@@ -7561,6 +7528,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
             beforeCommitSend: () => waitForPrevCommit,
           })
         } catch (err) {
+          if (!getPendingUpload(entry.tempId)) return
           console.warn('Error processing image:', err)
           toast.error('Failed to prepare image for sending')
           updateMessageUploadState(entry.tempId, {
@@ -7571,7 +7539,8 @@ export default function ChatConversation({ isVibeRoute = false }) {
           })
         }
       })()
-      prevCommitPromise = taskPromise
+      // A cancelled or failed item can finish before its predecessor.
+      prevCommitPromise = Promise.allSettled([waitForPrevCommit, taskPromise])
     })
   }
 
@@ -10172,7 +10141,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
         aria-hidden={isVibeRoute || undefined}
         inert={Boolean(isVibeRoute)}
         style={isVibeRoute ? { visibility: 'hidden' } : undefined}
-        className={`ios-safe-header z-30 flex min-h-[58px] sm:min-h-[64px] shrink-0 items-center justify-between gap-2 border-b px-3 sm:px-5 transition-[color,background-color,border-color,transform,opacity] duration-200 select-none ${
+        className={`ios-safe-header jdlx-chat-app-header relative z-30 flex min-h-[58px] sm:min-h-[64px] shrink-0 items-center justify-between gap-2 border-b px-3 sm:px-5 transition-[color,background-color,border-color,transform,opacity] duration-200 select-none ${
         mobileView === 'chat' ? 'max-md:-translate-x-4 max-md:opacity-90 max-md:pointer-events-none' : 'max-md:translate-x-0 max-md:opacity-100'
       } ${
         isLight 
@@ -10659,6 +10628,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
             )}
           </button>
         </div>
+        {!inChatRoom && chatPlayer}
       </header>
 
       {/* ── QUIT MODE BANNER (dismissible, only when active) ── */}
@@ -12357,6 +12327,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
                 logo={teamUpdatesSummary?.contact_avatar || officialChatLogo}
                 isLight={isLight}
                 latestId={teamUpdatesSummary?.last_message_id}
+                belowHeader={inChatRoom && chatPlayer}
                 isVisible={!isVibeRoute && (mobileView === 'chat' || isWideChatViewport())}
                 onBack={() => {
                   triggerHaptic('light')
@@ -13043,6 +13014,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
 
               <div className="relative flex min-h-0 min-w-0 flex-1 flex-col" data-chat-wallpaper={activeWallpaperPreset.id}>
                 <ChatWallpaper key={activeConversation.id} background={activeWallpaperClass} photo={wallpaperPhoto} />
+                {inChatRoom && !isSearchingChat && chatPlayer}
               <div
                 ref={messagesContainerRef}
                 onScroll={handleMessagesScroll}
@@ -19762,6 +19734,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
 
       <SocialHost suspended={Boolean(moodLocked || showShield || hasAnyActiveCall || (!isVibeRoute && isActiveChatLocked))}
         light={isLight} targets={musicTargets} />
+      {!isVibeRoute && !hideChatPlayer && <VibeChatSheet isLight={isLight} dismissRef={dismissChatPlayerRef} />}
       {vibePagePresence.mounted && (
         <Suspense fallback={null}>
           <VibePage isLight={isLight} closing={vibePagePresence.isClosing}

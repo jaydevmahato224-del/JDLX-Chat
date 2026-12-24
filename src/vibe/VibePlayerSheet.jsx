@@ -16,8 +16,13 @@ import {
   X,
 } from 'lucide-react'
 import VibeArtwork from './VibeArtwork'
+import { useDialogA11y } from '../hooks/useDialogA11y'
 import { formatDurationMs, formatSeconds, getCategoryDisplayLabel } from './vibeApi'
 import { useVibePlayerState, vibePlayer } from './useVibePlayerStore'
+
+function dismissPlayerSheet() {
+  vibePlayer.setSheetOpen(false)
+}
 
 /**
  * Full-screen/bottom-sheet player with interactive seek bar, queue manager,
@@ -39,17 +44,7 @@ function VibePlayerSheet({ isLight = false }) {
 
   const [tab, setTab] = useState('player') // player | queue
 
-  useEffect(() => {
-    if (!sheetOpen) return undefined
-    const onKeyDown = (event) => {
-      if (event.key === 'Escape') {
-        event.stopPropagation()
-        vibePlayer.setSheetOpen(false)
-      }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [sheetOpen])
+  const dialogRef = useDialogA11y(Boolean(sheetOpen && currentTrack), dismissPlayerSheet)
 
   useEffect(() => {
     if (!sheetOpen) setTab('player')
@@ -69,20 +64,22 @@ function VibePlayerSheet({ isLight = false }) {
       className="jdlx-vibe-sheet-backdrop"
       data-theme={isLight ? 'light' : 'dark'}
       onClick={(event) => {
-        if (event.target === event.currentTarget) vibePlayer.setSheetOpen(false)
+        if (event.target === event.currentTarget) dismissPlayerSheet()
       }}
     >
       <div
+        ref={dialogRef}
         className="jdlx-vibe-sheet"
         role="dialog"
         aria-modal="true"
+        tabIndex={-1}
         aria-labelledby="jdlx-vibe-sheet-title"
       >
         <div className="jdlx-vibe-sheet-topbar">
           <button
             type="button"
             className="jdlx-vibe-icon-btn"
-            onClick={() => vibePlayer.setSheetOpen(false)}
+            onClick={dismissPlayerSheet}
             aria-label="Minimize player"
           >
             <ChevronDown size={20} strokeWidth={2.2} />
@@ -115,9 +112,9 @@ function VibePlayerSheet({ isLight = false }) {
           <button
             type="button"
             className="jdlx-vibe-icon-btn"
-            onClick={() => vibePlayer.stopAndReset()}
-            aria-label="Stop and close player"
-            title="Stop playback"
+            onClick={dismissPlayerSheet}
+            aria-label="Close player view"
+            title="Minimize player"
           >
             <X size={18} strokeWidth={2.2} />
           </button>
@@ -262,7 +259,7 @@ function VibePlayerSheet({ isLight = false }) {
         ) : (
           <div className="jdlx-vibe-queue-body">
             <div className="jdlx-vibe-queue-header">
-              <span>Up next in queue</span>
+              <span id="jdlx-vibe-sheet-title">Up next in queue</span>
               <button
                 type="button"
                 className="jdlx-vibe-queue-clear"

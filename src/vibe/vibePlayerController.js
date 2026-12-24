@@ -14,6 +14,8 @@
  * every state transition cleanly.
  */
 
+import { isIOSDevice } from '../utils/iosPlatformHelpers.js'
+
 const STREAM_REUSE_MARGIN_MS = 25_000
 const STREAM_RESUME_MARGIN_MS = 10_000
 const PREV_RESTART_THRESHOLD_S = 3
@@ -48,6 +50,13 @@ function defaultCreateAudio() {
 function defaultGetOnline() {
   if (typeof navigator === 'undefined') return true
   return navigator.onLine !== false
+}
+
+function isIOSHomeScreenApp() {
+  return isIOSDevice() && (
+    navigator.standalone === true ||
+    (typeof window !== 'undefined' && window.matchMedia?.('(display-mode: standalone)')?.matches)
+  )
 }
 
 export class VibePlayerController {
@@ -189,10 +198,19 @@ export class VibePlayerController {
   }
 
   _syncMediaSession(track) {
+    // On iOS Home Screen apps, custom MediaMetadata can make a Now Playing
+    // tap reopen a different installed web app. Let WebKit supply the app
+    // identity and read the track label from the audio element instead.
+    const useElementTitle = isIOSHomeScreenApp()
+    if (useElementTitle) {
+      this._audio.title = [track.title, track.artist_name, 'JDLX Chat'].filter(Boolean).join(' · ')
+    }
     const ms = this._getMediaSession()
-    if (!ms || !track) return
+    if (!ms) return
     try {
-      if (typeof MediaMetadata !== 'undefined') {
+      if (useElementTitle) {
+        ms.metadata = null
+      } else if (typeof MediaMetadata !== 'undefined') {
         ms.metadata = new MediaMetadata({
           title: track.title,
           artist: track.artist_name || 'JDLX Vibe',
@@ -200,6 +218,10 @@ export class VibePlayerController {
           artwork: track.cover_url ? [{ src: track.cover_url, sizes: '512x512' }] : [],
         })
       }
+    } catch {
+      /* Metadata support is independent of playback controls. */
+    }
+    try {
       ms.setActionHandler?.('play', () => this.togglePlayPause())
       ms.setActionHandler?.('pause', () => {
         if (this._room) this._room.interrupt()
@@ -727,6 +749,7 @@ export class VibePlayerController {
     if (this._audio) {
       try {
         this._audio.pause()
+        this._audio.removeAttribute('title')
         this._audio.removeAttribute('src')
         this._audio.load?.()
       } catch {

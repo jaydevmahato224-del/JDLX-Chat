@@ -1,5 +1,8 @@
 import { create } from 'zustand'
 import { createMoodActions } from './moodActions'
+import {
+  clearPendingMedia, getPendingUpload, nextLocalMessageId, pendingMediaForRoom, registerUpload, releaseUpload,
+} from './pendingMedia'
 import toast from 'react-hot-toast'
 import {
   apiFetch,
@@ -782,7 +785,7 @@ export const sortChatMessages = (a, b) => {
 }
 
 // ── Optimistic message reconciliation ────────────────────────────────────────
-// The send API does not echo a client identifier, so an optimistic bubble and
+// History pages do not always echo a client identifier, so an optimistic bubble and
 // its server row are paired on content plus a "server id floor" captured when
 // the bubble was created. The important part is pairing 1:1: the previous
 // text-only checks let one server row confirm every pending bubble with that
@@ -795,15 +798,22 @@ const maxConfirmedMessageId = (messages) => (messages || []).reduce(
   0
 )
 
+// The server can renew the signature on an uploaded file between POST and GET.
+const sameUploadedFile = (left, right) => left === right || (
+  typeof left === 'string' && left.startsWith('/static/uploads/') &&
+  typeof right === 'string' && left.split('?')[0] === right.split('?')[0]
+)
+
 const optimisticMatchesServer = (opt, server) => {
   if (!isOptimisticMessage(opt) || !server) return false
   if (typeof server.id !== 'number' || server.id <= 0) return false
   if (!sameChatSender(server, opt)) return false
+  if (opt._clientId && server.client_message_id) return opt._clientId === server.client_message_id
   const floor = Number(opt._baseMaxId)
   // Without a baseline a server row cannot be told apart from an older message
   // with identical text, so never drop the pending bubble in that case.
   if (!Number.isFinite(floor) || server.id <= floor) return false
-  if (opt.media_url && server.media_url) return server.media_url === opt.media_url
+  if (opt.media_url && server.media_url) return sameUploadedFile(opt.media_url, server.media_url)
   if (opt.media_url || server.media_url) return false
   return (server.message || '') === (opt.message || '')
 }
@@ -817,8 +827,10 @@ const unreconciledOptimistic = (confirmed, optimistic) => {
   const remaining = []
   for (const opt of optimistic || []) {
     const match = pool.find((server) => !claimed.has(server.id) && optimisticMatchesServer(opt, server))
-    if (match) claimed.add(match.id)
-    else remaining.push(opt)
+    if (match) {
+      claimed.add(match.id)
+      releaseUpload(opt.id)
+    } else remaining.push(opt)
   }
   return remaining
 }
@@ -831,7 +843,7 @@ const hasFreshConfirmation = (messages, optimistic, text, mediaUrl, myId) => {
   const floor = Number(optimistic._baseMaxId)
   if (!Number.isFinite(floor)) return false
   const sameContent = (m) => (
-    mediaUrl ? m.media_url === mediaUrl : (m.message || '') === (text || '')
+    mediaUrl ? sameUploadedFile(mediaUrl, m.media_url) : (m.message || '') === (text || '')
   )
   const confirmations = (messages || []).filter((m) => (
     m && typeof m.id === 'number' && m.id > 0 && m.id > floor
@@ -860,6 +872,7 @@ const resetPeerTypingState = (get, set) => {
 // Cleanly exit a group conversation when the server revokes membership or retires it.
 const closeRemovedGroupSession = (get, set, roomId) => {
   if (!roomId) return
+  clearPendingMedia(roomId)
   const uid = get().chatUser?.id
   if (uid) {
     setCachedMessages(uid, roomId, [])
@@ -2199,6 +2212,7 @@ export const useChatStore = create((set, get) => ({
       }
     }
 
+    if (userChanged || !uid) clearPendingMedia()
     if (userChanged) {
       roomMessagesInFlightByRoom.clear()
       roomMessagesQueuedByRoom.clear()
@@ -2240,9 +2254,9 @@ export const useChatStore = create((set, get) => ({
     const nextFriends = userChanged
       ? cachedFriends
       : (cachedFriends.length > 0 ? cachedFriends : get().friends)
-    const nextMessages = userChanged
-      ? cachedMsgs
-      : (cachedMsgs.length > 0 ? cachedMsgs : get().messages)
+    const nextMessages = userChanged || cachedMsgs.length || !sameId(nextActiveRoomId, get().activeRoomId)
+      ? [...cachedMsgs, ...pendingMediaForRoom(uid, nextActiveRoomId)]
+      : get().messages
 
     const hasBackupFromServer = Boolean(user?.has_key_backup)
     let hasStoredPinSet = false
@@ -2384,6 +2398,7 @@ export const useChatStore = create((set, get) => ({
 
   chatLogout: (isManual = false) => {
     const uid = get().chatUser?.id
+    clearPendingMedia()
     get().stopRealtime()
     get().stopSocialRealtime()
     // Tear down any live call: without this, the per-second call timer, the
@@ -3710,6 +3725,7 @@ export const useChatStore = create((set, get) => ({
 
   leaveGroup: async (roomId) => {
     const token = get().chatToken
+    const uid = get().chatUser?.id
     if (!token || !roomId) return { success: false, error: 'Not authenticated' }
     try {
       const res = await apiFetch(`/chat/groups/${roomId}/members/me`, {
@@ -3720,6 +3736,8 @@ export const useChatStore = create((set, get) => ({
       if (!res.ok || !json?.success) {
         return { success: false, error: json?.message || json?.error || 'Could not leave the group' }
       }
+      if (!sameId(uid, get().chatUser?.id)) return { success: false, error: 'Account changed' }
+      clearPendingMedia(roomId)
       if (get().chatUser?.id) {
         setCachedMessages(get().chatUser.id, roomId, [])
         void removeHistory(get().chatUser.id, roomId)
@@ -3775,6 +3793,7 @@ export const useChatStore = create((set, get) => ({
       }
       return m
     })
+    const pending = isRoomLocked ? [] : pendingMediaForRoom(uid, conv.id)
     if (uid && !isRoomLocked) setCachedActiveRoomId(uid, conv.id)
     // Warm the ICE config while the user is reading, so a call tap does not
     // wait on it (fire-and-forget; failures fall back to STUN).
@@ -3784,8 +3803,8 @@ export const useChatStore = create((set, get) => ({
       activeConversation: isRoomLocked ? { ...conv } : { ...conv, unread_count: 0 },
       activeRoomId: conv.id,
       reconnectOpenedRoomId: fromReconnect ? conv.id : null,
-      messages: cachedMsgs,
-      messagesLoading: !isRoomLocked && cachedMsgs.length === 0,
+      messages: [...cachedMsgs, ...pending],
+      messagesLoading: !isRoomLocked && !cachedMsgs.length && !pending.length,
       messagesHasMore: !isRoomLocked && cachedMsgs.length > 0,
       loadingOlderMessages: false,
       roomCalls: (!isRoomLocked && sameId(state.roomCallsRoomId, conv.id)) ? state.roomCalls : [],
@@ -4855,7 +4874,16 @@ export const useChatStore = create((set, get) => ({
             const redecryptedExisting = await retryLockedRows(get, roomId, activeConv, identity, longPollKeySig, currentRoom)
             if (!redecryptedExisting || !currentRoom()) return
             // Replace-by-id so edits, deletions and reaction updates apply.
-            const byId = new Map(redecryptedExisting.map((m) => [m.id, m]))
+            // A room event can confirm an attachment before the POST returns.
+            const byId = new Map()
+            const pending = []
+            for (const m of redecryptedExisting) {
+              if (isOptimisticMessage(m) && getPendingUpload(m.id)) pending.push(m)
+              else byId.set(m.id, m)
+            }
+            if (pending.length) {
+              for (const m of unreconciledOptimistic(decrypted, pending)) byId.set(m.id, m)
+            }
             decrypted.forEach((m) => byId.set(m.id, m))
             const merged = pruneMessagesByClearWatermark(
               [...byId.values()].sort(sortChatMessages),
@@ -5236,20 +5264,10 @@ export const useChatStore = create((set, get) => ({
     // Optimistic / failed local messages have negative client IDs and were never
     // saved on the server; remove them cleanly without a failing DELETE request.
     if (isOptimisticMessage({ id: messageId })) {
-      const target = get().messages.find((m) => sameId(m.id, messageId))
-      const updated = get().messages.filter((m) => !sameId(m.id, messageId))
-      set({ messages: updated })
+      get().removeOptimisticMessage(messageId)
       const uid = get().chatUser?.id
       const roomId = get().activeRoomId
-      if (uid && roomId) setCachedMessages(uid, roomId, updated)
-      const blobUrls = [target?._previewUrl, target?.media_url].filter(
-        (u) => typeof u === 'string' && u.startsWith('blob:')
-      )
-      if (blobUrls.length > 0 && typeof URL !== 'undefined') {
-        setTimeout(() => {
-          blobUrls.forEach((u) => { try { URL.revokeObjectURL(u) } catch {} })
-        }, 300)
-      }
+      if (uid && roomId) setCachedMessages(uid, roomId, get().messages)
       return true
     }
 
@@ -5447,21 +5465,27 @@ export const useChatStore = create((set, get) => ({
   },
 
   addOptimisticMediaMessage: (optimisticMsg) => {
-    set((state) => {
-      if (!sameId(state.activeRoomId, optimisticMsg.room_id) ||
-          !isOwnChatMessage(optimisticMsg, state.chatUser?.id)) return state
-      return {
-        messages: [...state.messages, {
-          _clientId: `c_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`,
-          _sentAt: Date.now(),
-          _baseMaxId: maxConfirmedMessageId(state.messages),
-          ...optimisticMsg
-        }]
-      }
-    })
+    const state = get()
+    if (!isOptimisticMessage(optimisticMsg) || !optimisticMsg.room_id ||
+        !isOwnChatMessage(optimisticMsg, state.chatUser?.id) || getPendingUpload(optimisticMsg.id)) return
+    const visible = sameId(state.activeRoomId, optimisticMsg.room_id) && !isRoomLockedForSession(get, optimisticMsg.room_id)
+    const message = {
+      _clientId: `c_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`,
+      _sentAt: Date.now(),
+      _baseMaxId: visible ? maxConfirmedMessageId(state.messages) : 0,
+      ...optimisticMsg,
+    }
+    registerUpload(message)
+    if (visible) set({ messages: [...state.messages, message] })
   },
 
   updateMessageUploadState: (tempId, updates) => {
+    const job = getPendingUpload(tempId)
+    if (job) {
+      if (!sameId(job.message.user_id, get().chatUser?.id)) return
+      job.message = { ...job.message, ...updates }
+      if (!sameId(get().activeRoomId, job.message.room_id) || isRoomLockedForSession(get, job.message.room_id)) return
+    }
     set((state) => ({
       messages: state.messages.map((m) =>
         sameId(m.id, tempId) ? { ...m, ...updates } : m
@@ -5470,18 +5494,10 @@ export const useChatStore = create((set, get) => ({
   },
 
   removeOptimisticMessage: (tempId) => {
-    const target = get().messages.find((m) => sameId(m.id, tempId))
+    releaseUpload(tempId)
     set((state) => ({
       messages: state.messages.filter((m) => !sameId(m.id, tempId))
     }))
-    const blobUrls = [target?._previewUrl, target?.media_url].filter(
-      (u) => typeof u === 'string' && u.startsWith('blob:')
-    )
-    if (blobUrls.length > 0 && typeof URL !== 'undefined') {
-      setTimeout(() => {
-        blobUrls.forEach((u) => { try { URL.revokeObjectURL(u) } catch {} })
-      }, 300)
-    }
   },
 
   // 4. Send Message in Current or Specific Room
@@ -5495,16 +5511,21 @@ export const useChatStore = create((set, get) => ({
   ) => {
     const token = get().chatToken
     const targetRoomId = roomId || get().activeRoomId
+    const upload = existingTempId && getPendingUpload(existingTempId)
+    if (upload && (!sameId(upload.message.room_id, targetRoomId) || !sameId(upload.message.user_id, senderId))) {
+      return { success: false, error: 'Attachment belongs to a different conversation.' }
+    }
+    const uploadRemoved = () => upload && getPendingUpload(existingTempId) !== upload
+    const mediaPatch = sendOptions?.encryptedMediaEnvelope
+      ? { _encryptedMediaEnvelope: sendOptions.encryptedMediaEnvelope }
+      : {}
+    const markFailed = (id, reason) => {
+      if (id) get().updateMessageUploadState(id, {
+        ...mediaPatch, _pending: false, _uploading: false, _failed: true, _failReason: reason,
+      })
+    }
     if (!token || !targetRoomId) {
-      if (existingTempId) {
-        set((state) => ({
-          messages: state.messages.map((m) =>
-            sameId(m.id, existingTempId)
-              ? { ...m, _pending: false, _uploading: false, _failed: true, _failReason: 'No active session' }
-              : m
-          )
-        }))
-      }
+      markFailed(existingTempId, 'No active session')
       return { success: false, error: 'No active chat room' }
     }
 
@@ -5524,15 +5545,7 @@ export const useChatStore = create((set, get) => ({
       identityNeedsPassphrase: preCheckNeedsPin,
     })
     if (!preCheckPolicy.canSend) {
-      if (existingTempId) {
-        set((state) => ({
-          messages: state.messages.map((m) =>
-            sameId(m.id, existingTempId)
-              ? { ...m, _pending: false, _uploading: false, _failed: true, _failReason: preCheckPolicy.warning }
-              : m
-          )
-        }))
-      }
+      markFailed(existingTempId, preCheckPolicy.warning)
       return { success: false, error: preCheckPolicy.warning, code: preCheckPolicy.reason }
     }
 
@@ -5580,13 +5593,14 @@ export const useChatStore = create((set, get) => ({
 
     // Show the bubble immediately. The network + encryption still finish in
     // the background; on failure the optimistic bubble stays with a retry indicator.
-    const tempId = existingTempId || (-Date.now() - Math.floor(Math.random() * 100000))
+    const tempId = existingTempId || nextLocalMessageId()
     // Stable idempotency key: retries (including after a 35s timeout) reuse the
     // same key, so the backend returns the already-saved message instead of
     // creating duplicate bubbles.
     const existingBubble = existingTempId
-      ? get().messages.find((m) => sameId(m.id, existingTempId))
+      ? upload?.message || get().messages.find((m) => sameId(m.id, existingTempId))
       : null
+    const viewOnce = sendOptions?.viewOnce ?? Boolean(existingBubble?.view_once)
     // The retry path passes the id it already used. Without that, a retry whose
     // bubble had been reconciled away generated a fresh key, so a send that had
     // actually committed was stored a second time (two rows 18s apart in
@@ -5615,9 +5629,7 @@ export const useChatStore = create((set, get) => ({
         is_read: 0,
         _pending: true,
         _failed: false,
-        ...(sendOptions?.encryptedMediaEnvelope
-          ? { _encryptedMediaEnvelope: sendOptions.encryptedMediaEnvelope }
-          : {}),
+        ...mediaPatch,
       }
       set((state) => ({
         sending: false,
@@ -5626,26 +5638,16 @@ export const useChatStore = create((set, get) => ({
           : state.messages
       }))
     } else {
-      set((state) => ({
-        sending: false,
-        messages: state.messages.map((m) =>
-          sameId(m.id, tempId)
-            ? {
-                ...m,
-                _pending: true,
-                _uploading: false,
-                _uploadFailed: false,
-                _uploadProgress: 100,
-                _failed: false,
-                _failReason: null,
-                media_url: mediaUrl ?? m.media_url,
-                ...(sendOptions?.encryptedMediaEnvelope
-                  ? { _encryptedMediaEnvelope: sendOptions.encryptedMediaEnvelope }
-                  : {}),
-              }
-            : m
-        )
-      }))
+      get().updateMessageUploadState(tempId, {
+        _pending: true,
+        _uploading: false,
+        _uploadFailed: false,
+        _uploadProgress: 100,
+        _failed: false,
+        _failReason: null,
+        media_url: mediaUrl ?? existingBubble?.media_url,
+        ...mediaPatch,
+      })
     }
 
     const sendTimeoutMs = chatTimeoutMs('send')
@@ -5678,6 +5680,7 @@ export const useChatStore = create((set, get) => ({
       }
 
       if (!stillSender()) return accountChanged
+      if (uploadRemoved()) return { success: false, cancelled: true }
       // Encryption on a slower CPU must not consume the network deadline.
       timeoutId = setTimeout(() => controller.abort(), sendTimeoutMs)
       const res = await apiFetch(`/chat/rooms/${targetRoomId}/messages`, {
@@ -5695,7 +5698,7 @@ export const useChatStore = create((set, get) => ({
           message_type: messageType,
           reply_to_id: replyToId || null,
           client_message_id: clientMessageId,
-          view_once: sendOptions?.viewOnce ? 1 : 0
+          view_once: viewOnce ? 1 : 0
         })
       })
       // A non-JSON error body (Railway 502 HTML, proxy page) must not mask the
@@ -5725,18 +5728,23 @@ export const useChatStore = create((set, get) => ({
         // target room's list from its own live view (still active) or its own
         // cache, and only publish to the live view while still on screen.
         const uid = get().chatUser?.id
-        const stillActive = sameId(get().activeRoomId, targetRoomId)
+        releaseUpload(tempId)
+        const stillActive = sameId(get().activeRoomId, targetRoomId) && !isRoomLockedForSession(get, targetRoomId)
         const current = (stillActive
           ? get().messages
           : (uid ? getCachedMessages(uid, targetRoomId) : [])
         ).filter((m) => !sameId(m.id, tempId))
         const seen = new Set(current.map((m) => m.id))
         const sent = decryptedMsgs.filter((m) => !seen.has(m.id)).map((m) => ({ ...m, _awaitingSync: true }))
-        const merged = [...current, ...sent]
+        // The server may have committed the send before a subsequent clear,
+        // even when the clear response arrives first on this device.
+        const merged = pruneMessagesByClearWatermark(
+          [...current, ...sent], get().clearedUptoByRoom?.[String(targetRoomId)]
+        )
         merged.sort(sortChatMessages)
         set((state) => ({
           sending: false,
-          messages: sameId(state.activeRoomId, targetRoomId) ? merged : state.messages
+          messages: stillActive ? merged : state.messages
         }))
         if (uid) {
           setCachedMessages(uid, targetRoomId, merged)
@@ -5811,19 +5819,17 @@ export const useChatStore = create((set, get) => ({
       })
 
       // Check if message was ALREADY confirmed via realtime broadcast or inbox sync while HTTP was in flight!
-      const currentMsgs = get().messages
-      const pendingBubble = currentMsgs.find((m) => sameId(m.id, tempId))
+      const currentMsgs = sameId(get().activeRoomId, targetRoomId) ? get().messages : []
+      const pendingBubble = currentMsgs.find((m) => sameId(m.id, tempId)) || upload?.message
       const alreadyConfirmed = hasFreshConfirmation(
         currentMsgs, pendingBubble, text, mediaUrl, get().chatUser?.id
       )
       if (alreadyConfirmed) {
         confirmReconnectSend(get, set, targetRoomId, fromReconnect)
-        set((state) => ({
-          sending: false,
-          messages: state.messages.filter((m) => !sameId(m.id, tempId))
-        }))
+        get().removeOptimisticMessage(tempId)
         return { success: true }
       }
+      if (uploadRemoved()) return { success: false, cancelled: true }
 
       // One automatic retry for a timeout, transport failure, or transient gateway/server
       // error, reusing the same idempotency key so a committed message is never duplicated.
@@ -5833,6 +5839,7 @@ export const useChatStore = create((set, get) => ({
         if (err?.httpStatus) await wait(300)
         await waitForChatReconnect()
         if (!stillSender()) return accountChanged
+        if (uploadRemoved()) return { success: false, cancelled: true }
         if (ownsTempId) {
           inFlightTempSendIds.delete(existingTempId)
           ownsTempId = false
@@ -5846,14 +5853,7 @@ export const useChatStore = create((set, get) => ({
         )
       }
 
-      set((state) => ({
-        sending: false,
-        messages: state.messages.map((m) =>
-          sameId(m.id, tempId)
-            ? { ...m, _pending: false, _failed: true, _failReason: failReason }
-            : m
-        )
-      }))
+      markFailed(tempId, failReason)
       // Audible failure cue: the bubble shows a retry icon, but a send that
       // fails while the user looks elsewhere needs a sound too.
       playSound('error')
@@ -5904,7 +5904,7 @@ export const useChatStore = create((set, get) => ({
             activeConversation: conv,
             activeRoomId: conv.id,
             reconnectOpenedRoomId: null,
-            messages: [],
+            messages: isRoomLockedForSession(get, conv.id) ? [] : pendingMediaForRoom(accountId, conv.id),
             messagesLoading: true,
             messagesHasMore: false
           }
@@ -8893,6 +8893,7 @@ export const useChatStore = create((set, get) => ({
 
       const serverClearedUpto = Number(json?.data?.cleared_upto_id) || 0
       const key = String(roomId)
+      clearPendingMedia(roomId)
       roomMessagesInFlightByRoom.delete(key)
       roomMessagesQueuedByRoom.delete(key)
       roomCallsInFlightByRoom.delete(key)

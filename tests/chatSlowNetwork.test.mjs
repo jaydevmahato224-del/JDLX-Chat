@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { setTimeout as delay } from 'node:timers/promises'
+import { buildEncryptedMediaEnvelope } from '../src/utils/encryptedMedia.js'
+import { classifyRetryStrategy } from '../src/utils/uploadHelpers.js'
 import { installDomShims, loadVirtualJsxModule } from './helpers/renderReact.mjs'
 
 async function keypair() {
@@ -14,6 +16,7 @@ async function setup(t) {
   const events = new EventTarget()
   window.addEventListener = events.addEventListener.bind(events)
   window.removeEventListener = events.removeEventListener.bind(events)
+  window.dispatchEvent = events.dispatchEvent.bind(events)
   document.addEventListener = document.removeEventListener = () => {}
   const original = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
   Object.defineProperty(globalThis, 'navigator', {
@@ -26,9 +29,10 @@ async function setup(t) {
     if (original) Object.defineProperty(globalThis, 'navigator', original)
     else delete globalThis.navigator
   })
-  const { useChatStore: store, supabase } = await loadVirtualJsxModule(`
+  const { useChatStore: store, supabase, setChatLocked, unlockChatInSession } = await loadVirtualJsxModule(`
     export { useChatStore } from './src/store/useChatStore.js'
     export { supabase } from './src/utils/supabaseClient.js'
+    export { setChatLocked, unlockChatInSession } from './src/utils/chatLock.js'
   `, 'slow-network-store')
   if (supabase) {
     supabase.channel = () => ({
@@ -50,12 +54,211 @@ async function setup(t) {
     identityPublicKey: identity.publicKeyB64, initE2EE: async () => {},
     fetchConversations: async () => {}, fetchUnreadCount: async () => {}, fetchCallIceServers: async () => {},
   })
-  return { store, conv, events }
+  return { store, conv, events, setChatLocked, unlockChatInSession }
 }
 
 function success(data) {
   return Response.json({ success: true, data })
 }
+
+async function setupUpload(t) {
+  const fixture = await setup(t)
+  const { store, conv } = fixture
+  const other = { ...conv, id: 13 }
+  const { startRealtime } = store.getState()
+  store.setState({
+    conversations: [conv, other], startRealtime() {}, fetchRoomCalls: async () => [],
+  })
+  const chat = store.getState()
+  const file = new File(['fixture'], 'photo.jpg', { type: 'image/jpeg' })
+  const photo = {
+    id: -101, room_id: conv.id, user_id: 7, sender_type: 'user', message_type: 'image',
+    message: 'private caption', _kind: 'image', _rawFile: file, _clientId: 'photo-101',
+    media_url: 'blob:local-preview', _previewUrl: 'blob:local-preview',
+    _pending: true, _uploading: true, _uploadProgress: 0,
+  }
+  const open = async room => {
+    await chat.selectConversation(room)
+    await chat.fetchRoomMessages(room.id, { joinExisting: true })
+    return store.getState().messages
+  }
+  return { ...fixture, chat, other, photo, open, startRealtime }
+}
+
+test('an upload survives reselecting the room, background progress, failure and manual cancellation', async t => {
+  const { store, chat, conv, other, photo, open } = await setupUpload(t)
+  chat.addOptimisticMediaMessage(photo)
+  chat.updateMessageUploadState(photo.id, { _uploadProgress: 69 })
+  assert.equal((await open(conv))[0]?._uploadProgress, 69)
+  const unrelated = await open(other)
+  chat.updateMessageUploadState(photo.id, { _uploadProgress: 87 })
+  assert.equal(store.getState().messages, unrelated)
+  const [restored] = await open(conv)
+  assert.equal(restored._uploadProgress, 87)
+  assert.equal(restored._previewUrl, photo._previewUrl)
+  assert.equal(restored._rawFile, photo._rawFile)
+  await open(other)
+  chat.updateMessageUploadState(photo.id, { _uploading: false, _pending: false, _uploadFailed: true })
+  assert.equal((await open(conv))[0]._uploadFailed, true)
+  assert.doesNotMatch(JSON.stringify([...localStorage._map]), /private caption|local-preview|photo-101/)
+  chat.removeOptimisticMessage(photo.id)
+  chat.updateMessageUploadState(photo.id, { _uploadProgress: 98 })
+  assert.deepEqual(await open(conv), [])
+})
+
+test('background album completion preserves order, isolates rooms and reconciles each attachment once', async t => {
+  const { store, chat, conv, other, photo, open } = await setupUpload(t)
+  const second = { ...photo, id: -102, _clientId: 'photo-102', _previewUrl: 'blob:second', media_url: 'blob:second' }
+  chat.addOptimisticMediaMessage(photo)
+  chat.addOptimisticMediaMessage(second)
+  await open(other)
+  assert.deepEqual((await open(conv)).map(m => m.id), [-101, -102])
+  await open(other)
+  const sent = []
+  globalThis.fetch = async (url, init) => {
+    if (url.endsWith('/rooms/12/messages') && init.method === 'POST') {
+      const row = { ...JSON.parse(init.body), id: 101, room_id: 12, user_id: 7 }
+      sent.push(row)
+      return success([row])
+    }
+    return success(url.includes('/rooms/12/messages?') ? sent : [])
+  }
+  const mediaUrl = '/static/uploads/one.jpg'
+  chat.updateMessageUploadState(photo.id, { media_url: mediaUrl, _uploading: false })
+  const res = await chat.sendRoomMessage(conv.id, photo.message, mediaUrl, 'image', null, photo.id)
+  assert.equal(res.success, true)
+  assert.equal(sent[0].client_message_id, photo._clientId)
+  assert.deepEqual(store.getState().messages, [])
+  assert.deepEqual((await open(conv)).map(m => m.id), [101, -102])
+  assert.equal(sent.length, 1)
+})
+
+test('retry after a background send failure reuses the uploaded file, encrypted caption and view-once setting', async t => {
+  const { store, chat, conv, other, photo, open } = await setupUpload(t)
+  const keyB64 = Buffer.alloc(32, 1).toString('base64')
+  const envelope = buildEncryptedMediaEnvelope({ keyB64, mime: 'image/jpeg', caption: photo.message })
+  const url = '/static/uploads/test.enc'
+  const attempts = []
+  chat.addOptimisticMediaMessage({ ...photo, view_once: 1, _viewOnce: true })
+  await open(other)
+  globalThis.fetch = async (path, init) => {
+    if (!path.endsWith('/rooms/12/messages') || init.method !== 'POST') return success([])
+    const row = { ...JSON.parse(init.body), id: 123, room_id: conv.id, user_id: photo.user_id }
+    attempts.push(row)
+    if (attempts.length === 1) return Response.json({ success: false }, { status: 403 })
+    return success([row])
+  }
+  chat.updateMessageUploadState(photo.id, { media_url: url, _uploading: false })
+  await chat.sendRoomMessage(conv.id, photo.message, url, 'image', null, photo.id, null, false, false, 7, {
+    encryptedMediaEnvelope: envelope, viewOnce: true,
+  })
+  assert.deepEqual(store.getState().messages, [])
+  const [failed] = await open(conv)
+  assert.equal(failed._failed, true)
+  assert.equal(classifyRetryStrategy(failed), 'message')
+  assert.equal(failed._encryptedMediaEnvelope, envelope)
+  assert.equal(failed.view_once, 1)
+  await chat.sendRoomMessage(conv.id, failed.message, failed.media_url, 'image', null, failed.id, failed._clientId)
+  assert.equal(attempts.length, 2)
+  for (const sent of attempts) {
+    assert.equal(sent.client_message_id, photo._clientId)
+    assert.equal(sent.media_url, url)
+    assert.equal(sent.view_once, 1)
+    assert.match(sent.message, /^enc:v2:/)
+  }
+  const { messages } = store.getState()
+  assert.deepEqual(messages.map(m => m.id), [123])
+  assert.equal(messages[0].message, photo.message)
+  assert.equal(messages[0]._encMedia.keyB64, keyB64)
+  const cache = JSON.stringify([...localStorage._map])
+  assert.ok(!cache.includes(keyB64) && !cache.includes(photo.message))
+})
+
+test('room history with a renewed file signature confirms a pending upload only once', async t => {
+  const { chat, conv, other, photo, open } = await setupUpload(t)
+  chat.addOptimisticMediaMessage(photo)
+  await open(other)
+  chat.updateMessageUploadState(photo.id, {
+    _uploading: false, _pending: false, _failed: true, media_url: '/static/uploads/photo.enc?m=old',
+  })
+  const row = {
+    id: 124, room_id: conv.id, user_id: photo.user_id, sender_type: 'user',
+    message_type: 'image', media_url: '/static/uploads/photo.enc?m=new',
+  }
+  globalThis.fetch = async url => success(url.includes('/rooms/12/messages?') ? [row] : [])
+  assert.deepEqual((await open(conv)).map(m => m.id), [124])
+  await open(other)
+  assert.deepEqual((await open(conv)).map(m => m.id), [124])
+})
+
+test('a live confirmation after reopening removes the matching attachment before the POST returns', async t => {
+  const { store, chat, conv, other, photo, open, startRealtime } = await setupUpload(t)
+  chat.addOptimisticMediaMessage(photo)
+  await open(other)
+  chat.updateMessageUploadState(photo.id, { media_url: '/static/uploads/test.enc', _uploading: false })
+  await open(conv)
+  const row = {
+    id: 125, room_id: conv.id, user_id: photo.user_id, sender_type: 'user',
+    message_type: 'image', client_message_id: photo._clientId, media_url: '/static/uploads/test.enc',
+  }
+  globalThis.fetch = async url => success(url.includes('/events?') ? { messages: [row] } : [])
+  startRealtime()
+  for (let i = 0; i < 50 && !store.getState().messages.some(m => m.id === row.id); i++) await delay(10)
+  chat.stopRealtime()
+  assert.deepEqual(store.getState().messages.map(m => m.id), [125])
+  await open(other)
+  assert.ok((await open(conv)).every(m => m.id > 0))
+})
+
+test('clearing one chat discards only its own pending uploads', async t => {
+  const { chat, conv, other, photo, open } = await setupUpload(t)
+  chat.addOptimisticMediaMessage(photo)
+  await open(other)
+  chat.addOptimisticMediaMessage({ ...photo, room_id: other.id, id: -102, _clientId: 'photo-102' })
+  assert.equal(await chat.clearChatHistory(conv.id), true)
+  assert.deepEqual(await open(conv), [])
+  assert.deepEqual((await open(other)).map(m => m.id), [-102])
+})
+
+test('a delayed send acknowledgement cannot restore a photo that was already cleared', async t => {
+  const { chat, store, conv, other, photo, open } = await setupUpload(t)
+  const posted = Promise.withResolvers()
+  const response = Promise.withResolvers()
+  globalThis.fetch = async (url, init) => {
+    if (url.endsWith('/rooms/12/messages') && init.method === 'POST') {
+      posted.resolve(JSON.parse(init.body))
+      return response.promise
+    }
+    if (url.endsWith('/rooms/12/clear')) return success({ cleared_upto_id: 126 })
+    return success([])
+  }
+  chat.addOptimisticMediaMessage(photo)
+  const sent = chat.sendRoomMessage(conv.id, photo.message, '/static/uploads/test.jpg', 'image', null, photo.id)
+  const body = await posted.promise
+  await open(other)
+  assert.equal(await chat.clearChatHistory(conv.id), true)
+  response.resolve(success([{ ...body, room_id: conv.id, user_id: 7, id: 126 }]))
+  assert.equal((await sent).success, true)
+  assert.deepEqual(store.getState().messages, [])
+  assert.equal(localStorage.getItem('jdlx_chat_cache_msgs_7_12'), null)
+  assert.deepEqual(await open(conv), [])
+})
+
+test('locked chats hide uploads until unlock and a different account cannot recover them', async t => {
+  const { chat, store, conv, photo, open, setChatLocked, unlockChatInSession } = await setupUpload(t)
+  chat.addOptimisticMediaMessage(photo)
+  setChatLocked(7, conv.id, true)
+  assert.deepEqual(await open(conv), [])
+  chat.updateMessageUploadState(photo.id, { _uploadProgress: 91 })
+  assert.deepEqual(store.getState().messages, [])
+  unlockChatInSession(conv.id)
+  assert.equal((await open(conv))[0]?._uploadProgress, 91)
+  store.setState({ initRealtimeAuth: async () => {} })
+  chat.setChatAuth('another-session', { id: 8 })
+  assert.deepEqual(await open(conv), [])
+  chat.setChatAuth('fresh-session', { id: 7 })
+  assert.deepEqual(await open(conv), [])
+})
 
 test('brief offline drop waits for connectivity and retries a single encrypted bubble with the same key', async (t) => {
   const { store, events } = await setup(t)

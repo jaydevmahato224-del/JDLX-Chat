@@ -64,7 +64,7 @@ function formatUpdateTime(raw) {
   return parsed.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 }
 
-export default function TeamUpdatesChat({ logo, isLight, latestId, isVisible = true, onBack }) {
+export default function TeamUpdatesChat({ logo, isLight, latestId, isVisible = true, onBack, belowHeader }) {
   const [page, setPage] = useState(null)
   const [error, setError] = useState('')
   const [retry, setRetry] = useState(0)
@@ -207,6 +207,7 @@ export default function TeamUpdatesChat({ logo, isLight, latestId, isVisible = t
           </button>
         </div>
       </header>
+      {belowHeader && <div className="relative h-0 shrink-0">{belowHeader}</div>}
 
       <div
         ref={scrollBox}

@@ -28,6 +28,8 @@ export function isCachedCiphertext(value) {
 
 export function sanitizeCachedMessage(m) {
   if (!m || typeof m !== 'object' || m.deleted || m.message_type === 'deleted') return null
+  // Unsent captions are local plaintext even if they start with a cipher prefix.
+  if (Number(m.id) < 0) return null
   const raw = isCachedCiphertext(m.raw_message)
     ? m.raw_message
     : (isCachedCiphertext(m.message) ? m.message : null)

@@ -29,6 +29,7 @@ function createFakeAudio() {
     },
     removeAttribute(k) {
       if (k === 'src') this.src = ''
+      if (k === 'title') this.title = ''
       delete this.attributes[k]
     },
     addEventListener(name, fn) {
@@ -178,6 +179,76 @@ test('controller keeps a single audio instance and deduplicates concurrent strea
   h.ctrl.destroy()
 })
 
+test('both player header buttons dismiss the sheet without changing playback or the queue', async () => {
+  const sheet = readFileSync(new URL('./VibePlayerSheet.jsx', import.meta.url), 'utf8')
+  assert.equal(sheet.match(/onClick=\{dismissPlayerSheet\}/g)?.length, 2)
+  assert.doesNotMatch(sheet, /stopAndReset|Stop playback/)
+
+  const h = makeHarness()
+  await h.ctrl.playTrack(TRACK_A, [TRACK_A, TRACK_B])
+  await h.ctrl.seekTo(30)
+  for (const paused of [false, true]) {
+    if (paused) h.ctrl.pause()
+    h.ctrl.setSheetOpen(true)
+    const before = h.ctrl.getState()
+    h.ctrl.setSheetOpen(false)
+    assert.deepEqual(h.ctrl.getState(), { ...before, sheetOpen: false })
+    assert.equal(h.audio.paused, paused)
+    assert.equal(h.audio.currentTime, 30)
+    assert.equal(h.audio.playCalls, 1)
+  }
+  h.ctrl.clearQueue()
+  assert.equal(h.ctrl.getState().status, 'idle')
+  assert.equal(h.ctrl.getState().queue.length, 0)
+  h.ctrl.destroy()
+})
+
+function mockMediaSession(t, platform) {
+  const handlers = {}
+  const mediaSession = { metadata: null, setActionHandler(action, fn) { handlers[action] = fn } }
+  t.mock.getter(globalThis, 'navigator', () => ({ ...platform, mediaSession }))
+  if (typeof MediaMetadata === 'undefined') {
+    globalThis.MediaMetadata = class { constructor(fields) { Object.assign(this, fields) } }
+    t.after(() => { delete globalThis.MediaMetadata })
+  }
+  return { mediaSession, handlers }
+}
+
+test('iOS Home Screen keeps native Now Playing metadata and the Vibe transport controls', async t => {
+  const { mediaSession, handlers } = mockMediaSession(t, { userAgent: 'iPhone', standalone: true })
+  const h = makeHarness()
+  await h.ctrl.playTrack(TRACK_A, [TRACK_A, TRACK_B])
+  assert.equal(mediaSession.metadata, null)
+  assert.equal(h.audio.title, `${TRACK_A.title} · ${TRACK_A.artist_name} · JDLX Chat`)
+  handlers.seekto({ seekTime: 22 })
+  handlers.pause()
+  assert.equal(h.audio.paused, true)
+  await handlers.play()
+  assert.equal(h.audio.paused, false)
+  assert.equal(h.audio.currentTime, 22)
+  handlers.nexttrack()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.ok(h.audio.title.includes(TRACK_B.title))
+  assert.equal(mediaSession.metadata, null)
+  handlers.previoustrack()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(h.ctrl.getState().currentTrack, TRACK_A)
+  h.expireSession()
+  assert.equal(h.audio.title, '')
+  h.ctrl.destroy()
+})
+
+for (const platform of [{ userAgent: 'iPhone', standalone: false }, { userAgent: 'Android', standalone: true }]) {
+  test(`${platform.userAgent} ${platform.standalone ? 'app' : 'tab'} retains custom track metadata and artwork`, async t => {
+    const { mediaSession } = mockMediaSession(t, platform)
+    const h = makeHarness()
+    await h.ctrl.playTrack(TRACK_A)
+    assert.equal(mediaSession.metadata.title, TRACK_A.title)
+    assert.equal(mediaSession.metadata.artwork[0].src, TRACK_A.cover_url)
+    h.ctrl.destroy()
+  })
+}
+
 test('controller refreshes expired signed URL once on stream error and restores seek time', async () => {
   const h = makeHarness()
   await h.ctrl.playTrack(TRACK_A, [TRACK_A])
@@ -244,7 +315,7 @@ test('service worker never caches audio streams and Vibe UI has no download cont
   assert.match(sw, /event\.request\.destination === 'audio'/)
   assert.match(sw, /mp3\|ogg\|opus\|m4a\|aac\|flac\|wav\|webm/)
 
-  for (const file of ['VibePage.jsx', 'VibeMiniPlayer.jsx', 'VibePlayerSheet.jsx']) {
+  for (const file of ['VibePage.jsx', 'VibeMiniPlayer.jsx', 'VibeChatPlayer.jsx', 'VibePlayerSheet.jsx']) {
     const src = readFileSync(new URL(`./${file}`, import.meta.url), 'utf8')
     assert.doesNotMatch(src, /\bdownload\s*=/i, `${file} must not expose download attribute`)
     assert.doesNotMatch(src, /Save offline|Download track|Download audio/i, `${file} must stay online-only`)
