@@ -8,7 +8,7 @@ from chat_innovation_routes import _are_friends_unblocked, _load_feature_flags
 from chat_routes import get_chat_room_for_user
 from listening import (LEASE, LIFETIME, apply_host_action, now_ms, session_access,
                        signal, snapshot)
-from social_music import integer, licensed, require, track_id
+from social_music import allow_youtube_for_request, integer, licensed, require, track_id
 from vibe.permissions import RIGHTS, permitted_sql
 from vibe.rate_limit import check_vibe_rate_limit
 from vibe.routes import _open_ready_vibe_db, _read_settings, _vibe_unavailable_response
@@ -142,13 +142,14 @@ def create_pair(db, uid, body, tid):
         (m.state='joined' AND m.seen_ms<=?) OR (m.state='invited' AND m.invited_ms<=?))))""",
         (rid, now, now-LEASE, now-INVITE_MS))
     active = db.execute("SELECT id FROM chat_music_sessions WHERE direct_room_id=? AND ended=0", (rid,)).fetchone()
+    allow_youtube = allow_youtube_for_request(flags, body.get("providers"))
     if active:
         room, me, members = session_access(db, uid, active["id"])
         _live(room, members, now)
-        return dict(_preview(room, me, licensed([room["track_id"]], "listen")), existing=True)
+        return dict(_preview(room, me, licensed([room["track_id"]], "listen", allow_youtube=allow_youtube)), existing=True)
     require(check_vibe_rate_limit("together_invite", f"{uid}:{rid}", 2, 120),
             "Wait before inviting again.", 429)
-    tracks = licensed([tid], "listen", lyrics=flags.get("music_lyrics"))
+    tracks = licensed([tid], "listen", lyrics=flags.get("music_lyrics"), allow_youtube=allow_youtube)
     require(tid in tracks, "Song unavailable.", 404)
     duration = tracks[tid].get("duration_ms") or 21600_000
     position = integer(body.get("position_ms", 0), duration - 1, 0)
@@ -190,8 +191,9 @@ def pair_action(db, uid, body, room, me, members, action, flags):
     joined = me["state"] == "joined"
     both = joined and members[peer]["state"] == "joined"
     tid = room["track_id"]
+    allow_youtube = allow_youtube_for_request(flags, body.get("providers"))
     if action == "preview":
-        return _preview(room, me, licensed([tid], "listen"))
+        return _preview(room, me, licensed([tid], "listen", allow_youtube=allow_youtube))
     if action in ("join", "decline"):
         require(not joined)
     else:
@@ -218,7 +220,12 @@ def pair_action(db, uid, body, room, me, members, action, flags):
     ids = {tid, *json.loads(room["queue_json"])}
     if action in ("change", "enqueue"):
         ids.add(track_id(body.get("track_id")))
-    tracks = {} if action in EXIT else licensed(ids, "listen", lyrics=flags.get("music_lyrics"))
+    tracks = {} if action in EXIT else licensed(ids, "listen", lyrics=flags.get("music_lyrics"),
+                                                 allow_youtube=allow_youtube)
+    if (action not in EXIT and not allow_youtube and flags.get("music_youtube")
+            and tid not in tracks
+            and tid in licensed([tid], "listen", allow_youtube=True)):
+        require(False, "Update the app to play YouTube tracks in Vibe Together.", 409)
     change = action != "sync"
     if action in EXIT:
         require(action != "end" or host)

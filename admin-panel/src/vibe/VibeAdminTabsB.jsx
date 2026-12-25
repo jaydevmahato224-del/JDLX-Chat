@@ -370,6 +370,7 @@ export function VibeLogsTab({ onNotify }) {
           <select className="min-w-0 max-w-full flex-1 rounded-xl border border-white/10 bg-[#0a0c0f] px-3 py-2 text-xs text-white sm:flex-none" value={actionType} onChange={(e) => setActionType(e.target.value)}>
             <option value="">All Actions</option>
             <option value="vibe_track_import">Imports</option>
+            <option value="vibe_youtube_add">YouTube Entries</option>
             <option value="vibe_license_update">License Updates</option>
             <option value="vibe_track_publish">Publish</option>
             <option value="vibe_track_unpublish">Unpublish</option>

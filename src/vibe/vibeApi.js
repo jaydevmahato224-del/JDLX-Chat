@@ -7,6 +7,7 @@
  */
 
 import { apiFetch } from '../utils/apiFetch'
+import { isValidYouTubeVideoId } from './youtubePlayerAdapter'
 import {
   VIBE_CATEGORIES,
   buildVibeCategoryParams,
@@ -29,8 +30,11 @@ export {
   sanitizeHttpsUrl,
 }
 
-export async function fetchVibeCategories({ signal } = {}) {
-  const res = await apiFetch('/vibe/categories', { signal })
+export async function fetchVibeCategories({ providers, signal } = {}) {
+  const params = new URLSearchParams()
+  if (providers) params.set('providers', Array.isArray(providers) ? providers.join(',') : String(providers))
+  const qs = params.toString()
+  const res = await apiFetch(qs ? `/vibe/categories?${qs}` : '/vibe/categories', { signal })
   let payload = null
   try {
     payload = await res.json()
@@ -61,6 +65,7 @@ export async function fetchVibeTracks({
   ids,
   recommend,
   lyrics,
+  providers,
   page = 1,
   limit = 24,
   signal,
@@ -72,6 +77,7 @@ export async function fetchVibeTracks({
   if (use) params.set('use', use)
   if (lyrics) params.set('lyrics', '1')
   if (recommend) params.set('recommend', recommend)
+  if (providers) params.set('providers', Array.isArray(providers) ? providers.join(',') : String(providers))
   const cleanQ = String(q || '').trim()
   if (cleanQ) params.set('q', cleanQ)
   const cleanCat = String(category || 'all').trim().toLowerCase()
@@ -110,12 +116,16 @@ export async function fetchVibeTracks({
   }
 }
 
-export async function requestVibeStreamUrl(trackId, { signal, social } = {}) {
+export async function requestVibeStreamUrl(trackId, { signal, social, providers } = {}) {
   const safeId = String(trackId || '').trim()
   if (!safeId) throw new Error('Invalid track identifier.')
+  const body = {}
+  if (social) body.social = social
+  if (Array.isArray(providers) && providers.length > 0) body.providers = providers
+  const hasBody = Object.keys(body).length > 0
   const res = await apiFetch(`/vibe/tracks/${encodeURIComponent(safeId)}/stream`, {
     method: 'POST',
-    ...(social ? { body: JSON.stringify({ social }) } : {}),
+    ...(hasBody ? { body: JSON.stringify(body) } : {}),
     signal,
   })
   let payload = null
@@ -124,12 +134,23 @@ export async function requestVibeStreamUrl(trackId, { signal, social } = {}) {
   } catch {
     payload = null
   }
-  if (!res.ok || !payload?.success || !payload?.data?.stream_url) {
+  const data = payload?.data
+  if (res.ok && payload?.success && data?.playback_provider === 'youtube') {
+    if (!isValidYouTubeVideoId(data.youtube_video_id)) {
+      throw new Error('Received an invalid YouTube video identifier.')
+    }
+    return {
+      trackId: safeId,
+      provider: 'youtube',
+      youtubeVideoId: data.youtube_video_id,
+      durationMs: typeof data.duration_ms === 'number' ? data.duration_ms : null,
+    }
+  }
+  if (!res.ok || !payload?.success || !data?.stream_url) {
     const err = new Error(buildVibeErrorMessage(res.status, payload?.message || payload?.error))
     err.status = res.status
     throw err
   }
-  const data = payload.data
   const streamUrl = sanitizeHttpsUrl(data.stream_url)
   if (!streamUrl) {
     throw new Error('Received an invalid streaming URL.')
@@ -161,7 +182,9 @@ export async function musicApi(path, body, method = body ? 'POST' : 'GET', signa
   return json.data
 }
 
-export async function resolveMusic(trackId, social, signal) {
-  const raw = await musicApi('/resolve', { track_id: trackId, ...social }, 'POST', signal)
+export async function resolveMusic(trackId, social, signal, providers) {
+  const body = { track_id: trackId, ...social }
+  if (Array.isArray(providers) && providers.length > 0) body.providers = providers
+  const raw = await musicApi('/resolve', body, 'POST', signal)
   return { ...normalizeVibeTrack(raw), social }
 }

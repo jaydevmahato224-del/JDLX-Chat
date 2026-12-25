@@ -38,6 +38,7 @@ from vibe.config import (
     get_vibe_b2_config,
     get_vibe_db_config,
     get_vibe_openverse_config,
+    get_vibe_youtube_data_config,
     missing_vibe_env_summary,
 )
 from vibe.db import (
@@ -63,6 +64,25 @@ from vibe.wikimedia import ArchiveOrgClient, WikimediaCommonsClient
 from vibe.permissions import USES, grants, encode_grants, permitted_sql
 from vibe.lyrics import VERSION_SQL, update_lyrics
 from vibe.rate_limit import check_vibe_rate_limit
+from vibe.youtube import (
+    B2_PROVIDER,
+    YOUTUBE_PROVIDER,
+    extract_youtube_video_id,
+    is_music_youtube_enabled,
+    is_youtube_only_track_row,
+    is_youtube_track_row,
+    parse_requested_providers,
+    playable_track_sql,
+    youtube_embed_url,
+    youtube_watch_url,
+)
+from vibe.youtube_api import (
+    YouTubeApiError,
+    YouTubeApiNotConfiguredError,
+    YouTubeQuotaExceededError,
+    YouTubeVideoUnavailableError,
+    fetch_youtube_video_metadata,
+)
 
 logger = logging.getLogger("jdlx_vibe.routes")
 
@@ -253,9 +273,27 @@ def _vibe_unavailable_response(settings: dict[str, object]):
     return None
 
 
+def _resolve_client_providers(raw_providers=None, *, allow_youtube_context=True):
+    """Resolve effective `(allow_b2, allow_youtube)` for a request.
+
+    Legacy callers omit `providers` and never touch the Chat feature-flag DB.
+    YouTube tracks are eligible only when the caller explicitly advertises
+    `youtube` AND `music_youtube` is enabled AND context permits it.
+    """
+    requested = parse_requested_providers(raw_providers)
+    allow_b2 = B2_PROVIDER in requested
+    allow_youtube = (
+        allow_youtube_context
+        and YOUTUBE_PROVIDER in requested
+        and is_music_youtube_enabled()
+    )
+    return allow_b2, allow_youtube
+
+
 def _public_track_payload(row_dict: dict) -> dict:
     """Strictly omit private B2 object keys and internal admin fields."""
-    return {
+    is_yt = is_youtube_only_track_row(row_dict)
+    payload = {
         "id": row_dict.get("id"),
         "title": row_dict.get("title"),
         "artist_name": row_dict.get("artist_name"),
@@ -269,6 +307,7 @@ def _public_track_payload(row_dict: dict) -> dict:
         "duration_ms": row_dict.get("duration_ms"),
         "cover_url": row_dict.get("cover_url"),
         "published_at": row_dict.get("published_at"),
+        "playback_provider": YOUTUBE_PROVIDER if is_yt else B2_PROVIDER,
         "license": {
             "code": row_dict.get("license_code"),
             "version": row_dict.get("license_version"),
@@ -283,9 +322,12 @@ def _public_track_payload(row_dict: dict) -> dict:
             "mode": "online_only",
             "download_allowed": False,
             "offline_allowed": False,
-            "range_supported": True,
+            "range_supported": not is_yt,
         },
     }
+    if is_yt:
+        payload["youtube_video_id"] = row_dict.get("source_track_id")
+    return payload
 
 
 def _open_ready_vibe_db():
@@ -617,14 +659,16 @@ def list_public_categories():
         blocked = _vibe_unavailable_response(settings)
         if blocked:
             return blocked
+        allow_b2, allow_youtube = _resolve_client_providers(request.args.get("providers"))
+        media_sql = playable_track_sql("t", allow_b2=allow_b2, allow_youtube=allow_youtube)
         rows = conn.execute(
-            """
+            f"""
             SELECT c.id, c.name, c.slug, c.region_tag, c.description, c.sort_order, c.is_featured,
                    COUNT(t.id) AS published_count
             FROM vibe_categories c
             INNER JOIN vibe_tracks t
                 ON (t.category_slug = c.slug OR (t.category_slug IS NULL AND t.region_tag = c.region_tag))
-                AND t.status = 'published' AND t.is_active = 1
+                AND t.status = 'published' AND t.is_active = 1 AND {media_sql}
             INNER JOIN vibe_track_licenses l
                 ON l.track_id = t.id AND l.license_status = 'verified'
             WHERE c.is_enabled = 1
@@ -658,11 +702,13 @@ def list_published_tracks():
             return _attach_no_store(error_response("Invalid track list", 400))
         clauses.append("t.id IN (" + ",".join("?" for _ in ids) + ")")
         params.extend(ids)
+    allow_b2, allow_youtube = _resolve_client_providers(request.args.get("providers"))
+    clauses.append(playable_track_sql("t", allow_b2=allow_b2, allow_youtube=allow_youtube))
     use = request.args.get("use")
     if use:
         if use not in USES:
             return _attach_no_store(error_response("Unsupported music use", 400))
-        clauses.append(permitted_sql(use))
+        clauses.append(permitted_sql(use, allow_youtube=allow_youtube))
     if use == "listen" and request.args.get("lyrics") == "1":
         clauses.append(f"{VERSION_SQL} IS NOT NULL")
     clauses.append("(l.usage_mask & 1) = 1")
@@ -716,6 +762,7 @@ def list_published_tracks():
             SELECT t.id, t.title, t.artist_name, t.album_title, t.genre, t.mood,
                    t.language, t.region_tag, t.category_slug, COALESCE(t.is_featured, 0) AS is_featured,
                    t.duration_ms, t.cover_url, t.published_at,
+                   t.source_provider, t.source_track_id, t.audio_object_key,
                    l.license_code, l.license_version, l.license_url, l.attribution_text,
                    l.source_name, l.source_landing_url, l.usage_mask,
                    (l.composition_verified AND l.recording_verified) AS dual_verified
@@ -758,18 +805,22 @@ def get_published_track(track_id: str):
         if blocked:
             return blocked
 
+        allow_b2, allow_youtube = _resolve_client_providers(request.args.get("providers"))
+        media_sql = playable_track_sql("t", allow_b2=allow_b2, allow_youtube=allow_youtube)
         row = conn.execute(
-            """
+            f"""
             SELECT t.id, t.title, t.artist_name, t.album_title, t.genre, t.mood,
                    t.language, t.region_tag, t.category_slug, COALESCE(t.is_featured, 0) AS is_featured,
                    t.duration_ms, t.cover_url, t.published_at,
+                   t.source_provider, t.source_track_id, t.audio_object_key,
                    l.license_code, l.license_version, l.license_url, l.attribution_text,
                    l.source_name, l.source_landing_url, l.usage_mask,
                    (l.composition_verified AND l.recording_verified) AS dual_verified
             FROM vibe_tracks t
             INNER JOIN vibe_track_licenses l
                 ON l.track_id = t.id AND l.license_status = 'verified'
-            WHERE t.id = ? AND t.status = 'published' AND t.is_active = 1 AND (l.usage_mask & 1) = 1
+            WHERE t.id = ? AND t.status = 'published' AND t.is_active = 1
+              AND (l.usage_mask & 1) = 1 AND {media_sql}
             LIMIT 1
             """,
             (safe_id,),
@@ -799,22 +850,31 @@ def create_stream_session(track_id: str):
     if not isinstance(body, dict):
         return _attach_no_store(error_response("Invalid stream request", 400))
     usage_check = "(l.usage_mask & 1) = 1"
-    if "social" in body:
+    is_social = "social" in body
+    # Legacy callers omit `providers` and never hit the Chat feature-flag table.
+    raw_providers = body["providers"] if "providers" in body else request.args.get("providers")
+    allow_b2, allow_youtube = _resolve_client_providers(raw_providers, allow_youtube_context=True)
+    if is_social:
         if not check_vibe_rate_limit("social_stream", uid, max_requests=60, window_seconds=60):
             return _attach_no_store(error_response("Please slow down.", 429))
         from social_music import authorize_stream, MusicError
         try:
             use = authorize_stream(int(uid), safe_id, body["social"])
-            usage_check = permitted_sql(use)
+            usage_check = permitted_sql(use, allow_youtube=allow_youtube)
         except MusicError as exc:
             return _attach_no_store(error_response(str(exc), exc.code))
 
+    b2_cfg = None
+    b2_cfg_error = None
     try:
         b2_cfg = get_vibe_b2_config()
-    except VibeConfigError:
-        return _attach_no_store(error_response("Audio storage configuration is invalid.", 503))
-    if not b2_cfg.is_configured:
-        return _attach_no_store(error_response("Audio streaming storage is not configured yet.", 503))
+    except VibeConfigError as exc:
+        b2_cfg_error = exc
+    if not allow_youtube:
+        if b2_cfg_error is not None:
+            return _attach_no_store(error_response("Audio storage configuration is invalid.", 503))
+        if not b2_cfg.is_configured:
+            return _attach_no_store(error_response("Audio streaming storage is not configured yet.", 503))
 
     conn = None
     try:
@@ -832,7 +892,7 @@ def create_stream_session(track_id: str):
         row = conn.execute(
             f"""
             SELECT t.id, t.title, t.duration_ms, t.audio_object_key, t.audio_mime_type,
-                   t.audio_size_bytes
+                   t.audio_size_bytes, t.source_provider, t.source_track_id
             FROM vibe_tracks t
             INNER JOIN vibe_track_licenses l
                 ON l.track_id = t.id AND l.license_status = 'verified'
@@ -845,6 +905,30 @@ def create_stream_session(track_id: str):
             return _attach_no_store(error_response("Track not available for streaming", 404))
 
         track = row_to_dict(row)
+        if is_youtube_only_track_row(track):
+            if not allow_youtube:
+                return _attach_no_store(error_response("Track not available for streaming", 404))
+            return _attach_no_store(
+                success_response(
+                    {
+                        "track_id": safe_id,
+                        "playback_provider": YOUTUBE_PROVIDER,
+                        "youtube_video_id": track["source_track_id"],
+                        "duration_ms": track.get("duration_ms"),
+                        "streaming_mode": "online_only",
+                        "range_supported": False,
+                        "download_allowed": False,
+                        "offline_allowed": False,
+                    }
+                )
+            )
+        if not allow_b2:
+            return _attach_no_store(error_response("Track not available for streaming", 404))
+        if b2_cfg_error is not None:
+            return _attach_no_store(error_response("Audio storage configuration is invalid.", 503))
+        if not b2_cfg.is_configured:
+            return _attach_no_store(error_response("Audio streaming storage is not configured yet.", 503))
+
         obj_key = track.get("audio_object_key")
         if not obj_key:
             return _attach_no_store(error_response("Track audio is not available", 404))
@@ -2163,6 +2247,377 @@ def admin_upload_audio_track():
             conn.close()
 
 
+@vibe_bp.post("/admin/tracks/youtube/lookup")
+@admin_token_required
+def admin_lookup_youtube_metadata():
+    """Fetch official YouTube Data API v3 metadata using the server-side API key.
+
+    Never exposes `YOUTUBE_API_KEY`, never downloads audio/video, and never
+    auto-verifies licensing rights.
+    """
+    denied = _require_vibe_permission("vibe.import")
+    if denied:
+        return denied
+    admin_id = _admin_id()
+    if not check_vibe_rate_limit("vibe_admin_youtube_lookup", str(admin_id), max_requests=20, window_seconds=60):
+        return _attach_no_store(error_response("Rate limit reached. Please wait a moment.", 429))
+
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return _attach_no_store(error_response("Invalid JSON request body.", 400))
+
+    raw_vid = body.get("video_id")
+    raw_url = body.get("youtube_url") if "youtube_url" in body else body.get("url")
+    if raw_vid is None and raw_url is None:
+        return _attach_no_store(error_response("Provide a valid YouTube HTTPS URL or 11-character video ID.", 400))
+    try:
+        vid_from_id = extract_youtube_video_id(raw_vid) if raw_vid is not None else None
+        vid_from_url = extract_youtube_video_id(raw_url) if raw_url is not None else None
+    except ValueError as exc:
+        return _attach_no_store(error_response(str(exc), 400))
+    if vid_from_id and vid_from_url and vid_from_id != vid_from_url:
+        return _attach_no_store(error_response("video_id and youtube_url refer to different videos.", 400))
+    video_id = vid_from_id or vid_from_url
+
+    try:
+        meta = fetch_youtube_video_metadata(video_id)
+        return _attach_no_store(success_response(meta))
+    except YouTubeApiError as exc:
+        return _attach_no_store(error_response(str(exc), exc.status_code, data={"code": exc.code}))
+
+
+@vibe_bp.post("/admin/tracks/youtube")
+@admin_token_required
+def admin_create_youtube_track():
+    """Register a YouTube track reference in private Vibe DB as pending_review.
+
+    Security & licensing rules:
+    - Requires `vibe.import` permission server-side.
+    - Strictly validates YouTube HTTPS URL or 11-character video ID.
+    - Never downloads, extracts, proxies, or stores YouTube audio/video.
+    - Rejects arbitrary audio/stream URLs and duplicate video IDs.
+    - Always stores `audio_object_key=NULL`, `status='pending_review'`, and
+      `license_status='unverified'` so dual-rights verification remains mandatory.
+    """
+    denied = _require_vibe_permission("vibe.import")
+    if denied:
+        return denied
+    admin_id = _admin_id()
+    if not check_vibe_rate_limit("vibe_admin_youtube", str(admin_id), max_requests=20, window_seconds=60):
+        return _attach_no_store(error_response("Rate limit reached. Please wait a moment.", 429))
+
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return _attach_no_store(error_response("Invalid JSON request body.", 400))
+    if any(k in body for k in ("audio_url", "stream_url", "remote_url", "file_url")):
+        return _attach_no_store(
+            error_response("Arbitrary remote media URLs are forbidden. Supply a YouTube URL or video ID only.", 400)
+        )
+
+    raw_vid = body.get("video_id")
+    raw_url = body.get("youtube_url") if "youtube_url" in body else body.get("url")
+    if raw_vid is None and raw_url is None:
+        return _attach_no_store(error_response("Provide a valid YouTube HTTPS URL or 11-character video ID.", 400))
+
+    try:
+        vid_from_id = extract_youtube_video_id(raw_vid) if raw_vid is not None else None
+        vid_from_url = extract_youtube_video_id(raw_url) if raw_url is not None else None
+    except ValueError as exc:
+        return _attach_no_store(error_response(str(exc), 400))
+
+    if vid_from_id and vid_from_url and vid_from_id != vid_from_url:
+        return _attach_no_store(error_response("video_id and youtube_url refer to different videos.", 400))
+    video_id = vid_from_id or vid_from_url
+
+    title = str(body.get("title") or "").strip()[:180]
+    artist_name = str(body.get("artist_name") or "").strip()[:140]
+    if not title:
+        return _attach_no_store(error_response("Track title is required.", 400))
+    if not artist_name:
+        return _attach_no_store(error_response("Artist name is required.", 400))
+
+    album_title = str(body.get("album_title") or "").strip()[:140] or None
+    rights_holder = str(body.get("rights_holder") or artist_name).strip()[:140] or artist_name
+
+    duration_ms = None
+    if body.get("duration_ms") is not None and body.get("duration_ms") != "":
+        raw_dur = body.get("duration_ms")
+        if type(raw_dur) is not int or raw_dur < 0 or raw_dur > _MAX_MANUAL_DURATION_MS:
+            return _attach_no_store(
+                error_response("duration_ms must be an integer between 0 and 21600000.", 400)
+            )
+        duration_ms = raw_dur
+
+    region_tag = str(body.get("region_tag") or "other").strip().lower()
+    if region_tag not in _ALLOWED_REGION_TAGS:
+        return _attach_no_store(error_response("Invalid region_tag.", 400))
+
+    raw_cat = body.get("category_slug")
+    category_slug = None
+    if raw_cat is not None and str(raw_cat).strip() != "":
+        cat_clean = str(raw_cat).strip().lower()
+        if not _SLUG_RE.match(cat_clean):
+            return _attach_no_store(error_response("Invalid category_slug.", 400))
+        category_slug = cat_clean
+
+    genre = str(body.get("genre") or "").strip()[:40] or None
+    mood = str(body.get("mood") or "").strip()[:40] or None
+    language = str(body.get("language") or "").strip()[:40] or None
+    rights_notes = str(body.get("rights_notes") or "").strip()[:400]
+
+    try:
+        cover_url = _valid_https_url_or_none(body.get("cover_url"))
+    except ValueError as exc:
+        return _attach_no_store(error_response(str(exc), 400))
+
+    license_code = str(body.get("license_code") or "original").strip().lower()
+    if license_code not in _ALLOWED_MANUAL_LICENSES:
+        return _attach_no_store(
+            error_response("license_code must be cc0, pdm, cc-by, or original.", 400)
+        )
+    default_ver, default_lic_url = _ALLOWED_MANUAL_LICENSES[license_code]
+    license_version = str(body.get("license_version") or default_ver).strip()[:20] or default_ver
+
+    raw_lic_url = str(body.get("license_url") or default_lic_url).strip()
+    if raw_lic_url:
+        try:
+            license_url = _valid_https_url_or_none(raw_lic_url) or ""
+        except ValueError:
+            return _attach_no_store(error_response("License URL must be a valid HTTPS URL.", 400))
+    else:
+        license_url = ""
+    if license_code in ("cc0", "pdm", "cc-by") and not license_url:
+        license_url = default_lic_url
+
+    watch_url = youtube_watch_url(video_id)
+    embed_url = youtube_embed_url(video_id)
+    raw_source_url = str(body.get("source_landing_url") or "").strip()
+    if raw_source_url:
+        try:
+            source_landing_url = _valid_https_url_or_none(raw_source_url) or watch_url
+        except ValueError:
+            return _attach_no_store(error_response("Source URL must be a valid HTTPS URL.", 400))
+    else:
+        source_landing_url = watch_url
+
+    attribution = str(body.get("attribution_text") or "").strip()[:400] or None
+    if license_code == "cc-by" and not attribution:
+        attribution = f'"{title}" by {artist_name} — Licensed under CC BY {license_version} ({license_url})'
+    elif not attribution and license_code in ("cc0", "pdm"):
+        attribution = f"{title} — {artist_name} ({license_code.upper()} {license_version})"
+    elif not attribution:
+        attribution = f"{title} — {artist_name} (YouTube)"
+
+    # Declarations are recorded strictly as notes — never auto-verified.
+    comp_declared = body.get("composition_confirmed") is True
+    rec_declared = body.get("recording_confirmed") is True
+
+    # Optional-when-unconfigured YouTube Data API v3 verification:
+    # - When YOUTUBE_API_KEY is configured, reject confirmed missing, private,
+    #   deleted/rejected/failed, or non-embeddable videos, and enrich missing
+    #   duration/thumbnail metadata.
+    # - Never bypasses dual-rights review or auto-marks tracks as verified.
+    api_verification: dict[str, object] = {"status": "not_configured"}
+    yt_cfg = get_vibe_youtube_data_config()
+    if yt_cfg.is_configured:
+        try:
+            yt_meta = fetch_youtube_video_metadata(video_id, config=yt_cfg)
+            api_verification = {
+                "status": "verified",
+                "privacy_status": yt_meta.get("privacy_status"),
+                "embeddable": yt_meta.get("embeddable"),
+                "region_restricted": yt_meta.get("region_restricted"),
+                "blocked_regions": yt_meta.get("blocked_regions") or [],
+                "allowed_regions": yt_meta.get("allowed_regions") or [],
+                "age_restricted": yt_meta.get("age_restricted"),
+                "live_broadcast_content": yt_meta.get("live_broadcast_content"),
+                "yt_license": yt_meta.get("yt_license"),
+                "channel_title": yt_meta.get("channel_title"),
+                "cached": bool(yt_meta.get("cached")),
+                "checked_at": yt_meta.get("checked_at"),
+            }
+            if duration_ms is None:
+                api_dur = yt_meta.get("duration_ms")
+                if isinstance(api_dur, int) and 0 <= api_dur <= _MAX_MANUAL_DURATION_MS:
+                    duration_ms = api_dur
+            if cover_url is None and yt_meta.get("thumbnail_url"):
+                try:
+                    cover_url = _valid_https_url_or_none(yt_meta["thumbnail_url"])
+                except ValueError:
+                    cover_url = None
+        except YouTubeVideoUnavailableError as exc:
+            return _attach_no_store(error_response(str(exc), exc.status_code, data={"code": exc.code, "video_id": video_id}))
+        except YouTubeApiNotConfiguredError:
+            api_verification = {"status": "not_configured"}
+        except YouTubeQuotaExceededError:
+            api_verification = {"status": "skipped_quota"}
+        except YouTubeApiError as exc:
+            api_verification = {"status": "skipped_unavailable", "code": exc.code}
+
+    note_parts = ["YouTube reference added via Admin Panel (no audio stored)."]
+    if api_verification["status"] == "verified":
+        note_parts.append(
+            f"YouTube API checked ({api_verification.get('privacy_status') or 'unknown'}, embeddable)."
+        )
+        if api_verification.get("region_restricted"):
+            note_parts.append("Warning: region restrictions reported.")
+        if api_verification.get("age_restricted"):
+            note_parts.append("Warning: age-restricted video.")
+        if api_verification.get("live_broadcast_content") in ("live", "upcoming"):
+            note_parts.append(f"Warning: {api_verification['live_broadcast_content']} broadcast.")
+    elif api_verification["status"] == "skipped_quota":
+        note_parts.append("YouTube API check skipped (quota cap reached).")
+    elif api_verification["status"] == "skipped_unavailable":
+        note_parts.append("YouTube API check skipped (temporary API error).")
+    if comp_declared and rec_declared:
+        note_parts.append("Submitter noted composition and recording review.")
+    if rights_notes:
+        note_parts.append(rights_notes)
+    note_parts.append("Dual-rights verification required before publishing.")
+    verification_notes = " ".join(note_parts)[:500]
+
+    safe_meta = {
+        "video_id": video_id,
+        "embed_url": embed_url,
+        "uploader_admin_id": admin_id,
+        "composition_declared": comp_declared,
+        "recording_declared": rec_declared,
+        "api_verification": api_verification,
+    }
+
+    conn = None
+    try:
+        conn = _open_ready_vibe_db()
+        settings = _read_settings(conn)
+        if not settings["imports_enabled"]:
+            return _attach_no_store(error_response("Music imports are currently paused in Vibe Settings.", 403))
+
+        existing = conn.execute(
+            "SELECT id, status FROM vibe_tracks WHERE source_provider = 'youtube' AND source_track_id = ? LIMIT 1",
+            (video_id,),
+        ).fetchone()
+        if existing:
+            return _attach_no_store(
+                error_response(
+                    "This YouTube video is already in the catalogue.",
+                    409,
+                    data={"track_id": existing[0], "status": existing[1], "video_id": video_id},
+                )
+            )
+
+        track_id = str(uuid.uuid4())
+        job_id = str(uuid.uuid4())
+        now = _utc_now_iso()
+        conn.execute(
+            """
+            INSERT INTO vibe_tracks (
+                id, title, artist_name, album_title, genre, mood, language, region_tag,
+                category_slug, is_featured, rights_holder, composition_verified, recording_verified,
+                duration_ms, audio_object_key, audio_mime_type, audio_size_bytes,
+                audio_sha256, audio_etag, cover_url, source_provider, source_track_id,
+                source_url, source_landing_url, status, is_active, submitted_by_admin_id,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, 0, ?, NULL, NULL, NULL, NULL, NULL, ?, 'youtube', ?, ?, ?, 'pending_review', 1, ?, ?, ?)
+            """,
+            (
+                track_id,
+                title,
+                artist_name,
+                album_title,
+                genre,
+                mood,
+                language,
+                region_tag,
+                category_slug,
+                rights_holder,
+                duration_ms,
+                cover_url,
+                video_id,
+                watch_url,
+                source_landing_url,
+                admin_id,
+                now,
+                now,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO vibe_track_licenses (
+                id, track_id, license_code, license_version, license_url, license_status,
+                source_provider, source_name, source_landing_url, source_audio_url_host,
+                creator_name, creator_url, rights_holder, composition_verified, recording_verified,
+                attribution_text, verification_notes, raw_metadata_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 'unverified', 'youtube', 'youtube', ?, 'www.youtube-nocookie.com', ?, NULL, ?, 0, 0, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(uuid.uuid4()),
+                track_id,
+                license_code,
+                license_version,
+                license_url,
+                source_landing_url,
+                artist_name,
+                rights_holder,
+                attribution,
+                verification_notes,
+                _json.dumps(safe_meta),
+                now,
+                now,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO vibe_import_jobs
+                (id, provider, provider_track_id, track_id, requested_by_admin_id, state, bytes_downloaded, error_message, created_at, updated_at)
+            VALUES (?, 'youtube', ?, ?, ?, 'awaiting_approval', 0, NULL, ?, ?)
+            """,
+            (job_id, video_id, track_id, admin_id, now, now),
+        )
+        conn.commit()
+        _audit(
+            conn,
+            admin_id,
+            "vibe_youtube_add",
+            "vibe_track",
+            track_id,
+            f"Added YouTube {video_id} ({license_code}) as pending_review",
+        )
+        return _attach_no_store(
+            success_response(
+                {
+                    "track_id": track_id,
+                    "job_id": job_id,
+                    "title": title,
+                    "video_id": video_id,
+                    "source_provider": YOUTUBE_PROVIDER,
+                    "embed_url": embed_url,
+                    "status": "pending_review",
+                    "license_status": "unverified",
+                    "duration_ms": duration_ms,
+                    "cover_url": cover_url,
+                    "api_verification": api_verification,
+                },
+                message="YouTube track added for dual-rights verification and approval",
+                code=201,
+            )
+        )
+    except sqlite3.IntegrityError:
+        return _attach_no_store(
+            error_response(
+                "This YouTube video is already in the catalogue.",
+                409,
+                data={"video_id": video_id},
+            )
+        )
+    except VibeConfigError as exc:
+        return _attach_no_store(error_response(str(exc), 503))
+    except VibeDatabaseUnavailable:
+        return _attach_no_store(error_response("JDLX Vibe database is temporarily unavailable.", 503))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 @vibe_bp.get("/admin/import-jobs")
 @admin_token_required
 def admin_list_import_jobs():
@@ -2598,7 +3053,8 @@ def admin_review_track(track_id: str):
         conn = _open_ready_vibe_db()
         row = conn.execute(
             """
-            SELECT t.id, t.status, t.audio_object_key, l.license_status,
+            SELECT t.id, t.status, t.audio_object_key, t.source_provider, t.source_track_id,
+                   l.license_status,
                    COALESCE(l.composition_verified, 0) AS comp_v,
                    COALESCE(l.recording_verified, 0) AS rec_v
             FROM vibe_tracks t
@@ -2621,8 +3077,13 @@ def admin_review_track(track_id: str):
                         409,
                     )
                 )
-        if action == "publish" and not track.get("audio_object_key"):
-            return _attach_no_store(error_response("Cannot publish track without verified private audio object.", 409))
+        if action == "publish" and not track.get("audio_object_key") and not is_youtube_track_row(track):
+            return _attach_no_store(
+                error_response(
+                    "Cannot publish track without verified private audio object or valid YouTube video ID.",
+                    409,
+                )
+            )
 
         if action == "approve":
             conn.execute(

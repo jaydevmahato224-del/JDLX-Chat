@@ -15,10 +15,22 @@
  */
 
 import { isIOSDevice } from '../utils/iosPlatformHelpers.js'
+import { YouTubePlayerAdapter, isValidYouTubeVideoId } from './youtubePlayerAdapter.js'
 
 const STREAM_REUSE_MARGIN_MS = 25_000
 const STREAM_RESUME_MARGIN_MS = 10_000
 const PREV_RESTART_THRESHOLD_S = 3
+const YOUTUBE_PROGRESS_INTERVAL_MS = 500
+const YOUTUBE_AUTOPLAY_CHECK_MS = 2000
+const YOUTUBE_CONTAINER_WAIT_MS = 2000
+
+function isYouTubeTrack(track) {
+  return Boolean(
+    track &&
+    track.playback_provider === 'youtube' &&
+    isValidYouTubeVideoId(track.youtube_video_id)
+  )
+}
 
 const INITIAL_STATE = Object.freeze({
   queue: [],
@@ -62,6 +74,7 @@ function isIOSHomeScreenApp() {
 export class VibePlayerController {
   constructor({
     createAudio = defaultCreateAudio,
+    createYouTubeAdapter = (options) => new YouTubePlayerAdapter(options),
     requestStream = null,
     getOnline = defaultGetOnline,
     now = () => Date.now(),
@@ -74,6 +87,7 @@ export class VibePlayerController {
     getMediaSession = () => (typeof navigator !== 'undefined' ? navigator.mediaSession || null : null),
   } = {}) {
     this._createAudio = createAudio
+    this._createYouTubeAdapter = createYouTubeAdapter
     this._requestStream = requestStream
     this._getOnline = getOnline
     this._now = now
@@ -83,6 +97,13 @@ export class VibePlayerController {
 
     this._audio = null
     this._audioBound = false
+    this._activeProvider = 'b2' // 'b2' | 'youtube'
+    this._youtubeContainer = null
+    this._youtube = null
+    this._youtubeProgressTimer = null
+    this._youtubeAutoplayTimer = null
+    this._youtubeWaiters = new Set()
+    this._youtubeMuted = false
     this._listeners = new Set()
     this._streamCache = new Map() // trackId -> { url, expiresAtMs, durationMs }
     this._inFlightStream = new Map() // trackId -> Promise<streamInfo>
@@ -164,15 +185,26 @@ export class VibePlayerController {
       } catch {
         /* ignore unsupported attribute */
       }
-      this._audio.addEventListener('loadedmetadata', () => this._onLoadedMetadata())
-      this._audio.addEventListener('timeupdate', () => this._onTimeUpdate())
-      this._audio.addEventListener('durationchange', () => this._onDurationChange())
+      this._audio.addEventListener('loadedmetadata', () => {
+        if (this._activeProvider !== 'b2') return
+        this._onLoadedMetadata()
+      })
+      this._audio.addEventListener('timeupdate', () => {
+        if (this._activeProvider !== 'b2') return
+        this._onTimeUpdate()
+      })
+      this._audio.addEventListener('durationchange', () => {
+        if (this._activeProvider !== 'b2') return
+        this._onDurationChange()
+      })
       this._audio.addEventListener('waiting', () => {
+        if (this._activeProvider !== 'b2') return
         if (this._state.currentTrack && this._state.status === 'playing') {
           this._emit({ status: 'buffering' })
         }
       })
       this._audio.addEventListener('playing', () => {
+        if (this._activeProvider !== 'b2') return
         if (this._state.offline || (this._socialSuspended && this._state.currentTrack?.social)) {
           this.pause()
           return
@@ -184,6 +216,7 @@ export class VibePlayerController {
         }
       })
       this._audio.addEventListener('pause', () => {
+        if (this._activeProvider !== 'b2') return
         if (
           this._state.currentTrack &&
           this._state.status !== 'idle' &&
@@ -193,15 +226,190 @@ export class VibePlayerController {
           this._emit({ status: 'paused' })
         }
       })
-      this._audio.addEventListener('ended', () => this._onEnded())
+      this._audio.addEventListener('ended', () => {
+        if (this._activeProvider !== 'b2') return
+        this._onEnded()
+      })
       this._audio.addEventListener('error', () => {
+        if (this._activeProvider !== 'b2') return
         this._handleAudioError()
       })
     }
     return this._audio
   }
 
+  setYouTubeContainer(container) {
+    if (this._youtubeContainer === container) return
+    // Tear down any existing adapter bound to a previous DOM node to prevent
+    // duplicate or orphaned iframes.
+    if (this._youtube) {
+      this._destroyYouTubeAdapter()
+    }
+    this._youtubeContainer = container || null
+    if (this._youtubeContainer) {
+      for (const resolve of Array.from(this._youtubeWaiters)) {
+        resolve(this._youtubeContainer)
+      }
+      this._youtubeWaiters.clear()
+    }
+  }
+
+  _waitForYouTubeContainer(timeoutMs = YOUTUBE_CONTAINER_WAIT_MS) {
+    if (this._youtubeContainer) return Promise.resolve(this._youtubeContainer)
+    return new Promise((resolve) => {
+      const done = (el) => {
+        clearTimeout(timer)
+        this._youtubeWaiters.delete(done)
+        resolve(el)
+      }
+      const timer = setTimeout(() => done(null), timeoutMs)
+      this._youtubeWaiters.add(done)
+    })
+  }
+
+  _clearYouTubeTimers() {
+    if (this._youtubeProgressTimer) {
+      clearInterval(this._youtubeProgressTimer)
+      this._youtubeProgressTimer = null
+    }
+    if (this._youtubeAutoplayTimer) {
+      clearTimeout(this._youtubeAutoplayTimer)
+      this._youtubeAutoplayTimer = null
+    }
+  }
+
+  _startYouTubeProgressTimer() {
+    if (this._youtubeProgressTimer) return
+    this._youtubeProgressTimer = setInterval(() => {
+      if (this._activeProvider !== 'youtube' || !this._youtube || !this._state.currentTrack) {
+        this._clearYouTubeTimers()
+        return
+      }
+      const nextTime = this._youtube.getCurrentTime()
+      const nextDur = this._youtube.getDuration()
+      const patch = {}
+      if (Math.abs(nextTime - this._state.currentTime) >= 0.25) patch.currentTime = nextTime
+      if (nextDur > 0 && Math.abs(nextDur - this._state.duration) >= 0.25) patch.duration = nextDur
+      if (Object.keys(patch).length > 0) this._emit(patch)
+    }, YOUTUBE_PROGRESS_INTERVAL_MS)
+  }
+
+  _scheduleYouTubeAutoplayCheck(token) {
+    if (this._youtubeAutoplayTimer) clearTimeout(this._youtubeAutoplayTimer)
+    this._youtubeAutoplayTimer = setTimeout(() => {
+      this._youtubeAutoplayTimer = null
+      if (
+        token !== this._playToken ||
+        this._activeProvider !== 'youtube' ||
+        !this._state.currentTrack
+      ) return
+      if (this._state.status === 'loading' || this._state.status === 'buffering') {
+        this._gestureRetryUntil = this._now() + 8000
+        this._emit({
+          status: 'paused',
+          isRefreshingUrl: false,
+          error: 'Tap play in the player to start watching.',
+        })
+      }
+    }, YOUTUBE_AUTOPLAY_CHECK_MS)
+  }
+
+  _destroyYouTubeAdapter() {
+    this._clearYouTubeTimers()
+    const adapter = this._youtube
+    this._youtube = null
+    if (adapter) {
+      try { adapter.destroy() } catch { /* ignore */ }
+    }
+  }
+
+  _ensureYouTubeAdapter() {
+    if (this._youtube && !this._youtube.isDestroyed?.()) {
+      return this._youtube
+    }
+    if (!this._youtubeContainer) return null
+    const adapter = this._createYouTubeAdapter({ container: this._youtubeContainer })
+    adapter.on('ready', () => {
+      if (this._activeProvider !== 'youtube' || this._youtube !== adapter) return
+      const dur = adapter.getDuration()
+      if (dur > 0) this._emit({ duration: dur })
+    })
+    adapter.on('buffering', () => {
+      if (this._activeProvider !== 'youtube' || this._youtube !== adapter) return
+      if (this._state.currentTrack && (this._state.status === 'playing' || this._state.status === 'loading')) {
+        this._emit({ status: 'buffering' })
+      }
+    })
+    adapter.on('playing', () => {
+      if (this._activeProvider !== 'youtube' || this._youtube !== adapter) return
+      if (this._state.offline || (this._socialSuspended && this._state.currentTrack?.social)) {
+        this.pause()
+        return
+      }
+      if (this._youtubeAutoplayTimer) {
+        clearTimeout(this._youtubeAutoplayTimer)
+        this._youtubeAutoplayTimer = null
+      }
+      this._gestureRetryUntil = 0
+      const dur = adapter.getDuration()
+      this._emit({
+        status: 'playing',
+        error: null,
+        isRefreshingUrl: false,
+        ...(dur > 0 ? { duration: dur } : {}),
+      })
+      this._startYouTubeProgressTimer()
+    })
+    adapter.on('paused', () => {
+      if (this._activeProvider !== 'youtube' || this._youtube !== adapter) return
+      if (this._youtubeProgressTimer) {
+        clearInterval(this._youtubeProgressTimer)
+        this._youtubeProgressTimer = null
+      }
+      if (
+        this._state.currentTrack &&
+        this._state.status !== 'idle' &&
+        this._state.status !== 'error'
+      ) {
+        this._emit({ status: 'paused', currentTime: adapter.getCurrentTime() })
+      }
+    })
+    adapter.on('cued', () => {
+      if (this._activeProvider !== 'youtube' || this._youtube !== adapter) return
+      if (this._youtubeAutoplayTimer) {
+        clearTimeout(this._youtubeAutoplayTimer)
+        this._youtubeAutoplayTimer = null
+      }
+      if (this._state.currentTrack && this._state.status === 'loading') {
+        this._gestureRetryUntil = this._now() + 8000
+        this._emit({
+          status: 'paused',
+          isRefreshingUrl: false,
+          error: 'Tap play in the player to start watching.',
+        })
+      }
+    })
+    adapter.on('ended', () => {
+      if (this._activeProvider !== 'youtube' || this._youtube !== adapter) return
+      this._clearYouTubeTimers()
+      this._onEnded()
+    })
+    adapter.on('error', (err) => {
+      if (this._activeProvider !== 'youtube' || this._youtube !== adapter) return
+      this._clearYouTubeTimers()
+      this._emit({
+        status: 'error',
+        isRefreshingUrl: false,
+        error: err?.message || 'Unable to play this YouTube video.',
+      })
+    })
+    adapter.setMuted(this._youtubeMuted)
+    this._youtube = adapter
+    return adapter
+  }
+
   _syncMediaSession(track) {
+    if (this._activeProvider === 'youtube') return
     // On iOS Home Screen apps, custom MediaMetadata can make a Now Playing
     // tap reopen a different installed web app. Let WebKit supply the app
     // identity and read the track label from the audio element instead.
@@ -323,11 +531,17 @@ export class VibePlayerController {
   muteRoom(value) {
     if (!this._room?.together) return
     this._room.muted = Boolean(value)
+    this._youtubeMuted = Boolean(value)
     if (this._audio) this._audio.muted = Boolean(value)
+    if (this._youtube) this._youtube.setMuted(Boolean(value))
   }
 
   _clearRoomAudio() {
     clearInterval(this._fadeTimer)
+    this._youtubeMuted = false
+    if (this._youtube) {
+      try { this._youtube.setMuted(false) } catch { /* optional */ }
+    }
     if (!this._room?.together || !this._audio) return
     this._audio.pause()
     this._audio.muted = false
@@ -373,6 +587,7 @@ export class VibePlayerController {
   }
 
   setRate(rate = 1) {
+    if (this._activeProvider === 'youtube') return
     if (this._audio && this._audio.playbackRate !== rate) {
       try { this._audio.playbackRate = rate } catch { /* unsupported */ }
     }
@@ -389,6 +604,10 @@ export class VibePlayerController {
       return
     }
     this._emit({ status: 'paused', currentTime: 0 })
+    if (this._activeProvider === 'youtube') {
+      try { this._youtube?.seekTo(0, true) } catch { /* ignore */ }
+      return
+    }
     if (this._audio) {
       try {
         this._audio.currentTime = 0
@@ -403,8 +622,10 @@ export class VibePlayerController {
     this._playToken += 1
     this._inFlightStream.clear()
     this._gestureRetryUntil = 0
+    this._clearYouTubeTimers()
     this.setRate()
     try { this._audio?.pause() } catch { /* unsupported */ }
+    try { this._youtube?.pause() } catch { /* unsupported */ }
     this._emit({
       offline: true,
       isRefreshingUrl: false,
@@ -428,10 +649,11 @@ export class VibePlayerController {
     return social ? JSON.stringify([trackId, social.use, social.subject]) : trackId
   }
 
-  async _fetchSignedStream(trackId, { forceRefresh = false } = {}) {
+  async _fetchSignedStream(trackId, { forceRefresh = false, providers = null } = {}) {
     const social = this._state.currentTrack?.social
     const key = this._streamKey(trackId)
-    if (!forceRefresh) {
+    const isYtRequest = Array.isArray(providers) && providers.includes('youtube') && providers.length === 1
+    if (!forceRefresh && !isYtRequest) {
       const cached = this._streamCache.get(key)
       if (cached && cached.expiresAtMs - this._now() > STREAM_REUSE_MARGIN_MS) {
         if (social) await this._authorize(trackId, social)
@@ -449,9 +671,14 @@ export class VibePlayerController {
     }
 
     const promise = Promise.resolve()
-      .then(() => this._requestStream(trackId, { social }))
+      .then(() => this._requestStream(trackId, {
+        social,
+        ...(Array.isArray(providers) ? { providers } : {}),
+      }))
       .then((info) => {
-        if (this._inFlightStream.get(key) === promise) this._streamCache.set(key, info)
+        if (info?.provider !== 'youtube' && this._inFlightStream.get(key) === promise) {
+          this._streamCache.set(key, info)
+        }
         return info
       })
       .finally(() => {
@@ -606,6 +833,7 @@ export class VibePlayerController {
 
     if (!this._getOnline()) {
       this._audio?.pause()
+      this._youtube?.pause()
       this._emit({
         queue: nextQueue,
         currentIndex: nextIndex,
@@ -619,6 +847,19 @@ export class VibePlayerController {
       return
     }
 
+    const targetIsYouTube = isYouTubeTrack(track)
+    this._activeProvider = targetIsYouTube ? 'youtube' : 'b2'
+
+    // Never allow simultaneous B2 and YouTube audio playback.
+    if (targetIsYouTube) {
+      clearInterval(this._fadeTimer)
+      if (this._audio) {
+        try { this._audio.pause() } catch { /* ignore */ }
+      }
+    } else if (this._youtube) {
+      this._destroyYouTubeAdapter()
+    }
+
     this._emit({
       queue: nextQueue,
       currentIndex: nextIndex,
@@ -629,6 +870,40 @@ export class VibePlayerController {
       error: null,
       offline: false,
     })
+
+    if (targetIsYouTube) {
+      try {
+        const streamInfo = await this._fetchSignedStream(track.id, { providers: ['youtube'] })
+        if (token !== this._playToken) return
+        if (streamInfo?.provider !== 'youtube' || !isValidYouTubeVideoId(streamInfo.youtubeVideoId)) {
+          throw new Error('This YouTube track is unavailable right now.')
+        }
+        const container = await this._waitForYouTubeContainer()
+        if (token !== this._playToken) return
+        if (!container) {
+          throw new Error('Video player viewport is not mounted.')
+        }
+        const adapter = this._ensureYouTubeAdapter()
+        if (!adapter) {
+          throw new Error('Unable to initialize the YouTube player.')
+        }
+        const dur = typeof streamInfo.durationMs === 'number' && streamInfo.durationMs > 0
+          ? streamInfo.durationMs / 1000
+          : knownDur
+        this._emit({ duration: dur, currentTime: startSeconds, isRefreshingUrl: false })
+        this._scheduleYouTubeAutoplayCheck(token)
+        await adapter.load(streamInfo.youtubeVideoId, { startSeconds, autoplay: true })
+      } catch (err) {
+        if (token !== this._playToken) return
+        this._clearYouTubeTimers()
+        this._emit({
+          status: 'error',
+          isRefreshingUrl: false,
+          error: err?.message || 'Could not start playing this YouTube video.',
+        })
+      }
+      return
+    }
 
     // Pause any existing playback on the single shared audio instance immediately.
     if (this._audio) {
@@ -655,12 +930,14 @@ export class VibePlayerController {
 
   pause() {
     clearInterval(this._fadeTimer)
+    this._clearYouTubeTimers()
+    this._gestureRetryUntil = 0
     this._playToken += 1
     this.setRate()
-    try {
-      this._audio?.pause()
-    } catch {
-      /* ignore */
+    if (this._activeProvider === 'youtube') {
+      try { this._youtube?.pause() } catch { /* ignore */ }
+    } else {
+      try { this._audio?.pause() } catch { /* ignore */ }
     }
     this._emit({ status: this._state.currentTrack ? 'paused' : 'idle', isRefreshingUrl: false })
   }
@@ -675,6 +952,36 @@ export class VibePlayerController {
     }
     if (!this._getOnline()) {
       this._handleOffline()
+      return
+    }
+    if (this._activeProvider === 'youtube' || isYouTubeTrack(track)) {
+      const target = fromRoom && Number.isFinite(roomPosition)
+        ? Math.max(0, roomPosition) : Math.max(0, this._state.currentTime || 0)
+      if (!this._youtube || !this._youtube.isReady() || this._state.status === 'error') {
+        await this.playTrack(track, this._state.queue, { startSeconds: target })
+        return
+      }
+      this._playToken += 1
+      const token = this._playToken
+      if (track.social && !fromRoom && !(this._gestureRetryUntil > this._now())) {
+        try {
+          await this._authorize(track.id, track.social, undefined, ['youtube'])
+        } catch (err) {
+          if (token === this._playToken) {
+            this._clearYouTubeTimers()
+            this._emit({ status: 'error', isRefreshingUrl: false, error: err?.message || 'Playback access changed.' })
+          }
+          return
+        }
+        if (token !== this._playToken) return
+      }
+      this._gestureRetryUntil = 0
+      if (fromRoom && Math.abs(this._youtube.getCurrentTime() - target) > 0.25) {
+        this._youtube.seekTo(target, true)
+      }
+      this._emit({ status: 'loading', error: null })
+      this._scheduleYouTubeAutoplayCheck(token)
+      this._youtube.play()
       return
     }
     const audio = this._audio
@@ -726,6 +1033,19 @@ export class VibePlayerController {
     if (!Number.isFinite(raw)) return
     const clamped = dur > 0 ? Math.max(0, Math.min(dur, raw)) : Math.max(0, raw)
     this._emit({ currentTime: clamped })
+
+    if (this._activeProvider === 'youtube' || isYouTubeTrack(track)) {
+      if (!this._youtube || !this._youtube.isReady()) {
+        if (!this._getOnline()) {
+          this._handleOffline()
+          return
+        }
+        await this.playTrack(track, this._state.queue, { startSeconds: clamped })
+        return
+      }
+      this._youtube.seekTo(clamped, true)
+      return
+    }
 
     const audio = this._audio
     if (!audio?.src || this._activeUrlExpiresAtMs - this._now() <= STREAM_RESUME_MARGIN_MS) {
@@ -821,6 +1141,12 @@ export class VibePlayerController {
     this._refreshedForAttempt.clear()
     this._streamCache.clear()
     this._inFlightStream.clear()
+    this._destroyYouTubeAdapter()
+    this._activeProvider = 'b2'
+    for (const resolve of Array.from(this._youtubeWaiters)) {
+      resolve(null)
+    }
+    this._youtubeWaiters.clear()
     if (this._audio) {
       try {
         this._audio.pause()

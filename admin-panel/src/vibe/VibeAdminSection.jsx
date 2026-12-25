@@ -12,10 +12,12 @@ import {
   Settings,
   ShieldCheck,
   Upload,
+  Video,
   AlertTriangle,
 } from 'lucide-react'
 import { getVibeCategories, getVibeOverview, getVibeStatus } from './vibeAdminApi'
 import VibeUploadTab from './VibeUploadTab'
+import VibeYouTubeTab from './VibeYouTubeTab'
 import {
   VibeDiscoverTab,
   VibeImporterTab,
@@ -34,6 +36,7 @@ import {
 const VIBE_TABS = [
   { id: 'overview', label: 'Overview', icon: BarChart3 },
   { id: 'upload', label: 'Upload Music', icon: Upload },
+  { id: 'youtube', label: 'Add YouTube', icon: Video },
   { id: 'discover', label: 'Discover Music', icon: Search },
   { id: 'importer', label: 'Music Importer', icon: Download },
   { id: 'tracks', label: 'Track Management', icon: ListMusic },
@@ -160,6 +163,16 @@ export default function VibeAdminSection() {
           maxImportMb={overview?.settings?.max_import_mb ?? 50}
           importsEnabled={overview?.settings?.imports_enabled !== false}
           onUploaded={loadCore}
+          onNavigateTab={setActiveTab}
+          onNotify={notify}
+        />
+      )}
+      {activeTab === 'youtube' && (
+        <VibeYouTubeTab
+          canImport={canImport}
+          categories={categories}
+          importsEnabled={overview?.settings?.imports_enabled !== false}
+          onCreated={loadCore}
           onNavigateTab={setActiveTab}
           onNotify={notify}
         />

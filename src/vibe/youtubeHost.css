@@ -1,0 +1,334 @@
+/* Smart adaptive, policy-compliant YouTube IFrame viewport for JDLX Vibe.
+ * Always keeps at least 200x200px visible when a YouTube track is active —
+ * never 0x0, opacity: 0, or offscreen. */
+
+.jdlx-yt-host {
+  --yt-glow: rgba(244, 63, 94, 0.24);
+  --yt-glow-secondary: rgba(245, 158, 11, 0.16);
+  position: fixed;
+  right: max(12px, env(safe-area-inset-right, 0px));
+  bottom: calc(env(safe-area-inset-bottom, 0px) + 78px);
+  width: min(calc(100vw - 24px), 300px);
+  min-width: 200px;
+  z-index: 55;
+  border-radius: 16px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(14, 16, 20, 0.96);
+  box-shadow:
+    0 18px 42px rgba(0, 0, 0, 0.48),
+    0 0 28px -6px var(--yt-glow),
+    0 0 18px -8px var(--yt-glow-secondary);
+  color: #f8fafc;
+  transition: width 180ms ease, box-shadow 220ms ease;
+}
+
+.jdlx-yt-host[data-theme='light'] {
+  --yt-glow: rgba(225, 29, 72, 0.18);
+  --yt-glow-secondary: rgba(217, 119, 6, 0.14);
+  border-color: rgba(15, 23, 42, 0.14);
+  background: rgba(255, 255, 255, 0.97);
+  box-shadow:
+    0 18px 42px rgba(15, 23, 42, 0.18),
+    0 0 24px -6px var(--yt-glow),
+    0 0 16px -8px var(--yt-glow-secondary);
+  color: #0f172a;
+}
+
+.jdlx-yt-host[data-status='playing'] {
+  --yt-glow: rgba(244, 63, 94, 0.34);
+  --yt-glow-secondary: rgba(250, 204, 21, 0.22);
+}
+
+.jdlx-yt-host[data-status='error'] {
+  --yt-glow: rgba(239, 68, 68, 0.35);
+  --yt-glow-secondary: rgba(239, 68, 68, 0.18);
+}
+
+.jdlx-yt-host[data-size='large'] {
+  width: min(calc(100vw - 24px), 420px);
+}
+
+/* Keep the composer & messages unobstructed when the mobile keyboard is open. */
+.jdlx-yt-host[data-keyboard='true'][data-mode='dock'] {
+  top: max(62px, calc(env(safe-area-inset-top, 0px) + 56px));
+  bottom: auto;
+  width: min(calc(100vw - 24px), 240px);
+}
+
+.jdlx-yt-host[data-keyboard='true'][data-mode='dock'] .jdlx-yt-frame-wrap {
+  height: 200px;
+}
+
+/* When the full player sheet is open (z-index 60), elevate the SAME DOM
+ * container above the sheet backdrop so the iframe never remounts. */
+.jdlx-yt-host[data-mode='sheet'] {
+  top: max(12px, env(safe-area-inset-top, 0px));
+  bottom: auto;
+  right: auto;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(calc(100vw - 24px), 380px);
+  z-index: 65;
+}
+
+/* When ListeningRoom / Vibe Together modal is open (z-index 182), keep the
+ * SAME persistent iframe visible above the sheet offset cleanly. */
+.jdlx-yt-host[data-mode='room'] {
+  top: max(12px, env(safe-area-inset-top, 0px));
+  bottom: auto;
+  right: auto;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(calc(100vw - 24px), 360px);
+  z-index: 190;
+}
+
+/* Offset the sheet backdrops only when a YouTube track is active so controls
+ * stay completely visible and tappable beneath the player (including when
+ * buffering/error/autoplay prompts are shown). */
+.jdlx-vibe-sheet-backdrop[data-provider='youtube'] {
+  box-sizing: border-box;
+  padding-top: calc(max(12px, env(safe-area-inset-top, 0px)) + 272px);
+  align-items: flex-end;
+}
+
+.jdlx-vibe-sheet-backdrop[data-provider='youtube'] .jdlx-vibe-sheet {
+  max-height: 100%;
+}
+
+.jdlx-vibe-sheet-backdrop[data-provider='youtube'] .jdlx-vibe-sheet-body {
+  min-height: 0;
+}
+
+.vs-backdrop[data-yt-room='true'] {
+  box-sizing: border-box;
+  padding-top: calc(max(12px, env(safe-area-inset-top, 0px)) + 272px);
+  align-items: flex-end;
+}
+
+.vs-backdrop[data-yt-room='true'] .vs-sheet {
+  max-height: 100%;
+}
+
+.jdlx-yt-bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 7px 5px 10px;
+  font-size: 12px;
+  line-height: 1.2;
+}
+
+.jdlx-yt-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 700;
+}
+
+.jdlx-yt-badge {
+  flex: 0 0 auto;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(244, 63, 94, 0.18);
+  color: #fda4af;
+}
+
+.jdlx-yt-host[data-theme='light'] .jdlx-yt-badge {
+  color: #be123c;
+}
+
+.jdlx-yt-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.jdlx-yt-btn:hover {
+  background: rgba(148, 163, 184, 0.2);
+}
+
+.jdlx-yt-frame-wrap {
+  width: 100%;
+  min-width: 200px;
+  min-height: 200px;
+  height: 200px;
+  background: #000;
+}
+
+.jdlx-yt-host[data-size='large'][data-mode='dock'] .jdlx-yt-frame-wrap {
+  height: 236px;
+}
+
+.jdlx-yt-mount,
+.jdlx-yt-mount iframe {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+}
+
+.jdlx-yt-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  font-size: 11px;
+  border-top: 1px solid rgba(148, 163, 184, 0.2);
+}
+
+.jdlx-yt-action {
+  flex: 0 0 auto;
+  border: 0;
+  border-radius: 8px;
+  padding: 4px 10px;
+  font-size: 11px;
+  font-weight: 700;
+  background: #f59e0b;
+  color: #09090b;
+  cursor: pointer;
+}
+
+/* Inline adaptive chat header status pill (0px added header height). */
+.jdlx-yt-header-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 150px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.4;
+  background: rgba(244, 63, 94, 0.16);
+  color: #fda4af;
+  border: 0;
+  cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.jdlx-yt-header-pill[data-theme='light'] {
+  background: rgba(225, 29, 72, 0.12);
+  color: #be123c;
+}
+
+.jdlx-yt-header-pill[data-status='playing'] {
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.18);
+}
+
+.jdlx-yt-header-pill[data-theme='light'][data-status='playing'] {
+  color: #92400e;
+  background: rgba(245, 158, 11, 0.18);
+}
+
+.jdlx-yt-header-pill-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Narrow phones (320px - 390px): preserve >=200x200 frame and prevent header crowding. */
+@media (max-width: 390px) {
+  .jdlx-yt-host[data-mode='dock'] {
+    right: max(8px, env(safe-area-inset-right, 0px));
+    width: min(calc(100vw - 16px), 296px);
+  }
+
+  .jdlx-yt-host[data-keyboard='true'][data-mode='dock'] {
+    top: max(58px, calc(env(safe-area-inset-top, 0px) + 54px));
+    width: min(calc(100vw - 16px), 216px);
+  }
+
+  .jdlx-yt-host[data-mode='sheet'],
+  .jdlx-yt-host[data-mode='room'] {
+    top: max(8px, env(safe-area-inset-top, 0px));
+    width: min(calc(100vw - 16px), 360px);
+  }
+
+  .jdlx-yt-bar {
+    padding: 4px 5px 4px 8px;
+    gap: 4px;
+  }
+
+  .jdlx-yt-header-pill {
+    max-width: 110px;
+  }
+
+  .jdlx-vibe-sheet-backdrop[data-provider='youtube'],
+  .vs-backdrop[data-yt-room='true'] {
+    padding-top: calc(max(8px, env(safe-area-inset-top, 0px)) + 270px);
+  }
+}
+
+/* Short landscape phones: place player on left, modal sheet on right. */
+@media (max-height: 520px) and (orientation: landscape) {
+  .jdlx-yt-host[data-mode='dock'] {
+    bottom: calc(env(safe-area-inset-bottom, 0px) + 8px);
+    right: max(8px, env(safe-area-inset-right, 0px));
+    width: 248px;
+  }
+
+  .jdlx-yt-host[data-mode='dock'] .jdlx-yt-frame-wrap {
+    height: 200px;
+  }
+
+  .jdlx-yt-host[data-mode='sheet'],
+  .jdlx-yt-host[data-mode='room'] {
+    top: 50%;
+    left: max(8px, env(safe-area-inset-left, 0px));
+    right: auto;
+    transform: translateY(-50%);
+    width: 248px;
+  }
+
+  .jdlx-vibe-sheet-backdrop[data-provider='youtube'],
+  .vs-backdrop[data-yt-room='true'] {
+    padding-top: max(8px, env(safe-area-inset-top, 0px));
+    padding-left: calc(max(8px, env(safe-area-inset-left, 0px)) + 256px);
+    align-items: center;
+  }
+
+  .jdlx-vibe-sheet-backdrop[data-provider='youtube'] .jdlx-vibe-sheet,
+  .vs-backdrop[data-yt-room='true'] .vs-sheet {
+    max-height: 100%;
+  }
+}
+
+/* Compact landscape phones (<= 640px wide): keep 208px player for roomier controls. */
+@media (max-height: 520px) and (max-width: 640px) and (orientation: landscape) {
+  .jdlx-yt-host[data-mode='dock'],
+  .jdlx-yt-host[data-mode='sheet'],
+  .jdlx-yt-host[data-mode='room'] {
+    width: 208px;
+  }
+
+  .jdlx-vibe-sheet-backdrop[data-provider='youtube'],
+  .vs-backdrop[data-yt-room='true'] {
+    padding-left: calc(max(8px, env(safe-area-inset-left, 0px)) + 216px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .jdlx-yt-host {
+    transition: none;
+  }
+}

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { useChatStore } from '../store/useChatStore'
 import { fetchVibeCategories, fetchVibeTracks } from './vibeApi'
 import { mergeTracks } from './catalogue'
 
@@ -13,6 +14,7 @@ export function useVibeCatalogue({ offline, closing }) {
   const [reload, setReload] = useState(0)
   const [request, setRequest] = useState(null)
   const [result, setResult] = useState(empty)
+  const youtubeEnabled = useChatStore(s => Boolean(s.featureFlags?.music_youtube))
 
   useEffect(() => {
     const value = input.trim()
@@ -27,13 +29,16 @@ export function useVibeCatalogue({ offline, closing }) {
       return
     }
     const ctrl = new AbortController()
-    fetchVibeCategories({ signal: ctrl.signal }).then(items => {
+    fetchVibeCategories({
+      providers: youtubeEnabled ? ['b2', 'youtube'] : undefined,
+      signal: ctrl.signal,
+    }).then(items => {
       if (ctrl.signal.aborted) return
       setCategories(items)
       setCategory(old => items.some(c => c.id === old) ? old : 'all')
     }).catch(() => { /* The all-tracks catalogue works without category metadata. */ })
     return () => ctrl.abort()
-  }, [offline, closing, reload])
+  }, [offline, closing, reload, youtubeEnabled])
 
   // Every filter change starts a fresh generation, even if a previous page
   // finishes after cancellation. A failed append keeps the playable rows.
@@ -44,7 +49,14 @@ export function useVibeCatalogue({ offline, closing }) {
       request?.reload === reload ? request.page : 1
     if (page === 1) setResult(empty)
     else setResult(old => ({ ...old, pending: true, appendError: '' }))
-    fetchVibeTracks({ q: query, categorySlug: category, page, limit: PAGE_SIZE, signal: ctrl.signal })
+    fetchVibeTracks({
+      q: query,
+      categorySlug: category,
+      providers: youtubeEnabled ? ['b2', 'youtube'] : undefined,
+      page,
+      limit: PAGE_SIZE,
+      signal: ctrl.signal,
+    })
       .then(({ tracks }) => {
         if (ctrl.signal.aborted) return
         setResult(old => ({
@@ -60,7 +72,7 @@ export function useVibeCatalogue({ offline, closing }) {
           : { ...old, pending: false, appendError: message })
       })
     return () => ctrl.abort()
-  }, [category, query, reload, offline, closing, request])
+  }, [category, query, reload, offline, closing, request, youtubeEnabled])
 
   const resetPages = () => setRequest(null)
   const select = id => {

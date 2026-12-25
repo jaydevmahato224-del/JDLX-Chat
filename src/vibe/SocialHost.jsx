@@ -50,7 +50,14 @@ export default function SocialHost({ suspended, light, activeChat, recording, ..
     const check = async () => {
       const track = prior
       if (!track) return
-      try { await resolveMusic(track.id, track.social) } catch (err) {
+      try {
+        await resolveMusic(
+          track.id,
+          track.social,
+          undefined,
+          track.playback_provider === 'youtube' ? ['youtube'] : undefined
+        )
+      } catch (err) {
         if (prior === track) {
           if (track.social.use === 'status') vibePlayer.closeStatus(track.social.subject)
           else vibePlayer.stopAndReset()

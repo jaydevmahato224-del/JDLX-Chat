@@ -103,14 +103,15 @@ export function MusicCard({ id, use, subject, label, light, onPlaying, details =
   const [result, setResult] = useState(null)
   const [retry, setRetry] = useState(0)
   const key = JSON.stringify([id, use, subject])
+  const youtubeEnabled = useChatStore(s => Boolean(s.featureFlags?.music_youtube))
   useEffect(() => {
     if (!visible) return
     const ctrl = new AbortController()
-    resolveMusic(id, { use, subject }, ctrl.signal)
+    resolveMusic(id, { use, subject }, ctrl.signal, youtubeEnabled ? ['b2', 'youtube'] : undefined)
       .then(track => { if (!ctrl.signal.aborted) setResult({ key, track }) })
       .catch(err => { if (!ctrl.signal.aborted) setResult({ key, error: err.message }) })
     return () => ctrl.abort()
-  }, [id, use, subject, key, retry, visible])
+  }, [id, use, subject, key, retry, visible, youtubeEnabled])
   return <div ref={card} className="vs-card vs-theme" data-theme={light ? 'light' : 'dark'} onClick={e => e.stopPropagation()}>
     <div className="vs-label">{label || 'JDLX Vibe'}</div>
     {result?.key !== key ? <small role="status">Finding song…</small> : result.track

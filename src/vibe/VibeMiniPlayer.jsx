@@ -36,6 +36,7 @@ function VibeMiniPlayer({ isLight = false }) {
     </div>
   )
   if (!currentTrack) return null
+  if (currentTrack.playback_provider === 'youtube') return null
 
   const isBusy = status === 'loading' || status === 'buffering' || isRefreshingUrl
   const isPlaying = status === 'playing'

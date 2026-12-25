@@ -3,6 +3,8 @@
  * Directly unit-testable in Node without bundler aliases.
  */
 
+import { isValidYouTubeVideoId } from './youtubePlayerAdapter.js'
+
 export const VIBE_CATEGORIES = Object.freeze([
   { id: 'all', label: 'All' },
   { id: 'indian_instrumental', label: 'Indian Instrumental' },
@@ -54,6 +56,8 @@ export function normalizeVibeTrack(raw) {
       ? Math.round(raw.duration_ms)
       : null
 
+  const isYouTube = raw.playback_provider === 'youtube' && isValidYouTubeVideoId(raw.youtube_video_id)
+
   return {
     id,
     is_featured: raw.is_featured === true || raw.is_featured === 1,
@@ -67,6 +71,7 @@ export function normalizeVibeTrack(raw) {
     duration_ms: durationMs,
     cover_url: sanitizeHttpsUrl(raw.cover_url),
     published_at: raw.published_at || null,
+    ...(isYouTube ? { playback_provider: 'youtube', youtube_video_id: raw.youtube_video_id } : {}),
     license: {
       code: licenseRaw.code ? String(licenseRaw.code).toUpperCase() : null,
       version: licenseRaw.version ? String(licenseRaw.version) : null,
@@ -80,7 +85,7 @@ export function normalizeVibeTrack(raw) {
       mode: 'online_only',
       download_allowed: false,
       offline_allowed: false,
-      range_supported: true,
+      range_supported: !isYouTube,
     },
   }
 }

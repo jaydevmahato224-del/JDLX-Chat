@@ -534,12 +534,21 @@ export function VibeTracksTab({ canPublish, canDelete, categories, onNotify }) {
       setPreview(null)
       return
     }
+    if (track.source_provider === 'youtube' && /^[A-Za-z0-9_-]{11}$/.test(track.source_track_id || '')) {
+      setPreview({
+        trackId: track.id,
+        title: track.title,
+        provider: 'youtube',
+        videoId: track.source_track_id,
+      })
+      return
+    }
     const res = await previewVibeTrack(track.id)
     if (!res.success) {
       onNotify('error', res.error)
       return
     }
-    setPreview({ trackId: track.id, title: track.title, url: res.data.stream_url })
+    setPreview({ trackId: track.id, title: track.title, provider: 'b2', url: res.data.stream_url })
   }
 
   const handleReview = async (trackId, action) => {
@@ -612,12 +621,30 @@ export function VibeTracksTab({ canPublish, canDelete, categories, onNotify }) {
         </div>
 
         {preview && (
-          <div className="mt-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 flex flex-col sm:flex-row sm:items-center gap-3">
+          <div className="mt-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 flex flex-col sm:flex-row sm:items-start gap-3">
             <div className="min-w-0 flex-1">
-              <p className="text-xs font-bold text-amber-300 truncate">Secure Preview (no downloads): {preview.title}</p>
-              <audio src={preview.url} controls controlsList="nodownload noplaybackrate" className="mt-2 w-full h-9" />
+              <p className="text-xs font-bold text-amber-300 truncate">
+                {preview.provider === 'youtube'
+                  ? `YouTube Preview (${preview.videoId}): ${preview.title}`
+                  : `Secure Preview (no downloads): ${preview.title}`}
+              </p>
+              {preview.provider === 'youtube' ? (
+                <div className="mt-2 aspect-video w-full max-w-xl min-w-[200px] min-h-[220px] overflow-hidden rounded-xl border border-white/10 bg-black">
+                  <iframe
+                    src={`https://www.youtube-nocookie.com/embed/${preview.videoId}?rel=0&playsinline=1`}
+                    title={`YouTube preview for ${preview.title}`}
+                    className="h-full w-full"
+                    loading="lazy"
+                    referrerPolicy="strict-origin-when-cross-origin"
+                    allow="encrypted-media; picture-in-picture; fullscreen"
+                    allowFullScreen
+                  />
+                </div>
+              ) : (
+                <audio src={preview.url} controls controlsList="nodownload noplaybackrate" className="mt-2 w-full h-9" />
+              )}
             </div>
-            <button type="button" className={BTN_SECONDARY} onClick={() => setPreview(null)}>
+            <button type="button" className={`${BTN_SECONDARY} shrink-0`} onClick={() => setPreview(null)}>
               <X className="w-3.5 h-3.5" /> Close
             </button>
           </div>
@@ -630,6 +657,11 @@ export function VibeTracksTab({ canPublish, canDelete, categories, onNotify }) {
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <p className="text-sm font-bold text-white truncate">{track.title}</p>
+                {track.source_provider === 'youtube' && (
+                  <span className="inline-flex items-center rounded-full border border-rose-500/30 bg-rose-500/15 px-2 py-0.5 text-[10px] font-bold text-rose-300">
+                    YouTube
+                  </span>
+                )}
                 <Badge value={track.status} />
                 <Badge value={track.license_status} />
                 {Boolean(track.is_featured) && (
@@ -639,7 +671,11 @@ export function VibeTracksTab({ canPublish, canDelete, categories, onNotify }) {
                 )}
               </div>
               <p className="text-xs text-slate-400 mt-1">
-                {track.artist_name || 'Unknown'} · {formatDurationMs(track.duration_ms)} · {formatBytes(track.audio_size_bytes)} · {track.category_slug || track.region_tag || 'other'}
+                {track.artist_name || 'Unknown'} · {formatDurationMs(track.duration_ms)} ·{' '}
+                {track.source_provider === 'youtube'
+                  ? `YouTube (${track.source_track_id || 'invalid'})`
+                  : formatBytes(track.audio_size_bytes)}{' '}
+                · {track.category_slug || track.region_tag || 'other'}
               </p>
             </div>
             <div className="flex w-full flex-wrap gap-1.5 shrink-0 lg:w-auto">
@@ -824,7 +860,14 @@ export function VibeLicensesTab({ canVerify, onNotify }) {
           <div key={track.id} className={`${CARD_CLS} space-y-3`}>
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div className="min-w-0 flex-1">
-                <p className="text-sm font-black text-white break-words">{track.title}</p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-sm font-black text-white break-words">{track.title}</p>
+                  {track.source_provider === 'youtube' && (
+                    <span className="inline-flex items-center rounded-full border border-rose-500/30 bg-rose-500/15 px-2 py-0.5 text-[10px] font-bold text-rose-300">
+                      YouTube
+                    </span>
+                  )}
+                </div>
                 <p className="text-xs text-slate-400 break-words">
                   Artist: {track.artist_name || 'Unknown'} · License: {String(track.license_code || '').toUpperCase()} {track.license_version || ''}
                 </p>

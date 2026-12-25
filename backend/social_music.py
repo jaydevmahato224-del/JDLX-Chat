@@ -20,6 +20,7 @@ from vibe.lyrics import VERSION_SQL
 from vibe.rate_limit import check_vibe_rate_limit
 from vibe.routes import (_open_ready_vibe_db, _public_track_payload, _read_settings,
                          _vibe_unavailable_response)
+from vibe.youtube import YOUTUBE_PROVIDER, parse_requested_providers
 
 music_bp = Blueprint("music", __name__, url_prefix="/api/chat/music")
 
@@ -85,7 +86,12 @@ def enabled(flags, use):
             and (use != "status" or flags.get("status_stories")))
 
 
-def licensed(ids, use, *, lyrics=False):
+def allow_youtube_for_request(flags, raw_providers):
+    """Allow YouTube tracks only when `music_youtube` is ON AND caller declares `youtube`."""
+    return bool(flags.get("music_youtube")) and (YOUTUBE_PROVIDER in parse_requested_providers(raw_providers))
+
+
+def licensed(ids, use, *, lyrics=False, allow_youtube=False):
     """One bounded catalogue lookup. Never join identities to stream metrics."""
     if not ids:
         return {}
@@ -96,17 +102,18 @@ def licensed(ids, use, *, lyrics=False):
             SELECT t.id,t.title,t.artist_name,t.album_title,t.genre,t.mood,t.language,t.region_tag,
                    {VERSION_SQL if lyrics else 'NULL'} AS lyrics_version,
                    t.category_slug,t.is_featured,t.duration_ms,t.cover_url,t.published_at,
+                   t.source_provider,t.source_track_id,t.audio_object_key,
                    l.usage_mask, 1 AS dual_verified, l.license_code, l.license_version,
                    l.license_url, l.attribution_text, l.source_name, l.source_landing_url
             FROM vibe_tracks t JOIN vibe_track_licenses l ON l.track_id=t.id
             WHERE t.id IN ({markers}) AND t.status='published' AND t.is_active=1
-              AND l.license_status='verified' AND {permitted_sql(use)}""", tuple(ids)).fetchall()
+              AND l.license_status='verified' AND {permitted_sql(use, allow_youtube=allow_youtube)}""", tuple(ids)).fetchall()
         return {r["id"]: {**_public_track_payload(row_to_dict(r)),
                 **({"lyrics_version": r["lyrics_version"]} if lyrics else {})} for r in rows}
 
 
-def checked_track(tid, use):
-    track = licensed([track_id(tid)], use).get(tid)
+def checked_track(tid, use, *, allow_youtube=False):
+    track = licensed([track_id(tid)], use, allow_youtube=allow_youtube).get(tid)
     require(track, "This track is no longer available for this use.", 404)
     return track
 
@@ -172,8 +179,9 @@ def authorize_stream(uid, tid, context):
 @endpoint
 def resolve(db, uid, body):
     tid = track_id(body.get("track_id"))
+    allow_youtube = allow_youtube_for_request(_load_feature_flags(db.cursor()), body.get("providers"))
     use = authorize_stream(uid, tid, body)
-    return checked_track(tid, use)
+    return checked_track(tid, use, allow_youtube=allow_youtube)
 
 
 @music_bp.get("/profiles/<int:owner>")

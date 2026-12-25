@@ -5,7 +5,8 @@ import { buildAccountPrefKey } from '../utils/accountPrefsStorage'
 import { vibePlayer } from './useVibePlayerStore'
 import { musicApi, normalizeVibeTrack } from './vibeApi'
 import { canRetryTransport, clockSample, driftCorrection, roomPosition, togetherMessage,
-  togetherTarget, togetherSyncDecision, TOGETHER_SEEK_COOLDOWN_MS } from './socialCore'
+  togetherTarget, togetherSyncDecision, TOGETHER_SEEK_COOLDOWN_MS,
+  YOUTUBE_DRIFT_THRESHOLD_S, YOUTUBE_SEEK_COOLDOWN_MS, YOUTUBE_BIG_JUMP_SECONDS } from './socialCore'
 import { entryPlayback, pairContext } from './together'
 
 const initial = { panel: null, room: null, connection: '', busy: false, profileVersion: 0,
@@ -69,6 +70,8 @@ let holdPending = false
 let autoReady = false
 let leftChat = false
 const scoped = room => room.mode === 'together' ? pairContext(room.room_id) : {}
+const withProviders = body => useChatStore.getState().featureFlags?.music_youtube
+  ? { ...body, providers: ['b2', 'youtube'] } : body
 // Server-side same-chat gate proof: only claim chat presence while this
 // device is actually viewing the session's original direct chat.
 const inTogetherChat = room => room?.mode === 'together' &&
@@ -136,14 +139,16 @@ function align() {
     else setConnection('Paused')
     return
   }
+  const isYouTube = room.track?.playback_provider === 'youtube'
+  const provider = isYouTube ? 'youtube' : 'b2'
   const playNew = (startSeconds, startAt = null) => {
     const track = { ...room.track, social: { use: 'listen', subject: room.id, ...scoped(room) } }
-    vibePlayer.playTrack(track, [track], { startSeconds, startAt })
+    vibePlayer.playTrack(track, [track], { startSeconds, startAt: isYouTube ? null : startAt })
   }
   const lagMs = direct ? togetherSyncDelayMs : 0
   const delay = room.anchor_ms + lagMs - (performance.now() + room.offset)
   if (direct && delay > 0) {
-    if (!same && !needTap) playNew(room.position_ms / 1000, room.anchor_ms + lagMs - room.offset)
+    if (!isYouTube && !same && !needTap) playNew(room.position_ms / 1000, room.anchor_ms + lagMs - room.offset)
     else if (state.status === 'playing' || state.status === 'buffering') vibePlayer.pause()
     setConnection('Starting together')
     scheduledStart = setTimeout(align, Math.ceil(delay))
@@ -181,28 +186,33 @@ function align() {
     stalledSince = 0
     const delta = target - state.currentTime
     if (direct) {
-      // Smooth catch-up: a fresh seek or a buffer stall starts a cooldown
-      // during which drift is corrected by playback rate only, so a slow
-      // stream cannot enter a seek -> buffer -> seek loop.
+      // Smooth catch-up: B2 uses playback rate nudging during cooldown; YouTube
+      // only supports discrete speeds, so use cooldown-guarded seeks only.
       const { seek, rate } = togetherSyncDecision({
         delta,
-        threshold: seekThreshold,
+        threshold: isYouTube ? Math.max(seekThreshold, YOUTUBE_DRIFT_THRESHOLD_S) : seekThreshold,
         sinceSeekMs: lastSeekAt ? now - lastSeekAt : Infinity,
         sinceBufferMs: lastBufferingAt ? now - lastBufferingAt : Infinity,
-        cooldownMs: TOGETHER_SEEK_COOLDOWN_MS,
+        cooldownMs: isYouTube ? YOUTUBE_SEEK_COOLDOWN_MS : TOGETHER_SEEK_COOLDOWN_MS,
+        bigJumpSeconds: isYouTube ? YOUTUBE_BIG_JUMP_SECONDS : undefined,
+        provider,
       })
+      const minSeekGap = isYouTube ? YOUTUBE_SEEK_COOLDOWN_MS : 1600
       vibePlayer.setRate(rate)
-      if (seek && now - lastAligned > 1600 && now - lastSeekAt >= 1600) {
+      if (seek && now - lastAligned > minSeekGap && now - lastSeekAt >= minSeekGap) {
         lastAligned = now
         lastSeekAt = now
         vibePlayer.seekTo(target, true)
       }
-      setConnection(reconnecting ? 'Reconnecting' : seek || Math.abs(delta) >= 0.25 ? 'Synchronizing' : 'In sync')
+      const outOfSync = seek || (!isYouTube && Math.abs(delta) >= 0.25)
+      setConnection(reconnecting ? 'Reconnecting' : outOfSync ? 'Synchronizing' : 'In sync')
     } else {
-      const { seek, rate } = driftCorrection(delta, seekThreshold)
+      const { seek, rate } = driftCorrection(delta, seekThreshold, provider)
+      const minSeekGap = isYouTube ? YOUTUBE_SEEK_COOLDOWN_MS : 1600
       vibePlayer.setRate(rate)
-      if (seek && now - lastAligned > 1600) {
+      if (seek && now - lastAligned > minSeekGap) {
         lastAligned = now
+        lastSeekAt = now
         vibePlayer.seekTo(target, true)
       }
       setConnection(reconnecting ? 'Reconnecting' : seek ? 'Synchronizing' : 'In sync')
@@ -304,9 +314,9 @@ export async function startTogether(roomId, trackId, invitation, fromPlayer = fa
   set({ busy: true })
   try {
     const data = invitation
-      ? await musicApi('/sessions/' + invitation.id, { ...context, revision: invitation.revision,
-        action: invitation.state === 'joined' ? 'claim' : 'join' })
-      : await musicApi('/sessions', { ...context, track_id: trackId })
+      ? await musicApi('/sessions/' + invitation.id, withProviders({ ...context, revision: invitation.revision,
+        action: invitation.state === 'joined' ? 'claim' : 'join' }))
+      : await musicApi('/sessions', withProviders({ ...context, track_id: trackId }))
     if (data.existing) {
       if (active()) openMusic('invitation', { sid: data.id, together: true, roomId })
       return
@@ -339,13 +349,13 @@ export async function startRoom(trackId, sid) {
     let data
     if (sid) {
       const path = '/sessions/' + sid
-      data = await musicApi(path, {})
+      data = await musicApi(path, withProviders({}))
       if (!active()) return
       if (data.state === 'invited') {
         start = performance.now()
-        data = await musicApi(path, { action: 'join', revision: data.revision })
+        data = await musicApi(path, withProviders({ action: 'join', revision: data.revision }))
       }
-    } else data = await musicApi('/sessions', { track_id: trackId })
+    } else data = await musicApi('/sessions', withProviders({ track_id: trackId }))
     if (active()) receive(data, start)
   } finally {
     if (epoch === generation) {
@@ -387,7 +397,7 @@ export async function syncRoom() {
   const start = performance.now()
   try {
     const data = await musicApi('/sessions/' + room.id,
-      { ...scoped(room), ...(inTogetherChat(room) ? { chat_present: true } : {}) })
+      withProviders({ ...scoped(room), ...(inTogetherChat(room) ? { chat_present: true } : {}) }))
     if (epoch === generation && data.state === 'joined') receive(data, start)
   } catch (err) {
     if (epoch !== generation) return
@@ -414,9 +424,9 @@ export async function command(action, params = {}) {
   if (room.mode === 'together' && suspended && !['hold','leave','end'].includes(action)) {
     throw new Error('Return to the original chat to use Vibe Together.')
   }
-  const send = revision => musicApi(path, { ...params, ...scoped(room), action, revision,
+  const send = revision => musicApi(path, withProviders({ ...params, ...scoped(room), action, revision,
     control_version: room.control_version,
-    ...(inTogetherChat(room) && !['hold', 'leave', 'end'].includes(action) ? { chat_present: true } : {}) })
+    ...(inTogetherChat(room) && !['hold', 'leave', 'end'].includes(action) ? { chat_present: true } : {}) }))
   let start = performance.now()
   set({ busy: true })
   try {
@@ -427,7 +437,7 @@ export async function command(action, params = {}) {
       const directExit = room.mode === 'together' && ['hold', 'leave'].includes(action)
       if (epoch !== generation || error.status !== 409 || (!directExit && !['play', 'pause', 'seek'].includes(action))) throw error
       const latest = await musicApi(path,
-        { ...scoped(room), ...(inTogetherChat(room) ? { chat_present: true } : {}) })
+        withProviders({ ...scoped(room), ...(inTogetherChat(room) ? { chat_present: true } : {}) }))
       if (epoch !== generation || (!directExit && !canRetryTransport(action, room, latest))) throw error
       start = performance.now()
       data = await send(latest.revision)

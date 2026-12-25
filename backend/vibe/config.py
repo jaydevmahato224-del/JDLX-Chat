@@ -38,6 +38,12 @@ DEFAULT_OPENVERSE_CACHE_TTL_S = 24 * 3600
 # Live anonymous header reports 10/day for search; leave headroom.
 DEFAULT_OPENVERSE_ANON_DAILY_SEARCH_CAP = 8
 
+# YouTube Data API v3 backend-only defaults (1 unit per videos.list call out of 10k free/day).
+DEFAULT_YOUTUBE_CACHE_TTL_S = 3600
+DEFAULT_YOUTUBE_DAILY_LOOKUP_CAP = 100
+DEFAULT_YOUTUBE_CONNECT_TIMEOUT_S = 4.0
+DEFAULT_YOUTUBE_READ_TIMEOUT_S = 8.0
+
 ALLOWED_AUDIO_MIME_TYPES = {
     "audio/mpeg": "mp3",
     "audio/mp3": "mp3",
@@ -200,6 +206,22 @@ class VibeOpenverseConfig:
     extra_allowed_audio_hosts: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class VibeYouTubeDataConfig:
+    api_key: str | None
+    cache_ttl_s: int
+    daily_lookup_cap: int
+    connect_timeout_s: float
+    read_timeout_s: float
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self.api_key)
+
+    def missing_vars(self) -> list[str]:
+        return [] if self.api_key else ["YOUTUBE_API_KEY"]
+
+
 def get_vibe_db_config() -> VibeDBConfig:
     turso_url = clean_env("VIBE_TURSO_DATABASE_URL")
     turso_token = clean_env("VIBE_TURSO_AUTH_TOKEN")
@@ -302,6 +324,22 @@ def get_vibe_openverse_config() -> VibeOpenverseConfig:
             10,
         ),
         extra_allowed_audio_hosts=extra_hosts,
+    )
+
+
+def get_vibe_youtube_data_config() -> VibeYouTubeDataConfig:
+    """Read backend-only YouTube Data API v3 config; never exposes the key."""
+    return VibeYouTubeDataConfig(
+        api_key=clean_env("YOUTUBE_API_KEY"),
+        cache_ttl_s=_clean_int_env("VIBE_YOUTUBE_CACHE_TTL_S", DEFAULT_YOUTUBE_CACHE_TTL_S, 60, 86400),
+        daily_lookup_cap=_clean_int_env(
+            "VIBE_YOUTUBE_DAILY_LOOKUP_CAP",
+            DEFAULT_YOUTUBE_DAILY_LOOKUP_CAP,
+            1,
+            2000,
+        ),
+        connect_timeout_s=DEFAULT_YOUTUBE_CONNECT_TIMEOUT_S,
+        read_timeout_s=DEFAULT_YOUTUBE_READ_TIMEOUT_S,
     )
 
 

@@ -72,12 +72,13 @@ export function TogetherOptions({ room, uid, busy }) {
   const admin = String(uid) === String(room.host_id)
   const pending = room.pending
   const incoming = pending && String(pending.from) !== String(uid)
+  const isYouTube = room.track?.playback_provider === 'youtube'
   return <>
     {room.waiting ? <div className="vt-notice">
       <Headphones size={18} />{failed ? 'Invitation could not be delivered.' : 'Waiting for your partner to join.'}
       {failed && <button type="button" className="vs-link" onClick={deliverTogether}>Retry invite</button>}
     </div> : <>
-      {!hidden && <Lyrics room={room} expanded />}
+      {isYouTube ? <small>Synced lyrics aren’t available for YouTube tracks.</small> : (!hidden && <Lyrics room={room} expanded />)}
       {room.needs_ready && <button className="vs-primary" type="button" disabled={busy} onClick={() => run('ready')}>Resume together</button>}
       {!room.held && (pending ? <div className="vs-summary vt-transfer">
         <strong>{incoming ? (admin ? 'Your partner requested music control' : 'Take over music control?') : 'Waiting for a response'}</strong>
@@ -90,7 +91,7 @@ export function TogetherOptions({ room, uid, busy }) {
         onClick={() => run(admin ? 'offer' : 'request')}><Crown size={16} />{admin ? 'Pass music control' : 'Request music control'}</button>)}
       <div className="vs-row">
         <button type="button" className="vs-secondary" onClick={muteTogether}>{muted ? 'Unmute here' : 'Mute here'}</button>
-        {room.lyricsVersion && <button type="button" className="vs-secondary" onClick={() => useSocial.setState({ lyricsHidden: !hidden })}>
+        {!isYouTube && room.lyricsVersion && <button type="button" className="vs-secondary" onClick={() => useSocial.setState({ lyricsHidden: !hidden })}>
           {hidden ? 'Show lyrics' : 'Hide lyrics'}</button>}
       </div>
     </>}
@@ -107,12 +108,13 @@ function ActiveBar({ room, light, compact }) {
   const special = incoming ? (admin ? 'Control requested' : 'Control offered') :
     deliveryFailed && room.waiting ? 'Retry invitation' : connection
   const needsTap = connection === 'Tap to resume'
+  const isYouTube = room.track?.playback_provider === 'youtube'
   return <section className="vt-strip vs-theme" data-theme={light ? 'light' : 'dark'} aria-label="Vibe Together">
     <div className="vt-top">
       <button className="vt-info" type="button" onClick={() => openMusic('room')} aria-label="Open Vibe Together">
         <VibeArtwork src={room.track?.cover_url} size="mini" title={room.track?.title} />
         <span className="vs-copy"><strong>{room.track?.title || 'Vibe Together'}</strong>
-          <small>{special} · {admin ? 'You' : owner?.name || 'Partner'} · Admin</small></span>
+          <small>{isYouTube ? 'YouTube · ' : ''}{special} · {admin ? 'You' : owner?.name || 'Partner'} · Admin</small></span>
         <ChevronDown size={16} />
       </button>
       {room.needs_ready || needsTap ? <button className="vs-link" type="button" disabled={busy}
@@ -123,13 +125,14 @@ function ActiveBar({ room, light, compact }) {
       <button type="button" className="vs-icon" aria-label={muted ? 'Unmute here' : 'Mute here'}
         aria-pressed={muted} onClick={muteTogether}>{muted ? <VolumeX size={19} /> : <Volume2 size={19} />}</button>
     </div>
-    {!compact && !lyricsHidden && !room.waiting && <Lyrics room={room} />}
+    {!compact && !lyricsHidden && !room.waiting && !isYouTube && <Lyrics room={room} />}
   </section>
 }
 
 function IncomingInvite({ roomId, messages, light }) {
   const uid = useChatStore(s => s.chatUser?.id)
   const enabled = useChatStore(s => s.featureFlags.music_listen && s.featureFlags.music_chat_listen)
+  const youtubeEnabled = useChatStore(s => Boolean(s.featureFlags?.music_youtube))
   const candidate = useMemo(() => enabled && recentTogetherInvite(messages, roomId, uid), [enabled, messages, roomId, uid])
   const { sid, until } = candidate || {}
   const [preview, setPreview] = useState(null)
@@ -138,13 +141,14 @@ function IncomingInvite({ roomId, messages, light }) {
     if (!sid || dismissed === sid || until <= Date.now()) return
     const ctrl = new AbortController()
     const timer = setTimeout(() => { ctrl.abort(); setDismissed(sid) }, until - Date.now())
-    musicApi('/sessions/' + sid, { ...pairContext(roomId), action: 'preview' }, 'POST', ctrl.signal)
+    const body = { ...pairContext(roomId), action: 'preview', ...(youtubeEnabled ? { providers: ['b2', 'youtube'] } : {}) }
+    musicApi('/sessions/' + sid, body, 'POST', ctrl.signal)
       .then(data => {
         if (!ctrl.signal.aborted && data.id === sid && data.mode === 'together' && data.state === 'invited' &&
             String(data.room_id) === String(roomId) && data.track) setPreview(data)
       }).catch(() => { /* The original chat card stays available for manual retry. */ })
     return () => { clearTimeout(timer); ctrl.abort() }
-  }, [sid, until, dismissed, roomId])
+  }, [sid, until, dismissed, roomId, youtubeEnabled])
   if (!sid || dismissed === sid || preview?.id !== sid) return null
   return <section className="vt-strip vs-theme" data-theme={light ? 'light' : 'dark'} aria-label="Vibe Together invitation">
     <div className="vt-top">

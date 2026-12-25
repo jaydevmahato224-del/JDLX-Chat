@@ -1,0 +1,204 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+
+import {
+  YOUTUBE_EMBED_HOST,
+  YOUTUBE_IFRAME_API_URL,
+  YT_STATE,
+  YouTubePlayerAdapter,
+  isValidYouTubeVideoId,
+  loadYouTubeIframeApi,
+  resetYouTubeIframeApiLoaderForTests,
+  validateYouTubeVideoId,
+} from './youtubePlayerAdapter.js'
+import { normalizeVibeTrack } from './vibeHelpers.js'
+
+const VALID_ID = 'dQw4w9WgXcQ'
+const ALT_ID = 'aB3_-9xYz01'
+
+function createFakeYouTubePlayer() {
+  const calls = []
+  let currentTime = 0
+  let duration = 212
+  return {
+    calls,
+    setTime(v) { currentTime = v },
+    setDuration(v) { duration = v },
+    playVideo() { calls.push(['playVideo']) },
+    pauseVideo() { calls.push(['pauseVideo']) },
+    stopVideo() { calls.push(['stopVideo']) },
+    seekTo(sec, allow) {
+      calls.push(['seekTo', sec, allow])
+      currentTime = sec
+    },
+    getCurrentTime() { return currentTime },
+    getDuration() { return duration },
+    mute() { calls.push(['mute']) },
+    unMute() { calls.push(['unMute']) },
+    setVolume(v) { calls.push(['setVolume', v]) },
+    loadVideoById(opts) { calls.push(['loadVideoById', opts]) },
+    cueVideoById(opts) { calls.push(['cueVideoById', opts]) },
+    destroy() { calls.push(['destroy']) },
+  }
+}
+
+test('validates YouTube video IDs strictly and preserves B2 track normalization', () => {
+  assert.equal(isValidYouTubeVideoId(VALID_ID), true)
+  assert.equal(isValidYouTubeVideoId(ALT_ID), true)
+  assert.equal(validateYouTubeVideoId(`  ${VALID_ID}  `), VALID_ID)
+
+  for (const bad of [null, undefined, 123, '', 'short', 'way_too_long_id', 'https://youtu.be/dQw4w9WgXcQ', 'abc/def1234', 'abc def1234']) {
+    assert.equal(isValidYouTubeVideoId(bad), false)
+    assert.throws(() => validateYouTubeVideoId(bad))
+  }
+
+  const b2 = normalizeVibeTrack({ id: 'b2-1', title: 'Local Song' })
+  assert.equal('playback_provider' in b2, false)
+  assert.equal('youtube_video_id' in b2, false)
+  assert.equal(b2.streaming_policy.range_supported, true)
+
+  const yt = normalizeVibeTrack({
+    id: 'yt-1',
+    title: 'YT Song',
+    playback_provider: 'youtube',
+    youtube_video_id: VALID_ID,
+    audio_object_key: 'MUST_STRIP',
+  })
+  assert.equal(yt.playback_provider, 'youtube')
+  assert.equal(yt.youtube_video_id, VALID_ID)
+  assert.equal(yt.streaming_policy.range_supported, false)
+  assert.equal('audio_object_key' in yt, false)
+
+  const badYt = normalizeVibeTrack({
+    id: 'yt-bad',
+    title: 'Bad YT',
+    playback_provider: 'youtube',
+    youtube_video_id: 'invalid!',
+  })
+  assert.equal('playback_provider' in badYt, false)
+  assert.equal('youtube_video_id' in badYt, false)
+})
+
+test('YouTubePlayerAdapter implements full lifecycle without side effects', async () => {
+  const player = createFakeYouTubePlayer()
+  let capturedOptions = null
+  let apiLoads = 0
+  const events = []
+  const container = { id: 'yt-mount' }
+
+  const adapter = new YouTubePlayerAdapter({
+    container,
+    origin: 'https://chat.jdlxmobile.in',
+    loadApi: async () => {
+      apiLoads += 1
+      return { Player: class {} }
+    },
+    createPlayer: (_YT, el, options) => {
+      assert.equal(el, container)
+      capturedOptions = options
+      return player
+    },
+  })
+
+  for (const name of ['ready', 'playing', 'paused', 'buffering', 'ended', 'cued', 'error']) {
+    adapter.on(name, (payload) => events.push([name, payload]))
+  }
+
+  // Calls before ready are safe no-ops; preferences are queued for onReady.
+  adapter.setMuted(true)
+  adapter.setVolume(0.45)
+  adapter.play()
+  adapter.pause()
+  adapter.seekTo(12)
+  assert.equal(adapter.getCurrentTime(), 0)
+  assert.equal(adapter.getDuration(), 0)
+
+  await adapter.load(VALID_ID, { startSeconds: 15, autoplay: true })
+  assert.equal(apiLoads, 1)
+  assert.equal(capturedOptions.host, YOUTUBE_EMBED_HOST)
+  assert.equal(capturedOptions.videoId, VALID_ID)
+  assert.equal(capturedOptions.playerVars.origin, 'https://chat.jdlxmobile.in')
+  assert.equal(capturedOptions.playerVars.autoplay, 1)
+  assert.equal(capturedOptions.playerVars.start, 15)
+  assert.equal(capturedOptions.playerVars.playsinline, 1)
+
+  capturedOptions.events.onReady()
+  assert.equal(adapter.isReady(), true)
+  assert.deepEqual(player.calls, [['setVolume', 45], ['mute']])
+
+  adapter.setMuted(false)
+  adapter.setVolume(1.5) // clamps to 1.0 -> 100
+  adapter.play()
+  adapter.seekTo(42.5)
+  assert.equal(adapter.getCurrentTime(), 42.5)
+  assert.equal(adapter.getDuration(), 212)
+  adapter.pause()
+
+  capturedOptions.events.onStateChange({ data: YT_STATE.BUFFERING })
+  capturedOptions.events.onStateChange({ data: YT_STATE.PLAYING })
+  capturedOptions.events.onStateChange({ data: YT_STATE.PAUSED })
+  capturedOptions.events.onStateChange({ data: YT_STATE.ENDED })
+  capturedOptions.events.onStateChange({ data: YT_STATE.CUED })
+  capturedOptions.events.onError({ data: 150 })
+
+  assert.equal(adapter.getState(), 'error')
+  assert.deepEqual(events.map(([n]) => n), ['ready', 'buffering', 'playing', 'paused', 'ended', 'cued', 'error'])
+  assert.equal(events.at(-1)[1].code, 150)
+
+  // Loading a second video reuses the existing player instance.
+  await adapter.load(ALT_ID, { startSeconds: 5, autoplay: false })
+  assert.equal(apiLoads, 1)
+  assert.deepEqual(player.calls.at(-1), ['cueVideoById', { videoId: ALT_ID, startSeconds: 5 }])
+
+  // Destroy stops and destroys player cleanly and blocks further loads.
+  adapter.destroy()
+  assert.equal(adapter.isDestroyed(), true)
+  assert.equal(adapter.isReady(), false)
+  assert.deepEqual(player.calls.slice(-2), [['stopVideo'], ['destroy']])
+  await assert.rejects(() => adapter.load(VALID_ID))
+  adapter.destroy() // idempotent
+})
+
+test('load() ignores stale async API resolution after destroy() or newer load()', async () => {
+  let resolveApi
+  let created = 0
+  const adapter = new YouTubePlayerAdapter({
+    container: {},
+    loadApi: () => new Promise((resolve) => { resolveApi = resolve }),
+    createPlayer: () => {
+      created += 1
+      return createFakeYouTubePlayer()
+    },
+  })
+
+  const first = adapter.load(VALID_ID)
+  adapter.destroy()
+  resolveApi({ Player: class {} })
+  await first
+  assert.equal(created, 0)
+})
+
+test('loadYouTubeIframeApi loads script lazily and preserves previous ready callback', async () => {
+  resetYouTubeIframeApiLoaderForTests()
+  const appended = []
+  let prevCalled = false
+  const win = {
+    onYouTubeIframeAPIReady: () => { prevCalled = true },
+  }
+  const doc = {
+    querySelector: () => null,
+    createElement: () => ({}),
+    head: { appendChild: (el) => appended.push(el) },
+  }
+
+  const pending = loadYouTubeIframeApi({ win, doc, timeoutMs: 2000 })
+  assert.equal(appended.length, 1)
+  assert.equal(appended[0].src, YOUTUBE_IFRAME_API_URL)
+  assert.equal(appended[0].async, true)
+
+  win.YT = { Player: class {} }
+  win.onYouTubeIframeAPIReady()
+  const YT = await pending
+  assert.equal(YT, win.YT)
+  assert.equal(prevCalled, true)
+})

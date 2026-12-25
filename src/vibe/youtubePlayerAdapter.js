@@ -1,0 +1,394 @@
+/**
+ * Isolated YouTube IFrame Player API adapter for JDLX Vibe.
+ *
+ * Phase 2 foundation only:
+ * - Not wired into VibePlayerController, Vibe Together, or any UI yet.
+ * - Zero DOM or network side effects at module import time.
+ * - Injectable API loader and player factory for clean Node unit testing.
+ * - Does NOT alter HTMLAudioElement behavior, Vibe Together sync, or CSP.
+ *
+ * Lifecycle methods:
+ *   load(videoId, options), play(), pause(), seekTo(seconds, allowSeekAhead),
+ *   getCurrentTime(), getDuration(), setMuted(muted), setVolume(volume), destroy()
+ *
+ * Volume follows HTMLAudioElement convention (normalized 0..1 float) and is
+ * mapped to YouTube's integer 0..100 range internally.
+ */
+
+export const YOUTUBE_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/
+export const YOUTUBE_IFRAME_API_URL = 'https://www.youtube.com/iframe_api'
+export const YOUTUBE_EMBED_HOST = 'https://www.youtube-nocookie.com'
+
+// Numeric YT.PlayerState values (duplicated to stay import-safe before API loads).
+export const YT_STATE = Object.freeze({
+  UNSTARTED: -1,
+  ENDED: 0,
+  PLAYING: 1,
+  PAUSED: 2,
+  BUFFERING: 3,
+  CUED: 5,
+})
+
+const YT_ERROR_MESSAGES = Object.freeze({
+  2: 'Invalid YouTube video ID.',
+  5: 'This video cannot be played in the embedded player.',
+  100: 'This YouTube video is unavailable or private.',
+  101: 'Embedding is disabled for this YouTube video.',
+  150: 'Embedding is disabled for this YouTube video.',
+  153: 'YouTube player configuration error.',
+})
+
+export function isValidYouTubeVideoId(value) {
+  return typeof value === 'string' && YOUTUBE_VIDEO_ID_RE.test(value)
+}
+
+export function validateYouTubeVideoId(value) {
+  if (typeof value !== 'string') {
+    throw new Error('YouTube video ID must be a string.')
+  }
+  const cleaned = value.trim()
+  if (!YOUTUBE_VIDEO_ID_RE.test(cleaned)) {
+    throw new Error('YouTube video ID must be exactly 11 characters (A-Z, a-z, 0-9, _, -).')
+  }
+  return cleaned
+}
+
+let cachedApiPromise = null
+
+export function resetYouTubeIframeApiLoaderForTests() {
+  cachedApiPromise = null
+}
+
+/**
+ * Lazily load the official YouTube IFrame API script exactly once.
+ * Never invoked at module import time.
+ */
+export function loadYouTubeIframeApi({
+  win = typeof window !== 'undefined' ? window : null,
+  doc = typeof document !== 'undefined' ? document : null,
+  timeoutMs = 15_000,
+} = {}) {
+  if (!win || !doc) {
+    return Promise.reject(new Error('YouTube IFrame API requires a browser environment.'))
+  }
+  if (win.YT?.Player) {
+    return Promise.resolve(win.YT)
+  }
+  // Only share the singleton promise when using default globals.
+  const isDefaultGlobals =
+    typeof window !== 'undefined' && win === window &&
+    typeof document !== 'undefined' && doc === document
+  if (isDefaultGlobals && cachedApiPromise) {
+    return cachedApiPromise
+  }
+
+  const promise = new Promise((resolve, reject) => {
+    let settled = false
+    const finish = (fn, value) => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      if (prevReady === undefined) {
+        if (win.onYouTubeIframeAPIReady === onReady) {
+          try { delete win.onYouTubeIframeAPIReady } catch { win.onYouTubeIframeAPIReady = undefined }
+        }
+      } else if (win.onYouTubeIframeAPIReady === onReady) {
+        win.onYouTubeIframeAPIReady = prevReady
+      }
+      fn(value)
+    }
+
+    const prevReady = win.onYouTubeIframeAPIReady
+    const onReady = () => {
+      if (typeof prevReady === 'function') {
+        try { prevReady() } catch { /* isolate external handler */ }
+      }
+      if (win.YT?.Player) finish(resolve, win.YT)
+      else finish(reject, new Error('YouTube IFrame API loaded without YT.Player.'))
+    }
+    win.onYouTubeIframeAPIReady = onReady
+
+    const timer = timeoutMs > 0
+      ? setTimeout(() => {
+        if (isDefaultGlobals) cachedApiPromise = null
+        finish(reject, new Error('Timed out loading YouTube IFrame API.'))
+      }, timeoutMs)
+      : null
+
+    const existing = doc.querySelector?.(`script[src="${YOUTUBE_IFRAME_API_URL}"]`)
+    if (!existing) {
+      const script = doc.createElement('script')
+      script.src = YOUTUBE_IFRAME_API_URL
+      script.async = true
+      script.onerror = () => {
+        if (isDefaultGlobals) cachedApiPromise = null
+        finish(reject, new Error('Failed to load YouTube IFrame API script.'))
+      }
+      const target = doc.head || doc.body || doc.documentElement
+      target.appendChild(script)
+    }
+  })
+
+  if (isDefaultGlobals) {
+    cachedApiPromise = promise
+  }
+  return promise
+}
+
+function defaultCreatePlayer(YT, container, options) {
+  return new YT.Player(container, options)
+}
+
+function clamp(num, min, max) {
+  if (!Number.isFinite(num)) return min
+  return Math.max(min, Math.min(max, num))
+}
+
+export class YouTubePlayerAdapter {
+  constructor({
+    container = null,
+    loadApi = () => loadYouTubeIframeApi(),
+    createPlayer = defaultCreatePlayer,
+    host = YOUTUBE_EMBED_HOST,
+    origin = typeof window !== 'undefined' ? window.location?.origin : undefined,
+    playerVars = {},
+  } = {}) {
+    this._container = container
+    this._loadApi = loadApi
+    this._createPlayer = createPlayer
+    this._host = host
+    this._origin = origin
+    this._basePlayerVars = playerVars && typeof playerVars === 'object' ? { ...playerVars } : {}
+
+    this._player = null
+    this._ready = false
+    this._destroyed = false
+    this._loadToken = 0
+    this._videoId = null
+    this._muted = false
+    this._volume = 1 // Normalized 0..1 float; mapped to 0..100 for YouTube.
+    this._state = 'idle' // idle | loading | ready | buffering | playing | paused | ended | cued | error
+    this._listeners = new Map()
+    this._pendingCall = null
+  }
+
+  on(eventName, handler) {
+    if (typeof handler !== 'function') return () => {}
+    let set = this._listeners.get(eventName)
+    if (!set) {
+      set = new Set()
+      this._listeners.set(eventName, set)
+    }
+    set.add(handler)
+    return () => set.delete(handler)
+  }
+
+  off(eventName, handler) {
+    this._listeners.get(eventName)?.delete(handler)
+  }
+
+  _emit(eventName, payload) {
+    const set = this._listeners.get(eventName)
+    if (!set || set.size === 0) return
+    for (const handler of Array.from(set)) {
+      try {
+        handler(payload)
+      } catch {
+        /* isolate subscriber errors */
+      }
+    }
+  }
+
+  getVideoId() {
+    return this._videoId
+  }
+
+  getState() {
+    return this._state
+  }
+
+  isReady() {
+    return this._ready && !this._destroyed
+  }
+
+  isDestroyed() {
+    return this._destroyed
+  }
+
+  _applyAudioPreferences() {
+    if (!this._player || !this._ready || this._destroyed) return
+    try {
+      this._player.setVolume?.(Math.round(this._volume * 100))
+    } catch { /* ignore unsupported call */ }
+    try {
+      if (this._muted) this._player.mute?.()
+      else this._player.unMute?.()
+    } catch { /* ignore unsupported call */ }
+  }
+
+  _handleStateChange(event) {
+    if (this._destroyed) return
+    const code = event?.data
+    if (code === YT_STATE.PLAYING) {
+      this._state = 'playing'
+      this._emit('playing', { videoId: this._videoId })
+    } else if (code === YT_STATE.PAUSED) {
+      this._state = 'paused'
+      this._emit('paused', { videoId: this._videoId })
+    } else if (code === YT_STATE.BUFFERING) {
+      this._state = 'buffering'
+      this._emit('buffering', { videoId: this._videoId })
+    } else if (code === YT_STATE.ENDED) {
+      this._state = 'ended'
+      this._emit('ended', { videoId: this._videoId })
+    } else if (code === YT_STATE.CUED) {
+      this._state = 'cued'
+      this._emit('cued', { videoId: this._videoId })
+    }
+  }
+
+  _handleError(event) {
+    if (this._destroyed) return
+    const rawCode = Number(event?.data)
+    const code = Number.isFinite(rawCode) ? rawCode : 0
+    const message = YT_ERROR_MESSAGES[code] || 'Unable to play this YouTube video.'
+    this._state = 'error'
+    this._emit('error', { code, message, recoverable: false, videoId: this._videoId })
+  }
+
+  async load(videoId, { startSeconds = 0, autoplay = false } = {}) {
+    if (this._destroyed) {
+      throw new Error('YouTubePlayerAdapter has been destroyed.')
+    }
+    const safeId = validateYouTubeVideoId(videoId)
+    const safeStart = Math.max(0, Number.isFinite(Number(startSeconds)) ? Number(startSeconds) : 0)
+    const shouldAutoplay = Boolean(autoplay)
+
+    const token = ++this._loadToken
+    this._videoId = safeId
+    this._state = 'loading'
+    this._pendingCall = { videoId: safeId, startSeconds: safeStart, autoplay: shouldAutoplay }
+
+    if (this._player && this._ready) {
+      this._applyAudioPreferences()
+      const method = shouldAutoplay ? 'loadVideoById' : 'cueVideoById'
+      this._player[method]?.({ videoId: safeId, startSeconds: safeStart })
+      this._pendingCall = null
+      return
+    }
+
+    if (this._player && !this._ready) {
+      // Wait for the in-progress player initialization; onReady will apply _pendingCall.
+      return
+    }
+
+    if (!this._container) {
+      this._state = 'error'
+      throw new Error('A mounted container element is required to initialize the YouTube player.')
+    }
+
+    let YT
+    try {
+      YT = await this._loadApi()
+    } catch (err) {
+      if (token === this._loadToken && !this._destroyed) {
+        this._state = 'error'
+        this._emit('error', { code: 0, message: err?.message || 'Failed to load YouTube API.', recoverable: false, videoId: safeId })
+      }
+      throw err
+    }
+
+    if (this._destroyed || token !== this._loadToken) return
+
+    const playerVars = {
+      ...this._basePlayerVars,
+      playsinline: 1,
+      rel: 0,
+      enablejsapi: 1,
+      ...(this._origin ? { origin: this._origin } : {}),
+      autoplay: shouldAutoplay ? 1 : 0,
+      ...(safeStart > 0 ? { start: Math.floor(safeStart) } : {}),
+    }
+
+    this._player = this._createPlayer(YT, this._container, {
+      host: this._host,
+      videoId: safeId,
+      playerVars,
+      events: {
+        onReady: () => {
+          if (this._destroyed) return
+          this._ready = true
+          this._state = 'ready'
+          this._applyAudioPreferences()
+          const pending = this._pendingCall
+          this._pendingCall = null
+          if (pending && (pending.videoId !== safeId || pending.startSeconds !== safeStart || pending.autoplay !== shouldAutoplay)) {
+            const method = pending.autoplay ? 'loadVideoById' : 'cueVideoById'
+            this._player?.[method]?.({ videoId: pending.videoId, startSeconds: pending.startSeconds })
+          }
+          this._emit('ready', { videoId: this._videoId })
+        },
+        onStateChange: (ev) => this._handleStateChange(ev),
+        onError: (ev) => this._handleError(ev),
+      },
+    })
+  }
+
+  play() {
+    if (this._destroyed || !this._player || !this._ready) return
+    this._player.playVideo?.()
+  }
+
+  pause() {
+    if (this._destroyed || !this._player || !this._ready) return
+    this._player.pauseVideo?.()
+  }
+
+  seekTo(seconds, allowSeekAhead = true) {
+    if (this._destroyed || !this._player || !this._ready) return
+    const target = Math.max(0, Number(seconds))
+    if (!Number.isFinite(target)) return
+    this._player.seekTo?.(target, Boolean(allowSeekAhead))
+  }
+
+  getCurrentTime() {
+    if (this._destroyed || !this._player || !this._ready) return 0
+    const value = Number(this._player.getCurrentTime?.())
+    return Number.isFinite(value) && value >= 0 ? value : 0
+  }
+
+  getDuration() {
+    if (this._destroyed || !this._player || !this._ready) return 0
+    const value = Number(this._player.getDuration?.())
+    return Number.isFinite(value) && value > 0 ? value : 0
+  }
+
+  setMuted(muted) {
+    this._muted = Boolean(muted)
+    if (this._destroyed || !this._player || !this._ready) return
+    if (this._muted) this._player.mute?.()
+    else this._player.unMute?.()
+  }
+
+  setVolume(volume) {
+    this._volume = clamp(Number(volume), 0, 1)
+    if (this._destroyed || !this._player || !this._ready) return
+    this._player.setVolume?.(Math.round(this._volume * 100))
+  }
+
+  destroy() {
+    if (this._destroyed) return
+    this._destroyed = true
+    this._loadToken += 1
+    this._ready = false
+    this._pendingCall = null
+    this._state = 'idle'
+    const player = this._player
+    this._player = null
+    if (player) {
+      try { player.stopVideo?.() } catch { /* ignore */ }
+      try { player.destroy?.() } catch { /* ignore */ }
+    }
+    this._listeners.clear()
+  }
+}

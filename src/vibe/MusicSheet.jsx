@@ -127,12 +127,15 @@ function Invitation({ panel }) {
   const [declined, setDeclined] = useState(false)
   const room = useSocial(s => s.room)
   const busy = useSocial(s => s.busy)
+  const youtubeEnabled = useChatStore(s => Boolean(s.featureFlags?.music_youtube))
   useEffect(() => {
     const ctrl = new AbortController()
-    musicApi('/sessions/' + sid, together ? { ...pairContext(roomId), action: 'preview' } : {}, 'POST', ctrl.signal)
+    const baseBody = together ? { ...pairContext(roomId), action: 'preview' } : {}
+    const body = youtubeEnabled ? { ...baseBody, providers: ['b2', 'youtube'] } : baseBody
+    musicApi('/sessions/' + sid, body, 'POST', ctrl.signal)
       .then(setResult).catch(err => { if (!ctrl.signal.aborted) setResult({ error: err.message }) })
     return () => ctrl.abort()
-  }, [sid, roomId, together])
+  }, [sid, roomId, together, youtubeEnabled])
   if (declined) return <p>Invitation declined.</p>
   if (!result) return <small role="status">Checking invitation…</small>
   if (result.error) return <p>{result.error}</p>
@@ -248,7 +251,8 @@ export default function MusicSheet({ panel, light, targets, activeChat, activeCh
     openMusic(use === 'share' ? 'send' : use, { track, ...back })
   }
   if (starting && !inChat) return null
-  return <div className="vs-backdrop" onClick={e => { if (e.target === e.currentTarget) closeMusic() }}>
+  const ytRoomOpen = room?.track?.playback_provider === 'youtube' && ['room', 'change', 'enqueue'].includes(view)
+  return <div className="vs-backdrop" data-yt-room={ytRoomOpen ? 'true' : undefined} onClick={e => { if (e.target === e.currentTarget) closeMusic() }}>
     <section ref={ref} className="vs-sheet vs-theme" data-theme={light ? 'light' : 'dark'} data-view={view}
       role="dialog" aria-modal="true" aria-labelledby="vs-heading" tabIndex={-1}>
       <header className="vs-row">

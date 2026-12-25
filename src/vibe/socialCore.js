@@ -44,7 +44,15 @@ export function roomPosition(room, localNow) {
   return Math.min(room.track?.duration_ms || Infinity, room.position_ms + elapsed) / 1000
 }
 
-export function driftCorrection(delta, threshold = 1.2) {
+export const YOUTUBE_DRIFT_THRESHOLD_S = 2.0
+export const YOUTUBE_SEEK_COOLDOWN_MS = 8000
+export const YOUTUBE_BIG_JUMP_SECONDS = 8
+
+export function driftCorrection(delta, threshold = 1.2, provider = 'b2') {
+  if (provider === 'youtube') {
+    const ytThreshold = Math.max(threshold, YOUTUBE_DRIFT_THRESHOLD_S)
+    return { seek: Math.abs(delta || 0) >= ytThreshold, rate: 1 }
+  }
   if (Math.abs(delta) >= threshold) return { seek: true, rate: 1 }
   if (Math.abs(delta) < 0.25) return { seek: false, rate: 1 }
   return { seek: false, rate: 1 + Math.sign(delta) * 0.035 }
@@ -75,8 +83,20 @@ export function togetherSyncDecision({
   sinceBufferMs = Infinity,
   cooldownMs = TOGETHER_SEEK_COOLDOWN_MS,
   bigJumpSeconds = TOGETHER_BIG_JUMP_SECONDS,
+  provider = 'b2',
 } = {}) {
   const abs = Math.abs(delta || 0)
+  if (provider === 'youtube') {
+    // YouTube IFrame API only supports discrete speeds; never send fractional
+    // playback rates. Use a wider threshold + longer cooldown with seeks only.
+    const ytThreshold = Math.max(threshold, YOUTUBE_DRIFT_THRESHOLD_S)
+    const ytCooldown = Math.max(cooldownMs, YOUTUBE_SEEK_COOLDOWN_MS)
+    const ytBigJump = Math.max(bigJumpSeconds, YOUTUBE_BIG_JUMP_SECONDS)
+    if (abs < ytThreshold) return { seek: false, rate: 1 }
+    const settling = sinceSeekMs < ytCooldown || sinceBufferMs < ytCooldown
+    if (!settling || abs >= ytBigJump) return { seek: true, rate: 1 }
+    return { seek: false, rate: 1 }
+  }
   if (abs < 0.25) return { seek: false, rate: 1 }
   const settling = sinceSeekMs < cooldownMs || sinceBufferMs < cooldownMs
   if (abs >= threshold && (!settling || abs >= bigJumpSeconds)) {

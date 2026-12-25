@@ -152,6 +152,26 @@ export const updateVibeSettings = (payload) =>
   vibeAdminFetch('/settings', { method: 'PATCH', body: JSON.stringify(payload) })
 
 /**
+ * Fetch official YouTube Data API v3 metadata through the admin backend.
+ * Keeps `YOUTUBE_API_KEY` strictly server-side.
+ */
+export const lookupVibeYouTubeMetadata = (payload) =>
+  vibeAdminFetch('/tracks/youtube/lookup', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+
+/**
+ * Register a YouTube track reference (URL or 11-char video ID) as pending_review.
+ * Does not download, extract, proxy, or auto-verify licensing.
+ */
+export const createVibeYouTubeTrack = (payload) =>
+  vibeAdminFetch('/tracks/youtube', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+
+/**
  * Multipart audio upload with real XHR progress reporting.
  * Never exposes B2 credentials — uploads through the protected admin backend,
  * which verifies magic bytes, SHA-256 deduplication, and stores as pending_review.

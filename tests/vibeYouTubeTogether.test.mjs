@@ -1,0 +1,213 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  YOUTUBE_BIG_JUMP_SECONDS,
+  YOUTUBE_DRIFT_THRESHOLD_S,
+  YOUTUBE_SEEK_COOLDOWN_MS,
+  driftCorrection,
+  togetherSyncDecision,
+} from '../src/vibe/socialCore.js'
+import { installDomShims, loadVirtualJsxModule, renderComponent } from './helpers/renderReact.mjs'
+
+const YT_VID = 'dQw4w9WgXcQ'
+const ROOM_ID = 'b'.repeat(32)
+const YT_TRACK = {
+  id: 'yt_phase5_01',
+  title: 'YT Song',
+  artist_name: 'YT Artist',
+  duration_ms: 210_000,
+  playback_provider: 'youtube',
+  youtube_video_id: YT_VID,
+}
+
+test('YouTube sync uses discrete seek-only with wider threshold and cooldown while preserving B2 rate nudging', () => {
+  // B2 remains unchanged (fractional rate nudging).
+  const b2Gentle = togetherSyncDecision({ delta: 0.8 })
+  assert.equal(b2Gentle.seek, false)
+  assert.ok(b2Gentle.rate > 1 && b2Gentle.rate <= 1.08)
+  assert.ok(driftCorrection(0.8).rate > 1)
+
+  // YouTube NEVER emits fractional playback speeds.
+  for (const delta of [-12, -3.5, -1.5, -0.8, 0, 0.8, 1.5, 3.5, 12]) {
+    const decision = togetherSyncDecision({ delta, provider: 'youtube' })
+    assert.equal(decision.rate, 1)
+    assert.equal(driftCorrection(delta, 1.2, 'youtube').rate, 1)
+  }
+
+  // Below threshold (2.0s) -> no seek.
+  assert.deepEqual(
+    togetherSyncDecision({ delta: YOUTUBE_DRIFT_THRESHOLD_S - 0.1, provider: 'youtube' }),
+    { seek: false, rate: 1 }
+  )
+  // Above threshold when settled -> seek.
+  assert.deepEqual(
+    togetherSyncDecision({ delta: YOUTUBE_DRIFT_THRESHOLD_S + 0.5, sinceSeekMs: YOUTUBE_SEEK_COOLDOWN_MS + 1, provider: 'youtube' }),
+    { seek: true, rate: 1 }
+  )
+  // Inside cooldown -> suppress seek to avoid feedback loop.
+  assert.deepEqual(
+    togetherSyncDecision({ delta: YOUTUBE_DRIFT_THRESHOLD_S + 1.0, sinceSeekMs: 1000, provider: 'youtube' }),
+    { seek: false, rate: 1 }
+  )
+  assert.deepEqual(
+    togetherSyncDecision({ delta: YOUTUBE_DRIFT_THRESHOLD_S + 1.0, sinceBufferMs: 1000, provider: 'youtube' }),
+    { seek: false, rate: 1 }
+  )
+  // Very large jump (e.g. post-ad / tab resume) overrides cooldown.
+  assert.deepEqual(
+    togetherSyncDecision({ delta: YOUTUBE_BIG_JUMP_SECONDS + 1, sinceSeekMs: 500, provider: 'youtube' }),
+    { seek: true, rate: 1 }
+  )
+})
+
+test('socialStore gates providers by music_youtube flag and preserves legacy payloads', async t => {
+  installDomShims(t)
+  const mod = await loadVirtualJsxModule(`
+    export { useChatStore } from './src/store/useChatStore.js'
+    export { useSocial, startTogether, syncRoom, command, resetSocial } from './src/vibe/socialStore.js'
+    export { resolveMusic } from './src/vibe/vibeApi.js'
+    export { vibePlayer } from './src/vibe/useVibePlayerStore.js'
+    export { supabase } from './src/utils/supabaseClient.js'
+  `, 'yt-social-phase5')
+  t.after(() => {
+    mod.resetSocial()
+    mod.supabase?.auth?.stopAutoRefresh?.()
+  })
+
+  const bodies = []
+  let revision = 1
+  t.mock.method(globalThis, 'fetch', async (_url, opts) => {
+    const parsed = opts?.body ? JSON.parse(opts.body) : null
+    bodies.push(parsed)
+    return Response.json({
+      success: true,
+      data: {
+        id: ROOM_ID,
+        mode: 'together',
+        room_id: 7,
+        host_id: 1,
+        state: 'joined',
+        waiting: false,
+        held: false,
+        needs_ready: false,
+        control_version: 1,
+        revision: ++revision,
+        playing: false,
+        position_ms: 0,
+        anchor_ms: Date.now(),
+        server_ms: Date.now(),
+        expires_ms: Date.now() + 3600_000,
+        track_id: YT_TRACK.id,
+        track: YT_TRACK,
+        queue: [],
+        members: [{ id: 1, name: 'Host' }, { id: 2, name: 'Peer' }],
+      },
+    })
+  })
+
+  mod.useChatStore.setState({ chatUser: { id: 1 }, activeRoomId: 7, featureFlags: { music_listen: true, music_chat_listen: true } })
+  await mod.startTogether(7, YT_TRACK.id)
+  assert.equal(bodies[0].providers, undefined) // flag OFF -> legacy payload
+
+  mod.useChatStore.setState({ featureFlags: { music_listen: true, music_chat_listen: true, music_youtube: true } })
+  await mod.syncRoom()
+  assert.deepEqual(bodies.at(-1).providers, ['b2', 'youtube'])
+
+  await mod.command('play')
+  assert.deepEqual(bodies.at(-1).providers, ['b2', 'youtube'])
+
+  // resolveMusic keeps legacy body when providers omitted.
+  await mod.resolveMusic(YT_TRACK.id, { use: 'share' })
+  assert.equal(bodies.at(-1).providers, undefined)
+  await mod.resolveMusic(YT_TRACK.id, { use: 'share' }, undefined, ['b2', 'youtube'])
+  assert.deepEqual(bodies.at(-1).providers, ['b2', 'youtube'])
+
+  // Reset tears down room cleanly.
+  mod.resetSocial()
+  assert.equal(mod.useSocial.getState().room, null)
+})
+
+test('VibeTogether and MusicSheet apply YouTube status, offset, and hide unsupported lyrics', async t => {
+  installDomShims(t)
+  const mod = await loadVirtualJsxModule(`
+    export { default as Bar, TogetherOptions } from './src/vibe/VibeTogether.jsx'
+    export { default as Sheet } from './src/vibe/MusicSheet.jsx'
+    export { useChatStore } from './src/store/useChatStore.js'
+    export { useSocial, resetSocial } from './src/vibe/socialStore.js'
+    export { supabase } from './src/utils/supabaseClient.js'
+  `, 'yt-together-ui-phase6')
+  t.after(() => {
+    mod.resetSocial()
+    mod.supabase?.auth?.stopAutoRefresh?.()
+  })
+
+  const ytRoom = {
+    id: ROOM_ID,
+    mode: 'together',
+    room_id: 7,
+    host_id: 1,
+    state: 'joined',
+    waiting: false,
+    held: false,
+    needs_ready: false,
+    control_version: 1,
+    revision: 2,
+    playing: true,
+    position_ms: 1000,
+    anchor_ms: Date.now(),
+    server_ms: Date.now(),
+    expires_ms: Date.now() + 3600_000,
+    lyricsVersion: 1,
+    track_id: YT_TRACK.id,
+    track: YT_TRACK,
+    queue: [],
+    members: [{ id: 1, name: 'Host' }, { id: 2, name: 'Peer' }],
+  }
+
+  mod.useChatStore.setState({
+    chatUser: { id: 1 },
+    activeRoomId: 7,
+    featureFlags: { music_listen: true, music_chat_listen: true, music_youtube: true },
+    featureFlagStatus: 'ready',
+  })
+  mod.useSocial.setState({ room: ytRoom, connection: 'Synced' })
+
+  const barHtml = renderComponent(mod.Bar, { roomId: 7, light: false })
+  assert.match(barHtml, /YouTube · Synced/)
+  assert.doesNotMatch(barHtml, /vt-line|vt-lyrics|Loading lyrics/)
+
+  const optsHtml = renderComponent(mod.TogetherOptions, { room: ytRoom, uid: 1, busy: false })
+  assert.match(optsHtml, /Synced lyrics aren’t available for YouTube tracks\./)
+  assert.doesNotMatch(optsHtml, /Hide lyrics|Show lyrics/)
+  assert.match(optsHtml, /Pass music control/)
+
+  for (const view of ['room', 'change', 'enqueue']) {
+    const ytSheetHtml = renderComponent(mod.Sheet, {
+      panel: { view, roomId: 7 },
+      light: false,
+      activeChat: 7,
+      targets: () => [],
+    })
+    assert.match(ytSheetHtml, /data-yt-room="true"/)
+  }
+
+  // B2 room omits data-yt-room and retains lyrics toggle.
+  const b2Room = {
+    ...ytRoom,
+    track_id: 'b2_track_01',
+    track: { id: 'b2_track_01', title: 'B2 Song', artist_name: 'Local', duration_ms: 180_000 },
+  }
+  mod.useSocial.setState({ room: b2Room })
+  const b2OptsHtml = renderComponent(mod.TogetherOptions, { room: b2Room, uid: 1, busy: false })
+  assert.match(b2OptsHtml, /Hide lyrics/)
+  assert.doesNotMatch(b2OptsHtml, /YouTube/)
+  for (const view of ['room', 'change', 'enqueue']) {
+    const b2SheetHtml = renderComponent(mod.Sheet, {
+      panel: { view, roomId: 7 },
+      light: false,
+      activeChat: 7,
+      targets: () => [],
+    })
+    assert.doesNotMatch(b2SheetHtml, /data-yt-room="true"/)
+  }
+})

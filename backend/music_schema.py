@@ -1,7 +1,7 @@
 """Additive Chat migration. Audio, licences and analytics stay in Vibe."""
 
 FLAGS = ("music_share", "music_profile", "music_mood", "music_listen", "music_status",
-         "music_chat_listen", "music_lyrics")
+         "music_chat_listen", "music_lyrics", "music_youtube")
 TABLES = ("chat_music_profiles", "chat_music_sessions", "chat_music_members")
 INDEXES = ("idx_music_member_user", "idx_music_session_expiry", "idx_music_invites",
            "idx_music_direct_active")

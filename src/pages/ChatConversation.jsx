@@ -317,6 +317,8 @@ import GhostModeModal from '../components/GhostModeModal'
 import StatusViewerModal from '../components/StatusViewerModal'
 import StatusUploadRing from '../components/StatusUploadRing'
 import SocialHost from '../vibe/SocialHost'
+import VibeYouTubeHost, { VibeHeaderStatus } from '../vibe/VibeYouTubeHost'
+import '../vibe/youtubeHost.css'
 import TogetherBar from '../vibe/VibeTogether'
 import { ProfileMusic } from '../vibe/MusicCard'
 import { closeMusic, openMusic, openTogether, useSocial } from '../vibe/socialStore'
@@ -12721,6 +12723,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
                                     })()}
                           </span>
                         </span>
+                        <VibeHeaderStatus isLight={isLight} />
                         {(activeConvIsLegacyOrGroup || activeConversation?._fromCache || e2eeSendBlock) && (
                           <span className={`hidden sm:inline opacity-30 ${isLight ? 'text-slate-400' : 'text-zinc-600'}`}>•</span>
                         )}
@@ -20019,6 +20022,9 @@ export default function ChatConversation({ isVibeRoute = false }) {
       <SocialHost suspended={Boolean(moodLocked || showShield || hasAnyActiveCall || (!isVibeRoute && isActiveChatLocked))}
         activeChat={directChat} activeChatName={togetherName} recording={isRecording || Boolean(voiceReview)}
         light={isLight} targets={musicTargets} />
+      <VibeYouTubeHost isLight={isLight}
+        keyboardOpen={Boolean(isKeyboardOpen || docKeyboardOpen)}
+        suspended={Boolean(moodLocked || showShield || hasAnyActiveCall || (!isVibeRoute && isActiveChatLocked))} />
       {!isVibeRoute && !hideChatPlayer && <VibeChatSheet isLight={isLight} dismissRef={dismissChatPlayerRef}
         onTogether={togetherEntry ? openChatTogether : undefined} />}
       {vibePagePresence.mounted && (

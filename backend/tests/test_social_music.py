@@ -316,7 +316,8 @@ def test_additive_music_upgrade_and_repeat():
         music_schema.migrate_music(conn.cursor())
         conn.execute("UPDATE chat_feature_flags SET enabled=1 WHERE flag_key='music_mood'")
         music_schema.migrate_music(conn.cursor())
-        assert conn.execute("SELECT sum(enabled), count(*) FROM chat_feature_flags").fetchone() == (1,7)
+        assert conn.execute("SELECT sum(enabled), count(*) FROM chat_feature_flags").fetchone() == (1, 8)
+        assert conn.execute("SELECT enabled FROM chat_feature_flags WHERE flag_key='music_youtube'").fetchone()[0] == 0
         for name in ("chat_statuses", "chat_user_moods"):
             assert conn.execute(f"SELECT original,music_track_id FROM {name}").fetchone() == ("keep me", None)
 

@@ -10,7 +10,7 @@ from chat_routes import (broadcast_supabase_chat_event, get_chat_room_for_user,
 from chat_innovation_routes import _are_friends_unblocked, _load_feature_flags
 from media_signing import refresh_media_url
 from social_music import (music_bp, endpoint, enabled, integer, require, track_id,
-                          licensed, checked_track)
+                          licensed, checked_track, allow_youtube_for_request)
 from vibe.rate_limit import check_vibe_rate_limit
 
 LEASE = 90_000
@@ -106,13 +106,15 @@ def snapshot(room, me, members, tracks):
 @music_bp.post("/sessions")
 @endpoint
 def create(db, uid, body):
-    require(enabled(_load_feature_flags(db.cursor()), "listen"))
+    flags = _load_feature_flags(db.cursor())
+    require(enabled(flags, "listen"))
     require(check_vibe_rate_limit("listen_create", str(uid), 6, 600), "Too many new rooms.", 429)
     tid = track_id(body.get("track_id"))
     if "mode" in body:
         from vibe_together import create_pair
         return create_pair(db, uid, body, tid)
-    track = checked_track(tid, "listen")
+    allow_youtube = allow_youtube_for_request(flags, body.get("providers"))
+    track = checked_track(tid, "listen", allow_youtube=allow_youtube)
     sid = uuid.uuid4().hex
     now = now_ms()
     db.execute("""INSERT INTO chat_music_sessions(id,host_id,track_id,anchor_ms,expires_ms)
@@ -233,7 +235,12 @@ def session(db, uid, body, sid):
     if action in ("change", "enqueue"):
         ids.add(track_id(body.get("track_id")))
     exiting = action in ("leave", "decline", "end")
-    tracks = {} if exiting else licensed(ids, "listen")
+    allow_youtube = allow_youtube_for_request(flags, body.get("providers"))
+    tracks = {} if exiting else licensed(ids, "listen", allow_youtube=allow_youtube)
+    if (not exiting and not allow_youtube and flags.get("music_youtube")
+            and room["track_id"] not in tracks
+            and room["track_id"] in licensed([room["track_id"]], "listen", allow_youtube=True)):
+        require(False, "Update the app to play YouTube tracks in Listen Together.", 409)
     if action in ("join", "invite"):
         require(room["track_id"] in tracks, "Track no longer available.", 404)
     now = now_ms()
