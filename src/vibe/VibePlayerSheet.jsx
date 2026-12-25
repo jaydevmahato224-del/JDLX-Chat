@@ -5,6 +5,7 @@ import { memo, useEffect, useState } from 'react'
 import {
   ChevronDown,
   ExternalLink,
+  Headphones,
   ListMusic,
   Loader2,
   Pause,
@@ -59,7 +60,7 @@ function SeekBar({ duration, current, durationMs }) {
  * Full-screen/bottom-sheet player with interactive seek bar, queue manager,
  * verified license attribution, and explicit online-only streaming state.
  */
-function VibePlayerSheet({ isLight = false }) {
+function VibePlayerSheet({ isLight = false, onTogether }) {
   const {
     sheetOpen,
     currentTrack,
@@ -188,6 +189,10 @@ function VibePlayerSheet({ isLight = false }) {
               <p className="jdlx-vibe-sheet-artist">
                 {currentTrack.artist_name} · {getCategoryDisplayLabel(currentTrack.region_tag, currentTrack.genre)}
               </p>
+              {onTogether && !currentTrack.social && <button type="button" className="vt-player-entry"
+                aria-haspopup="dialog" onClick={() => { dismissPlayerSheet(); onTogether() }}>
+                <Headphones size={16} /> Vibe Together
+              </button>}
             </div>
 
             {error && (

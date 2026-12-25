@@ -3,6 +3,7 @@ import { Check, ImagePlus, Lock, Move, RotateCcw, Sun, X } from 'lucide-react'
 import { useDialogA11y } from '../hooks/useDialogA11y'
 import { backdropMotionClass, sheetModalMotionClass } from '../hooks/useAnimatedPresence'
 import { CHAT_WALLPAPER_PRESETS } from '../utils/chatUiHelpers'
+import { dismissShield, pauseBlurShield } from '../utils/screenProtection'
 import { clampPercent, moveWallpaper, prepareWallpaper, WALLPAPER_TYPES } from '../utils/chatWallpaper'
 import { triggerHaptic } from '../utils/haptics'
 import ChatWallpaper from './ChatWallpaper'
@@ -88,6 +89,10 @@ export default memo(function WallpaperPickerModal({
     setError('')
   }
   async function chooseFile(event) {
+    // The native picker has returned and the app is foreground again: clear
+    // any blur shield it triggered while covered (WebView focus/visibility
+    // return events are not reliable after a picker).
+    dismissShield()
     const file = event.target.files?.[0]
     event.target.value = ''
     if (!file || busy) return
@@ -158,7 +163,7 @@ export default memo(function WallpaperPickerModal({
             </div>
           )}
           <div>
-            <input ref={fileInput} type="file" hidden accept={WALLPAPER_TYPES.join(',')} onChange={chooseFile} />
+            <input ref={fileInput} type="file" hidden accept={WALLPAPER_TYPES.join(',')} onChange={chooseFile} onCancel={() => dismissShield()} />
             <div className="flex gap-2">
               {photo && !usePhoto && (
                 <button type="button" aria-label="Use selected photo" onClick={() => select('photo')} disabled={Boolean(busy)}
@@ -166,7 +171,7 @@ export default memo(function WallpaperPickerModal({
                   <img src={photo.image} alt="" className="size-full object-cover" />
                 </button>
               )}
-              <button type="button" onClick={() => fileInput.current?.click()} disabled={Boolean(busy)}
+              <button type="button" onClick={() => { pauseBlurShield(8000); fileInput.current?.click() }} disabled={Boolean(busy)}
                 className="flex min-h-12 flex-1 items-center justify-center gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 text-sm font-bold text-amber-900 transition-colors hover:bg-amber-500/20 dark:text-amber-300">
                 <ImagePlus size={19} /> {photo ? 'Change photo' : 'Choose a photo'}
               </button>

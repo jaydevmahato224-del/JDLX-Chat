@@ -3,8 +3,20 @@ import test from 'node:test'
 import {
   BLUR_BLANK_DEBOUNCE_MS,
   CAPTURE_CLIPBOARD_SOURCES,
+  SHIELD_TEXT,
   shouldOverwriteClipboardForCaptureSource,
 } from './screenProtectionHelpers.js'
+
+test('privacy shield text is fixed copy with no user, room or account data', () => {
+  assert.deepEqual(Object.keys(SHIELD_TEXT).sort(), ['brand', 'description', 'status', 'title'])
+  for (const value of Object.values(SHIELD_TEXT)) {
+    assert.equal(typeof value, 'string')
+    assert.ok(value.trim().length > 0)
+    assert.ok(!/[{}@]/.test(value), `shield text must not interpolate data: ${value}`)
+  }
+  assert.equal(SHIELD_TEXT.brand, 'JDLX Chat')
+  assert.equal(SHIELD_TEXT.title, 'Your screen is hidden')
+})
 
 test('Issue 5: clipboard overwrite only triggers on genuine capture signals, never blur or visibility', () => {
   assert.ok(BLUR_BLANK_DEBOUNCE_MS >= 300)

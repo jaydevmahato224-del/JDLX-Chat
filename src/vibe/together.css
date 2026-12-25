@@ -1,3 +1,30 @@
+.vt-current { display: grid; gap: 10px; }
+.vt-current .vs-secondary { width: 100%; }
+.vt-player-entry {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 44px;
+  margin-top: 8px;
+  padding: 0 18px;
+  background: #facc15;
+  color: #191504;
+  border-radius: 24px;
+  font-size: 14px;
+  font-weight: 650;
+}
+.vt-intro, .vt-empty {
+  border: 1px solid var(--vs-line);
+  border-radius: 16px;
+  padding: 14px;
+  background: linear-gradient(115deg, #facc1514, transparent 85%), var(--vs-soft);
+}
+.vt-intro strong { color: var(--vs-gold); font-size: 16px; }
+.vt-intro p, .vt-empty small { margin: 5px 0 0; color: var(--vs-sub); font-size: 13px; }
+.vt-empty { background: var(--vs-soft); text-align: center; }
+.vt-empty .vs-link { min-height: 44px; margin: 4px auto -8px; }
+
 .vt-strip {
   position: relative;
   z-index: 2;

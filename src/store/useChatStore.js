@@ -1359,6 +1359,7 @@ function sendSupabaseUserAlert(targetUserId, event, payload) {
 // same inbox simultaneously; without this they duplicate the network call and
 // the crypto work for every preview.
 let conversationsInFlight = null
+let featureFlagsInFlight = null
 let conversationsRefreshQueued = false
 let conversationsQueuedPromise = null
 let conversationsDebounceTimer = null
@@ -1843,6 +1844,7 @@ export const useChatStore = create((set, get) => ({
   _presenceVisibilityHandler: null,
   error: null,
   // ── Innovation Order 1 & 2 state (Feature Flags, Mood Connect, Reconnect, Capsules, Memories) ──
+  featureFlagStatus: 'idle',
   featureFlags: {
     reconnect_mvp: true,
     mood_connect: true,
@@ -9024,18 +9026,24 @@ export const useChatStore = create((set, get) => ({
   },
 
   // ── Innovation Order 1 Actions (Feature Flags, Analytics, Mood, Reconnect, Privacy Shield) ──
-  fetchFeatureFlags: async () => {
-    try {
-      const res = await apiFetch('/chat/features', { timeoutMs: 10000 })
-      const json = await res.json().catch(() => null)
-      if (res.ok && json?.success && json.data?.flags) {
-        set({ featureFlags: { ...get().featureFlags, ...json.data.flags } })
-        return json.data.flags
+  fetchFeatureFlags: () => {
+    if (featureFlagsInFlight) return featureFlagsInFlight
+    featureFlagsInFlight = (async () => {
+      try {
+        const res = await apiFetch('/chat/features', { timeoutMs: 10000, cache: 'no-store' })
+        const json = await res.json().catch(() => null)
+        if (res.ok && json?.success && json.data?.flags) {
+          set({ featureFlags: { ...get().featureFlags, ...json.data.flags }, featureFlagStatus: 'ready' })
+          return json.data.flags
+        }
+      } catch {
+        /* keep the last known flags on a connection failure */
       }
-    } catch {
-      /* keep defaults */
-    }
-    return get().featureFlags
+      set({ featureFlagStatus: 'error' })
+      return get().featureFlags
+    })().finally(() => { featureFlagsInFlight = null })
+    set({ featureFlagStatus: 'loading' })
+    return featureFlagsInFlight
   },
 
   trackInnovationEvent: async (featureKey, eventName) => {

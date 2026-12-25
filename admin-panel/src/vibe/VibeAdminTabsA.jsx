@@ -882,6 +882,15 @@ export function VibeLicensesTab({ canVerify, onNotify }) {
                 </label>
               ))}
             </fieldset>
+            {d.permissions.listen && (!d.permissions.stream || !d.permissions.reference) && (
+              <p role="status" className="rounded-lg border border-amber-400/25 bg-amber-400/5 p-3 text-xs text-amber-200">
+                This recording won’t appear in Listen Together or Vibe Together.
+                {' '}Missing {[
+                  !d.permissions.stream && 'On-demand streaming',
+                  !d.permissions.reference && 'In-app references',
+                ].filter(Boolean).join(' and ')}. Only enable uses covered by the documented rights.
+              </p>
+            )}
             {d.permissions.lyrics && <label className="block space-y-2 text-xs text-slate-300">
               <span>Vibe Together · Reviewed timed lyrics for this recording</span>
               <textarea className={INPUT_CLS} rows={5} value={d.timed_lyrics || ''} disabled={!canVerify}

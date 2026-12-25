@@ -61,6 +61,20 @@
 }
 
 .vcd button:disabled { opacity: .34; cursor: default; }
+.vcd .vcd-together {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 5px;
+  min-height: 44px;
+  padding: 0 16px;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 650;
+  background: var(--vcd-surface);
+  color: var(--vcd-accent);
+  border: 1px solid var(--vcd-edge);
+  box-shadow: 0 4px 12px var(--vcd-shadow);
+}
 .vcd button:active:not(:disabled) { transform: scale(.91); }
 .vcd :focus-visible { outline: 2px solid var(--vcd-accent); outline-offset: 1px; }
 

@@ -122,6 +122,39 @@ def test_grants_and_catalogue(client, music, make_user, mint_token, db):
     assert not {"user_id", "room_id", "session_id", "message"} & {r[1] for r in cat.execute("PRAGMA table_info(vibe_stream_events)")}
 
 
+def test_together_catalogue_requires_references_even_with_listen_grant(client, music, db):
+    _, ha, _, _, _, _, rid, cat = music
+    db.execute("UPDATE chat_feature_flags SET enabled=0 WHERE flag_key='music_share'")
+    db.commit()
+    # The per-track grant is independent of the separate Share in Chat switch.
+    cat.execute("UPDATE vibe_track_licenses SET usage_mask=?", (RIGHTS["stream"] | RIGHTS["listen"],))
+    cat.commit()
+    picker = "/api/vibe/tracks?use=listen"
+    assert client.get(picker, headers=ha).json["data"]["tracks"] == []
+    body = dict(mode="together", room_id=rid, track_id=A, device="a"*32)
+    assert client.post(ROOT+"/sessions", headers=ha, json=body).status_code == 404
+    cat.execute("UPDATE vibe_track_licenses SET usage_mask=usage_mask|? WHERE track_id=?", (RIGHTS["reference"], A))
+    cat.commit()
+    assert [t["id"] for t in client.get(picker, headers=ha).json["data"]["tracks"]] == [A]
+    assert client.get(picker+"&lyrics=1", headers=ha).json["data"]["tracks"] == []
+    assert client.post(ROOT+"/sessions", headers=ha, json=body).json["data"]["waiting"]
+
+
+def test_together_starting_at_private_playback_position(client, music):
+    _, ha, _, hb, _, _, rid, _ = music
+    root = ROOT+"/sessions"
+    body = dict(mode="together", room_id=rid, track_id=A, device="a"*32)
+    assert client.post(root, headers=ha, json=dict(body, position_ms=180000)).status_code == 400
+    created = client.post(root, headers=ha, json=dict(body, position_ms=32000)).json["data"]
+    assert created["position_ms"] == 32000 and not created["playing"]
+    path = root+"/"+created["id"]
+    joined = client.post(path, headers=hb, json=dict(body, action="join", device="b"*32,
+                         revision=created["revision"], position_ms=99)).json["data"]
+    synced = client.post(path, headers=ha, json=dict(body, action="sync")).json["data"]
+    assert joined["position_ms"] == synced["position_ms"] == 32000
+    assert joined["anchor_ms"] == synced["anchor_ms"] and joined["playing"]
+
+
 def test_mood_profile_story_acl(client, db, music):
     a, ha, b, hb, c, hc, rid, cat = music
     def set_song(use, tid=A, **kw):
@@ -435,3 +468,63 @@ def test_together_pause_timeout_and_feature_rollback(client, music, db, monkeypa
     assert start().status_code == 403
     assert send(guest, "leave", stale["revision"])["state"] == "ended"
     assert client.post(ROOT+"/sessions", headers=ha, json={"track_id": A}).status_code == 200
+
+
+def test_together_same_chat_presence_gates_streaming(client, music, db):
+    import json as _json
+    a, ha, b, hb, c, hc, rid, _ = music
+    root = ROOT+"/sessions"
+
+    def ctx(headers, **kw):
+        body = {"mode": "together", "room_id": rid,
+                "device": ("a" if headers == ha else "b")*32}
+        return {**body, **kw}
+
+    room = client.post(root, headers=ha, json=dict(ctx(ha, chat_present=True), track_id=A)).json["data"]
+    sid = room["id"]
+    path = root+"/"+sid
+
+    def stream(headers):
+        return client.post(f"/api/vibe/tracks/{A}/stream", headers=headers,
+                           json={"social": {"use": "listen", "subject": sid, **ctx(headers)}})
+
+    def resolve(headers):
+        return client.post(ROOT+"/resolve", headers=headers,
+                           json=dict(ctx(headers), use="listen", subject=sid, track_id=A))
+
+    joined = client.post(path, headers=hb, json=dict(ctx(hb, chat_present=True),
+                            action="join", revision=room["revision"])).json["data"]
+    assert joined["playing"] and joined["in_chat"] and joined["peer_in_chat"]
+    assert stream(hb).status_code == 200
+    assert resolve(ha).status_code == 200
+    # The listener's music sync stays alive but it is no longer viewing the
+    # original chat: shared audio issuance stops.
+    state = _json.loads(db.execute("SELECT together_json FROM chat_music_sessions WHERE id=?",
+                                    (sid,)).fetchone()[0])
+    state["chat_seen"][str(b)] -= 20000
+    db.execute("UPDATE chat_music_sessions SET together_json=? WHERE id=?", (_json.dumps(state), sid))
+    db.commit()
+    assert stream(hb).status_code == 403
+    # A present host sync sweeps the absent listener into hold for both sides.
+    synced = client.post(path, headers=ha, json=dict(ctx(ha, chat_present=True), action="sync")).json["data"]
+    assert synced["held"] and not synced["playing"] and not synced["peer_in_chat"]
+    assert stream(ha).status_code == 403
+    # Returning to the chat resumes through the existing ready path; the
+    # ready request itself refreshes presence.
+    ready = client.post(path, headers=hb, json=dict(ctx(hb, chat_present=True),
+                          action="ready", revision=synced["revision"])).json["data"]
+    assert ready["playing"] and ready["in_chat"]
+    assert stream(hb).status_code == 200
+    # A non-member never receives audio, with or without a presence claim.
+    outsider = {"social": {"use": "listen", "subject": sid, "mode": "together",
+                           "room_id": rid, "device": "c"*32}}
+    assert client.post(f"/api/vibe/tracks/{A}/stream", headers=hc,
+                       json=outsider).status_code in (403, 404)
+    assert client.post(path, headers=ha, json=dict(ctx(ha), action="leave",
+                       revision=ready["revision"])).status_code == 200
+    # Legacy clients that never claim chat presence keep the previous rules.
+    legacy = client.post(root, headers=ha, json=dict(ctx(ha), track_id=A)).json["data"]
+    legacy_path = root+"/"+legacy["id"]
+    client.post(legacy_path, headers=hb, json=dict(ctx(hb), action="join", revision=legacy["revision"]))
+    assert client.post(f"/api/vibe/tracks/{A}/stream", headers=hb,
+                       json={"social": {"use": "listen", "subject": legacy["id"], **ctx(hb)}}).status_code == 200

@@ -2,6 +2,7 @@ import { registerPlugin, Capacitor } from '@capacitor/core'
 import { useState, useEffect } from 'react'
 import {
   BLUR_BLANK_DEBOUNCE_MS,
+  SHIELD_TEXT,
   shouldOverwriteClipboardForCaptureSource,
 } from './screenProtectionHelpers.js'
 
@@ -200,39 +201,33 @@ function attachNativeCaptureListener() {
 }
 
 // ── BLANK CAPTURE SHIELD ─────────────────────────────────────────────
-// The core guarantee: when a capture signal is detected, the whole page is
-// blanked SYNCHRONOUSLY (class on <html>) BEFORE the OS actually grabs the
-// frame (PrintScreen copies on key-up, snipping tools capture while the
-// window is unfocused, region captures happen during the drag). Every
-// captured frame therefore shows a blank page carrying only the
-// "Protected by JDLX Security System" notice.
+// Prepare the static cover when protection starts so a capture signal only
+// needs to switch the root class. Never wait for React or an asset to load.
 const BLANK_OVERLAY_ID = 'jdlx-blank-overlay'
 
 function ensureBlankOverlay() {
   if (typeof document === 'undefined' || !document.body) return
   if (document.getElementById(BLANK_OVERLAY_ID)) return
+  const part = (name, text) => {
+    const node = document.createElement('div')
+    node.className = 'jdlx-shield-' + name
+    if (text) node.textContent = text
+    return node
+  }
   const el = document.createElement('div')
   el.id = BLANK_OVERLAY_ID
-  el.setAttribute('aria-hidden', 'true')
-  const card = document.createElement('div')
-  card.className = 'jdlx-blank-card'
-
-  const icon = document.createElement('div')
-  icon.className = 'jdlx-blank-icon'
-  icon.textContent = '🛡️'
-
-  const title = document.createElement('p')
-  title.className = 'jdlx-blank-title'
-  title.textContent = 'Protected by JDLX Security System'
-
-  const sub = document.createElement('p')
-  sub.className = 'jdlx-blank-sub'
-  sub.textContent = 'Screenshots & screen capture are restricted on this page'
-
-  card.appendChild(icon)
-  card.appendChild(title)
-  card.appendChild(sub)
-  el.appendChild(card)
+  el.className = 'jdlx-shield'
+  el.setAttribute('role', 'status')
+  const header = part('header')
+  header.appendChild(part('brand', SHIELD_TEXT.brand))
+  header.appendChild(part('status', SHIELD_TEXT.status))
+  const content = part('content')
+  content.appendChild(part('title', SHIELD_TEXT.title))
+  content.appendChild(part('description', SHIELD_TEXT.description))
+  content.appendChild(part('waiting', 'Resuming automatically'))
+  content.appendChild(part('away', 'Return to JDLX Chat to continue'))
+  el.appendChild(header)
+  el.appendChild(content)
   document.body.appendChild(el)
 }
 
@@ -378,8 +373,7 @@ function updateNativeProtection(enable) {
 }
 
 /**
- * Central capture response. Blanks FIRST (so the captured frame is blank with
- * "Protected by JDLX Security System" / "JDLX Privacy Shield Active").
+ * Central capture response. Blank first, before updating the React overlay.
  */
 function triggerCaptureProtection(source = 'unknown', holdKind = null) {
   // 1) Blank page synchronously before OS grabs the frame

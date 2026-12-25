@@ -7,7 +7,8 @@ const tags = { fresh: 'fresh', chilling: 'chill', sleepy: 'relaxing', busy: 'foc
   stressed: 'calm', need_space: 'lofi', happy: 'happy', low: 'relaxing', celebrating: 'dance', vibing: 'groove' }
 
 export default function TrackPicker({ use, mood, choose, light, favourites, together, busy }) {
-  const [lyrics, setLyrics] = useState(false)
+  const [onlyLyrics, setOnlyLyrics] = useState(false)
+  const lyrics = Boolean(together && onlyLyrics)
   const [query, setQuery] = useState('')
   const [page, setPage] = useState(1)
   const [result, setResult] = useState({})
@@ -30,11 +31,19 @@ export default function TrackPicker({ use, mood, choose, light, favourites, toge
     <label className="vs-field"><Search size={17} /><input type="search" placeholder="Search music" aria-label="Search music"
       value={query} onChange={e => { setQuery(e.target.value); setPage(1) }} /></label>
     {together && <label className="vt-option"><input type="checkbox" checked={lyrics}
-      onChange={e => { setLyrics(e.target.checked); setPage(1) }} /> Only songs with synced lyrics</label>}
+      onChange={e => { setOnlyLyrics(e.target.checked); setPage(1) }} /> Only songs with synced lyrics</label>}
     {tag && <div className="vs-label">{mood.emoji} For {mood.label} · {tag} first</div>}
     {result.error ? <button type="button" className="vs-link" onClick={() => setReload(n => n+1)}>{result.error} · Retry</button>
       : !result.tracks ? <small role="status">Finding music…</small> : !result.tracks.length
-        ? <small>No matching songs available for this use.</small> : result.tracks.map(t =>
+        ? use === 'listen' && !query && page === 1
+          ? <div className="vt-empty" role="status">
+            <strong>{lyrics ? 'No songs with synced lyrics yet' : 'No songs approved for shared listening yet'}</strong>
+            <small>{lyrics ? 'You can still listen together without lyrics.' : 'Songs will appear here when they’re approved for listening together.'}</small>
+            <button type="button" className="vs-link" onClick={() => lyrics ? setOnlyLyrics(false) : setReload(n => n+1)}>
+              {lyrics ? 'Show all eligible songs' : 'Check again'}
+            </button>
+          </div>
+          : <small role="status">No matching songs available for this use.</small> : result.tracks.map(t =>
           <button key={t.id} type="button" className="vs-option" disabled={busy} onClick={() => choose(t)}>
             <VibeArtwork size="mini" title={t.title} src={t.cover_url} />
             <span className="vs-copy"><strong>{t.title}</strong><small>{t.artist_name}{t.mood && ' · ' + t.mood}</small></span>

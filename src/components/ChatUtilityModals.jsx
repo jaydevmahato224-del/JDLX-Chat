@@ -1,14 +1,14 @@
 import { memo, useState } from 'react'
 import { PLAY_LISTING, IS_PLAY_BUILD } from '../utils/androidDistribution'
+import { SHIELD_TEXT } from '../utils/screenProtectionHelpers'
 import {
   AlertTriangle,
+  ArrowRight,
   Ban,
   Check,
   Download,
   Image as ImageIcon,
-  Lock,
   LogOut,
-  ShieldAlert,
   Trash2,
   Upload,
   X,
@@ -334,30 +334,18 @@ export const PrivacyShieldOverlay = memo(function PrivacyShieldOverlay({ show, o
       onClick={onDismiss}
       role="alert"
       aria-live="assertive"
-      className="fixed inset-0 z-[999999] flex flex-col items-center justify-center p-6 text-center select-none bg-[#090a0c]/98 backdrop-blur-2xl animate-in fade-in duration-75 cursor-pointer"
+      className="jdlx-shield jdlx-shield-resumable"
     >
-      <div className="relative mb-5 flex items-center justify-center">
-        <div className="absolute -inset-4 rounded-full bg-gradient-to-tr from-amber-500/30 to-yellow-400/20 blur-xl animate-pulse" />
-        <div className="relative w-20 h-20 rounded-3xl bg-amber-500/15 border-2 border-yellow-500/40 text-[#facc15] flex items-center justify-center shadow-2xl shadow-yellow-500/20">
-          <ShieldAlert className="w-10 h-10" />
-        </div>
+      <div className="jdlx-shield-header">
+        <span className="jdlx-shield-brand">{SHIELD_TEXT.brand}</span>
+        <span className="jdlx-shield-status">{SHIELD_TEXT.status}</span>
       </div>
-
-      <div className="inline-flex items-center gap-2 px-3.5 py-1 rounded-full bg-yellow-500/15 border border-yellow-500/30 text-[#facc15] text-[11px] font-black uppercase tracking-wider mb-3">
-        <Lock className="w-3.5 h-3.5" />
-        <span>Screenshot &amp; Screen Capture Restricted</span>
-      </div>
-
-      <h2 className="text-xl sm:text-2xl font-black text-white max-w-md tracking-tight">
-        JDLX Privacy Shield Active
-      </h2>
-
-      <p className="text-xs sm:text-sm text-zinc-400 max-w-sm mt-2 leading-relaxed">
-        This chat, profile and media are protected. Screen capture, snipping tool, and unauthorized recordings are blocked to safeguard privacy.
-      </p>
-
-      <div className="mt-6 flex items-center gap-2 px-4 py-2 rounded-xl bg-white/5 border border-white/10 text-xs text-zinc-300 font-medium hover:bg-white/10 transition">
-        <span>Click anywhere to resume</span>
+      <div className="jdlx-shield-content">
+        <h2 className="jdlx-shield-title">{SHIELD_TEXT.title}</h2>
+        <p className="jdlx-shield-description">{SHIELD_TEXT.description}</p>
+        <button type="button" className="jdlx-shield-resume">
+          Resume chat <ArrowRight size={18} aria-hidden="true" />
+        </button>
       </div>
     </div>
   )

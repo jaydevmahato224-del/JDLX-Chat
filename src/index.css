@@ -4,6 +4,7 @@
    ============================================================================== */
 
 @import "tailwindcss";
+@import "./components/privacy-shield.css";
 
 /* The app toggles dark mode via a `.dark` wrapper class (see useChatStore theme +
    App.jsx `dark` class) and overrides the CSS variables under `.dark {}`
@@ -3042,66 +3043,12 @@ html, body {
   pointer-events: none !important;
 }
 
-/* ── BLANK CAPTURE SHIELD ──
-/* ── BLANK CAPTURE SHIELD ──
-   Activated synchronously on capture signals (PrintScreen, snipping shortcut,
-   window blur, tab hide). Everything except the shield notice is force-hidden
-   with `visibility`, so the actual captured frame is a completely blank page
-   carrying only the "Protected by JDLX Security System" notice. */
+/* Hide the entire document except the pre-mounted privacy notice as soon
+   as the capture class is applied. Never animate the cover itself. */
 #jdlx-blank-overlay {
-  position: fixed;
-  inset: 0;
   z-index: 2147483647;
   display: none;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 14px;
-  padding: 2.5rem;
-  background: #060709;
-  text-align: center;
   pointer-events: none;
-  -webkit-user-select: none;
-  user-select: none;
-}
-
-.jdlx-blank-card {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 14px;
-  max-width: 420px;
-}
-
-.jdlx-blank-icon {
-  width: 74px;
-  height: 74px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 34px;
-  border-radius: 24px;
-  border: 2px solid rgba(250, 204, 21, 0.35);
-  background: rgba(250, 204, 21, 0.08);
-  box-shadow: 0 18px 45px -18px rgba(250, 204, 21, 0.35);
-}
-
-.jdlx-blank-title {
-  margin: 0;
-  color: #facc15;
-  font-family: system-ui, -apple-system, sans-serif;
-  font-size: 17px;
-  font-weight: 800;
-  letter-spacing: 0.02em;
-}
-
-.jdlx-blank-sub {
-  margin: 0;
-  color: #a1a1aa;
-  font-family: system-ui, -apple-system, sans-serif;
-  font-size: 12.5px;
-  font-weight: 600;
-  line-height: 1.5;
 }
 
 html.jdlx-blank-capture {

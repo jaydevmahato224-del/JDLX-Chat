@@ -71,9 +71,11 @@ async function setup(t) {
   installDomShims(t)
   const app = await loadVirtualJsxModule(`
     export { default as Bar, TogetherOptions } from './src/vibe/VibeTogether.jsx'
+    export { default as Sheet } from './src/vibe/MusicSheet.jsx'
     export { useChatStore } from './src/store/useChatStore.js'
-    export { useSocial, suspendRoom, resetSocial } from './src/vibe/socialStore.js'
-    export { entryPlayback } from './src/vibe/together.js'
+    export { useSocial, suspendRoom, resetSocial, openTogether, closeMusic, syncRoom, command } from './src/vibe/socialStore.js'
+    export { entryPlayback, recentTogetherInvite } from './src/vibe/together.js'
+    export { vibePlayer } from './src/vibe/useVibePlayerStore.js'
     export { supabase } from './src/utils/supabaseClient.js'
   `, 'vibe-together-test')
   t.after(() => {
@@ -84,6 +86,98 @@ async function setup(t) {
   app.useSocial.setState({ room: base })
   return app
 }
+
+test('direct chat entry works outside the recent list and respects availability and chat scope', async t => {
+  const { Sheet, useSocial, useChatStore, openTogether, closeMusic } = await setup(t)
+  useSocial.setState({ room: null })
+  const chat = { view: 'chat', roomId: 7, onDeviceAudio() {} }
+  const render = (panel, activeChat) => renderComponent(Sheet, {
+    panel, activeChat, activeChatName: 'Friend', targets: () => [],
+  })
+  useChatStore.setState({ featureFlags: { music_listen: true }, featureFlagStatus: 'ready' })
+  assert.match(render(chat, '7'), /Vibe Together/)
+  assert.match(render(chat, 7), /Send from device/)
+  assert.match(render(chat, null), /Listen Together/)
+  assert.doesNotMatch(render(chat, null), /Vibe Together/)
+  assert.doesNotMatch(render(chat, 8), /Vibe Together/)
+  openTogether(8, 'Other')
+  assert.equal(useSocial.getState().panel, null)
+  openTogether(7, 'Friend', chat)
+  const entry = useSocial.getState().panel
+  assert.equal(render(entry, null), '')
+  assert.equal(render(entry, 8), '')
+  assert.match(render(entry, 7), /turned off.*Check again/s)
+  assert.doesNotMatch(render(entry, 7), /Search music|Auto-play/)
+  useChatStore.setState({ featureFlagStatus: 'error' })
+  assert.match(render(entry, 7), /Check your connection/)
+  useChatStore.setState({ featureFlagStatus: 'loading' })
+  assert.match(render(entry, 7), /Checking availability/)
+  const flags = { music_listen: true, music_chat_listen: true }
+  useChatStore.setState({ featureFlagStatus: 'ready', featureFlags: flags })
+  assert.match(render(entry, 7), /Listen with Friend.*Auto-play on chat entry.*Search music/s)
+  assert.doesNotMatch(render(entry, 7), /Only songs with synced lyrics/)
+  useChatStore.setState({ featureFlags: { ...flags, music_lyrics: true } })
+  assert.match(render(entry, 7), /Only songs with synced lyrics/)
+  const confirm = { ...entry, view: 'togetherConfirm', track: song }
+  assert.match(render(confirm, 7), /Send invitation/)
+  useSocial.setState({ room: { ...base, room_id: 8 } })
+  assert.match(render(confirm, 7), /Switch sessions to continue/)
+  assert.doesNotMatch(render(confirm, 7), /Send invitation/)
+  useChatStore.setState({ featureFlags: { music_chat_listen: true } })
+  assert.doesNotMatch(render(confirm, 7), /Send invitation|Switch sessions|Private track/)
+  closeMusic()
+  assert.equal(useSocial.getState().panel, chat)
+  useSocial.setState({ room: base })
+  openTogether('7', 'Friend')
+  assert.equal(useSocial.getState().panel.view, 'room')
+})
+
+test('the private player needs an eligible track and explicit invitation', async t => {
+  const { Sheet, useSocial, useChatStore, vibePlayer } = await setup(t)
+  useSocial.setState({ room: null })
+  useChatStore.setState({ featureFlags: { music_listen: true, music_chat_listen: true } })
+  const render = () => renderComponent(Sheet, { panel: { view: 'together', roomId: 7 }, activeChat: 7 })
+  const permissions = { stream: true, listen: true }
+  vibePlayer._emit({ currentTrack: { ...song, permissions }, status: 'playing' })
+  assert.match(render(), /Private player.*isn’t approved/s)
+  assert.doesNotMatch(render(), /Invite with this song/)
+  vibePlayer._emit({ currentTrack: { ...song, permissions: { ...permissions, reference: true } } })
+  assert.match(render(), /Invite with this song/)
+  assert.equal(useSocial.getState().room, null)
+  assert.equal(vibePlayer.getState().status, 'playing')
+})
+
+test('only fresh incoming direct invitations in the current chat qualify for server preview', async t => {
+  const { recentTogetherInvite } = await setup(t)
+  const now = Date.now()
+  const row = { user_id: 2, room_id: '7', message_type: 'text', message: togetherMessage(id), created_at: new Date(now).toISOString() }
+  assert.equal(recentTogetherInvite([row], 7, 1, now).sid, id)
+  assert.equal(recentTogetherInvite([row], 7, 1, now+120000), null)
+  for (const patch of [{ user_id: 1 }, { room_id: 9 }, { _unencryptedWarning: true }, { is_deleted: true },
+    { media_url: 'media' }, { message_type: 'image' }, { created_at: null }, { message: 'hello' }]) {
+    assert.equal(recentTogetherInvite([{ ...row, ...patch }], 7, 1, now), null)
+  }
+})
+
+test('availability checks coalesce and recover after a network failure', async t => {
+  const { useChatStore } = await setup(t)
+  const { fetchFeatureFlags } = useChatStore.getState()
+  let calls = 0
+  t.mock.method(globalThis, 'fetch', async (_, options) => {
+    calls++
+    assert.equal(options.cache, 'no-store')
+    if (calls === 1) return Response.json({ success: false }, { status: 503 })
+    return Response.json({ success: true, data: { flags: { music_chat_listen: true, music_listen: true } } })
+  })
+  const request = fetchFeatureFlags()
+  assert.equal(useChatStore.getState().featureFlagStatus, 'loading')
+  await Promise.all([request, fetchFeatureFlags()])
+  assert.equal(calls, 1)
+  assert.equal(useChatStore.getState().featureFlagStatus, 'error')
+  await fetchFeatureFlags()
+  assert.equal(useChatStore.getState().featureFlagStatus, 'ready')
+  assert.equal(useChatStore.getState().featureFlags.music_chat_listen, true)
+})
 
 test('only the original chat shows a strip and only the admin receives transport', async t => {
   const { Bar, TogetherOptions, useChatStore, useSocial } = await setup(t)
@@ -138,6 +232,34 @@ test('auto-play setting is isolated per chat and account, a lock always needs ex
   suspendRoom(false, false, true)
   await settle()
   assert.equal(actions.at(-1), 'hold')
+})
+
+test('chat presence is claimed only while viewing the original chat', async t => {
+  const { useSocial, useChatStore, syncRoom, command } = await setup(t)
+  const bodies = []
+  let revision = 1
+  t.mock.method(globalThis, 'fetch', async (_, opts) => {
+    bodies.push(JSON.parse(opts.body))
+    return Response.json({ success: true, data: { ...base, revision: ++revision } })
+  })
+  await syncRoom()
+  assert.equal(bodies.length, 1)
+  assert.equal(bodies[0].chat_present, true)
+  assert.equal(bodies[0].mode, 'together')
+  useChatStore.setState({ activeRoomId: 8 })
+  await syncRoom()
+  assert.equal(bodies.length, 1)
+  useChatStore.setState({ activeRoomId: 7 })
+  await syncRoom()
+  assert.equal(bodies.length, 2)
+  assert.equal(bodies[1].chat_present, true)
+  await command('pause')
+  assert.equal(bodies.at(-1).action, 'pause')
+  assert.equal(bodies.at(-1).chat_present, true)
+  await command('hold')
+  assert.equal(bodies.at(-1).action, 'hold')
+  assert.equal(bodies.at(-1).chat_present, undefined)
+  assert.equal(useSocial.getState().room.mode, 'together')
 })
 
 test('scheduled room playback respects a privacy interruption before its start time', async t => {

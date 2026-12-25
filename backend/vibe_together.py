@@ -17,6 +17,10 @@ INVITE_MS = 120000
 STALE_MS = 15000
 START_MS = 1500
 OFFER_MS = 30000
+# A joined listener may hear the shared track only while it is present in the
+# original direct chat, not merely while its music-session sync is alive.
+CHAT_STALE_MS = STALE_MS
+CHAT_PRESENT_MS = 3000
 TRANSPORT = ("play", "pause", "seek", "change", "enqueue", "remove", "next", "finished")
 EXIT = ("leave", "decline", "end")
 
@@ -46,6 +50,32 @@ def _lease(state, uid, body):
             "Vibe Together is active on another device.", 403)
 
 
+def _chat_seen(state, uid):
+    seen = state.get("chat_seen")
+    value = seen.get(str(uid)) if isinstance(seen, dict) else None
+    return value if type(value) is int else None
+
+
+def _chat_fresh(state, uid, now):
+    # Clients that predate chat presence keep the existing seen/hold rules;
+    # once a client reports chat presence, only a fresh lease lets it stream
+    # or control playback. Presence is recorded per member, so a legacy
+    # partner is never locked out by the other side's newer client.
+    seen = _chat_seen(state, uid)
+    return seen is None or now - seen < CHAT_STALE_MS
+
+
+def _record_chat_seen(state, uid, now):
+    seen = state.get("chat_seen")
+    if not isinstance(seen, dict):
+        seen = state["chat_seen"] = {}
+    previous = seen.get(str(uid))
+    if type(previous) is int and now - previous < CHAT_PRESENT_MS:
+        return False
+    seen[str(uid)] = now
+    return True
+
+
 def check_stream(uid, room, members, flags, context):
     now = now_ms()
     require(flags.get("music_chat_listen"))
@@ -53,6 +83,8 @@ def check_stream(uid, room, members, flags, context):
     _live(room, members, now)
     state = json.loads(room["together_json"])
     _lease(state, uid, context)
+    require(_chat_fresh(state, uid, now),
+            "Return to the original chat to listen together.", 403)
     require(not state["hold"] and all(m["state"] == "joined" and now - m["seen_ms"] < STALE_MS
                                      for m in members.values()))
 
@@ -80,8 +112,12 @@ def _result(room, uid, members, state, tracks):
     result = snapshot(room, members[uid], members, tracks)
     pending = state.get("pending")
     waiting = any(m["state"] == "invited" for m in members.values())
+    now = now_ms()
+    peer = next((i for i in members if i != uid), None)
     result.update(mode="together", room_id=room["direct_room_id"], waiting=waiting,
                   held=bool(state["hold"]), needs_ready=uid in state["hold"],
+                  in_chat=_chat_fresh(state, uid, now),
+                  peer_in_chat=_chat_fresh(state, peer, now) if peer is not None else False,
                   pending=pending if pending and pending["until"] > now_ms() else None,
                   control_version=state["control_version"])
     return result
@@ -114,12 +150,16 @@ def create_pair(db, uid, body, tid):
             "Wait before inviting again.", 429)
     tracks = licensed([tid], "listen", lyrics=flags.get("music_lyrics"))
     require(tid in tracks, "Song unavailable.", 404)
+    duration = tracks[tid].get("duration_ms") or 21600_000
+    position = integer(body.get("position_ms", 0), duration - 1, 0)
     sid = uuid.uuid4().hex
-    state = {"devices": {str(uid): device}, "hold": [], "control_version": 1}
+    state = {"devices": {str(uid): device}, "hold": [], "control_version": 1, "chat_seen": {}}
+    if body.get("chat_present") is True:
+        state["chat_seen"][str(uid)] = now
     created = db.execute("""INSERT OR IGNORE INTO chat_music_sessions
-        (id,host_id,track_id,anchor_ms,expires_ms,direct_room_id,together_json)
-        VALUES (?,?,?,?,?,?,?) RETURNING id""",
-        (sid, uid, tid, now, now+LIFETIME, rid, json.dumps(state))).fetchone()
+        (id,host_id,track_id,position_ms,anchor_ms,expires_ms,direct_room_id,together_json)
+        VALUES (?,?,?,?,?,?,?,?) RETURNING id""",
+        (sid, uid, tid, position, now, now+LIFETIME, rid, json.dumps(state))).fetchone()
     require(created, "An invitation already exists. Open it in this chat.", 409)
     db.execute("""INSERT INTO chat_music_members(session_id,user_id,invited_by,room_id,state,seen_ms,invited_ms)
         VALUES(?,?,NULL,?,'joined',?,?),(?,?,?,?,'invited',0,?)""",
@@ -163,6 +203,15 @@ def pair_action(db, uid, body, room, me, members, action, flags):
         version = body.get("version")
         require(isinstance(version, str) and re.fullmatch("[a-f0-9]{32}", version))
         return _lyrics(tid, version)
+    # The client asserts it is viewing the original chat right now (its
+    # monitor only syncs there). Record that lease separately from the music
+    # sync lease, before stale handling, so returning to the chat can resume
+    # in the same request. It is only persisted on the success paths below;
+    # exit/hold never claim presence.
+    chat_dirty = False
+    if (action not in EXIT and action != "hold" and body.get("chat_present") is True
+            and (joined or action == "join")):
+        chat_dirty = _record_chat_seen(state, uid, now)
     if action != "sync":
         require(integer(body.get("revision")) == room["revision"], "Room changed. Please retry.", 409)
         require(check_vibe_rate_limit("listen_action", str(uid), 60, 60), "Too many room actions.", 429)
@@ -176,7 +225,10 @@ def pair_action(db, uid, body, room, me, members, action, flags):
         room.update(ended=1, playing=0)
     else:
         for user, member in members.items():
-            if member["state"] == "joined" and now-member["seen_ms"] >= STALE_MS and user not in state["hold"]:
+            chat_seen = _chat_seen(state, user)
+            if member["state"] == "joined" and user not in state["hold"] and (
+                    now-member["seen_ms"] >= STALE_MS
+                    or (chat_seen is not None and now-chat_seen >= CHAT_STALE_MS)):
                 _hold(room, state, user, now)
                 change = True
         if action in ("join", "claim"):
@@ -215,6 +267,8 @@ def pair_action(db, uid, body, room, me, members, action, flags):
                 state.pop("pending")
         elif action in TRANSPORT:
             require(host and body.get("control_version") == state["control_version"])
+            require(_chat_fresh(state, uid, now),
+                    "Return to the original chat to listen together.", 403)
             require(both and not state["hold"], "Wait for both listeners.", 409)
             apply_host_action(room, body, members, tracks, now)
             if room["playing"] and action in ("play", "change", "next", "finished"):
@@ -238,6 +292,12 @@ def pair_action(db, uid, body, room, me, members, action, flags):
         me["seen_ms"] = now
         db.execute("""UPDATE chat_music_members SET state='joined',seen_ms=?
             WHERE session_id=? AND user_id=? AND seen_ms<?""", (now, sid, uid, now))
+    if chat_dirty and not change and not room["ended"]:
+        # Presence heartbeat on an unchanged sync: revision-guarded and
+        # best-effort, so it never bumps the revision or fails the sync.
+        db.execute("""UPDATE chat_music_sessions SET together_json=?
+            WHERE id=? AND revision=? AND ended=0 AND expires_ms>?""",
+            (json.dumps(state), sid, room["revision"], now))
     db.commit()
     if change:
         signal([peer, uid] if action == "claim" else [peer])

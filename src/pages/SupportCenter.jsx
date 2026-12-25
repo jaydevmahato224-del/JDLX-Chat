@@ -26,6 +26,7 @@ import { apiFetch } from '../utils/apiFetch'
 import { resolveMediaUrl } from '../config'
 import { DEFAULT_SUPPORT_EMAIL } from '../utils/chatWebsite'
 import { normalizeUploadFilename, validateChatUploadFile } from '../utils/uploadHelpers'
+import { pauseBlurShield } from '../utils/screenProtection'
 
 
 
@@ -737,7 +738,7 @@ export default function SupportCenter() {
         ) : (
           <button
             type="button"
-            onClick={() => evidenceInputRef.current?.click()}
+            onClick={() => { pauseBlurShield(8000); evidenceInputRef.current?.click() }}
             disabled={uploading}
             className={`flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed px-3 py-3 text-[11px] font-semibold disabled:opacity-60 ${
               isLight ? 'border-slate-300 bg-slate-50 text-slate-600' : 'border-white/15 bg-[#14171b] text-zinc-300'

@@ -20,9 +20,13 @@ Closing a playing music story restores the previous queue and position paused. C
 
 ## Vibe Together in direct chats
 
-Use **Attach → Vibe → Vibe Together** in an eligible direct chat. Choose a recording, confirm the invitation and wait for the other person to tap **Join & listen**. The first person is the music admin. Open the strip to manage the queue, request or pass control, change local mute or lyrics visibility, or leave. Requests expire after 30 seconds. Ending this two-person session restores the previous queue paused. Group Listen Together retains its existing controls and host succession.
+Open an eligible direct chat and choose **⋮ → Vibe Together** on mobile or the headphones button on desktop. **Attach → Music → Vibe Together** and **Attach → Vibe → Vibe Together** also open the picker. Choose a recording, confirm the invitation and wait for the other person to tap **Join & listen**. The first person is the music admin. Open the strip to manage the queue, request or pass control, change local mute or lyrics visibility, or leave. Requests expire after 30 seconds. Ending this two-person session restores the previous queue paused. Group Listen Together retains its existing controls and host succession.
+
+If availability cannot be checked, reconnect and use **Check again**. If the picker is empty, clear the search and the synced lyrics filter. In **License Verification → Verified**, check that the published recording has documented grants for **On-demand streaming**, **In-app references** and **Listen Together**. The separate **Share in Chat** switch can stay off. The lyrics filter also requires **Timed lyrics display** and reviewed cues matching this recording.
 
 **Auto-play on chat entry** defaults on for an already joined session and is saved per account, chat and device. Leaving the chat sends a hold. When both return, music that was playing can resume. A manually paused song stays paused. With auto-play off use **Resume**. The player ramps volume over 400 ms on entry and 280 ms on ordinary navigation out where media volume is writable. Calls, recording, locks and backgrounding interrupt playback immediately. Browser gesture restrictions may require a tap.
+
+An ordinary Vibe playback session stays private. In a direct chat, expand the player and select **Vibe Together → Invite with this song → Send invitation** to share an eligible recording from the current playback position. Selecting a song from the catalogue starts at the beginning. The private queue pauses while the invitation is pending. The recipient can open the message card or use **View invite** in the chat banner. A recent incoming message triggers a server preview before the banner appears. Only **Join & listen** starts the shared session. Invitations expire after two minutes.
 
 ### Pilot setup
 
@@ -33,6 +37,8 @@ Use **Attach → Vibe → Vibe Together** in an eligible direct chat. Choose a r
 5. To disable timed text, turn off **Synced lyrics**. To stop private listening, turn off **Vibe Together**. Keep the current server and additive schema. Clients recheck on sync. A signed media URL already issued can continue until it expires.
 
 The session endpoints use `mode=together` and bind the canonical room and device lease. The encrypted invite contains a bounded reference. Membership, role and timeline remain server-visible. The private refresh event carries no track or chat content. The `lyrics` action verifies a joined member, recording, active grant and cue version. Invitations expire after two minutes. Missing presence holds playback after 15 seconds and ends access after 90 seconds. A new invitation releases an expired slot.
+
+Shared audio is also bound to the original direct chat on the server. A current client claims `chat_present` only while its device is viewing that chat (create, join, sync and transport calls; never for hold/leave), and the server keeps a separate 15-second chat lease per member in the session state. Serving or resolving a direct-session stream, and host transport commands, require that member's chat lease to be fresh once the member has ever claimed it; a stale lease is swept into the same hold as a stale sync, pauses both sides, and the existing `ready` path resumes on return. Clients predating chat presence keep the previous sync/hold rules per member, so a mixed-version pair still works and the older side is governed by its sync lease. Already-issued signed URLs remain valid until their short expiry, as before. Non-direct Listen Together rooms are unchanged: they keep their continuous membership, friendship and block rechecks and their mini-player flow, and carry no direct-chat screen lease.
 
 ## Interfaces and boundaries
 

@@ -5,6 +5,15 @@
 
 export const BLUR_BLANK_DEBOUNCE_MS = 350
 
+// Both the synchronous cover and the dismissible React screen are public
+// surfaces. Keep their text independent of contact, room and account data.
+export const SHIELD_TEXT = {
+  brand: 'JDLX Chat',
+  status: 'Privacy Shield active',
+  title: 'Your screen is hidden',
+  description: 'Screenshots and screen recordings are restricted here to protect your privacy.',
+}
+
 /**
  * Clipboard replacement must only fire on genuine screenshot/capture signals
  * (PrintScreen key or Android's ScreenCaptureCallback), never on ordinary

@@ -33,6 +33,13 @@ export function closeMusic() {
   set({ panel: back || null })
 }
 
+export function openTogether(roomId, name, back) {
+  if (!roomId || String(useChatStore.getState().activeRoomId) !== String(roomId)) return
+  const { room } = get()
+  if (room?.mode === 'together' && String(room.room_id) === String(roomId)) return openMusic('room')
+  openMusic('together', { roomId, name, back })
+}
+
 export function profileChanged() {
   set({ profileVersion: get().profileVersion + 1 })
   useChatStore.getState().fetchMoodState()
@@ -55,6 +62,10 @@ let holdPending = false
 let autoReady = false
 let leftChat = false
 const scoped = room => room.mode === 'together' ? pairContext(room.room_id) : {}
+// Server-side same-chat gate proof: only claim chat presence while this
+// device is actually viewing the session's original direct chat.
+const inTogetherChat = room => room?.mode === 'together' &&
+  String(useChatStore.getState().activeRoomId) === String(room.room_id)
 
 export function muteTogether() {
   const muted = !get().muted
@@ -233,7 +244,7 @@ export async function deliverTogether() {
   }
 }
 
-export async function startTogether(roomId, trackId, invitation) {
+export async function startTogether(roomId, trackId, invitation, fromPlayer = false) {
   if (get().busy) return
   if (get().room) return openMusic('room')
   const epoch = generation
@@ -243,6 +254,15 @@ export async function startTogether(roomId, trackId, invitation) {
   const active = () => epoch === generation && uid === account() && get().panel === panel &&
     String(useChatStore.getState().activeRoomId) === String(roomId) && !suspended
   if (!active()) return
+  context.chat_present = true
+  if (fromPlayer && !invitation) {
+    const { currentTrack, currentTime } = vibePlayer.getState()
+    if (currentTrack?.id !== trackId || currentTrack.social) {
+      throw new Error('The song changed. Choose it again before inviting.')
+    }
+    const position = Math.floor(currentTime * 1000)
+    if (position > 0 && position < (currentTrack.duration_ms || 21600000)) context.position_ms = position
+  }
   const start = performance.now()
   set({ busy: true })
   try {
@@ -255,7 +275,7 @@ export async function startTogether(roomId, trackId, invitation) {
       return
     }
     if (!active()) {
-      if (uid === account()) musicApi('/sessions/' + data.id, { ...context,
+      if (uid === account()) musicApi('/sessions/' + data.id, { ...context, chat_present: false,
         action: invitation ? 'hold' : 'end', revision: data.revision }).catch(() => {})
       return
     }
@@ -319,6 +339,7 @@ function flushRefresh() {
 export async function syncRoom() {
   const { room, busy } = get()
   if (!room || suspended) return
+  if (room.mode === 'together' && !inTogetherChat(room)) return
   if (busy || syncing) {
     refreshPending = true
     return
@@ -328,7 +349,8 @@ export async function syncRoom() {
   const epoch = generation
   const start = performance.now()
   try {
-    const data = await musicApi('/sessions/' + room.id, scoped(room))
+    const data = await musicApi('/sessions/' + room.id,
+      { ...scoped(room), ...(inTogetherChat(room) ? { chat_present: true } : {}) })
     if (epoch === generation && data.state === 'joined') receive(data, start)
   } catch (err) {
     if (epoch !== generation) return
@@ -356,7 +378,8 @@ export async function command(action, params = {}) {
     throw new Error('Return to the original chat to use Vibe Together.')
   }
   const send = revision => musicApi(path, { ...params, ...scoped(room), action, revision,
-    control_version: room.control_version })
+    control_version: room.control_version,
+    ...(inTogetherChat(room) && !['hold', 'leave', 'end'].includes(action) ? { chat_present: true } : {}) })
   let start = performance.now()
   set({ busy: true })
   try {
@@ -366,7 +389,8 @@ export async function command(action, params = {}) {
     } catch (error) {
       const directExit = room.mode === 'together' && ['hold', 'leave'].includes(action)
       if (epoch !== generation || error.status !== 409 || (!directExit && !['play', 'pause', 'seek'].includes(action))) throw error
-      const latest = await musicApi(path, scoped(room))
+      const latest = await musicApi(path,
+        { ...scoped(room), ...(inTogetherChat(room) ? { chat_present: true } : {}) })
       if (epoch !== generation || (!directExit && !canRetryTransport(action, room, latest))) throw error
       start = performance.now()
       data = await send(latest.revision)

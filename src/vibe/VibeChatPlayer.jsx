@@ -8,7 +8,7 @@ import { formatSeconds } from './vibeHelpers'
 const PlayerSheet = lazy(() => import('./VibePlayerSheet'))
 
 // The full player belongs outside the scrolling and transformed chat panes.
-export function VibeChatSheet({ isLight, dismissRef }) {
+export function VibeChatSheet({ isLight, dismissRef, onTogether }) {
   const { currentTrack, sheetOpen } = useVibeCatalogueState()
   const visible = Boolean(currentTrack && sheetOpen)
   useEffect(() => {
@@ -19,7 +19,7 @@ export function VibeChatSheet({ isLight, dismissRef }) {
     })
   }, [visible, dismissRef])
   if (!visible) return null
-  return <Suspense fallback={null}><PlayerSheet isLight={isLight} /></Suspense>
+  return <Suspense fallback={null}><PlayerSheet isLight={isLight} onTogether={onTogether} /></Suspense>
 }
 
 // The reflective disc is also the loading and broken-cover fallback.
@@ -35,7 +35,7 @@ const Disc = memo(function Disc({ cover, playing }) {
   )
 })
 
-function ChatControls({ track, room, isLight, placement, dismissRef }) {
+function ChatControls({ track, room, isLight, placement, dismissRef, onTogether }) {
   const { status, currentTime, duration, error, isRefreshingUrl, currentIndex, queue } = useVibePlayerState()
   const connection = useSocial(s => s.connection)
   const [expanded, setExpanded] = useState(false)
@@ -134,6 +134,14 @@ function ChatControls({ track, room, isLight, placement, dismissRef }) {
                 disabled={currentIndex + 1 >= queue.length} onClick={() => vibePlayer.playNext()}>
                 <SkipForward size={17} aria-hidden="true" />
               </button>
+              {expanded && onTogether && !track.social && (
+                <button type="button" className="vcd-together" aria-haspopup="dialog" onClick={() => {
+                  setExpanded(false)
+                  onTogether()
+                }}>
+                  <Headphones size={16} /> Vibe Together
+                </button>
+              )}
             </>
           )}
         </div>
@@ -142,7 +150,7 @@ function ChatControls({ track, room, isLight, placement, dismissRef }) {
   )
 }
 
-function VibeChatPlayer({ isLight, placement, hidden, dismissRef }) {
+function VibeChatPlayer({ isLight, placement, hidden, dismissRef, onTogether }) {
   const { currentTrack, sheetOpen } = useVibeCatalogueState()
   const room = useSocial(s => s.room)
   if (room?.mode === 'together') return null
@@ -152,7 +160,7 @@ function VibeChatPlayer({ isLight, placement, hidden, dismissRef }) {
     return placement === 'header' ? <div className="vcd-slot" aria-hidden="true" /> : null
   }
   return <ChatControls track={room ? room.track : currentTrack} room={room} isLight={isLight}
-    placement={placement} dismissRef={dismissRef} />
+    placement={placement} dismissRef={dismissRef} onTogether={onTogether} />
 }
 
 export default memo(VibeChatPlayer)

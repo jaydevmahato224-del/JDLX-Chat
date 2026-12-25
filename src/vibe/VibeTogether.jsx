@@ -1,12 +1,12 @@
-import { useEffect, useState } from 'react'
-import { ChevronDown, Crown, Headphones, Music2, Pause, Play, Volume2, VolumeX } from 'lucide-react'
+import { useEffect, useMemo, useState } from 'react'
+import { ChevronDown, Crown, Headphones, Music2, Pause, Play, Volume2, VolumeX, X } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { useChatStore } from '../store/useChatStore'
 import { useVibePlayerState } from './useVibePlayerStore'
 import { musicApi } from './vibeApi'
 import { cueIndex } from './socialCore'
 import { command, deliverTogether, muteTogether, openMusic, resumeRoom, useSocial } from './socialStore'
-import { entryPlayback, pairContext } from './together'
+import { entryPlayback, pairContext, recentTogetherInvite } from './together'
 import VibeArtwork from './VibeArtwork'
 
 const run = action => command(action).catch(err => toast.error(err.message))
@@ -127,8 +127,44 @@ function ActiveBar({ room, light, compact }) {
   </section>
 }
 
-export default function TogetherBar({ roomId, ...props }) {
+function IncomingInvite({ roomId, messages, light }) {
+  const uid = useChatStore(s => s.chatUser?.id)
+  const enabled = useChatStore(s => s.featureFlags.music_listen && s.featureFlags.music_chat_listen)
+  const candidate = useMemo(() => enabled && recentTogetherInvite(messages, roomId, uid), [enabled, messages, roomId, uid])
+  const { sid, until } = candidate || {}
+  const [preview, setPreview] = useState(null)
+  const [dismissed, setDismissed] = useState(null)
+  useEffect(() => {
+    if (!sid || dismissed === sid || until <= Date.now()) return
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => { ctrl.abort(); setDismissed(sid) }, until - Date.now())
+    musicApi('/sessions/' + sid, { ...pairContext(roomId), action: 'preview' }, 'POST', ctrl.signal)
+      .then(data => {
+        if (!ctrl.signal.aborted && data.id === sid && data.mode === 'together' && data.state === 'invited' &&
+            String(data.room_id) === String(roomId) && data.track) setPreview(data)
+      }).catch(() => { /* The original chat card stays available for manual retry. */ })
+    return () => { clearTimeout(timer); ctrl.abort() }
+  }, [sid, until, dismissed, roomId])
+  if (!sid || dismissed === sid || preview?.id !== sid) return null
+  return <section className="vt-strip vs-theme" data-theme={light ? 'light' : 'dark'} aria-label="Vibe Together invitation">
+    <div className="vt-top">
+      <button type="button" className="vt-info" aria-haspopup="dialog" onClick={() => {
+        setDismissed(sid)
+        openMusic('invitation', { sid, roomId, together: true })
+      }}>
+        <Headphones size={19} />
+        <span className="vs-copy" role="status"><strong>Vibe Together invite</strong><small>{preview.track.title}</small></span>
+        <span className="vs-label">View invite</span>
+      </button>
+      <button type="button" className="vs-icon" aria-label="Dismiss invitation banner" onClick={() => setDismissed(sid)}><X size={17} /></button>
+    </div>
+  </section>
+}
+
+export default function TogetherBar({ roomId, messages, ...props }) {
   const room = useSocial(s => s.room)
-  if (room?.mode !== 'together' || String(room.room_id) !== String(roomId)) return null
+  if (room?.mode !== 'together' || String(room.room_id) !== String(roomId)) {
+    return messages?.length ? <IncomingInvite key={roomId} roomId={roomId} messages={messages} light={props.light} /> : null
+  }
   return <ActiveBar key={room.id} room={room} {...props} />
 }

@@ -59,6 +59,7 @@ import {
   Minimize2,
   Trash2,
   Music,
+  Headphones,
   Image as ImageIcon,
   ChevronDown,
   ChevronUp,
@@ -317,7 +318,7 @@ import StatusUploadRing from '../components/StatusUploadRing'
 import SocialHost from '../vibe/SocialHost'
 import TogetherBar from '../vibe/VibeTogether'
 import { ProfileMusic } from '../vibe/MusicCard'
-import { closeMusic, openMusic, useSocial } from '../vibe/socialStore'
+import { closeMusic, openMusic, openTogether, useSocial } from '../vibe/socialStore'
 import VibeBottomNav from '../vibe/VibeBottomNav'
 import VibeChatPlayer, { VibeChatSheet } from '../vibe/VibeChatPlayer'
 import {
@@ -3575,6 +3576,8 @@ export default function ChatConversation({ isVibeRoute = false }) {
   }
 
   const handleGroupAvatarChange = async (event) => {
+    // Picker returned, app foreground: clear any blur shield it triggered.
+    dismissShield()
     const file = event.target.files?.[0]
     if (!file || !activeRoomId) return
     const check = await validateChatUploadFile(file, { allowedKinds: ['image'] })
@@ -5865,9 +5868,18 @@ export default function ChatConversation({ isVibeRoute = false }) {
     !isTeamSystemIdentity(activeConversation) && !activeConversation.blocked_me && !activeConversation.blocked_by_me &&
     !isConversationDeleted(activeConversation) && !hiddenRoomIds?.some(id => sameId(id, activeRoomId))
     ? activeRoomId : null
+  const togetherEntry = directChat && !isActiveChatLocked && !showShield && !moodLocked &&
+    !hasAnyActiveCall && !isSearchingChat && !isRecording && !voiceReview
+  const togetherName = togetherEntry ? getContactDisplayName(activeConversation) : ''
+  const openChatTogether = () => {
+    if (!togetherEntry) return
+    triggerHaptic('light')
+    setShowMobileChatMenu(false)
+    openTogether(directChat, togetherName)
+  }
   const chatPlayer = !isVibeRoute && (
     <VibeChatPlayer isLight={isLight} hidden={hideChatPlayer} placement={inChatRoom ? 'floating' : 'header'}
-      dismissRef={dismissChatPlayerRef} />
+      onTogether={togetherEntry && inChatRoom ? openChatTogether : undefined} dismissRef={dismissChatPlayerRef} />
   )
   const showVibeNav = shouldShowVibeNav({
     isVibeRoute,
@@ -12766,6 +12778,13 @@ export default function ChatConversation({ isVibeRoute = false }) {
                     <Video className={`w-[18px] h-[18px] sm:w-4 sm:h-4 stroke-[1.85] ${activeCall?.state === 'ringing' || activeCall?.state === 'active' ? 'opacity-50' : 'opacity-100'}`} />
                   </button>
 
+                  {togetherEntry && (
+                    <button type="button" onClick={openChatTogether} title="Vibe Together"
+                      aria-label="Vibe Together" aria-haspopup="dialog" className="hidden md:inline-flex ui-icon-btn h-9 w-9">
+                      <Headphones className="w-[18px] h-[18px] stroke-[1.85]" />
+                    </button>
+                  )}
+
                   {/* Call history — voice/video only, so direct chats only (mobile accesses via header menu) */}
                   {!activeConversation?.is_group && <button
                     type="button"
@@ -12834,7 +12853,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
                     {mobileChatMenuPresence.mounted && (
                       <div
                         onClick={(e) => e.stopPropagation()}
-                        className={`absolute right-0 top-full mt-2 w-60 rounded-2xl border shadow-2xl p-1.5 z-50 origin-top-right ${popoverMotionClass(mobileChatMenuPresence.isClosing)} ${
+                        className={`absolute right-0 top-full mt-2 w-60 max-h-[70dvh] overflow-y-auto overscroll-contain rounded-2xl border shadow-2xl p-1.5 z-50 origin-top-right ${popoverMotionClass(mobileChatMenuPresence.isClosing)} ${
                           isLight
                             ? 'bg-white/98 backdrop-blur-xl border-slate-200 text-slate-900 shadow-slate-300/60'
                             : 'bg-[#15171c]/98 backdrop-blur-xl border-white/10 text-white shadow-black/90'
@@ -12854,6 +12873,16 @@ export default function ChatConversation({ isVibeRoute = false }) {
                           <Info className="w-4 h-4 text-amber-500 shrink-0 stroke-[1.85]" />
                           <span>{activeConversation?.is_group ? 'Group Info' : 'Contact Info'}</span>
                         </button>
+
+                        {togetherEntry && (
+                          <button type="button" onClick={openChatTogether} aria-haspopup="dialog"
+                            className={`md:hidden w-full px-3 py-2.5 text-left rounded-xl text-xs font-semibold flex items-center gap-3 transition-colors cursor-pointer ${
+                              isLight ? 'bg-amber-50 hover:bg-amber-100 text-slate-800' : 'bg-amber-400/[0.07] hover:bg-amber-400/10 text-zinc-100'
+                            }`}>
+                            <Headphones className="w-4 h-4 text-amber-500 shrink-0 stroke-[1.85]" />
+                            <span>Vibe Together</span>
+                          </button>
+                        )}
 
                         <button
                           type="button"
@@ -13185,7 +13214,8 @@ export default function ChatConversation({ isVibeRoute = false }) {
               )}
 
               {directChat && !isSearchingChat && !isActiveChatLocked && !showShield && !moodLocked && !hasAnyActiveCall &&
-                <TogetherBar roomId={directChat} light={isLight} compact={isKeyboardOpen || docKeyboardOpen || isRecording} />}
+                <TogetherBar roomId={directChat} light={isLight} messages={togetherEntry ? messages : null}
+                  compact={isKeyboardOpen || docKeyboardOpen || isRecording} />}
               <div className="relative flex min-h-0 min-w-0 flex-1 flex-col" data-chat-wallpaper={activeWallpaperPreset.id}>
                 <ChatWallpaper key={activeConversation.id} background={activeWallpaperClass} photo={wallpaperPhoto} />
                 {inChatRoom && !isSearchingChat && chatPlayer}
@@ -17031,6 +17061,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
                       type="button"
                       onClick={() => {
                         triggerHaptic('light')
+                        pauseBlurShield(8000)
                         groupAvatarInputRef.current?.click()
                       }}
                       disabled={isUploadingGroupAvatar}
@@ -19985,9 +20016,10 @@ export default function ChatConversation({ isVibeRoute = false }) {
       )}
 
       <SocialHost suspended={Boolean(moodLocked || showShield || hasAnyActiveCall || (!isVibeRoute && isActiveChatLocked))}
-        activeChat={directChat} recording={isRecording || Boolean(voiceReview)}
+        activeChat={directChat} activeChatName={togetherName} recording={isRecording || Boolean(voiceReview)}
         light={isLight} targets={musicTargets} />
-      {!isVibeRoute && !hideChatPlayer && <VibeChatSheet isLight={isLight} dismissRef={dismissChatPlayerRef} />}
+      {!isVibeRoute && !hideChatPlayer && <VibeChatSheet isLight={isLight} dismissRef={dismissChatPlayerRef}
+        onTogether={togetherEntry ? openChatTogether : undefined} />}
       {vibePagePresence.mounted && (
         <Suspense fallback={null}>
           <VibePage isLight={isLight} closing={vibePagePresence.isClosing}

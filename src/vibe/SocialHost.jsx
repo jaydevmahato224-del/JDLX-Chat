@@ -35,7 +35,7 @@ export default function SocialHost({ suspended, light, activeChat, recording, ..
   useLayoutEffect(() => {
     suspendRoom(hardStop || away, away, !hardStop)
   }, [hardStop, away, uid, direct])
-  const outOfScope = panel?.roomId && String(activeChat) !== String(panel.roomId) &&
+  const outOfScope = panel?.roomId && (recording || String(activeChat) !== String(panel.roomId)) &&
     (panel.together || panel.view === 'together' || panel.view === 'togetherConfirm')
   useLayoutEffect(() => {
     if (outOfScope) openMusic(null)
@@ -84,6 +84,6 @@ export default function SocialHost({ suspended, light, activeChat, recording, ..
   if (!panel || hardStop || outOfScope || (away && ['room','enqueue','change'].includes(panel.view))) return null
   return <Suspense fallback={<div className="vs-loading" role="status">Opening Vibe…</div>}>
     {panel.view === 'status' ? <Composer open isLight={light} initialTrack={panel.track} onClose={() => openMusic(null)} />
-      : <Sheet key={panel.view} panel={panel} light={light} {...props} />}
+      : <Sheet key={panel.view} panel={panel} light={light} activeChat={recording ? null : activeChat} {...props} />}
   </Suspense>
 }

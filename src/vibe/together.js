@@ -1,4 +1,23 @@
 import { buildAccountPrefKey } from '../utils/accountPrefsStorage'
+import { parseUtcDate } from '../utils/chatUiHelpers'
+import { musicReference } from './socialCore'
+
+export function recentTogetherInvite(messages, roomId, uid, now = Date.now()) {
+  if (!roomId || !uid || !messages?.length) return null
+  // Only a recent, decrypted, incoming message can suggest a preview.
+  // The server still verifies the room and both participants before display.
+  for (let i = messages.length - 1; i >= Math.max(0, messages.length - 100); i--) {
+    const m = messages[i]
+    if (!m?.user_id || String(m.user_id) === String(uid) || String(m.room_id) !== String(roomId) ||
+        m.message_type !== 'text' || m.media_url || m._unencryptedWarning || m.is_deleted || m.deleted_at) continue
+    const ref = musicReference(m.message)
+    if (ref?.kind !== 'together') continue
+    const sent = parseUtcDate(m.created_at)?.getTime()
+    if (!sent || sent + 120000 <= now) return null
+    return { sid: ref.id, until: Math.min(sent, now) + 120000 }
+  }
+  return null
+}
 
 let device
 export function pairContext(id) {
