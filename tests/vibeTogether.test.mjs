@@ -286,3 +286,77 @@ test('scheduled room playback respects a privacy interruption before its start t
   assert.equal(plays, 0)
   assert.equal(player.getState().status, 'paused')
 })
+
+test('togglePlayPause clears stale error, avoids NotAllowedError refetch loops, and guards volume 0 in rooms', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'] })
+  let streamCalls = 0
+  let playCalls = 0
+  let gate = null
+  let blockNext = true
+  const audio = {
+    volume: 0, muted: false, currentTime: 0, paused: true, src: '',
+    addEventListener() {},
+    pause() { this.paused = true },
+    removeAttribute() { this.src = '' },
+    play() {
+      playCalls++
+      if (blockNext) {
+        blockNext = false
+        return Promise.reject(Object.assign(new Error('Autoplay blocked'), { name: 'NotAllowedError' }))
+      }
+      this.paused = false
+      return gate ? gate.promise : Promise.resolve()
+    },
+  }
+  const player = new VibePlayerController({
+    createAudio: () => audio,
+    requestStream: async () => {
+      streamCalls++
+      return { url: 'https://example.invalid/stream', expiresAtMs: Date.now() + 200000 }
+    },
+  })
+  t.after(() => player.destroy())
+
+  player.setRoom({ id, together: true })
+  const track = { ...song, social: { use: 'listen', subject: id } }
+  await player.playTrack(track)
+  assert.equal(streamCalls, 1)
+  assert.equal(player.getState().status, 'paused')
+  assert.equal(player.getState().error, 'Tap play to start streaming.')
+  assert.equal(audio.src, 'https://example.invalid/stream')
+
+  // Subsequent NotAllowedError on resume must NOT re-fetch /stream or clear audio.src.
+  blockNext = true
+  await player.togglePlayPause(true, 10)
+  assert.equal(streamCalls, 1)
+  assert.equal(playCalls, 2)
+  assert.equal(player.getState().status, 'paused')
+  assert.equal(player.getState().error, 'Tap play to start streaming.')
+
+  // On user retry, status switches to loading and stale error clears synchronously
+  // before audio.play() resolves, and volume recovers from 0 even without a `playing` event.
+  gate = Promise.withResolvers()
+  const resuming = player.togglePlayPause(true, 10)
+  assert.equal(player.getState().status, 'loading')
+  assert.equal(player.getState().error, null)
+  assert.equal(streamCalls, 1)
+  gate.resolve()
+  await resuming
+  assert.equal(player.getState().status, 'playing')
+  t.mock.timers.tick(500)
+  assert.equal(audio.volume, 1)
+})
+
+test('ListeningRoom displays autoplay prompt and stream error details for joined listeners', async t => {
+  const { Sheet, useSocial, vibePlayer } = await setup(t)
+  useSocial.setState({ room: { ...base, mode: undefined, playing: true }, connection: 'Tap to resume' })
+  vibePlayer._emit({ currentTrack: song, status: 'paused', error: 'Tap play to start streaming.' })
+  const promptHtml = renderComponent(Sheet, { panel: { view: 'room' }, activeChat: 7 })
+  assert.match(promptHtml, /Tap play to start streaming\./)
+  assert.match(promptHtml, /Tap to resume audio/)
+
+  vibePlayer._emit({ currentTrack: song, status: 'error', error: 'Streaming rate limit reached. Try again in 45s.' })
+  const errHtml = renderComponent(Sheet, { panel: { view: 'room' }, activeChat: 7 })
+  assert.match(errHtml, /role="alert"/)
+  assert.match(errHtml, /Streaming rate limit reached\. Try again in 45s\./)
+})

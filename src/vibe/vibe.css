@@ -42,38 +42,61 @@
 
 .jdlx-vibe-nav {
   --dock-curve: cubic-bezier(0.22, 1, 0.36, 1);
-  --dock-stroke: rgb(255 255 255 / 16%);
-  --dock-surface: rgb(19 21 25 / 87%);
-  --dock-shadow: rgb(0 0 0 / 38%);
-  --dock-muted: #c5c8d0;
+  --dock-stroke: rgb(255 255 255 / 18%);
+  --dock-surface: rgb(18 20 26 / 82%);
+  --dock-shadow: rgb(0 0 0 / 42%);
+  --dock-muted: #d4d7df;
+  --dock-drag-x: 0px;
   pointer-events: auto;
   box-sizing: border-box;
-  width: min(100%, 14rem);
+  width: fit-content;
+  max-width: min(100%, 15.5rem);
   padding: 4px;
   border-radius: 999px;
   border: 1px solid var(--dock-stroke);
-  background: linear-gradient(155deg, rgb(255 255 255 / 9%), transparent 60%), var(--dock-surface);
-  -webkit-backdrop-filter: blur(12px) saturate(140%);
-  backdrop-filter: blur(12px) saturate(140%);
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / 10%), 0 8px 24px -8px var(--dock-shadow);
+  background:
+    linear-gradient(155deg, rgb(255 255 255 / 13%), rgb(255 255 255 / 2%) 55%, transparent),
+    var(--dock-surface);
+  -webkit-backdrop-filter: blur(18px) saturate(165%);
+  backdrop-filter: blur(18px) saturate(165%);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 16%),
+    inset 0 -1px 0 rgb(255 255 255 / 4%),
+    0 10px 28px -8px var(--dock-shadow);
   user-select: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
-  transform-origin: center bottom;
-  transition: transform 250ms var(--dock-curve), opacity 160ms ease-out;
+  touch-action: pan-y;
+  transform-origin: left center;
+  transform: translate3d(var(--dock-drag-x), 0, 0);
+  transition: transform 260ms var(--dock-curve), opacity 160ms ease-out, box-shadow 260ms ease;
+}
+
+.jdlx-vibe-nav[data-dragging="true"] {
+  transition: none;
+}
+
+.jdlx-vibe-nav[data-expanded="true"] {
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 20%),
+    0 14px 34px -8px var(--dock-shadow),
+    0 0 0 1px rgb(250 204 21 / 14%);
 }
 
 .jdlx-vibe-nav[data-theme="light"] {
-  --dock-stroke: rgb(15 23 42 / 13%);
-  --dock-surface: rgb(255 255 255 / 87%);
-  --dock-shadow: rgb(15 23 42 / 24%);
-  --dock-muted: #414858;
+  --dock-stroke: rgb(15 23 42 / 14%);
+  --dock-surface: rgb(255 255 255 / 86%);
+  --dock-shadow: rgb(15 23 42 / 22%);
+  --dock-muted: #334155;
+  background:
+    linear-gradient(155deg, rgb(255 255 255 / 88%), rgb(248 250 252 / 60%) 60%, transparent),
+    var(--dock-surface);
 }
 
 .jdlx-vibe-nav[data-hidden="true"] {
   pointer-events: none;
   opacity: 0;
-  transform: translateY(22px) scale(0.96);
+  transform: translate3d(0, 22px, 0) scale(0.96);
   transition: transform 220ms ease-in, opacity 150ms ease-in;
 }
 
@@ -87,38 +110,9 @@
 
 .jdlx-vibe-nav-tabs {
   position: relative;
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-
-.jdlx-vibe-nav-indicator {
-  position: absolute;
-  inset: 0 auto 0 0;
-  width: 50%;
-  border-radius: 999px;
-  overflow: hidden;
-  background: linear-gradient(175deg, #ffdf4e, #facc15 60%, #f8bf0b);
-  box-shadow: inset 0 1px 1px rgb(255 255 255 / 68%), 0 2px 9px rgb(250 204 21 / 18%);
-  pointer-events: none;
-  transition: transform 280ms cubic-bezier(0.22, 0.86, 0.28, 1.06);
-}
-
-.jdlx-vibe-nav-tabs[data-active-tab="vibe"] .jdlx-vibe-nav-indicator {
-  transform: translateX(100%);
-}
-
-/* A single reflection crosses the selection as it moves, with no idle loop. */
-.jdlx-vibe-nav-indicator::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(112deg, transparent 24%, rgb(255 255 255 / 34%) 47%, transparent 70%);
-  transform: translateX(-100%);
-  transition: transform 360ms ease-in-out;
-}
-
-.jdlx-vibe-nav-tabs[data-active-tab="vibe"] .jdlx-vibe-nav-indicator::after {
-  transform: translateX(100%);
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
 }
 
 .jdlx-vibe-nav-tab {
@@ -126,8 +120,9 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 0.45rem;
+  gap: 0.42rem;
   min-height: 44px;
+  padding: 0 0.9rem;
   border: 0;
   border-radius: 999px;
   background: transparent;
@@ -136,14 +131,104 @@
   font-weight: 650;
   letter-spacing: -0.01em;
   line-height: 1;
+  white-space: nowrap;
   cursor: pointer;
-  touch-action: manipulation;
+  touch-action: pan-y;
   -webkit-tap-highlight-color: transparent;
-  transition: transform 100ms ease-out, color 160ms ease;
+  transition: transform 110ms ease-out, color 160ms ease, background-color 180ms ease;
 }
 
-.jdlx-vibe-nav-tab[aria-current="page"] {
+.jdlx-vibe-nav-current {
+  position: relative;
+  z-index: 2;
+  overflow: hidden;
   color: #171204;
+  background: linear-gradient(175deg, #ffdf4e, #facc15 60%, #f8bf0b);
+  box-shadow: inset 0 1px 1px rgb(255 255 255 / 68%), 0 2px 10px rgb(250 204 21 / 22%);
+  padding-right: 0.65rem;
+}
+
+/* Single glass reflection across the active pill when expanding/collapsing. */
+.jdlx-vibe-nav-current::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(112deg, transparent 22%, rgb(255 255 255 / 38%) 48%, transparent 72%);
+  transform: translateX(-115%);
+  transition: transform 420ms var(--dock-curve);
+  pointer-events: none;
+}
+
+.jdlx-vibe-nav[data-expanded="true"] .jdlx-vibe-nav-current::after {
+  transform: translateX(115%);
+}
+
+.jdlx-vibe-nav-chevron {
+  opacity: 0.72;
+  margin-left: -0.1rem;
+  transition: transform 240ms var(--dock-curve), opacity 180ms ease;
+}
+
+.jdlx-vibe-nav[data-expanded="true"] .jdlx-vibe-nav-chevron {
+  transform: rotate(180deg);
+  opacity: 0.9;
+}
+
+/* Side glass slide drawer: expands smoothly from 0fr -> 1fr with zero jump. */
+.jdlx-vibe-nav-drawer {
+  display: grid;
+  grid-template-columns: 0fr;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    grid-template-columns 280ms var(--dock-curve),
+    opacity 180ms ease-out;
+}
+
+.jdlx-vibe-nav-drawer[data-open="true"] {
+  grid-template-columns: 1fr;
+  opacity: 1;
+  pointer-events: auto;
+  transition:
+    grid-template-columns 300ms var(--dock-curve),
+    opacity 220ms ease-out 40ms;
+}
+
+.jdlx-vibe-nav-drawer-inner {
+  overflow: hidden;
+  min-width: 0;
+  border-radius: 999px;
+}
+
+.jdlx-vibe-nav-other {
+  margin-left: 4px;
+  padding: 0 0.95rem 0 0.8rem;
+  background: rgb(255 255 255 / 7%);
+  transform: translate3d(-10px, 0, 0) scale(0.96);
+  transition:
+    transform 280ms var(--dock-curve),
+    background-color 160ms ease,
+    color 160ms ease;
+}
+
+.jdlx-vibe-nav[data-theme="light"] .jdlx-vibe-nav-other {
+  background: rgb(15 23 42 / 5%);
+}
+
+.jdlx-vibe-nav-drawer[data-open="true"] .jdlx-vibe-nav-other {
+  transform: translate3d(0, 0, 0) scale(1);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .jdlx-vibe-nav-other:hover {
+    background: rgb(255 255 255 / 14%);
+    color: #ffffff;
+  }
+
+  .jdlx-vibe-nav[data-theme="light"] .jdlx-vibe-nav-other:hover {
+    background: rgb(15 23 42 / 10%);
+    color: #0f172a;
+  }
 }
 
 .jdlx-vibe-nav-tab:active {
@@ -162,7 +247,12 @@
 
   .jdlx-vibe-nav-tab {
     gap: 0.35rem;
+    padding: 0 0.75rem;
     font-size: 0.75rem;
+  }
+
+  .jdlx-vibe-nav-current {
+    padding-right: 0.55rem;
   }
 }
 
@@ -241,8 +331,10 @@
 /* Full reduced-motion support: instant state swaps, zero motion */
 @media (prefers-reduced-motion: reduce) {
   .jdlx-vibe-nav,
-  .jdlx-vibe-nav-indicator,
-  .jdlx-vibe-nav-indicator::after,
+  .jdlx-vibe-nav-current::after,
+  .jdlx-vibe-nav-chevron,
+  .jdlx-vibe-nav-drawer,
+  .jdlx-vibe-nav-other,
   .jdlx-vibe-nav-tab {
     transition: none !important;
   }

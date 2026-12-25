@@ -142,7 +142,6 @@ const SECTIONS = [
   { id: 'flows', label: 'Flow Health', icon: Activity },
   { id: 'services', label: 'Services', icon: Globe },
   { id: 'staff', label: 'Staff', icon: ShieldCheck },
-  { id: 'vibe', label: 'JDLX Vibe', icon: AudioWaveform },
   { id: 'system', label: 'System', icon: Server },
   { id: 'settings', label: 'Settings', icon: Settings },
 ]
@@ -383,19 +382,43 @@ export default function AdminPanel({
   const [broadcastExtrasLoading, setBroadcastExtrasLoading] = useState(false)
 
   const [activeSection, setActiveSection] = useState(initialSection)
+  const lastChatSectionRef = useRef(initialSection === 'vibe' ? 'dashboard' : initialSection)
   const [adminRole, setAdminRole] = useState(() => getAdminRole())
   const canWriteSettings = SETTINGS_ROLES.has(adminRole)
   const isSuperAdmin = adminRole === 'super_admin'
+  const canUseVibe = canUseSection('vibe', adminRole)
+  const isVibeMode = activeSection === 'vibe' && canUseVibe
+
+  const openChatWorkspace = useCallback(() => {
+    const next = lastChatSectionRef.current && lastChatSectionRef.current !== 'vibe'
+      ? lastChatSectionRef.current
+      : 'dashboard'
+    setActiveSection(next)
+  }, [])
+
+  const openVibeWorkspace = useCallback(() => {
+    if (!canUseVibe) return
+    if (activeSection !== 'vibe') {
+      lastChatSectionRef.current = activeSection
+    }
+    setActiveSection('vibe')
+  }, [activeSection, canUseVibe])
 
   useEffect(() => {
     if (!isCapacitorNative()) return undefined
+    if (isVibeMode) {
+      return registerNativeBackHandler(() => {
+        openChatWorkspace()
+        return true
+      })
+    }
     if (activeSection !== 'rooms' || !selectedRoom) return undefined
     return registerNativeBackHandler(() => {
       setSelectedRoom(null)
       setRoomMessages([])
       return true
     })
-  }, [activeSection, selectedRoom])
+  }, [activeSection, selectedRoom, isVibeMode, openChatWorkspace])
 
   useEffect(() => {
     setIsAuthenticated(isAdminAuthenticated())
@@ -2270,96 +2293,145 @@ export default function AdminPanel({
     >
       {/* Top bar */}
       <header className="shrink-0 border-b border-white/10 bg-[#0f1114]/80 backdrop-blur z-40">
-        <div className="flex items-center justify-between gap-2 px-3 sm:px-4 md:px-6 py-2.5 md:py-4">
+        <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 px-3 sm:px-4 md:px-6 py-2.5 md:py-3.5">
           <div className="flex min-w-0 items-center gap-2 sm:gap-3">
-            <Shield className="w-5 h-5 sm:w-6 sm:h-6 shrink-0 text-amber-500" />
-            <span className="min-w-0 text-sm sm:text-base md:text-lg font-black text-white tracking-tight truncate">JDLX CHAT ADMIN PANEL</span>
+            {isVibeMode ? (
+              <AudioWaveform className="w-5 h-5 sm:w-6 sm:h-6 shrink-0 text-amber-400" />
+            ) : (
+              <Shield className="w-5 h-5 sm:w-6 sm:h-6 shrink-0 text-amber-500" />
+            )}
+            <span className="min-w-0 text-sm sm:text-base md:text-lg font-black text-white tracking-tight truncate">
+              {isVibeMode ? 'JDLX VIBE ADMIN' : 'JDLX CHAT ADMIN PANEL'}
+            </span>
           </div>
-          <div className="flex shrink-0 items-center gap-4">
+          <div className="flex shrink-0 items-center gap-2 sm:gap-3 ml-auto">
+            {canUseVibe && (
+              <div
+                role="group"
+                aria-label="Admin workspace"
+                className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-white/10 bg-[#0a0c0f]/90 p-1"
+              >
+                <button
+                  type="button"
+                  aria-pressed={!isVibeMode}
+                  aria-label="Switch to JDLX Chat Admin"
+                  onClick={openChatWorkspace}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-bold whitespace-nowrap transition-all cursor-pointer ${
+                    !isVibeMode
+                      ? 'bg-amber-400 text-black shadow-[0_0_14px_rgba(250,204,21,0.28)]'
+                      : 'text-slate-400 hover:text-white hover:bg-white/5'
+                  }`}
+                >
+                  <MessageCircle className="w-3.5 h-3.5 shrink-0" />
+                  <span className="sm:hidden">Chat</span>
+                  <span className="hidden sm:inline">JDLX Chat</span>
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={isVibeMode}
+                  aria-label="Switch to JDLX Vibe Admin"
+                  onClick={openVibeWorkspace}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-bold whitespace-nowrap transition-all cursor-pointer ${
+                    isVibeMode
+                      ? 'bg-amber-400 text-black shadow-[0_0_14px_rgba(250,204,21,0.28)]'
+                      : 'text-slate-400 hover:text-white hover:bg-white/5'
+                  }`}
+                >
+                  <AudioWaveform className="w-3.5 h-3.5 shrink-0" />
+                  <span className="sm:hidden">Vibe</span>
+                  <span className="hidden sm:inline">JDLX Vibe</span>
+                </button>
+              </div>
+            )}
             <button
               onClick={handleLogout}
-              className="flex shrink-0 items-center gap-1.5 sm:gap-2 whitespace-nowrap rounded-lg px-1.5 py-1.5 text-xs font-bold text-slate-400 hover:text-white transition-colors"
+              className="flex shrink-0 items-center gap-1.5 sm:gap-2 whitespace-nowrap rounded-lg px-1.5 py-1.5 text-xs font-bold text-slate-400 hover:text-white transition-colors cursor-pointer"
               aria-label="Sign out"
             >
-              <LogOut className="w-4 h-4 shrink-0" /> Sign out
+              <LogOut className="w-4 h-4 shrink-0" />
+              <span className="hidden sm:inline">Sign out</span>
             </button>
           </div>
         </div>
       </header>
 
-      {/* Mobile section tabs (sidebar is hidden below md) */}
-      <nav className="md:hidden shrink-0 border-b border-white/10 bg-[#0f1114]/80 backdrop-blur">
-        <div className="flex gap-2 overflow-x-auto px-3 py-2.5 overscroll-x-contain">
-          {visibleSections.map((section) => {
-            const active = activeSection === section.id
-            return (
-              <button
-                key={section.id}
-                onClick={() => setActiveSection(section.id)}
-                className={`flex shrink-0 items-center gap-2 px-3.5 py-3 rounded-full text-[13px] font-bold transition-colors ${
-                  active
-                    ? 'bg-amber-500/15 border border-amber-500/40 text-amber-400'
-                    : 'border border-white/10 text-slate-400'
-                }`}
-              >
-                <section.icon className={`w-4 h-4 shrink-0 ${active ? 'text-amber-400' : 'text-slate-500'}`} />
-                <span>{section.label}</span>
-              </button>
-            )
-          })}
-        </div>
-      </nav>
-
-      <div className="flex flex-1 min-h-0 overflow-hidden">
-        {/* Sidebar */}
-        <nav className="w-64 shrink-0 overflow-y-auto border-r border-white/10 bg-[#0f1114]/50 hidden md:flex flex-col">
-          <div className="p-6">
-            <p className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-6">Control Panel</p>
+      {/* Mobile section tabs (Chat workspace only; sidebar is hidden below md) */}
+      {!isVibeMode && (
+        <nav className="md:hidden shrink-0 border-b border-white/10 bg-[#0f1114]/80 backdrop-blur">
+          <div className="flex gap-2 overflow-x-auto px-3 py-2.5 overscroll-x-contain">
             {visibleSections.map((section) => {
               const active = activeSection === section.id
               return (
                 <button
                   key={section.id}
                   onClick={() => setActiveSection(section.id)}
-                  className={`flex items-center gap-3 px-4 py-3 text-sm font-bold rounded-xl transition-all ${
+                  className={`flex shrink-0 items-center gap-2 px-3.5 py-3 rounded-full text-[13px] font-bold transition-colors ${
                     active
-                      ? 'bg-amber-500/10 border border-amber-500/30 text-amber-400 shadow-[0_0_15px_rgba(245,158,11,0.15)]'
-                      : 'text-slate-400 hover:text-white hover:bg-white/5 hover:border-white/10 border-transparent'
+                      ? 'bg-amber-500/15 border border-amber-500/40 text-amber-400'
+                      : 'border border-white/10 text-slate-400'
                   }`}
                 >
-                  <section.icon className={`w-5 h-5 shrink-0 ${active ? 'text-amber-400' : 'text-slate-500'}`} />
+                  <section.icon className={`w-4 h-4 shrink-0 ${active ? 'text-amber-400' : 'text-slate-500'}`} />
                   <span>{section.label}</span>
                 </button>
               )
             })}
           </div>
-          <div className="mt-auto p-6 border-t border-white/10">
-            <p className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-3">Account</p>
-            <button
-              onClick={handleLogout}
-              className="flex items-center gap-3 w-full px-4 py-3 text-xs font-bold text-rose-400 hover:text-rose-300 hover:bg-rose-500/10 rounded-xl transition-colors"
-            >
-              <LogOut className="w-4 h-4" /> Sign out
-            </button>
-          </div>
         </nav>
+      )}
+
+      <div className="flex flex-1 min-h-0 overflow-hidden">
+        {/* Sidebar (Chat workspace only) */}
+        {!isVibeMode && (
+          <nav className="w-64 shrink-0 overflow-y-auto border-r border-white/10 bg-[#0f1114]/50 hidden md:flex flex-col">
+            <div className="p-6">
+              <p className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-6">Control Panel</p>
+              {visibleSections.map((section) => {
+                const active = activeSection === section.id
+                return (
+                  <button
+                    key={section.id}
+                    onClick={() => setActiveSection(section.id)}
+                    className={`flex items-center gap-3 px-4 py-3 text-sm font-bold rounded-xl transition-all ${
+                      active
+                        ? 'bg-amber-500/10 border border-amber-500/30 text-amber-400 shadow-[0_0_15px_rgba(245,158,11,0.15)]'
+                        : 'text-slate-400 hover:text-white hover:bg-white/5 hover:border-white/10 border-transparent'
+                    }`}
+                  >
+                    <section.icon className={`w-5 h-5 shrink-0 ${active ? 'text-amber-400' : 'text-slate-500'}`} />
+                    <span>{section.label}</span>
+                  </button>
+                )
+              })}
+            </div>
+            <div className="mt-auto p-6 border-t border-white/10">
+              <p className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-3">Account</p>
+              <button
+                onClick={handleLogout}
+                className="flex items-center gap-3 w-full px-4 py-3 text-xs font-bold text-rose-400 hover:text-rose-300 hover:bg-rose-500/10 rounded-xl transition-colors"
+              >
+                <LogOut className="w-4 h-4" /> Sign out
+              </button>
+            </div>
+          </nav>
+        )}
 
         {/* Main content */}
         <main className="flex-1 min-w-0 min-h-0 overflow-y-auto p-3 sm:p-4 md:p-8 pb-[calc(1rem+env(safe-area-inset-bottom))] sm:pb-[calc(1.5rem+env(safe-area-inset-bottom))] md:pb-[calc(2rem+env(safe-area-inset-bottom))]">
-          {/* Alerts */}
-          {error && (
+          {/* Alerts (Chat workspace only; JDLX Vibe renders its own isolated notice banner) */}
+          {!isVibeMode && error && (
             <div className="mb-6 p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-400 text-sm flex items-center gap-3">
               <AlertTriangle className="w-5 h-5 shrink-0" />
               <span>{error}</span>
             </div>
           )}
-          {success && (
+          {!isVibeMode && success && (
             <div className="mb-6 p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-sm flex items-center gap-3">
               <CheckCircle2 className="w-5 h-5 shrink-0" />
               <span>{success}</span>
             </div>
           )}
-          {isSuperAdmin && settingsRateLimitsDisabled && (
+          {!isVibeMode && isSuperAdmin && settingsRateLimitsDisabled && (
             <div className="mb-6 p-4 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-200 text-sm flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-start gap-3">
                 <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
@@ -5613,11 +5685,13 @@ export default function AdminPanel({
             </>
           )}
 
-          {/* ── JDLX Vibe ── */}
-          {activeSection === 'vibe' && (
-            <Suspense fallback={<div className="p-8 text-center text-xs text-slate-400">Loading JDLX Vibe Admin…</div>}>
-              <VibeAdminSection />
-            </Suspense>
+          {/* ── JDLX Vibe (standalone workspace) ── */}
+          {isVibeMode && (
+            <div className="mx-auto w-full max-w-7xl">
+              <Suspense fallback={<div className="p-8 text-center text-xs text-slate-400">Loading JDLX Vibe Admin…</div>}>
+                <VibeAdminSection />
+              </Suspense>
+            </div>
           )}
 
           {activeSection === 'services' && (

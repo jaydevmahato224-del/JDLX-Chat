@@ -1,13 +1,17 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useSyncExternalStore } from 'react'
 import { Crown, Flag, Pause, Play, Plus, SkipForward, UserPlus, X } from 'lucide-react'
 import toast from 'react-hot-toast'
 import AvatarImage from '../components/AvatarImage'
 import { useChatStore } from '../store/useChatStore'
 import { command, openMusic, resumeRoom, useSocial } from './socialStore'
 import { roomPosition } from './socialCore'
+import { vibePlayer } from './useVibePlayerStore'
 import { formatSeconds } from './vibeHelpers'
 import { TogetherOptions } from './VibeTogether'
 import VibeArtwork from './VibeArtwork'
+
+const subscribePlayer = fn => vibePlayer.subscribe(fn)
+const getPlayerError = () => vibePlayer.getState().error
 
 function Timeline({ room, host, run }) {
   const [, tick] = useState(0)
@@ -65,6 +69,7 @@ export default function ListeningRoom({ room, uid, busy }) {
   const controls = host && !room.held && !room.waiting
   const [confirmEnd, setConfirmEnd] = useState(false)
   const connection = useSocial(s => s.connection)
+  const playerError = useSyncExternalStore(subscribePlayer, getPlayerError, getPlayerError)
   const [report, setReport] = useState(null)
   const run = (action, params) => command(action, params).catch(e => toast.error(e.message))
   const panel = view => openMusic(view, { back: { view: 'room' } })
@@ -73,10 +78,16 @@ export default function ListeningRoom({ room, uid, busy }) {
     if (ok) { setReport(null); toast.success('Report sent for review') }
     else toast.error('Could not send report.')
   }
+  const isTapPrompt = playerError && /^Tap play/i.test(playerError)
   return <>
     <RoomArt key={room.track_id} track={room.track} />
     <div className="vs-sync" role="status" data-live={connection === 'In sync'}>{connection} · {room.members.length} listening</div>
     <Timeline room={room} host={controls} run={run} />
+    {playerError && room.playing && (
+      <small role={isTapPrompt ? 'status' : 'alert'} className={isTapPrompt ? undefined : 'vs-end'}>
+        {playerError}
+      </small>
+    )}
     {connection === 'Tap to resume' && <button className="vs-primary" type="button" onClick={resumeRoom}>Tap to resume audio</button>}
     {controls && <div className="vs-row vs-transport">
       <button className="vs-link" type="button" onClick={() => panel('change')}>Change song</button>

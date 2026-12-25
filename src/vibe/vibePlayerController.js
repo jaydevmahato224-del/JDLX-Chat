@@ -210,7 +210,7 @@ export class VibePlayerController {
           return
         }
         if (this._audio.paused) return
-        if (this._room?.together) this._ramp(this._roomVolume, 400)
+        if (this._room?.together) this._ramp(this._roomVolume || 1, 400)
         if (this._state.currentTrack) {
           this._emit({ status: 'playing', error: null, isRefreshingUrl: false })
         }
@@ -506,7 +506,10 @@ export class VibePlayerController {
   // Some mobile engines keep volume under hardware control. Always run the
   // pause callback, even if the media element rejects a volume change.
   _ramp(target, duration, done) {
-    clearInterval(this._fadeTimer)
+    if (this._fadeTimer) {
+      clearInterval(this._fadeTimer)
+      this._fadeTimer = null
+    }
     const audio = this._audio
     const from = audio?.volume
     if (!Number.isFinite(from) || from === target) return done?.()
@@ -516,6 +519,7 @@ export class VibePlayerController {
       try { audio.volume = from + (target - from) * t * t * (3 - 2 * t) } catch { /* hardware volume */ }
       if (t >= 1) {
         clearInterval(this._fadeTimer)
+        this._fadeTimer = null
         done?.()
       }
     }, 16)
@@ -523,7 +527,10 @@ export class VibePlayerController {
 
   _prepareRoomAudio(audio) {
     if (!this._room?.together || !audio) return
-    clearInterval(this._fadeTimer)
+    if (this._fadeTimer) {
+      clearInterval(this._fadeTimer)
+      this._fadeTimer = null
+    }
     audio.muted = Boolean(this._room.muted)
     try { audio.volume = 0 } catch { /* hardware volume */ }
   }
@@ -537,7 +544,10 @@ export class VibePlayerController {
   }
 
   _clearRoomAudio() {
-    clearInterval(this._fadeTimer)
+    if (this._fadeTimer) {
+      clearInterval(this._fadeTimer)
+      this._fadeTimer = null
+    }
     this._youtubeMuted = false
     if (this._youtube) {
       try { this._youtube.setMuted(false) } catch { /* optional */ }
@@ -545,7 +555,7 @@ export class VibePlayerController {
     if (!this._room?.together || !this._audio) return
     this._audio.pause()
     this._audio.muted = false
-    try { this._audio.volume = this._roomVolume } catch { /* hardware volume */ }
+    try { this._audio.volume = this._roomVolume || 1 } catch { /* hardware volume */ }
     const ms = this._getMediaSession()
     if (ms) { try { ms.metadata = null } catch { /* optional */ } }
   }
@@ -554,7 +564,10 @@ export class VibePlayerController {
     if (!value && !this._socialSuspended) return
     this._socialSuspended = Boolean(value)
     if (this._room?.together) {
-      clearInterval(this._fadeTimer)
+      if (this._fadeTimer) {
+        clearInterval(this._fadeTimer)
+        this._fadeTimer = null
+      }
       if (!value && this._state.status === 'playing') this.pause()
     }
     if (value && this._state.currentTrack?.social) {
@@ -576,7 +589,7 @@ export class VibePlayerController {
       this._parked = this._beforeStatus || this._queueSnapshot()
       this.stopAndReset()
       this._room = room
-      if (room.together) this._roomVolume = this._audio?.volume ?? 1
+      if (room.together) this._roomVolume = this._audio?.volume > 0 ? this._audio.volume : 1
     } else if (this._room) {
       this._clearRoomAudio()
       this._room = null
@@ -783,6 +796,16 @@ export class VibePlayerController {
         await maybePromise
       }
       if (token !== this._playToken) return
+      if (this._state.offline || (this._socialSuspended && track.social)) {
+        this.pause()
+        return
+      }
+      this._gestureRetryUntil = 0
+      // Guarantee Vibe Together volume ramps up even if a WebView resolved
+      // play() without emitting a fresh `playing` event after _prepareRoomAudio.
+      if (this._room?.together && !audio.paused && !this._fadeTimer && audio.volume === 0) {
+        this._ramp(this._roomVolume || 1, 400)
+      }
       this._emit({ status: 'playing', error: null, isRefreshingUrl: false })
     } catch (err) {
       if (token !== this._playToken) return
@@ -852,7 +875,10 @@ export class VibePlayerController {
 
     // Never allow simultaneous B2 and YouTube audio playback.
     if (targetIsYouTube) {
-      clearInterval(this._fadeTimer)
+      if (this._fadeTimer) {
+        clearInterval(this._fadeTimer)
+        this._fadeTimer = null
+      }
       if (this._audio) {
         try { this._audio.pause() } catch { /* ignore */ }
       }
@@ -929,7 +955,10 @@ export class VibePlayerController {
   }
 
   pause() {
-    clearInterval(this._fadeTimer)
+    if (this._fadeTimer) {
+      clearInterval(this._fadeTimer)
+      this._fadeTimer = null
+    }
     this._clearYouTubeTimers()
     this._gestureRetryUntil = 0
     this._playToken += 1
@@ -1010,15 +1039,35 @@ export class VibePlayerController {
       try { audio.currentTime = target } catch { this._pendingSeekSeconds = target }
     }
     this._prepareRoomAudio(audio)
+    // Mark loading & clear stale error synchronously so socialStore.align()
+    // does not abort/restart an in-flight audio.play() or revert to Tap to resume.
+    this._emit({ status: 'loading', error: null, isRefreshingUrl: false })
     try {
       const maybePromise = audio.play()
       if (maybePromise && typeof maybePromise.then === 'function') {
         await maybePromise
       }
       if (token !== this._playToken) return
-      this._emit({ status: 'playing', error: null })
+      if (this._state.offline || (this._socialSuspended && track.social)) {
+        this.pause()
+        return
+      }
+      this._gestureRetryUntil = 0
+      if (this._room?.together && !audio.paused && !this._fadeTimer && audio.volume === 0) {
+        this._ramp(this._roomVolume || 1, 400)
+      }
+      this._emit({ status: 'playing', error: null, isRefreshingUrl: false })
     } catch (err) {
       if (token !== this._playToken) return
+      if (err?.name === 'NotAllowedError') {
+        this._gestureRetryUntil = this._now() + 8000
+        this._emit({
+          status: 'paused',
+          error: 'Tap play to start streaming.',
+          isRefreshingUrl: false,
+        })
+        return
+      }
       if (err?.name === 'AbortError') return
       await this.playTrack(track, this._state.queue, { startSeconds: target })
     }
@@ -1131,7 +1180,10 @@ export class VibePlayerController {
   }
 
   stopAndReset() {
-    clearInterval(this._fadeTimer)
+    if (this._fadeTimer) {
+      clearInterval(this._fadeTimer)
+      this._fadeTimer = null
+    }
     this._beforeStatus = null
     this.setRate()
     this._playToken += 1

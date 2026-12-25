@@ -141,3 +141,44 @@ test('chat/vibe switches replace history and mobile chat rooms intercept back ge
   assert.match(conv, /jdlxChatView: 'room'/)
   assert.match(conv, /if \(typeof window === 'undefined' \|\| isCapacitorNative\(\)\) return/)
 })
+
+test('VibeBottomNav renders collapsed to only the current section with inert glass drawer', async () => {
+  const { createRequire } = await import('node:module')
+  const { fileURLToPath } = await import('node:url')
+  const { build } = await import('esbuild')
+  const React = (await import('react')).default
+  const { renderToStaticMarkup } = await import('react-dom/server')
+  const res = await build({
+    entryPoints: [fileURLToPath(new URL('./VibeBottomNav.jsx', import.meta.url))],
+    bundle: true,
+    write: false,
+    format: 'cjs',
+    platform: 'node',
+    jsx: 'automatic',
+    logLevel: 'silent',
+    external: ['react', 'react/jsx-runtime', 'lucide-react'],
+    plugins: [{
+      name: 'stub-css',
+      setup(b) {
+        b.onLoad({ filter: /\.css$/ }, () => ({ contents: '', loader: 'js' }))
+      },
+    }],
+  })
+  const mod = { exports: {} }
+  const req = createRequire(import.meta.url)
+  new Function('require', 'module', 'exports', res.outputFiles[0].text)(req, mod, mod.exports)
+  const VibeBottomNav = mod.exports.default
+
+  const vibeHtml = renderToStaticMarkup(React.createElement(VibeBottomNav, { activeRoute: 'vibe', isLight: false }))
+  assert.match(vibeHtml, /data-expanded="false"/)
+  assert.match(vibeHtml, /aria-current="page"[^>]*aria-expanded="false"/)
+  assert.match(vibeHtml, /Vibe<\/span>/)
+  assert.match(vibeHtml, /class="jdlx-vibe-nav-drawer" data-open="false" inert=""/)
+  assert.match(vibeHtml, /aria-label="Switch to Chats"/)
+
+  const chatHtml = renderToStaticMarkup(React.createElement(VibeBottomNav, { activeRoute: 'chat', isLight: true }))
+  assert.match(chatHtml, /data-theme="light"/)
+  assert.match(chatHtml, /data-expanded="false"/)
+  assert.match(chatHtml, /Chats<\/span>/)
+  assert.match(chatHtml, /aria-label="Switch to Vibe"/)
+})
