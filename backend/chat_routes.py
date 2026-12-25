@@ -12435,7 +12435,49 @@ def chat_incoming_call():
         call = cursor.fetchone()
         group_calls = _group_call_invites_for_user(cursor, my_id, now)
         if not call:
-            return success_response({"state": "idle", "group_calls": group_calls}, "No incoming call")
+            # A live call this user is already part of: the app/PWA may have
+            # been closed or reloaded mid-call, so the in-memory call state is
+            # gone while the peer's heartbeat keeps the row alive. Report it so
+            # the client can show a rejoin flow instead of leaving the peer on
+            # "Connecting…" forever. Stale rows are excluded the same way as
+            # /call/offer does (_call_is_stale): 5-minute heartbeat window and
+            # 4-hour hard cap.
+            cursor.execute(
+                """SELECT c.id, c.room_id, c.caller_id, c.callee_id, c.call_type,
+                          c.offer_sdp, c.answer_sdp, c.started_at, c.answered_at,
+                          u.name AS peer_name, u.username AS peer_username,
+                          u.profile_image AS peer_avatar
+                   FROM official_chat_calls c
+                   LEFT JOIN chat_users u
+                     ON u.id = CASE WHEN c.caller_id = ? THEN c.callee_id ELSE c.caller_id END
+                   JOIN official_chat_rooms r ON r.id = c.room_id
+                   WHERE c.state = 'active' AND r.room_type = 'direct'
+                     AND (c.caller_id = ? OR c.callee_id = ?)
+                     AND c.started_at IS NOT NULL
+                     AND c.last_seen IS NOT NULL AND c.last_seen >= ?
+                     AND c.started_at >= ?
+                   ORDER BY c.id DESC LIMIT 1""",
+                (my_id, my_id, my_id, now - 300, now - 14400),
+            )
+            active = cursor.fetchone()
+            if not active:
+                return success_response({"state": "idle", "group_calls": group_calls}, "No incoming call")
+            return success_response({
+                "call_id": active['id'],
+                "state": "active",
+                "room_id": active['room_id'],
+                "caller_id": active['caller_id'],
+                "callee_id": active['callee_id'],
+                "call_type": active['call_type'] or 'voice',
+                "offer_sdp": active['offer_sdp'],
+                "answer_sdp": active['answer_sdp'],
+                "started_at": active['started_at'],
+                "answered_at": active['answered_at'],
+                "caller_name": active['peer_name'],
+                "caller_username": active['peer_username'],
+                "caller_avatar": refresh_media_url(active['peer_avatar']) if active['peer_avatar'] else active['peer_avatar'],
+                "group_calls": group_calls,
+            }, "Active call")
         return success_response({
             "call_id": call['id'],
             "state": "ringing",
@@ -13578,6 +13620,56 @@ def chat_call_end(room_id):
                 except Exception as push_err:
                     logger.debug("Call end push skipped for %s: %s", peer_id, push_err)
         return success_response(None, "Call ended")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/rooms/<int:room_id>/call/rejoin', methods=['POST'])
+@chat_token_required
+@db_retry_on_transient
+def chat_call_rejoin(room_id):
+    """Signal that a participant reopened the app during a live call.
+
+    The surviving peer (the original caller) re-offers on the same row so the
+    rejoining device gets a fresh ICE negotiation. Only the other participant
+    is notified; the call row, its state, timing and history are untouched.
+    """
+    my_id = request.chat_user['user_id']
+    if not check_chat_rate_limit("call_rejoin", f"user_{my_id}", **_CALL_RATE_LIMIT):
+        return error_response("Too many call attempts. Please try again later.", 429)
+    data = request.get_json(silent=True) or {}
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            """SELECT c.id, c.caller_id, c.callee_id
+               FROM official_chat_calls c
+               JOIN official_chat_rooms r ON r.id = c.room_id
+               WHERE c.room_id = ? AND c.state = 'active'
+                 AND r.room_type = 'direct'
+                 AND (r.user_id = ? OR r.user_two_id = ?)
+                 AND c.id = COALESCE(?, c.id)
+               ORDER BY c.id DESC LIMIT 1""",
+            (room_id, my_id, my_id, str(data.get('call_id')) if data.get('call_id') is not None else None),
+        )
+        call = cursor.fetchone()
+        if not call:
+            return error_response("No active call to rejoin", 404)
+        other_id = call['callee_id'] if call['caller_id'] == my_id else call['caller_id']
+        cursor.execute(
+            "UPDATE official_chat_calls SET last_seen = ? WHERE id = ?",
+            (int(time.time()), call['id']),
+        )
+        conn.commit()
+        try:
+            broadcast_supabase_chat_event([(
+                f"chat_user_{other_id}",
+                "call_rejoin",
+                {"room_id": room_id, "call_id": call['id'], "from_user_id": my_id},
+            )])
+        except Exception as bcast_err:
+            logger.debug("Call rejoin broadcast failed for %s: %s", other_id, bcast_err)
+        return success_response({"call_id": call['id'], "state": "active"}, "Call rejoin requested")
     finally:
         conn.close()
 

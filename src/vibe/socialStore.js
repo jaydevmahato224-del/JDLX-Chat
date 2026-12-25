@@ -4,7 +4,8 @@ import { useChatStore } from '../store/useChatStore'
 import { buildAccountPrefKey } from '../utils/accountPrefsStorage'
 import { vibePlayer } from './useVibePlayerStore'
 import { musicApi, normalizeVibeTrack } from './vibeApi'
-import { canRetryTransport, clockSample, driftCorrection, roomPosition, togetherMessage } from './socialCore'
+import { canRetryTransport, clockSample, driftCorrection, roomPosition, togetherMessage,
+  togetherTarget, togetherSyncDecision, TOGETHER_SEEK_COOLDOWN_MS } from './socialCore'
 import { entryPlayback, pairContext } from './together'
 
 const initial = { panel: null, room: null, connection: '', busy: false, profileVersion: 0,
@@ -46,6 +47,10 @@ export function profileChanged() {
 }
 
 const seekThreshold = Math.max(0.6, Math.min(4, Number(import.meta.env.VITE_VIBE_DRIFT_SECONDS) || 1.2))
+const rawTogetherDelay = Number(import.meta.env.VITE_VIBE_SYNC_DELAY_SECONDS)
+const togetherSyncDelayMs = (Number.isFinite(rawTogetherDelay)
+  ? Math.max(0, Math.min(3, rawTogetherDelay))
+  : 0.7) * 1000
 const MAX_SYNC_AGE_MS = 35000
 let generation = 0
 let syncing = false
@@ -54,6 +59,8 @@ let finishing = false
 let needTap = false
 let lastSync = 0
 let lastAligned = 0
+let lastSeekAt = 0
+let lastBufferingAt = 0
 let stalledSince = 0
 let suspended = false
 let reconnecting = false
@@ -78,7 +85,7 @@ function disconnect() {
   clearTimeout(scheduledStart)
   holdPending = autoReady = leftChat = false
   syncing = refreshPending = finishing = needTap = reconnecting = false
-  lastSync = lastAligned = stalledSince = 0
+  lastSync = lastAligned = lastSeekAt = lastBufferingAt = stalledSince = 0
   vibePlayer.setRoom(null)
   set({ room: null, busy: false, connection: '', panel: null, away: false, muted: false,
     lyricsHidden: false, deliveryFailed: false })
@@ -133,9 +140,10 @@ function align() {
     const track = { ...room.track, social: { use: 'listen', subject: room.id, ...scoped(room) } }
     vibePlayer.playTrack(track, [track], { startSeconds, startAt })
   }
-  const delay = room.anchor_ms - (performance.now() + room.offset)
+  const lagMs = direct ? togetherSyncDelayMs : 0
+  const delay = room.anchor_ms + lagMs - (performance.now() + room.offset)
   if (direct && delay > 0) {
-    if (!same && !needTap) playNew(room.position_ms / 1000, room.anchor_ms - room.offset)
+    if (!same && !needTap) playNew(room.position_ms / 1000, room.anchor_ms + lagMs - room.offset)
     else if (state.status === 'playing' || state.status === 'buffering') vibePlayer.pause()
     setConnection('Starting together')
     scheduledStart = setTimeout(align, Math.ceil(delay))
@@ -150,14 +158,17 @@ function align() {
     setConnection('Tap to resume')
     return
   }
-  const target = roomPosition(room, performance.now())
+  const now = performance.now()
+  const target = direct ? togetherTarget(room, now, lagMs) : roomPosition(room, now)
   if (room.track.duration_ms && target * 1000 >= room.track.duration_ms) {
     ended()
     return
   }
   if (!same) {
     setConnection('Synchronizing')
-    playNew(target, direct ? performance.now() : null)
+    lastSeekAt = 0
+    lastBufferingAt = 0
+    playNew(target, direct ? now : null)
     return
   }
   if (state.error) {
@@ -169,16 +180,37 @@ function align() {
   } else if (state.status === 'playing') {
     stalledSince = 0
     const delta = target - state.currentTime
-    const { seek, rate } = driftCorrection(delta, seekThreshold)
-    vibePlayer.setRate(rate)
-    if (seek && performance.now() - lastAligned > 1600) {
-      lastAligned = performance.now()
-      vibePlayer.seekTo(target, true)
+    if (direct) {
+      // Smooth catch-up: a fresh seek or a buffer stall starts a cooldown
+      // during which drift is corrected by playback rate only, so a slow
+      // stream cannot enter a seek -> buffer -> seek loop.
+      const { seek, rate } = togetherSyncDecision({
+        delta,
+        threshold: seekThreshold,
+        sinceSeekMs: lastSeekAt ? now - lastSeekAt : Infinity,
+        sinceBufferMs: lastBufferingAt ? now - lastBufferingAt : Infinity,
+        cooldownMs: TOGETHER_SEEK_COOLDOWN_MS,
+      })
+      vibePlayer.setRate(rate)
+      if (seek && now - lastAligned > 1600 && now - lastSeekAt >= 1600) {
+        lastAligned = now
+        lastSeekAt = now
+        vibePlayer.seekTo(target, true)
+      }
+      setConnection(reconnecting ? 'Reconnecting' : seek || Math.abs(delta) >= 0.25 ? 'Synchronizing' : 'In sync')
+    } else {
+      const { seek, rate } = driftCorrection(delta, seekThreshold)
+      vibePlayer.setRate(rate)
+      if (seek && now - lastAligned > 1600) {
+        lastAligned = now
+        vibePlayer.seekTo(target, true)
+      }
+      setConnection(reconnecting ? 'Reconnecting' : seek ? 'Synchronizing' : 'In sync')
     }
-    setConnection(reconnecting ? 'Reconnecting' : seek || (direct && Math.abs(delta) >= 0.25) ? 'Synchronizing' : 'In sync')
   } else {
     setConnection('Buffering')
     stalledSince ||= performance.now()
+    lastBufferingAt = performance.now()
     if (performance.now() - stalledSince > 18000) {
       vibePlayer.pause()
       needTap = true
@@ -200,7 +232,10 @@ export async function resumeRoom() {
   stalledSince = 0
   if (state.currentTrack?.id !== room.track_id) return align()
   set({ connection: 'Synchronizing' })
-  return vibePlayer.togglePlayPause(true, roomPosition(room, performance.now()))
+  const target = room.mode === 'together'
+    ? togetherTarget(room, performance.now(), togetherSyncDelayMs)
+    : roomPosition(room, performance.now())
+  return vibePlayer.togglePlayPause(true, target)
 }
 
 function receive(data, start) {
@@ -210,6 +245,8 @@ function receive(data, start) {
   if (!prev || prev.host_id !== data.host_id || prev.track_id !== data.track_id || prev.anchor_ms !== data.anchor_ms || !data.playing) {
     finishing = false
     stalledSince = 0
+    lastSeekAt = 0
+    lastBufferingAt = 0
   }
   if (prev && prev.track_id !== data.track_id) needTap = false
   reconnecting = false

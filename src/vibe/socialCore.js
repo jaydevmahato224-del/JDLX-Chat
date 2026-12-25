@@ -50,6 +50,43 @@ export function driftCorrection(delta, threshold = 1.2) {
   return { seek: false, rate: 1 + Math.sign(delta) * 0.035 }
 }
 
+// Vibe Together plays slightly behind the live room timeline. Both devices use
+// the same cushion, so they stay in sync with each other while small stalls and
+// jitter no longer force immediate seeks.
+export const TOGETHER_SYNC_DELAY_MS = 700
+export const TOGETHER_SEEK_COOLDOWN_MS = 6000
+export const TOGETHER_BIG_JUMP_SECONDS = 6
+
+export function togetherTarget(room, localNow, delayMs = TOGETHER_SYNC_DELAY_MS) {
+  const base = roomPosition(room, localNow)
+  // A paused room resumes from its stored position, not behind it.
+  if (!room?.playing || !(delayMs > 0)) return base
+  return Math.max(0, base - delayMs / 1000)
+}
+
+// Keep a shared room smooth on unstable streams: seek only for a real error
+// while the player is settled, and let playback rate absorb smaller drift.
+// A seek right after a seek or a buffer stall used to re-trigger buffering in
+// a loop, which is what made the song stop and start repeatedly.
+export function togetherSyncDecision({
+  delta,
+  threshold = 1.2,
+  sinceSeekMs = Infinity,
+  sinceBufferMs = Infinity,
+  cooldownMs = TOGETHER_SEEK_COOLDOWN_MS,
+  bigJumpSeconds = TOGETHER_BIG_JUMP_SECONDS,
+} = {}) {
+  const abs = Math.abs(delta || 0)
+  if (abs < 0.25) return { seek: false, rate: 1 }
+  const settling = sinceSeekMs < cooldownMs || sinceBufferMs < cooldownMs
+  if (abs >= threshold && (!settling || abs >= bigJumpSeconds)) {
+    return { seek: true, rate: 1 }
+  }
+  const maxRate = abs >= 1 ? 0.08 : 0.04
+  const rate = 1 + Math.sign(delta) * Math.min(maxRate, Math.max(0.015, abs * 0.05))
+  return { seek: false, rate }
+}
+
 // A join can race a host gesture. Retry once only when all the transport
 // fields still match the timeline that the host actually saw.
 export function canRetryTransport(action, before, after) {

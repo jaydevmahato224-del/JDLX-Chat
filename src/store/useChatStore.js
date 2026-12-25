@@ -360,6 +360,7 @@ let callRestartAnswerInFlight = false
 let callRestartTimer = null
 let callDisconnectedSince = 0
 let callDisconnectedTimer = null
+let callRejoinRetryTimer = null
 // The offer SDP the callee last answered (raw, as stored by the backend), so a
 // changed offer_sdp on a later poll is recognised as a restart offer.
 let callAppliedOfferSdp = null
@@ -378,6 +379,7 @@ let callVideoGoodStreak = 0
 const clearCallRestartTimers = () => {
   if (callRestartTimer) { clearTimeout(callRestartTimer); callRestartTimer = null }
   if (callDisconnectedTimer) { clearTimeout(callDisconnectedTimer); callDisconnectedTimer = null }
+  if (callRejoinRetryTimer) { clearTimeout(callRejoinRetryTimer); callRejoinRetryTimer = null }
 }
 
 const resetCallRestartState = () => {
@@ -582,6 +584,15 @@ const parseIceCandidate = (raw) => {
     }
   }
   return { candidate: text }
+}
+
+// Server call timestamps may be epoch seconds, epoch milliseconds or ISO.
+const callEpochMs = (value) => {
+  if (value === null || value === undefined || value === '') return null
+  const num = Number(value)
+  if (Number.isFinite(num) && num > 0) return num < 1e12 ? num * 1000 : num
+  const parsed = new Date(value).getTime()
+  return Number.isFinite(parsed) ? parsed : null
 }
 
 // iOS Home Screen web apps do not persist the getUserMedia permission. Once a
@@ -1909,6 +1920,7 @@ export const useChatStore = create((set, get) => ({
   reconnectInQuietHours: false,
   // ── Voice / Video call state ──
   activeCall: null,            // { roomId, callType, callerId, calleeId, state, ... }
+  callRejoinOffer: null,       // live call found on the server after an app/PWA reopen
   callLocalStream: null,       // MediaStream (mic)
   callRemoteStream: null,      // MediaStream (peer audio)
   callPeerConnection: null,    // RTCPeerConnection
@@ -6056,6 +6068,10 @@ export const useChatStore = create((set, get) => ({
           })
           .on('broadcast', { event: 'call_ended' }, (ev) => {
             wakeCallWatcher()
+            const rejoin = get().callRejoinOffer
+            if (rejoin && ev?.payload?.call_id && sameId(rejoin.callId, ev.payload.call_id)) {
+              set({ callRejoinOffer: null })
+            }
             const targetRoomId = ev?.payload?.room_id || get().activeRoomId
             if (targetRoomId && sameId(get().activeRoomId, targetRoomId)) {
               get().fetchRoomCalls(targetRoomId).catch(() => {})
@@ -6133,6 +6149,22 @@ export const useChatStore = create((set, get) => ({
             if (payload.room_id && String(payload.room_id) !== String(call.roomId)) return
             if (payload.call_id && !sameId(call.callId, payload.call_id)) return
             get().applyCallRestartOffer(payload.offer_sdp)
+          })
+          .on('broadcast', { event: 'call_rejoin' }, (ev) => {
+            // The other participant reopened the app mid-call and needs a
+            // fresh negotiation. Only the original caller can re-offer; a
+            // rejoining callee waits for that restart offer to answer it.
+            const payload = ev?.payload || {}
+            const call = get().activeCall
+            const myId = get().chatUser?.id
+            if (!call || !myId || call.state !== 'active') return
+            if (payload.room_id && String(payload.room_id) !== String(call.roomId)) return
+            if (payload.call_id && !sameId(call.callId, payload.call_id)) return
+            if (String(call.callerId) !== String(myId)) return
+            if (payload.from_user_id && sameId(payload.from_user_id, myId)) return
+            callRestartAttempts = 0
+            callRestartInFlight = false
+            get().attemptCallIceRestart('rejoin', true)
           })
           .on('broadcast', { event: 'call_ice' }, (ev) => {
             const payload = ev?.payload || {}
@@ -7048,6 +7080,7 @@ export const useChatStore = create((set, get) => ({
     switchingCallCamera = false
     set({
       activeCall: null,
+      callRejoinOffer: null,
       callIsMuted: false,
       callSpeakerMode: CALL_SPEAKER_MODES.LOUD,
       callIsSpeakerOn: true,
@@ -7226,6 +7259,7 @@ export const useChatStore = create((set, get) => ({
               : {}
           ))
         }
+        if (callRejoinRetryTimer) { clearTimeout(callRejoinRetryTimer); callRejoinRetryTimer = null }
         get().startCallTimer()
       }
       return
@@ -7270,26 +7304,84 @@ export const useChatStore = create((set, get) => ({
   // callee re-answer (applyCallRestartOffer). Runs only from a stable
   // signaling state; while ringing (have-local-offer) it waits and re-checks
   // instead of burning an attempt. Returns true when a restart offer posted.
-  attemptCallIceRestart: async (reason = 'failed') => {
+  attemptCallIceRestart: async (reason = 'failed', force = false) => {
     const pc = get().callPeerConnection
     const activeCall = get().activeCall
     const myId = get().chatUser?.id
     const token = get().chatToken
     if (!pc || !activeCall || !myId || !token || !activeCall.callId) return false
-    const effectiveState = resolveEffectiveCallState(pc.connectionState, pc.iceConnectionState)
+    const isCaller = String(activeCall.callerId) === String(myId)
+    // Retry path: an earlier restart offer was created locally but its POST
+    // failed. Re-post that same offer instead of waiting forever for a stable
+    // signaling state (which cannot return without the peer's answer).
+    if (
+      isCaller
+      && callRestartAttempts > 0
+      && pc.signalingState === 'have-local-offer'
+      && pc.localDescription?.type === 'offer'
+    ) {
+      callRestartInFlight = true
+      callRestartAttempts += 1
+      try {
+        const offerSdp = applyLowDataAudioSdp(pc.localDescription.sdp)
+        const res = await apiFetch(`/chat/rooms/${activeCall.roomId}/call/offer`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${get().chatToken || token}`
+          },
+          body: JSON.stringify({
+            call_type: activeCall.callType || 'voice',
+            offer_sdp: offerSdp,
+            call_id: activeCall.callId,
+            restart: true,
+          }),
+          timeoutMs: 12000,
+        })
+        const json = await res.json().catch(() => null)
+        if (!res.ok || !json?.success) {
+          throw new Error(json?.error || json?.message || 'Call restart offer failed')
+        }
+        if (get().callPeerConnection !== pc || !get().activeCall) return false
+        callAppliedOfferSdp = offerSdp
+        activeCallIceBatcher?.flush()
+        return true
+      } catch (e) {
+        console.warn('call ICE restart offer retry failed:', e)
+        callRestartInFlight = false
+        if (callRestartAttempts < CALL_ICE_RESTART_MAX_ATTEMPTS && get().activeCall) {
+          if (callRestartTimer) clearTimeout(callRestartTimer)
+          callRestartTimer = setTimeout(() => {
+            callRestartTimer = null
+            get().attemptCallIceRestart(reason, force)
+          }, iceRestartRetryDelayMs(callRestartAttempts))
+        } else if (get().activeCall) {
+          get().endCall({ reason: 'failed' })
+        }
+        return false
+      } finally {
+        callRestartInFlight = false
+      }
+    }
+    // force=true is used when a peer rejoined mid-call: the connection may
+    // still look healthy/connecting, but a fresh offer is required for the
+    // rebuilt peer connection to connect.
+    const effectiveState = force
+      ? 'failed'
+      : resolveEffectiveCallState(pc.connectionState, pc.iceConnectionState)
     const decision = decideIceRestart({
       connectionState: effectiveState,
       signalingState: pc.signalingState,
       attempts: callRestartAttempts,
       inFlight: callRestartInFlight,
-      isCaller: String(activeCall.callerId) === String(myId),
+      isCaller,
     })
     if (decision.action === 'none') return false
     if (decision.action === 'wait') {
       if (callRestartTimer) clearTimeout(callRestartTimer)
       callRestartTimer = setTimeout(() => {
         callRestartTimer = null
-        get().attemptCallIceRestart(reason)
+        get().attemptCallIceRestart(reason, force)
       }, decision.delayMs)
       return false
     }
@@ -7357,13 +7449,16 @@ export const useChatStore = create((set, get) => ({
         ? resolveEffectiveCallState(pc.connectionState, pc.iceConnectionState)
         : 'closed'
       const stillDown = curState === 'failed' || curState === 'disconnected'
-      if (stillDown && callRestartAttempts < CALL_ICE_RESTART_MAX_ATTEMPTS && get().activeCall) {
+      // A forced rejoin offer starts from a fresh connection that may still
+      // report 'new'/'connecting', so keep its normal retry budget too.
+      const needsRetry = force || stillDown
+      if (needsRetry && callRestartAttempts < CALL_ICE_RESTART_MAX_ATTEMPTS && get().activeCall) {
         if (callRestartTimer) clearTimeout(callRestartTimer)
         callRestartTimer = setTimeout(() => {
           callRestartTimer = null
-          get().attemptCallIceRestart(reason)
+          get().attemptCallIceRestart(reason, force)
         }, iceRestartRetryDelayMs(callRestartAttempts))
-      } else if (stillDown && curState === 'failed' && get().activeCall) {
+      } else if (needsRetry && (curState === 'failed' || force) && get().activeCall) {
         get().endCall({ reason: 'failed' })
       }
       return false
@@ -8220,6 +8315,189 @@ export const useChatStore = create((set, get) => ({
     }
   },
 
+  // Rejoin a live call after the app/PWA was closed or reloaded mid-call.
+  // The server row is still 'active' (the peer's poll keeps the heartbeat),
+  // but this device has no RTCPeerConnection, so rebuild media and force a
+  // fresh ICE negotiation on the same row. The original caller re-offers; a
+  // rejoining callee asks the caller to re-offer via /call/rejoin.
+  rejoinCall: async () => {
+    const { chatToken, chatUser, callRejoinOffer, activeCall } = get()
+    if (!chatToken || !chatUser) return { success: false, error: 'Not signed in' }
+    if (activeCall) return { success: false, error: 'You are already in a call' }
+    const offer = callRejoinOffer
+    if (!offer?.roomId || !offer.callId) return { success: false, error: 'No call to rejoin' }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return { success: false, error: 'You are offline. Turn on mobile data or Wi-Fi to rejoin the call.' }
+    }
+    const roomId = offer.roomId
+    const myId = chatUser.id
+    const isCaller = sameId(offer.callerId, myId)
+    const isVideo = offer.callType === 'video'
+    const startGeneration = ++callStartGeneration
+
+    set({
+      activeCall: {
+        roomId,
+        callId: offer.callId,
+        callType: offer.callType || 'voice',
+        callerId: offer.callerId,
+        calleeId: offer.calleeId || null,
+        state: 'active',
+        startedAt: offer.startedAt || Date.now(),
+        peerName: offer.peerName || null,
+        peerAvatar: offer.peerAvatar || null,
+        _connecting: false,
+        _rejoining: true
+      },
+      callRejoinOffer: null,
+      callIsMinimized: false,
+      callTimerSeconds: offer.answeredAt
+        ? Math.max(0, Math.floor((Date.now() - offer.answeredAt) / 1000))
+        : 0
+    })
+    unlockRemoteAudio()
+    unlockSounds()
+    stopAllCallSounds()
+
+    const restoreOffer = () => {
+      if (get().activeCall && sameId(get().activeCall.callId, offer.callId)) {
+        get().cleanupCallResources()
+        set({ callRejoinOffer: offer })
+      }
+    }
+
+    const iceServersPromise = get().fetchCallIceServers()
+    let localStream
+    try {
+      localStream = await acquireCallMedia(isVideo, () => startGeneration === callStartGeneration)
+    } catch (e) {
+      iceServersPromise.catch(() => {})
+      restoreOffer()
+      return { success: false, error: describeCallMediaError(e, isVideo) }
+    }
+    const iceServers = await iceServersPromise
+    if (startGeneration !== callStartGeneration) {
+      localStream.getTracks().forEach((t) => { try { t.stop() } catch {} })
+      return { success: false, error: 'Call cancelled' }
+    }
+    set({
+      callLocalStream: localStream,
+      callIsMuted: false,
+      callIsCameraOff: false,
+      callCameraFacing: 'user',
+      callIsMinimized: false
+    })
+    startCallOutput(get, isVideo)
+
+    try {
+      const iceBatcher = createIceBatcher(roomId, () => get().chatToken || chatToken, () => offer.callId)
+      activeCallIceBatcher = iceBatcher
+      const pc = get().createCallPeerConnection(
+        null,
+        (candidate) => {
+          const payload = serializeIceCandidate(candidate)
+          if (payload) iceBatcher.add(payload)
+        },
+        (state) => get().handleCallPeerConnectionState(state),
+        iceServers
+      )
+      set({ callPeerConnection: pc })
+      localStream.getTracks().forEach((t) => pc.addTrack(t, localStream))
+
+      // Fresh negotiation bookkeeping. A rejoining caller ignores the old
+      // answer; a rejoining callee ignores the stored old offer and waits for
+      // the caller's fresh restart offer.
+      callAnswerApplied = false
+      callLastAppliedAnswerSdp = isCaller ? (offer.answerSdp || null) : null
+      callAppliedOfferSdp = isCaller ? null : (offer.offerSdp || null)
+      callRestartPostedAnswerSdp = null
+      callRestartAnswerInFlight = false
+      appliedCallCandidates.clear()
+      pendingCallCandidates.length = 0
+
+      get().pollCallState(roomId, isCaller)
+
+      if (isCaller) {
+        callRestartAttempts = 0
+        callRestartInFlight = false
+        callDisconnectedSince = 0
+        clearCallRestartTimers()
+        await get().attemptCallIceRestart('rejoin', true)
+      } else {
+        const res = await apiFetch(`/chat/rooms/${roomId}/call/rejoin`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${get().chatToken || chatToken}`
+          },
+          body: JSON.stringify({ call_id: offer.callId }),
+          timeoutMs: 12000,
+        })
+        const json = await res.json().catch(() => null)
+        if (res.status === 404) {
+          restoreOffer()
+          return { success: false, error: 'This call has already ended.' }
+        }
+        // A transient signaling failure still keeps the call screen; the peer
+        // may also be retrying its own ICE restart.
+        if (!res.ok || !json?.success) {
+          console.warn('rejoin call signal failed:', json?.error || res.status)
+        }
+        // The broadcast has no state poll fallback like call_offer does, so
+        // re-send the wake-up a couple of times if the call is still not up.
+        const scheduleRejoinRetry = (attempt) => {
+          if (attempt >= 2) return
+          if (callRejoinRetryTimer) clearTimeout(callRejoinRetryTimer)
+          callRejoinRetryTimer = setTimeout(async () => {
+            callRejoinRetryTimer = null
+            const state = get()
+            if (!state.activeCall || !sameId(state.activeCall.callId, offer.callId)) return
+            if (state.callConnectionState === 'connected') return
+            try {
+              const retryRes = await apiFetch(`/chat/rooms/${roomId}/call/rejoin`, {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${get().chatToken || chatToken}`
+                },
+                body: JSON.stringify({ call_id: offer.callId }),
+                timeoutMs: 12000,
+              })
+              if (retryRes.status === 404) return
+            } catch { /* next retry covers a weak link */ }
+            scheduleRejoinRetry(attempt + 1)
+          }, 4000)
+        }
+        scheduleRejoinRetry(0)
+      }
+      return { success: true }
+    } catch (e) {
+      console.warn('rejoin call error:', e)
+      restoreOffer()
+      return { success: false, error: describeCallError(e, 'Could not rejoin the call') }
+    }
+  },
+
+  // Respond to the rejoin prompt. Default ends the server call so the peer
+  // does not stay stuck on "Connecting…".
+  dismissCallRejoin: async ({ endCall: shouldEnd = true } = {}) => {
+    const offer = get().callRejoinOffer
+    set({ callRejoinOffer: null })
+    if (!offer || !shouldEnd) return { success: true }
+    const token = get().chatToken
+    if (!token || !offer.roomId || !offer.callId) return { success: true }
+    try {
+      await postCallEnd(offer.roomId, token, offer.callId)
+    } catch (e) {
+      console.warn('end call from rejoin prompt error:', e)
+    }
+    set({ callHistoryFetchedAt: 0 })
+    if (sameId(get().activeRoomId, offer.roomId)) {
+      get().fetchRoomCalls(offer.roomId).catch(() => {})
+    }
+    return { success: true }
+  },
+
   // Long-poll the call state so the callee learns of the offer and both peers
   // stay in sync (answer / end / ICE candidates). The remote answer and ICE
   // candidates are applied exactly ONCE each — the backend returns the full
@@ -8890,6 +9168,34 @@ export const useChatStore = create((set, get) => ({
           if (endedRoomId && sameId(get().activeRoomId, endedRoomId)) {
             get().fetchRoomCalls(endedRoomId).catch(() => {})
           }
+        } else if (call.state === 'active' && call.call_id && !get().activeCall) {
+          // App/PWA reopened during a live call: the in-memory call is gone,
+          // but the server row is still active because the peer keeps it
+          // alive. Surface a rejoin prompt instead of staying silent.
+          const myId = get().chatUser?.id
+          const isParticipant = sameId(call.caller_id, myId) || sameId(call.callee_id, myId)
+          const existingOffer = get().callRejoinOffer
+          if (isParticipant && (!existingOffer || !sameId(existingOffer.callId, call.call_id))) {
+            const startedMs = callEpochMs(call.started_at)
+            const answeredMs = callEpochMs(call.answered_at)
+            set({
+              callRejoinOffer: {
+                callId: call.call_id,
+                roomId: call.room_id,
+                callType: call.call_type || 'voice',
+                callerId: call.caller_id,
+                calleeId: call.callee_id || null,
+                startedAt: startedMs || Date.now(),
+                answeredAt: answeredMs,
+                offerSdp: call.offer_sdp || null,
+                answerSdp: call.answer_sdp || null,
+                peerName: call.caller_name || call.caller_username || null,
+                peerAvatar: call.caller_avatar || null
+              }
+            })
+          }
+        } else if (get().callRejoinOffer && call.state !== 'active') {
+          set({ callRejoinOffer: null })
         }
         await waitForCallWatcherTick(CALL_WATCH_IDLE_MS)
       } catch (e) {

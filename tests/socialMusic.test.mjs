@@ -1,7 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { decryptMessageForRoom, encryptMessageForRoom } from '../src/utils/chatCrypto.js'
-import { availableUses, canRetryTransport, clockSample, driftCorrection, musicMessage, musicReference, roomPosition } from '../src/vibe/socialCore.js'
+import { availableUses, canRetryTransport, clockSample, driftCorrection, musicMessage, musicReference, roomPosition,
+  togetherTarget, togetherSyncDecision, TOGETHER_SYNC_DELAY_MS } from '../src/vibe/socialCore.js'
 import { VibePlayerController } from '../src/vibe/vibePlayerController.js'
 import { loadJsxModule } from './helpers/renderReact.mjs'
 
@@ -72,6 +73,27 @@ test('server timeline compensates for latency and unrelated clocks without seeki
   assert.equal(driftCorrection(0.8).seek,false)
   assert.ok(driftCorrection(-0.9).rate<1)
   assert.equal(driftCorrection(0.9,0.7).seek,true)
+})
+
+test('together playback uses a shared delay cushion and avoids a seek-buffer loop', () => {
+  const room = { server_ms: 900050, offset: 899850, anchor_ms: 899000, position_ms: 5000, playing: true, track }
+  const live = roomPosition(room, 2000)
+  assert.equal(togetherTarget(room, 2000, TOGETHER_SYNC_DELAY_MS), Math.max(0, live - 0.7))
+  // A paused room keeps its stored position instead of going behind it.
+  assert.equal(togetherTarget({ ...room, playing: false }, 2000, TOGETHER_SYNC_DELAY_MS), 5)
+
+  // Small drift is corrected by rate only, never by seeking.
+  assert.deepEqual(togetherSyncDecision({ delta: 0.1 }), { seek: false, rate: 1 })
+  const gentle = togetherSyncDecision({ delta: 0.8 })
+  assert.equal(gentle.seek, false)
+  assert.ok(gentle.rate > 1 && gentle.rate <= 1.08)
+  // Large drift seeks once the player is settled.
+  assert.deepEqual(togetherSyncDecision({ delta: 1.5, sinceSeekMs: 10000, sinceBufferMs: 10000 }), { seek: true, rate: 1 })
+  // Right after a seek or a buffer stall, catch up by rate instead of looping seeks.
+  assert.equal(togetherSyncDecision({ delta: 1.5, sinceSeekMs: 500 }).seek, false)
+  assert.equal(togetherSyncDecision({ delta: 1.5, sinceBufferMs: 500 }).seek, false)
+  // A very large jump (e.g. tab resumed after a long background) may still seek.
+  assert.equal(togetherSyncDecision({ delta: 9, sinceBufferMs: 500 }).seek, true)
 })
 
 test('social playback uses one audio element, scoped authorization, pause cancellation and queue restoration', async () => {

@@ -285,6 +285,7 @@ import { showNativeKeyboard } from '../utils/nativePlugins'
 import AppLockScreen from '../components/AppLockScreen'
 import AppLockPinModal from '../components/AppLockPinModal'
 import IncomingCallModal from '../components/IncomingCallModal'
+import CallRejoinModal from '../components/CallRejoinModal'
 import { playSound, setSoundEnabled } from '../utils/sounds'
 import CallScreen from '../components/CallScreen'
 import GroupCallScreen from '../components/GroupCallScreen'
@@ -20043,6 +20044,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
 
       {/* ── INCOMING CALL MODAL / ACTIVE CALL SCREEN ── */}
       <IncomingCallModal nickname={activeCallNickname} />
+      <CallRejoinModal />
       <CallScreen nickname={activeCallNickname} />
       <GroupCallScreen members={groupDetails?.members || []} onRefreshMembers={refreshGroupDetails} />
       <LocationShareSheet
