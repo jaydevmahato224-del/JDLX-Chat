@@ -147,8 +147,23 @@ export async function requestVibeStreamUrl(trackId, { signal, social, providers 
     }
   }
   if (!res.ok || !payload?.success || !data?.stream_url) {
-    const err = new Error(buildVibeErrorMessage(res.status, payload?.message || payload?.error))
+    const headerRetryRaw = res.headers?.get?.('retry-after')
+    const headerRetry = headerRetryRaw && /^\d+$/.test(headerRetryRaw.trim()) ? Number(headerRetryRaw.trim()) : 0
+    const bodyRetry = Number(data?.retry_after_seconds)
+    const retryAfterSeconds = Number.isFinite(bodyRetry) && bodyRetry > 0 ? Math.ceil(bodyRetry) : headerRetry
+    const resetAt = typeof data?.reset_at === 'string' ? data.reset_at : null
+    const limitType = typeof data?.limit_type === 'string' ? data.limit_type : null
+    const err = new Error(
+      buildVibeErrorMessage(res.status, payload?.message || payload?.error, {
+        retryAfterSeconds,
+        resetAt,
+        limitType,
+      })
+    )
     err.status = res.status
+    if (retryAfterSeconds > 0) err.retryAfterSeconds = retryAfterSeconds
+    if (resetAt) err.resetAt = resetAt
+    if (limitType) err.limitType = limitType
     throw err
   }
   const streamUrl = sanitizeHttpsUrl(data.stream_url)

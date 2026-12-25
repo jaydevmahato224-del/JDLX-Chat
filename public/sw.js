@@ -481,6 +481,26 @@ self.addEventListener('push', (event) => {
     };
 
     await self.registration.showNotification(title, options);
+
+    // Best-effort delivery ack when the tab/app is closed so the sender gets
+    // double ticks as soon as the push arrives. Uses the scoped HMAC
+    // `delivery_token` — never touches cookies, auth tokens, or IndexedDB.
+    if (payload.type === 'chat_message' && payload.room_id != null && payload.message_id != null && payload.delivery_token) {
+      const ackRoomId = encodeURIComponent(String(payload.room_id));
+      const ackMsgId = Number(payload.message_id);
+      if (ackRoomId && Number.isFinite(ackMsgId) && ackMsgId > 0) {
+        await fetch(`/api/chat/rooms/${ackRoomId}/delivered`, {
+          method: 'POST',
+          credentials: 'omit',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            max_id: ackMsgId,
+            delivery_token: String(payload.delivery_token),
+          }),
+          keepalive: true,
+        }).catch(() => {});
+      }
+    }
   })());
 });
 

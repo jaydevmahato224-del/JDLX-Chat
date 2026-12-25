@@ -63,7 +63,7 @@ from vibe.incompetech import IncompetechClient
 from vibe.wikimedia import ArchiveOrgClient, WikimediaCommonsClient
 from vibe.permissions import USES, grants, encode_grants, permitted_sql
 from vibe.lyrics import VERSION_SQL, update_lyrics
-from vibe.rate_limit import check_vibe_rate_limit
+from vibe.rate_limit import check_vibe_rate_limit, check_vibe_rate_limit_status
 from vibe.youtube import (
     B2_PROVIDER,
     YOUTUBE_PROVIDER,
@@ -200,6 +200,49 @@ def _attach_no_store(response_tuple):
     resp, code = response_tuple
     for key, val in _NO_STORE_HEADERS.items():
         resp.headers[key] = val
+    return resp, code
+
+
+def _format_reset_duration(seconds: int) -> str:
+    secs = max(1, int(seconds))
+    if secs < 60:
+        return f"{secs}s"
+    if secs < 3600:
+        return f"{(secs + 59) // 60} min"
+    hours, rem_mins = divmod(secs // 60, 60)
+    return f"{hours}h {rem_mins}m" if rem_mins else f"{hours}h"
+
+
+def _seconds_until_next_utc_day() -> tuple[int, str]:
+    now = datetime.datetime.now(datetime.timezone.utc)
+    tomorrow = (now + datetime.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return max(1, int((tomorrow - now).total_seconds())), tomorrow.isoformat().replace("+00:00", "Z")
+
+
+def _stream_rate_limit_response(
+    base_message: str,
+    retry_after_seconds: int,
+    *,
+    limit_type: str,
+    reset_at: str | None = None,
+):
+    secs = max(1, int(retry_after_seconds))
+    if not reset_at:
+        reset_at = (
+            datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=secs)
+        ).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    resp, code = _attach_no_store(
+        error_response(
+            f"{base_message} Try again in {_format_reset_duration(secs)}.",
+            429,
+            data={
+                "retry_after_seconds": secs,
+                "reset_at": reset_at,
+                "limit_type": limit_type,
+            },
+        )
+    )
+    resp.headers["Retry-After"] = str(secs)
     return resp, code
 
 
@@ -855,8 +898,13 @@ def create_stream_session(track_id: str):
     raw_providers = body["providers"] if "providers" in body else request.args.get("providers")
     allow_b2, allow_youtube = _resolve_client_providers(raw_providers, allow_youtube_context=True)
     if is_social:
-        if not check_vibe_rate_limit("social_stream", uid, max_requests=60, window_seconds=60):
-            return _attach_no_store(error_response("Please slow down.", 429))
+        allowed, retry_after = check_vibe_rate_limit_status("social_stream", uid, max_requests=60, window_seconds=60)
+        if not allowed:
+            return _stream_rate_limit_response(
+                "Too many streaming checks.",
+                retry_after,
+                limit_type="social_minute",
+            )
         from social_music import authorize_stream, MusicError
         try:
             use = authorize_stream(int(uid), safe_id, body["social"])
@@ -884,10 +932,30 @@ def create_stream_session(track_id: str):
         if blocked:
             return blocked
 
-        if not check_vibe_rate_limit("vibe_stream_min", uid, max_requests=int(settings["stream_rate_per_min"]), window_seconds=60):
-            return _attach_no_store(error_response("Streaming rate limit reached. Please wait a moment.", 429))
-        if not check_vibe_rate_limit("vibe_stream_hour", uid, max_requests=int(settings["stream_rate_per_hour"]), window_seconds=3600):
-            return _attach_no_store(error_response("Hourly streaming limit reached. Please try again later.", 429))
+        allowed, retry_after = check_vibe_rate_limit_status(
+            "vibe_stream_min",
+            uid,
+            max_requests=int(settings["stream_rate_per_min"]),
+            window_seconds=60,
+        )
+        if not allowed:
+            return _stream_rate_limit_response(
+                "Streaming rate limit reached.",
+                retry_after,
+                limit_type="minute",
+            )
+        allowed, retry_after = check_vibe_rate_limit_status(
+            "vibe_stream_hour",
+            uid,
+            max_requests=int(settings["stream_rate_per_hour"]),
+            window_seconds=3600,
+        )
+        if not allowed:
+            return _stream_rate_limit_response(
+                "Hourly streaming limit reached.",
+                retry_after,
+                limit_type="hourly",
+            )
 
         row = conn.execute(
             f"""
@@ -951,8 +1019,12 @@ def create_stream_session(track_id: str):
         ).fetchone()
         used_bytes = int(egress_row[0]) if egress_row and egress_row[0] is not None else 0
         if used_bytes + est_bytes > effective_cap:
-            return _attach_no_store(
-                error_response("Daily streaming bandwidth limit reached. Please try again tomorrow.", 429)
+            retry_after, reset_at = _seconds_until_next_utc_day()
+            return _stream_rate_limit_response(
+                "Daily streaming bandwidth limit reached.",
+                retry_after,
+                limit_type="daily_egress",
+                reset_at=reset_at,
             )
 
         b2 = BackblazeB2Client(b2_cfg)

@@ -4119,7 +4119,8 @@ export const useChatStore = create((set, get) => ({
                         last_message_type: latestMsg.deleted ? 'deleted' : (latestMsg.message_type || 'text'),
                         last_message_user_id: latestMsg.user_id,
                         last_message_sender_type: latestMsg.sender_type,
-                        last_message_is_read: !get().ghostSettings?.hide_read_receipts && Boolean(latestMsg.is_read)
+                        last_message_is_read: !get().ghostSettings?.hide_read_receipts && Boolean(latestMsg.is_read),
+                        last_msg_is_delivered: Boolean(latestMsg.is_delivered || latestMsg.is_read || c.last_msg_is_delivered)
                       }
                     : c
                 ),
@@ -4131,7 +4132,8 @@ export const useChatStore = create((set, get) => ({
                       last_message_type: latestMsg.deleted ? 'deleted' : (latestMsg.message_type || 'text'),
                       last_message_user_id: latestMsg.user_id,
                       last_message_sender_type: latestMsg.sender_type,
-                      last_message_is_read: !get().ghostSettings?.hide_read_receipts && Boolean(latestMsg.is_read)
+                      last_message_is_read: !get().ghostSettings?.hide_read_receipts && Boolean(latestMsg.is_read),
+                      last_msg_is_delivered: Boolean(latestMsg.is_delivered || latestMsg.is_read || state.activeConversation.last_msg_is_delivered)
                     }
                   : state.activeConversation
               }
@@ -4467,6 +4469,17 @@ export const useChatStore = create((set, get) => ({
                   user_id: currentMyId,
                   last_read_id: maxPeerMsgId
                 })
+              }
+              const liveToken = get().chatToken
+              if (liveToken && !isRoomLockedForSession(get, roomId)) {
+                apiFetch(`/chat/rooms/${roomId}/read`, {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${liveToken}`
+                  },
+                  body: JSON.stringify({ max_id: maxPeerMsgId })
+                }).catch(() => {})
               }
             }
             scheduleConversationsRefresh(get, 150)
@@ -6199,6 +6212,17 @@ export const useChatStore = create((set, get) => ({
                 user_id: myId,
                 last_delivered_id: msgId
               })
+              const liveToken = get().chatToken
+              if (roomId && liveToken) {
+                apiFetch(`/chat/rooms/${roomId}/delivered`, {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${liveToken}`
+                  },
+                  body: JSON.stringify({ max_id: msgId })
+                }).catch(() => {})
+              }
             }
             if (roomId && String(get().activeRoomId) === String(roomId)) {
               get().fetchRoomMessages(roomId)

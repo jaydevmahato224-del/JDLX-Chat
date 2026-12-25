@@ -537,3 +537,66 @@ test('fetchVibeCategories omits providers for legacy callers and opts in only wh
   const src = readFileSync(new URL('./useVibeCatalogue.js', import.meta.url), 'utf8')
   assert.match(src, /fetchVibeCategories\(\{[\s\S]*?providers:\s*youtubeEnabled\s*\?\s*\['b2',\s*'youtube'\]\s*:\s*undefined/)
 })
+
+test('requestVibeStreamUrl exposes 429 reset time from JSON body and Retry-After header', async t => {
+  installDomShims(t)
+  const mod = await loadVirtualJsxModule(`
+    export { requestVibeStreamUrl } from './src/vibe/vibeApi.js'
+    export { buildVibeErrorMessage, formatRetryAfter } from './src/vibe/vibeHelpers.js'
+    export { supabase } from './src/utils/supabaseClient.js'
+  `, 'yt-rate-limit-test')
+  t.after(() => mod.supabase?.auth?.stopAutoRefresh?.())
+
+  assert.equal(mod.formatRetryAfter(42), '42s')
+  assert.equal(mod.formatRetryAfter(125), '3 min')
+  assert.equal(mod.formatRetryAfter(3660), '1h 1m')
+  assert.equal(mod.buildVibeErrorMessage(429), 'Streaming limit reached. Please wait a moment and retry.')
+  assert.equal(
+    mod.buildVibeErrorMessage(429, 'Daily streaming bandwidth limit reached. Please try again tomorrow.'),
+    'Daily streaming bandwidth limit reached. Please try again tomorrow.'
+  )
+
+  let call = 0
+  t.mock.method(globalThis, 'fetch', async () => {
+    call += 1
+    if (call === 1) {
+      return Response.json(
+        {
+          success: false,
+          message: 'Daily streaming bandwidth limit reached.',
+          data: {
+            retry_after_seconds: 5400,
+            reset_at: new Date(Date.now() + 5400 * 1000).toISOString(),
+            limit_type: 'daily_egress',
+          },
+        },
+        { status: 429, headers: { 'Retry-After': '5400' } }
+      )
+    }
+    return Response.json(
+      { success: false, message: 'Rate limited.' },
+      { status: 429, headers: { 'Retry-After': '35' } }
+    )
+  })
+
+  await assert.rejects(
+    () => mod.requestVibeStreamUrl('b2-1'),
+    (err) => {
+      assert.equal(err.status, 429)
+      assert.equal(err.retryAfterSeconds, 5400)
+      assert.equal(err.limitType, 'daily_egress')
+      assert.match(err.message, /Daily streaming bandwidth limit reached\. Resets in 1h 30m/)
+      return true
+    }
+  )
+
+  await assert.rejects(
+    () => mod.requestVibeStreamUrl('b2-2'),
+    (err) => {
+      assert.equal(err.status, 429)
+      assert.equal(err.retryAfterSeconds, 35)
+      assert.match(err.message, /Try again in 35s\./)
+      return true
+    }
+  )
+})

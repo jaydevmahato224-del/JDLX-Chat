@@ -127,9 +127,57 @@ export function getCategoryDisplayLabel(regionTag, genre) {
   return 'Music'
 }
 
-export function buildVibeErrorMessage(status, fallback) {
+export function formatRetryAfter(seconds) {
+  const num = Number(seconds)
+  if (!Number.isFinite(num) || num <= 0) return ''
+  const secs = Math.ceil(num)
+  if (secs < 60) return `${secs}s`
+  if (secs < 3600) return `${Math.ceil(secs / 60)} min`
+  const hours = Math.floor(secs / 3600)
+  const mins = Math.ceil((secs % 3600) / 60)
+  if (mins === 60) return `${hours + 1}h`
+  return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`
+}
+
+function formatResetClock(resetAt, retryAfterSeconds) {
+  const parsed = resetAt ? Date.parse(resetAt) : NaN
+  const targetMs = Number.isFinite(parsed)
+    ? parsed
+    : (Number.isFinite(Number(retryAfterSeconds)) && Number(retryAfterSeconds) >= 60
+        ? Date.now() + Number(retryAfterSeconds) * 1000
+        : NaN)
+  if (!Number.isFinite(targetMs) || targetMs <= Date.now()) return ''
+  try {
+    return new Date(targetMs).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+  } catch {
+    return ''
+  }
+}
+
+export function buildVibeErrorMessage(status, fallback, options = {}) {
   if (status === 401) return 'Please sign in again to stream music.'
-  if (status === 429) return 'Streaming limit reached. Please wait a moment and retry.'
+  if (status === 429) {
+    const rawRetry = Number(options?.retryAfterSeconds)
+    const retryAfterSeconds = Number.isFinite(rawRetry) && rawRetry > 0 ? Math.ceil(rawRetry) : 0
+    const resetAt = typeof options?.resetAt === 'string' ? options.resetAt : null
+    const limitType = typeof options?.limitType === 'string' ? options.limitType : ''
+    const waitLabel = retryAfterSeconds > 0 ? formatRetryAfter(retryAfterSeconds) : ''
+    if (waitLabel) {
+      const clock = retryAfterSeconds >= 60 ? formatResetClock(resetAt, retryAfterSeconds) : ''
+      const suffix = clock ? ` (around ${clock})` : ''
+      if (limitType === 'daily_egress') {
+        return `Daily streaming bandwidth limit reached. Resets in ${waitLabel}${suffix}.`
+      }
+      if (limitType === 'hourly') {
+        return `Hourly streaming limit reached. Resets in ${waitLabel}${suffix}.`
+      }
+      return `Streaming limit reached. Try again in ${waitLabel}${suffix}.`
+    }
+    if (fallback && typeof fallback === 'string' && /limit|try again|tomorrow|wait/i.test(fallback)) {
+      return fallback
+    }
+    return 'Streaming limit reached. Please wait a moment and retry.'
+  }
   if (status === 503) return 'Music service is temporarily unavailable. Please try again shortly.'
   if (status === 404) return 'This track is no longer available for streaming.'
   return fallback || 'Could not load music right now. Please try again.'

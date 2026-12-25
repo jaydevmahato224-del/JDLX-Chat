@@ -139,6 +139,9 @@ public class CallMessagingService extends MessagingService {
         }
         if ("chat_message".equals(msgType) && !AppVisibility.isForeground()) {
             ChatNotificationHelper.showChatMessageNotification(getApplicationContext(), data);
+            // Acknowledge delivery after showing the notification so the sender
+            // gets double ticks even when the recipient's app is completely closed.
+            ChatDeliveryAck.acknowledgeFromPush(getApplicationContext(), targetRoomId, data);
             return;
         }
         CallNotificationHelper.ensureDefaultChatChannel(getApplicationContext());

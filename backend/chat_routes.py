@@ -3963,24 +3963,80 @@ def _record_room_read_progress(cursor, room_id, user_id, max_read_id, now_ts, hi
         return
     cursor.execute(
         """INSERT INTO official_chat_read_state
-             (room_id, user_id, last_read_id, visible_last_read_id, updated_at)
-           VALUES (?, ?, ?, ?, ?)
+             (room_id, user_id, last_read_id, visible_last_read_id, last_delivered_id, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)
            ON CONFLICT(room_id, user_id) DO UPDATE SET
              last_read_id = MAX(COALESCE(official_chat_read_state.last_read_id, 0), excluded.last_read_id),
              visible_last_read_id = CASE
                WHEN ? = 1 THEN COALESCE(official_chat_read_state.visible_last_read_id, 0)
                ELSE MAX(COALESCE(official_chat_read_state.visible_last_read_id, 0), excluded.last_read_id)
              END,
+             last_delivered_id = MAX(COALESCE(official_chat_read_state.last_delivered_id, 0), excluded.last_read_id),
              updated_at = excluded.updated_at""",
         (
             room_id,
             user_id,
             max_read_id,
             0 if hide_receipt else max_read_id,
+            max_read_id,
             now_ts,
             1 if hide_receipt else 0,
         ),
     )
+
+
+def _record_room_delivery_progress(cursor, room_id, user_id, max_delivered_id, now_ts):
+    """Advance persisted delivery watermark without touching read/seen state."""
+    if not max_delivered_id:
+        return
+    cursor.execute(
+        """INSERT INTO official_chat_read_state
+             (room_id, user_id, last_read_id, visible_last_read_id, last_delivered_id, updated_at)
+           VALUES (?, ?, 0, 0, ?, ?)
+           ON CONFLICT(room_id, user_id) DO UPDATE SET
+             last_delivered_id = MAX(COALESCE(official_chat_read_state.last_delivered_id, 0), excluded.last_delivered_id),
+             updated_at = excluded.updated_at""",
+        (room_id, user_id, max_delivered_id, now_ts),
+    )
+
+
+_DELIVERY_TOKEN_TTL_S = 7 * 86400
+
+
+def _sign_delivery_token(room_id, recipient_id, message_id, *, ttl_s=_DELIVERY_TOKEN_TTL_S):
+    """Stateless HMAC token scoped strictly to acking delivery of one push message."""
+    import hmac as _hmac
+    exp = int(time.time()) + max(60, int(ttl_s))
+    msg = f"v1|{int(room_id)}|{int(recipient_id)}|{int(message_id)}|{exp}".encode("utf-8")
+    sig = _hmac.new(get_secret_key().encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    return f"v1.{exp}.{sig}"
+
+
+def _verify_delivery_token(token, room_id, message_id):
+    """Parse and expiry-check a delivery token for `(room_id, message_id)`."""
+    if not isinstance(token, str) or not message_id:
+        return None
+    parts = token.strip().split(".")
+    if len(parts) != 3 or parts[0] != "v1":
+        return None
+    try:
+        exp = int(parts[1])
+        sig_hex = parts[2]
+    except ValueError:
+        return None
+    if exp < int(time.time()) or len(sig_hex) != 64:
+        return None
+    return (exp, sig_hex)
+
+
+def _check_delivery_token_for_user(parsed_tok, room_id, recipient_id, message_id):
+    import hmac as _hmac
+    if not parsed_tok or not recipient_id or not message_id:
+        return False
+    exp, sig_hex = parsed_tok
+    msg = f"v1|{int(room_id)}|{int(recipient_id)}|{int(message_id)}|{exp}".encode("utf-8")
+    expected = _hmac.new(get_secret_key().encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    return _hmac.compare_digest(expected, sig_hex)
 
 
 def _attach_message_reactions(cursor, messages, my_id):
@@ -4188,6 +4244,23 @@ def _group_min_visible_read_state(cursor, room_id, viewer_id):
     return other_count, min_read
 
 
+def _group_min_delivered_state(cursor, room_id, viewer_id):
+    """Return (other_member_count, min_delivered_id) for viewer's sent group messages."""
+    cursor.execute(
+        """SELECT COUNT(*) AS other_count,
+                  MIN(MAX(COALESCE(rs.last_delivered_id, 0), COALESCE(rs.last_read_id, 0))) AS min_delivered
+           FROM official_chat_group_members gm
+           LEFT JOIN official_chat_read_state rs
+             ON rs.room_id = gm.room_id AND rs.user_id = gm.user_id
+           WHERE gm.room_id = ? AND gm.user_id != ?""",
+        (room_id, viewer_id),
+    )
+    row = cursor.fetchone()
+    other_count = int(row['other_count'] or 0) if row else 0
+    min_delivered = int(row['min_delivered'] or 0) if (row and other_count > 0) else 0
+    return other_count, min_delivered
+
+
 def _format_group_conversation(
     room,
     user_id,
@@ -4199,6 +4272,7 @@ def _format_group_conversation(
     e2e_secret,
     last_message_is_read,
     cleared_upto_id=0,
+    last_msg_is_delivered=False,
 ):
     member_count = len(member_ids)
     last_time = last_msg['created_at'] if last_msg else room.get('created_at')
@@ -4227,6 +4301,7 @@ def _format_group_conversation(
         'last_message_sender_name': last_msg['sender_name'] if last_msg else None,
         'last_message_type': (last_msg['message_type'] or 'text') if last_msg else 'text',
         'last_message_is_read': last_message_is_read,
+        'last_msg_is_delivered': bool(last_message_is_read or last_msg_is_delivered),
         'unread_count': unread_count,
         'member_count': member_count,
         'member_ids': member_ids,
@@ -4295,12 +4370,15 @@ def _build_group_conversation(cursor, room_id, user_id):
         cursor.execute("UPDATE official_chat_rooms SET e2e_secret = ? WHERE id = ?", (e2e_secret, room_id))
 
     last_message_is_read = False
+    last_msg_is_delivered = False
     if last_msg and last_msg['user_id'] == user_id:
         my_ghost = get_ghost_settings_for_user(cursor, user_id)
         if not my_ghost.get('hide_read_receipts'):
             # A group message counts as seen only when every other member visibly read it.
             other_count, min_read = _group_min_visible_read_state(cursor, room_id, user_id)
             last_message_is_read = bool(other_count > 0 and min_read >= last_msg['id'])
+        d_other_count, min_del = _group_min_delivered_state(cursor, room_id, user_id)
+        last_msg_is_delivered = bool(last_message_is_read or (d_other_count > 0 and min_del >= last_msg['id']))
 
     return _format_group_conversation(
         room,
@@ -4313,6 +4391,7 @@ def _build_group_conversation(cursor, room_id, user_id):
         e2e_secret,
         last_message_is_read,
         cleared_upto_id=cleared_upto,
+        last_msg_is_delivered=last_msg_is_delivered,
     )
 
 
@@ -4413,10 +4492,13 @@ def _build_group_conversations_batch(cursor, user_id):
             rid for rid in chunk_ids
             if last_msg_by_room.get(rid) and last_msg_by_room[rid]['user_id'] == user_id
         ]
+        min_delivered_by_room = {}
         if self_sent_ids:
             sph = ",".join("?" for _ in self_sent_ids)
             cursor.execute(
-                f"""SELECT gm.room_id, MIN(CASE WHEN rs.visible_last_read_id IS NULL THEN COALESCE(rs.last_read_id, 0) ELSE rs.visible_last_read_id END) AS min_read
+                f"""SELECT gm.room_id,
+                           MIN(CASE WHEN rs.visible_last_read_id IS NULL THEN COALESCE(rs.last_read_id, 0) ELSE rs.visible_last_read_id END) AS min_read,
+                           MIN(MAX(COALESCE(rs.last_delivered_id, 0), COALESCE(rs.last_read_id, 0))) AS min_delivered
                     FROM official_chat_group_members gm
                     LEFT JOIN official_chat_read_state rs
                       ON rs.room_id = gm.room_id AND rs.user_id = gm.user_id
@@ -4426,6 +4508,7 @@ def _build_group_conversations_batch(cursor, user_id):
             )
             for row in cursor.fetchall():
                 min_read_by_room[row['room_id']] = int(row['min_read'] or 0)
+                min_delivered_by_room[row['room_id']] = int(row['min_delivered'] or 0)
 
     my_ghost = get_ghost_settings_for_user(cursor, user_id)
     needs_commit = False
@@ -4451,9 +4534,15 @@ def _build_group_conversations_batch(cursor, user_id):
             )
             needs_commit = True
         last_message_is_read = False
-        if last_msg and last_msg['user_id'] == user_id and not my_ghost.get('hide_read_receipts'):
-            last_message_is_read = bool(
-                len(member_ids) > 1 and min_read_by_room.get(rid, 0) >= last_msg['id']
+        last_msg_is_delivered = False
+        if last_msg and last_msg['user_id'] == user_id:
+            if not my_ghost.get('hide_read_receipts'):
+                last_message_is_read = bool(
+                    len(member_ids) > 1 and min_read_by_room.get(rid, 0) >= last_msg['id']
+                )
+            last_msg_is_delivered = bool(
+                last_message_is_read
+                or (len(member_ids) > 1 and min_delivered_by_room.get(rid, 0) >= last_msg['id'])
             )
         conversations.append(
             _format_group_conversation(
@@ -4467,6 +4556,7 @@ def _build_group_conversations_batch(cursor, user_id):
                 e2e_secret,
                 last_message_is_read,
                 cleared_upto_id=cleared_by_room.get(rid, 0),
+                last_msg_is_delivered=last_msg_is_delivered,
             )
         )
     return conversations, needs_commit
@@ -4586,6 +4676,13 @@ def _dispatch_chat_pushes(user_ids, title, body, url, tag=None, extra_data=None,
             per_user_extra = dict(extra_data) if isinstance(extra_data, dict) else None
             if per_user_extra is not None:
                 per_user_extra['recipient_id'] = str(uid)
+                raw_rid = per_user_extra.get('room_id')
+                raw_mid = per_user_extra.get('message_id')
+                if per_user_extra.get('type') == 'chat_message' and raw_rid and raw_mid:
+                    try:
+                        per_user_extra['delivery_token'] = _sign_delivery_token(int(raw_rid), uid, int(raw_mid))
+                    except (TypeError, ValueError):
+                        pass
             threading.Thread(
                 target=send_chat_push,
                 args=(uid, title, body, url, tag),
@@ -5340,9 +5437,11 @@ def get_chat_conversations():
                        ELSE 'text'
                    END AS last_msg_type,
                    COALESCE(last_msg.is_read, 0) AS last_msg_is_read,
-                   COALESCE(last_msg.receipt_hidden, 0) AS last_msg_receipt_hidden
+                   COALESCE(last_msg.receipt_hidden, 0) AS last_msg_receipt_hidden,
+                   MAX(COALESCE(peer_rs.last_delivered_id, 0), COALESCE(peer_rs.last_read_id, 0)) AS peer_last_delivered_id
                FROM official_chat_rooms r
                JOIN chat_users u ON u.id = CASE WHEN r.user_id = ? THEN r.user_two_id ELSE r.user_id END
+               LEFT JOIN official_chat_read_state peer_rs ON peer_rs.room_id = r.id AND peer_rs.user_id = u.id
                LEFT JOIN chat_blocks b_me ON b_me.blocker_id = ? AND b_me.blocked_id = u.id
                LEFT JOIN chat_blocks b_them ON b_them.blocker_id = u.id AND b_them.blocked_id = ?
                LEFT JOIN official_chat_room_clears c_clear ON c_clear.room_id = r.id AND c_clear.user_id = ?
@@ -5450,6 +5549,14 @@ def get_chat_conversations():
                 and (not bool(r['last_msg_receipt_hidden']))
                 and (receipt_visible if last_msg_is_mine else True)
             ) if has_last_msg else False
+            last_msg_delivered = (
+                bool(
+                    last_msg_seen
+                    or int(r['peer_last_delivered_id'] or 0) >= int(r['last_msg_id'])
+                )
+                if (has_last_msg and last_msg_is_mine)
+                else False
+            )
 
             conversations.append({
                 'id': room_id,
@@ -5489,6 +5596,7 @@ def get_chat_conversations():
                 'last_message_sender_name': r['last_msg_sender_name'] if has_last_msg else None,
                 'last_message_type': (r['last_msg_type'] or 'text') if has_last_msg else 'text',
                 'last_message_is_read': last_msg_seen,
+                'last_msg_is_delivered': last_msg_delivered,
                 'unread_count': int(r['unread_count']),
                 'cleared_upto_id': int(r['cleared_upto_id'] or 0),
                 'member_count': 2,
@@ -6070,8 +6178,8 @@ def add_chat_group_members(room_id):
             if joined_at_id:
                 cursor.execute(
                     """INSERT OR REPLACE INTO official_chat_read_state
-                       (room_id, user_id, last_read_id, visible_last_read_id, updated_at) VALUES (?, ?, ?, ?, ?)""",
-                    (room_id, member_id, joined_at_id, joined_at_id, int(time.time()))
+                       (room_id, user_id, last_read_id, visible_last_read_id, last_delivered_id, updated_at) VALUES (?, ?, ?, ?, ?, ?)""",
+                    (room_id, member_id, joined_at_id, joined_at_id, joined_at_id, int(time.time()))
                 )
 
         actor = request.chat_user.get('username') or f"user_{my_id}"
@@ -6374,12 +6482,22 @@ def get_room_messages(room_id):
         messages = [dict(m) for m in raw_messages]
         _attach_message_reactions(cursor, messages, my_id)
         group_other_count, group_min_read = 0, 0
-        if (
-            is_group_room
-            and not hide_receipts
-            and any(m.get('user_id') == my_id and (m.get('sender_type') or 'user') == 'user' for m in messages)
-        ):
-            group_other_count, group_min_read = _group_min_visible_read_state(cursor, room_id, my_id)
+        group_del_other_count, group_min_delivered = 0, 0
+        peer_last_delivered_id = 0
+        has_own_user_msg = any(m.get('user_id') == my_id and (m.get('sender_type') or 'user') == 'user' for m in messages)
+        if has_own_user_msg:
+            if is_group_room:
+                if not hide_receipts:
+                    group_other_count, group_min_read = _group_min_visible_read_state(cursor, room_id, my_id)
+                group_del_other_count, group_min_delivered = _group_min_delivered_state(cursor, room_id, my_id)
+            elif other_id:
+                cursor.execute(
+                    """SELECT MAX(COALESCE(last_delivered_id, 0), COALESCE(last_read_id, 0)) AS del_id
+                       FROM official_chat_read_state WHERE room_id = ? AND user_id = ?""",
+                    (room_id, other_id),
+                )
+                del_row = cursor.fetchone()
+                peer_last_delivered_id = int(del_row['del_id'] or 0) if del_row else 0
         for m in messages:
             msg_text = str(m.get('message') or '')
             m['e2e_secret'] = e2e_sec if msg_text.startswith('enc:v1:') else None
@@ -6387,8 +6505,12 @@ def get_room_messages(room_id):
             if m.get('user_id') == my_id:
                 m['sender_public_key'] = my_pubkey
                 m['recipient_public_key'] = peer_pubkey
-                if is_group_room and (m.get('sender_type') or 'user') == 'user':
-                    m['is_read'] = 1 if (not hide_receipts and group_other_count > 0 and m['id'] <= group_min_read) else 0
+                if (m.get('sender_type') or 'user') == 'user':
+                    if is_group_room:
+                        m['is_read'] = 1 if (not hide_receipts and group_other_count > 0 and m['id'] <= group_min_read) else 0
+                        m['is_delivered'] = 1 if (m['is_read'] or (group_del_other_count > 0 and m['id'] <= group_min_delivered)) else 0
+                    else:
+                        m['is_delivered'] = 1 if (m.get('is_read') or m['id'] <= peer_last_delivered_id) else 0
             else:
                 m['sender_public_key'] = peer_pubkey
                 m['recipient_public_key'] = my_pubkey
@@ -6441,6 +6563,8 @@ def get_room_messages(room_id):
                 try:
                     conn.commit()
                     _notify_user_social_event(my_id)
+                    if not hide_receipts and other_id:
+                        _notify_user_social_event(other_id)
                 except Exception as commit_err:
                     if not is_transient_db_error(commit_err):
                         raise
@@ -6510,7 +6634,146 @@ def mark_chat_room_read(room_id):
         )
         conn.commit()
         _notify_user_social_event(my_id)
+        if not hide_receipts and not is_group_room:
+            peer_id = room.get('user_two_id') if room.get('user_id') == my_id else room.get('user_id')
+            if peer_id:
+                _notify_user_social_event(peer_id)
         return success_response({'room_id': room_id}, "Marked as read")
+    finally:
+        conn.close()
+
+
+@chat_bp.route('/rooms/<int:room_id>/delivered', methods=['POST'])
+def mark_chat_room_delivered(room_id):
+    """Persist device-level message delivery so sender gets double ticks even when app is closed.
+
+    Accepts either:
+      - A normal authenticated chat session (Bearer JWT or auth cookie), OR
+      - A stateless HMAC `delivery_token` bound to `(room_id, recipient_id, message_id)`
+        sent in the push payload so killed Android/Web Push handlers can ack
+        delivery without touching refresh tokens or E2EE keys.
+    """
+    data = request.get_json(silent=True) or {}
+    raw_max_id = data.get('max_id')
+    delivery_token = data.get('delivery_token')
+    try:
+        requested_id = int(raw_max_id) if raw_max_id is not None else 0
+    except (TypeError, ValueError):
+        return error_response("Invalid message id", 400)
+
+    ack_user_id = None
+    using_delivery_token = False
+    auth_header = request.headers.get("Authorization", "")
+    token = None
+    if auth_header:
+        parts = auth_header.split(" ", 1)
+        if len(parts) == 2 and parts[1].strip():
+            token = parts[1].strip()
+    if not token:
+        token = request.cookies.get("chat_token") or request.cookies.get("token")
+    if token:
+        try:
+            payload = jwt.decode(token, get_secret_key(), algorithms=["HS256"])
+            ack_user_id = payload.get("user_id")
+        except Exception:
+            ack_user_id = None
+
+    parsed_del_tok = None
+    if ack_user_id is None:
+        if not delivery_token or requested_id <= 0:
+            return error_response("Official Chat authentication required", 401)
+        parsed_del_tok = _verify_delivery_token(delivery_token, room_id, requested_id)
+        if not parsed_del_tok:
+            return error_response("Invalid delivery token", 401)
+        using_delivery_token = True
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        if using_delivery_token:
+            cursor.execute(
+                "SELECT id, room_type, user_id, user_two_id FROM official_chat_rooms WHERE id = ? LIMIT 1",
+                (room_id,),
+            )
+            rm_row = cursor.fetchone()
+            if not rm_row:
+                return error_response("Chat room not found", 404)
+            if rm_row['room_type'] == 'group':
+                cursor.execute(
+                    "SELECT user_id FROM official_chat_group_members WHERE room_id = ?",
+                    (room_id,),
+                )
+                candidates = [int(r['user_id']) for r in cursor.fetchall()]
+            else:
+                candidates = [
+                    int(u) for u in (rm_row['user_id'], rm_row['user_two_id']) if u is not None
+                ]
+            for cid in candidates:
+                if _check_delivery_token_for_user(parsed_del_tok, room_id, cid, requested_id):
+                    ack_user_id = cid
+                    break
+            if ack_user_id is None:
+                return error_response("Invalid delivery token", 401)
+
+        room, can_access = get_chat_room_for_user(cursor, room_id, ack_user_id)
+        if not room:
+            return error_response("Chat room not found", 404)
+        if not can_access:
+            return error_response("Access denied", 403)
+
+        is_group_room = room.get('room_type') == 'group'
+        other_id = None if is_group_room else (
+            room['user_two_id'] if same_id_check(room['user_id'], ack_user_id) else room['user_id']
+        )
+
+        cursor.execute(
+            """SELECT COALESCE(MAX(id), 0) AS max_id FROM official_chat_messages
+               WHERE room_id = ? AND (user_id != ? OR sender_type != 'user')""",
+            (room_id, ack_user_id),
+        )
+        max_row = cursor.fetchone()
+        highest_incoming = int(max_row['max_id'] or 0) if max_row else 0
+        target_id = min(requested_id, highest_incoming) if requested_id > 0 else highest_incoming
+        if target_id <= 0:
+            return success_response({'room_id': room_id, 'last_delivered_id': 0}, "No incoming messages")
+
+        cursor.execute(
+            """SELECT COALESCE(last_delivered_id, 0) AS del_id
+               FROM official_chat_read_state WHERE room_id = ? AND user_id = ?""",
+            (room_id, ack_user_id),
+        )
+        prev_row = cursor.fetchone()
+        prev_delivered = int(prev_row['del_id'] or 0) if prev_row else 0
+        if target_id > prev_delivered:
+            _record_room_delivery_progress(cursor, room_id, ack_user_id, target_id, int(time.time()))
+            conn.commit()
+            broadcast_items = [
+                (
+                    f"chat_room_{room_id}",
+                    "delivery_receipt",
+                    {
+                        "user_id": ack_user_id,
+                        "room_id": room_id,
+                        "last_delivered_id": target_id,
+                    },
+                )
+            ]
+            if other_id:
+                broadcast_items.append(
+                    (
+                        f"chat_user_{other_id}",
+                        "delivery_receipt",
+                        {
+                            "user_id": ack_user_id,
+                            "room_id": room_id,
+                            "last_delivered_id": target_id,
+                        },
+                    )
+                )
+                _notify_user_social_event(other_id)
+            broadcast_supabase_chat_event(broadcast_items)
+            return success_response({'room_id': room_id, 'last_delivered_id': target_id}, "Marked as delivered")
+        return success_response({'room_id': room_id, 'last_delivered_id': prev_delivered}, "Already delivered")
     finally:
         conn.close()
 
@@ -6849,6 +7112,7 @@ def _send_room_message_impl(room_id):
                     'recipient_id': str(recipient_id),
                     'title': push_title,
                     'body': notif_text,
+                    'delivery_token': _sign_delivery_token(room_id, recipient_id, new_msg_id),
                 }
                 threading.Thread(
                     target=send_chat_push,
@@ -9348,6 +9612,8 @@ def poll_room_events(room_id):
                     try:
                         conn.commit()
                         _notify_user_social_event(my_id)
+                        if not hide_receipts and other_id:
+                            _notify_user_social_event(other_id)
                     except Exception as commit_err:
                         # Same as the history endpoint: the messages were read,
                         # so deliver them; only the tick/bookkeeping write is

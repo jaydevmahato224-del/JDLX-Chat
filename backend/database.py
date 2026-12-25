@@ -1573,7 +1573,7 @@ def _check_chat_schema(*, migrate):
         },
         "uploaded_media": {"content_sha256", "uploader_id"},
         "official_chat_read_state": {
-            "visible_last_read_id",
+            "visible_last_read_id", "last_delivered_id",
         },
         "official_chat_room_clears": {
             "cleared_upto_call_id", "cleared_upto_event_id", "deleted_at",
@@ -3277,11 +3277,13 @@ def init_db():
         user_id INTEGER NOT NULL,
         last_read_id INTEGER NOT NULL DEFAULT 0,
         visible_last_read_id INTEGER,
+        last_delivered_id INTEGER NOT NULL DEFAULT 0,
         updated_at INTEGER NOT NULL,
         PRIMARY KEY(room_id, user_id)
     )''')
     ensure_columns('official_chat_read_state', [
         ('visible_last_read_id', 'INTEGER'),
+        ('last_delivered_id', 'INTEGER NOT NULL DEFAULT 0'),
     ])
 
     # Voice/video call signaling state. One active call row per room at a time;

@@ -20,9 +20,13 @@ export default function CallRejoinModal() {
     dismissCallRejoin,
   } = useChatStore(useShallow((state) => state))
 
-  const [joining, setJoining] = useState(false)
+  const [pendingAction, setPendingAction] = useState(null) // null | 'rejoin' | 'end'
 
   if (!callRejoinOffer || activeCall) return null
+
+  const isRejoining = pendingAction === 'rejoin'
+  const isEnding = pendingAction === 'end'
+  const isBusy = pendingAction !== null
 
   const offer = callRejoinOffer
   const matchingConv = sameId(activeConversation?.id, offer.roomId)
@@ -45,8 +49,8 @@ export default function CallRejoinModal() {
   const initial = displayName.trim() ? displayName.trim().charAt(0).toUpperCase() : ''
 
   const handleRejoin = async () => {
-    if (joining) return
-    setJoining(true)
+    if (isBusy) return
+    setPendingAction('rejoin')
     try {
       const res = await rejoinCall()
       if (res && !res.success) {
@@ -55,17 +59,17 @@ export default function CallRejoinModal() {
     } catch (e) {
       toast.error(e?.message || 'Could not rejoin the call')
     } finally {
-      setJoining(false)
+      setPendingAction(null)
     }
   }
 
   const handleEnd = async () => {
-    if (joining) return
-    setJoining(true)
+    if (isBusy) return
+    setPendingAction('end')
     try {
       await dismissCallRejoin({ endCall: true })
     } finally {
-      setJoining(false)
+      setPendingAction(null)
     }
   }
 
@@ -117,7 +121,7 @@ export default function CallRejoinModal() {
                 </span>
               </div>
               <p className={`mt-2.5 text-sm font-semibold ${isLight ? 'text-slate-600' : 'text-zinc-300'}`}>
-                {joining ? 'Rejoining…' : 'This call is still active. Rejoin to continue.'}
+                {isEnding ? 'Ending call…' : isRejoining ? 'Rejoining…' : 'This call is still active. Rejoin to continue.'}
               </p>
             </div>
 
@@ -126,26 +130,28 @@ export default function CallRejoinModal() {
                 <button
                   type="button"
                   onClick={handleEnd}
-                  disabled={joining}
+                  disabled={isBusy}
                   className="h-14 w-14 shrink-0 rounded-full border border-rose-500/50 bg-rose-600 flex items-center justify-center text-white shadow-[0_0_22px_rgba(239,68,68,0.35)] transition-all hover:bg-rose-500 active:scale-95 cursor-pointer disabled:cursor-not-allowed disabled:opacity-70"
-                  aria-label="End call"
+                  aria-label={isEnding ? 'Ending call' : 'End call'}
                 >
-                  <PhoneOff className="h-6 w-6" />
+                  {isEnding ? <Loader2 className="h-6 w-6 animate-spin" /> : <PhoneOff className="h-6 w-6" />}
                 </button>
-                <span className="text-[11px] font-medium text-rose-400">End call</span>
+                <span className="text-[11px] font-medium text-rose-400">
+                  {isEnding ? 'Ending…' : 'End call'}
+                </span>
               </div>
               <div className="flex flex-col items-center gap-1.5">
                 <button
                   type="button"
                   onClick={handleRejoin}
-                  disabled={joining}
+                  disabled={isBusy}
                   className="h-14 w-14 shrink-0 rounded-full border border-emerald-500/50 bg-emerald-600 flex items-center justify-center text-white shadow-[0_0_24px_rgba(16,185,129,0.35)] transition-all hover:bg-emerald-500 hover:scale-105 active:scale-95 cursor-pointer disabled:cursor-not-allowed disabled:opacity-70"
-                  aria-label={joining ? 'Rejoining call' : 'Rejoin call'}
+                  aria-label={isRejoining ? 'Rejoining call' : 'Rejoin call'}
                 >
-                  {joining ? <Loader2 className="h-6 w-6 animate-spin" /> : (isVideo ? <Video className="h-6 w-6" /> : <Phone className="h-6 w-6" />)}
+                  {isRejoining ? <Loader2 className="h-6 w-6 animate-spin" /> : (isVideo ? <Video className="h-6 w-6" /> : <Phone className="h-6 w-6" />)}
                 </button>
                 <span className="text-[11px] font-medium text-emerald-400">
-                  {joining ? 'Joining…' : 'Rejoin'}
+                  {isRejoining ? 'Joining…' : 'Rejoin'}
                 </span>
               </div>
             </div>

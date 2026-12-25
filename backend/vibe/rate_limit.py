@@ -13,8 +13,13 @@ _BUCKETS: dict[str, tuple[int, int]] = {}
 _MAX_BUCKETS = 8192
 
 
-def check_vibe_rate_limit(scope: str, key: str, max_requests: int, window_seconds: int) -> bool:
-    """Return True if the request is allowed, False if throttled."""
+def check_vibe_rate_limit_status(
+    scope: str,
+    key: str,
+    max_requests: int,
+    window_seconds: int,
+) -> tuple[bool, int]:
+    """Return `(allowed, retry_after_seconds)` for the given throttle bucket."""
     now = int(time.time())
     window = max(1, int(window_seconds))
     limit = max(1, int(max_requests))
@@ -34,7 +39,15 @@ def check_vibe_rate_limit(scope: str, key: str, max_requests: int, window_second
         else:
             count += 1
         _BUCKETS[bucket_key] = (start, count)
-        return count <= limit
+        if count <= limit:
+            return True, 0
+        return False, max(1, window - (now - start))
+
+
+def check_vibe_rate_limit(scope: str, key: str, max_requests: int, window_seconds: int) -> bool:
+    """Return True if the request is allowed, False if throttled."""
+    allowed, _retry_after = check_vibe_rate_limit_status(scope, key, max_requests, window_seconds)
+    return allowed
 
 
 def reset_vibe_rate_limits() -> None:

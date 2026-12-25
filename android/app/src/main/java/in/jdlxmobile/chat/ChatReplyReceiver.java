@@ -48,7 +48,7 @@ public class ChatReplyReceiver extends BroadcastReceiver {
         }
     }
 
-    private static String refreshAccessToken(Context appContext, String base, String failedToken) {
+    static String refreshAccessToken(Context appContext, String base, String failedToken) {
         synchronized (CallBridgePlugin.NATIVE_REFRESH_LOCK) {
             String currentToken = CallNotificationHelper.prefs(appContext)
                 .getString(CallNotificationHelper.PREF_TOKEN, "");
