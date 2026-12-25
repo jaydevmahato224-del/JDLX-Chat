@@ -1,28 +1,28 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.39",
-  "versionCode": 42,
+  "versionName": "1.2.40",
+  "versionCode": 43,
   "channel": "production",
-  "releaseTitle": "Chat Lock, Music Picker & UX Fixes",
-  "releasedAt": "2026-12-24T19:03:52Z",
-  "sizeBytes": 4612942,
-  "sha256": "a70c787128b3a42fdb9fd26ef41092002d75ba890dd43fdc0a074cc67de89232",
+  "releaseTitle": "Vibe Together Same-Chat Music & Privacy Shield",
+  "releasedAt": "2026-12-25T04:33:15Z",
+  "sizeBytes": 4617425,
+  "sha256": "d88067d7ab16e690cd7cc3f949aed1a8b1dd7f99158a92494d86f3e4e00e303f",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
-  "summary": "Faster, smoother chat opening with instant lock-screen PIN unlock, plus music, album and layout fixes throughout the app.",
+  "summary": "Shared music now plays together only while both of you are in the same chat, the wallpaper photo picker no longer blanks Contact Info, and the privacy shield got a friendly new design.",
   "highlights": [
     {
-      "category": "Instant Chat Opening",
-      "description": "Chats now open instantly with messages decrypting automatically in the background — no more Tap to decrypt, sync banners or blocked sending while encryption keys load. Typing and sending work right away, like WhatsApp."
+      "category": "Listen Together, Same Chat Only",
+      "description": "In a direct chat, shared music now plays together only while both people are viewing that same chat. Leave the chat and playback pauses for both; come back and it resumes together."
     },
     {
-      "category": "Chat Lock Made Simple",
-      "description": "Locked chats now open automatically as soon as the correct PIN is entered, wrong PINs shake with a clear attempts message, and removing a chat lock is available right from the lock screen and Contact Info."
+      "category": "Wallpaper Picker Fixed",
+      "description": "Changing your chat wallpaper with a photo no longer leaves the Contact Info page blank with screenshot protection on. The same fix applies to group pictures and support evidence photos."
     },
     {
-      "category": "Music & Media Fixes",
-      "description": "The Music tile now opens the in-app music list with a Send from device option (with media permission handling on Android), photos sent separately no longer merge into one album, and the photo send button stays inside the screen on small phones."
+      "category": "New Privacy Shield Design",
+      "description": "When screenshots or screen recording are blocked, the hidden-screen notice is now a clear, friendly shield page that looks great on phones and computers."
     }
   ]
 }
