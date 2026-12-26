@@ -155,6 +155,8 @@ function VibeChatPlayer({ isLight, placement, hidden, dismissRef, onTogether }) 
   const room = useSocial(s => s.room)
   if (room?.mode === 'together') return null
   if (!room && !currentTrack) return null
+  // Solo YouTube tracks use the single persistent VibeYouTubeHost (plus header pill).
+  if (!room && currentTrack?.playback_provider === 'youtube') return null
   // Keep the overflow menu anchored to the same button while it is open.
   if (hidden || sheetOpen) {
     return placement === 'header' ? <div className="vcd-slot" aria-hidden="true" /> : null

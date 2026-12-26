@@ -108,9 +108,18 @@ export function loadYouTubeIframeApi({
     }
     win.onYouTubeIframeAPIReady = onReady
 
+    let injectedScript = null
+    const cleanupScript = () => {
+      if (injectedScript) {
+        try { injectedScript.remove?.() } catch { /* ignore */ }
+        injectedScript = null
+      }
+    }
+
     const timer = timeoutMs > 0
       ? setTimeout(() => {
         if (isDefaultGlobals) cachedApiPromise = null
+        cleanupScript()
         finish(reject, new Error('Timed out loading YouTube IFrame API.'))
       }, timeoutMs)
       : null
@@ -122,8 +131,10 @@ export function loadYouTubeIframeApi({
       script.async = true
       script.onerror = () => {
         if (isDefaultGlobals) cachedApiPromise = null
+        cleanupScript()
         finish(reject, new Error('Failed to load YouTube IFrame API script.'))
       }
+      injectedScript = script
       const target = doc.head || doc.body || doc.documentElement
       target.appendChild(script)
     }
@@ -310,7 +321,21 @@ export class YouTubePlayerAdapter {
       ...(safeStart > 0 ? { start: Math.floor(safeStart) } : {}),
     }
 
-    this._player = this._createPlayer(YT, this._container, {
+    // Give YT.Player its own disposable child slot so its DOM replacement
+    // (replacing the target element with <iframe>) never breaks React's ref ownership.
+    let targetEl = this._container
+    const ownerDoc = this._container?.ownerDocument
+    if (
+      ownerDoc &&
+      typeof ownerDoc.createElement === 'function' &&
+      typeof this._container.replaceChildren === 'function'
+    ) {
+      const slot = ownerDoc.createElement('div')
+      this._container.replaceChildren(slot)
+      targetEl = slot
+    }
+
+    this._player = this._createPlayer(YT, targetEl, {
       host: this._host,
       videoId: safeId,
       playerVars,
@@ -389,6 +414,11 @@ export class YouTubePlayerAdapter {
       try { player.stopVideo?.() } catch { /* ignore */ }
       try { player.destroy?.() } catch { /* ignore */ }
     }
+    try {
+      if (typeof this._container?.replaceChildren === 'function') {
+        this._container.replaceChildren()
+      }
+    } catch { /* ignore */ }
     this._listeners.clear()
   }
 }

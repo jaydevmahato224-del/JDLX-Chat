@@ -2068,7 +2068,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                 >
                   {friends.length > 0 ? (
                     <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1 custom-scrollbar">
-                      {friends.slice(0, 5).map((fr) => (
+                      {friends.map((fr) => (
                         <div
                           key={fr.friend_id}
                           className={`p-2 rounded-xl flex items-center justify-between text-xs border ${

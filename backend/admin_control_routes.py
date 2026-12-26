@@ -41,9 +41,13 @@ from utils.response_utils import error_response, success_response
 from chat_routes import (
     CHAT_ADMIN_PANEL_ROLES,
     IMAGE_EXTENSIONS_BY_TYPE,
+    _broadcast_group_metadata_update,
     _delete_chat_room_scope,
     _db_namespace,
     _emit_contact_joined_events,
+    _group_call_broadcast,
+    _group_call_maybe_end,
+    _group_member_ids,
     _invalidate_maintenance_cache,
     _log_chat_admin_audit,
     _notify_contacts_user_joined,
@@ -226,8 +230,8 @@ def admin_control_status():
         schema_current = False
     fcm_configured = any(os.environ.get(k) for k in (
         'FCM_SERVICE_ACCOUNT_JSON', 'FIREBASE_SERVICE_ACCOUNT_JSON',
-        'GOOGLE_SERVICE_ACCOUNT_JSON', 'FCM_SERVICE_ACCOUNT_FILE',
-        'GOOGLE_APPLICATION_CREDENTIALS',
+        'GOOGLE_SERVICE_ACCOUNT_JSON', 'GOOGLE_SERVICE_ACCOUNT',
+        'FCM_SERVICE_ACCOUNT_FILE', 'GOOGLE_APPLICATION_CREDENTIALS',
     ))
     turn_configured = bool(
         os.environ.get('ICE_SERVERS_JSON')
@@ -387,7 +391,7 @@ def admin_control_maintenance(action):
                    SET state = 'ended', ended_at = ?
                    WHERE (state = 'ringing' AND COALESCE(started_at, 0) < ?)
                       OR (state = 'active' AND (COALESCE(last_seen, started_at, 0) < ? OR COALESCE(started_at, 0) < ?))""",
-                (now_ts, now_ts - 90, now_ts - 60, now_ts - 14400),
+                (now_ts, now_ts - 90, now_ts - 300, now_ts - 14400),
             )
             affected = c.rowcount
             message = f"Expired {affected} stale call row(s)"
@@ -486,8 +490,8 @@ def _services_dns(host, timeout=3):
 def _services_fcm_configured():
     return any(os.environ.get(k) for k in (
         'FCM_SERVICE_ACCOUNT_JSON', 'FIREBASE_SERVICE_ACCOUNT_JSON',
-        'GOOGLE_SERVICE_ACCOUNT_JSON', 'FCM_SERVICE_ACCOUNT_FILE',
-        'GOOGLE_APPLICATION_CREDENTIALS',
+        'GOOGLE_SERVICE_ACCOUNT_JSON', 'GOOGLE_SERVICE_ACCOUNT',
+        'FCM_SERVICE_ACCOUNT_FILE', 'GOOGLE_APPLICATION_CREDENTIALS',
     ))
 
 
@@ -1156,7 +1160,7 @@ def admin_control_create_staff():
                 (google_id, name, email, role, pw_hash),
             )
             uid = c.lastrowid
-        if _admin_table_exists(c, 'admins') and role in ('admin', 'super_admin'):
+        if _admin_table_exists(c, 'admins'):
             c.execute(
                 """INSERT INTO admins (user_id, role, status) VALUES (?, ?, 'active')
                    ON CONFLICT(user_id) DO UPDATE SET role = excluded.role, status = 'active'""",
@@ -1193,7 +1197,7 @@ def admin_control_patch_staff(uid):
             return error_response("Invalid account status", 400)
         c.execute("UPDATE users SET role = ?, account_status = ? WHERE id = ?", (role, status, uid))
         if _admin_table_exists(c, 'admins'):
-            if role in ('admin', 'super_admin'):
+            if role in CHAT_ADMIN_PANEL_ROLES:
                 c.execute(
                     """INSERT INTO admins (user_id, role, status) VALUES (?, ?, ?)
                        ON CONFLICT(user_id) DO UPDATE SET role = excluded.role, status = excluded.status""",
@@ -1443,8 +1447,43 @@ def admin_control_remove_room_member(room_id, member_id):
                 (successor['user_id'], room_id),
             )
         c.execute("DELETE FROM official_chat_group_members WHERE room_id = ? AND user_id = ?", (room_id, member_id))
+        if not c.rowcount:
+            return error_response("User is not a member of this group", 404)
+        for cleanup_tbl in (
+            'official_chat_read_state',
+            'official_chat_room_deliveries',
+            'official_chat_message_saves',
+            'chat_typing',
+        ):
+            if _admin_table_exists(c, cleanup_tbl):
+                c.execute(f"DELETE FROM {cleanup_tbl} WHERE room_id = ? AND user_id = ?", (room_id, member_id))
+        remaining_ids = _group_member_ids(c, room_id) if _admin_table_exists(c, 'official_chat_group_members') else []
+        affected_calls = set()
+        if _admin_table_exists(c, 'official_chat_group_call_participants') and _admin_table_exists(c, 'official_chat_group_calls'):
+            now_gc_ts = int(time.time())
+            left_calls = c.execute(
+                """UPDATE official_chat_group_call_participants
+                      SET state = 'left'
+                    WHERE user_id = ? AND state IN ('invited', 'joined')
+                      AND group_call_id IN (
+                          SELECT id FROM official_chat_group_calls WHERE room_id = ? AND state != 'ended'
+                      )
+                   RETURNING group_call_id""",
+                (member_id, room_id),
+            ).fetchall()
+            affected_calls = {int(r['group_call_id']) for r in left_calls}
+            for gcid in affected_calls:
+                _group_call_maybe_end(c, gcid, now_gc_ts)
         _log_chat_admin_audit(conn, 'ADMIN_ROOM_MEMBER_REMOVE', 'official_chat_rooms', room_id, f"user={member_id}")
         conn.commit()
+        for gcid in affected_calls:
+            _group_call_broadcast(remaining_ids, "group_call_participant_left", {
+                "group_call_id": gcid, "room_id": room_id, "user_id": member_id,
+            })
+        try:
+            _broadcast_group_metadata_update(room_id, [*remaining_ids, member_id], action='member_removed')
+        except Exception:
+            pass
         return success_response(None, 'Group member removed')
     finally:
         conn.close()
@@ -1926,11 +1965,14 @@ def admin_control_upsert_system_settings():
         else:
             return error_response("settings object or key/value is required", 400)
     for raw_key in updates:
-        if str(raw_key or '').strip() in _PROTECTED_SECURITY_SETTING_KEYS:
-            return error_response(
-                "Manage rate-limit pause from Chat Settings with super-admin step-up confirmation.",
-                403,
+        bad_key = str(raw_key or '').strip()
+        if bad_key in _PROTECTED_SECURITY_SETTING_KEYS:
+            msg = (
+                "Manage rate-limit pause from Chat Settings with super-admin step-up confirmation."
+                if bad_key.startswith('rate_limits_')
+                else f"Manage '{bad_key}' through its dedicated Chat Settings endpoint."
             )
+            return error_response(msg, 403)
     conn = get_db()
     try:
         c = conn.cursor()
@@ -1961,11 +2003,14 @@ def admin_control_delete_system_setting(key):
     denied = _require_chat_config_admin()
     if denied:
         return denied
-    if str(key or '').strip() in _PROTECTED_SECURITY_SETTING_KEYS:
-        return error_response(
-            "Manage rate-limit pause from Chat Settings with super-admin step-up confirmation.",
-            403,
+    bad_key = str(key or '').strip()
+    if bad_key in _PROTECTED_SECURITY_SETTING_KEYS:
+        msg = (
+            "Manage rate-limit pause from Chat Settings with super-admin step-up confirmation."
+            if bad_key.startswith('rate_limits_')
+            else f"Manage '{bad_key}' through its dedicated Chat Settings endpoint."
         )
+        return error_response(msg, 403)
     conn = get_db()
     try:
         c = conn.cursor()
@@ -2052,8 +2097,8 @@ def admin_control_list_media():
         folder = _upload_folder()
         for row in rows:
             _fmt_rows([row], 'created_at')
-            on_disk = os.path.isfile(os.path.join(folder, os.path.basename(row.get('filename') or '')))
-            row['preview_url'] = signed_media_url(f"/static/uploads/{row['filename']}") if on_disk else None
+            row['on_disk'] = os.path.isfile(os.path.join(folder, os.path.basename(row.get('filename') or '')))
+            row['preview_url'] = signed_media_url(f"/static/uploads/{row['filename']}") if row.get('filename') else None
         return success_response({'media': rows}, 'Media retrieved')
     finally:
         conn.close()

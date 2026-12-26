@@ -317,7 +317,7 @@ import GhostModeModal from '../components/GhostModeModal'
 import StatusViewerModal from '../components/StatusViewerModal'
 import StatusUploadRing from '../components/StatusUploadRing'
 import SocialHost from '../vibe/SocialHost'
-import VibeYouTubeHost, { VibeHeaderStatus } from '../vibe/VibeYouTubeHost'
+import VibeYouTubeHost, { VibeHeaderStatus, VibeYouTubeSlot } from '../vibe/VibeYouTubeHost'
 import '../vibe/youtubeHost.css'
 import TogetherBar from '../vibe/VibeTogether'
 import { ProfileMusic } from '../vibe/MusicCard'
@@ -2036,7 +2036,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
         )}
       </span>
     )
-  }, [peerLastReadId, peerLastDeliveredId, peerOnline, activeConversation?.contact_online, activeConversation?.other_user?.is_online, activeConversation?.is_group, activeConversation?.room_type, ghostSettings?.hide_read_receipts, ghostSettings?.hide_online_status])
+  }, [peerLastReadId, peerLastDeliveredId, peerOnline, isContactOnline, activeConversation, ghostSettings?.hide_read_receipts, ghostSettings?.hide_online_status])
 
   // ── MUTE NOTIFICATIONS STATE & DURATION ENGINE (Item 2.6) ──
   const [showMuteModal, setShowMuteModal] = useState(false)
@@ -2844,7 +2844,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
 
   const handleCopyMedia = useCallback(async (url, message = null) => {
     const isEncrypted = Boolean(message && isEncryptedMediaMessage(message))
-    if (!url && !isEncrypted) return
+    if (!url && !isEncrypted) return false
     const resolvedCopyUrl = (isEncrypted && message?._encMedia?.keyB64)
       ? (getCachedEncryptedMediaUrl(message) || url)
       : url
@@ -2910,24 +2910,26 @@ export default function ChatConversation({ isVibeRoute = false }) {
             new ClipboardItem({ [clipboardBlob.type || 'image/png']: clipboardBlob })
           ])
           toast.success('Image copied to clipboard!')
-          return
+          return true
         }
       }
       if (isEncrypted) {
         toast.error('Could not copy encrypted image')
-        return
+        return false
       }
       const copied = await copyTextToClipboard(url)
       if (copied) toast.success('Image link copied!')
       else toast.error('Could not copy image')
+      return Boolean(copied)
     } catch {
       if (isEncrypted) {
         toast.error('Could not copy encrypted image')
-        return
+        return false
       }
       const copied = await copyTextToClipboard(url)
       if (copied) toast.success('Image link copied!')
       else toast.error('Could not copy image')
+      return Boolean(copied)
     }
   }, [])
 
@@ -6202,7 +6204,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
       c && !storeState.callIsMinimized
       && (c.state === 'active' || (c.state === 'ringing' && String(c.callerId) === String(uid)))
     )
-    if (callFullscreen || storeState.callEndedInfo || storeState.callHistoryOpen || dismissChatPlayerRef.current) return true
+    if (callFullscreen || storeState.callEndedInfo || storeState.callHistoryOpen || useSocial.getState().panel || dismissChatPlayerRef.current) return true
     const s = backHandlerStateRef.current
     return Boolean(
       s.viewOnceMsg || s.videoSendModal
@@ -8030,6 +8032,8 @@ export default function ChatConversation({ isVibeRoute = false }) {
     window.addEventListener('drop', handleWindowDrop)
 
     return () => {
+      dragCounterRef.current = 0
+      setIsDraggingOver(false)
       window.removeEventListener('dragenter', handleWindowDragEnter)
       window.removeEventListener('dragover', handleWindowDragOver)
       window.removeEventListener('dragleave', handleWindowDragLeave)
@@ -8361,11 +8365,21 @@ export default function ChatConversation({ isVibeRoute = false }) {
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [voiceReview])
 
-  // Release the microphone if the screen unmounts mid-recording.
+  // Release microphone, cancel active recorder, and revoke any review URL on unmount.
+  const voiceReviewUrlRef = useRef(null)
+  voiceReviewUrlRef.current = voiceReview?.url || null
   useEffect(() => () => {
     if (recordingTimerRef.current) clearInterval(recordingTimerRef.current)
+    isCancelledRecordingRef.current = true
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      try { mediaRecorderRef.current.stop() } catch {}
+    }
     try { activeRecordingStreamRef.current?.getTracks().forEach((track) => track.stop()) } catch {}
     activeRecordingStreamRef.current = null
+    if (voiceReviewUrlRef.current) {
+      try { URL.revokeObjectURL(voiceReviewUrlRef.current) } catch {}
+      voiceReviewUrlRef.current = null
+    }
   }, [])
 
   // Clean up active voice review when switching conversation
@@ -10100,10 +10114,12 @@ export default function ChatConversation({ isVibeRoute = false }) {
                           const safeUrl = sanitizeSafeUrl(mItem.url)
                           if (safeUrl !== '#') window.open(safeUrl, '_blank', 'noopener,noreferrer')
                         }
+                      } else if (mItem.type === 'audio' && mItem.url) {
+                        handleDownloadMedia(mItem.url, 'JDLX_Audio', 'JDLX_Audio', '', mItem.message)
                       }
                     }}
                     className="group/item relative aspect-square rounded-xl overflow-hidden border border-white/10 cursor-pointer hover:scale-105 active:scale-95 transition-all shadow-xs bg-black/20"
-                    title={mItem.caption || (mItem.type === 'video' ? 'Click to open video' : 'Click to view photo')}
+                    title={mItem.caption || (mItem.type === 'video' ? 'Click to open video' : mItem.type === 'audio' ? 'Click to download audio' : 'Click to view photo')}
                   >
                     {mItem.type === 'video' ? (
                       <div className="w-full h-full flex items-center justify-center bg-zinc-900 text-white relative">
@@ -13220,6 +13236,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
               {directChat && !isSearchingChat && !isActiveChatLocked && !showShield && !moodLocked && !hasAnyActiveCall &&
                 <TogetherBar roomId={directChat} light={isLight} messages={togetherEntry ? messages : null}
                   compact={isKeyboardOpen || docKeyboardOpen || isRecording} />}
+              <VibeYouTubeSlot surface="room" />
               <div className="relative flex min-h-0 min-w-0 flex-1 flex-col" data-chat-wallpaper={activeWallpaperPreset.id}>
                 <ChatWallpaper key={activeConversation.id} background={activeWallpaperClass} photo={wallpaperPhoto} />
                 {inChatRoom && !isSearchingChat && chatPlayer}
@@ -20023,6 +20040,10 @@ export default function ChatConversation({ isVibeRoute = false }) {
         activeChat={directChat} activeChatName={togetherName} recording={isRecording || Boolean(voiceReview)}
         light={isLight} targets={musicTargets} />
       <VibeYouTubeHost isLight={isLight}
+        surface={isVibeRoute ? 'vibe' : ((inChatRoom || (isWideViewport && activeConversation && !teamUpdatesOpen)) ? 'room' : 'list')}
+        topClearancePx={isVibeRoute ? 12 : 66}
+        bottomClearancePx={showVibeNav ? (92 + (isVibeRoute ? 0 : (adsSnapshot?.spacerPx || 0))) : (14 + (isVibeRoute ? 0 : (adsSnapshot?.spacerPx || 0)))}
+        sheetHidden={!isVibeRoute && hideChatPlayer}
         keyboardOpen={Boolean(isKeyboardOpen || docKeyboardOpen)}
         suspended={Boolean(moodLocked || showShield || hasAnyActiveCall || (!isVibeRoute && isActiveChatLocked))} />
       {!isVibeRoute && !hideChatPlayer && <VibeChatSheet isLight={isLight} dismissRef={dismissChatPlayerRef}

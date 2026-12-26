@@ -558,6 +558,7 @@ export const useGroupCallStore = create((set, get) => {
     for (const peer of joinedOthers) {
       const existing = peers.get(String(peer.userId))
       if (existing && !existing.dead) continue
+      if (existing?.dead) teardownPeer(peer.userId)
       if (isGroupCallOfferer(selfId, peer.userId)) {
         makeOffer(peer.userId).catch(() => {})
       }
@@ -654,6 +655,7 @@ export const useGroupCallStore = create((set, get) => {
     }
     if (seq !== sessionSeq || !get().session) return
     const json = await res.json().catch(() => null)
+    if (seq !== sessionSeq || !get().session) return
     if (!res.ok || !json?.success || !json.data) return
     const data = json.data
     if (data.state === 'ended') {
@@ -759,11 +761,19 @@ export const useGroupCallStore = create((set, get) => {
 
     noteGroupInvites(rawList) {
       const invites = extractGroupInvites({ group_calls: rawList })
-      if (!invites.length) return
       const state = get()
       if (state.session) return
+      if (!invites.length) {
+        if (state.incoming) {
+          set({ incoming: null })
+          try { stopIncomingRingtone() } catch {}
+        }
+        return
+      }
+      if (state.incoming && invites.some((inv) => sameId(inv.groupCallId, state.incoming.groupCallId))) {
+        return
+      }
       const first = invites[0]
-      if (state.incoming && sameId(state.incoming.groupCallId, first.groupCallId)) return
       set({ incoming: first })
       try { startIncomingRingtone() } catch {}
     },
@@ -784,17 +794,27 @@ export const useGroupCallStore = create((set, get) => {
         return { success: false, error: `A ${callType} group call supports up to ${groupCallMaxParticipants(callType)} people` }
       }
 
+      if (get().starting) return { success: false, busy: true }
+      const seq = sessionSeq
       set({ starting: true })
       let stream = null
       try {
         unlockSounds()
         stream = await acquireGroupMedia(callType)
+        if (seq !== sessionSeq || !chatAuth().token || useChatStore.getState().activeCall || get().session) {
+          stream.getTracks().forEach((t) => { try { t.stop() } catch {} })
+          return { success: false, error: 'Call cancelled' }
+        }
         const res = await groupCallApi(roomId, '/start', {
           method: 'POST',
           body: JSON.stringify({ call_type: callType, participant_ids: cleanInvitees }),
           timeoutMs: 12000,
         })
         const json = await res.json().catch(() => null)
+        if (seq !== sessionSeq || !chatAuth().token || useChatStore.getState().activeCall || get().session) {
+          stream.getTracks().forEach((t) => { try { t.stop() } catch {} })
+          return { success: false, error: 'Call cancelled' }
+        }
         if (!res.ok || !json?.success) {
           stream.getTracks().forEach((t) => { try { t.stop() } catch {} })
           return { success: false, error: json?.message || json?.error || 'Could not start the group call' }
@@ -835,17 +855,27 @@ export const useGroupCallStore = create((set, get) => {
         return { success: false, error: 'You are offline. Turn on mobile data or Wi-Fi to join the call.' }
       }
 
+      if (get().starting) return { success: false, busy: true }
+      const seq = sessionSeq
       set({ starting: true })
       let stream = null
       try {
         unlockSounds()
         stream = await acquireGroupMedia(normalized.callType)
+        if (seq !== sessionSeq || !chatAuth().token || useChatStore.getState().activeCall || get().session) {
+          stream.getTracks().forEach((t) => { try { t.stop() } catch {} })
+          return { success: false, error: 'Call cancelled' }
+        }
         const res = await groupCallApi(normalized.roomId, `/${normalized.groupCallId}/answer`, {
           method: 'POST',
           body: JSON.stringify({}),
           timeoutMs: 12000,
         })
         const json = await res.json().catch(() => null)
+        if (seq !== sessionSeq || !chatAuth().token || useChatStore.getState().activeCall || get().session) {
+          stream.getTracks().forEach((t) => { try { t.stop() } catch {} })
+          return { success: false, error: 'Call cancelled' }
+        }
         if (!res.ok || !json?.success) {
           stream.getTracks().forEach((t) => { try { t.stop() } catch {} })
           const message = json?.message || json?.error || 'Could not join the group call'
@@ -998,10 +1028,22 @@ export const useGroupCallStore = create((set, get) => {
         return { success: true }
       } catch (err) {
         if (isPermissionError(err)) {
-          if (seq === sessionSeq && get().session) set({ isVideoOn: false })
+          if (seq === sessionSeq && get().session) {
+            if (localStream) {
+              localStream = new MediaStream(localStream.getAudioTracks())
+            }
+            for (const entry of peers.values()) {
+              const sender = entry.pc.getSenders().find((s) => s.track?.kind === 'video')
+              if (sender && typeof sender.replaceTrack === 'function') {
+                sender.replaceTrack(null).catch(() => {})
+              }
+            }
+            set({ localStream, isVideoOn: false })
+          }
           return { success: false, error: 'Camera access denied' }
         }
         // Restore previous facing camera so a failed switch does not kill video.
+        let restored = false
         try {
           if (seq === sessionSeq && localStream && get().session) {
             const restoreStream = await requestCapture(constraintsFor(prevFacing), { isCurrent: () => seq === sessionSeq && Boolean(get().session) })
@@ -1018,10 +1060,23 @@ export const useGroupCallStore = create((set, get) => {
                 }
                 localStream = new MediaStream([...localStream.getAudioTracks(), restoreTrack])
                 set({ localStream, cameraFacing: prevFacing, isVideoOn: true })
+                restored = true
               }
             }
           }
         } catch {}
+        if (!restored && seq === sessionSeq && get().session) {
+          if (localStream) {
+            localStream = new MediaStream(localStream.getAudioTracks())
+          }
+          for (const entry of peers.values()) {
+            const sender = entry.pc.getSenders().find((s) => s.track?.kind === 'video')
+            if (sender && typeof sender.replaceTrack === 'function') {
+              sender.replaceTrack(null).catch(() => {})
+            }
+          }
+          set({ localStream, isVideoOn: false })
+        }
         return { success: false, error: 'Could not switch camera on this device' }
       }
     },

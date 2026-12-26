@@ -21,7 +21,7 @@ import { chatMediaSource } from '../config'
 import { useDecryptedMediaUrl } from '../hooks/useDecryptedMediaUrl'
 import { evictEncryptedMedia } from '../utils/encryptedMedia'
 import { useChatStore } from '../store/useChatStore'
-import { getMeaningfulMessageText } from '../utils/chatUiHelpers'
+import { getChatAttachmentKind, getMeaningfulMessageText } from '../utils/chatUiHelpers'
 import {
   VIEWER_MAX_ZOOM,
   VIEWER_MIN_ZOOM,
@@ -314,7 +314,7 @@ function ViewOnceViewerContent({
   const rawMediaUrl = useMemo(() => (message ? chatMediaSource(message) : ''), [message])
   const encMedia = useDecryptedMediaUrl(message, rawMediaUrl)
   const mediaUrl = encMedia.encrypted ? encMedia.url : rawMediaUrl
-  const isVideo = message?.message_type === 'video'
+  const isVideo = getChatAttachmentKind(message) === 'video'
   const caption = message ? getMeaningfulMessageText(message) : ''
   const isLongCaption = caption.length > 110 || caption.includes('\n')
   const displaySender = senderLabel || (isUser ? 'You' : 'Contact')

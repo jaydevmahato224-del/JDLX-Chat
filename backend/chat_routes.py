@@ -488,6 +488,16 @@ def sniff_chat_media_by_kind(data, declared_kind):
         # Disambiguate MP4 / M4A container for audio (iOS Safari MediaRecorder records audio/mp4)
         if len(data) >= 12 and data[4:8] == b'ftyp':
             return 'audio', 'audio/mp4', {'m4a', 'mp4', 'aac'}
+        # Disambiguate audio-only WebM (Android/Chrome/Firefox MediaRecorder records audio/webm;codecs=opus).
+        # Require a WebM DocType + audio codec (Opus/Vorbis) and reject any video codec track.
+        if mime == 'video/webm':
+            head = data[:8192]
+            if (
+                b'webm' in head
+                and any(codec in head for codec in (b'A_OPUS', b'A_VORBIS'))
+                and not any(codec in head for codec in (b'V_VP8', b'V_VP9', b'V_AV1', b'V_MPEG4', b'V_THEORA', b'V_MS'))
+            ):
+                return 'audio', 'audio/webm', {'webm'}
         if kind == 'video':
             return None  # EBML/WebM video container flagged as audio
     elif declared_kind in ('image', 'avatar') and kind != 'image':
@@ -3852,9 +3862,13 @@ def chat_change_password():
             "UPDATE chat_refresh_tokens SET revoked = 1 WHERE user_id = ?",
             (user_id,),
         )
-        # Also remove FCM push tokens so a password change stops pushes on all devices immediately.
+        # Also remove FCM push tokens and Web Push subscriptions so a password change stops pushes on all devices immediately.
         cursor.execute(
             "DELETE FROM chat_push_tokens WHERE chat_user_id = ?",
+            (user_id,),
+        )
+        cursor.execute(
+            "DELETE FROM chat_push_subscriptions WHERE chat_user_id = ?",
             (user_id,),
         )
         invalidate_chat_auth_cache(user_id)
@@ -4216,6 +4230,7 @@ def _group_unread_count(cursor, room_id, user_id):
            LEFT JOIN official_chat_room_clears c
              ON c.room_id = m.room_id AND c.user_id = ?
            WHERE m.room_id = ? AND m.user_id != ?
+             AND COALESCE(m.deleted, 0) = 0
              AND m.id > COALESCE(rs.last_read_id, 0)
              AND m.id > COALESCE(c.cleared_upto_id, 0)
              AND m.id NOT IN (SELECT message_id FROM chat_message_hides WHERE user_id = ?)""",
@@ -4847,7 +4862,7 @@ def delete_chat_message(message_id):
         cursor.execute(
             """UPDATE official_chat_messages
                SET message = '', media_url = NULL, message_type = 'deleted',
-                   deleted = 1, archived = 0, edited_at = NULL, updated_at = ?
+                   deleted = 1, archived = 0, edited_at = NULL, is_read = 1, updated_at = ?
                WHERE id = ?""",
             (int(time.time()), message_id)
         )
@@ -5452,6 +5467,7 @@ def get_chat_conversations():
                      ON cc.room_id = m.room_id AND cc.user_id = ?
                    WHERE (m.user_id != ? OR m.sender_type != 'user')
                      AND m.is_read = 0
+                     AND COALESCE(m.deleted, 0) = 0
                      AND m.id > COALESCE(cc.cleared_upto_id, 0)
                      AND m.id NOT IN (SELECT message_id FROM chat_message_hides WHERE user_id = ?)
                    GROUP BY m.room_id
@@ -6671,25 +6687,44 @@ def mark_chat_room_delivered(room_id):
             token = parts[1].strip()
     if not token:
         token = request.cookies.get("chat_token") or request.cookies.get("token")
+    jwt_payload = None
     if token:
         try:
-            payload = jwt.decode(token, get_secret_key(), algorithms=["HS256"])
-            ack_user_id = payload.get("user_id")
+            decoded = jwt.decode(token, get_secret_key(), algorithms=["HS256"])
+            if decoded.get("type") == "official_chat":
+                session_fid = decoded.get("fid")
+                if not (session_fid and _is_chat_session_revoked(session_fid)):
+                    jwt_payload = decoded
         except Exception:
-            ack_user_id = None
+            jwt_payload = None
 
     parsed_del_tok = None
-    if ack_user_id is None:
-        if not delivery_token or requested_id <= 0:
-            return error_response("Official Chat authentication required", 401)
-        parsed_del_tok = _verify_delivery_token(delivery_token, room_id, requested_id)
-        if not parsed_del_tok:
-            return error_response("Invalid delivery token", 401)
-        using_delivery_token = True
-
     conn = get_db()
     try:
         cursor = conn.cursor()
+        if jwt_payload is not None:
+            cand_uid = jwt_payload.get("user_id") or jwt_payload.get("id")
+            if cand_uid:
+                auth_row = _get_cached_chat_auth(cand_uid)
+                if auth_row is None:
+                    auth_row = cursor.execute(
+                        "SELECT role, is_active, min_token_iat, created_at FROM chat_users WHERE id = ? AND COALESCE(role, '') != 'team_system'",
+                        (cand_uid,),
+                    ).fetchone()
+                    if auth_row is not None:
+                        _set_cached_chat_auth(cand_uid, auth_row)
+                issued_at = jwt_payload.get('iat')
+                if auth_row and auth_row['is_active'] and not (auth_row['min_token_iat'] and issued_at and issued_at < auth_row['min_token_iat']):
+                    ack_user_id = int(cand_uid)
+
+        if ack_user_id is None:
+            if not delivery_token or requested_id <= 0:
+                return error_response("Official Chat authentication required", 401)
+            parsed_del_tok = _verify_delivery_token(delivery_token, room_id, requested_id)
+            if not parsed_del_tok:
+                return error_response("Invalid delivery token", 401)
+            using_delivery_token = True
+
         if using_delivery_token:
             cursor.execute(
                 "SELECT id, room_type, user_id, user_two_id FROM official_chat_rooms WHERE id = ? LIMIT 1",
@@ -7245,6 +7280,7 @@ def _chat_social_revision(cursor, my_id):
                        ) AND m.id > COALESCE(grs.last_read_id, 0))
                  )
              AND (m.user_id != ? OR m.sender_type != 'user')
+             AND COALESCE(m.deleted, 0) = 0
              AND m.id > COALESCE(cc.cleared_upto_id, 0)
              AND m.id NOT IN (SELECT message_id FROM chat_message_hides WHERE user_id = ?)""",
         (my_id, my_id, my_id, my_id, my_id, my_id, my_id)
@@ -8508,8 +8544,15 @@ def _run_orphaned_chat_uploads_sweep(upload_folder):
         stale = [row['filename'] for row in cursor.fetchall()]
         if not stale:
             return
+        deleted_count = 0
         for name in stale:
-            cursor.execute("DELETE FROM uploaded_media WHERE filename = ?", (name,))
+            cursor.execute(
+                f"DELETE FROM uploaded_media WHERE filename = ? {_MEDIA_UNREFERENCED_CONDITIONS} RETURNING filename",
+                (name,),
+            )
+            if not cursor.fetchone():
+                continue
+            deleted_count += 1
             try:
                 disk_path = os.path.join(upload_folder, name)
                 if os.path.isfile(disk_path):
@@ -8517,7 +8560,8 @@ def _run_orphaned_chat_uploads_sweep(upload_folder):
             except OSError:
                 pass
         conn.commit()
-        logger.info("Swept %s unused chat uploads", len(stale))
+        if deleted_count:
+            logger.info("Swept %s unused chat uploads", deleted_count)
     except Exception as e:
         logger.warning("Chat upload sweep skipped: %s", e)
     finally:
@@ -9105,11 +9149,13 @@ def admin_send_broadcast():
             push_web = push_fcm = 0
             if send_push and recipient_ids:
                 push_url = '/chat' if mode == 'rooms' else '/chat?open=team'
-                for device_row in c.execute("SELECT DISTINCT chat_user_id FROM chat_push_subscriptions").fetchall():
-                    if device_row['chat_user_id'] in recipient_ids:
+                rec_list = list(recipient_ids)
+                for start in range(0, len(rec_list), 400):
+                    chunk = rec_list[start:start + 400]
+                    ph = ','.join('?' for _ in chunk)
+                    for device_row in c.execute(f"SELECT DISTINCT chat_user_id FROM chat_push_subscriptions WHERE chat_user_id IN ({ph})", chunk).fetchall():
                         push_web += send_chat_push(device_row['chat_user_id'], title, message[:160], url=push_url, tag="admin-broadcast") or 0
-                for device_row in c.execute("SELECT DISTINCT chat_user_id FROM chat_push_tokens").fetchall():
-                    if device_row['chat_user_id'] in recipient_ids:
+                    for device_row in c.execute(f"SELECT DISTINCT chat_user_id FROM chat_push_tokens WHERE chat_user_id IN ({ph})", chunk).fetchall():
                         push_fcm += send_chat_device_push(device_row['chat_user_id'], title, message[:160], url=push_url, tag="admin-broadcast") or 0
             try:
                 events = []
@@ -9188,11 +9234,14 @@ def admin_send_broadcast():
         ) if send_push else ()
         for table, dispatch in _push_dispatchers:
             try:
-                devices = c.execute(f"SELECT DISTINCT chat_user_id FROM {table}").fetchall()
-                for device in devices:
-                    uid = device['chat_user_id']
-                    if uid in recipients:
-                        push_sent += dispatch(uid, title, message[:160], url="/chat?open=team", tag="admin-broadcast") or 0
+                for start in range(0, len(target_ids), 400):
+                    chunk = target_ids[start:start + 400]
+                    ph = ','.join('?' for _ in chunk)
+                    devices = c.execute(f"SELECT DISTINCT chat_user_id FROM {table} WHERE chat_user_id IN ({ph})", chunk).fetchall()
+                    for device in devices:
+                        uid = device['chat_user_id']
+                        if uid in recipients:
+                            push_sent += dispatch(uid, title, message[:160], url="/chat?open=team", tag="admin-broadcast") or 0
             except Exception:
                 logger.warning("Team broadcast push dispatch failed for %s", table, exc_info=True)
 
@@ -9228,7 +9277,7 @@ def admin_broadcast_history():
         return admin_err
 
     team_id = get_chat_team_user_id()
-    limit, _offset = _admin_pagination()
+    limit, offset = _admin_pagination()
 
     conn = get_db()
     try:
@@ -9242,8 +9291,8 @@ def admin_broadcast_history():
                 WHERE sender_id = ? AND broadcast_type = 'broadcast'
              GROUP BY sender_id, title, message, created_at
              ORDER BY created_at DESC
-                 LIMIT ?""",
-            (team_id, limit),
+                 LIMIT ? OFFSET ?""",
+            (team_id, limit, offset),
         ).fetchall()
         history = []
         for r in rows:
@@ -9283,6 +9332,7 @@ def get_chat_unread_count():
                        AND m.id > COALESCE(grs.last_read_id, 0))
                  )
                  AND (m.user_id != ? OR m.sender_type != 'user')
+                 AND COALESCE(m.deleted, 0) = 0
                  AND m.id > COALESCE(cc.cleared_upto_id, 0)
                  AND m.id NOT IN (SELECT message_id FROM chat_message_hides WHERE user_id = ?)""",
             (user_id, user_id, user_id, user_id, user_id, user_id, user_id)
@@ -9570,12 +9620,22 @@ def poll_room_events(room_id):
                     my_pubkey = pubkeys.get(my_id) or None
                     peer_pubkey = pubkeys.get(other_id) if other_id else None
                     group_other_count, group_min_read = 0, 0
-                    if (
-                        is_group_room
-                        and not hide_receipts
-                        and any(m.get('user_id') == my_id and (m.get('sender_type') or 'user') == 'user' for m in messages)
-                    ):
-                        group_other_count, group_min_read = _group_min_visible_read_state(cursor, room_id, my_id)
+                    group_del_other_count, group_min_delivered = 0, 0
+                    peer_last_delivered_id = 0
+                    has_own_user_msg = any(m.get('user_id') == my_id and (m.get('sender_type') or 'user') == 'user' for m in messages)
+                    if has_own_user_msg:
+                        if is_group_room:
+                            if not hide_receipts:
+                                group_other_count, group_min_read = _group_min_visible_read_state(cursor, room_id, my_id)
+                            group_del_other_count, group_min_delivered = _group_min_delivered_state(cursor, room_id, my_id)
+                        elif other_id:
+                            cursor.execute(
+                                """SELECT MAX(COALESCE(last_delivered_id, 0), COALESCE(last_read_id, 0)) AS del_id
+                                   FROM official_chat_read_state WHERE room_id = ? AND user_id = ?""",
+                                (room_id, other_id),
+                            )
+                            del_row = cursor.fetchone()
+                            peer_last_delivered_id = int(del_row['del_id'] or 0) if del_row else 0
 
                     for m in messages:
                         msg_text = str(m.get('message') or '')
@@ -9584,8 +9644,12 @@ def poll_room_events(room_id):
                         if m.get('user_id') == my_id:
                             m['sender_public_key'] = my_pubkey
                             m['recipient_public_key'] = peer_pubkey
-                            if is_group_room and (m.get('sender_type') or 'user') == 'user':
-                                m['is_read'] = 1 if (not hide_receipts and group_other_count > 0 and m['id'] <= group_min_read) else 0
+                            if (m.get('sender_type') or 'user') == 'user':
+                                if is_group_room:
+                                    m['is_read'] = 1 if (not hide_receipts and group_other_count > 0 and m['id'] <= group_min_read) else 0
+                                    m['is_delivered'] = 1 if (m['is_read'] or (group_del_other_count > 0 and m['id'] <= group_min_delivered)) else 0
+                                else:
+                                    m['is_delivered'] = 1 if (m.get('is_read') or m['id'] <= peer_last_delivered_id) else 0
                         else:
                             m['sender_public_key'] = peer_pubkey
                             m['recipient_public_key'] = my_pubkey
@@ -9958,12 +10022,12 @@ def _normalize_chat_support_evidence(raw_url):
     if not value:
         return None, None
     path = value.split('?', 1)[0].strip()
-    if not path.startswith('/static/uploads/'):
+    if not (path.startswith('/static/uploads/') or path.startswith('/api/media-proxy/')):
         return None, "Invalid evidence attachment"
     filename = path.rsplit('/', 1)[-1]
     if not _CHAT_UPLOAD_FILENAME_RE.match(filename) or not filename.startswith('chat_'):
         return None, "Invalid evidence attachment"
-    return path, None
+    return f"/static/uploads/{filename}", None
 
 
 def _serialize_chat_support_ticket(row):
@@ -13465,6 +13529,24 @@ def chat_call_offer(room_id):
         for row in live_rows:
             if my_id in (row['caller_id'], row['callee_id']):
                 return error_response("You are already in another call", 409)
+            return error_response("This person is on another call right now", 409)
+
+        # Also block 1:1 calls when either participant is actively joined in a live group call.
+        active_gc_rows = cursor.execute(
+            """SELECT p.user_id
+                 FROM official_chat_group_call_participants p
+                 JOIN official_chat_group_calls gc ON gc.id = p.group_call_id
+                WHERE gc.state = 'active'
+                  AND p.state = 'joined'
+                  AND p.user_id IN (?, ?)
+                  AND COALESCE(p.last_seen, 0) >= ?
+                LIMIT 2""",
+            (my_id, other_id, now_ts - _GROUP_CALL_STALE_SECONDS),
+        ).fetchall()
+        active_gc_users = {int(r['user_id']) for r in active_gc_rows}
+        if my_id in active_gc_users:
+            return error_response("You are already in a group call", 409)
+        if other_id in active_gc_users:
             return error_response("This person is on another call right now", 409)
 
         # Retire abandoned rows in this room so they stop appearing in state

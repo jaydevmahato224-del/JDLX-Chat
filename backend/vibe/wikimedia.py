@@ -96,7 +96,11 @@ class WikimediaCommonsClient:
             raise OpenverseError(f"Wikimedia Commons search failed: {type(exc).__name__}") from exc
         if resp.status_code != 200:
             raise OpenverseError(f"Wikimedia Commons returned HTTP {resp.status_code}")
-        pages = (resp.json().get("query") or {}).get("pages") or {}
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            raise OpenverseError("Wikimedia Commons returned invalid JSON") from exc
+        pages = ((payload if isinstance(payload, dict) else {}).get("query") or {}).get("pages") or {}
         results = []
         for page in sorted(pages.values(), key=lambda p: p.get("title", "")):
             ii = (page.get("imageinfo") or [{}])[0]
@@ -143,7 +147,11 @@ class WikimediaCommonsClient:
             raise OpenverseError(f"Wikimedia Commons lookup failed: {type(exc).__name__}") from exc
         if resp.status_code != 200:
             raise OpenverseError(f"Wikimedia Commons returned HTTP {resp.status_code}")
-        pages = (resp.json().get("query") or {}).get("pages") or {}
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            raise OpenverseError("Wikimedia Commons returned invalid JSON") from exc
+        pages = ((payload if isinstance(payload, dict) else {}).get("query") or {}).get("pages") or {}
         page = next(iter(pages.values()), {})
         if not page or "missing" in page:
             raise OpenverseError("Wikimedia Commons file not found")
@@ -208,8 +216,13 @@ class ArchiveOrgClient:
         except requests.exceptions.RequestException as exc:
             raise OpenverseError(f"Archive.org metadata lookup failed: {type(exc).__name__}") from exc
         if resp.status_code != 200:
-            raise OpenverseError(f"Archive.org metadata returned HTTP {resp.status_code}")
-        data = resp.json()
+            raise OpenverseError(f"Wikimedia Commons returned HTTP {resp.status_code}")
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise OpenverseError("Archive.org metadata returned invalid JSON") from exc
+        if not isinstance(data, dict):
+            raise OpenverseError("Archive.org metadata returned unexpected payload")
         md = data.get("metadata") or {}
         lic_url = str(md.get("licenseurl") or "").strip()
         if not is_archive_pd_license_url(lic_url):

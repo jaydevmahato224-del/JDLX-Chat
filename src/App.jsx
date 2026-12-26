@@ -210,6 +210,8 @@ function App() {
     activeCall,
     sending,
   } = useChatStore(useShallow((state) => state))
+  const groupCallActive = useGroupCallStore((s) => Boolean(s.session || s.incoming))
+  const hasAnyActiveCall = Boolean(activeCall || groupCallActive)
   const [swUpdate, setSwUpdate] = useState({ available: false, applying: false })
   const [apkUpdate, setApkUpdate] = useState(() => getApkUpdateSnapshot())
   const [retryingSession, setRetryingSession] = useState(false)
@@ -274,8 +276,9 @@ function App() {
   useEffect(() => {
     const unregisterSafety = registerUpdateSafetyReader(() => {
       const state = useChatStore.getState()
+      const groupState = useGroupCallStore.getState()
       return {
-        hasActiveCall: Boolean(state.activeCall),
+        hasActiveCall: Boolean(state.activeCall || groupState?.session || groupState?.incoming),
         isSending: Boolean(state.sending) ||
           ['preparing', 'uploading', 'posting'].includes(useStatusUpload.getState().phase),
       }
@@ -488,8 +491,8 @@ function App() {
 
   // Initialize deep link handler (jdlxchat:// URLs).
   useEffect(() => {
-    if (!isCapacitorNative()) return
-    initDeepLinkHandler()
+    if (!isCapacitorNative()) return undefined
+    return initDeepLinkHandler()
   }, [])
 
   // Initialize Sentry crash reporting (no-op if VITE_SENTRY_DSN not set),
@@ -501,9 +504,7 @@ function App() {
   }, [])
 
   // Initialize offline request queue — retries failed requests when back online.
-  useEffect(() => {
-    initOfflineQueue()
-  }, [])
+  useEffect(() => initOfflineQueue(), [])
 
   // Private Realtime channels: fetch the short-lived Supabase JWT once per
   // session. No-op when VITE_SUPABASE_PRIVATE_CHANNELS is not enabled.
@@ -822,10 +823,10 @@ function App() {
       )}
 
       {/* Native Android APK update notification banner & changelog modal */}
-      {!IS_PLAY_BUILD && <ApkUpdatePrompt apkState={apkUpdate} activeCall={activeCall} isDark={isDark} />}
+      {!IS_PLAY_BUILD && <ApkUpdatePrompt apkState={apkUpdate} activeCall={hasAnyActiveCall} isDark={isDark} />}
 
       {/* Explicit, non-disruptive PWA update prompt (never interrupts calls, sends, or forms) */}
-      {swUpdate.available && !activeCall && (
+      {swUpdate.available && !hasAnyActiveCall && (
         <div
           role="status"
           aria-live="polite"

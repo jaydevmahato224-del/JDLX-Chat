@@ -715,7 +715,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
   }
 
   const isImage = isChatImageMessage(m)
-  const isViewOnce = Boolean(m.view_once)
+  const isViewOnce = Boolean(m.view_once) && !m.deleted && m.message_type !== 'deleted'
   const isViewOnceConsumed = isViewOnce && Boolean(m.view_once_consumed_at)
   const isViewOnceUnopened = isViewOnce && !m.view_once_consumed_at
   const viewOnceKind = getChatAttachmentKind(m) === 'video' ? 'video' : 'image'

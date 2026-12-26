@@ -27,6 +27,7 @@ import { useShallow } from 'zustand/react/shallow'
 import { isCapacitorNative } from '../config'
 import { useDialogA11y } from '../hooks/useDialogA11y'
 import { useChatStore } from '../store/useChatStore'
+import { copyTextToClipboard } from '../utils/clipboard'
 import { getCapabilityStatus } from '../utils/platformCapabilities'
 import { SheetGrabHandle } from './SwipeableConversationRow'
 
@@ -395,12 +396,12 @@ export default function CapsuleComposerModal({
 
   const handleCopyText = async (cap) => {
     if (!cap?.decrypted_text || cap._locked) return
-    try {
-      await navigator.clipboard.writeText(cap.decrypted_text)
+    const ok = await copyTextToClipboard(cap.decrypted_text)
+    if (ok) {
       setCopiedId(cap.id)
       toast.success('Capsule message copied')
       setTimeout(() => setCopiedId((prev) => (prev === cap.id ? null : prev)), 1800)
-    } catch {
+    } else {
       toast.error('Could not copy message')
     }
   }
@@ -1034,7 +1035,7 @@ export default function CapsuleComposerModal({
                         </p>
                       )}
 
-                      {(cap.status === 'unlocked' || (cap.status === 'scheduled' && cap.is_mine)) && cap.decrypted_text && (
+                      {(cap.status === 'unlocked' || (cap.status === 'scheduled' && cap.is_mine)) && (cap._locked || cap.decrypted_text) && (
                         <div className={`rounded-xl px-3 py-2 text-xs leading-relaxed ${
                           isLight ? 'bg-white border border-slate-200 text-slate-800' : 'bg-black/30 border border-white/5 text-zinc-200'
                         }`}>

@@ -58,6 +58,7 @@ export default function StatusViewerModal({
   const [replyText, setReplyText] = useState('')
   const [sendingReply, setSendingReply] = useState(false)
   const [deleting, setDeleting] = useState(false)
+  const [videoErrorId, setVideoErrorId] = useState(null)
 
   const videoRef = useRef(null)
   const touchStartRef = useRef(null)
@@ -75,6 +76,7 @@ export default function StatusViewerModal({
     if (!open) {
       if (presence.mounted) return
       setShowViewersSheet(false)
+      setVideoErrorId(null)
       setMuted(false)
       setReplyText('')
       setPaused(false)
@@ -219,7 +221,8 @@ export default function StatusViewerModal({
   useEffect(() => {
     if (!open) return undefined
     const onKeyDown = (e) => {
-      if (document.activeElement?.tagName === 'INPUT') return
+      const tag = document.activeElement?.tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON' || tag === 'A') return
       if (e.key === 'ArrowRight') {
         e.preventDefault()
         goNext()
@@ -302,10 +305,27 @@ export default function StatusViewerModal({
       <div
         className="relative flex h-full w-full max-w-md sm:max-h-[90dvh] sm:rounded-3xl sm:border sm:border-white/15 flex-col overflow-hidden bg-[#09090b] shadow-2xl"
         onTouchStart={(e) => {
-          if (e.touches.length !== 1) return
+          if (e.touches.length !== 1 || showViewersSheet) {
+            touchStartRef.current = null
+            return
+          }
+          // Skip swipe-to-close/next when starting inside a scrollable container
+          // that has scrollable content (e.g., long text status or viewers sheet).
+          let node = e.target
+          while (node && node !== e.currentTarget) {
+            if (node.scrollHeight > node.clientHeight + 2 && node.scrollTop > 0) {
+              touchStartRef.current = null
+              return
+            }
+            node = node.parentElement
+          }
           touchStartRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY }
         }}
         onTouchEnd={(e) => {
+          if (showViewersSheet) {
+            touchStartRef.current = null
+            return
+          }
           const start = touchStartRef.current
           touchStartRef.current = null
           if (!start || e.changedTouches.length !== 1) return
@@ -332,6 +352,7 @@ export default function StatusViewerModal({
           onPointerDown={() => setPaused(true)}
           onPointerUp={() => setPaused(false)}
           onPointerCancel={() => setPaused(false)}
+          onPointerLeave={() => setPaused(false)}
         >
           {currentStatus.status_type === 'image' && (
             <AvatarImage
@@ -344,22 +365,36 @@ export default function StatusViewerModal({
           )}
 
           {currentStatus.status_type === 'video' && (
-            <video
-              ref={videoRef}
-              key={currentStatus.id}
-              src={resolveMediaUrl(currentStatus.media_url)}
-              playsInline
-              muted={muted}
-              onTimeUpdate={() => {
-                if (!open) return
-                const v = videoRef.current
-                if (v && v.duration > 0) {
-                  setProgress(Math.min(100, (v.currentTime / v.duration) * 100))
-                }
-              }}
-              onEnded={goNext}
-              className="max-h-full w-full object-contain"
-            />
+            videoErrorId === currentStatus.id ? (
+              <div className="flex flex-col items-center gap-2 px-6 py-4 text-center text-xs text-zinc-300">
+                <span>Video unavailable</span>
+                <button
+                  type="button"
+                  onClick={(e) => { e.stopPropagation(); setVideoErrorId(null) }}
+                  className="rounded-lg bg-white/15 px-3 py-1 text-[11px] font-semibold text-white hover:bg-white/25 cursor-pointer"
+                >
+                  Retry
+                </button>
+              </div>
+            ) : (
+              <video
+                ref={videoRef}
+                key={currentStatus.id}
+                src={resolveMediaUrl(currentStatus.media_url)}
+                playsInline
+                muted={muted}
+                onTimeUpdate={() => {
+                  if (!open) return
+                  const v = videoRef.current
+                  if (v && v.duration > 0) {
+                    setProgress(Math.min(100, (v.currentTime / v.duration) * 100))
+                  }
+                }}
+                onError={() => setVideoErrorId(currentStatus.id)}
+                onEnded={goNext}
+                className="max-h-full w-full object-contain"
+              />
+            )
           )}
 
           {songId && (

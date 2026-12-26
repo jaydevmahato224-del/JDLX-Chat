@@ -745,7 +745,7 @@ def list_public_categories():
                 ON (t.category_slug = c.slug OR (t.category_slug IS NULL AND t.region_tag = c.region_tag))
                 AND t.status = 'published' AND t.is_active = 1 AND {media_sql}
             INNER JOIN vibe_track_licenses l
-                ON l.track_id = t.id AND l.license_status = 'verified'
+                ON l.track_id = t.id AND l.license_status = 'verified' AND (l.usage_mask & 1) = 1
             WHERE c.is_enabled = 1
             GROUP BY c.id
             HAVING COUNT(t.id) > 0

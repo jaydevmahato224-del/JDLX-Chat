@@ -21,7 +21,7 @@ const STREAM_REUSE_MARGIN_MS = 25_000
 const STREAM_RESUME_MARGIN_MS = 10_000
 const PREV_RESTART_THRESHOLD_S = 3
 const YOUTUBE_PROGRESS_INTERVAL_MS = 500
-const YOUTUBE_AUTOPLAY_CHECK_MS = 2000
+const YOUTUBE_AUTOPLAY_CHECK_MS = 4500
 const YOUTUBE_CONTAINER_WAIT_MS = 2000
 
 function isYouTubeTrack(track) {
@@ -303,7 +303,7 @@ export class VibePlayerController {
         this._activeProvider !== 'youtube' ||
         !this._state.currentTrack
       ) return
-      if (this._state.status === 'loading' || this._state.status === 'buffering') {
+      if (this._state.status === 'loading') {
         this._gestureRetryUntil = this._now() + 8000
         this._emit({
           status: 'paused',
@@ -573,7 +573,7 @@ export class VibePlayerController {
     if (value && this._state.currentTrack?.social) {
       // Invalidate a pending authorization even if the player still looks paused.
       this._gestureRetryUntil = 0
-      if (fade && this._room?.together && this._state.status === 'playing') {
+      if (fade && this._room?.together && this._state.status === 'playing' && this._activeProvider === 'b2') {
         this._playToken++
         return this._ramp(0, 280, () => this.pause())
       }
@@ -618,7 +618,8 @@ export class VibePlayerController {
     }
     this._emit({ status: 'paused', currentTime: 0 })
     if (this._activeProvider === 'youtube') {
-      try { this._youtube?.seekTo(0, true) } catch { /* ignore */ }
+      // Do not call seekTo() while YouTube is in ENDED state: YouTube's IFrame
+      // API restarts playback on seekTo() after ENDED, causing an infinite loop.
       return
     }
     if (this._audio) {
@@ -917,8 +918,11 @@ export class VibePlayerController {
           ? streamInfo.durationMs / 1000
           : knownDur
         this._emit({ duration: dur, currentTime: startSeconds, isRefreshingUrl: false })
-        this._scheduleYouTubeAutoplayCheck(token)
         await adapter.load(streamInfo.youtubeVideoId, { startSeconds, autoplay: true })
+        if (token !== this._playToken) return
+        if (this._state.status === 'loading') {
+          this._scheduleYouTubeAutoplayCheck(token)
+        }
       } catch (err) {
         if (token !== this._playToken) return
         this._clearYouTubeTimers()
@@ -975,7 +979,7 @@ export class VibePlayerController {
     if (this._room && !fromRoom) return this._room.open()
     const track = this._state.currentTrack
     if (!track || (track.social && this._socialSuspended)) return
-    if (this._state.status === 'playing' || this._state.status === 'buffering') {
+    if (this._state.status === 'playing' || this._state.status === 'buffering' || this._state.status === 'loading') {
       this.pause()
       return
     }

@@ -525,7 +525,10 @@ export function VibeTracksTab({ canPublish, canVerify, canDelete, categories, on
   }
 
   useEffect(() => {
-    const t = setTimeout(() => load(1, search), 250)
+    const t = setTimeout(() => {
+      setPage(1)
+      load(1, search)
+    }, 250)
     return () => clearTimeout(t)
   }, [search, statusFilter, sort]) // eslint-disable-line react-hooks/exhaustive-deps
 

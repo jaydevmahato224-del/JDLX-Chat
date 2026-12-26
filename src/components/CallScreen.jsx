@@ -155,6 +155,11 @@ export default function CallScreen({ nickname }) {
   const voiceBarRef = useRef(null)
   const pipDragRef = useRef({ active: false, pointerId: null, startX: 0, startY: 0, origX: 0, origY: 0, moved: false })
   const voiceBarDragMovedAtRef = useRef(0)
+  const voiceBarDragCleanupRef = useRef(null)
+  useEffect(() => () => {
+    voiceBarDragCleanupRef.current?.()
+    voiceBarDragCleanupRef.current = null
+  }, [callIsMinimized])
   // Tone bookkeeping: one "picked up" cue per call, and the end cue only for a
   // call that had actually been answered.
   const connectedTonePlayedRef = useRef(false)
@@ -313,7 +318,7 @@ export default function CallScreen({ nickname }) {
       window.removeEventListener('touchstart', retry)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [audioBlocked])
+  }, [audioBlocked, callRemoteStream])
 
   const isCallerRinging = Boolean(activeCall && activeCall.state === 'ringing' && sameId(activeCall.callerId, chatUser?.id))
   const isReconnecting = Boolean(activeCall && activeCall.state === 'active' && callConnectionState === 'disconnected')
@@ -844,9 +849,11 @@ export default function CallScreen({ nickname }) {
       window.removeEventListener('pointermove', onVoiceBarPointerMove)
       window.removeEventListener('pointerup', onVoiceBarPointerUp)
       window.removeEventListener('pointercancel', onVoiceBarPointerUp)
+      voiceBarDragCleanupRef.current = null
     }
     const onVoiceBarPointerDown = (e) => {
       if (e.target.closest?.('[data-call-bar-controls]')) return
+      voiceBarDragCleanupRef.current?.()
       const rect = (voiceBarRef.current || e.currentTarget).getBoundingClientRect()
       pipDragRef.current = {
         active: true,
@@ -864,6 +871,12 @@ export default function CallScreen({ nickname }) {
       window.addEventListener('pointermove', onVoiceBarPointerMove)
       window.addEventListener('pointerup', onVoiceBarPointerUp)
       window.addEventListener('pointercancel', onVoiceBarPointerUp)
+      voiceBarDragCleanupRef.current = () => {
+        pipDragRef.current.active = false
+        window.removeEventListener('pointermove', onVoiceBarPointerMove)
+        window.removeEventListener('pointerup', onVoiceBarPointerUp)
+        window.removeEventListener('pointercancel', onVoiceBarPointerUp)
+      }
     }
     const onVoiceBarClickCapture = (e) => {
       if (Date.now() - voiceBarDragMovedAtRef.current < 300) {

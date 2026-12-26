@@ -13,6 +13,7 @@ Security & quota guarantees:
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import re
 import threading
@@ -397,20 +398,21 @@ def fetch_youtube_video_metadata(
             "Daily YouTube API lookup cap reached. Enter details manually or try tomorrow."
         )
 
-    http = session or requests.Session()
+    http_ctx = contextlib.nullcontext(session) if session is not None else requests.Session()
     try:
-        resp = http.get(
-            YOUTUBE_DATA_API_VIDEOS_URL,
-            params={
-                "part": "snippet,contentDetails,status",
-                "id": safe_id,
-            },
-            headers={
-                "X-Goog-Api-Key": cfg.api_key or "",
-                "Accept": "application/json",
-            },
-            timeout=(cfg.connect_timeout_s, cfg.read_timeout_s),
-        )
+        with http_ctx as http:
+            resp = http.get(
+                YOUTUBE_DATA_API_VIDEOS_URL,
+                params={
+                    "part": "snippet,contentDetails,status",
+                    "id": safe_id,
+                },
+                headers={
+                    "X-Goog-Api-Key": cfg.api_key or "",
+                    "Accept": "application/json",
+                },
+                timeout=(cfg.connect_timeout_s, cfg.read_timeout_s),
+            )
     except requests.exceptions.Timeout as exc:
         logger.warning("YouTube Data API timeout for video_id=%s", safe_id)
         raise YouTubeApiError(

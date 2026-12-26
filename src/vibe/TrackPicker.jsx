@@ -15,6 +15,7 @@ export default function TrackPicker({ use, mood, choose, light, favourites, toge
   const [result, setResult] = useState({})
   const [reload, setReload] = useState(0)
   const youtubeEnabled = useChatStore(s => Boolean(s.featureFlags?.music_youtube))
+  const youtubeSupportedForUse = !['mood', 'profile', 'status'].includes(use)
   const tag = !query && mood && (tags[mood.mood_key] || mood.mood_key)
   useEffect(() => {
     const ctrl = new AbortController()
@@ -27,7 +28,7 @@ export default function TrackPicker({ use, mood, choose, light, favourites, toge
           lyrics,
           recommend: tag,
           ids: favourites,
-          providers: youtubeEnabled ? ['b2', 'youtube'] : undefined,
+          providers: youtubeEnabled && youtubeSupportedForUse ? ['b2', 'youtube'] : undefined,
           limit: 12,
           page,
           signal: ctrl.signal,
@@ -38,7 +39,7 @@ export default function TrackPicker({ use, mood, choose, light, favourites, toge
       }
     }, query ? 280 : 0)
     return () => { clearTimeout(timer); ctrl.abort() }
-  }, [use, query, page, tag, reload, favourites, lyrics, youtubeEnabled])
+  }, [use, query, page, tag, reload, favourites, lyrics, youtubeEnabled, youtubeSupportedForUse])
   return <div className="vs-picker vs-theme" data-theme={light ? 'light' : 'dark'}>
     <label className="vs-field"><Search size={17} /><input type="search" placeholder="Search music" aria-label="Search music"
       value={query} onChange={e => { setQuery(e.target.value); setPage(1) }} /></label>

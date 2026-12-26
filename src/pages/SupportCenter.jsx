@@ -26,7 +26,7 @@ import { apiFetch } from '../utils/apiFetch'
 import { resolveMediaUrl } from '../config'
 import { DEFAULT_SUPPORT_EMAIL } from '../utils/chatWebsite'
 import { normalizeUploadFilename, validateChatUploadFile } from '../utils/uploadHelpers'
-import { pauseBlurShield } from '../utils/screenProtection'
+import { dismissShield, pauseBlurShield } from '../utils/screenProtection'
 
 
 
@@ -716,7 +716,8 @@ export default function SupportCenter() {
           type="file"
           accept="image/png,image/jpeg,image/webp,image/gif,application/pdf"
           className="hidden"
-          onChange={(event) => handleEvidenceSelect(event.target.files?.[0])}
+          onChange={(event) => { dismissShield(); handleEvidenceSelect(event.target.files?.[0]) }}
+          onCancel={() => dismissShield()}
         />
         {evidence ? (
           <div className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2 ${

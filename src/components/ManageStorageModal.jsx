@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Check,
   Database,
@@ -68,6 +68,13 @@ const ManageStorageModal = memo(function ManageStorageModal({
   const [mediaFilter, setMediaFilter] = useState('large')
   const [selectedKeys, setSelectedKeys] = useState([])
   const [chatSearch, setChatSearch] = useState('')
+  const onStatsUpdatedRef = useRef(onStatsUpdated)
+  onStatsUpdatedRef.current = onStatsUpdated
+  const conversationsRef = useRef(conversations)
+  conversationsRef.current = conversations
+  const getContactDisplayNameRef = useRef(getContactDisplayName)
+  getContactDisplayNameRef.current = getContactDisplayName
+  const didAutoSwitchRef = useRef(false)
 
   const refreshStorage = useCallback(async () => {
     if (!uid) return null
@@ -76,11 +83,11 @@ const ManageStorageModal = memo(function ManageStorageModal({
       const next = await inspectAppStorage({
         uid,
         identity,
-        conversations,
-        getContactDisplayName,
+        conversations: conversationsRef.current,
+        getContactDisplayName: getContactDisplayNameRef.current,
       })
       setStats(next)
-      onStatsUpdated?.(next)
+      onStatsUpdatedRef.current?.(next)
       setSelectedKeys((prev) => {
         const valid = new Set(next.mediaItems.map((m) => m.key))
         return prev.filter((k) => valid.has(k))
@@ -89,10 +96,11 @@ const ManageStorageModal = memo(function ManageStorageModal({
     } finally {
       setLoading(false)
     }
-  }, [uid, identity, conversations, getContactDisplayName, onStatsUpdated])
+  }, [uid, identity])
 
   useEffect(() => {
     if (!open) {
+      didAutoSwitchRef.current = false
       setSelectedKeys([])
       setChatSearch('')
       return undefined
@@ -103,11 +111,12 @@ const ManageStorageModal = memo(function ManageStorageModal({
 
   // If the "Larger than 1 MB" bucket is empty when opened, auto-switch once to All Media
   useEffect(() => {
-    if (!stats) return
+    if (!open || !stats || didAutoSwitchRef.current) return
     if (mediaFilter === 'large' && stats.largeItemsCount === 0 && stats.totalMediaCount > 0) {
+      didAutoSwitchRef.current = true
       setMediaFilter('all')
     }
-  }, [stats, mediaFilter])
+  }, [open, stats, mediaFilter])
 
   const filteredMedia = useMemo(() => {
     if (!stats?.mediaItems) return []

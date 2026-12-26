@@ -1775,7 +1775,10 @@ def start_reconnect_scheduler_if_needed(app=None):
             except Exception as exc:
                 logger.warning("Capsule unlock tick failed: %s", exc)
             if elapsed_reconnect >= 1800:
-                run_reconnect_cycle()
+                try:
+                    run_reconnect_cycle()
+                except Exception as exc:
+                    logger.warning("Reconnect cycle tick failed: %s", exc)
                 elapsed_reconnect = 0
             time.sleep(60)
             elapsed_reconnect += 60

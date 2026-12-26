@@ -212,7 +212,7 @@ function VibeBottomNav({
         style={navStyle}
         onFocus={() => scrollHandlerRef?.current?.show()}
         onBlur={(event) => {
-          if (!navRef.current?.contains(event.relatedTarget)) {
+          if (event.relatedTarget && !navRef.current?.contains(event.relatedTarget)) {
             setExpanded(false)
           }
         }}

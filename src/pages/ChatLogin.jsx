@@ -510,6 +510,7 @@ export default function ChatLogin() {
     ;(async () => {
       try {
         const { App } = await import('@capacitor/app')
+        const handledCodes = new Set()
         const handleUrl = async ({ url }) => {
           let parsed
           try {
@@ -547,6 +548,8 @@ export default function ChatLogin() {
             return
           }
           if (!code) return
+          if (handledCodes.has(code)) return
+          handledCodes.add(code)
 
           const verifier = localStorage.getItem(OAUTH_VERIFIER_KEY)
           if (!verifier) {

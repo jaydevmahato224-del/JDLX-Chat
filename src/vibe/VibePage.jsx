@@ -12,6 +12,7 @@ import VibeArtwork from './VibeArtwork'
 import VibeMiniPlayer from './VibeMiniPlayer'
 import VibePlayerSheet from './VibePlayerSheet'
 import VibeSpotlight from './VibeSpotlight'
+import { VibeYouTubeSlot } from './VibeYouTubeHost'
 import { formatDurationMs, getCategoryDisplayLabel } from './vibeHelpers'
 import { useVibeCatalogueState, vibePlayer } from './useVibePlayerStore'
 import { useVibeCatalogue } from './useVibeCatalogue'
@@ -175,6 +176,7 @@ function VibePage({ isLight = false, closing = false, onCatalogueScroll }) {
           </div>
         </header>
         <main data-layout={layout} aria-label="Music catalogue">
+          <VibeYouTubeSlot surface="vibe" />
           {showSpotlight && !offline && !error && (loading ? <div className="vd-spot vd-loading" aria-hidden="true" />
             : tracks.length > 0 && <VibeSpotlight tracks={tracks} currentId={currentId} playing={playing}
                 busy={busy} onPlay={onPlay} room={room} favourites={Boolean(socialUses.length)} />)}

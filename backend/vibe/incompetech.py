@@ -67,7 +67,12 @@ class IncompetechClient:
             raise OpenverseError(f"Incompetech catalog lookup failed: {type(exc).__name__}") from exc
         if resp.status_code != 200:
             raise OpenverseError(f"Incompetech catalog returned HTTP {resp.status_code}")
-        pieces = resp.json()
+        try:
+            pieces = resp.json()
+        except ValueError as exc:
+            raise OpenverseError("Incompetech catalog returned invalid JSON") from exc
+        if not isinstance(pieces, list):
+            raise OpenverseError("Incompetech catalog returned unexpected payload")
         match = next((p for p in pieces if str(p.get("filename") or "").strip() == fname), None)
         if not match:
             raise OpenverseError("Requested MP3 filename was not found in Incompetech catalog")

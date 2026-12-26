@@ -13,6 +13,8 @@ export function useWallpaperPhoto(userId, identity, roomId) {
   const key = wallpaperKey(roomId)
   const identityKey = identity?.publicKeyB64 || ''
   const [loaded, setLoaded] = useState(null)
+  const loadedRef = useRef(loaded)
+  loadedRef.current = loaded
   const generation = useRef(0)
   const retryTimerRef = useRef(null)
   const canRead = Boolean(userId && key && identity?.privateKey && identityKey)
@@ -85,17 +87,15 @@ export function useWallpaperPhoto(userId, identity, roomId) {
 
     const handleResume = () => {
       if (typeof document !== 'undefined' && document.hidden) return
-      setLoaded((prev) => {
-        const needsRetry = prev?.loadError
-          && sameId(prev.userId, userId)
-          && prev.key === key
-          && prev.identityKey === identityKey
-        if (needsRetry) {
-          attempt = 0
-          runRead()
-        }
-        return prev
-      })
+      const prev = loadedRef.current
+      const needsRetry = prev?.loadError
+        && sameId(prev.userId, userId)
+        && prev.key === key
+        && prev.identityKey === identityKey
+      if (needsRetry) {
+        attempt = 0
+        runRead()
+      }
     }
 
     if (typeof document !== 'undefined') document.addEventListener('visibilitychange', handleResume)

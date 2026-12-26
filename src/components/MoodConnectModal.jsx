@@ -75,16 +75,17 @@ export default function MoodConnectModal({
 
   useEffect(() => {
     if (!open) return
+    // A delayed fetch must not reset fields the user already started editing.
+    if (editedSelection.current) return
     if (!myMood) {
-      if (!editedSelection.current) setSelectedMood('happy')
+      setSelectedMood('happy')
       setNote('')
       setVisibility('friends')
       setAudienceIds([])
       setExpiryHours(24)
       return
     }
-    // A delayed catalog fetch must not reset an option the user just tapped.
-    if (!editedSelection.current) setSelectedMood(myMood.mood_key || 'happy')
+    setSelectedMood(myMood.mood_key || 'happy')
     setNote(myMood.note || '')
     setVisibility(myMood.visibility || 'friends')
     setAudienceIds(Array.isArray(myMood.audience_ids) ? myMood.audience_ids : [])
@@ -93,6 +94,7 @@ export default function MoodConnectModal({
   if (!open) return null
 
   const toggleAudienceFriend = (fid) => {
+    editedSelection.current = true
     setAudienceIds((prev) => (
       prev.some((id) => sameId(id, fid))
         ? prev.filter((id) => !sameId(id, fid))
@@ -158,6 +160,7 @@ export default function MoodConnectModal({
         role="dialog"
         aria-modal="true"
         aria-labelledby="mood-connect-title"
+        tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
         className={`relative w-full max-w-lg max-h-[90dvh] sm:max-h-[88dvh] flex flex-col rounded-t-[24px] sm:rounded-3xl border border-b-0 sm:border-b shadow-2xl overflow-hidden pb-[max(0.75rem,env(safe-area-inset-bottom,0px))] sm:pb-0 ${
           isLight
@@ -281,7 +284,7 @@ export default function MoodConnectModal({
                   type="text"
                   maxLength={120}
                   value={note}
-                  onChange={(e) => setNote(e.target.value)}
+                  onChange={(e) => { editedSelection.current = true; setNote(e.target.value) }}
                   placeholder="e.g., Studying till 9 PM, free after that"
                   className={`w-full rounded-xl border px-3 py-2 text-xs focus:outline-none ${
                     isLight
@@ -306,7 +309,7 @@ export default function MoodConnectModal({
                     <button
                       key={opt.key}
                       type="button"
-                      onClick={() => setVisibility(opt.key)}
+                      onClick={() => { editedSelection.current = true; setVisibility(opt.key) }}
                       className={`py-2 px-2.5 rounded-xl border text-[11px] font-bold transition cursor-pointer ${
                         visibility === opt.key
                           ? 'border-amber-500 bg-amber-500/15 text-amber-500'
@@ -356,7 +359,7 @@ export default function MoodConnectModal({
                     <button
                       key={opt.value}
                       type="button"
-                      onClick={() => setExpiryHours(opt.value)}
+                      onClick={() => { editedSelection.current = true; setExpiryHours(opt.value) }}
                       className={`px-3 py-1.5 rounded-xl border text-[11px] font-bold transition cursor-pointer ${
                         expiryHours === opt.value
                           ? 'border-amber-500 bg-amber-500/15 text-amber-500'

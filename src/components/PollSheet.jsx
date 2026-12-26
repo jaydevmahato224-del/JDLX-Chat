@@ -510,7 +510,7 @@ function PollSheetBody({
     const load = isGroup
       ? Promise.resolve(onRefreshGroup?.())
       : Promise.resolve(onRefreshDirect?.(roomId))
-    load.finally(() => {
+    load.catch(() => {}).finally(() => {
       if (live) setLoadingInitial(false)
     })
     return () => { live = false }

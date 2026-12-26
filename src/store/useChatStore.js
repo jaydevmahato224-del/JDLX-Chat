@@ -2577,12 +2577,13 @@ export const useChatStore = create((set, get) => ({
       const epoch = getChatSessionEpoch()
       const result = await refreshChatAccessToken()
       if (epoch === getChatSessionEpoch() && result?.token && result.token === getMemoryChatToken()) {
-        const nextUser = userFromTokenRefresh(get().chatUser, result.user)
-        if (nextUser) {
+        const currentUser = get().chatUser
+        const nextUser = userFromTokenRefresh(currentUser, result.user)
+        if (nextUser && (!currentUser?.id || !sameId(currentUser.id, nextUser.id))) {
           get().setChatAuth(result.token, nextUser)
         } else {
           setMemoryChatToken(result.token)
-          set({ chatToken: result.token })
+          set(nextUser ? { chatToken: result.token, chatUser: nextUser } : { chatToken: result.token })
         }
         return { success: true, token: result.token }
       }
@@ -3797,7 +3798,7 @@ export const useChatStore = create((set, get) => ({
     // Smart Chat Load: slice to the most recent 35 cached messages for instantaneous 0ms initial paint
     const recentCached = rawCachedMsgs.length > 35 ? rawCachedMsgs.slice(-35) : rawCachedMsgs
     const cachedMsgs = recentCached.map((m) => {
-      if (savedDelivered > 0 && m && m.id <= savedDelivered) {
+      if (savedDelivered > 0 && m && m.id > 0 && m.id <= savedDelivered) {
         return { ...m, is_delivered: 1 }
       }
       return m
@@ -4501,7 +4502,7 @@ export const useChatStore = create((set, get) => ({
             set((state) => ({
               peerLastDeliveredId: Math.max(state.peerLastDeliveredId || 0, lastDeliveredId),
               messages: state.messages.map((m) =>
-                m.id <= lastDeliveredId ? { ...m, is_delivered: 1 } : m
+                m.id > 0 && m.id <= lastDeliveredId ? { ...m, is_delivered: 1 } : m
               )
             }))
           })
@@ -4580,8 +4581,8 @@ export const useChatStore = create((set, get) => ({
               peerLastReadId: readHorizon > 0 ? Math.max(state.peerLastReadId || 0, readHorizon) : (state.peerLastReadId || 0),
               peerLastDeliveredId: Math.max(state.peerLastDeliveredId || 0, deliveredHorizon),
               messages: state.messages.map((m) => {
-                const nextRead = m.is_read || (readHorizon > 0 && m.id <= readHorizon ? 1 : 0)
-                const nextDelivered = m.is_delivered || (m.id <= deliveredHorizon ? 1 : 0)
+                const nextRead = m.is_read || (readHorizon > 0 && m.id > 0 && m.id <= readHorizon ? 1 : 0)
+                const nextDelivered = m.is_delivered || (m.id > 0 && m.id <= deliveredHorizon ? 1 : 0)
                 return (nextRead !== m.is_read || nextDelivered !== m.is_delivered)
                   ? { ...m, is_read: nextRead, is_delivered: nextDelivered }
                   : m
@@ -4623,7 +4624,7 @@ export const useChatStore = create((set, get) => ({
             set((state) => ({
               messages: state.messages.map((m) =>
                 sameId(m.id, target.id)
-                  ? { ...m, message: '', media_url: null, message_type: 'deleted', deleted: 1 }
+                  ? { ...m, message: '', media_url: null, message_type: 'deleted', deleted: 1, view_once: 0 }
                   : m
               )
             }))
@@ -4672,7 +4673,7 @@ export const useChatStore = create((set, get) => ({
               : Boolean(peerPresences)
             set({
               _peerPresenceKnown: isPeerInRoom,
-              peerOnline: isPeerInRoom || Boolean(activeConv?.contact_online || activeConv?.other_user?.is_online || get().peerOnline)
+              peerOnline: isPeerInRoom || Boolean(activeConv?.contact_online || activeConv?.other_user?.is_online)
             })
           })
           .on('presence', { event: 'leave' }, ({ key }) => {
@@ -4947,15 +4948,13 @@ export const useChatStore = create((set, get) => ({
               get().clearedUptoByRoom?.[String(roomId)]
             )
             const myIdForPoll = get().chatUser?.id
-            const typingPeerId = get().peerTypingUserId
+            const typingPeerId = get().peerTypingUser?.id
             const clearPeerTyping = decrypted.some((m) => (
               m && !isOwnChatMessage(m, myIdForPoll)
               && (!typingPeerId || sameId(m.user_id, typingPeerId))
             ))
-            set({
-              messages: merged,
-              ...(clearPeerTyping ? { peerTyping: false, peerTypingUserId: null, peerTypingName: '' } : {}),
-            })
+            set({ messages: merged })
+            if (clearPeerTyping) resetPeerTypingState(get, set)
             const uid = get().chatUser?.id
             if (uid) {
               setCachedMessages(uid, roomId, merged)
@@ -5348,12 +5347,13 @@ export const useChatStore = create((set, get) => ({
       scope === 'me'
         ? get().messages.filter((m) => !sameId(m.id, messageId))
         : get().messages.map((m) => sameId(m.id, messageId)
-          ? { ...m, message: '', media_url: null, message_type: 'deleted', deleted: 1 }
+          ? { ...m, message: '', media_url: null, message_type: 'deleted', deleted: 1, view_once: 0 }
           : m)
     )
     const revert = () => {
       if (!before) return
       const uid = get().chatUser?.id
+      if (!sameId(uid, deletingUser)) return
       const targetRoom = before.room_id || get().activeRoomId
       const stillActive = sameId(get().activeRoomId, targetRoom)
       if (stillActive) {
@@ -5486,6 +5486,7 @@ export const useChatStore = create((set, get) => ({
         body: JSON.stringify({ emoji })
       })
       const json = await res.json()
+      if (!sameId(get().chatUser?.id, myId)) return false
       if (!res.ok || !json.success) {
         // Revert only this message's reactions so concurrent messages/edits survive.
         if (sameId(get().activeRoomId, reactionRoomId)) {
@@ -5508,7 +5509,7 @@ export const useChatStore = create((set, get) => ({
       return true
     } catch (e) {
       // Revert only this message's reactions (same room guard as above)
-      if (sameId(get().activeRoomId, reactionRoomId)) {
+      if (sameId(get().chatUser?.id, myId) && sameId(get().activeRoomId, reactionRoomId)) {
         const origReactions = prevMessages.find((m) => sameId(m.id, messageId))?.reactions || []
         set({
           messages: get().messages.map((m) =>
@@ -5955,21 +5956,9 @@ export const useChatStore = create((set, get) => ({
           const newConvs = exists
             ? state.conversations.map((c) => (sameId(c.id, conv.id) ? conv : c))
             : [conv, ...state.conversations]
-          return {
-            conversations: newConvs,
-            teamUpdatesOpen: false,
-            activeConversation: conv,
-            activeRoomId: conv.id,
-            reconnectOpenedRoomId: null,
-            messages: isRoomLockedForSession(get, conv.id) ? [] : pendingMediaForRoom(accountId, conv.id),
-            messagesLoading: true,
-            messagesHasMore: false
-          }
+          return { conversations: newConvs }
         })
-        const opening = get().fetchRoomMessages(conv.id, { callsRequested: true })
-        get().fetchRoomCalls(conv.id).catch(() => {})
-        get().startRealtime()
-        await opening
+        await get().selectConversation(conv)
         if (!sameId(get().chatUser?.id, accountId)) return { success: false }
         get().fetchConversations()
         return { success: true, conversation: conv }
@@ -6263,8 +6252,15 @@ export const useChatStore = create((set, get) => ({
           .on('broadcast', { event: 'delivery_receipt' }, ({ payload }) => {
             const lastDeliveredId = Number(payload?.last_delivered_id)
             const roomId = payload?.room_id
-            if (!payload || !lastDeliveredId) return
+            if (!payload || !Number.isFinite(lastDeliveredId) || lastDeliveredId <= 0) return
             const uid = get().chatUser?.id
+            if (uid && sameId(payload.user_id, uid)) return
+            const targetConv = (get().conversations || []).find((c) => sameId(c.id, roomId))
+            if (payload.user_id != null && targetConv && !isAuthorizedRoomBroadcastSender(targetConv, uid, payload.user_id)) return
+            if (sameId(get().activeRoomId, roomId)) {
+              const maxKnown = get().messages.reduce((acc, m) => (m && m.id > 0 && m.id > acc ? m.id : acc), 0)
+              if (maxKnown > 0 && lastDeliveredId > maxKnown) return
+            }
             if (uid && roomId) {
               setStoredDeliveredId(uid, roomId, lastDeliveredId)
             }
@@ -6273,7 +6269,7 @@ export const useChatStore = create((set, get) => ({
               if (sameId(state.activeRoomId, roomId)) {
                 patch.peerLastDeliveredId = Math.max(state.peerLastDeliveredId || 0, lastDeliveredId)
                 patch.messages = state.messages.map((m) =>
-                  m.id <= lastDeliveredId ? { ...m, is_delivered: 1 } : m
+                  m.id > 0 && m.id <= lastDeliveredId ? { ...m, is_delivered: 1 } : m
                 )
               }
               patch.conversations = state.conversations.map((c) =>
@@ -6286,14 +6282,20 @@ export const useChatStore = create((set, get) => ({
             if (get().ghostSettings?.hide_read_receipts) return
             const lastReadId = Number(payload?.last_read_id)
             const roomId = payload?.room_id
-            if (!payload || !lastReadId) return
+            if (!payload || !Number.isFinite(lastReadId) || lastReadId <= 0) return
             if (isRoomLockedForSession(get, roomId)) return
+            const uid = get().chatUser?.id
+            if (uid && sameId(payload.user_id, uid)) return
             const targetConv = (get().conversations || []).find((c) => sameId(c.id, roomId))
+            if (payload.user_id != null && targetConv && !isAuthorizedRoomBroadcastSender(targetConv, uid, payload.user_id)) return
             if (isGroupConversation(targetConv)) {
               scheduleConversationsRefresh(get, 250)
               return
             }
-            const uid = get().chatUser?.id
+            if (sameId(get().activeRoomId, roomId)) {
+              const maxKnown = get().messages.reduce((acc, m) => (m && m.id > 0 && m.id > acc ? m.id : acc), 0)
+              if (maxKnown > 0 && lastReadId > maxKnown) return
+            }
             if (uid && roomId) {
               setStoredDeliveredId(uid, roomId, lastReadId)
             }
@@ -6303,7 +6305,7 @@ export const useChatStore = create((set, get) => ({
                 patch.peerLastReadId = Math.max(state.peerLastReadId || 0, lastReadId)
                 patch.peerLastDeliveredId = Math.max(state.peerLastDeliveredId || 0, lastReadId)
                 patch.messages = state.messages.map((m) =>
-                  m.id <= lastReadId ? { ...m, is_read: 1, is_delivered: 1 } : m
+                  m.id > 0 && m.id <= lastReadId ? { ...m, is_read: 1, is_delivered: 1 } : m
                 )
               }
               patch.conversations = state.conversations.map((c) =>
@@ -7790,17 +7792,42 @@ export const useChatStore = create((set, get) => ({
         return { success: false, error: 'Call ended' }
       }
 
+      const clearDeadVideoTrack = () => {
+        if (!isCurrent()) return
+        const pc = get().callPeerConnection
+        if (pc) {
+          const sender =
+            pc.getSenders().find((s) => s.track?.kind === 'video' || oldVideoTracks.includes(s.track)) ||
+            (typeof pc.getTransceivers === 'function'
+              ? pc.getTransceivers().find((t) => t.receiver?.track?.kind === 'video')?.sender
+              : null)
+          if (sender && typeof sender.replaceTrack === 'function') {
+            sender.replaceTrack(null).catch(() => {})
+          }
+        }
+        const currentStream = get().callLocalStream
+        set({
+          ...(currentStream ? { callLocalStream: new MediaStream(currentStream.getAudioTracks()) } : {}),
+          callIsCameraOff: true,
+        })
+      }
+
       const newTrack = newStream?.getVideoTracks?.()[0] || null
       if (!newTrack) {
         // Restore previous camera if this device only has a single lens.
+        let restored = false
         try {
           const fallbackStream = await captureCamera({
             audio: false,
             video: { facingMode: prevFacing }
           })
           const fallbackTrack = fallbackStream.getVideoTracks()[0]
-          if (fallbackTrack) await attachVideoTrack(fallbackTrack, prevFacing)
+          if (fallbackTrack) {
+            await attachVideoTrack(fallbackTrack, prevFacing)
+            restored = true
+          }
         } catch {}
+        if (!restored) clearDeadVideoTrack()
         return { success: false, error: 'Could not switch camera on this device' }
       }
 
@@ -7808,6 +7835,24 @@ export const useChatStore = create((set, get) => ({
       return { success: true, facing: nextFacing }
     } catch (e) {
       console.warn('switch call camera error:', e)
+      if (isCurrent()) {
+        const pc = get().callPeerConnection
+        if (pc) {
+          const sender =
+            pc.getSenders().find((s) => s.track?.kind === 'video' || oldVideoTracks.includes(s.track)) ||
+            (typeof pc.getTransceivers === 'function'
+              ? pc.getTransceivers().find((t) => t.receiver?.track?.kind === 'video')?.sender
+              : null)
+          if (sender && typeof sender.replaceTrack === 'function') {
+            sender.replaceTrack(null).catch(() => {})
+          }
+        }
+        const currentStream = get().callLocalStream
+        set({
+          ...(currentStream ? { callLocalStream: new MediaStream(currentStream.getAudioTracks()) } : {}),
+          callIsCameraOff: true,
+        })
+      }
       return { success: false, error: 'Could not switch camera' }
     } finally {
       switchingCallCamera = false
@@ -9100,7 +9145,6 @@ export const useChatStore = create((set, get) => ({
     // backend. Reset on the first good response.
     let watchFailures = 0
 
-    let didRefreshActiveCall = false
     while (!abort.signal.aborted) {
       const currentCall = get().activeCall
       // Skip polling only while an outgoing ring or an active call is running
@@ -9117,7 +9161,7 @@ export const useChatStore = create((set, get) => ({
       if (!get().chatToken) break
       // Do not hammer the backend while the tab/app is in the background.
       if (typeof document !== 'undefined' && document.hidden) {
-        await new Promise((r) => setTimeout(r, CALL_WATCH_HIDDEN_MS))
+        await waitForCallWatcherTick(CALL_WATCH_HIDDEN_MS)
         continue
       }
       try {
@@ -9147,21 +9191,24 @@ export const useChatStore = create((set, get) => ({
         }
         watchFailures = 0
         const call = json.data || {}
-        // Additive: group invites ride along in the same payload. Surface
-        // them to the standalone group-call store; 1:1 flow below untouched.
-        if (Array.isArray(call.group_calls) && call.group_calls.length) {
-          import('../store/useGroupCallStore')
-            .then((m) => {
-              try { m.useGroupCallStore.getState().noteGroupInvites(call.group_calls) } catch {}
-            })
-            .catch(() => {})
-        }
+        // Always sync group invites (including empty arrays) so cancelled or
+        // expired invites clear the ringing overlay and stop the ringtone.
+        import('../store/useGroupCallStore')
+          .then((m) => {
+            try {
+              m.useGroupCallStore.getState().noteGroupInvites(
+                Array.isArray(call.group_calls) ? call.group_calls : []
+              )
+            } catch {}
+          })
+          .catch(() => {})
         if (
           call.state === 'ringing'
           && !sameId(call.caller_id, get().chatUser?.id)
           && !get().activeCall
         ) {
           set({
+            callRejoinOffer: null,
             activeCall: {
               roomId: call.room_id,
               callId: call.call_id,
@@ -9257,7 +9304,7 @@ export const useChatStore = create((set, get) => ({
     // POST /chat/rooms/<room_id>/clear.
     const uid = get().chatUser?.id
     const roomId = targetRoomId || get().activeRoomId
-    if (!roomId || roomId === 'jdlx-team') return false
+    if (!token || !roomId || roomId === 'jdlx-team') return false
     try {
       const res = await apiFetch(`/chat/rooms/${roomId}/clear`, {
         method: 'POST',

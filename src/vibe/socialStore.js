@@ -159,6 +159,9 @@ function align() {
     setConnection('Waiting for next song')
     return
   }
+  if (needTap && same && !state.error && state.status === 'playing') {
+    needTap = false
+  }
   if (needTap) {
     setConnection('Tap to resume')
     return

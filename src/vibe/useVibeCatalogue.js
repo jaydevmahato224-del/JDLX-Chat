@@ -46,7 +46,7 @@ export function useVibeCatalogue({ offline, closing }) {
     if (closing || offline) return
     const ctrl = new AbortController()
     const page = request?.category === category && request?.query === query &&
-      request?.reload === reload ? request.page : 1
+      request?.reload === reload && request?.youtubeEnabled === youtubeEnabled ? request.page : 1
     if (page === 1) setResult(empty)
     else setResult(old => ({ ...old, pending: true, appendError: '' }))
     fetchVibeTracks({
@@ -97,7 +97,7 @@ export function useVibeCatalogue({ offline, closing }) {
     retry: () => setReload(n => n + 1),
     loadMore: () => {
       if (!result.pending && result.more && input.trim() === query) {
-        setRequest({ category, query, page: result.page + 1, reload })
+        setRequest({ category, query, page: result.page + 1, reload, youtubeEnabled })
       }
     },
   }

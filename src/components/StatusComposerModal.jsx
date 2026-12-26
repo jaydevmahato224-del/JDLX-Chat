@@ -19,7 +19,7 @@ import { useChatStore } from '../store/useChatStore'
 import { formatMediaByteSize } from '../utils/imageCompression'
 import { dismissStatusUpload, getFailedStatusDraft, startStatusUpload } from '../store/statusUpload'
 import StatusVideoEditor from './StatusVideoEditor'
-import { pauseBlurShield } from '../utils/screenProtection'
+import { dismissShield, pauseBlurShield } from '../utils/screenProtection'
 import { SheetGrabHandle } from './SwipeableConversationRow'
 import {
   getStatusFontClass,
@@ -65,6 +65,7 @@ function StatusDraft({ onClose, isLight = false, initialTrack }) {
   }
 
   function handleFilePicked(e) {
+    dismissShield()
     const file = e.target.files?.[0]
     e.target.value = ''
     if (!file) return
@@ -211,6 +212,7 @@ function StatusDraft({ onClose, isLight = false, initialTrack }) {
             accept="image/*,video/mp4,video/webm,video/quicktime"
             className="hidden"
             onChange={handleFilePicked}
+            onCancel={() => dismissShield()}
           />
         </div>
 

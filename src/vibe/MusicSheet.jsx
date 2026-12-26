@@ -74,7 +74,10 @@ function Recipients({ panel, targets }) {
     const session = useSocial.getState().room
     let sent = 0
     try {
-      if (!invite) await resolveMusic(panel.track.id, { use: 'share' })
+      if (!invite) {
+        const shareProviders = panel.track?.playback_provider === 'youtube' ? ['youtube'] : undefined
+        await resolveMusic(panel.track.id, { use: 'share' }, undefined, shareProviders)
+      }
       for (const id of selected) {
         if (!targets('').some(row => row.id === id)) throw new Error('Chat no longer available.')
         if (uid !== useChatStore.getState().chatUser?.id || useSocial.getState().panel !== panel) return
@@ -144,7 +147,8 @@ function Invitation({ panel }) {
   const decline = async () => {
     try {
       const context = together ? pairContext(roomId) : {}
-      const current = together ? result : await musicApi('/sessions/' + sid, {})
+      const probeBody = youtubeEnabled ? { providers: ['b2', 'youtube'] } : {}
+      const current = together ? result : await musicApi('/sessions/' + sid, probeBody)
       await musicApi('/sessions/' + sid, { ...context, action: 'decline', revision: current.revision })
       setDeclined(true)
     } catch (err) { fail(err) }
@@ -251,7 +255,7 @@ export default function MusicSheet({ panel, light, targets, activeChat, activeCh
     openMusic(use === 'share' ? 'send' : use, { track, ...back })
   }
   if (starting && !inChat) return null
-  const ytRoomOpen = room?.track?.playback_provider === 'youtube' && ['room', 'change', 'enqueue'].includes(view)
+  const ytRoomOpen = room?.track?.playback_provider === 'youtube' && ['room', 'change', 'enqueue', 'invite', 'switch', 'actions'].includes(view)
   return <div className="vs-backdrop" data-yt-room={ytRoomOpen ? 'true' : undefined} onClick={e => { if (e.target === e.currentTarget) closeMusic() }}>
     <section ref={ref} className="vs-sheet vs-theme" data-theme={light ? 'light' : 'dark'} data-view={view}
       role="dialog" aria-modal="true" aria-labelledby="vs-heading" tabIndex={-1}>

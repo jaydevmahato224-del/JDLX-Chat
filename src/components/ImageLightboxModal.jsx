@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import toast from 'react-hot-toast'
 import {
   ArrowLeft,
   Check,
@@ -626,9 +627,10 @@ function ImageLightboxContent({
     setPreviewRotation(0)
   }, [setPanOffset, setPreviewRotation, setPreviewZoom, triggerSmoothTransform])
 
-  const handleCopyWithFeedback = useCallback(() => {
+  const handleCopyWithFeedback = useCallback(async () => {
     if (!canUseMediaActions) return
-    handleCopyMedia(displaySrc || selectedPreviewImage, currentPreview?.message || null)
+    const ok = await handleCopyMedia(displaySrc || selectedPreviewImage, currentPreview?.message || null)
+    if (!ok) return
     setCopiedNotice(true)
     if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current)
     copiedTimerRef.current = setTimeout(() => setCopiedNotice(false), 1600)
@@ -1683,12 +1685,21 @@ function ImageLightboxContent({
                           await navigator.share({ title: 'JDLX Chat Photo', files: [file] })
                         }
                       } else {
+                        const shareUrl = /^https?:/i.test(selectedPreviewImage || '')
+                          ? selectedPreviewImage
+                          : (/^https?:/i.test(currentPreview?.remote_url || '') ? currentPreview.remote_url : '')
+                        if (!shareUrl) {
+                          toast.error('Sharing this local photo is not supported on this device')
+                          return
+                        }
                         await navigator.share({
                           title: 'JDLX Chat Photo',
-                          url: selectedPreviewImage,
+                          url: shareUrl,
                         })
                       }
-                    } catch {}
+                    } catch (err) {
+                      if (err?.name !== 'AbortError') toast.error('Could not share this photo')
+                    }
                   }}
                   className={`w-full px-3 py-2.5 rounded-xl text-left text-xs font-semibold flex items-center gap-2.5 cursor-pointer disabled:opacity-50 ${
                     isLight ? 'hover:bg-slate-100' : 'hover:bg-white/10'
@@ -1818,12 +1829,21 @@ function ImageLightboxContent({
                             await navigator.share({ title: 'JDLX Chat Photo', files: [file] })
                           }
                         } else {
+                          const shareUrl = /^https?:/i.test(selectedPreviewImage || '')
+                            ? selectedPreviewImage
+                            : (/^https?:/i.test(currentPreview?.remote_url || '') ? currentPreview.remote_url : '')
+                          if (!shareUrl) {
+                            toast.error('Sharing this local photo is not supported on this device')
+                            return
+                          }
                           await navigator.share({
                             title: 'JDLX Chat Photo',
-                            url: selectedPreviewImage,
+                            url: shareUrl,
                           })
                         }
-                      } catch {}
+                      } catch (err) {
+                        if (err?.name !== 'AbortError') toast.error('Could not share this photo')
+                      }
                     }}
                     title="Share photo"
                     label="Share"

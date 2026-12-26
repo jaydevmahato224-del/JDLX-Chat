@@ -96,7 +96,7 @@ export function decideNativeBackAction({
   // Password (`/login?change-password=1` while signed in) returns to /chat.
   if (route === '/login' || route === '/chat/login' || route === '/chat/invite') {
     const params = new URLSearchParams(String(search || ''))
-    const isPasswordChange = params.get('change-password') === '1'
+    const isPasswordChange = params.get('change-password') === '1' || params.get('mode') === 'changepassword'
     if (isPasswordChange && isChatAuthed) {
       return hasHistory ? { type: 'back' } : { type: 'replace', to: '/chat' }
     }

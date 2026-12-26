@@ -2586,7 +2586,7 @@ export default function AdminPanel({
                           (r.user_handle && r.user_handle.toLowerCase().includes(q)) ||
                           (r.room_username && r.room_username.toLowerCase().includes(q)) ||
                           (r.title && r.title.toLowerCase().includes(q)) ||
-                          (r.phone && r.phone.includes(q))
+                          ((r.user_phone || r.phone) && String(r.user_phone || r.phone).includes(q))
                         )
                       }).map((room) => (
                         <tr key={room.id} className="hover:bg-white/5 transition-colors">
@@ -3310,8 +3310,8 @@ export default function AdminPanel({
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-white/10">
-                        {broadcastHistory.map((b) => (
-                          <tr key={b.id || b.title}>
+                        {broadcastHistory.map((b, idx) => (
+                          <tr key={b.id || `${b.title || 'untitled'}-${b.created_at || b.sent_at || ''}-${idx}`}>
                             <td className="px-6 py-3 text-sm text-slate-300">{b.title || 'Untitled'}</td>
                             <td className="px-6 py-3 text-right">
                               <span className="text-xs text-slate-500 font-mono">{formatDate(b.created_at || b.sent_at)}</span>
@@ -5667,7 +5667,7 @@ export default function AdminPanel({
                   </div>
                   <div className="p-4 rounded-xl border border-white/10">
                     <p className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Rate Limit Keys</p>
-                    <p className="text-2xl font-black text-white">{rateLimits.length}</p>
+                    <p className="text-2xl font-black text-white">{sysOverview?.stats?.rate_limit_keys ?? rateLimits.length}</p>
                     <p className="text-xs text-slate-500 mt-1">Users/API hitting rate limits</p>
                   </div>
                   <div className="p-4 rounded-xl border border-white/10">

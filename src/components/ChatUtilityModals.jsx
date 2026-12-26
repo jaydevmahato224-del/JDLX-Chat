@@ -123,11 +123,15 @@ export const PwaInstallModal = memo(function PwaInstallModal({
                 await deferredPrompt.prompt()
                 const choice = await deferredPrompt.userChoice
                 if (choice?.outcome === 'accepted') {
-                  setDeferredPrompt(null)
                   setIsPwaInstalled(true)
                   onClose()
                 }
-              } catch {}
+              } catch {
+                /* ignore prompt rejection */
+              } finally {
+                // BeforeInstallPromptEvent can only be invoked once per event.
+                setDeferredPrompt(null)
+              }
             }}
             className="w-full py-3 rounded-2xl bg-gradient-to-r from-[#facc15] to-[#eab308] text-[#09090b] font-black text-xs shadow-md shadow-yellow-500/20 active:scale-98 transition flex items-center justify-center gap-2 cursor-pointer"
           >

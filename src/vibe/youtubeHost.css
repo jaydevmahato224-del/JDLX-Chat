@@ -1,67 +1,132 @@
-/* Smart adaptive, policy-compliant YouTube IFrame viewport for JDLX Vibe.
+/* Adaptive, policy-compliant YouTube IFrame viewport for JDLX Vibe.
+ * Single persistent host repositioned across Vibe inline slot, chat room
+ * docked slot, freely movable floating player, and expanded/room sheets.
  * Always keeps at least 200x200px visible when a YouTube track is active —
  * never 0x0, opacity: 0, or offscreen. */
 
+.jdlx-yt-slot {
+  width: 100%;
+  height: 0;
+  flex-shrink: 0;
+  overflow: hidden;
+  transition: height 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
 .jdlx-yt-host {
-  --yt-glow: rgba(244, 63, 94, 0.24);
-  --yt-glow-secondary: rgba(245, 158, 11, 0.16);
+  --yt-glow: rgba(250, 204, 21, 0.28);
+  --yt-glow-secondary: rgba(245, 158, 11, 0.14);
+  --yt-border-glow: rgba(250, 204, 21, 0.28);
+  --yt-surface: rgba(14, 15, 18, 0.88);
+  --yt-surface-solid: #101216;
+  --yt-ink: #f8fafc;
+  --yt-muted: #a1a1aa;
+  --yt-hairline: rgba(255, 255, 255, 0.12);
+  --yt-chip-bg: rgba(250, 204, 21, 0.16);
+  --yt-chip-ink: #fde047;
+  --yt-hover: rgba(255, 255, 255, 0.1);
   position: fixed;
   right: max(12px, env(safe-area-inset-right, 0px));
   bottom: calc(env(safe-area-inset-bottom, 0px) + 78px);
-  width: min(calc(100vw - 24px), 300px);
+  width: min(calc(100vw - 24px), 356px);
   min-width: 200px;
-  z-index: 55;
-  border-radius: 16px;
+  z-index: 46;
+  border-radius: 18px;
   overflow: hidden;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(14, 16, 20, 0.96);
+  border: 1px solid var(--yt-hairline);
+  background:
+    radial-gradient(120% 90% at 15% 0%, var(--yt-glow), transparent 58%),
+    radial-gradient(90% 90% at 100% 100%, var(--yt-glow-secondary), transparent 62%),
+    var(--yt-surface);
+  -webkit-backdrop-filter: blur(14px) saturate(140%);
+  backdrop-filter: blur(14px) saturate(140%);
   box-shadow:
-    0 18px 42px rgba(0, 0, 0, 0.48),
-    0 0 28px -6px var(--yt-glow),
-    0 0 18px -8px var(--yt-glow-secondary);
-  color: #f8fafc;
-  transition: width 180ms ease, box-shadow 220ms ease;
+    0 18px 40px -14px rgba(0, 0, 0, 0.56),
+    0 0 28px -8px var(--yt-glow),
+    0 0 0 1px rgba(255, 255, 255, 0.04) inset;
+  color: var(--yt-ink);
+  transition:
+    left 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    top 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    width 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 220ms ease,
+    border-color 220ms ease;
+}
+
+.jdlx-yt-host[data-interacting] {
+  transition: none;
+  will-change: transform, width, left;
+  border-color: var(--yt-border-glow);
+  box-shadow:
+    0 24px 48px -12px rgba(0, 0, 0, 0.68),
+    0 0 34px -6px var(--yt-glow);
 }
 
 .jdlx-yt-host[data-theme='light'] {
-  --yt-glow: rgba(225, 29, 72, 0.18);
-  --yt-glow-secondary: rgba(217, 119, 6, 0.14);
-  border-color: rgba(15, 23, 42, 0.14);
-  background: rgba(255, 255, 255, 0.97);
+  --yt-glow: rgba(234, 179, 8, 0.22);
+  --yt-glow-secondary: rgba(217, 119, 6, 0.12);
+  --yt-border-glow: rgba(202, 138, 4, 0.28);
+  --yt-surface: rgba(255, 255, 255, 0.9);
+  --yt-surface-solid: #ffffff;
+  --yt-ink: #0f172a;
+  --yt-muted: #475569;
+  --yt-hairline: rgba(15, 23, 42, 0.12);
+  --yt-chip-bg: rgba(250, 204, 21, 0.28);
+  --yt-chip-ink: #713f12;
+  --yt-hover: rgba(15, 23, 42, 0.08);
   box-shadow:
-    0 18px 42px rgba(15, 23, 42, 0.18),
-    0 0 24px -6px var(--yt-glow),
-    0 0 16px -8px var(--yt-glow-secondary);
-  color: #0f172a;
-}
-
-.jdlx-yt-host[data-status='playing'] {
-  --yt-glow: rgba(244, 63, 94, 0.34);
-  --yt-glow-secondary: rgba(250, 204, 21, 0.22);
+    0 18px 36px -14px rgba(15, 23, 42, 0.2),
+    0 0 24px -8px var(--yt-glow),
+    0 0 0 1px rgba(255, 255, 255, 0.7) inset;
 }
 
 .jdlx-yt-host[data-status='error'] {
-  --yt-glow: rgba(239, 68, 68, 0.35);
-  --yt-glow-secondary: rgba(239, 68, 68, 0.18);
+  --yt-glow: rgba(239, 68, 68, 0.32);
+  --yt-glow-secondary: rgba(239, 68, 68, 0.16);
+  --yt-border-glow: rgba(239, 68, 68, 0.36);
 }
 
-.jdlx-yt-host[data-size='large'] {
+.jdlx-yt-host[data-mode='floating'] {
+  z-index: 49;
+}
+
+.jdlx-yt-host[data-mode='dock'][data-surface='vibe'] {
+  z-index: 42;
+  border-radius: 22px;
+}
+
+.jdlx-yt-host[data-mode='dock'][data-surface='room'] {
+  z-index: 19;
+  border-radius: 0;
+  border-left: 0;
+  border-right: 0;
+  border-top: 0;
+  box-shadow:
+    0 10px 24px -14px rgba(0, 0, 0, 0.45),
+    0 1px 0 var(--yt-hairline);
+}
+
+.jdlx-yt-host[data-mode='dock'][data-surface='room'][data-theme='light'] {
+  box-shadow:
+    0 8px 20px -14px rgba(15, 23, 42, 0.14),
+    0 1px 0 var(--yt-hairline);
+}
+
+.jdlx-yt-host[data-size='large'][data-surface='legacy'] {
   width: min(calc(100vw - 24px), 420px);
 }
 
 /* Keep the composer & messages unobstructed when the mobile keyboard is open. */
-.jdlx-yt-host[data-keyboard='true'][data-mode='dock'] {
+.jdlx-yt-host[data-keyboard='true'][data-mode='dock'][data-surface='legacy'] {
   top: max(62px, calc(env(safe-area-inset-top, 0px) + 56px));
   bottom: auto;
   width: min(calc(100vw - 24px), 240px);
 }
 
-.jdlx-yt-host[data-keyboard='true'][data-mode='dock'] .jdlx-yt-frame-wrap {
+.jdlx-yt-host[data-keyboard='true'][data-mode='dock'][data-surface='legacy'] .jdlx-yt-frame-wrap {
   height: 200px;
 }
 
-/* When the full player sheet is open (z-index 60), elevate the SAME DOM
- * container above the sheet backdrop so the iframe never remounts. */
+/* Expanded player mode: elevate SAME DOM container above VibePlayerSheet (z-index 60). */
 .jdlx-yt-host[data-mode='sheet'] {
   top: max(12px, env(safe-area-inset-top, 0px));
   bottom: auto;
@@ -69,11 +134,11 @@
   left: 50%;
   transform: translateX(-50%);
   width: min(calc(100vw - 24px), 380px);
+  border-radius: 20px;
   z-index: 65;
 }
 
-/* When ListeningRoom / Vibe Together modal is open (z-index 182), keep the
- * SAME persistent iframe visible above the sheet offset cleanly. */
+/* Listen Together / Vibe Together modal open (z-index 182). */
 .jdlx-yt-host[data-mode='room'] {
   top: max(12px, env(safe-area-inset-top, 0px));
   bottom: auto;
@@ -81,15 +146,15 @@
   left: 50%;
   transform: translateX(-50%);
   width: min(calc(100vw - 24px), 360px);
+  border-radius: 20px;
   z-index: 190;
 }
 
-/* Offset the sheet backdrops only when a YouTube track is active so controls
- * stay completely visible and tappable beneath the player (including when
- * buffering/error/autoplay prompts are shown). */
+/* Offset the sheet backdrops when a YouTube track is active so controls
+ * stay visible and tappable beneath the player. */
 .jdlx-vibe-sheet-backdrop[data-provider='youtube'] {
   box-sizing: border-box;
-  padding-top: calc(max(12px, env(safe-area-inset-top, 0px)) + 272px);
+  padding-top: calc(max(12px, env(safe-area-inset-top, 0px)) + max(272px, var(--jdlx-yt-host-height, 0px)));
   align-items: flex-end;
 }
 
@@ -103,7 +168,7 @@
 
 .vs-backdrop[data-yt-room='true'] {
   box-sizing: border-box;
-  padding-top: calc(max(12px, env(safe-area-inset-top, 0px)) + 272px);
+  padding-top: calc(max(12px, env(safe-area-inset-top, 0px)) + max(272px, var(--jdlx-yt-host-height, 0px)));
   align-items: flex-end;
 }
 
@@ -111,13 +176,34 @@
   max-height: 100%;
 }
 
+/* ── External header / drag handle (never overlaps the YouTube iframe) ── */
 .jdlx-yt-bar {
   display: flex;
   align-items: center;
-  gap: 5px;
-  padding: 5px 7px 5px 10px;
+  gap: 4px;
+  min-height: 34px;
+  padding: 4px 6px 4px 8px;
   font-size: 12px;
   line-height: 1.2;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.jdlx-yt-bar[data-drag-handle='true'],
+.jdlx-yt-side[data-drag-handle='true'] {
+  cursor: grab;
+  touch-action: none;
+}
+
+.jdlx-yt-host[data-interacting='drag'] .jdlx-yt-bar[data-drag-handle='true'],
+.jdlx-yt-host[data-interacting='drag'] .jdlx-yt-side[data-drag-handle='true'] {
+  cursor: grabbing;
+}
+
+.jdlx-yt-grip {
+  flex: 0 0 auto;
+  color: var(--yt-muted);
+  opacity: .78;
 }
 
 .jdlx-yt-title {
@@ -127,22 +213,20 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   font-weight: 700;
+  letter-spacing: -0.015em;
 }
 
 .jdlx-yt-badge {
   flex: 0 0 auto;
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 800;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.05em;
   text-transform: uppercase;
   padding: 2px 6px;
   border-radius: 999px;
-  background: rgba(244, 63, 94, 0.18);
-  color: #fda4af;
-}
-
-.jdlx-yt-host[data-theme='light'] .jdlx-yt-badge {
-  color: #be123c;
+  background: var(--yt-chip-bg);
+  color: var(--yt-chip-ink);
+  width: fit-content;
 }
 
 .jdlx-yt-btn {
@@ -157,21 +241,44 @@
   background: transparent;
   color: inherit;
   cursor: pointer;
+  transition: background-color 140ms ease;
 }
 
 .jdlx-yt-btn:hover {
-  background: rgba(148, 163, 184, 0.2);
+  background: var(--yt-hover);
+}
+
+.jdlx-yt-btn:focus-visible,
+.jdlx-yt-ctrl:focus-visible,
+.jdlx-yt-pill-btn:focus-visible,
+.jdlx-yt-action:focus-visible {
+  outline: 2px solid #facc15;
+  outline-offset: 2px;
+}
+
+/* ── Main layout body & dynamic 16:9 video viewport ── */
+.jdlx-yt-body {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+}
+
+.jdlx-yt-host[data-layout='split'] .jdlx-yt-body {
+  flex-direction: row;
+  align-items: stretch;
 }
 
 .jdlx-yt-frame-wrap {
+  flex: 0 0 auto;
   width: 100%;
   min-width: 200px;
   min-height: 200px;
   height: 200px;
   background: #000;
+  overflow: hidden;
 }
 
-.jdlx-yt-host[data-size='large'][data-mode='dock'] .jdlx-yt-frame-wrap {
+.jdlx-yt-host[data-size='large'][data-mode='dock'][data-surface='legacy'] .jdlx-yt-frame-wrap {
   height: 236px;
 }
 
@@ -183,6 +290,169 @@
   border: 0;
 }
 
+/* ── Split side metadata + transport controls (wide Vibe / wide Room) ── */
+.jdlx-yt-side {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.jdlx-yt-side-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.jdlx-yt-side-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.jdlx-yt-side-title {
+  font-size: 16px;
+  font-weight: 800;
+  letter-spacing: -0.025em;
+  line-height: 1.25;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow-wrap: anywhere;
+}
+
+.jdlx-yt-side-artist {
+  font-size: 12.5px;
+  color: var(--yt-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.jdlx-yt-side-modes {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.jdlx-yt-transport {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.jdlx-yt-ctrl {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  border: 1px solid var(--yt-hairline);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  transition: transform 120ms ease, background-color 140ms ease;
+}
+
+.jdlx-yt-ctrl:hover:not(:disabled) {
+  background: var(--yt-hover);
+}
+
+.jdlx-yt-ctrl:disabled {
+  opacity: .36;
+  cursor: default;
+}
+
+.jdlx-yt-ctrl-primary {
+  width: 38px;
+  height: 38px;
+  border-color: transparent;
+  background: #facc15;
+  color: #171204;
+  box-shadow: 0 6px 16px -6px rgba(250, 204, 21, 0.55);
+}
+
+.jdlx-yt-ctrl-primary:hover:not(:disabled) {
+  background: #fde047;
+}
+
+.jdlx-yt-pill-btn {
+  margin-left: auto;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--yt-hairline);
+  background: transparent;
+  color: inherit;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.jdlx-yt-pill-btn:hover {
+  background: var(--yt-hover);
+}
+
+.jdlx-yt-side-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: rgba(250, 204, 21, 0.1);
+  border: 1px solid var(--yt-hairline);
+  font-size: 11.5px;
+}
+
+/* ── Narrow inline Vibe transport bar ── */
+.jdlx-yt-vibe-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-top: 1px solid var(--yt-hairline);
+}
+
+.jdlx-yt-vibe-artist {
+  min-width: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--yt-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.jdlx-yt-vibe-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.jdlx-yt-vibe-btns .jdlx-yt-ctrl {
+  width: 30px;
+  height: 30px;
+}
+
+.jdlx-yt-vibe-btns .jdlx-yt-ctrl-primary {
+  width: 32px;
+  height: 32px;
+}
+
+/* ── Status / prompt strip ── */
 .jdlx-yt-status {
   display: flex;
   align-items: center;
@@ -190,7 +460,7 @@
   gap: 8px;
   padding: 6px 10px;
   font-size: 11px;
-  border-top: 1px solid rgba(148, 163, 184, 0.2);
+  border-top: 1px solid var(--yt-hairline);
 }
 
 .jdlx-yt-action {
@@ -199,13 +469,76 @@
   border-radius: 8px;
   padding: 4px 10px;
   font-size: 11px;
-  font-weight: 700;
-  background: #f59e0b;
-  color: #09090b;
+  font-weight: 800;
+  background: #facc15;
+  color: #171204;
   cursor: pointer;
 }
 
-/* Inline adaptive chat header status pill (0px added header height). */
+/* ── External bottom resize footer (strictly BELOW the YouTube iframe) ── */
+.jdlx-yt-resize-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 16px;
+  padding: 0 2px;
+  border-top: 1px solid var(--yt-hairline);
+  background: rgba(0, 0, 0, 0.14);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.jdlx-yt-host[data-theme='light'] .jdlx-yt-resize-footer {
+  background: rgba(15, 23, 42, 0.04);
+}
+
+.jdlx-yt-resize-hint {
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--yt-muted);
+  opacity: .68;
+  pointer-events: none;
+}
+
+.jdlx-yt-resize {
+  position: relative;
+  flex: 0 0 auto;
+  width: 28px;
+  height: 16px;
+  touch-action: none;
+}
+
+.jdlx-yt-resize-br {
+  cursor: nwse-resize;
+}
+
+.jdlx-yt-resize-bl {
+  cursor: nesw-resize;
+}
+
+.jdlx-yt-resize::after {
+  content: '';
+  position: absolute;
+  bottom: 3px;
+  width: 8px;
+  height: 8px;
+  border-bottom: 2px solid rgba(250, 204, 21, 0.85);
+}
+
+.jdlx-yt-resize-br::after {
+  right: 5px;
+  border-right: 2px solid rgba(250, 204, 21, 0.85);
+  border-bottom-right-radius: 3px;
+}
+
+.jdlx-yt-resize-bl::after {
+  left: 5px;
+  border-left: 2px solid rgba(250, 204, 21, 0.85);
+  border-bottom-left-radius: 3px;
+}
+
+/* ── Inline adaptive chat header status pill (0px added header height) ── */
 .jdlx-yt-header-pill {
   display: inline-flex;
   align-items: center;
@@ -216,8 +549,8 @@
   font-size: 10px;
   font-weight: 700;
   line-height: 1.4;
-  background: rgba(244, 63, 94, 0.16);
-  color: #fda4af;
+  background: rgba(250, 204, 21, 0.16);
+  color: #fde047;
   border: 0;
   cursor: pointer;
   flex-shrink: 0;
@@ -227,18 +560,18 @@
 }
 
 .jdlx-yt-header-pill[data-theme='light'] {
-  background: rgba(225, 29, 72, 0.12);
-  color: #be123c;
+  background: rgba(234, 179, 8, 0.22);
+  color: #854d0e;
 }
 
-.jdlx-yt-header-pill[data-status='playing'] {
-  color: #fde68a;
-  background: rgba(245, 158, 11, 0.18);
+.jdlx-yt-header-pill[data-status='error'] {
+  background: rgba(239, 68, 68, 0.18);
+  color: #fca5a5;
 }
 
-.jdlx-yt-header-pill[data-theme='light'][data-status='playing'] {
-  color: #92400e;
-  background: rgba(245, 158, 11, 0.18);
+.jdlx-yt-header-pill[data-theme='light'][data-status='error'] {
+  background: rgba(239, 68, 68, 0.14);
+  color: #b91c1c;
 }
 
 .jdlx-yt-header-pill-label {
@@ -246,14 +579,14 @@
   text-overflow: ellipsis;
 }
 
-/* Narrow phones (320px - 390px): preserve >=200x200 frame and prevent header crowding. */
+/* Narrow phones (320px - 390px): preserve >=200x200 frame and prevent crowding. */
 @media (max-width: 390px) {
-  .jdlx-yt-host[data-mode='dock'] {
+  .jdlx-yt-host[data-mode='dock'][data-surface='legacy'] {
     right: max(8px, env(safe-area-inset-right, 0px));
     width: min(calc(100vw - 16px), 296px);
   }
 
-  .jdlx-yt-host[data-keyboard='true'][data-mode='dock'] {
+  .jdlx-yt-host[data-keyboard='true'][data-mode='dock'][data-surface='legacy'] {
     top: max(58px, calc(env(safe-area-inset-top, 0px) + 54px));
     width: min(calc(100vw - 16px), 216px);
   }
@@ -266,7 +599,7 @@
 
   .jdlx-yt-bar {
     padding: 4px 5px 4px 8px;
-    gap: 4px;
+    gap: 3px;
   }
 
   .jdlx-yt-header-pill {
@@ -275,19 +608,19 @@
 
   .jdlx-vibe-sheet-backdrop[data-provider='youtube'],
   .vs-backdrop[data-yt-room='true'] {
-    padding-top: calc(max(8px, env(safe-area-inset-top, 0px)) + 270px);
+    padding-top: calc(max(8px, env(safe-area-inset-top, 0px)) + max(270px, var(--jdlx-yt-host-height, 0px)));
   }
 }
 
-/* Short landscape phones: place player on left, modal sheet on right. */
+/* Short landscape phones: place expanded player on left, modal sheet on right. */
 @media (max-height: 520px) and (orientation: landscape) {
-  .jdlx-yt-host[data-mode='dock'] {
+  .jdlx-yt-host[data-mode='dock'][data-surface='legacy'] {
     bottom: calc(env(safe-area-inset-bottom, 0px) + 8px);
     right: max(8px, env(safe-area-inset-right, 0px));
     width: 248px;
   }
 
-  .jdlx-yt-host[data-mode='dock'] .jdlx-yt-frame-wrap {
+  .jdlx-yt-host[data-mode='dock'][data-surface='legacy'] .jdlx-yt-frame-wrap {
     height: 200px;
   }
 
@@ -315,7 +648,7 @@
 
 /* Compact landscape phones (<= 640px wide): keep 208px player for roomier controls. */
 @media (max-height: 520px) and (max-width: 640px) and (orientation: landscape) {
-  .jdlx-yt-host[data-mode='dock'],
+  .jdlx-yt-host[data-mode='dock'][data-surface='legacy'],
   .jdlx-yt-host[data-mode='sheet'],
   .jdlx-yt-host[data-mode='room'] {
     width: 208px;
@@ -327,8 +660,18 @@
   }
 }
 
+/* Low-end / reduced-motion optimization: kill transitions and expensive blurs. */
 @media (prefers-reduced-motion: reduce) {
-  .jdlx-yt-host {
+  .jdlx-yt-host,
+  .jdlx-yt-slot,
+  .jdlx-yt-btn,
+  .jdlx-yt-ctrl {
     transition: none;
+  }
+
+  .jdlx-yt-host {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    background: var(--yt-surface-solid);
   }
 }

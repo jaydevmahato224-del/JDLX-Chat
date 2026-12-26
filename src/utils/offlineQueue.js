@@ -120,10 +120,14 @@ async function processQueue() {
   processing = false
 }
 
+let offlineQueueInitialized = false
+
 /**
  * Initialize the offline queue — load from storage and set up online listener.
  */
 export function initOfflineQueue() {
+  if (offlineQueueInitialized) return undefined
+  offlineQueueInitialized = true
   loadQueue()
 
   if (typeof window !== 'undefined') {
@@ -142,5 +146,13 @@ export function initOfflineQueue() {
     if (navigator.onLine) {
       processQueue()
     }
+    return () => {
+      offlineQueueInitialized = false
+      window.removeEventListener('online', handleOnline)
+      window.removeEventListener('offline', handleOffline)
+    }
+  }
+  return () => {
+    offlineQueueInitialized = false
   }
 }

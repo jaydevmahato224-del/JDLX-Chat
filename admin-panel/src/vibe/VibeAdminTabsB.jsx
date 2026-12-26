@@ -360,7 +360,10 @@ export function VibeLogsTab({ onNotify }) {
     } else onNotify('error', res.error)
   }
 
-  useEffect(() => { load(1) }, [actionType]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    setPage(1)
+    load(1)
+  }, [actionType]) // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <div className="space-y-4">
