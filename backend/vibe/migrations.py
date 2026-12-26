@@ -363,6 +363,19 @@ def apply_migrations(conn=None) -> list[str]:
             )
             conn.commit()
             applied_names.append("5:vibe_max_import_50mb_default")
+        if 6 not in done:
+            # Additive search metadata columns (populated from YouTube Data API
+            # snippet or admin forms). Never exposed uncurated in card lists.
+            if not _column_exists(conn, "vibe_tracks", "description"):
+                conn.execute("ALTER TABLE vibe_tracks ADD COLUMN description TEXT")
+            if not _column_exists(conn, "vibe_tracks", "search_tags"):
+                conn.execute("ALTER TABLE vibe_tracks ADD COLUMN search_tags TEXT")
+            conn.execute(
+                "INSERT OR IGNORE INTO vibe_schema_migrations (version,name,applied_at) VALUES (6,?,?)",
+                ("vibe_search_metadata", now),
+            )
+            conn.commit()
+            applied_names.append("6:vibe_search_metadata")
         return applied_names
     finally:
         if owns_conn:

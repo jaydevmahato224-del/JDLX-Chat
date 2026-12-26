@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   CheckCircle2,
   Download,
@@ -494,7 +494,7 @@ export function VibeImporterTab({ canImport, categories, onNotify }) {
 }
 
 // ── 4. Track Management Tab ──
-export function VibeTracksTab({ canPublish, canDelete, categories, onNotify }) {
+export function VibeTracksTab({ canPublish, canVerify, canDelete, categories, onOpenLicenseVerify, onNotify }) {
   const [tracks, setTracks] = useState([])
   const [total, setTotal] = useState(0)
   const [page, setPage] = useState(1)
@@ -573,9 +573,12 @@ export function VibeTracksTab({ canPublish, canDelete, categories, onNotify }) {
       title: editing.title,
       artist_name: editing.artist_name,
       genre: editing.genre,
+      language: editing.language,
       region_tag: editing.region_tag,
       category_slug: editing.category_slug,
       cover_url: editing.cover_url,
+      search_tags: editing.search_tags,
+      description: editing.description,
     })
     if (!res.success) {
       onNotify('error', res.error)
@@ -676,6 +679,7 @@ export function VibeTracksTab({ canPublish, canDelete, categories, onNotify }) {
                   ? `YouTube (${track.source_track_id || 'invalid'})`
                   : formatBytes(track.audio_size_bytes)}{' '}
                 · {track.category_slug || track.region_tag || 'other'}
+                {track.search_tags ? ` · ${track.search_tags.split(',').filter((t) => t.trim()).length} tags` : ''}
               </p>
             </div>
             <div className="flex w-full flex-wrap gap-1.5 shrink-0 lg:w-auto">
@@ -691,9 +695,15 @@ export function VibeTracksTab({ canPublish, canDelete, categories, onNotify }) {
                     <Star className={`w-3.5 h-3.5 ${track.is_featured ? 'text-amber-400' : ''}`} />
                   </button>
                   {track.status !== 'published' ? (
-                    <button type="button" className={BTN_PRIMARY} onClick={() => handleReview(track.id, 'publish')}>
-                      Publish
-                    </button>
+                    track.license_status !== 'verified' && canVerify && onOpenLicenseVerify ? (
+                      <button type="button" className={BTN_PRIMARY} onClick={() => onOpenLicenseVerify(track.id)}>
+                        <ShieldCheck className="w-3.5 h-3.5" /> Verify License
+                      </button>
+                    ) : (
+                      <button type="button" className={BTN_PRIMARY} onClick={() => handleReview(track.id, 'publish')}>
+                        Publish
+                      </button>
+                    )
                   ) : (
                     <button type="button" className={BTN_SECONDARY} onClick={() => handleReview(track.id, 'unpublish')}>
                       Unpublish
@@ -739,7 +749,10 @@ export function VibeTracksTab({ canPublish, canDelete, categories, onNotify }) {
             <input className={INPUT_CLS} placeholder="Title" value={editing.title || ''} onChange={(e) => setEditing({ ...editing, title: e.target.value })} required />
             <input className={INPUT_CLS} placeholder="Artist" value={editing.artist_name || ''} onChange={(e) => setEditing({ ...editing, artist_name: e.target.value })} />
             <input className={INPUT_CLS} placeholder="Genre" value={editing.genre || ''} onChange={(e) => setEditing({ ...editing, genre: e.target.value })} />
+            <input className={INPUT_CLS} placeholder="Language (optional)" value={editing.language || ''} onChange={(e) => setEditing({ ...editing, language: e.target.value })} />
             <input className={INPUT_CLS} placeholder="Approved HTTPS Artwork URL (optional)" value={editing.cover_url || ''} onChange={(e) => setEditing({ ...editing, cover_url: e.target.value })} />
+            <input className={INPUT_CLS} maxLength={1000} placeholder="Search tags (comma-separated)" value={editing.search_tags || ''} onChange={(e) => setEditing({ ...editing, search_tags: e.target.value })} />
+            <textarea className={INPUT_CLS} rows={3} maxLength={2000} placeholder="Description (for search metadata)" value={editing.description || ''} onChange={(e) => setEditing({ ...editing, description: e.target.value })} />
             <select className={INPUT_CLS} value={editing.category_slug || ''} onChange={(e) => setEditing({ ...editing, category_slug: e.target.value })}>
               <option value="">(no category)</option>
               {(categories || []).map((c) => (
@@ -773,18 +786,21 @@ export function VibeTracksTab({ canPublish, canDelete, categories, onNotify }) {
 }
 
 // ── 5. License Verification Tab ──
-export function VibeLicensesTab({ canVerify, onNotify }) {
+export function VibeLicensesTab({ canVerify, focusTrackId, onClearFocus, onNotify }) {
   const [tracks, setTracks] = useState([])
   const [page, setPage] = useState(1)
   const [total, setTotal] = useState(0)
   const [filter, setFilter] = useState('unverified')
   const [drafts, setDrafts] = useState({})
   const [loading, setLoading] = useState(false)
+  const [didLoad, setDidLoad] = useState(false)
+  const focusCardRef = useRef(null)
 
   const load = async () => {
     setLoading(true)
     const res = await getVibeTracks({ license_status: filter || undefined, page, limit: 30 })
     setLoading(false)
+    setDidLoad(true)
     if (res.success) {
       setTracks(res.data?.tracks || [])
       setTotal(res.data?.total || 0)
@@ -795,6 +811,17 @@ export function VibeLicensesTab({ canVerify, onNotify }) {
   useEffect(() => {
     load()
   }, [filter, page]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!focusTrackId || loading || !didLoad) return
+    const match = tracks.find((t) => t.id === focusTrackId)
+    if (match && focusCardRef.current) {
+      focusCardRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    } else if (!match && filter === 'unverified') {
+      setFilter('')
+      setPage(1)
+    }
+  }, [focusTrackId, tracks, loading, didLoad, filter])
 
   const getDraft = (track) =>
     drafts[track.id] || {
@@ -856,8 +883,22 @@ export function VibeLicensesTab({ canVerify, onNotify }) {
       </div>}
       {tracks.map((track) => {
         const d = getDraft(track)
+        const isFocused = Boolean(focusTrackId && track.id === focusTrackId)
+        const licCode = String(track.license_code || '').toLowerCase()
+        const rightsSuffix =
+          licCode === 'cc0' || licCode === 'pdm'
+            ? '(CC0 / PD)'
+            : licCode === 'cc-by'
+              ? '(CC BY)'
+              : licCode === 'original'
+                ? '(Original / Direct)'
+                : '(documented rights)'
         return (
-          <div key={track.id} className={`${CARD_CLS} space-y-3`}>
+          <div
+            key={track.id}
+            ref={isFocused ? focusCardRef : null}
+            className={`${CARD_CLS} space-y-3 ${isFocused ? 'ring-2 ring-amber-400/70' : ''}`}
+          >
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
@@ -866,6 +907,11 @@ export function VibeLicensesTab({ canVerify, onNotify }) {
                     <span className="inline-flex items-center rounded-full border border-rose-500/30 bg-rose-500/15 px-2 py-0.5 text-[10px] font-bold text-rose-300">
                       YouTube
                     </span>
+                  )}
+                  {isFocused && onClearFocus && (
+                    <button type="button" onClick={onClearFocus} className="text-[11px] font-bold text-amber-300 hover:underline">
+                      Clear highlight
+                    </button>
                   )}
                 </div>
                 <p className="text-xs text-slate-400 break-words">
@@ -901,17 +947,35 @@ export function VibeLicensesTab({ canVerify, onNotify }) {
             <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-4 text-xs text-slate-200">
               <label className="inline-flex items-start gap-2 cursor-pointer">
                 <input type="checkbox" className="mt-0.5 shrink-0" checked={Boolean(d.composition_verified)} disabled={!canVerify} onChange={(e) => setDraftField(track.id, { ...d, composition_verified: e.target.checked })} />
-                <span>Composition rights verified (CC0 / PD)</span>
+                <span>Composition rights verified {rightsSuffix}</span>
               </label>
               <label className="inline-flex items-start gap-2 cursor-pointer">
                 <input type="checkbox" className="mt-0.5 shrink-0" checked={Boolean(d.recording_verified)} disabled={!canVerify} onChange={(e) => setDraftField(track.id, { ...d, recording_verified: e.target.checked })} />
-                <span>Sound recording rights verified (CC0 / PD)</span>
+                <span>Sound recording rights verified {rightsSuffix}</span>
               </label>
             </div>
 
             <fieldset className="grid grid-cols-2 gap-2 rounded-xl border border-white/10 p-3 text-xs">
               <legend>Permitted uses</legend>
               <p className="col-span-2 text-slate-400">Grant only documented rights. Social playback requires streaming, references and its specific use. Save with Mark Verified.</p>
+              {canVerify && (
+                <div className="col-span-2 flex flex-wrap gap-2 pb-1">
+                  <button
+                    type="button"
+                    className={BTN_SECONDARY}
+                    onClick={() => setDraftField(track.id, { ...d, permissions: { ...d.permissions, stream: true } })}
+                  >
+                    Streaming only
+                  </button>
+                  <button
+                    type="button"
+                    className={BTN_SECONDARY}
+                    onClick={() => setDraftField(track.id, { ...d, permissions: { ...d.permissions, stream: true, reference: true, listen: true } })}
+                  >
+                    Streaming + Listen Together
+                  </button>
+                </div>
+              )}
               {Object.entries({
                 stream: 'On-demand streaming', reference: 'In-app references', mood: 'Mood songs',
                 profile: 'Profile songs', listen: 'Listen Together', status: 'Music statuses',
@@ -925,6 +989,11 @@ export function VibeLicensesTab({ canVerify, onNotify }) {
                 </label>
               ))}
             </fieldset>
+            {!d.permissions.stream && (
+              <p role="status" className="rounded-lg border border-amber-400/25 bg-amber-400/5 p-3 text-xs text-amber-200">
+                On-demand streaming is unchecked — listeners will not see or play this track even after verification unless covered rights include streaming.
+              </p>
+            )}
             {d.permissions.listen && (!d.permissions.stream || !d.permissions.reference) && (
               <p role="status" className="rounded-lg border border-amber-400/25 bg-amber-400/5 p-3 text-xs text-amber-200">
                 This recording won’t appear in Listen Together or Vibe Together.

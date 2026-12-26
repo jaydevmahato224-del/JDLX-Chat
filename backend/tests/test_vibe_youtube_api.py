@@ -54,25 +54,38 @@ def _sample_item(
     age_restricted: bool = False,
     live: str = "none",
     yt_license: str = "creativeCommon",
+    description: str | None = None,
+    tags: list[str] | None = None,
+    category_id: str | None = "10",
+    default_language: str | None = None,
 ):
     content_details = {"duration": duration, "licensedContent": False}
     if region_restriction is not None:
         content_details["regionRestriction"] = region_restriction
     if age_restricted:
         content_details["contentRating"] = {"ytRating": "ytAgeRestricted"}
+    snippet = {
+        "title": title,
+        "channelTitle": channel,
+        "liveBroadcastContent": live,
+        "thumbnails": {
+            "default": {"url": f"https://i.ytimg.com/vi/{video_id}/default.jpg"},
+            "high": {"url": f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"},
+        },
+    }
+    if description is not None:
+        snippet["description"] = description
+    if tags is not None:
+        snippet["tags"] = tags
+    if category_id is not None:
+        snippet["categoryId"] = category_id
+    if default_language is not None:
+        snippet["defaultAudioLanguage"] = default_language
     return {
         "items": [
             {
                 "id": video_id,
-                "snippet": {
-                    "title": title,
-                    "channelTitle": channel,
-                    "liveBroadcastContent": live,
-                    "thumbnails": {
-                        "default": {"url": f"https://i.ytimg.com/vi/{video_id}/default.jpg"},
-                        "high": {"url": f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"},
-                    },
-                },
+                "snippet": snippet,
                 "contentDetails": content_details,
                 "status": {
                     "uploadStatus": upload_status,
@@ -345,3 +358,126 @@ def test_admin_lookup_and_ingestion_workflow_with_mocked_api(client, admin_api_e
         "SELECT enabled FROM chat_feature_flags WHERE flag_key = 'music_youtube'"
     ).fetchone()
     assert flag is not None and flag[0] == 0
+
+
+def test_youtube_search_metadata_autofill_edit_and_ranking(client, admin_api_env, monkeypatch):
+    admin_hdr = admin_api_env["admin"]
+    user_hdr = admin_api_env["user"]
+    monkeypatch.setenv("YOUTUBE_API_KEY", FAKE_KEY)
+
+    # Enable music_youtube only for this test's search ranking verification.
+    admin_api_env["db"].execute(
+        "INSERT OR REPLACE INTO chat_feature_flags(flag_key, enabled) VALUES('music_youtube', 1)"
+    )
+    admin_api_env["db"].commit()
+
+    def _mock_get(self, url, params=None, headers=None, timeout=None):
+        vid = params["id"]
+        if vid == YT_ID:
+            return _FakeResp(
+                200,
+                _sample_item(
+                    video_id=vid,
+                    title="Deedaar (Lyrics)",
+                    channel="7Alfaaz",
+                    description="Midnight   acoustic\x07\n\n\nballad about monsoon rain.",
+                    tags=["lofi", "Lofi", "monsoon", "  Hindi   Indie  ", "rain"],
+                    default_language="hi-IN",
+                ),
+            )
+        if vid == YT_ID_2:
+            return _FakeResp(
+                200,
+                _sample_item(
+                    video_id=vid,
+                    title="Rainy Night Echoes",
+                    channel="Studio Two",
+                    description="Calm piano instrumental",
+                    tags=["piano", "chill"],
+                ),
+            )
+        return _FakeResp(
+            200,
+            _sample_item(
+                video_id=vid,
+                title="Evening Sitar",
+                channel="Studio Three",
+                description="Live concert recorded during a rain storm in Jaipur.",
+                tags=["sitar", "classical"],
+            ),
+        )
+
+    monkeypatch.setattr(requests.Session, "get", _mock_get)
+
+    # Lookup exposes sanitized description, deduplicated tags, category_id, default_language.
+    lookup = client.post("/api/vibe/admin/tracks/youtube/lookup", headers=admin_hdr, json={"video_id": YT_ID})
+    assert lookup.status_code == 200, lookup.get_json()
+    meta = lookup.json["data"]
+    assert meta["description"] == "Midnight   acoustic\n\nballad about monsoon rain."
+    assert meta["tags"] == ["lofi", "monsoon", "Hindi Indie", "rain"]
+    assert meta["category_id"] == "10"
+    assert meta["default_language"] == "hi-IN"
+    assert FAKE_KEY not in json.dumps(meta)
+
+    # Create three tracks (auto-filling description, search_tags, and language from YouTube API).
+    track_ids = {}
+    for vid, title, artist in (
+        (YT_ID, "Deedaar (Lyrics)", "7Alfaaz"),
+        (YT_ID_2, "Rainy Night Echoes", "Studio Two"),
+        (YT_ID_3, "Evening Sitar", "Studio Three"),
+    ):
+        res = client.post(
+            "/api/vibe/admin/tracks/youtube",
+            headers=admin_hdr,
+            json={"video_id": vid, "title": title, "artist_name": artist},
+        )
+        assert res.status_code == 201, res.get_json()
+        data = res.json["data"]
+        assert data["status"] == "pending_review"
+        assert data["license_status"] == "unverified"
+        track_ids[vid] = data["track_id"]
+
+    # Auto-filled values saved cleanly on YT_ID.
+    admin_list = client.get("/api/vibe/admin/tracks?q=monsoon", headers=admin_hdr)
+    assert admin_list.status_code == 200
+    matches = admin_list.json["data"]["tracks"]
+    assert len(matches) == 1 and matches[0]["id"] == track_ids[YT_ID]
+    assert matches[0]["language"] == "Hindi"
+    assert matches[0]["search_tags"] == "lofi, monsoon, Hindi Indie, rain"
+    assert "ballad about monsoon rain." in matches[0]["description"]
+
+    # Edit search metadata via PATCH.
+    patch_res = client.patch(
+        f"/api/vibe/admin/tracks/{track_ids[YT_ID]}",
+        headers=admin_hdr,
+        json={"search_tags": ["lofi", "rain", "acoustic", "RAIN"], "description": "Edited search desc rain"},
+    )
+    assert patch_res.status_code == 200
+
+    # Verify and publish all 3 tracks so public search ranking can be tested.
+    for tid in track_ids.values():
+        assert client.post(
+            f"/api/vibe/admin/tracks/{tid}/verify-license",
+            headers=admin_hdr,
+            json={
+                "license_status": "verified",
+                "composition_verified": True,
+                "recording_verified": True,
+                "notes": "Confirmed rights for test",
+                "permissions": {"stream": True},
+            },
+        ).status_code == 200
+        assert client.post(
+            f"/api/vibe/admin/tracks/{tid}/review",
+            headers=admin_hdr,
+            json={"action": "publish"},
+        ).status_code == 200
+
+    # Public search for "rain": title match -> tag match -> description-only match.
+    pub = client.get("/api/vibe/tracks?providers=b2,youtube&q=rain", headers=user_hdr)
+    assert pub.status_code == 200, pub.get_json()
+    items = pub.json["data"]["tracks"]
+    assert [it["id"] for it in items] == [track_ids[YT_ID_2], track_ids[YT_ID], track_ids[YT_ID_3]]
+    # Raw YouTube description is not dumped into public list cards.
+    assert "description" not in items[0]
+    assert "search_tags" not in items[0]

@@ -38,6 +38,13 @@ _ALLOWED_THUMB_HOSTS = frozenset({"i.ytimg.com", "img.youtube.com"})
 _MAX_CACHE_ENTRIES = 512
 _NEGATIVE_CACHE_TTL_S = 300
 _MAX_DURATION_MS = 6 * 3600 * 1000
+_MAX_DESCRIPTION_LEN = 2000
+_MAX_SEARCH_TAGS = 30
+_MAX_SEARCH_TAG_LEN = 60
+_MAX_SEARCH_TAGS_TOTAL_LEN = 1000
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
+_EXCESS_NEWLINES_RE = re.compile(r"\n{3,}")
+_LANG_CODE_RE = re.compile(r"^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$")
 _UNAVAILABLE_UPLOAD_STATUSES = frozenset({"deleted", "rejected", "failed"})
 _QUOTA_REASONS = frozenset({"quotaExceeded", "dailyLimitExceeded", "dailyLimitExceededUnreg"})
 _RATE_REASONS = frozenset({"rateLimitExceeded", "userRateLimitExceeded"})
@@ -154,6 +161,81 @@ def _clean_region_codes(raw: object) -> list[str]:
     return out
 
 
+def clean_track_description(raw: object, *, max_len: int = _MAX_DESCRIPTION_LEN) -> str | None:
+    """Normalize a video/track description for search metadata storage."""
+    if not isinstance(raw, str):
+        return None
+    text = _CTRL_CHARS_RE.sub("", raw.replace("\r\n", "\n").replace("\r", "\n"))
+    text = "\n".join(line.strip() for line in text.split("\n"))
+    text = _EXCESS_NEWLINES_RE.sub("\n\n", text).strip()
+    if not text:
+        return None
+    return text[:max_len].strip() or None
+
+
+def normalize_search_tags_list(
+    raw: object,
+    *,
+    max_tags: int = _MAX_SEARCH_TAGS,
+    max_tag_len: int = _MAX_SEARCH_TAG_LEN,
+    max_total_len: int = _MAX_SEARCH_TAGS_TOTAL_LEN,
+) -> list[str]:
+    """Normalize, deduplicate, and bound search tags from a list or CSV string."""
+    if isinstance(raw, str):
+        candidates: list[object] = re.split(r"[,;\n]+", raw)
+    elif isinstance(raw, (list, tuple)):
+        candidates = list(raw)
+    else:
+        return []
+
+    seen: set[str] = set()
+    out: list[str] = []
+    total_len = 0
+    for item in candidates:
+        if not isinstance(item, str):
+            continue
+        cleaned = " ".join(_CTRL_CHARS_RE.sub("", item).split()).strip()
+        if not cleaned:
+            continue
+        cleaned = cleaned[:max_tag_len].strip()
+        key = cleaned.lower()
+        if not cleaned or key in seen:
+            continue
+        added_len = len(cleaned) + (2 if out else 0)
+        if total_len + added_len > max_total_len:
+            break
+        seen.add(key)
+        out.append(cleaned)
+        total_len += added_len
+        if len(out) >= max_tags:
+            break
+    return out
+
+
+def normalize_search_tags_text(
+    raw: object,
+    *,
+    max_tags: int = _MAX_SEARCH_TAGS,
+    max_tag_len: int = _MAX_SEARCH_TAG_LEN,
+    max_total_len: int = _MAX_SEARCH_TAGS_TOTAL_LEN,
+) -> str | None:
+    """Return bounded comma-separated search tags or None."""
+    tags = normalize_search_tags_list(
+        raw,
+        max_tags=max_tags,
+        max_tag_len=max_tag_len,
+        max_total_len=max_total_len,
+    )
+    return ", ".join(tags) if tags else None
+
+
+def _clean_language_code(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()[:16]
+    return cleaned if _LANG_CODE_RE.match(cleaned) else None
+
+
 def _extract_error_reason(resp: requests.Response) -> str:
     try:
         payload = resp.json()
@@ -237,6 +319,14 @@ def _normalize_video_item(video_id: str, item: dict) -> dict:
 
     title = str(snippet.get("title") or "").strip()[:180]
     channel_title = str(snippet.get("channelTitle") or "").strip()[:140]
+    description = clean_track_description(snippet.get("description"))
+    tags = normalize_search_tags_list(snippet.get("tags"))
+    category_id = str(snippet.get("categoryId") or "").strip()[:16] or None
+    if category_id and not category_id.isdigit():
+        category_id = None
+    default_language = _clean_language_code(
+        snippet.get("defaultAudioLanguage") or snippet.get("defaultLanguage")
+    )
     live_state = str(snippet.get("liveBroadcastContent") or "none").strip().lower()
     if live_state not in ("none", "live", "upcoming"):
         live_state = "none"
@@ -249,6 +339,10 @@ def _normalize_video_item(video_id: str, item: dict) -> dict:
         "video_id": video_id,
         "title": title,
         "channel_title": channel_title,
+        "description": description,
+        "tags": tags,
+        "category_id": category_id,
+        "default_language": default_language,
         "duration_ms": duration_ms,
         "thumbnail_url": thumbnail_url,
         "embeddable": bool(embeddable) if isinstance(embeddable, bool) else None,

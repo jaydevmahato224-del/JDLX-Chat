@@ -81,8 +81,40 @@ from vibe.youtube_api import (
     YouTubeApiNotConfiguredError,
     YouTubeQuotaExceededError,
     YouTubeVideoUnavailableError,
+    clean_track_description,
     fetch_youtube_video_metadata,
+    normalize_search_tags_list,
+    normalize_search_tags_text,
 )
+
+_LANG_LABELS = {
+    "hi": "Hindi",
+    "en": "English",
+    "pa": "Punjabi",
+    "ta": "Tamil",
+    "te": "Telugu",
+    "bn": "Bengali",
+    "mr": "Marathi",
+    "gu": "Gujarati",
+    "ur": "Urdu",
+    "kn": "Kannada",
+    "ml": "Malayalam",
+    "or": "Odia",
+    "as": "Assamese",
+    "es": "Spanish",
+    "fr": "French",
+    "de": "German",
+    "ja": "Japanese",
+    "ko": "Korean",
+}
+
+
+def _language_label(raw: object) -> str | None:
+    text = str(raw or "").strip()[:40]
+    if not text:
+        return None
+    base = text.split("-", 1)[0].lower()
+    return _LANG_LABELS.get(base, text)
 
 logger = logging.getLogger("jdlx_vibe.routes")
 
@@ -780,17 +812,41 @@ def list_published_tracks():
         params.append(mood)
 
     q = (request.args.get("q") or "").strip()[:80]
+    search_rank = ""
+    search_rank_params: list[object] = []
     if q:
         like = f"%{q}%"
-        clauses.append("(LOWER(t.title) LIKE LOWER(?) OR LOWER(COALESCE(t.artist_name, '')) LIKE LOWER(?))")
-        params.extend([like, like])
+        clauses.append(
+            "("
+            "LOWER(t.title) LIKE LOWER(?) OR "
+            "LOWER(COALESCE(t.artist_name, '')) LIKE LOWER(?) OR "
+            "LOWER(COALESCE(t.album_title, '')) LIKE LOWER(?) OR "
+            "LOWER(COALESCE(t.genre, '')) LIKE LOWER(?) OR "
+            "LOWER(COALESCE(t.mood, '')) LIKE LOWER(?) OR "
+            "LOWER(COALESCE(t.language, '')) LIKE LOWER(?) OR "
+            "LOWER(COALESCE(t.search_tags, '')) LIKE LOWER(?) OR "
+            "LOWER(COALESCE(t.description, '')) LIKE LOWER(?)"
+            ")"
+        )
+        params.extend([like] * 8)
+        search_rank = (
+            "CASE "
+            "WHEN LOWER(t.title) LIKE LOWER(?) OR LOWER(COALESCE(t.artist_name, '')) LIKE LOWER(?) THEN 0 "
+            "WHEN LOWER(COALESCE(t.search_tags, '')) LIKE LOWER(?) OR LOWER(COALESCE(t.album_title, '')) LIKE LOWER(?) "
+            "OR LOWER(COALESCE(t.genre, '')) LIKE LOWER(?) OR LOWER(COALESCE(t.mood, '')) LIKE LOWER(?) "
+            "OR LOWER(COALESCE(t.language, '')) LIKE LOWER(?) THEN 1 "
+            "ELSE 2 END,"
+        )
+        search_rank_params = [like] * 7
 
     # Rank tagged recommendations without excluding the rest of the catalogue.
     recommendation = (request.args.get("recommend") or "").lower().strip()[:40]
-    rank = ""
+    rank = search_rank
+    rank_params: list[object] = list(search_rank_params)
     if recommendation:
-        rank = "CASE WHEN LOWER(t.mood) LIKE ? OR LOWER(t.genre) LIKE ? OR t.region_tag = ? THEN 0 ELSE 1 END,"
-        params.extend((f"%{recommendation}%", f"%{recommendation}%", recommendation))
+        rank += "CASE WHEN LOWER(t.mood) LIKE ? OR LOWER(t.genre) LIKE ? OR t.region_tag = ? THEN 0 ELSE 1 END,"
+        rank_params.extend((f"%{recommendation}%", f"%{recommendation}%", recommendation))
+    params.extend(rank_params)
     where_sql = " AND ".join(clauses)
     conn = None
     try:
@@ -2072,6 +2128,8 @@ def admin_upload_audio_track():
     genre = str(form.get("genre") or "").strip()[:40] or None
     mood = str(form.get("mood") or "").strip()[:40] or None
     language = str(form.get("language") or "").strip()[:40] or None
+    description = clean_track_description(form.get("description"))
+    search_tags = normalize_search_tags_text(form.get("search_tags") or form.get("tags"))
     rights_notes = str(form.get("rights_notes") or "").strip()[:400]
 
     attribution = str(form.get("attribution_text") or "").strip()[:400] or None
@@ -2205,10 +2263,11 @@ def admin_upload_audio_track():
                 id, title, artist_name, album_title, genre, mood, language, region_tag,
                 category_slug, is_featured, rights_holder, composition_verified, recording_verified,
                 duration_ms, audio_object_key, audio_mime_type, audio_size_bytes,
-                audio_sha256, audio_etag, cover_url, source_provider, source_track_id,
+                audio_sha256, audio_etag, cover_url, description, search_tags,
+                source_provider, source_track_id,
                 source_url, source_landing_url, status, is_active, submitted_by_admin_id,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, 0, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, 'manual_upload', ?, ?, ?, 'pending_review', 1, ?, ?, ?)
+            ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, 0, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual_upload', ?, ?, ?, 'pending_review', 1, ?, ?, ?)
             """,
             (
                 track_id,
@@ -2227,6 +2286,8 @@ def admin_upload_audio_track():
                 uploaded["sha256"],
                 uploaded["etag"],
                 cover_url,
+                description,
+                search_tags,
                 source_track_id,
                 source_landing_url,
                 source_landing_url,
@@ -2435,6 +2496,9 @@ def admin_create_youtube_track():
     genre = str(body.get("genre") or "").strip()[:40] or None
     mood = str(body.get("mood") or "").strip()[:40] or None
     language = str(body.get("language") or "").strip()[:40] or None
+    description = clean_track_description(body.get("description"))
+    raw_tags = body.get("search_tags") if "search_tags" in body else body.get("tags")
+    search_tags = normalize_search_tags_text(raw_tags)
     rights_notes = str(body.get("rights_notes") or "").strip()[:400]
 
     try:
@@ -2517,6 +2581,12 @@ def admin_create_youtube_track():
                     cover_url = _valid_https_url_or_none(yt_meta["thumbnail_url"])
                 except ValueError:
                     cover_url = None
+            if description is None and yt_meta.get("description"):
+                description = clean_track_description(yt_meta["description"])
+            if search_tags is None and yt_meta.get("tags"):
+                search_tags = normalize_search_tags_text(yt_meta["tags"])
+            if language is None and yt_meta.get("default_language"):
+                language = _language_label(yt_meta["default_language"])
         except YouTubeVideoUnavailableError as exc:
             return _attach_no_store(error_response(str(exc), exc.status_code, data={"code": exc.code, "video_id": video_id}))
         except YouTubeApiNotConfiguredError:
@@ -2586,10 +2656,11 @@ def admin_create_youtube_track():
                 id, title, artist_name, album_title, genre, mood, language, region_tag,
                 category_slug, is_featured, rights_holder, composition_verified, recording_verified,
                 duration_ms, audio_object_key, audio_mime_type, audio_size_bytes,
-                audio_sha256, audio_etag, cover_url, source_provider, source_track_id,
+                audio_sha256, audio_etag, cover_url, description, search_tags,
+                source_provider, source_track_id,
                 source_url, source_landing_url, status, is_active, submitted_by_admin_id,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, 0, ?, NULL, NULL, NULL, NULL, NULL, ?, 'youtube', ?, ?, ?, 'pending_review', 1, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, 0, ?, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, 'youtube', ?, ?, ?, 'pending_review', 1, ?, ?, ?)
             """,
             (
                 track_id,
@@ -2604,6 +2675,8 @@ def admin_create_youtube_track():
                 rights_holder,
                 duration_ms,
                 cover_url,
+                description,
+                search_tags,
                 video_id,
                 watch_url,
                 source_landing_url,
@@ -2667,6 +2740,10 @@ def admin_create_youtube_track():
                     "license_status": "unverified",
                     "duration_ms": duration_ms,
                     "cover_url": cover_url,
+                    "language": language,
+                    "description": description,
+                    "search_tags": search_tags,
+                    "tags": normalize_search_tags_list(search_tags),
                     "api_verification": api_verification,
                 },
                 message="YouTube track added for dual-rights verification and approval",
@@ -2794,8 +2871,19 @@ def admin_list_tracks():
     q = (request.args.get("q") or "").strip()[:80]
     if q:
         like = f"%{q}%"
-        clauses.append("(LOWER(t.title) LIKE LOWER(?) OR LOWER(COALESCE(t.artist_name, '')) LIKE LOWER(?))")
-        params.extend([like, like])
+        clauses.append(
+            "("
+            "LOWER(t.title) LIKE LOWER(?) OR "
+            "LOWER(COALESCE(t.artist_name, '')) LIKE LOWER(?) OR "
+            "LOWER(COALESCE(t.album_title, '')) LIKE LOWER(?) OR "
+            "LOWER(COALESCE(t.genre, '')) LIKE LOWER(?) OR "
+            "LOWER(COALESCE(t.mood, '')) LIKE LOWER(?) OR "
+            "LOWER(COALESCE(t.language, '')) LIKE LOWER(?) OR "
+            "LOWER(COALESCE(t.search_tags, '')) LIKE LOWER(?) OR "
+            "LOWER(COALESCE(t.description, '')) LIKE LOWER(?)"
+            ")"
+        )
+        params.extend([like] * 8)
 
     sort_key = (request.args.get("sort") or "newest").strip().lower()
     order_sql = _ALLOWED_SORT_MODES.get(sort_key, _ALLOWED_SORT_MODES["newest"])
@@ -2818,7 +2906,8 @@ def admin_list_tracks():
                    COALESCE(t.rights_holder, l.rights_holder) AS rights_holder,
                    COALESCE(t.composition_verified, l.composition_verified, 0) AS composition_verified,
                    COALESCE(t.recording_verified, l.recording_verified, 0) AS recording_verified,
-                   t.cover_url, t.duration_ms, t.audio_mime_type, t.audio_size_bytes,
+                   t.cover_url, t.description, t.search_tags,
+                   t.duration_ms, t.audio_mime_type, t.audio_size_bytes,
                    t.source_provider, t.source_track_id, t.source_landing_url, t.status, t.is_active,
                    t.approved_by_admin_id, t.approved_at, t.published_at, t.rejection_reason,
                    t.created_at, t.updated_at,
@@ -2880,6 +2969,13 @@ def admin_update_track_metadata(track_id: str):
     if "language" in body:
         updates.append("language = ?")
         params.append(str(body.get("language") or "").strip()[:40] or None)
+    if "description" in body:
+        updates.append("description = ?")
+        params.append(clean_track_description(body.get("description")))
+    if "search_tags" in body or "tags" in body:
+        raw_tags = body.get("search_tags") if "search_tags" in body else body.get("tags")
+        updates.append("search_tags = ?")
+        params.append(normalize_search_tags_text(raw_tags))
     if "region_tag" in body:
         rt = str(body.get("region_tag") or "other").strip().lower()
         if rt not in _ALLOWED_REGION_TAGS:

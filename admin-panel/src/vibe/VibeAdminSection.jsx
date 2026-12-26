@@ -50,6 +50,7 @@ const VIBE_TABS = [
 
 export default function VibeAdminSection() {
   const [activeTab, setActiveTab] = useState('overview')
+  const [licenseFocusTrackId, setLicenseFocusTrackId] = useState('')
   const [overview, setOverview] = useState(null)
   const [statusData, setStatusData] = useState(null)
   const [categories, setCategories] = useState([])
@@ -195,14 +196,21 @@ export default function VibeAdminSection() {
       {activeTab === 'tracks' && (
         <VibeTracksTab
           canPublish={canPublish}
+          canVerify={canVerify}
           canDelete={canDelete}
           categories={categories}
+          onOpenLicenseVerify={(trackId) => {
+            setLicenseFocusTrackId(trackId)
+            setActiveTab('licenses')
+          }}
           onNotify={notify}
         />
       )}
       {activeTab === 'licenses' && (
         <VibeLicensesTab
           canVerify={canVerify}
+          focusTrackId={licenseFocusTrackId}
+          onClearFocus={() => setLicenseFocusTrackId('')}
           onNotify={notify}
         />
       )}

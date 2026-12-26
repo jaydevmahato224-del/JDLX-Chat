@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   CheckCircle2,
@@ -99,6 +99,44 @@ function parseDurationInputMs(raw) {
   return { value: totalSec * 1000, valid: true }
 }
 
+const LANG_LABELS = {
+  hi: 'Hindi',
+  en: 'English',
+  pa: 'Punjabi',
+  ta: 'Tamil',
+  te: 'Telugu',
+  bn: 'Bengali',
+  mr: 'Marathi',
+  gu: 'Gujarati',
+  ur: 'Urdu',
+  kn: 'Kannada',
+  ml: 'Malayalam',
+  or: 'Odia',
+  as: 'Assamese',
+  es: 'Spanish',
+  fr: 'French',
+  de: 'German',
+  ja: 'Japanese',
+  ko: 'Korean',
+}
+
+function formatLanguageLabel(raw) {
+  const cleaned = String(raw || '').trim()
+  if (!cleaned) return ''
+  const base = cleaned.split('-')[0].toLowerCase()
+  return LANG_LABELS[base] || cleaned
+}
+
+function countTags(raw) {
+  const seen = new Set()
+  String(raw || '')
+    .split(/[,;\n]+/)
+    .map((t) => t.trim())
+    .filter(Boolean)
+    .forEach((t) => seen.add(t.toLowerCase()))
+  return seen.size
+}
+
 function getLicensePreset(code) {
   return LICENSE_OPTIONS.find((item) => item.value === code) || LICENSE_OPTIONS[0]
 }
@@ -123,6 +161,8 @@ export default function VibeYouTubeTab({
   const [mood, setMood] = useState('')
   const [language, setLanguage] = useState('')
   const [coverUrl, setCoverUrl] = useState('')
+  const [description, setDescription] = useState('')
+  const [searchTags, setSearchTags] = useState('')
 
   const [licenseCode, setLicenseCode] = useState('original')
   const [licenseVersion, setLicenseVersion] = useState('1.0')
@@ -140,8 +180,11 @@ export default function VibeYouTubeTab({
   const [createdResult, setCreatedResult] = useState(null)
   const [recentEntries, setRecentEntries] = useState([])
   const [loadingJobs, setLoadingJobs] = useState(false)
+  const lastAutoLookupIdRef = useRef('')
+  const lookupSeqRef = useRef(0)
 
   const videoId = useMemo(() => extractYouTubeVideoId(sourceInput), [sourceInput])
+  const tagCount = useMemo(() => countTags(searchTags), [searchTags])
   const embedSrc = videoId ? `https://www.youtube-nocookie.com/embed/${videoId}?rel=0&playsinline=1` : ''
   const parsedDuration = useMemo(() => parseDurationInputMs(durationInput), [durationInput])
 
@@ -170,6 +213,8 @@ export default function VibeYouTubeTab({
     setMood('')
     setLanguage('')
     setCoverUrl('')
+    setDescription('')
+    setSearchTags('')
     setLicenseCode('original')
     setLicenseVersion('1.0')
     setLicenseUrl('')
@@ -181,29 +226,75 @@ export default function VibeYouTubeTab({
     setApiMeta(null)
     setLookupError('')
     setCreatedResult(null)
+    lastAutoLookupIdRef.current = ''
+    lookupSeqRef.current += 1
+    setLookingUp(false)
   }
 
-  const handleLookupMetadata = async () => {
-    if (!canImport || !videoId) return
+  const applyFetchedMetadata = (targetVideoId, meta) => {
+    setApiMeta(meta)
+    const nextTitle = meta.title || ''
+    const nextChannel = meta.channel_title || ''
+    if (nextTitle) setTitle((prev) => (prev.trim() ? prev : nextTitle))
+    if (nextChannel) setArtistName((prev) => (prev.trim() ? prev : nextChannel))
+    if (typeof meta.duration_ms === 'number' && meta.duration_ms > 0) {
+      setDurationInput((prev) => (prev.trim() ? prev : String(Math.round(meta.duration_ms / 1000))))
+    }
+    if (meta.thumbnail_url) setCoverUrl((prev) => (prev.trim() ? prev : meta.thumbnail_url))
+    if (meta.default_language) {
+      const langLabel = formatLanguageLabel(meta.default_language)
+      if (langLabel) setLanguage((prev) => (prev.trim() ? prev : langLabel))
+    }
+    if (meta.description) setDescription((prev) => (prev.trim() ? prev : meta.description))
+    if (Array.isArray(meta.tags) && meta.tags.length > 0) {
+      const joined = meta.tags.join(', ')
+      setSearchTags((prev) => (prev.trim() ? prev : joined))
+    }
+    if (nextChannel) setRightsHolder((prev) => (prev.trim() ? prev : nextChannel))
+    if (targetVideoId) {
+      setSourceLandingUrl((prev) => (prev.trim() ? prev : `https://www.youtube.com/watch?v=${targetVideoId}`))
+    }
+    if (nextTitle && nextChannel) {
+      setAttributionText((prev) => (prev.trim() ? prev : `${nextTitle} — ${nextChannel} (YouTube)`))
+    }
+    const noteParts = []
+    if (nextChannel) noteParts.push(`Channel: ${nextChannel}`)
+    if (meta.yt_license) noteParts.push(`YouTube license: ${meta.yt_license}`)
+    if (noteParts.length > 0) {
+      const autoNote = noteParts.join(' · ')
+      setRightsNotes((prev) => (prev.trim() ? prev : autoNote))
+    }
+  }
+
+  const handleLookupMetadata = async (targetId = videoId, { silent = false } = {}) => {
+    if (!canImport || !targetId) return
+    const seq = ++lookupSeqRef.current
     setLookingUp(true)
     setLookupError('')
-    const res = await lookupVibeYouTubeMetadata({ video_id: videoId })
+    const res = await lookupVibeYouTubeMetadata({ video_id: targetId })
+    if (lookupSeqRef.current !== seq) return
     setLookingUp(false)
     if (!res.success || !res.data) {
       setApiMeta(null)
       setLookupError(res.error || 'Could not fetch metadata from YouTube API.')
       return
     }
-    const meta = res.data
-    setApiMeta(meta)
-    if (meta.title) setTitle((prev) => prev.trim() ? prev : meta.title)
-    if (meta.channel_title) setArtistName((prev) => prev.trim() ? prev : meta.channel_title)
-    if (typeof meta.duration_ms === 'number' && meta.duration_ms > 0) {
-      setDurationInput((prev) => prev.trim() ? prev : String(Math.round(meta.duration_ms / 1000)))
+    applyFetchedMetadata(targetId, res.data)
+    if (!silent) {
+      onNotify?.('success', res.data.cached ? 'Loaded cached YouTube metadata.' : 'Fetched metadata, description & tags from YouTube.')
     }
-    if (meta.thumbnail_url) setCoverUrl((prev) => prev.trim() ? prev : meta.thumbnail_url)
-    onNotify?.('success', meta.cached ? 'Loaded cached YouTube metadata.' : 'Fetched metadata from YouTube Data API v3.')
   }
+
+  useEffect(() => {
+    lookupSeqRef.current += 1
+    setLookingUp(false)
+    if (!videoId || !canImport || lastAutoLookupIdRef.current === videoId) return
+    const timer = setTimeout(() => {
+      lastAutoLookupIdRef.current = videoId
+      handleLookupMetadata(videoId, { silent: true })
+    }, 450)
+    return () => clearTimeout(timer)
+  }, [canImport, videoId]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleLicenseChange = (nextCode) => {
     const preset = getLicensePreset(nextCode)
@@ -252,6 +343,8 @@ export default function VibeYouTubeTab({
     if (mood.trim()) payload.mood = mood.trim()
     if (language.trim()) payload.language = language.trim()
     if (coverUrl.trim()) payload.cover_url = coverUrl.trim()
+    if (description.trim()) payload.description = description.trim()
+    if (searchTags.trim()) payload.search_tags = searchTags.trim()
     if (parsedDuration.value !== undefined) payload.duration_ms = parsedDuration.value
     if (licenseUrl.trim()) payload.license_url = licenseUrl.trim()
     if (sourceLandingUrl.trim()) payload.source_landing_url = sourceLandingUrl.trim()
@@ -365,7 +458,7 @@ export default function VibeYouTubeTab({
               <button
                 type="button"
                 className={`${BTN_SECONDARY} shrink-0`}
-                onClick={handleLookupMetadata}
+                onClick={() => handleLookupMetadata(videoId, { silent: false })}
                 disabled={lookingUp || submitting || !canImport || !videoId}
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${lookingUp ? 'animate-spin' : ''}`} />
@@ -382,6 +475,7 @@ export default function VibeYouTubeTab({
                 <p className="font-bold">
                   API Check: {apiMeta.privacy_status || 'unknown'} · {apiMeta.embeddable ? 'Embeddable' : 'Embed unknown'}
                   {apiMeta.yt_license ? ` · YouTube license: ${apiMeta.yt_license}` : ''}
+                  {Array.isArray(apiMeta.tags) ? ` · ${apiMeta.tags.length} tags` : ''}
                   {apiMeta.cached ? ' · cached' : ''}
                 </p>
                 {apiMeta.region_restricted && (
@@ -478,6 +572,44 @@ export default function VibeYouTubeTab({
             <div>
               <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1">Artwork HTTPS URL (optional)</label>
               <input className={INPUT_CLS} maxLength={400} value={coverUrl} onChange={(e) => setCoverUrl(e.target.value)} placeholder="https://..." disabled={submitting || !canImport} />
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-white/10 bg-[#0a0c0f] p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs font-black uppercase tracking-wider text-amber-400">Search Metadata (Auto-filled from YouTube)</p>
+              <span className="text-[11px] text-slate-500">Used for search matching only — never auto-verifies rights</span>
+            </div>
+            <div>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label className="block text-[11px] font-bold text-slate-400" htmlFor="vibe-yt-tags">Search Tags (comma-separated)</label>
+                <span className="text-[11px] text-slate-500 tabular-nums">{tagCount} / 30 tags</span>
+              </div>
+              <input
+                id="vibe-yt-tags"
+                className={INPUT_CLS}
+                maxLength={1000}
+                value={searchTags}
+                onChange={(e) => setSearchTags(e.target.value)}
+                placeholder="e.g. hindi, lofi, lyrics, acoustic, 7alfaaz"
+                disabled={submitting || !canImport}
+              />
+            </div>
+            <div>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label className="block text-[11px] font-bold text-slate-400" htmlFor="vibe-yt-description">Description (for search matching)</label>
+                <span className="text-[11px] text-slate-500 tabular-nums">{description.length} / 2000</span>
+              </div>
+              <textarea
+                id="vibe-yt-description"
+                rows={4}
+                className={INPUT_CLS}
+                maxLength={2000}
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                placeholder="Auto-filled from YouTube video description when available"
+                disabled={submitting || !canImport}
+              />
             </div>
           </div>
 
