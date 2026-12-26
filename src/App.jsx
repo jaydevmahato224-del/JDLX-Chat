@@ -195,6 +195,7 @@ function App() {
   const {
     chatToken,
     chatUser,
+    offlineSession,
     authHydrating,
     sessionReconnectPending,
     hydrateChatSession,
@@ -622,6 +623,7 @@ function App() {
   }, [resolvedChatTheme])
 
   const isChatAuthed = Boolean(chatToken && chatUser)
+  const canEnterWorkspace = Boolean(isChatAuthed || (offlineSession && chatUser))
   const isDark = resolvedChatTheme === 'dark'
   const splashStatusText = resolveSplashStatusText({
     authHydrating,
@@ -734,7 +736,7 @@ function App() {
   return (
     <Router>
       <AdsRouteSync />
-      <NativeBackHandler isChatAuthed={isChatAuthed} termsAccepted={termsAccepted} />
+      <NativeBackHandler isChatAuthed={canEnterWorkspace} termsAccepted={termsAccepted} />
       {/* Chat-styled toast notifications */}
       <Toaster
         position="top-center"
@@ -763,7 +765,7 @@ function App() {
       {authHydrating ? routeFallback : (
       <RouteBoundary fallback={routeFallback}>
       <WorkspaceHost
-        isChatAuthed={isChatAuthed}
+        isChatAuthed={canEnterWorkspace}
         termsAccepted={termsAccepted}
         maintenanceEnabled={maintenanceEnabled}
         sessionReconnectPending={sessionReconnectPending}
@@ -776,7 +778,7 @@ function App() {
         <Route
           path="/"
           element={
-            isChatAuthed ? (
+            canEnterWorkspace ? (
               !termsAccepted ? <Navigate to="/terms" replace /> : <Navigate to="/chat" replace />
             ) : sessionReconnectPending ? (
               maintenanceEnabled ? maintenanceScreen : sessionReconnectScreen

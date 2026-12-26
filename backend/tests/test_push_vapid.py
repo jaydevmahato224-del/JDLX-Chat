@@ -137,7 +137,7 @@ def test_fcm_message_uses_valid_v1_notification_schema(monkeypatch):
         captured.append((url, headers, json))
         return _FakeFcmResponse(200, {"name": "projects/p/messages/1"})
 
-    monkeypatch.setattr(ns.requests, "post", fake_post)
+    monkeypatch.setattr(ns, "get_fcm_http_session", lambda: type("S", (), {"post": staticmethod(fake_post)})())
 
     assert ns._send_fcm_message(
         {"project_id": "test-proj"},
@@ -178,7 +178,7 @@ def test_fcm_data_never_contains_reserved_keys(monkeypatch):
         captured.append(json["message"])
         return _FakeFcmResponse(200, {"name": "ok"})
 
-    monkeypatch.setattr(ns.requests, "post", fake_post)
+    monkeypatch.setattr(ns, "get_fcm_http_session", lambda: type("S", (), {"post": staticmethod(fake_post)})())
 
     assert ns._send_fcm_message(
         {"project_id": "test-proj"},
@@ -219,9 +219,9 @@ def test_fcm_payload_400_does_not_delete_device_token(monkeypatch):
     )
     monkeypatch.setattr(ns, "_delete_chat_push_token", lambda tid: deleted.append(tid))
     monkeypatch.setattr(
-        ns.requests,
-        "post",
-        lambda *a, **kw: _FakeFcmResponse(
+        ns,
+        "get_fcm_http_session",
+        lambda: type("S", (), {"post": staticmethod(lambda *a, **kw: _FakeFcmResponse(
             400,
             {
                 "error": {
@@ -230,7 +230,7 @@ def test_fcm_payload_400_does_not_delete_device_token(monkeypatch):
                     "message": "Invalid JSON payload received. Unknown name \"priority\"",
                 }
             },
-        ),
+        ))})(),
     )
 
     assert ns.send_chat_device_push(1, "Hi", "Body") == 0
@@ -277,7 +277,7 @@ def test_fcm_unregistered_and_bad_token_delete_device_token(monkeypatch):
             },
         ),
     ])
-    monkeypatch.setattr(ns.requests, "post", lambda *a, **kw: next(responses))
+    monkeypatch.setattr(ns, "get_fcm_http_session", lambda: type("S", (), {"post": staticmethod(lambda *a, **kw: next(responses))})())
 
     assert ns.send_chat_device_push(1, "Hi", "Body") == 0
     assert deleted == [11, 12]
@@ -301,7 +301,7 @@ def test_send_chat_call_push_and_call_ended_push_are_data_only(monkeypatch):
         sent_payloads.append(json["message"])
         return _FakeFcmResponse(200, {"name": "ok"})
 
-    monkeypatch.setattr(ns.requests, "post", fake_post)
+    monkeypatch.setattr(ns, "get_fcm_http_session", lambda: type("S", (), {"post": staticmethod(fake_post)})())
 
     assert ns.send_chat_call_push(
         7, 42, 9,
@@ -354,7 +354,7 @@ def test_send_chat_call_push_resolves_caller_avatar_from_caller_id(db, monkeypat
         sent_payloads.append(json["message"])
         return _FakeFcmResponse(200, {"name": "ok"})
 
-    monkeypatch.setattr(ns.requests, "post", fake_post)
+    monkeypatch.setattr(ns, "get_fcm_http_session", lambda: type("S", (), {"post": staticmethod(fake_post)})())
 
     assert ns.send_chat_call_push(7, 42, 9, caller_id=caller_id) == 1
     assert sent_payloads[0]["data"]["caller_avatar"] == "/static/uploads/avatar_riya.png"
@@ -387,7 +387,7 @@ def test_send_chat_call_push_includes_expiry_and_web_ttl(monkeypatch):
         sent_payloads.append(json["message"])
         return _FakeFcmResponse(200, {"name": "ok"})
 
-    monkeypatch.setattr(ns.requests, "post", fake_post)
+    monkeypatch.setattr(ns, "get_fcm_http_session", lambda: type("S", (), {"post": staticmethod(fake_post)})())
 
     before_ms = int(time.time() * 1000)
     assert ns.send_chat_call_push(7, 42, 9, caller_name="Riya") == 1
@@ -428,7 +428,7 @@ def test_send_chat_call_ended_push_also_sends_web_push(monkeypatch):
 
     monkeypatch.setattr(ns, "send_chat_push", fake_send_chat_push)
     monkeypatch.setattr(
-        ns.requests, "post", lambda *a, **kw: _FakeFcmResponse(200, {"name": "ok"})
+        ns, "get_fcm_http_session", lambda: type("S", (), {"post": staticmethod(lambda *a, **kw: _FakeFcmResponse(200, {"name": "ok"}))})()
     )
 
     # Return value stays the FCM delivery count (existing contract).
@@ -464,7 +464,7 @@ def test_send_chat_device_push_respects_rich_capability_per_token(monkeypatch):
         sent.append(json["message"])
         return _FakeFcmResponse(200, {"name": "ok"})
 
-    monkeypatch.setattr(ns.requests, "post", fake_post)
+    monkeypatch.setattr(ns, "get_fcm_http_session", lambda: type("S", (), {"post": staticmethod(fake_post)})())
 
     count = ns.send_chat_device_push(
         7,

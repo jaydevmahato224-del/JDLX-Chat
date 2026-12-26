@@ -27,6 +27,7 @@ Native push (FCM HTTP v1)
 """
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import os
@@ -34,6 +35,7 @@ import threading
 import time
 
 import requests
+from requests.adapters import HTTPAdapter
 
 try:
     from pywebpush import WebPushException, webpush
@@ -361,26 +363,95 @@ def send_chat_push(chat_user_id, title, body, url='/chat', tag=None, extra=None,
 
 _fcm_credentials = None
 _fcm_credentials_key = None
+_fcm_sa_cache = None
+_fcm_sa_cache_key = None
 _fcm_lock = threading.Lock()
+_fcm_refresh_lock = threading.Lock()
+_fcm_http_session = None
+_fcm_session_lock = threading.Lock()
+_FCM_OAUTH_TIMEOUT_SECONDS = 5.0
+_call_web_push_pool = None
+_call_web_push_pool_lock = threading.Lock()
+
+
+def get_fcm_http_session():
+    """Return a shared, pooled ``requests.Session`` for FCM HTTP v1 calls."""
+    global _fcm_http_session
+    session = _fcm_http_session
+    if session is not None:
+        return session
+    with _fcm_session_lock:
+        if _fcm_http_session is None:
+            session = requests.Session()
+            adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8)
+            session.mount('https://', adapter)
+            session.mount('http://', adapter)
+            _fcm_http_session = session
+        return _fcm_http_session
+
+
+def _get_call_web_push_pool():
+    """Isolated pool for call Web Push twins so FCM never waits behind dead web endpoints."""
+    global _call_web_push_pool
+    pool = _call_web_push_pool
+    if pool is not None:
+        return pool
+    with _call_web_push_pool_lock:
+        if _call_web_push_pool is None:
+            _call_web_push_pool = ThreadPoolExecutor(
+                max_workers=4,
+                thread_name_prefix='jdlx-call-webpush',
+            )
+        return _call_web_push_pool
+
+
+def _make_fcm_auth_request():
+    """Build a google-auth Request wrapper enforcing a short HTTP timeout."""
+    base_req = GoogleAuthRequest(session=get_fcm_http_session())
+
+    def _bounded_request(url, method='GET', body=None, headers=None, timeout=None, **kwargs):
+        eff_timeout = _FCM_OAUTH_TIMEOUT_SECONDS if timeout is None else min(float(timeout), _FCM_OAUTH_TIMEOUT_SECONDS)
+        return base_req(url, method=method, body=body, headers=headers, timeout=eff_timeout, **kwargs)
+
+    return _bounded_request
 
 
 def _load_fcm_service_account():
-    """Parse the FCM service-account credentials from the environment."""
-    raw = _env(
+    """Parse and cache FCM service-account credentials, invalidating on env or file change."""
+    global _fcm_sa_cache, _fcm_sa_cache_key
+
+    env_raw = _env(
         'FCM_SERVICE_ACCOUNT_JSON',
         'FIREBASE_SERVICE_ACCOUNT_JSON',
         'GOOGLE_SERVICE_ACCOUNT_JSON',
         'GOOGLE_SERVICE_ACCOUNT',
     )
-    if not raw:
-        path = _env('FCM_SERVICE_ACCOUNT_FILE', 'GOOGLE_APPLICATION_CREDENTIALS')
-        if path and os.path.exists(path):
+    project_override = _env('FCM_PROJECT_ID') or ''
+    file_path = ''
+    file_mtime_ns = None
+    if not env_raw:
+        file_path = _env('FCM_SERVICE_ACCOUNT_FILE', 'GOOGLE_APPLICATION_CREDENTIALS') or ''
+        if file_path and os.path.exists(file_path):
             try:
-                with open(path, 'r', encoding='utf-8') as handle:
-                    raw = handle.read().strip()
-            except OSError as exc:
-                logger.warning('Chat FCM: could not read service account file: %s', exc)
-                return None
+                file_mtime_ns = os.stat(file_path).st_mtime_ns
+            except OSError:
+                file_mtime_ns = None
+        else:
+            return None
+
+    cache_key = (env_raw or '', file_path, file_mtime_ns, project_override)
+    with _fcm_lock:
+        if _fcm_sa_cache is not None and _fcm_sa_cache_key == cache_key:
+            return dict(_fcm_sa_cache)
+
+    raw = env_raw
+    if not raw and file_path:
+        try:
+            with open(file_path, 'r', encoding='utf-8') as handle:
+                raw = handle.read().strip()
+        except OSError as exc:
+            logger.warning('Chat FCM: could not read service account file: %s', exc)
+            return None
     if not raw:
         return None
 
@@ -396,12 +467,15 @@ def _load_fcm_service_account():
 
     if not isinstance(data, dict):
         return None
-    project_id = str(data.get('project_id') or _env('FCM_PROJECT_ID') or '').strip()
+    project_id = str(data.get('project_id') or project_override or '').strip()
     if not project_id:
         logger.warning('Chat FCM: service account is missing project_id')
         return None
     if not data.get('project_id'):
         data['project_id'] = project_id
+    with _fcm_lock:
+        _fcm_sa_cache = dict(data)
+        _fcm_sa_cache_key = cache_key
     return data
 
 
@@ -450,9 +524,25 @@ def _get_fcm_access_token(service_account):
             )
             _fcm_credentials_key = key
         credentials = _fcm_credentials
-        if not credentials.valid or credentials.expired:
-            credentials.refresh(GoogleAuthRequest())
-    return credentials.token
+        if credentials.valid and not credentials.expired and credentials.token:
+            return credentials.token
+
+    # Refresh outside _fcm_lock with a short timeout so a slow OAuth endpoint
+    # never stalls threads reading an already-valid token or blocks for 120s.
+    with _fcm_refresh_lock:
+        # Re-read under _fcm_lock in case another thread rotated or rebuilt
+        # _fcm_credentials while we were waiting on _fcm_refresh_lock.
+        with _fcm_lock:
+            if _fcm_credentials is None or _fcm_credentials_key != key:
+                _fcm_credentials = google_service_account.Credentials.from_service_account_info(
+                    service_account, scopes=[FCM_SCOPE]
+                )
+                _fcm_credentials_key = key
+            credentials = _fcm_credentials
+            if credentials.valid and not credentials.expired and credentials.token:
+                return credentials.token
+        credentials.refresh(_make_fcm_auth_request())
+        return credentials.token
 
 
 class FcmTokenInvalid(Exception):
@@ -623,7 +713,7 @@ def _send_fcm_message(
         message_payload['apns'] = {'payload': {'aps': {'sound': 'default'}}}
 
     message = {'message': message_payload}
-    response = requests.post(
+    response = get_fcm_http_session().post(
         FCM_ENDPOINT.format(project_id=project_id),
         headers={
             'Authorization': f'Bearer {access_token}',
@@ -806,35 +896,35 @@ def send_chat_call_push(chat_user_id, call_id, room_id, call_type='voice', calle
     # finished call can never start ringing again on reconnect.
     expires_at = int(time.time() * 1000) + 60_000
 
-    # Browsers/PWAs have no FCM service: without a Web Push the call rings
-    # nowhere once the tab is hidden or the phone is locked. sw.js shows this
-    # only when no visible Chat window exists, so the in-app modal is not
-    # duplicated.
-    try:
-        send_chat_push(
-            chat_user_id,
-            title,
-            body,
-            url=url,
-            tag=f'call_{call_id}',
-            extra={
-                'type': 'incoming_call',
-                'call_id': call_id,
-                'room_id': room_id,
-                'expires_at': expires_at,
-                'requireInteraction': True,
-                'vibrate': [800, 600, 800, 600, 800],
-                **({'group': '1', 'group_call_id': str(group_call_id)} if is_group else {}),
-            },
-            ttl=60,
-            # A ring must cut through idle/doze instead of waiting for the
-            # push service's normal-delivery window.
-            urgency='high',
-        )
-    except Exception as exc:
-        logger.warning('Call web push failed for %s: %s', chat_user_id, exc)
+    # Browsers/PWAs have no FCM service: dispatch Web Push concurrently on an
+    # isolated pool so a dead Web Push subscription never delays Android FCM ringing.
+    def _send_web_ring():
+        try:
+            send_chat_push(
+                chat_user_id,
+                title,
+                body,
+                url=url,
+                tag=f'call_{call_id}',
+                extra={
+                    'type': 'incoming_call',
+                    'call_id': call_id,
+                    'room_id': room_id,
+                    'expires_at': expires_at,
+                    'requireInteraction': True,
+                    'vibrate': [800, 600, 800, 600, 800],
+                    **({'group': '1', 'group_call_id': str(group_call_id)} if is_group else {}),
+                },
+                ttl=60,
+                # A ring must cut through idle/doze instead of waiting for the
+                # push service's normal-delivery window.
+                urgency='high',
+            )
+        except Exception as exc:
+            logger.warning('Call web push failed for %s: %s', chat_user_id, exc)
 
-    return send_chat_device_push(
+    web_future = _get_call_web_push_pool().submit(_send_web_ring)
+    fcm_sent = send_chat_device_push(
         chat_user_id,
         title,
         body,
@@ -857,35 +947,40 @@ def send_chat_call_push(chat_user_id, call_id, room_id, call_type='voice', calle
         tag=f'call_{call_id}',
         include_notification=False,
     )
+    try:
+        web_future.result(timeout=1.0)
+    except Exception as exc:
+        logger.debug('Call web push wait ended early for %s: %s', chat_user_id, exc)
+    return fcm_sent
 
 
 def send_chat_call_ended_push(chat_user_id, call_id, room_id):
     """Dismiss a ringing incoming-call notification on the peer's APK and PWA.
 
-    The Web Push twin lets public/sw.js close the ``call_{id}`` notification
-    for browser/PWA callees too (previously only the APK dismissed its native
-    full-screen UI). Best-effort: a web failure must never block the FCM
-    dismissal that follows.
+    Runs Web Push and FCM dismissal concurrently so a slow browser endpoint
+    never delays cancelling the native full-screen ring UI.
     """
-    try:
-        send_chat_push(
-            chat_user_id,
-            'Call ended',
-            'Call ended',
-            url=f'/chat?room={room_id}',
-            tag=f'call_{call_id}',
-            extra={
-                'type': 'call_ended',
-                'call_id': call_id,
-                'room_id': room_id,
-            },
-            ttl=30,
-            urgency='high',
-        )
-    except Exception as exc:
-        logger.warning('Call-ended web push failed for %s: %s', chat_user_id, exc)
+    def _send_web_end():
+        try:
+            send_chat_push(
+                chat_user_id,
+                'Call ended',
+                'Call ended',
+                url=f'/chat?room={room_id}',
+                tag=f'call_{call_id}',
+                extra={
+                    'type': 'call_ended',
+                    'call_id': call_id,
+                    'room_id': room_id,
+                },
+                ttl=30,
+                urgency='high',
+            )
+        except Exception as exc:
+            logger.warning('Call-ended web push failed for %s: %s', chat_user_id, exc)
 
-    return send_chat_device_push(
+    web_future = _get_call_web_push_pool().submit(_send_web_end)
+    fcm_sent = send_chat_device_push(
         chat_user_id,
         'Call ended',
         'Call ended',
@@ -901,3 +996,8 @@ def send_chat_call_ended_push(chat_user_id, call_id, room_id):
         tag=f'call_{call_id}',
         include_notification=False,
     )
+    try:
+        web_future.result(timeout=1.0)
+    except Exception as exc:
+        logger.debug('Call-ended web push wait ended early for %s: %s', chat_user_id, exc)
+    return fcm_sent

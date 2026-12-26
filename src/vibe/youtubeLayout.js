@@ -17,6 +17,7 @@ export const YT_MIN_HEIGHT = 200
 export const YT_DEFAULT_ASPECT = 16 / 9
 export const YT_SNAP_THRESHOLD = 22
 export const YT_SAFE_MARGIN = 10
+export const YT_FLING_VELOCITY = 0.42 // px/ms threshold for iOS PiP corner flick
 export const YT_STORAGE_PREFIX = 'jdlx_yt_layout_v1:'
 
 const VALID_MODES = new Set(['dock', 'floating'])
@@ -155,6 +156,105 @@ export function snapFloatingPosition({ x, y, width, height }, bounds, threshold 
 }
 
 /**
+ * Velocity-aware iOS PiP fling snapper.
+ * When released quickly, projects the card toward the flung corner/edge
+ * while staying strictly clamped inside the visible safe viewport.
+ */
+export function computeVelocityThrowTarget(
+  { x, y, width, height, vx = 0, vy = 0 },
+  bounds,
+  velocityThreshold = YT_FLING_VELOCITY,
+) {
+  const safeW = Math.round(clampNum(width, YT_MIN_WIDTH, bounds.maxWidth))
+  const safeH = Math.round(Math.max(YT_MIN_HEIGHT, Number(height) || YT_MIN_HEIGHT))
+  const maxLeft = Math.max(bounds.minX, bounds.maxX - safeW)
+  const maxTop = Math.max(bounds.minY, bounds.maxY - safeH)
+  const speed = Math.hypot(Number(vx) || 0, Number(vy) || 0)
+  if (speed < velocityThreshold) {
+    return snapFloatingPosition({ x, y, width: safeW, height: safeH }, bounds)
+  }
+  const midX = bounds.minX + (maxLeft - bounds.minX) / 2
+  const midY = bounds.minY + (maxTop - bounds.minY) / 2
+  const projectedX = x + (Number(vx) || 0) * 210
+  const projectedY = y + (Number(vy) || 0) * 210
+  const targetX = Math.abs(vx) >= 0.25
+    ? (vx > 0 ? maxLeft : bounds.minX)
+    : (projectedX >= midX ? maxLeft : bounds.minX)
+  const targetY = Math.abs(vy) >= 0.25
+    ? (vy > 0 ? maxTop : bounds.minY)
+    : (projectedY >= midY ? maxTop : bounds.minY)
+  return {
+    x: Math.round(clampNum(targetX, bounds.minX, maxLeft)),
+    y: Math.round(clampNum(targetY, bounds.minY, maxTop)),
+    width: safeW,
+    height: safeH,
+    snappedEdgeX: targetX === bounds.minX ? 'left' : 'right',
+    snappedEdgeY: targetY === bounds.minY ? 'top' : 'bottom',
+  }
+}
+
+/**
+ * Compute exact borderless edge-to-edge fullscreen 16:9 viewport dimensions.
+ * Never crops, stretches, or drops below 200x200 CSS px. Returns topBand and
+ * bottomBand heights so floating cinema HUD bars live strictly outside the iframe.
+ */
+export function computeFullscreenGeometry({
+  viewportW = 390,
+  viewportH = 844,
+  topSafe = 0,
+  bottomSafe = 0,
+  leftSafe = 0,
+  rightSafe = 0,
+  aspectRatio = YT_DEFAULT_ASPECT,
+  hudReserveY = 0,
+} = {}) {
+  const safeAspect = Number.isFinite(aspectRatio) && aspectRatio > 0.5 && aspectRatio < 3
+    ? aspectRatio
+    : YT_DEFAULT_ASPECT
+  const vw = Math.max(YT_MIN_WIDTH, Math.round(Number(viewportW) || 390))
+  const vh = Math.max(YT_MIN_HEIGHT, Math.round(Number(viewportH) || 844))
+  const availW = Math.max(YT_MIN_WIDTH, vw - Math.max(0, Math.round(leftSafe)) - Math.max(0, Math.round(rightSafe)))
+  const availH = Math.max(
+    YT_MIN_HEIGHT,
+    vh - Math.max(0, Math.round(topSafe)) - Math.max(0, Math.round(bottomSafe)) - Math.max(0, Math.round(hudReserveY)),
+  )
+
+  let frameWidth = availW
+  let frameHeight = Math.round(frameWidth / safeAspect)
+  if (frameHeight > availH) {
+    frameHeight = availH
+    frameWidth = Math.round(frameHeight * safeAspect)
+  }
+  frameWidth = Math.max(YT_MIN_WIDTH, Math.min(availW, frameWidth))
+  frameHeight = Math.max(YT_MIN_HEIGHT, Math.min(availH, frameHeight))
+
+  const remainingY = Math.max(0, vh - frameHeight)
+  const topBand = Math.floor(remainingY / 2)
+  const bottomBand = remainingY - topBand
+  return {
+    viewportW: vw,
+    viewportH: vh,
+    frameWidth,
+    frameHeight,
+    topBand,
+    bottomBand,
+    hasVerticalBands: topBand >= 52 && bottomBand >= 60,
+  }
+}
+
+/**
+ * Pure directional gesture classifier for player rails & fullscreen cinema stage.
+ */
+export function classifyGestureIntent({ dx = 0, dy = 0, tapThreshold = 10, swipeThreshold = 48 } = {}) {
+  const adx = Math.abs(dx)
+  const ady = Math.abs(dy)
+  if (Math.hypot(dx, dy) <= tapThreshold) return 'tap'
+  if (ady >= swipeThreshold && ady > adx * 1.25) return dy > 0 ? 'swipe-down' : 'swipe-up'
+  if (adx >= swipeThreshold && adx > ady * 1.25) return dx > 0 ? 'swipe-right' : 'swipe-left'
+  return 'drag'
+}
+
+/**
  * Compute default floating position & width for the current screen/viewport.
  */
 export function computeDefaultFloatingRect({
@@ -171,10 +271,10 @@ export function computeDefaultFloatingRect({
   const preferredW = keyboardOpen
     ? Math.min(264, bounds.maxWidth)
     : viewportW >= 1024
-      ? Math.min(356, bounds.maxWidth)
+      ? Math.min(392, bounds.maxWidth)
       : viewportW >= 640
-        ? Math.min(320, bounds.maxWidth)
-        : Math.min(288, bounds.maxWidth)
+        ? Math.min(368, bounds.maxWidth)
+        : Math.min(396, bounds.maxWidth)
   const safeMaxFrameH = Math.max(YT_MIN_HEIGHT, bounds.maxY - bounds.minY - chromeHeight)
   const { frameWidth, frameHeight } = computeFrameDimensions(preferredW, {
     maxFrameHeight: keyboardOpen ? YT_MIN_HEIGHT : Math.min(300, safeMaxFrameH),

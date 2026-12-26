@@ -491,19 +491,27 @@ def test_vibe_routes_auth_import_approval_stream_and_revoke(
             "verification_notes": "Checked in test; awaiting admin verification.",
         },
     )
+    def _fake_download(_self, _url, max_bytes):
+        import hashlib, tempfile
+        raw = _fake_mp3_bytes(4096)
+        tf = tempfile.NamedTemporaryFile(delete=False)
+        tf.write(raw)
+        tf.close()
+        return tf.name, len(raw), hashlib.sha256(raw).hexdigest(), "mp3", "audio/mpeg"
+
     monkeypatch.setattr(
         openverse.OpenverseClient,
-        "download_verified_audio",
-        lambda _self, _url, max_bytes: (_fake_mp3_bytes(4096), "mp3", "audio/mpeg"),
+        "download_verified_audio_to_tempfile",
+        _fake_download,
     )
     deleted_keys: list[str] = []
     monkeypatch.setattr(
         b2_storage.BackblazeB2Client,
-        "put_audio_object",
-        lambda _self, key, data, ct, metadata=None: {
+        "put_audio_file",
+        lambda _self, key, path, size_bytes, sha256_hex, ct, metadata=None: {
             "object_key": key,
-            "size_bytes": len(data),
-            "sha256": "a" * 64,
+            "size_bytes": size_bytes,
+            "sha256": sha256_hex,
             "etag": "etag-test",
             "content_type": ct,
         },
@@ -755,11 +763,11 @@ def test_admin_manual_audio_upload_security_dedup_and_approval(
 
     monkeypatch.setattr(
         b2_storage.BackblazeB2Client,
-        "put_audio_object",
-        lambda _self, key, data, ct, metadata=None: {
+        "put_audio_file",
+        lambda _self, key, path, size_bytes, sha256_hex, ct, metadata=None: {
             "object_key": key,
-            "size_bytes": len(data),
-            "sha256": __import__("hashlib").sha256(data).hexdigest(),
+            "size_bytes": size_bytes,
+            "sha256": sha256_hex,
             "etag": "etag-manual",
             "content_type": ct,
         },

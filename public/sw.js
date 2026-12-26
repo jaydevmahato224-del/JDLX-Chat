@@ -53,18 +53,100 @@ self.addEventListener('message', (event) => {
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(
+    caches.keys().then(async (keys) => {
+      await Promise.all(
         keys.filter((k) => k.startsWith('jdlx-chat-cache-') && k !== CACHE_NAME).map((k) => caches.delete(k))
-      )
-    ).then(() => self.clients.claim())
+      );
+      if (keys.includes(SHARE_TARGET_CACHE)) {
+        const openClients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true }).catch(() => []);
+        const hasPendingShareClient = openClients.some((c) => String(c.url || '').includes('share=pending'));
+        if (!hasPendingShareClient) {
+          await caches.delete(SHARE_TARGET_CACHE).catch(() => {});
+        }
+      }
+    }).then(() => self.clients.claim())
   );
 });
 
+const SHARE_TARGET_CACHE = 'jdlx-share-target-temp';
+const SHARE_TARGET_MAX_FILES = 10;
+const SHARE_TARGET_MAX_FILE_BYTES = 60 * 1024 * 1024;
+const SHARE_TARGET_MAX_TOTAL_BYTES = 100 * 1024 * 1024;
+
+function sanitizeSwShareName(rawName, fallback) {
+  const cleaned = String(rawName || '').trim().replace(/^.*[/\\]/, '').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^[._]+|[._]+$/g, '');
+  return cleaned.slice(0, 120) || fallback;
+}
+
+async function handleShareTargetPost(request) {
+  try {
+    const formData = await request.formData();
+    const title = String(formData.get('title') || '').trim().slice(0, 500);
+    const text = String(formData.get('text') || '').trim().slice(0, 12000);
+    const sharedUrl = String(formData.get('url') || '').trim().slice(0, 2000);
+    const rawFiles = formData.getAll('media').filter((entry) => entry && typeof entry.size === 'number' && entry.size > 0);
+    const cache = await caches.open(SHARE_TARGET_CACHE);
+    const existingKeys = await cache.keys();
+    await Promise.all(existingKeys.map((req) => cache.delete(req).catch(() => {})));
+
+    const filesMeta = [];
+    let skippedOversized = 0;
+    let skippedBatchLimit = 0;
+    let totalBytes = 0;
+    const limit = Math.min(rawFiles.length, SHARE_TARGET_MAX_FILES);
+    const skippedCount = Math.max(0, rawFiles.length - limit);
+    for (let i = 0; i < limit; i += 1) {
+      const file = rawFiles[i];
+      if (file.size > SHARE_TARGET_MAX_FILE_BYTES) {
+        skippedOversized += 1;
+        continue;
+      }
+      if (totalBytes + file.size > SHARE_TARGET_MAX_TOTAL_BYTES) {
+        skippedBatchLimit += 1;
+        continue;
+      }
+      totalBytes += file.size;
+      const mimeType = String(file.type || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+      const safeName = sanitizeSwShareName(file.name, `shared_file_${i + 1}`);
+      const key = `/__share_target__/file/${i}`;
+      await cache.put(key, new Response(file, {
+        headers: {
+          'Content-Type': mimeType || 'application/octet-stream',
+          'X-Jdlx-File-Name': encodeURIComponent(safeName),
+          'X-Jdlx-File-Size': String(file.size),
+        },
+      }));
+      filesMeta.push({ key, name: safeName, mimeType: mimeType || 'application/octet-stream', size: file.size });
+    }
+
+    await cache.put('/__share_target__/meta', new Response(JSON.stringify({
+      id: `pwa-${Date.now()}`,
+      title,
+      text,
+      url: sharedUrl,
+      files: filesMeta,
+      skippedOversized,
+      skippedBatchLimit,
+      skippedCount,
+    }), {
+      headers: { 'Content-Type': 'application/json' },
+    }));
+  } catch {
+    /* Fall through to /chat cleanly even if external share payload is malformed. */
+  }
+  return Response.redirect('/chat?share=pending', 303);
+}
+
 self.addEventListener('fetch', (event) => {
+  const url = new URL(event.request.url);
+  // Intercept PWA Web Share Target POSTs (Android Chrome/Edge Share Sheet).
+  // Kept strictly isolated from push notifications and offline shell caches.
+  if (event.request.method === 'POST' && url.origin === self.location.origin && url.pathname === '/share-target') {
+    event.respondWith(handleShareTargetPost(event.request));
+    return;
+  }
   // Let network handle non-GET, API calls, or cross-origin media/CDN URLs
   if (event.request.method !== 'GET') return;
-  const url = new URL(event.request.url);
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/downloads/')) return;
   // Never cache streamed audio responses (e.g. JDLX Vibe online-only playback).

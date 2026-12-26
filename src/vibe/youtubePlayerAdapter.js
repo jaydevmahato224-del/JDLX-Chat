@@ -315,6 +315,8 @@ export class YouTubePlayerAdapter {
       ...this._basePlayerVars,
       playsinline: 1,
       rel: 0,
+      fs: 1,
+      iv_load_policy: 3,
       enablejsapi: 1,
       ...(this._origin ? { origin: this._origin } : {}),
       autoplay: shouldAutoplay ? 1 : 0,

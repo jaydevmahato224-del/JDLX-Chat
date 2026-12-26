@@ -31,6 +31,8 @@ from zoneinfo import ZoneInfo
 import requests
 from flask import Blueprint, request
 
+from notifications.dispatch import submit_push_task
+
 from chat_routes import (
     DEFAULT_CHAT_FRONTEND_URL,
     _group_member_ids,
@@ -52,7 +54,7 @@ from music_schema import FLAGS as MUSIC_FLAGS
 from database import get_db, get_ghost_settings_for_user
 from media_signing import refresh_media_url
 from mood_checkins import TIMEZONE_ALIASES, canonicalize_timezone, mood_reminder_loop, mood_zone, record_checkin
-from utils.response_utils import error_response, success_response
+from utils.response_utils import error_response, success_response, json_dict_body
 
 logger = logging.getLogger(__name__)
 
@@ -180,7 +182,8 @@ def get_innovation_features():
         resp.headers["Cache-Control"] = "no-store"
         return resp, status
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 @chat_innovation_bp.route("/admin/features", methods=["POST"])
@@ -189,7 +192,7 @@ def update_innovation_feature():
     """Toggle a feature flag for staged rollout or instant rollback."""
     if denied := _require_chat_config_admin():
         return denied
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     flag_key = str(data.get("flag_key") or "").strip()
     if flag_key not in DEFAULT_FEATURE_FLAGS:
         return error_response("Unknown feature flag", 400)
@@ -211,7 +214,8 @@ def update_innovation_feature():
         conn.commit()
         return success_response({"flag_key": flag_key, "enabled": bool(enabled)}, "Feature flag updated")
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 @chat_innovation_bp.route("/analytics/event", methods=["POST"])
@@ -222,7 +226,7 @@ def log_innovation_analytics_event():
     if not check_chat_rate_limit("innovation_analytics", f"user_{my_id}", max_requests=120, window_seconds=60):
         return error_response("Too many analytics events", 429)
 
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     feature_key = str(data.get("feature_key") or "").strip()
     event_name = str(data.get("event_name") or "").strip()
     platform = str(data.get("platform") or _request_platform()).strip().lower()
@@ -235,7 +239,8 @@ def log_innovation_analytics_event():
         conn.commit()
         return success_response({"recorded": True}, "Recorded")
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 @chat_innovation_bp.route("/admin/innovation-analytics", methods=["GET"])
@@ -256,7 +261,8 @@ def get_innovation_analytics_summary():
         rows = [dict(r) for r in cursor.fetchall()]
         return success_response({"metrics": rows}, "Innovation analytics retrieved")
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -396,7 +402,7 @@ def _notify_mood_change(cursor, user_id, previous, current):
 @chat_token_required
 def update_mood_checkin():
     my_id = request.chat_user["user_id"]
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     zone = mood_zone(data.get("timezone")) if isinstance(data, dict) else None
     if not zone:
         return error_response("Invalid check-in timezone", 400)
@@ -414,7 +420,8 @@ def update_mood_checkin():
             broadcast_supabase_chat_event([(f"chat_user_{my_id}", "mood_event", {})])
         return success_response({"skipped": skipped}, "Check-in updated")
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 @chat_innovation_bp.route("/mood", methods=["GET"])
@@ -449,7 +456,8 @@ def get_my_mood():
             "Mood status retrieved",
         )
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 @chat_innovation_bp.route("/mood", methods=["PUT"])
@@ -459,7 +467,7 @@ def upsert_my_mood():
     if not check_chat_rate_limit("mood_update", f"user_{my_id}", max_requests=30, window_seconds=3600):
         return error_response("Too many mood updates. Please wait a moment.", 429)
 
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     if not isinstance(data, dict):
         return error_response("Invalid mood selection", 400)
     mood_key = str(data.get("mood_key") or "").strip().lower()
@@ -548,7 +556,8 @@ def upsert_my_mood():
 
         return success_response({"mood": saved}, "Mood updated")
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 @chat_innovation_bp.route("/mood", methods=["DELETE"])
@@ -572,7 +581,8 @@ def clear_my_mood():
         _notify_mood_change(cursor, my_id, previous, None)
         return success_response({"cleared": True}, "Mood cleared")
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 @chat_innovation_bp.route("/friends/moods", methods=["GET"])
@@ -660,7 +670,8 @@ def get_friends_moods():
             "Friends moods retrieved",
         )
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 @chat_innovation_bp.route("/mood/<int:target_id>/quick-reply", methods=["POST"])
@@ -672,7 +683,7 @@ def send_mood_quick_reply(target_id):
     if not check_chat_rate_limit("mood_quick_reply", f"user_{my_id}_{target_id}", max_requests=6, window_seconds=3600):
         return error_response("You already sent several supportive quick replies recently.", 429)
 
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     response_key = str(data.get("response_key") or "").strip().lower()
     if response_key not in MOOD_QUICK_REPLIES:
         return error_response("Invalid quick response selection.", 400)
@@ -716,22 +727,28 @@ def send_mood_quick_reply(target_id):
         try:
             from notifications.notification_service import send_chat_device_push, send_chat_push
 
-            threading.Thread(
-                target=send_chat_push,
-                args=(target_id, notif_title, notif_body, "/chat", f"mood-reply-{my_id}"),
-                daemon=True,
-            ).start()
-            threading.Thread(
-                target=send_chat_device_push,
-                args=(target_id, notif_title, notif_body, "/chat"),
-                daemon=True,
-            ).start()
+            submit_push_task(
+                send_chat_push,
+                target_id,
+                notif_title,
+                notif_body,
+                "/chat",
+                f"mood-reply-{my_id}",
+            )
+            submit_push_task(
+                send_chat_device_push,
+                target_id,
+                notif_title,
+                notif_body,
+                "/chat",
+            )
         except Exception as push_exc:
             logger.debug("Mood reply push skipped: %s", push_exc)
 
         return success_response({"sent": True, "response": reply_meta}, "Supportive quick reply sent")
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -848,7 +865,7 @@ def check_url_safety():
     if not check_chat_rate_limit("privacy_shield_check", f"user_{my_id}", max_requests=60, window_seconds=60):
         return error_response("Too many link checks. Please wait a moment.", 429)
 
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     raw_url = str(data.get("url") or "").strip()
     external_consented = bool(data.get("external_lookup_consented"))
     if not raw_url or not URL_ONLY_RE.match(raw_url):
@@ -884,6 +901,9 @@ def check_url_safety():
         # Optional privacy-reviewed external reputation endpoint (explicit user opt-in only).
         lookup_endpoint = (os.environ.get("PRIVACY_SHIELD_LOOKUP_URL") or "").strip()
         if external_consented and lookup_endpoint and domain:
+            # Release DB permit before outbound HTTP so slow reputation checks never starve _ACTIVE_SEM.
+            conn.close()
+            conn = None
             try:
                 url_hash = hashlib.sha256(raw_url.encode("utf-8")).hexdigest()
                 resp = requests.post(
@@ -899,6 +919,8 @@ def check_url_safety():
                         reasons.append(str(ext.get("reason") or "Flagged by external link reputation service."))
             except Exception as ext_exc:
                 logger.warning("Privacy Shield external lookup skipped: %s", ext_exc)
+            conn = get_db()
+            cursor = conn.cursor()
 
         if risk_score >= 3:
             risk_level = "high"
@@ -930,7 +952,8 @@ def check_url_safety():
             "URL safety check complete",
         )
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 @chat_innovation_bp.route("/safety/report-link", methods=["POST"])
@@ -941,7 +964,7 @@ def report_suspicious_link():
     if not check_chat_rate_limit("privacy_shield_report", f"user_{my_id}", max_requests=15, window_seconds=3600):
         return error_response("Too many link reports. Please try again later.", 429)
 
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     raw_url = str(data.get("url") or "").strip()
     if not raw_url or not URL_ONLY_RE.match(raw_url):
         return error_response("Please provide a valid URL to report.", 400)
@@ -982,7 +1005,8 @@ def report_suspicious_link():
         conn.commit()
         return success_response({"reported": True, "domain": domain}, "Suspicious link reported")
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1192,11 +1216,18 @@ def save_admin_reconnect_config(cursor, data):
     return get_admin_reconnect_state(cursor)
 
 
+_RECONNECT_SWEEP_CTX = threading.local()
+_RECONNECT_CTX_UNSET = object()
+
+
 def _load_reconnect_settings(cursor, user_id):
-    admin_cfg = _load_admin_reconnect_config(cursor)
+    cached_cfg = getattr(_RECONNECT_SWEEP_CTX, "admin_cfg", _RECONNECT_CTX_UNSET)
+    admin_cfg = _load_admin_reconnect_config(cursor) if cached_cfg is _RECONNECT_CTX_UNSET else cached_cfg
     if admin_cfg and admin_cfg.get("locked"):
+        cached_enabled = getattr(_RECONNECT_SWEEP_CTX, "feature_enabled", _RECONNECT_CTX_UNSET)
+        enabled = _is_feature_enabled(cursor, "reconnect_mvp") if cached_enabled is _RECONNECT_CTX_UNSET else bool(cached_enabled)
         return {
-            "enabled": _is_feature_enabled(cursor, "reconnect_mvp"),
+            "enabled": enabled,
             "milestones": admin_cfg["milestones"],
             "quiet_start": admin_cfg["quiet_start"],
             "quiet_end": admin_cfg["quiet_end"],
@@ -1397,7 +1428,11 @@ def evaluate_reconnect_candidates(cursor, user_id, *, now_utc=None, include_all_
 def dispatch_reconnect_reminders_for_user(cursor, user_id, *, now_utc=None, send_push=True):
     """Evaluate and idempotently deliver due reconnect nudges for one user."""
     now_utc = now_utc or _utc_now()
-    if not _is_feature_enabled(cursor, "reconnect_mvp"):
+    cached_enabled = getattr(_RECONNECT_SWEEP_CTX, "feature_enabled", _RECONNECT_CTX_UNSET)
+    if cached_enabled is _RECONNECT_CTX_UNSET:
+        if not _is_feature_enabled(cursor, "reconnect_mvp"):
+            return []
+    elif not cached_enabled:
         return []
 
     candidates, settings, in_quiet = evaluate_reconnect_candidates(cursor, user_id, now_utc=now_utc)
@@ -1457,7 +1492,6 @@ def dispatch_reconnect_reminders_for_user(cursor, user_id, *, now_utc=None, send
 
         if send_push:
             try:
-                from concurrent.futures import ThreadPoolExecutor
                 from notifications.notification_service import send_chat_device_push, send_chat_push
 
                 web_kwargs = {
@@ -1485,16 +1519,8 @@ def dispatch_reconnect_reminders_for_user(cursor, user_id, *, now_utc=None, send
                     "tag": f"reconnect-{item['room_id']}",
                     "include_notification": False,
                 }
-                if getattr(threading.Thread, "__module__", "") == "threading":
-                    _pool = globals().get("_INNOVATION_PUSH_POOL")
-                    if _pool is None:
-                        _pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="jdlx-innov-push")
-                        globals()["_INNOVATION_PUSH_POOL"] = _pool
-                    _pool.submit(send_chat_push, **web_kwargs)
-                    _pool.submit(send_chat_device_push, **apk_kwargs)
-                else:
-                    threading.Thread(target=send_chat_push, kwargs=web_kwargs, daemon=True).start()
-                    threading.Thread(target=send_chat_device_push, kwargs=apk_kwargs, daemon=True).start()
+                submit_push_task(send_chat_push, **web_kwargs)
+                submit_push_task(send_chat_device_push, **apk_kwargs)
             except Exception as exc:
                 logger.warning("Reconnect push delivery error for user=%s: %s", user_id, exc)
 
@@ -1543,9 +1569,14 @@ def _run_reconnect_cycle_locked(
     processed_users = 0
     try:
         cursor = conn.cursor()
-        if not _is_feature_enabled(cursor, "reconnect_mvp"):
+        enabled = _is_feature_enabled(cursor, "reconnect_mvp")
+        if not enabled:
             return 0
         admin_cfg = _load_admin_reconnect_config(cursor)
+        # Cache sweep-wide flag/config in thread-local storage so per-user
+        # evaluation skips redundant DB reads without changing helper signatures.
+        _RECONNECT_SWEEP_CTX.feature_enabled = enabled
+        _RECONNECT_SWEEP_CTX.admin_cfg = admin_cfg
         locked = bool(admin_cfg and admin_cfg.get("locked"))
         last_user_id = 0
         while True:
@@ -1583,11 +1614,17 @@ def _run_reconnect_cycle_locked(
                     sent = dispatch_reconnect_reminders_for_user(
                         cursor, uid, now_utc=now_utc, send_push=send_push
                     )
+                    # Commit after every single user so SQLite/Turso's global
+                    # write lock is never held across an entire 100-user batch.
+                    conn.commit()
                     total_delivered += len(sent)
                 except Exception as user_exc:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
                     logger.warning("Reconnect dispatch failed for user=%s: %s", uid, user_exc)
                 processed_users += 1
-            conn.commit()
             if progress_cb is not None:
                 try:
                     progress_cb(processed_users, total_delivered)
@@ -1602,6 +1639,9 @@ def _run_reconnect_cycle_locked(
             raise
         return total_delivered
     finally:
+        for attr in ("feature_enabled", "admin_cfg"):
+            if hasattr(_RECONNECT_SWEEP_CTX, attr):
+                delattr(_RECONNECT_SWEEP_CTX, attr)
         conn.close()
 
 
@@ -1800,14 +1840,15 @@ def get_reconnect_settings():
         settings = _load_reconnect_settings(cursor, my_id)
         return success_response({"settings": settings}, "Reconnect settings retrieved")
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 @chat_innovation_bp.route("/reconnect/settings", methods=["PUT"])
 @chat_token_required
 def update_reconnect_settings():
     my_id = request.chat_user["user_id"]
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
 
     has_enabled = "enabled" in data
     enabled = 1 if bool(data.get("enabled")) else 0
@@ -1859,7 +1900,8 @@ def update_reconnect_settings():
             "Reconnect preferences saved",
         )
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 @chat_innovation_bp.route("/reconnect/suggestions", methods=["GET"])
@@ -1886,7 +1928,8 @@ def get_reconnect_suggestions():
             "Reconnect suggestions retrieved",
         )
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 def _verify_direct_room_access(cursor, room_id, my_id):
@@ -1902,7 +1945,7 @@ def _verify_direct_room_access(cursor, room_id, my_id):
 @chat_token_required
 def snooze_reconnect_room(room_id):
     my_id = request.chat_user["user_id"]
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     try:
         days = int(data.get("days", 1))
     except (TypeError, ValueError):
@@ -1932,7 +1975,8 @@ def snooze_reconnect_room(room_id):
         conn.commit()
         return success_response({"room_id": room_id, "snoozed_until": format_utc_iso(snoozed_until)}, "Snoozed")
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 @chat_innovation_bp.route("/reconnect/rooms/<int:room_id>/dismiss", methods=["POST"])
@@ -1960,14 +2004,15 @@ def dismiss_reconnect_room(room_id):
         conn.commit()
         return success_response({"room_id": room_id, "dismissed": True}, "Reconnect suggestion dismissed")
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 @chat_innovation_bp.route("/reconnect/rooms/<int:room_id>/mute", methods=["POST"])
 @chat_token_required
 def mute_reconnect_room(room_id):
     my_id = request.chat_user["user_id"]
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     muted = 1 if data.get("muted", True) else 0
 
     conn = get_db()
@@ -1995,7 +2040,8 @@ def mute_reconnect_room(room_id):
         conn.commit()
         return success_response({"room_id": room_id, "muted": bool(muted)}, "Reconnect mute updated")
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 @chat_innovation_bp.route("/reconnect/run-check", methods=["POST"])
@@ -2018,7 +2064,8 @@ def trigger_reconnect_check():
             "Reconnect check complete",
         )
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -2170,20 +2217,47 @@ def _send_capsule_unlock_notifications(cursor, cap_row, room, notify_user_ids, s
     """Send non-leaking unlock notifications via Web Push and Android APK FCM."""
     if not send_push or not notify_user_ids:
         return
+    unique_ids = []
+    seen_ids = set()
+    for raw_uid in notify_user_ids:
+        try:
+            uid = int(raw_uid)
+        except (TypeError, ValueError):
+            continue
+        if uid > 0 and uid not in seen_ids:
+            seen_ids.add(uid)
+            unique_ids.append(uid)
+    if not unique_ids:
+        return
+
     room_id = int(cap_row["room_id"])
     capsule_id = int(cap_row["id"])
     push_url = f"/chat?room={room_id}&capsule={capsule_id}"
     is_group = room.get("room_type") == "group"
 
-    for uid in notify_user_ids:
+    # Batch-fetch lock_screen_privacy in chunked IN queries instead of N+1 per recipient.
+    privacy_map = {}
+    for start in range(0, len(unique_ids), 200):
+        chunk = unique_ids[start:start + 200]
+        placeholders = ",".join("?" for _ in chunk)
         try:
-            priv_row = cursor.execute(
-                "SELECT lock_screen_privacy FROM chat_reconnect_settings WHERE user_id = ? LIMIT 1",
-                (uid,),
-            ).fetchone()
-            privacy_hidden = bool(priv_row["lock_screen_privacy"]) if priv_row else True
+            rows = cursor.execute(
+                f"SELECT user_id, lock_screen_privacy FROM chat_reconnect_settings WHERE user_id IN ({placeholders})",
+                tuple(chunk),
+            ).fetchall()
+            for row in rows:
+                privacy_map[int(row["user_id"])] = bool(row["lock_screen_privacy"])
         except Exception:
-            privacy_hidden = True
+            break
+
+    try:
+        from notifications.notification_service import send_chat_device_push, send_chat_push
+    except Exception as exc:
+        logger.warning("Capsule unlock push unavailable: %s", exc)
+        return
+
+    for uid in unique_ids:
+        privacy_hidden = privacy_map.get(uid, True)
 
         if privacy_hidden:
             push_title = "Secret Capsule Unlocked"
@@ -2196,42 +2270,34 @@ def _send_capsule_unlock_notifications(cursor, cap_row, room, notify_user_ids, s
             push_body = "Tap to reveal your scheduled capsule message."
 
         try:
-            from notifications.notification_service import send_chat_device_push, send_chat_push
-
-            threading.Thread(
-                target=send_chat_push,
-                kwargs={
-                    "chat_user_id": uid,
+            submit_push_task(
+                send_chat_push,
+                chat_user_id=uid,
+                title=push_title,
+                body=push_body,
+                url=push_url,
+                tag=f"capsule-{capsule_id}",
+                extra={"type": "capsule_unlock", "room_id": room_id, "capsule_id": capsule_id},
+            )
+            submit_push_task(
+                send_chat_device_push,
+                chat_user_id=uid,
+                title=push_title,
+                body=push_body,
+                url=push_url,
+                data={
+                    "type": "capsule_unlock",
+                    "room_id": str(room_id),
+                    "capsule_id": str(capsule_id),
+                    "sender_username": "" if privacy_hidden else str(sender_username or ""),
+                    "lock_screen_privacy": "1" if privacy_hidden else "0",
                     "title": push_title,
                     "body": push_body,
-                    "url": push_url,
-                    "tag": f"capsule-{capsule_id}",
-                    "extra": {"type": "capsule_unlock", "room_id": room_id, "capsule_id": capsule_id},
                 },
-                daemon=True,
-            ).start()
-            threading.Thread(
-                target=send_chat_device_push,
-                kwargs={
-                    "chat_user_id": uid,
-                    "title": push_title,
-                    "body": push_body,
-                    "url": push_url,
-                    "data": {
-                        "type": "capsule_unlock",
-                        "room_id": str(room_id),
-                        "capsule_id": str(capsule_id),
-                        "sender_username": "" if privacy_hidden else str(sender_username or ""),
-                        "lock_screen_privacy": "1" if privacy_hidden else "0",
-                        "title": push_title,
-                        "body": push_body,
-                    },
-                    "channel_id": "capsule",
-                    "tag": f"capsule-{capsule_id}",
-                    "include_notification": False,
-                },
-                daemon=True,
-            ).start()
+                channel_id="capsule",
+                tag=f"capsule-{capsule_id}",
+                include_notification=False,
+            )
         except Exception as exc:
             logger.warning("Capsule unlock push failed for user=%s: %s", uid, exc)
 
@@ -2473,7 +2539,8 @@ def unlock_due_capsules(*, now_utc=None, send_push=True, room_id=None):
         logger.warning("unlock_due_capsules failed: %s", exc)
         return []
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 @chat_innovation_bp.route("/rooms/<int:room_id>/capsules", methods=["GET"])
@@ -2520,7 +2587,8 @@ def list_room_capsules(room_id):
             "Capsules retrieved",
         )
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 @chat_innovation_bp.route("/rooms/<int:room_id>/capsules", methods=["POST"])
@@ -2530,7 +2598,7 @@ def create_room_capsule(room_id):
     if not check_chat_rate_limit("capsule_create", f"user_{my_id}", max_requests=20, window_seconds=3600):
         return error_response("Too many capsules scheduled. Please try again later.", 429)
 
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     payload = str(data.get("encrypted_payload") or "").strip()
     if not payload:
         return error_response("Capsule message cannot be empty", 400)
@@ -2603,14 +2671,15 @@ def create_room_capsule(room_id):
         _notify_room_event(room_id)
         return success_response({"capsule": _serialize_capsule_row(row, my_id, now_utc)}, "Secret Capsule scheduled")
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 @chat_innovation_bp.route("/capsules/<int:capsule_id>", methods=["PUT", "PATCH"])
 @chat_token_required
 def update_capsule(capsule_id):
     my_id = request.chat_user["user_id"]
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     now_utc = _utc_now()
 
     conn = get_db()
@@ -2693,7 +2762,8 @@ def update_capsule(capsule_id):
         _notify_room_event(room_id)
         return success_response({"capsule": _serialize_capsule_row(row, my_id, now_utc)}, "Capsule updated")
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 @chat_innovation_bp.route("/capsules/<int:capsule_id>", methods=["DELETE"])
@@ -2738,7 +2808,8 @@ def cancel_capsule(capsule_id):
         _notify_room_event(int(existing["room_id"]))
         return success_response({"id": capsule_id, "status": "cancelled"}, "Capsule cancelled")
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -2862,7 +2933,8 @@ def list_memories():
             "Memories retrieved",
         )
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 @chat_innovation_bp.route("/memories", methods=["POST"])
@@ -2872,7 +2944,7 @@ def save_memory():
     if not check_chat_rate_limit("memory_save", f"user_{my_id}", max_requests=60, window_seconds=3600):
         return error_response("Too many memories saved in a short time.", 429)
 
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     try:
         room_id = int(data.get("room_id"))
     except (TypeError, ValueError):
@@ -2985,14 +3057,15 @@ def save_memory():
             "Already saved in Our Memories" if already_saved else "Saved privately to Our Memories",
         )
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 @chat_innovation_bp.route("/memories/<int:memory_id>", methods=["PUT", "PATCH"])
 @chat_token_required
 def update_memory(memory_id):
     my_id = request.chat_user["user_id"]
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     conn = get_db()
     try:
         cursor = conn.cursor()
@@ -3039,7 +3112,8 @@ def update_memory(memory_id):
         ).fetchone()
         return success_response({"memory": _serialize_memory_row(updated)}, "Memory updated")
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 @chat_innovation_bp.route("/memories/<int:memory_id>", methods=["DELETE"])
@@ -3064,7 +3138,8 @@ def delete_memory(memory_id):
         conn.commit()
         return success_response({"id": memory_id, "deleted": True}, "Removed from Our Memories")
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 @chat_innovation_bp.route("/memories/by-message/<int:message_id>", methods=["DELETE"])
@@ -3096,7 +3171,8 @@ def unsave_memory_by_message(message_id):
             "Removed from Our Memories",
         )
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 @chat_innovation_bp.route("/memories/cleanup", methods=["POST"])
@@ -3104,7 +3180,7 @@ def unsave_memory_by_message(message_id):
 def cleanup_memories_storage():
     """Manage personal memory storage (prune old entries, keep latest N, or wipe all)."""
     my_id = request.chat_user["user_id"]
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     dry_run = bool(data.get("dry_run", False))
     mode = str(data.get("mode") or "").strip().lower()
 
@@ -3182,7 +3258,8 @@ def cleanup_memories_storage():
             "Cleanup preview ready" if dry_run else "Memories storage updated",
         )
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -3231,7 +3308,8 @@ def get_ghost_mode():
             "Ghost Mode settings retrieved",
         )
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 @chat_innovation_bp.route("/ghost-mode", methods=["PUT", "PATCH"])
@@ -3241,7 +3319,7 @@ def update_ghost_mode():
     if not check_chat_rate_limit("ghost_save", f"user_{my_id}", max_requests=40, window_seconds=3600):
         return error_response("Too many privacy setting updates.", 429)
 
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     conn = get_db()
     try:
         cursor = conn.cursor()
@@ -3284,7 +3362,8 @@ def update_ghost_mode():
             "Ghost Mode updated",
         )
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -3413,8 +3492,9 @@ def list_statuses():
         my_ids = [int(r["id"]) for r in my_rows]
 
         viewers_by_status = {sid: [] for sid in my_ids}
-        if my_ids:
-            placeholders = ",".join("?" for _ in my_ids)
+        for start in range(0, len(my_ids), 400):
+            id_chunk = my_ids[start:start + 400]
+            placeholders = ",".join("?" for _ in id_chunk)
             cursor.execute(
                 f"""SELECT v.status_id, v.viewer_id, v.viewed_at,
                            u.name AS viewer_name, u.username AS viewer_username, u.profile_image AS viewer_avatar
@@ -3428,7 +3508,7 @@ def list_statuses():
                              OR (b.blocker_id = v.viewer_id AND b.blocked_id = ?)
                       )
                     ORDER BY v.viewed_at DESC""",
-                (*my_ids, my_id, my_id),
+                (*id_chunk, my_id, my_id),
             )
             for vrow in cursor.fetchall():
                 viewers_by_status.setdefault(int(vrow["status_id"]), []).append({
@@ -3459,8 +3539,9 @@ def list_statuses():
             blocked_ids = {int(r["other_id"]) for r in cursor.fetchall()}
             eligible_friend_ids = sorted(friend_ids - blocked_ids)
 
-            if eligible_friend_ids:
-                f_placeholders = ",".join("?" for _ in eligible_friend_ids)
+            for start in range(0, len(eligible_friend_ids), 400):
+                friend_chunk = eligible_friend_ids[start:start + 400]
+                f_placeholders = ",".join("?" for _ in friend_chunk)
                 cursor.execute(
                     f"""SELECT s.*, u.name AS author_name, u.username AS author_username, u.profile_image AS author_avatar,
                                EXISTS(
@@ -3473,7 +3554,7 @@ def list_statuses():
                           AND s.expires_at > ?
                           AND u.is_active = 1
                         ORDER BY s.id ASC""",
-                    (my_id, *eligible_friend_ids, now_str),
+                    (my_id, *friend_chunk, now_str),
                 )
                 for row in cursor.fetchall():
                     if row["music_track_id"] and not music_enabled:
@@ -3520,7 +3601,8 @@ def list_statuses():
             "Statuses retrieved",
         )
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 @chat_innovation_bp.route("/statuses", methods=["POST"])
@@ -3530,7 +3612,7 @@ def create_status():
     if not check_chat_rate_limit("chat_status_post", f"user_{my_id}", max_requests=25, window_seconds=3600):
         return error_response("Too many status updates in the last hour.", 429)
 
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     status_type = str(data.get("status_type") or "text").strip().lower()
     if status_type not in ALLOWED_STATUS_TYPES:
         return error_response("Unsupported status type", 400)
@@ -3583,6 +3665,9 @@ def create_status():
         if music_id is not None:
             if denied := _require_feature_enabled(cursor, "music_status", "Music status"):
                 return denied
+            # Release Chat DB permit before calling the remote Vibe database over HTTP.
+            conn.close()
+            conn = None
             from social_music import checked_track, MusicError, VibeConfigError, VibeDatabaseUnavailable
             try:
                 checked_track(music_id, "status")
@@ -3590,6 +3675,8 @@ def create_status():
                 return error_response(str(exc), exc.code)
             except (VibeConfigError, VibeDatabaseUnavailable):
                 return error_response("Music service temporarily unavailable.", 503)
+            conn = get_db()
+            cursor = conn.cursor()
         if media_url:
             ok, media_err = _validate_media_ref_ownership(cursor, media_url, my_id)
             if not ok:
@@ -3651,7 +3738,8 @@ def create_status():
             "Status posted for 24 hours",
         )
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 @chat_innovation_bp.route("/statuses/<int:status_id>/view", methods=["POST"])
@@ -3704,7 +3792,8 @@ def mark_status_viewed(status_id):
 
         return success_response({"viewed": True}, "Status view recorded")
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 @chat_innovation_bp.route("/statuses/<int:status_id>", methods=["DELETE"])
@@ -3755,4 +3844,5 @@ def delete_status(status_id):
 
         return success_response({"deleted": True, "id": status_id}, "Status deleted")
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()

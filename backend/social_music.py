@@ -1,4 +1,5 @@
 """Authenticated Chat associations. Vibe only receives opaque catalogue IDs."""
+import logging
 import re
 import time
 from contextlib import closing
@@ -23,6 +24,7 @@ from vibe.routes import (_open_ready_vibe_db, _public_track_payload, _read_setti
 from vibe.youtube import YOUTUBE_PROVIDER, parse_requested_providers
 
 music_bp = Blueprint("music", __name__, url_prefix="/api/chat/music")
+logger = logging.getLogger(__name__)
 
 
 class MusicError(Exception):
@@ -47,7 +49,7 @@ def track_id(value):
     return value
 
 
-def endpoint(fn):
+def _make_endpoint(fn, *, open_db=True):
     @wraps(fn)
     @chat_token_required
     def handle(**kwargs):
@@ -57,6 +59,14 @@ def endpoint(fn):
             return error_response("Invalid music request.", 400)
         if not check_vibe_rate_limit("music", str(uid), 150, 60):
             return error_response("Please slow down.", 429)
+        if not open_db:
+            try:
+                data = fn(uid, body, **kwargs)
+                return success_response(data)
+            except MusicError as exc:
+                return error_response(str(exc), exc.code)
+            except (VibeConfigError, VibeDatabaseUnavailable):
+                return error_response("Music service temporarily unavailable.", 503)
         with closing(get_db()) as db:
             try:
                 started = time.monotonic()
@@ -72,6 +82,15 @@ def endpoint(fn):
                 db.rollback()
                 return error_response("Music service temporarily unavailable.", 503)
     return handle
+
+
+def endpoint(fn):
+    return _make_endpoint(fn, open_db=True)
+
+
+def stateless_endpoint(fn):
+    """Variant of ``endpoint`` that lets handlers close Chat DB before Vibe HTTP calls."""
+    return _make_endpoint(fn, open_db=False)
 
 
 @music_bp.after_request
@@ -176,11 +195,13 @@ def authorize_stream(uid, tid, context):
 
 
 @music_bp.post("/resolve")
-@endpoint
-def resolve(db, uid, body):
+@stateless_endpoint
+def resolve(uid, body):
     tid = track_id(body.get("track_id"))
-    allow_youtube = allow_youtube_for_request(_load_feature_flags(db.cursor()), body.get("providers"))
+    with closing(get_db()) as db:
+        allow_youtube = allow_youtube_for_request(_load_feature_flags(db.cursor()), body.get("providers"))
     use = authorize_stream(uid, tid, body)
+    # Chat DB is already closed before querying the remote Vibe database.
     return checked_track(tid, use, allow_youtube=allow_youtube)
 
 
@@ -191,32 +212,53 @@ def profile(db, uid, body, owner):
 
 
 @music_bp.put("/profile")
-@endpoint
-def set_song(db, uid, body):
-    flags = _load_feature_flags(db.cursor())
+@stateless_endpoint
+def set_song(uid, body):
     use = body.get("use")
-    require(use in ("profile", "mood", "status") and enabled(flags, use))
+    with closing(get_db()) as db:
+        flags = _load_feature_flags(db.cursor())
+        require(use in ("profile", "mood", "status") and enabled(flags, use))
     require(check_vibe_rate_limit("music_edit", str(uid), 25, 60), "Too many changes.", 429)
-    if use == "status":
-        require(type(body.get("hide_statuses")) is bool, "Choose a visibility preference.", 400)
-        db.execute("""INSERT INTO chat_music_profiles(user_id,hide_statuses) VALUES (?,?)
-            ON CONFLICT(user_id) DO UPDATE SET hide_statuses=excluded.hide_statuses""",
-                   (uid, int(body["hide_statuses"])))
-    else:
+    tid = None
+    if use != "status":
         require("track_id" in body, "Select a track.", 400)
         tid = body["track_id"]
         if tid is not None:
+            # Verify track against remote Vibe DB with zero Chat DB permit held.
             checked_track(tid, use)
-        if use == "profile":
-            db.execute("""INSERT INTO chat_music_profiles(user_id,track_id) VALUES (?,?)
-                ON CONFLICT(user_id) DO UPDATE SET track_id=excluded.track_id""", (uid, tid))
-        else:
-            key = body.get("mood_key")
-            require(isinstance(key, str), "Choose your mood first.", 400)
-            row = db.execute("""UPDATE chat_user_moods SET music_track_id=?
-                WHERE user_id=? AND mood_key=? AND (expires_at IS NULL OR expires_at>CURRENT_TIMESTAMP)
-                RETURNING *""", (tid, uid, key)).fetchone()
-            require(row, "Your mood changed or expired. Choose it again.", 409)
-            db.commit()
-            _notify_mood_change(db.cursor(), uid, None, _serialize_mood_row(row))
-    return profile_data(db, uid, uid, flags)
+    with closing(get_db()) as db:
+        committed = False
+        try:
+            # Re-check feature flags inside the write session in case an admin
+            # disabled the feature during the outbound track verification call.
+            flags = _load_feature_flags(db.cursor())
+            require(enabled(flags, use))
+            if use == "status":
+                require(type(body.get("hide_statuses")) is bool, "Choose a visibility preference.", 400)
+                db.execute("""INSERT INTO chat_music_profiles(user_id,hide_statuses) VALUES (?,?)
+                    ON CONFLICT(user_id) DO UPDATE SET hide_statuses=excluded.hide_statuses""",
+                           (uid, int(body["hide_statuses"])))
+            elif use == "profile":
+                db.execute("""INSERT INTO chat_music_profiles(user_id,track_id) VALUES (?,?)
+                    ON CONFLICT(user_id) DO UPDATE SET track_id=excluded.track_id""", (uid, tid))
+            else:
+                key = body.get("mood_key")
+                require(isinstance(key, str), "Choose your mood first.", 400)
+                row = db.execute("""UPDATE chat_user_moods SET music_track_id=?
+                    WHERE user_id=? AND mood_key=? AND (expires_at IS NULL OR expires_at>CURRENT_TIMESTAMP)
+                    RETURNING *""", (tid, uid, key)).fetchone()
+                require(row, "Your mood changed or expired. Choose it again.", 409)
+                db.commit()
+                committed = True
+                try:
+                    _notify_mood_change(db.cursor(), uid, None, _serialize_mood_row(row))
+                except Exception:
+                    logger.warning("Mood music change notification failed", exc_info=True)
+            if not committed:
+                db.commit()
+                committed = True
+            return profile_data(db, uid, uid, flags)
+        except Exception:
+            if not committed:
+                db.rollback()
+            raise

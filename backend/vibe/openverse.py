@@ -18,8 +18,10 @@ import hashlib
 import ipaddress
 import json
 import logging
+import os
 import re
 import socket
+import tempfile
 import threading
 import time
 from urllib.parse import urljoin, urlparse
@@ -86,6 +88,7 @@ CURATED_DISCOVERY_PRESETS: dict[str, dict[str, str]] = {
 _MAX_REDIRECTS = 3
 _API_TIMEOUT_S = (5.0, 15.0)
 _DOWNLOAD_TIMEOUT_S = (5.0, 30.0)
+_DOWNLOAD_TOTAL_DEADLINE_S = 90.0
 _LICENSE_CHECK_TIMEOUT_S = (4.0, 8.0)
 
 _CACHE_LOCK = threading.Lock()
@@ -611,15 +614,29 @@ class OpenverseClient:
             "verification_notes": notes,
         }
 
-    def download_verified_audio(self, url: str, *, max_bytes: int, resolve_dns: bool = True) -> tuple[bytes, str, str]:
-        """Download audio bytes safely (HTTPS + allowlist + SSRF + redirect checks + magic bytes)."""
+    def download_verified_audio_to_tempfile(
+        self,
+        url: str,
+        *,
+        max_bytes: int,
+        resolve_dns: bool = True,
+        deadline_seconds: float = _DOWNLOAD_TOTAL_DEADLINE_S,
+    ) -> tuple[str, int, str, str, str]:
+        """Stream verified audio directly to a temp file with a hard wall-clock deadline.
+
+        Returns ``(temp_path, size_bytes, sha256_hex, ext, canonical_mime)``.
+        Caller owns deleting ``temp_path`` on success; on any error it is removed here.
+        """
         current_url = validate_safe_remote_audio_url(
             url,
             extra_hosts=self.config.extra_allowed_audio_hosts,
             resolve_dns=resolve_dns,
         )
+        deadline = time.monotonic() + max(1.0, float(deadline_seconds))
         resp = None
         for _hop in range(_MAX_REDIRECTS + 1):
+            if time.monotonic() >= deadline:
+                raise OpenverseError("Audio download exceeded maximum allowed time")
             try:
                 resp = self._session.get(
                     current_url,
@@ -651,33 +668,66 @@ class OpenverseClient:
                 resp.close()
             raise OpenverseError(f"Remote audio host returned HTTP {code}")
 
+        tmp_path = None
         try:
             content_length_raw = resp.headers.get("Content-Length")
             if content_length_raw and content_length_raw.isdigit() and int(content_length_raw) > max_bytes:
                 raise OpenverseError("Remote audio file exceeds maximum allowed import size")
 
-            chunks: list[bytes] = []
+            hasher = hashlib.sha256()
+            header = bytearray()
             total = 0
-            for chunk in resp.iter_content(chunk_size=65536):
-                if not chunk:
-                    continue
-                total += len(chunk)
-                if total > max_bytes:
-                    raise OpenverseError("Remote audio stream exceeded maximum allowed import size")
-                chunks.append(chunk)
-            payload = b"".join(chunks)
+            with tempfile.NamedTemporaryFile(prefix="jdlx_vibe_dl_", suffix=".bin", delete=False) as tmp:
+                tmp_path = tmp.name
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if time.monotonic() >= deadline:
+                        raise OpenverseError("Audio download exceeded maximum allowed time")
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise OpenverseError("Remote audio stream exceeded maximum allowed import size")
+                    if len(header) < 32:
+                        header.extend(chunk[: 32 - len(header)])
+                    hasher.update(chunk)
+                    tmp.write(chunk)
+
+            if total <= 0:
+                raise OpenverseError("Remote audio stream returned empty payload")
+            ext = sniff_audio_extension(bytes(header))
+            if not ext:
+                raise OpenverseError("Downloaded payload failed audio magic-byte validation")
+
+            header_ct = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            canonical_mime = EXT_TO_CANONICAL_MIME[ext]
+            if header_ct in ALLOWED_AUDIO_MIME_TYPES and ALLOWED_AUDIO_MIME_TYPES[header_ct] == ext:
+                canonical_mime = header_ct
+            return tmp_path, total, hasher.hexdigest(), ext, canonical_mime
+        except Exception:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+            raise
         finally:
             resp.close()
 
-        ext = sniff_audio_extension(payload[:32])
-        if not ext:
-            raise OpenverseError("Downloaded payload failed audio magic-byte validation")
-
-        header_ct = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-        canonical_mime = EXT_TO_CANONICAL_MIME[ext]
-        if header_ct in ALLOWED_AUDIO_MIME_TYPES and ALLOWED_AUDIO_MIME_TYPES[header_ct] == ext:
-            canonical_mime = header_ct
-        return payload, ext, canonical_mime
+    def download_verified_audio(self, url: str, *, max_bytes: int, resolve_dns: bool = True) -> tuple[bytes, str, str]:
+        """Download audio bytes safely (HTTPS + allowlist + SSRF + redirect checks + magic bytes)."""
+        tmp_path, _total, _sha, ext, canonical_mime = self.download_verified_audio_to_tempfile(
+            url,
+            max_bytes=max_bytes,
+            resolve_dns=resolve_dns,
+        )
+        try:
+            with open(tmp_path, "rb") as fh:
+                return fh.read(), ext, canonical_mime
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
     def check_connectivity(self, *, probe_search: bool = False) -> dict:
         """Non-destructive Openverse reachability check (uses cache or single lightweight GET)."""

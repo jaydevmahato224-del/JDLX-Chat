@@ -13,6 +13,7 @@ import logging
 import math
 import sqlite3
 import threading
+import time
 from urllib.parse import urlparse
 
 import requests
@@ -24,7 +25,21 @@ logger = logging.getLogger("jdlx_vibe.db")
 
 _CONNECT_TIMEOUT_S = 5.0
 _READ_TIMEOUT_S = 12.0
+_CLOSE_TIMEOUT_S = (3.0, 4.0)
+_VIBE_MAX_ACTIVE_CONNS = 8
+_VIBE_SEM_TIMEOUT_S = 8.0
+_VIBE_POOL_MAX_IDLE = 6
+_VIBE_POOL_IDLE_TTL_S = 25.0
+_MAX_VIBE_CLOSE_THREADS = 8
+
 _THREAD_LOCAL = threading.local()
+_VIBE_CLOSE_SESSION = None
+_VIBE_CLOSE_SESSION_LOCK = threading.Lock()
+_VIBE_ACTIVE_SEM = threading.BoundedSemaphore(_VIBE_MAX_ACTIVE_CONNS)
+_VIBE_POOL_LOCK = threading.Lock()
+_VIBE_POOL: dict[tuple[str, str], list[tuple[float, VibeTursoConnection]]] = {}
+_VIBE_CLOSE_THREADS = 0
+_VIBE_CLOSE_LOCK = threading.Lock()
 
 
 class VibeDatabaseUnavailable(RuntimeError):
@@ -40,6 +55,56 @@ def _http_session() -> requests.Session:
         session.mount("http://", adapter)
         _THREAD_LOCAL.session = session
     return session
+
+
+def _close_http_session() -> requests.Session:
+    """Shared keep-alive session for async Vibe Hrana stream closes."""
+    global _VIBE_CLOSE_SESSION
+    session = _VIBE_CLOSE_SESSION
+    if session is not None:
+        return session
+    with _VIBE_CLOSE_SESSION_LOCK:
+        if _VIBE_CLOSE_SESSION is None:
+            session = requests.Session()
+            adapter = HTTPAdapter(pool_connections=2, pool_maxsize=4)
+            session.mount("https://", adapter)
+            session.mount("http://", adapter)
+            _VIBE_CLOSE_SESSION = session
+        return _VIBE_CLOSE_SESSION
+
+
+def _destroy_vibe_stream_async(base_url: str, auth_token: str, baton: str) -> None:
+    """Close a discarded Hrana stream off the request thread (bounded daemon slots)."""
+    global _VIBE_CLOSE_THREADS
+    with _VIBE_CLOSE_LOCK:
+        if _VIBE_CLOSE_THREADS >= _MAX_VIBE_CLOSE_THREADS:
+            return
+        _VIBE_CLOSE_THREADS += 1
+
+    def _run():
+        global _VIBE_CLOSE_THREADS
+        try:
+            _close_http_session().post(
+                f"{base_url}/v2/pipeline",
+                json={"baton": baton, "requests": [{"type": "close"}]},
+                headers={
+                    "Authorization": f"Bearer {auth_token}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+                timeout=_CLOSE_TIMEOUT_S,
+            )
+        except Exception:
+            pass
+        finally:
+            with _VIBE_CLOSE_LOCK:
+                _VIBE_CLOSE_THREADS = max(0, _VIBE_CLOSE_THREADS - 1)
+
+    try:
+        threading.Thread(target=_run, name="jdlx-vibe-close", daemon=True).start()
+    except Exception:
+        with _VIBE_CLOSE_LOCK:
+            _VIBE_CLOSE_THREADS = max(0, _VIBE_CLOSE_THREADS - 1)
 
 
 def _encode_arg(val):
@@ -135,6 +200,10 @@ class VibeTursoConnection:
         self._baton: str | None = None
         self._closed = False
         self._fk_applied = False
+        self._healthy = True
+        self._in_tx = False
+        self._holds_permit = False
+        self._pool_key: tuple[str, str] | None = None
 
     def _post_pipeline(self, requests_list: list[dict]) -> list[dict]:
         endpoint = f"{self._base_url}/v2/pipeline"
@@ -152,9 +221,11 @@ class VibeTursoConnection:
                 timeout=self._timeout,
             )
         except requests.exceptions.RequestException as exc:
+            self._healthy = False
             raise VibeDatabaseUnavailable(f"Vibe Turso request failed: {type(exc).__name__}") from exc
 
         if resp.status_code in (401, 403):
+            self._healthy = False
             raise VibeDatabaseUnavailable(
                 f"Vibe Turso authentication failed (HTTP {resp.status_code}). Check VIBE_TURSO_AUTH_TOKEN."
             )
@@ -162,13 +233,16 @@ class VibeTursoConnection:
             self._baton = None
             self._base_url = self._initial_base_url
             self._fk_applied = False
+            self._in_tx = False
             raise VibeDatabaseUnavailable("Vibe Turso stream expired (HTTP 404)")
         if resp.status_code >= 400:
+            self._healthy = False
             raise VibeDatabaseUnavailable(f"Vibe Turso HTTP {resp.status_code}")
 
         try:
             data = resp.json()
         except ValueError as exc:
+            self._healthy = False
             raise VibeDatabaseUnavailable("Vibe Turso returned invalid JSON") from exc
 
         next_base = data.get("base_url")
@@ -201,12 +275,14 @@ class VibeTursoConnection:
         for attempt in (0, 1):
             had_baton = self._baton is not None
             requests_list = []
-            if not self._fk_applied:
+            added_fk = not self._fk_applied
+            if added_fk:
                 requests_list.append({"type": "execute", "stmt": {"sql": "PRAGMA foreign_keys = ON"}})
-                self._fk_applied = True
             requests_list.append({"type": "execute", "stmt": {"sql": sql, "args": args}})
             try:
                 results = self._post_pipeline(requests_list)
+                if added_fk and results and results[0].get("type") != "error":
+                    self._fk_applied = True
                 break
             except VibeDatabaseUnavailable as exc:
                 # Turso drops idle Hrana streams with HTTP 404. Replay once on a fresh stream.
@@ -234,6 +310,63 @@ class VibeTursoConnection:
             cursor.lastrowid = int(rowid)
         return cursor
 
+    def execute_transaction(self, statements: list[tuple[str, tuple]]) -> None:
+        """Execute multiple write statements atomically using explicit BEGIN/COMMIT/ROLLBACK."""
+        if self._closed:
+            raise sqlite3.ProgrammingError("Vibe database connection is closed")
+        if not statements:
+            return
+        for attempt in (0, 1):
+            had_baton = self._baton is not None
+            reqs: list[dict] = []
+            added_fk = not self._fk_applied
+            if added_fk:
+                reqs.append({"type": "execute", "stmt": {"sql": "PRAGMA foreign_keys = ON"}})
+            reqs.append({"type": "execute", "stmt": {"sql": "BEGIN"}})
+            for sql, params in statements:
+                args = [_encode_arg(p) for p in (params or ())]
+                reqs.append({"type": "execute", "stmt": {"sql": sql, "args": args}})
+            self._in_tx = True
+            try:
+                results = self._post_pipeline(reqs)
+                if added_fk and results and results[0].get("type") != "error":
+                    self._fk_applied = True
+                break
+            except VibeDatabaseUnavailable as exc:
+                self._in_tx = False
+                if attempt == 0 and had_baton and "HTTP 404" in str(exc):
+                    continue
+                raise
+        try:
+            for item in results:
+                if item.get("type") == "error":
+                    err = item.get("error") or {}
+                    msg = str(err.get("message") or "Hrana transaction error")
+                    try:
+                        self._post_pipeline([{"type": "execute", "stmt": {"sql": "ROLLBACK"}}])
+                    except Exception:
+                        self._healthy = False
+                    finally:
+                        self._in_tx = False
+                    if "constraint" in msg.lower():
+                        raise sqlite3.IntegrityError(msg)
+                    raise sqlite3.OperationalError(msg)
+            commit_results = self._post_pipeline([{"type": "execute", "stmt": {"sql": "COMMIT"}}])
+            if commit_results and commit_results[0].get("type") == "error":
+                err = commit_results[0].get("error") or {}
+                msg = str(err.get("message") or "Hrana commit error")
+                self._healthy = False
+                raise sqlite3.OperationalError(msg)
+            self._in_tx = False
+        except Exception:
+            if self._in_tx:
+                try:
+                    self._post_pipeline([{"type": "execute", "stmt": {"sql": "ROLLBACK"}}])
+                except Exception:
+                    self._healthy = False
+                self._in_tx = False
+            raise
+
     def commit(self) -> None:
         # Hrana executes standalone statements with autocommit unless BEGIN is sent.
         return None
@@ -245,23 +378,94 @@ class VibeTursoConnection:
         if self._closed:
             return
         self._closed = True
-        if self._baton:
-            try:
-                self._post_pipeline([{"type": "close"}])
-            except Exception:
-                pass
-            self._baton = None
+        holds_permit = self._holds_permit
+        self._holds_permit = False
+        pool_key = self._pool_key
+        baton = self._baton
+        base_url = self._base_url
+        auth_token = self._auth_token
+
+        try:
+            if pool_key is not None and self._healthy and not self._in_tx and baton:
+                evicted = None
+                with _VIBE_POOL_LOCK:
+                    bucket = _VIBE_POOL.setdefault(pool_key, [])
+                    if len(bucket) < _VIBE_POOL_MAX_IDLE:
+                        bucket.append((time.monotonic(), self))
+                        return
+                    evicted = bucket.pop(0)[1]
+                    bucket.append((time.monotonic(), self))
+                if evicted is not None and evicted._baton:
+                    _destroy_vibe_stream_async(evicted._base_url, evicted._auth_token, evicted._baton)
+                    evicted._baton = None
+                return
+
+            if baton:
+                self._baton = None
+                _destroy_vibe_stream_async(base_url, auth_token, baton)
+        finally:
+            if holds_permit:
+                _VIBE_ACTIVE_SEM.release()
+
+
+def execute_atomic(conn, statements: list[tuple[str, tuple]]) -> None:
+    """Run ``statements`` atomically on either ``VibeTursoConnection`` or ``sqlite3.Connection``."""
+    if not statements:
+        return
+    if hasattr(conn, "execute_transaction"):
+        conn.execute_transaction(statements)
+        return
+    try:
+        for sql, params in statements:
+            conn.execute(sql, params or ())
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
 
 
 def open_vibe_connection():
-    """Open an isolated connection to the JDLX Vibe database."""
+    """Open or borrow a pooled, concurrency-capped isolated JDLX Vibe DB connection."""
     cfg = get_vibe_db_config()
     if not cfg.is_configured:
         missing = ", ".join(cfg.missing_vars()) or "VIBE_TURSO_DATABASE_URL, VIBE_TURSO_AUTH_TOKEN"
         raise VibeConfigError(f"JDLX Vibe database is not configured (missing: {missing}).")
 
     if cfg.uses_turso:
-        return VibeTursoConnection(cfg.turso_url, cfg.turso_token)
+        if not _VIBE_ACTIVE_SEM.acquire(timeout=_VIBE_SEM_TIMEOUT_S):
+            raise VibeDatabaseUnavailable("Vibe database pool saturated; please retry shortly.")
+        pool_key = (normalize_turso_http_url(cfg.turso_url), cfg.turso_token)
+        now = time.monotonic()
+        stale_handles = []
+        borrowed = None
+        with _VIBE_POOL_LOCK:
+            bucket = _VIBE_POOL.get(pool_key)
+            while bucket:
+                last_used, candidate = bucket.pop()
+                if (now - last_used) <= _VIBE_POOL_IDLE_TTL_S and candidate._healthy and candidate._baton:
+                    borrowed = candidate
+                    break
+                stale_handles.append(candidate)
+        for stale in stale_handles:
+            if stale._baton:
+                _destroy_vibe_stream_async(stale._base_url, stale._auth_token, stale._baton)
+                stale._baton = None
+        if borrowed is not None:
+            borrowed._closed = False
+            borrowed._holds_permit = True
+            borrowed._pool_key = pool_key
+            return borrowed
+        try:
+            conn = VibeTursoConnection(cfg.turso_url, cfg.turso_token)
+        except Exception:
+            _VIBE_ACTIVE_SEM.release()
+            raise
+        conn._holds_permit = True
+        conn._pool_key = pool_key
+        return conn
 
     conn = sqlite3.connect(cfg.sqlite_path, timeout=10.0)
     conn.row_factory = sqlite3.Row

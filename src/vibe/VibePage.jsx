@@ -124,6 +124,7 @@ function VibePage({ isLight = false, closing = false, onCatalogueScroll }) {
   const roomBusy = useSocial(s => s.busy)
   const socialUses = availableUses(flags)
   const pair = room?.mode === 'together'
+  const hasMiniPlayer = !pair && Boolean(room || (currentTrack ? currentTrack.playback_provider !== 'youtube' : queue.length))
   const expanded = Boolean(sheetOpen && currentTrack)
   const currentId = pair ? null : currentTrack?.id
   const playing = status === 'playing'
@@ -153,7 +154,7 @@ function VibePage({ isLight = false, closing = false, onCatalogueScroll }) {
     if (shuffled.length) vibePlayer.playTrack(shuffled[0], shuffled)
   }
   return <section className="jdlx-vibe-page" data-theme={isLight ? 'light' : 'dark'}
-    data-state={closing ? 'closing' : 'open'} data-has-player={!pair && Boolean(currentTrack || room || queue.length)}
+    data-state={closing ? 'closing' : 'open'} data-has-player={hasMiniPlayer}
     data-expanded={expanded} aria-labelledby="jdlx-vibe-heading" aria-hidden={closing || undefined} inert={closing}>
     <div className="jdlx-vibe-scroll" onScroll={onCatalogueScroll} inert={expanded}>
       <div className="vd-content">

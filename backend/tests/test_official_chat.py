@@ -2152,7 +2152,15 @@ def test_fcm_message_includes_room_id_and_room_tag_from_url(db, monkeypatch):
         def json(self):
             return {'name': 'ok'}
 
-    monkeypatch.setattr(ns.requests, 'post', lambda url, headers=None, json=None, timeout=None: (captured.append(json['message']), _OkResp())[1])
+    monkeypatch.setattr(
+        ns,
+        'get_fcm_http_session',
+        lambda: type(
+            'S',
+            (),
+            {'post': staticmethod(lambda url, headers=None, json=None, timeout=None: (captured.append(json['message']), _OkResp())[1])},
+        )(),
+    )
 
     sent = ns.send_chat_device_push(515151, 'New message', 'Hey', '/chat?room=42')
     assert sent == 1

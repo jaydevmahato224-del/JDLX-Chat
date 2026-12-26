@@ -1,5 +1,6 @@
 import os
 import base64
+from collections import OrderedDict
 import hashlib
 import hmac
 import json
@@ -11,7 +12,6 @@ import logging
 import re
 import sys
 import threading
-import urllib.request
 from functools import wraps
 from urllib.parse import parse_qs, parse_qsl, urlparse
 from flask import Blueprint, request, jsonify, current_app, has_app_context, send_file, redirect, g, make_response
@@ -31,8 +31,14 @@ from database import (
 from jwt_config import get_jwt_secret
 from group_tools import GroupActionError, apply_group_action, group_tools, record_group_event
 from media_signing import refresh_media_url, signed_media_url, verify_media_signature
+from notifications.dispatch import (
+    get_supabase_http_session,
+    submit_broadcast_push_task,
+    submit_broadcast_task,
+    submit_push_task,
+)
 from notifications.notification_service import send_chat_device_push, send_chat_push
-from utils.response_utils import success_response, error_response
+from utils.response_utils import success_response, error_response, json_dict_body
 from auth.oauth_handoff import consume_handoff_code, delete_handoff_code
 
 _ORIGINAL_GET_DB = get_db
@@ -876,16 +882,20 @@ def _dispatch_supabase_broadcast_worker(messages_payload):
             messages_payload = [
                 {**message, 'private': True} for message in messages_payload
             ]
-        body = json.dumps({'messages': messages_payload}).encode('utf-8')
-        req = urllib.request.Request(broadcast_url, data=body, headers=headers, method='POST')
-        with urllib.request.urlopen(req, timeout=4) as resp:
+        session = get_supabase_http_session()
+        with session.post(
+            broadcast_url,
+            json={'messages': messages_payload},
+            headers=headers,
+            timeout=4,
+        ) as resp:
             pass
     except Exception as e:
         logger.debug("Supabase broadcast dispatch error (non-fatal): %s", e)
 
 
 def broadcast_supabase_chat_event(messages, *, private_only=False):
-    """Dispatch Supabase Realtime broadcast in a non-blocking background thread.
+    """Dispatch Supabase Realtime broadcast via a bounded background pool.
 
     messages: list of tuples (topic_name, event_name, payload_dict)
     """
@@ -908,13 +918,9 @@ def broadcast_supabase_chat_event(messages, *, private_only=False):
     if not formatted:
         return
     try:
-        threading.Thread(
-            target=_dispatch_supabase_broadcast_worker,
-            args=(formatted,),
-            daemon=True
-        ).start()
+        submit_broadcast_task(_dispatch_supabase_broadcast_worker, formatted)
     except Exception as e:
-        logger.debug("Failed to spawn Supabase broadcast thread: %s", e)
+        logger.debug("Failed to enqueue Supabase broadcast: %s", e)
 
 
 
@@ -1123,14 +1129,15 @@ def check_chat_rate_limits(entries, commit=True):
 
 
 _MEM_RATE_LOCK = threading.Lock()
-_MEM_RATE_BUCKETS = {}
+_MEM_RATE_BUCKETS = OrderedDict()
+_MEM_RATE_MAX_BUCKETS = 4096
 
 
 def _check_memory_rate_limit(scope, key, max_requests=120, window_seconds=60):
     """Per-worker in-memory fixed-window throttle for high-frequency read polls.
 
     Avoids consuming SQLite's single writer lock on every routine poll request
-    while preserving per-user abuse protection and DISABLE_RATE_LIMIT.
+    while preserving per-user abuse protection, hard LRU memory cap, and DISABLE_RATE_LIMIT.
     """
     if _env_rate_limit_bypass_enabled(scope):
         return True
@@ -1140,16 +1147,36 @@ def _check_memory_rate_limit(scope, key, max_requests=120, window_seconds=60):
     now = int(time.time())
     bucket_key = f"{scope}:{key}"
     with _MEM_RATE_LOCK:
-        if len(_MEM_RATE_BUCKETS) > 4096:
-            expired = [k for k, (start, _) in _MEM_RATE_BUCKETS.items() if now - start >= window_seconds]
+        if bucket_key not in _MEM_RATE_BUCKETS and len(_MEM_RATE_BUCKETS) >= _MEM_RATE_MAX_BUCKETS:
+            expired = []
+            for k, entry in _MEM_RATE_BUCKETS.items():
+                entry_start = entry[0]
+                entry_win = entry[2] if len(entry) >= 3 else window_seconds
+                if now - entry_start >= entry_win:
+                    expired.append(k)
             for k in expired:
                 _MEM_RATE_BUCKETS.pop(k, None)
-        start, count = _MEM_RATE_BUCKETS.get(bucket_key, (now, 0))
+            if len(_MEM_RATE_BUCKETS) >= _MEM_RATE_MAX_BUCKETS:
+                # Prefer evicting oldest non-lockout buckets so bursts cannot reset
+                # active brute-force account lockouts; fall back only if every slot is a lockout.
+                non_lockout = [k for k in _MEM_RATE_BUCKETS if not k.startswith('db_fallback:chat_login_acct:')]
+                for k in non_lockout:
+                    if len(_MEM_RATE_BUCKETS) < _MEM_RATE_MAX_BUCKETS:
+                        break
+                    _MEM_RATE_BUCKETS.pop(k, None)
+                while len(_MEM_RATE_BUCKETS) >= _MEM_RATE_MAX_BUCKETS:
+                    _MEM_RATE_BUCKETS.popitem(last=False)
+        existing = _MEM_RATE_BUCKETS.get(bucket_key)
+        if existing is not None:
+            start, count = existing[0], existing[1]
+        else:
+            start, count = now, 0
         if now - start >= window_seconds:
             start, count = now, 1
         else:
             count += 1
-        _MEM_RATE_BUCKETS[bucket_key] = (start, count)
+        _MEM_RATE_BUCKETS[bucket_key] = (start, count, window_seconds)
+        _MEM_RATE_BUCKETS.move_to_end(bucket_key)
         return count <= max_requests
 
 
@@ -1190,7 +1217,7 @@ def _is_login_account_locked(acct_key):
             mem = _MEM_RATE_BUCKETS.get(f"db_fallback:chat_login_acct:{acct_key}")
             if not mem:
                 return False
-            start, count = mem
+            start, count = mem[0], mem[1]
             return (now - start) < _CHAT_LOGIN_LOCK_WINDOW_S and count >= _CHAT_LOGIN_LOCK_MAX
 
 
@@ -1319,8 +1346,9 @@ _REFRESH_ROTATION_GRACE_S = 60
 _REFRESH_SWEEP_LOCK = threading.Lock()
 _refresh_sweep = {"last": 0.0}
 _SESSION_TOUCH_LOCK = threading.Lock()
-_session_touch_ts = {}
+_session_touch_ts = OrderedDict()
 _SESSION_TOUCH_INTERVAL_S = 900
+_SESSION_TOUCH_MAX_ENTRIES = 8192
 
 
 def _chat_refresh_cookie_settings():
@@ -1490,7 +1518,14 @@ def _touch_user_session_activity(user_id, now_ts=None):
         prev = _session_touch_ts.get(key, 0)
         if now - prev < _SESSION_TOUCH_INTERVAL_S:
             return
+        if key not in _session_touch_ts and len(_session_touch_ts) >= _SESSION_TOUCH_MAX_ENTRIES:
+            stale = [k for k, ts in _session_touch_ts.items() if now - ts >= _SESSION_TOUCH_INTERVAL_S]
+            for k in stale:
+                _session_touch_ts.pop(k, None)
+            while len(_session_touch_ts) >= _SESSION_TOUCH_MAX_ENTRIES:
+                _session_touch_ts.popitem(last=False)
         _session_touch_ts[key] = now
+        _session_touch_ts.move_to_end(key)
 
     new_exp = now + _refresh_token_ttl_seconds()
     conn = None
@@ -2250,7 +2285,7 @@ def chat_auth_refresh():
     if not check_chat_rate_limit("chat_refresh", refresh_key, max_requests=40, window_seconds=300):
         return error_response("Too many session refresh attempts. Please try again later.", 429)
 
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     body_refresh = data.get('refresh_token')
     cookie_refresh = request.cookies.get(CHAT_REFRESH_COOKIE_NAME)
     using_cookie = (not body_refresh) and bool(cookie_refresh)
@@ -2561,7 +2596,7 @@ def chat_exchange_handoff():
     if not check_chat_rate_limit("chat_handoff", client_ip, max_requests=20, window_seconds=300):
         return error_response("Too many sign-in attempts. Please try again later.", 429)
 
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     code = str(data.get('code') or '').strip()
     verifier = str(data.get('verifier') or '').strip()
     if not code:
@@ -2631,7 +2666,7 @@ def chat_logout_device():
     cookie = request.cookies.get(CHAT_REFRESH_COOKIE_NAME)
     if cookie and not _is_allowed_cookie_auth_origin():
         return error_response("Cross-origin logout denied", 403)
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     auth = request.headers.get('Authorization', '')
     secret = get_secret_key()
 
@@ -2679,7 +2714,7 @@ def chat_auth_logout():
     if not check_chat_rate_limit("chat_logout", client_ip, max_requests=20, window_seconds=300):
         return error_response("Too many logout requests. Please try again later.", 429)
 
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     secret = get_secret_key()
 
     candidates = []
@@ -2745,7 +2780,7 @@ def chat_auth_delete_account():
     if not check_chat_rate_limit("chat_account_delete_web", client_ip, max_requests=10, window_seconds=900):
         return error_response("Too many deletion attempts. Please try again later.", 429)
 
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     identifier = (data.get('identifier') or '').strip()
     password = str(data.get('password') or '')
     if not identifier or not password:
@@ -2814,7 +2849,7 @@ def publish_chat_public_key():
     if not check_chat_rate_limit("key_publish", f"user_{my_id}", max_requests=10, window_seconds=300):
         return error_response("Too many key updates. Please try again later.", 429)
 
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     public_key = (data.get('public_key') or '').strip()
     if not public_key or len(public_key) > 400:
         return error_response("Invalid public key", 400)
@@ -2958,7 +2993,7 @@ def get_chat_identity_backup():
 def record_chat_backup_attempt():
     """Server-enforced brute-force lockout for Recovery PIN unlock attempts."""
     my_id = request.chat_user['user_id']
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     status_val = str(data.get('status') or '').strip().lower()
     if status_val not in ('failed', 'succeeded'):
         return error_response("Invalid attempt status", 400)
@@ -3073,7 +3108,7 @@ def chat_push_subscribe():
     if not check_chat_rate_limit("push_subscribe", f"user_{my_id}", max_requests=20, window_seconds=300):
         return error_response("Too many push updates. Please try again later.", 429)
 
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     endpoint = str(data.get('endpoint') or '').strip()
     keys = data.get('keys') or {}
     p256dh = str(keys.get('p256dh') or '').strip()
@@ -3122,7 +3157,7 @@ def chat_push_subscribe():
 def chat_push_unsubscribe():
     """Remove this browser's push subscription (only for the caller)."""
     my_id = request.chat_user['user_id']
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     endpoint = str(data.get('endpoint') or '').strip()
     if not endpoint:
         return error_response("Push endpoint required", 400)
@@ -3148,7 +3183,7 @@ def chat_push_device_register():
     if not check_chat_rate_limit("chat_push_device", f"user_{my_id}", max_requests=20, window_seconds=300):
         return error_response("Too many push updates. Please try again later.", 429)
 
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     token = str(data.get('token') or '').strip()
     device_type = str(data.get('device_type') or 'android').strip().lower()[:20]
     device_model = str(data.get('device_model') or '').strip()[:120] or None
@@ -3195,7 +3230,7 @@ def chat_push_device_register():
 def chat_push_device_unregister():
     """Remove only the caller's device token."""
     my_id = request.chat_user['user_id']
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     token = str(data.get('token') or '').strip()
     if not token:
         return error_response("Device token required", 400)
@@ -3300,7 +3335,7 @@ def chat_login_mobile():
     if not _registration_enabled():
         return _registration_closed_response()
 
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     full_name = (data.get('full_name') or data.get('name') or '').strip()
     raw_username = (data.get('username') or '').strip().lstrip('@').lower().strip()
     phone = (data.get('phone') or '').strip()
@@ -3399,7 +3434,7 @@ def chat_auth_register():
     if not _registration_enabled():
         return _registration_closed_response()
 
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     full_name = (data.get('full_name') or data.get('name') or '').strip()
     raw_username = (data.get('username') or '').strip()
     phone = (data.get('phone') or '').strip()
@@ -3528,7 +3563,7 @@ def chat_google_complete_signup():
     if not check_chat_rate_limit("google_complete", client_ip, max_requests=10, window_seconds=300):
         return error_response("Too many attempts. Please wait a few minutes and try again.", 429)
 
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     ticket = (data.get('ticket') or '').strip()
     if not ticket:
         return error_response("Google sign-up session missing. Please sign in with Google again.", 400)
@@ -3670,7 +3705,7 @@ def chat_auth_login():
     if not check_chat_rate_limit("chat_login", client_ip, max_requests=15, window_seconds=300):
         return error_response("Too many login attempts. Please wait 5 minutes before trying again.", 429)
 
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     identifier = (data.get('identifier') or data.get('username') or data.get('phone') or '').strip()
     password = data.get('password') or ''
 
@@ -3808,7 +3843,7 @@ def chat_change_password():
     they next use it — after that they must sign in with the new password.
     """
     user_id = request.chat_user['user_id']
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     current_password = data.get('current_password') or data.get('currentPassword') or ''
     new_password = data.get('new_password') or data.get('newPassword') or ''
 
@@ -4681,7 +4716,6 @@ def _dispatch_chat_pushes(user_ids, title, body, url, tag=None, extra_data=None,
     if not ids:
         return
     try:
-        import threading
         from notifications.notification_service import send_chat_device_push, send_chat_push
     except Exception as push_err:
         logger.warning("Chat push unavailable: %s", push_err)
@@ -4698,21 +4732,26 @@ def _dispatch_chat_pushes(user_ids, title, body, url, tag=None, extra_data=None,
                         per_user_extra['delivery_token'] = _sign_delivery_token(int(raw_rid), uid, int(raw_mid))
                     except (TypeError, ValueError):
                         pass
-            threading.Thread(
-                target=send_chat_push,
-                args=(uid, title, body, url, tag),
-                kwargs={'extra': per_user_extra} if per_user_extra else {},
-                daemon=True,
-            ).start()
-            threading.Thread(
-                target=send_chat_device_push,
-                args=(uid, title, body, url),
-                kwargs={
+            submit_push_task(
+                send_chat_push,
+                uid,
+                title,
+                body,
+                url,
+                tag,
+                extra=per_user_extra if per_user_extra else None,
+            )
+            submit_push_task(
+                send_chat_device_push,
+                uid,
+                title,
+                body,
+                url,
+                **({
                     'data': per_user_extra,
                     'respect_rich_capability': respect_rich_capability,
-                } if per_user_extra else {},
-                daemon=True,
-            ).start()
+                } if per_user_extra else {}),
+            )
         except Exception as push_err:
             logger.warning("Chat push dispatch failed for %s: %s", uid, push_err)
 
@@ -4724,7 +4763,7 @@ def edit_chat_message(message_id):
     my_id = request.chat_user['user_id']
     if not check_chat_rate_limit("message_edit", f"user_{my_id}", max_requests=60, window_seconds=300):
         return error_response("Too many message edits. Please slow down.", 429)
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     new_text = (data.get('message') or '').strip()
     if not new_text:
         return error_response("Message text is required", 400)
@@ -4821,7 +4860,7 @@ def edit_chat_message(message_id):
 def delete_chat_message(message_id):
     """Delete for me (hide) or for everyone (sender-only tombstone)."""
     my_id = request.chat_user['user_id']
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     scope = str(request.args.get('scope') or data.get('scope') or 'me').strip().lower()
     if scope not in ('me', 'everyone'):
         return error_response("Invalid delete scope", 400)
@@ -4896,7 +4935,7 @@ def react_to_chat_message(message_id):
     if not check_chat_rate_limit("reaction", f"user_{my_id}", max_requests=60, window_seconds=60):
         return error_response("Too many reactions.", 429)
 
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     emoji = str(data.get('emoji') or '').strip()
     if emoji not in CHAT_REACTION_EMOJIS:
         return error_response("Unsupported reaction", 400)
@@ -5039,7 +5078,7 @@ def report_chat_user():
     if not check_chat_rate_limit("report", f"user_{my_id}", max_requests=10, window_seconds=3600):
         return error_response("Too many reports. Please try again later.", 429)
 
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     reported_id = data.get('reported_user_id') or data.get('user_id')
     try:
         reported_id = int(reported_id)
@@ -5218,7 +5257,7 @@ def sync_chat_contacts():
     if not check_chat_rate_limit("contacts_sync", f"user_{my_id}", max_requests=15, window_seconds=600):
         return error_response("Too many contact sync attempts. Please wait a moment.", 429)
 
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     raw_contacts = data.get('contacts')
     if not isinstance(raw_contacts, list):
         return error_response("contacts must be a list", 400)
@@ -5795,7 +5834,7 @@ def create_chat_group():
     if not check_chat_rate_limit("group_create", f"user_{my_id}", max_requests=10, window_seconds=3600):
         return error_response("Too many groups created. Please try again later.", 429)
 
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     if not isinstance(data, dict):
         return error_response("Expected group details", 400)
     name = _clean_group_title(data.get('name') or data.get('title'))
@@ -5934,7 +5973,7 @@ def change_group_tools(room_id):
 @chat_token_required
 def rename_chat_group(room_id):
     my_id = request.chat_user['user_id']
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     name = _clean_group_title(data.get('name') or data.get('title'))
     if len(name) < 2:
         return error_response("Group name must be at least 2 characters", 400)
@@ -5970,7 +6009,7 @@ def update_chat_group_avatar(room_id):
     my_id = request.chat_user['user_id']
     if not check_chat_rate_limit("group_avatar", f"user_{my_id}", max_requests=20, window_seconds=300):
         return error_response("Too many group picture updates. Please wait a moment.", 429)
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     avatar = str(data.get('avatar') or '').strip()
     if avatar and not _is_safe_media_or_avatar_url(avatar):
         return error_response("Invalid group picture URL", 400)
@@ -6021,7 +6060,7 @@ def update_chat_group_settings(room_id):
     my_id = request.chat_user['user_id']
     if not check_chat_rate_limit("group_settings", f"user_{my_id}", max_requests=30, window_seconds=300):
         return error_response("Too many group setting updates. Please wait a moment.", 429)
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     if not isinstance(data, dict):
         return error_response("Expected group details", 400)
     updates = {}
@@ -6084,7 +6123,7 @@ def update_chat_group_member_role(room_id, member_id):
     cannot change their own role (so a group always has a reachable admin).
     """
     my_id = request.chat_user['user_id']
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     if not isinstance(data, dict):
         return error_response("Expected group details", 400)
     role = str(data.get('role') or '').strip().lower()
@@ -6147,7 +6186,7 @@ def add_chat_group_members(room_id):
     if not check_chat_rate_limit("group_add_member", f"user_{my_id}", max_requests=30, window_seconds=3600):
         return error_response("Too many member changes. Please try again later.", 429)
 
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     if not isinstance(data, dict):
         return error_response("Expected group details", 400)
     new_ids = _parse_group_member_ids(data.get('member_ids'), my_id)
@@ -6601,7 +6640,7 @@ def get_room_messages(room_id):
 def mark_chat_room_read(room_id):
     """Mark incoming messages in a room as read and persist the read receipt."""
     my_id = request.chat_user['user_id']
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     max_id = data.get('max_id')
 
     conn = get_db()
@@ -6669,7 +6708,7 @@ def mark_chat_room_delivered(room_id):
         sent in the push payload so killed Android/Web Push handlers can ack
         delivery without touching refresh tokens or E2EE keys.
     """
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     raw_max_id = data.get('max_id')
     delivery_token = data.get('delivery_token')
     try:
@@ -6831,7 +6870,7 @@ def send_room_message(room_id):
     try:
         return _send_room_message_impl(room_id)
     except Exception as exc:
-        data = request.get_json(silent=True) or {}
+        data = json_dict_body(request)
         client_message_id = str(data.get('client_message_id') or '').strip()
         if not client_message_id or not is_transient_db_error(exc):
             raise
@@ -6855,7 +6894,7 @@ def _send_room_message_impl(room_id):
     """Send a message inside a specific 1-to-1 or group room."""
     my_id = request.chat_user['user_id']
     is_new_account = _is_new_chat_account(request.chat_user.get('created_at'))
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     if _sender_changed(data, my_id):
         return error_response("Account changed. Check your account before sending again.", 409)
     message_text = (data.get('message') or '').strip()
@@ -7138,7 +7177,6 @@ def _send_room_message_impl(room_id):
 
         if recipient_id:
             try:
-                import threading
                 from notifications.notification_service import send_chat_push, send_chat_device_push
                 push_title = sender_display
                 push_url = f"/chat?room={room_id}"
@@ -7149,22 +7187,25 @@ def _send_room_message_impl(room_id):
                     'body': notif_text,
                     'delivery_token': _sign_delivery_token(room_id, recipient_id, new_msg_id),
                 }
-                threading.Thread(
-                    target=send_chat_push,
-                    args=(recipient_id, push_title, notif_text, push_url, f"chat-room-{room_id}"),
-                    kwargs={'extra': dm_extra},
-                    daemon=True,
-                ).start()
-                threading.Thread(
-                    target=send_chat_device_push,
-                    args=(recipient_id, push_title, notif_text, push_url),
-                    kwargs={
-                        'data': dm_extra,
-                        'tag': f"chat-room-{room_id}",
-                        'respect_rich_capability': True,
-                    },
-                    daemon=True,
-                ).start()
+                submit_push_task(
+                    send_chat_push,
+                    recipient_id,
+                    push_title,
+                    notif_text,
+                    push_url,
+                    f"chat-room-{room_id}",
+                    extra=dm_extra,
+                )
+                submit_push_task(
+                    send_chat_device_push,
+                    recipient_id,
+                    push_title,
+                    notif_text,
+                    push_url,
+                    data=dm_extra,
+                    tag=f"chat-room-{room_id}",
+                    respect_rich_capability=True,
+                )
             except Exception as push_err:
                 logger.warning("Chat message push skipped: %s", push_err)
 
@@ -7566,7 +7607,7 @@ def send_chat_friend_request():
     my_id = request.chat_user['user_id']
     if not check_chat_rate_limit("friend_request", f"user_{my_id}", max_requests=20, window_seconds=300):
         return error_response("Too many friend requests. Please wait a few minutes.", 429)
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     target_user_id = data.get('target_user_id') or data.get('receiver_id')
     target_username = (data.get('username') or '').strip().lstrip('@').lower()
 
@@ -7658,7 +7699,6 @@ def send_chat_friend_request():
         # delay or fail the friend-request response. The service worker skips
         # showing it when a visible Chat tab already got the in-app toast.
         try:
-            import threading
             from notifications.notification_service import send_chat_push, send_chat_device_push
             push_args = (
                 target_id,
@@ -7666,16 +7706,8 @@ def send_chat_friend_request():
                 f"{my_sender_label} wants to connect on JDLX Chat",
                 "/chat?open=requests",
             )
-            threading.Thread(
-                target=send_chat_push,
-                args=(*push_args, f"friend-request-{req_id}"),
-                daemon=True,
-            ).start()
-            threading.Thread(
-                target=send_chat_device_push,
-                args=push_args,
-                daemon=True,
-            ).start()
+            submit_push_task(send_chat_push, *push_args, f"friend-request-{req_id}")
+            submit_push_task(send_chat_device_push, *push_args)
         except Exception as push_err:
             logger.warning("Chat friend-request push skipped: %s", push_err)
 
@@ -7689,7 +7721,7 @@ def send_chat_friend_request():
 def respond_chat_friend_request():
     """Accept or decline an incoming friend request."""
     my_id = request.chat_user['user_id']
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     request_id = data.get('request_id')
     action = (data.get('action') or '').strip().lower()
 
@@ -7863,7 +7895,7 @@ def chat_user_profile():
             return success_response({"profile": profile_dict})
 
         # PUT: Update profile fields
-        data = request.get_json(silent=True) or {}
+        data = json_dict_body(request)
         name = (data.get('name') or '').strip()
         raw_username = data.get('username')
         bio = (data.get('bio') or '').strip()
@@ -8059,12 +8091,15 @@ def delete_chat_account_data(cursor, user_id):
         _delete_chat_room_scope(cursor, room_id)
 
     # Messages authored by the user in surviving shared group rooms.
-    cursor.execute("SELECT id FROM official_chat_messages WHERE user_id = ?", (user_id,))
-    authored_ids = [int(row['id']) for row in cursor.fetchall()]
-    if authored_ids:
-        marks = ','.join('?' for _ in authored_ids)
-        cursor.execute(f"DELETE FROM chat_message_hides WHERE message_id IN ({marks})", authored_ids)
-        cursor.execute(f"DELETE FROM chat_message_reactions WHERE message_id IN ({marks})", authored_ids)
+    # Use subqueries so accounts with >999 messages never hit SQLite variable limits.
+    cursor.execute(
+        "DELETE FROM chat_message_hides WHERE message_id IN (SELECT id FROM official_chat_messages WHERE user_id = ?)",
+        (user_id,),
+    )
+    cursor.execute(
+        "DELETE FROM chat_message_reactions WHERE message_id IN (SELECT id FROM official_chat_messages WHERE user_id = ?)",
+        (user_id,),
+    )
     cursor.execute("DELETE FROM official_chat_messages WHERE user_id = ?", (user_id,))
 
     cursor.execute("""UPDATE official_chat_group_tools SET poll_id=NULL,poll_creator=NULL,
@@ -8174,7 +8209,7 @@ def delete_chat_user_profile():
     user_id = request.chat_user['user_id']
     if not check_chat_rate_limit("chat_account_delete", f"user_{user_id}", max_requests=5, window_seconds=900):
         return error_response("Too many deletion attempts. Please try again later.", 429)
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     if str(data.get('confirm') or '').strip().upper() != 'DELETE':
         return error_response("Type DELETE to confirm account deletion.", 400)
 
@@ -8290,7 +8325,7 @@ def send_chat_message():
     user_id = request.chat_user['user_id']
     if not check_chat_rate_limit("send_support_message", f"user_{user_id}", max_requests=30, window_seconds=60):
         return error_response("You are sending messages too fast. Please slow down.", 429)
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     message_text = (data.get('message') or '').strip()
     media_url = data.get('media_url')
     if media_url is not None:
@@ -8545,21 +8580,19 @@ def _run_orphaned_chat_uploads_sweep(upload_folder):
         if not stale:
             return
         deleted_count = 0
-        for name in stale:
-            cursor.execute(
-                f"DELETE FROM uploaded_media WHERE filename = ? {_MEDIA_UNREFERENCED_CONDITIONS} RETURNING filename",
-                (name,),
-            )
-            if not cursor.fetchone():
-                continue
-            deleted_count += 1
+        # Batch atomic deletes into small chunks and commit after each chunk so
+        # SQLite/Turso's global write lock is never held across all 200 rows.
+        for start in range(0, len(stale), 20):
+            chunk = stale[start:start + 20]
             try:
-                disk_path = os.path.join(upload_folder, name)
-                if os.path.isfile(disk_path):
-                    os.remove(disk_path)
-            except OSError:
-                pass
-        conn.commit()
+                deleted_count += _delete_unreferenced_chat_media_files(cursor, chunk, upload_folder)
+                conn.commit()
+            except Exception as chunk_err:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                logger.warning("Chat upload sweep chunk skipped: %s", chunk_err)
         if deleted_count:
             logger.info("Swept %s unused chat uploads", deleted_count)
     except Exception as e:
@@ -8786,6 +8819,8 @@ def upload_chat_media():
     # Apply server-side downscale safeguard for avatars or explicit/legacy compressed uploads;
     # preserve original image bytes untouched when the client sends `original=1`
     # or when uploading an E2EE ciphertext blob.
+    _MAX_UPLOAD_IMAGE_PIXELS = 25_000_000
+    _MAX_UPLOAD_IMAGE_SIDE = 12_000
     wants_original = str(request.form.get('original') or request.args.get('original') or '').strip() == '1'
     if not wants_encrypted and (declared_kind == 'avatar' or (
         declared_kind == 'image'
@@ -8795,6 +8830,7 @@ def upload_chat_media():
         try:
             from PIL import Image as PILImage, ImageOps as PILImageOps
             import io as py_io
+            PILImage.MAX_IMAGE_PIXELS = _MAX_UPLOAD_IMAGE_PIXELS
             # HEIC/HEIF (iPhone photos) only decodes when pillow-heif is
             # installed on the server; when it is missing the open below
             # fails and the original bytes are stored untouched (existing
@@ -8804,36 +8840,65 @@ def upload_chat_media():
                 register_heif_opener()
             except Exception:
                 pass
-            with PILImage.open(py_io.BytesIO(file_bytes)) as pil_img:
-                pil_img = PILImageOps.exif_transpose(pil_img)
-                max_edge = 512 if declared_kind == 'avatar' else 1280
-                target_byte_cap = 80 * 1024 if declared_kind == 'avatar' else 320 * 1024
-                if max(pil_img.size) > max_edge or len(file_bytes) > target_byte_cap:
-                    pil_img.thumbnail((max_edge, max_edge), PILImage.Resampling.LANCZOS)
-                    out_io = py_io.BytesIO()
-                    if pil_img.mode in ('RGBA', 'LA') or (pil_img.mode == 'P' and 'transparency' in pil_img.info):
-                        bg = PILImage.new('RGB', pil_img.size, (255, 255, 255))
-                        bg.paste(pil_img, mask=pil_img.convert('RGBA').split()[3])
-                        pil_img = bg
-                    elif pil_img.mode != 'RGB':
-                        pil_img = pil_img.convert('RGB')
-                    pil_img.save(out_io, format='JPEG', quality=74, optimize=True)
-                    opt_bytes = out_io.getvalue()
-                    if len(opt_bytes) < len(file_bytes):
-                        file_bytes = opt_bytes
-                        mime_type = 'image/jpeg'
-                        if not unique_filename.lower().endswith(('.jpg', '.jpeg')):
-                            unique_filename = unique_filename.rsplit('.', 1)[0] + '.jpg'
+            try:
+                with PILImage.open(py_io.BytesIO(file_bytes)) as pil_img:
+                    img_w, img_h = pil_img.size
+                    if (
+                        img_w <= 0
+                        or img_h <= 0
+                        or img_w * img_h > _MAX_UPLOAD_IMAGE_PIXELS
+                        or max(img_w, img_h) > _MAX_UPLOAD_IMAGE_SIDE
+                    ):
+                        return error_response(
+                            "Image dimensions exceed the maximum allowed size.",
+                            400,
+                        )
+                    transposed = PILImageOps.exif_transpose(pil_img)
+                    work_img = transposed if transposed is not None else pil_img
+                    try:
+                        max_edge = 512 if declared_kind == 'avatar' else 1280
+                        target_byte_cap = 80 * 1024 if declared_kind == 'avatar' else 320 * 1024
+                        if max(work_img.size) > max_edge or len(file_bytes) > target_byte_cap:
+                            work_img.thumbnail((max_edge, max_edge), PILImage.Resampling.LANCZOS)
+                            out_io = py_io.BytesIO()
+                            rgb_img = work_img
+                            if work_img.mode in ('RGBA', 'LA') or (work_img.mode == 'P' and 'transparency' in work_img.info):
+                                bg = PILImage.new('RGB', work_img.size, (255, 255, 255))
+                                rgba = work_img.convert('RGBA')
+                                try:
+                                    bg.paste(work_img, mask=rgba.split()[3])
+                                finally:
+                                    rgba.close()
+                                rgb_img = bg
+                            elif work_img.mode != 'RGB':
+                                rgb_img = work_img.convert('RGB')
+                            try:
+                                rgb_img.save(out_io, format='JPEG', quality=74, optimize=True)
+                            finally:
+                                if rgb_img is not work_img:
+                                    rgb_img.close()
+                            opt_bytes = out_io.getvalue()
+                            if len(opt_bytes) < len(file_bytes):
+                                file_bytes = opt_bytes
+                                mime_type = 'image/jpeg'
+                                if not unique_filename.lower().endswith(('.jpg', '.jpeg')):
+                                    unique_filename = unique_filename.rsplit('.', 1)[0] + '.jpg'
+                    finally:
+                        if work_img is not pil_img:
+                            work_img.close()
+            except PILImage.DecompressionBombError:
+                return error_response(
+                    "Image dimensions exceed the maximum allowed size.",
+                    400,
+                )
         except Exception as img_err:
             logger.warning("Server-side image optimization safeguard bypassed: %s", img_err)
 
-    # Try saving to disk if upload folder is configured
+    # Persist in uploaded_media BEFORE writing to disk so a DB failure never leaves
+    # orphaned files behind on disk (retrying transient Turso drops safely).
+    _persist_uploaded_media(unique_filename, mime_type, file_bytes, uploader_id=uploader_id)
     upload_folder = current_app.config.get('UPLOAD_FOLDER', os.path.join(os.path.dirname(__file__), 'static', 'uploads'))
     _save_upload_file_to_disk(upload_folder, unique_filename, file_bytes, "[CHAT UPLOAD]")
-
-    # Persist in uploaded_media database table (retrying transient Turso drops so
-    # container rebuilds on git push never lose the image).
-    _persist_uploaded_media(unique_filename, mime_type, file_bytes, uploader_id=uploader_id)
     _sweep_orphaned_chat_uploads()
 
     media_url = signed_media_url(f"/static/uploads/{unique_filename}")
@@ -9097,6 +9162,67 @@ def _admin_broadcast_extended(c, data, title, message, mode, team_id, send_push)
     return targets
 
 
+_MAX_BROADCAST_SELECTED_USERS = 1000
+
+
+def _collect_broadcast_push_targets(cursor, user_ids):
+    """Return `(web_ids, fcm_ids)` with registered push endpoints using chunked IN queries."""
+    unique_ids = []
+    seen = set()
+    for uid in user_ids or ():
+        try:
+            iv = int(uid)
+        except (TypeError, ValueError):
+            continue
+        if iv > 0 and iv not in seen:
+            seen.add(iv)
+            unique_ids.append(iv)
+    if not unique_ids:
+        return [], []
+    web_ids = []
+    fcm_ids = []
+    web_seen = set()
+    fcm_seen = set()
+    for start in range(0, len(unique_ids), 400):
+        chunk = unique_ids[start:start + 400]
+        ph = ','.join('?' for _ in chunk)
+        for device_row in cursor.execute(
+            f"SELECT DISTINCT chat_user_id FROM chat_push_subscriptions WHERE chat_user_id IN ({ph})",
+            chunk,
+        ).fetchall():
+            uid = int(device_row['chat_user_id'])
+            if uid not in web_seen:
+                web_seen.add(uid)
+                web_ids.append(uid)
+        for device_row in cursor.execute(
+            f"SELECT DISTINCT chat_user_id FROM chat_push_tokens WHERE chat_user_id IN ({ph})",
+            chunk,
+        ).fetchall():
+            uid = int(device_row['chat_user_id'])
+            if uid not in fcm_seen:
+                fcm_seen.add(uid)
+                fcm_ids.append(uid)
+    return web_ids, fcm_ids
+
+
+def _enqueue_broadcast_pushes(web_ids, fcm_ids, title, body, url, tag="admin-broadcast"):
+    """Enqueue broadcast pushes on the isolated broadcast pool (never starves DM pushes)."""
+    queued_web = 0
+    queued_fcm = 0
+    dropped = 0
+    for uid in web_ids:
+        if submit_broadcast_push_task(send_chat_push, uid, title, body, url=url, tag=tag):
+            queued_web += 1
+        else:
+            dropped += 1
+    for uid in fcm_ids:
+        if submit_broadcast_push_task(send_chat_device_push, uid, title, body, url=url, tag=tag):
+            queued_fcm += 1
+        else:
+            dropped += 1
+    return queued_web, queued_fcm, dropped
+
+
 @chat_bp.route('/admin/broadcast', methods=['POST'])
 @admin_or_chat_token_required
 @db_retry_on_transient
@@ -9106,7 +9232,7 @@ def admin_send_broadcast():
     if admin_err:
         return admin_err
 
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     title = (data.get('title') or 'JDLX Team Update').strip()[:120]
     message = (data.get('message') or '').strip()
     mode = (data.get('mode') or 'all').strip().lower()
@@ -9146,17 +9272,26 @@ def admin_send_broadcast():
             )
             conn.commit()
             recipient_ids = {uid for uid, _rid, _mid in extended}
-            push_web = push_fcm = 0
+            # Guard post-commit target lookup so transient DB errors never trigger
+            # @db_retry_on_transient to re-insert already committed broadcast rows.
+            web_ids, fcm_ids = [], []
             if send_push and recipient_ids:
+                try:
+                    web_ids, fcm_ids = _collect_broadcast_push_targets(c, recipient_ids)
+                except Exception:
+                    logger.warning("Broadcast push target lookup failed after commit (mode=%s)", mode, exc_info=True)
+            # Release DB permit before queueing outbound HTTP push / broadcast work.
+            conn.close()
+            conn = None
+            queued_web = queued_fcm = dropped = 0
+            if send_push and (web_ids or fcm_ids):
                 push_url = '/chat' if mode == 'rooms' else '/chat?open=team'
-                rec_list = list(recipient_ids)
-                for start in range(0, len(rec_list), 400):
-                    chunk = rec_list[start:start + 400]
-                    ph = ','.join('?' for _ in chunk)
-                    for device_row in c.execute(f"SELECT DISTINCT chat_user_id FROM chat_push_subscriptions WHERE chat_user_id IN ({ph})", chunk).fetchall():
-                        push_web += send_chat_push(device_row['chat_user_id'], title, message[:160], url=push_url, tag="admin-broadcast") or 0
-                    for device_row in c.execute(f"SELECT DISTINCT chat_user_id FROM chat_push_tokens WHERE chat_user_id IN ({ph})", chunk).fetchall():
-                        push_fcm += send_chat_device_push(device_row['chat_user_id'], title, message[:160], url=push_url, tag="admin-broadcast") or 0
+                try:
+                    queued_web, queued_fcm, dropped = _enqueue_broadcast_pushes(
+                        web_ids, fcm_ids, title, message[:160], push_url, tag="admin-broadcast"
+                    )
+                except Exception:
+                    logger.warning("Team broadcast push enqueue failed (mode=%s)", mode, exc_info=True)
             try:
                 events = []
                 for uid, room_id, message_id in extended:
@@ -9172,8 +9307,11 @@ def admin_send_broadcast():
             return success_response({
                 'delivered': len(extended),
                 'recipients': len(recipient_ids),
-                'push_sent': push_web + push_fcm,
-                'push': {'web': push_web, 'fcm': push_fcm},
+                'push_sent': queued_web + queued_fcm,
+                'push_queued': queued_web + queued_fcm,
+                'push_dropped': dropped,
+                'push_async': True,
+                'push': {'web': queued_web, 'fcm': queued_fcm},
                 'mode': mode,
                 'sender_id': team_id,
                 'sender_name': 'JDLX Chat Team',
@@ -9190,10 +9328,15 @@ def admin_send_broadcast():
         else:
             if not target_user_ids or not isinstance(target_user_ids, list):
                 return error_response("user_ids list is required for selected mode", 400)
-            # Deduplicate, exclude admin self and team system user, and verify
-            # all targets exist and are active.
+            if len(target_user_ids) > _MAX_BROADCAST_SELECTED_USERS:
+                return error_response(
+                    f"At most {_MAX_BROADCAST_SELECTED_USERS} user_ids are allowed per broadcast",
+                    400,
+                )
+            # Deduplicate, exclude admin self and team system user, and batch-verify
+            # all targets exist and are active via chunked WHERE id IN (...) queries.
             seen = set()
-            target_ids = []
+            candidate_ids = []
             for uid in target_user_ids:
                 try:
                     uid = int(uid)
@@ -9202,8 +9345,17 @@ def admin_send_broadcast():
                 if (admin_id is not None and uid == admin_id) or uid == team_id or uid in seen:
                     continue
                 seen.add(uid)
-                if c.execute("SELECT id FROM chat_users WHERE id = ? AND COALESCE(is_active, 1) = 1", (uid,)).fetchone():
-                    target_ids.append(uid)
+                candidate_ids.append(uid)
+            active_ids = set()
+            for start in range(0, len(candidate_ids), 400):
+                chunk = candidate_ids[start:start + 400]
+                ph = ','.join('?' for _ in chunk)
+                for row in c.execute(
+                    f"SELECT id FROM chat_users WHERE COALESCE(is_active, 1) = 1 AND id IN ({ph})",
+                    chunk,
+                ).fetchall():
+                    active_ids.add(int(row['id']))
+            target_ids = [uid for uid in candidate_ids if uid in active_ids]
 
         if not target_ids:
             return success_response({'delivered': 0, 'broadcast_id': None}, "No eligible target users")
@@ -9224,26 +9376,27 @@ def admin_send_broadcast():
         )
         conn.commit()
 
-        # Only registered recipients need a provider call. In-app delivery is
-        # already committed even if a push provider is unavailable.
-        push_sent = 0
-        recipients = set(target_ids)
-        _push_dispatchers = (
-            ('chat_push_subscriptions', send_chat_push),
-            ('chat_push_tokens', send_chat_device_push),
-        ) if send_push else ()
-        for table, dispatch in _push_dispatchers:
+        # Only registered recipients need a provider call. Collect targets first
+        # and close the DB connection before dispatching onto the isolated pool.
+        # Guard post-commit lookup so transient errors never cause retries that
+        # duplicate committed broadcast rows.
+        web_ids, fcm_ids = [], []
+        if send_push:
             try:
-                for start in range(0, len(target_ids), 400):
-                    chunk = target_ids[start:start + 400]
-                    ph = ','.join('?' for _ in chunk)
-                    devices = c.execute(f"SELECT DISTINCT chat_user_id FROM {table} WHERE chat_user_id IN ({ph})", chunk).fetchall()
-                    for device in devices:
-                        uid = device['chat_user_id']
-                        if uid in recipients:
-                            push_sent += dispatch(uid, title, message[:160], url="/chat?open=team", tag="admin-broadcast") or 0
+                web_ids, fcm_ids = _collect_broadcast_push_targets(c, target_ids)
             except Exception:
-                logger.warning("Team broadcast push dispatch failed for %s", table, exc_info=True)
+                logger.warning("Broadcast push target lookup failed after commit (mode=%s)", mode, exc_info=True)
+        conn.close()
+        conn = None
+
+        queued_web = queued_fcm = dropped = 0
+        if send_push and (web_ids or fcm_ids):
+            try:
+                queued_web, queued_fcm, dropped = _enqueue_broadcast_pushes(
+                    web_ids, fcm_ids, title, message[:160], "/chat?open=team", tag="admin-broadcast"
+                )
+            except Exception:
+                logger.warning("Team broadcast push enqueue failed", exc_info=True)
 
         # Realtime alert to online users.
         _notify_user_social_event(*target_ids)
@@ -9256,15 +9409,20 @@ def admin_send_broadcast():
         except Exception:
             pass
 
+        push_queued = queued_web + queued_fcm
         return success_response({
             'delivered': len(target_ids),
-            'push_sent': push_sent,
+            'push_sent': push_queued,
+            'push_queued': push_queued,
+            'push_dropped': dropped,
+            'push_async': True,
             'mode': mode,
             'sender_id': team_id,
             'sender_name': 'JDLX Chat Team',
         }, f"Broadcast delivered to {len(target_ids)} user(s)")
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 @chat_bp.route('/admin/broadcast-history', methods=['GET'])
@@ -9464,6 +9622,8 @@ def poll_room_events(room_id):
     capped at ~12s so a thread is never held indefinitely.
     """
     my_id = request.chat_user['user_id']
+    if not _check_memory_rate_limit("room_events", f"user_{my_id}", max_requests=120, window_seconds=60):
+        return error_response("Too many realtime checks. Please slow down.", 429)
     after_id = request.args.get('after_message_id', type=int) or 0
     timeout = request.args.get('timeout', type=int) or 3
     timeout = max(1, min(timeout, 4))
@@ -9848,7 +10008,7 @@ def _purge_mutually_cleared_room_data(cursor, room_id, room, upload_folder):
 def clear_room_history(room_id):
     """Clear a conversation for the CALLER only, purging mutually cleared data."""
     my_id = request.chat_user['user_id']
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     clear_memories = bool(data.get('clear_memories')) if isinstance(data, dict) else False
     # "Delete Chat" (WhatsApp-style) = clear + server-side per-user tombstone
     # so the room stays out of the caller's list on every device / after
@@ -10111,7 +10271,7 @@ def create_chat_support_ticket():
     my_id = request.chat_user['user_id']
     if not check_chat_rate_limit("support_ticket_create", f"user_{my_id}", max_requests=5, window_seconds=3600):
         return error_response("Too many support requests. Please try again later.", 429)
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     payload, err = _validate_chat_support_payload(data)
     if err:
         return error_response(err, 400)
@@ -10221,7 +10381,7 @@ def reply_chat_support_ticket(ticket_id):
     my_id = request.chat_user['user_id']
     if not check_chat_rate_limit("support_ticket_reply", f"user_{my_id}", max_requests=30, window_seconds=3600):
         return error_response("Too many replies. Please try again later.", 429)
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     message = str(data.get('message') or '').strip()
     if not message or len(message) > 4000:
         return error_response("Please enter a reply (1-4000 characters).", 400)
@@ -10320,7 +10480,7 @@ def appeal_chat_support_ticket(ticket_id):
     my_id = request.chat_user['user_id']
     if not check_chat_rate_limit("support_ticket_appeal", f"user_{my_id}", max_requests=10, window_seconds=3600):
         return error_response("Too many appeal requests. Please try again later.", 429)
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     message = str(data.get('message') or '').strip()
     if len(message) < 10 or len(message) > 2000:
         return error_response("Please explain your appeal (10-2000 characters).", 400)
@@ -10374,7 +10534,7 @@ def create_public_chat_support_ticket():
     client_ip = get_client_ip_address()
     if not check_chat_rate_limit("support_public_create", client_ip, max_requests=5, window_seconds=3600):
         return error_response("Too many support requests. Please try again later.", 429)
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     payload, err = _validate_chat_support_payload(data, require_contact=True)
     if err:
         return error_response(err, 400)
@@ -10729,7 +10889,7 @@ def admin_reply_chat_support_ticket(ticket_id):
     err = _require_chat_support_admin()
     if err:
         return err
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     message = str(data.get('message') or '').strip()
     if not message or len(message) > 4000:
         return error_response("Please enter a reply (1-4000 characters).", 400)
@@ -10784,7 +10944,7 @@ def admin_update_chat_support_ticket(ticket_id):
     err = _require_chat_support_admin()
     if err:
         return err
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     new_status = str(data.get('status') or '').strip().lower()
     new_priority = str(data.get('priority') or '').strip().lower()
     resolution_note = data.get('resolution_note')
@@ -11100,7 +11260,7 @@ def post_chat_admin_reply(room_id):
     """Send an official admin/specialist reply into customer support room."""
     if denied := _require_chat_support_admin():
         return denied
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     message_text = (data.get('message') or '').strip()
     specialist_name = (data.get('specialist_name') or 'JDLX Senior Specialist (Verified)').strip()[:120]
     media_url = data.get('media_url')
@@ -11179,7 +11339,7 @@ def update_chat_admin_room_status(room_id):
     """Update room status ('active' | 'closed' | 'flagged') or assign specialist."""
     if denied := _require_chat_support_admin():
         return denied
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     new_status = data.get('status')
     specialist = data.get('assigned_specialist')
 
@@ -11601,7 +11761,7 @@ def update_chat_admin_settings():
     """Update Official Chat branding, logo URL, or reset to default."""
     if denied := _require_chat_config_admin():
         return denied
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     if 'official_chat_logo' in data:
         logo_val = str(data.get('official_chat_logo') or '').strip()
         if logo_val and not _is_safe_media_or_avatar_url(logo_val):
@@ -11875,7 +12035,7 @@ def update_chat_maintenance_mode():
     """
     if denied := _require_chat_config_admin():
         return denied
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     raw_enabled = data.get('enabled')
     if isinstance(raw_enabled, bool):
         enabled_val = raw_enabled
@@ -12019,11 +12179,8 @@ def upload_chat_logo():
 
     unique_filename = f"chat_logo_{secrets.token_hex(6)}_{filename}"
 
-    # 1. Save to disk in static/uploads
-    upload_folder = current_app.config.get('UPLOAD_FOLDER', os.path.join(os.path.dirname(__file__), 'static', 'uploads'))
-    _save_upload_file_to_disk(upload_folder, unique_filename, file_bytes, "[CHAT LOGO UPLOAD]")
-
-    # 2. Persist in uploaded_media and system_settings in a single fast, immediate DB transaction
+    # 1. Persist in uploaded_media and system_settings BEFORE writing to disk
+    # so a DB failure never leaves orphaned files on disk.
     media_url = signed_media_url(f"/static/uploads/{unique_filename}")
 
     def _link_brand_logo(cursor, db_conn):
@@ -12048,6 +12205,10 @@ def upload_chat_logo():
         after_insert=_link_brand_logo,
         retry_any_first_error=True,
     )
+
+    # 2. Save to disk in static/uploads after DB commit succeeds
+    upload_folder = current_app.config.get('UPLOAD_FOLDER', os.path.join(os.path.dirname(__file__), 'static', 'uploads'))
+    _save_upload_file_to_disk(upload_folder, unique_filename, file_bytes, "[CHAT LOGO UPLOAD]")
 
     # 3. Optional async/fast cloud mirror (done AFTER DB is committed and closed)
     try:
@@ -12095,7 +12256,7 @@ def chat_admin_login():
     if not check_chat_rate_limit("admin_login", client_ip, max_requests=10, window_seconds=300):
         return error_response("Too many login attempts. Please wait 5 minutes before trying again.", 429)
 
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     identifier = (data.get('username') or data.get('email') or '').strip()
     password = data.get('password') or ''
 
@@ -12745,6 +12906,8 @@ def chat_incoming_call():
     nowhere. Polled while the app is open; cheap indexed lookup.
     """
     my_id = request.chat_user['user_id']
+    if not _check_memory_rate_limit("call_incoming", f"user_{my_id}", max_requests=90, window_seconds=60):
+        return error_response("Too many call checks. Please slow down.", 429)
     now = int(time.time())
     conn = get_db()
     try:
@@ -13330,7 +13493,7 @@ def chat_room_screenshot_protection(room_id):
     if not check_chat_rate_limit("screenshot_protection", f"user_{my_id}", **_CALL_RATE_LIMIT):
         return error_response("Too many attempts. Please try again later.", 429)
 
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     # Legacy clients send {enabled} for the chat flag; newer clients send
     # chat_enabled / profile_enabled independently. Absent fields keep
     # their current values.
@@ -13398,7 +13561,7 @@ def chat_room_screenshot_alert(room_id):
     ):
         return success_response({}, "Alert rate limited")
 
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     kind = 'profile' if str(data.get('kind') or '') == 'profile' else 'chat'
 
     conn = get_db()
@@ -13439,7 +13602,7 @@ def chat_call_offer(room_id):
     if not check_chat_rate_limit("call_offer", f"user_{my_id}", **_CALL_RATE_LIMIT):
         return error_response("Too many call attempts. Please try again later.", 429)
 
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     call_type = str(data.get('call_type') or 'voice')
     if call_type not in ('voice', 'video'):
         call_type = 'voice'
@@ -13605,21 +13768,18 @@ def chat_call_offer(room_id):
         # Best-effort and off the request thread: a push failure must never
         # fail or delay the call offer itself.
         try:
-            import threading
             from notifications.notification_service import send_chat_call_push
 
-            threading.Thread(
-                target=send_chat_call_push,
-                kwargs={
-                    'chat_user_id': other_id,
-                    'call_id': call_id,
-                    'room_id': room_id,
-                    'call_type': call_type,
-                    'caller_name': caller_name or 'Someone',
-                    'caller_id': my_id,
-                },
-                daemon=True,
-            ).start()
+            submit_push_task(
+                send_chat_call_push,
+                priority='urgent',
+                chat_user_id=other_id,
+                call_id=call_id,
+                room_id=room_id,
+                call_type=call_type,
+                caller_name=caller_name or 'Someone',
+                caller_id=my_id,
+            )
         except Exception as push_err:
             logger.warning("Call push dispatch failed for %s: %s", other_id, push_err)
 
@@ -13637,7 +13797,7 @@ def chat_call_offer(room_id):
 def chat_call_answer(room_id):
     """Callee answers with an SDP answer, moving the call to 'active'."""
     my_id = request.chat_user['user_id']
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     # Unstripped for the same reason as the offer: the trailing CRLF is part of
     # a parseable SDP for Chrome.
     answer_sdp = str(data.get('answer_sdp') or '')
@@ -13795,7 +13955,7 @@ def chat_call_ice_candidate(room_id):
     matches the call and appends via json_insert.
     """
     my_id = request.chat_user['user_id']
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     raw = data.get('candidates')
     if raw is None:
         raw = [data.get('candidate')]
@@ -13895,7 +14055,7 @@ def chat_call_ice_candidate(room_id):
 def chat_call_end(room_id):
     """End/hangup a call. Marks the call row 'ended'."""
     my_id = request.chat_user['user_id']
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     requested_call_id = data.get('call_id')
     conn = get_db()
     try:
@@ -13957,14 +14117,15 @@ def chat_call_end(room_id):
 
             if was_ringing:
                 try:
-                    import threading
                     from notifications.notification_service import send_chat_call_ended_push
 
-                    threading.Thread(
-                        target=send_chat_call_ended_push,
-                        args=(peer_id, call_id, room_id),
-                        daemon=True,
-                    ).start()
+                    submit_push_task(
+                        send_chat_call_ended_push,
+                        peer_id,
+                        call_id,
+                        room_id,
+                        priority='urgent',
+                    )
                 except Exception as push_err:
                     logger.debug("Call end push skipped for %s: %s", peer_id, push_err)
         return success_response(None, "Call ended")
@@ -13985,7 +14146,7 @@ def chat_call_rejoin(room_id):
     my_id = request.chat_user['user_id']
     if not check_chat_rate_limit("call_rejoin", f"user_{my_id}", **_CALL_RATE_LIMIT):
         return error_response("Too many call attempts. Please try again later.", 429)
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     conn = get_db()
     try:
         cursor = conn.cursor()
@@ -14028,6 +14189,8 @@ def chat_call_rejoin(room_id):
 def chat_call_state(room_id):
     """Current call state for a room (polled by the callee / both peers)."""
     my_id = request.chat_user['user_id']
+    if not _check_memory_rate_limit("call_state", f"user_{my_id}", max_requests=120, window_seconds=60):
+        return error_response("Too many call checks. Please slow down.", 429)
     conn = get_db()
     try:
         cursor = conn.cursor()
@@ -14190,7 +14353,7 @@ def chat_live_location_start(room_id):
     my_id = request.chat_user['user_id']
     if not check_chat_rate_limit("live_location_start", f"user_{my_id}", max_requests=10, window_seconds=60):
         return error_response("Too many live location attempts. Please try again later.", 429)
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     session_id = _live_location_session_id(data)
     if not session_id:
         return error_response("Invalid session_id", 400)
@@ -14266,7 +14429,7 @@ def chat_live_location_update(room_id):
     my_id = request.chat_user['user_id']
     if not check_chat_rate_limit("live_location_update", f"user_{my_id}", max_requests=30, window_seconds=60):
         return error_response("Too many location updates. Please try again later.", 429)
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     session_id = _live_location_session_id(data)
     if not session_id:
         return error_response("Invalid session_id", 400)
@@ -14317,7 +14480,7 @@ def chat_live_location_stop(room_id):
     my_id = request.chat_user['user_id']
     if not check_chat_rate_limit("live_location_stop", f"user_{my_id}", max_requests=10, window_seconds=60):
         return error_response("Too many live location attempts. Please try again later.", 429)
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     session_id = _live_location_session_id(data)
     if not session_id:
         return error_response("Invalid session_id", 400)
@@ -14536,7 +14699,7 @@ def chat_direct_poll_start(room_id):
     my_id = request.chat_user['user_id']
     if not check_chat_rate_limit("direct_poll_start", f"user_{my_id}", max_requests=10, window_seconds=60):
         return error_response("Too many poll attempts. Please try again later.", 429)
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     size = data.get('size')
     payload = data.get('payload')
     hours = data.get('hours')
@@ -14589,7 +14752,7 @@ def chat_direct_poll_vote(room_id):
     my_id = request.chat_user['user_id']
     if not check_chat_rate_limit("direct_poll_vote", f"user_{my_id}", max_requests=60, window_seconds=60):
         return error_response("Too many poll updates. Please try again later.", 429)
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
 
     conn = get_db()
     try:
@@ -14633,7 +14796,7 @@ def chat_direct_poll_close(room_id):
     my_id = request.chat_user['user_id']
     if not check_chat_rate_limit("direct_poll_close", f"user_{my_id}", max_requests=10, window_seconds=60):
         return error_response("Too many poll attempts. Please try again later.", 429)
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
 
     conn = get_db()
     try:
@@ -14842,23 +15005,20 @@ def _group_call_notify_invitees(gc, invitee_ids, initiator_name, group_name):
         "group_name": group_name,
     })
     try:
-        import threading
         from notifications.notification_service import send_chat_call_push
         for uid in invitee_ids:
-            threading.Thread(
-                target=send_chat_call_push,
-                kwargs={
-                    'chat_user_id': uid,
-                    'call_id': gc['id'],
-                    'room_id': gc['room_id'],
-                    'call_type': gc['call_type'],
-                    'caller_name': initiator_name or 'Someone',
-                    'caller_id': gc['initiator_id'],
-                    'group_call_id': gc['id'],
-                    'group_name': group_name,
-                },
-                daemon=True,
-            ).start()
+            submit_push_task(
+                send_chat_call_push,
+                priority='urgent',
+                chat_user_id=uid,
+                call_id=gc['id'],
+                room_id=gc['room_id'],
+                call_type=gc['call_type'],
+                caller_name=initiator_name or 'Someone',
+                caller_id=gc['initiator_id'],
+                group_call_id=gc['id'],
+                group_name=group_name,
+            )
     except Exception as push_err:
         logger.warning("Group call push dispatch failed: %s", push_err)
 
@@ -14989,7 +15149,7 @@ def chat_group_call_start(room_id):
     my_id = request.chat_user['user_id']
     if not check_chat_rate_limit("group_call_offer", f"user_{my_id}", **_CALL_RATE_LIMIT):
         return error_response("Too many call attempts. Please try again later.", 429)
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     call_type = str(data.get('call_type') or 'voice')
     if call_type not in ('voice', 'video'):
         call_type = 'voice'
@@ -15057,7 +15217,7 @@ def chat_group_call_invite(room_id, group_call_id):
     my_id = request.chat_user['user_id']
     if not check_chat_rate_limit("group_call_invite", f"user_{my_id}", max_requests=20, window_seconds=60):
         return error_response("Too many invite attempts. Please wait a moment.", 429)
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     invitees = _group_call_parse_invitees(data, my_id)
     if invitees is None:
         return error_response("participant_ids must be a list", 400)
@@ -15230,7 +15390,7 @@ def chat_group_call_signal(room_id, group_call_id):
     my_id = request.chat_user['user_id']
     if not check_chat_rate_limit("group_call_signal", f"user_{my_id}", max_requests=240, window_seconds=60):
         return error_response("Too many call signals. Please wait a moment.", 429)
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     kind = str(data.get('kind') or '')
     if kind not in ('offer', 'answer', 'ice', 'media'):
         return error_response("Invalid signal kind", 400)
@@ -15412,6 +15572,8 @@ def chat_group_call_state(room_id, group_call_id):
     """Session snapshot + signals since ?since=<id> (poll fallback; join via
     broadcast hints on the chat_user channel like 1:1 calls)."""
     my_id = request.chat_user['user_id']
+    if not _check_memory_rate_limit("group_call_state", f"user_{my_id}", max_requests=120, window_seconds=60):
+        return error_response("Too many call checks. Please slow down.", 429)
     conn = get_db()
     try:
         cursor = conn.cursor()

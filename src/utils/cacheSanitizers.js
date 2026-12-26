@@ -155,6 +155,25 @@ export function sanitizeCachedFriend(f) {
   }
 }
 
+/**
+ * Strict allowlist for the offline display profile snapshot so the app can
+ * open saved chats without mobile data (WhatsApp-style). Tokens, secrets,
+ * keys, emails, and phone numbers are NEVER persisted here.
+ */
+export function sanitizeCachedUser(u) {
+  if (!u || typeof u !== 'object' || u.id == null) return null
+  return {
+    id: u.id,
+    name: typeof u.name === 'string' ? u.name : '',
+    username: typeof u.username === 'string' ? u.username : '',
+    profile_image: typeof u.profile_image === 'string' ? u.profile_image : null,
+    bio: typeof u.bio === 'string' ? u.bio : '',
+    gender: typeof u.gender === 'string' ? u.gender : '',
+    role: typeof u.role === 'string' ? u.role : 'user',
+    has_key_backup: Boolean(u.has_key_backup),
+  }
+}
+
 export function parseClearWatermarkHeader(headersOrValue) {
   if (headersOrValue == null) return 0
   const raw = typeof headersOrValue?.get === 'function'

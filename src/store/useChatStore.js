@@ -51,6 +51,7 @@ import {
   sanitizeCachedConversation,
   sanitizeCachedFriend,
   sanitizeCachedMessage,
+  sanitizeCachedUser,
 } from '../utils/cacheSanitizers'
 import { clearAccountPrefKeys, writePushPausedPref } from '../utils/accountPrefsStorage'
 import { readMutedRoomsFromStorage } from '../utils/liveNotificationContext'
@@ -967,6 +968,44 @@ let callIceServersPromise = null
 // Cache ONLY strict allowlisted metadata + verified ciphertext at rest.
 // Secrets and keys (e2e_secret, room_key, contact_public_key, sender/recipient keys)
 // and plaintext messages are never persisted to localStorage.
+const CACHED_USER_KEY = 'jdlx_chat_cached_user'
+
+const getCachedUser = () => {
+  try {
+    const raw = localStorage.getItem(CACHED_USER_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    const sanitized = sanitizeCachedUser(parsed)
+    if (!sanitized) {
+      localStorage.removeItem(CACHED_USER_KEY)
+      return null
+    }
+    const serialized = JSON.stringify(sanitized)
+    if (serialized !== raw) localStorage.setItem(CACHED_USER_KEY, serialized)
+    return sanitized
+  } catch {
+    return null
+  }
+}
+
+const setCachedUser = (user) => {
+  const sanitized = sanitizeCachedUser(user)
+  if (!sanitized) return
+  try {
+    localStorage.setItem(CACHED_USER_KEY, JSON.stringify(sanitized))
+  } catch {
+    /* ignore */
+  }
+}
+
+const clearCachedUser = () => {
+  try {
+    localStorage.removeItem(CACHED_USER_KEY)
+  } catch {
+    /* ignore */
+  }
+}
+
 const getCachedConversations = (userId) => {
   if (!userId) return []
   try {
@@ -1731,6 +1770,9 @@ async function ensureLocalIdentity(get, set) {
         identity = await restoreIdentityFromJwkString(uid, backup, { extractable: false })
       }
       if (!identity?.privateKey) {
+        // Offline sessions must never mint a fresh keypair before checking the
+        // server for an existing Recovery PIN backup.
+        if (!get().chatToken) return null
         // Born extractable on purpose: the first Recovery PIN setup must be
         // able to back up THIS key (saveRecoveryPin then hardens the local
         // copy to non-extractable). A non-extractable newborn could only be
@@ -1766,6 +1808,7 @@ async function ensureLocalIdentity(get, set) {
 export const useChatStore = create((set, get) => ({
   chatToken: null,
   chatUser: null,
+  offlineSession: false,
   // Hydrated from utils/appLock persistence at creation so a cold load
   // with the lock on renders locked on the very first frame (no unlocked
   // flash). appLockPin is a boolean marker only — the PIN itself is never
@@ -2035,19 +2078,78 @@ export const useChatStore = create((set, get) => ({
   hydrateChatSession: async () => {
     const epoch = getChatSessionEpoch()
     const stale = () => epoch !== getChatSessionEpoch() || chatRestoreBlocked()
+    const enterOfflineSessionIfCached = () => {
+      if (stale() || !hasStoredChatSessionHint()) return false
+      const cachedUser = getCachedUser()
+      if (!cachedUser?.id) return false
+      const uid = cachedUser.id
+      const cachedConvs = getCachedConversations(uid)
+      const cachedFriends = getCachedFriends(uid)
+      const cachedRoomId = getCachedActiveRoomId(uid)
+      let cachedActiveConv = null
+      let cachedMsgs = []
+      if (cachedConvs.length > 0 && isDesktopViewport()) {
+        if (cachedRoomId) {
+          cachedActiveConv = cachedConvs.find((c) => sameId(c.id, cachedRoomId)) || null
+        }
+        if (!cachedActiveConv) cachedActiveConv = cachedConvs[0]
+        if (cachedActiveConv && isChatLocked(uid, cachedActiveConv.id) && !isChatUnlockedInSession(cachedActiveConv.id)) {
+          cachedActiveConv = null
+        }
+        if (cachedActiveConv) {
+          cachedMsgs = getCachedMessages(uid, cachedActiveConv.id)
+        }
+      }
+      const nextActiveConv = get().activeConversation || cachedActiveConv
+      const nextActiveRoomId = get().activeRoomId || nextActiveConv?.id || null
+      const nextConvs = get().conversations.length > 0 ? get().conversations : cachedConvs
+      const nextFriends = get().friends.length > 0 ? get().friends : cachedFriends
+      const nextMessages = get().messages.length > 0 ? get().messages : cachedMsgs
+      set({
+        chatToken: null,
+        chatUser: get().chatUser?.id && sameId(get().chatUser.id, uid) ? get().chatUser : cachedUser,
+        offlineSession: true,
+        authHydrating: false,
+        sessionReconnectPending: true,
+        conversations: nextConvs,
+        conversationsLoaded: nextConvs.length > 0 || get().conversationsLoaded,
+        friends: nextFriends,
+        activeConversation: nextActiveConv,
+        activeRoomId: nextActiveRoomId,
+        messages: nextMessages,
+        messagesLoading: false,
+        messagesHasMore: nextMessages.length > 0 || get().messagesHasMore,
+      })
+      ensureLocalIdentity(get, set).catch(() => {})
+      return true
+    }
+
     if (chatRestoreBlocked()) {
-      set({ authHydrating: false, sessionReconnectPending: false })
+      clearCachedUser()
+      set({ authHydrating: false, offlineSession: false, sessionReconnectPending: false })
       return false
     }
     if (get().chatToken && get().chatUser) {
-      if (get().authHydrating || get().sessionReconnectPending) {
-        set({ authHydrating: false, sessionReconnectPending: false })
+      if (get().authHydrating || get().sessionReconnectPending || get().offlineSession) {
+        set({ authHydrating: false, offlineSession: false, sessionReconnectPending: false })
       }
       return true
     }
     // The PWA entry route is worth a cookie check, but is not evidence of
     // prior sign-in. Native storage can independently signal a pending retry.
     const hadSessionMarker = hasStoredChatSessionHint()
+    // Fast 0ms WhatsApp-style offline launch: if the device reports offline
+    // and holds a cached display profile + session marker, enter saved chats
+    // immediately instead of hanging on a network request.
+    if (
+      hadSessionMarker &&
+      !getMemoryChatToken() &&
+      typeof navigator !== 'undefined' &&
+      navigator.onLine === false &&
+      enterOfflineSessionIfCached()
+    ) {
+      return false
+    }
     // A previous attempt in this document may already hold a valid access
     // token (refresh succeeded but the /session user lookup failed
     // transiently). Reuse it before rotating again: re-validating the token
@@ -2077,17 +2179,22 @@ export const useChatStore = create((set, get) => ({
           // session, do not fall through into bootstrapChatSession() (which
           // would see no hint/token and re-arm sessionReconnectPending=true).
           if (res.status === 401 && !getMemoryChatToken() && !hasStoredChatSessionHint()) {
-            set({ chatToken: null, chatUser: null, authHydrating: false, sessionReconnectPending: false })
+            clearCachedUser()
+            set({ chatToken: null, chatUser: null, offlineSession: false, authHydrating: false, sessionReconnectPending: false })
             return false
           }
           // Explicitly rejected: fall through to bootstrap refresh below.
         } else {
-          set({ authHydrating: false, sessionReconnectPending: Boolean(hadSessionMarker) })
+          if (!enterOfflineSessionIfCached()) {
+            set({ authHydrating: false, sessionReconnectPending: Boolean(hadSessionMarker) })
+          }
           return false
         }
       } catch {
         if (stale()) return false
-        set({ authHydrating: false, sessionReconnectPending: Boolean(hadSessionMarker) })
+        if (!enterOfflineSessionIfCached()) {
+          set({ authHydrating: false, sessionReconnectPending: Boolean(hadSessionMarker) })
+        }
         return false
       }
     }
@@ -2125,21 +2232,25 @@ export const useChatStore = create((set, get) => ({
         if (userLookupExplicitFailure) {
           clearMemoryChatToken()
           setChatSessionHint(false)
+          clearCachedUser()
           clearNativeRefreshToken().catch(() => {})
-          set({ chatToken: null, chatUser: null, authHydrating: false, sessionReconnectPending: false })
+          set({ chatToken: null, chatUser: null, offlineSession: false, authHydrating: false, sessionReconnectPending: false })
           return false
         }
         // Refresh succeeded (token is in memory) but /chat/auth/session had a transient failure:
         // preserve the session instead of throwing the user back to /login.
-        set({ authHydrating: false, sessionReconnectPending: true })
+        if (!enterOfflineSessionIfCached()) {
+          set({ authHydrating: false, sessionReconnectPending: true })
+        }
         return false
       }
       if (result?.isExplicitAuthFailure) {
         clearMemoryChatToken()
         setChatSessionHint(false)
+        clearCachedUser()
         clearNativeRefreshToken().catch(() => {})
-        set({ chatToken: null, chatUser: null, authHydrating: false, sessionReconnectPending: false })
-      } else {
+        set({ chatToken: null, chatUser: null, offlineSession: false, authHydrating: false, sessionReconnectPending: false })
+      } else if (!enterOfflineSessionIfCached()) {
         set({
           authHydrating: false,
           sessionReconnectPending: Boolean(hadSessionMarker || result?.retryNative),
@@ -2147,10 +2258,12 @@ export const useChatStore = create((set, get) => ({
       }
     } catch {
       if (stale()) return false
-      set({
-        authHydrating: false,
-        sessionReconnectPending: Boolean(hadSessionMarker),
-      })
+      if (!enterOfflineSessionIfCached()) {
+        set({
+          authHydrating: false,
+          sessionReconnectPending: Boolean(hadSessionMarker),
+        })
+      }
     }
     return false
   },
@@ -2197,6 +2310,7 @@ export const useChatStore = create((set, get) => ({
         }
         if (changed || (hasBackup && !get().identityHasBackup)) {
           const mergedUser = { ...latestUser, ...freshUser }
+          setCachedUser(mergedUser)
           set({
             chatUser: mergedUser,
             ...(hasBackup ? { identityHasBackup: true } : {}),
@@ -2218,6 +2332,7 @@ export const useChatStore = create((set, get) => ({
     setMemoryChatToken(token, user?.id)
     scrubLegacyAuthStorage()
     setChatSessionHint(Boolean(token && user))
+    if (token && user?.id) setCachedUser(user)
 
     const previousUserId = get().chatUser?.id
     const userChanged = Boolean(user?.id && previousUserId && !sameId(user.id, previousUserId))
@@ -2243,6 +2358,9 @@ export const useChatStore = create((set, get) => ({
 
     if (userChanged || !uid) clearPendingMedia()
     if (userChanged) {
+      import('../utils/shareTarget')
+        .then((m) => m.clearPendingDeviceShare?.())
+        .catch(() => {})
       roomMessagesInFlightByRoom.clear()
       roomMessagesQueuedByRoom.clear()
       roomCallsInFlightByRoom.clear()
@@ -2303,6 +2421,7 @@ export const useChatStore = create((set, get) => ({
     set({
       chatToken: token || null,
       chatUser: user || null,
+      offlineSession: false,
       authHydrating: false,
       sessionReconnectPending: false,
       identityHasBackup: nextIdentityHasBackup,
@@ -2476,12 +2595,17 @@ export const useChatStore = create((set, get) => ({
       clearIdentity(uid).catch(() => {})
     }
     clearSwNotificationMeta().catch(() => {})
+    import('../utils/shareTarget')
+      .then((m) => m.clearPendingDeviceShare?.())
+      .catch(() => {})
     endChatSession(token, scope).catch(() => {})
     if (isManual || scope !== 'local') notifyCrossTabLogout()
+    clearCachedUser()
     scrubLegacyLocalVaultStorage()
     set({
       chatToken: null,
       chatUser: null,
+      offlineSession: false,
       authHydrating: false,
       sessionReconnectPending: false,
       activeRoom: null,
@@ -10325,10 +10449,17 @@ if (typeof window !== 'undefined') {
       return
     }
     setMemoryChatToken(data.chat_token, data.user?.id)
-    useChatStore.setState((state) => ({
-      chatToken: data.chat_token,
-      chatUser: userFromTokenRefresh(state.chatUser, data.user)
-    }))
+    useChatStore.setState((state) => {
+      const nextUser = userFromTokenRefresh(state.chatUser, data.user)
+      if (nextUser?.id) setCachedUser(nextUser)
+      return {
+        chatToken: data.chat_token,
+        chatUser: nextUser,
+        offlineSession: false,
+        authHydrating: false,
+        sessionReconnectPending: false,
+      }
+    })
   })
 
   window.addEventListener('jdlx:chat-session-expired', () => {

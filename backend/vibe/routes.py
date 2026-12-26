@@ -21,15 +21,17 @@ import datetime
 import hashlib
 import json as _json
 import logging
+import os
 import re
 import sqlite3
+import tempfile
 import uuid
 from urllib.parse import urlparse
 
 from flask import Blueprint, request
 
 from chat_routes import admin_token_required, chat_token_required
-from utils.response_utils import error_response, success_response
+from utils.response_utils import error_response, success_response, json_dict_body
 from vibe.b2_storage import BackblazeB2Client, VibeStorageError, validate_object_key
 from vibe.config import (
     ALLOWED_AUDIO_MIME_TYPES,
@@ -44,6 +46,7 @@ from vibe.config import (
 from vibe.db import (
     VibeDatabaseUnavailable,
     check_vibe_db_connectivity,
+    execute_atomic,
     open_vibe_connection,
     row_to_dict,
 )
@@ -476,25 +479,31 @@ def _perform_single_openverse_import(
     conn.commit()
 
     uploaded_key: str | None = None
+    tmp_path: str | None = None
     b2 = BackblazeB2Client(b2_cfg)
     try:
+        conn.close()
+        conn = None
         ov = OpenverseClient()
         meta = ov.get_track(openverse_id)
         license_check = ov.verify_source_license(meta)
 
+        conn = _open_ready_vibe_db()
         conn.execute(
             "UPDATE vibe_import_jobs SET state = 'importing', updated_at = ? WHERE id = ?",
             (_utc_now_iso(), job_id),
         )
         conn.commit()
+        conn.close()
+        conn = None
 
-        audio_bytes, ext, mime_type = ov.download_verified_audio(
+        tmp_path, size_bytes, audio_sha256, ext, mime_type = ov.download_verified_audio_to_tempfile(
             meta["audio_url"],
             max_bytes=max_import_bytes,
         )
 
         # Duplicate audio content check via SHA-256 before uploading to B2.
-        audio_sha256 = hashlib.sha256(audio_bytes).hexdigest()
+        conn = _open_ready_vibe_db()
         dup_hash = conn.execute(
             "SELECT id, status, title FROM vibe_tracks WHERE audio_sha256 = ? LIMIT 1",
             (audio_sha256,),
@@ -513,13 +522,17 @@ def _perform_single_openverse_import(
                     data={"track_id": dup_hash[0], "status": dup_hash[1]},
                 )
             )
+        conn.close()
+        conn = None
 
         track_id = str(uuid.uuid4())
         dt = datetime.datetime.now(datetime.timezone.utc)
         object_key = f"tracks/{dt.year:04d}/{dt.month:02d}/{track_id}.{ext}"
-        uploaded = b2.put_audio_object(
+        uploaded = b2.put_audio_file(
             object_key,
-            audio_bytes,
+            tmp_path,
+            size_bytes,
+            audio_sha256,
             mime_type,
             metadata={
                 "vibe-track-id": track_id,
@@ -529,6 +542,7 @@ def _perform_single_openverse_import(
         )
         uploaded_key = uploaded["object_key"]
 
+        conn = _open_ready_vibe_db()
         now_done = _utc_now_iso()
         license_id = str(uuid.uuid4())
         safe_meta_subset = {
@@ -636,6 +650,8 @@ def _perform_single_openverse_import(
             )
         )
     except (OpenverseLicenseError, OpenverseSSRFError) as exc:
+        if conn is None:
+            conn = _open_ready_vibe_db()
         conn.execute(
             "UPDATE vibe_import_jobs SET state = 'rejected', error_message = ?, updated_at = ? WHERE id = ?",
             (str(exc)[:300], _utc_now_iso(), job_id),
@@ -644,6 +660,8 @@ def _perform_single_openverse_import(
         _audit(conn, admin_id, "vibe_track_import", "openverse", openverse_id, str(exc)[:200], status="rejected")
         return _attach_no_store(error_response(str(exc), 400))
     except OpenverseRateLimitError as exc:
+        if conn is None:
+            conn = _open_ready_vibe_db()
         conn.execute(
             "UPDATE vibe_import_jobs SET state = 'failed', error_message = ?, updated_at = ? WHERE id = ?",
             (str(exc)[:300], _utc_now_iso(), job_id),
@@ -656,6 +674,8 @@ def _perform_single_openverse_import(
                 b2.delete_object(uploaded_key)
             except Exception:
                 logger.warning("Failed to rollback B2 object %s after import error", uploaded_key)
+        if conn is None:
+            conn = _open_ready_vibe_db()
         conn.execute(
             "UPDATE vibe_import_jobs SET state = 'failed', error_message = ?, updated_at = ? WHERE id = ?",
             (str(exc)[:300] or type(exc).__name__, _utc_now_iso(), job_id),
@@ -670,6 +690,14 @@ def _perform_single_openverse_import(
             except Exception:
                 logger.warning("Failed to rollback B2 object %s after DB error", uploaded_key)
         raise
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        if conn is not None:
+            conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1641,7 +1669,7 @@ def admin_openverse_import_single():
     if not check_vibe_rate_limit("vibe_admin_import", str(admin_id), max_requests=6, window_seconds=60):
         return _attach_no_store(error_response("Import rate limit reached. Please slow down.", 429))
 
-    body = request.get_json(silent=True) or {}
+    body = json_dict_body(request)
     if any(k in body for k in ("url", "audio_url", "source_url", "remote_url")):
         return _attach_no_store(
             error_response("Arbitrary remote URL imports are forbidden. Supply openverse_id only.", 400)
@@ -1740,10 +1768,16 @@ def _store_verified_pending_track(
     conn.commit()
 
     uploaded_key: str | None = None
+    tmp_path: str | None = None
     b2 = BackblazeB2Client(b2_cfg)
     try:
-        audio_bytes, ext, mime_type = OpenverseClient().download_verified_audio(audio_url, max_bytes=max_import_bytes)
-        audio_sha256 = hashlib.sha256(audio_bytes).hexdigest()
+        conn.close()
+        conn = None
+        tmp_path, size_bytes, audio_sha256, ext, mime_type = OpenverseClient().download_verified_audio_to_tempfile(
+            audio_url,
+            max_bytes=max_import_bytes,
+        )
+        conn = _open_ready_vibe_db()
         dup_hash = conn.execute(
             "SELECT id, status FROM vibe_tracks WHERE audio_sha256 = ? LIMIT 1",
             (audio_sha256,),
@@ -1757,18 +1791,23 @@ def _store_verified_pending_track(
             return _attach_no_store(
                 error_response("Duplicate audio content already exists in catalogue", 409, data={"track_id": dup_hash[0]})
             )
+        conn.close()
+        conn = None
 
         track_id = str(uuid.uuid4())
         dt = datetime.datetime.now(datetime.timezone.utc)
         object_key = f"tracks/{dt.year:04d}/{dt.month:02d}/{track_id}.{ext}"
-        uploaded = b2.put_audio_object(
+        uploaded = b2.put_audio_file(
             object_key,
-            audio_bytes,
+            tmp_path,
+            size_bytes,
+            audio_sha256,
             mime_type,
             metadata={"vibe-track-id": track_id, "source-provider": provider, "license": license_code},
         )
         uploaded_key = uploaded["object_key"]
 
+        conn = _open_ready_vibe_db()
         now_done = _utc_now_iso()
         conn.execute(
             """
@@ -1856,6 +1895,8 @@ def _store_verified_pending_track(
             )
         )
     except (OpenverseLicenseError, OpenverseSSRFError) as exc:
+        if conn is None:
+            conn = _open_ready_vibe_db()
         conn.execute(
             "UPDATE vibe_import_jobs SET state = 'rejected', error_message = ?, updated_at = ? WHERE id = ?",
             (str(exc)[:300], _utc_now_iso(), job_id),
@@ -1868,6 +1909,8 @@ def _store_verified_pending_track(
                 b2.delete_object(uploaded_key)
             except Exception:
                 logger.warning("Failed to rollback B2 object %s", uploaded_key)
+        if conn is None:
+            conn = _open_ready_vibe_db()
         conn.execute(
             "UPDATE vibe_import_jobs SET state = 'failed', error_message = ?, updated_at = ? WHERE id = ?",
             (str(exc)[:300] or type(exc).__name__, _utc_now_iso(), job_id),
@@ -1881,6 +1924,14 @@ def _store_verified_pending_track(
             except Exception:
                 logger.warning("Failed to rollback B2 object %s", uploaded_key)
         raise
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        if conn is not None:
+            conn.close()
 
 
 @vibe_bp.get("/admin/sources/wikimedia/search")
@@ -1906,7 +1957,7 @@ def admin_wikimedia_import_single():
     denied = _require_vibe_permission("vibe.import")
     if denied:
         return denied
-    body = request.get_json(silent=True) or {}
+    body = json_dict_body(request)
     if any(k in body for k in ("url", "audio_url", "source_url", "remote_url")):
         return _attach_no_store(error_response("Arbitrary URL imports are forbidden. Supply file_title only.", 400))
     file_title = str(body.get("file_title") or "").strip()
@@ -1957,7 +2008,7 @@ def admin_archive_import_single():
     denied = _require_vibe_permission("vibe.import")
     if denied:
         return denied
-    body = request.get_json(silent=True) or {}
+    body = json_dict_body(request)
     if any(k in body for k in ("url", "audio_url", "source_url", "remote_url")):
         return _attach_no_store(error_response("Arbitrary URL imports are forbidden. Supply identifier and filename only.", 400))
     identifier = str(body.get("identifier") or "").strip()
@@ -2010,7 +2061,7 @@ def admin_incompetech_import_single():
     denied = _require_vibe_permission("vibe.import")
     if denied:
         return denied
-    body = request.get_json(silent=True) or {}
+    body = json_dict_body(request)
     if any(k in body for k in ("url", "audio_url", "source_url", "remote_url")):
         return _attach_no_store(error_response("Arbitrary URL imports are forbidden. Supply filename only.", 400))
     filename = str(body.get("filename") or "").strip()
@@ -2155,6 +2206,7 @@ def admin_upload_audio_track():
 
     conn = None
     uploaded_key: str | None = None
+    tmp_path: str | None = None
     b2 = None
     job_id = None
     try:
@@ -2168,22 +2220,27 @@ def admin_upload_audio_track():
             return _attach_no_store(error_response("Backblaze B2 is not configured yet.", 503))
 
         max_import_bytes = min(b2_cfg.max_import_bytes, int(settings["max_import_mb"]) * 1024 * 1024)
-        chunks: list[bytes] = []
+        hasher = hashlib.sha256()
+        header = bytearray()
         total = 0
-        while True:
-            chunk = upload_file.stream.read(65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_import_bytes:
-                max_mb = max(1, int(max_import_bytes // (1024 * 1024)))
-                return _attach_no_store(error_response(f"Audio file exceeds the {max_mb} MB upload limit.", 413))
-            chunks.append(chunk)
-        audio_bytes = b"".join(chunks)
-        if not audio_bytes:
+        with tempfile.NamedTemporaryFile(prefix="jdlx_vibe_ul_", suffix=".bin", delete=False) as tmp:
+            tmp_path = tmp.name
+            while True:
+                chunk = upload_file.stream.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_import_bytes:
+                    max_mb = max(1, int(max_import_bytes // (1024 * 1024)))
+                    return _attach_no_store(error_response(f"Audio file exceeds the {max_mb} MB upload limit.", 413))
+                if len(header) < 32:
+                    header.extend(chunk[: 32 - len(header)])
+                hasher.update(chunk)
+                tmp.write(chunk)
+        if total <= 0:
             return _attach_no_store(error_response("Uploaded audio file is empty.", 400))
 
-        ext = sniff_audio_extension(audio_bytes[:32])
+        ext = sniff_audio_extension(bytes(header))
         if not ext:
             return _attach_no_store(
                 error_response(
@@ -2197,7 +2254,7 @@ def admin_upload_audio_track():
         if client_ct in ALLOWED_AUDIO_MIME_TYPES and ALLOWED_AUDIO_MIME_TYPES[client_ct] == ext:
             canonical_mime = client_ct
 
-        audio_sha256 = hashlib.sha256(audio_bytes).hexdigest()
+        audio_sha256 = hasher.hexdigest()
         safe_orig_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(upload_file.filename or f"track.{ext}"))[:80]
         source_track_id = f"{safe_orig_name}:{audio_sha256[:12]}"
 
@@ -2222,17 +2279,21 @@ def admin_upload_audio_track():
                 (id, provider, provider_track_id, requested_by_admin_id, state, bytes_downloaded, created_at, updated_at)
             VALUES (?, 'manual_upload', ?, ?, 'importing', ?, ?, ?)
             """,
-            (job_id, source_track_id, admin_id, len(audio_bytes), now, now),
+            (job_id, source_track_id, admin_id, total, now, now),
         )
         conn.commit()
+        conn.close()
+        conn = None
 
         track_id = str(uuid.uuid4())
         dt = datetime.datetime.now(datetime.timezone.utc)
         object_key = f"tracks/{dt.year:04d}/{dt.month:02d}/{track_id}.{ext}"
         b2 = BackblazeB2Client(b2_cfg)
-        uploaded = b2.put_audio_object(
+        uploaded = b2.put_audio_file(
             object_key,
-            audio_bytes,
+            tmp_path,
+            total,
+            audio_sha256,
             canonical_mime,
             metadata={
                 "vibe-track-id": track_id,
@@ -2241,6 +2302,8 @@ def admin_upload_audio_track():
             },
         )
         uploaded_key = uploaded["object_key"]
+
+        conn = _open_ready_vibe_db()
 
         note_parts = ["Uploaded via Admin Panel."]
         if comp_declared and rec_declared:
@@ -2356,6 +2419,11 @@ def admin_upload_audio_track():
                 b2.delete_object(uploaded_key)
             except Exception:
                 logger.warning("Failed to rollback B2 object %s after upload error", uploaded_key)
+        if conn is None and job_id:
+            try:
+                conn = _open_ready_vibe_db()
+            except Exception:
+                conn = None
         if conn is not None and job_id:
             try:
                 conn.execute(
@@ -2376,6 +2444,11 @@ def admin_upload_audio_track():
                 logger.warning("Failed to rollback B2 object %s after DB error", uploaded_key)
         return _attach_no_store(error_response("JDLX Vibe database is temporarily unavailable.", 503))
     finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
         if conn is not None:
             conn.close()
 
@@ -2944,7 +3017,7 @@ def admin_update_track_metadata(track_id: str):
     if not safe_id:
         return _attach_no_store(error_response("Invalid track ID", 400))
 
-    body = request.get_json(silent=True) or {}
+    body = json_dict_body(request)
     updates: list[str] = []
     params: list[object] = []
 
@@ -3093,7 +3166,7 @@ def admin_verify_track_license(track_id: str):
     if not safe_id:
         return _attach_no_store(error_response("Invalid track ID", 400))
 
-    body = request.get_json(silent=True) or {}
+    body = json_dict_body(request)
     new_status = str(body.get("license_status") or "").strip().lower()
     if new_status not in _ALLOWED_LICENSE_STATUS_UPDATES:
         return _attach_no_store(error_response("license_status must be verified, rejected, or revoked", 400))
@@ -3132,53 +3205,59 @@ def admin_verify_track_license(track_id: str):
         except ValueError as exc:
             return _attach_no_store(error_response(str(exc), 400))
         now = _utc_now_iso()
-        conn.execute(
-            """
-            UPDATE vibe_track_licenses
-            SET license_status = ?, usage_mask = ?, verified_by_admin_id = ?, verified_at = ?,
-                verification_notes = COALESCE(?, verification_notes),
-                rights_holder = COALESCE(?, rights_holder),
-                composition_verified = ?, recording_verified = ?, updated_at = ?
-            WHERE track_id = ?
-            """,
+        verified_flag = 1 if (new_status == "verified" and comp_ok) else 0
+        rec_flag = 1 if (new_status == "verified" and rec_ok) else 0
+        tx_statements = [
             (
-                new_status,
-                usage_mask,
-                admin_id,
-                now,
-                notes,
-                rights_holder,
-                1 if (new_status == "verified" and comp_ok) else 0,
-                1 if (new_status == "verified" and rec_ok) else 0,
-                now,
-                safe_id,
+                """
+                UPDATE vibe_track_licenses
+                SET license_status = ?, usage_mask = ?, verified_by_admin_id = ?, verified_at = ?,
+                    verification_notes = COALESCE(?, verification_notes),
+                    rights_holder = COALESCE(?, rights_holder),
+                    composition_verified = ?, recording_verified = ?, updated_at = ?
+                WHERE track_id = ?
+                """,
+                (
+                    new_status,
+                    usage_mask,
+                    admin_id,
+                    now,
+                    notes,
+                    rights_holder,
+                    verified_flag,
+                    rec_flag,
+                    now,
+                    safe_id,
+                ),
             ),
-        )
-        conn.execute(
-            """
-            UPDATE vibe_tracks
-            SET rights_holder = COALESCE(?, rights_holder),
-                composition_verified = ?, recording_verified = ?, updated_at = ?
-            WHERE id = ?
-            """,
             (
-                rights_holder,
-                1 if (new_status == "verified" and comp_ok) else 0,
-                1 if (new_status == "verified" and rec_ok) else 0,
-                now,
-                safe_id,
-            ),
-        )
-        if new_status in ("rejected", "revoked"):
-            conn.execute(
                 """
                 UPDATE vibe_tracks
-                SET status = 'rejected', is_active = 0, rejection_reason = ?, updated_at = ?
+                SET rights_holder = COALESCE(?, rights_holder),
+                    composition_verified = ?, recording_verified = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (notes or f"License {new_status}", now, safe_id),
+                (
+                    rights_holder,
+                    verified_flag,
+                    rec_flag,
+                    now,
+                    safe_id,
+                ),
+            ),
+        ]
+        if new_status in ("rejected", "revoked"):
+            tx_statements.append(
+                (
+                    """
+                    UPDATE vibe_tracks
+                    SET status = 'rejected', is_active = 0, rejection_reason = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (notes or f"License {new_status}", now, safe_id),
+                )
             )
-        conn.commit()
+        execute_atomic(conn, tx_statements)
         _audit(conn, admin_id, "vibe_license_update", "vibe_track", safe_id, f"license_status={new_status} usage_mask={usage_mask} comp={int(comp_ok)} rec={int(rec_ok)}")
         return _attach_no_store(
             success_response(
@@ -3209,7 +3288,7 @@ def admin_review_track(track_id: str):
     if not safe_id:
         return _attach_no_store(error_response("Invalid track ID", 400))
 
-    body = request.get_json(silent=True) or {}
+    body = json_dict_body(request)
     action = str(body.get("action") or "").strip().lower()
     if action not in _ALLOWED_REVIEW_ACTIONS:
         return _attach_no_store(error_response("action must be approve, publish, unpublish, reject, or archive", 400))
@@ -3324,7 +3403,7 @@ def admin_delete_track(track_id: str):
     if not safe_id:
         return _attach_no_store(error_response("Invalid track ID", 400))
 
-    body = request.get_json(silent=True) or {}
+    body = json_dict_body(request)
     if body.get("confirm") is False:
         return _attach_no_store(error_response("Track deletion cancelled (confirmation required).", 400))
 
@@ -3343,16 +3422,28 @@ def admin_delete_track(track_id: str):
             return _attach_no_store(error_response("Unpublish or archive the track before deleting it.", 409))
 
         obj_key = track.get("audio_object_key")
+        # Delete DB rows atomically FIRST; only delete the B2 object after DB deletion
+        # succeeds so a DB failure never leaves a row pointing at a wiped audio file.
+        execute_atomic(conn, [
+            ("DELETE FROM vibe_track_licenses WHERE track_id = ?", (safe_id,)),
+            ("DELETE FROM vibe_tracks WHERE id = ?", (safe_id,)),
+        ])
+        try:
+            _audit(conn, admin_id, "vibe_track_delete", "vibe_track", safe_id, "Deleted non-published track")
+        except Exception as exc:
+            logger.warning("Could not record audit log for deleted track %s: %s", safe_id, type(exc).__name__)
+        try:
+            conn.close()
+        finally:
+            conn = None
         if obj_key:
             try:
                 BackblazeB2Client().delete_object(obj_key)
             except (VibeConfigError, VibeStorageError) as exc:
-                logger.warning("Could not delete B2 object during track delete: %s", type(exc).__name__)
-
-        conn.execute("DELETE FROM vibe_track_licenses WHERE track_id = ?", (safe_id,))
-        conn.execute("DELETE FROM vibe_tracks WHERE id = ?", (safe_id,))
-        conn.commit()
-        _audit(conn, admin_id, "vibe_track_delete", "vibe_track", safe_id, "Deleted non-published track")
+                logger.warning(
+                    "Could not delete B2 object during track %s delete (possible orphan object): %s",
+                    safe_id, type(exc).__name__,
+                )
         return _attach_no_store(success_response({"track_id": safe_id, "deleted": True}))
     except VibeConfigError as exc:
         return _attach_no_store(error_response(str(exc), 503))
@@ -3405,7 +3496,7 @@ def admin_create_category():
     denied = _require_vibe_permission("vibe.publish")
     if denied:
         return denied
-    body = request.get_json(silent=True) or {}
+    body = json_dict_body(request)
     name = str(body.get("name") or "").strip()[:60]
     slug = str(body.get("slug") or re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")).strip().lower()
     region_tag = str(body.get("region_tag") or "other").strip().lower()
@@ -3452,7 +3543,7 @@ def admin_update_category(cat_id: str):
     if not _SLUG_RE.match(safe_id):
         return _attach_no_store(error_response("Invalid category ID", 400))
 
-    body = request.get_json(silent=True) or {}
+    body = json_dict_body(request)
     updates = []
     params: list[object] = []
     if "name" in body:
@@ -3512,7 +3603,7 @@ def admin_reorder_categories():
     denied = _require_vibe_permission("vibe.publish")
     if denied:
         return denied
-    body = request.get_json(silent=True) or {}
+    body = json_dict_body(request)
     order_ids = body.get("order")
     if not isinstance(order_ids, list) or not order_ids:
         return _attach_no_store(error_response("order must be a non-empty list of category IDs", 400))
@@ -3569,7 +3660,7 @@ def admin_update_vibe_settings():
     denied = _require_vibe_permission("vibe.settings")
     if denied:
         return denied
-    body = request.get_json(silent=True) or {}
+    body = json_dict_body(request)
     now = _utc_now_iso()
     admin_id = _admin_id()
     to_save: dict[str, str] = {}

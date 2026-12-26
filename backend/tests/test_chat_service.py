@@ -298,12 +298,13 @@ def test_broadcast_worker_marks_messages_private_when_configured(monkeypatch):
         def __exit__(self, *args):
             return False
 
-    def fake_urlopen(request, timeout):
-        captured["body"] = json.loads(request.data)
-        captured["authorization"] = request.get_header("Authorization")
-        return FakeResponse()
+    class FakeSession:
+        def post(self, url, json=None, headers=None, timeout=None):
+            captured["body"] = json
+            captured["authorization"] = (headers or {}).get("Authorization")
+            return FakeResponse()
 
-    monkeypatch.setattr(chat_routes.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(chat_routes, "get_supabase_http_session", lambda: FakeSession())
     monkeypatch.setenv("SUPABASE_JWT_SECRET", "test-realtime-secret-0123456789abcdef")
     chat_routes._dispatch_supabase_broadcast_worker([
         {"topic": "chat_room_7", "event": "new_message", "payload": {"id": 9}}

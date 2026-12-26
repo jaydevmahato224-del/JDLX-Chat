@@ -63,19 +63,14 @@ def test_private_listening_hints(monkeypatch):
     from contextlib import nullcontext
 
     sent = []
-    def intercept(req, **kwargs):
-        sent.extend(json.loads(req.data)["messages"])
-        return nullcontext()
 
-    class InlineThread:
-        def __init__(self, target, args, daemon):
-            self.run = lambda: target(*args)
+    class FakeSession:
+        def post(self, url, json=None, headers=None, timeout=None):
+            sent.extend((json or {}).get("messages", []))
+            return nullcontext()
 
-        def start(self):
-            self.run()
-
-    monkeypatch.setattr(chat_routes.threading, "Thread", InlineThread)
-    monkeypatch.setattr(chat_routes.urllib.request, "urlopen", intercept)
+    monkeypatch.setattr(chat_routes, "submit_broadcast_task", lambda fn, *a, **kw: fn(*a, **kw) or True)
+    monkeypatch.setattr(chat_routes, "get_supabase_http_session", lambda: FakeSession())
     monkeypatch.setenv("SUPABASE_URL", "https://local.invalid")
     monkeypatch.setenv("SUPABASE_ANON_KEY", "local")
     monkeypatch.delenv("SUPABASE_JWT_SECRET", raising=False)

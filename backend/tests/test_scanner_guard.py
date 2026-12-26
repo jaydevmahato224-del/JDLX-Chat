@@ -28,3 +28,42 @@ def test_normal_traffic_unaffected_and_no_server_banner(client):
     )
     assert res.status_code == 200
     assert "Server" not in res.headers
+
+
+def test_scanner_probe_rate_limits_globally_lru_caps_and_avoids_sync_db(client, monkeypatch):
+    from collections import OrderedDict
+    import chat_app
+
+    enqueued = []
+
+    class FakeDisp:
+        def submit(self, fn, *args, **kwargs):
+            enqueued.append((fn, args))
+            return True
+
+    monkeypatch.setattr(chat_app, "_probe_log_state", OrderedDict())
+    monkeypatch.setattr(chat_app, "_probe_global_window", [0, 0])
+    monkeypatch.setattr(chat_app, "_PROBE_LOG_MAX_IPS", 12)
+    monkeypatch.setattr(chat_app, "_PROBE_GLOBAL_MAX", 6)
+    monkeypatch.setattr(chat_app, "_PROBE_PER_IP_MAX", 2)
+    monkeypatch.setattr(chat_app, "_get_probe_db_dispatcher", lambda: FakeDisp())
+    monkeypatch.setattr(
+        chat_app,
+        "get_db",
+        lambda: (_ for _ in ()).throw(AssertionError("before_request must not open DB synchronously")),
+    )
+
+    # 20 distinct rotating IPs probing /.env: all get 403, map stays capped at 12,
+    # and DB enqueue stops strictly at the global cap of 6 (never floods writer lock).
+    for i in range(20):
+        res = client.get(
+            "/.env",
+            headers={"User-Agent": "sqlmap/1.8"},
+            environ_base={"REMOTE_ADDR": f"10.0.0.{i}"},
+        )
+        assert res.status_code == 403
+        assert len(chat_app._probe_log_state) <= 12
+
+    assert len(enqueued) == 6
+    assert "10.0.0.0" not in chat_app._probe_log_state
+    assert "10.0.0.19" in chat_app._probe_log_state

@@ -1,15 +1,19 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import {
   DEFAULT_AMBIENT_DARK,
   DEFAULT_AMBIENT_LIGHT,
   YT_MIN_HEIGHT,
   YT_MIN_WIDTH,
   clampFloatingRect,
+  classifyGestureIntent,
   computeDefaultFloatingRect,
   computeDockGeometry,
   computeFloatingBounds,
   computeFrameDimensions,
+  computeFullscreenGeometry,
+  computeVelocityThrowTarget,
   defaultModeForSurface,
   loadLayoutPref,
   registerYouTubeAnchor,
@@ -221,4 +225,124 @@ test('adaptive VibeYouTubeHost renders surface-specific UI and removes duplicate
     status: 'playing',
   })
   assert.match(renderComponent(mod.ChatPlayer, { placement: 'floating' }), /data-placement="floating"/)
+})
+
+test('CSS stacking layers keep docked YouTube hosts visible above VibePage and mobile chat pane with GPU-only motion', () => {
+  const ytCss = readFileSync(new URL('../src/vibe/youtubeHost.css', import.meta.url), 'utf8')
+  const vibeCss = readFileSync(new URL('../src/vibe/vibe.css', import.meta.url), 'utf8')
+  const indexCss = readFileSync(new URL('../src/index.css', import.meta.url), 'utf8')
+  const vibePageSrc = readFileSync(new URL('../src/vibe/VibePage.jsx', import.meta.url), 'utf8')
+
+  const extractZ = (css, selectorRegex, label) => {
+    const m = css.match(new RegExp(`${selectorRegex}\\s*\\{[^}]*z-index:\\s*(\\d+)`, 's'))
+    assert.ok(m, `Missing z-index for ${label}`)
+    return Number(m[1])
+  }
+
+  const vibePageZ = extractZ(vibeCss, '\\.jdlx-vibe-page', '.jdlx-vibe-page')
+  const vibeMiniZ = extractZ(vibeCss, '\\.jdlx-vibe-mini-anchor', '.jdlx-vibe-mini-anchor')
+  const vibeNavZ = extractZ(vibeCss, '\\.jdlx-vibe-nav-anchor', '.jdlx-vibe-nav-anchor')
+  const mobilePaneZ = extractZ(indexCss, '\\.mobile-chat-pane', '.mobile-chat-pane')
+  const dockVibeZ = extractZ(ytCss, "\\.jdlx-yt-host\\[data-mode='dock'\\]\\[data-surface='vibe'\\]", 'dock vibe host')
+  const dockRoomZ = extractZ(ytCss, "\\.jdlx-yt-host\\[data-mode='dock'\\]\\[data-surface='room'\\]", 'dock room host')
+  const floatingZ = extractZ(ytCss, "\\.jdlx-yt-host\\[data-mode='floating'\\]", 'floating host')
+  const sheetZ = extractZ(ytCss, "\\.jdlx-yt-host\\[data-mode='sheet'\\]", 'sheet host')
+  const roomModalZ = extractZ(ytCss, "\\.jdlx-yt-host\\[data-mode='room'\\]", 'room modal host')
+
+  assert.ok(dockVibeZ > vibePageZ, `dock vibe (${dockVibeZ}) must sit above .jdlx-vibe-page (${vibePageZ})`)
+  assert.ok(dockVibeZ < vibeMiniZ, `dock vibe (${dockVibeZ}) must sit below mini player (${vibeMiniZ})`)
+  assert.ok(dockVibeZ < vibeNavZ, `dock vibe (${dockVibeZ}) must sit below bottom nav (${vibeNavZ})`)
+  assert.ok(dockRoomZ > mobilePaneZ, `dock room (${dockRoomZ}) must sit above .mobile-chat-pane (${mobilePaneZ})`)
+  assert.ok(dockRoomZ < vibePageZ, `dock room (${dockRoomZ}) must sit below .jdlx-vibe-page (${vibePageZ})`)
+  assert.ok(floatingZ > vibeNavZ && floatingZ < sheetZ && sheetZ < roomModalZ)
+
+  // Ensure smooth GPU transform transitions — never sluggish left/top transitions.
+  assert.doesNotMatch(ytCss, /transition:[^;]*\b(left|top)\s+\d+ms/)
+  assert.match(ytCss, /@keyframes\s+jdlx-yt-enter/)
+  assert.match(ytCss, /prefers-reduced-motion:\s*reduce[\s\S]*animation:\s*none;/)
+
+  // VibePage must not reserve phantom 68px mini-player clearance for solo YouTube tracks.
+  assert.match(vibePageSrc, /hasMiniPlayer\s*=\s*!pair\s*&&\s*Boolean\(room\s*\|\|\s*\(currentTrack\s*\?\s*currentTrack\.playback_provider\s*!==\s*'youtube'\s*:\s*queue\.length\)\)/)
+  assert.match(vibePageSrc, /data-has-player=\{hasMiniPlayer\}/)
+
+  // Borderless player invariants: zero hard border, squircle radius, fullscreen layer between sheet (65) and room modal (190).
+  const fullscreenZ = extractZ(ytCss, "\\.jdlx-yt-host\\[data-mode='fullscreen'\\]", 'fullscreen host')
+  assert.ok(fullscreenZ > sheetZ && fullscreenZ < 182 && fullscreenZ < roomModalZ)
+  assert.match(ytCss, /\.jdlx-yt-host\s*\{[\s\S]*?border:\s*0;[\s\S]*?border-radius:\s*26px;/)
+  assert.match(ytCss, /\.jdlx-yt-host\[data-mode='dock'\]\[data-surface='room'\]\s*\{[\s\S]*?border-radius:\s*0 0 22px 22px;/)
+  assert.match(ytCss, /\.jdlx-yt-grabber-pill/)
+})
+
+test('fullscreen geometry, velocity-aware PiP fling, and gesture classifier behave cleanly', () => {
+  // Portrait phone fills full width edge-to-edge with vertical cinema letterbox bands.
+  const portrait = computeFullscreenGeometry({ viewportW: 390, viewportH: 844 })
+  assert.equal(portrait.frameWidth, 390)
+  assert.equal(portrait.frameHeight, 219)
+  assert.equal(portrait.hasVerticalBands, true)
+  assert.equal(portrait.topBand + portrait.frameHeight + portrait.bottomBand, 844)
+
+  // Landscape phone & desktop fill maximum 16:9 viewport with zero crop.
+  const landscape = computeFullscreenGeometry({ viewportW: 844, viewportH: 390 })
+  assert.equal(landscape.frameHeight, 390)
+  assert.equal(landscape.frameWidth, 693)
+  const desktop = computeFullscreenGeometry({ viewportW: 1280, viewportH: 800 })
+  assert.equal(desktop.frameWidth, 1280)
+  assert.equal(desktop.frameHeight, 720)
+
+  // Tiny viewport respects YouTube 200x200 floor.
+  const tiny = computeFullscreenGeometry({ viewportW: 180, viewportH: 180 })
+  assert.ok(tiny.frameWidth >= YT_MIN_WIDTH && tiny.frameHeight >= YT_MIN_HEIGHT)
+
+  // Velocity-aware throw snaps swiftly to flung corner while clamping strictly inside bounds.
+  const bounds = computeFloatingBounds({ viewportW: 390, viewportH: 844, topSafe: 56, bottomSafe: 80 })
+  const flungTopLeft = computeVelocityThrowTarget(
+    { x: 120, y: 200, width: 280, height: 226, vx: -0.9, vy: -0.8 },
+    bounds,
+  )
+  assert.equal(flungTopLeft.x, bounds.minX)
+  assert.equal(flungTopLeft.y, bounds.minY)
+  assert.equal(flungTopLeft.snappedEdgeX, 'left')
+  assert.equal(flungTopLeft.snappedEdgeY, 'top')
+
+  const flungBottomRight = computeVelocityThrowTarget(
+    { x: 20, y: 120, width: 280, height: 226, vx: 0.9, vy: 0.85 },
+    bounds,
+  )
+  assert.equal(flungBottomRight.x, bounds.maxX - 280)
+  assert.equal(flungBottomRight.y, bounds.maxY - 226)
+  assert.equal(flungBottomRight.snappedEdgeX, 'right')
+  assert.equal(flungBottomRight.snappedEdgeY, 'bottom')
+
+  // Phone default floating card uses edge-to-edge width matching borderless iOS PiP look.
+  const phoneDefault = computeDefaultFloatingRect({ viewportW: 390, viewportH: 844, topSafe: 56, bottomSafe: 80, chromeHeight: 26 })
+  assert.equal(phoneDefault.width, 370)
+
+  // Gesture classifier covers tap, directional swipes, and free drag.
+  assert.equal(classifyGestureIntent({ dx: 2, dy: 3 }), 'tap')
+  assert.equal(classifyGestureIntent({ dx: 4, dy: 70 }), 'swipe-down')
+  assert.equal(classifyGestureIntent({ dx: -6, dy: -64 }), 'swipe-up')
+  assert.equal(classifyGestureIntent({ dx: -80, dy: 8 }), 'swipe-left')
+  assert.equal(classifyGestureIntent({ dx: 82, dy: -5 }), 'swipe-right')
+  assert.equal(classifyGestureIntent({ dx: 40, dy: 38 }), 'drag')
+
+  // Host stability invariants: Android Back exits fullscreen, pointercancel aborts cleanly, chrome heights match CSS.
+  const hostSrc = readFileSync(new URL('../src/vibe/VibeYouTubeHost.jsx', import.meta.url), 'utf8')
+  const ytCss = readFileSync(new URL('../src/vibe/youtubeHost.css', import.meta.url), 'utf8')
+  assert.match(hostSrc, /registerNativeBackHandler\(/)
+  assert.equal((hostSrc.match(/ev\.type === 'pointercancel'/g) || []).length, 3)
+  assert.match(hostSrc, /effectiveChromeVisible \? 51 : 14/)
+  assert.match(hostSrc, /showResizeFooter \? 8 : 0/)
+  assert.match(ytCss, /\.jdlx-yt-grabber-rail\s*\{[\s\S]*?height:\s*14px;/)
+  assert.match(ytCss, /\.jdlx-yt-resize-footer\s*\{[\s\S]*?height:\s*8px;/)
+
+  // Stacked fullscreen flow keeps top/bottom HUD outside iframe on landscape phones & desktop.
+  assert.match(hostSrc, /data-fs-flow=/)
+  assert.match(hostSrc, /hudReserveY/)
+  assert.match(hostSrc, /readSafeAreaInsets/)
+  assert.match(ytCss, /\[data-fs-flow='stacked'\]/)
+
+  const landscapeStacked = computeFullscreenGeometry({ viewportW: 844, viewportH: 390, hudReserveY: 102 })
+  assert.ok(landscapeStacked.frameHeight <= 390 - 102 && landscapeStacked.frameHeight >= YT_MIN_HEIGHT)
+  const desktopStacked = computeFullscreenGeometry({ viewportW: 1280, viewportH: 800, hudReserveY: 162 })
+  assert.ok(desktopStacked.frameHeight <= 800 - 162)
 })

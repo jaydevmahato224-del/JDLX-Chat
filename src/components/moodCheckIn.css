@@ -58,8 +58,10 @@
   place-items: center;
   margin: clamp(12px, 2.6dvh, 28px) auto 2cqw;
   position: relative;
+  flex-shrink: 0;
   width: 14.4cqw;
-  aspect-ratio: 1;
+  height: 14.4cqw;
+  aspect-ratio: 1 / 1;
   font-weight: 700;
   font-size: 5.6cqw;
   color: #ffd259;
@@ -67,8 +69,28 @@
   border: 2px solid #ffffff1f;
   border-radius: 50%;
 }
-.mood-avatar img { width: 100%; height: 100%; border-radius: inherit; object-fit: cover; }
-.mood-avatar i { position: absolute; bottom: 0; right: 0; width: 26%; aspect-ratio: 1; border-radius: 50%; background: #04c789; box-shadow: 0 0 0 2px #0c0e12; }
+.mood-avatar img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  object-fit: cover;
+  object-position: center;
+  display: block;
+}
+.mood-avatar i {
+  position: absolute;
+  bottom: 0;
+  right: 0;
+  z-index: 1;
+  width: 26%;
+  height: 26%;
+  aspect-ratio: 1 / 1;
+  border-radius: 50%;
+  background: #04c789;
+  box-shadow: 0 0 0 2px #0c0e12;
+}
 .mood-greeting, .mood-handle { max-width: 90%; margin: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mood-greeting { font-size: 4.1cqw; font-weight: 700; letter-spacing: -.025em; }
 .mood-handle { font-size: 3.4cqw; }
@@ -240,7 +262,7 @@ body:has(.mood-overlay, .mood-flight, #mood-connect-title) .chat-update-banner {
 @media (max-height: 675px) {
   .mood-morning { padding-top: max(6px, env(safe-area-inset-top)); padding-bottom: env(safe-area-inset-bottom); }
   .mood-morning .mood-layout { gap: 6px; width: min(100%, max(307px, 53dvh)); }
-  .mood-avatar { margin: 6px auto 2px; width: 12cqw; }
+  .mood-avatar { margin: 6px auto 2px; width: 12cqw; height: 12cqw; }
   .mood-intro h2 { margin: 8px auto 4px; }
   .mood-top button { min-height: 38px; }
 }

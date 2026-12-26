@@ -8,6 +8,7 @@ import { useRoomNotices } from '../hooks/useRoomNotices'
 import { groupMention, insertMention, searchGroupPeople } from '../utils/groupTools'
 import { withRoomNotices } from '../utils/roomNotices'
 import { lazy, Suspense, useState, useEffect, useEffectEvent, useLayoutEffect, useRef, useCallback, useMemo, useSyncExternalStore } from 'react'
+import { createPortal } from 'react-dom'
 import { useNavigate, Link } from 'react-router-dom'
 import { useShallow } from 'zustand/react/shallow'
 import { 
@@ -102,6 +103,7 @@ import {
   SmilePlus,
   PenLine,
   CircleOff,
+  WifiOff,
   Info,
   Megaphone
 } from 'lucide-react'
@@ -315,6 +317,8 @@ import AppOnlyFeatureNotice from '../components/AppOnlyFeatureNotice'
 import CapsuleComposerModal from '../components/CapsuleComposerModal'
 import GhostModeModal from '../components/GhostModeModal'
 import StatusViewerModal from '../components/StatusViewerModal'
+import ShareToChatSheet from '../components/ShareToChatSheet'
+import { consumeIncomingShare, subscribeIncomingShare } from '../utils/shareTarget'
 import StatusUploadRing from '../components/StatusUploadRing'
 import SocialHost from '../vibe/SocialHost'
 import VibeYouTubeHost, { VibeHeaderStatus, VibeYouTubeSlot } from '../vibe/VibeYouTubeHost'
@@ -422,6 +426,58 @@ const shortDateFormatter = new Intl.DateTimeFormat(undefined, {
   day: 'numeric'
 })
 
+// Render header dropdown menus inside the root container stacking context so
+// they always layer cleanly above docked/floating YouTube player hosts on both
+// mobile (escaping .mobile-chat-pane's z-40 context) and desktop (escaping header z-20/z-30).
+function AnchoredMenuPortal({ anchorRef, portalRef, containerRef, className, onClick, children }) {
+  const [pos, setPos] = useState(null)
+
+  useLayoutEffect(() => {
+    const sync = () => {
+      const btn = anchorRef?.current
+      if (!btn) return
+      const rect = btn.getBoundingClientRect()
+      const vw = window.innerWidth || document.documentElement.clientWidth || 390
+      const vh = window.innerHeight || document.documentElement.clientHeight || 844
+      const top = Math.max(8, Math.min(vh - 132, Math.round(rect.bottom + 8)))
+      setPos({
+        top,
+        right: Math.max(8, Math.round(vw - rect.right)),
+        maxHeight: Math.max(120, vh - top - 12),
+      })
+    }
+    sync()
+    window.addEventListener('resize', sync, { passive: true })
+    const vv = window.visualViewport
+    vv?.addEventListener('resize', sync, { passive: true })
+    vv?.addEventListener('scroll', sync, { passive: true })
+    return () => {
+      window.removeEventListener('resize', sync)
+      vv?.removeEventListener('resize', sync)
+      vv?.removeEventListener('scroll', sync)
+    }
+  }, [anchorRef])
+
+  const target = containerRef?.current || (typeof document !== 'undefined' ? document.body : null)
+  const style = pos
+    ? {
+        position: 'fixed',
+        top: `${pos.top}px`,
+        right: `${pos.right}px`,
+        maxHeight: `${pos.maxHeight}px`,
+        overflowY: 'auto',
+        zIndex: 55,
+      }
+    : { position: 'fixed', top: '0px', right: '0px', visibility: 'hidden', zIndex: 55 }
+
+  const node = (
+    <div ref={portalRef} onClick={onClick} style={style} className={className}>
+      {children}
+    </div>
+  )
+  return target ? createPortal(node, target) : node
+}
+
 const readSanitizedDisappearingSettings = (storage, userId) => {
   const parsed = readAccountPrefJson(
     storage,
@@ -451,6 +507,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
   const { 
     chatToken, 
     chatUser,
+    offlineSession,
     chatTheme,
     resolvedChatTheme,
     officialChatLogo,
@@ -3836,10 +3893,12 @@ export default function ChatConversation({ isVibeRoute = false }) {
   }, [activeRoomId, getContactDisplayName, markRoomDeleted, openClearConversationConfirm])
 
   // Pull-to-Refresh on Conversation List (Mobile touch). Drag motion goes
-  // straight to the indicator DOM (height/icon/label refs) inside rAF —
-  // never through React state — so a finger move costs a style write instead
-  // of re-rendering this entire screen. State flips only on engage/release.
+  // straight to the indicator DOM (height/pill/progress ring/label refs)
+  // inside rAF — never through React state — so a finger move costs a style
+  // write instead of re-rendering this entire screen. State flips only on
+  // engage, refresh, completion confirmation, and settle.
   const [pullActive, setPullActive] = useState(false)
+  const [pullPhase, setPullPhase] = useState('idle') // idle | pulling | ready | refreshing | done | error
   const [isPullRefreshing, setIsPullRefreshing] = useState(false)
   const convListRef = useRef(null)
   const pullTouchStartRef = useRef({ y: 0, x: 0 })
@@ -3848,10 +3907,14 @@ export default function ChatConversation({ isVibeRoute = false }) {
   const hasTriggeredPullHapticRef = useRef(false)
   const isRefreshingRef = useRef(false)
   const pullIndicatorRef = useRef(null)
+  const pullPillRef = useRef(null)
+  const pullProgressRef = useRef(null)
   const pullIconRef = useRef(null)
   const pullLabelRef = useRef(null)
   const pullRafRef = useRef(0)
   const pullSettleTimerRef = useRef(0)
+  const pullDoneTimerRef = useRef(0)
+  const PULL_RING_CIRCUMFERENCE = 56.55 // 2 * PI * 9
 
   useEffect(() => {
     isRefreshingRef.current = isPullRefreshing
@@ -3861,16 +3924,41 @@ export default function ChatConversation({ isVibeRoute = false }) {
     const listEl = convListRef.current
     if (!listEl) return
 
+    const clearPullTimers = () => {
+      if (pullSettleTimerRef.current) {
+        clearTimeout(pullSettleTimerRef.current)
+        pullSettleTimerRef.current = 0
+      }
+      if (pullDoneTimerRef.current) {
+        clearTimeout(pullDoneTimerRef.current)
+        pullDoneTimerRef.current = 0
+      }
+    }
+
     const applyPullStyles = (value) => {
       const wrap = pullIndicatorRef.current
       if (wrap) wrap.style.height = `${value}px`
+      const ratio = Math.max(0, Math.min(1, value / 52))
+      const pill = pullPillRef.current
+      if (pill && !isRefreshingRef.current) {
+        const scale = value >= 52 ? 1.03 : 0.86 + ratio * 0.14
+        pill.style.opacity = `${Math.min(1, ratio * 1.25).toFixed(3)}`
+        pill.style.transform = `translate3d(0, 0, 0) scale(${scale.toFixed(3)})`
+      }
       if (!isRefreshingRef.current) {
+        const ring = pullProgressRef.current
+        if (ring) {
+          ring.style.strokeDashoffset = `${(PULL_RING_CIRCUMFERENCE * (1 - ratio)).toFixed(2)}`
+        }
         const icon = pullIconRef.current
-        if (icon) icon.style.transform = `rotate(${value * 4.5}deg)`
+        if (icon) icon.style.transform = `rotate(${value >= 52 ? 180 : Math.round(ratio * 180)}deg)`
         const label = pullLabelRef.current
         if (label) {
-          const text = value >= 52 ? 'Release to refresh' : 'Pull down to sync'
+          const text = value >= 52 ? 'Release to sync' : 'Pull to refresh'
           if (label.textContent !== text) label.textContent = text
+        }
+        if (wrap) {
+          wrap.dataset.state = value >= 52 ? 'ready' : 'pulling'
         }
       }
     }
@@ -3883,15 +3971,21 @@ export default function ChatConversation({ isVibeRoute = false }) {
       })
     }
 
-    const finishPullUi = (targetPx) => {
+    const collapsePullUi = () => {
       const wrap = pullIndicatorRef.current
       if (wrap) {
-        // Drop the dragging class so the height transition animates the settle.
         wrap.classList.remove('pull-dragging')
-        wrap.style.height = `${targetPx}px`
+        wrap.style.height = '0px'
+      }
+      const pill = pullPillRef.current
+      if (pill) {
+        pill.style.opacity = '0'
+        pill.style.transform = 'translate3d(0, 0, 0) scale(0.88)'
       }
       const icon = pullIconRef.current
-      if (icon && targetPx === 0) icon.style.transform = 'rotate(0deg)'
+      if (icon) icon.style.transform = 'rotate(0deg)'
+      const ring = pullProgressRef.current
+      if (ring) ring.style.strokeDashoffset = `${PULL_RING_CIRCUMFERENCE}`
       if (pullSettleTimerRef.current) {
         clearTimeout(pullSettleTimerRef.current)
         pullSettleTimerRef.current = 0
@@ -3899,17 +3993,29 @@ export default function ChatConversation({ isVibeRoute = false }) {
       pullSettleTimerRef.current = setTimeout(() => {
         pullSettleTimerRef.current = 0
         setPullActive(false)
-      }, 220)
+        setPullPhase('idle')
+      }, 280)
+    }
+
+    const settlePullHeight = (targetPx) => {
+      const wrap = pullIndicatorRef.current
+      if (wrap) {
+        wrap.classList.remove('pull-dragging')
+        wrap.style.height = `${targetPx}px`
+      }
+      const pill = pullPillRef.current
+      if (pill) {
+        pill.style.opacity = '1'
+        pill.style.transform = 'translate3d(0, 0, 0) scale(1)'
+      }
     }
 
     const handleTouchStart = (e) => {
       if (e.touches.length !== 1) return
+      if (isRefreshingRef.current) return
       // Only initiate pull-to-refresh if list is at the very top
       if (listEl.scrollTop > 2) return
-      if (pullSettleTimerRef.current) {
-        clearTimeout(pullSettleTimerRef.current)
-        pullSettleTimerRef.current = 0
-      }
+      clearPullTimers()
       pullTouchStartRef.current = { y: e.touches[0].clientY, x: e.touches[0].clientX }
       isPullingRef.current = false
       hasTriggeredPullHapticRef.current = false
@@ -3927,9 +4033,13 @@ export default function ChatConversation({ isVibeRoute = false }) {
         isPullingRef.current = true
         if (e.cancelable) e.preventDefault()
 
-        const damped = Math.min(78, Math.pow(deltaY, 0.72) * 2.1)
+        const damped = Math.min(82, Math.pow(deltaY, 0.74) * 2.15)
         pullYRef.current = damped
         setPullActive(true)
+        setPullPhase((prev) => {
+          const next = damped >= 52 ? 'ready' : 'pulling'
+          return prev === next ? prev : next
+        })
         pullIndicatorRef.current?.classList.add('pull-dragging')
         schedulePullApply()
 
@@ -3942,48 +4052,84 @@ export default function ChatConversation({ isVibeRoute = false }) {
       }
     }
 
+    const handleTouchCancel = () => {
+      if (!isPullingRef.current) return
+      isPullingRef.current = false
+      pullYRef.current = 0
+      hasTriggeredPullHapticRef.current = false
+      collapsePullUi()
+    }
+
     const handleTouchEnd = async () => {
       if (!isPullingRef.current) return
       isPullingRef.current = false
 
       if (pullYRef.current >= 52 && !isRefreshingRef.current) {
+        clearPullTimers()
         setIsPullRefreshing(true)
-        pullYRef.current = 46
-        finishPullUi(46)
+        setPullPhase('refreshing')
+        pullYRef.current = 58
+        settlePullHeight(58)
         triggerHaptic('medium')
+        let resultPhase = 'done'
         try {
-          await Promise.all([
-            fetchConversations?.(),
-            fetchFriendsAndRequests?.(),
-            fetchNotifications?.()
-          ])
+          const browserOffline = typeof navigator !== 'undefined' && navigator.onLine === false
+          if (browserOffline) {
+            resultPhase = 'offline'
+          } else {
+            let liveState = useChatStore.getState()
+            if (!liveState.chatToken && liveState.offlineSession) {
+              await liveState.hydrateChatSession?.()
+              liveState = useChatStore.getState()
+            }
+            if (!liveState.chatToken) {
+              resultPhase = 'offline'
+            } else {
+              await Promise.all([
+                fetchConversations?.(),
+                fetchFriendsAndRequests?.(),
+                fetchNotifications?.()
+              ])
+              if (useChatStore.getState().conversationsError) {
+                resultPhase = 'error'
+              }
+            }
+          }
         } catch (err) {
+          resultPhase = 'error'
           console.warn('Pull-to-refresh sync error:', err)
         } finally {
           setIsPullRefreshing(false)
           pullYRef.current = 0
           hasTriggeredPullHapticRef.current = false
-          finishPullUi(0)
+          setPullPhase(resultPhase)
+          settlePullHeight(54)
+          if (resultPhase === 'done') triggerHaptic('light')
+          pullDoneTimerRef.current = setTimeout(() => {
+            pullDoneTimerRef.current = 0
+            collapsePullUi()
+          }, resultPhase === 'done' ? 620 : 950)
         }
       } else {
         pullYRef.current = 0
         hasTriggeredPullHapticRef.current = false
-        finishPullUi(0)
+        collapsePullUi()
       }
     }
 
     listEl.addEventListener('touchstart', handleTouchStart, { passive: true })
     listEl.addEventListener('touchmove', handleTouchMove, { passive: false })
     listEl.addEventListener('touchend', handleTouchEnd, { passive: true })
+    listEl.addEventListener('touchcancel', handleTouchCancel, { passive: true })
 
     return () => {
       listEl.removeEventListener('touchstart', handleTouchStart)
       listEl.removeEventListener('touchmove', handleTouchMove)
       listEl.removeEventListener('touchend', handleTouchEnd)
+      listEl.removeEventListener('touchcancel', handleTouchCancel)
       if (pullRafRef.current) cancelAnimationFrame(pullRafRef.current)
       pullRafRef.current = 0
-      if (pullSettleTimerRef.current) clearTimeout(pullSettleTimerRef.current)
-      pullSettleTimerRef.current = 0
+      clearPullTimers()
     }
   }, [fetchConversations, fetchFriendsAndRequests, fetchNotifications])
 
@@ -4099,10 +4245,14 @@ export default function ChatConversation({ isVibeRoute = false }) {
     })
   }, [isActiveChatLocked])
   const [showEmojiPicker, setShowEmojiPicker] = useState(false)
+  const [incomingShare, setIncomingShare] = useState(null)
+  const [pendingShareDispatch, setPendingShareDispatch] = useState(null)
   const [showMobileListMenu, setShowMobileListMenu] = useState(false)
   const [showMobileChatMenu, setShowMobileChatMenu] = useState(false)
   const mobileListMenuRef = useRef(null)
   const mobileChatMenuRef = useRef(null)
+  const mobileListMenuPortalRef = useRef(null)
+  const mobileChatMenuPortalRef = useRef(null)
 
   // Symmetric exit-animation presence trackers (keeps overlays mounted cleanly
   // through CSS exit keyframes without delaying state cleanup or business logic).
@@ -4149,10 +4299,20 @@ export default function ChatConversation({ isVibeRoute = false }) {
   useEffect(() => {
     if (!showMobileListMenu && !showMobileChatMenu) return undefined
     const handleOutside = (e) => {
-      if (showMobileListMenu && mobileListMenuRef.current && !mobileListMenuRef.current.contains(e.target)) {
+      if (
+        showMobileListMenu &&
+        mobileListMenuRef.current &&
+        !mobileListMenuRef.current.contains(e.target) &&
+        !mobileListMenuPortalRef.current?.contains(e.target)
+      ) {
         setShowMobileListMenu(false)
       }
-      if (showMobileChatMenu && mobileChatMenuRef.current && !mobileChatMenuRef.current.contains(e.target)) {
+      if (
+        showMobileChatMenu &&
+        mobileChatMenuRef.current &&
+        !mobileChatMenuRef.current.contains(e.target) &&
+        !mobileChatMenuPortalRef.current?.contains(e.target)
+      ) {
         setShowMobileChatMenu(false)
       }
     }
@@ -4870,12 +5030,50 @@ export default function ChatConversation({ isVibeRoute = false }) {
     }
   }
 
-  // 1. Guard route: redirect to chat login only when no active or reconnecting session exists
+  // 1. Guard route: redirect to chat login only when no active, offline, or reconnecting session exists
   useEffect(() => {
-    if (!chatToken && !useChatStore.getState().sessionReconnectPending) {
+    const st = useChatStore.getState()
+    if (!chatToken && !st.sessionReconnectPending && !st.offlineSession) {
       navigate('/chat/login', { replace: true })
     }
   }, [chatToken, navigate])
+
+  // Track device connectivity for the non-blocking WhatsApp-style offline bar.
+  const [isBrowserOffline, setIsBrowserOffline] = useState(
+    () => typeof navigator !== 'undefined' && navigator.onLine === false
+  )
+  const [retryingOfflineSync, setRetryingOfflineSync] = useState(false)
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined
+    const syncOnline = () => setIsBrowserOffline(navigator.onLine === false)
+    window.addEventListener('online', syncOnline)
+    window.addEventListener('offline', syncOnline)
+    return () => {
+      window.removeEventListener('online', syncOnline)
+      window.removeEventListener('offline', syncOnline)
+    }
+  }, [])
+
+  // When an offline-opened session upgrades to a live token, refresh inbox,
+  // open room, and realtime watchers automatically without remounting UI.
+  const prevLiveTokenRef = useRef(chatToken)
+  useEffect(() => {
+    const prevToken = prevLiveTokenRef.current
+    prevLiveTokenRef.current = chatToken
+    if (!prevToken && chatToken) {
+      fetchConversations?.()
+      fetchFriendsAndRequests?.()
+      fetchNotifications?.()
+      startCallWatcher?.()
+      startSocialRealtime?.()
+      if (activeRoomId && !isActiveChatLocked) {
+        fetchRoomMessages?.(activeRoomId, { joinExisting: true, callsRequested: true })
+        fetchRoomCalls?.(activeRoomId, { joinExisting: true }).catch?.(() => {})
+        startRealtime?.()
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chatToken])
 
   const hasChatSession = Boolean(chatToken && chatUser?.id)
   const moodEnabled = featureFlags?.mood_connect !== false
@@ -5659,6 +5857,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
   const adsSnapshot = useSyncExternalStore(subscribeAds, getAdsSnapshot, getAdsSnapshot)
   const adsBlockingSheetOpen = Boolean(
     socialOpen || showProfileDrawer || permissionRequest
+    || Boolean(incomingShare)
     || (appLockEnabled && !appLockUnlocked)
     || appLockPinModalMode
     || showNotificationsDrawer
@@ -6058,6 +6257,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
       privacyShieldTarget,
       viewOnceMsg,
       videoSendModal,
+      incomingShare,
       showCapsuleModal,
       showMemoriesModal,
       showGhostModal,
@@ -6132,6 +6332,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
       return true
     }
     if (s.videoSendModal) { setVideoSendModal(null); return true }
+    if (s.incomingShare) { setIncomingShare(null); return true }
     if (s.appOnlyNoticeTitle) {
       setAppOnlyNoticeTitle('')
       setAppOnlyNoticeMeta(null)
@@ -6207,7 +6408,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
     if (callFullscreen || storeState.callEndedInfo || storeState.callHistoryOpen || useSocial.getState().panel || dismissChatPlayerRef.current) return true
     const s = backHandlerStateRef.current
     return Boolean(
-      s.viewOnceMsg || s.videoSendModal
+      s.viewOnceMsg || s.videoSendModal || s.incomingShare
       || s.appOnlyNoticeTitle || s.privacyShieldTarget || s.statusViewerState
       || s.showStatusComposer || s.showCapsuleModal || s.showMemoriesModal
       || s.showGhostModal || s.showMoodModal || s.confirmDialog
@@ -7118,6 +7319,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
       appendOnly = false,
       expectedEpoch = null,
       targetRoomId = activeRoomIdRef.current,
+      initialCaption = '',
     } = {}
   ) => {
     if (isBlockedConversation) {
@@ -7181,7 +7383,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
         file,
         url,
         rotation: 0,
-        caption: '',
+        caption: idx === 0 && !appendOnly ? String(initialCaption || '') : '',
         width: 0,
         height: 0,
         size: file.size,
@@ -7690,7 +7892,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
 
   // Shared by the file picker and drag-drop: validates extension, MIME, size,
   // and magic-byte header for every file before previewing or uploading.
-  const processSelectedMediaFiles = async (files) => {
+  const processSelectedMediaFiles = async (files, { initialCaption = '' } = {}) => {
     if (isBlockedConversation) {
       toast.error('Unblock this user to send attachments')
       return
@@ -7859,6 +8061,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
       await openImageSendPreview(imageFiles, {
         expectedEpoch: startEpoch,
         targetRoomId,
+        initialCaption,
       })
     }
 
@@ -7869,15 +8072,78 @@ export default function ChatConversation({ isVibeRoute = false }) {
         file: mediaFiles[0].file,
         targetRoomId,
         viewOnce: false,
-        caption: '',
+        caption: String(initialCaption || ''),
       })
       return
     }
 
-    for (const { file, kind } of mediaFiles) {
-      await uploadChatMedia(file, kind, null, targetRoomId, { viewOnce: false })
+    for (let i = 0; i < mediaFiles.length; i += 1) {
+      const { file, kind } = mediaFiles[i]
+      const caption = !imageFiles.length && i === 0 && initialCaption ? String(initialCaption) : null
+      await uploadChatMedia(file, kind, caption, targetRoomId, { viewOnce: false })
     }
   }
+
+  // ── INCOMING DEVICE SHARE SHEET (Android Share Intent & PWA Web Share Target) ──
+  const loadPendingDeviceShare = useCallback(async () => {
+    const payload = await consumeIncomingShare()
+    if (!payload || !isConversationMountedRef.current) return
+    if (payload.skippedOversized > 0) {
+      toast.error(`${payload.skippedOversized} shared item${payload.skippedOversized === 1 ? ' was' : 's were'} over 60 MB and skipped.`)
+    }
+    if (payload.skippedBatchLimit > 0) {
+      toast.error(`${payload.skippedBatchLimit} shared item${payload.skippedBatchLimit === 1 ? ' exceeded' : 's exceeded'} the 100 MB total share limit and ${payload.skippedBatchLimit === 1 ? 'was' : 'were'} skipped.`)
+    }
+    if (payload.skippedCount > 0) {
+      toast(`Only the first 10 shared items were loaded (${payload.skippedCount} extra skipped).`, { icon: 'ℹ️' })
+    }
+    if (payload.skippedUnsupported > 0) {
+      toast.error(`${payload.skippedUnsupported} shared item${payload.skippedUnsupported === 1 ? ' could' : 's could'} not be read.`)
+    }
+    setIncomingShare(payload)
+  }, [])
+
+  useEffect(() => {
+    loadPendingDeviceShare()
+    return subscribeIncomingShare(() => {
+      loadPendingDeviceShare()
+    })
+  }, [loadPendingDeviceShare])
+
+  const handleSelectShareRecipient = (conv) => {
+    if (!conv || !incomingShare) return
+    const payload = incomingShare
+    setIncomingShare(null)
+    if (isVibeRouteRef.current) navigate(CHATS_ROUTE, { replace: true })
+    handleSelectConversation(conv)
+    setPendingShareDispatch({ roomId: conv.id, payload })
+  }
+
+  useEffect(() => {
+    if (!pendingShareDispatch) return
+    const { roomId: targetId, payload } = pendingShareDispatch
+    if (activeRoomId != null && !sameId(activeRoomId, targetId)) {
+      setPendingShareDispatch(null)
+      return
+    }
+    if (!isVibeRoute && !isWideChatViewport() && mobileView === 'list') {
+      setPendingShareDispatch(null)
+      return
+    }
+    if (isVibeRoute || !sameId(activeRoomId, targetId) || isActiveChatLocked) return
+    setPendingShareDispatch(null)
+    if (payload.files?.length) {
+      processSelectedMediaFiles(payload.files, { initialCaption: payload.text || '' })
+    } else if (payload.text) {
+      setInputText(payload.text)
+      updateDraft(targetId, payload.text)
+      requestAnimationFrame(() => {
+        adjustTextareaHeight()
+        textareaRef.current?.focus?.()
+      })
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingShareDispatch, activeRoomId, isActiveChatLocked, isVibeRoute, mobileView])
 
   const handleMediaSelect = async (e) => {
     const files = Array.from(e.target.files || [])
@@ -10548,9 +10814,12 @@ export default function ChatConversation({ isVibeRoute = false }) {
             </button>
 
             {mobileListMenuPresence.mounted && (
-              <div
+              <AnchoredMenuPortal
+                anchorRef={mobileListMenuRef}
+                portalRef={mobileListMenuPortalRef}
+                containerRef={rootContainerRef}
                 onClick={(e) => e.stopPropagation()}
-                className={`absolute right-0 top-full mt-2 w-60 rounded-2xl border shadow-2xl p-1.5 z-50 origin-top-right ${popoverMotionClass(mobileListMenuPresence.isClosing)} ${
+                className={`w-60 rounded-2xl border shadow-2xl p-1.5 origin-top-right ${popoverMotionClass(mobileListMenuPresence.isClosing)} ${
                   isLight
                     ? 'bg-white/98 backdrop-blur-xl border-slate-200 text-slate-900 shadow-slate-300/60'
                     : 'bg-[#15171c]/98 backdrop-blur-xl border-white/10 text-white shadow-black/90'
@@ -10712,7 +10981,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
                   <Settings className="w-4 h-4 text-amber-500 shrink-0 stroke-[1.85]" />
                   <span>Profile &amp; Settings</span>
                 </button>
-              </div>
+              </AnchoredMenuPortal>
             )}
           </div>
         </div>
@@ -10883,6 +11152,51 @@ export default function ChatConversation({ isVibeRoute = false }) {
         <aside className={`flex w-full shrink-0 flex-col border-r transition-[color,background-color,border-color,transform,opacity] duration-200 md:w-80 lg:w-96 ${
           isLight ? 'border-[#e4e7ec] bg-white' : 'border-white/[0.07] bg-[#0f1114]'
         } ${mobileView === 'chat' ? 'max-md:-translate-x-4 max-md:opacity-90 max-md:pointer-events-none' : 'max-md:translate-x-0 max-md:opacity-100'}`}>
+          {(isBrowserOffline || offlineSession) && (
+            <div
+              role="status"
+              aria-live="polite"
+              className={`flex items-center justify-between gap-2 px-3 py-2 border-b text-[11px] font-medium ${
+                isLight
+                  ? 'bg-amber-50/95 border-amber-200/80 text-amber-900'
+                  : 'bg-[#17150e] border-amber-400/20 text-amber-200'
+              }`}
+            >
+              <span className="flex items-center gap-2 min-w-0 truncate">
+                <span className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full ${
+                  isLight ? 'bg-amber-200/70 text-amber-800' : 'bg-amber-400/15 text-amber-300'
+                }`}>
+                  <WifiOff className="h-3 w-3" />
+                </span>
+                <span className="truncate">
+                  {isBrowserOffline
+                    ? 'Offline · Showing saved chats'
+                    : 'Reconnecting · Saved chats ready'}
+                </span>
+              </span>
+              {offlineSession && (
+                <button
+                  type="button"
+                  disabled={retryingOfflineSync}
+                  onClick={async () => {
+                    setRetryingOfflineSync(true)
+                    try {
+                      await useChatStore.getState().hydrateChatSession()
+                    } finally {
+                      setRetryingOfflineSync(false)
+                    }
+                  }}
+                  className={`shrink-0 rounded-full px-2.5 py-1 text-[10.5px] font-bold transition-colors cursor-pointer disabled:opacity-60 ${
+                    isLight
+                      ? 'bg-amber-200/80 text-amber-950 hover:bg-amber-300/80'
+                      : 'bg-amber-400/20 text-amber-300 hover:bg-amber-400/30'
+                  }`}
+                >
+                  {retryingOfflineSync ? 'Trying…' : 'Retry'}
+                </button>
+              )}
+            </div>
+          )}
           {/* Search Contacts / Filter Bar */}
           <div className={`border-b px-3 pt-2.5 pb-2.5 ${isLight ? 'border-[#e4e7ec] bg-white' : 'border-white/[0.07] bg-[#0f1114]'}`}>
             <div className="flex items-center gap-1">
@@ -11353,22 +11667,74 @@ export default function ChatConversation({ isVibeRoute = false }) {
               showVibeNav ? 'md:pb-20' : 'md:pb-4'
             }`}
           >
-            {/* Pull-to-Refresh Visual Spring Indicator */}
+            {/* Pull-to-Refresh Glassmorphic Sync Indicator */}
             {(pullActive || isPullRefreshing) && (
               <div
                 ref={pullIndicatorRef}
-                className="pull-refresh-indicator w-full flex items-center justify-center overflow-hidden select-none border-b border-dashed border-amber-500/20"
+                data-theme={isLight ? 'light' : 'dark'}
+                data-state={isPullRefreshing ? 'refreshing' : pullPhase}
+                role="status"
+                aria-live="polite"
+                className="pull-refresh-indicator w-full flex items-center justify-center overflow-hidden select-none"
               >
-                <div className={`flex items-center gap-2 px-3 py-1 rounded-full text-xs font-bold shadow-xs ${
-                  isLight ? 'bg-amber-50 border border-amber-200 text-amber-900' : 'bg-yellow-500/10 border border-yellow-500/30 text-[#facc15]'
-                }`}>
-                  <RotateCw
-                    ref={pullIconRef}
-                    className={`w-3.5 h-3.5 ${isPullRefreshing ? 'animate-spin' : ''}`}
-                  />
-                  <span ref={pullLabelRef} className="text-[11px] font-mono">
-                    {isPullRefreshing ? 'Refreshing chats…' : 'Pull down to sync'}
+                <div className="pull-refresh-aura" aria-hidden="true" />
+                <div ref={pullPillRef} className="pull-refresh-pill">
+                  <span className="pull-refresh-ring-wrap" aria-hidden="true">
+                    <svg className="pull-refresh-ring" viewBox="0 0 22 22">
+                      <circle className="pull-refresh-ring-track" cx="11" cy="11" r="9" />
+                      <circle
+                        ref={pullProgressRef}
+                        className="pull-refresh-ring-progress"
+                        cx="11"
+                        cy="11"
+                        r="9"
+                        strokeDasharray="56.55"
+                        strokeDashoffset={pullPhase === 'refreshing' || pullPhase === 'done' || pullPhase === 'error' || pullPhase === 'offline' ? '0' : '56.55'}
+                      />
+                    </svg>
+                    <span ref={pullIconRef} className="pull-refresh-icon-glyph">
+                      {pullPhase === 'done' ? (
+                        <svg width="11" height="11" viewBox="0 0 12 12" fill="none">
+                          <path
+                            className="pull-refresh-check-path"
+                            d="M2.2 6.3L4.9 9L9.8 3.2"
+                            stroke="currentColor"
+                            strokeWidth="2"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          />
+                        </svg>
+                      ) : pullPhase === 'offline' ? (
+                        <WifiOff className="h-2.5 w-2.5" strokeWidth={2.3} />
+                      ) : pullPhase === 'error' ? (
+                        <svg width="10" height="10" viewBox="0 0 12 12" fill="none">
+                          <path d="M6 2.6V6.8M6 9.3V9.4" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+                        </svg>
+                      ) : isPullRefreshing ? null : (
+                        <svg width="11" height="11" viewBox="0 0 12 12" fill="none">
+                          <path d="M6 2.2V9.4M6 9.4L3 6.4M6 9.4L9 6.4" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" />
+                        </svg>
+                      )}
+                    </span>
                   </span>
+                  <span ref={pullLabelRef} className="pull-refresh-label">
+                    {isPullRefreshing
+                      ? 'Syncing chats'
+                      : pullPhase === 'done'
+                        ? 'Up to date'
+                        : pullPhase === 'offline'
+                          ? 'Offline · Saved chats'
+                          : pullPhase === 'error'
+                            ? 'Couldn’t sync'
+                            : pullPhase === 'ready'
+                              ? 'Release to sync'
+                              : 'Pull to refresh'}
+                  </span>
+                  {isPullRefreshing && (
+                    <span className="pull-refresh-dots" aria-hidden="true">
+                      <i /><i /><i />
+                    </span>
+                  )}
                 </div>
               </div>
             )}
@@ -12871,9 +13237,12 @@ export default function ChatConversation({ isVibeRoute = false }) {
                     </button>
 
                     {mobileChatMenuPresence.mounted && (
-                      <div
+                      <AnchoredMenuPortal
+                        anchorRef={mobileChatMenuRef}
+                        portalRef={mobileChatMenuPortalRef}
+                        containerRef={rootContainerRef}
                         onClick={(e) => e.stopPropagation()}
-                        className={`absolute right-0 top-full mt-2 w-60 max-h-[70dvh] overflow-y-auto overscroll-contain rounded-2xl border shadow-2xl p-1.5 z-50 origin-top-right ${popoverMotionClass(mobileChatMenuPresence.isClosing)} ${
+                        className={`w-60 max-h-[70dvh] overflow-y-auto overscroll-contain rounded-2xl border shadow-2xl p-1.5 origin-top-right ${popoverMotionClass(mobileChatMenuPresence.isClosing)} ${
                           isLight
                             ? 'bg-white/98 backdrop-blur-xl border-slate-200 text-slate-900 shadow-slate-300/60'
                             : 'bg-[#15171c]/98 backdrop-blur-xl border-white/10 text-white shadow-black/90'
@@ -13099,7 +13468,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
                             </button>
                           )
                         )}
-                      </div>
+                      </AnchoredMenuPortal>
                     )}
                   </div>
                 </div>
@@ -13236,6 +13605,20 @@ export default function ChatConversation({ isVibeRoute = false }) {
               {directChat && !isSearchingChat && !isActiveChatLocked && !showShield && !moodLocked && !hasAnyActiveCall &&
                 <TogetherBar roomId={directChat} light={isLight} messages={togetherEntry ? messages : null}
                   compact={isKeyboardOpen || docKeyboardOpen || isRecording} />}
+              {(isBrowserOffline || offlineSession) && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className={`md:hidden flex items-center justify-center gap-1.5 px-3 py-1 border-b text-[10.5px] font-semibold ${
+                    isLight
+                      ? 'bg-amber-50/95 border-amber-200/80 text-amber-900'
+                      : 'bg-[#17150e] border-amber-400/20 text-amber-200'
+                  }`}
+                >
+                  <WifiOff className="h-3 w-3 shrink-0" />
+                  <span>{isBrowserOffline ? 'Offline · Viewing saved messages' : 'Reconnecting…'}</span>
+                </div>
+              )}
               <VibeYouTubeSlot surface="room" />
               <div className="relative flex min-h-0 min-w-0 flex-1 flex-col" data-chat-wallpaper={activeWallpaperPreset.id}>
                 <ChatWallpaper key={activeConversation.id} background={activeWallpaperClass} photo={wallpaperPhoto} />
@@ -20262,6 +20645,17 @@ export default function ChatConversation({ isVibeRoute = false }) {
         onClose={() => setStatusViewerState(null)}
         onOpenComposer={() => setShowStatusComposer(true)}
         onReplyToStatus={handleReplyToStatus}
+      />
+      <ShareToChatSheet
+        share={incomingShare && !(appLockEnabled && !appLockUnlocked) && !hasAnyActiveCall ? incomingShare : null}
+        conversations={conversations}
+        lockedRoomIds={lockedRoomIds}
+        isLight={isLight}
+        getDisplayName={getContactDisplayName}
+        isSystem={isTeamSystemIdentity}
+        isDeleted={isConversationDeleted}
+        onSelectConversation={handleSelectShareRecipient}
+        onCancel={() => setIncomingShare(null)}
       />
       <AppOnlyFeatureNotice
         open={Boolean(appOnlyNoticeTitle)}

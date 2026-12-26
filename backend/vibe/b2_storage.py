@@ -37,8 +37,8 @@ logger = logging.getLogger("jdlx_vibe.b2")
 
 _CONNECT_TIMEOUT_S = 10.0
 _READ_TIMEOUT_S = 20.0
-_UPLOAD_TIMEOUT_S = 180.0
-_UPLOAD_MAX_ATTEMPTS = 3
+_UPLOAD_TIMEOUT_S = 60.0
+_UPLOAD_MAX_ATTEMPTS = 2
 _OBJECT_KEY_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9/_\-.]{0,254}$")
 _SAFE_META_KEY_RE = re.compile(r"^[a-z0-9-]{1,40}$")
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
@@ -317,26 +317,18 @@ class BackblazeB2Client:
                 "error": type(exc).__name__,
             }
 
-    def put_audio_object(
+    def _execute_put_upload(
         self,
-        object_key: str,
-        data: bytes,
-        content_type: str,
+        safe_key: str,
+        ct: str,
+        size_bytes: int,
+        sha256_hex: str,
+        body_factory,
         metadata: dict[str, str] | None = None,
     ) -> dict:
-        """Upload validated audio bytes to the private B2 bucket."""
-        safe_key = validate_object_key(object_key)
-        ct = str(content_type or "").split(";", 1)[0].strip().lower()
-        if ct not in ALLOWED_AUDIO_MIME_TYPES:
-            raise VibeStorageError("Unsupported audio content type")
-        if not data:
-            raise VibeStorageError("Audio payload is empty")
-        if len(data) > self.config.max_import_bytes:
-            raise VibeStorageError("Audio payload exceeds configured size limit")
-
-        sha256_hex = hashlib.sha256(data).hexdigest()
         extra_headers: dict[str, str] = {
             "content-type": ct,
+            "content-length": str(size_bytes),
             "cache-control": "private, no-store, max-age=0",
         }
         if metadata:
@@ -361,13 +353,14 @@ class BackblazeB2Client:
             try:
                 # Pass a single float timeout so urllib3 applies the full upload
                 # window to socket sendall() writes, not just connect timeout.
-                resp = self._session.put(
-                    url,
-                    headers=req_headers,
-                    data=data,
-                    timeout=_UPLOAD_TIMEOUT_S,
-                    allow_redirects=False,
-                )
+                with body_factory() as body_ctx:
+                    resp = self._session.put(
+                        url,
+                        headers=req_headers,
+                        data=body_ctx,
+                        timeout=_UPLOAD_TIMEOUT_S,
+                        allow_redirects=False,
+                    )
                 break
             except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
                 last_exc = exc
@@ -398,11 +391,67 @@ class BackblazeB2Client:
         etag = (resp.headers.get("ETag") or "").strip('"')
         return {
             "object_key": safe_key,
-            "size_bytes": len(data),
+            "size_bytes": size_bytes,
             "sha256": sha256_hex,
             "etag": etag,
             "content_type": ct,
         }
+
+    def put_audio_file(
+        self,
+        object_key: str,
+        file_path: str,
+        size_bytes: int,
+        sha256_hex: str,
+        content_type: str,
+        metadata: dict[str, str] | None = None,
+    ) -> dict:
+        """Stream a validated local audio file directly to private B2 without buffering in RAM."""
+        safe_key = validate_object_key(object_key)
+        ct = str(content_type or "").split(";", 1)[0].strip().lower()
+        if ct not in ALLOWED_AUDIO_MIME_TYPES:
+            raise VibeStorageError("Unsupported audio content type")
+        if size_bytes <= 0:
+            raise VibeStorageError("Audio payload is empty")
+        if size_bytes > self.config.max_import_bytes:
+            raise VibeStorageError("Audio payload exceeds configured size limit")
+        return self._execute_put_upload(
+            safe_key,
+            ct,
+            int(size_bytes),
+            sha256_hex,
+            lambda: open(file_path, "rb"),
+            metadata=metadata,
+        )
+
+    def put_audio_object(
+        self,
+        object_key: str,
+        data: bytes,
+        content_type: str,
+        metadata: dict[str, str] | None = None,
+    ) -> dict:
+        """Upload validated audio bytes to the private B2 bucket."""
+        from contextlib import nullcontext
+
+        safe_key = validate_object_key(object_key)
+        ct = str(content_type or "").split(";", 1)[0].strip().lower()
+        if ct not in ALLOWED_AUDIO_MIME_TYPES:
+            raise VibeStorageError("Unsupported audio content type")
+        if not data:
+            raise VibeStorageError("Audio payload is empty")
+        if len(data) > self.config.max_import_bytes:
+            raise VibeStorageError("Audio payload exceeds configured size limit")
+
+        sha256_hex = hashlib.sha256(data).hexdigest()
+        return self._execute_put_upload(
+            safe_key,
+            ct,
+            len(data),
+            sha256_hex,
+            lambda: nullcontext(data),
+            metadata=metadata,
+        )
 
     def head_object(self, object_key: str) -> dict | None:
         """Fetch object metadata from private B2 without downloading audio bytes."""

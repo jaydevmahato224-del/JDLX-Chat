@@ -1,125 +1,178 @@
-/* Adaptive, policy-compliant YouTube IFrame viewport for JDLX Vibe.
- * Single persistent host repositioned across Vibe inline slot, chat room
- * docked slot, freely movable floating player, and expanded/room sheets.
+/* Borderless, gesture-driven, policy-compliant YouTube IFrame viewport for JDLX Vibe.
+ * Single persistent host seamlessly transitions across Vibe inline cinema card,
+ * chat room edge-to-edge strip, iOS-PiP floating rounded-squircle card,
+ * expanded/room sheets, and true borderless fullscreen theater view.
  * Always keeps at least 200x200px visible when a YouTube track is active —
- * never 0x0, opacity: 0, or offscreen. */
+ * never 0x0, opacity: 0, display: none, or cropped/obscured. */
 
 .jdlx-yt-slot {
   width: 100%;
   height: 0;
+  margin-bottom: 0;
   flex-shrink: 0;
   overflow: hidden;
-  transition: height 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition:
+    height 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    margin-bottom 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .jdlx-yt-host {
-  --yt-glow: rgba(250, 204, 21, 0.28);
-  --yt-glow-secondary: rgba(245, 158, 11, 0.14);
+  --yt-glow: rgba(250, 204, 21, 0.24);
+  --yt-glow-secondary: rgba(245, 158, 11, 0.12);
   --yt-border-glow: rgba(250, 204, 21, 0.28);
-  --yt-surface: rgba(14, 15, 18, 0.88);
-  --yt-surface-solid: #101216;
+  --yt-surface: #07080b;
+  --yt-surface-panel: rgba(12, 13, 17, 0.92);
+  --yt-surface-solid: #07080b;
   --yt-ink: #f8fafc;
-  --yt-muted: #a1a1aa;
-  --yt-hairline: rgba(255, 255, 255, 0.12);
+  --yt-muted: rgba(248, 250, 252, 0.66);
   --yt-chip-bg: rgba(250, 204, 21, 0.16);
   --yt-chip-ink: #fde047;
-  --yt-hover: rgba(255, 255, 255, 0.1);
+  --yt-hover: rgba(255, 255, 255, 0.14);
+  --yt-pill: rgba(255, 255, 255, 0.34);
+  --yt-hairline: rgba(255, 255, 255, 0.08);
+  box-sizing: border-box;
   position: fixed;
-  right: max(12px, env(safe-area-inset-right, 0px));
+  right: max(10px, env(safe-area-inset-right, 0px));
   bottom: calc(env(safe-area-inset-bottom, 0px) + 78px);
-  width: min(calc(100vw - 24px), 356px);
+  width: min(calc(100vw - 20px), 372px);
   min-width: 200px;
   z-index: 46;
-  border-radius: 18px;
+  border: 0;
+  border-radius: 26px;
   overflow: hidden;
-  border: 1px solid var(--yt-hairline);
-  background:
-    radial-gradient(120% 90% at 15% 0%, var(--yt-glow), transparent 58%),
-    radial-gradient(90% 90% at 100% 100%, var(--yt-glow-secondary), transparent 62%),
-    var(--yt-surface);
-  -webkit-backdrop-filter: blur(14px) saturate(140%);
-  backdrop-filter: blur(14px) saturate(140%);
+  background: #000;
   box-shadow:
-    0 18px 40px -14px rgba(0, 0, 0, 0.56),
-    0 0 28px -8px var(--yt-glow),
-    0 0 0 1px rgba(255, 255, 255, 0.04) inset;
+    0 22px 48px -18px rgba(0, 0, 0, 0.72),
+    0 8px 22px -12px rgba(0, 0, 0, 0.5),
+    0 0 38px -14px var(--yt-glow);
   color: var(--yt-ink);
+  transform-origin: top left;
+  animation: jdlx-yt-enter 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
   transition:
-    left 200ms cubic-bezier(0.22, 1, 0.36, 1),
-    top 200ms cubic-bezier(0.22, 1, 0.36, 1),
-    width 200ms cubic-bezier(0.22, 1, 0.36, 1),
-    box-shadow 220ms ease,
-    border-color 220ms ease;
+    box-shadow 240ms ease,
+    border-radius 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 220ms ease;
+}
+
+@keyframes jdlx-yt-enter {
+  from {
+    box-shadow:
+      0 10px 26px -18px rgba(0, 0, 0, 0.48),
+      0 0 22px -12px var(--yt-glow);
+  }
+  to {
+    box-shadow:
+      0 22px 48px -18px rgba(0, 0, 0, 0.72),
+      0 8px 22px -12px rgba(0, 0, 0, 0.5),
+      0 0 38px -14px var(--yt-glow);
+  }
+}
+
+.jdlx-yt-host[data-mode='floating'],
+.jdlx-yt-host[data-gliding='true'] {
+  will-change: transform;
+  transition:
+    transform 300ms cubic-bezier(0.22, 1, 0.36, 1),
+    width 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-radius 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 240ms ease;
+}
+
+.jdlx-yt-host[data-mode='dock'][data-surface='vibe']:not([data-gliding='true']),
+.jdlx-yt-host[data-mode='dock'][data-surface='room']:not([data-gliding='true']) {
+  will-change: transform;
+  transition:
+    border-radius 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 240ms ease;
 }
 
 .jdlx-yt-host[data-interacting] {
-  transition: none;
-  will-change: transform, width, left;
-  border-color: var(--yt-border-glow);
+  transition: none !important;
+  will-change: transform, width;
   box-shadow:
-    0 24px 48px -12px rgba(0, 0, 0, 0.68),
-    0 0 34px -6px var(--yt-glow);
+    0 28px 56px -14px rgba(0, 0, 0, 0.8),
+    0 0 46px -8px var(--yt-glow);
 }
 
 .jdlx-yt-host[data-theme='light'] {
-  --yt-glow: rgba(234, 179, 8, 0.22);
-  --yt-glow-secondary: rgba(217, 119, 6, 0.12);
-  --yt-border-glow: rgba(202, 138, 4, 0.28);
-  --yt-surface: rgba(255, 255, 255, 0.9);
-  --yt-surface-solid: #ffffff;
+  --yt-glow: rgba(234, 179, 8, 0.2);
+  --yt-glow-secondary: rgba(217, 119, 6, 0.1);
+  --yt-border-glow: rgba(202, 138, 4, 0.24);
+  --yt-surface: #0b0d11;
+  --yt-surface-panel: rgba(255, 255, 255, 0.94);
+  --yt-surface-solid: #0b0d11;
+  --yt-chip-bg: rgba(250, 204, 21, 0.28);
+  --yt-chip-ink: #fde047;
+  --yt-pill: rgba(255, 255, 255, 0.42);
+  box-shadow:
+    0 22px 44px -18px rgba(15, 23, 42, 0.34),
+    0 8px 20px -12px rgba(15, 23, 42, 0.22),
+    0 0 34px -12px var(--yt-glow);
+}
+
+/* Split side card matches light/dark app theme seamlessly with zero border. */
+.jdlx-yt-host[data-layout='split'] {
+  background:
+    radial-gradient(120% 90% at 88% 0%, var(--yt-glow), transparent 58%),
+    radial-gradient(85% 85% at 100% 100%, var(--yt-glow-secondary), transparent 62%),
+    var(--yt-surface-panel);
+}
+
+.jdlx-yt-host[data-layout='split'][data-theme='light'] {
   --yt-ink: #0f172a;
   --yt-muted: #475569;
-  --yt-hairline: rgba(15, 23, 42, 0.12);
-  --yt-chip-bg: rgba(250, 204, 21, 0.28);
   --yt-chip-ink: #713f12;
   --yt-hover: rgba(15, 23, 42, 0.08);
-  box-shadow:
-    0 18px 36px -14px rgba(15, 23, 42, 0.2),
-    0 0 24px -8px var(--yt-glow),
-    0 0 0 1px rgba(255, 255, 255, 0.7) inset;
+  --yt-hairline: rgba(15, 23, 42, 0.1);
 }
 
 .jdlx-yt-host[data-status='error'] {
-  --yt-glow: rgba(239, 68, 68, 0.32);
+  --yt-glow: rgba(239, 68, 68, 0.34);
   --yt-glow-secondary: rgba(239, 68, 68, 0.16);
-  --yt-border-glow: rgba(239, 68, 68, 0.36);
+  --yt-border-glow: rgba(239, 68, 68, 0.38);
 }
 
 .jdlx-yt-host[data-mode='floating'] {
   z-index: 49;
+  border-radius: 26px;
 }
 
+/* Above .jdlx-vibe-page (z-index 45), below VibeMiniPlayer (47) and VibeBottomNav (48). */
 .jdlx-yt-host[data-mode='dock'][data-surface='vibe'] {
-  z-index: 42;
-  border-radius: 22px;
+  z-index: 46;
+  border-radius: 26px;
 }
 
+/* Give the video card itself crisp inner top/bottom softness without clipping native controls. */
+.jdlx-yt-host[data-chrome='hidden'][data-mode='floating'] .jdlx-yt-frame-wrap,
+.jdlx-yt-host[data-chrome='hidden'][data-mode='dock'][data-surface='vibe'] .jdlx-yt-frame-wrap {
+  border-radius: 18px;
+}
+
+/* Above .mobile-chat-pane (z-index 40) and chat headers (20/30), below VibePage (45) and modals (50+). */
 .jdlx-yt-host[data-mode='dock'][data-surface='room'] {
-  z-index: 19;
-  border-radius: 0;
-  border-left: 0;
-  border-right: 0;
-  border-top: 0;
+  z-index: 41;
+  border-radius: 0 0 22px 22px;
   box-shadow:
-    0 10px 24px -14px rgba(0, 0, 0, 0.45),
-    0 1px 0 var(--yt-hairline);
+    0 18px 34px -18px rgba(0, 0, 0, 0.62),
+    0 0 28px -14px var(--yt-glow);
 }
 
 .jdlx-yt-host[data-mode='dock'][data-surface='room'][data-theme='light'] {
   box-shadow:
-    0 8px 20px -14px rgba(15, 23, 42, 0.14),
-    0 1px 0 var(--yt-hairline);
+    0 16px 30px -18px rgba(15, 23, 42, 0.24),
+    0 0 24px -14px var(--yt-glow);
 }
 
 .jdlx-yt-host[data-size='large'][data-surface='legacy'] {
-  width: min(calc(100vw - 24px), 420px);
+  width: min(calc(100vw - 20px), 420px);
 }
 
 /* Keep the composer & messages unobstructed when the mobile keyboard is open. */
 .jdlx-yt-host[data-keyboard='true'][data-mode='dock'][data-surface='legacy'] {
   top: max(62px, calc(env(safe-area-inset-top, 0px) + 56px));
   bottom: auto;
-  width: min(calc(100vw - 24px), 240px);
+  width: min(calc(100vw - 20px), 240px);
 }
 
 .jdlx-yt-host[data-keyboard='true'][data-mode='dock'][data-surface='legacy'] .jdlx-yt-frame-wrap {
@@ -133,8 +186,8 @@
   right: auto;
   left: 50%;
   transform: translateX(-50%);
-  width: min(calc(100vw - 24px), 380px);
-  border-radius: 20px;
+  width: min(calc(100vw - 20px), 388px);
+  border-radius: 24px;
   z-index: 65;
 }
 
@@ -145,9 +198,296 @@
   right: auto;
   left: 50%;
   transform: translateX(-50%);
-  width: min(calc(100vw - 24px), 360px);
-  border-radius: 20px;
+  width: min(calc(100vw - 20px), 368px);
+  border-radius: 24px;
   z-index: 190;
+}
+
+/* True borderless edge-to-edge fullscreen / theater cinema mode.
+ * Sits above chat UI, headers, sheets & modals (z-index 175), below SocialHost (182) & room (190). */
+.jdlx-yt-host[data-mode='fullscreen'] {
+  inset: 0;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  width: 100vw;
+  max-width: 100vw;
+  height: 100dvh;
+  max-height: 100dvh;
+  min-height: 100dvh;
+  transform: none;
+  border-radius: 0;
+  border: 0;
+  z-index: 175;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  box-shadow: none;
+  background:
+    radial-gradient(95% 58% at 50% 48%, var(--yt-glow), transparent 68%),
+    radial-gradient(80% 45% at 50% 100%, var(--yt-glow-secondary), transparent 72%),
+    #000;
+  color: #f8fafc;
+  transition: none;
+  animation: jdlx-yt-fs-in 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  touch-action: none;
+}
+
+@keyframes jdlx-yt-fs-in {
+  from {
+    background-color: #090a0d;
+    box-shadow: inset 0 0 80px rgba(0, 0, 0, 0.85);
+  }
+  to {
+    background-color: #000;
+    box-shadow: none;
+  }
+}
+
+.jdlx-yt-fs-stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  transition: transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
+  touch-action: none;
+}
+
+.jdlx-yt-host[data-interacting='fs-swipe'] .jdlx-yt-fs-stage {
+  transition: none;
+}
+
+/* Cinema letterbox bands sit strictly OUTSIDE the YouTube iframe — zero overlap. */
+.jdlx-yt-fs-top {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: max(12px, env(safe-area-inset-top, 0px)) max(14px, env(safe-area-inset-right, 0px)) 12px max(14px, env(safe-area-inset-left, 0px));
+  background: linear-gradient(180deg, rgba(0, 0, 0, 0.72), transparent);
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), visibility 220ms;
+}
+
+.jdlx-yt-fs-top-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.jdlx-yt-fs-title {
+  font-size: 15px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+  color: #fff;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.jdlx-yt-fs-artist {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.68);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.jdlx-yt-fs-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.jdlx-yt-fs-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  color: #fff;
+  cursor: pointer;
+  transition: background-color 140ms ease, transform 120ms ease;
+}
+
+.jdlx-yt-fs-icon-btn:hover {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.jdlx-yt-fs-icon-btn:active {
+  transform: scale(0.92);
+}
+
+.jdlx-yt-fs-bottom {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 12px max(16px, env(safe-area-inset-right, 0px)) max(18px, env(safe-area-inset-bottom, 0px)) max(16px, env(safe-area-inset-left, 0px));
+  background: linear-gradient(0deg, rgba(0, 0, 0, 0.72), transparent);
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), visibility 220ms;
+}
+
+.jdlx-yt-fs-transport {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.jdlx-yt-fs-transport .jdlx-yt-ctrl {
+  width: 44px;
+  height: 44px;
+  border: 0;
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+}
+
+.jdlx-yt-fs-transport .jdlx-yt-ctrl-primary {
+  width: 54px;
+  height: 54px;
+  background: #facc15;
+  color: #171204;
+  box-shadow: 0 10px 26px -8px rgba(250, 204, 21, 0.62);
+}
+
+.jdlx-yt-fs-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: rgba(255, 255, 255, 0.56);
+}
+
+.jdlx-yt-fs-toast {
+  position: absolute;
+  top: max(68px, calc(env(safe-area-inset-top, 0px) + 58px));
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  pointer-events: none;
+  animation: jdlx-yt-toast-pop 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes jdlx-yt-toast-pop {
+  from {
+    transform: translate(-50%, 6px) scale(0.94);
+  }
+  to {
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+/* Landscape / tight fullscreen hides bars gently out of frame when idle. */
+.jdlx-yt-host[data-mode='fullscreen'][data-fs-chrome='hidden'] .jdlx-yt-fs-top {
+  transform: translate3d(0, -100%, 0);
+  pointer-events: none;
+}
+
+.jdlx-yt-host[data-mode='fullscreen'][data-fs-chrome='hidden'] .jdlx-yt-fs-bottom {
+  transform: translate3d(0, 100%, 0);
+  pointer-events: none;
+}
+
+/* Stacked fullscreen flow (landscape phones & desktop): keep top/bottom HUD
+ * strictly outside the YouTube iframe in fixed flex flow — zero overlap even
+ * while paused, zero resize flicker, and controls stay reachable on exact 16:9
+ * viewports where no letterbox band remains outside the iframe. */
+.jdlx-yt-host[data-mode='fullscreen'][data-fs-flow='stacked'] {
+  justify-content: space-between;
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+  box-sizing: border-box;
+}
+
+.jdlx-yt-host[data-mode='fullscreen'][data-fs-flow='stacked'] .jdlx-yt-fs-top,
+.jdlx-yt-host[data-mode='fullscreen'][data-fs-flow='stacked'] .jdlx-yt-fs-bottom {
+  position: relative;
+  top: auto;
+  bottom: auto;
+  left: auto;
+  right: auto;
+  width: 100%;
+  flex-shrink: 0;
+  transform: none;
+  pointer-events: auto;
+  background: transparent;
+}
+
+.jdlx-yt-host[data-mode='fullscreen'][data-fs-flow='stacked'] .jdlx-yt-fs-stage {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+}
+
+@media (max-height: 520px) {
+  .jdlx-yt-host[data-mode='fullscreen'][data-fs-flow='stacked'] .jdlx-yt-fs-top {
+    padding: max(4px, env(safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right, 0px)) 4px max(12px, env(safe-area-inset-left, 0px));
+  }
+
+  .jdlx-yt-host[data-mode='fullscreen'][data-fs-flow='stacked'] .jdlx-yt-fs-icon-btn {
+    width: 34px;
+    height: 34px;
+  }
+
+  .jdlx-yt-host[data-mode='fullscreen'][data-fs-flow='stacked'] .jdlx-yt-fs-bottom {
+    padding: 4px max(14px, env(safe-area-inset-right, 0px)) max(6px, env(safe-area-inset-bottom, 0px)) max(14px, env(safe-area-inset-left, 0px));
+    gap: 4px;
+  }
+
+  .jdlx-yt-host[data-mode='fullscreen'][data-fs-flow='stacked'] .jdlx-yt-fs-transport .jdlx-yt-ctrl {
+    width: 36px;
+    height: 36px;
+  }
+
+  .jdlx-yt-host[data-mode='fullscreen'][data-fs-flow='stacked'] .jdlx-yt-fs-transport .jdlx-yt-ctrl-primary {
+    width: 42px;
+    height: 42px;
+  }
+
+  .jdlx-yt-host[data-mode='fullscreen'][data-fs-flow='stacked'] .jdlx-yt-fs-hint {
+    display: none;
+  }
+
+  .jdlx-yt-host[data-mode='fullscreen'][data-fs-flow='stacked'] .jdlx-yt-fs-toast {
+    top: max(48px, calc(env(safe-area-inset-top, 0px) + 44px));
+  }
 }
 
 /* Offset the sheet backdrops when a YouTube track is active so controls
@@ -176,15 +516,14 @@
   max-height: 100%;
 }
 
-/* ── External header / drag handle (never overlaps the YouTube iframe) ── */
+/* ── External borderless grabber pill & auto-collapsible chrome bar ──
+ * Never overlaps the YouTube iframe. Collapses to a whisper-quiet 16px
+ * rounded grabber strip during playback for an iOS-PiP edge-to-edge look. */
 .jdlx-yt-bar {
   display: flex;
-  align-items: center;
-  gap: 4px;
-  min-height: 34px;
-  padding: 4px 6px 4px 8px;
-  font-size: 12px;
-  line-height: 1.2;
+  flex-direction: column;
+  width: 100%;
+  background: linear-gradient(180deg, rgba(16, 17, 22, 0.96), #000);
   user-select: none;
   -webkit-user-select: none;
 }
@@ -200,10 +539,79 @@
   cursor: grabbing;
 }
 
+.jdlx-yt-grabber-rail {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 14px;
+  cursor: inherit;
+  touch-action: none;
+  background: transparent;
+}
+
+.jdlx-yt-grabber-pill {
+  width: 36px;
+  height: 3.5px;
+  border-radius: 999px;
+  background: var(--yt-pill);
+  transition: width 200ms cubic-bezier(0.22, 1, 0.36, 1), background-color 200ms ease;
+}
+
+.jdlx-yt-host[data-chrome='visible'] .jdlx-yt-grabber-pill,
+.jdlx-yt-grabber-rail:hover .jdlx-yt-grabber-pill {
+  width: 48px;
+  background: rgba(250, 204, 21, 0.8);
+}
+
+.jdlx-yt-bar-collapse {
+  display: grid;
+  grid-template-rows: 1fr;
+  transition: grid-template-rows 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.jdlx-yt-bar-collapse-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+.jdlx-yt-bar-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 32px;
+  padding: 0 6px 5px 10px;
+  font-size: 12px;
+  line-height: 1.2;
+}
+
+/* Collapse controls seamlessly during active playback for pure borderless video. */
+.jdlx-yt-host[data-chrome='hidden'] .jdlx-yt-bar-collapse,
+.jdlx-yt-host[data-chrome='hidden'] .jdlx-yt-vibe-collapse {
+  grid-template-rows: 0fr;
+}
+
+/* Reveal effortlessly on desktop hover or keyboard focus. */
+@media (hover: hover) and (pointer: fine) {
+  .jdlx-yt-host[data-chrome='hidden']:hover .jdlx-yt-bar-collapse,
+  .jdlx-yt-host[data-chrome='hidden']:hover .jdlx-yt-vibe-collapse {
+    grid-template-rows: 1fr;
+  }
+
+  .jdlx-yt-host[data-chrome='hidden']:hover .jdlx-yt-resize-br::after,
+  .jdlx-yt-host[data-chrome='hidden']:hover .jdlx-yt-resize-bl::after {
+    border-color: rgba(250, 204, 21, 0.72);
+  }
+}
+
+.jdlx-yt-host:focus-within .jdlx-yt-bar-collapse,
+.jdlx-yt-host:focus-within .jdlx-yt-vibe-collapse {
+  grid-template-rows: 1fr;
+}
+
 .jdlx-yt-grip {
   flex: 0 0 auto;
   color: var(--yt-muted);
-  opacity: .78;
 }
 
 .jdlx-yt-title {
@@ -234,29 +642,34 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
-  border-radius: 8px;
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
   border: 0;
   background: transparent;
   color: inherit;
   cursor: pointer;
-  transition: background-color 140ms ease;
+  transition: background-color 140ms ease, transform 120ms ease;
 }
 
 .jdlx-yt-btn:hover {
   background: var(--yt-hover);
 }
 
+.jdlx-yt-btn:active {
+  transform: scale(0.9);
+}
+
 .jdlx-yt-btn:focus-visible,
 .jdlx-yt-ctrl:focus-visible,
 .jdlx-yt-pill-btn:focus-visible,
-.jdlx-yt-action:focus-visible {
+.jdlx-yt-action:focus-visible,
+.jdlx-yt-fs-icon-btn:focus-visible {
   outline: 2px solid #facc15;
   outline-offset: 2px;
 }
 
-/* ── Main layout body & dynamic 16:9 video viewport ── */
+/* ── Main layout body & dynamic 16:9 edge-to-edge video viewport ── */
 .jdlx-yt-body {
   display: flex;
   flex-direction: column;
@@ -278,6 +691,11 @@
   overflow: hidden;
 }
 
+.jdlx-yt-host[data-mode='fullscreen'] .jdlx-yt-frame-wrap {
+  border-radius: 0;
+  box-shadow: 0 26px 80px -24px rgba(0, 0, 0, 0.9);
+}
+
 .jdlx-yt-host[data-size='large'][data-mode='dock'][data-surface='legacy'] .jdlx-yt-frame-wrap {
   height: 236px;
 }
@@ -290,7 +708,7 @@
   border: 0;
 }
 
-/* ── Split side metadata + transport controls (wide Vibe / wide Room) ── */
+/* ── Split side metadata + transport controls (wide Vibe / wide Room, borderless) ── */
 .jdlx-yt-side {
   flex: 1 1 auto;
   min-width: 0;
@@ -298,7 +716,7 @@
   flex-direction: column;
   justify-content: space-between;
   gap: 12px;
-  padding: 14px 16px;
+  padding: 16px 18px;
   user-select: none;
   -webkit-user-select: none;
 }
@@ -357,29 +775,36 @@
   width: 34px;
   height: 34px;
   border-radius: 999px;
-  border: 1px solid var(--yt-hairline);
-  background: transparent;
+  border: 0;
+  background: rgba(255, 255, 255, 0.08);
   color: inherit;
   cursor: pointer;
   transition: transform 120ms ease, background-color 140ms ease;
+}
+
+.jdlx-yt-host[data-layout='split'][data-theme='light'] .jdlx-yt-ctrl {
+  background: rgba(15, 23, 42, 0.06);
 }
 
 .jdlx-yt-ctrl:hover:not(:disabled) {
   background: var(--yt-hover);
 }
 
+.jdlx-yt-ctrl:active:not(:disabled) {
+  transform: scale(0.92);
+}
+
 .jdlx-yt-ctrl:disabled {
-  opacity: .36;
+  opacity: .34;
   cursor: default;
 }
 
 .jdlx-yt-ctrl-primary {
   width: 38px;
   height: 38px;
-  border-color: transparent;
   background: #facc15;
   color: #171204;
-  box-shadow: 0 6px 16px -6px rgba(250, 204, 21, 0.55);
+  box-shadow: 0 6px 18px -6px rgba(250, 204, 21, 0.58);
 }
 
 .jdlx-yt-ctrl-primary:hover:not(:disabled) {
@@ -391,16 +816,25 @@
   height: 32px;
   padding: 0 12px;
   border-radius: 999px;
-  border: 1px solid var(--yt-hairline);
-  background: transparent;
+  border: 0;
+  background: rgba(255, 255, 255, 0.08);
   color: inherit;
   font-size: 11.5px;
   font-weight: 700;
   cursor: pointer;
+  transition: background-color 140ms ease, transform 120ms ease;
+}
+
+.jdlx-yt-host[data-layout='split'][data-theme='light'] .jdlx-yt-pill-btn {
+  background: rgba(15, 23, 42, 0.06);
 }
 
 .jdlx-yt-pill-btn:hover {
   background: var(--yt-hover);
+}
+
+.jdlx-yt-pill-btn:active {
+  transform: scale(0.95);
 }
 
 .jdlx-yt-side-status {
@@ -409,27 +843,33 @@
   justify-content: space-between;
   gap: 8px;
   padding: 7px 10px;
-  border-radius: 10px;
-  background: rgba(250, 204, 21, 0.1);
-  border: 1px solid var(--yt-hairline);
+  border-radius: 12px;
+  background: rgba(250, 204, 21, 0.12);
   font-size: 11.5px;
 }
 
-/* ── Narrow inline Vibe transport bar ── */
+/* ── Collapsible borderless transport strip on narrow Vibe page ── */
+.jdlx-yt-vibe-collapse {
+  display: grid;
+  grid-template-rows: 1fr;
+  transition: grid-template-rows 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
 .jdlx-yt-vibe-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 7px 10px;
-  border-top: 1px solid var(--yt-hairline);
+  padding: 8px 12px 10px;
+  background: linear-gradient(180deg, #000, #0b0c10);
+  color: #f8fafc;
 }
 
 .jdlx-yt-vibe-artist {
   min-width: 0;
   font-size: 11.5px;
   font-weight: 600;
-  color: var(--yt-muted);
+  color: rgba(248, 250, 252, 0.7);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -452,60 +892,52 @@
   height: 32px;
 }
 
-/* ── Status / prompt strip ── */
+/* ── Borderless status / prompt strip ── */
 .jdlx-yt-status {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 6px 10px;
+  padding: 6px 12px;
   font-size: 11px;
-  border-top: 1px solid var(--yt-hairline);
+  background: #0a0b0f;
+  color: #f8fafc;
 }
 
 .jdlx-yt-action {
   flex: 0 0 auto;
   border: 0;
-  border-radius: 8px;
-  padding: 4px 10px;
+  border-radius: 999px;
+  padding: 4px 11px;
   font-size: 11px;
   font-weight: 800;
   background: #facc15;
   color: #171204;
   cursor: pointer;
+  transition: background-color 140ms ease, transform 120ms ease;
 }
 
-/* ── External bottom resize footer (strictly BELOW the YouTube iframe) ── */
+.jdlx-yt-action:active {
+  transform: scale(0.94);
+}
+
+/* ── Borderless external bottom corner-resize rail (strictly BELOW iframe) ── */
 .jdlx-yt-resize-footer {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  height: 16px;
-  padding: 0 2px;
-  border-top: 1px solid var(--yt-hairline);
-  background: rgba(0, 0, 0, 0.14);
+  height: 8px;
+  padding: 0 10px;
+  background: #000;
   user-select: none;
   -webkit-user-select: none;
-}
-
-.jdlx-yt-host[data-theme='light'] .jdlx-yt-resize-footer {
-  background: rgba(15, 23, 42, 0.04);
-}
-
-.jdlx-yt-resize-hint {
-  font-size: 9px;
-  font-weight: 600;
-  letter-spacing: 0.03em;
-  color: var(--yt-muted);
-  opacity: .68;
-  pointer-events: none;
 }
 
 .jdlx-yt-resize {
   position: relative;
   flex: 0 0 auto;
-  width: 28px;
-  height: 16px;
+  width: 36px;
+  height: 10px;
   touch-action: none;
 }
 
@@ -520,22 +952,38 @@
 .jdlx-yt-resize::after {
   content: '';
   position: absolute;
-  bottom: 3px;
-  width: 8px;
-  height: 8px;
-  border-bottom: 2px solid rgba(250, 204, 21, 0.85);
+  bottom: 2px;
+  width: 9px;
+  height: 6px;
+  border-bottom: 2px solid rgba(255, 255, 255, 0.24);
+  transition: border-color 180ms ease;
+}
+
+.jdlx-yt-host[data-chrome='visible'] .jdlx-yt-resize::after,
+.jdlx-yt-host[data-interacting='resize'] .jdlx-yt-resize::after {
+  border-color: rgba(250, 204, 21, 0.88);
 }
 
 .jdlx-yt-resize-br::after {
-  right: 5px;
-  border-right: 2px solid rgba(250, 204, 21, 0.85);
-  border-bottom-right-radius: 3px;
+  right: 4px;
+  border-right: 2px solid rgba(255, 255, 255, 0.24);
+  border-bottom-right-radius: 5px;
 }
 
 .jdlx-yt-resize-bl::after {
-  left: 5px;
-  border-left: 2px solid rgba(250, 204, 21, 0.85);
-  border-bottom-left-radius: 3px;
+  left: 4px;
+  border-left: 2px solid rgba(255, 255, 255, 0.24);
+  border-bottom-left-radius: 5px;
+}
+
+.jdlx-yt-host[data-chrome='visible'] .jdlx-yt-resize-br::after,
+.jdlx-yt-host[data-interacting='resize'] .jdlx-yt-resize-br::after {
+  border-right-color: rgba(250, 204, 21, 0.88);
+}
+
+.jdlx-yt-host[data-chrome='visible'] .jdlx-yt-resize-bl::after,
+.jdlx-yt-host[data-interacting='resize'] .jdlx-yt-resize-bl::after {
+  border-left-color: rgba(250, 204, 21, 0.88);
 }
 
 /* ── Inline adaptive chat header status pill (0px added header height) ── */
@@ -583,7 +1031,7 @@
 @media (max-width: 390px) {
   .jdlx-yt-host[data-mode='dock'][data-surface='legacy'] {
     right: max(8px, env(safe-area-inset-right, 0px));
-    width: min(calc(100vw - 16px), 296px);
+    width: min(calc(100vw - 16px), 372px);
   }
 
   .jdlx-yt-host[data-keyboard='true'][data-mode='dock'][data-surface='legacy'] {
@@ -594,12 +1042,12 @@
   .jdlx-yt-host[data-mode='sheet'],
   .jdlx-yt-host[data-mode='room'] {
     top: max(8px, env(safe-area-inset-top, 0px));
-    width: min(calc(100vw - 16px), 360px);
+    width: min(calc(100vw - 16px), 372px);
   }
 
-  .jdlx-yt-bar {
-    padding: 4px 5px 4px 8px;
-    gap: 3px;
+  .jdlx-yt-bar-row {
+    padding: 0 5px 5px 8px;
+    gap: 2px;
   }
 
   .jdlx-yt-header-pill {
@@ -660,18 +1108,30 @@
   }
 }
 
-/* Low-end / reduced-motion optimization: kill transitions and expensive blurs. */
+/* Low-end / reduced-motion optimization: kill transitions, animations, and expensive blurs. */
 @media (prefers-reduced-motion: reduce) {
   .jdlx-yt-host,
   .jdlx-yt-slot,
   .jdlx-yt-btn,
-  .jdlx-yt-ctrl {
+  .jdlx-yt-ctrl,
+  .jdlx-yt-pill-btn,
+  .jdlx-yt-action,
+  .jdlx-yt-bar-collapse,
+  .jdlx-yt-vibe-collapse,
+  .jdlx-yt-grabber-pill,
+  .jdlx-yt-fs-stage,
+  .jdlx-yt-fs-top,
+  .jdlx-yt-fs-bottom,
+  .jdlx-yt-fs-icon-btn,
+  .jdlx-yt-fs-toast {
+    animation: none;
     transition: none;
   }
 
-  .jdlx-yt-host {
+  .jdlx-yt-host,
+  .jdlx-yt-fs-icon-btn,
+  .jdlx-yt-fs-toast {
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
-    background: var(--yt-surface-solid);
   }
 }

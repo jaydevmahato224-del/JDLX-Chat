@@ -1,10 +1,11 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
+  ChevronDown,
   Expand,
-  GripHorizontal,
   Loader2,
   Maximize2,
   Minimize2,
+  MonitorUp,
   Pause,
   PictureInPicture2,
   Pin,
@@ -18,14 +19,18 @@ import {
 import { useSocial } from './socialStore'
 import { useVibeCatalogueState, useVibePlayerState, vibePlayer } from './useVibePlayerStore'
 import { isValidYouTubeVideoId } from './youtubePlayerAdapter'
+import { registerNativeBackHandler } from '../utils/nativeBackHandler'
 import {
   DEFAULT_AMBIENT_DARK,
   DEFAULT_AMBIENT_LIGHT,
   YT_MIN_HEIGHT,
   YT_MIN_WIDTH,
   clampFloatingRect,
+  classifyGestureIntent,
   computeDockGeometry,
   computeFloatingBounds,
+  computeFullscreenGeometry,
+  computeVelocityThrowTarget,
   defaultModeForSurface,
   extractAmbientPalette,
   getYouTubeAnchor,
@@ -35,9 +40,19 @@ import {
   resolveFloatingGeometry,
   resolveTrackArtworkUrl,
   saveLayoutPref,
-  snapFloatingPosition,
   subscribeYouTubeAnchors,
 } from './youtubeLayout'
+
+const AUTO_HIDE_CHROME_MS = 3400
+const DOUBLE_TAP_MS = 280
+
+function triggerLightHaptic() {
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      navigator.vibrate(8)
+    }
+  } catch { /* ignore unsupported haptics */ }
+}
 
 function isActiveYouTubeTrack(track) {
   return Boolean(
@@ -52,6 +67,33 @@ function statusLabel(status) {
   if (status === 'buffering' || status === 'loading') return 'Buffering'
   if (status === 'error') return 'Error'
   return 'Paused'
+}
+
+function readSafeAreaInsets() {
+  if (typeof document === 'undefined' || !document.body || typeof window === 'undefined') {
+    return { top: 0, right: 0, bottom: 0, left: 0 }
+  }
+  try {
+    const probe = document.createElement('div')
+    probe.style.cssText = [
+      'position:fixed',
+      'visibility:hidden',
+      'pointer-events:none',
+      'padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px)',
+    ].join(';')
+    document.body.appendChild(probe)
+    const cs = window.getComputedStyle(probe)
+    const out = {
+      top: Math.max(0, Math.round(parseFloat(cs.paddingTop) || 0)),
+      right: Math.max(0, Math.round(parseFloat(cs.paddingRight) || 0)),
+      bottom: Math.max(0, Math.round(parseFloat(cs.paddingBottom) || 0)),
+      left: Math.max(0, Math.round(parseFloat(cs.paddingLeft) || 0)),
+    }
+    probe.remove()
+    return out
+  } catch {
+    return { top: 0, right: 0, bottom: 0, left: 0 }
+  }
 }
 
 function readViewportMetrics() {
@@ -152,13 +194,28 @@ function VibeYouTubeHost({
 
   const activeSurface = normalizeSurface(surface)
   const hostRef = useRef(null)
+  const bodyRef = useRef(null)
   const mountRef = useRef(null)
   const statusBarRef = useRef(null)
   const dragStateRef = useRef(null)
   const resizeStateRef = useRef(null)
+  const fsGestureRef = useRef(null)
+  const activePointerCleanupRef = useRef(null)
   const rafRef = useRef(0)
+  const prevSettledModeRef = useRef(null)
+  const glideTimerRef = useRef(0)
+  const chromeTimerRef = useRef(0)
+  const fsChromeTimerRef = useRef(0)
+  const fsToastTimerRef = useRef(0)
+  const lastGrabberTapRef = useRef(0)
+  const lastFsTapRef = useRef({ time: 0, side: null })
 
   const [size, setSize] = useState('compact') // compact | large (legacy/quick toggle)
+  const [fullscreenOpen, setFullscreenOpen] = useState(false)
+  const [nativeFsActive, setNativeFsActive] = useState(false)
+  const [chromeVisible, setChromeVisible] = useState(false)
+  const [fsChromeVisible, setFsChromeVisible] = useState(true)
+  const [fsToast, setFsToast] = useState('')
   const [surfacePrefs, setSurfacePrefs] = useState(() => ({
     vibe: loadLayoutPref('vibe'),
     list: loadLayoutPref('list'),
@@ -169,7 +226,8 @@ function VibeYouTubeHost({
   const [anchorBox, setAnchorBox] = useState(null)
   const [statusHeight, setStatusHeight] = useState(0)
   const [scrolledOut, setScrolledOut] = useState(false)
-  const [interacting, setInteracting] = useState(null) // null | 'drag' | 'resize'
+  const [interacting, setInteracting] = useState(null) // null | 'drag' | 'resize' | 'fs-swipe'
+  const [gliding, setGliding] = useState(false)
   const [ambient, setAmbient] = useState(() => (isLight ? DEFAULT_AMBIENT_LIGHT : DEFAULT_AMBIENT_DARK))
 
   const isYouTube = isActiveYouTubeTrack(currentTrack)
@@ -181,6 +239,129 @@ function VibeYouTubeHost({
   const hasPrev = currentIndex > 0
   const hasNext = currentIndex + 1 < (queue?.length || 0)
   const hasStatusStrip = showPrompt || isBuffering
+
+  // Auto-exit fullscreen if playback stops, switches to B2, or suspends (call/lock).
+  useEffect(() => {
+    if ((!isYouTube || suspended || roomModal) && fullscreenOpen) {
+      setFullscreenOpen(false)
+      if (typeof document !== 'undefined' && document.fullscreenElement) {
+        document.exitFullscreen?.().catch?.(() => {})
+      }
+    }
+  }, [isYouTube, suspended, roomModal, fullscreenOpen])
+
+  // Track native OS fullscreen state when user toggles OS fullscreen inside cinema view.
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined
+    const onFsChange = () => {
+      setNativeFsActive(Boolean(document.fullscreenElement === hostRef.current))
+    }
+    document.addEventListener('fullscreenchange', onFsChange)
+    return () => document.removeEventListener('fullscreenchange', onFsChange)
+  }, [])
+
+  // Show toast briefly in the fullscreen letterbox band (outside the iframe).
+  const flashFsToast = useCallback((label) => {
+    setFsToast(label)
+    if (fsToastTimerRef.current && typeof window !== 'undefined') {
+      window.clearTimeout(fsToastTimerRef.current)
+    }
+    if (typeof window !== 'undefined') {
+      fsToastTimerRef.current = window.setTimeout(() => {
+        fsToastTimerRef.current = 0
+        setFsToast('')
+      }, 900)
+    }
+  }, [])
+
+  const showChromeBriefly = useCallback(() => {
+    setChromeVisible(true)
+    if (chromeTimerRef.current && typeof window !== 'undefined') {
+      window.clearTimeout(chromeTimerRef.current)
+      chromeTimerRef.current = 0
+    }
+    if (typeof window !== 'undefined' && isPlaying && !showPrompt) {
+      chromeTimerRef.current = window.setTimeout(() => {
+        chromeTimerRef.current = 0
+        setChromeVisible(false)
+      }, AUTO_HIDE_CHROME_MS)
+    }
+  }, [isPlaying, showPrompt])
+
+  // Auto-collapse borderless chrome while playing so video stays edge-to-edge.
+  useEffect(() => {
+    if (chromeTimerRef.current && typeof window !== 'undefined') {
+      window.clearTimeout(chromeTimerRef.current)
+      chromeTimerRef.current = 0
+    }
+    if (!isYouTube || suspended) {
+      setChromeVisible(false)
+      return undefined
+    }
+    if (!isPlaying || showPrompt || interacting === 'drag' || interacting === 'resize') {
+      setChromeVisible(true)
+      return undefined
+    }
+    if (chromeVisible && typeof window !== 'undefined') {
+      chromeTimerRef.current = window.setTimeout(() => {
+        chromeTimerRef.current = 0
+        setChromeVisible(false)
+      }, AUTO_HIDE_CHROME_MS)
+    }
+    return undefined
+  }, [isYouTube, suspended, isPlaying, showPrompt, interacting, chromeVisible])
+
+  // Escape and Android hardware Back exit fullscreen cinema mode before anything underneath handles it.
+  useEffect(() => {
+    if (!fullscreenOpen || typeof window === 'undefined') return undefined
+    const closeFullscreen = () => {
+      setFullscreenOpen(false)
+      if (typeof document !== 'undefined' && document.fullscreenElement) {
+        document.exitFullscreen?.().catch?.(() => {})
+      }
+    }
+    const unregisterBack = registerNativeBackHandler(() => {
+      closeFullscreen()
+      return true
+    })
+    const onKeyDown = (ev) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault()
+        ev.stopPropagation()
+        closeFullscreen()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => {
+      unregisterBack()
+      window.removeEventListener('keydown', onKeyDown, true)
+    }
+  }, [fullscreenOpen])
+
+  // Fullscreen HUD auto-hides softly on landscape/tight viewports when playing.
+  useEffect(() => {
+    if (fsChromeTimerRef.current && typeof window !== 'undefined') {
+      window.clearTimeout(fsChromeTimerRef.current)
+      fsChromeTimerRef.current = 0
+    }
+    if (!fullscreenOpen) {
+      setFsChromeVisible(true)
+      return undefined
+    }
+    if (isPlaying && !showPrompt && fsChromeVisible && typeof window !== 'undefined') {
+      fsChromeTimerRef.current = window.setTimeout(() => {
+        fsChromeTimerRef.current = 0
+        setFsChromeVisible(false)
+      }, AUTO_HIDE_CHROME_MS + 600)
+    }
+    return undefined
+  }, [fullscreenOpen, isPlaying, showPrompt, fsChromeVisible])
+
+  useEffect(() => () => {
+    if (chromeTimerRef.current) window.clearTimeout(chromeTimerRef.current)
+    if (fsChromeTimerRef.current) window.clearTimeout(fsChromeTimerRef.current)
+    if (fsToastTimerRef.current) window.clearTimeout(fsToastTimerRef.current)
+  }, [])
 
   // Sync saved preference when switching screens.
   useEffect(() => {
@@ -307,47 +488,50 @@ function VibeYouTubeHost({
       return undefined
     }
     const scrollHost = activeSurface === 'vibe' ? el.closest('.jdlx-vibe-scroll') : null
-    const measure = () => {
+    const measureBox = (forceSetState = true) => {
       const rect = el.getBoundingClientRect()
       if (rect.width <= 0) {
-        setAnchorBox(null)
-        return
+        if (forceSetState) setAnchorBox(null)
+        return null
       }
       const box = {
-        left: Math.round(rect.left),
-        top: Math.round(rect.top),
+        left: Math.round(rect.left * 2) / 2,
+        top: Math.round(rect.top * 2) / 2,
         width: Math.round(rect.width),
         height: Math.round(rect.height),
       }
-      setAnchorBox((prev) =>
-        prev &&
-        prev.left === box.left &&
-        prev.top === box.top &&
-        prev.width === box.width &&
-        prev.height === box.height
-          ? prev
-          : box
-      )
+      if (forceSetState) {
+        setAnchorBox((prev) =>
+          prev &&
+          prev.left === box.left &&
+          prev.top === box.top &&
+          prev.width === box.width &&
+          prev.height === box.height
+            ? prev
+            : box
+        )
+      }
       if (activeSurface === 'vibe') {
         const scrollTop = scrollHost ? scrollHost.scrollTop : 0
         const hostTop = scrollHost ? scrollHost.getBoundingClientRect().top : Math.max(8, topClearancePx)
         setScrolledOut((prev) => {
-          if (scrollTop <= 40) return false
-          const threshold = prev ? hostTop - 16 : hostTop - 88
+          if (scrollTop <= 16) return false
+          const threshold = prev ? hostTop + 8 : hostTop - 4
           return rect.top < threshold
         })
       } else {
         setScrolledOut(false)
       }
+      return box
     }
-    measure()
+    measureBox(true)
 
     let frame = 0
     const schedule = () => {
       if (frame) return
       frame = window.requestAnimationFrame(() => {
         frame = 0
-        measure()
+        measureBox(true)
       })
     }
     let ro = null
@@ -356,13 +540,17 @@ function VibeYouTubeHost({
       ro.observe(el)
       if (el.parentElement) ro.observe(el.parentElement)
     }
+    let mo = null
+    if (typeof MutationObserver === 'function' && el.parentElement) {
+      mo = new MutationObserver(schedule)
+      mo.observe(el.parentElement, { childList: true, subtree: false })
+    }
     window.addEventListener('resize', schedule, { passive: true })
-    scrollHost?.addEventListener('scroll', schedule, { passive: true })
     return () => {
       if (frame) window.cancelAnimationFrame(frame)
       ro?.disconnect()
+      mo?.disconnect()
       window.removeEventListener('resize', schedule)
-      scrollHost?.removeEventListener('scroll', schedule)
     }
   }, [isYouTube, suspended, activeSurface, activeAnchorEl, viewport, topClearancePx])
 
@@ -383,11 +571,14 @@ function VibeYouTubeHost({
     })
   }, [viewport, topClearancePx, bottomClearancePx, keyboardOpen])
 
+  // Resolve whether external chrome bars should be expanded or collapsed to borderless pill.
+  const effectiveChromeVisible = !activeSurface || chromeVisible || !isPlaying || showPrompt || interacting === 'drag' || interacting === 'resize'
+
   // Compute docked geometry when docked inside an active surface anchor.
   const dockGeometry = useMemo(() => {
     if (!activeSurface || !anchorBox || desiredBaseMode !== 'dock') return null
-    const headerH = activeSurface === 'vibe' ? 38 : 34
-    const transportH = activeSurface === 'vibe' ? 46 : 0
+    const headerH = effectiveChromeVisible ? 51 : 14
+    const transportH = activeSurface === 'vibe' && effectiveChromeVisible ? 50 : 0
     return computeDockGeometry({
       surface: activeSurface,
       slotWidth: anchorBox.width,
@@ -399,12 +590,13 @@ function VibeYouTubeHost({
       transportHeight: transportH,
       preferredWidth: savedPref?.width ?? null,
     })
-  }, [activeSurface, anchorBox, desiredBaseMode, viewport.vh, keyboardOpen, statusHeight, savedPref?.width])
+  }, [activeSurface, anchorBox, desiredBaseMode, viewport.vh, keyboardOpen, statusHeight, savedPref?.width, effectiveChromeVisible])
 
   // Determine final effective display mode:
-  // room > sheet > floating > dock
+  // room > fullscreen > sheet > floating > dock
   const mode = useMemo(() => {
     if (roomModal) return 'room'
+    if (fullscreenOpen) return 'fullscreen'
     if (sheetVisible) return 'sheet'
     if (!activeSurface) return 'dock'
     if (desiredBaseMode === 'floating') return 'floating'
@@ -412,7 +604,7 @@ function VibeYouTubeHost({
     if (activeSurface === 'room' && dockGeometry?.insufficientSpace) return 'floating'
     if (!anchorBox) return 'floating'
     return 'dock'
-  }, [roomModal, sheetVisible, activeSurface, desiredBaseMode, scrolledOut, dockGeometry?.insufficientSpace, anchorBox])
+  }, [roomModal, fullscreenOpen, sheetVisible, activeSurface, desiredBaseMode, scrolledOut, dockGeometry?.insufficientSpace, anchorBox])
 
   const isDockedInSlot = Boolean(
     activeSurface &&
@@ -422,8 +614,154 @@ function VibeYouTubeHost({
     dockGeometry
   )
 
+  // Enable a brief GPU glide transition only when flipping between settled dock <-> floating.
+  useLayoutEffect(() => {
+    if (!isYouTube || suspended || !activeSurface) {
+      prevSettledModeRef.current = null
+      setGliding(false)
+      return undefined
+    }
+    const anchorPending = desiredBaseMode === 'dock' && activeAnchorEl && !anchorBox
+    if (anchorPending) return undefined
+    const prev = prevSettledModeRef.current
+    prevSettledModeRef.current = mode
+    if (
+      prev &&
+      prev !== mode &&
+      ((prev === 'dock' && mode === 'floating') || (prev === 'floating' && mode === 'dock'))
+    ) {
+      setGliding(true)
+      if (glideTimerRef.current) window.clearTimeout(glideTimerRef.current)
+      glideTimerRef.current = window.setTimeout(() => {
+        glideTimerRef.current = 0
+        setGliding(false)
+      }, 290)
+    }
+    return undefined
+  }, [isYouTube, suspended, activeSurface, desiredBaseMode, activeAnchorEl, anchorBox, mode])
+
+  useEffect(() => () => {
+    if (glideTimerRef.current && typeof window !== 'undefined') {
+      window.clearTimeout(glideTimerRef.current)
+      glideTimerRef.current = 0
+    }
+  }, [])
+
+  // Zero-lag GPU transform sync for scroll (VibePage) and ancestor slide/enter
+  // transforms (.mobile-chat-pane, .jdlx-vibe-page) without React re-renders.
+  useEffect(() => {
+    if (!isYouTube || suspended || !activeSurface || !activeAnchorEl || typeof window === 'undefined') {
+      return undefined
+    }
+    const scrollHost = activeSurface === 'vibe' ? activeAnchorEl.closest('.jdlx-vibe-scroll') : null
+    const motionHost = activeSurface === 'room'
+      ? activeAnchorEl.closest('.mobile-chat-pane')
+      : activeAnchorEl.closest('.jdlx-vibe-page')
+
+    let scrollRaf = 0
+    let followRaf = 0
+    let lastLeft = Number.NaN
+    let lastTop = Number.NaN
+    let settledFrames = 0
+    let followStart = 0
+
+    const applyTransform = () => {
+      const rect = activeAnchorEl.getBoundingClientRect()
+      if (rect.width <= 0) return rect
+      const x = Math.round(rect.left * 2) / 2
+      const y = Math.round(rect.top * 2) / 2
+      const host = hostRef.current
+      if (host && mode === 'dock' && !dragStateRef.current && !resizeStateRef.current && !gliding) {
+        host.style.transform = `translate3d(${x}px, ${y}px, 0)`
+      }
+      if (activeSurface === 'vibe') {
+        const scrollTop = scrollHost ? scrollHost.scrollTop : 0
+        const hostTop = scrollHost ? scrollHost.getBoundingClientRect().top : Math.max(8, topClearancePx)
+        setScrolledOut((prev) => {
+          if (scrollTop <= 16) return false
+          const threshold = prev ? hostTop + 8 : hostTop - 4
+          return rect.top < threshold
+        })
+      }
+      return rect
+    }
+
+    const onScroll = () => {
+      if (scrollRaf) return
+      scrollRaf = window.requestAnimationFrame(() => {
+        scrollRaf = 0
+        applyTransform()
+      })
+    }
+
+    const stepFollow = (ts) => {
+      followRaf = 0
+      const rect = applyTransform()
+      const unchanged = rect &&
+        Math.abs(rect.left - lastLeft) < 0.5 &&
+        Math.abs(rect.top - lastTop) < 0.5
+      if (rect) {
+        lastLeft = rect.left
+        lastTop = rect.top
+      }
+      settledFrames = unchanged ? settledFrames + 1 : 0
+      if (settledFrames < 6 && ts - followStart < 450) {
+        followRaf = window.requestAnimationFrame(stepFollow)
+      }
+    }
+
+    const startFollow = () => {
+      if (mode !== 'dock') return
+      settledFrames = 0
+      followStart = typeof performance !== 'undefined' ? performance.now() : 0
+      if (!followRaf) {
+        followRaf = window.requestAnimationFrame(stepFollow)
+      }
+    }
+
+    // Sync immediately once docked (and follow any active page-enter or pane slide-in animation).
+    if (mode === 'dock') {
+      startFollow()
+    }
+
+    scrollHost?.addEventListener('scroll', onScroll, { passive: true })
+    motionHost?.addEventListener('transitionstart', startFollow)
+    motionHost?.addEventListener('transitionrun', startFollow)
+    motionHost?.addEventListener('transitionend', onScroll)
+    motionHost?.addEventListener('animationstart', startFollow)
+    motionHost?.addEventListener('animationend', onScroll)
+    motionHost?.addEventListener('touchmove', startFollow, { passive: true })
+    motionHost?.addEventListener('touchend', startFollow, { passive: true })
+    motionHost?.addEventListener('touchcancel', startFollow, { passive: true })
+    return () => {
+      if (scrollRaf) window.cancelAnimationFrame(scrollRaf)
+      if (followRaf) window.cancelAnimationFrame(followRaf)
+      scrollHost?.removeEventListener('scroll', onScroll)
+      motionHost?.removeEventListener('transitionstart', startFollow)
+      motionHost?.removeEventListener('transitionrun', startFollow)
+      motionHost?.removeEventListener('transitionend', onScroll)
+      motionHost?.removeEventListener('animationstart', startFollow)
+      motionHost?.removeEventListener('animationend', onScroll)
+      motionHost?.removeEventListener('touchmove', startFollow)
+      motionHost?.removeEventListener('touchend', startFollow)
+      motionHost?.removeEventListener('touchcancel', startFollow)
+    }
+  }, [isYouTube, suspended, activeSurface, activeAnchorEl, mode, gliding, topClearancePx])
+
+  // Clear imperative transform/width when switching to CSS-positioned modes (fullscreen/sheet/room/legacy).
+  useLayoutEffect(() => {
+    const host = hostRef.current
+    if (host && (mode === 'fullscreen' || mode === 'sheet' || mode === 'room' || !activeSurface)) {
+      host.style.transform = ''
+      host.style.width = ''
+    }
+    if (bodyRef.current && mode !== 'fullscreen') {
+      bodyRef.current.style.transform = ''
+    }
+  }, [mode, activeSurface])
+
   // Reserve exact slot height so inline VibePage content and chat room messages
-  // shift cleanly beneath the single persistent player with zero overlap.
+  // shift cleanly beneath the single persistent player with zero overlap or gap.
   useLayoutEffect(() => {
     if (typeof document === 'undefined') return undefined
     const vibeSlot = getYouTubeAnchor('vibe')
@@ -445,11 +783,24 @@ function VibeYouTubeHost({
     const otherEl = activeSurface === 'vibe' ? roomSlot : vibeSlot
     clearSlot(otherEl)
     if (activeEl && dockGeometry) {
-      const borderPx = activeSurface === 'vibe' ? 2 : 1
-      activeEl.style.height = `${dockGeometry.totalHeight + borderPx}px`
-      activeEl.style.marginBottom = activeSurface === 'vibe' ? '18px' : '0px'
+      activeEl.style.height = `${dockGeometry.totalHeight}px`
+      activeEl.style.marginBottom = activeSurface === 'vibe' ? '16px' : '0px'
+    }
+    const hostEl = hostRef.current
+    let ro = null
+    if (activeEl && hostEl && typeof ResizeObserver === 'function') {
+      const syncRenderedHeight = () => {
+        const measured = Math.ceil(hostEl.getBoundingClientRect().height)
+        if (measured >= YT_MIN_HEIGHT && !dragStateRef.current && !resizeStateRef.current) {
+          activeEl.style.height = `${measured}px`
+        }
+      }
+      syncRenderedHeight()
+      ro = new ResizeObserver(syncRenderedHeight)
+      ro.observe(hostEl)
     }
     return () => {
+      ro?.disconnect()
       clearSlot(vibeSlot)
       clearSlot(roomSlot)
     }
@@ -481,9 +832,9 @@ function VibeYouTubeHost({
     }
   }, [isYouTube, suspended, mode, status, error])
 
-  // Compute floating geometry when active mode is 'floating'.
+  // Compute floating & fullscreen geometries.
   const showResizeFooter = Boolean(activeSurface && mode === 'floating' && !keyboardOpen)
-  const floatingChromeHeight = showResizeFooter ? 52 : 36
+  const floatingChromeHeight = (showResizeFooter ? 8 : 0) + (effectiveChromeVisible ? 51 : 14)
   const floatingGeo = useMemo(() => {
     if (mode !== 'floating') return null
     const savedWidth = size === 'large'
@@ -498,17 +849,84 @@ function VibeYouTubeHost({
     })
   }, [mode, savedPref, size, floatingBounds, floatingChromeHeight, keyboardOpen, statusHeight])
 
+  const fsSafeInsets = useMemo(() => {
+    if (mode !== 'fullscreen') return { top: 0, right: 0, bottom: 0, left: 0 }
+    return readSafeAreaInsets()
+    // Re-measure only on mode/viewport changes (never on HUD visibility toggles).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, viewport.vw, viewport.vh])
+
+  const fullscreenGeo = useMemo(() => {
+    if (mode !== 'fullscreen') return null
+    const natural = computeFullscreenGeometry({
+      viewportW: viewport.vw,
+      viewportH: viewport.vh,
+      topSafe: fsSafeInsets.top,
+      bottomSafe: fsSafeInsets.bottom,
+      leftSafe: fsSafeInsets.left,
+      rightSafe: fsSafeInsets.right,
+    })
+    if (natural.hasVerticalBands) {
+      return { ...natural, flow: 'bands', safe: fsSafeInsets }
+    }
+    // On landscape phones / desktop where vertical letterbox bands are too thin
+    // for the HUD, keep fixed top/bottom flex bars strictly outside the iframe
+    // so controls stay reachable (even on exact 16:9 screens) with zero overlap
+    // and zero resize flicker during playback.
+    const hudReserveY = viewport.vh <= 520
+      ? (showPrompt ? 156 : 108)
+      : (showPrompt ? 228 : 180)
+    const stacked = computeFullscreenGeometry({
+      viewportW: viewport.vw,
+      viewportH: viewport.vh,
+      topSafe: fsSafeInsets.top,
+      bottomSafe: fsSafeInsets.bottom,
+      leftSafe: fsSafeInsets.left,
+      rightSafe: fsSafeInsets.right,
+      hudReserveY,
+    })
+    return { ...stacked, flow: 'stacked', safe: fsSafeInsets }
+  }, [mode, viewport.vw, viewport.vh, fsSafeInsets, showPrompt])
+
+  const toggleFullscreen = useCallback((nextValue) => {
+    setFullscreenOpen((prev) => {
+      const next = typeof nextValue === 'boolean' ? nextValue : !prev
+      if (next !== prev) triggerLightHaptic()
+      if (!next && typeof document !== 'undefined' && document.fullscreenElement) {
+        document.exitFullscreen?.().catch?.(() => {})
+      }
+      return next
+    })
+    setFsChromeVisible(true)
+  }, [])
+
+  const toggleNativeOsFullscreen = useCallback(() => {
+    if (typeof document === 'undefined' || !hostRef.current) return
+    if (document.fullscreenElement) {
+      document.exitFullscreen?.().catch?.(() => {})
+    } else {
+      hostRef.current.requestFullscreen?.().catch?.(() => {
+        flashFsToast('Use device rotate for full landscape')
+      })
+    }
+  }, [flashFsToast])
+
   // Cleanup any active drag/resize RAF and listeners on unmount.
   useEffect(() => () => {
+    activePointerCleanupRef.current?.()
+    activePointerCleanupRef.current = null
     if (rafRef.current && typeof window !== 'undefined') {
       window.cancelAnimationFrame(rafRef.current)
       rafRef.current = 0
     }
   }, [])
 
-  // Smooth touch & mouse dragging via the external header drag handle.
+  // Smooth touch & mouse gesture handler for external grabber rail and split side panel.
+  // Supports: tap (toggle borderless controls), double-tap (fullscreen),
+  // swipe-down on docked player (enter fullscreen), swipe left/right on split panel (skip),
+  // and drag + velocity-aware iOS PiP corner flick snapping.
   const handleDragStart = useCallback((event) => {
-    if (!activeSurface || mode === 'sheet' || mode === 'room') return
+    if (!activeSurface || mode === 'sheet' || mode === 'room' || mode === 'fullscreen') return
     if (event.button != null && event.button !== 0) return
     if (event.target?.closest?.('button')) return
 
@@ -517,76 +935,150 @@ function VibeYouTubeHost({
     const rect = el.getBoundingClientRect()
     const startX = event.clientX
     const startY = event.clientY
+    const startTime = typeof performance !== 'undefined' ? performance.now() : Date.now()
     const originLeft = Math.round(rect.left)
     const originTop = Math.round(rect.top)
     const startWidth = Math.round(rect.width)
     const startHeight = Math.round(rect.height)
     const pointerId = event.pointerId
     const wasDocked = mode === 'dock'
+    const isSplitTarget = Boolean(event.currentTarget?.classList?.contains?.('jdlx-yt-side'))
 
-    dragStateRef.current = { moved: false, dx: 0, dy: 0 }
+    activePointerCleanupRef.current?.()
+    dragStateRef.current = { moved: false, dx: 0, dy: 0, lastX: startX, lastY: startY, lastT: startTime, vx: 0, vy: 0 }
     try { event.currentTarget?.setPointerCapture?.(pointerId) } catch { /* ignore */ }
 
     const applyTransform = () => {
       rafRef.current = 0
       const ds = dragStateRef.current
       if (!ds || !hostRef.current) return
-      hostRef.current.style.transform = `translate3d(${ds.dx}px, ${ds.dy}px, 0)`
+      hostRef.current.style.transform = `translate3d(${originLeft + ds.dx}px, ${originTop + ds.dy}px, 0)`
     }
 
     const onMove = (ev) => {
       if (ev.pointerId !== pointerId || !dragStateRef.current) return
+      const ds = dragStateRef.current
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
+      const dt = Math.max(8, now - ds.lastT)
+      ds.vx = (ev.clientX - ds.lastX) / dt
+      ds.vy = (ev.clientY - ds.lastY) / dt
+      ds.lastX = ev.clientX
+      ds.lastY = ev.clientY
+      ds.lastT = now
+
       const rawDx = ev.clientX - startX
       const rawDy = ev.clientY - startY
-      if (!dragStateRef.current.moved && Math.hypot(rawDx, rawDy) < 5) return
-      if (!dragStateRef.current.moved) {
-        dragStateRef.current.moved = true
+      if (!ds.moved && Math.hypot(rawDx, rawDy) < 5) return
+      if (!ds.moved) {
+        ds.moved = true
         setInteracting('drag')
       }
       if (wasDocked) {
         // Free preview while dragging out of a docked slot.
-        dragStateRef.current.dx = Math.round(rawDx)
-        dragStateRef.current.dy = Math.round(rawDy)
+        ds.dx = Math.round(rawDx)
+        ds.dy = Math.round(rawDy)
       } else {
         const clamped = clampFloatingRect(
           { x: originLeft + rawDx, y: originTop + rawDy, width: startWidth, height: startHeight },
           floatingBounds,
         )
-        dragStateRef.current.dx = clamped.x - originLeft
-        dragStateRef.current.dy = clamped.y - originTop
+        ds.dx = clamped.x - originLeft
+        ds.dy = clamped.y - originTop
       }
       if (!rafRef.current && typeof window !== 'undefined') {
         rafRef.current = window.requestAnimationFrame(applyTransform)
       }
     }
 
-    const onEnd = (ev) => {
-      if (ev.pointerId !== pointerId) return
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onEnd)
       window.removeEventListener('pointercancel', onEnd)
+      if (activePointerCleanupRef.current === cleanup) activePointerCleanupRef.current = null
+    }
+
+    const onEnd = (ev) => {
+      if (ev.pointerId !== pointerId) return
+      cleanup()
       if (rafRef.current) {
         window.cancelAnimationFrame(rafRef.current)
         rafRef.current = 0
       }
       const ds = dragStateRef.current
       dragStateRef.current = null
-      if (hostRef.current) hostRef.current.style.transform = ''
       setInteracting(null)
+      if (!ds) return
 
-      if (!ds?.moved) return
-      if (wasDocked && Math.hypot(ds.dx, ds.dy) < 20) return
+      if (ev.type === 'pointercancel') {
+        if (hostRef.current) {
+          hostRef.current.style.transform = `translate3d(${originLeft}px, ${originTop}px, 0)`
+        }
+        return
+      }
+
+      const intent = classifyGestureIntent({ dx: ds.dx, dy: ds.dy, tapThreshold: 8, swipeThreshold: 48 })
+
+      if (!ds.moved || intent === 'tap') {
+        if (ds.moved && hostRef.current) {
+          hostRef.current.style.transform = `translate3d(${originLeft}px, ${originTop}px, 0)`
+        }
+        const now = Date.now()
+        if (now - lastGrabberTapRef.current < DOUBLE_TAP_MS) {
+          lastGrabberTapRef.current = 0
+          toggleFullscreen(true)
+        } else {
+          lastGrabberTapRef.current = now
+          if (chromeVisible) setChromeVisible(false)
+          else showChromeBriefly()
+        }
+        return
+      }
+
+      // On docked player, a crisp downward swipe opens true borderless Fullscreen cinema.
+      if (wasDocked && intent === 'swipe-down') {
+        if (hostRef.current) {
+          hostRef.current.style.transform = `translate3d(${originLeft}px, ${originTop}px, 0)`
+        }
+        toggleFullscreen(true)
+        return
+      }
+
+      // On wide split side panel, horizontal swipe skips Prev/Next track effortlessly.
+      if (isSplitTarget && (intent === 'swipe-left' || intent === 'swipe-right')) {
+        if (hostRef.current) {
+          hostRef.current.style.transform = `translate3d(${originLeft}px, ${originTop}px, 0)`
+        }
+        if (intent === 'swipe-left' && hasNext) {
+          triggerLightHaptic()
+          vibePlayer.playNext()
+        } else if (intent === 'swipe-right' && hasPrev) {
+          triggerLightHaptic()
+          vibePlayer.playPrevious()
+        }
+        return
+      }
+
+      if (wasDocked && Math.hypot(ds.dx, ds.dy) < 22) {
+        if (hostRef.current) {
+          hostRef.current.style.transform = `translate3d(${originLeft}px, ${originTop}px, 0)`
+        }
+        return
+      }
 
       const targetW = wasDocked
-        ? Math.min(340, floatingBounds.maxWidth)
+        ? Math.min(396, floatingBounds.maxWidth)
         : startWidth
       const targetH = wasDocked
         ? Math.round(Math.max(YT_MIN_HEIGHT, targetW * 9 / 16)) + floatingChromeHeight + statusHeight
         : startHeight
-      const snapped = snapFloatingPosition(
-        { x: originLeft + ds.dx, y: originTop + ds.dy, width: targetW, height: targetH },
+      const snapped = computeVelocityThrowTarget(
+        { x: originLeft + ds.dx, y: originTop + ds.dy, width: targetW, height: targetH, vx: ds.vx, vy: ds.vy },
         floatingBounds,
       )
+      if (hostRef.current) {
+        hostRef.current.style.transform = `translate3d(${snapped.x}px, ${snapped.y}px, 0)`
+      }
+      triggerLightHaptic()
       commitSurfacePref(activeSurface, {
         mode: 'floating',
         x: snapped.x,
@@ -595,10 +1087,124 @@ function VibeYouTubeHost({
       })
     }
 
+    activePointerCleanupRef.current = cleanup
     window.addEventListener('pointermove', onMove, { passive: true })
     window.addEventListener('pointerup', onEnd)
     window.addEventListener('pointercancel', onEnd)
-  }, [activeSurface, mode, floatingBounds, floatingChromeHeight, statusHeight, commitSurfacePref])
+  }, [activeSurface, mode, floatingBounds, floatingChromeHeight, statusHeight, commitSurfacePref, chromeVisible, showChromeBriefly, toggleFullscreen, hasNext, hasPrev])
+
+  // Fullscreen cinema canvas gestures (strictly outside the iframe):
+  // - Swipe DOWN -> smoothly dismisses fullscreen with live vertical drag & scale
+  // - Swipe LEFT/RIGHT -> Next / Previous track
+  // - Single tap -> toggles fullscreen HUD bars
+  // - Double tap left/right -> Seek -10s / +10s
+  const handleFullscreenPointerDown = useCallback((event) => {
+    if (mode !== 'fullscreen') return
+    if (event.button != null && event.button !== 0) return
+    if (event.target?.closest?.('button') || event.target?.closest?.('.jdlx-yt-frame-wrap')) return
+
+    const startX = event.clientX
+    const startY = event.clientY
+    const startTime = typeof performance !== 'undefined' ? performance.now() : Date.now()
+    const pointerId = event.pointerId
+
+    activePointerCleanupRef.current?.()
+    fsGestureRef.current = { dx: 0, dy: 0, lastY: startY, lastT: startTime, vy: 0, moved: false }
+    try { event.currentTarget?.setPointerCapture?.(pointerId) } catch { /* ignore */ }
+
+    const applyFsTransform = () => {
+      rafRef.current = 0
+      const gs = fsGestureRef.current
+      if (!gs || !bodyRef.current) return
+      if (gs.dy > 0 && Math.abs(gs.dy) >= Math.abs(gs.dx)) {
+        const scale = Math.max(0.84, 1 - gs.dy / 1600)
+        bodyRef.current.style.transform = `translate3d(0px, ${gs.dy}px, 0) scale(${scale.toFixed(3)})`
+      } else if (Math.abs(gs.dx) > Math.abs(gs.dy)) {
+        const shiftX = Math.max(-64, Math.min(64, gs.dx * 0.4))
+        bodyRef.current.style.transform = `translate3d(${shiftX.toFixed(1)}px, 0px, 0)`
+      }
+    }
+
+    const onMove = (ev) => {
+      if (ev.pointerId !== pointerId || !fsGestureRef.current) return
+      const gs = fsGestureRef.current
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
+      const dt = Math.max(8, now - gs.lastT)
+      gs.vy = (ev.clientY - gs.lastY) / dt
+      gs.lastY = ev.clientY
+      gs.lastT = now
+      gs.dx = ev.clientX - startX
+      gs.dy = ev.clientY - startY
+      if (!gs.moved && Math.hypot(gs.dx, gs.dy) >= 6) {
+        gs.moved = true
+        setInteracting('fs-swipe')
+      }
+      if (gs.moved && !rafRef.current && typeof window !== 'undefined') {
+        rafRef.current = window.requestAnimationFrame(applyFsTransform)
+      }
+    }
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onEnd)
+      window.removeEventListener('pointercancel', onEnd)
+      if (activePointerCleanupRef.current === cleanup) activePointerCleanupRef.current = null
+    }
+
+    const onEnd = (ev) => {
+      if (ev.pointerId !== pointerId) return
+      cleanup()
+      if (rafRef.current) {
+        window.cancelAnimationFrame(rafRef.current)
+        rafRef.current = 0
+      }
+      const gs = fsGestureRef.current
+      fsGestureRef.current = null
+      setInteracting(null)
+      if (bodyRef.current) bodyRef.current.style.transform = ''
+      if (!gs || ev.type === 'pointercancel') return
+
+      const intent = classifyGestureIntent({ dx: gs.dx, dy: gs.dy, tapThreshold: 10, swipeThreshold: 56 })
+      if (intent === 'tap') {
+        const vw = viewport.vw || 390
+        const side = startX < vw / 2 ? 'left' : 'right'
+        const now = Date.now()
+        if (lastFsTapRef.current.side === side && now - lastFsTapRef.current.time < DOUBLE_TAP_MS) {
+          lastFsTapRef.current = { time: 0, side: null }
+          const curTime = vibePlayer.getState?.()?.currentTime || 0
+          const dur = vibePlayer.getState?.()?.duration || 0
+          const delta = side === 'left' ? -10 : 10
+          const nextTime = Math.max(0, dur > 0 ? Math.min(dur, curTime + delta) : curTime + delta)
+          vibePlayer.seekTo?.(nextTime)
+          triggerLightHaptic()
+          flashFsToast(side === 'left' ? '−10s' : '+10s')
+        } else {
+          lastFsTapRef.current = { time: now, side }
+          setFsChromeVisible((prev) => !prev)
+        }
+        return
+      }
+
+      if (intent === 'swipe-down' || (gs.dy > 32 && gs.vy > 0.55)) {
+        toggleFullscreen(false)
+        return
+      }
+      if (intent === 'swipe-left' && hasNext) {
+        triggerLightHaptic()
+        vibePlayer.playNext()
+        flashFsToast('Next track')
+      } else if (intent === 'swipe-right' && hasPrev) {
+        triggerLightHaptic()
+        vibePlayer.playPrevious()
+        flashFsToast('Previous track')
+      }
+    }
+
+    activePointerCleanupRef.current = cleanup
+    window.addEventListener('pointermove', onMove, { passive: true })
+    window.addEventListener('pointerup', onEnd)
+    window.addEventListener('pointercancel', onEnd)
+  }, [mode, viewport.vw, hasNext, hasPrev, toggleFullscreen, flashFsToast])
 
   // Smooth aspect-ratio-locked resize via external corner handles.
   const handleResizeStart = useCallback((corner, event) => {
@@ -618,6 +1224,7 @@ function VibeYouTubeHost({
     const pointerId = event.pointerId
     const sign = corner === 'left' ? -1 : 1
 
+    activePointerCleanupRef.current?.()
     resizeStateRef.current = { width: originWidth, left: originLeft }
     setInteracting('resize')
     try { event.currentTarget?.setPointerCapture?.(pointerId) } catch { /* ignore */ }
@@ -630,9 +1237,9 @@ function VibeYouTubeHost({
       const frameEl = node.querySelector('.jdlx-yt-frame-wrap')
       const frameH = Math.max(YT_MIN_HEIGHT, Math.round(rs.width * 9 / 16))
       node.style.width = `${rs.width}px`
-      node.style.left = `${rs.left}px`
+      node.style.transform = `translate3d(${rs.left}px, ${originTop}px, 0)`
       if (frameEl) {
-        frameEl.style.width = `${rs.width}px`
+        frameEl.style.width = '100%'
         frameEl.style.height = `${frameH}px`
       }
     }
@@ -652,11 +1259,16 @@ function VibeYouTubeHost({
       }
     }
 
-    const onEnd = (ev) => {
-      if (ev.pointerId !== pointerId) return
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onEnd)
       window.removeEventListener('pointercancel', onEnd)
+      if (activePointerCleanupRef.current === cleanup) activePointerCleanupRef.current = null
+    }
+
+    const onEnd = (ev) => {
+      if (ev.pointerId !== pointerId) return
+      cleanup()
       if (rafRef.current) {
         window.cancelAnimationFrame(rafRef.current)
         rafRef.current = 0
@@ -665,12 +1277,33 @@ function VibeYouTubeHost({
       resizeStateRef.current = null
       setInteracting(null)
       if (!rs) return
+      if (ev.type === 'pointercancel') {
+        if (hostRef.current) {
+          const frameEl = hostRef.current.querySelector('.jdlx-yt-frame-wrap')
+          hostRef.current.style.width = `${originWidth}px`
+          hostRef.current.style.transform = `translate3d(${originLeft}px, ${originTop}px, 0)`
+          if (frameEl) {
+            frameEl.style.width = '100%'
+            frameEl.style.height = `${Math.max(YT_MIN_HEIGHT, Math.round(originWidth * 9 / 16))}px`
+          }
+        }
+        return
+      }
       const frameH = Math.max(YT_MIN_HEIGHT, Math.round(rs.width * 9 / 16))
       const totalH = frameH + floatingChromeHeight + statusHeight
       const clamped = clampFloatingRect(
         { x: rs.left, y: originTop, width: rs.width, height: totalH },
         floatingBounds,
       )
+      if (hostRef.current) {
+        const frameEl = hostRef.current.querySelector('.jdlx-yt-frame-wrap')
+        hostRef.current.style.width = `${clamped.width}px`
+        hostRef.current.style.transform = `translate3d(${clamped.x}px, ${clamped.y}px, 0)`
+        if (frameEl) {
+          frameEl.style.width = '100%'
+          frameEl.style.height = `${Math.max(YT_MIN_HEIGHT, Math.round(clamped.width * 9 / 16))}px`
+        }
+      }
       setSize(clamped.width >= 380 ? 'large' : 'compact')
       commitSurfacePref(activeSurface, {
         mode: 'floating',
@@ -680,6 +1313,7 @@ function VibeYouTubeHost({
       })
     }
 
+    activePointerCleanupRef.current = cleanup
     window.addEventListener('pointermove', onMove, { passive: true })
     window.addEventListener('pointerup', onEnd)
     window.addEventListener('pointercancel', onEnd)
@@ -692,7 +1326,7 @@ function VibeYouTubeHost({
   )
   const isSplitLayout = Boolean(isDockedInSlot && dockGeometry?.layout === 'split')
 
-  // Compute inline positioning & exact iframe dimensions (zero CSS guesswork).
+  // Compute GPU-composited transform positioning & exact iframe dimensions (zero CSS guesswork).
   const hostStyle = {
     '--yt-glow': ambient.glowA,
     '--yt-glow-secondary': ambient.glowB,
@@ -700,22 +1334,27 @@ function VibeYouTubeHost({
   }
   const frameWrapStyle = {}
 
-  if (mode === 'floating' && floatingGeo) {
-    hostStyle.left = `${floatingGeo.left}px`
-    hostStyle.top = `${floatingGeo.top}px`
+  if (mode === 'fullscreen' && fullscreenGeo) {
+    frameWrapStyle.width = `${fullscreenGeo.frameWidth}px`
+    frameWrapStyle.height = `${fullscreenGeo.frameHeight}px`
+  } else if (mode === 'floating' && floatingGeo) {
+    hostStyle.left = '0px'
+    hostStyle.top = '0px'
     hostStyle.right = 'auto'
     hostStyle.bottom = 'auto'
     hostStyle.width = `${floatingGeo.width}px`
-    frameWrapStyle.width = `${floatingGeo.frameWidth}px`
+    hostStyle.transform = `translate3d(${floatingGeo.left}px, ${floatingGeo.top}px, 0)`
+    frameWrapStyle.width = '100%'
     frameWrapStyle.height = `${floatingGeo.frameHeight}px`
   } else if (isDockedInSlot && anchorBox && dockGeometry) {
-    hostStyle.left = `${anchorBox.left}px`
-    hostStyle.top = `${anchorBox.top}px`
+    hostStyle.left = '0px'
+    hostStyle.top = '0px'
     hostStyle.right = 'auto'
     hostStyle.bottom = 'auto'
     hostStyle.width = `${dockGeometry.width}px`
     hostStyle.minHeight = `${dockGeometry.totalHeight}px`
-    frameWrapStyle.width = `${dockGeometry.frameWidth}px`
+    hostStyle.transform = `translate3d(${anchorBox.left}px, ${anchorBox.top}px, 0)`
+    frameWrapStyle.width = isSplitLayout ? `${dockGeometry.frameWidth}px` : '100%'
     frameWrapStyle.height = `${dockGeometry.frameHeight}px`
   }
 
@@ -768,89 +1407,165 @@ function VibeYouTubeHost({
       data-mode={mode}
       data-size={size}
       data-status={status}
+      data-chrome={effectiveChromeVisible ? 'visible' : 'hidden'}
+      data-fs-chrome={fsChromeVisible ? 'visible' : 'hidden'}
+      data-fs-flow={mode === 'fullscreen' ? fullscreenGeo?.flow : undefined}
       data-keyboard={keyboardOpen ? 'true' : 'false'}
       data-interacting={interacting || undefined}
+      data-gliding={gliding ? 'true' : undefined}
+      onPointerDown={mode === 'fullscreen' ? handleFullscreenPointerDown : undefined}
       aria-label={`YouTube player: ${currentTrack.title}`}
     >
-      {/* Top external handle / header bar (never sits over the YouTube iframe) */}
-      {!isSplitLayout && (
+      {/* Fullscreen borderless top safe-area HUD (lives strictly outside iframe) */}
+      {mode === 'fullscreen' && (
+        <div className="jdlx-yt-fs-top">
+          <button
+            type="button"
+            className="jdlx-yt-fs-icon-btn"
+            aria-label="Exit fullscreen"
+            title="Exit fullscreen (swipe down)"
+            onClick={() => toggleFullscreen(false)}
+          >
+            <ChevronDown size={20} aria-hidden="true" />
+          </button>
+          <div className="jdlx-yt-fs-top-meta">
+            <span className="jdlx-yt-fs-title" dir="auto">{currentTrack.title}</span>
+            <span className="jdlx-yt-fs-artist" dir="auto">
+              {currentTrack.artist_name || 'YouTube'} · {statusLabel(status)}
+            </span>
+          </div>
+          <div className="jdlx-yt-fs-actions">
+            <button
+              type="button"
+              className="jdlx-yt-fs-icon-btn"
+              aria-label={nativeFsActive ? 'Exit full display' : 'Enter full display'}
+              title={nativeFsActive ? 'Exit full display' : 'Full display'}
+              onClick={toggleNativeOsFullscreen}
+            >
+              {nativeFsActive ? <Minimize2 size={17} aria-hidden="true" /> : <MonitorUp size={17} aria-hidden="true" />}
+            </button>
+            <button
+              type="button"
+              className="jdlx-yt-fs-icon-btn"
+              aria-label="Close YouTube player"
+              title="Close player"
+              onClick={() => {
+                toggleFullscreen(false)
+                vibePlayer.stopAndReset()
+              }}
+            >
+              <X size={18} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {mode === 'fullscreen' && fsToast && (
+        <div className="jdlx-yt-fs-toast" role="status">{fsToast}</div>
+      )}
+
+      {/* Top borderless grabber pill & auto-collapsible chrome bar (never overlaps iframe) */}
+      {!isSplitLayout && mode !== 'fullscreen' && (
         <div
           className="jdlx-yt-bar"
           data-drag-handle={activeSurface && mode !== 'sheet' && mode !== 'room' ? 'true' : undefined}
           onPointerDown={handleDragStart}
         >
           {activeSurface && mode !== 'sheet' && mode !== 'room' && (
-            <GripHorizontal size={14} className="jdlx-yt-grip" aria-hidden="true" />
+            <div
+              className="jdlx-yt-grabber-rail"
+              aria-label="Tap for controls, double-tap or swipe down for fullscreen, drag to move"
+              title="Tap for controls · Double-tap for fullscreen · Drag to move"
+            >
+              <span className="jdlx-yt-grabber-pill" aria-hidden="true" />
+            </div>
           )}
-          <span className="jdlx-yt-badge">YT</span>
-          <span className="jdlx-yt-title" title={currentTrack.title} dir="auto">
-            {currentTrack.title}
-          </span>
+          <div className="jdlx-yt-bar-collapse">
+            <div className="jdlx-yt-bar-collapse-inner">
+              <div className="jdlx-yt-bar-row">
+                <span className="jdlx-yt-badge">YT</span>
+                <span className="jdlx-yt-title" title={currentTrack.title} dir="auto">
+                  {currentTrack.title}
+                </span>
 
-          {canDockOnSurface && mode === 'floating' && (
-            <button
-              type="button"
-              className="jdlx-yt-btn"
-              aria-label="Dock YouTube player"
-              title="Dock player"
-              onClick={switchToDock}
-            >
-              <Pin size={14} aria-hidden="true" />
-            </button>
-          )}
-          {activeSurface && mode === 'dock' && (
-            <button
-              type="button"
-              className="jdlx-yt-btn"
-              aria-label="Float YouTube player"
-              title="Float player"
-              onClick={switchToFloat}
-            >
-              <PictureInPicture2 size={14} aria-hidden="true" />
-            </button>
-          )}
-          {(mode === 'floating' || (!activeSurface && mode === 'dock')) && (
-            <button
-              type="button"
-              className="jdlx-yt-btn"
-              aria-label={size === 'large' ? 'Shrink YouTube player' : 'Enlarge YouTube player'}
-              aria-pressed={size === 'large'}
-              title={size === 'large' ? 'Compact size' : 'Larger size'}
-              onClick={toggleSizeQuick}
-            >
-              {size === 'large' ? <Shrink size={14} aria-hidden="true" /> : <Expand size={14} aria-hidden="true" />}
-            </button>
-          )}
-          {mode !== 'room' && (
-            <button
-              type="button"
-              className="jdlx-yt-btn"
-              aria-label={sheetVisible ? 'Minimize player' : 'Open player'}
-              title={sheetVisible ? 'Minimize player' : 'Expand player'}
-              onClick={() => vibePlayer.setSheetOpen(!sheetOpen)}
-            >
-              {sheetVisible ? <Minimize2 size={14} aria-hidden="true" /> : <Maximize2 size={14} aria-hidden="true" />}
-            </button>
-          )}
-          <button
-            type="button"
-            className="jdlx-yt-btn"
-            aria-label="Close YouTube player"
-            title="Close player"
-            onClick={() => vibePlayer.stopAndReset()}
-          >
-            <X size={15} aria-hidden="true" />
-          </button>
+                {canDockOnSurface && mode === 'floating' && (
+                  <button
+                    type="button"
+                    className="jdlx-yt-btn"
+                    aria-label="Dock YouTube player"
+                    title="Dock player"
+                    onClick={switchToDock}
+                  >
+                    <Pin size={14} aria-hidden="true" />
+                  </button>
+                )}
+                {activeSurface && mode === 'dock' && (
+                  <button
+                    type="button"
+                    className="jdlx-yt-btn"
+                    aria-label="Float YouTube player"
+                    title="Float player"
+                    onClick={switchToFloat}
+                  >
+                    <PictureInPicture2 size={14} aria-hidden="true" />
+                  </button>
+                )}
+                {(mode === 'floating' || (!activeSurface && mode === 'dock')) && (
+                  <button
+                    type="button"
+                    className="jdlx-yt-btn"
+                    aria-label={size === 'large' ? 'Shrink YouTube player' : 'Enlarge YouTube player'}
+                    aria-pressed={size === 'large'}
+                    title={size === 'large' ? 'Compact size' : 'Larger size'}
+                    onClick={toggleSizeQuick}
+                  >
+                    {size === 'large' ? <Shrink size={14} aria-hidden="true" /> : <Expand size={14} aria-hidden="true" />}
+                  </button>
+                )}
+                {mode !== 'room' && (
+                  <button
+                    type="button"
+                    className="jdlx-yt-btn"
+                    aria-label="Enter fullscreen"
+                    title="Fullscreen view"
+                    onClick={() => toggleFullscreen(true)}
+                  >
+                    <Maximize2 size={14} aria-hidden="true" />
+                  </button>
+                )}
+                {mode !== 'room' && (
+                  <button
+                    type="button"
+                    className="jdlx-yt-btn"
+                    aria-label={sheetVisible ? 'Minimize player' : 'Open player queue'}
+                    title={sheetVisible ? 'Minimize player' : 'Queue & details'}
+                    onClick={() => vibePlayer.setSheetOpen(!sheetOpen)}
+                  >
+                    {sheetVisible ? <Minimize2 size={14} aria-hidden="true" /> : <MonitorUp size={14} aria-hidden="true" />}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="jdlx-yt-btn"
+                  aria-label="Close YouTube player"
+                  title="Close player"
+                  onClick={() => vibePlayer.stopAndReset()}
+                >
+                  <X size={15} aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
       )}
 
-      {/* Main body: split row on wide Vibe/Room slots, stacked everywhere else */}
-      <div className="jdlx-yt-body">
+      {/* Permanent body depth so mountRef iframe never unmounts or reloads across mode switches */}
+      <div ref={bodyRef} className={mode === 'fullscreen' ? 'jdlx-yt-fs-stage' : 'jdlx-yt-body'}>
         <div className="jdlx-yt-frame-wrap" style={frameWrapStyle}>
           <div ref={mountRef} className="jdlx-yt-mount" />
         </div>
 
-        {isSplitLayout && (
+        {isSplitLayout && mode !== 'fullscreen' && (
           <div
             className="jdlx-yt-side"
             data-drag-handle="true"
@@ -872,6 +1587,15 @@ function VibeYouTubeHost({
                 <button
                   type="button"
                   className="jdlx-yt-btn"
+                  aria-label="Enter fullscreen"
+                  title="Fullscreen view"
+                  onClick={() => toggleFullscreen(true)}
+                >
+                  <Maximize2 size={15} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="jdlx-yt-btn"
                   aria-label="Float YouTube player"
                   title="Switch to floating player"
                   onClick={switchToFloat}
@@ -885,7 +1609,7 @@ function VibeYouTubeHost({
                   title="Expand player & queue"
                   onClick={() => vibePlayer.setSheetOpen(true)}
                 >
-                  <Maximize2 size={15} aria-hidden="true" />
+                  <MonitorUp size={15} aria-hidden="true" />
                 </button>
                 <button
                   type="button"
@@ -961,13 +1685,71 @@ function VibeYouTubeHost({
         )}
       </div>
 
-      {/* Inline stacked transport strip on narrow Vibe page */}
+      {/* Collapsible borderless transport strip on narrow Vibe page */}
       {activeSurface === 'vibe' && mode === 'dock' && !isSplitLayout && (
-        <div className="jdlx-yt-vibe-bar">
-          <span className="jdlx-yt-vibe-artist" dir="auto">
-            {currentTrack.artist_name || 'YouTube'} · {statusLabel(status)}
-          </span>
-          <div className="jdlx-yt-vibe-btns">
+        <div className="jdlx-yt-vibe-collapse">
+          <div className="jdlx-yt-bar-collapse-inner">
+            <div className="jdlx-yt-vibe-bar">
+              <span className="jdlx-yt-vibe-artist" dir="auto">
+                {currentTrack.artist_name || 'YouTube'} · {statusLabel(status)}
+              </span>
+              <div className="jdlx-yt-vibe-btns">
+                <button
+                  type="button"
+                  className="jdlx-yt-ctrl"
+                  disabled={!hasPrev}
+                  aria-label="Previous track"
+                  onClick={() => vibePlayer.playPrevious()}
+                >
+                  <SkipBack size={15} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="jdlx-yt-ctrl jdlx-yt-ctrl-primary"
+                  aria-label={status === 'error' ? 'Retry playback' : isPlaying ? 'Pause' : 'Play'}
+                  onClick={() => (status === 'error' ? vibePlayer.retryCurrent() : vibePlayer.togglePlayPause())}
+                >
+                  {isBusy ? (
+                    <Loader2 size={15} className="jdlx-vibe-spin" aria-hidden="true" />
+                  ) : status === 'error' ? (
+                    <RotateCcw size={15} aria-hidden="true" />
+                  ) : isPlaying ? (
+                    <Pause size={15} aria-hidden="true" />
+                  ) : (
+                    <Play size={15} aria-hidden="true" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  className="jdlx-yt-ctrl"
+                  disabled={!hasNext}
+                  aria-label="Next track"
+                  onClick={() => vibePlayer.playNext()}
+                >
+                  <SkipForward size={15} aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Fullscreen borderless bottom safe-area transport HUD (strictly outside iframe) */}
+      {mode === 'fullscreen' && (
+        <div className="jdlx-yt-fs-bottom">
+          {showPrompt && (
+            <div className="jdlx-yt-side-status" role="status">
+              <span>{error}</span>
+              <button
+                type="button"
+                className="jdlx-yt-action"
+                onClick={() => (status === 'error' ? vibePlayer.retryCurrent() : vibePlayer.togglePlayPause())}
+              >
+                {status === 'error' ? 'Retry' : 'Play'}
+              </button>
+            </div>
+          )}
+          <div className="jdlx-yt-fs-transport">
             <button
               type="button"
               className="jdlx-yt-ctrl"
@@ -975,7 +1757,7 @@ function VibeYouTubeHost({
               aria-label="Previous track"
               onClick={() => vibePlayer.playPrevious()}
             >
-              <SkipBack size={15} aria-hidden="true" />
+              <SkipBack size={18} aria-hidden="true" />
             </button>
             <button
               type="button"
@@ -984,13 +1766,13 @@ function VibeYouTubeHost({
               onClick={() => (status === 'error' ? vibePlayer.retryCurrent() : vibePlayer.togglePlayPause())}
             >
               {isBusy ? (
-                <Loader2 size={15} className="jdlx-vibe-spin" aria-hidden="true" />
+                <Loader2 size={22} className="jdlx-vibe-spin" aria-hidden="true" />
               ) : status === 'error' ? (
-                <RotateCcw size={15} aria-hidden="true" />
+                <RotateCcw size={20} aria-hidden="true" />
               ) : isPlaying ? (
-                <Pause size={15} aria-hidden="true" />
+                <Pause size={22} aria-hidden="true" />
               ) : (
-                <Play size={15} aria-hidden="true" />
+                <Play size={22} aria-hidden="true" />
               )}
             </button>
             <button
@@ -1000,14 +1782,17 @@ function VibeYouTubeHost({
               aria-label="Next track"
               onClick={() => vibePlayer.playNext()}
             >
-              <SkipForward size={15} aria-hidden="true" />
+              <SkipForward size={18} aria-hidden="true" />
             </button>
           </div>
+          <span className="jdlx-yt-fs-hint" aria-hidden="true">
+            Swipe down to exit · Swipe sides to skip · Double-tap sides ±10s
+          </span>
         </div>
       )}
 
-      {/* Compact status/error prompt bar for floating, narrow docked, sheet, and room modes */}
-      {!isSplitLayout && showPrompt ? (
+      {/* Compact borderless status/error prompt bar */}
+      {!isSplitLayout && mode !== 'fullscreen' && showPrompt ? (
         <div ref={statusBarRef} className="jdlx-yt-status" role="status">
           <span>{error}</span>
           <button
@@ -1018,13 +1803,13 @@ function VibeYouTubeHost({
             {status === 'error' ? 'Retry' : 'Play'}
           </button>
         </div>
-      ) : !isSplitLayout && isBuffering && (
+      ) : !isSplitLayout && mode !== 'fullscreen' && isBuffering && (
         <div ref={statusBarRef} className="jdlx-yt-status" role="status">
           <span>Loading YouTube video…</span>
         </div>
       )}
 
-      {/* Dedicated external resize footer strictly outside the YouTube iframe */}
+      {/* Borderless external corner-resize rail strictly below the YouTube iframe */}
       {showResizeFooter && (
         <div className="jdlx-yt-resize-footer">
           <div
@@ -1034,7 +1819,6 @@ function VibeYouTubeHost({
             title="Drag to resize"
             onPointerDown={(e) => handleResizeStart('left', e)}
           />
-          <span className="jdlx-yt-resize-hint" aria-hidden="true">Drag corners to resize</span>
           <div
             className="jdlx-yt-resize jdlx-yt-resize-br"
             role="presentation"

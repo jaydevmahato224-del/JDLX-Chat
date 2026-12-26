@@ -70,3 +70,17 @@ def safe_float(value, default=0.0):
         return float(value)
     except (TypeError, ValueError):
         return default
+
+
+def json_dict_body(req=None):
+    """Return the parsed JSON body when it is a dict, otherwise ``{}``.
+
+    Prevents valid non-object JSON payloads (``[]``, ``"text"``, ``123``) from
+    bypassing ``request.get_json(silent=True) or {}`` and crashing with
+    ``AttributeError`` on ``.get(...)``.
+    """
+    if req is None:
+        from flask import request as flask_request
+        req = flask_request
+    data = req.get_json(silent=True)
+    return data if isinstance(data, dict) else {}

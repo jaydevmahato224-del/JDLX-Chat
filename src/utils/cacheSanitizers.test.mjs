@@ -7,6 +7,7 @@ import {
   sanitizeCachedConversation,
   sanitizeCachedFriend,
   sanitizeCachedMessage,
+  sanitizeCachedUser,
 } from './cacheSanitizers.js'
 
 test('Issue 4: sanitizeCachedConversation keeps UI allowlist only and strips all secrets/keys', () => {
@@ -137,6 +138,44 @@ test('Team system account entries are excluded from friend and conversation cach
   assert.equal(sanitizeCachedConversation({ id: 'jdlx-team', room_type: 'team_updates' }), null)
   assert.equal(sanitizeCachedFriend({ friend_id: 1, username: 'jdlx_team' }), null)
   assert.equal(sanitizeCachedFriend({ friend_id: 1, role: 'team_system' }), null)
+})
+
+test('sanitizeCachedUser stores only safe display fields for offline launch', () => {
+  const dirty = {
+    id: 77,
+    name: 'Jaydev',
+    username: 'jaydev_01',
+    profile_image: '/uploads/me.png',
+    bio: 'Hi there',
+    gender: 'male',
+    role: 'user',
+    has_key_backup: true,
+    token: 'secret-access-token',
+    refresh_token: 'secret-refresh-token',
+    email: 'jaydev@example.com',
+    phone: '9999999999',
+    password_hash: 'hash',
+    e2e_secret: 'secret',
+    public_key: 'pub',
+  }
+  const safe = sanitizeCachedUser(dirty)
+  assert.deepEqual(safe, {
+    id: 77,
+    name: 'Jaydev',
+    username: 'jaydev_01',
+    profile_image: '/uploads/me.png',
+    bio: 'Hi there',
+    gender: 'male',
+    role: 'user',
+    has_key_backup: true,
+  })
+  assert.equal('token' in safe, false)
+  assert.equal('refresh_token' in safe, false)
+  assert.equal('email' in safe, false)
+  assert.equal('phone' in safe, false)
+  assert.equal('public_key' in safe, false)
+  assert.equal(sanitizeCachedUser(null), null)
+  assert.equal(sanitizeCachedUser({ name: 'Missing id' }), null)
 })
 
 test('Clear watermark helpers prune confirmed pre-clear messages while keeping newer and optimistic bubbles', () => {

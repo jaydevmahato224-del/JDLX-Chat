@@ -8,6 +8,7 @@ chat fallback enabled until the new URL is verified.
 
 import gzip
 import hashlib
+from collections import OrderedDict
 import logging
 import os
 import re
@@ -597,6 +598,7 @@ def _is_user_authorized_for_media(conn, user_id, base_name):
         return True
 
     # 4. Status stories (owner or unblocked accepted friend matching audience rules)
+    # Batch block and friendship checks in two IN queries instead of 2*N per status row.
     status_rows = _execute_ignoring_missing_schema(
         conn,
         """SELECT s.user_id, s.visibility, s.audience_ids_json, s.media_url
@@ -609,31 +611,53 @@ def _is_user_authorized_for_media(conn, user_id, base_name):
     )
     if status_rows:
         from chat_innovation_routes import _can_viewer_see_status
+        matching_statuses = []
+        author_ids = []
+        author_seen = set()
         for srow in status_rows:
             if _extract_local_media_basename(_row_value(srow, "media_url", 3)) != base_name:
                 continue
             author_id = int(_row_value(srow, "user_id", 0))
             if author_id == user_id:
                 return True
-            blocked = _execute_ignoring_missing_schema(
+            matching_statuses.append((author_id, srow))
+            if author_id not in author_seen:
+                author_seen.add(author_id)
+                author_ids.append(author_id)
+        if author_ids:
+            ph = ",".join("?" for _ in author_ids)
+            blocked_rows = _execute_ignoring_missing_schema(
                 conn,
-                """SELECT 1 FROM chat_blocks
-                   WHERE (blocker_id = ? AND blocked_id = ?)
-                      OR (blocker_id = ? AND blocked_id = ?) LIMIT 1""",
-                (user_id, author_id, author_id, user_id),
-            )
-            if blocked:
-                continue
-            friends = _execute_ignoring_missing_schema(
+                f"""SELECT blocker_id, blocked_id FROM chat_blocks
+                    WHERE (blocker_id = ? AND blocked_id IN ({ph}))
+                       OR (blocked_id = ? AND blocker_id IN ({ph}))""",
+                (user_id, *author_ids, user_id, *author_ids),
+            ) or ()
+            blocked_authors = set()
+            for brow in blocked_rows:
+                b1 = int(_row_value(brow, "blocker_id", 0))
+                b2 = int(_row_value(brow, "blocked_id", 1))
+                blocked_authors.add(b2 if b1 == user_id else b1)
+
+            friend_rows = _execute_ignoring_missing_schema(
                 conn,
-                """SELECT 1 FROM official_chat_friend_requests
-                   WHERE ((sender_id = ? AND receiver_id = ?)
-                       OR (sender_id = ? AND receiver_id = ?))
-                     AND status = 'accepted' LIMIT 1""",
-                (user_id, author_id, author_id, user_id),
-            )
-            if friends and _can_viewer_see_status(srow, user_id):
-                return True
+                f"""SELECT sender_id, receiver_id FROM official_chat_friend_requests
+                    WHERE status = 'accepted'
+                      AND ((sender_id = ? AND receiver_id IN ({ph}))
+                        OR (receiver_id = ? AND sender_id IN ({ph})))""",
+                (user_id, *author_ids, user_id, *author_ids),
+            ) or ()
+            friend_authors = set()
+            for frow in friend_rows:
+                s1 = int(_row_value(frow, "sender_id", 0))
+                r1 = int(_row_value(frow, "receiver_id", 1))
+                friend_authors.add(r1 if s1 == user_id else s1)
+
+            for author_id, srow in matching_statuses:
+                if author_id in blocked_authors or author_id not in friend_authors:
+                    continue
+                if _can_viewer_see_status(srow, user_id):
+                    return True
 
     # 5. Active profile avatars & group avatars for rooms the user belongs to
     if _rows_match_exact_basename(
@@ -681,8 +705,8 @@ def _is_authorized_media_caller(conn, base_name):
     return False
 
 
-def _query_uploaded_media_with_retry(rel_path, base_name, *, provided_sig=None):
-    """Authorize (when unsigned/invalid-sig) and fetch `(mime_type, data, allowed, is_public_logo)`."""
+def _query_uploaded_media_with_retry(rel_path, base_name, *, provided_sig=None, fetch_data=True):
+    """Authorize (when unsigned/invalid-sig) and optionally fetch `(mime_type, data, allowed, is_public_logo)`."""
     from media_signing import verify_media_signature
 
     sig_valid = bool(provided_sig and verify_media_signature(base_name, provided_sig))
@@ -707,6 +731,9 @@ def _query_uploaded_media_with_retry(rel_path, base_name, *, provided_sig=None):
                     allowed = is_public_logo or _is_authorized_media_caller(conn, base_name)
                 if not allowed:
                     return None, None, False, False
+
+            if not fetch_data:
+                return None, b"", True, is_public_logo
 
             row = conn.execute(
                 "SELECT mime_type, data FROM uploaded_media WHERE filename IN (?, ?) LIMIT 1",
@@ -752,14 +779,15 @@ def _serve_protected_media(rel_path, base_name, ext, *, allowed_mimes, immutable
     from media_signing import verify_media_signature
     sig_ok = bool(provided_sig and verify_media_signature(base_name, provided_sig))
 
-    if sig_ok and os.path.isfile(file_path):
+    has_disk_file = os.path.isfile(file_path)
+    if sig_ok and has_disk_file:
         cache_control = "private, max-age=31536000, immutable" if immutable_on_valid_sig else "private, max-age=86400"
         return _build_media_disk_response(
             upload_folder, rel_path, cache_control, mimetype=allowed_mimes.get(ext)
         )
 
     saved_mime, data, allowed, is_public_logo = _query_uploaded_media_with_retry(
-        rel_path, base_name, provided_sig=provided_sig
+        rel_path, base_name, provided_sig=provided_sig, fetch_data=not has_disk_file
     )
     if not allowed:
         abort(403)
@@ -773,7 +801,7 @@ def _serve_protected_media(rel_path, base_name, ext, *, allowed_mimes, immutable
     else:
         cache_control = "private, max-age=300"
 
-    if not data and os.path.isfile(file_path):
+    if not data and has_disk_file:
         return _build_media_disk_response(
             upload_folder, rel_path, cache_control, mimetype=allowed_mimes.get(ext)
         )
@@ -886,22 +914,30 @@ _SENSITIVE_PROBE_PREFIXES = (
     '/server-status', '/.ds_store', '/backup', '/dump', '/config.php',
     '/.aws/', '/credentials',
 )
-_probe_log_state = {}
+_probe_log_lock = threading.Lock()
+_probe_log_state = OrderedDict()
+_PROBE_LOG_MAX_IPS = 4096
+_PROBE_LOG_WINDOW_S = 300
+_PROBE_PER_IP_MAX = 5
+_PROBE_GLOBAL_MAX = 20
+_probe_global_window = [0, 0]  # [window_start, logged_count]
+_probe_db_dispatcher = None
 
 
-def _log_scanner_probe_best_effort():
+def _get_probe_db_dispatcher():
+    global _probe_db_dispatcher
+    disp = _probe_db_dispatcher
+    if disp is not None:
+        return disp
+    with _probe_log_lock:
+        if _probe_db_dispatcher is None:
+            from notifications.dispatch import _BoundedDispatcher
+            _probe_db_dispatcher = _BoundedDispatcher("probe-log", max_workers=1, max_pending=32)
+        return _probe_db_dispatcher
+
+
+def _persist_scanner_probe_event(method, path, ip, user_agent):
     try:
-        import time as _time
-        ip = (request.remote_addr or '')[:64]
-        now = int(_time.time())
-        state = _probe_log_state.get(ip)
-        window_start = state[0] if state and now - state[0] < 300 else now
-        logged = (state[1] + 1) if state and now - state[0] < 300 else 1
-        if len(_probe_log_state) > 4096:
-            _probe_log_state.clear()
-        _probe_log_state[ip] = [window_start, logged]
-        if logged > 5:
-            return
         from database import get_db as _get_db
         conn = _get_db()
         try:
@@ -909,15 +945,53 @@ def _log_scanner_probe_best_effort():
                 """INSERT INTO official_chat_security_events
                    (user_id, event_type, details, ip_address, user_agent)
                    VALUES (NULL, 'scanner_probe', ?, ?, ?)""",
-                (
-                    f"{request.method} {request.path}"[:300],
-                    ip,
-                    (request.headers.get('User-Agent') or '')[:120],
-                ),
+                (f"{method} {path}"[:300], ip, user_agent),
             )
             conn.commit()
         finally:
             conn.close()
+    except Exception:
+        pass
+
+
+def _log_scanner_probe_best_effort():
+    try:
+        ip = (request.remote_addr or '')[:64]
+        method = str(request.method or '')[:16]
+        path = str(request.path or '')[:240]
+        user_agent = (request.headers.get('User-Agent') or '')[:120]
+        now = int(time.time())
+        with _probe_log_lock:
+            state = _probe_log_state.get(ip)
+            if state and now - state[0] < _PROBE_LOG_WINDOW_S:
+                window_start, logged = state[0], state[1] + 1
+            else:
+                window_start, logged = now, 1
+            if ip not in _probe_log_state and len(_probe_log_state) >= _PROBE_LOG_MAX_IPS:
+                expired = [k for k, (st, _) in _probe_log_state.items() if now - st >= _PROBE_LOG_WINDOW_S]
+                for k in expired:
+                    _probe_log_state.pop(k, None)
+                while len(_probe_log_state) >= _PROBE_LOG_MAX_IPS:
+                    _probe_log_state.popitem(last=False)
+            _probe_log_state[ip] = (window_start, logged)
+            _probe_log_state.move_to_end(ip)
+            if logged > _PROBE_PER_IP_MAX:
+                return
+
+            if now - _probe_global_window[0] >= _PROBE_LOG_WINDOW_S:
+                _probe_global_window[0] = now
+                _probe_global_window[1] = 1
+            else:
+                _probe_global_window[1] += 1
+            if _probe_global_window[1] > _PROBE_GLOBAL_MAX:
+                return
+
+        logger.warning(
+            "scanner_probe blocked method=%s path=%s ip=%s ua=%s",
+            method, path, ip, user_agent,
+        )
+        # Never write synchronously to SQLite/Turso inside an unauthenticated 403 before_request.
+        _get_probe_db_dispatcher().submit(_persist_scanner_probe_event, method, path, ip, user_agent)
     except Exception:
         pass
 

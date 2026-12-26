@@ -383,15 +383,11 @@ def test_reconnect_priorities_privacy_and_delivery_cap(client, db, monkeypatch):
 
     # Capture the actual web and APK push payloads without contacting a provider.
     pushes = []
-
-    class CaptureThread:
-        def __init__(self, *, target, kwargs, daemon):
-            self.payload = kwargs
-
-        def start(self):
-            pushes.append(self.payload)
-
-    monkeypatch.setattr(routes.threading, "Thread", CaptureThread)
+    monkeypatch.setattr(
+        routes,
+        "submit_push_task",
+        lambda fn, *args, priority="normal", **kwargs: pushes.append(kwargs) or True,
+    )
     delivered = routes.dispatch_reconnect_reminders_for_user(db.cursor(), uid)
     assert [s["room_id"] for s in delivered] == [later, mutual, oldest]
     assert len(pushes) == 6

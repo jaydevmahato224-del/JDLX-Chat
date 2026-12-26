@@ -17,6 +17,7 @@ trust model of local_admin):
 Every mutation writes an admin_audit_logs row via _log_chat_admin_audit().
 """
 
+import json
 import logging
 import os
 import re
@@ -36,7 +37,7 @@ from database import get_db
 from media_signing import refresh_media_url, signed_media_url
 from utils import env_vault
 from utils.env_vault import ENV_OVERRIDE_KEYS, VaultError
-from utils.response_utils import error_response, success_response
+from utils.response_utils import error_response, success_response, json_dict_body
 
 from chat_routes import (
     CHAT_ADMIN_PANEL_ROLES,
@@ -157,11 +158,141 @@ def _safe_int_arg(name, default, minimum, maximum):
     return max(minimum, min(maximum, value))
 
 
+_ADMIN_OVERVIEW_CACHE_LOCK = threading.Lock()
+_ADMIN_OVERVIEW_CACHE = {'key': None, 'expires_at': 0.0, 'payload': None}
+_ADMIN_OVERVIEW_TTL_S = 30.0
+_SERVICES_REPORT_CACHE_LOCK = threading.Lock()
+_SERVICES_REPORT_CACHE = {'key': None, 'expires_at': 0.0, 'payload': None}
+_SERVICES_REPORT_TTL_S = 60.0
+_RECURSIVE_CTE_RE = re.compile(r'\bWITH\s+RECURSIVE\b', re.I)
+_QUOTED_IDENT_RE = re.compile(r'"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]')
+_IDENT_QUOTE_RE = re.compile(r'["`\[]\s*([A-Za-z_]\w*)\s*["`\]]')
+_SAFE_BLOB_FN_RE = re.compile(
+    r'\b(?:COUNT|LENGTH|OCTET_LENGTH|TYPEOF)\s*\(\s*(?:DISTINCT\s+)?(?:[A-Za-z_]\w*\.)?(?:\*|data)\s*\)',
+    re.I,
+)
+_SELECT_KW_RE = re.compile(r'\bSELECT\b', re.I)
+_FROM_KW_RE = re.compile(r'\bFROM\b', re.I)
+_CLAUSE_END_RE = re.compile(r'\b(?:WHERE|GROUP|HAVING|ORDER|LIMIT|WINDOW|UNION|INTERSECT|EXCEPT|RETURNING)\b', re.I)
+
+
+def _mask_quoted_idents(sql):
+    """Replace quoted identifiers with same-length underscores for keyword scans."""
+    return _QUOTED_IDENT_RE.sub(lambda m: '_' * len(m.group(0)), sql)
+
+
+def _strip_parens(text):
+    """Blank parenthesized groups so table checks inspect only the current query level."""
+    out = []
+    depth = 0
+    for ch in text:
+        if ch == '(':
+            depth += 1
+            out.append(' ')
+        elif ch == ')':
+            if depth > 0:
+                depth -= 1
+            out.append(' ')
+        elif depth == 0:
+            out.append(ch)
+        else:
+            out.append(' ')
+    return ''.join(out)
+
+
+def _blocks_uploaded_media_blob_read(stripped_no_literals):
+    """True when a query tries to pull raw BLOB bytes from ``uploaded_media.data``.
+
+    Scans SQL keywords on a quote-masked copy (so aliases like ``AS "from"``
+    cannot terminate projection scans early) and strips parenthesized subqueries
+    before checking target tables (avoiding false positives on safe nested reads).
+    """
+    raw = stripped_no_literals or ''
+    norm = _IDENT_QUOTE_RE.sub(r'\1', raw)
+    if not re.search(r'\buploaded_media\b', norm, re.I):
+        return False
+
+    masked = _mask_quoted_idents(raw)
+    n = len(masked)
+    for m in _SELECT_KW_RE.finditer(masked):
+        pos = m.end()
+        depth = 0
+        from_match = None
+        while pos < n:
+            ch = masked[pos]
+            if ch == '(':
+                depth += 1
+                pos += 1
+                continue
+            if ch == ')':
+                if depth == 0:
+                    break
+                depth -= 1
+                pos += 1
+                continue
+            if depth == 0:
+                fm = _FROM_KW_RE.match(masked, pos)
+                if fm:
+                    from_match = fm
+                    break
+            pos += 1
+        if from_match is None:
+            continue
+        proj = _IDENT_QUOTE_RE.sub(r'\1', raw[m.end():from_match.start()])
+        tail_pos = from_match.end()
+        depth = 0
+        tail_end = n
+        while tail_pos < n:
+            ch = masked[tail_pos]
+            if ch == '(':
+                depth += 1
+                tail_pos += 1
+                continue
+            if ch == ')':
+                if depth == 0:
+                    tail_end = tail_pos
+                    break
+                depth -= 1
+                tail_pos += 1
+                continue
+            if depth == 0 and _CLAUSE_END_RE.match(masked, tail_pos):
+                tail_end = tail_pos
+                break
+            tail_pos += 1
+        outer_from = _IDENT_QUOTE_RE.sub(r'\1', _strip_parens(raw[from_match.end():tail_end]))
+        if not re.search(r'\buploaded_media\b', outer_from, re.I):
+            continue
+        scrubbed_proj = _SAFE_BLOB_FN_RE.sub('SAFE_META()', proj)
+        if '*' in scrubbed_proj or re.search(r'\bdata\b', scrubbed_proj, re.I):
+            return True
+
+    # Also guard DML RETURNING * / RETURNING data targeting uploaded_media at depth 0.
+    ret_match = re.search(r'\bRETURNING\b', masked, re.I)
+    if ret_match:
+        dml_masked = masked[:ret_match.start()]
+        dml_outer_tables = _IDENT_QUOTE_RE.sub(r'\1', _strip_parens(raw[:ret_match.start()]))
+        if (
+            re.search(r'\b(?:INSERT|UPDATE|DELETE|REPLACE)\b', dml_masked, re.I)
+            and re.search(r'\buploaded_media\b', dml_outer_tables, re.I)
+        ):
+            ret_expr = _IDENT_QUOTE_RE.sub(r'\1', raw[ret_match.end():])
+            scrubbed_ret = _SAFE_BLOB_FN_RE.sub('SAFE_META()', ret_expr)
+            if '*' in scrubbed_ret or re.search(r'\bdata\b', scrubbed_ret, re.I):
+                return True
+
+    return False
+
+
 def _admin_count(cursor, sql, params=()):
     try:
         row = cursor.execute(sql, params).fetchone()
         return int(row[0]) if row and row[0] is not None else 0
-    except Exception:
+    except Exception as exc:
+        # Never swallow TursoRequestUnavailable: re-raising aborts the overview
+        # immediately (1 round-trip -> 503) instead of stalling 24 x 12s.
+        turso_err = getattr(_db_module, 'TursoRequestUnavailable', None)
+        if turso_err is not None and isinstance(exc, turso_err):
+            raise
         return 0
 
 
@@ -253,6 +384,22 @@ def admin_control_status():
 @admin_control_bp.route('/admin/overview', methods=['GET'])
 @admin_token_required
 def admin_control_overview():
+    cache_key = None
+    try:
+        cache_key = (_db_namespace(),)
+    except Exception:
+        cache_key = ('default',)
+    force_refresh = str(request.args.get('refresh') or '').strip() == '1'
+    now_mono = time.monotonic()
+    if not force_refresh:
+        with _ADMIN_OVERVIEW_CACHE_LOCK:
+            if (
+                _ADMIN_OVERVIEW_CACHE['payload'] is not None
+                and _ADMIN_OVERVIEW_CACHE['key'] == cache_key
+                and _ADMIN_OVERVIEW_CACHE['expires_at'] > now_mono
+            ):
+                return success_response(_ADMIN_OVERVIEW_CACHE['payload'], 'Admin overview retrieved')
+
     conn = get_db()
     try:
         c = conn.cursor()
@@ -300,10 +447,12 @@ def admin_control_overview():
             ).fetchall()], 'created_at', 'last_seen_at')
         except Exception:
             recent_users = []
-        return success_response(
-            {'stats': stats, 'recent_events': recent_events, 'recent_users': recent_users},
-            'Admin overview retrieved',
-        )
+        payload = {'stats': stats, 'recent_events': recent_events, 'recent_users': recent_users}
+        with _ADMIN_OVERVIEW_CACHE_LOCK:
+            _ADMIN_OVERVIEW_CACHE['key'] = cache_key
+            _ADMIN_OVERVIEW_CACHE['expires_at'] = time.monotonic() + _ADMIN_OVERVIEW_TTL_S
+            _ADMIN_OVERVIEW_CACHE['payload'] = payload
+        return success_response(payload, 'Admin overview retrieved')
     finally:
         conn.close()
 
@@ -311,7 +460,6 @@ def admin_control_overview():
 @admin_control_bp.route('/admin/health-probe', methods=['GET'])
 @admin_token_required
 def admin_control_health_probe():
-    import urllib.request as _urlreq
     db_start = time.monotonic()
     db_ok, db_err = True, None
     try:
@@ -324,28 +472,18 @@ def admin_control_health_probe():
         db_ok, db_err = False, str(exc)
     db_ms = round((time.monotonic() - db_start) * 1000, 1)
     try:
-        mode, target = _db_namespace()
+        mode, _target = _db_namespace()
         db_label = mode
     except Exception:
         db_label = 'unknown'
-    remote = None
-    _port = os.environ.get('PORT') or '5000'
-    try:
-        _port_num = int(_port)
-        if not (1 <= _port_num <= 65535):
-            _port_num = 5000
-    except (TypeError, ValueError):
-        _port_num = 5000
-    health_url = f"http://127.0.0.1:{_port_num}/health"
-    r0 = time.monotonic()
-    try:
-        with _urlreq.urlopen(health_url, timeout=4) as resp:
-            body = resp.read().decode('utf-8', 'replace')[:500]
-            remote = {'url': health_url, 'status_code': resp.status,
-                      'latency_ms': round((time.monotonic() - r0) * 1000, 1), 'body': body}
-    except Exception as exc:
-        remote = {'url': health_url, 'error': str(exc),
-                  'latency_ms': round((time.monotonic() - r0) * 1000, 1)}
+    # Avoid self-HTTP probing http://127.0.0.1:<port>/health from inside a worker
+    # thread (wastes a gthread slot and risks self-deadlock under saturation).
+    remote = {
+        'url': 'in-process://health',
+        'status_code': 200 if db_ok else 503,
+        'latency_ms': db_ms,
+        'body': json.dumps({'ok': db_ok, 'db': db_label}),
+    }
     return success_response({
         'db': {'ok': db_ok, 'latency_ms': db_ms, 'error': db_err, 'label': db_label},
         'remote': remote,
@@ -504,12 +642,33 @@ def _services_turn_configured():
     )
 
 
+_SERVICES_PROBE_POOL = None
+_SERVICES_PROBE_POOL_LOCK = threading.Lock()
+
+
+def _get_services_probe_pool():
+    """Shared bounded executor for live service reachability probes."""
+    global _SERVICES_PROBE_POOL
+    from concurrent.futures import ThreadPoolExecutor
+
+    pool = _SERVICES_PROBE_POOL
+    if pool is not None:
+        return pool
+    with _SERVICES_PROBE_POOL_LOCK:
+        if _SERVICES_PROBE_POOL is None:
+            _SERVICES_PROBE_POOL = ThreadPoolExecutor(
+                max_workers=8,
+                thread_name_prefix='jdlx-svc-probe',
+            )
+        return _SERVICES_PROBE_POOL
+
+
 def _build_services_report():
     """One entry per connected service with live reachability where a
     credential-free probe exists. Usage/quota numbers are never invented:
     where the provider only exposes them behind an authenticated dashboard
     the entry says so and links there."""
-    from concurrent.futures import ThreadPoolExecutor
+    from concurrent.futures import wait as futures_wait
 
     supabase_url = (os.environ.get('SUPABASE_URL') or 'https://fpsvgonupwevbnhbiqoh.supabase.co').rstrip('/')
     probes = {
@@ -520,15 +679,21 @@ def _build_services_report():
         'github': ('https://api.github.com/repos/jaydevmahato224-del/JDLX-Chat', {200}),
     }
     results = {}
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        futures = {key: pool.submit(_services_probe_http, url) for key, (url, _ok) in probes.items()}
-        futures['dns_vercel'] = pool.submit(_services_dns, 'jdlx-chat.vercel.app')
-        futures['dns_chat'] = pool.submit(_services_dns, 'chat.jdlxmobile.in')
-        for key, fut in futures.items():
+    pool = _get_services_probe_pool()
+    futures = {key: pool.submit(_services_probe_http, url) for key, (url, _ok) in probes.items()}
+    futures['dns_vercel'] = pool.submit(_services_dns, 'jdlx-chat.vercel.app')
+    futures['dns_chat'] = pool.submit(_services_dns, 'chat.jdlxmobile.in')
+    done, not_done = futures_wait(futures.values(), timeout=8.0)
+    for fut in not_done:
+        fut.cancel()
+    for key, fut in futures.items():
+        if fut in done:
             try:
-                results[key] = fut.result(timeout=10)
+                results[key] = fut.result(timeout=0)
             except Exception:
-                results[key] = {'status_code': None, 'latency_ms': None, 'error': 'Timeout', 'ok': False}
+                results[key] = {'status_code': None, 'latency_ms': None, 'error': 'Error', 'ok': False}
+        else:
+            results[key] = {'status_code': None, 'latency_ms': None, 'error': 'Timeout', 'ok': False}
 
     def probe_entry(key):
         _url, ok_codes = probes[key]
@@ -715,7 +880,31 @@ def admin_services_status():
     """Connected-services inventory for the admin panel. Presence and
     reachability only — no secret values ever leave the server."""
     try:
+        cache_key = (
+            _db_namespace(),
+            os.environ.get('SUPABASE_URL') or '',
+            _services_probe_http,
+            _services_dns,
+        )
+    except Exception:
+        cache_key = None
+    force_refresh = str(request.args.get('refresh') or '').strip() == '1'
+    now_mono = time.monotonic()
+    if cache_key is not None and not force_refresh:
+        with _SERVICES_REPORT_CACHE_LOCK:
+            if (
+                _SERVICES_REPORT_CACHE['payload'] is not None
+                and _SERVICES_REPORT_CACHE['key'] == cache_key
+                and _SERVICES_REPORT_CACHE['expires_at'] > now_mono
+            ):
+                return success_response(_SERVICES_REPORT_CACHE['payload'], 'Services status')
+    try:
         report = _build_services_report()
+        if cache_key is not None:
+            with _SERVICES_REPORT_CACHE_LOCK:
+                _SERVICES_REPORT_CACHE['key'] = cache_key
+                _SERVICES_REPORT_CACHE['expires_at'] = time.monotonic() + _SERVICES_REPORT_TTL_S
+                _SERVICES_REPORT_CACHE['payload'] = report
     except Exception:  # pragma: no cover - diagnostic path
         report = {'checkedAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'summary': {'total': 0, 'up': 0, 'down': 0, 'warning': 0, 'unknown': 0},
                   'services': [], 'note': 'Status collection failed; individual service dashboards remain authoritative.'}
@@ -792,7 +981,7 @@ def admin_control_create_user():
     denied = _require_chat_config_admin()
     if denied:
         return denied
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     full_name = (data.get('full_name') or data.get('name') or '').strip()
     raw_username = (data.get('username') or '').strip()
     phone = normalize_chat_phone(data.get('phone'))
@@ -916,7 +1105,7 @@ def admin_control_patch_user(uid):
     denied = _require_chat_config_admin()
     if denied:
         return denied
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     conn = get_db()
     try:
         c = conn.cursor()
@@ -1036,7 +1225,7 @@ def admin_control_reset_user_password(uid):
     denied = _require_chat_config_admin()
     if denied:
         return denied
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     pw_err = chat_password_policy_error(data.get('password') or '')
     if pw_err:
         return error_response(pw_err, 400)
@@ -1127,7 +1316,7 @@ def admin_control_create_staff():
     denied = _require_super_admin()
     if denied:
         return denied
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     name = (data.get('name') or '').strip()
     email = (data.get('email') or '').strip().lower()
     role = (data.get('role') or 'admin').strip().lower()
@@ -1179,7 +1368,7 @@ def admin_control_patch_staff(uid):
     denied = _require_super_admin()
     if denied:
         return denied
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     conn = get_db()
     try:
         c = conn.cursor()
@@ -1320,7 +1509,7 @@ def admin_control_patch_room(room_id):
     denied = _require_chat_config_admin()
     if denied:
         return denied
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     conn = get_db()
     try:
         c = conn.cursor()
@@ -1358,7 +1547,7 @@ def admin_control_add_room_member(room_id):
     denied = _require_chat_config_admin()
     if denied:
         return denied
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     identifier = str(data.get('identifier') or '').strip()
     if not identifier:
         return error_response("Member identifier is required", 400)
@@ -1395,7 +1584,7 @@ def admin_control_patch_room_member(room_id, member_id):
     denied = _require_chat_config_admin()
     if denied:
         return denied
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     role = str(data.get('role') or '').strip().lower()
     if role not in ('admin', 'member'):
         return error_response("Invalid member role", 400)
@@ -1645,7 +1834,7 @@ def admin_control_patch_report(report_id):
     denied = _require_chat_config_admin()
     if denied:
         return denied
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     status = str(data.get('status') or 'reviewed').strip().lower()
     if status not in ('open', 'reviewed', 'resolved', 'dismissed'):
         return error_response("Invalid report status", 400)
@@ -1710,7 +1899,7 @@ def admin_control_delete_block():
     denied = _require_chat_config_admin()
     if denied:
         return denied
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     raw_blocker = data.get('blocker_id')
     raw_blocked = data.get('blocked_id')
     if isinstance(raw_blocker, bool) or isinstance(raw_blocked, bool):
@@ -1890,7 +2079,7 @@ def admin_control_patch_friend_request(fr_id):
     denied = _require_chat_config_admin()
     if denied:
         return denied
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     status = str(data.get('status') or '').strip().lower()
     if status not in ('pending', 'accepted', 'declined'):
         return error_response("Invalid friend request status", 400)
@@ -1957,7 +2146,7 @@ def admin_control_upsert_system_settings():
     denied = _require_chat_config_admin()
     if denied:
         return denied
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     updates = data.get('settings')
     if not isinstance(updates, dict):
         if 'key' in data:
@@ -2052,7 +2241,7 @@ def admin_control_post_legal(page):
     key = _LEGAL_PAGE_KEYS.get(page_key)
     if not key:
         return error_response("Unknown legal page", 400)
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     content = data.get('content')
     if not isinstance(content, str) or not content.strip():
         return error_response("Legal content is required", 400)
@@ -2408,7 +2597,7 @@ def admin_control_db_query():
     denied = _require_chat_config_admin()
     if denied:
         return denied
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     sql = str(data.get('sql') or '').strip()
     allow_write = data.get('allow_write') is True
     if not sql:
@@ -2418,6 +2607,13 @@ def admin_control_db_query():
         return error_response("Only one SQL statement is allowed", 400)
     first_word = _leading_sql_keyword(stripped)
     stripped_no_literals = _strip_sql_comments_and_strings(stripped)
+    if _RECURSIVE_CTE_RE.search(stripped_no_literals):
+        return error_response("Recursive CTE queries are disabled in the console", 403)
+    if _blocks_uploaded_media_blob_read(stripped_no_literals):
+        return error_response(
+            "Direct BLOB reads on uploaded_media.data are blocked; select metadata columns instead",
+            403,
+        )
     has_write_kw = bool(_SQL_WRITE_RE.search(stripped_no_literals))
     if first_word == 'PRAGMA':
         is_read = _is_read_only_pragma(stripped)
@@ -2798,7 +2994,7 @@ def admin_control_set_env_override():
     denied = _require_super_admin()
     if denied:
         return denied
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     key = str(data.get('key') or '').strip()
     if key not in ENV_OVERRIDE_KEYS:
         return error_response("Unknown env key", 400)
@@ -2928,7 +3124,7 @@ def admin_control_reconnect_config():
         if request.method == 'GET':
             return success_response(get_admin_reconnect_state(cursor), 'JDLX Reconnect config retrieved')
 
-        data = request.get_json(silent=True) or {}
+        data = json_dict_body(request)
         try:
             state = save_admin_reconnect_config(cursor, data)
         except ValueError as exc:
@@ -2974,7 +3170,7 @@ def admin_control_reconnect_run():
     if request.method == 'GET':
         return success_response(get_reconnect_sweep_status(), 'JDLX Reconnect sweep status retrieved')
 
-    data = request.get_json(silent=True) or {}
+    data = json_dict_body(request)
     async_only = bool(data.get('async')) or (request.args.get('async') == '1')
     admin_user = getattr(request, 'admin_user', None) or {}
     captured_admin_id = admin_user.get('user_id') or admin_user.get('sub')

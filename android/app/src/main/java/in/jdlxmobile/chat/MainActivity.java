@@ -24,6 +24,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(ContactsPlugin.class);
         registerPlugin(FileDownloadPlugin.class);
         registerPlugin(StartAdsPlugin.class);
+        registerPlugin(ShareIntentPlugin.class);
         super.onCreate(savedInstanceState);
         if (isCallDeepLink(getIntent())) {
             // Answering from the lock-screen call UI must show the call screen
@@ -33,6 +34,7 @@ public class MainActivity extends BridgeActivity {
         CallNotificationHelper.ensureDefaultChatChannel(this);
         configureWebViewDownloads();
         dismissCallNotification(getIntent());
+        ShareIntentPlugin.captureIntent(this, getIntent());
     }
 
     private void configureWebViewDownloads() {
@@ -78,6 +80,7 @@ public class MainActivity extends BridgeActivity {
             applyCallLockScreenMode(true);
         }
         dismissCallNotification(intent);
+        ShareIntentPlugin.captureIntent(this, intent);
     }
 
     private static boolean isCallDeepLink(Intent intent) {

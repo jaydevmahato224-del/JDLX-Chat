@@ -295,6 +295,32 @@ _STREAM_GONE_MARKERS = (
 )
 
 
+_TURSO_CLOSE_SESSION = None
+_TURSO_CLOSE_SESSION_LOCK = threading.Lock()
+_SQL_STRIP_RE = re.compile(
+    r"--[^\n]*|/\*[\s\S]*?\*/|'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|`(?:``|[^`])*`",
+)
+_CTE_WRITE_KW_RE = re.compile(
+    r"\b(?:INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|ATTACH|DETACH|REINDEX|VACUUM)\b",
+    re.IGNORECASE,
+)
+_CTE_READ_KW_RE = re.compile(r"\b(?:SELECT|VALUES)\b", re.IGNORECASE)
+
+
+def _is_read_only_sql(sql, kw=None, read_prefixes=_READ_SQL_KEYWORDS):
+    """True for plain read statements and pure read-only ``WITH ... SELECT`` CTEs."""
+    if kw is None:
+        kw = _leading_sql_keyword(sql)
+    if kw in read_prefixes:
+        return True
+    if kw != "WITH":
+        return False
+    stripped = _SQL_STRIP_RE.sub(" ", str(sql or ""))
+    if _CTE_WRITE_KW_RE.search(stripped):
+        return False
+    return bool(_CTE_READ_KW_RE.search(stripped))
+
+
 def _get_turso_http_session():
     """Return a thread-local keep-alive requests.Session for Turso HTTP."""
     session = getattr(_TURSO_SESSION_LOCAL, "session", None)
@@ -305,6 +331,22 @@ def _get_turso_http_session():
         session.mount("http://", adapter)
         _TURSO_SESSION_LOCAL.session = session
     return session
+
+
+def _get_turso_close_session():
+    """Shared keep-alive session for throwaway async destroy threads (avoids TLS/FD churn)."""
+    global _TURSO_CLOSE_SESSION
+    session = _TURSO_CLOSE_SESSION
+    if session is not None:
+        return session
+    with _TURSO_CLOSE_SESSION_LOCK:
+        if _TURSO_CLOSE_SESSION is None:
+            session = requests.Session()
+            adapter = HTTPAdapter(pool_connections=2, pool_maxsize=8)
+            session.mount("https://", adapter)
+            session.mount("http://", adapter)
+            _TURSO_CLOSE_SESSION = session
+        return _TURSO_CLOSE_SESSION
 
 
 def _normalize_turso_http_url(url):
@@ -469,7 +511,7 @@ class TursoHttpConnection:
         self._needs_fk_pragma = True
         self._base_url = self._initial_base_url
 
-    def _post_pipeline(self, requests_list, timeout=None):
+    def _post_pipeline(self, requests_list, timeout=None, session=None):
         endpoint = f"{self._base_url}/v2/pipeline"
         payload = {"baton": self._baton, "requests": requests_list}
         headers = {
@@ -479,8 +521,9 @@ class TursoHttpConnection:
         }
         budget = _request_budget()
         limits = timeout or self._timeout
+        http_session = session if session is not None else _get_turso_http_session()
         try:
-            resp = _get_turso_http_session().post(
+            resp = http_session.post(
                 endpoint,
                 json=payload,
                 headers=headers,
@@ -607,7 +650,7 @@ class TursoHttpConnection:
         if parameters:
             stmt["args"] = [_encode_hrana_arg(p) for p in parameters]
 
-        needs_tx = (kw not in _READ_SQL_KEYWORDS) and (kw != "ROLLBACK")
+        needs_tx = (not _is_read_only_sql(sql, kw, _READ_SQL_KEYWORDS)) and (kw != "ROLLBACK")
         prefix_reqs = []
         if self._needs_fk_pragma and not self._in_tx:
             prefix_reqs.append({"type": "execute", "stmt": {"sql": "PRAGMA foreign_keys = ON"}})
@@ -731,7 +774,7 @@ class TursoHttpConnection:
                 reqs.append({"type": "execute", "stmt": {"sql": "ROLLBACK"}})
             reqs.append({"type": "close"})
             try:
-                self._post_pipeline(reqs, timeout=_TURSO_CLOSE_TIMEOUT)
+                self._post_pipeline(reqs, timeout=_TURSO_CLOSE_TIMEOUT, session=_get_turso_close_session())
             except Exception:
                 pass
         self._invalidate_stream()
@@ -830,7 +873,7 @@ class LibsqlCursorWrapper:
         if isinstance(parameters, list): parameters = tuple(parameters)
         kw = _leading_sql_keyword(sql)
         is_tx_end = kw in ("COMMIT", "END") or (kw == "ROLLBACK" and "TO " not in (sql or "").upper())
-        is_read = kw in self._READ_ONLY_PREFIXES
+        is_read = _is_read_only_sql(sql, kw, self._READ_ONLY_PREFIXES)
         self._run('execute', sql, parameters)
         if self._conn is not None:
             if is_tx_end:
