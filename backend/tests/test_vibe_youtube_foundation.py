@@ -204,9 +204,24 @@ def test_music_youtube_flag_defaults_off_and_gates_capability(client, foundation
         json={"providers": ["b2", "youtube"]},
     ).status_code == 404
 
-    # Enable music_youtube flag.
-    db.execute("UPDATE chat_feature_flags SET enabled = 1 WHERE flag_key = 'music_youtube'")
-    db.commit()
+    # Enable music_youtube flag through the real admin feature-flag API and verify no-store.
+    feat_off = client.get("/api/chat/features")
+    assert feat_off.status_code == 200
+    assert feat_off.headers.get("Cache-Control") == "no-store"
+    assert feat_off.json["data"]["flags"]["music_youtube"] is False
+
+    toggle_on = client.post(
+        "/api/chat/admin/features",
+        headers=_admin_hdr,
+        json={"flag_key": "music_youtube", "enabled": True},
+    )
+    assert toggle_on.status_code == 200, toggle_on.get_json()
+    assert toggle_on.json["data"]["enabled"] is True
+
+    feat_on = client.get("/api/chat/features")
+    assert feat_on.status_code == 200
+    assert feat_on.headers.get("Cache-Control") == "no-store"
+    assert feat_on.json["data"]["flags"]["music_youtube"] is True
 
     # Legacy client STILL sees only B2 tracks (no unauthorized YouTube exposure).
     legacy_after = client.get("/api/vibe/tracks", headers=chat_hdr).json["data"]["tracks"]

@@ -15,6 +15,7 @@ import {
   Video,
   AlertTriangle,
 } from 'lucide-react'
+import { getAdminFeatureFlags, postAdminFeatureFlag } from '../adminApi'
 import { getVibeCategories, getVibeOverview, getVibeStatus } from './vibeAdminApi'
 import VibeUploadTab from './VibeUploadTab'
 import VibeYouTubeTab from './VibeYouTubeTab'
@@ -54,6 +55,8 @@ export default function VibeAdminSection() {
   const [overview, setOverview] = useState(null)
   const [statusData, setStatusData] = useState(null)
   const [categories, setCategories] = useState([])
+  const [youtubePlaybackEnabled, setYoutubePlaybackEnabled] = useState(null)
+  const [togglingYoutubePlayback, setTogglingYoutubePlayback] = useState(false)
   const [loading, setLoading] = useState(false)
   const [notice, setNotice] = useState(null)
 
@@ -63,15 +66,22 @@ export default function VibeAdminSection() {
 
   const loadCore = useCallback(async () => {
     setLoading(true)
-    const [ovRes, stRes, catRes] = await Promise.all([
+    const [ovRes, stRes, catRes, flagRes] = await Promise.all([
       getVibeOverview(),
       getVibeStatus(),
       getVibeCategories(),
+      getAdminFeatureFlags().catch(() => ({ success: false })),
     ])
     setLoading(false)
     if (ovRes.success) setOverview(ovRes.data)
     if (stRes.success) setStatusData(stRes.data)
     if (catRes.success) setCategories(catRes.data?.categories || [])
+    if (flagRes?.success) {
+      const rawFlags = flagRes.data?.flags ?? flagRes.data
+      if (rawFlags && typeof rawFlags === 'object' && !Array.isArray(rawFlags) && 'music_youtube' in rawFlags) {
+        setYoutubePlaybackEnabled(Boolean(rawFlags.music_youtube))
+      }
+    }
     if (!ovRes.success) notify('error', ovRes.error)
   }, [notify])
 
@@ -89,6 +99,27 @@ export default function VibeAdminSection() {
   const canVerify = permissions.has('vibe.verify_license')
   const canPublish = permissions.has('vibe.publish')
   const canDelete = permissions.has('vibe.delete')
+  const roleName = String(overview?.role || statusData?.role || '').trim().toLowerCase()
+  const canToggleYoutubePlayback = ['super_admin', 'admin', 'manager'].includes(roleName)
+
+  const handleToggleYoutubePlayback = useCallback(async () => {
+    if (togglingYoutubePlayback || youtubePlaybackEnabled === null) return
+    const nextEnabled = !youtubePlaybackEnabled
+    setTogglingYoutubePlayback(true)
+    const res = await postAdminFeatureFlag({ flagKey: 'music_youtube', enabled: nextEnabled })
+    setTogglingYoutubePlayback(false)
+    if (!res.success) {
+      notify('error', res.error || 'Could not update YouTube playback flag.')
+      return
+    }
+    setYoutubePlaybackEnabled(nextEnabled)
+    notify(
+      'success',
+      nextEnabled
+        ? 'YouTube playback (music_youtube) is now ON. Published, streaming-verified YouTube tracks will appear in Vibe.'
+        : 'YouTube playback (music_youtube) is now OFF. YouTube tracks are hidden from listeners.',
+    )
+  }, [togglingYoutubePlayback, youtubePlaybackEnabled, notify])
 
   return (
     <div className="min-w-0 space-y-4 sm:space-y-5">
@@ -147,6 +178,35 @@ export default function VibeAdminSection() {
           )
         })}
       </nav>
+
+      {youtubePlaybackEnabled === false && ['overview', 'youtube', 'tracks', 'licenses'].includes(activeTab) && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
+          <span className="flex min-w-0 items-start gap-2 break-words">
+            <Video className="w-4 h-4 shrink-0 mt-px text-amber-400" />
+            <span className="min-w-0">
+              <strong>YouTube playback (<code>music_youtube</code>) is OFF.</strong> Published &amp; verified YouTube tracks stay hidden from listeners until this flag is enabled.
+            </span>
+          </span>
+          {canToggleYoutubePlayback ? (
+            <button
+              type="button"
+              disabled={togglingYoutubePlayback}
+              onClick={handleToggleYoutubePlayback}
+              className="inline-flex shrink-0 items-center justify-center rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-black text-black hover:bg-amber-400 transition disabled:opacity-50 cursor-pointer"
+            >
+              {togglingYoutubePlayback ? 'Enabling…' : 'Enable YouTube Playback'}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setActiveTab('settings')}
+              className="shrink-0 text-xs font-bold text-amber-300 hover:underline cursor-pointer"
+            >
+              View Settings
+            </button>
+          )}
+        </div>
+      )}
 
       {activeTab === 'overview' && (
         <VibeOverviewTab
@@ -225,7 +285,15 @@ export default function VibeAdminSection() {
       {activeTab === 'analytics' && <VibeAnalyticsTab onNotify={notify} />}
       {activeTab === 'storage' && <VibeStorageTab onNotify={notify} />}
       {activeTab === 'logs' && <VibeLogsTab onNotify={notify} />}
-      {activeTab === 'settings' && <VibeSettingsTab onNotify={notify} />}
+      {activeTab === 'settings' && (
+        <VibeSettingsTab
+          onNotify={notify}
+          youtubePlaybackEnabled={youtubePlaybackEnabled}
+          canToggleYoutubePlayback={canToggleYoutubePlayback}
+          togglingYoutubePlayback={togglingYoutubePlayback}
+          onToggleYoutubePlayback={handleToggleYoutubePlayback}
+        />
+      )}
     </div>
   )
 }

@@ -426,7 +426,13 @@ export function VibeLogsTab({ onNotify }) {
 }
 
 // ── 10. Vibe Settings Tab ──
-export function VibeSettingsTab({ onNotify }) {
+export function VibeSettingsTab({
+  onNotify,
+  youtubePlaybackEnabled = null,
+  canToggleYoutubePlayback = false,
+  togglingYoutubePlayback = false,
+  onToggleYoutubePlayback,
+}) {
   const [settings, setSettings] = useState(null)
   const [canEdit, setCanEdit] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -458,7 +464,44 @@ export function VibeSettingsTab({ onNotify }) {
   }
 
   return (
-    <form onSubmit={handleSave} className="space-y-4">
+    <div className="space-y-4">
+      <div className={CARD_CLS}>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <h3 className="text-base font-black text-white">YouTube Playback Rollout</h3>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Controls the live <code>music_youtube</code> feature flag. Even when ON, only <strong>published</strong> tracks with dual rights verified and <strong>On-demand streaming</strong> granted appear in Vibe.
+            </p>
+          </div>
+          {onToggleYoutubePlayback && (
+            <button
+              type="button"
+              role="switch"
+              aria-checked={Boolean(youtubePlaybackEnabled)}
+              disabled={!canToggleYoutubePlayback || togglingYoutubePlayback || youtubePlaybackEnabled === null}
+              onClick={onToggleYoutubePlayback}
+              className={`inline-flex shrink-0 items-center justify-center rounded-xl px-3.5 py-2 text-xs font-black transition disabled:opacity-50 cursor-pointer ${
+                youtubePlaybackEnabled
+                  ? 'bg-emerald-500 text-black hover:bg-emerald-400'
+                  : 'border border-amber-500/40 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
+              }`}
+            >
+              {togglingYoutubePlayback
+                ? 'Updating…'
+                : youtubePlaybackEnabled === null
+                  ? 'Status unavailable'
+                  : youtubePlaybackEnabled
+                    ? 'YouTube Playback · ON'
+                    : 'YouTube Playback · OFF'}
+            </button>
+          )}
+        </div>
+        {!canToggleYoutubePlayback && youtubePlaybackEnabled !== null && (
+          <p className="mt-2 text-[11px] text-amber-300">Requires super_admin, admin, or manager role to toggle.</p>
+        )}
+      </div>
+
+      <form onSubmit={handleSave} className="space-y-4">
       <div className={CARD_CLS}>
         <h3 className="text-lg font-black text-white">JDLX Vibe Settings</h3>
         <p className="text-xs text-slate-400 mt-0.5">
@@ -530,7 +573,8 @@ export function VibeSettingsTab({ onNotify }) {
             <Save className="w-3.5 h-3.5" /> {saving ? 'Saving…' : 'Save Vibe Settings'}
           </button>
         </div>
-      </div>
-    </form>
+        </div>
+      </form>
+    </div>
   )
 }

@@ -176,7 +176,9 @@ def get_innovation_features():
     conn = get_db()
     try:
         flags = _load_feature_flags(conn.cursor())
-        return success_response({"flags": flags}, "Feature flags retrieved")
+        resp, status = success_response({"flags": flags}, "Feature flags retrieved")
+        resp.headers["Cache-Control"] = "no-store"
+        return resp, status
     finally:
         conn.close()
 

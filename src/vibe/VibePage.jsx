@@ -36,8 +36,8 @@ function SearchBox({ input, search, enabled }) {
   return <div className="vd-search">
     <Search size={18} aria-hidden="true" />
     <input type="search" value={input} ref={ref} maxLength={80}
-      onChange={event => search(event.target.value)} placeholder="Search tracks or artists"
-      aria-label="Search music tracks or artists" />
+      onChange={event => search(event.target.value)} placeholder="Search tracks, artists or tags"
+      aria-label="Search music tracks, artists or tags" />
     {input ? <button type="button" onClick={() => { search(''); ref.current?.focus() }} aria-label="Clear search">
       <X size={16} /></button> : <kbd aria-hidden="true">/</kbd>}
   </div>
@@ -129,6 +129,11 @@ function VibePage({ isLight = false, closing = false, onCatalogueScroll }) {
   const busy = status === 'loading' || status === 'buffering' || isRefreshingUrl
   const catalogue = useVibeCatalogue({ offline, closing })
   const { tracks, query, category, input, loading, error, clear, retry, pending, more, loadMore, appendError } = catalogue
+
+  useEffect(() => {
+    if (closing || offline) return
+    useChatStore.getState().fetchFeatureFlags?.()
+  }, [closing, offline])
   const [layout, setLayout] = useState(() => typeof window !== 'undefined' &&
     window.matchMedia?.('(max-width: 620px)')?.matches ? 'list' : 'grid')
   const filtered = Boolean(query || category !== 'all')
