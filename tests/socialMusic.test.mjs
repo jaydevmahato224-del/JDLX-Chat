@@ -77,8 +77,9 @@ test('server timeline compensates for latency and unrelated clocks without seeki
 
 test('together playback uses a shared delay cushion and avoids a seek-buffer loop', () => {
   const room = { server_ms: 900050, offset: 899850, anchor_ms: 899000, position_ms: 5000, playing: true, track }
-  const live = roomPosition(room, 2000)
-  assert.equal(togetherTarget(room, 2000, TOGETHER_SYNC_DELAY_MS), Math.max(0, live - 0.7))
+  assert.equal(togetherTarget(room, 2000, TOGETHER_SYNC_DELAY_MS), 7.15)
+  assert.equal(togetherTarget({ ...room, anchor_ms: room.offset + 2000 }, 2000), 5)
+  assert.equal(togetherTarget(room, 2000000), track.duration_ms / 1000)
   // A paused room keeps its stored position instead of going behind it.
   assert.equal(togetherTarget({ ...room, playing: false }, 2000, TOGETHER_SYNC_DELAY_MS), 5)
 

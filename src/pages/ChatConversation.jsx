@@ -325,6 +325,16 @@ import ShareToChatSheet from '../components/ShareToChatSheet'
 import { consumeIncomingShare, subscribeIncomingShare } from '../utils/shareTarget'
 import StatusUploadRing from '../components/StatusUploadRing'
 import StatusUpdatesSection from '../components/StatusUpdatesSection'
+import JdlxBuddy from '../components/buddy/JdlxBuddy'
+import '../components/buddy/buddy.css'
+import {
+  dismissBuddyHint,
+  patchBuddyPrefs,
+  readBuddyPrefs,
+  resetBuddyHints,
+  writeBuddyPrefs,
+} from '../buddy/buddyPrefs'
+import { detectSweetKeywordKind } from '../buddy/buddyEngine'
 import SocialHost from '../vibe/SocialHost'
 import VibeYouTubeHost, { VibeHeaderStatus, VibeYouTubeSlot } from '../vibe/VibeYouTubeHost'
 import '../vibe/youtubeHost.css'
@@ -898,6 +908,36 @@ export default function ChatConversation({ isVibeRoute = false }) {
   const [showGhostModal, setShowGhostModal] = useState(false)
   const [showStatusComposer, setShowStatusComposer] = useState(false)
   const [showViewedStatuses, setShowViewedStatuses] = useState(false)
+  const [buddyPrefs, setBuddyPrefs] = useState(() => readBuddyPrefs(chatUser?.id))
+  const [buddyErrorTick, setBuddyErrorTick] = useState(0)
+  const [buddyCelebrateTick, setBuddyCelebrateTick] = useState(0)
+  const buddyHeaderRef = useRef(null)
+  const buddyLeftEndRef = useRef(null)
+  const buddyAvatarAnchorRef = useRef(null)
+  const buddyRightStartRef = useRef(null)
+  const buddyComposerRef = useRef(null)
+  const prevBuddyConvErrRef = useRef(false)
+  const prevBuddyStatusPhaseRef = useRef('idle')
+  useEffect(() => {
+    setBuddyPrefs(readBuddyPrefs(chatUser?.id))
+  }, [chatUser?.id])
+  const handleUpdateBuddyPrefs = useCallback((patch) => {
+    setBuddyPrefs((prev) => writeBuddyPrefs(chatUser?.id, patchBuddyPrefs(prev, patch)))
+  }, [chatUser?.id])
+  const handleDismissBuddyHint = useCallback((hintId, options) => {
+    setBuddyPrefs((prev) => writeBuddyPrefs(chatUser?.id, dismissBuddyHint(prev, hintId, options)))
+  }, [chatUser?.id])
+  const handleMarkBuddyHintSeen = useCallback((hintId) => {
+    setBuddyPrefs((prev) => writeBuddyPrefs(chatUser?.id, dismissBuddyHint(prev, hintId, { permanent: false })))
+  }, [chatUser?.id])
+  const handleResetBuddyHints = useCallback(() => {
+    setBuddyPrefs((prev) => writeBuddyPrefs(chatUser?.id, resetBuddyHints(prev)))
+  }, [chatUser?.id])
+  useEffect(() => {
+    const hasErr = Boolean(conversationsError)
+    if (hasErr && !prevBuddyConvErrRef.current) setBuddyErrorTick((t) => t + 1)
+    prevBuddyConvErrRef.current = hasErr
+  }, [conversationsError])
   const statusSectionHeaderRef = useRef(null)
   const statusChevronRef = useRef(null)
   const showViewedStatusesRef = useRef(showViewedStatuses)
@@ -9991,6 +10031,12 @@ export default function ChatConversation({ isVibeRoute = false }) {
 
   const unseenStatusCount = (friendStatuses || []).reduce((total, friend) => total + (friend.unseen_count || 0), 0)
   const statusUploadPhase = useStatusUpload((s) => s.phase)
+  useEffect(() => {
+    if (statusUploadPhase === 'done' && prevBuddyStatusPhaseRef.current !== 'done') {
+      setBuddyCelebrateTick((t) => t + 1)
+    }
+    prevBuddyStatusPhaseRef.current = statusUploadPhase
+  }, [statusUploadPhase])
   const statusUploadFailed = statusUploadPhase === 'failed'
   const uploadingStatus = ['preparing', 'uploading', 'posting'].includes(statusUploadPhase)
   const hasStatuses = Boolean(myStatuses?.length || friendStatuses?.length || statusUploadPhase !== 'idle')
@@ -10591,6 +10637,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
       {permissionRequest && <PermissionDialog request={permissionRequest} isLight={isLight} />}
       {/* ── TOP APPLICATION HEADER ── */}
       <header
+        ref={buddyHeaderRef}
         aria-hidden={isVibeRoute || undefined}
         inert={Boolean(isVibeRoute)}
         style={isVibeRoute ? { visibility: 'hidden' } : undefined}
@@ -10604,6 +10651,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
         {/* Left: User Profile & Identity (Clickable to open Profile & Settings) */}
         <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1">
           <div 
+            ref={buddyLeftEndRef}
             onClick={() => setShowProfileDrawer(true)}
             onKeyDown={(e) => {
               if (e.target !== e.currentTarget) return
@@ -10619,7 +10667,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
             title="Open Profile & Settings"
           >
             {/* User Avatar */}
-            <div className="relative shrink-0">
+            <div ref={buddyAvatarAnchorRef} className="relative shrink-0">
               <div className={`h-10 w-10 shrink-0 overflow-hidden rounded-full ring-1 transition-transform duration-200 group-hover:scale-[1.03] ${
                 isLight ? 'ring-slate-900/[0.08] bg-amber-50 text-amber-800' : 'ring-white/[0.1] bg-[#1a1d22] text-amber-300'
               }`}>
@@ -10678,6 +10726,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
 
         {moodEnabled && (
           <button
+            ref={buddyRightStartRef}
             type="button"
             onClick={() => {
               triggerHaptic('light')
@@ -10965,7 +11014,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
         </div>
 
         {/* Right (Desktop & Tablet sm+): Full Quick Actions */}
-        <div className="hidden md:flex items-center gap-1.5 sm:gap-2 shrink-0">
+        <div ref={!moodEnabled ? buddyRightStartRef : undefined} className="hidden md:flex items-center gap-1.5 sm:gap-2 shrink-0">
           {/* Add Friend Button (+👤) */}
           <button type="button"
             onClick={() => {
@@ -11127,9 +11176,11 @@ export default function ChatConversation({ isVibeRoute = false }) {
         {/* ══════════════════════════════════════════════════════════════ */}
         {/* LEFT PANE: CONVERSATIONS & CHATS LIST (WhatsApp Sidebar)     */}
         {/* ══════════════════════════════════════════════════════════════ */}
-        <aside className={`flex w-full shrink-0 flex-col border-r transition-[color,background-color,border-color,transform,opacity] duration-200 md:w-80 lg:w-96 ${
+        <aside className={`jdlx-chat-list-pane flex w-full shrink-0 flex-col border-r transition-[color,background-color,border-color,transform,opacity] duration-200 md:w-80 lg:w-96 ${
           isLight ? 'border-slate-200/75 bg-white' : 'border-white/[0.06] bg-[#0d0f12]'
         } ${mobileView === 'chat' ? 'max-md:-translate-x-4 max-md:opacity-90 max-md:pointer-events-none' : 'max-md:translate-x-0 max-md:opacity-100'}`}>
+          <VibeYouTubeSlot surface="list" />
+          <div className="jdlx-chat-list-content">
           {(isBrowserOffline || offlineSession) && (
             <div
               role="status"
@@ -11462,7 +11513,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
               if (openSwipeId) setOpenSwipeId(null)
               if (!isVibeRoute) handleNavScroll(event)
             }}
-            className={`flex-1 overflow-y-auto overscroll-y-contain relative px-2 py-1 space-y-0.5 pb-24 ${
+            className={`jdlx-chat-threads flex-1 overflow-y-auto overscroll-y-contain relative px-2 py-1 space-y-0.5 pb-24 ${
               showVibeNav ? 'md:pb-20' : 'md:pb-4'
             }`}
           >
@@ -12630,6 +12681,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
           )}
           </div>
 
+          </div>
           {/* Android ad spacer or the configured website sponsored link. */}
           <ChatAdSlot />
           {isCapacitorNative() && <AdDebugBadge />}
@@ -14196,7 +14248,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
                       </div>
                     </div>
                   ) : (
-                    <div className={`flex flex-1 min-w-0 items-end rounded-[24px] border py-1 pl-1.5 pr-1.5 transition-colors ${
+                    <div ref={buddyComposerRef} className={`flex flex-1 min-w-0 items-end rounded-[24px] border py-1 pl-1.5 pr-1.5 transition-colors ${
                       isLight
                         ? 'border-slate-200/80 bg-[#f2f4f7] hover:bg-[#eef0f4] focus-within:border-amber-500/45 focus-within:bg-white'
                         : 'border-white/[0.07] bg-[#16191e] hover:border-white/15 focus-within:border-amber-500/35 focus-within:bg-[#171b21]'
@@ -15820,6 +15872,9 @@ export default function ChatConversation({ isVibeRoute = false }) {
           setShowProfileDrawer(false)
           navigate('/delete-account')
         }}
+        buddyPrefs={buddyPrefs}
+        onUpdateBuddyPrefs={handleUpdateBuddyPrefs}
+        onResetBuddyHints={handleResetBuddyHints}
         ghostSettings={ghostSettings}
         onOpenGhostMode={() => {
           triggerHaptic('light')
@@ -20275,6 +20330,88 @@ export default function ChatConversation({ isVibeRoute = false }) {
           onSelectVibe={handleSelectVibeTab}
         />
       )}
+
+      <JdlxBuddy
+        prefs={buddyPrefs}
+        onDismissHint={handleDismissBuddyHint}
+        onMarkHintSeen={handleMarkBuddyHintSeen}
+        isLight={isLight}
+        isVibeRoute={isVibeRoute}
+        isWideViewport={isWideViewport}
+        suppressed={Boolean(
+          quitMode
+          || hasAnyActiveCall
+          || hasCallEndedOverlay
+          || showShield
+          || moodLocked
+          || (appLockEnabled && !appLockUnlocked)
+          || isKeyboardOpen
+          || modalBlockingSheetOpen
+          || confirmDialog
+          || forwardMessage
+          || showReportModal
+          || dailyOpen
+          || callHistoryOpen
+          || showPwaInstallModal
+          || appOnlyNoticeTitle
+        )}
+        anchorRef={buddyAvatarAnchorRef}
+        headerRef={buddyHeaderRef}
+        headerLeftEndRef={buddyLeftEndRef}
+        headerRightStartRef={buddyRightStartRef}
+        messagesContainerRef={messagesContainerRef}
+        composerRef={buddyComposerRef}
+        hasActiveRoom={Boolean(!isVibeRoute && activeRoomId && activeConversation && !messagesLoading && (isWideViewport || mobileView === 'chat'))}
+        roomId={activeRoomId}
+        lastMessageMeta={(() => {
+          if (!Array.isArray(messages) || messages.length === 0) return null
+          const last = messages[messages.length - 1]
+          const isReadable = Boolean(last && !last.deleted && !last._locked && last.message_type !== 'deleted')
+          return {
+            id: last?.id ?? null,
+            isMine: isOwnChatMessage(last, chatUser?.id, chatUser?.username),
+            count: messages.length,
+            sweetKind: isReadable ? detectSweetKeywordKind(last?.message) : null,
+          }
+        })()}
+        sendStatusMeta={(() => {
+          if (!Array.isArray(messages) || messages.length === 0) return null
+          let pendingId = null
+          let isUploading = false
+          let pendingCount = 0
+          for (let i = messages.length - 1; i >= 0; i -= 1) {
+            const m = messages[i]
+            if (!m || !isOwnChatMessage(m, chatUser?.id, chatUser?.username)) continue
+            const isFailed = Boolean(m._failed || m._uploadFailed)
+            const isPending = !isFailed && Boolean(m._pending || m._uploading || (typeof m.id === 'number' && m.id < 0))
+            if (isPending) {
+              pendingCount += 1
+              if (pendingId == null) {
+                pendingId = m.id
+                isUploading = Boolean(m._uploading)
+              }
+            }
+          }
+          const last = messages[messages.length - 1]
+          const lastOutFailed = Boolean(
+            last && isOwnChatMessage(last, chatUser?.id, chatUser?.username) && (last._failed || last._uploadFailed)
+          )
+          return { pendingId, isUploading, pendingCount, lastOutFailed, failedId: lastOutFailed ? (last?.id ?? null) : null }
+        })()}
+        adSpacerPx={isVibeRoute ? 0 : (adsSnapshot?.spacerPx || 0)}
+        signals={{
+          showFirstFriendAction,
+          activeRoomEmpty: Boolean(activeRoomId && activeConversation && !messagesLoading && Array.isArray(messages) && messages.length === 0),
+          statusExpanded: showStatusRings,
+          attachmentTrayOpen: showAttachmentTray,
+          alertNudgeMode,
+          isTyping: Boolean(inputText.trim()),
+          typingLength: Math.min(500, inputText.trim().length),
+          typingSweetKind: detectSweetKeywordKind(inputText),
+          errorTick: buddyErrorTick,
+          celebrateTick: buddyCelebrateTick,
+        }}
+      />
 
       <PrivacyShieldOverlay show={showShield} onDismiss={dismissShield} />
 

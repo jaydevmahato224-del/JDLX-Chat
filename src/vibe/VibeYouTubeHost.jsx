@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import {
   ChevronDown,
   Expand,
@@ -18,7 +18,7 @@ import {
   Volume2,
   X,
 } from 'lucide-react'
-import { setRoomVideoQuality, useSocial } from './socialStore'
+import { openMusic, resumeRoom, setRoomVideoQuality, useSocial } from './socialStore'
 import { useVibeCatalogueState, useVibePlayerState, vibePlayer } from './useVibePlayerStore'
 import { YT_QUALITY_LEVELS, formatYouTubeQuality, isValidYouTubeVideoId } from './youtubePlayerAdapter'
 import { registerNativeBackHandler } from '../utils/nativeBackHandler'
@@ -128,7 +128,8 @@ export const VibeHeaderStatus = memo(function VibeHeaderStatus({ isLight = false
       aria-label={`YouTube ${label}: ${currentTrack.title}. Open player.`}
       onClick={(e) => {
         e.stopPropagation()
-        vibePlayer.setSheetOpen(true)
+        if (useSocial.getState().room) openMusic('room')
+        else vibePlayer.setSheetOpen(true)
       }}
     >
       <span aria-hidden="true">YT</span>
@@ -162,8 +163,7 @@ export const VibeYouTubeSlot = memo(function VibeYouTubeSlot({ surface }) {
  * Adaptive positioning:
  * - JDLX Vibe page (`surface="vibe"`): inline inside the music page layout;
  *   promotes smoothly to floating when scrolled past so the video stays visible.
- * - Chat list (`surface="list"`): freely movable, resizable floating player
- *   with magnetic edge/corner snapping and per-screen saved geometry.
+ * - Chat list (`surface="list"`): edge-to-edge below the profile header.
  * - Individual chat room (`surface="room"`): docked below the chat header by
  *   default, pushing messages down cleanly (never covering calls/menus/composer).
  *
@@ -230,7 +230,6 @@ function VibeYouTubeHost({
     room: loadLayoutPref('room'),
   }))
   const [viewport, setViewport] = useState(readViewportMetrics)
-  const [anchorVersion, setAnchorVersion] = useState(0)
   const [anchorBox, setAnchorBox] = useState(null)
   const [statusHeight, setStatusHeight] = useState(0)
   const [scrolledOut, setScrolledOut] = useState(false)
@@ -238,11 +237,16 @@ function VibeYouTubeHost({
   const [gliding, setGliding] = useState(false)
   const [ambient, setAmbient] = useState(() => (isLight ? DEFAULT_AMBIENT_LIGHT : DEFAULT_AMBIENT_DARK))
 
-  const isYouTube = isActiveYouTubeTrack(currentTrack)
   const sheetVisible = sheetOpen && !sheetHidden
   const showPrompt = Boolean(error && (status === 'paused' || status === 'error'))
   const isBuffering = status === 'buffering' || status === 'loading'
   const isPlaying = status === 'playing'
+  // End/Leave restores a paused solo queue without an iframe. Never reserve
+  // an empty viewport for it. Keep loading, buffering and retry controls usable.
+  const showPaused = status === 'paused' && vibePlayer.hasYouTubePlayer() &&
+    (activeSurface !== 'list' || fullscreenOpen || sheetVisible || roomModal)
+  const isYouTube = isActiveYouTubeTrack(currentTrack) &&
+    (isPlaying || isBuffering || showPrompt || showPaused)
   const isBusy = isBuffering || isRefreshingUrl
   const hasPrev = currentIndex > 0
   const hasNext = currentIndex + 1 < (queue?.length || 0)
@@ -388,9 +392,13 @@ function VibeYouTubeHost({
 
   const savedPref = activeSurface ? surfacePrefs[activeSurface] : null
 
+  // A manual pop-out lasts until leaving the list or closing playback. Keep
+  // the previous floating coordinates available for the next explicit pop-out.
+  const [listFloating, setListFloating] = useState(false)
   const commitSurfacePref = useCallback((targetSurface, patch) => {
     if (!targetSurface) return
-    saveLayoutPref(targetSurface, patch)
+    if (targetSurface === 'list' && patch.mode) setListFloating(patch.mode === 'floating')
+    saveLayoutPref(targetSurface, targetSurface === 'list' ? { ...patch, mode: null } : patch)
     setSurfacePrefs((prev) => {
       const existing = prev[targetSurface] || {}
       const next = { ...existing, ...patch }
@@ -399,8 +407,10 @@ function VibeYouTubeHost({
     })
   }, [])
 
-  // Subscribe to anchor slot mount/unmount notifications.
-  useEffect(() => subscribeYouTubeAnchors(() => setAnchorVersion((v) => v + 1)), [])
+  useLayoutEffect(() => {
+    if (!isYouTube || activeSurface !== 'list') setListFloating(false)
+    if (!isYouTube) setQualityOpen(false)
+  }, [isYouTube, activeSurface])
 
   // Pause active YouTube playback whenever calls, privacy shield, or locks suspend media.
   useEffect(() => {
@@ -481,19 +491,17 @@ function VibeYouTubeHost({
   }, [isYouTube, suspended, hasStatusStrip, error, status])
 
   // Resolve requested mode for this screen.
-  const desiredBaseMode = activeSurface
-    ? (savedPref?.mode || defaultModeForSurface(activeSurface))
-    : 'dock'
+  const desiredBaseMode = activeSurface === 'list'
+    ? (listFloating ? 'floating' : defaultModeForSurface(activeSurface))
+    : savedPref?.mode || defaultModeForSurface(activeSurface)
 
   // Observe the active surface's layout anchor slot and VibePage scroll position.
-  const activeAnchorEl = useMemo(() => {
-    if (!activeSurface || activeSurface === 'list') return null
-    return getYouTubeAnchor(activeSurface)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeSurface, anchorVersion])
+  const activeAnchorEl = useSyncExternalStore(
+    subscribeYouTubeAnchors, () => getYouTubeAnchor(activeSurface), () => null
+  )
 
   useLayoutEffect(() => {
-    if (!isYouTube || suspended || !activeSurface || activeSurface === 'list') {
+    if (!isYouTube || suspended || !activeSurface) {
       setAnchorBox(null)
       setScrolledOut(false)
       return undefined
@@ -514,15 +522,13 @@ function VibeYouTubeHost({
         left: Math.round(rect.left * 2) / 2,
         top: Math.round(rect.top * 2) / 2,
         width: Math.round(rect.width),
-        height: Math.round(rect.height),
       }
       if (forceSetState) {
         setAnchorBox((prev) =>
           prev &&
           prev.left === box.left &&
           prev.top === box.top &&
-          prev.width === box.width &&
-          prev.height === box.height
+          prev.width === box.width
             ? prev
             : box
         )
@@ -604,7 +610,7 @@ function VibeYouTubeHost({
       statusHeight,
       headerHeight: headerH,
       transportHeight: transportH,
-      preferredWidth: savedPref?.width ?? null,
+      preferredWidth: activeSurface === 'list' ? null : savedPref?.width ?? null,
     })
   }, [activeSurface, anchorBox, desiredBaseMode, viewport.vh, keyboardOpen, statusHeight, savedPref?.width, effectiveChromeVisible])
 
@@ -618,7 +624,7 @@ function VibeYouTubeHost({
     if (desiredBaseMode === 'floating') return 'floating'
     if (activeSurface === 'vibe' && scrolledOut) return 'floating'
     if (activeSurface === 'room' && dockGeometry?.insufficientSpace) return 'floating'
-    if (!anchorBox) return 'floating'
+    if (!anchorBox && activeSurface !== 'list') return 'floating'
     return 'dock'
   }, [roomModal, fullscreenOpen, sheetVisible, activeSurface, desiredBaseMode, scrolledOut, dockGeometry?.insufficientSpace, anchorBox])
 
@@ -670,9 +676,7 @@ function VibeYouTubeHost({
       return undefined
     }
     const scrollHost = activeSurface === 'vibe' ? activeAnchorEl.closest('.jdlx-vibe-scroll') : null
-    const motionHost = activeSurface === 'room'
-      ? activeAnchorEl.closest('.mobile-chat-pane')
-      : activeAnchorEl.closest('.jdlx-vibe-page')
+    const motionHost = activeAnchorEl.closest('.mobile-chat-pane, .jdlx-chat-list-pane, .jdlx-vibe-page')
 
     let scrollRaf = 0
     let followRaf = 0
@@ -780,28 +784,11 @@ function VibeYouTubeHost({
   // shift cleanly beneath the single persistent player with zero overlap or gap.
   useLayoutEffect(() => {
     if (typeof document === 'undefined') return undefined
-    const vibeSlot = getYouTubeAnchor('vibe')
-    const roomSlot = getYouTubeAnchor('room')
-
-    const clearSlot = (el) => {
-      if (!el) return
-      el.style.height = '0px'
-      el.style.marginBottom = '0px'
-    }
-
-    if (!isYouTube || suspended || !isDockedInSlot) {
-      clearSlot(vibeSlot)
-      clearSlot(roomSlot)
-      return undefined
-    }
-
-    const activeEl = activeSurface === 'vibe' ? vibeSlot : roomSlot
-    const otherEl = activeSurface === 'vibe' ? roomSlot : vibeSlot
-    clearSlot(otherEl)
-    if (activeEl && dockGeometry) {
-      activeEl.style.height = `${dockGeometry.totalHeight}px`
-      activeEl.style.marginBottom = activeSurface === 'vibe' ? '16px' : '0px'
-    }
+    if (!isYouTube || suspended || !isDockedInSlot || !dockGeometry) return undefined
+    const activeEl = activeAnchorEl
+    activeEl.dataset.docked = 'true'
+    activeEl.style.height = `${dockGeometry.totalHeight}px`
+    activeEl.style.marginBottom = activeSurface === 'vibe' ? '16px' : '0px'
     const hostEl = hostRef.current
     let ro = null
     if (activeEl && hostEl && typeof ResizeObserver === 'function') {
@@ -817,10 +804,11 @@ function VibeYouTubeHost({
     }
     return () => {
       ro?.disconnect()
-      clearSlot(vibeSlot)
-      clearSlot(roomSlot)
+      delete activeEl.dataset.docked
+      activeEl.style.height = '0px'
+      activeEl.style.marginBottom = '0px'
     }
-  }, [isYouTube, suspended, isDockedInSlot, activeSurface, dockGeometry, anchorVersion])
+  }, [isYouTube, suspended, isDockedInSlot, activeSurface, dockGeometry, activeAnchorEl])
 
   // Also keep live height var so VibePlayerSheet / MusicSheet backdrops offset cleanly.
   useLayoutEffect(() => {
@@ -944,7 +932,7 @@ function VibeYouTubeHost({
   const handleDragStart = useCallback((event) => {
     if (!activeSurface || mode === 'sheet' || mode === 'room' || mode === 'fullscreen') return
     if (event.button != null && event.button !== 0) return
-    if (event.target?.closest?.('button')) return
+    if (event.target?.closest?.('button')) return showChromeBriefly()
 
     const el = hostRef.current
     if (!el) return
@@ -1337,9 +1325,7 @@ function VibeYouTubeHost({
 
   if (!isYouTube || suspended) return null
 
-  const canDockOnSurface = Boolean(
-    activeSurface && (activeSurface === 'vibe' || activeSurface === 'room') && activeAnchorEl
-  )
+  const canDockOnSurface = Boolean(activeAnchorEl)
   const isSplitLayout = Boolean(isDockedInSlot && dockGeometry?.layout === 'split')
 
   // Compute GPU-composited transform positioning & exact iframe dimensions (zero CSS guesswork).
@@ -1368,7 +1354,7 @@ function VibeYouTubeHost({
     hostStyle.right = 'auto'
     hostStyle.bottom = 'auto'
     hostStyle.width = `${dockGeometry.width}px`
-    hostStyle.minHeight = `${dockGeometry.totalHeight}px`
+    if (activeSurface !== 'list') hostStyle.minHeight = `${dockGeometry.totalHeight}px`
     hostStyle.transform = `translate3d(${anchorBox.left}px, ${anchorBox.top}px, 0)`
     frameWrapStyle.width = isSplitLayout ? `${dockGeometry.frameWidth}px` : '100%'
     frameWrapStyle.height = `${dockGeometry.frameHeight}px`
@@ -1398,6 +1384,21 @@ function VibeYouTubeHost({
         y: clamped.y,
       })
     }
+  }
+
+  const closePlayer = () => {
+    if (fullscreenOpen) toggleFullscreen(false)
+    if (roomState) {
+      // Leaving a shared player needs the same confirmation as switching tracks.
+      if (sheetOpen) vibePlayer.setSheetOpen(false)
+      openMusic('switch', roomModal ? { back: { view: 'room' } } : {})
+    } else vibePlayer.stopAndReset()
+  }
+
+  const openQueue = () => roomState ? openMusic('room') : vibePlayer.setSheetOpen(!sheetOpen)
+  const togglePlayback = () => {
+    if (roomState) return showPrompt && roomState.playing ? resumeRoom() : openMusic('room')
+    return status === 'error' ? vibePlayer.retryCurrent() : vibePlayer.togglePlayPause()
   }
 
   const switchToDock = () => {
@@ -1476,10 +1477,7 @@ function VibeYouTubeHost({
               className="jdlx-yt-fs-icon-btn"
               aria-label="Close YouTube player"
               title="Close player"
-              onClick={() => {
-                toggleFullscreen(false)
-                vibePlayer.stopAndReset()
-              }}
+              onClick={closePlayer}
             >
               <X size={18} aria-hidden="true" />
             </button>
@@ -1594,7 +1592,7 @@ function VibeYouTubeHost({
                     className="jdlx-yt-btn"
                     aria-label={sheetVisible ? 'Minimize player' : 'Open player queue'}
                     title={sheetVisible ? 'Minimize player' : 'Queue & details'}
-                    onClick={() => vibePlayer.setSheetOpen(!sheetOpen)}
+                    onClick={openQueue}
                   >
                     {sheetVisible ? <Minimize2 size={14} aria-hidden="true" /> : <MonitorUp size={14} aria-hidden="true" />}
                   </button>
@@ -1604,7 +1602,7 @@ function VibeYouTubeHost({
                   className="jdlx-yt-btn"
                   aria-label="Close YouTube player"
                   title="Close player"
-                  onClick={() => vibePlayer.stopAndReset()}
+                  onClick={closePlayer}
                 >
                   <X size={15} aria-hidden="true" />
                 </button>
@@ -1688,7 +1686,7 @@ function VibeYouTubeHost({
                   className="jdlx-yt-btn"
                   aria-label="Open player"
                   title="Expand player & queue"
-                  onClick={() => vibePlayer.setSheetOpen(true)}
+                  onClick={openQueue}
                 >
                   <MonitorUp size={15} aria-hidden="true" />
                 </button>
@@ -1697,7 +1695,7 @@ function VibeYouTubeHost({
                   className="jdlx-yt-btn"
                   aria-label="Close YouTube player"
                   title="Close player"
-                  onClick={() => vibePlayer.stopAndReset()}
+                  onClick={closePlayer}
                 >
                   <X size={16} aria-hidden="true" />
                 </button>
@@ -1718,7 +1716,7 @@ function VibeYouTubeHost({
                 type="button"
                 className="jdlx-yt-ctrl jdlx-yt-ctrl-primary"
                 aria-label={status === 'error' ? 'Retry playback' : isPlaying ? 'Pause' : 'Play'}
-                onClick={() => (status === 'error' ? vibePlayer.retryCurrent() : vibePlayer.togglePlayPause())}
+                onClick={togglePlayback}
               >
                 {isBusy ? (
                   <Loader2 size={17} className="jdlx-vibe-spin" aria-hidden="true" />
@@ -1743,7 +1741,7 @@ function VibeYouTubeHost({
                 <button
                   type="button"
                   className="jdlx-yt-pill-btn"
-                  onClick={() => vibePlayer.setSheetOpen(true)}
+                  onClick={openQueue}
                 >
                   Queue ({queue?.length || 1})
                 </button>
@@ -1785,7 +1783,7 @@ function VibeYouTubeHost({
                 <button
                   type="button"
                   className="jdlx-yt-action"
-                  onClick={() => (status === 'error' ? vibePlayer.retryCurrent() : vibePlayer.togglePlayPause())}
+                  onClick={togglePlayback}
                 >
                   {status === 'error' ? 'Retry' : 'Play'}
                 </button>
@@ -1817,7 +1815,7 @@ function VibeYouTubeHost({
                   type="button"
                   className="jdlx-yt-ctrl jdlx-yt-ctrl-primary"
                   aria-label={status === 'error' ? 'Retry playback' : isPlaying ? 'Pause' : 'Play'}
-                  onClick={() => (status === 'error' ? vibePlayer.retryCurrent() : vibePlayer.togglePlayPause())}
+                  onClick={togglePlayback}
                 >
                   {isBusy ? (
                     <Loader2 size={15} className="jdlx-vibe-spin" aria-hidden="true" />
@@ -1865,7 +1863,7 @@ function VibeYouTubeHost({
               <button
                 type="button"
                 className="jdlx-yt-action"
-                onClick={() => (status === 'error' ? vibePlayer.retryCurrent() : vibePlayer.togglePlayPause())}
+                onClick={togglePlayback}
               >
                 {status === 'error' ? 'Retry' : 'Play'}
               </button>
@@ -1885,7 +1883,7 @@ function VibeYouTubeHost({
               type="button"
               className="jdlx-yt-ctrl jdlx-yt-ctrl-primary"
               aria-label={status === 'error' ? 'Retry playback' : isPlaying ? 'Pause' : 'Play'}
-              onClick={() => (status === 'error' ? vibePlayer.retryCurrent() : vibePlayer.togglePlayPause())}
+              onClick={togglePlayback}
             >
               {isBusy ? (
                 <Loader2 size={22} className="jdlx-vibe-spin" aria-hidden="true" />
@@ -1931,7 +1929,7 @@ function VibeYouTubeHost({
           <button
             type="button"
             className="jdlx-yt-action"
-            onClick={() => (status === 'error' ? vibePlayer.retryCurrent() : vibePlayer.togglePlayPause())}
+            onClick={togglePlayback}
           >
             {status === 'error' ? 'Retry' : 'Play'}
           </button>

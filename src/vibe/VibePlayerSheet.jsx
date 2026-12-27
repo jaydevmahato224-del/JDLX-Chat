@@ -101,7 +101,7 @@ function VibePlayerSheet({ isLight = false, onTogether }) {
     <div
       className="jdlx-vibe-sheet-backdrop"
       data-theme={isLight ? 'light' : 'dark'}
-      data-provider={isYouTube ? 'youtube' : undefined}
+      data-provider={isYouTube && (status !== 'paused' || error || vibePlayer.hasYouTubePlayer()) ? 'youtube' : undefined}
       onClick={(event) => {
         if (event.target === event.currentTarget) dismissPlayerSheet()
       }}

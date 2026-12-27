@@ -281,3 +281,50 @@ def test_youtube_vibe_together_admin_quality_action(client, yt_social_env):
     assert updated["video_quality"] == "medium"
     peer_sync = client.post(path, headers=hb, json={**ctx_b, **cap, "action": "sync"}).json["data"]
     assert peer_sync["video_quality"] == "medium"
+
+
+def test_interleaved_chat_heartbeats_survive_sync_and_quality(client, yt_social_env, monkeypatch):
+    import vibe_together
+
+    a, ha, b, hb, _, _, rid, _, db = yt_social_env
+    db.execute("UPDATE chat_feature_flags SET enabled=1 WHERE flag_key='music_youtube'")
+    db.commit()
+    ctx = dict(mode="together", room_id=rid, chat_present=True, providers=["b2", "youtube"])
+    host = dict(ctx, device="a" * 32)
+    peer = dict(ctx, device="b" * 32)
+    created = client.post(ROOT + "/sessions", headers=ha, json=dict(host, track_id=YT_ID)).json["data"]
+    sid = created["id"]
+    path = ROOT + "/sessions/" + sid
+    joined = client.post(path, headers=hb, json=dict(peer, action="join", revision=created["revision"])).json["data"]
+
+    def stored():
+        return _json.loads(db.execute("SELECT together_json FROM chat_music_sessions WHERE id=?", (sid,)).fetchone()[0])
+
+    record = vibe_together._record_chat_seen
+    peer_seen = []
+
+    def concurrent_heartbeat(state, uid, now):
+        # The peer committed after the host read this revision, before its write.
+        other = stored()
+        peer_seen.append(now + 1)
+        other["chat_seen"][str(b)] = peer_seen[-1]
+        db.execute("UPDATE chat_music_sessions SET together_json=? WHERE id=?", (_json.dumps(other), sid))
+        db.commit()
+        return record(state, uid, now)
+
+    monkeypatch.setattr(vibe_together, "_record_chat_seen", concurrent_heartbeat)
+    for action in ("sync", "quality"):
+        state = stored()
+        state["chat_seen"][str(a)] -= 5000
+        db.execute("UPDATE chat_music_sessions SET together_json=? WHERE id=?", (_json.dumps(state), sid))
+        db.commit()
+        response = client.post(path, headers=ha, json=dict(host, action=action, revision=joined["revision"],
+                               quality="medium", control_version=joined["control_version"]))
+        assert response.status_code == 200, response.get_json()
+        data = response.json["data"]
+        assert data["playing"] and not data["held"]
+        assert data["revision"] == joined["revision"] + int(action == "quality")
+        saved = stored()
+        assert saved["chat_seen"][str(b)] == peer_seen[-1]
+        assert saved["chat_seen"][str(a)] > state["chat_seen"][str(a)]
+    assert saved["quality"] == "medium"

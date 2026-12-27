@@ -51,6 +51,7 @@ import { filterBlockedUsers } from '../utils/chatUiHelpers'
 import { getFullScreenCallUiPlatformHint, getNativeFullScreenSettingsAction } from '../utils/callUiPreference'
 import { triggerHaptic } from '../utils/haptics'
 import { pauseBlurShield, protectedMediaProps } from '../utils/screenProtection'
+import BuddySettingsCard from './buddy/BuddySettingsCard'
 
 const BIO_PRESETS = [
   '🌟 Available',
@@ -288,6 +289,9 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
   onNavigateSupport,
   onLogout,
   onNavigateDeleteAccount,
+  buddyPrefs,
+  onUpdateBuddyPrefs,
+  onResetBuddyHints,
 
   // Security tab
   ghostSettings,
@@ -1783,6 +1787,15 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                   </div>
                 )}
               </CollapsibleAdvancedCard>
+
+              {buddyPrefs && (
+                <BuddySettingsCard
+                  prefs={buddyPrefs}
+                  isLight={isLight}
+                  onUpdate={onUpdateBuddyPrefs}
+                  onResetHints={onResetBuddyHints}
+                />
+              )}
 
               {/* 7. About & Account */}
               <div className="space-y-2">

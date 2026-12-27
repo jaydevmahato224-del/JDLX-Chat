@@ -45,10 +45,9 @@ function clampNum(val, min, max) {
  * Default player layout mode for each app surface.
  * - vibe: naturally integrated inline inside the JDLX Vibe page
  * - room: docked directly below the chat header inside individual rooms
- * - list: freely movable floating player over the chat list
+ * - list: below the profile header, above the chat list
  */
-export function defaultModeForSurface(surface) {
-  if (surface === 'list') return 'floating'
+export function defaultModeForSurface() {
   return 'dock'
 }
 
@@ -389,7 +388,7 @@ export function computeDockGeometry({
     }
   }
 
-  // Individual chat room docked beneath the chat header.
+  // Both the chat list and individual rooms dock beneath their header.
   const isWideRoom = safeW >= 580 && !keyboardOpen
   if (isWideRoom) {
     const targetFrameW = Number.isFinite(preferredWidth)

@@ -36,6 +36,8 @@ import {
 import ApkUpdatePrompt from './components/ApkUpdatePrompt'
 import { IS_PLAY_BUILD } from './utils/androidDistribution'
 import LaunchSplashScreen from './components/LaunchSplashScreen'
+import RouteBuddyHost from './components/buddy/RouteBuddyHost'
+import './components/buddy/buddy.css'
 import PageLoader, { CircularSpinner } from './components/CircularLoader'
 import { initAds, setAdsRoute } from './utils/adManager'
 import { isVibePathname, isWorkspaceRoute } from './vibe/vibeNavHelpers'
@@ -896,6 +898,11 @@ function App() {
           statusText={splashStatusText}
         />
       )}
+      <RouteBuddyHost
+        userId={chatUser?.id ?? null}
+        isLight={!isDark}
+        suppressed={Boolean(splashPhase !== 'done' || authHydrating || maintenanceEnabled || hasAnyActiveCall)}
+      />
     </Router>
   )
 }

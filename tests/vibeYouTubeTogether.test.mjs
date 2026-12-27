@@ -132,6 +132,7 @@ test('VibeTogether and MusicSheet apply YouTube status, offset, and hide unsuppo
   const mod = await loadVirtualJsxModule(`
     export { default as Bar, TogetherOptions } from './src/vibe/VibeTogether.jsx'
     export { default as Sheet } from './src/vibe/MusicSheet.jsx'
+    export { vibePlayer } from './src/vibe/useVibePlayerStore.js'
     export { useChatStore } from './src/store/useChatStore.js'
     export { useSocial, resetSocial } from './src/vibe/socialStore.js'
     export { supabase } from './src/utils/supabaseClient.js'
@@ -181,6 +182,9 @@ test('VibeTogether and MusicSheet apply YouTube status, offset, and hide unsuppo
   assert.doesNotMatch(optsHtml, /Hide lyrics|Show lyrics/)
   assert.match(optsHtml, /Pass music control/)
 
+  const waitingSheet = renderComponent(mod.Sheet, { panel: { view: 'room' }, activeChat: 7, targets: () => [] })
+  assert.doesNotMatch(waitingSheet, /data-yt-room="true"/)
+  mod.vibePlayer._emit({ currentTrack: YT_TRACK, status: 'playing' })
   for (const view of ['room', 'change', 'enqueue']) {
     const ytSheetHtml = renderComponent(mod.Sheet, {
       panel: { view, roomId: 7 },
@@ -217,7 +221,7 @@ test('Vibe Together shows quality control for admin, manual Sync button for list
   const mod = await loadVirtualJsxModule(`
     export { default as Bar, TogetherOptions } from './src/vibe/VibeTogether.jsx'
     export { useChatStore } from './src/store/useChatStore.js'
-    export { useSocial, syncRoom, manualSyncRoom, setRoomVideoQuality, resetSocial } from './src/vibe/socialStore.js'
+    export { useSocial, syncRoom, manualSyncRoom, resumeRoom, setRoomVideoQuality, resetSocial } from './src/vibe/socialStore.js'
     export { vibePlayer } from './src/vibe/useVibePlayerStore.js'
     export { supabase } from './src/utils/supabaseClient.js'
   `, 'yt-event-sync-test')
@@ -316,6 +320,27 @@ test('Vibe Together shows quality control for admin, manual Sync button for list
   await mod.manualSyncRoom()
   assert.equal(seekCalls, 1)
 
+  for (const status of ['loading', 'buffering']) {
+    mod.vibePlayer._emit({ status })
+    await mod.manualSyncRoom()
+    await mod.resumeRoom()
+    assert.equal(mod.vibePlayer.getState().status, status)
+    assert.equal(pauseCalls, 0)
+    assert.equal(seekCalls, 1)
+  }
+  mod.vibePlayer._emit({ status: 'playing' })
+  await mod.syncRoom()
+  await mod.syncRoom()
+  assert.equal(seekCalls, 2)
+
+  // A future anchor on a seek must not toggle an already running player.
+  anchorMs = Date.now() + 1200
+  revision += 1
+  await mod.syncRoom()
+  await mod.syncRoom()
+  assert.equal(pauseCalls, 0)
+  assert.equal(mod.vibePlayer.getState().status, 'playing')
+
   // Admin pause syncs immediately and pauses listener.
   playing = false
   revision += 1
@@ -324,4 +349,92 @@ test('Vibe Together shows quality control for admin, manual Sync button for list
   await mod.syncRoom()
   assert.ok(pauseCalls >= 1)
   assert.equal(mod.useSocial.getState().connection, 'Paused')
+})
+
+test('Together honors host and local listener pauses and cannot reopen after End', async t => {
+  installDomShims(t)
+  const mod = await loadVirtualJsxModule(`
+    export { useChatStore } from './src/store/useChatStore.js'
+    export { useSocial, startTogether, syncRoom, manualSyncRoom, command, resetSocial } from './src/vibe/socialStore.js'
+    export { vibePlayer } from './src/vibe/useVibePlayerStore.js'
+    export { supabase } from './src/utils/supabaseClient.js'
+  `, 'yt-session-lifecycle')
+  t.after(() => {
+    mod.resetSocial()
+    mod.supabase?.auth?.stopAutoRefresh?.()
+  })
+  const { vibePlayer: player } = mod
+  const parked = { ...YT_TRACK, id: 'solo_track' }
+  player._emit({ currentTrack: parked, currentIndex: 0, queue: [parked], currentTime: 19, status: 'playing' })
+  const starts = t.mock.method(player, 'playTrack', async track => {
+    player._emit({ currentTrack: track, status: 'loading' })
+  })
+  mod.useChatStore.setState({ chatUser: { id: 1 }, activeRoomId: 7, featureFlags: { music_youtube: true } })
+  const actions = []
+  const now = Date.now()
+  let delayed
+  const room = {
+    id: ROOM_ID, mode: 'together', room_id: 7, host_id: 1, state: 'joined',
+    control_version: 1, revision: 2, playing: true, position_ms: 0,
+    anchor_ms: now - 5000, server_ms: now, expires_ms: now + 3600000,
+    track_id: YT_TRACK.id, track: YT_TRACK, queue: [], members: [{ id: 1 }, { id: 2 }],
+  }
+  t.mock.method(globalThis, 'fetch', async (_, opts) => {
+    const { action } = JSON.parse(opts.body)
+    const response = data => Response.json({ success: true, data })
+    if (action) actions.push(action)
+    if (action === 'end') return response({ state: 'ended' })
+    if (action === 'pause') {
+      room.playing = false
+      room.revision++
+    }
+    if (!action && delayed) await delayed.promise
+    return response(room)
+  })
+
+  await mod.startTogether(7, null, { id: ROOM_ID, revision: 1, state: 'invited' })
+  assert.equal(starts.mock.callCount(), 1)
+  await mod.manualSyncRoom()
+  await player.togglePlayPause(true, 10)
+  assert.equal(player.getState().status, 'loading')
+  assert.equal(starts.mock.callCount(), 1)
+
+  mod.useChatStore.setState({ chatUser: { id: 2 } })
+  player._emit({ status: 'paused' })
+  player._room.onExternalPause()
+  await mod.syncRoom()
+  assert.equal(mod.useSocial.getState().connection, 'Paused here')
+  assert.equal(player.getState().status, 'paused')
+  player._emit({ status: 'playing' })
+  player._room.onExternalPlay()
+  assert.deepEqual(actions, ['join'])
+
+  mod.useChatStore.setState({ chatUser: { id: 1 } })
+  player._emit({ status: 'paused' })
+  player._room.onExternalPause()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(actions, ['join', 'pause'])
+  assert.equal(mod.useSocial.getState().connection, 'Paused')
+
+  delayed = Promise.withResolvers()
+  const pending = mod.manualSyncRoom()
+  await mod.command('end')
+  delayed.resolve()
+  await pending
+  assert.equal(mod.useSocial.getState().room, null)
+  assert.equal(player.getState().currentTrack.id, parked.id)
+  assert.equal(player.getState().currentTime, 19)
+  assert.equal(player.getState().status, 'paused')
+  assert.equal(player.hasYouTubePlayer(), false)
+  assert.equal(starts.mock.callCount(), 1)
+
+  room.playing = true
+  room.revision++
+  await mod.startTogether(7, null, { id: ROOM_ID, revision: 1, state: 'invited' })
+  assert.equal(starts.mock.callCount(), 2)
+  room.state = 'ended'
+  await mod.syncRoom()
+  assert.equal(mod.useSocial.getState().room, null)
+  assert.equal(player.getState().currentTrack.id, parked.id)
+  assert.equal(player.getState().status, 'paused')
 })

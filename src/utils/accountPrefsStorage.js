@@ -17,6 +17,7 @@ export const ACCOUNT_SCOPED_PREF_BASES = Object.freeze({
   fullScreenPromptAt: 'jdlx_chat_fs_prompt_at',
   hiddenRooms: 'jdlx_chat_hidden_rooms',
   deletedRooms: 'jdlx_chat_deleted_rooms',
+  buddyPrefs: 'jdlx_chat_buddy_prefs',
 })
 
 export function buildAccountPrefKey(baseKey, userId) {

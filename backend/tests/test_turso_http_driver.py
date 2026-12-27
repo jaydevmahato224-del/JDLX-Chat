@@ -1,6 +1,7 @@
 """Regression tests for the GIL-free Turso Hrana HTTP driver and send resilience."""
 
 import base64
+import binascii
 import http.server
 import json
 import sqlite3
@@ -86,6 +87,48 @@ def test_turso_http_url_normalization():
     assert database._normalize_turso_http_url("wss://db-org.turso.io") == "https://db-org.turso.io"
     assert database._normalize_turso_http_url("ws://localhost:8080/") == "http://localhost:8080"
     assert database._normalize_turso_http_url("db-org.turso.io") == "https://db-org.turso.io"
+
+
+@pytest.mark.parametrize("data", [b"", b"\xff", b"\xfb\xff", b"\x00\x01\x02"])
+def test_hrana_blob_accepts_padded_and_unpadded_base64(data):
+    cell = database._encode_hrana_arg(data)
+    assert database._decode_hrana_value(cell) == data
+    cell["base64"] = cell["base64"].rstrip("=")
+    assert database._decode_hrana_value(cell) == data
+
+
+@pytest.mark.parametrize("invalid", ["A", "YW!Jj", "YQ==Yg==", "YQ="])
+def test_hrana_blob_rejects_malformed_data(invalid):
+    with pytest.raises(binascii.Error):
+        database._decode_hrana_value({"type": "blob", "base64": invalid})
+
+
+def test_status_video_range_from_uncached_hrana_blob(client, monkeypatch, tmp_path):
+    import chat_app
+    from media_signing import signed_media_url
+
+    name = "chat_status.mp4"
+    video = b"\x00\x00\x00\x18ftypisom" + bytes(range(256))
+    encoded = base64.b64encode(video).decode("ascii").rstrip("=")
+    conn = database.TursoHttpConnection("https://example.invalid")
+
+    def pipeline(requests):
+        assert "FROM uploaded_media" in requests[0]["stmt"]["sql"]
+        result = {
+            "cols": [{"name": "mime_type"}, {"name": "data"}],
+            "rows": [[{"type": "text", "value": "video/mp4"}, {"type": "blob", "base64": encoded}]],
+        }
+        return [{"type": "ok", "response": {"type": "execute", "result": result}}]
+
+    monkeypatch.setattr(conn, "_pipeline", pipeline)
+    monkeypatch.setattr(chat_app, "get_db", lambda: conn)
+    monkeypatch.setitem(chat_app.app.config, "UPLOAD_FOLDER", str(tmp_path))
+    response = client.get(signed_media_url(f"/static/uploads/{name}"), headers={"Range": "bytes=4-11"})
+    assert response.status_code == 206
+    assert response.mimetype == "video/mp4"
+    assert response.headers["Content-Range"] == f"bytes 4-11/{len(video)}"
+    assert response.data == video[4:12]
+    assert (tmp_path / name).read_bytes() == video
 
 
 def test_turso_http_releases_gil_during_slow_network():

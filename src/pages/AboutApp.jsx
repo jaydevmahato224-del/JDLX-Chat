@@ -51,6 +51,7 @@ const FEATURE_GROUPS = [
       { Icon: Sparkles, title: 'Memories', desc: 'Keep personal moments and memories protected in your account.' },
       { Icon: Timer, title: 'Secret message capsules', desc: 'Schedule encrypted messages that unlock only at the time you choose.' },
       { Icon: Bell, title: 'JDLX Reconnect', desc: 'Optional gentle reminders to reconnect with friends you have not talked to in a while.' },
+      { Icon: Sparkles, title: 'JDLX Buddy (2.5D companion)', desc: 'Optional local little penguin companion with real-physics play, wall-peek entrances, rope/ladder climbing, Vibe dance routines, contextual tips and customizable outfits — no AI or extra backend.' },
     ],
   },
   {
@@ -269,7 +270,7 @@ export default function AboutApp() {
                 <span>About</span>
               </p>
               <p className={`text-[12.5px] leading-relaxed ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
-                {chatBrandName} is a private, standalone messenger for encrypted chats, group conversations, voice and video calls, status updates, moods, location sharing and Vibe music.
+                {chatBrandName} is a private, standalone messenger for encrypted chats, group conversations, voice and video calls, status updates, moods, location sharing, Vibe music and the optional JDLX Buddy companion.
               </p>
               <p className={`text-[12.5px] leading-relaxed ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
                 Message text in direct and group chats is encrypted on your device before it is sent, so we cannot read it. Photos, videos, voice notes, files and live-location updates are delivered through our servers and are not end-to-end encrypted. Older messages and chats may also be unencrypted and are marked &quot;Not E2EE&quot;. Vibe music features depend on licences and remote switches and may include licensed tracks or embedded YouTube playback. Read our Privacy Policy for full details.

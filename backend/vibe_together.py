@@ -295,12 +295,18 @@ def pair_action(db, uid, body, room, me, members, action, flags):
             change = True
 
     if change:
+        # Polls do not increment revision. Preserve any partner heartbeat
+        # committed since our read, including during a seek or quality change.
+        presence = {str(uid): now} if chat_dirty else {}
         changed = db.execute("""UPDATE chat_music_sessions SET host_id=?,track_id=?,playing=?,
-            position_ms=?,anchor_ms=?,queue_json=?,queue_version=?,ended=?,together_json=?,revision=revision+1
+            position_ms=?,anchor_ms=?,queue_json=?,queue_version=?,ended=?,
+            together_json=json_set(?, '$.chat_seen',
+                json_patch(COALESCE(json_extract(together_json, '$.chat_seen'), '{}'), ?)),
+            revision=revision+1
             WHERE id=? AND revision=? AND ended=0 AND expires_ms>? RETURNING revision""",
             (room["host_id"], room["track_id"], room["playing"], room["position_ms"], room["anchor_ms"],
              room["queue_json"], room["queue_version"], room["ended"], None if room["ended"] else json.dumps(state),
-             sid, room["revision"], now)).fetchone()
+             json.dumps(presence), sid, room["revision"], now)).fetchone()
         require(changed, "Room changed. Please retry.", 409)
         room["revision"] += 1
     if not room["ended"] and (action in ("join", "claim") or now-me["seen_ms"] >= 3000):
@@ -308,11 +314,13 @@ def pair_action(db, uid, body, room, me, members, action, flags):
         db.execute("""UPDATE chat_music_members SET state='joined',seen_ms=?
             WHERE session_id=? AND user_id=? AND seen_ms<?""", (now, sid, uid, now))
     if chat_dirty and not change and not room["ended"]:
-        # Presence heartbeat on an unchanged sync: revision-guarded and
-        # best-effort, so it never bumps the revision or fails the sync.
-        db.execute("""UPDATE chat_music_sessions SET together_json=?
+        # Update just this device's lease. Two polls at the same revision
+        # must not overwrite each other's timestamps and trigger a false hold.
+        path = f'$.chat_seen."{uid}"'
+        db.execute("""UPDATE chat_music_sessions SET together_json=json_set(together_json, ?,
+            MAX(COALESCE(json_extract(together_json, ?), 0), ?))
             WHERE id=? AND revision=? AND ended=0 AND expires_ms>?""",
-            (json.dumps(state), sid, room["revision"], now))
+            (path, path, now, sid, room["revision"], now))
     db.commit()
     if change:
         signal([peer, uid] if action == "claim" else [peer])

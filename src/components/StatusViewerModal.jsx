@@ -15,7 +15,7 @@ import {
   X,
 } from 'lucide-react'
 import toast from 'react-hot-toast'
-import { resolveMediaUrl } from '../config'
+import { getChatPhotoCandidates } from '../config'
 import AvatarImage from './AvatarImage'
 import { useDialogA11y } from '../hooks/useDialogA11y'
 import { useAnimatedPresence } from '../hooks/useAnimatedPresence'
@@ -46,19 +46,20 @@ export default function StatusViewerModal({
   const markStatusViewed = useChatStore((s) => s.markStatusViewed)
   const deleteStatus = useChatStore((s) => s.deleteStatus)
 
-  const dialogRef = useDialogA11y(open, onClose)
+  const dialogRef = useDialogA11y(open, onClose, '[data-status-stage]')
 
   const [bundleIdx, setBundleIdx] = useState(initialBundleIndex)
   const [statusIdx, setStatusIdx] = useState(initialStatusIndex)
   const [progress, setProgress] = useState(0) // 0..100
   const [songPlaying, setSongPlaying] = useState(false)
   const [paused, setPaused] = useState(false)
+  const [holding, setHolding] = useState(false)
   const [muted, setMuted] = useState(false)
   const [showViewersSheet, setShowViewersSheet] = useState(false)
   const [replyText, setReplyText] = useState('')
   const [sendingReply, setSendingReply] = useState(false)
   const [deleting, setDeleting] = useState(false)
-  const [videoErrorId, setVideoErrorId] = useState(null)
+  const [videoAttempt, setVideoAttempt] = useState(null)
 
   const videoRef = useRef(null)
   const touchStartRef = useRef(null)
@@ -76,10 +77,11 @@ export default function StatusViewerModal({
     if (!open) {
       if (presence.mounted) return
       setShowViewersSheet(false)
-      setVideoErrorId(null)
+      setVideoAttempt(null)
       setMuted(false)
       setReplyText('')
       setPaused(false)
+      setHolding(false)
       setProgress(0)
       return
     }
@@ -159,7 +161,7 @@ export default function StatusViewerModal({
       vibePlayer.closeStatus(statusId)
     }
   }, [open, songId, statusId, currentStatus?.expires_at])
-  const isEffectivelyPaused = songPlaying || paused || showViewersSheet || deleting || sendingReply
+  const isEffectivelyPaused = songPlaying || paused || holding || showViewersSheet || deleting || sendingReply
   useEffect(() => {
     if (!open || !currentStatus) return undefined
     if (currentStatus.status_type === 'video') return undefined
@@ -186,27 +188,43 @@ export default function StatusViewerModal({
     }
   }, [open, currentStatus?.id, currentStatus?.status_type, isEffectivelyPaused, goNext])
 
+  // Keep the signed upload and proxy attempts local to this slide, even when
+  // a view receipt updates the bundle or the same video is posted twice.
+  const statusType = currentStatus?.status_type
+  const mediaUrl = currentStatus?.media_url
+  const video = useMemo(() => statusType === 'video'
+    ? { id: statusId, sources: getChatPhotoCandidates(mediaUrl) }
+    : null, [statusType, statusId, mediaUrl])
+  const sourceIndex = videoAttempt?.video === video ? videoAttempt.index : 0
+  const videoSrc = video?.sources[sourceIndex]
+  const videoFailed = video && !videoSrc
+
   // A browser can block audible autoplay even after tapping into a story.
   // Only fall back for that policy failure, and expose the real mute state.
   useEffect(() => {
     const vid = videoRef.current
-    if (!vid || currentStatus?.status_type !== 'video') return
+    if (!vid || !videoSrc) return
     if (!open || isEffectivelyPaused) {
       vid.pause()
       return
     }
     let active = true
     vid.play().catch(async (err) => {
-      if (!active || err.name === 'AbortError') return
+      // Source errors are handled by onError. Pausing here would also
+      // prevent the next source (or the next slide) from playing.
+      if (!active || vid !== videoRef.current || vid.error || err.name === 'AbortError') return
       if (err.name === 'NotAllowedError' && !vid.muted) {
         vid.muted = true
         setMuted(true)
         try { await vid.play(); return } catch {}
       }
-      if (active) setPaused(true)
+      if (active && vid === videoRef.current && !vid.error) setPaused(true)
     })
-    return () => { active = false }
-  }, [open, isEffectivelyPaused, currentStatus?.id, currentStatus?.status_type])
+    return () => {
+      active = false
+      vid.pause()
+    }
+  }, [open, isEffectivelyPaused, statusId, videoSrc])
 
   function toggleVideoSound() {
     const vid = videoRef.current
@@ -214,7 +232,9 @@ export default function StatusViewerModal({
     vid.muted = !vid.muted
     setMuted(vid.muted)
     // Keep play inside the tap so mobile autoplay restrictions are satisfied.
-    if (!vid.muted && !isEffectivelyPaused) vid.play().catch(() => setPaused(true))
+    if (!vid.muted && !isEffectivelyPaused) vid.play().catch((err) => {
+      if (vid === videoRef.current && !vid.error && err.name !== 'AbortError') setPaused(true)
+    })
   }
 
   // Keyboard navigation
@@ -342,17 +362,19 @@ export default function StatusViewerModal({
       >
         {/* Background Media / Text Canvas */}
         <div
-          className={`relative flex-1 flex items-center justify-center overflow-hidden pt-[76px] ${
+          data-status-stage
+          tabIndex={-1}
+          className={`no-focus-outline relative flex-1 flex items-center justify-center overflow-hidden pt-[76px] ${
             currentStatus.status_type !== 'text' && currentStatus.text_content ? 'pb-[92px]' : 'pb-4'
           } ${
             currentStatus.status_type === 'text'
               ? getStatusGradientClass(currentStatus.bg_gradient)
               : 'bg-black'
           }`}
-          onPointerDown={() => setPaused(true)}
-          onPointerUp={() => setPaused(false)}
-          onPointerCancel={() => setPaused(false)}
-          onPointerLeave={() => setPaused(false)}
+          onPointerDown={() => setHolding(true)}
+          onPointerUp={() => setHolding(false)}
+          onPointerCancel={() => setHolding(false)}
+          onPointerLeave={() => setHolding(false)}
         >
           {currentStatus.status_type === 'image' && (
             <AvatarImage
@@ -364,14 +386,19 @@ export default function StatusViewerModal({
             />
           )}
 
-          {currentStatus.status_type === 'video' && (
-            videoErrorId === currentStatus.id ? (
+          {video && (
+            videoFailed ? (
               <div className="flex flex-col items-center gap-2 px-6 py-4 text-center text-xs text-zinc-300">
-                <span>Video unavailable</span>
+                <span role="status">Video unavailable</span>
                 <button
                   type="button"
-                  onClick={(e) => { e.stopPropagation(); setVideoErrorId(null) }}
-                  className="rounded-lg bg-white/15 px-3 py-1 text-[11px] font-semibold text-white hover:bg-white/25 cursor-pointer"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    setProgress(0)
+                    setPaused(false)
+                    setVideoAttempt(null)
+                  }}
+                  className="relative z-20 min-h-11 rounded-xl bg-white/15 px-5 text-xs font-semibold text-white hover:bg-white/25 cursor-pointer"
                 >
                   Retry
                 </button>
@@ -379,8 +406,8 @@ export default function StatusViewerModal({
             ) : (
               <video
                 ref={videoRef}
-                key={currentStatus.id}
-                src={resolveMediaUrl(currentStatus.media_url)}
+                key={`${video.id}:${sourceIndex}`}
+                src={videoSrc}
                 playsInline
                 muted={muted}
                 onTimeUpdate={() => {
@@ -390,7 +417,11 @@ export default function StatusViewerModal({
                     setProgress(Math.min(100, (v.currentTime / v.duration) * 100))
                   }
                 }}
-                onError={() => setVideoErrorId(currentStatus.id)}
+                onError={(e) => {
+                  if (!open || e.currentTarget !== videoRef.current) return
+                  setProgress(0)
+                  setVideoAttempt({ video, index: sourceIndex + 1 })
+                }}
                 onEnded={goNext}
                 className="max-h-full w-full object-contain"
               />
@@ -439,7 +470,10 @@ export default function StatusViewerModal({
           />
 
           {/* Top Gradient Scrim + Progress + Author Bar */}
-          <div className="absolute inset-x-0 top-0 z-20 bg-gradient-to-b from-black/80 via-black/40 to-transparent pt-[max(0.75rem,env(safe-area-inset-top,0px))] px-3 pb-6">
+          <div
+            onPointerDown={(e) => e.stopPropagation()}
+            className="absolute inset-x-0 top-0 z-20 bg-gradient-to-b from-black/80 via-black/40 to-transparent pt-[max(0.75rem,env(safe-area-inset-top,0px))] px-3 pb-6"
+          >
             {/* Segmented Progress Bars */}
             <div className="flex items-center gap-1 mb-2.5">
               {currentBundle.statuses.map((st, idx) => {
@@ -477,7 +511,7 @@ export default function StatusViewerModal({
               </div>
 
               <div className="flex items-center gap-1 shrink-0">
-                {currentStatus.status_type === 'video' && (
+                {videoSrc && (
                   <button
                     type="button"
                     onClick={toggleVideoSound}
@@ -487,14 +521,16 @@ export default function StatusViewerModal({
                     {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={() => setPaused((p) => !p)}
-                  aria-label={paused ? 'Resume' : 'Pause'}
-                  className="w-8 h-8 rounded-full bg-black/40 hover:bg-black/60 flex items-center justify-center cursor-pointer"
-                >
-                  {paused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
-                </button>
+                {!videoFailed && (
+                  <button
+                    type="button"
+                    onClick={() => setPaused((p) => !p)}
+                    aria-label={paused ? 'Resume' : 'Pause'}
+                    className="w-8 h-8 rounded-full bg-black/40 hover:bg-black/60 flex items-center justify-center cursor-pointer"
+                  >
+                    {paused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
+                  </button>
+                )}
                 {currentBundle.isMe && (
                   <>
                     <button

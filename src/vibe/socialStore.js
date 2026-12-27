@@ -65,9 +65,11 @@ let lastAppliedRoomQuality = ''
 let suspended = false
 let reconnecting = false
 let scheduledStart
+let manualSyncPending = false
 let holdPending = false
 let autoReady = false
 let leftChat = false
+const playbackKey = room => JSON.stringify([room.id, room.track_id, room.anchor_ms, room.position_ms])
 const scoped = room => room.mode === 'together' ? pairContext(room.room_id) : {}
 const withProviders = body => useChatStore.getState().featureFlags?.music_youtube
   ? { ...body, providers: ['b2', 'youtube'] } : body
@@ -77,19 +79,20 @@ const inTogetherChat = room => room?.mode === 'together' &&
   String(useChatStore.getState().activeRoomId) === String(room.room_id)
 
 export function muteTogether() {
-  const muted = !get().muted
+  const muted = !vibePlayer.getState().streamMuted
   vibePlayer.muteRoom(muted)
   set({ muted })
 }
 
 export async function setRoomVideoQuality(quality) {
-  vibePlayer.setVideoQuality(quality)
   const room = get().room
-  if (!room || room.mode !== 'together' || String(account()) !== String(room.host_id)) return
+  const admin = room?.mode === 'together' && String(account()) === String(room.host_id)
+  vibePlayer.setVideoQuality(quality, { fromRoom: admin })
+  if (!admin) return
   if (room.waiting || room.held || suspended) return
   try {
     await command('quality', { quality })
-    lastAppliedRoomQuality = quality
+    if (get().room?.id === room.id) lastAppliedRoomQuality = quality
   } catch (err) {
     // Older backends may not recognize the additive quality action yet;
     // local quality control still works seamlessly without surfacing an error.
@@ -100,45 +103,18 @@ export async function setRoomVideoQuality(quality) {
 }
 
 export async function manualSyncRoom() {
-  const current = get().room
-  if (!current || suspended) return
-  localPaused = false
-  needTap = false
-  autoPlayedForKey = ''
-  pendingSeekKey = ''
-  stalledSince = 0
+  const { room } = get()
+  if (!room || suspended || (room.mode === 'together' && !inTogetherChat(room))) return
+  // Consume this request once, on the next successful poll. A pending poll
+  // already calls align(), so a second transport command here can undo it.
+  manualSyncPending = true
   set({ connection: 'Synchronizing' })
   await syncRoom()
-  const room = get().room
-  if (!room || suspended || navigator.onLine === false) return
-  if (!room.playing || !room.track) {
-    if (vibePlayer.getState().status !== 'paused' && vibePlayer.getState().currentTrack) {
-      vibePlayer.pause()
-    }
-    return
-  }
-  const direct = room.mode === 'together'
-  const isYouTube = room.track?.playback_provider === 'youtube'
-  const lagMs = direct ? togetherSyncDelayMs : 0
-  const target = direct ? togetherTarget(room, performance.now(), lagMs) : roomPosition(room, performance.now())
-  const state = vibePlayer.getState()
-  const same = state.currentTrack?.id === room.track_id
-  if (!same) {
-    const track = { ...room.track, social: { use: 'listen', subject: room.id, ...scoped(room) } }
-    autoPlayedForKey = `${room.id}|${room.track_id}|${room.anchor_ms}|${room.position_ms}|1`
-    await vibePlayer.playTrack(track, [track], { startSeconds: target, startAt: isYouTube ? null : performance.now() })
-  } else if (state.status !== 'playing') {
-    autoPlayedForKey = `${room.id}|${room.track_id}|${room.anchor_ms}|${room.position_ms}|1`
-    await vibePlayer.togglePlayPause(true, target)
-  } else {
-    await vibePlayer.seekTo(target, true)
-  }
-  set({ connection: 'In sync' })
-  toast.success?.('Synced', { id: 'vibe-manual-sync', duration: 1500 })
 }
 
 function disconnect() {
   generation++
+  manualSyncPending = false
   clearTimeout(scheduledStart)
   holdPending = autoReady = leftChat = false
   syncing = refreshPending = finishing = needTap = localPaused = reconnecting = false
@@ -165,7 +141,7 @@ function ended() {
   }
 }
 
-function align() {
+function align(manual = false) {
   const { room } = get()
   clearTimeout(scheduledStart)
   if (!room || suspended || holdPending) return
@@ -181,7 +157,8 @@ function align() {
   }
   const direct = room.mode === 'together'
   const stale = navigator.onLine === false || performance.now() - lastSync > (direct ? 15000 : MAX_SYNC_AGE_MS)
-  if (!room.playing || !room.track || stale) {
+  if (!room.playing || !room.track || stale || room.held || room.waiting) {
+    if (stale) autoPlayedForKey = ''
     if (state.status !== 'paused' && state.currentTrack) vibePlayer.pause()
     if (!room.track || !same) {
       if (state.currentTrack) vibePlayer.stopAndReset()
@@ -194,6 +171,13 @@ function align() {
     else setConnection('Paused')
     return
   }
+  const playKey = playbackKey(room)
+  if (manual) {
+    needTap = localPaused = false
+    autoPlayedForKey = ''
+    stalledSince = 0
+    pendingSeekKey = same && ['playing', 'loading', 'buffering'].includes(state.status) ? playKey : ''
+  }
   const isYouTube = room.track?.playback_provider === 'youtube'
   const playNew = (startSeconds, startAt = null) => {
     const track = { ...room.track, social: { use: 'listen', subject: room.id, ...scoped(room) } }
@@ -202,10 +186,14 @@ function align() {
   const lagMs = direct ? togetherSyncDelayMs : 0
   const delay = room.anchor_ms + lagMs - (performance.now() + room.offset)
   if (direct && delay > 0) {
-    if (!isYouTube && !same && !needTap) playNew(room.position_ms / 1000, room.anchor_ms + lagMs - room.offset)
-    else if (state.status === 'playing' || state.status === 'buffering') vibePlayer.pause()
+    // Keep the same video running through the lead-in of a seek or native
+    // Play. A different track must stop before the scheduled start.
+    if (!same) {
+      if (!isYouTube && !needTap) playNew(room.position_ms / 1000, room.anchor_ms + lagMs - room.offset)
+      else if (state.currentTrack && state.status !== 'paused') vibePlayer.pause()
+    }
     setConnection('Starting together')
-    scheduledStart = setTimeout(align, Math.ceil(delay))
+    scheduledStart = setTimeout(() => align(manual), Math.ceil(delay))
     return
   }
   if (finishing) {
@@ -228,7 +216,6 @@ function align() {
   }
   if (!same) {
     setConnection('Synchronizing')
-    const playKey = `${room.id}|${room.track_id}|${room.anchor_ms}|${room.position_ms}|1`
     if (autoPlayedForKey !== playKey) {
       autoPlayedForKey = playKey
       pendingSeekKey = ''
@@ -236,29 +223,33 @@ function align() {
     }
     return
   }
-  const playKey = `${room.id}|${room.track_id}|${room.anchor_ms}|${room.position_ms}|1`
-  if (state.error) {
+  if (state.error && !manual) {
     needTap = true
     setConnection('Tap to resume')
-  } else if (state.status === 'paused') {
+  } else if (state.status === 'paused' || state.status === 'error') {
     if (localPaused) {
       setConnection('Paused here')
     } else if (autoPlayedForKey !== playKey) {
       // Trigger play ONCE per server play/seek/resume event; avoid hammering
       // the player every 900ms if autoplay was blocked or buffering is slow.
       autoPlayedForKey = playKey
+      pendingSeekKey = ''
       setConnection('Synchronizing')
-      vibePlayer.togglePlayPause(true, target)
+      return vibePlayer.togglePlayPause(true, target)
+    } else {
+      setConnection('Tap to resume')
     }
   } else if (state.status === 'playing') {
+    autoPlayedForKey = playKey
     stalledSince = 0
     localPaused = false
     vibePlayer.setRate(1)
     if (pendingSeekKey === playKey) {
-      // Apply an explicit seek from Admin exactly once.
+      // Apply a host seek or listener Sync only once the player is ready.
       pendingSeekKey = ''
       vibePlayer.seekTo(target, true)
       setConnection('In sync')
+      if (manual) toast.success?.('Synced', { id: 'vibe-manual-sync', duration: 1500 })
       return
     }
     // Event-driven playback: do NOT auto-seek or nudge playback rate during
@@ -283,22 +274,15 @@ export async function resumeRoom() {
   if (performance.now() - lastSync > 15000) await syncRoom()
   if (suspended || epoch !== generation || navigator.onLine === false ||
       performance.now() - lastSync > MAX_SYNC_AGE_MS) return
-  const state = vibePlayer.getState()
   const room = get().room
-  if (!room?.playing || !room.track) return
-  needTap = false
-  localPaused = false
-  autoPlayedForKey = `${room.id}|${room.track_id}|${room.anchor_ms}|${room.position_ms}|1`
-  stalledSince = 0
-  if (state.currentTrack?.id !== room.track_id) return align()
-  set({ connection: 'Synchronizing' })
-  const target = room.mode === 'together'
-    ? togetherTarget(room, performance.now(), togetherSyncDelayMs)
-    : roomPosition(room, performance.now())
-  return vibePlayer.togglePlayPause(true, target)
+  if (!room?.playing || !room.track || room.held || room.waiting) return
+  if (room.mode === 'together' && !inTogetherChat(room)) return
+  const { status, currentTrack } = vibePlayer.getState()
+  if (currentTrack?.id === room.track_id && ['loading', 'buffering', 'playing'].includes(status)) return
+  return align(true)
 }
 
-function receive(data, start) {
+function receive(data, start, polled = false) {
   const prev = get().room
   if (prev && (data.id !== prev.id || prev.revision > data.revision ||
       (prev.revision === data.revision && start < prev.requested))) return
@@ -311,7 +295,7 @@ function receive(data, start) {
     autoPlayedForKey = ''
     localPaused = false
     if (prev && !trackChanged && prev.playing && data.playing && timelineChanged) {
-      pendingSeekKey = `${data.id}|${data.track_id}|${data.anchor_ms}|${data.position_ms}|1`
+      pendingSeekKey = playbackKey(data)
     } else if (!data.playing || trackChanged) {
       pendingSeekKey = ''
     }
@@ -327,17 +311,13 @@ function receive(data, start) {
     track: normalizeVibeTrack(data.track),
     queue: data.queue.map(t => t.unavailable ? t : normalizeVibeTrack(t)),
   }
-  if (data.video_quality && data.video_quality !== lastAppliedRoomQuality) {
-    lastAppliedRoomQuality = data.video_quality
-    vibePlayer.setVideoQuality(data.video_quality, { fromRoom: true })
-  }
   if (!prev) vibePlayer.setRoom({
     id: room.id, together: room.mode === 'together', ended, open: () => openMusic('room'),
     interrupt: () => { needTap = true; set({ connection: 'Tap to resume' }) },
     onExternalPause: () => {
       const live = get().room
-      if (!live || suspended) return
-      if (String(account()) === String(live.host_id) && live.playing && !live.held && !live.waiting) {
+      if (!live?.playing || live.held || live.waiting || suspended) return
+      if (String(account()) === String(live.host_id)) {
         command('pause').catch(() => {})
       } else {
         localPaused = true
@@ -354,8 +334,17 @@ function receive(data, start) {
       }
     },
   })
-  set({ room, ...(!prev ? { panel: room.mode === 'together' ? null : { view: 'room' } } : {}) })
-  align()
+  if (data.video_quality && data.video_quality !== lastAppliedRoomQuality) {
+    lastAppliedRoomQuality = data.video_quality
+    vibePlayer.setVideoQuality(data.video_quality, { fromRoom: true })
+  }
+  set({ room, ...(!prev ? {
+    muted: room.mode === 'together' && vibePlayer.getState().streamMuted,
+    panel: room.mode === 'together' ? null : { view: 'room' },
+  } : {}) })
+  const manual = polled && manualSyncPending
+  if (manual) manualSyncPending = false
+  align(manual)
 }
 
 export async function deliverTogether() {
@@ -481,13 +470,16 @@ export async function syncRoom() {
   try {
     const data = await musicApi('/sessions/' + room.id,
       withProviders({ ...scoped(room), ...(inTogetherChat(room) ? { chat_present: true } : {}) }))
-    if (epoch === generation && data.state === 'joined') receive(data, start)
+    if (epoch !== generation) return
+    if (data.state === 'joined') receive(data, start, true)
+    else if (data.state === 'ended' || data.state === 'left') disconnect()
   } catch (err) {
     if (epoch !== generation) return
     if ([401, 403, 404, 410].includes(err.status)) {
       disconnect()
       toast(room.mode === 'together' && err.status === 404 ? 'Vibe Together ended' : err.message)
     } else {
+      manualSyncPending = false
       reconnecting = true
       set({ connection: 'Reconnecting' })
     }
@@ -517,10 +509,13 @@ export async function command(action, params = {}) {
     try {
       data = await send(room.revision)
     } catch (error) {
-      const directExit = room.mode === 'together' && ['hold', 'leave'].includes(action)
+      const directExit = room.mode === 'together' && ['hold', 'leave', 'end'].includes(action)
       if (epoch !== generation || error.status !== 409 || (!directExit && !['play', 'pause', 'seek'].includes(action))) throw error
       const latest = await musicApi(path,
         withProviders({ ...scoped(room), ...(inTogetherChat(room) ? { chat_present: true } : {}) }))
+      if (action === 'end' && (latest.id !== room.id || latest.state !== 'joined' ||
+          latest.host_id !== room.host_id || latest.control_version !== room.control_version ||
+          String(account()) !== String(latest.host_id))) throw error
       if (epoch !== generation || (!directExit && !canRetryTransport(action, room, latest))) throw error
       start = performance.now()
       data = await send(latest.revision)
@@ -611,6 +606,7 @@ export function suspendRoom(value, away = false, smooth = false) {
     }
   }
   if (value && room) {
+    manualSyncPending = false
     lastSync = -Infinity
     set({ connection: 'Interrupted' })
   } else if (!value) syncRoom()

@@ -16,6 +16,33 @@
     margin-bottom 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+.jdlx-chat-list-content {
+  display: contents;
+}
+
+/* Follow the live height of the animated controls without a second transition.
+ * On short screens search and filters can scroll up to make room for chats. */
+.jdlx-yt-slot[data-yt-slot='list'][data-docked] {
+  transition: none;
+}
+
+.jdlx-yt-slot[data-docked] + .jdlx-chat-list-content {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.jdlx-yt-slot[data-docked] + .jdlx-chat-list-content > :not(.jdlx-chat-threads) {
+  flex-shrink: 0;
+}
+
+.jdlx-yt-slot[data-docked] + .jdlx-chat-list-content > .jdlx-chat-threads {
+  min-height: 12rem;
+  overscroll-behavior-y: auto;
+}
+
 .jdlx-yt-host {
   --yt-glow: rgba(250, 204, 21, 0.24);
   --yt-glow-secondary: rgba(245, 158, 11, 0.12);
@@ -143,6 +170,25 @@
   border-radius: 26px;
 }
 
+.jdlx-yt-host[data-mode='dock'][data-surface='list'] {
+  z-index: 29;
+  border-radius: 0;
+  box-shadow: none;
+  animation: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .jdlx-yt-host[data-mode='dock'][data-surface='list'],
+  .jdlx-yt-slot[data-docked] + .jdlx-chat-list-content {
+    animation: jdlx-yt-header-in 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+}
+
+@keyframes jdlx-yt-header-in {
+  from { translate: 0 -10px; }
+  to { translate: 0 0; }
+}
+
 /* Give the video card itself crisp inner top/bottom softness without clipping native controls. */
 .jdlx-yt-host[data-chrome='hidden'][data-mode='floating'] .jdlx-yt-frame-wrap,
 .jdlx-yt-host[data-chrome='hidden'][data-mode='dock'][data-surface='vibe'] .jdlx-yt-frame-wrap {
@@ -266,6 +312,8 @@
 /* Cinema letterbox bands sit strictly OUTSIDE the YouTube iframe — zero overlap. */
 .jdlx-yt-fs-top {
   position: absolute;
+  /* Keep the exit and quality buttons above the transformed fullscreen stage. */
+  z-index: 1;
   top: 0;
   left: 0;
   right: 0;

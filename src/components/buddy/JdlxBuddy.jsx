@@ -1,0 +1,2725 @@
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { X } from 'lucide-react'
+import JdlxBuddySvg from './JdlxBuddySvg'
+import { useVibeCatalogueState } from '../../vibe/useVibePlayerStore'
+import { triggerHaptic } from '../../utils/haptics'
+import { BUDDY_TOUCH_LINES } from '../../buddy/buddyManifest'
+import {
+  BUDDY_TIMINGS,
+  clampTooltipLeft,
+  computeNextHint,
+  computeSafeRoamBounds,
+  createBuddyErrorTracker,
+  findDropBubblePerch,
+  pickBuddyLine,
+  pickChatBubblePerch,
+  pickNextRoamX,
+  pickTapReaction,
+  pickTypingComposerAntic,
+  resolveBuddyAccessories,
+  resolveBuddyExpression,
+  resolveBuddyState,
+  resolveEffectiveMotion,
+} from '../../buddy/buddyEngine'
+import {
+  TRICK_KINDS,
+  applyVerticalHop,
+  clamp,
+  createBuddyBody,
+  launchJumpTo,
+  releaseToss,
+  startMoveTo,
+  stepBuddyPhysics,
+  triggerSquash,
+  wakeFromStun,
+} from '../../buddy/buddyPhysics'
+
+const DESKTOP_SPRITE_PX = 34
+const MOBILE_SPRITE_PX = 28
+const CHAT_ROOM_SPRITE_PX = 34
+const VIBE_SPRITE_PX = 44
+const PAGE_SPRITE_PX = 40
+const LOGIN_DESKTOP_SPRITE_PX = 56
+const LOGIN_MOBILE_SPRITE_PX = 44
+const MAX_PARTICLES = 14
+const MAX_RINGS = 3
+const EMPTY_SIGNALS = Object.freeze({})
+const VIBE_ROUTINES = ['vibe', 'vibe_chill', 'vibe_dj', 'vibe_wave', 'vibe_shuffle', 'vibe_spin']
+const VIBE_STAGE_STATES = ['vibe', 'vibe_chill', 'vibe_dj', 'vibe_wave']
+const CHAT_ROOM_POSES = ['sit_perch', 'peek', 'think', 'laugh', 'greet', 'idle']
+
+function usePrefersReducedMotion() {
+  const [reduced, setReduced] = useState(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  })
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)')
+    const onChange = (e) => setReduced(Boolean(e.matches))
+    mq.addEventListener?.('change', onChange)
+    return () => mq.removeEventListener?.('change', onChange)
+  }, [])
+  return reduced
+}
+
+function usePageVisible() {
+  const [visible, setVisible] = useState(() => {
+    if (typeof document === 'undefined') return true
+    return document.visibilityState !== 'hidden'
+  })
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined
+    const onVis = () => setVisible(document.visibilityState !== 'hidden')
+    document.addEventListener('visibilitychange', onVis)
+    return () => document.removeEventListener('visibilitychange', onVis)
+  }, [])
+  return visible
+}
+
+function findBubbleElement(container, bubbleId) {
+  if (!container || !bubbleId) return null
+  const nodes = container.querySelectorAll('[data-message-bubble="true"]')
+  for (let i = nodes.length - 1; i >= 0; i -= 1) {
+    if (nodes[i].dataset?.messageId === String(bubbleId)) return nodes[i]
+  }
+  return null
+}
+
+function collectVisibleBubbles(container, containerRect) {
+  if (!container || !containerRect) return []
+  const nodes = container.querySelectorAll('[data-message-bubble="true"]')
+  const start = Math.max(0, nodes.length - 26)
+  const midX = containerRect.left + containerRect.width / 2
+  const out = []
+  for (let i = start; i < nodes.length; i += 1) {
+    const el = nodes[i]
+    const id = el.dataset?.messageId
+    if (!id) continue
+    const rect = el.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) continue
+    out.push({
+      id,
+      rect: {
+        left: rect.left,
+        right: rect.right,
+        top: rect.top,
+        bottom: rect.bottom,
+        width: rect.width,
+        height: rect.height,
+      },
+      side: rect.left + rect.width / 2 >= midX ? 'right' : 'left',
+    })
+  }
+  return out
+}
+
+/**
+ * Production-ready, context-aware, real-physics JDLX Buddy companion.
+ *
+ * - Grab & slam anywhere in the viewport: velocity-scaled bounces off left/right
+ *   walls, ceiling, and floor; rapid shake triggers dizzy spin; hard slams cause
+ *   orbiting-stars dizziness (`chakkar`) or sideways fainting KO (`behos`) with
+ *   funny Hinglish recovery lines!
+ * - Inside an open Chat Room: perches cleanly on top of visible message bubble
+ *   edges (scroll-synced directly via DOM without React re-renders), reacts to
+ *   sent/received messages, gives expressions (`sit_perch`, `peek`, `think`,
+ *   `laugh`), and paces thoughtfully above the composer bar.
+ * - On Chat List / Vibe / Login / About / Support / Quiet pages: keeps all
+ *   header peeking, hands-behind-back `think_walk`, Vibe headphones/dance, and
+ *   safe bottom-ledge behavior.
+ */
+function JdlxBuddy({
+  prefs,
+  onDismissHint,
+  onMarkHintSeen,
+  isLight = false,
+  pageMode: pageModeProp = null,
+  isVibeRoute = false,
+  isWideViewport = false,
+  suppressed = false,
+  anchorRef = null,
+  headerRef = null,
+  headerLeftEndRef = null,
+  headerRightStartRef = null,
+  messagesContainerRef = null,
+  composerRef = null,
+  hasActiveRoom = false,
+  roomId = null,
+  lastMessageMeta = null,
+  sendStatusMeta = null,
+  signals = EMPTY_SIGNALS,
+  adSpacerPx = 0,
+}) {
+  const pageMode = pageModeProp || (isVibeRoute ? 'vibe' : 'chat')
+  const isChatMode = pageMode === 'chat'
+  const isVibeMode = pageMode === 'vibe'
+  const isLoginMode = pageMode === 'login'
+  const isQuietMode = pageMode === 'quiet'
+  const isBottomLedgeMode = isVibeMode || isLoginMode || pageMode === 'about' || pageMode === 'support' || pageMode === 'info' || isQuietMode
+  const chatRoomActive = Boolean(isChatMode && hasActiveRoom && messagesContainerRef)
+
+  const prefersReducedMotion = usePrefersReducedMotion()
+  const pageVisible = usePageVisible()
+  const { status: vibeStatus, currentTrack } = useVibeCatalogueState()
+  const vibeTrackId = currentTrack?.id ?? null
+
+  const enabled = Boolean(prefs?.enabled)
+  const effectiveMotion = resolveEffectiveMotion(prefs?.motionIntensity, prefersReducedMotion)
+  const motionEnabled = effectiveMotion !== 'off'
+  const speedScale = effectiveMotion === 'calm' ? 0.72 : effectiveMotion === 'lively' ? 1.24 : 1
+  const vibeEnabled = Boolean(prefs?.vibeIntegration)
+  const hintsEnabled = Boolean(prefs?.hintsEnabled)
+  const roamingEnabled = Boolean(prefs?.roamingEnabled)
+
+  const spriteSize = isVibeMode
+    ? VIBE_SPRITE_PX
+    : isLoginMode
+      ? (isWideViewport ? LOGIN_DESKTOP_SPRITE_PX : LOGIN_MOBILE_SPRITE_PX)
+      : isBottomLedgeMode
+        ? (isQuietMode ? 32 : PAGE_SPRITE_PX)
+        : chatRoomActive
+          ? (isWideViewport ? CHAT_ROOM_SPRITE_PX : 30)
+          : isWideViewport
+            ? DESKTOP_SPRITE_PX
+            : MOBILE_SPRITE_PX
+
+  const [personaPose, setPersonaPose] = useState(() => (
+    isQuietMode ? 'sit_perch' : isVibeMode ? 'idle' : 'peek'
+  ))
+  const [isAsleep, setIsAsleep] = useState(false)
+  const [isIdleNudgeReady, setIsIdleNudgeReady] = useState(false)
+  const [celebrating, setCelebrating] = useState(false)
+  const [reaction, setReaction] = useState(null)
+  const [touchBubble, setTouchBubble] = useState(null)
+  const [speechCoords, setSpeechCoords] = useState(null)
+  const [activeHint, setActiveHint] = useState(null)
+  const [vibeSlowBuffering, setVibeSlowBuffering] = useState(false)
+  const [vibeRoutine, setVibeRoutine] = useState('vibe')
+  const [repeatedErrorCount, setRepeatedErrorCount] = useState(0)
+
+  const [physicsPose, setPhysicsPose] = useState('idle')
+  const [facing, setFacing] = useState('right')
+  const [onShelf, setOnShelf] = useState(false)
+  const [particles, setParticles] = useState([])
+  const [impactRings, setImpactRings] = useState([])
+  const [climbProp, setClimbProp] = useState(null) // { kind: 'rope' | 'ladder', x, topY, height, side }
+  const [layout, setLayout] = useState({
+    perchX: 44,
+    perchY: 4,
+    roamY: 28,
+    headerBottom: 64,
+    canRoam: false,
+    minX: 0,
+    maxX: 0,
+    roomLeft: 0,
+    roomRight: 390,
+    roomTop: 64,
+    roomBottom: 700,
+    viewportW: typeof window !== 'undefined' ? window.innerWidth : 390,
+    viewportH: typeof window !== 'undefined' ? window.innerHeight : 844,
+  })
+
+  const actorRef = useRef(null)
+  const squashRef = useRef(null)
+  const bodyRef = useRef(null)
+  const rafRef = useRef(null)
+  const lastFrameRef = useRef(0)
+  const accumulatorRef = useRef(0)
+  const layoutRef = useRef(layout)
+  layoutRef.current = layout
+  const spriteSizeRef = useRef(spriteSize)
+  spriteSizeRef.current = spriteSize
+  const onShelfRef = useRef(onShelf)
+  onShelfRef.current = onShelf
+  const isTypingRef = useRef(Boolean(signals?.isTyping))
+  isTypingRef.current = Boolean(signals?.isTyping)
+  const isThrownRef = useRef(false)
+  const perchedBubbleRef = useRef(null) // { id, offsetX }
+  const typingAnticRef = useRef(null) // { kind, pose, ratioX, linePool }
+  const lastTypingAnticRef = useRef(null)
+  const typingCooldownRef = useRef(0)
+  const typingLongSaidRef = useRef(false)
+  const typingSlowCooldownRef = useRef(0)
+  const typingSessionStartRef = useRef(0)
+  const lastTypingSweetRef = useRef(null)
+  const slowSendWarnedIdRef = useRef(null)
+  const lastFailedMsgIdRef = useRef(null)
+  const prevRoomIdRef = useRef(null)
+  const loginHeroActiveRef = useRef(false)
+  const prevVibeStatusRef = useRef(vibeStatus)
+  const prevVibeTrackIdRef = useRef(vibeTrackId)
+  const vibeRoutineIdxRef = useRef(0)
+  const lastVibeSpeechAtRef = useRef(0)
+  const climbRef = useRef(null) // { phase: 'falling'|'to_wall'|'climbing'|'caught', side, wallX, topY, floorY, kind, phaseT, targetHeaderX }
+  const wallPeekRef = useRef(false)
+  const chatRoomActiveRef = useRef(chatRoomActive)
+  chatRoomActiveRef.current = chatRoomActive
+  const lastLineRef = useRef('')
+  const lastPoseRef = useRef('idle')
+  const lastFacingRef = useRef('right')
+  const trickIndexRef = useRef(0)
+  const particleIdRef = useRef(0)
+  const dustCooldownRef = useRef(0)
+  const speechSyncRef = useRef(0)
+  const dragRef = useRef(null)
+  const suppressClickRef = useRef(false)
+  const seenMsgRef = useRef({ roomId: null, msgId: null })
+  const lastMsgSpeechAtRef = useRef(0)
+
+  const sessionShownRef = useRef({})
+  const sessionHintCountRef = useRef(0)
+  const lastHintAtRef = useRef(0)
+  const errorTrackerRef = useRef(createBuddyErrorTracker())
+  const tapCounterRef = useRef(0)
+  const recentTapsRef = useRef([])
+  const lastCelebrateTickRef = useRef(signals?.celebrateTick || 0)
+  const lastErrorTickRef = useRef(signals?.errorTick || 0)
+  const timersRef = useRef({})
+
+  if (!bodyRef.current) {
+    bodyRef.current = createBuddyBody({ x: 44, y: 4, floorY: 4 })
+  }
+
+  const clearTimer = useCallback((key) => {
+    if (timersRef.current[key]) {
+      clearTimeout(timersRef.current[key])
+      timersRef.current[key] = null
+    }
+  }, [])
+
+  const stopPhysicsLoop = useCallback(() => {
+    if (rafRef.current != null) {
+      cancelAnimationFrame(rafRef.current)
+      rafRef.current = null
+    }
+    lastFrameRef.current = 0
+    accumulatorRef.current = 0
+  }, [])
+
+  const getFullArenaBounds = useCallback(() => {
+    const lay = layoutRef.current
+    const sz = spriteSizeRef.current
+    const safeBottom = isVibeMode
+      ? Math.max(76, 72 + (Number(adSpacerPx) || 0))
+      : isQuietMode
+        ? 14
+        : Math.max(14, 12 + (Number(adSpacerPx) || 0))
+    return {
+      minX: 6,
+      maxX: Math.max(12, lay.viewportW - sz - 6),
+      minY: 6,
+      maxY: Math.max(80, lay.viewportH - safeBottom - sz),
+    }
+  }, [isVibeMode, isQuietMode, adSpacerPx])
+
+  const emitParticles = useCallback((kind, originX, originY, count = 4) => {
+    if (!motionEnabled) return
+    const now = Date.now()
+    const batch = []
+    for (let i = 0; i < count; i += 1) {
+      particleIdRef.current += 1
+      const angle = (kind === 'sparkle' || kind === 'star' || kind === 'heart')
+        ? (Math.PI * 2 * i) / Math.max(1, count) - Math.PI / 2
+        : -Math.PI * (0.15 + Math.random() * 0.7)
+      const dist = kind === 'heart' ? 22 + Math.random() * 18 : kind === 'star' ? 24 + Math.random() * 20 : kind === 'sparkle' ? 18 + Math.random() * 14 : 10 + Math.random() * 16
+      batch.push({
+        id: particleIdRef.current,
+        kind,
+        x: Math.round(originX),
+        y: Math.round(originY),
+        dx: Math.round(Math.cos(angle) * dist),
+        dy: Math.round(Math.sin(angle) * dist - (kind === 'dust' ? 4 : 6)),
+        at: now,
+      })
+    }
+    setParticles((prev) => [...prev.slice(-(MAX_PARTICLES - count)), ...batch])
+    clearTimer('particleSweep')
+    timersRef.current.particleSweep = setTimeout(() => {
+      const cutoff = Date.now() - 680
+      setParticles((prev) => prev.filter((p) => p.at > cutoff))
+    }, 700)
+  }, [motionEnabled, clearTimer])
+
+  const emitImpactRing = useCallback((hitX, hitY) => {
+    if (!motionEnabled) return
+    particleIdRef.current += 1
+    const ring = { id: particleIdRef.current, x: Math.round(hitX), y: Math.round(hitY), at: Date.now() }
+    setImpactRings((prev) => [...prev.slice(-(MAX_RINGS - 1)), ring])
+    clearTimer('ringSweep')
+    timersRef.current.ringSweep = setTimeout(() => {
+      const cutoff = Date.now() - 480
+      setImpactRings((prev) => prev.filter((r) => r.at > cutoff))
+    }, 500)
+  }, [motionEnabled, clearTimer])
+
+  const sayText = useCallback((text, durationMs = 2200) => {
+    if (!text) return
+    lastLineRef.current = text
+    const body = bodyRef.current
+    const sz = spriteSizeRef.current
+    if (body) setSpeechCoords({ x: body.x + sz / 2, y: body.y, bottomY: body.y + sz })
+    setTouchBubble(text)
+    clearTimer('speech')
+    timersRef.current.speech = setTimeout(() => {
+      timersRef.current.speech = null
+      setTouchBubble(null)
+    }, durationMs)
+  }, [clearTimer])
+
+  const sayFromPool = useCallback((poolKey, durationMs = 2400) => {
+    const line = pickBuddyLine(poolKey, lastLineRef.current)
+    sayText(line, durationMs)
+  }, [sayText])
+
+  const applyBodyDom = useCallback(() => {
+    const body = bodyRef.current
+    const actor = actorRef.current
+    const squash = squashRef.current
+    if (!body || !actor) return
+    actor.style.transform = `translate3d(${body.x.toFixed(1)}px, ${body.y.toFixed(1)}px, 0)`
+    if (squash) {
+      const rot = body.flipping ? body.spinDeg : body.tiltDeg
+      squash.style.transform = `rotate(${rot.toFixed(2)}deg) scale(${body.scaleX.toFixed(3)}, ${body.scaleY.toFixed(3)})`
+    }
+  }, [])
+
+  const returnAfterTossRef = useRef(null)
+
+  const startPhysicsLoop = useCallback(() => {
+    if (!motionEnabled || !enabled || suppressed || !pageVisible) {
+      applyBodyDom()
+      return
+    }
+    if (rafRef.current != null) return
+    bodyRef.current.atRest = false
+    bodyRef.current.restFrames = 0
+    lastFrameRef.current = 0
+    accumulatorRef.current = 0
+
+    const FIXED_DT = 1 / 60
+
+    const tick = (now) => {
+      const body = bodyRef.current
+      const lay = layoutRef.current
+      const sz = spriteSizeRef.current
+
+      // Capture first timestamp from rAF's own monotonic clock to avoid frame-0 spikes
+      if (lastFrameRef.current === 0) {
+        lastFrameRef.current = now
+        rafRef.current = requestAnimationFrame(tick)
+        return
+      }
+      const rawDt = Math.max(0, Math.min(0.05, (now - lastFrameRef.current) / 1000))
+      lastFrameRef.current = now
+      accumulatorRef.current = Math.min(0.05, accumulatorRef.current + rawDt)
+
+      // Custom rhythmic hand-over-hand rope/ladder climb physics!
+      const cl = climbRef.current
+      if (cl && !body.dragging && (cl.phase === 'climbing' || cl.phase === 'caught')) {
+        cl.phaseT += rawDt
+        if (cl.phase === 'climbing') {
+          const pullSpeed = (68 + Math.sin(cl.phaseT * 11) * 26) * speedScale
+          body.y -= pullSpeed * rawDt
+          const swayAmp = cl.kind === 'rope' ? 2.8 : 0.6
+          body.x = cl.wallX + Math.sin(cl.phaseT * 6.5) * swayAmp
+          body.tiltDeg = Math.sin(cl.phaseT * 6.5) * (cl.kind === 'rope' ? 5 : 1.5)
+          body.scaleX = 1 + Math.sin(cl.phaseT * 11) * 0.04
+          body.scaleY = 1 - Math.sin(cl.phaseT * 11) * 0.05
+          body.facing = cl.side === 'left' ? 'right' : 'left'
+          body.lastPose = 'climb'
+          if (lastPoseRef.current !== 'climb') { lastPoseRef.current = 'climb'; setPhysicsPose('climb') }
+          if (lastFacingRef.current !== body.facing) { lastFacingRef.current = body.facing; setFacing(body.facing) }
+          applyBodyDom()
+          if (body.y <= cl.topY) {
+            body.y = cl.topY
+            body.tiltDeg = 0
+            body.scaleX = 1
+            body.scaleY = 1
+            body.onGround = true
+            climbRef.current = null
+            setPersonaPose('celebrate')
+            launchJumpTo(body, cl.targetHeaderX, cl.topY, { arcHeight: 22, floorYAfter: cl.topY, crouchSec: 0 })
+            emitParticles('sparkle', cl.targetHeaderX + sz / 2, cl.topY + sz / 2, 6)
+            sayFromPool('climb_done', 2300)
+            clearTimer('climbFade')
+            timersRef.current.climbFade = setTimeout(() => {
+              timersRef.current.climbFade = null
+              setClimbProp(null)
+              if (!bodyRef.current?.dragging && !isThrownRef.current && bodyRef.current?.stunState === 'none') {
+                setPersonaPose('idle')
+              }
+            }, 900)
+          }
+        } else {
+          // 'caught': gentle dangling sway while user holds/taps Buddy mid-climb!
+          body.x = cl.wallX + Math.sin(cl.phaseT * 5.2) * 3.2
+          body.tiltDeg = Math.sin(cl.phaseT * 5.2) * 6.5
+          body.lastPose = 'climb_caught'
+          if (lastPoseRef.current !== 'climb_caught') { lastPoseRef.current = 'climb_caught'; setPhysicsPose('climb_caught') }
+          applyBodyDom()
+        }
+        rafRef.current = requestAnimationFrame(tick)
+        return
+      }
+
+      const freeArena = isThrownRef.current || body.dragging || body.moveMode === 'free'
+      const arena = getFullArenaBounds()
+
+      let minX = arena.minX
+      let maxX = arena.maxX
+      let minY = arena.minY
+      let maxY = arena.maxY
+
+      if (!freeArena) {
+        if (chatRoomActiveRef.current) {
+          minX = wallPeekRef.current ? Math.max(-sz, lay.roomLeft - sz) : Math.max(6, lay.roomLeft + 8)
+          maxX = wallPeekRef.current
+            ? lay.roomRight + sz
+            : Math.max(minX, Math.min(lay.viewportW - sz - 8, lay.roomRight - sz - 8))
+          minY = Math.max(6, lay.roomTop + 4)
+          const compRect = typingAnticRef.current ? composerRef?.current?.getBoundingClientRect?.() : null
+          const composerFloorMax = compRect ? Math.round(compRect.top + 20) : 0
+          maxY = Math.max(minY, Math.max(lay.roomBottom - sz - 4, composerFloorMax))
+        } else if (isBottomLedgeMode) {
+          minX = isLoginMode && loginHeroActiveRef.current ? 4 : lay.minX
+          maxX = lay.maxX
+          minY = isLoginMode ? 12 : Math.max(40, lay.roamY - 120)
+          maxY = lay.roamY
+        } else {
+          const useShelfBounds = onShelfRef.current && lay.canRoam
+          minX = body.moveMode === 'jump_arc' ? 4 : (useShelfBounds ? lay.minX : Math.min(lay.perchX, lay.viewportW - sz - 8))
+          maxX = body.moveMode === 'jump_arc' ? lay.viewportW - sz - 4 : (useShelfBounds ? lay.maxX : Math.max(minX, lay.viewportW - sz - 8))
+          minY = 2
+          maxY = Math.max(lay.perchY, lay.roamY)
+        }
+      }
+
+      // Fixed-timestep integration for silky-uniform physics on 60/90/120Hz displays
+      const events = []
+      let steps = 0
+      const stepOpts = {
+        minX,
+        maxX,
+        minY,
+        maxY,
+        allowHorizontalBounce: freeArena || body.moveMode === 'slide',
+        speedScale,
+      }
+      if (body.dragging) {
+        events.push(...stepBuddyPhysics(body, Math.max(0.001, rawDt), stepOpts))
+        accumulatorRef.current = 0
+      } else {
+        while (accumulatorRef.current >= FIXED_DT && steps < 3) {
+          events.push(...stepBuddyPhysics(body, FIXED_DT, stepOpts))
+          accumulatorRef.current -= FIXED_DT
+          steps += 1
+        }
+        // On ultra-high-refresh screens (120Hz+), smoothly interpolate leftover tiny dt
+        if (steps === 0 && rawDt > 0) {
+          events.push(...stepBuddyPhysics(body, rawDt, stepOpts))
+          accumulatorRef.current = 0
+        }
+      }
+
+      applyBodyDom()
+
+      const footX = body.x + sz / 2
+      const footY = body.y + sz - 4
+      if (events.includes('takeoff')) emitParticles('dust', footX, footY, 3)
+      if (events.includes('skid')) emitParticles('dust', footX + (body.facing === 'right' ? 8 : -8), footY, 3)
+
+      const col = body.lastCollision
+      if (events.includes('impact_ko') && col) {
+        const rx = col.surface === 'left' ? col.x + 2 : col.surface === 'right' ? col.x + sz - 2 : col.x + sz / 2
+        const ry = col.surface === 'ceiling' ? col.y + 4 : col.surface === 'floor' ? col.y + sz - 2 : col.y + sz / 2
+        emitImpactRing(rx, ry)
+        emitParticles('star', rx, ry, 7)
+        triggerHaptic('heavy')
+        sayFromPool('fainted', 3800)
+        perchedBubbleRef.current = null
+      } else if (events.includes('impact_dizzy') && col) {
+        const rx = col.surface === 'left' ? col.x + 2 : col.surface === 'right' ? col.x + sz - 2 : col.x + sz / 2
+        const ry = col.surface === 'ceiling' ? col.y + 4 : col.surface === 'floor' ? col.y + sz - 2 : col.y + sz / 2
+        emitImpactRing(rx, ry)
+        emitParticles('star', rx, ry, 5)
+        triggerHaptic('medium')
+        sayFromPool(
+          col.surface === 'ceiling' ? 'ceiling_bonk' : col.surface === 'floor' ? 'floor_slam' : 'wall_dizzy',
+          2900
+        )
+        perchedBubbleRef.current = null
+      } else if (events.includes('impact_bump') && col) {
+        const rx = col.surface === 'left' ? col.x + 2 : col.surface === 'right' ? col.x + sz - 2 : col.x + sz / 2
+        const ry = col.surface === 'ceiling' ? col.y + 4 : col.surface === 'floor' ? col.y + sz - 2 : col.y + sz / 2
+        emitImpactRing(rx, ry)
+        emitParticles('sparkle', rx, ry, 3)
+        triggerHaptic('light')
+        if (body.stunState === 'bump') sayFromPool('bump', 1400)
+      } else if (events.includes('land')) {
+        emitParticles('dust', footX, footY, 4)
+        // Finish slip-fall from header -> express fell -> walk to wall -> climb rope/ladder!
+        if (climbRef.current?.phase === 'falling') {
+          const cl = climbRef.current
+          climbRef.current = null
+          setPersonaPose('ouch')
+          sayFromPool('header_fell', 2000)
+          clearTimer('climbDelay')
+          timersRef.current.climbDelay = setTimeout(() => {
+            timersRef.current.climbDelay = null
+            const curBody = bodyRef.current
+            if (!curBody || curBody.dragging || isThrownRef.current || curBody.stunState !== 'none') return
+            const kind = Math.random() < 0.55 ? 'rope' : 'ladder'
+            setClimbProp({
+              kind,
+              x: cl.side === 'left' ? Math.max(6, cl.wallX + sz / 2 - 12) : Math.min(layoutRef.current.viewportW - 26, cl.wallX + sz / 2 - 12),
+              topY: cl.topY + 4,
+              height: Math.max(110, cl.floorY - cl.topY + sz - 8),
+              side: cl.side,
+            })
+            climbRef.current = { ...cl, phase: 'to_wall', kind, phaseT: 0 }
+            setPersonaPose('idle')
+            sayFromPool('climb_start', 2200)
+            startMoveTo(curBody, cl.wallX, 'walk', cl.floorY)
+            startPhysicsLoop()
+          }, 1650)
+        }
+      } else if (events.includes('wall_bounce')) {
+        emitParticles('sparkle', body.facing === 'right' ? body.x + 2 : body.x + sz - 2, body.y + sz / 2, 4)
+      }
+
+      if (events.includes('stun_recover')) {
+        emitParticles('sparkle', footX, body.y + sz / 2, 5)
+        triggerHaptic('light')
+        sayFromPool('recover', 2400)
+      }
+
+      if ((body.lastPose === 'run' || body.lastPose === 'slide') && body.onGround && now - dustCooldownRef.current > 170) {
+        dustCooldownRef.current = now
+        emitParticles('dust', body.x + (body.facing === 'right' ? 4 : sz - 4), footY, 1)
+      }
+
+      if (body.lastPose !== lastPoseRef.current) {
+        lastPoseRef.current = body.lastPose
+        setPhysicsPose(body.lastPose)
+      }
+      if (body.facing !== lastFacingRef.current) {
+        lastFacingRef.current = body.facing
+        setFacing(body.facing)
+      }
+
+      // Sync speech pill anchor softly while stunned/moving after slam (throttled ~8Hz)
+      if (isThrownRef.current && now - speechSyncRef.current > 120) {
+        speechSyncRef.current = now
+        setSpeechCoords({ x: body.x + sz / 2, y: body.y, bottomY: body.y + sz })
+      }
+
+      if (!body.atRest) {
+        rafRef.current = requestAnimationFrame(tick)
+      } else {
+        rafRef.current = null
+        lastFrameRef.current = 0
+        if (wallPeekRef.current) wallPeekRef.current = false
+        if (climbRef.current?.phase === 'to_wall') {
+          const cl = climbRef.current
+          climbRef.current = { ...cl, phase: 'climbing', phaseT: 0 }
+          body.onGround = false
+          body.moveMode = 'idle'
+          setPersonaPose('climb')
+          rafRef.current = requestAnimationFrame(tick)
+          return
+        }
+        if (isThrownRef.current && body.stunState === 'none') {
+          isThrownRef.current = false
+          setSpeechCoords({ x: body.x + sz / 2, y: body.y, bottomY: body.y + sz })
+          if (!isBottomLedgeMode) {
+            clearTimer('returnAfterToss')
+            timersRef.current.returnAfterToss = setTimeout(() => {
+              timersRef.current.returnAfterToss = null
+              returnAfterTossRef.current?.()
+            }, 950)
+          }
+        }
+      }
+    }
+
+    rafRef.current = requestAnimationFrame(tick)
+  }, [
+    motionEnabled,
+    enabled,
+    suppressed,
+    pageVisible,
+    isBottomLedgeMode,
+    isLoginMode,
+    speedScale,
+    getFullArenaBounds,
+    applyBodyDom,
+    emitParticles,
+    emitImpactRing,
+    sayFromPool,
+    composerRef,
+    clearTimer,
+  ])
+
+  useEffect(() => () => {
+    stopPhysicsLoop()
+    Object.values(timersRef.current).forEach((t) => { if (t) clearTimeout(t) })
+    timersRef.current = {}
+  }, [stopPhysicsLoop])
+
+  useEffect(() => {
+    if (!enabled || suppressed || !pageVisible || !motionEnabled) {
+      stopPhysicsLoop()
+    }
+  }, [enabled, suppressed, pageVisible, motionEnabled, stopPhysicsLoop])
+
+  // Jump cleanly to a visible chat bubble top edge (or safe chat-room bottom ledge)
+  const hopToChatRoomSpot = useCallback(({ preferNewest = false, quiet = false } = {}) => {
+    const body = bodyRef.current
+    const container = messagesContainerRef?.current
+    const sz = spriteSizeRef.current
+    if (!body || !container || !motionEnabled || body.dragging || isThrownRef.current || body.stunState !== 'none') {
+      return false
+    }
+    const cRect = container.getBoundingClientRect()
+    if (cRect.width < 120 || cRect.height < 120) return false
+
+    const bubbles = collectVisibleBubbles(container, cRect)
+    const perch = pickChatBubblePerch({
+      bubbles,
+      containerRect: cRect,
+      viewportW: layoutRef.current.viewportW,
+      spriteSize: sz,
+      currentBubbleId: perchedBubbleRef.current?.id || null,
+      preferNewest,
+    })
+
+    if (perch) {
+      const targetEl = findBubbleElement(container, perch.id)
+      const targetRect = targetEl?.getBoundingClientRect()
+      perchedBubbleRef.current = {
+        id: perch.id,
+        offsetX: targetRect ? perch.x - targetRect.left : 14,
+      }
+      onShelfRef.current = true
+      setOnShelf(true)
+      const nextPose = quiet ? 'peek' : CHAT_ROOM_POSES[Math.floor(Math.random() * CHAT_ROOM_POSES.length) % CHAT_ROOM_POSES.length]
+      setPersonaPose(nextPose)
+      launchJumpTo(body, perch.x, perch.y, {
+        arcHeight: Math.min(48, Math.max(24, Math.abs(body.y - perch.y) * 0.28)),
+        floorYAfter: perch.y,
+        crouchSec: 0.07,
+      })
+      startPhysicsLoop()
+      if (!quiet && Math.random() < 0.32) {
+        clearTimer('chatSitSay')
+        timersRef.current.chatSitSay = setTimeout(() => {
+          timersRef.current.chatSitSay = null
+          if (!isThrownRef.current && bodyRef.current?.stunState === 'none') sayFromPool('chat_sit', 2000)
+        }, 620)
+      }
+      return true
+    }
+
+    // Fallback: sit / stroll on open chat room ledge above composer
+    perchedBubbleRef.current = null
+    const floorY = Math.round(cRect.bottom - sz - 8)
+    const ledgeX = Math.round(
+      clamp(
+        cRect.left + 16 + Math.random() * Math.max(20, cRect.width - sz - 36),
+        cRect.left + 10,
+        cRect.right - sz - 10
+      )
+    )
+    onShelfRef.current = true
+    setOnShelf(true)
+    setPersonaPose(quiet ? 'peek' : 'sit_perch')
+    launchJumpTo(body, ledgeX, floorY, { arcHeight: 28, floorYAfter: floorY, crouchSec: 0.07 })
+    startPhysicsLoop()
+    return true
+  }, [messagesContainerRef, motionEnabled, startPhysicsLoop, sayFromPool, clearTimer])
+
+  // Register return-after-toss callback
+  returnAfterTossRef.current = () => {
+    const body = bodyRef.current
+    const lay = layoutRef.current
+    if (!body || body.dragging || body.stunState !== 'none') return
+    if (chatRoomActiveRef.current && roamingEnabled) {
+      hopToChatRoomSpot()
+      return
+    }
+    if (isChatMode && !isBottomLedgeMode) {
+      onShelfRef.current = false
+      setOnShelf(false)
+      setPersonaPose('peek')
+      launchJumpTo(body, lay.perchX, lay.perchY, {
+        arcHeight: Math.min(54, Math.max(28, Math.abs(body.y - lay.perchY) * 0.2)),
+        floorYAfter: lay.perchY,
+        crouchSec: 0.08,
+      })
+      startPhysicsLoop()
+    }
+  }
+
+  // Trigger a playful slip-off-header -> fall -> rope/ladder climb back up sequence!
+  const startHeaderSlipAndClimb = useCallback(() => {
+    const body = bodyRef.current
+    const lay = layoutRef.current
+    const sz = spriteSizeRef.current
+    if (!body || !motionEnabled || body.dragging || isThrownRef.current || climbRef.current || body.stunState !== 'none') {
+      return false
+    }
+    const topY = Math.max(8, lay.roomTop + 4)
+    const floorY = Math.max(topY + 130, lay.roomBottom - sz - 8)
+    const side = body.x + sz / 2 < (lay.roomLeft + lay.roomRight) / 2 ? 'left' : 'right'
+    const wallX = side === 'left'
+      ? Math.max(8, lay.roomLeft + 8)
+      : Math.max(12, Math.min(lay.viewportW - sz - 8, lay.roomRight - sz - 8))
+    const targetHeaderX = side === 'left' ? Math.min(lay.roomRight - sz - 24, wallX + 52) : Math.max(lay.roomLeft + 16, wallX - 52)
+
+    perchedBubbleRef.current = null
+    typingAnticRef.current = null
+    climbRef.current = { phase: 'falling', side, wallX, topY, floorY, kind: 'rope', phaseT: 0, targetHeaderX }
+    setPersonaPose('ouch')
+    body.floorY = floorY
+    body.moveMode = 'free'
+    body.onGround = false
+    body.vx = side === 'left' ? 36 : -36
+    body.vy = 25
+    emitParticles('dust', body.x + sz / 2, body.y + sz - 2, 3)
+    triggerHaptic('light')
+    startPhysicsLoop()
+    return true
+  }, [motionEnabled, emitParticles, startPhysicsLoop])
+
+  // Side-wall peek -> walk out cleanly on BOTH chat-room open & room switch (NO falling from ceiling!)
+  useEffect(() => {
+    const prevRoom = prevRoomIdRef.current
+    const switchedRoom = prevRoom != null && roomId != null && String(prevRoom) !== String(roomId)
+    prevRoomIdRef.current = roomId
+
+    perchedBubbleRef.current = null
+    typingAnticRef.current = null
+    slowSendWarnedIdRef.current = null
+    isThrownRef.current = false
+    climbRef.current = null
+    wallPeekRef.current = false
+    setClimbProp(null)
+    clearTimer('wallPeekWalk')
+    clearTimer('headerSlip')
+    clearTimer('climbDelay')
+    clearTimer('climbResume')
+    clearTimer('climbFade')
+    if (!chatRoomActive) return undefined
+
+    if (enabled && !suppressed && pageVisible && motionEnabled) {
+      const body = bodyRef.current
+      const cRect = messagesContainerRef?.current?.getBoundingClientRect?.()
+      const compRect = composerRef?.current?.getBoundingClientRect?.()
+      const sz = spriteSizeRef.current
+      if (body && cRect && !body.dragging && body.stunState === 'none') {
+        const fromRight = Math.random() < 0.5
+        const useHeader = Math.random() < 0.52
+        const startX = fromRight
+          ? Math.min(layoutRef.current.viewportW - Math.round(sz * 0.45), Math.round(cRect.right - sz * 0.42))
+          : Math.max(2, Math.round(cRect.left - sz * 0.52))
+        const entryY = useHeader
+          ? Math.max(6, Math.round(cRect.top + 4))
+          : compRect
+            ? Math.round(compRect.top - sz + 5)
+            : Math.round(cRect.bottom - sz - 8)
+        const walkTargetX = fromRight
+          ? Math.max(cRect.left + 12, Math.round(cRect.right - sz - (useHeader ? 46 : 64)))
+          : Math.min(cRect.right - sz - 12, Math.round(cRect.left + (useHeader ? 46 : 64)))
+
+        wallPeekRef.current = true
+        body.x = startX
+        body.y = entryY
+        body.floorY = entryY
+        body.vx = 0
+        body.vy = 0
+        body.onGround = true
+        body.facing = fromRight ? 'left' : 'right'
+        body.tiltDeg = 0
+        body.scaleX = 1
+        body.scaleY = 1
+        applyBodyDom()
+        setPersonaPose('peek')
+
+        timersRef.current.wallPeekWalk = setTimeout(() => {
+          timersRef.current.wallPeekWalk = null
+          const curBody = bodyRef.current
+          if (!curBody || curBody.dragging || isThrownRef.current || curBody.stunState !== 'none') {
+            wallPeekRef.current = false
+            return
+          }
+          if (Math.random() < (switchedRoom ? 0.6 : 0.45)) {
+            sayFromPool(switchedRoom ? 'room_switch' : 'wall_peek_enter', 2100)
+          }
+          setPersonaPose('idle')
+          if (!useHeader && compRect) {
+            typingAnticRef.current = null
+          }
+          onShelfRef.current = true
+          setOnShelf(true)
+          startMoveTo(curBody, walkTargetX, 'walk', entryY)
+          startPhysicsLoop()
+
+          // If Buddy walked out along the header, playfully slip off & climb back up once!
+          if (useHeader && roamingEnabled) {
+            timersRef.current.headerSlip = setTimeout(() => {
+              timersRef.current.headerSlip = null
+              if (!isTypingRef.current && !perchedBubbleRef.current && !typingAnticRef.current) {
+                startHeaderSlipAndClimb()
+              }
+            }, 6800)
+          }
+        }, switchedRoom ? 700 : 950)
+      }
+      return () => {
+        clearTimer('wallPeekWalk')
+        clearTimer('headerSlip')
+      }
+    }
+    return undefined
+  }, [
+    chatRoomActive,
+    roomId,
+    roamingEnabled,
+    enabled,
+    suppressed,
+    pageVisible,
+    motionEnabled,
+    messagesContainerRef,
+    composerRef,
+    applyBodyDom,
+    startPhysicsLoop,
+    sayFromPool,
+    startHeaderSlipAndClimb,
+    clearTimer,
+  ])
+
+  // Real-physics reaction when an outgoing SMS/message takes too long to send (or fails)
+  const pendingSendId = sendStatusMeta?.pendingId ?? null
+  const pendingIsUploading = Boolean(sendStatusMeta?.isUploading)
+  const failedSendId = sendStatusMeta?.failedId ?? null
+  const lastOutFailed = Boolean(sendStatusMeta?.lastOutFailed)
+
+  useEffect(() => {
+    clearTimer('sendSlow')
+    clearTimer('sendVerySlow')
+    if (!chatRoomActive || !enabled || suppressed || !pageVisible || !motionEnabled) return undefined
+
+    // 1. Outgoing message failed -> worried bounce + Retry hint
+    if (lastOutFailed && failedSendId != null && failedSendId !== lastFailedMsgIdRef.current) {
+      lastFailedMsgIdRef.current = failedSendId
+      slowSendWarnedIdRef.current = null
+      const body = bodyRef.current
+      if (body && !body.dragging && !isThrownRef.current && body.stunState === 'none') {
+        setPersonaPose('ouch')
+        applyVerticalHop(body, -140)
+        startPhysicsLoop()
+        sayFromPool('send_failed', 3000)
+        clearTimer('sendPose')
+        timersRef.current.sendPose = setTimeout(() => {
+          timersRef.current.sendPose = null
+          if (!bodyRef.current?.dragging && !isThrownRef.current && bodyRef.current?.stunState === 'none') {
+            setPersonaPose('think')
+          }
+        }, 1600)
+      }
+      return undefined
+    }
+
+    // 2. Slow message finally sent! -> happy relief hop
+    if (pendingSendId == null) {
+      if (slowSendWarnedIdRef.current != null && !lastOutFailed) {
+        slowSendWarnedIdRef.current = null
+        const body = bodyRef.current
+        if (body && !body.dragging && !isThrownRef.current && body.stunState === 'none') {
+          setPersonaPose('laugh')
+          applyVerticalHop(body, -190)
+          emitParticles('sparkle', body.x + spriteSizeRef.current / 2, body.y + spriteSizeRef.current / 2, 5)
+          startPhysicsLoop()
+          sayFromPool('send_recovered', 2400)
+          clearTimer('sendPose')
+          timersRef.current.sendPose = setTimeout(() => {
+            timersRef.current.sendPose = null
+            if (!bodyRef.current?.dragging && !isThrownRef.current && bodyRef.current?.stunState === 'none') {
+              setPersonaPose('sit_perch')
+            }
+          }, 2000)
+        }
+      }
+      return undefined
+    }
+
+    // 3. Message stuck sending/uploading -> leap onto that pending bubble and comment!
+    if (slowSendWarnedIdRef.current === pendingSendId) return undefined
+    const waitMs = pendingIsUploading ? 6500 : 4200
+    timersRef.current.sendSlow = setTimeout(() => {
+      timersRef.current.sendSlow = null
+      const curBody = bodyRef.current
+      if (!curBody || curBody.dragging || isThrownRef.current || curBody.stunState !== 'none') return
+      slowSendWarnedIdRef.current = pendingSendId
+
+      const container = messagesContainerRef?.current
+      const el = findBubbleElement(container, pendingSendId)
+      const cRect = container?.getBoundingClientRect?.()
+      const sz = spriteSizeRef.current
+      if (el && cRect && roamingEnabled) {
+        const r = el.getBoundingClientRect()
+        if (r.top >= cRect.top + sz * 0.6 && r.top <= cRect.bottom + 12) {
+          const targetX = Math.round(
+            clamp(r.right - sz - 14, Math.max(6, cRect.left + 6), Math.min(layoutRef.current.viewportW - sz - 6, cRect.right - sz - 6))
+          )
+          const targetY = Math.round(r.top - sz + 5)
+          perchedBubbleRef.current = { id: pendingSendId, offsetX: targetX - r.left }
+          typingAnticRef.current = null
+          onShelfRef.current = true
+          setOnShelf(true)
+          setPersonaPose('think')
+          launchJumpTo(curBody, targetX, targetY, {
+            arcHeight: Math.min(44, Math.max(22, Math.abs(curBody.y - targetY) * 0.25)),
+            floorYAfter: targetY,
+            crouchSec: 0.07,
+          })
+          emitParticles('dust', curBody.x + sz / 2, curBody.y + sz - 2, 3)
+          startPhysicsLoop()
+        } else {
+          setPersonaPose('think')
+          applyVerticalHop(curBody, -135)
+          startPhysicsLoop()
+        }
+      } else {
+        setPersonaPose('think')
+        applyVerticalHop(curBody, -135)
+        startPhysicsLoop()
+      }
+      sayFromPool(pendingIsUploading ? 'send_slow_upload' : 'send_slow', 3100)
+
+      // Stage 2: if STILL stuck ~8s later (~12s+ total), escalate humorously!
+      timersRef.current.sendVerySlow = setTimeout(() => {
+        timersRef.current.sendVerySlow = null
+        if (slowSendWarnedIdRef.current !== pendingSendId) return
+        const b = bodyRef.current
+        if (!b || b.dragging || isThrownRef.current || b.stunState !== 'none') return
+        setPersonaPose('funny')
+        applyVerticalHop(b, -155)
+        startPhysicsLoop()
+        sayFromPool('send_very_slow', 3400)
+      }, 8000)
+    }, waitMs)
+
+    return () => {
+      clearTimer('sendSlow')
+      clearTimer('sendVerySlow')
+    }
+  }, [
+    chatRoomActive,
+    enabled,
+    suppressed,
+    pageVisible,
+    motionEnabled,
+    pendingSendId,
+    pendingIsUploading,
+    lastOutFailed,
+    failedSendId,
+    roamingEnabled,
+    messagesContainerRef,
+    emitParticles,
+    startPhysicsLoop,
+    sayFromPool,
+    clearTimer,
+  ])
+
+  // Smooth passive scroll sync when Buddy sits on top of a chat bubble (0 re-renders!)
+  useEffect(() => {
+    if (!chatRoomActive || !enabled || suppressed || !pageVisible) return undefined
+    const container = messagesContainerRef?.current
+    if (!container) return undefined
+    let pendingRehop = false
+
+    const onScroll = () => {
+      const perch = perchedBubbleRef.current
+      const body = bodyRef.current
+      if (!perch || !body || body.dragging || isThrownRef.current || body.stunState !== 'none') return
+      const el = findBubbleElement(container, perch.id)
+      const cRect = container.getBoundingClientRect()
+      const sz = spriteSizeRef.current
+
+      if (!el) {
+        perchedBubbleRef.current = null
+        if (!pendingRehop && roamingEnabled) {
+          pendingRehop = true
+          clearTimer('scrollRehop')
+          timersRef.current.scrollRehop = setTimeout(() => {
+            timersRef.current.scrollRehop = null
+            pendingRehop = false
+            hopToChatRoomSpot()
+          }, 180)
+        }
+        return
+      }
+      const r = el.getBoundingClientRect()
+      if (r.top < cRect.top + sz + 4 || r.top > cRect.bottom - 10) {
+        perchedBubbleRef.current = null
+        if (!pendingRehop && roamingEnabled) {
+          pendingRehop = true
+          clearTimer('scrollRehop')
+          timersRef.current.scrollRehop = setTimeout(() => {
+            timersRef.current.scrollRehop = null
+            pendingRehop = false
+            hopToChatRoomSpot()
+          }, 140)
+        }
+        return
+      }
+      const nextX = Math.round(clamp(r.left + perch.offsetX, cRect.left + 6, cRect.right - sz - 6))
+      const nextY = Math.round(r.top - sz + 5)
+      if (body.onGround && body.moveMode !== 'jump_arc' && (Math.abs(body.x - nextX) > 0.5 || Math.abs(body.y - nextY) > 0.5)) {
+        body.x = nextX
+        body.y = nextY
+        body.floorY = nextY
+        applyBodyDom()
+      }
+    }
+
+    container.addEventListener('scroll', onScroll, { passive: true })
+    return () => {
+      container.removeEventListener('scroll', onScroll)
+      clearTimer('scrollRehop')
+    }
+  }, [chatRoomActive, enabled, suppressed, pageVisible, messagesContainerRef, roamingEnabled, hopToChatRoomSpot, applyBodyDom, clearTimer])
+
+  // Randomly react while user is typing (only when Buddy "feels like it"!)
+  // Uses strictly numeric `signals.typingLength` — never reads text content.
+  const isTypingActive = Boolean(signals?.isTyping)
+  const typingLength = Number(signals?.typingLength) || 0
+
+  const typingSweetKind = signals?.typingSweetKind || null
+
+  useEffect(() => {
+    clearTimer('typingAntic')
+    clearTimer('typingLeave')
+    clearTimer('typingSlow')
+    if (!chatRoomActive || !roamingEnabled || !enabled || suppressed || !pageVisible || !motionEnabled) {
+      return undefined
+    }
+
+    const body = bodyRef.current
+    if (!isTypingActive) {
+      typingLongSaidRef.current = false
+      typingSessionStartRef.current = 0
+      lastTypingSweetRef.current = null
+      if (typingAnticRef.current) {
+        timersRef.current.typingLeave = setTimeout(() => {
+          timersRef.current.typingLeave = null
+          typingAnticRef.current = null
+          if (!isThrownRef.current && bodyRef.current?.stunState === 'none' && !bodyRef.current?.dragging) {
+            hopToChatRoomSpot()
+          }
+        }, 1250)
+      }
+      return undefined
+    }
+
+    // Special sweet typing reaction ("i love you" / "i miss you") — strictly enum!
+    if (!typingSweetKind) {
+      lastTypingSweetRef.current = null
+    } else if (typingSweetKind !== lastTypingSweetRef.current && body && !body.dragging && !isThrownRef.current && body.stunState === 'none') {
+      lastTypingSweetRef.current = typingSweetKind
+      const compEl = composerRef?.current
+      const isLove = typingSweetKind === 'love'
+      const linePool = isLove ? 'sweet_love' : 'sweet_miss'
+      if (compEl) {
+        const compRect = compEl.getBoundingClientRect()
+        const sz = spriteSizeRef.current
+        const targetX = Math.round(
+          clamp(compRect.left + compRect.width * 0.5 - sz / 2, Math.max(8, compRect.left + 44), Math.min(layoutRef.current.viewportW - sz - 8, compRect.right - sz - 22))
+        )
+        const rimY = Math.round(compRect.top - sz + 5)
+        perchedBubbleRef.current = null
+        typingAnticRef.current = { kind: isLove ? 'sweet_love' : 'sweet_miss', pose: typingSweetKind, linePool, ratioX: 0.5 }
+        onShelfRef.current = true
+        setOnShelf(true)
+        setPersonaPose(typingSweetKind)
+        launchJumpTo(body, targetX, rimY, {
+          arcHeight: Math.min(48, Math.max(24, Math.abs(body.y - rimY) * 0.28)),
+          floorYAfter: rimY,
+          spin: isLove,
+          crouchSec: 0.06,
+        })
+        emitParticles(isLove ? 'heart' : 'sparkle', targetX + sz / 2, rimY + sz / 2, isLove ? 7 : 5)
+        startPhysicsLoop()
+      } else {
+        setPersonaPose(typingSweetKind)
+        applyVerticalHop(body, isLove ? -200 : -140, { spin: isLove })
+        emitParticles(isLove ? 'heart' : 'sparkle', body.x + spriteSizeRef.current / 2, body.y + spriteSizeRef.current / 2, 6)
+        startPhysicsLoop()
+      }
+      sayFromPool(linePool, 3200)
+      return undefined
+    }
+
+    // Long message reaction (strictly numeric length >= 100 chars — zero text access!)
+    if (typingLength >= 100 && !typingLongSaidRef.current && body && !body.dragging && !isThrownRef.current && body.stunState === 'none') {
+      typingLongSaidRef.current = true
+      const compEl = composerRef?.current
+      if (compEl && !typingAnticRef.current) {
+        const compRect = compEl.getBoundingClientRect()
+        const antic = pickTypingComposerAntic({
+          composerRect: compRect,
+          viewportW: layoutRef.current.viewportW,
+          spriteSize: spriteSizeRef.current,
+          typingLength,
+          lastAntic: lastTypingAnticRef.current,
+          triggerChance: 1,
+        })
+        if (antic) {
+          perchedBubbleRef.current = null
+          typingAnticRef.current = { ...antic, pose: 'laugh', linePool: 'typing_long' }
+          lastTypingAnticRef.current = antic.kind
+          onShelfRef.current = true
+          setOnShelf(true)
+          setPersonaPose('laugh')
+          launchJumpTo(body, antic.x, antic.y, {
+            arcHeight: Math.min(46, Math.max(24, Math.abs(body.y - antic.y) * 0.25)),
+            floorYAfter: antic.y,
+            crouchSec: 0.06,
+          })
+          emitParticles('sparkle', antic.x + spriteSizeRef.current / 2, antic.y + spriteSizeRef.current / 2, 5)
+          startPhysicsLoop()
+        }
+      } else {
+        setPersonaPose('laugh')
+        applyVerticalHop(body, -165)
+        emitParticles('sparkle', body.x + spriteSizeRef.current / 2, body.y + spriteSizeRef.current / 2, 4)
+        startPhysicsLoop()
+      }
+      sayFromPool('typing_long', 2900)
+    }
+
+    if (!typingSessionStartRef.current) {
+      typingSessionStartRef.current = Date.now()
+    }
+
+    // Slow typing reaction: if user stays typing continuously >= 18s (measured from session start), nudge playfully!
+    if (Date.now() >= typingSlowCooldownRef.current && body && !body.dragging && !isThrownRef.current && body.stunState === 'none') {
+      const elapsedMs = Date.now() - typingSessionStartRef.current
+      const waitMs = Math.max(800, 18_000 - elapsedMs)
+      timersRef.current.typingSlow = setTimeout(() => {
+        timersRef.current.typingSlow = null
+        const curBody = bodyRef.current
+        if (!curBody || curBody.dragging || isThrownRef.current || curBody.stunState !== 'none') return
+        if (Math.random() > 0.78) {
+          typingSlowCooldownRef.current = Date.now() + 14_000
+          return
+        }
+        typingSlowCooldownRef.current = Date.now() + 26_000
+        const compEl = composerRef?.current
+        if (compEl && !typingAnticRef.current) {
+          const compRect = compEl.getBoundingClientRect()
+          const antic = pickTypingComposerAntic({
+            composerRect: compRect,
+            viewportW: layoutRef.current.viewportW,
+            spriteSize: spriteSizeRef.current,
+            typingLength,
+            lastAntic: lastTypingAnticRef.current,
+            triggerChance: 1,
+          })
+          if (antic) {
+            perchedBubbleRef.current = null
+            typingAnticRef.current = { ...antic, pose: 'think', linePool: 'typing_slow' }
+            onShelfRef.current = true
+            setOnShelf(true)
+            setPersonaPose('think')
+            launchJumpTo(curBody, antic.x, antic.y, {
+              arcHeight: 34,
+              floorYAfter: antic.y,
+              crouchSec: 0.07,
+            })
+            startPhysicsLoop()
+          }
+        } else {
+          setPersonaPose('think')
+          applyVerticalHop(curBody, -135)
+          startPhysicsLoop()
+        }
+        sayFromPool('typing_slow', 3100)
+      }, waitMs)
+    }
+
+    // If already inspecting along the text bar, stroll smoothly with numeric typing length!
+    if (typingAnticRef.current?.kind === 'composer_inspect' && body && !body.dragging && !isThrownRef.current && body.stunState === 'none') {
+      const compRect = composerRef?.current?.getBoundingClientRect?.()
+      if (compRect && compRect.width >= spriteSizeRef.current + 44) {
+        const sz = spriteSizeRef.current
+        const safeLeft = Math.max(8, compRect.left + 44)
+        const safeRight = Math.min(layoutRef.current.viewportW - sz - 8, compRect.right - sz - 22)
+        const ratio = Math.min(1, Math.max(0.08, (Math.max(1, typingLength) % 36) / 36))
+        const targetX = Math.round(safeLeft + Math.max(0, safeRight - safeLeft) * ratio)
+        const rimY = Math.round(compRect.top - sz + 5)
+        if (Math.abs(targetX - body.x) > 16 && body.onGround) {
+          startMoveTo(body, targetX, 'walk', rimY)
+          startPhysicsLoop()
+        }
+      }
+      return undefined
+    }
+
+    // Otherwise roll randomly (cooldown prevents spam) to jump onto the composer bar!
+    const now = Date.now()
+    if (typingAnticRef.current || now < typingCooldownRef.current) return undefined
+
+    timersRef.current.typingAntic = setTimeout(() => {
+      timersRef.current.typingAntic = null
+      const curBody = bodyRef.current
+      const compEl = composerRef?.current
+      if (!curBody || !compEl || curBody.dragging || isThrownRef.current || curBody.stunState !== 'none') return
+      const compRect = compEl.getBoundingClientRect()
+      const antic = pickTypingComposerAntic({
+        composerRect: compRect,
+        viewportW: layoutRef.current.viewportW,
+        spriteSize: spriteSizeRef.current,
+        typingLength,
+        lastAntic: lastTypingAnticRef.current,
+        triggerChance: 0.62,
+      })
+      if (!antic) {
+        typingCooldownRef.current = Date.now() + 7200
+        return
+      }
+      perchedBubbleRef.current = null
+      typingAnticRef.current = antic
+      lastTypingAnticRef.current = antic.kind
+      typingCooldownRef.current = Date.now() + 11_000 + Math.round(Math.random() * 6000)
+      onShelfRef.current = true
+      setOnShelf(true)
+      setPersonaPose(antic.pose)
+      launchJumpTo(curBody, antic.x, antic.y, {
+        arcHeight: Math.min(44, Math.max(22, Math.abs(curBody.y - antic.y) * 0.25)),
+        floorYAfter: antic.y,
+        crouchSec: 0.07,
+      })
+      startPhysicsLoop()
+      if (Math.random() < 0.6) {
+        clearTimer('typingSay')
+        timersRef.current.typingSay = setTimeout(() => {
+          timersRef.current.typingSay = null
+          if (typingAnticRef.current?.kind === antic.kind && !isThrownRef.current && bodyRef.current?.stunState === 'none') {
+            sayFromPool(antic.linePool, 2400)
+          }
+        }, 560)
+      }
+    }, 450)
+
+    return () => clearTimer('typingAntic')
+  }, [
+    chatRoomActive,
+    roamingEnabled,
+    enabled,
+    suppressed,
+    pageVisible,
+    motionEnabled,
+    isTypingActive,
+    typingLength,
+    typingSweetKind,
+    composerRef,
+    hopToChatRoomSpot,
+    sayFromPool,
+    emitParticles,
+    startPhysicsLoop,
+    clearTimer,
+  ])
+
+  // Keep composer-perched Buddy glued cleanly to top rim when multi-line textarea grows
+  useEffect(() => {
+    if (!chatRoomActive || !composerRef?.current || typeof ResizeObserver !== 'function') return undefined
+    const el = composerRef.current
+    const syncRim = () => {
+      const antic = typingAnticRef.current
+      const body = bodyRef.current
+      if (!antic || !body || body.dragging || isThrownRef.current || body.stunState !== 'none' || !body.onGround) return
+      const r = el.getBoundingClientRect()
+      const sz = spriteSizeRef.current
+      const rimY = antic.kind === 'composer_peek_behind'
+        ? Math.round(r.top - sz + 15)
+        : Math.round(r.top - sz + 5)
+      if (Math.abs(body.y - rimY) > 1) {
+        body.y = rimY
+        body.floorY = rimY
+        applyBodyDom()
+      }
+    }
+    const ro = new ResizeObserver(syncRim)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [chatRoomActive, composerRef, applyBodyDom])
+  useEffect(() => {
+    const msgId = lastMessageMeta?.id ?? null
+    if (!chatRoomActive || !msgId) {
+      seenMsgRef.current = { roomId, msgId }
+      return undefined
+    }
+    const prev = seenMsgRef.current
+    seenMsgRef.current = { roomId, msgId }
+    if (prev.roomId !== roomId || prev.msgId == null || prev.msgId === msgId) return undefined
+    if (!enabled || suppressed || !pageVisible || !motionEnabled || isThrownRef.current || bodyRef.current?.stunState !== 'none') return undefined
+
+    const now = Date.now()
+    const sweetKind = lastMessageMeta.sweetKind || null
+
+    // Special "i love you" / "i miss you" reaction -> leap RIGHT onto that exact message bubble!
+    if (sweetKind === 'love' || sweetKind === 'miss') {
+      const isLove = sweetKind === 'love'
+      const linePool = isLove ? 'sweet_love' : 'sweet_miss'
+      clearTimer('msgHop')
+      clearTimer('msgPose')
+      typingAnticRef.current = null
+      const leapToExactBubble = () => {
+        const curBody = bodyRef.current
+        const container = messagesContainerRef?.current
+        if (!curBody || curBody.dragging || isThrownRef.current || curBody.stunState !== 'none') return
+        const el = findBubbleElement(container, msgId)
+        const cRect = container?.getBoundingClientRect?.()
+        const sz = spriteSizeRef.current
+        if (el && cRect) {
+          const r = el.getBoundingClientRect()
+          if (r.top >= cRect.top + sz * 0.6 && r.top <= cRect.bottom + 12) {
+            const targetX = Math.round(
+              clamp(
+                lastMessageMeta.isMine ? r.right - sz - 14 : r.left + 14,
+                Math.max(6, cRect.left + 6),
+                Math.min(layoutRef.current.viewportW - sz - 6, cRect.right - sz - 6)
+              )
+            )
+            const targetY = Math.round(r.top - sz + 5)
+            perchedBubbleRef.current = { id: msgId, offsetX: targetX - r.left }
+            onShelfRef.current = true
+            setOnShelf(true)
+            setPersonaPose(sweetKind)
+            launchJumpTo(curBody, targetX, targetY, {
+              arcHeight: Math.min(54, Math.max(26, Math.abs(curBody.y - targetY) * 0.28)),
+              floorYAfter: targetY,
+              spin: isLove,
+              crouchSec: 0.06,
+            })
+            emitParticles(isLove ? 'heart' : 'sparkle', targetX + sz / 2, targetY + sz / 2, isLove ? 8 : 5)
+            startPhysicsLoop()
+            sayFromPool(linePool, 3600)
+            timersRef.current.msgPose = setTimeout(() => {
+              timersRef.current.msgPose = null
+              if (!bodyRef.current?.dragging && !isThrownRef.current && bodyRef.current?.stunState === 'none') {
+                setPersonaPose('sit_perch')
+              }
+            }, 4800)
+            return
+          }
+        }
+        // Fallback when bubble is just mounting/scrolling
+        setPersonaPose(sweetKind)
+        if (roamingEnabled) hopToChatRoomSpot({ preferNewest: true, quiet: true })
+        emitParticles(isLove ? 'heart' : 'sparkle', curBody.x + sz / 2, curBody.y + sz / 2, isLove ? 7 : 5)
+        sayFromPool(linePool, 3600)
+        timersRef.current.msgPose = setTimeout(() => {
+          timersRef.current.msgPose = null
+          if (!bodyRef.current?.dragging && !isThrownRef.current && bodyRef.current?.stunState === 'none') {
+            setPersonaPose('sit_perch')
+          }
+        }, 4800)
+      }
+      timersRef.current.msgHop = setTimeout(() => {
+        timersRef.current.msgHop = null
+        leapToExactBubble()
+      }, 220)
+      return undefined
+    }
+
+    if (lastMessageMeta.isMine) {
+      setPersonaPose('laugh')
+      applyVerticalHop(bodyRef.current, -175)
+      emitParticles('sparkle', bodyRef.current.x + spriteSizeRef.current / 2, bodyRef.current.y + spriteSizeRef.current / 2, 4)
+      startPhysicsLoop()
+      if (now - lastMsgSpeechAtRef.current > 9000) {
+        lastMsgSpeechAtRef.current = now
+        sayFromPool('chat_new_msg', 1800)
+      }
+      clearTimer('msgPose')
+      timersRef.current.msgPose = setTimeout(() => {
+        timersRef.current.msgPose = null
+        if (!bodyRef.current?.dragging && !isThrownRef.current && bodyRef.current?.stunState === 'none') {
+          setPersonaPose('sit_perch')
+        }
+      }, 1700)
+    } else if (roamingEnabled && !isTypingRef.current) {
+      clearTimer('msgHop')
+      timersRef.current.msgHop = setTimeout(() => {
+        timersRef.current.msgHop = null
+        hopToChatRoomSpot({ preferNewest: true })
+      }, 750)
+    }
+    return undefined
+  }, [chatRoomActive, roomId, lastMessageMeta, enabled, suppressed, pageVisible, motionEnabled, roamingEnabled, messagesContainerRef, emitParticles, startPhysicsLoop, sayFromPool, hopToChatRoomSpot, clearTimer])
+
+  // Reset persona intro smoothly whenever page mode changes
+  useEffect(() => {
+    clearTimer('persona')
+    clearTimer('loginHero')
+    loginHeroActiveRef.current = false
+    if (!chatRoomActive) {
+      setOnShelf(false)
+      onShelfRef.current = false
+      perchedBubbleRef.current = null
+    }
+    if (isQuietMode) {
+      setPersonaPose('sit_perch')
+      return undefined
+    }
+    if (isVibeMode) {
+      setPersonaPose('idle')
+      return undefined
+    }
+    if (chatRoomActive) return undefined
+
+    // Memorable first-impression "Hiii!" entrance on /login!
+    if (isLoginMode) {
+      setPersonaPose('greet')
+      if (enabled && !suppressed && pageVisible) {
+        const viewportW = typeof window !== 'undefined' ? window.innerWidth : 1280
+        const viewportH = typeof window !== 'undefined' ? window.innerHeight : 720
+        const wideHero = viewportW >= 920 && viewportH >= 520
+        const sz = viewportW >= 768 ? LOGIN_DESKTOP_SPRITE_PX : LOGIN_MOBILE_SPRITE_PX
+        const floorY = Math.max(48, viewportH - 18 - sz)
+        const targetX = wideHero ? Math.max(36, Math.round(viewportW * 0.5 - 305)) : 18
+        const targetY = wideHero ? Math.round(viewportH * 0.49) : floorY
+
+        if (motionEnabled && bodyRef.current) {
+          const body = bodyRef.current
+          loginHeroActiveRef.current = true
+          body.x = 6
+          body.y = wideHero ? Math.min(floorY, targetY + 42) : floorY
+          body.vx = 0
+          body.vy = 0
+          body.onGround = true
+          body.facing = 'right'
+          applyBodyDom()
+          launchJumpTo(body, targetX, targetY, {
+            arcHeight: wideHero ? 56 : 36,
+            floorYAfter: targetY,
+            spin: false,
+            crouchSec: 0,
+          })
+          startPhysicsLoop()
+        }
+
+        timersRef.current.persona = setTimeout(() => {
+          timersRef.current.persona = null
+          setPersonaPose('greet')
+          const curBody = bodyRef.current
+          if (curBody) emitParticles('sparkle', curBody.x + sz / 2, curBody.y + sz / 2, 6)
+          sayFromPool('login_hi', 3400)
+        }, motionEnabled ? 620 : 120)
+
+        // After welcoming the user, hop gracefully down to the bottom ledge to roam!
+        timersRef.current.loginHero = setTimeout(() => {
+          timersRef.current.loginHero = null
+          if (!loginHeroActiveRef.current) return
+          loginHeroActiveRef.current = false
+          const curBody = bodyRef.current
+          if (!curBody || curBody.dragging || isThrownRef.current || curBody.stunState !== 'none') return
+          if (wideHero && motionEnabled) {
+            setPersonaPose('idle')
+            const dropX = Math.max(16, Math.min(viewportW - sz - 16, targetX - 40))
+            launchJumpTo(curBody, dropX, floorY, { arcHeight: 38, floorYAfter: floorY, crouchSec: 0.08 })
+            startPhysicsLoop()
+          } else {
+            setPersonaPose('idle')
+          }
+        }, 6800)
+      }
+      return () => {
+        clearTimer('persona')
+        clearTimer('loginHero')
+      }
+    }
+
+    setPersonaPose('peek')
+    if (enabled && !suppressed && pageVisible) {
+      timersRef.current.persona = setTimeout(() => {
+        timersRef.current.persona = null
+        setPersonaPose('greet')
+        timersRef.current.persona = setTimeout(() => {
+          timersRef.current.persona = null
+          setPersonaPose('idle')
+        }, BUDDY_TIMINGS.greetMs)
+      }, isChatMode ? 5200 : 2800)
+    }
+    return () => clearTimer('persona')
+  }, [pageMode, chatRoomActive, isQuietMode, isVibeMode, isLoginMode, isChatMode, enabled, suppressed, pageVisible, motionEnabled, applyBodyDom, emitParticles, startPhysicsLoop, sayFromPool, clearTimer])
+
+  // Track slow Vibe buffering / errors + play/pause/track-change real-physics reactions!
+  useEffect(() => {
+    clearTimer('vibeBuf')
+    setVibeSlowBuffering(false)
+    const prevStatus = prevVibeStatusRef.current
+    const prevTrack = prevVibeTrackIdRef.current
+    prevVibeStatusRef.current = vibeStatus
+    prevVibeTrackIdRef.current = vibeTrackId
+
+    if (!enabled || !vibeEnabled) return undefined
+    const body = bodyRef.current
+    const canAnimate = !suppressed && pageVisible && motionEnabled && body && !body.dragging && !isThrownRef.current && body.stunState === 'none'
+    const now = Date.now()
+
+    if (vibeStatus === 'playing' && prevStatus !== 'playing') {
+      const next = VIBE_STAGE_STATES[vibeRoutineIdxRef.current % VIBE_STAGE_STATES.length]
+      setVibeRoutine(next)
+      if (canAnimate) {
+        applyVerticalHop(body, -195)
+        emitParticles('sparkle', body.x + spriteSizeRef.current / 2, body.y + spriteSizeRef.current / 2, 6)
+        startPhysicsLoop()
+      }
+      if (isVibeMode && now - lastVibeSpeechAtRef.current > 12_000) {
+        lastVibeSpeechAtRef.current = now
+        sayFromPool('vibe_play', 2400)
+      }
+    } else if (vibeStatus === 'playing' && vibeTrackId != null && prevTrack != null && String(vibeTrackId) !== String(prevTrack)) {
+      vibeRoutineIdxRef.current += 1
+      setVibeRoutine(VIBE_STAGE_STATES[vibeRoutineIdxRef.current % VIBE_STAGE_STATES.length])
+      if (canAnimate) {
+        applyVerticalHop(body, -235, { spin: true })
+        emitParticles('sparkle', body.x + spriteSizeRef.current / 2, body.y + spriteSizeRef.current / 2, 7)
+        startPhysicsLoop()
+      }
+      if (isVibeMode && now - lastVibeSpeechAtRef.current > 7000) {
+        lastVibeSpeechAtRef.current = now
+        sayFromPool('vibe_track_change', 2400)
+      }
+    } else if (vibeStatus === 'paused' && prevStatus === 'playing' && isVibeMode && now - lastVibeSpeechAtRef.current > 18_000) {
+      lastVibeSpeechAtRef.current = now
+      sayFromPool('vibe_pause', 2100)
+    }
+
+    if (vibeStatus === 'loading' || vibeStatus === 'buffering') {
+      timersRef.current.vibeBuf = setTimeout(() => {
+        timersRef.current.vibeBuf = null
+        setVibeSlowBuffering(true)
+      }, BUDDY_TIMINGS.vibeSlowBufferMs)
+    } else if (vibeStatus === 'error') {
+      setRepeatedErrorCount(errorTrackerRef.current.record('vibe_error'))
+    }
+    return () => clearTimer('vibeBuf')
+  }, [enabled, vibeEnabled, vibeStatus, vibeTrackId, isVibeMode, suppressed, pageVisible, motionEnabled, emitParticles, startPhysicsLoop, sayFromPool, clearTimer])
+
+  useEffect(() => {
+    const tick = Number(signals?.errorTick) || 0
+    if (tick > lastErrorTickRef.current) {
+      lastErrorTickRef.current = tick
+      setRepeatedErrorCount(errorTrackerRef.current.record('app_error'))
+    }
+  }, [signals?.errorTick])
+
+  useEffect(() => {
+    const tick = Number(signals?.celebrateTick) || 0
+    if (tick > lastCelebrateTickRef.current) {
+      lastCelebrateTickRef.current = tick
+      setIsAsleep(false)
+      setIsIdleNudgeReady(false)
+      setCelebrating(true)
+      if (motionEnabled && enabled && !suppressed && pageVisible) {
+        const body = bodyRef.current
+        applyVerticalHop(body, -260, { spin: true })
+        emitParticles('sparkle', body.x + spriteSizeRef.current / 2, body.y + spriteSizeRef.current / 2, 6)
+        startPhysicsLoop()
+      }
+      clearTimer('celebrate')
+      timersRef.current.celebrate = setTimeout(() => {
+        timersRef.current.celebrate = null
+        setCelebrating(false)
+      }, BUDDY_TIMINGS.celebrateMs)
+    }
+  }, [signals?.celebrateTick, motionEnabled, enabled, suppressed, pageVisible, emitParticles, startPhysicsLoop, clearTimer])
+
+  // Inactivity timer -> cozy sleep
+  const resetActivity = useCallback(() => {
+    setIsAsleep(false)
+    setIsIdleNudgeReady(false)
+    clearTimer('idleNudge')
+    clearTimer('sleep')
+    if (!enabled || suppressed || !pageVisible || isQuietMode) return
+    if (vibeEnabled && vibeStatus === 'playing') return
+    timersRef.current.idleNudge = setTimeout(() => {
+      timersRef.current.idleNudge = null
+      setIsIdleNudgeReady(true)
+    }, BUDDY_TIMINGS.inactivityNudgeMs)
+    timersRef.current.sleep = setTimeout(() => {
+      timersRef.current.sleep = null
+      setIsAsleep(true)
+    }, BUDDY_TIMINGS.sleepAfterMs)
+  }, [enabled, suppressed, pageVisible, isQuietMode, vibeEnabled, vibeStatus, clearTimer])
+
+  useEffect(() => {
+    if (!enabled || suppressed || !pageVisible || isQuietMode || (vibeEnabled && vibeStatus === 'playing')) {
+      clearTimer('idleNudge')
+      clearTimer('sleep')
+      if (vibeEnabled && vibeStatus === 'playing') {
+        setIsAsleep(false)
+        setIsIdleNudgeReady(false)
+      }
+      return undefined
+    }
+    resetActivity()
+    let throttle = 0
+    const onActivity = () => {
+      const now = Date.now()
+      if (now - throttle < 2500) return
+      throttle = now
+      resetActivity()
+    }
+    window.addEventListener('pointerdown', onActivity, { passive: true })
+    window.addEventListener('keydown', onActivity, { passive: true })
+    return () => {
+      window.removeEventListener('pointerdown', onActivity)
+      window.removeEventListener('keydown', onActivity)
+      clearTimer('idleNudge')
+      clearTimer('sleep')
+    }
+  }, [enabled, suppressed, pageVisible, isQuietMode, vibeEnabled, vibeStatus, resetActivity, clearTimer])
+
+  // Measure safe anchors, chat-room container, and roam ledges dynamically
+  const measureLayout = useCallback(() => {
+    if (typeof window === 'undefined') return
+    const viewportW = window.innerWidth || 390
+    const viewportH = window.innerHeight || 844
+
+    if (isBottomLedgeMode) {
+      const sz = isVibeMode ? VIBE_SPRITE_PX : isLoginMode ? (viewportW >= 768 ? LOGIN_DESKTOP_SPRITE_PX : LOGIN_MOBILE_SPRITE_PX) : isQuietMode ? 32 : PAGE_SPRITE_PX
+      const safeBottom = isVibeMode
+        ? Math.max(82, 76 + (Number(adSpacerPx) || 0))
+        : isQuietMode
+          ? 18
+          : Math.max(18, 16 + (Number(adSpacerPx) || 0))
+      const floorY = Math.max(48, viewportH - safeBottom - sz)
+      const minX = 12
+      const maxX = Math.max(minX, viewportW - sz - 12)
+      const perchX = isQuietMode ? maxX : 14
+      const canRoam = !isQuietMode && maxX - minX >= 110
+      const next = {
+        perchX,
+        perchY: floorY,
+        roamY: floorY,
+        headerBottom: 0,
+        canRoam,
+        minX,
+        maxX,
+        roomLeft: 0,
+        roomRight: viewportW,
+        roomTop: 0,
+        roomBottom: viewportH,
+        viewportW,
+        viewportH,
+      }
+      setLayout((prev) => (
+        prev.perchX === next.perchX && prev.perchY === next.perchY && prev.roamY === next.roamY &&
+        prev.headerBottom === next.headerBottom && prev.canRoam === next.canRoam &&
+        prev.minX === next.minX && prev.maxX === next.maxX &&
+        prev.roomLeft === next.roomLeft && prev.roomRight === next.roomRight &&
+        prev.roomTop === next.roomTop && prev.roomBottom === next.roomBottom &&
+        prev.viewportW === next.viewportW && prev.viewportH === next.viewportH
+          ? prev
+          : next
+      ))
+      return
+    }
+
+    const anchorRect = anchorRef?.current?.getBoundingClientRect?.()
+    const headerRect = headerRef?.current?.getBoundingClientRect?.()
+    const leftRect = headerLeftEndRef?.current?.getBoundingClientRect?.()
+    const rightRect = headerRightStartRef?.current?.getBoundingClientRect?.()
+    const msgRect = messagesContainerRef?.current?.getBoundingClientRect?.()
+
+    const sz = isWideViewport ? DESKTOP_SPRITE_PX : MOBILE_SPRITE_PX
+    const perchX = anchorRect
+      ? Math.max(4, Math.min(viewportW - sz - 6, Math.round(anchorRect.right - 14)))
+      : 42
+    const perchY = anchorRect
+      ? Math.max(2, Math.round(anchorRect.top - 9))
+      : 4
+    const headerBottom = headerRect ? Math.round(headerRect.bottom) : 64
+    const roamY = Math.max(6, headerBottom - sz - 2)
+
+    const bounds = computeSafeRoamBounds({
+      leftEndX: leftRect?.right ?? 0,
+      rightStartX: rightRect?.left ?? 0,
+      spriteSize: sz,
+      paddingPx: 18,
+      isWideViewport,
+      isVibeRoute: false,
+    })
+
+    const next = {
+      perchX,
+      perchY,
+      roamY,
+      headerBottom,
+      canRoam: bounds.canRoam || (chatRoomActive && Boolean(msgRect && msgRect.width >= 120)),
+      minX: bounds.minX,
+      maxX: bounds.maxX,
+      roomLeft: msgRect ? Math.round(msgRect.left) : 0,
+      roomRight: msgRect ? Math.round(msgRect.right) : viewportW,
+      roomTop: msgRect ? Math.round(msgRect.top) : headerBottom,
+      roomBottom: msgRect ? Math.round(msgRect.bottom) : viewportH - 72,
+      viewportW,
+      viewportH,
+    }
+    setLayout((prev) => (
+      prev.perchX === next.perchX && prev.perchY === next.perchY && prev.roamY === next.roamY &&
+      prev.headerBottom === next.headerBottom && prev.canRoam === next.canRoam &&
+      prev.minX === next.minX && prev.maxX === next.maxX &&
+      prev.roomLeft === next.roomLeft && prev.roomRight === next.roomRight &&
+      prev.roomTop === next.roomTop && prev.roomBottom === next.roomBottom &&
+      prev.viewportW === next.viewportW && prev.viewportH === next.viewportH
+        ? prev
+        : next
+    ))
+  }, [isBottomLedgeMode, isLoginMode, isVibeMode, isQuietMode, adSpacerPx, anchorRef, headerRef, headerLeftEndRef, headerRightStartRef, messagesContainerRef, isWideViewport, chatRoomActive])
+
+  useEffect(() => {
+    if (!enabled || suppressed || !pageVisible) return undefined
+    measureLayout()
+    const rafId = requestAnimationFrame(measureLayout)
+    window.addEventListener('resize', measureLayout, { passive: true })
+    let ro = null
+    if (typeof ResizeObserver === 'function') {
+      ro = new ResizeObserver(measureLayout)
+      if (headerRef?.current) ro.observe(headerRef.current)
+      if (messagesContainerRef?.current) ro.observe(messagesContainerRef.current)
+    }
+    return () => {
+      cancelAnimationFrame(rafId)
+      window.removeEventListener('resize', measureLayout)
+      ro?.disconnect()
+    }
+  }, [enabled, suppressed, pageVisible, pageMode, chatRoomActive, isWideViewport, measureLayout, headerRef, messagesContainerRef])
+
+  // Keep body anchored cleanly at perch / bottom ledge (never overrides thrown/stunned Buddy!)
+  useEffect(() => {
+    const body = bodyRef.current
+    if (!body || isThrownRef.current || body.dragging || body.stunState !== 'none') return
+    const targetX = layout.perchX
+    const targetY = layout.perchY
+
+    if (chatRoomActive) return
+
+    if (isBottomLedgeMode) {
+      if (isLoginMode && loginHeroActiveRef.current) return
+      body.floorY = layout.roamY
+      if (body.onGround && body.atRest) {
+        if (!onShelf) body.x = clamp(targetX, layout.minX, layout.maxX)
+        else body.x = clamp(body.x, layout.minX, layout.maxX)
+        body.y = layout.roamY
+        applyBodyDom()
+      }
+      return
+    }
+
+    if (!onShelf || !layout.canRoam || !roamingEnabled) {
+      if (onShelf && motionEnabled && !suppressed && pageVisible && body.onGround) {
+        onShelfRef.current = false
+        setOnShelf(false)
+        launchJumpTo(body, targetX, targetY, { arcHeight: 28, floorYAfter: targetY, crouchSec: 0.08 })
+        startPhysicsLoop()
+      } else {
+        onShelfRef.current = false
+        setOnShelf(false)
+        if (body.atRest && body.onGround) {
+          body.x = targetX
+          body.y = targetY
+          body.floorY = targetY
+          applyBodyDom()
+        }
+      }
+      return
+    }
+
+    if (body.x < layout.minX || body.x > layout.maxX) {
+      body.x = clamp(body.x, layout.minX, layout.maxX)
+    }
+    body.floorY = layout.roamY
+    if (body.onGround && body.atRest) {
+      body.y = layout.roamY
+      applyBodyDom()
+    }
+  }, [
+    chatRoomActive,
+    isBottomLedgeMode,
+    isLoginMode,
+    layout.perchX,
+    layout.perchY,
+    layout.roamY,
+    layout.minX,
+    layout.maxX,
+    layout.canRoam,
+    roamingEnabled,
+    onShelf,
+    motionEnabled,
+    suppressed,
+    pageVisible,
+    applyBodyDom,
+    startPhysicsLoop,
+  ])
+
+  useLayoutEffect(() => {
+    if (!enabled || suppressed || !pageVisible) return
+    applyBodyDom()
+  }, [enabled, suppressed, pageVisible, applyBodyDom])
+
+  // Human-like autonomous antics (bubble-hopping inside chat room, think_walk on header/ledge)
+  useEffect(() => {
+    clearTimer('trick')
+    const isPlayingVibe = vibeEnabled && vibeStatus === 'playing'
+    const canPerform =
+      enabled &&
+      !suppressed &&
+      pageVisible &&
+      motionEnabled &&
+      !isQuietMode &&
+      !isAsleep &&
+      !activeHint &&
+      !celebrating &&
+      !reaction &&
+      !signals?.isTyping &&
+      !(isChatMode && !chatRoomActive && (!roamingEnabled || !layout.canRoam)) &&
+      !(chatRoomActive && !roamingEnabled) &&
+      !(isBottomLedgeMode && !roamingEnabled && !isPlayingVibe)
+
+    if (!canPerform) {
+      if (enabled && !suppressed && pageVisible && isChatMode && !chatRoomActive && !layout.canRoam && !isAsleep && !activeHint && !celebrating && !reaction) {
+        const mobileCycle = ['peek', 'think', 'sit_perch', 'greet']
+        const scheduleMobile = () => {
+          timersRef.current.trick = setTimeout(() => {
+            timersRef.current.trick = null
+            if (isThrownRef.current || bodyRef.current?.stunState !== 'none') {
+              scheduleMobile()
+              return
+            }
+            const next = mobileCycle[trickIndexRef.current % mobileCycle.length]
+            trickIndexRef.current += 1
+            setPersonaPose(next)
+            if (next === 'greet' && motionEnabled && bodyRef.current) {
+              applyVerticalHop(bodyRef.current, -135)
+              startPhysicsLoop()
+            }
+            scheduleMobile()
+          }, signals?.isTyping ? 9000 : 6200)
+        }
+        scheduleMobile()
+        return () => clearTimer('trick')
+      }
+      return undefined
+    }
+
+    const scheduleNext = () => {
+      const delay = isPlayingVibe
+        ? 5800 + Math.round(Math.random() * 4000)
+        : chatRoomActive
+          ? 5200 + Math.round(Math.random() * 3800)
+          : onShelfRef.current
+            ? 4400 + Math.round(Math.random() * 4200)
+            : isChatMode
+              ? 5600 + Math.round(Math.random() * 3400)
+              : 4200 + Math.round(Math.random() * 3200)
+
+      timersRef.current.trick = setTimeout(() => {
+        timersRef.current.trick = null
+        const body = bodyRef.current
+        const lay = layoutRef.current
+        if (!body || isThrownRef.current || body.dragging || body.stunState !== 'none' || !body.onGround || !body.atRest) {
+          scheduleNext()
+          return
+        }
+
+        // Chat Room mode: mix sitting/expressing on bubbles, pacing, & playful header slip + rope climb!
+        if (chatRoomActive) {
+          if (climbRef.current || wallPeekRef.current) {
+            scheduleNext()
+            return
+          }
+          const step = trickIndexRef.current % 6
+          trickIndexRef.current += 1
+          if (step === 0 || step === 2) {
+            hopToChatRoomSpot()
+          } else if (step === 4) {
+            startHeaderSlipAndClimb()
+          } else if (step === 1 && perchedBubbleRef.current) {
+            const pose = CHAT_ROOM_POSES[Math.floor(Math.random() * CHAT_ROOM_POSES.length) % CHAT_ROOM_POSES.length]
+            setPersonaPose(pose)
+            if (pose === 'laugh' || pose === 'greet') {
+              applyVerticalHop(body, -145)
+              startPhysicsLoop()
+            }
+          } else {
+            // Hop down to chat-room bottom ledge and think_walk / run / slide!
+            perchedBubbleRef.current = null
+            const floorY = Math.round(lay.roomBottom - spriteSizeRef.current - 6)
+            const destX = pickNextRoamX({
+              currentX: body.x,
+              minX: Math.max(8, lay.roomLeft + 10),
+              maxX: Math.max(16, Math.min(lay.viewportW - spriteSizeRef.current - 8, lay.roomRight - spriteSizeRef.current - 10)),
+            })
+            if (Math.abs(body.y - floorY) > 12) {
+              setPersonaPose('idle')
+              launchJumpTo(body, destX, floorY, { arcHeight: 34, floorYAfter: floorY, crouchSec: 0.08 })
+            } else {
+              const mode = step === 3 ? 'think_walk' : (Math.random() < 0.45 ? 'slide' : 'run')
+              setPersonaPose('idle')
+              startMoveTo(body, destX, mode, floorY)
+            }
+            startPhysicsLoop()
+          }
+          scheduleNext()
+          return
+        }
+
+        if (!lay.canRoam) {
+          scheduleNext()
+          return
+        }
+
+        if (isChatMode && !onShelfRef.current) {
+          onShelfRef.current = true
+          setOnShelf(true)
+          setPersonaPose('idle')
+          const landingX = Math.min(lay.maxX, lay.minX + 26 + Math.round(Math.random() * Math.min(90, lay.maxX - lay.minX)))
+          launchJumpTo(body, landingX, lay.roamY, { arcHeight: 30, floorYAfter: lay.roamY, crouchSec: 0.1 })
+          startPhysicsLoop()
+          scheduleNext()
+          return
+        }
+
+        if (isPlayingVibe) {
+          vibeRoutineIdxRef.current += 1
+          const routine = VIBE_ROUTINES[vibeRoutineIdxRef.current % VIBE_ROUTINES.length]
+          const now = Date.now()
+
+          if (routine === 'vibe_shuffle' && roamingEnabled && lay.canRoam) {
+            const destX = pickNextRoamX({ currentX: body.x, minX: lay.minX, maxX: lay.maxX })
+            const move = Math.random() < 0.4 ? 'slide' : (Math.random() < 0.5 ? 'hop_skip' : 'walk')
+            startMoveTo(body, destX, move, lay.roamY)
+            emitParticles('dust', body.x + spriteSizeRef.current / 2, lay.roamY + spriteSizeRef.current - 4, 3)
+            startPhysicsLoop()
+          } else if (routine === 'vibe_spin') {
+            if (roamingEnabled && lay.canRoam) {
+              const destX = pickNextRoamX({ currentX: body.x, minX: lay.minX, maxX: lay.maxX })
+              const hopX = clamp(Math.round(body.x + clamp(destX - body.x, -110, 110)), lay.minX, lay.maxX)
+              launchJumpTo(body, hopX, lay.roamY, { arcHeight: 44, floorYAfter: lay.roamY, spin: true, crouchSec: 0.08 })
+            } else {
+              applyVerticalHop(body, -230, { spin: true })
+            }
+            emitParticles('sparkle', body.x + spriteSizeRef.current / 2, body.y + spriteSizeRef.current / 2, 6)
+            startPhysicsLoop()
+          } else {
+            setVibeRoutine(routine)
+            if (routine === 'vibe_dj' || routine === 'vibe_wave') {
+              applyVerticalHop(body, -145)
+              emitParticles('sparkle', body.x + spriteSizeRef.current / 2, body.y + spriteSizeRef.current / 2, 4)
+              startPhysicsLoop()
+            } else if (roamingEnabled && lay.canRoam && Math.random() < 0.5) {
+              const destX = pickNextRoamX({ currentX: body.x, minX: lay.minX, maxX: lay.maxX })
+              const smallHop = Math.round(body.x + clamp(destX - body.x, -100, 100))
+              launchJumpTo(body, clamp(smallHop, lay.minX, lay.maxX), lay.roamY, { arcHeight: 24, floorYAfter: lay.roamY, crouchSec: 0.06 })
+              startPhysicsLoop()
+            }
+            if (isVibeMode && now - lastVibeSpeechAtRef.current > 18_000 && Math.random() < 0.4 && (routine === 'vibe_chill' || routine === 'vibe_dj' || routine === 'vibe_wave')) {
+              lastVibeSpeechAtRef.current = now
+              sayFromPool(routine, 2300)
+            }
+          }
+          scheduleNext()
+          return
+        }
+
+        const pool = isChatMode
+          ? TRICK_KINDS
+          : ['think_walk', 'sit_perch', 'think_pause', 'waddle_patrol', 'peek_bounce']
+        const trick = pool[trickIndexRef.current % pool.length]
+        trickIndexRef.current += 1
+        const destX = pickNextRoamX({ currentX: body.x, minX: lay.minX, maxX: lay.maxX })
+
+        if (trick === 'think_walk') {
+          onShelfRef.current = true
+          setOnShelf(true)
+          setPersonaPose('idle')
+          startMoveTo(body, destX, 'think_walk', lay.roamY)
+        } else if (trick === 'think_pause') {
+          setPersonaPose('think')
+        } else if (trick === 'sit_perch') {
+          setPersonaPose('sit_perch')
+        } else if (trick === 'peek_back' && isChatMode) {
+          onShelfRef.current = false
+          setOnShelf(false)
+          setPersonaPose('peek')
+          launchJumpTo(body, lay.perchX, lay.perchY, { arcHeight: 30, floorYAfter: lay.perchY, crouchSec: 0.08 })
+        } else if (trick === 'run_dash') {
+          setPersonaPose('idle')
+          startMoveTo(body, destX, 'run', lay.roamY)
+        } else if (trick === 'belly_slide') {
+          setPersonaPose('idle')
+          startMoveTo(body, destX, 'slide', lay.roamY)
+          emitParticles('dust', body.x + spriteSizeRef.current / 2, lay.roamY + spriteSizeRef.current - 4, 4)
+        } else if (trick === 'spin_flip') {
+          setPersonaPose('idle')
+          const hopDest = Math.round(body.x + (destX - body.x) * 0.52)
+          launchJumpTo(body, clamp(hopDest, lay.minX, lay.maxX), lay.roamY, { arcHeight: 38, floorYAfter: lay.roamY, spin: true, crouchSec: 0.1 })
+          emitParticles('sparkle', body.x + spriteSizeRef.current / 2, body.y + spriteSizeRef.current / 2, 5)
+        } else if (trick === 'hop_skip') {
+          setPersonaPose('idle')
+          startMoveTo(body, destX, 'hop_skip', lay.roamY)
+        } else if (trick === 'peek_bounce') {
+          setPersonaPose('idle')
+          applyVerticalHop(body, -195)
+          emitParticles('dust', body.x + spriteSizeRef.current / 2, lay.roamY + spriteSizeRef.current - 4, 3)
+        } else {
+          setPersonaPose('idle')
+          startMoveTo(body, destX, 'walk', lay.roamY)
+        }
+
+        startPhysicsLoop()
+        scheduleNext()
+      }, delay)
+    }
+
+    scheduleNext()
+    return () => clearTimer('trick')
+  }, [
+    enabled,
+    suppressed,
+    pageVisible,
+    motionEnabled,
+    isQuietMode,
+    isChatMode,
+    chatRoomActive,
+    isBottomLedgeMode,
+    roamingEnabled,
+    layout.canRoam,
+    isAsleep,
+    activeHint,
+    celebrating,
+    reaction,
+    signals?.isTyping,
+    vibeEnabled,
+    vibeStatus,
+    isVibeMode,
+    hopToChatRoomSpot,
+    startHeaderSlipAndClimb,
+    startPhysicsLoop,
+    emitParticles,
+    sayFromPool,
+    clearTimer,
+  ])
+
+  // Deterministic contextual hint evaluator
+  useEffect(() => {
+    if (!enabled || !hintsEnabled || suppressed || !pageVisible || activeHint || isQuietMode) return undefined
+    const candidate = computeNextHint({
+      prefs,
+      signals,
+      pageMode,
+      isVibeRoute: isVibeMode,
+      vibeStatus,
+      vibeSlowBuffering,
+      repeatedErrorCount,
+      isIdleNudgeReady,
+      sessionShownIds: sessionShownRef.current,
+      sessionHintCount: sessionHintCountRef.current,
+      lastHintAt: lastHintAtRef.current,
+      bypassCooldown: repeatedErrorCount >= 2 || Boolean(signals?.showFirstFriendAction) || isVibeMode || pageMode === 'login',
+    })
+    if (!candidate) return undefined
+
+    const delayMs = candidate.id === 'first_launch' || candidate.id === 'login_welcome' ? 2800 : 500
+    timersRef.current.hintOpen = setTimeout(() => {
+      timersRef.current.hintOpen = null
+      sessionShownRef.current[candidate.id] = true
+      sessionHintCountRef.current += 1
+      lastHintAtRef.current = Date.now()
+      onMarkHintSeen?.(candidate.id)
+      setActiveHint(candidate)
+      timersRef.current.hintClose = setTimeout(() => {
+        timersRef.current.hintClose = null
+        setActiveHint(null)
+      }, BUDDY_TIMINGS.hintAutoDismissMs)
+    }, delayMs)
+
+    return () => clearTimer('hintOpen')
+  }, [
+    enabled,
+    hintsEnabled,
+    suppressed,
+    pageVisible,
+    activeHint,
+    isQuietMode,
+    pageMode,
+    isVibeMode,
+    prefs,
+    signals,
+    vibeStatus,
+    vibeSlowBuffering,
+    repeatedErrorCount,
+    isIdleNudgeReady,
+    onMarkHintSeen,
+    clearTimer,
+  ])
+
+  const closeHint = useCallback((permanent = false) => {
+    if (!activeHint) return
+    clearTimer('hintClose')
+    onDismissHint?.(activeHint.id, { permanent })
+    setActiveHint(null)
+    if (activeHint.id === 'repeated_error') {
+      errorTrackerRef.current.clear()
+      setRepeatedErrorCount(0)
+    }
+  }, [activeHint, onDismissHint, clearTimer])
+
+  // Full-viewport Grab, Shake, & Wall-Slam Toss across ALL pages!
+  const onPointerDown = useCallback((e) => {
+    if (e.button !== undefined && e.button !== 0) return
+    e.stopPropagation()
+    const body = bodyRef.current
+    if (!body) return
+    suppressClickRef.current = false
+    clearTimer('returnAfterToss')
+    dragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      lastX: e.clientX,
+      lastY: e.clientY,
+      lastT: performance.now(),
+      vx: 0,
+      vy: 0,
+      lastSignX: 0,
+      lastFlipAt: 0,
+      shakeCount: 0,
+      shakeWarned: false,
+      engaged: false,
+      offsetX: e.clientX - body.x,
+      offsetY: e.clientY - body.y,
+    }
+    e.currentTarget.setPointerCapture?.(e.pointerId)
+  }, [clearTimer])
+
+  const onPointerMove = useCallback((e) => {
+    const d = dragRef.current
+    if (!d || d.pointerId !== e.pointerId) return
+    e.stopPropagation()
+    const dx = e.clientX - d.startX
+    const dy = e.clientY - d.startY
+    const body = bodyRef.current
+
+    if (!d.engaged) {
+      if (Math.hypot(dx, dy) < 6) return
+      if (!motionEnabled) return
+      d.engaged = true
+      isThrownRef.current = true
+      loginHeroActiveRef.current = false
+      climbRef.current = null
+      wallPeekRef.current = false
+      setClimbProp(null)
+      clearTimer('wallPeekWalk')
+      clearTimer('headerSlip')
+      clearTimer('climbDelay')
+      clearTimer('climbResume')
+      perchedBubbleRef.current = null
+      typingAnticRef.current = null
+      body.dragging = true
+      body.sliding = false
+      body.skidding = false
+      body.flipping = false
+      body.pendingArc = null
+      onShelfRef.current = true
+      setOnShelf(true)
+      setPersonaPose('idle')
+      resetActivity()
+      triggerHaptic('light')
+      startPhysicsLoop()
+    }
+
+    const now = performance.now()
+    const dt = Math.max(0.008, (now - d.lastT) / 1000)
+    const instVx = (e.clientX - d.lastX) / dt
+    const instVy = (e.clientY - d.lastY) / dt
+    d.vx = d.vx * 0.38 + instVx * 0.62
+    d.vy = d.vy * 0.38 + instVy * 0.62
+    d.lastX = e.clientX
+    d.lastY = e.clientY
+    d.lastT = now
+
+    // Rapid left/right whip detection -> builds dizzy meter while held!
+    if (Math.abs(instVx) > 260) {
+      const sign = Math.sign(instVx)
+      if (d.lastSignX !== 0 && sign !== d.lastSignX && now - d.lastFlipAt < 520) {
+        d.shakeCount += 1
+        body.dizzyScore = Math.min(2.6, body.dizzyScore + 0.36)
+        if (d.shakeCount >= 3 && !d.shakeWarned) {
+          d.shakeWarned = true
+          sayFromPool('shake_dizzy', 1800)
+          emitParticles('star', body.x + spriteSizeRef.current / 2, body.y, 4)
+        }
+      }
+      d.lastSignX = sign
+      d.lastFlipAt = now
+    }
+
+    const arena = getFullArenaBounds()
+    body.x = clamp(e.clientX - d.offsetX, arena.minX, arena.maxX)
+    body.y = clamp(e.clientY - d.offsetY, arena.minY, arena.maxY)
+    body.vx = d.vx
+    body.vy = d.vy
+    if (Math.abs(d.vx) > 20) body.facing = d.vx < 0 ? 'left' : 'right'
+    applyBodyDom()
+  }, [motionEnabled, getFullArenaBounds, resetActivity, sayFromPool, emitParticles, startPhysicsLoop, applyBodyDom, clearTimer])
+
+  const finishDrag = useCallback((e) => {
+    const d = dragRef.current
+    if (!d || d.pointerId !== e.pointerId) return
+    dragRef.current = null
+    if (!d.engaged) return
+    e.stopPropagation()
+    suppressClickRef.current = true
+    setTimeout(() => { suppressClickRef.current = false }, 0)
+    const body = bodyRef.current
+    const arena = getFullArenaBounds()
+    const shakeIntensity = Math.min(1, d.shakeCount / 4)
+    const releaseSpeed = Math.hypot(d.vx, d.vy)
+
+    // Gentle manual drop onto any chat message bubble (or composer rim) seats Buddy right there!
+    if (chatRoomActiveRef.current && releaseSpeed < 240 && shakeIntensity < 0.55) {
+      const container = messagesContainerRef?.current
+      const sz = spriteSizeRef.current
+      if (container) {
+        const cRect = container.getBoundingClientRect()
+        const bubbles = collectVisibleBubbles(container, cRect)
+        const target = findDropBubblePerch({
+          bubbles,
+          containerRect: cRect,
+          dropX: body.x,
+          dropY: body.y,
+          viewportW: layoutRef.current.viewportW,
+          spriteSize: sz,
+        })
+        if (target) {
+          isThrownRef.current = false
+          body.dragging = false
+          body.stunState = 'none'
+          body.stunTimer = 0
+          typingAnticRef.current = null
+          perchedBubbleRef.current = { id: target.id, offsetX: target.offsetX }
+          onShelfRef.current = true
+          setOnShelf(true)
+          const posePool = ['sit_perch', 'laugh', 'innocent', 'funny', 'think', 'greet']
+          const chosenPose = posePool[Math.floor(Math.random() * posePool.length) % posePool.length]
+          setPersonaPose(chosenPose)
+          launchJumpTo(body, target.x, target.y, {
+            arcHeight: Math.min(26, Math.max(12, Math.abs(body.y - target.y) * 0.25)),
+            floorYAfter: target.y,
+            crouchSec: 0,
+          })
+          emitParticles('dust', target.x + sz / 2, target.y + sz - 2, 3)
+          triggerHaptic('light')
+          sayFromPool('drop_on_bubble', 2200)
+          startPhysicsLoop()
+          return
+        }
+      }
+
+      // Gentle drop right onto the composer bar top rim
+      const compEl = composerRef?.current
+      if (compEl) {
+        const r = compEl.getBoundingClientRect()
+        const cx = body.x + sz / 2
+        if (cx >= r.left + 12 && cx <= r.right - 12 && body.y + sz >= r.top - 48 && body.y <= r.bottom + 12) {
+          const clampedX = Math.round(clamp(body.x, Math.max(8, r.left + 44), Math.min(layoutRef.current.viewportW - sz - 8, r.right - sz - 22)))
+          const rimY = Math.round(r.top - sz + 5)
+          isThrownRef.current = false
+          body.dragging = false
+          perchedBubbleRef.current = null
+          typingAnticRef.current = { kind: 'composer_sit', pose: 'innocent', linePool: 'composer_sit', ratioX: 0.5 }
+          onShelfRef.current = true
+          setOnShelf(true)
+          setPersonaPose('innocent')
+          launchJumpTo(body, clampedX, rimY, { arcHeight: 14, floorYAfter: rimY, crouchSec: 0 })
+          emitParticles('dust', clampedX + sz / 2, rimY + sz - 2, 3)
+          triggerHaptic('light')
+          sayFromPool('composer_sit', 2100)
+          startPhysicsLoop()
+          return
+        }
+      }
+    }
+
+    releaseToss(body, d.vx, d.vy, arena.maxY, { shakeIntensity })
+    triggerHaptic(releaseSpeed > 420 ? 'heavy' : 'medium')
+    if (shakeIntensity >= 0.7) {
+      sayFromPool('shake_dizzy', 2400)
+    } else if (releaseSpeed > 360) {
+      emitParticles('sparkle', body.x + spriteSizeRef.current / 2, body.y + spriteSizeRef.current / 2, 5)
+    }
+    startPhysicsLoop()
+  }, [getFullArenaBounds, messagesContainerRef, composerRef, sayFromPool, emitParticles, startPhysicsLoop])
+
+  const handleTap = useCallback((e) => {
+    e.stopPropagation()
+    e.preventDefault()
+    if (suppressClickRef.current) {
+      suppressClickRef.current = false
+      return
+    }
+    triggerHaptic('light')
+
+    const body = bodyRef.current
+    // Tapping Buddy mid-climb catches/pauses it in surprise on the rope or ladder!
+    if (climbRef.current && (climbRef.current.phase === 'climbing' || climbRef.current.phase === 'caught')) {
+      climbRef.current = { ...climbRef.current, phase: 'caught', phaseT: 0 }
+      setPersonaPose('climb_caught')
+      sayFromPool('climb_caught', 2300)
+      clearTimer('climbResume')
+      timersRef.current.climbResume = setTimeout(() => {
+        timersRef.current.climbResume = null
+        if (climbRef.current?.phase === 'caught' && !bodyRef.current?.dragging && !isThrownRef.current) {
+          climbRef.current = { ...climbRef.current, phase: 'climbing' }
+          setPersonaPose('climb')
+        }
+      }, 2200)
+      return
+    }
+    // Tapping a dizzy or fainted Buddy wakes it up early with a startled hop!
+    if (body && (body.stunState === 'fainted' || body.stunState === 'dizzy')) {
+      wakeFromStun(body, { hopImpulse: -215 })
+      emitParticles('sparkle', body.x + spriteSizeRef.current / 2, body.y + spriteSizeRef.current / 2, 5)
+      sayFromPool('recover', 2200)
+      startPhysicsLoop()
+      return
+    }
+    if (typingAnticRef.current) {
+      const pool = typingAnticRef.current.linePool
+      setPersonaPose('funny')
+      applyVerticalHop(body, -155)
+      startPhysicsLoop()
+      sayFromPool(pool, 1800)
+      return
+    }
+
+    const now = Date.now()
+    recentTapsRef.current = [...recentTapsRef.current.filter((t) => now - t < 1100), now]
+    const tripleTap = recentTapsRef.current.length >= 3
+    if (tripleTap) recentTapsRef.current = []
+
+    tapCounterRef.current += 1
+    const wasAsleep = isAsleep
+    const wasPeeking = personaPose === 'peek'
+    const nextReaction = pickTapReaction(tapCounterRef.current, { isAsleep: wasAsleep, tripleTap })
+    resetActivity()
+
+    if (motionEnabled && body) {
+      if (tripleTap) {
+        applyVerticalHop(body, -275, { spin: true })
+        emitParticles('sparkle', body.x + spriteSizeRef.current / 2, body.y + spriteSizeRef.current / 2, 6)
+      } else {
+        applyVerticalHop(body, -210)
+        triggerSquash(body, 0.86, 1.18)
+        emitParticles('dust', body.x + spriteSizeRef.current / 2, body.y + spriteSizeRef.current - 2, 3)
+      }
+      startPhysicsLoop()
+    }
+
+    if (vibeEnabled && vibeStatus === 'playing' && !tripleTap) {
+      setReaction('bounce')
+      sayText(BUDDY_TOUCH_LINES.vibe, BUDDY_TIMINGS.reactionMs)
+    } else if (wasPeeking) {
+      setPersonaPose('greet')
+      setReaction('wave')
+      sayText(BUDDY_TOUCH_LINES.peek, BUDDY_TIMINGS.reactionMs)
+    } else if (nextReaction === 'wake') {
+      setReaction('wave')
+      sayText(BUDDY_TOUCH_LINES.wake, BUDDY_TIMINGS.reactionMs)
+    } else {
+      setReaction(nextReaction)
+      sayText(
+        tripleTap
+          ? BUDDY_TOUCH_LINES.flip
+          : (BUDDY_TOUCH_LINES[nextReaction] || BUDDY_TOUCH_LINES.wave),
+        nextReaction === 'celebrate' ? BUDDY_TIMINGS.celebrateMs : BUDDY_TIMINGS.reactionMs
+      )
+    }
+
+    clearTimer('reaction')
+    timersRef.current.reaction = setTimeout(() => {
+      timersRef.current.reaction = null
+      setReaction(null)
+      if (wasPeeking) setPersonaPose('idle')
+    }, nextReaction === 'celebrate' ? BUDDY_TIMINGS.celebrateMs : BUDDY_TIMINGS.reactionMs)
+  }, [isAsleep, personaPose, motionEnabled, vibeEnabled, vibeStatus, resetActivity, emitParticles, sayFromPool, sayText, startPhysicsLoop, clearTimer])
+
+  const buddyState = useMemo(() => {
+    const base = resolveBuddyState({
+      enabled,
+      suppressed,
+      pageVisible,
+      reaction,
+      celebrating,
+      hasActiveHint: Boolean(activeHint),
+      hintsEnabled,
+      vibeIntegration: vibeEnabled,
+      vibeStatus,
+      isAsleep,
+      isGreeting: personaPose === 'greet',
+      isWalking: false,
+      roamingEnabled,
+      canRoam: layout.canRoam,
+    })
+    if (base === 'hidden') return 'hidden'
+    // Highest priority: physical impact/stun/motion poses!
+    if (motionEnabled && ['fainted', 'dizzy', 'ouch', 'climb', 'climb_caught', 'drag', 'crouch', 'flip', 'air', 'slide', 'skid', 'run', 'think_walk', 'walk'].includes(physicsPose)) {
+      return physicsPose
+    }
+    if (base === 'vibe') {
+      return VIBE_STAGE_STATES.includes(vibeRoutine) ? vibeRoutine : 'vibe'
+    }
+    if (base === 'idle') {
+      if (isVibeMode && vibeEnabled && vibeStatus === 'paused') return 'sit_perch'
+      if (isVibeMode && vibeEnabled && (vibeStatus === 'loading' || vibeStatus === 'buffering')) return 'think'
+      if (['peek', 'think', 'sit_perch', 'climb', 'climb_caught', 'laugh', 'ouch', 'innocent', 'funny', 'peek_behind', 'inspect_type', 'love', 'miss'].includes(personaPose)) {
+        return personaPose
+      }
+      if (isChatMode && signals?.isTyping) return 'peek'
+    }
+    return base
+  }, [
+    enabled,
+    suppressed,
+    pageVisible,
+    reaction,
+    celebrating,
+    activeHint,
+    hintsEnabled,
+    vibeEnabled,
+    vibeStatus,
+    vibeRoutine,
+    isAsleep,
+    personaPose,
+    roamingEnabled,
+    layout.canRoam,
+    motionEnabled,
+    physicsPose,
+    isVibeMode,
+    isChatMode,
+    signals?.isTyping,
+  ])
+
+  const expression = resolveBuddyExpression({ state: buddyState, reaction, vibeStatus })
+  const accessories = resolveBuddyAccessories({
+    accessoryIds: prefs?.accessoryIds,
+    vibeIntegration: vibeEnabled,
+    vibeStatus,
+    state: buddyState,
+  })
+
+  if (buddyState === 'hidden') return null
+
+  const currentX = bodyRef.current?.x ?? layout.perchX
+  const currentY = bodyRef.current?.y ?? layout.perchY
+  const tooltipRect = clampTooltipLeft({
+    anchorCenterX: isLoginMode && loginHeroActiveRef.current && layout.viewportW >= 920
+      ? Math.max(118, currentX - 108)
+      : currentX + spriteSize / 2,
+    tooltipWidth: 238,
+    viewportWidth: layout.viewportW,
+    marginPx: 12,
+  })
+  const tooltipTop = isLoginMode && loginHeroActiveRef.current && layout.viewportW >= 920
+    ? Math.max(12, Math.min(layout.viewportH - 135, currentY + spriteSize + 10))
+    : (isBottomLedgeMode || currentY > layout.viewportH * 0.55)
+      ? Math.max(12, currentY - 122)
+      : Math.min(layout.viewportH - 130, Math.max(layout.headerBottom + 6, currentY + spriteSize + 8))
+
+  // Viewport-clamped speech pill so slammed wall dialogue never clips off-screen
+  const speechAnchorX = speechCoords?.x ?? (currentX + spriteSize / 2)
+  const speechAnchorTop = speechCoords?.y ?? currentY
+  const speechAnchorBottom = speechCoords?.bottomY ?? (currentY + spriteSize)
+  const speechLeft = Math.round(clamp(speechAnchorX, 88, Math.max(88, layout.viewportW - 88)))
+  const speechAbove = speechAnchorTop > 76
+  const speechTop = speechAbove ? Math.max(8, speechAnchorTop - 32) : Math.min(layout.viewportH - 36, speechAnchorBottom + 6)
+
+  const stateLabel =
+    buddyState === 'fainted'
+      ? 'JDLX Buddy fainted! Tap to wake up.'
+      : buddyState === 'dizzy'
+        ? 'JDLX Buddy is dizzy! Tap to help recover.'
+        : buddyState === 'vibe'
+          ? 'JDLX Buddy is dancing to Vibe. Tap to interact.'
+          : buddyState === 'sleep'
+            ? 'JDLX Buddy is sleeping. Tap to wake.'
+            : buddyState === 'peek'
+              ? 'JDLX Buddy is peeking. Tap to say hi.'
+              : buddyState === 'think_walk' || buddyState === 'think'
+                ? 'JDLX Buddy is thinking. Tap to interact.'
+                : 'JDLX Buddy. Tap to play, triple-tap to flip, or grab and toss against walls!'
+
+  return (
+    <div className="pointer-events-none fixed inset-0 z-[38]" aria-live="polite">
+      {climbProp && (
+        <div
+          className="jb-climb-prop"
+          aria-hidden="true"
+          style={{
+            left: climbProp.x,
+            top: climbProp.topY,
+            height: climbProp.height,
+          }}
+        >
+          <div className={climbProp.kind === 'ladder' ? 'jb-climb-ladder' : 'jb-climb-rope'} />
+        </div>
+      )}
+      {(particles.length > 0 || impactRings.length > 0) && (
+        <div className="jb-dust-layer" aria-hidden="true">
+          {impactRings.map((r) => (
+            <span
+              key={r.id}
+              className="jb-impact-ring"
+              style={{ '--ix': `${r.x}px`, '--iy': `${r.y}px` }}
+            />
+          ))}
+          {particles.map((p) => (
+            <span
+              key={p.id}
+              className={`jb-particle ${
+                p.kind === 'heart'
+                  ? 'jb-particle-heart'
+                  : p.kind === 'star'
+                    ? 'jb-particle-star'
+                    : p.kind === 'sparkle'
+                      ? 'jb-particle-sparkle'
+                      : 'jb-particle-dust'
+              }`}
+              style={{
+                '--px': `${p.x}px`,
+                '--py': `${p.y}px`,
+                '--dx': `${p.dx}px`,
+                '--dy': `${p.dy}px`,
+              }}
+            />
+          ))}
+        </div>
+      )}
+
+      {/* Transform is owned exclusively by applyBodyDom() so React re-renders never snap rAF backwards */}
+      <div
+        ref={actorRef}
+        className="jb-roam-track-actor"
+        style={{
+          width: spriteSize,
+          height: spriteSize,
+        }}
+      >
+        <div ref={squashRef} className="jb-physics-squash">
+          <button
+            type="button"
+            onClick={handleTap}
+            onPointerDown={onPointerDown}
+            onPointerMove={onPointerMove}
+            onPointerUp={finishDrag}
+            onPointerCancel={finishDrag}
+            aria-label={stateLabel}
+            title="Tap to play · Triple-tap to flip · Grab & slam anywhere!"
+            className="jb-hitbox"
+            style={{ width: spriteSize, height: spriteSize }}
+          >
+            <JdlxBuddySvg
+              state={buddyState}
+              expression={expression}
+              costumeId={prefs?.costumeId}
+              accessories={accessories}
+              motionIntensity={effectiveMotion}
+              facing={facing}
+              size={spriteSize}
+              paused={!pageVisible}
+            />
+          </button>
+        </div>
+      </div>
+
+      {touchBubble && !activeHint && (
+        <span
+          role="status"
+          style={{ left: speechLeft, top: speechTop }}
+          className={`jb-touch-pop pointer-events-none fixed z-[39] max-w-[188px] truncate whitespace-nowrap rounded-full border px-2.5 py-1 text-[10.5px] font-bold shadow-md ${
+            isLight
+              ? 'border-amber-200 bg-white/95 text-slate-900'
+              : 'border-amber-400/35 bg-[#171a21]/95 text-amber-200'
+          }`}
+        >
+          {touchBubble}
+        </span>
+      )}
+
+      {activeHint && hintsEnabled && (
+        <div
+          role="status"
+          aria-label={activeHint.title}
+          className={`jb-tooltip pointer-events-auto fixed rounded-2xl border p-3 shadow-xl backdrop-blur-md ${
+            isLight
+              ? 'border-amber-200/90 bg-white/95 text-slate-900 shadow-slate-900/10'
+              : 'border-amber-400/25 bg-[#15181f]/95 text-white shadow-black/50'
+          }`}
+          style={{
+            left: tooltipRect.left,
+            top: tooltipTop,
+            width: tooltipRect.width,
+          }}
+        >
+          <div className="flex items-start justify-between gap-2">
+            <p className={`text-[12px] font-bold leading-snug ${isLight ? 'text-slate-900' : 'text-amber-200'}`}>
+              {activeHint.title}
+            </p>
+            <button
+              type="button"
+              onClick={() => closeHint(false)}
+              aria-label="Dismiss tip"
+              className={`-mr-1 -mt-1 flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors ${
+                isLight ? 'text-slate-400 hover:bg-slate-100 hover:text-slate-700' : 'text-zinc-500 hover:bg-white/10 hover:text-white'
+              }`}
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <p className={`mt-1 text-[11px] leading-relaxed ${isLight ? 'text-slate-600' : 'text-zinc-300'}`}>
+            {activeHint.body}
+          </p>
+          <div className="mt-2.5 flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => closeHint(true)}
+              className={`cursor-pointer text-[10.5px] font-semibold transition-colors hover:underline ${
+                isLight ? 'text-slate-500 hover:text-slate-800' : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              Don&apos;t show again
+            </button>
+            <button
+              type="button"
+              onClick={() => closeHint(false)}
+              className="cursor-pointer rounded-full bg-amber-400 px-3 py-1 text-[10.5px] font-bold text-[#171204] transition-transform active:scale-95 hover:bg-amber-300"
+            >
+              {activeHint.ctaLabel || 'Got it'}
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+export default memo(JdlxBuddy)

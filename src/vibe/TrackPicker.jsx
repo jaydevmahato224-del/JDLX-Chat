@@ -3,6 +3,7 @@ import { ChevronRight, Search } from 'lucide-react'
 import { useChatStore } from '../store/useChatStore'
 import VibeArtwork from './VibeArtwork'
 import { fetchVibeTracks } from './vibeApi'
+import { supportsYouTubeUse } from './socialCore'
 
 const tags = { fresh: 'fresh', chilling: 'chill', sleepy: 'relaxing', busy: 'focus', energetic: 'energetic',
   stressed: 'calm', need_space: 'lofi', happy: 'happy', low: 'relaxing', celebrating: 'dance', vibing: 'groove' }
@@ -15,7 +16,7 @@ export default function TrackPicker({ use, mood, choose, light, favourites, toge
   const [result, setResult] = useState({})
   const [reload, setReload] = useState(0)
   const youtubeEnabled = useChatStore(s => Boolean(s.featureFlags?.music_youtube))
-  const youtubeSupportedForUse = !['mood', 'profile', 'status'].includes(use)
+  const youtubeSupportedForUse = supportsYouTubeUse(use)
   const tag = !query && mood && (tags[mood.mood_key] || mood.mood_key)
   useEffect(() => {
     const ctrl = new AbortController()

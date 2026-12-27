@@ -213,7 +213,7 @@ test('VibePage renders 3-dot button and VibeStreamSettingsModal renders all cont
   assert.match(modalDark, /Stream &amp; quality/)
   assert.match(modalDark, /Video quality/)
   assert.match(modalDark, /Auto-lower on slow internet/)
-  assert.match(modalDark, /Data saver \(240p cap\)/)
+  assert.match(modalDark, /Data saver \(240p target\)/)
   assert.match(modalDark, /Autoplay next track/)
   assert.match(modalDark, /Mute playback/)
   assert.match(modalDark, /Audio playback speed/)

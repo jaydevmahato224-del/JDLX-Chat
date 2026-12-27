@@ -35,10 +35,10 @@ function makeMemoryStorage() {
   }
 }
 
-test('surface default modes map Vibe -> dock, room -> dock, list -> floating', () => {
+test('Vibe, room and chat list all dock by default', () => {
   assert.equal(defaultModeForSurface('vibe'), 'dock')
   assert.equal(defaultModeForSurface('room'), 'dock')
-  assert.equal(defaultModeForSurface('list'), 'floating')
+  assert.equal(defaultModeForSurface('list'), 'dock')
   assert.equal(defaultModeForSurface(null), 'dock')
 })
 
@@ -198,13 +198,13 @@ test('adaptive VibeYouTubeHost renders surface-specific UI and removes duplicate
   })
   const stateBefore = mod.vibePlayer.getState()
 
-  // Chat list defaults to freely movable floating player with external resize footer below iframe
+  // Chat list starts in the header, retaining an explicit pop-out control.
   const listHtml = renderComponent(mod.Host, { surface: 'list', isLight: false })
   assert.match(listHtml, /data-surface="list"/)
-  assert.match(listHtml, /data-mode="floating"/)
+  assert.match(listHtml, /data-mode="dock"/)
   assert.match(listHtml, /data-drag-handle="true"/)
-  assert.match(listHtml, /jdlx-yt-resize-footer/)
-  assert.ok(listHtml.indexOf('jdlx-yt-resize-footer') > listHtml.indexOf('jdlx-yt-frame-wrap'))
+  assert.match(listHtml, /Float YouTube player/)
+  assert.doesNotMatch(listHtml, /jdlx-yt-resize-footer/)
 
   // Navigating between list, room, and vibe leaves playback state untouched
   renderComponent(mod.Host, { surface: 'room', isLight: true })
@@ -218,6 +218,17 @@ test('adaptive VibeYouTubeHost renders surface-specific UI and removes duplicate
   // Solo YouTube track suppresses duplicate floating VibeChatPlayer disc
   assert.equal(renderComponent(mod.ChatPlayer, { placement: 'floating' }), '')
   assert.equal(renderComponent(mod.ChatPlayer, { placement: 'header' }), '')
+
+  // Leave restores the parked queue, but there is no live iframe to show.
+  mod.vibePlayer.setRoom({ id: 'shared', together: true })
+  mod.vibePlayer.setRoom(null)
+  assert.equal(mod.vibePlayer.getState().currentTime, 42)
+  assert.equal(mod.vibePlayer.getState().status, 'paused')
+  for (const surface of ['list', 'room', 'vibe']) {
+    assert.equal(renderComponent(mod.Host, { surface }), '')
+  }
+  mod.vibePlayer._emit({ status: 'loading' })
+  assert.match(renderComponent(mod.Host, { surface: 'list' }), /Loading YouTube video/)
 
   // B2 track keeps VibeChatPlayer disc intact
   mod.vibePlayer._emit({

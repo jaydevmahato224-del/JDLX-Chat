@@ -414,7 +414,12 @@ def _decode_hrana_value(cell):
     if vtype == "text":
         return cell.get("value", "")
     if vtype == "blob":
-        return base64.b64decode(cell.get("base64", ""))
+        # Hrana can omit trailing '='. Restore padding before decoding, e.g.
+        # when a media cache miss reads the original upload from Turso.
+        encoded = cell.get("base64", "")
+        if not encoded.endswith("="):
+            encoded += "=" * (-len(encoded) % 4)
+        return base64.b64decode(encoded, validate=True)
     return cell.get("value")
 
 

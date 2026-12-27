@@ -1,4 +1,4 @@
-import { memo } from 'react'
+import { memo, useSyncExternalStore } from 'react'
 import {
   Gauge,
   Headphones,
@@ -15,17 +15,25 @@ import toast from 'react-hot-toast'
 import { useDialogA11y } from '../hooks/useDialogA11y'
 import { useChatStore } from '../store/useChatStore'
 import { availableUses } from './socialCore'
-import { openMusic, setRoomVideoQuality, useSocial } from './socialStore'
+import { muteTogether, openMusic, setRoomVideoQuality, useSocial } from './socialStore'
 import { useVibePlayerState, vibePlayer } from './useVibePlayerStore'
 import { VIBE_PLAYBACK_SPEEDS } from './vibePlayerController'
 import { YT_QUALITY_LEVELS, formatYouTubeQuality } from './youtubePlayerAdapter'
 
-function readNetworkSummary(offline) {
-  if (offline) return 'Offline'
+function connection() {
+  return typeof navigator === 'undefined' ? null :
+    navigator.connection || navigator.mozConnection || navigator.webkitConnection
+}
+
+function watchConnection(notify) {
+  const conn = connection()
+  conn?.addEventListener?.('change', notify)
+  return () => conn?.removeEventListener?.('change', notify)
+}
+
+function readNetworkSummary() {
   try {
-    const conn = typeof navigator !== 'undefined'
-      ? navigator.connection || navigator.mozConnection || navigator.webkitConnection || null
-      : null
+    const conn = connection()
     if (!conn) return 'Online'
     const type = String(conn.effectiveType || '').toUpperCase()
     if (conn.saveData) return type ? `${type} · Save Data` : 'Save Data'
@@ -42,6 +50,9 @@ function readNetworkSummary(offline) {
 function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
   const player = useVibePlayerState()
   const room = useSocial((s) => s.room)
+  const away = useSocial(s => s.away)
+  const busy = useSocial(s => s.busy)
+  const network = useSyncExternalStore(watchConnection, readNetworkSummary, readNetworkSummary)
   const uid = useChatStore((s) => s.chatUser?.id)
   const flags = useChatStore((s) => s.featureFlags)
   const dialogRef = useDialogA11y(Boolean(open), onClose, 'h2')
@@ -54,6 +65,7 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
     offline = false,
     videoQuality = 'auto',
     effectiveQuality = 'auto',
+    reportedQuality,
     autoDowngraded = false,
     autoQualityDrop = true,
     dataSaver = false,
@@ -65,6 +77,8 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
 
   const isAdminInTogether = Boolean(room?.mode === 'together' && String(room.host_id) === String(uid))
   const isListenerInTogether = Boolean(room?.mode === 'together' && !isAdminInTogether)
+  const canShareQuality = isAdminInTogether && !away && !room.waiting && !room.held
+  const displayedSpeed = room ? 1 : playbackSpeed
   const isYouTube = currentTrack?.playback_provider === 'youtube' || room?.track?.playback_provider === 'youtube'
   const isMuted = Boolean(streamMuted || mutedByAutoplay)
   const socialUses = availableUses(flags)
@@ -74,7 +88,7 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
       ? `Auto · ${formatYouTubeQuality(effectiveQuality)}`
       : 'Auto')
     : formatYouTubeQuality(videoQuality)
-  const networkSummary = readNetworkSummary(offline)
+  const networkSummary = offline ? 'Offline' : network
   const sourceLabel = !currentTrack
     ? (room ? 'Shared room' : 'No track active')
     : currentTrack.playback_provider === 'youtube'
@@ -92,6 +106,8 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
   const toggleMute = () => {
     if (mutedByAutoplay && !streamMuted) {
       vibePlayer.unmuteAutoplay()
+    } else if (room?.mode === 'together') {
+      muteTogether()
     } else {
       vibePlayer.setStreamMuted(!streamMuted)
     }
@@ -144,8 +160,8 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
               <strong>{sourceLabel}</strong>
             </div>
             <div className="vd-stream-status-item">
-              <small>Video quality</small>
-              <strong>{activeQualityLabel}{autoDowngraded ? ' · smooth' : ''}</strong>
+              <small>{isYouTube && reportedQuality ? 'YouTube reports' : 'Preferred quality'}</small>
+              <strong>{isYouTube && reportedQuality ? formatYouTubeQuality(reportedQuality) : activeQualityLabel}</strong>
             </div>
             <div className="vd-stream-status-item">
               <small>Network</small>
@@ -168,6 +184,7 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
                   type="button"
                   className="vd-stream-chip"
                   aria-pressed={videoQuality === level.value}
+                  disabled={canShareQuality && busy}
                   onClick={() => selectQuality(level.value)}
                 >
                   {level.label}
@@ -175,11 +192,14 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
               ))}
             </div>
             <small className="vd-stream-note">
-              {isAdminInTogether
-                ? 'Sets room video quality for Vibe Together (YouTube caps final adaptive bitrate).'
+              {canShareQuality
+                ? 'Shares your preference with the room. '
+                : isAdminInTogether
+                  ? 'Local only until both listeners return to the chat. '
                 : isListenerInTogether
-                  ? `Admin set ${formatYouTubeQuality(room?.video_quality || 'auto')}. Choosing a level adjusts your device only.`
-                  : 'Used for YouTube video streams. YouTube treats the selected level as a quality cap.'}
+                  ? `Admin set ${formatYouTubeQuality(room?.video_quality || 'auto')}. Adjusts this device only. `
+                  : ''}
+              YouTube chooses the final resolution. For manual control, use Settings → Quality in the video.
             </small>
           </div>
 
@@ -187,7 +207,7 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
             <label className="vd-stream-switch">
               <span>
                 <strong>Auto-lower on slow internet</strong>
-                <small>Steps quality down when buffering or on 2G/3G</small>
+                <small>On Auto, request lower quality when buffering or on 2G/3G</small>
               </span>
               <input
                 type="checkbox"
@@ -199,8 +219,8 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
 
             <label className="vd-stream-switch">
               <span>
-                <strong>Data saver (240p cap)</strong>
-                <small>Lowers mobile data use when quality is on Auto</small>
+                <strong>Data saver (240p target)</strong>
+                <small>On Auto, prefer 240p or lower</small>
               </span>
               <input
                 type="checkbox"
@@ -213,12 +233,12 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
             <label className="vd-stream-switch">
               <span>
                 <strong>Autoplay next track</strong>
-                <small>{room ? 'Controlled by room host while listening together' : 'Play the next song in queue automatically'}</small>
+                <small>{room ? 'Follows the shared queue while listening together' : 'Play the next song in queue automatically'}</small>
               </span>
               <input
                 type="checkbox"
                 role="switch"
-                checked={autoPlayNext}
+                checked={room ? true : autoPlayNext}
                 disabled={Boolean(room)}
                 onChange={(e) => vibePlayer.setAutoPlayNext(e.target.checked)}
               />
@@ -244,7 +264,7 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
                 <Gauge size={14} aria-hidden="true" />
                 <span>Audio playback speed</span>
               </strong>
-              <span className="vd-stream-badge">{playbackSpeed}×</span>
+              <span className="vd-stream-badge">{displayedSpeed}×</span>
             </div>
             <div className="vd-stream-chips">
               {VIBE_PLAYBACK_SPEEDS.map((speed) => (
@@ -253,7 +273,7 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
                   type="button"
                   className="vd-stream-chip"
                   disabled={Boolean(room) || isYouTube}
-                  aria-pressed={playbackSpeed === speed}
+                  aria-pressed={displayedSpeed === speed}
                   onClick={() => vibePlayer.setPlaybackSpeed(speed)}
                 >
                   {speed}×
@@ -325,6 +345,7 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
               type="button"
               className="vd-stream-action-btn"
               onClick={resetDefaults}
+              disabled={canShareQuality && busy}
             >
               <RotateCcw size={15} aria-hidden="true" />
               <span>Reset defaults</span>

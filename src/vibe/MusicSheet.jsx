@@ -225,6 +225,7 @@ export default function MusicSheet({ panel, light, targets, activeChat, activeCh
   const mood = useChatStore(s => s.myMood)
   const room = useSocial(s => s.room)
   const busy = useSocial(s => s.busy)
+  const { currentTrack, status } = useVibeCatalogueState()
   const uses = availableUses(flags, track)
   const pair = room?.mode === 'together'
   const together = panel.together || view === 'together' || view === 'togetherConfirm' || (view === 'room' && pair)
@@ -255,7 +256,9 @@ export default function MusicSheet({ panel, light, targets, activeChat, activeCh
     openMusic(use === 'share' ? 'send' : use, { track, ...back })
   }
   if (starting && !inChat) return null
-  const ytRoomOpen = room?.track?.playback_provider === 'youtube' && ['room', 'change', 'enqueue', 'invite', 'switch', 'actions'].includes(view)
+  const ytRoomOpen = room?.track?.playback_provider === 'youtube' &&
+    currentTrack?.id === room.track_id && (status !== 'paused' || vibePlayer.hasYouTubePlayer()) &&
+    ['room', 'change', 'enqueue', 'invite', 'switch', 'actions'].includes(view)
   return <div className="vs-backdrop" data-yt-room={ytRoomOpen ? 'true' : undefined} onClick={e => { if (e.target === e.currentTarget) closeMusic() }}>
     <section ref={ref} className="vs-sheet vs-theme" data-theme={light ? 'light' : 'dark'} data-view={view}
       role="dialog" aria-modal="true" aria-labelledby="vs-heading" tabIndex={-1}>
@@ -287,13 +290,14 @@ export default function MusicSheet({ panel, light, targets, activeChat, activeCh
             openMusic(null)
             const current = vibePlayer.getState()
             if (current.currentTrack?.id !== track.id) vibePlayer.playTrack(track, [track])
-            else if (current.status !== 'playing') vibePlayer.togglePlayPause()
+            else if (current.status === 'error') vibePlayer.retryCurrent()
+            else if (current.status === 'paused' || current.status === 'idle') vibePlayer.togglePlayPause()
             vibePlayer.setSheetOpen(true)
           }}>Play in Vibe</Option>}
           {uses.map(use => {
             const [Icon, label] = actions[use]
             if (use === 'listen' && pair) return null
-            if (use === 'listen' && room && room.host_id === uid && room.track_id !== track.id) {
+            if (use === 'listen' && room && String(room.host_id) === String(uid) && room.track_id !== track.id) {
               return <Option key={use} icon={Headphones} disabled={busy} onClick={() =>
                 command('change', { track_id: track.id }).then(() => openMusic('room')).catch(fail)
               }>Change room song</Option>

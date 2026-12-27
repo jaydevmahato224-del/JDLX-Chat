@@ -222,6 +222,7 @@ export class YouTubePlayerAdapter {
     this._muted = false
     this._volume = 1 // Normalized 0..1 float; mapped to 0..100 for YouTube.
     this._state = 'idle' // idle | loading | ready | buffering | playing | paused | ended | cued | error
+    this._pauseTimer = null
     this._listeners = new Map()
     this._pendingCall = null
     this._autoplayPending = false
@@ -328,9 +329,15 @@ export class YouTubePlayerAdapter {
     } catch { /* ignore unsupported iframe attribute access */ }
   }
 
+  _cancelPendingPause() {
+    clearTimeout(this._pauseTimer)
+    this._pauseTimer = null
+  }
+
   _handleStateChange(event) {
     if (this._destroyed) return
     const code = event?.data
+    if (code !== YT_STATE.PAUSED) this._cancelPendingPause()
     const now = Date.now()
     if (code === YT_STATE.PLAYING) {
       const external = now > this._suppressExternalPlayUntil
@@ -340,11 +347,19 @@ export class YouTubePlayerAdapter {
       this._state = 'playing'
       this._emit('playing', { videoId: this._videoId, external })
     } else if (code === YT_STATE.PAUSED) {
+      // Seeking and switching quality can report PAUSED just before BUFFERING.
+      // Wait for a stable native pause before closing the list player or
+      // broadcasting it to a partner. Explicit pause() stays immediate.
+      if (this._pauseTimer || this._autoplayPending) return
       const external = now > this._suppressExternalPauseUntil && this._state === 'playing'
       this._suppressExternalPauseUntil = 0
-      if (this._state === 'playing') this._autoplayPending = false
-      this._state = 'paused'
-      this._emit('paused', { videoId: this._videoId, external })
+      const paused = () => {
+        this._pauseTimer = null
+        this._state = 'paused'
+        this._emit('paused', { videoId: this._videoId, external })
+      }
+      if (external) this._pauseTimer = setTimeout(paused, 350)
+      else paused()
     } else if (code === YT_STATE.BUFFERING) {
       this._state = 'buffering'
       this._emit('buffering', { videoId: this._videoId })
@@ -376,6 +391,7 @@ export class YouTubePlayerAdapter {
   }
 
   _handleError(event) {
+    this._cancelPendingPause()
     if (this._destroyed) return
     this._autoplayPending = false
     const rawCode = Number(event?.data)
@@ -393,6 +409,8 @@ export class YouTubePlayerAdapter {
     const safeStart = Math.max(0, Number.isFinite(Number(startSeconds)) ? Number(startSeconds) : 0)
     const shouldAutoplay = Boolean(autoplay)
 
+    this._cancelPendingPause()
+    this._suppressExternalPauseUntil = 0
     const token = ++this._loadToken
     this._videoId = safeId
     this._state = 'loading'
@@ -446,7 +464,7 @@ export class YouTubePlayerAdapter {
       iv_load_policy: 3,
       enablejsapi: 1,
       ...(this._origin ? { origin: this._origin } : {}),
-      autoplay: shouldAutoplay ? 1 : 0,
+      autoplay: this._pendingCall?.autoplay ? 1 : 0,
       ...(safeStart > 0 ? { start: Math.floor(safeStart) } : {}),
     }
 
@@ -507,6 +525,9 @@ export class YouTubePlayerAdapter {
   }
 
   play() {
+    this._cancelPendingPause()
+    this._suppressExternalPauseUntil = 0
+    if (this._pendingCall) this._pendingCall.autoplay = true
     this._autoplayPending = true
     this._autoplayRetried = false
     this._suppressExternalPlayUntil = Date.now() + 2000
@@ -515,6 +536,8 @@ export class YouTubePlayerAdapter {
   }
 
   pause() {
+    this._cancelPendingPause()
+    if (this._pendingCall) this._pendingCall.autoplay = false
     this._autoplayPending = false
     this._suppressExternalPauseUntil = Date.now() + 1500
     if (this._destroyed || !this._player || !this._ready) return
@@ -589,6 +612,7 @@ export class YouTubePlayerAdapter {
 
   destroy() {
     if (this._destroyed) return
+    this._cancelPendingPause()
     this._destroyed = true
     this._loadToken += 1
     this._ready = false

@@ -86,6 +86,7 @@ const INITIAL_STATE = Object.freeze({
   sheetOpen: false,
   videoQuality: 'auto',
   effectiveQuality: 'auto',
+  reportedQuality: null,
   availableQualities: [],
   autoDowngraded: false,
   mutedByAutoplay: false,
@@ -166,6 +167,7 @@ export class VibePlayerController {
     this._autoMutedForPlay = false
     this._autoMuteRetriedForToken = -1
     this._videoQuality = savedPrefs.videoQuality
+    this._personalQuality = savedPrefs.videoQuality
     this._autoQualityDrop = savedPrefs.autoQualityDrop
     this._dataSaver = savedPrefs.dataSaver
     this._playbackSpeed = savedPrefs.playbackSpeed
@@ -199,6 +201,9 @@ export class VibePlayerController {
 
     this._onOnline = () => this._handleOnline()
     this._onOffline = () => this._handleOffline()
+    this._onConnectionChange = () => {
+      if (this._videoQuality === 'auto' && this._autoQualityDrop) this._refreshAutoQuality()
+    }
     this._onSessionExpired = () => {
       this._parked = null
       this._clearRoomAudio()
@@ -219,6 +224,10 @@ export class VibePlayerController {
     this._addWindowListener('online', this._onOnline)
     this._addWindowListener('offline', this._onOffline)
     this._addWindowListener('jdlx:chat-session-expired', this._onSessionExpired)
+    try {
+      this._connection = this._getNetworkConnection?.()
+      this._connection?.addEventListener?.('change', this._onConnectionChange)
+    } catch { /* connection information is optional */ }
   }
 
   destroy() {
@@ -228,6 +237,7 @@ export class VibePlayerController {
       this._removeWindowListener('online', this._onOnline)
       this._removeWindowListener('offline', this._onOffline)
       this._removeWindowListener('jdlx:chat-session-expired', this._onSessionExpired)
+      this._connection?.removeEventListener?.('change', this._onConnectionChange)
     }
     this._listeners.clear()
   }
@@ -317,6 +327,10 @@ export class VibePlayerController {
     return this._audio
   }
 
+  hasYouTubePlayer() {
+    return Boolean(this._youtube && !this._youtube.isDestroyed?.())
+  }
+
   setYouTubeContainer(container) {
     if (this._youtubeContainer === container) return
     // Tear down any existing adapter bound to a previous DOM node to prevent
@@ -365,7 +379,7 @@ export class VibePlayerController {
     try {
       const storage = this._getStorage?.()
       storage?.setItem?.(STREAM_PREFS_STORAGE_KEY, JSON.stringify({
-        videoQuality: this._videoQuality,
+        videoQuality: this._personalQuality,
         autoQualityDrop: this._autoQualityDrop,
         dataSaver: this._dataSaver,
         playbackSpeed: this._playbackSpeed,
@@ -424,7 +438,10 @@ export class VibePlayerController {
     if (this._youtube) {
       try { this._youtube.setPlaybackQuality?.(target) } catch { /* ignore */ }
     }
-    if (!fromRoom) this._persistStreamPrefs()
+    if (!fromRoom) {
+      this._personalQuality = normalized
+      this._persistStreamPrefs()
+    }
     this._emit({
       videoQuality: normalized,
       effectiveQuality: target,
@@ -432,9 +449,8 @@ export class VibePlayerController {
     })
   }
 
-  setAutoQualityDrop(enabled) {
-    this._autoQualityDrop = Boolean(enabled)
-    if (!this._autoQualityDrop && this._youtubeBufferTimer) {
+  _refreshAutoQuality() {
+    if (this._youtubeBufferTimer) {
       clearTimeout(this._youtubeBufferTimer)
       this._youtubeBufferTimer = null
     }
@@ -447,30 +463,24 @@ export class VibePlayerController {
         try { this._youtube.setPlaybackQuality?.(target) } catch { /* ignore */ }
       }
     }
-    this._persistStreamPrefs()
     this._emit({
       autoQualityDrop: this._autoQualityDrop,
+      dataSaver: this._dataSaver,
       effectiveQuality: this._effectiveQuality,
       autoDowngraded: this._autoDowngraded,
     })
   }
 
+  setAutoQualityDrop(enabled) {
+    this._autoQualityDrop = Boolean(enabled)
+    this._refreshAutoQuality()
+    this._persistStreamPrefs()
+  }
+
   setDataSaver(enabled) {
     this._dataSaver = Boolean(enabled)
-    if (this._videoQuality === 'auto') {
-      const target = this._resolveNetworkInitialQuality()
-      this._effectiveQuality = target
-      this._autoDowngraded = target !== 'auto'
-      if (this._youtube) {
-        try { this._youtube.setPlaybackQuality?.(target) } catch { /* ignore */ }
-      }
-    }
+    this._refreshAutoQuality()
     this._persistStreamPrefs()
-    this._emit({
-      dataSaver: this._dataSaver,
-      effectiveQuality: this._effectiveQuality,
-      autoDowngraded: this._autoDowngraded,
-    })
   }
 
   setPlaybackSpeed(speed) {
@@ -509,12 +519,13 @@ export class VibePlayerController {
 
   resetStreamPreferences() {
     this._videoQuality = 'auto'
+    this._personalQuality = 'auto'
     this._autoQualityDrop = true
     this._dataSaver = false
     this._playbackSpeed = 1
     this._autoPlayNext = true
     this._streamMuted = false
-    this._youtubeMuted = false
+    this._youtubeMuted = Boolean(this._room?.muted)
     this._autoMutedForPlay = false
     this._bufferEvents = []
     this._lastAutoDowngradeAt = 0
@@ -605,7 +616,7 @@ export class VibePlayerController {
   }
 
   _ensureYouTubeAdapter() {
-    if (this._youtube && !this._youtube.isDestroyed?.()) {
+    if (this.hasYouTubePlayer()) {
       return this._youtube
     }
     if (!this._youtubeContainer) return null
@@ -630,8 +641,11 @@ export class VibePlayerController {
         patch.availableQualities = payload.availableQualities
       }
       if (payload?.quality && payload.quality !== 'auto' && payload.rawQuality !== 'unknown') {
-        this._effectiveQuality = payload.quality
-        patch.effectiveQuality = payload.quality
+        patch.reportedQuality = payload.quality
+        if (this._videoQuality === 'auto' && !this._autoDowngraded) {
+          this._effectiveQuality = payload.quality
+          patch.effectiveQuality = payload.quality
+        }
       }
       if (Object.keys(patch).length > 0) this._emit(patch)
     })
@@ -936,10 +950,14 @@ export class VibePlayerController {
       this._parked = this._beforeStatus || this._queueSnapshot()
       this.stopAndReset()
       this._room = room
-      if (room.together) this._roomVolume = this._audio?.volume > 0 ? this._audio.volume : 1
+      if (room.together) {
+        this._roomVolume = this._audio?.volume > 0 ? this._audio.volume : 1
+        this.muteRoom(room.muted ?? this._streamMuted)
+      }
     } else if (this._room) {
       this._clearRoomAudio()
       this._room = null
+      this._videoQuality = this._personalQuality
       this.stopAndReset()
       if (this._parked) this._emit({ ...this._parked, status: this._parked.currentTrack ? 'paused' : 'idle' })
       this._parked = null
@@ -1225,6 +1243,7 @@ export class VibePlayerController {
     }
 
     const targetIsYouTube = isYouTubeTrack(track)
+    this._autoMutedForPlay = false
     this._activeProvider = targetIsYouTube ? 'youtube' : 'b2'
 
     // Never allow simultaneous B2 and YouTube audio playback.
@@ -1247,6 +1266,8 @@ export class VibePlayerController {
       duration: knownDur,
       currentTime: startSeconds,
       status: 'loading',
+      mutedByAutoplay: false,
+      reportedQuality: null,
       error: null,
       offline: false,
     })
@@ -1352,7 +1373,8 @@ export class VibePlayerController {
     const track = this._state.currentTrack
     if (!track || (track.social && this._socialSuspended)) return
     if (this._state.status === 'playing' || this._state.status === 'buffering' || this._state.status === 'loading') {
-      this.pause()
+      // Room callers request a resume. A second sync must never toggle it off.
+      if (!fromRoom) this.pause()
       return
     }
     if (!this._getOnline()) {

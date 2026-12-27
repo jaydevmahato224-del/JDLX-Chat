@@ -31,11 +31,17 @@ export function musicReference(text) {
   return { kind: match[2], id: match[3], note: match[4] || '' }
 }
 
+// These features use the audio-only profile and status endpoints.
+export function supportsYouTubeUse(use) {
+  return !['mood', 'profile', 'status'].includes(use)
+}
+
 export function availableUses(flags, track) {
   const rights = track?.permissions
   return ['share', 'mood', 'profile', 'listen', 'status'].filter(use =>
     flags?.['music_' + use] && (use !== 'mood' || flags.mood_connect !== false)
     && (use !== 'status' || flags.status_stories !== false)
+    && (track?.playback_provider !== 'youtube' || supportsYouTubeUse(use))
     && (!track || (rights?.stream && rights.reference && (use === 'share' || rights[use]))))
 }
 
@@ -66,10 +72,8 @@ export const TOGETHER_SEEK_COOLDOWN_MS = 6000
 export const TOGETHER_BIG_JUMP_SECONDS = 6
 
 export function togetherTarget(room, localNow, delayMs = TOGETHER_SYNC_DELAY_MS) {
-  const base = roomPosition(room, localNow)
-  // A paused room resumes from its stored position, not behind it.
-  if (!room?.playing || !(delayMs > 0)) return base
-  return Math.max(0, base - delayMs / 1000)
+  // Delay the clock before clamping to the start and end of the track.
+  return roomPosition(room, localNow - (delayMs > 0 ? delayMs : 0))
 }
 
 // Keep a shared room smooth on unstable streams: seek only for a real error

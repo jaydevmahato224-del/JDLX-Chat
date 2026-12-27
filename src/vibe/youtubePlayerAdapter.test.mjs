@@ -291,3 +291,48 @@ test('autoplay calls playVideo on ready, skips pre-play unMute, retries once on 
   cueOptions.events.onReady()
   assert.deepEqual(cuePlayer.calls.filter((c) => c[0] !== 'setPlaybackQualityRange' && c[0] !== 'setPlaybackQuality'), [['setVolume', 100], ['unMute']])
 })
+
+test('pausing during YouTube startup cancels pending autoplay and seeks do not broadcast pause', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const player = createFakeYouTubePlayer()
+  let options
+  const adapter = new YouTubePlayerAdapter({
+    container: {},
+    loadApi: async () => ({ Player: class {} }),
+    createPlayer: (_api, _el, opts) => { options = opts; return player },
+  })
+  const pauses = []
+  adapter.on('paused', event => pauses.push(event.external))
+  const loading = adapter.load(VALID_ID, { autoplay: true })
+  adapter.pause()
+  await loading
+  assert.equal(options.playerVars.autoplay, 0)
+  options.events.onReady()
+  options.events.onStateChange({ data: YT_STATE.CUED })
+  assert.equal(player.calls.some(([name]) => name === 'playVideo'), false)
+  const emit = data => options.events.onStateChange({ data })
+  adapter.play()
+  emit(YT_STATE.PLAYING)
+  adapter.seekTo(10)
+  emit(YT_STATE.PAUSED)
+  emit(YT_STATE.BUFFERING)
+  t.mock.timers.tick(1000)
+  assert.deepEqual(pauses, [])
+  emit(YT_STATE.PLAYING)
+  emit(YT_STATE.PAUSED)
+  emit(YT_STATE.PLAYING)
+  t.mock.timers.tick(500)
+  assert.deepEqual(pauses, [])
+  emit(YT_STATE.PAUSED)
+  t.mock.timers.tick(500)
+  assert.deepEqual(pauses, [true])
+  emit(YT_STATE.PLAYING)
+  adapter.pause()
+  emit(YT_STATE.PAUSED)
+  assert.deepEqual(pauses, [true, false])
+  emit(YT_STATE.PLAYING)
+  emit(YT_STATE.PAUSED)
+  adapter.destroy()
+  t.mock.timers.tick(500)
+  assert.deepEqual(pauses, [true, false])
+})
