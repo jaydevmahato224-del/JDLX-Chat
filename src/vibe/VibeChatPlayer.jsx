@@ -4,6 +4,7 @@ import { registerVibeOverlay } from './vibeNavHelpers'
 import { openMusic, useSocial } from './socialStore'
 import { useVibeCatalogueState, useVibePlayerState, vibePlayer } from './useVibePlayerStore'
 import { formatSeconds } from './vibeHelpers'
+import PageLoader from '../components/CircularLoader'
 
 const PlayerSheet = lazy(() => import('./VibePlayerSheet'))
 
@@ -19,7 +20,7 @@ export function VibeChatSheet({ isLight, dismissRef, onTogether }) {
     })
   }, [visible, dismissRef])
   if (!visible) return null
-  return <Suspense fallback={null}><PlayerSheet isLight={isLight} onTogether={onTogether} /></Suspense>
+  return <Suspense fallback={<PageLoader isDark={!isLight} label="Opening player…" overlay zIndexClass="z-[60]" />}><PlayerSheet isLight={isLight} onTogether={onTogether} /></Suspense>
 }
 
 // The reflective disc is also the loading and broken-cover fallback.

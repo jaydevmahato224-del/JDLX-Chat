@@ -7,6 +7,7 @@ import { registerNativeBackHandler } from '../utils/nativeBackHandler'
 import { closeMusic, monitorRoom, openMusic, resetSocial, suspendRoom, useSocial } from './socialStore'
 import { vibePlayer } from './useVibePlayerStore'
 import { resolveMusic } from './vibeApi'
+import PageLoader from '../components/CircularLoader'
 
 const Sheet = lazy(() => import('./MusicSheet'))
 const Composer = lazy(() => import('../components/StatusComposerModal'))
@@ -89,7 +90,7 @@ export default function SocialHost({ suspended, light, activeChat, recording, ..
     }
   }, [uid])
   if (!panel || hardStop || outOfScope || (away && ['room','enqueue','change'].includes(panel.view))) return null
-  return <Suspense fallback={<div className="vs-loading" role="status">Opening Vibe…</div>}>
+  return <Suspense fallback={<PageLoader isDark={!light} label="Opening…" overlay zIndexClass="z-[182]" />}>
     {panel.view === 'status' ? <Composer open isLight={light} initialTrack={panel.track} onClose={() => openMusic(null)} />
       : <Sheet key={panel.view} panel={panel} light={light} activeChat={recording ? null : activeChat} {...props} />}
   </Suspense>

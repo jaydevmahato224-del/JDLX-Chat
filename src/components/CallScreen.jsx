@@ -1472,9 +1472,21 @@ export default function CallScreen({ nickname }) {
           <div className="flex min-h-full flex-col items-center justify-center py-5 sm:py-7 px-4 sm:px-6">
           {/* Peer avatar + live connection indicator */}
           <div className="relative w-full aspect-square max-w-[190px] sm:max-w-[220px] mx-auto mb-4 sm:mb-5">
-            <span aria-hidden="true" className="absolute -inset-4 rounded-full border border-emerald-500/25 bg-emerald-500/5 animate-ping" style={{ animationDuration: '2.2s' }} />
-            <span aria-hidden="true" className="absolute -inset-2 rounded-full border border-amber-400/25 bg-amber-400/5 animate-pulse" />
-            <div className="relative z-10 h-full w-full overflow-hidden rounded-full shadow-2xl shadow-black/50">
+            <span
+              aria-hidden="true"
+              className={`pointer-events-none absolute -inset-5 rounded-full blur-2xl ${
+                isLight ? 'bg-amber-300/25' : 'bg-amber-400/[0.12]'
+              }`}
+            />
+            <span
+              aria-hidden="true"
+              className={`pointer-events-none absolute -inset-2.5 rounded-full border ${
+                isLight ? 'border-amber-500/25 bg-amber-500/[0.03]' : 'border-amber-400/20 bg-amber-400/[0.03]'
+              }`}
+            />
+            <div className={`relative z-10 h-full w-full overflow-hidden rounded-full ${
+              isLight ? 'shadow-[0_20px_44px_-16px_rgba(15,23,42,0.22)]' : 'shadow-2xl shadow-black/50'
+            }`}>
               <PeerAvatarCircle
                 avatarUrl={peerAvatar}
                 peerName={peerName}

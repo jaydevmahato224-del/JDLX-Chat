@@ -1,72 +1,113 @@
-/* Scoped animations & polish for the JDLX Chat Welcome landing view.
- * All animations are GPU-composited (transform / opacity only) and disabled
- * automatically under prefers-reduced-motion. */
+/* Full-bleed native-APK Welcome & Auth animations for JDLX Chat.
+ * All animations are GPU-composited (transform / opacity only) with nested
+ * pop-out -> float wrappers for glitch-free playback across all WebViews,
+ * and fully disabled under prefers-reduced-motion. */
 
 @keyframes jdlxWelcomeAura {
   0%, 100% {
-    opacity: 0.68;
-    transform: translate(-50%, 0) scale(0.95);
+    opacity: 0.72;
+    transform: translate3d(-50%, 0, 0) scale(0.95);
   }
   50% {
     opacity: 1;
-    transform: translate(-50%, -6px) scale(1.06);
-  }
-}
-
-@keyframes jdlxWelcomeRipple {
-  0% {
-    opacity: 0.55;
-    transform: scale(0.92);
-  }
-  100% {
-    opacity: 0;
-    transform: scale(1.52);
+    transform: translate3d(-50%, -8px, 0) scale(1.06);
   }
 }
 
 @keyframes jdlxWelcomeEmblemIn {
   0% {
     opacity: 0;
-    transform: scale(0.84) translateY(10px);
+    transform: scale(0.68) translate3d(0, 12px, 0);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.04) translate3d(0, -2px, 0);
   }
   100% {
     opacity: 1;
-    transform: scale(1) translateY(0);
+    transform: scale(1) translate3d(0, 0, 0);
+  }
+}
+
+/* Pop out radially from behind the app logo with crisp spring overshoot. */
+@keyframes jdlxWelcomePopFromLogo {
+  0% {
+    opacity: 0;
+    transform: translate3d(var(--pop-x, 0px), var(--pop-y, 0px), 0) scale(0.22);
+  }
+  55% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes jdlxWelcomeFeaturePop {
+  0% {
+    opacity: 0;
+    transform: translate3d(var(--feat-x, 0px), var(--feat-y, -64px), 0) scale(0.3);
+  }
+  45% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
   }
 }
 
 @keyframes jdlxWelcomeRise {
   0% {
     opacity: 0;
-    transform: translateY(16px);
+    transform: translate3d(0, 14px, 0);
   }
   100% {
     opacity: 1;
-    transform: translateY(0);
+    transform: translate3d(0, 0, 0);
   }
 }
 
 @keyframes jdlxWelcomeFloatA {
   0%, 100% {
-    transform: translateY(0) rotate(-3deg);
+    transform: translate3d(0, 0, 0) rotate(-4deg);
   }
   50% {
-    transform: translateY(-7px) rotate(0deg);
+    transform: translate3d(0, -6px, 0) rotate(0deg);
   }
 }
 
 @keyframes jdlxWelcomeFloatB {
   0%, 100% {
-    transform: translateY(0) rotate(3deg);
+    transform: translate3d(0, 0, 0) rotate(4deg);
   }
   50% {
-    transform: translateY(-8px) rotate(0deg);
+    transform: translate3d(0, -7px, 0) rotate(-1deg);
+  }
+}
+
+@keyframes jdlxWelcomeFloatC {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(2deg);
+  }
+  50% {
+    transform: translate3d(0, -5px, 0) rotate(-3deg);
+  }
+}
+
+@keyframes jdlxWelcomeFloatD {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(-2deg);
+  }
+  50% {
+    transform: translate3d(0, -6px, 0) rotate(3deg);
   }
 }
 
 @keyframes jdlxWelcomeEq {
   0%, 100% {
-    transform: scaleY(0.45);
+    transform: scaleY(0.38);
   }
   50% {
     transform: scaleY(1);
@@ -75,53 +116,64 @@
 
 @keyframes jdlxWelcomeSheen {
   0% {
-    transform: translateX(-160%) skewX(-22deg);
+    transform: translate3d(-170%, 0, 0) skewX(-22deg);
     opacity: 0;
   }
-  20% {
-    opacity: 0.7;
+  18% {
+    opacity: 0.72;
   }
-  55% {
-    transform: translateX(260%) skewX(-22deg);
+  52% {
+    transform: translate3d(280%, 0, 0) skewX(-22deg);
     opacity: 0;
   }
   100% {
-    transform: translateX(260%) skewX(-22deg);
+    transform: translate3d(280%, 0, 0) skewX(-22deg);
     opacity: 0;
   }
 }
 
 .jdlx-welcome-aura {
-  animation: jdlxWelcomeAura 6s ease-in-out infinite;
-}
-
-.jdlx-welcome-ring {
-  animation: jdlxWelcomeRipple 3.2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
-}
-
-.jdlx-welcome-ring-delay {
-  animation-delay: 1.6s;
+  animation: jdlxWelcomeAura 6.5s ease-in-out infinite;
 }
 
 .jdlx-welcome-emblem {
-  animation: jdlxWelcomeEmblemIn 620ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: jdlxWelcomeEmblemIn 600ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .jdlx-welcome-sheen {
-  animation: jdlxWelcomeSheen 4.4s cubic-bezier(0.22, 1, 0.36, 1) 0.5s infinite;
+  animation: jdlxWelcomeSheen 4.6s cubic-bezier(0.22, 1, 0.36, 1) 0.7s infinite;
 }
 
+/* Outer wrappers handle the one-shot pop-out from behind the logo (z-10 < logo z-20). */
+.jdlx-welcome-pop {
+  animation: jdlxWelcomePopFromLogo 680ms cubic-bezier(0.34, 1.56, 0.64, 1) var(--pop-delay, 220ms) both;
+}
+
+/* Inner chips gently bob after emerging, without competing with pop-out transform. */
 .jdlx-welcome-float-a {
-  animation: jdlxWelcomeFloatA 4.2s ease-in-out infinite;
+  animation: jdlxWelcomeFloatA 4.4s ease-in-out 920ms infinite;
 }
 
 .jdlx-welcome-float-b {
-  animation: jdlxWelcomeFloatB 4.8s ease-in-out 0.6s infinite;
+  animation: jdlxWelcomeFloatB 5s ease-in-out 1040ms infinite;
+}
+
+.jdlx-welcome-float-c {
+  animation: jdlxWelcomeFloatC 4.7s ease-in-out 1120ms infinite;
+}
+
+.jdlx-welcome-float-d {
+  animation: jdlxWelcomeFloatD 5.2s ease-in-out 1200ms infinite;
+}
+
+/* Highlighted feature pills pop downward/outward from behind the logo axis. */
+.jdlx-welcome-feat-pop {
+  animation: jdlxWelcomeFeaturePop 640ms cubic-bezier(0.34, 1.48, 0.64, 1) var(--feat-delay, 360ms) both;
 }
 
 .jdlx-welcome-eq-bar {
   transform-origin: bottom center;
-  animation: jdlxWelcomeEq 1.1s ease-in-out infinite;
+  animation: jdlxWelcomeEq 1.08s ease-in-out infinite;
 }
 
 .jdlx-welcome-eq-bar:nth-child(2) {
@@ -133,40 +185,133 @@
 }
 
 .jdlx-welcome-rise-1 {
-  animation: jdlxWelcomeRise 520ms cubic-bezier(0.22, 1, 0.36, 1) 80ms both;
+  animation: jdlxWelcomeRise 480ms cubic-bezier(0.22, 1, 0.36, 1) 180ms both;
 }
 
 .jdlx-welcome-rise-2 {
-  animation: jdlxWelcomeRise 520ms cubic-bezier(0.22, 1, 0.36, 1) 170ms both;
+  animation: jdlxWelcomeRise 480ms cubic-bezier(0.22, 1, 0.36, 1) 260ms both;
 }
 
 .jdlx-welcome-rise-3 {
-  animation: jdlxWelcomeRise 520ms cubic-bezier(0.22, 1, 0.36, 1) 260ms both;
+  animation: jdlxWelcomeRise 500ms cubic-bezier(0.22, 1, 0.36, 1) 460ms both;
 }
 
 .jdlx-welcome-rise-4 {
-  animation: jdlxWelcomeRise 520ms cubic-bezier(0.22, 1, 0.36, 1) 340ms both;
+  animation: jdlxWelcomeRise 500ms cubic-bezier(0.22, 1, 0.36, 1) 540ms both;
 }
 
 .jdlx-auth-enter {
-  animation: jdlxWelcomeRise 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation: jdlxWelcomeRise 300ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Google OAuth return loading animations (GPU transform/opacity only). */
+@keyframes jdlxOauthSpin {
+  0% {
+    transform: rotate(0deg);
+  }
+  100% {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes jdlxOauthSpinReverse {
+  0% {
+    transform: rotate(360deg);
+  }
+  100% {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes jdlxOauthBar {
+  0% {
+    transform: translate3d(0%, 0, 0) scaleX(0.32);
+  }
+  50% {
+    transform: translate3d(26%, 0, 0) scaleX(0.5);
+  }
+  100% {
+    transform: translate3d(68%, 0, 0) scaleX(0.32);
+  }
+}
+
+@keyframes jdlxOauthStepPulse {
+  0%, 100% {
+    opacity: 0.65;
+    transform: scale(0.92);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.08);
+  }
+}
+
+.jdlx-oauth-ring {
+  animation: jdlxOauthSpin 1.15s linear infinite;
+}
+
+.jdlx-oauth-ring-slow {
+  animation: jdlxOauthSpinReverse 2.8s linear infinite;
+}
+
+.jdlx-oauth-bar-indeterminate {
+  transform-origin: left center;
+  animation: jdlxOauthBar 1.25s ease-in-out infinite alternate;
+}
+
+.jdlx-oauth-bar-complete {
+  transform-origin: left center;
+  transform: scaleX(1);
+  transition: transform 320ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.jdlx-oauth-step-pulse {
+  animation: jdlxOauthStepPulse 1.35s ease-in-out infinite;
+}
+
+/* Full-bleed atmospheric backdrop — clean gradient glow, zero grid lines. */
+.jdlx-login-canvas {
+  background-color: #090a0c;
+  background-image:
+    radial-gradient(ellipse 80% 42% at 50% -4%, rgba(250, 204, 21, 0.14), transparent 68%),
+    radial-gradient(ellipse 58% 34% at 88% 82%, rgba(16, 185, 129, 0.06), transparent 66%),
+    radial-gradient(ellipse 54% 30% at 10% 72%, rgba(245, 158, 11, 0.05), transparent 64%);
+}
+
+.jdlx-login-canvas[data-theme="light"] {
+  background-color: #f7f8fb;
+  background-image:
+    radial-gradient(ellipse 82% 42% at 50% -4%, rgba(250, 204, 21, 0.22), transparent 66%),
+    radial-gradient(ellipse 58% 32% at 88% 84%, rgba(16, 185, 129, 0.09), transparent 65%),
+    radial-gradient(ellipse 50% 28% at 10% 74%, rgba(245, 158, 11, 0.09), transparent 64%);
 }
 
 @media (prefers-reduced-motion: reduce) {
   .jdlx-welcome-aura,
-  .jdlx-welcome-ring,
   .jdlx-welcome-emblem,
   .jdlx-welcome-sheen,
+  .jdlx-welcome-pop,
   .jdlx-welcome-float-a,
   .jdlx-welcome-float-b,
+  .jdlx-welcome-float-c,
+  .jdlx-welcome-float-d,
+  .jdlx-welcome-feat-pop,
   .jdlx-welcome-eq-bar,
   .jdlx-welcome-rise-1,
   .jdlx-welcome-rise-2,
   .jdlx-welcome-rise-3,
   .jdlx-welcome-rise-4,
-  .jdlx-auth-enter {
+  .jdlx-auth-enter,
+  .jdlx-oauth-ring,
+  .jdlx-oauth-ring-slow,
+  .jdlx-oauth-bar-indeterminate,
+  .jdlx-oauth-step-pulse {
     animation: none !important;
     opacity: 1 !important;
     transform: none !important;
+  }
+
+  .jdlx-oauth-bar-indeterminate {
+    transform: scaleX(0.55) !important;
   }
 }

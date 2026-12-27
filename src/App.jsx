@@ -35,16 +35,9 @@ import {
 } from './utils/nativeBackHandler'
 import ApkUpdatePrompt from './components/ApkUpdatePrompt'
 import { IS_PLAY_BUILD } from './utils/androidDistribution'
-import LaunchSplashScreen from './components/LaunchSplashScreen'
+import PageLoader, { CircularSpinner } from './components/CircularLoader'
 import { initAds, setAdsRoute } from './utils/adManager'
 import { isVibePathname, isWorkspaceRoute } from './vibe/vibeNavHelpers'
-import {
-  SPLASH_EXIT_DURATION_MS,
-  SPLASH_MAX_HOLD_MS,
-  SPLASH_MIN_DURATION_MS,
-  resolveSplashStatusText,
-  shouldBypassSplashDelay,
-} from './utils/splashHelpers'
 
 // Keeps the centralized ad manager's route in sync so ads can only ever
 // appear on allowlisted routes (chat list / about) and are hidden
@@ -216,63 +209,9 @@ function App() {
   const [swUpdate, setSwUpdate] = useState({ available: false, applying: false })
   const [apkUpdate, setApkUpdate] = useState(() => getApkUpdateSnapshot())
   const [retryingSession, setRetryingSession] = useState(false)
+  const [checkingMaintenance, setCheckingMaintenance] = useState(false)
   const [reconnectAttempt, setReconnectAttempt] = useState(0)
   const [confirmReconnectSignOut, setConfirmReconnectSignOut] = useState(false)
-
-  // Branded cold-start splash screen lifecycle (hands off cleanly from
-  // #pwa-splash-loader and Android's static @drawable/splash).
-  const [splashPhase, setSplashPhase] = useState(() => {
-    const prefersReducedMotion =
-      typeof window !== 'undefined' &&
-      typeof window.matchMedia === 'function' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches
-    const loc = typeof window !== 'undefined' ? window.location : null
-    return shouldBypassSplashDelay({
-      isActiveCall: Boolean(useChatStore.getState().activeCall),
-      pathname: loc?.pathname,
-      search: loc?.search,
-      hash: loc?.hash,
-      prefersReducedMotion,
-    })
-      ? 'done'
-      : 'visible'
-  })
-  const [splashMinReady, setSplashMinReady] = useState(
-    () => splashPhase === 'done' || SPLASH_MIN_DURATION_MS <= 0
-  )
-  const [splashMaxReached, setSplashMaxReached] = useState(false)
-
-  useEffect(() => {
-    if (activeCall && splashPhase !== 'done') {
-      setSplashPhase('done')
-    }
-  }, [activeCall, splashPhase])
-
-  useEffect(() => {
-    if (splashPhase !== 'visible') return undefined
-    const minTimer = SPLASH_MIN_DURATION_MS > 0
-      ? setTimeout(() => setSplashMinReady(true), SPLASH_MIN_DURATION_MS)
-      : null
-    const maxTimer = setTimeout(() => setSplashMaxReached(true), SPLASH_MAX_HOLD_MS)
-    return () => {
-      if (minTimer) clearTimeout(minTimer)
-      clearTimeout(maxTimer)
-    }
-  }, [splashPhase])
-
-  useEffect(() => {
-    if (splashPhase !== 'visible') return undefined
-    if (!splashMinReady) return undefined
-    if (authHydrating && !splashMaxReached) return undefined
-    setSplashPhase('exiting')
-    return undefined
-  }, [splashPhase, splashMinReady, authHydrating, splashMaxReached])
-
-  useEffect(() => {
-    if (splashPhase !== 'exiting') return undefined
-    const exitTimer = setTimeout(() => setSplashPhase('done'), SPLASH_EXIT_DURATION_MS)
-    return () => clearTimeout(exitTimer)
-  }, [splashPhase])
 
   useEffect(() => {
     const unregisterSafety = registerUpdateSafetyReader(() => {
@@ -625,16 +564,16 @@ function App() {
   const isChatAuthed = Boolean(chatToken && chatUser)
   const canEnterWorkspace = Boolean(isChatAuthed || (offlineSession && chatUser))
   const isDark = resolvedChatTheme === 'dark'
-  const splashStatusText = resolveSplashStatusText({
-    authHydrating,
-    sessionReconnectPending,
-    isNative: isCapacitorNative(),
-  })
   const routeFallback = (
-    <LaunchSplashScreen
+    <PageLoader
       isDark={isDark}
-      statusText={splashStatusText}
-      showFooter={false}
+      label={
+        sessionReconnectPending
+          ? 'Reconnecting…'
+          : authHydrating
+            ? 'Checking session…'
+            : 'Loading…'
+      }
       allowRetry
     />
   )
@@ -643,13 +582,12 @@ function App() {
     <div
       role="status"
       aria-live="polite"
+      aria-busy="true"
       className={`min-h-[100dvh] flex flex-col items-center justify-center gap-4 px-6 text-center ${
         isDark ? 'bg-[#090a0c] text-white' : 'bg-[#f6f7f9] text-slate-900'
       }`}
     >
-      <div className={`w-12 h-12 rounded-2xl border flex items-center justify-center overflow-hidden ${isDark ? 'border-white/10 bg-[#141519]' : 'border-slate-200 bg-white shadow-sm'}`}>
-        <img src={officialChatLogo || '/logo192.png'} alt="" className="w-full h-full object-contain" />
-      </div>
+      <CircularSpinner size="lg" tone="accent" isDark={isDark} />
       <div className="space-y-1 max-w-xs">
         <p className="text-sm font-semibold">Reconnecting your session…</p>
         <p className={`text-xs ${isDark ? 'text-zinc-400' : 'text-slate-500'}`}>
@@ -673,9 +611,10 @@ function App() {
               setRetryingSession(false)
             }
           }}
-          className="ui-btn ui-btn-primary text-xs px-4 py-2 min-h-[38px]"
+          className="ui-btn ui-btn-primary inline-flex items-center gap-1.5 text-xs px-4 py-2 min-h-[38px]"
         >
-          {retryingSession ? 'Connecting…' : 'Retry now'}
+          {retryingSession && <CircularSpinner size="xs" tone="current" isDark={isDark} />}
+          <span>{retryingSession ? 'Connecting…' : 'Retry now'}</span>
         </button>
         {!confirmReconnectSignOut ? (
           <button
@@ -723,10 +662,19 @@ function App() {
       </div>
       <button
         type="button"
-        onClick={() => fetchChatBranding()}
-        className="ui-btn ui-btn-primary text-xs px-4 py-2 min-h-[38px]"
+        disabled={checkingMaintenance}
+        onClick={async () => {
+          setCheckingMaintenance(true)
+          try {
+            await fetchChatBranding()
+          } finally {
+            setCheckingMaintenance(false)
+          }
+        }}
+        className="ui-btn ui-btn-primary inline-flex items-center gap-1.5 text-xs px-4 py-2 min-h-[38px] disabled:opacity-65"
       >
-        Check again
+        {checkingMaintenance && <CircularSpinner size="xs" tone="current" isDark={isDark} />}
+        <span>{checkingMaintenance ? 'Checking…' : 'Check again'}</span>
       </button>
     </div>
   )
@@ -855,9 +803,10 @@ function App() {
                   toast('Wait for the call, message or status upload to finish before updating', { id: 'sw-update-busy' })
                 }
               }}
-              className="shrink-0 rounded-xl bg-amber-400 px-2.5 py-1 text-[11px] font-bold text-[#171204] hover:bg-amber-300 active:scale-95 transition cursor-pointer disabled:opacity-60"
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-amber-400 px-2.5 py-1 text-[11px] font-bold text-[#171204] hover:bg-amber-300 active:scale-95 transition cursor-pointer disabled:opacity-60"
             >
-              {swUpdate.applying ? 'Updating…' : 'Update'}
+              {swUpdate.applying && <CircularSpinner size="xs" tone="current" isDark={false} />}
+              <span>{swUpdate.applying ? 'Updating…' : 'Update'}</span>
             </button>
             <button
               type="button"
@@ -871,13 +820,6 @@ function App() {
             </button>
           </div>
         </div>
-      )}
-      {splashPhase !== 'done' && (
-        <LaunchSplashScreen
-          isDark={isDark}
-          isExiting={splashPhase === 'exiting'}
-          statusText={splashStatusText}
-        />
       )}
     </Router>
   )

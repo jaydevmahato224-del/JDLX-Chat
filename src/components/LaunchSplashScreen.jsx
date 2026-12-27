@@ -52,20 +52,6 @@ const LaunchSplashScreen = memo(function LaunchSplashScreen({
       {/* Center Brand Choreography */}
       <div className="relative z-10 flex flex-col items-center">
         <div className="relative flex items-center justify-center">
-          {/* Concentric Expanding Chat-Signal Ripples */}
-          <div
-            aria-hidden="true"
-            className={`jdlx-splash-ripple-1 pointer-events-none absolute w-[96px] h-[96px] sm:w-[104px] sm:h-[104px] rounded-[28px] border ${
-              isDark ? 'border-[#facc15]/40' : 'border-amber-500/35'
-            }`}
-          />
-          <div
-            aria-hidden="true"
-            className={`jdlx-splash-ripple-2 pointer-events-none absolute w-[96px] h-[96px] sm:w-[104px] sm:h-[104px] rounded-[28px] border ${
-              isDark ? 'border-[#facc15]/25' : 'border-amber-500/25'
-            }`}
-          />
-
           {/* Rotating Subtle Golden Halo Arc */}
           <div
             aria-hidden="true"

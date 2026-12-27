@@ -900,13 +900,16 @@ export class VibePlayerController {
 
     if (targetIsYouTube) {
       try {
-        const streamInfo = await this._fetchSignedStream(track.id, { providers: ['youtube'] })
+        // Wait for both server stream authorization and container mount in parallel
+        // so cold-starting a YouTube track wastes fewer ms after the user's tap.
+        const [streamInfo, container] = await Promise.all([
+          this._fetchSignedStream(track.id, { providers: ['youtube'] }),
+          this._waitForYouTubeContainer(),
+        ])
         if (token !== this._playToken) return
         if (streamInfo?.provider !== 'youtube' || !isValidYouTubeVideoId(streamInfo.youtubeVideoId)) {
           throw new Error('This YouTube track is unavailable right now.')
         }
-        const container = await this._waitForYouTubeContainer()
-        if (token !== this._playToken) return
         if (!container) {
           throw new Error('Video player viewport is not mounted.')
         }

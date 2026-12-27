@@ -181,6 +181,8 @@ export class YouTubePlayerAdapter {
     this._state = 'idle' // idle | loading | ready | buffering | playing | paused | ended | cued | error
     this._listeners = new Map()
     this._pendingCall = null
+    this._autoplayPending = false
+    this._autoplayRetried = false
   }
 
   on(eventName, handler) {
@@ -226,33 +228,61 @@ export class YouTubePlayerAdapter {
     return this._destroyed
   }
 
-  _applyAudioPreferences() {
+  _applyAudioPreferences({ skipUnmute = false } = {}) {
     if (!this._player || !this._ready || this._destroyed) return
     try {
       this._player.setVolume?.(Math.round(this._volume * 100))
     } catch { /* ignore unsupported call */ }
     try {
       if (this._muted) this._player.mute?.()
-      else this._player.unMute?.()
+      else if (!skipUnmute) this._player.unMute?.()
     } catch { /* ignore unsupported call */ }
+  }
+
+  _ensureIframeAutoplayAllow() {
+    try {
+      const iframe = this._player?.getIframe?.() || this._container?.querySelector?.('iframe')
+      if (!iframe || typeof iframe.getAttribute !== 'function' || typeof iframe.setAttribute !== 'function') return
+      const current = String(iframe.getAttribute('allow') || '').trim()
+      if (/\bautoplay\b/i.test(current)) return
+      const required = 'autoplay; encrypted-media; picture-in-picture; fullscreen'
+      iframe.setAttribute('allow', current ? `${required}; ${current}` : required)
+    } catch { /* ignore unsupported iframe attribute access */ }
   }
 
   _handleStateChange(event) {
     if (this._destroyed) return
     const code = event?.data
     if (code === YT_STATE.PLAYING) {
+      this._autoplayPending = false
+      this._autoplayRetried = false
       this._state = 'playing'
       this._emit('playing', { videoId: this._videoId })
     } else if (code === YT_STATE.PAUSED) {
+      if (this._state === 'playing') this._autoplayPending = false
       this._state = 'paused'
       this._emit('paused', { videoId: this._videoId })
     } else if (code === YT_STATE.BUFFERING) {
       this._state = 'buffering'
       this._emit('buffering', { videoId: this._videoId })
     } else if (code === YT_STATE.ENDED) {
+      this._autoplayPending = false
       this._state = 'ended'
       this._emit('ended', { videoId: this._videoId })
+    } else if (code === YT_STATE.UNSTARTED) {
+      // YouTube sometimes emits UNSTARTED immediately after loadVideoById / onReady;
+      // issue one explicit playVideo() call instead of forcing a second user tap.
+      if (this._autoplayPending && !this._autoplayRetried && this._player && this._ready) {
+        this._autoplayRetried = true
+        try { this._player.playVideo?.() } catch { /* ignore */ }
+      }
     } else if (code === YT_STATE.CUED) {
+      if (this._autoplayPending && !this._autoplayRetried && this._player && this._ready) {
+        this._autoplayRetried = true
+        try { this._player.playVideo?.() } catch { /* ignore */ }
+        return
+      }
+      this._autoplayPending = false
       this._state = 'cued'
       this._emit('cued', { videoId: this._videoId })
     }
@@ -260,6 +290,7 @@ export class YouTubePlayerAdapter {
 
   _handleError(event) {
     if (this._destroyed) return
+    this._autoplayPending = false
     const rawCode = Number(event?.data)
     const code = Number.isFinite(rawCode) ? rawCode : 0
     const message = YT_ERROR_MESSAGES[code] || 'Unable to play this YouTube video.'
@@ -279,11 +310,16 @@ export class YouTubePlayerAdapter {
     this._videoId = safeId
     this._state = 'loading'
     this._pendingCall = { videoId: safeId, startSeconds: safeStart, autoplay: shouldAutoplay }
+    this._autoplayPending = shouldAutoplay
+    this._autoplayRetried = false
 
     if (this._player && this._ready) {
-      this._applyAudioPreferences()
+      this._applyAudioPreferences({ skipUnmute: shouldAutoplay })
       const method = shouldAutoplay ? 'loadVideoById' : 'cueVideoById'
       this._player[method]?.({ videoId: safeId, startSeconds: safeStart })
+      if (shouldAutoplay) {
+        try { this._player.playVideo?.() } catch { /* ignore */ }
+      }
       this._pendingCall = null
       return
     }
@@ -346,12 +382,21 @@ export class YouTubePlayerAdapter {
           if (this._destroyed) return
           this._ready = true
           this._state = 'ready'
-          this._applyAudioPreferences()
+          this._ensureIframeAutoplayAllow()
           const pending = this._pendingCall
           this._pendingCall = null
+          const targetAutoplay = pending ? Boolean(pending.autoplay) : shouldAutoplay
+          // Avoid issuing unMute() right before initial autoplay starts, as
+          // browsers treat pre-playback unMute() as a reason to block autoplay.
+          this._applyAudioPreferences({ skipUnmute: targetAutoplay })
           if (pending && (pending.videoId !== safeId || pending.startSeconds !== safeStart || pending.autoplay !== shouldAutoplay)) {
             const method = pending.autoplay ? 'loadVideoById' : 'cueVideoById'
             this._player?.[method]?.({ videoId: pending.videoId, startSeconds: pending.startSeconds })
+            if (pending.autoplay) {
+              try { this._player?.playVideo?.() } catch { /* ignore */ }
+            }
+          } else if (shouldAutoplay) {
+            try { this._player?.playVideo?.() } catch { /* ignore */ }
           }
           this._emit('ready', { videoId: this._videoId })
         },
@@ -359,6 +404,7 @@ export class YouTubePlayerAdapter {
         onError: (ev) => this._handleError(ev),
       },
     })
+    this._ensureIframeAutoplayAllow()
   }
 
   play() {
@@ -367,6 +413,7 @@ export class YouTubePlayerAdapter {
   }
 
   pause() {
+    this._autoplayPending = false
     if (this._destroyed || !this._player || !this._ready) return
     this._player.pauseVideo?.()
   }
@@ -409,6 +456,8 @@ export class YouTubePlayerAdapter {
     this._loadToken += 1
     this._ready = false
     this._pendingCall = null
+    this._autoplayPending = false
+    this._autoplayRetried = false
     this._state = 'idle'
     const player = this._player
     this._player = null

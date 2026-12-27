@@ -147,7 +147,9 @@ public class ShareIntentPlugin extends Plugin {
                     }
                 }
 
-                if (filesArray.length() == 0 && rawText.isEmpty() && rawSubject.isEmpty()) {
+                boolean hasSkippedItems = skippedOversized > 0 || skippedBatchLimit > 0
+                    || skippedCount > 0 || skippedUnsupported > 0;
+                if (filesArray.length() == 0 && rawText.isEmpty() && rawSubject.isEmpty() && !hasSkippedItems) {
                     return;
                 }
 

@@ -136,17 +136,21 @@ async function consumeNativeShareOnce() {
   } catch { /* ignore */ }
   if (startGen !== shareClearGeneration) return null
 
+  const skippedOversized = Number(raw.skippedOversized || 0)
+  const skippedCount = Number(raw.skippedCount || 0)
+  const skippedUnsupported = Number(raw.skippedUnsupported || 0)
   const text = buildSharedText({ title: raw.title, text: raw.text, url: raw.url })
-  if (!files.length && !text) return null
+  const hasSkipped = skippedOversized > 0 || skippedBatchLimit > 0 || skippedCount > 0 || skippedUnsupported > 0
+  if (!files.length && !text && !hasSkipped) return null
   return {
     id: raw.id,
     source: 'native',
     text,
     files,
-    skippedOversized: Number(raw.skippedOversized || 0),
+    skippedOversized,
     skippedBatchLimit,
-    skippedCount: Number(raw.skippedCount || 0),
-    skippedUnsupported: Number(raw.skippedUnsupported || 0),
+    skippedCount,
+    skippedUnsupported,
   }
 }
 
@@ -194,17 +198,21 @@ async function consumePwaShareTarget() {
         cache.delete(item.key).catch(() => {})
       }
     }
+    const skippedOversized = Number(meta?.skippedOversized || 0)
+    const skippedCount = Number(meta?.skippedCount || 0)
+    const skippedUnsupported = Number(meta?.skippedUnsupported || 0)
     const text = buildSharedText({ title: meta?.title, text: meta?.text, url: meta?.url })
-    if (!files.length && !text) return null
+    const hasSkipped = skippedOversized > 0 || skippedBatchLimit > 0 || skippedCount > 0 || skippedUnsupported > 0
+    if (!files.length && !text && !hasSkipped) return null
     return {
       id: meta?.id || `pwa-${Date.now()}`,
       source: 'pwa',
       text,
       files,
-      skippedOversized: Number(meta?.skippedOversized || 0),
+      skippedOversized,
       skippedBatchLimit,
-      skippedCount: Number(meta?.skippedCount || 0),
-      skippedUnsupported: 0,
+      skippedCount,
+      skippedUnsupported,
     }
   } catch {
     return null

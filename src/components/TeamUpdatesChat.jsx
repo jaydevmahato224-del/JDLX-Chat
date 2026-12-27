@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ArrowLeft, Lock, ShieldCheck, X } from 'lucide-react'
 import AvatarImage from './AvatarImage'
+import { CircularSpinner } from './CircularLoader'
 import { resolveCustomTeamLogo } from '../utils/avatarHelpers'
 import { apiFetch } from '../utils/apiFetch'
 import { useChatStore } from '../store/useChatStore'
@@ -224,7 +225,7 @@ export default function TeamUpdatesChat({ logo, isLight, latestId, isVisible = t
       >
         {page?.has_more && (
           <button
-            className={`mx-auto mb-4 block rounded-full border px-3.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 ${
+            className={`mx-auto mb-4 flex w-fit items-center justify-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 ${
               isLight
                 ? 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
                 : 'border-white/10 bg-[#14171b] text-zinc-300 hover:bg-white/5'
@@ -233,7 +234,8 @@ export default function TeamUpdatesChat({ logo, isLight, latestId, isVisible = t
             disabled={loadingOlder}
             onClick={loadOlder}
           >
-            {loadingOlder ? 'Loading…' : 'Load older updates'}
+            {loadingOlder && <CircularSpinner size="xs" tone="current" isDark={!isLight} />}
+            <span>{loadingOlder ? 'Loading…' : 'Load older updates'}</span>
           </button>
         )}
 

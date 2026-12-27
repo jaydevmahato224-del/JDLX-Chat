@@ -105,10 +105,10 @@ async function decode(key, encrypted, secret) {
   }
 }
 
-export async function readHistoryMessage(uid, room, id, identity) {
+export async function readHistoryMessage(uid, room, id, identity, knownSecret = null) {
   try {
     const key = indexKey(uid, room, id)
-    const secret = await deviceKey(uid, identity)
+    const secret = knownSecret || await deviceKey(uid, identity)
     return await decode(key, await readRecord('messages', key), secret)
   } catch {
     return null
@@ -139,10 +139,10 @@ export async function readHistoryPage(uid, room, identity, before = Infinity, li
   }
 }
 
-export async function readHistoryFile(uid, row, identity) {
+export async function readHistoryFile(uid, row, identity, knownSecret = null) {
   const key = indexKey(uid, row.room_id, row.id)
   const encrypted = await readRecord('files', key)
-  const secret = await deviceKey(uid, identity)
+  const secret = knownSecret || await deviceKey(uid, identity)
   const bytes = await unseal(secret, fileContext(key, row), encrypted)
   return new Blob([bytes], { type: row._fileType })
 }
@@ -419,6 +419,13 @@ export async function removeHistoryFiles(uid, entries = []) {
         store.delete(indexKey(uid, entry.roomId, entry.id))
       }
     })
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      try {
+        window.dispatchEvent(new CustomEvent('jdlx:history-files-removed', {
+          detail: { uid: String(uid), entries: validEntries },
+        }))
+      } catch { /* ignore notification errors */ }
+    }
     return validEntries.length
   } catch {
     return 0
@@ -434,7 +441,7 @@ async function saveOne(uid, identity, secret, message, download, active) {
   if (row.media_url) {
     if (prior?.archive_version === row.archive_version && prior._fileType && prior._fileDigest) {
       try {
-        await readHistoryFile(uid, prior, identity)
+        await readHistoryFile(uid, prior, identity, secret)
         row._fileType = prior._fileType
         row._fileDigest = prior._fileDigest
         if (prior._serverFileDigest) row._serverFileDigest = prior._serverFileDigest
@@ -457,12 +464,12 @@ async function saveOne(uid, identity, secret, message, download, active) {
     else if (!row.media_url) tx.objectStore('files').delete(key)
   })
   if (!active()) return null
-  const stored = await readHistoryMessage(uid, row.room_id, row.id, identity)
+  const stored = await readHistoryMessage(uid, row.room_id, row.id, identity, secret)
   if (!stored || stored.archive_version !== row.archive_version || stored.message !== row.message ||
       stored.media_url !== row.media_url) return null
   const receipt = { id: row.id, version: stored.archive_version }
   if (stored.media_url) {
-    const blob = await readHistoryFile(uid, stored, identity)
+    const blob = await readHistoryFile(uid, stored, identity, secret)
     const localDigest = await sha256(await blob.arrayBuffer())
     if (localDigest !== stored._fileDigest) return null
     receipt.media_sha256 = stored._serverFileDigest || localDigest

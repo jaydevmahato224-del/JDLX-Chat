@@ -23,7 +23,7 @@
   --vs-gold: #865400;
   color-scheme: light;
 }
-.vs-backdrop, .vs-loading {
+.vs-backdrop {
   position: fixed;
   inset: var(--app-vv-top, 0) 0 auto;
   height: var(--app-vv-height, 100dvh);

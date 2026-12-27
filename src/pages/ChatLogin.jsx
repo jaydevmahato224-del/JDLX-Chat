@@ -23,13 +23,13 @@ import {
   Users,
   LogIn,
   Loader2,
-  Globe,
   Download,
   KeyRound,
-  HelpCircle,
   Check,
   Music2,
-  PhoneCall
+  PhoneCall,
+  MessageCircle,
+  Sparkles,
 } from 'lucide-react'
 import '../welcomeAuth.css'
 import { useShallow } from 'zustand/react/shallow'
@@ -93,6 +93,22 @@ function parseGoogleTicket(ticket) {
     return JSON.parse(decodeURIComponent(escape(atob(padded))))
   } catch {
     return null
+  }
+}
+
+// Read-only initial check so the very first frame after Google redirects back
+// to /login?code=... renders the loading screen with zero flash of Welcome UI.
+function hasPendingWebGoogleCodeExchange() {
+  try {
+    if (typeof window === 'undefined') return false
+    const webVerifier = sessionStorage.getItem(OAUTH_WEB_VERIFIER_KEY) || ''
+    if (!webVerifier) return false
+    const parsed = parseOAuthCallbackParams(window.location.search, {
+      verifier: webVerifier,
+    })
+    return parsed.type === 'code_exchange'
+  } catch {
+    return false
   }
 }
 
@@ -317,6 +333,10 @@ export default function ChatLogin() {
   // Tab mode: 'welcome' | 'signin' | 'register' | 'changepassword' (default: 'welcome')
   const [authMode, setAuthMode] = useState('welcome')
   const [errorMsg, setErrorMsg] = useState('')
+  // Google OAuth phase: null | 'opening' | 'verifying' | 'finishing'
+  const [googleAuthPhase, setGoogleAuthPhase] = useState(() => (
+    hasPendingWebGoogleCodeExchange() ? 'verifying' : null
+  ))
 
   // Open the change-password tab when the signed-in user arrives from the
   // profile drawer. Without a session there is nothing to change, so fall back
@@ -385,13 +405,25 @@ export default function ChatLogin() {
   // On Android APK, hardware Back from Sign in / Create account returns smoothly to Welcome.
   useEffect(() => {
     if (!isCapacitorNative()) return undefined
+    if (googleAuthPhase === 'verifying' || googleAuthPhase === 'finishing') return undefined
     if ((authMode !== 'signin' && authMode !== 'register') || googleSignupTicket || wantsPasswordChange) return undefined
     return registerNativeBackHandler(() => {
       setAuthMode('welcome')
       setErrorMsg('')
       return true
     })
-  }, [authMode, googleSignupTicket, wantsPasswordChange])
+  }, [authMode, googleSignupTicket, wantsPasswordChange, googleAuthPhase])
+
+  // Reset inline Google button spinner if the user navigates back from Google via bfcache.
+  useEffect(() => {
+    const handlePageShow = (event) => {
+      if (event.persisted) {
+        setGoogleAuthPhase((prev) => (prev === 'opening' ? null : prev))
+      }
+    }
+    window.addEventListener('pageshow', handlePageShow)
+    return () => window.removeEventListener('pageshow', handlePageShow)
+  }, [])
 
   // Derived inputs: Login identifier detection & Change-password match
   const detectedLoginType = getIdentifierType(loginIdentifier)
@@ -447,6 +479,7 @@ export default function ChatLogin() {
       if (parsed.type === 'google_signup') {
         const ticketPayload = parseGoogleTicket(parsed.ticket)
         Promise.resolve().then(() => {
+          setGoogleAuthPhase(null)
           setGoogleSignupTicket(parsed.ticket)
           if (useChatStore.getState().registrationEnabled === false) {
             setErrorMsg('New registrations are currently closed. Existing users can sign in as usual.')
@@ -466,6 +499,10 @@ export default function ChatLogin() {
         if (oauthHandoffHandledRef.current) return
         oauthHandoffHandledRef.current = true
 
+        Promise.resolve().then(() => {
+          setGoogleAuthPhase((prev) => (prev === 'finishing' ? prev : 'verifying'))
+        })
+
         try {
           sessionStorage.removeItem(OAUTH_WEB_VERIFIER_KEY)
         } catch {
@@ -480,11 +517,13 @@ export default function ChatLogin() {
             if (!data?.chat_token || !data?.user?.id) {
               throw new Error('Invalid sign-in response. Please try again.')
             }
+            setGoogleAuthPhase('finishing')
             setChatAuth(data.chat_token, data.user, null)
             toast.success(`Welcome to ${chatBrandName}, ${data.user?.name || 'User'}!`, { icon: '💬' })
             navigate('/chat', { replace: true })
           })
           .catch((e) => {
+            setGoogleAuthPhase(null)
             setErrorMsg(e.message || 'Could not complete Google sign-in. Please try again.')
           })
         return
@@ -494,7 +533,10 @@ export default function ChatLogin() {
         if (parsed.stripUrl) {
           window.history.replaceState({}, document.title, window.location.pathname)
         }
-        Promise.resolve().then(() => setErrorMsg(parsed.message))
+        Promise.resolve().then(() => {
+          setGoogleAuthPhase(null)
+          setErrorMsg(parsed.message)
+        })
       }
     } catch (e) {
       console.warn('OAuth callback parse error in ChatLogin:', e)
@@ -531,11 +573,13 @@ export default function ChatLogin() {
           const error = parsed.searchParams.get('error')
 
           if (error) {
+            setGoogleAuthPhase(null)
             setErrorMsg(mapOAuthErrorMessage(error))
             return
           }
           if (ticket) {
             const payload = parseGoogleTicket(ticket)
+            setGoogleAuthPhase(null)
             setGoogleSignupTicket(ticket)
             if (useChatStore.getState().registrationEnabled === false) {
               setErrorMsg('New registrations are currently closed. Existing users can sign in as usual.')
@@ -553,20 +597,25 @@ export default function ChatLogin() {
 
           const verifier = localStorage.getItem(OAUTH_VERIFIER_KEY)
           if (!verifier) {
+            setGoogleAuthPhase(null)
             setErrorMsg('Google sign-in session expired. Please try again.')
             return
           }
           localStorage.removeItem(OAUTH_VERIFIER_KEY)
+          setErrorMsg('')
+          setGoogleAuthPhase('verifying')
           try {
             const data = await exchangeOAuthHandoff(code, verifier)
             if (!data?.chat_token || !data?.user?.id) {
               throw new Error('Invalid sign-in response. Please try again.')
             }
             const { chat_token, user } = data
+            setGoogleAuthPhase('finishing')
             setChatAuth(chat_token, user, null)
             toast.success(`Welcome to ${chatBrandName}, ${user.name || 'User'}!`, { icon: '💬' })
             navigate('/chat', { replace: true })
           } catch (e) {
+            setGoogleAuthPhase(null)
             setErrorMsg(e.message || 'Could not complete Google sign-in. Please try again.')
           }
         }
@@ -810,7 +859,9 @@ export default function ChatLogin() {
   // Inside the APK this MUST run in a Chrome Custom Tab: Google blocks embedded
   // WebViews, so the app sends a PKCE challenge and receives a one-time code.
   const handleGoogleLogin = async () => {
+    if (googleAuthPhase === 'opening' || googleAuthPhase === 'verifying' || googleAuthPhase === 'finishing') return
     setErrorMsg('')
+    setGoogleAuthPhase('opening')
     const backendOrigin = (API_BASE_URL || 'http://localhost:5000/api').replace(/\/api\/?$/, '')
 
     if (isCapacitorNative()) {
@@ -824,6 +875,8 @@ export default function ChatLogin() {
       } catch (e) {
         console.warn('Could not open Google sign-in:', e)
         setErrorMsg('Could not open Google sign-in. Please try again.')
+      } finally {
+        setGoogleAuthPhase((prev) => (prev === 'opening' ? null : prev))
       }
       return
     }
@@ -836,6 +889,7 @@ export default function ChatLogin() {
       window.location.href = authUrl
     } catch (e) {
       console.warn('Could not start Google sign-in:', e)
+      setGoogleAuthPhase(null)
       setErrorMsg('Could not start Google sign-in. Please try again.')
     }
   }
@@ -854,207 +908,312 @@ export default function ChatLogin() {
   }
 
   const isNativeApp = isCapacitorNative()
+  const isGoogleOpening = googleAuthPhase === 'opening'
+  const isGoogleCallbackPending = googleAuthPhase === 'verifying' || googleAuthPhase === 'finishing'
+  const isGoogleFinishing = googleAuthPhase === 'finishing'
+  const authActionBusy = loading || isGoogleOpening
   const showGoogleSection = authMode !== 'changepassword' && authMode !== 'welcome' && !googleSignupTicket
 
-  const headerPillClass = `inline-flex h-9 w-9 px-0 sm:w-auto sm:px-3 items-center justify-center gap-1.5 rounded-full border text-[11.5px] font-semibold transition-colors ${
-    isLight
-      ? 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 hover:text-slate-900 shadow-xs'
-      : 'border-white/10 bg-[#14171b] text-zinc-200 hover:bg-white/[0.07] hover:text-white'
-  }`
-
   const compositeBoxClass = (extra = '') =>
-    `flex min-h-[46px] w-full items-center rounded-[14px] border transition-all ${
+    `flex min-h-[48px] w-full items-center rounded-2xl border transition-all ${
       isLight
         ? 'border-slate-200/90 bg-white shadow-xs focus-within:border-amber-500 focus-within:ring-[3px] focus-within:ring-amber-500/15'
-        : 'border-white/[0.1] bg-[#14171b] focus-within:border-[#facc15] focus-within:ring-[3px] focus-within:ring-amber-400/15'
+        : 'border-white/[0.1] bg-white/[0.04] focus-within:border-[#facc15] focus-within:ring-[3px] focus-within:ring-amber-400/15'
     } ${extra}`
 
   return (
-    <div className={`login-sheet app-scroll-root relative w-full font-sans select-text transition-colors duration-200 ${
-      isLight ? 'bg-[#f4f5f7] text-slate-900' : 'official-chat-dark dark bg-[#090a0c] text-white'
-    }`}>
-      {/* Full-bleed sticky top navigation bar */}
-      <header className={`sticky top-0 z-30 w-full ios-safe-header border-b px-3.5 pt-[max(0.85rem,env(safe-area-inset-top))] pb-2.5 transition-colors duration-200 sm:px-6 ${
-        isLight ? 'bg-white/[0.97] border-slate-200/80' : 'bg-[#090a0c]/[0.97] border-white/[0.08]'
-      }`}>
-        <div className="mx-auto flex w-full max-w-[464px] items-center justify-between gap-2">
-          {/* Left: Back to chat when signed in for password change, else brand lockup */}
-          {wantsPasswordChange && chatToken ? (
-            <button
-              type="button"
-              onClick={handleBackFromPasswordChange}
-              className={`inline-flex h-9 items-center gap-1.5 rounded-full border px-3 text-xs font-semibold transition-colors ${
+    <div
+      data-theme={isLight ? 'light' : 'dark'}
+      className={`login-sheet jdlx-login-canvas app-scroll-root relative min-h-[100dvh] w-full overflow-x-clip font-sans select-text transition-colors duration-200 ${
+        isLight ? 'text-slate-900' : 'official-chat-dark dark text-white'
+      }`}
+    >
+      {/* Subtle floating theme switch only — no top header bar, pure native APK canvas */}
+      <button
+        type="button"
+        onClick={() => {
+          if (isIOS) {
+            setShowIosThemeNotice(true)
+            return
+          }
+          toggleChatTheme()
+        }}
+        data-theme-switch={chatTheme}
+        title={isIOS ? 'Obsidian Dark locked on iOS — click for info' : `Theme: ${themeLabel} — click to change`}
+        aria-label={isIOS ? 'Dark theme locked on iOS. Click for details.' : `Theme: ${themeLabel}. Click to change.`}
+        className={`fixed right-4 top-[max(0.85rem,env(safe-area-inset-top,0px))] z-30 flex h-10 w-10 items-center justify-center rounded-full border backdrop-blur-md transition-all active:scale-95 ${
+          isLight
+            ? 'border-slate-200/80 bg-white/75 text-slate-700 shadow-xs hover:bg-white'
+            : 'border-white/[0.1] bg-white/[0.06] text-zinc-200 hover:bg-white/[0.12]'
+        }`}
+      >
+        {isIOS
+          ? <Moon className="h-4 w-4 text-amber-400 stroke-[1.9]" />
+          : chatTheme === 'system'
+            ? <Monitor className="h-4 w-4 stroke-[1.9]" />
+            : chatTheme === 'light'
+              ? <Moon className="h-4 w-4 stroke-[1.9]" />
+              : <Sun className="h-4 w-4 text-amber-400 stroke-[1.9]" />}
+      </button>
+
+      {/* Main Content Shell — seamless edge-to-edge APK proportions */}
+      <div className="mx-auto flex w-full max-w-[432px] flex-1 flex-col px-4 pt-[max(0.75rem,env(safe-area-inset-top,0px))] pb-[env(safe-area-inset-bottom,0px)] sm:px-6">
+        <main className={`flex w-full flex-1 flex-col ${
+          isGoogleCallbackPending
+            ? 'justify-center py-6'
+            : authMode === 'welcome'
+              ? 'justify-between pt-3 pb-2 sm:pt-8 sm:pb-4'
+              : 'pt-0.5 pb-4 sm:pt-8 sm:pb-6'
+        }`}>
+          {isGoogleCallbackPending ? (
+            <section
+              role="status"
+              aria-live="polite"
+              aria-busy="true"
+              aria-label={isGoogleFinishing ? 'Opening your chats' : 'Completing Google sign-in'}
+              className="jdlx-auth-enter relative flex w-full flex-1 flex-col items-center justify-center text-center"
+            >
+              {/* Layered orbital emblem with JDLX logo + Google badge */}
+              <div className="relative flex h-[146px] w-[146px] items-center justify-center sm:h-[160px] sm:w-[160px]">
+                <div
+                  aria-hidden="true"
+                  className={`jdlx-welcome-aura pointer-events-none absolute left-1/2 top-1/2 h-44 w-44 -translate-y-1/2 rounded-full blur-3xl ${
+                    isLight ? 'bg-amber-300/45' : 'bg-amber-400/[0.2]'
+                  }`}
+                />
+                <span
+                  aria-hidden="true"
+                  className={`pointer-events-none absolute h-[126px] w-[126px] rounded-full border-2 ${
+                    isLight ? 'border-slate-200/80' : 'border-white/[0.08]'
+                  }`}
+                />
+                <span
+                  aria-hidden="true"
+                  className="jdlx-oauth-ring pointer-events-none absolute h-[126px] w-[126px] rounded-full border-2 border-transparent border-t-[#facc15] border-r-[#4285F4]/85"
+                />
+                <span
+                  aria-hidden="true"
+                  className={`jdlx-oauth-ring-slow pointer-events-none absolute h-[112px] w-[112px] rounded-full border border-transparent ${
+                    isLight ? 'border-b-emerald-500/70' : 'border-b-emerald-400/70'
+                  }`}
+                />
+
+                {/* App emblem */}
+                <div className="relative z-10 flex h-[86px] w-[86px] items-center justify-center overflow-hidden rounded-[26px] border-2 border-[#facc15]/45 bg-white p-2 shadow-[0_22px_48px_-14px_rgba(250,204,21,0.3)] sm:h-[94px] sm:w-[94px]">
+                  <img
+                    src={officialChatLogo || '/logo192.png'}
+                    alt={chatBrandName}
+                    className="relative z-10 h-full w-full object-contain"
+                  />
+                  <div
+                    aria-hidden="true"
+                    className="jdlx-welcome-sheen pointer-events-none absolute inset-y-0 left-0 w-9 bg-gradient-to-r from-transparent via-amber-200/50 to-transparent"
+                  />
+                </div>
+
+                {/* Google badge docked on bottom-right of emblem */}
+                <span
+                  aria-hidden="true"
+                  className={`absolute bottom-5 right-5 z-20 flex h-9 w-9 items-center justify-center rounded-full shadow-lg ring-4 sm:bottom-6 sm:right-6 ${
+                    isLight
+                      ? 'bg-white ring-[#f7f8fb] border border-slate-200/80'
+                      : 'bg-white ring-[#090a0c]'
+                  }`}
+                >
+                  <GoogleIcon />
+                </span>
+              </div>
+
+              {/* Status pill */}
+              <span className={`mt-3 inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[10.5px] font-bold uppercase tracking-[0.14em] ${
                 isLight
-                  ? 'border-slate-200 bg-white text-slate-800 hover:bg-slate-50 shadow-xs'
-                  : 'border-white/10 bg-[#14171b] text-zinc-100 hover:bg-white/[0.07]'
-              }`}
-            >
-              <ArrowLeft className="h-4 w-4 shrink-0" />
-              <span>Back to Chat</span>
-            </button>
-          ) : (
-            <div className="flex min-w-0 items-center gap-2.5">
-              <div className={`h-9 w-9 shrink-0 overflow-hidden rounded-xl border ${
-                isLight ? 'border-slate-200 bg-white shadow-xs' : 'border-white/10 bg-[#14171b]'
+                  ? 'border-emerald-200/90 bg-emerald-50/95 text-emerald-700'
+                  : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
               }`}>
-                <img src={officialChatLogo || '/logo192.png'} alt={chatBrandName} className="h-full w-full object-contain" />
-              </div>
-              <div className="min-w-0">
-                <p className={`truncate text-[14.5px] font-bold leading-tight tracking-tight ${
-                  isLight ? 'text-slate-900' : 'text-white'
-                }`}>
-                  {chatBrandName}
-                </p>
-                <p className={`mt-0.5 flex items-center gap-1 text-[10.5px] font-medium ${
-                  isLight ? 'text-slate-500' : 'text-zinc-400'
-                }`}>
-                  <Lock className="h-2.5 w-2.5 shrink-0 text-emerald-500" />
-                  <span className="sm:hidden">Encrypted chat</span>
-                  <span className="hidden sm:inline">End-to-end encrypted</span>
-                </p>
-              </div>
-            </div>
-          )}
+                <span className="jdlx-oauth-step-pulse h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                <span>{isGoogleFinishing ? 'Almost there' : 'Google account selected'}</span>
+              </span>
 
-          {/* Right Quick Navigation Actions */}
-          <div className="flex shrink-0 items-center gap-1.5">
-            <Link
-              to="/support"
-              title="Help & Support"
-              aria-label="Help and Support"
-              className={headerPillClass}
-            >
-              <HelpCircle className="h-4 w-4 shrink-0 stroke-[1.85]" />
-              <span className="hidden sm:inline">Help</span>
-            </Link>
+              <h1 className={`mt-4 text-[25px] font-black leading-tight tracking-tight sm:text-[28px] ${
+                isLight ? 'text-slate-900' : 'text-white'
+              }`}>
+                {isGoogleFinishing ? 'Opening your chats…' : 'Signing you in…'}
+              </h1>
 
-            <a
-              href={CHAT_WEBSITE}
-              target="_blank"
-              rel="noopener noreferrer"
-              title="Open the JDLX Chat website"
-              aria-label="Open the JDLX Chat website in a new tab"
-              className={headerPillClass}
-            >
-              <Globe className="h-4 w-4 shrink-0 stroke-[1.85]" />
-              <span className="hidden sm:inline">Website</span>
-            </a>
+              <p className={`mt-2 max-w-[300px] text-[13.5px] leading-relaxed ${
+                isLight ? 'text-slate-600' : 'text-zinc-400'
+              }`}>
+                {isGoogleFinishing
+                  ? 'Your session is ready. Taking you straight to your messages now.'
+                  : 'Google verified your account. Securing your private session — you’ll be inside in a moment.'}
+              </p>
 
-            {!IS_PLAY_BUILD && !isNativeApp && (
-              <a
-                href="/downloads/official-chat.apk"
-                download="official-chat.apk"
-                title="Download the JDLX Chat Android APK"
-                aria-label="Download the JDLX Chat Android APK"
-                className={headerPillClass}
+              {/* Smooth thin progress bar */}
+              <div
+                aria-hidden="true"
+                className={`mt-6 h-1.5 w-full max-w-[268px] overflow-hidden rounded-full ${
+                  isLight ? 'bg-slate-200/90' : 'bg-white/[0.09]'
+                }`}
               >
-                <Download className="h-4 w-4 shrink-0 stroke-[1.85]" />
-                <span className="hidden sm:inline">APK</span>
-              </a>
-            )}
+                <div
+                  className={`h-full rounded-full bg-gradient-to-r from-amber-500 via-[#facc15] to-emerald-400 ${
+                    isGoogleFinishing
+                      ? 'jdlx-oauth-bar-complete w-full'
+                      : 'jdlx-oauth-bar-indeterminate w-full'
+                  }`}
+                />
+              </div>
 
-            {/* Theme Switcher */}
-            <button
-              type="button"
-              onClick={() => {
-                if (isIOS) {
-                  setShowIosThemeNotice(true)
-                  return
-                }
-                toggleChatTheme()
-              }}
-              data-theme-switch={chatTheme}
-              title={isIOS ? 'Obsidian Dark locked on iOS — click for info' : `Theme: ${themeLabel} — click to change`}
-              aria-label={isIOS ? 'Dark theme locked on iOS. Click for details.' : `Theme: ${themeLabel}. Click to change.`}
-              className={`ui-icon-btn h-9 w-9 border ${
-                isLight ? 'border-slate-200 bg-white text-slate-700 shadow-xs' : 'border-white/10 bg-[#14171b] text-zinc-200'
-              }`}
-            >
-              {isIOS
-                ? <Moon className="h-4 w-4 text-amber-400 stroke-[1.85]" />
-                : chatTheme === 'system'
-                  ? <Monitor className="h-4 w-4 stroke-[1.85]" />
-                  : chatTheme === 'light'
-                    ? <Moon className="h-4 w-4 stroke-[1.85]" />
-                    : <Sun className="h-4 w-4 text-amber-400 stroke-[1.85]" />}
-            </button>
-          </div>
-        </div>
-      </header>
+              {/* Clean 3-step live status trail */}
+              <ol className="mt-6 w-full max-w-[280px] space-y-2 text-left">
+                {[
+                  { label: 'Google account verified', state: 'done' },
+                  { label: 'Securing private session', state: isGoogleFinishing ? 'done' : 'active' },
+                  { label: 'Opening your chats', state: isGoogleFinishing ? 'active' : 'pending' },
+                ].map(({ label, state }) => (
+                  <li
+                    key={label}
+                    className={`flex items-center gap-2.5 rounded-full px-3 py-1.5 text-[12px] font-semibold transition-colors ${
+                      state === 'active'
+                        ? isLight
+                          ? 'bg-amber-50/90 text-amber-900 ring-1 ring-amber-200/80'
+                          : 'bg-amber-400/[0.08] text-amber-200 ring-1 ring-amber-400/25'
+                        : state === 'done'
+                          ? isLight
+                            ? 'text-emerald-700'
+                            : 'text-emerald-300'
+                          : isLight
+                            ? 'text-slate-400'
+                            : 'text-zinc-500'
+                    }`}
+                  >
+                    {state === 'done' ? (
+                      <span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full ${
+                        isLight ? 'bg-emerald-100 text-emerald-700' : 'bg-emerald-500/15 text-emerald-400'
+                      }`}>
+                        <Check className="h-3 w-3 stroke-[2.5]" />
+                      </span>
+                    ) : state === 'active' ? (
+                      <span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full ${
+                        isLight ? 'bg-amber-100 text-amber-700' : 'bg-amber-400/15 text-[#facc15]'
+                      }`}>
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      </span>
+                    ) : (
+                      <span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border ${
+                        isLight ? 'border-slate-200 bg-white/70' : 'border-white/[0.1] bg-white/[0.03]'
+                      }`}>
+                        <span className={`h-1.5 w-1.5 rounded-full ${isLight ? 'bg-slate-300' : 'bg-zinc-600'}`} />
+                      </span>
+                    )}
+                    <span className="min-w-0 truncate">{label}</span>
+                  </li>
+                ))}
+              </ol>
 
-      {/* Main Content Shell */}
-      <div className="mx-auto flex w-full max-w-[464px] flex-1 flex-col px-3.5 pb-[env(safe-area-inset-bottom)] sm:px-6">
-        <main className={`flex w-full flex-1 flex-col ${authMode === 'welcome' ? 'justify-center py-5 sm:py-8' : 'pt-3.5 pb-4 sm:pt-6 sm:pb-6'}`}>
-          {authMode === 'welcome' ? (
+              <p className={`mt-6 inline-flex items-center gap-1.5 text-[11px] font-medium ${
+                isLight ? 'text-slate-500' : 'text-zinc-500'
+              }`}>
+                <Lock className="h-3 w-3 shrink-0" />
+                <span>Redirecting automatically — please keep this screen open</span>
+              </p>
+            </section>
+          ) : authMode === 'welcome' ? (
             <section
               ref={cardRef}
               aria-label={`Welcome to ${chatBrandName}`}
-              className={`relative w-full min-w-0 overflow-hidden rounded-[30px] border px-5 py-7 transition-colors sm:rounded-[34px] sm:px-7 sm:py-8 ${
-                isLight
-                  ? 'border-slate-200/90 bg-white shadow-[0_24px_60px_-28px_rgba(15,23,42,0.24)]'
-                  : 'border-white/[0.09] bg-[#101216] shadow-[0_28px_72px_-24px_rgba(0,0,0,0.9)]'
-              }`}
+              className="relative flex w-full flex-1 flex-col justify-between gap-4"
             >
-              {/* Soft breathing ambient aura */}
-              <div
-                aria-hidden="true"
-                className={`jdlx-welcome-aura pointer-events-none absolute -top-24 left-1/2 h-56 w-80 rounded-full blur-3xl ${
-                  isLight ? 'bg-amber-300/35' : 'bg-amber-400/[0.14]'
-                }`}
-              />
-              <div
-                aria-hidden="true"
-                className={`pointer-events-none absolute -bottom-20 -right-12 h-44 w-44 rounded-full blur-3xl ${
-                  isLight ? 'bg-emerald-300/20' : 'bg-emerald-500/[0.07]'
-                }`}
-              />
-
-              {/* Visual hero emblem */}
-              <div className="relative flex flex-col items-center text-center">
-                <div className="relative my-2 flex h-32 w-44 items-center justify-center sm:h-36 sm:w-48">
-                  <span
-                    aria-hidden="true"
-                    className={`jdlx-welcome-ring absolute h-24 w-24 rounded-[30px] border ${
-                      isLight ? 'border-amber-500/35' : 'border-amber-400/35'
-                    }`}
-                  />
-                  <span
-                    aria-hidden="true"
-                    className={`jdlx-welcome-ring jdlx-welcome-ring-delay absolute h-24 w-24 rounded-[30px] border ${
-                      isLight ? 'border-amber-500/25' : 'border-amber-400/25'
-                    }`}
-                  />
-
-                  {/* Floating Encryption chip */}
-                  <span
-                    aria-hidden="true"
-                    className={`jdlx-welcome-float-a absolute left-1 top-3 flex h-9 w-9 items-center justify-center rounded-2xl border shadow-md sm:left-2 ${
-                      isLight
-                        ? 'border-emerald-200 bg-white text-emerald-600 shadow-emerald-900/10'
-                        : 'border-emerald-400/25 bg-[#15181e] text-emerald-400 shadow-black/50'
-                    }`}
-                  >
-                    <ShieldCheck className="h-4.5 w-4.5 stroke-[2]" />
-                  </span>
-
-                  {/* Floating Vibe music chip */}
-                  <span
-                    aria-hidden="true"
-                    className={`jdlx-welcome-float-b absolute bottom-3 right-1 flex h-9 w-9 items-center justify-center rounded-2xl border shadow-md sm:right-2 ${
-                      isLight
-                        ? 'border-amber-200 bg-white text-amber-600 shadow-amber-900/10'
-                        : 'border-amber-400/30 bg-[#15181e] text-[#facc15] shadow-black/50'
-                    }`}
-                  >
-                    <Music2 className="h-4.5 w-4.5 stroke-[2]" />
-                  </span>
-
-                  {/* Brand logo badge */}
+              {/* Hero Stage: App logo center + mini elements & feature pills pop out from behind it */}
+              <div className="relative flex flex-1 flex-col items-center justify-center pt-1 text-center">
+                <div className="relative flex h-[156px] w-64 items-center justify-center sm:h-[180px] sm:w-72">
+                  {/* Breathing soft glow strictly behind logo */}
                   <div
-                    className={`jdlx-welcome-emblem relative z-10 flex h-24 w-24 items-center justify-center overflow-hidden rounded-[28px] border-2 p-2.5 sm:h-[104px] sm:w-[104px] ${
+                    aria-hidden="true"
+                    className={`jdlx-welcome-aura pointer-events-none absolute left-1/2 top-1/2 h-44 w-44 -translate-y-1/2 rounded-full blur-3xl ${
+                      isLight ? 'bg-amber-300/45' : 'bg-amber-400/[0.22]'
+                    }`}
+                  />
+
+                  {/* Floating mini chips popping out radially from BEHIND the logo (z-10 < logo z-20) */}
+                  <span
+                    aria-hidden="true"
+                    style={{ '--pop-x': '78px', '--pop-y': '48px', '--pop-delay': '210ms' }}
+                    className="jdlx-welcome-pop pointer-events-none absolute left-3 top-4 z-10 sm:left-4 sm:top-5"
+                  >
+                    <span className={`jdlx-welcome-float-a flex h-10 w-10 items-center justify-center rounded-2xl border backdrop-blur-md ${
                       isLight
-                        ? 'border-amber-300/80 bg-white shadow-[0_18px_40px_-14px_rgba(217,119,6,0.35)]'
-                        : 'border-[#facc15]/45 bg-white shadow-[0_20px_50px_-12px_rgba(250,204,21,0.32)]'
+                        ? 'border-emerald-200/90 bg-white/95 text-emerald-600 shadow-[0_10px_24px_-8px_rgba(16,185,129,0.28)]'
+                        : 'border-emerald-400/30 bg-[#141918]/90 text-emerald-400 shadow-[0_12px_26px_-8px_rgba(0,0,0,0.7)]'
+                    }`}>
+                      <ShieldCheck className="h-[18px] w-[18px] stroke-[2]" />
+                    </span>
+                  </span>
+
+                  <span
+                    aria-hidden="true"
+                    style={{ '--pop-x': '-78px', '--pop-y': '48px', '--pop-delay': '280ms' }}
+                    className="jdlx-welcome-pop pointer-events-none absolute right-3 top-5 z-10 sm:right-4 sm:top-6"
+                  >
+                    <span className={`jdlx-welcome-float-b flex h-10 w-10 items-center justify-center rounded-2xl border backdrop-blur-md ${
+                      isLight
+                        ? 'border-sky-200/90 bg-white/95 text-sky-600 shadow-[0_10px_24px_-8px_rgba(2,132,199,0.24)]'
+                        : 'border-sky-400/25 bg-[#121820]/90 text-sky-300 shadow-[0_12px_26px_-8px_rgba(0,0,0,0.7)]'
+                    }`}>
+                      <PhoneCall className="h-[17px] w-[17px] stroke-[2]" />
+                    </span>
+                  </span>
+
+                  <span
+                    aria-hidden="true"
+                    style={{ '--pop-x': '74px', '--pop-y': '-44px', '--pop-delay': '340ms' }}
+                    className="jdlx-welcome-pop pointer-events-none absolute bottom-5 left-5 z-10 sm:bottom-6 sm:left-6"
+                  >
+                    <span className={`jdlx-welcome-float-c flex h-9 w-9 items-center justify-center rounded-xl border backdrop-blur-md ${
+                      isLight
+                        ? 'border-slate-200 bg-white/95 text-slate-700 shadow-[0_10px_22px_-8px_rgba(15,23,42,0.18)]'
+                        : 'border-white/15 bg-[#16181f]/90 text-zinc-200 shadow-[0_12px_26px_-8px_rgba(0,0,0,0.7)]'
+                    }`}>
+                      <MessageCircle className="h-4 w-4 stroke-[2]" />
+                    </span>
+                  </span>
+
+                  <span
+                    aria-hidden="true"
+                    style={{ '--pop-x': '-74px', '--pop-y': '-44px', '--pop-delay': '400ms' }}
+                    className="jdlx-welcome-pop pointer-events-none absolute bottom-4 right-5 z-10 sm:bottom-5 sm:right-6"
+                  >
+                    <span className={`jdlx-welcome-float-d flex h-10 w-10 items-center justify-center rounded-2xl border backdrop-blur-md ${
+                      isLight
+                        ? 'border-amber-200/90 bg-white/95 text-amber-600 shadow-[0_10px_24px_-8px_rgba(217,119,6,0.28)]'
+                        : 'border-amber-400/35 bg-[#1b1811]/90 text-[#facc15] shadow-[0_12px_26px_-8px_rgba(0,0,0,0.7)]'
+                    }`}>
+                      <Music2 className="h-[18px] w-[18px] stroke-[2]" />
+                    </span>
+                  </span>
+
+                  {/* Subtle tiny sparkle accent dots emerging from behind logo */}
+                  <span
+                    aria-hidden="true"
+                    style={{ '--pop-x': '56px', '--pop-y': '4px', '--pop-delay': '460ms' }}
+                    className="jdlx-welcome-pop pointer-events-none absolute left-11 top-[46%] z-10"
+                  >
+                    <Sparkles className={`h-3.5 w-3.5 ${isLight ? 'text-amber-500/80' : 'text-[#facc15]/80'}`} />
+                  </span>
+                  <span
+                    aria-hidden="true"
+                    style={{ '--pop-x': '-54px', '--pop-y': '2px', '--pop-delay': '520ms' }}
+                    className="jdlx-welcome-pop pointer-events-none absolute right-9 top-[54%] z-10"
+                  >
+                    <span className={`block h-2 w-2 rounded-full ${isLight ? 'bg-emerald-500/75' : 'bg-emerald-400/80'}`} />
+                  </span>
+
+                  {/* App Logo Emblem (z-20 so all chips literally emerge from behind it) */}
+                  <div
+                    className={`jdlx-welcome-emblem relative z-20 flex h-[96px] w-[96px] items-center justify-center overflow-hidden rounded-[28px] border-2 p-2.5 sm:h-[110px] sm:w-[110px] ${
+                      isLight
+                        ? 'border-amber-300/85 bg-white shadow-[0_22px_48px_-14px_rgba(217,119,6,0.34),0_4px_14px_rgba(15,23,42,0.08)]'
+                        : 'border-[#facc15]/45 bg-white shadow-[0_24px_56px_-12px_rgba(250,204,21,0.32),0_8px_24px_rgba(0,0,0,0.6)]'
                     }`}
                   >
                     <img
@@ -1064,13 +1223,13 @@ export default function ChatLogin() {
                     />
                     <div
                       aria-hidden="true"
-                      className="jdlx-welcome-sheen pointer-events-none absolute inset-y-0 left-0 w-10 bg-gradient-to-r from-transparent via-amber-200/45 to-transparent"
+                      className="jdlx-welcome-sheen pointer-events-none absolute inset-y-0 left-0 w-10 bg-gradient-to-r from-transparent via-amber-200/50 to-transparent"
                     />
                   </div>
                 </div>
 
                 {/* Eyebrow */}
-                <div className="jdlx-welcome-rise-1 mt-2">
+                <div className="jdlx-welcome-rise-1 mt-1">
                   <span className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[10.5px] font-bold uppercase tracking-[0.14em] ${
                     isLight
                       ? 'border-emerald-200/90 bg-emerald-50/90 text-emerald-700'
@@ -1082,200 +1241,218 @@ export default function ChatLogin() {
                 </div>
 
                 {/* Primary Heading */}
-                <h1 className={`jdlx-welcome-rise-1 mt-4 text-[26px] font-black leading-[1.15] tracking-tight sm:text-[31px] ${
+                <h1 className={`jdlx-welcome-rise-1 mt-3.5 text-[28px] font-black leading-[1.12] tracking-tight sm:text-[33px] ${
                   isLight ? 'text-slate-900' : 'text-white'
                 }`}>
                   Welcome to{' '}
                   <span className={
                     isLight
                       ? 'bg-gradient-to-r from-amber-600 via-amber-500 to-yellow-600 bg-clip-text text-transparent'
-                      : 'bg-gradient-to-r from-yellow-300 via-[#facc15] to-amber-500 bg-clip-text text-transparent'
+                      : 'bg-gradient-to-r from-yellow-200 via-[#facc15] to-amber-500 bg-clip-text text-transparent'
                   }>
                     {chatBrandName}
                   </span>
                 </h1>
 
-                {/* Requested tagline: Chat with Vibe */}
-                <p className={`jdlx-welcome-rise-2 mt-2.5 inline-flex items-center gap-2 text-[15px] font-extrabold tracking-tight sm:text-base ${
+                {/* Tagline: Chat with Vibe */}
+                <p className={`jdlx-welcome-rise-2 mt-2 inline-flex items-center gap-2 text-[15.5px] font-extrabold tracking-tight ${
                   isLight ? 'text-amber-700' : 'text-amber-300'
                 }`}>
-                  <span className="inline-flex h-3.5 items-end gap-[2px]" aria-hidden="true">
-                    <span className={`jdlx-welcome-eq-bar w-[2.5px] h-2.5 rounded-full ${isLight ? 'bg-amber-500' : 'bg-[#facc15]'}`} />
-                    <span className={`jdlx-welcome-eq-bar w-[2.5px] h-3.5 rounded-full ${isLight ? 'bg-amber-500' : 'bg-[#facc15]'}`} />
-                    <span className={`jdlx-welcome-eq-bar w-[2.5px] h-2 rounded-full ${isLight ? 'bg-amber-500' : 'bg-[#facc15]'}`} />
+                  <span className="inline-flex h-3.5 items-end gap-[2.5px]" aria-hidden="true">
+                    <span className={`jdlx-welcome-eq-bar h-2.5 w-[2.5px] rounded-full ${isLight ? 'bg-amber-500' : 'bg-[#facc15]'}`} />
+                    <span className={`jdlx-welcome-eq-bar h-3.5 w-[2.5px] rounded-full ${isLight ? 'bg-amber-500' : 'bg-[#facc15]'}`} />
+                    <span className={`jdlx-welcome-eq-bar h-2 w-[2.5px] rounded-full ${isLight ? 'bg-amber-500' : 'bg-[#facc15]'}`} />
                   </span>
                   <span>Chat with Vibe</span>
                 </p>
 
-                <p className={`jdlx-welcome-rise-2 mt-2 max-w-[320px] text-[13px] leading-relaxed ${
+                <p className={`jdlx-welcome-rise-2 mt-2 max-w-[304px] text-[13.5px] leading-relaxed ${
                   isLight ? 'text-slate-600' : 'text-zinc-400'
                 }`}>
                   Encrypted chats, crystal-clear calls and music listening together — all in one calm, private space.
                 </p>
 
-                {/* Feature highlight pills */}
-                <div className="jdlx-welcome-rise-3 mt-5 flex flex-wrap items-center justify-center gap-2">
+                {/* Highlighted features popping out from behind the logo direction */}
+                <div className="mt-4 flex flex-wrap items-center justify-center gap-1.5 min-[360px]:flex-nowrap sm:gap-2">
                   {[
-                    { icon: Lock, label: 'E2EE Chats' },
-                    { icon: PhoneCall, label: 'Voice & Video' },
-                    { icon: Music2, label: 'Vibe Together' },
-                  ].map(({ icon: Icon, label }) => (
+                    { icon: Lock, label: 'E2EE Chats', x: '76px', y: '-128px', delay: '310ms' },
+                    { icon: PhoneCall, label: 'Voice & Video', x: '0px', y: '-134px', delay: '390ms' },
+                    { icon: Music2, label: 'Vibe Together', x: '-76px', y: '-128px', delay: '470ms' },
+                  ].map(({ icon: Icon, label, x, y, delay }) => (
                     <span
                       key={label}
-                      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold ${
+                      style={{ '--feat-x': x, '--feat-y': y, '--feat-delay': delay }}
+                      className={`jdlx-welcome-feat-pop inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-1.5 text-[11px] font-semibold backdrop-blur-md sm:px-3 sm:text-[11.5px] ${
                         isLight
-                          ? 'border-slate-200 bg-slate-50/90 text-slate-700'
-                          : 'border-white/[0.08] bg-white/[0.04] text-zinc-300'
+                          ? 'border-slate-200/90 bg-white/85 text-slate-800 shadow-[0_6px_16px_-10px_rgba(15,23,42,0.22)]'
+                          : 'border-white/[0.1] bg-white/[0.06] text-zinc-200 shadow-[0_8px_18px_-10px_rgba(0,0,0,0.65)]'
                       }`}
                     >
-                      <Icon className={`h-3 w-3 shrink-0 ${isLight ? 'text-amber-600' : 'text-amber-400'}`} />
+                      <Icon className={`h-3 w-3 shrink-0 sm:h-3.5 sm:w-3.5 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
                       <span>{label}</span>
                     </span>
                   ))}
                 </div>
               </div>
 
-              {/* Invite Referral Banner */}
-              {inviteRef && (
-                <div className={`mt-5 flex items-center gap-2.5 rounded-2xl border px-3.5 py-2.5 text-[12px] font-medium leading-snug ${
-                  isLight
-                    ? 'border-amber-200 bg-amber-50/80 text-amber-950'
-                    : 'border-amber-500/25 bg-amber-500/[0.08] text-amber-200'
-                }`}>
-                  <div className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-xl ${
-                    isLight ? 'bg-amber-200/60 text-amber-800' : 'bg-amber-400/15 text-amber-300'
-                  }`}>
-                    <UserPlus className="h-3.5 w-3.5" />
-                  </div>
-                  <span className="min-w-0 break-words">
-                    Invited by <strong className="font-semibold">@{inviteRef}</strong>. Log in or create an account to connect.
-                  </span>
-                </div>
-              )}
-
-              {registrationClosed && (
-                <div className={`mt-4 flex items-center gap-2.5 rounded-2xl border px-3.5 py-2.5 text-[12px] font-medium leading-snug ${
-                  isLight
-                    ? 'border-amber-200 bg-amber-50/80 text-amber-950'
-                    : 'border-amber-500/25 bg-amber-500/[0.08] text-amber-200'
-                }`}>
-                  <span className="min-w-0 break-words">
-                    New registrations are currently closed. Existing users can log in as usual.
-                  </span>
-                </div>
-              )}
-
-              {/* OAuth / general error banner */}
-              {errorMsg && (
-                <div
-                  ref={errorRef}
-                  role="alert"
-                  className={`mt-4 flex items-start gap-2.5 rounded-2xl border px-3.5 py-3 text-xs font-medium animate-shake ${
+              {/* Bottom-anchored native APK action dock */}
+              <div className="relative space-y-2.5">
+                {/* Invite Referral Banner */}
+                {inviteRef && (
+                  <div className={`flex items-center gap-2.5 rounded-2xl border px-3.5 py-2.5 text-[12px] font-medium leading-snug ${
                     isLight
-                      ? 'border-rose-200 bg-rose-50 text-rose-700'
-                      : 'border-rose-500/25 bg-rose-500/10 text-rose-300'
-                  }`}
-                >
-                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                  <span className="min-w-0 flex-1 break-words leading-snug">{errorMsg}</span>
-                  <button
-                    type="button"
-                    onClick={() => setErrorMsg('')}
-                    aria-label="Dismiss error"
-                    className={`-mr-1 -mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg transition-colors ${
-                      isLight ? 'hover:bg-rose-100 text-rose-600' : 'hover:bg-rose-500/20 text-rose-300'
-                    }`}
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              )}
-
-              {/* Action buttons: Log in, Create account, Continue with Google */}
-              <div className="jdlx-welcome-rise-4 relative mt-7 space-y-3">
-                <button
-                  type="button"
-                  onClick={() => switchAuthMode('signin')}
-                  disabled={loading}
-                  className="ui-btn ui-btn-primary min-h-[52px] w-full gap-2 rounded-2xl text-[15px] font-bold shadow-[0_12px_28px_-10px_rgba(245,158,11,0.55)] transition-transform duration-150 active:scale-[0.985] touch-manipulation"
-                >
-                  <LogIn className="h-4.5 w-4.5 shrink-0" />
-                  <span>Log in</span>
-                  <ArrowRight className="h-4 w-4 shrink-0" />
-                </button>
-
-                {!registrationClosed && (
-                  <button
-                    type="button"
-                    onClick={() => switchAuthMode('register')}
-                    disabled={loading}
-                    className={`flex min-h-[52px] w-full cursor-pointer items-center justify-center gap-2 rounded-2xl border text-[15px] font-bold transition-all duration-150 active:scale-[0.985] touch-manipulation disabled:opacity-50 ${
-                      isLight
-                        ? 'border-slate-200 bg-slate-50 text-slate-900 hover:border-amber-400/70 hover:bg-amber-50/70'
-                        : 'border-white/[0.12] bg-white/[0.05] text-white hover:border-amber-400/40 hover:bg-white/[0.09]'
-                    }`}
-                  >
-                    <UserPlus className={`h-4.5 w-4.5 shrink-0 ${isLight ? 'text-amber-600' : 'text-amber-300'}`} />
-                    <span>Create account</span>
-                  </button>
+                      ? 'border-amber-200 bg-amber-50/90 text-amber-950'
+                      : 'border-amber-500/25 bg-amber-500/[0.09] text-amber-200'
+                  }`}>
+                    <div className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-xl ${
+                      isLight ? 'bg-amber-200/60 text-amber-800' : 'bg-amber-400/15 text-amber-300'
+                    }`}>
+                      <UserPlus className="h-3.5 w-3.5" />
+                    </div>
+                    <span className="min-w-0 break-words">
+                      Invited by <strong className="font-semibold">@{inviteRef}</strong>. Log in or create an account to connect.
+                    </span>
+                  </div>
                 )}
 
-                <div className="flex items-center gap-3 py-1">
-                  <div className={`h-px flex-1 ${isLight ? 'bg-slate-200' : 'bg-white/[0.09]'}`} />
-                  <span className={`text-[10.5px] font-semibold uppercase tracking-[0.14em] ${
-                    isLight ? 'text-slate-400' : 'text-zinc-500'
+                {registrationClosed && (
+                  <div className={`flex items-center gap-2.5 rounded-2xl border px-3.5 py-2.5 text-[12px] font-medium leading-snug ${
+                    isLight
+                      ? 'border-amber-200 bg-amber-50/90 text-amber-950'
+                      : 'border-amber-500/25 bg-amber-500/[0.09] text-amber-200'
                   }`}>
-                    or
-                  </span>
-                  <div className={`h-px flex-1 ${isLight ? 'bg-slate-200' : 'bg-white/[0.09]'}`} />
-                </div>
+                    <span className="min-w-0 break-words">
+                      New registrations are currently closed. Existing users can log in as usual.
+                    </span>
+                  </div>
+                )}
 
-                <button
-                  type="button"
-                  onClick={handleGoogleLogin}
-                  disabled={loading}
-                  className="ui-btn ui-btn-secondary min-h-[52px] w-full gap-3 rounded-2xl text-[14.5px] font-semibold transition-transform duration-150 active:scale-[0.985] touch-manipulation"
-                >
-                  <GoogleIcon />
-                  <span>Continue with Google</span>
-                </button>
+                {/* OAuth / general error banner */}
+                {errorMsg && (
+                  <div
+                    ref={errorRef}
+                    role="alert"
+                    className={`flex items-start gap-2.5 rounded-2xl border px-3.5 py-3 text-xs font-medium animate-shake ${
+                      isLight
+                        ? 'border-rose-200 bg-rose-50 text-rose-700'
+                        : 'border-rose-500/25 bg-rose-500/10 text-rose-300'
+                    }`}
+                  >
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                    <span className="min-w-0 flex-1 break-words leading-snug">{errorMsg}</span>
+                    <button
+                      type="button"
+                      onClick={() => setErrorMsg('')}
+                      aria-label="Dismiss error"
+                      className={`-mr-1 -mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg transition-colors ${
+                        isLight ? 'hover:bg-rose-100 text-rose-600' : 'hover:bg-rose-500/20 text-rose-300'
+                      }`}
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
+
+                <div className="jdlx-welcome-rise-3 space-y-2.5">
+                  <button
+                    type="button"
+                    onClick={() => switchAuthMode('signin')}
+                    disabled={authActionBusy}
+                    className="ui-btn ui-btn-primary min-h-[54px] w-full gap-2 rounded-full text-[15px] font-bold shadow-[0_14px_30px_-10px_rgba(245,158,11,0.58)] transition-transform duration-150 active:scale-[0.985] touch-manipulation"
+                  >
+                    <LogIn className="h-[18px] w-[18px] shrink-0" />
+                    <span>Log in</span>
+                    <ArrowRight className="h-4 w-4 shrink-0" />
+                  </button>
+
+                  {!registrationClosed && (
+                    <button
+                      type="button"
+                      onClick={() => switchAuthMode('register')}
+                      disabled={authActionBusy}
+                      className={`flex min-h-[52px] w-full cursor-pointer items-center justify-center gap-2 rounded-full border text-[15px] font-bold backdrop-blur-md transition-all duration-150 active:scale-[0.985] touch-manipulation disabled:opacity-50 ${
+                        isLight
+                          ? 'border-slate-200/90 bg-white/85 text-slate-900 shadow-xs hover:border-amber-400/70 hover:bg-amber-50/70'
+                          : 'border-white/[0.12] bg-white/[0.06] text-white hover:border-amber-400/40 hover:bg-white/[0.1]'
+                      }`}
+                    >
+                      <UserPlus className={`h-[18px] w-[18px] shrink-0 ${isLight ? 'text-amber-600' : 'text-amber-300'}`} />
+                      <span>Create account</span>
+                    </button>
+                  )}
+
+                  <div className="flex items-center gap-3 py-0.5">
+                    <div className={`h-px flex-1 ${isLight ? 'bg-slate-200' : 'bg-white/[0.09]'}`} />
+                    <span className={`text-[10.5px] font-semibold uppercase tracking-[0.14em] ${
+                      isLight ? 'text-slate-400' : 'text-zinc-500'
+                    }`}>
+                      or
+                    </span>
+                    <div className={`h-px flex-1 ${isLight ? 'bg-slate-200' : 'bg-white/[0.09]'}`} />
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleGoogleLogin}
+                    disabled={authActionBusy}
+                    aria-busy={isGoogleOpening}
+                    className={`flex min-h-[52px] w-full cursor-pointer items-center justify-center gap-3 rounded-full border text-[14.5px] font-semibold backdrop-blur-md transition-all duration-150 active:scale-[0.985] touch-manipulation disabled:opacity-70 ${
+                      isLight
+                        ? 'border-slate-200/90 bg-white text-slate-800 shadow-xs hover:bg-slate-50'
+                        : 'border-white/[0.12] bg-white/[0.05] text-white hover:bg-white/[0.1]'
+                    }`}
+                  >
+                    {isGoogleOpening ? (
+                      <>
+                        <Loader2 className={`h-4 w-4 animate-spin shrink-0 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
+                        <span>Opening Google…</span>
+                      </>
+                    ) : (
+                      <>
+                        <GoogleIcon />
+                        <span>Continue with Google</span>
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
             </section>
           ) : (
           <div
             ref={cardRef}
-            className={`ui-card jdlx-auth-enter relative w-full min-w-0 scroll-mt-20 sm:scroll-mt-24 overflow-hidden rounded-[26px] border p-4 transition-colors sm:rounded-3xl sm:p-6 ${
-              isLight
-                ? 'border-slate-200/90 bg-white shadow-[0_18px_45px_-22px_rgba(15,23,42,0.22)]'
-                : 'border-white/[0.09] bg-[#101216] shadow-[0_24px_60px_-20px_rgba(0,0,0,0.85)]'
-            }`}
+            className="jdlx-auth-enter relative w-full min-w-0 scroll-mt-16"
           >
-            {/* Subtle warm-amber radial top aura inside card */}
-            <div
-              aria-hidden="true"
-              className={`pointer-events-none absolute -top-20 left-1/2 h-40 w-72 -translate-x-1/2 rounded-full blur-3xl ${
-                isLight ? 'bg-amber-300/20' : 'bg-amber-400/[0.08]'
-              }`}
-            />
-
-            {/* Card Hero Header */}
-            <div className="relative mb-4">
-              <div className="mb-2 flex items-center justify-between gap-2">
+            {/* Native inline top bar inside form column (no sticky page header) */}
+            <div className="mb-5">
+              <div className="mb-5 flex h-10 items-center justify-between gap-2 pr-12 sm:pr-0">
                 {!wantsPasswordChange && !googleSignupTicket ? (
                   <button
                     type="button"
                     onClick={() => switchAuthMode('welcome')}
-                    className={`inline-flex cursor-pointer items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                    className={`inline-flex h-10 cursor-pointer items-center gap-1.5 rounded-full border px-3.5 text-xs font-semibold backdrop-blur-md transition-colors active:scale-95 ${
                       isLight
-                        ? 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 hover:text-slate-900'
-                        : 'border-white/10 bg-white/[0.05] text-zinc-200 hover:bg-white/[0.09] hover:text-white'
+                        ? 'border-slate-200/90 bg-white/85 text-slate-800 shadow-xs hover:bg-white'
+                        : 'border-white/[0.1] bg-white/[0.06] text-zinc-100 hover:bg-white/[0.1]'
                     }`}
                   >
-                    <ArrowLeft className="h-3.5 w-3.5 shrink-0" />
+                    <ArrowLeft className="h-4 w-4 shrink-0" />
                     <span>Back</span>
                   </button>
+                ) : wantsPasswordChange && chatToken ? (
+                  <button
+                    type="button"
+                    onClick={handleBackFromPasswordChange}
+                    className={`inline-flex h-10 cursor-pointer items-center gap-1.5 rounded-full border px-3.5 text-xs font-semibold backdrop-blur-md transition-colors active:scale-95 ${
+                      isLight
+                        ? 'border-slate-200/90 bg-white/85 text-slate-800 shadow-xs hover:bg-white'
+                        : 'border-white/[0.1] bg-white/[0.06] text-zinc-100 hover:bg-white/[0.1]'
+                    }`}
+                  >
+                    <ArrowLeft className="h-4 w-4 shrink-0" />
+                    <span>Back to Chat</span>
+                  </button>
                 ) : (
-                  <span className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10.5px] font-bold uppercase tracking-[0.12em] ${
+                  <span className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[10.5px] font-bold uppercase tracking-[0.12em] ${
                     authMode === 'changepassword'
                       ? isLight
                         ? 'border-amber-200 bg-amber-50 text-amber-800'
@@ -1293,15 +1470,16 @@ export default function ChatLogin() {
                   </span>
                 )}
 
-                <span className={`inline-flex items-center gap-1 text-[11px] font-medium ${
-                  isLight ? 'text-emerald-700' : 'text-emerald-400'
-                }`}>
-                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-                  <span>Private</span>
-                </span>
+                <div className="flex items-center gap-2">
+                  <div className={`h-8 w-8 overflow-hidden rounded-xl border p-0.5 ${
+                    isLight ? 'border-slate-200 bg-white shadow-xs' : 'border-[#facc15]/30 bg-white'
+                  }`}>
+                    <img src={officialChatLogo || '/logo192.png'} alt={chatBrandName} className="h-full w-full object-contain" />
+                  </div>
+                </div>
               </div>
 
-              <h1 className={`text-[22px] sm:text-[24px] font-bold leading-tight tracking-tight ${
+              <h1 className={`text-[26px] sm:text-[28px] font-black leading-tight tracking-tight ${
                 isLight ? 'text-slate-900' : 'text-white'
               }`}>
                 {authMode === 'signin'
@@ -1311,7 +1489,7 @@ export default function ChatLogin() {
                     : googleSignupTicket ? 'Finish Google sign-up' : 'Create your account'}
               </h1>
 
-              <p className={`mt-1.5 text-[13px] leading-relaxed ${
+              <p className={`mt-1.5 text-[13.5px] leading-relaxed ${
                 isLight ? 'text-slate-600' : 'text-zinc-400'
               }`}>
                 {authMode === 'signin'
@@ -2091,11 +2269,21 @@ export default function ChatLogin() {
                 <button
                   type="button"
                   onClick={handleGoogleLogin}
-                  disabled={loading}
-                  className="ui-btn ui-btn-secondary min-h-[48px] w-full gap-3 rounded-2xl text-sm font-semibold touch-manipulation"
+                  disabled={authActionBusy}
+                  aria-busy={isGoogleOpening}
+                  className="ui-btn ui-btn-secondary min-h-[48px] w-full gap-3 rounded-2xl text-sm font-semibold touch-manipulation disabled:opacity-70"
                 >
-                  <GoogleIcon />
-                  <span>Continue with Google</span>
+                  {isGoogleOpening ? (
+                    <>
+                      <Loader2 className={`h-4 w-4 animate-spin shrink-0 ${isLight ? 'text-amber-600' : 'text-[#facc15]'}`} />
+                      <span>Opening Google…</span>
+                    </>
+                  ) : (
+                    <>
+                      <GoogleIcon />
+                      <span>Continue with Google</span>
+                    </>
+                  )}
                 </button>
               </>
             )}
@@ -2121,22 +2309,22 @@ export default function ChatLogin() {
           </div>
           )}
 
-          {/* Web-only Official Android APK Promo Card (hidden inside native APK) */}
-          {!IS_PLAY_BUILD && !isNativeApp && authMode !== 'changepassword' && (
+          {/* Web-only Official Android APK Promo Card (hidden inside native APK & during OAuth loading) */}
+          {!IS_PLAY_BUILD && !isNativeApp && !isGoogleCallbackPending && authMode !== 'changepassword' && (
             <a
               href="/downloads/official-chat.apk"
               download="official-chat.apk"
-              className={`mt-3 flex items-center justify-between gap-3 rounded-2xl border px-4 py-3 transition-colors ${
+              className={`mt-3 flex items-center justify-between gap-3 rounded-2xl border px-3.5 py-2.5 backdrop-blur-md transition-colors ${
                 isLight
-                  ? 'border-slate-200/90 bg-white/85 text-slate-800 hover:bg-white shadow-xs'
-                  : 'border-white/[0.08] bg-[#101216]/90 text-zinc-200 hover:bg-[#15181e]'
+                  ? 'border-slate-200/80 bg-white/75 text-slate-800 hover:bg-white shadow-xs'
+                  : 'border-white/[0.08] bg-white/[0.04] text-zinc-200 hover:bg-white/[0.08]'
               }`}
             >
-              <div className="flex min-w-0 items-center gap-3">
+              <div className="flex min-w-0 items-center gap-2.5">
                 <div className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
                   isLight ? 'bg-amber-100 text-amber-800' : 'bg-amber-400/15 text-[#facc15]'
                 }`}>
-                  <Smartphone className="h-4.5 w-4.5" />
+                  <Smartphone className="h-[18px] w-[18px]" />
                 </div>
                 <div className="min-w-0">
                   <p className="truncate text-xs font-bold">Get the {chatBrandName} Android App</p>
@@ -2145,7 +2333,7 @@ export default function ChatLogin() {
                   </p>
                 </div>
               </div>
-              <span className={`inline-flex shrink-0 items-center gap-1 rounded-xl px-2.5 py-1.5 text-[11px] font-bold ${
+              <span className={`inline-flex shrink-0 items-center gap-1 rounded-full px-3 py-1.5 text-[11px] font-bold ${
                 isLight ? 'bg-slate-900 text-white' : 'bg-[#facc15] text-[#171204]'
               }`}>
                 <Download className="h-3.5 w-3.5" />
@@ -2155,15 +2343,15 @@ export default function ChatLogin() {
           )}
         </main>
 
-        {/* Footer Links — spacious mobile touch targets */}
-        <footer className={`py-3 pb-[max(1rem,env(safe-area-inset-bottom,0px))] text-center text-[11px] font-medium ${
+        {/* Minimal Footer Links */}
+        <footer className={`py-2.5 pb-[max(0.85rem,env(safe-area-inset-bottom,0px))] text-center text-[11px] font-medium ${
           isLight ? 'text-slate-500' : 'text-zinc-500'
         }`}>
-          <nav aria-label="Legal and support" className="flex flex-wrap items-center justify-center gap-1.5">
+          <nav aria-label="Legal and support" className="flex flex-wrap items-center justify-center gap-x-0.5 gap-y-0.5 sm:flex-nowrap sm:whitespace-nowrap">
             {[
               { to: '/terms', label: 'Terms' },
-              { to: '/about', label: 'About' },
               { to: '/privacy', label: 'Privacy' },
+              { to: '/about', label: 'About' },
               { to: '/support', label: 'Support' },
               { to: '/grievance', label: 'Grievance' },
               { to: '/delete-account', label: 'Delete Account' },
@@ -2171,17 +2359,29 @@ export default function ChatLogin() {
               <Link
                 key={item.to}
                 to={item.to}
-                className={`inline-flex min-h-[32px] items-center rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                className={`inline-flex min-h-[28px] items-center rounded-full px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
                   isLight
-                    ? 'text-slate-600 hover:bg-slate-200/70 hover:text-slate-900'
+                    ? 'text-slate-500 hover:bg-slate-200/60 hover:text-slate-900'
                     : 'text-zinc-400 hover:bg-white/[0.06] hover:text-white'
                 }`}
               >
                 {item.label}
               </Link>
             ))}
+            <a
+              href={CHAT_WEBSITE}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={`inline-flex min-h-[28px] items-center rounded-full px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
+                isLight
+                  ? 'text-slate-500 hover:bg-slate-200/60 hover:text-slate-900'
+                  : 'text-zinc-400 hover:bg-white/[0.06] hover:text-white'
+              }`}
+            >
+              Website
+            </a>
           </nav>
-          <div className="mt-1.5 text-[10.5px] opacity-80">
+          <div className="mt-1 text-[10px] opacity-75">
             {chatBrandName} · Private standalone messenger
           </div>
         </footer>

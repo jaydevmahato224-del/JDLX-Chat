@@ -227,8 +227,15 @@ export default function GroupCallScreen({ members = [], onRefreshMembers }) {
         <div className="pointer-events-none absolute inset-0 bg-[#0a0c0f]/55" />
         <div className="pointer-events-none absolute left-1/2 top-1/3 h-72 w-72 -translate-x-1/2 -translate-y-1/2 rounded-full bg-amber-500/10 blur-3xl" />
         <div className="relative flex flex-1 flex-col items-center justify-center px-6 text-center">
-          <div className="relative">
-            <span className="absolute inset-0 animate-ping rounded-full border-2 border-amber-500/40" />
+          <div className="relative flex items-center justify-center">
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute -inset-5 rounded-full bg-amber-400/[0.12] blur-2xl"
+            />
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute -inset-2.5 rounded-full border border-amber-400/20 bg-amber-400/[0.03]"
+            />
             <AvatarImage
               src={incoming.initiatorAvatar}
               alt={incoming.initiatorName}

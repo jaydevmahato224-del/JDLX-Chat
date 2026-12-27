@@ -124,7 +124,7 @@ test('YouTubePlayerAdapter implements full lifecycle without side effects', asyn
 
   capturedOptions.events.onReady()
   assert.equal(adapter.isReady(), true)
-  assert.deepEqual(player.calls, [['setVolume', 45], ['mute']])
+  assert.deepEqual(player.calls, [['setVolume', 45], ['mute'], ['playVideo']])
 
   adapter.setMuted(false)
   adapter.setVolume(1.5) // clamps to 1.0 -> 100
@@ -201,4 +201,76 @@ test('loadYouTubeIframeApi loads script lazily and preserves previous ready call
   const YT = await pending
   assert.equal(YT, win.YT)
   assert.equal(prevCalled, true)
+})
+
+test('autoplay calls playVideo on ready, skips pre-play unMute, retries once on CUED/UNSTARTED, and sets allow=autoplay', async () => {
+  const player = createFakeYouTubePlayer()
+  let capturedOptions = null
+  const attrs = new Map([['allow', 'fullscreen']])
+  const fakeIframe = {
+    getAttribute: (name) => attrs.get(name) ?? null,
+    setAttribute: (name, value) => attrs.set(name, value),
+  }
+  const container = { querySelector: () => fakeIframe }
+  const events = []
+
+  const adapter = new YouTubePlayerAdapter({
+    container,
+    loadApi: async () => ({ Player: class {} }),
+    createPlayer: (_YT, _el, options) => {
+      capturedOptions = options
+      return player
+    },
+  })
+  adapter.on('cued', () => events.push('cued'))
+  adapter.on('playing', () => events.push('playing'))
+
+  await adapter.load(VALID_ID, { startSeconds: 0, autoplay: true })
+  assert.match(attrs.get('allow'), /\bautoplay\b/)
+  assert.match(attrs.get('allow'), /\bfullscreen\b/)
+
+  capturedOptions.events.onReady()
+  // Skips unMute() before initial autoplay starts, and explicitly calls playVideo().
+  assert.deepEqual(player.calls, [['setVolume', 100], ['playVideo']])
+
+  // First CUED after autoplay retries playVideo() once instead of immediately forcing a second user tap.
+  capturedOptions.events.onStateChange({ data: YT_STATE.CUED })
+  assert.equal(player.calls.filter((c) => c[0] === 'playVideo').length, 2)
+  assert.deepEqual(events, [])
+
+  // Second CUED (browser genuinely blocked autoplay) emits cued so the UI can show Tap play.
+  capturedOptions.events.onStateChange({ data: YT_STATE.CUED })
+  assert.deepEqual(events, ['cued'])
+
+  // Switching videos with autoplay: true skips pre-play unMute and invokes playVideo() immediately.
+  player.calls.length = 0
+  await adapter.load(ALT_ID, { startSeconds: 3, autoplay: true })
+  assert.deepEqual(player.calls, [
+    ['setVolume', 100],
+    ['loadVideoById', { videoId: ALT_ID, startSeconds: 3 }],
+    ['playVideo'],
+  ])
+
+  // Explicit pause cancels any pending UNSTARTED/CUED retry.
+  player.calls.length = 0
+  adapter.pause()
+  capturedOptions.events.onStateChange({ data: YT_STATE.UNSTARTED })
+  capturedOptions.events.onStateChange({ data: YT_STATE.CUED })
+  assert.deepEqual(player.calls, [['pauseVideo']])
+  assert.deepEqual(events, ['cued', 'cued'])
+
+  // autoplay: false never triggers playVideo() on ready.
+  const cuePlayer = createFakeYouTubePlayer()
+  let cueOptions = null
+  const cueAdapter = new YouTubePlayerAdapter({
+    container: {},
+    loadApi: async () => ({ Player: class {} }),
+    createPlayer: (_YT, _el, options) => {
+      cueOptions = options
+      return cuePlayer
+    },
+  })
+  await cueAdapter.load(VALID_ID, { autoplay: false })
+  cueOptions.events.onReady()
+  assert.deepEqual(cuePlayer.calls, [['setVolume', 100], ['unMute']])
 })

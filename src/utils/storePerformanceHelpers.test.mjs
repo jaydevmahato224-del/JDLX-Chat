@@ -2,11 +2,17 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   buildRoomDecryptKeySignature,
+  buildRoomMemoryCacheKey,
+  clearRoomMemorySnapshotsForUser,
   getCachedPreviewDecryption,
+  getRoomMemorySnapshot,
+  invalidateRoomMemorySnapshot,
   newestSyncedMessageId,
   reuseDecryptedMessageIfValid,
   setCachedPreviewDecryption,
+  setRoomMemorySnapshot,
   shouldRetryLockedMessages,
+  snapshotRoomMessagesForMemory,
   stampMessageKeySignature,
 } from './storePerformanceHelpers.js'
 import {
@@ -118,4 +124,51 @@ test('Section D: chatUiHelpers URL, attachment kind, caption, and UTC date parsi
   assert.equal(getMeaningfulMessageText({ view_once: 1, media_url: null, message: 'Private caption' }), 'Private caption')
   assert.equal(getMeaningfulMessageText({ media_url: '/u/a.jpg', message: 'Trip pic' }), 'Trip pic')
   assert.equal(parseUtcDate('2026-12-01 10:00:00')?.toISOString(), '2026-12-01T10:00:00.000Z')
+})
+
+test('RAM-only room memory cache keeps confirmed decrypted rows, enforces keySig, clear watermark, and LRU bounds', () => {
+  const map = new Map()
+  const key = buildRoomMemoryCacheKey(7, 42)
+  assert.equal(key, '7:42')
+
+  const snap = snapshotRoomMessagesForMemory({
+    roomId: 42,
+    messages: [
+      { id: -1, message: 'unsent' },
+      { id: 5, message: 'cleared', _locked: false },
+      { id: 6, message: 'cached placeholder', _fromCache: true },
+      { id: 7, message: 'offline copy', _offlinePage: true },
+      { id: 8, message: 'hello world', _awaitingSync: false },
+      { id: 9, message: 'second', _awaitingSync: false },
+    ],
+    hasMore: true,
+    keySig: 'sigA',
+    clearedUpto: 5,
+    syncedAt: 1000,
+    maxMessages: 50,
+  })
+  assert.deepEqual(snap.messages.map((m) => m.id), [8, 9])
+  assert.equal(snap.hasMore, true)
+  assert.equal(setRoomMemorySnapshot(map, 7, 42, snap, 2), true)
+
+  // Key signature mismatch must not return stale decrypted messages.
+  assert.equal(getRoomMemorySnapshot(map, 7, 42, { keySig: 'sigB' }), null)
+  // Matching key signature hits and prunes newly cleared rows.
+  const hit = getRoomMemorySnapshot(map, 7, 42, { keySig: 'sigA', clearedUpto: 8 })
+  assert.deepEqual(hit.messages.map((m) => m.id), [9])
+
+  // LRU eviction caps stored rooms cleanly.
+  setRoomMemorySnapshot(map, 7, 43, { ...snap, roomId: '43', messages: [{ id: 10, message: 'r43' }] }, 2)
+  setRoomMemorySnapshot(map, 7, 44, { ...snap, roomId: '44', messages: [{ id: 11, message: 'r44' }] }, 2)
+  assert.equal(map.size, 2)
+  assert.equal(getRoomMemorySnapshot(map, 7, 42, { keySig: 'sigA' }), null)
+  assert.ok(getRoomMemorySnapshot(map, 7, 43, { keySig: 'sigA' }))
+
+  // Per-room invalidation and per-user wipe isolate accounts cleanly.
+  setRoomMemorySnapshot(map, 9, 100, { ...snap, roomId: '100', messages: [{ id: 12, message: 'u9' }] }, 4)
+  invalidateRoomMemorySnapshot(map, 7, 43)
+  assert.equal(getRoomMemorySnapshot(map, 7, 43, { keySig: 'sigA' }), null)
+  clearRoomMemorySnapshotsForUser(map, 7)
+  assert.equal(getRoomMemorySnapshot(map, 7, 44, { keySig: 'sigA' }), null)
+  assert.ok(getRoomMemorySnapshot(map, 9, 100, { keySig: 'sigA' }))
 })

@@ -84,7 +84,14 @@ async function handleShareTargetPost(request) {
     const title = String(formData.get('title') || '').trim().slice(0, 500);
     const text = String(formData.get('text') || '').trim().slice(0, 12000);
     const sharedUrl = String(formData.get('url') || '').trim().slice(0, 2000);
-    const rawFiles = formData.getAll('media').filter((entry) => entry && typeof entry.size === 'number' && entry.size > 0);
+    const rawFiles = [];
+    let skippedUnsupported = 0;
+    for (const entry of formData.getAll('media')) {
+      if (entry && typeof entry === 'object' && typeof entry.size === 'number') {
+        if (entry.size > 0) rawFiles.push(entry);
+        else skippedUnsupported += 1;
+      }
+    }
     const cache = await caches.open(SHARE_TARGET_CACHE);
     const existingKeys = await cache.keys();
     await Promise.all(existingKeys.map((req) => cache.delete(req).catch(() => {})));
@@ -127,6 +134,7 @@ async function handleShareTargetPost(request) {
       files: filesMeta,
       skippedOversized,
       skippedBatchLimit,
+      skippedUnsupported,
       skippedCount,
     }), {
       headers: { 'Content-Type': 'application/json' },

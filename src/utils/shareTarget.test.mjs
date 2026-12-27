@@ -67,6 +67,21 @@ test('AndroidManifest, manifest.json, and sw.js declare share targets without di
   assert.match(sw, /caches\.delete\(SHARE_TARGET_CACHE\)/)
 })
 
+test('skip-only shares still surface skip counts without opening an empty recipient sheet', () => {
+  const shareTargetSrc = readFileSync(new URL('./shareTarget.js', import.meta.url), 'utf8')
+  const conversationSrc = readFileSync(new URL('../pages/ChatConversation.jsx', import.meta.url), 'utf8')
+  const sw = readFileSync(new URL('../../public/sw.js', import.meta.url), 'utf8')
+  const javaSrc = readFileSync(new URL('../../android/app/src/main/java/in/jdlxmobile/chat/ShareIntentPlugin.java', import.meta.url), 'utf8')
+
+  assert.match(javaSrc, /hasSkippedItems/)
+  assert.match(javaSrc, /skippedCount > 0 \|\| skippedUnsupported > 0/)
+  assert.match(sw, /skippedUnsupported/)
+  assert.match(sw, /entry\.size === 'number'/)
+  assert.doesNotMatch(shareTargetSrc, /if \(!files\.length && !text\) return null/)
+  assert.equal((shareTargetSrc.match(/hasSkipped/g) || []).length, 4)
+  assert.match(conversationSrc, /setIncomingShare\(payload\.files\?\.length \|\| payload\.text \? payload : null\)/)
+})
+
 test('share target HIGH fixes enforce serialization, z-index, logout wipe, and 100 MB batch cap', () => {
   const shareTargetSrc = readFileSync(new URL('./shareTarget.js', import.meta.url), 'utf8')
   const sheetSrc = readFileSync(new URL('../components/ShareToChatSheet.jsx', import.meta.url), 'utf8')

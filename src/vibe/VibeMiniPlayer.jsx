@@ -1,7 +1,8 @@
 import { useSocial, openMusic } from './socialStore'
 import { memo } from 'react'
-import { Loader2, Pause, Play, SkipForward } from 'lucide-react'
+import { AlertCircle, ChevronUp, Headphones, Loader2, Pause, Play, RotateCcw, SkipBack, SkipForward } from 'lucide-react'
 import VibeArtwork from './VibeArtwork'
+import { formatSeconds } from './vibeHelpers'
 import { useVibePlayerState, vibePlayer } from './useVibePlayerStore'
 
 /**
@@ -19,9 +20,14 @@ function VibeMiniPlayer({ isLight = false }) {
     <div className="jdlx-vibe-mini-anchor" data-theme={isLight ? 'light' : 'dark'}>
       <button type="button" className="jdlx-vibe-mini vs-room-mini" onClick={() => openMusic('room')}>
         <VibeArtwork src={room.track?.cover_url} size="mini" />
-        <span className="vs-copy"><strong>{room.track?.title || 'Choose a song'}</strong>
-          <small>Listen Together · {connection}</small></span>
-        <span>Open</span>
+        <span className="vs-copy">
+          <strong>{room.track?.title || 'Choose a song'}</strong>
+          <small>Listen Together · {connection}</small>
+        </span>
+        <span className="jdlx-vibe-mini-room-cta">
+          <Headphones size={13} aria-hidden="true" />
+          <span>Open</span>
+        </span>
       </button>
     </div>
   )
@@ -29,9 +35,11 @@ function VibeMiniPlayer({ isLight = false }) {
     <div className="jdlx-vibe-mini-anchor" data-theme={isLight ? 'light' : 'dark'}>
       <button type="button" className="jdlx-vibe-mini vd-pending" onClick={() => vibePlayer.playNext()} disabled={offline}>
         <VibeArtwork src={queue[0].cover_url} title={queue[0].title} size="mini" />
-        <span className="vs-copy"><strong>Play queue · {queue.length}</strong>
-          <small>{offline ? 'Connect to play' : queue[0].title}</small></span>
-        <span className="jdlx-vibe-mini-play"><Play size={16} fill="currentColor" /></span>
+        <span className="vs-copy">
+          <strong>Play queue · {queue.length}</strong>
+          <small>{offline ? 'Connect to play' : `Next: ${queue[0].title}`}</small>
+        </span>
+        <span className="jdlx-vibe-mini-play" aria-hidden="true"><Play size={16} fill="currentColor" /></span>
       </button>
     </div>
   )
@@ -40,7 +48,11 @@ function VibeMiniPlayer({ isLight = false }) {
 
   const isBusy = status === 'loading' || status === 'buffering' || isRefreshingUrl
   const isPlaying = status === 'playing'
-  const progress = duration > 0 ? Math.max(0, Math.min(1, currentTime / duration)) : 0
+  const isError = status === 'error'
+  const safeDuration = duration > 0 ? duration : 0
+  const safeCurrent = safeDuration > 0 ? Math.min(safeDuration, Math.max(0, currentTime)) : 0
+  const progress = safeDuration > 0 ? Math.max(0, Math.min(1, safeCurrent / safeDuration)) : 0
+  const hasPrev = currentIndex > 0 || safeCurrent > 3
   const hasNext = currentIndex + 1 < queue.length
 
   return (
@@ -50,7 +62,7 @@ function VibeMiniPlayer({ isLight = false }) {
       role="region"
       aria-label="Now playing mini player"
     >
-      <div className="jdlx-vibe-mini">
+      <div className="jdlx-vibe-mini" data-error={isError || Boolean(error)} data-playing={isPlaying}>
         <div className="jdlx-vibe-mini-progress-track" aria-hidden="true">
           <div
             className="jdlx-vibe-mini-progress-fill"
@@ -66,29 +78,54 @@ function VibeMiniPlayer({ isLight = false }) {
         >
           <VibeArtwork src={currentTrack.cover_url} title={currentTrack.title} size="mini" active={isPlaying} />
           <span className="jdlx-vibe-mini-text">
-            <span className="jdlx-vibe-mini-title">{currentTrack.title}</span>
-            <span className="jdlx-vibe-mini-artist">
-              {error ? error : currentTrack.artist_name}
+            <span className="jdlx-vibe-mini-title" dir="auto">{currentTrack.title}</span>
+            <span className="jdlx-vibe-mini-artist" data-error={Boolean(error)} dir="auto">
+              {error ? (
+                <>
+                  <AlertCircle size={12} strokeWidth={2.2} aria-hidden="true" />
+                  <span>{error}</span>
+                </>
+              ) : (
+                <span>{currentTrack.artist_name}</span>
+              )}
             </span>
           </span>
         </button>
 
+        {safeDuration > 0 && !error && (
+          <span className="jdlx-vibe-mini-time" aria-hidden="true">
+            {formatSeconds(safeCurrent)} / {formatSeconds(safeDuration)}
+          </span>
+        )}
+
         <div className="jdlx-vibe-mini-actions">
+          <button
+            type="button"
+            className="jdlx-vibe-mini-icon-btn jdlx-vibe-mini-prev"
+            onClick={() => vibePlayer.playPrevious()}
+            disabled={!hasPrev}
+            aria-label="Previous track"
+          >
+            <SkipBack size={17} strokeWidth={2} aria-hidden="true" />
+          </button>
+
           <button
             type="button"
             className="jdlx-vibe-mini-play"
             onClick={() => {
-              if (status === 'error') vibePlayer.retryCurrent()
+              if (isError) vibePlayer.retryCurrent()
               else vibePlayer.togglePlayPause()
             }}
-            aria-label={isPlaying ? 'Pause' : status === 'error' ? 'Retry playback' : 'Play'}
+            aria-label={isPlaying ? 'Pause' : isError ? 'Retry playback' : 'Play'}
           >
             {isBusy ? (
               <Loader2 size={18} strokeWidth={2.2} className="jdlx-vibe-spin" aria-hidden="true" />
+            ) : isError ? (
+              <RotateCcw size={17} strokeWidth={2.2} aria-hidden="true" />
             ) : isPlaying ? (
-              <Pause size={18} strokeWidth={2.2} aria-hidden="true" />
+              <Pause size={17} fill="currentColor" strokeWidth={2} aria-hidden="true" />
             ) : (
-              <Play size={18} strokeWidth={2.2} aria-hidden="true" />
+              <Play size={17} fill="currentColor" strokeWidth={2} aria-hidden="true" />
             )}
           </button>
 
@@ -99,7 +136,17 @@ function VibeMiniPlayer({ isLight = false }) {
             disabled={!hasNext}
             aria-label="Next track"
           >
-            <SkipForward size={18} strokeWidth={2} aria-hidden="true" />
+            <SkipForward size={17} strokeWidth={2} aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            className="jdlx-vibe-mini-icon-btn jdlx-vibe-mini-expand"
+            onClick={() => vibePlayer.setSheetOpen(true)}
+            aria-label="Expand player and queue"
+            title="Open full player"
+          >
+            <ChevronUp size={18} strokeWidth={2.1} aria-hidden="true" />
           </button>
         </div>
       </div>

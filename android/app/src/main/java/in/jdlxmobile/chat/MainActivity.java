@@ -47,6 +47,9 @@ public class MainActivity extends BridgeActivity {
             webView.getSettings().setSupportZoom(false);
             webView.getSettings().setBuiltInZoomControls(false);
             webView.getSettings().setDisplayZoomControls(false);
+            // Allow direct playback when tapping a track in JDLX Vibe (including
+            // YouTube IFrame embeds whose API resolves asynchronously after the tap).
+            webView.getSettings().setMediaPlaybackRequiresUserGesture(false);
         } catch (Exception ignored) {
             /* zoom settings are best-effort */
         }

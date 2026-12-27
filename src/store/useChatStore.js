@@ -142,13 +142,19 @@ import { resolveRealtimeChannelConfig } from '../utils/realtimePolicy'
 import { resolveEndedCallOutcome } from '../utils/callTimelineHelpers'
 import {
   buildRoomDecryptKeySignature,
+  buildRoomMemoryCacheKey,
+  clearRoomMemorySnapshotsForUser,
   getCachedPreviewDecryption,
+  getRoomMemorySnapshot,
+  invalidateRoomMemorySnapshot,
   isMessageLockedPlaceholder,
   mapChatBatches,
   newestSyncedMessageId,
   reuseDecryptedMessageIfValid,
   setCachedPreviewDecryption,
+  setRoomMemorySnapshot,
   shouldRetryLockedMessages,
+  snapshotRoomMessagesForMemory,
   stampMessageKeySignature,
 } from '../utils/storePerformanceHelpers'
 import {
@@ -889,12 +895,75 @@ const resetPeerTypingState = (get, set) => {
   set({ peerTyping: false, peerTypingUser: null, _typingTimer: null })
 }
 
+// Bounded in-memory (RAM-only) cache of already-decrypted room timelines and
+// confirmed archive versions. Never written to localStorage/IndexedDB so
+// disk stays 100% encrypted at rest while switching rooms renders in 0ms
+// without re-downloading or re-decrypting unchanged rows.
+const ROOM_RAM_MAX_ROOMS = 12
+const ROOM_RAM_MAX_MESSAGES = 50
+const ROOM_RAM_RECONCILE_MS = 60_000
+const ARCHIVED_CONFIRMED_MAX = 2000
+const decryptedRoomMemoryCache = new Map()
+const roomLastFullSyncAt = new Map()
+const archivedConfirmedVersions = new Map()
+
+function markArchivedConfirmed(uid, roomId, msgId, version) {
+  if (!uid || !roomId || !msgId || !version) return
+  const key = `${uid}:${roomId}:${msgId}`
+  if (archivedConfirmedVersions.has(key)) archivedConfirmedVersions.delete(key)
+  else if (archivedConfirmedVersions.size >= ARCHIVED_CONFIRMED_MAX) {
+    const oldest = archivedConfirmedVersions.keys().next().value
+    if (oldest !== undefined) archivedConfirmedVersions.delete(oldest)
+  }
+  archivedConfirmedVersions.set(key, version)
+}
+
+function clearArchivedConfirmedForPrefix(prefix) {
+  for (const k of [...archivedConfirmedVersions.keys()]) {
+    if (k.startsWith(prefix)) archivedConfirmedVersions.delete(k)
+  }
+}
+
+function clearRoomSyncState(uid, roomId) {
+  invalidateRoomMemorySnapshot(decryptedRoomMemoryCache, uid, roomId)
+  const roomKey = buildRoomMemoryCacheKey(uid, roomId)
+  if (roomKey) roomLastFullSyncAt.delete(roomKey)
+  if (uid != null && roomId != null) {
+    clearArchivedConfirmedForPrefix(`${uid}:${roomId}:`)
+  }
+}
+
+function clearUserSyncState(uid) {
+  clearRoomMemorySnapshotsForUser(decryptedRoomMemoryCache, uid)
+  if (uid == null) {
+    roomLastFullSyncAt.clear()
+    archivedConfirmedVersions.clear()
+    return
+  }
+  const prefix = `${String(uid).trim()}:`
+  for (const k of [...roomLastFullSyncAt.keys()]) {
+    if (k.startsWith(prefix)) roomLastFullSyncAt.delete(k)
+  }
+  clearArchivedConfirmedForPrefix(prefix)
+}
+
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('jdlx:history-files-removed', (event) => {
+    const detail = event?.detail
+    if (!detail?.uid || !Array.isArray(detail.entries)) return
+    for (const entry of detail.entries) {
+      archivedConfirmedVersions.delete(`${detail.uid}:${entry.roomId}:${entry.id}`)
+    }
+  })
+}
+
 // Cleanly exit a group conversation when the server revokes membership or retires it.
 const closeRemovedGroupSession = (get, set, roomId) => {
   if (!roomId) return
   clearPendingMedia(roomId)
   const uid = get().chatUser?.id
   if (uid) {
+    clearRoomSyncState(uid, roomId)
     setCachedMessages(uid, roomId, [])
     void removeHistory(uid, roomId)
   }
@@ -1219,6 +1288,7 @@ const isVoConsumedLocally = (uid, messageId) => {
 const clearUserChatCaches = (userId) => {
   if (!userId) return
   const uid = String(userId)
+  clearUserSyncState(uid)
   for (const k of [...viewOnceConsumedMemory]) {
     if (k.startsWith(`${uid}:`)) viewOnceConsumedMemory.delete(k)
   }
@@ -1262,7 +1332,21 @@ function reconcileRoomClearWatermark(uid, roomId, incomingWatermark, get, set) {
   if (effective <= 0) return 0
 
   if (effective > prevWatermark) {
-    if (uid) void removeHistory(uid, roomId, { through: effective })
+    if (uid) {
+      void removeHistory(uid, roomId, { through: effective })
+      clearArchivedConfirmedForPrefix(`${uid}:${roomId}:`)
+      // Prune (or drop) any in-memory room snapshot so cleared rows never resurrect on switch-back.
+      const ramKey = buildRoomMemoryCacheKey(uid, roomId)
+      const ramEntry = ramKey ? decryptedRoomMemoryCache.get(ramKey) : null
+      if (ramEntry) {
+        const remaining = pruneMessagesByClearWatermark(ramEntry.messages, effective)
+        if (remaining.length === 0) {
+          decryptedRoomMemoryCache.delete(ramKey)
+        } else {
+          decryptedRoomMemoryCache.set(ramKey, { ...ramEntry, messages: remaining, clearedUpto: effective })
+        }
+      }
+    }
     set((state) => ({
       clearedUptoByRoom: { ...(state.clearedUptoByRoom || {}), [roomKey]: effective },
     }))
@@ -1556,15 +1640,26 @@ function archiveRoomPage(get, set, uid, room, messages, identity) {
   const active = () => sameId(get().chatUser?.id, uid) && Boolean(get().chatToken) &&
     get().identityKeypair?.publicKeyB64 === identity?.publicKeyB64
   const through = Number(get().clearedUptoByRoom?.[String(room)]) || 0
-  const page = pruneMessagesByClearWatermark(messages, through)
-  for (const m of page) {
-    if (m.deleted || m.message_type === 'deleted') void removeHistory(uid, room, { id: m.id })
+  const pruned = pruneMessagesByClearWatermark(messages, through)
+  for (const m of pruned) {
+    if (m.deleted || m.message_type === 'deleted') {
+      archivedConfirmedVersions.delete(`${uid}:${room}:${m.id}`)
+      void removeHistory(uid, room, { id: m.id })
+    }
   }
+  // Skip rows already verified as saved in this session with the exact same archive_version.
+  const page = pruned.filter((m) => (
+    !m?.archive_version || archivedConfirmedVersions.get(`${uid}:${room}:${m.id}`) !== m.archive_version
+  ))
+  if (!page.length) return
   void archiveMessages({
     uid, room, identity, messages: page, active,
     download: (m) => downloadHistoryFile(m, getChatPhotoCandidates(m.media_url), BACKEND_ORIGIN),
     confirm: (saved, valid) => {
       if (!active()) return
+      for (const { receipt } of saved) {
+        markArchivedConfirmed(uid, room, receipt.id, receipt.version)
+      }
       const media = new Map(saved.filter(({ stored }) => stored.media_url)
         .map(({ stored }) => [stored.id, stored]))
       if (media.size && sameId(room, get().activeRoomId)) {
@@ -2382,6 +2477,7 @@ export const useChatStore = create((set, get) => ({
       releaseIdleCallMic()
       previewDecryptCache.clear()
       clearEncryptedMediaCache()
+      clearUserSyncState(null)
       clearSwNotificationMeta().catch(() => {})
       resetSupabaseRealtimeAuth()
       resetRealtimePrivateFallback()
@@ -2583,6 +2679,7 @@ export const useChatStore = create((set, get) => ({
     roomCallsQueuedByRoom.clear()
     previewDecryptCache.clear()
     clearEncryptedMediaCache()
+    clearUserSyncState(null)
     // Drop this APK device's FCM token before the session is cleared, so a
     // signed-out phone cannot keep receiving the previous account's messages.
     const token = getMemoryChatToken() || get().chatToken
@@ -3130,6 +3227,7 @@ export const useChatStore = create((set, get) => ({
       // new keypair; otherwise getOrCreateIdentityKeypair returns the old key.
       clearUserChatCaches(uid)
       clearEncryptedMediaCache()
+      clearUserSyncState(uid)
       await clearIdentity(uid)
       const identity = await getOrCreateIdentityKeypair(uid, null, { extractable: true })
       if (!identity) return { success: false, error: 'Could not create a new encryption key' }
@@ -3873,6 +3971,7 @@ export const useChatStore = create((set, get) => ({
       if (!sameId(uid, get().chatUser?.id)) return { success: false, error: 'Account changed' }
       clearPendingMedia(roomId)
       if (get().chatUser?.id) {
+        clearRoomSyncState(get().chatUser.id, roomId)
         setCachedMessages(get().chatUser.id, roomId, [])
         void removeHistory(get().chatUser.id, roomId)
       }
@@ -3910,6 +4009,37 @@ export const useChatStore = create((set, get) => ({
     }
     get().stopRealtime()
     const uid = get().chatUser?.id
+    // Snapshot the leaving room's already-decrypted confirmed timeline in RAM
+    // only (never disk, never locked rooms) so switching back paints in 0ms
+    // and avoids re-downloading / re-decrypting unchanged messages.
+    if (uid && prevRoomId && !sameId(prevRoomId, conv.id) &&
+        !isChatLocked(uid, prevRoomId) && !isRoomLockedForSession(get, prevRoomId)) {
+      const prevConv = (get().activeConversation && sameId(get().activeConversation.id, prevRoomId))
+        ? get().activeConversation
+        : (get().conversations || []).find((c) => sameId(c.id, prevRoomId))
+      const prevKeySig = buildRoomDecryptKeySignature({
+        roomId: prevRoomId,
+        myPublicKey: get().identityPublicKey || get().identityKeypair?.publicKeyB64 || '',
+        peerPublicKey: prevConv?.contact_public_key || prevConv?.other_user?.public_key || '',
+        roomSecret: prevConv?.e2e_secret || prevConv?.room_key || '',
+      })
+      const prevCleared = Math.max(
+        Number(prevConv?.cleared_upto_id) || 0,
+        Number(get().clearedUptoByRoom?.[String(prevRoomId)]) || 0
+      )
+      const snap = snapshotRoomMessagesForMemory({
+        roomId: prevRoomId,
+        messages: get().messages,
+        hasMore: get().messagesHasMore,
+        keySig: prevKeySig,
+        clearedUpto: prevCleared,
+        syncedAt: roomLastFullSyncAt.get(buildRoomMemoryCacheKey(uid, prevRoomId)) || 0,
+        maxMessages: ROOM_RAM_MAX_MESSAGES,
+      })
+      if (snap) {
+        setRoomMemorySnapshot(decryptedRoomMemoryCache, uid, prevRoomId, snap, ROOM_RAM_MAX_ROOMS)
+      }
+    }
     if (conv.room_type === 'team_updates') {
       setCachedActiveRoomId(uid, null)
       set({ teamUpdatesOpen: true, activeRoomId: null, activeConversation: null, reconnectOpenedRoomId: null, messages: [],
@@ -3918,7 +4048,25 @@ export const useChatStore = create((set, get) => ({
     }
     const isRoomLocked = Boolean(uid && isChatLocked(uid, conv.id) && !isChatUnlockedInSession(conv.id))
     const savedDelivered = getStoredDeliveredId(uid, conv.id)
-    const rawCachedMsgs = (uid && !isRoomLocked) ? getCachedMessages(uid, conv.id) : []
+    const targetKeySig = buildRoomDecryptKeySignature({
+      roomId: conv.id,
+      myPublicKey: get().identityPublicKey || get().identityKeypair?.publicKeyB64 || '',
+      peerPublicKey: conv.contact_public_key || conv.other_user?.public_key || '',
+      roomSecret: conv.e2e_secret || conv.room_key || '',
+    })
+    const targetCleared = Math.max(
+      Number(conv.cleared_upto_id) || 0,
+      Number(get().clearedUptoByRoom?.[String(conv.id)]) || 0
+    )
+    const ramSnap = (uid && !isRoomLocked && !isChatLocked(uid, conv.id))
+      ? getRoomMemorySnapshot(decryptedRoomMemoryCache, uid, conv.id, {
+          keySig: targetKeySig,
+          clearedUpto: targetCleared,
+        })
+      : null
+    const rawCachedMsgs = ramSnap
+      ? ramSnap.messages
+      : ((uid && !isRoomLocked) ? getCachedMessages(uid, conv.id) : [])
     // Smart Chat Load: slice to the most recent 35 cached messages for instantaneous 0ms initial paint
     const recentCached = rawCachedMsgs.length > 35 ? rawCachedMsgs.slice(-35) : rawCachedMsgs
     const cachedMsgs = recentCached.map((m) => {
@@ -3927,6 +4075,7 @@ export const useChatStore = create((set, get) => ({
       }
       return m
     })
+    const ramCacheStale = Boolean(ramSnap && (Date.now() - (ramSnap.syncedAt || 0) >= ROOM_RAM_RECONCILE_MS))
     const pending = isRoomLocked ? [] : pendingMediaForRoom(uid, conv.id)
     if (uid && !isRoomLocked) setCachedActiveRoomId(uid, conv.id)
     // Warm the ICE config while the user is reading, so a call tap does not
@@ -3939,7 +4088,7 @@ export const useChatStore = create((set, get) => ({
       reconnectOpenedRoomId: fromReconnect ? conv.id : null,
       messages: [...cachedMsgs, ...pending],
       messagesLoading: !isRoomLocked && !cachedMsgs.length && !pending.length,
-      messagesHasMore: !isRoomLocked && cachedMsgs.length > 0,
+      messagesHasMore: !isRoomLocked && (ramSnap ? ramSnap.hasMore : cachedMsgs.length > 0),
       loadingOlderMessages: false,
       roomCalls: (!isRoomLocked && sameId(state.roomCallsRoomId, conv.id)) ? state.roomCalls : [],
       roomCallsRoomId: isRoomLocked ? null : conv.id,
@@ -3963,7 +4112,9 @@ export const useChatStore = create((set, get) => ({
     // the user unlocks this chat via ChatLockGate (no DOM/receipt leak).
     if (isRoomLocked) return
     // Non-blocking fetch so UI view switches instantaneously in 0ms:
-    get().fetchRoomMessages(conv.id, { callsRequested: true }).catch(() => {})
+    // Fresh RAM snapshots send only a tiny ?after_id incremental request;
+    // stale ones silently reconcile edits/deletes while keeping 0ms decrypted paint.
+    get().fetchRoomMessages(conv.id, { callsRequested: true, reconcileFullPage: ramCacheStale }).catch(() => {})
     get().fetchRoomCalls(conv.id).catch(() => {})
     get().startRealtime()
     get().fetchUnreadCount().catch(() => {})
@@ -4032,7 +4183,7 @@ export const useChatStore = create((set, get) => ({
     if (decrypted.length) set({ messages: decrypted, messagesLoading: false, ...(!livePage && { messagesHasMore: true }) })
   },
 
-  fetchRoomMessages: async (roomId, { joinExisting = false, callsRequested = false } = {}) => {
+  fetchRoomMessages: async (roomId, { joinExisting = false, callsRequested = false, reconcileFullPage = false } = {}) => {
     const token = get().chatToken
     const targetRoomId = roomId || get().activeRoomId
     if (!token || !targetRoomId) return
@@ -4067,7 +4218,7 @@ export const useChatStore = create((set, get) => ({
       // A local page may have gaps (a failed attachment download, for
       // example). Reconcile the entire latest page before incremental polling.
       const localPage = existing.some((m) => m._fromCache || m._offlinePage)
-      const newestId = (!localPage && !hasRetryableLocked) ? newestSyncedMessageId(existing) : null
+      const newestId = (!reconcileFullPage && !localPage && !hasRetryableLocked) ? newestSyncedMessageId(existing) : null
       // Smart Chat Load: 35 messages on initial load (fast & lightweight), 50 on incremental polling
       const SMART_LIMIT = newestId ? 50 : 35
       const query = newestId ? `?after_id=${newestId}&limit=${SMART_LIMIT}` : `?limit=${SMART_LIMIT}`
@@ -4267,6 +4418,10 @@ export const useChatStore = create((set, get) => ({
           })
 
           const uid = get().chatUser?.id
+          if (uid && !newestId) {
+            const syncKey = buildRoomMemoryCacheKey(uid, targetRoomId)
+            if (syncKey) roomLastFullSyncAt.set(syncKey, Date.now())
+          }
           if (uid && !unchanged) {
             setCachedMessages(uid, targetRoomId, merged)
           }
@@ -5421,7 +5576,10 @@ export const useChatStore = create((set, get) => ({
         ...(existingMsg?._encMedia ? { _encMedia: existingMsg._encMedia } : {}),
       }
       archiveRoomPage(get, set, editor, targetRoomId, [edited], identity)
-      if (!sameId(get().activeRoomId, targetRoomId)) return true
+      if (!sameId(get().activeRoomId, targetRoomId)) {
+        invalidateRoomMemorySnapshot(decryptedRoomMemoryCache, editor, targetRoomId)
+        return true
+      }
       const updatedMessages = get().messages.map((m) => sameId(m.id, messageId)
         ? { ...m, ...edited }
         : m)
@@ -5516,8 +5674,10 @@ export const useChatStore = create((set, get) => ({
 
       const deletedRoom = before?.room_id || sourceRoom
       if (deletingUser && deletedRoom) {
+        archivedConfirmedVersions.delete(`${deletingUser}:${deletedRoom}:${messageId}`)
         void removeHistory(deletingUser, deletedRoom, { id: messageId })
         if (!sameId(deletedRoom, get().activeRoomId)) {
+          invalidateRoomMemorySnapshot(decryptedRoomMemoryCache, deletingUser, deletedRoom)
           const cached = getCachedMessages(deletingUser, deletedRoom)
           setCachedMessages(deletingUser, deletedRoom, cached.filter((m) => !sameId(m.id, messageId)))
         }
@@ -9454,6 +9614,7 @@ export const useChatStore = create((set, get) => ({
         set({ messages: [], messagesHasMore: false, messagesLoading: false, loadingOlderMessages: false, messagesError: null, roomCalls: [], peerLastReadId: 0, peerLastDeliveredId: 0 })
       }
       if (uid && roomId) {
+        clearRoomSyncState(uid, roomId)
         setCachedMessages(uid, roomId, [])
         void removeHistory(uid, roomId, { through: serverClearedUpto || Infinity })
         try {

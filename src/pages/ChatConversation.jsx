@@ -2,6 +2,7 @@ import { ChartNoAxesColumn } from 'lucide-react'
 import { GroupBar, GroupTools, MemberOptions, GroupPersonSearch } from '../components/GroupTools'
 import { DirectPollBar, DirectPollSection } from '../components/DirectPoll'
 import PollSheet from '../components/PollSheet'
+import PageLoader, { CircularSpinner } from '../components/CircularLoader'
 import { ViewOnceIcon, ViewOnceViewer, VideoSendPreviewSheet } from '../components/ViewOnce'
 import { useGroupRoom } from '../hooks/useGroupRoom'
 import { useRoomNotices } from '../hooks/useRoomNotices'
@@ -8100,7 +8101,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
     if (payload.skippedUnsupported > 0) {
       toast.error(`${payload.skippedUnsupported} shared item${payload.skippedUnsupported === 1 ? ' could' : 's could'} not be read.`)
     }
-    setIncomingShare(payload)
+    setIncomingShare(payload.files?.length || payload.text ? payload : null)
   }, [])
 
   useEffect(() => {
@@ -13593,9 +13594,10 @@ export default function ChatConversation({ isVibeRoute = false }) {
                         type="button"
                         onClick={handleSearchOlder}
                         disabled={loadingOlderMessages}
-                        className={`rounded-md px-2 py-1 text-xs font-semibold underline underline-offset-2 disabled:opacity-60 ${isLight ? 'text-amber-800' : 'text-amber-300'}`}
+                        className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-semibold underline underline-offset-2 disabled:opacity-60 ${isLight ? 'text-amber-800' : 'text-amber-300'}`}
                       >
-                        {loadingOlderMessages ? 'Searching older messages…' : 'Search older messages'}
+                        {loadingOlderMessages && <CircularSpinner size="xs" tone="current" isDark={!isLight} />}
+                        <span>{loadingOlderMessages ? 'Searching older messages…' : 'Search older messages'}</span>
                       </button>
                     </div>
                   )}
@@ -20432,7 +20434,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
       {!isVibeRoute && !hideChatPlayer && <VibeChatSheet isLight={isLight} dismissRef={dismissChatPlayerRef}
         onTogether={togetherEntry ? openChatTogether : undefined} />}
       {vibePagePresence.mounted && (
-        <Suspense fallback={null}>
+        <Suspense fallback={<PageLoader isDark={!isLight} label="Opening Vibe…" overlay zIndexClass="z-[45]" allowRetry />}>
           <VibePage isLight={isLight} closing={vibePagePresence.isClosing}
             onCatalogueScroll={isVibeRoute ? handleNavScroll : undefined} />
         </Suspense>

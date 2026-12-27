@@ -182,12 +182,27 @@ export default function IncomingCallModal({ nickname }) {
           </div>
         </div>
 
-        {/* Center hero: pulsing halo + circular caller avatar + name */}
+        {/* Center hero: calm soft halo + circular caller avatar + name */}
         <div className={`my-auto flex flex-col items-center justify-center py-8 text-center ${modalMotionClass(presence.isClosing)}`}>
           <div className="relative flex items-center justify-center">
-            <span className="absolute h-48 w-48 sm:h-56 sm:w-56 rounded-full border border-emerald-500/25 bg-emerald-500/5 animate-ping" style={{ animationDuration: '2.2s' }} />
-            <span className="absolute h-40 w-40 sm:h-44 sm:w-44 rounded-full border border-amber-400/30 bg-amber-400/5 animate-pulse" />
-            <span className={`absolute h-36 w-36 sm:h-40 sm:w-40 rounded-full border ${isLight ? 'border-amber-600/20' : 'border-amber-400/15'}`} />
+            <span
+              aria-hidden="true"
+              className={`pointer-events-none absolute h-52 w-52 sm:h-60 sm:w-60 rounded-full blur-2xl ${
+                isLight ? 'bg-amber-300/30' : 'bg-amber-400/[0.14]'
+              }`}
+            />
+            <span
+              aria-hidden="true"
+              className={`pointer-events-none absolute h-44 w-44 sm:h-48 sm:w-48 rounded-full border ${
+                isLight ? 'border-amber-500/20 bg-amber-500/[0.03]' : 'border-amber-400/15 bg-amber-400/[0.02]'
+              }`}
+            />
+            <span
+              aria-hidden="true"
+              className={`pointer-events-none absolute h-[156px] w-[156px] sm:h-[172px] sm:w-[172px] rounded-full border ${
+                isLight ? 'border-emerald-600/20' : 'border-emerald-400/20'
+              }`}
+            />
             {renderAvatar('h-36 w-36 sm:h-40 sm:w-40')}
           </div>
 
@@ -255,14 +270,11 @@ export default function IncomingCallModal({ nickname }) {
 
             <div className="flex flex-col items-center gap-2">
               <div className="relative flex items-center justify-center">
-                {!answering && (
-                  <span className="absolute inset-0 rounded-full bg-emerald-500/35 animate-ping" style={{ animationDuration: '1.8s' }} />
-                )}
                 <button
                   type="button"
                   onClick={handleAnswer}
                   disabled={answering}
-                  className="relative z-10 flex h-[72px] w-[72px] items-center justify-center rounded-full border border-emerald-400/60 bg-emerald-500 text-white shadow-[0_0_34px_rgba(16,185,129,0.5)] transition-all hover:bg-emerald-400 hover:scale-105 active:scale-95 cursor-pointer disabled:cursor-not-allowed disabled:opacity-70"
+                  className="relative z-10 flex h-[72px] w-[72px] items-center justify-center rounded-full border border-emerald-400/60 bg-emerald-500 text-white shadow-[0_12px_32px_-8px_rgba(16,185,129,0.58)] transition-all hover:bg-emerald-400 hover:scale-105 active:scale-95 cursor-pointer disabled:cursor-not-allowed disabled:opacity-70"
                   aria-label={answering ? 'Connecting call' : 'Accept call'}
                 >
                   {answering ? <Loader2 className="h-8 w-8 animate-spin" /> : <AcceptIcon className="h-8 w-8" />}
@@ -305,8 +317,18 @@ export default function IncomingCallModal({ nickname }) {
         <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
           <div className="flex min-h-full flex-col items-center justify-center py-6 sm:py-8 px-4 sm:px-6">
           <div className="relative flex items-center justify-center">
-            <span className="absolute h-36 w-36 sm:h-40 sm:w-40 rounded-full border border-emerald-500/25 bg-emerald-500/5 animate-ping" style={{ animationDuration: '2.2s' }} />
-            <span className="absolute h-32 w-32 sm:h-36 sm:w-36 rounded-full border border-amber-400/25 bg-amber-400/5 animate-pulse" />
+            <span
+              aria-hidden="true"
+              className={`pointer-events-none absolute h-40 w-40 sm:h-44 sm:w-44 rounded-full blur-2xl ${
+                isLight ? 'bg-amber-300/28' : 'bg-amber-400/[0.12]'
+              }`}
+            />
+            <span
+              aria-hidden="true"
+              className={`pointer-events-none absolute h-36 w-36 sm:h-40 sm:w-40 rounded-full border ${
+                isLight ? 'border-amber-500/20 bg-amber-500/[0.03]' : 'border-amber-400/15 bg-amber-400/[0.02]'
+              }`}
+            />
             {renderAvatar('h-28 w-28 sm:h-32 sm:w-32')}
           </div>
 

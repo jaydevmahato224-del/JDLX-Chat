@@ -97,7 +97,18 @@ export default function CallRejoinModal() {
         <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
           <div className="flex min-h-full flex-col items-center justify-center py-6 sm:py-8 px-4 sm:px-6">
             <div className="relative flex items-center justify-center">
-              <span className="absolute h-32 w-32 sm:h-36 sm:w-36 rounded-full border border-amber-400/25 bg-amber-400/5 animate-pulse" />
+              <span
+                aria-hidden="true"
+                className={`pointer-events-none absolute h-36 w-36 sm:h-40 sm:w-40 rounded-full blur-2xl ${
+                  isLight ? 'bg-amber-300/25' : 'bg-amber-400/[0.12]'
+                }`}
+              />
+              <span
+                aria-hidden="true"
+                className={`pointer-events-none absolute h-32 w-32 sm:h-36 sm:w-36 rounded-full border ${
+                  isLight ? 'border-amber-500/20 bg-amber-500/[0.03]' : 'border-amber-400/20 bg-amber-400/[0.03]'
+                }`}
+              />
               <div className={`relative z-10 flex h-28 w-28 sm:h-32 sm:w-32 shrink-0 items-center justify-center overflow-hidden rounded-full border-2 border-[#facc15]/45 ${isLight ? 'bg-white shadow-[0_0_36px_rgba(217,119,6,0.15)]' : 'bg-[#121419] shadow-[0_0_36px_rgba(250,204,21,0.18)]'}`}>
                 <AvatarImage
                   src={rawAvatar}
