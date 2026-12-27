@@ -3,6 +3,7 @@ import { createMoodActions } from './moodActions'
 import {
   clearPendingMedia, getPendingUpload, nextLocalMessageId, pendingMediaForRoom, registerUpload, releaseUpload,
 } from './pendingMedia'
+import { buildReactionTargetLabel, findAddedReactionEmoji } from '../utils/chatListPreview'
 import toast from 'react-hot-toast'
 import {
   apiFetch,
@@ -1947,6 +1948,10 @@ export const useChatStore = create((set, get) => ({
   messagesLoading: Boolean(INITIAL_ACTIVE_ROOM_ID && (!INITIAL_MESSAGES || INITIAL_MESSAGES.length === 0)),
   messagesHasMore: false,
   loadingOlderMessages: false,
+  // Session-only chat list status overlays (never persisted to disk/localStorage
+  // and never populated for locked rooms).
+  lastReactionByRoom: {},
+  pendingSendByRoom: {},
   // True E2EE material: private key stays in IndexedDB, only the public key is
   // published to the backend.
   identityKeypair: null,
@@ -2733,6 +2738,8 @@ export const useChatStore = create((set, get) => ({
       contactsSyncedAt: 0,
       contactsSyncedCount: 0,
       messages: [],
+      lastReactionByRoom: {},
+      pendingSendByRoom: {},
       sending: false,
       _openingDirectChatId: null,
       messagesLoading: false,
@@ -3989,9 +3996,17 @@ export const useChatStore = create((set, get) => ({
           peerOnline: false
         })
       }
-      set((state) => ({
-        conversations: state.conversations.filter((c) => !sameId(c.id, roomId))
-      }))
+      set((state) => {
+        const nextReactions = { ...(state.lastReactionByRoom || {}) }
+        const nextPending = { ...(state.pendingSendByRoom || {}) }
+        delete nextReactions[String(roomId)]
+        delete nextPending[String(roomId)]
+        return {
+          conversations: state.conversations.filter((c) => !sameId(c.id, roomId)),
+          lastReactionByRoom: nextReactions,
+          pendingSendByRoom: nextPending,
+        }
+      })
       return { success: true }
     } catch (e) {
       console.warn('Leave group error:', e)
@@ -4885,11 +4900,28 @@ export const useChatStore = create((set, get) => ({
               payload.reactions,
               sameId(payload.user_id, currentMyId)
             )
-            set((state) => ({
-              messages: state.messages.map((m) =>
-                sameId(m.id, target.id) ? { ...m, reactions: nextReactions } : m
-              )
-            }))
+            const addedEmoji = findAddedReactionEmoji(target.reactions, nextReactions)
+            const roomKey = String(roomId)
+            set((state) => {
+              const nextMap = addedEmoji
+                ? {
+                    ...(state.lastReactionByRoom || {}),
+                    [roomKey]: {
+                      emoji: addedEmoji,
+                      isMine: sameId(payload.user_id, currentMyId),
+                      messageId: target.id,
+                      targetLabel: buildReactionTargetLabel(target),
+                      at: Date.now(),
+                    },
+                  }
+                : state.lastReactionByRoom
+              return {
+                messages: state.messages.map((m) =>
+                  sameId(m.id, target.id) ? { ...m, reactions: nextReactions } : m
+                ),
+                lastReactionByRoom: nextMap,
+              }
+            })
           })
           .on('broadcast', { event: 'message_deleted' }, ({ payload }) => {
             if (isRoomLockedForSession(get, roomId)) return
@@ -5742,12 +5774,50 @@ export const useChatStore = create((set, get) => ({
       optimisticReactions = [...existingReactions, { emoji, count: 1, mine: true }]
     }
 
-    // Apply INSTANTLY to local state
+    // Apply INSTANTLY to local state (also update session-only chat list reaction preview)
+    const reactionRoomKey = reactionRoomId != null ? String(reactionRoomId) : ''
+    const prevLastReaction = reactionRoomKey ? (get().lastReactionByRoom?.[reactionRoomKey] || null) : null
+    const toggledOn = optimisticReactions.some((r) => r.emoji === emoji && r.mine)
+    const reactionLocked = isRoomLockedForSession(get, reactionRoomId)
+    let nextLastReactionMap = get().lastReactionByRoom || {}
+    if (reactionRoomKey && !reactionLocked) {
+      if (toggledOn) {
+        nextLastReactionMap = {
+          ...nextLastReactionMap,
+          [reactionRoomKey]: {
+            emoji,
+            isMine: true,
+            messageId,
+            targetLabel: buildReactionTargetLabel(targetMsg),
+            at: Date.now(),
+          },
+        }
+      } else if (
+        prevLastReaction &&
+        prevLastReaction.isMine &&
+        prevLastReaction.emoji === emoji &&
+        sameId(prevLastReaction.messageId, messageId)
+      ) {
+        nextLastReactionMap = { ...nextLastReactionMap }
+        delete nextLastReactionMap[reactionRoomKey]
+      }
+    }
     set({
       messages: prevMessages.map((m) =>
         sameId(m.id, messageId) ? { ...m, reactions: optimisticReactions } : m
-      )
+      ),
+      lastReactionByRoom: nextLastReactionMap,
     })
+
+    const revertLastReaction = () => {
+      if (!reactionRoomKey) return
+      set((state) => {
+        const cur = { ...(state.lastReactionByRoom || {}) }
+        if (prevLastReaction) cur[reactionRoomKey] = prevLastReaction
+        else delete cur[reactionRoomKey]
+        return { lastReactionByRoom: cur }
+      })
+    }
 
     // Instant Supabase WebSocket broadcast (include user_id so peer updates in real-time)
     const roomChannel = get().supabaseRoomChannel
@@ -5780,6 +5850,7 @@ export const useChatStore = create((set, get) => ({
               sameId(m.id, messageId) ? { ...m, reactions: origReactions } : m
             )
           })
+          revertLastReaction()
         }
         return false
       }
@@ -5800,6 +5871,7 @@ export const useChatStore = create((set, get) => ({
             sameId(m.id, messageId) ? { ...m, reactions: origReactions } : m
           )
         })
+        revertLastReaction()
       }
       console.warn('Reaction error:', e)
       return false
@@ -5818,28 +5890,94 @@ export const useChatStore = create((set, get) => ({
       ...optimisticMsg,
     }
     registerUpload(message)
-    if (visible) set({ messages: [...state.messages, message] })
+    const roomKey = message.room_id != null ? String(message.room_id) : ''
+    const trackPending = Boolean(roomKey && !isRoomLockedForSession(get, message.room_id))
+    const entry = trackPending ? {
+      id: message.id,
+      kind: message._failed ? 'failed' : 'sending',
+      messageType: message.message_type || 'text',
+      text: message.message || '',
+      isUploading: Boolean(message._uploading),
+      at: Date.now(),
+    } : null
+    if (visible) {
+      set((state) => ({
+        messages: [...state.messages, message],
+        ...(entry ? {
+          pendingSendByRoom: {
+            ...(state.pendingSendByRoom || {}),
+            [roomKey]: { ...(state.pendingSendByRoom?.[roomKey] || {}), [String(message.id)]: entry },
+          },
+        } : {}),
+      }))
+    } else if (entry) {
+      set((state) => ({
+        pendingSendByRoom: {
+          ...(state.pendingSendByRoom || {}),
+          [roomKey]: { ...(state.pendingSendByRoom?.[roomKey] || {}), [String(message.id)]: entry },
+        },
+      }))
+    }
   },
 
   updateMessageUploadState: (tempId, updates) => {
     const job = getPendingUpload(tempId)
+    let roomIdForStatus = job?.message?.room_id ?? null
     if (job) {
       if (!sameId(job.message.user_id, get().chatUser?.id)) return
       job.message = { ...job.message, ...updates }
-      if (!sameId(get().activeRoomId, job.message.room_id) || isRoomLockedForSession(get, job.message.room_id)) return
     }
-    set((state) => ({
-      messages: state.messages.map((m) =>
-        sameId(m.id, tempId) ? { ...m, ...updates } : m
-      )
-    }))
+    set((state) => {
+      const targetMsg = job?.message || state.messages.find((m) => sameId(m.id, tempId))
+      if (roomIdForStatus == null) roomIdForStatus = targetMsg?.room_id ?? null
+      const nextMessages = (job && (!sameId(state.activeRoomId, job.message.room_id) || isRoomLockedForSession(get, job.message.room_id)))
+        ? state.messages
+        : state.messages.map((m) => sameId(m.id, tempId) ? { ...m, ...updates } : m)
+      let nextPending = state.pendingSendByRoom || {}
+      if (roomIdForStatus != null && !isRoomLockedForSession(get, roomIdForStatus)) {
+        const roomKey = String(roomIdForStatus)
+        const roomBucket = { ...(nextPending[roomKey] || {}) }
+        const merged = { ...(roomBucket[String(tempId)] || {}), ...(targetMsg || {}), ...updates }
+        if (merged._failed || merged._pending || merged._uploading) {
+          roomBucket[String(tempId)] = {
+            id: tempId,
+            kind: merged._failed ? 'failed' : 'sending',
+            messageType: merged.message_type || merged.messageType || 'text',
+            text: merged.message || merged.text || '',
+            isUploading: Boolean(merged._uploading || merged.isUploading),
+            at: Date.now(),
+          }
+        } else {
+          delete roomBucket[String(tempId)]
+        }
+        nextPending = { ...nextPending }
+        if (Object.keys(roomBucket).length) nextPending[roomKey] = roomBucket
+        else delete nextPending[roomKey]
+      }
+      return { messages: nextMessages, pendingSendByRoom: nextPending }
+    })
   },
 
   removeOptimisticMessage: (tempId) => {
+    const job = getPendingUpload(tempId)
+    const knownRoomId = job?.message?.room_id ?? null
     releaseUpload(tempId)
-    set((state) => ({
-      messages: state.messages.filter((m) => !sameId(m.id, tempId))
-    }))
+    set((state) => {
+      const foundRoomId = knownRoomId ?? state.messages.find((m) => sameId(m.id, tempId))?.room_id ?? null
+      let nextPending = state.pendingSendByRoom || {}
+      if (foundRoomId != null && nextPending[String(foundRoomId)]) {
+        const roomKey = String(foundRoomId)
+        const roomBucket = { ...nextPending[roomKey] }
+        delete roomBucket[String(tempId)]
+        nextPending = { ...nextPending }
+        if (Object.keys(roomBucket).length) nextPending[roomKey] = roomBucket
+        else delete nextPending[roomKey]
+      }
+      return {
+        messages: state.messages.filter((m) => !sameId(m.id, tempId)),
+        pendingSendByRoom: nextPending,
+      }
+    })
   },
 
   // 4. Send Message in Current or Specific Room
@@ -5973,12 +6111,33 @@ export const useChatStore = create((set, get) => ({
         _failed: false,
         ...mediaPatch,
       }
-      set((state) => ({
-        sending: false,
-        messages: sameId(state.activeRoomId, targetRoomId)
-          ? [...state.messages, optimisticMessage]
-          : state.messages
-      }))
+      set((state) => {
+        const roomKey = String(targetRoomId)
+        const trackPending = !isRoomLockedForSession(get, targetRoomId)
+        const nextPending = trackPending
+          ? {
+              ...(state.pendingSendByRoom || {}),
+              [roomKey]: {
+                ...(state.pendingSendByRoom?.[roomKey] || {}),
+                [String(tempId)]: {
+                  id: tempId,
+                  kind: 'sending',
+                  messageType,
+                  text: text || '',
+                  isUploading: false,
+                  at: Date.now(),
+                },
+              },
+            }
+          : state.pendingSendByRoom
+        return {
+          sending: false,
+          messages: sameId(state.activeRoomId, targetRoomId)
+            ? [...state.messages, optimisticMessage]
+            : state.messages,
+          pendingSendByRoom: nextPending,
+        }
+      })
     } else {
       get().updateMessageUploadState(tempId, {
         _pending: true,
@@ -6084,10 +6243,24 @@ export const useChatStore = create((set, get) => ({
           [...current, ...sent], get().clearedUptoByRoom?.[String(targetRoomId)]
         )
         merged.sort(sortChatMessages)
-        set((state) => ({
-          sending: false,
-          messages: stillActive ? merged : state.messages
-        }))
+        set((state) => {
+          const roomKey = String(targetRoomId)
+          const nextPending = { ...(state.pendingSendByRoom || {}) }
+          if (nextPending[roomKey]) {
+            const roomBucket = { ...nextPending[roomKey] }
+            delete roomBucket[String(tempId)]
+            if (Object.keys(roomBucket).length) nextPending[roomKey] = roomBucket
+            else delete nextPending[roomKey]
+          }
+          const nextReactions = { ...(state.lastReactionByRoom || {}) }
+          delete nextReactions[roomKey]
+          return {
+            sending: false,
+            messages: stillActive ? merged : state.messages,
+            pendingSendByRoom: nextPending,
+            lastReactionByRoom: nextReactions,
+          }
+        })
         if (uid) {
           setCachedMessages(uid, targetRoomId, merged)
         }
@@ -9623,8 +9796,15 @@ export const useChatStore = create((set, get) => ({
           /* ignore storage failure */
         }
       }
-      set((state) => ({
-        clearedUptoByRoom: serverClearedUpto > 0
+      set((state) => {
+        const nextReactions = { ...(state.lastReactionByRoom || {}) }
+        const nextPending = { ...(state.pendingSendByRoom || {}) }
+        delete nextReactions[key]
+        delete nextPending[key]
+        return {
+          lastReactionByRoom: nextReactions,
+          pendingSendByRoom: nextPending,
+          clearedUptoByRoom: serverClearedUpto > 0
           ? { ...(state.clearedUptoByRoom || {}), [key]: Math.max(Number(state.clearedUptoByRoom?.[key] || 0), serverClearedUpto) }
           : state.clearedUptoByRoom,
         conversations: (Array.isArray(state.conversations) ? state.conversations : []).map((c) =>
@@ -9665,7 +9845,8 @@ export const useChatStore = create((set, get) => ({
               ),
             }
           : {}),
-      }))
+        }
+      })
       if (typeof window !== 'undefined') {
         window.dispatchEvent(new CustomEvent('jdlx:chat-room-cleared', {
           detail: { roomId, uid, clearMemories: Boolean(clearMemories) },

@@ -255,9 +255,9 @@ const SwipeableConversationRow = memo(function SwipeableConversationRow({
   const showSwipeActions = isOpen || Math.abs(offsetX) > 0.5 || isAnimating
 
   return (
-    <div ref={rowRef} className="relative overflow-hidden w-full select-none">
+    <div ref={rowRef} className="jdlx-chat-row-enter relative overflow-hidden rounded-2xl w-full select-none touch-manipulation">
       <div
-        className={`absolute inset-y-px right-0 flex items-stretch w-[280px] z-0 ${
+        className={`absolute inset-y-px right-0 flex items-stretch w-[280px] z-0 rounded-r-2xl overflow-hidden ${
           showSwipeActions ? 'opacity-100 pointer-events-auto visible' : 'opacity-0 pointer-events-none invisible'
         }`}
       >
@@ -385,7 +385,7 @@ const SwipeableConversationRow = memo(function SwipeableConversationRow({
           transform: offsetX !== 0 || isAnimating ? `translateX(${offsetX}px)` : undefined,
           transition: isAnimating ? 'transform 0.22s cubic-bezier(0.16, 1, 0.3, 1)' : 'none',
         }}
-        className={`relative z-10 w-full ${isLight ? 'bg-white' : 'bg-[#0f1114]'}`}
+        className={`relative z-10 w-full rounded-2xl ${isLight ? 'bg-white' : 'bg-[#0d0f12]'}`}
       >
         {children}
       </div>
