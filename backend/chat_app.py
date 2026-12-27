@@ -170,6 +170,7 @@ _MEDIA_MIME_TYPES = {
     "m4a": "audio/mp4",
     "aac": "audio/aac",
     "pdf": "application/pdf",
+    "zip": "application/zip",
     # End-to-end encrypted image/video ciphertext blobs (JDLXEM01 envelope).
     "enc": "application/octet-stream",
 }
@@ -288,8 +289,9 @@ def _apply_media_headers(response, cache_control, source_name=None):
     response.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
     if cache_control:
         response.headers["Cache-Control"] = cache_control
-    is_encrypted_blob = bool(source_name and str(source_name).lower().endswith(".enc"))
-    if is_encrypted_blob or (request.args.get("download") or "").strip().lower() in ("1", "true", "yes"):
+    lower_source = str(source_name or "").lower()
+    is_forced_attachment = lower_source.endswith(".enc") or lower_source.endswith(".zip")
+    if is_forced_attachment or (request.args.get("download") or "").strip().lower() in ("1", "true", "yes"):
         dl_name = _build_safe_download_filename(request.args.get("filename"), source_name)
         response.headers["Content-Disposition"] = f'attachment; filename="{dl_name}"'
     return response

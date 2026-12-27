@@ -11,6 +11,7 @@ import {
   ChevronUp,
   Clock,
   Download,
+  FileArchive,
   FileText,
   Hourglass,
   Image as ImageIcon,
@@ -1145,8 +1146,20 @@ const ChatMessageRow = memo(function ChatMessageRow({
                   const isUnsentMedia = Boolean(m._uploading || m._uploadFailed || m._failed || (typeof m.id === 'number' && m.id < 0))
                   const docUrl = isUnsentMedia ? '#' : sanitizeSafeUrl(chatMediaSource(m))
                   const docPath = String(m.media_url).split('#')[0].split('?')[0]
-                  const rawFileName = docPath.slice(docPath.lastIndexOf('/') + 1) || 'Document.pdf'
+                  const rawFileName = docPath.slice(docPath.lastIndexOf('/') + 1) || 'Document'
                   const docName = m._rawFile?.name || rawFileName.replace(/^chat_[a-f0-9]+_/i, '')
+                  const isZipDoc = /\.zip$/i.test(docName) || /\.zip$/i.test(docPath)
+                  const isPdfDoc = /\.pdf$/i.test(docName) || /\.pdf$/i.test(docPath)
+                  const docTypeLabel = isZipDoc ? 'ZIP' : isPdfDoc ? 'PDF' : 'Document'
+                  const docSubtitle = m._uploading
+                    ? `Uploading ${docTypeLabel}… ${m._uploadProgress || 0}%`
+                    : (m._uploadFailed || m._failed)
+                      ? `${docTypeLabel} send failed`
+                      : isZipDoc
+                        ? 'ZIP Archive • Tap to download'
+                        : isPdfDoc
+                          ? 'PDF Document • Tap to download'
+                          : 'Document • Tap to download'
                   return (
                     <a
                       href={docUrl}
@@ -1165,17 +1178,19 @@ const ChatMessageRow = memo(function ChatMessageRow({
                             : 'bg-white/10 border-white/15 text-white hover:bg-white/15'
                       }`}
                     >
-                      <div className="w-10 h-10 rounded-xl flex items-center justify-center bg-blue-500/20 text-blue-500 shrink-0 shadow-xs">
-                        <FileText className="w-5 h-5" />
+                      <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 shadow-xs ${
+                        isZipDoc
+                          ? isUser
+                            ? 'bg-black/15 text-[#09090b]'
+                            : 'bg-amber-500/20 text-amber-500'
+                          : 'bg-blue-500/20 text-blue-500'
+                      }`}>
+                        {isZipDoc ? <FileArchive className="w-5 h-5" /> : <FileText className="w-5 h-5" />}
                       </div>
                       <div className="min-w-0 flex-1">
                         <p className="text-xs font-bold truncate">{docName}</p>
                         <span className="text-[10px] opacity-75 font-semibold">
-                          {m._uploading
-                            ? `Uploading PDF… ${m._uploadProgress || 0}%`
-                            : (m._uploadFailed || m._failed)
-                              ? 'PDF send failed'
-                              : 'PDF Document • Tap to download'}
+                          {docSubtitle}
                         </span>
                       </div>
                       <Download className="w-4 h-4 shrink-0 opacity-70" />

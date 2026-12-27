@@ -1,4 +1,6 @@
 import os
+import io
+import zipfile
 import base64
 from collections import OrderedDict
 import hashlib
@@ -283,7 +285,7 @@ CHAT_MEDIA_EXTENSIONS = {
     'avatar': {'png', 'jpg', 'jpeg', 'webp', 'avif'},
     'audio': {'webm', 'ogg', 'mp3', 'm4a', 'mp4', 'aac'},
     'video': {'mp4', 'webm', 'mov'},
-    'document': {'pdf'},
+    'document': {'pdf', 'zip'},
 }
 # Client-side E2EE image/video ciphertext envelope:
 # b"JDLXEM01" (8B) + AES-GCM IV (12B) + AES-256-GCM ciphertext (incl. 16B tag).
@@ -437,6 +439,7 @@ CHAT_CONTENT_EXTENSIONS_BY_MIME = {
     'video/mp4': {'mp4'},
     'video/webm': {'webm'},
     'application/pdf': {'pdf'},
+    'application/zip': {'zip'},
 }
 
 
@@ -478,6 +481,8 @@ def sniff_chat_media(data):
         return 'audio', 'audio/mp4', {'aac', 'm4a'}
     if data.startswith(b'%PDF-'):
         return 'document', 'application/pdf', {'pdf'}
+    if data.startswith((b'PK\x03\x04', b'PK\x05\x06', b'PK\x07\x08')):
+        return 'document', 'application/zip', {'zip'}
     return None
 
 
@@ -504,11 +509,11 @@ def sniff_chat_media_by_kind(data, declared_kind):
                 and not any(codec in head for codec in (b'V_VP8', b'V_VP9', b'V_AV1', b'V_MPEG4', b'V_THEORA', b'V_MS'))
             ):
                 return 'audio', 'audio/webm', {'webm'}
-        if kind == 'video':
-            return None  # EBML/WebM video container flagged as audio
+        if kind in ('video', 'image', 'document'):
+            return None  # Non-audio container flagged as audio
     elif declared_kind in ('image', 'avatar') and kind != 'image':
         return None
-    elif declared_kind == 'video' and kind == 'image':
+    elif declared_kind == 'video' and kind in ('image', 'document'):
         return None
     elif declared_kind == 'document' and kind != 'document':
         return None
@@ -8772,6 +8777,8 @@ def upload_chat_media():
             f"Allowed {declared_kind} formats: {', '.join(sorted(CHAT_MEDIA_EXTENSIONS[declared_kind]))}",
             400
         )
+    if upload_scope == 'support' and declared_kind == 'document' and ext != 'pdf':
+        return error_response("Support attachments only allow PDF documents.", 400)
 
     # Read one byte past the per-kind cap: never buffer an unbounded body.
     size_limit = _media_limit_bytes(declared_kind)
@@ -8802,6 +8809,8 @@ def upload_chat_media():
         sniffed_kind, mime_type, allowed_exts = sniffed
         if ext not in allowed_exts:
             return error_response("File extension does not match its content", 400)
+        if mime_type == 'application/zip' and not zipfile.is_zipfile(io.BytesIO(file_bytes)):
+            return error_response("File content is not a valid ZIP archive", 400)
 
     # Status-only length rule: longer than STATUS_VIDEO_MAX_SECONDS is fine
     # when the file is already compressed to STATUS_VIDEO_MAX_BYTES or less;

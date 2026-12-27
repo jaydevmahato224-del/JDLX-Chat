@@ -685,6 +685,46 @@ def test_chat_media_upload_audio_video_and_kind_validation(client, db):
     # Fake PDF rejected
     assert upload(b'<script>alert(1)</script>', 'fake.pdf', 'document').status_code == 400
 
+    # Valid ZIP archive accepted and served strictly as attachment + nosniff
+    import zipfile
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr('notes.txt', 'hello jdlx')
+    zip_bytes = zip_buf.getvalue()
+    zip_res = upload(zip_bytes, 'notes.zip', 'document')
+    assert zip_res.status_code == 200
+    zip_data = zip_res.get_json()['data']
+    assert zip_data['mime_type'] == 'application/zip'
+    assert zip_data['media_kind'] == 'document'
+    assert zip_data['url'].split('?')[0].endswith('.zip')
+
+    served_zip = client.get(zip_data['url'])
+    assert served_zip.status_code == 200
+    assert served_zip.headers.get('X-Content-Type-Options') == 'nosniff'
+    assert 'attachment' in (served_zip.headers.get('Content-Disposition') or '').lower()
+
+    # Empty ZIP archive accepted
+    empty_zip_buf = io.BytesIO()
+    with zipfile.ZipFile(empty_zip_buf, 'w'):
+        pass
+    assert upload(empty_zip_buf.getvalue(), 'empty.zip', 'document').status_code == 200
+
+    # Corrupt/spoofed ZIP, mismatched extensions, and support-scope ZIP rejected
+    assert upload(b'PK\x03\x04not-a-real-zip', 'broken.zip', 'document').status_code == 400
+    assert upload(zip_bytes, 'archive.pdf', 'document').status_code == 400
+    assert upload(b'%PDF-1.4\n%\xe2\xe3\xcf\xd3\n' + b'\x00' * 32, 'doc.zip', 'document').status_code == 400
+    assert upload(zip_bytes, 'archive.jpg', 'image').status_code == 400
+    assert upload(zip_bytes, 'archive.mp4', 'video').status_code == 400
+    assert upload(zip_bytes, 'archive.mp3', 'audio').status_code == 400
+
+    support_zip = client.post(
+        '/api/chat/upload',
+        data={'scope': 'support', 'kind': 'document', 'file': (io.BytesIO(zip_bytes), 'ticket.zip')},
+        content_type='multipart/form-data',
+        headers=auth_a,
+    )
+    assert support_zip.status_code == 400
+
     # Content must match the declared kind (no HTML/executable disguised as media)
     assert upload(b'<script>alert(1)</script>', 'fake.mp4', 'video').status_code == 400
     assert upload(b'\x00\x00\x00\x18ftypisom' + b'\x00' * 32, 'clip.mp4', 'image').status_code == 400

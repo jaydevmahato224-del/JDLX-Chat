@@ -73,6 +73,7 @@ import {
   Zap,
   Loader2,
   Smile,
+  FileArchive,
   FileText,
   RotateCw,
   Pin,
@@ -144,6 +145,7 @@ import {
   CHAT_UPLOAD_LIMITS_MB,
   normalizeUploadFilename,
   classifyRetryStrategy,
+  extractPastedFiles,
   validateChatUploadFile,
 } from '../utils/uploadHelpers'
 import { transcodeVideoFile } from '../utils/videoTrimCompress'
@@ -8198,46 +8200,20 @@ export default function ChatConversation({ isVibeRoute = false }) {
 
   const handlePaste = useCallback(async (e) => {
     if (!activeRoomId || isComposerSendDisabled || uploadingImage || imageSendModal) return
-    const items = e.clipboardData?.items
-    if (!items || !items.length) return
-    const rawImages = []
-    for (let i = 0; i < items.length; i++) {
-      const item = items[i]
-      if (item.kind === 'file' && item.type.startsWith('image/')) {
-        const file = item.getAsFile()
-        if (file) {
-          const namedFile = new File([file], `screenshot_${Date.now()}.png`, { type: file.type })
-          rawImages.push(namedFile)
-        }
-      }
-    }
-    if (rawImages.length > 0) {
-      e.preventDefault()
-      const startEpoch = imageSendEpochRef.current
-      const targetRoomId = activeRoomIdRef.current
-      const validImages = []
-      for (const img of rawImages) {
-        const check = await validateChatUploadFile(img, { allowedKinds: ['image'] })
-        if (check.ok) validImages.push(img)
-        else toast.error(check.error)
-      }
-      if (
-        validImages.length > 0 &&
-        isConversationMountedRef.current &&
-        startEpoch === imageSendEpochRef.current &&
-        String(targetRoomId || '') === String(activeRoomIdRef.current || '')
-      ) {
-        await openImageSendPreview(validImages, { expectedEpoch: startEpoch, targetRoomId })
-      }
-    }
-  }, [activeRoomId, isComposerSendDisabled, uploadingImage, imageSendModal, openImageSendPreview])
+    const pastedFiles = extractPastedFiles(e.clipboardData)
+    if (!pastedFiles.length) return
+    e.preventDefault()
+    e.stopPropagation()
+    await processSelectedMediaFiles(pastedFiles)
+  }, [activeRoomId, isComposerSendDisabled, uploadingImage, imageSendModal, processSelectedMediaFiles])
 
-  // Window-level paste listener: Catch screenshots / Ctrl+V even when textarea isn't focused
+  // Window-level paste listener: Catch pasted files (ZIP, PDF, screenshots, etc.)
+  // even when the textarea isn't focused.
   useEffect(() => {
     if (!activeRoomId) return undefined
 
     const handleWindowPaste = async (e) => {
-      if (isComposerSendDisabled || imageSendModal || uploadingImage) return
+      if (e.defaultPrevented || isComposerSendDisabled || imageSendModal || uploadingImage) return
 
       // Don't intercept if user is typing into other inputs like search or settings
       const activeEl = document.activeElement
@@ -8249,45 +8225,15 @@ export default function ChatConversation({ isVibeRoute = false }) {
         return
       }
 
-      const items = e.clipboardData?.items
-      if (!items || !items.length) return
-
-      const rawImages = []
-      for (let i = 0; i < items.length; i++) {
-        const item = items[i]
-        if (item.kind === 'file' && item.type.startsWith('image/')) {
-          const file = item.getAsFile()
-          if (file) {
-            const namedFile = new File([file], `screenshot_${Date.now()}.png`, { type: file.type })
-            rawImages.push(namedFile)
-          }
-        }
-      }
-
-      if (rawImages.length > 0) {
-        e.preventDefault()
-        const startEpoch = imageSendEpochRef.current
-        const targetRoomId = activeRoomIdRef.current
-        const validImages = []
-        for (const img of rawImages) {
-          const check = await validateChatUploadFile(img, { allowedKinds: ['image'] })
-          if (check.ok) validImages.push(img)
-          else toast.error(check.error)
-        }
-        if (
-          validImages.length > 0 &&
-          isConversationMountedRef.current &&
-          startEpoch === imageSendEpochRef.current &&
-          String(targetRoomId || '') === String(activeRoomIdRef.current || '')
-        ) {
-          await openImageSendPreview(validImages, { expectedEpoch: startEpoch, targetRoomId })
-        }
-      }
+      const pastedFiles = extractPastedFiles(e.clipboardData)
+      if (!pastedFiles.length) return
+      e.preventDefault()
+      await processSelectedMediaFiles(pastedFiles)
     }
 
     window.addEventListener('paste', handleWindowPaste)
     return () => window.removeEventListener('paste', handleWindowPaste)
-  }, [activeRoomId, isComposerSendDisabled, imageSendModal, uploadingImage, openImageSendPreview])
+  }, [activeRoomId, isComposerSendDisabled, imageSendModal, uploadingImage, processSelectedMediaFiles])
 
   // Desktop Drag & Drop: Drag files over chat window to reveal luxury dropzone
   useEffect(() => {
@@ -9650,7 +9596,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
       })
   }, [messages])
 
-  // All documents / PDFs in conversation
+  // All documents (PDFs & ZIP archives) in conversation
   const allChatDocs = useMemo(() => {
     return (messages || [])
       .filter((m) => {
@@ -9658,11 +9604,12 @@ export default function ChatConversation({ isVibeRoute = false }) {
         return getChatAttachmentKind(m) === 'document'
       })
       .map((m) => {
-        const fileName = getMediaFileName(m.media_url, 'Document.pdf').replace(/^chat_[a-f0-9]+_/, '')
+        const fileName = getMediaFileName(m.media_url, 'Document').replace(/^chat_[a-f0-9]+_/, '')
         return {
           url: chatMediaSource(m),
           id: m.id,
           name: fileName,
+          isZip: /\.zip$/i.test(fileName),
           created_at: m.created_at,
           sender_name: m.sender_name,
         }
@@ -10475,8 +10422,12 @@ export default function ChatConversation({ isVibeRoute = false }) {
                   }`}
                 >
                   <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                    <div className="w-9 h-9 rounded-xl flex items-center justify-center bg-blue-500/15 text-blue-500 shrink-0 border border-blue-500/20">
-                      <FileText className="w-4.5 h-4.5" />
+                    <div className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border ${
+                      doc.isZip
+                        ? 'bg-amber-500/15 text-amber-500 border-amber-500/20'
+                        : 'bg-blue-500/15 text-blue-500 border-blue-500/20'
+                    }`}>
+                      {doc.isZip ? <FileArchive className="w-4.5 h-4.5" /> : <FileText className="w-4.5 h-4.5" />}
                     </div>
                     <div className="min-w-0 flex-1">
                       <p className="text-xs font-bold truncate leading-tight" title={doc.name}>
@@ -14099,7 +14050,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
                     ref={fileInputRef}
                     onChange={handleMediaSelect}
                     disabled={isComposerSendDisabled}
-                    accept="image/*,audio/*,video/*,.pdf"
+                    accept="image/*,audio/*,video/*,.pdf,.zip,application/pdf,application/zip,application/x-zip-compressed"
                     multiple
                     className="hidden"
                   />
@@ -14530,18 +14481,19 @@ export default function ChatConversation({ isVibeRoute = false }) {
                               <span className={tileLabelClass}>Gallery</span>
                             </button>
 
-                            {/* Option 2: Documents (PDF) */}
+                            {/* Option 2: Documents (PDF & ZIP) */}
                             <button
                               type="button"
                               onClick={() => {
                                 triggerHaptic('light')
                                 pauseBlurShield(8000)
                                 if (fileInputRef.current) {
-                                  fileInputRef.current.accept = '.pdf,application/pdf'
+                                  fileInputRef.current.accept = '.pdf,.zip,application/pdf,application/zip,application/x-zip-compressed'
                                   fileInputRef.current.click()
                                 }
                                 setShowAttachmentTray(false)
                               }}
+                              title="Document (PDF, ZIP)"
                               className="flex flex-col items-center gap-1.5 py-0.5 group cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/60 rounded-2xl"
                             >
                               <span className={tileCircleClass}>

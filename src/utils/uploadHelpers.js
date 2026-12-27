@@ -18,6 +18,11 @@ const MIME_EXT_MAP = {
   'audio/ogg': 'ogg',
   'audio/webm': 'webm',
   'application/pdf': 'pdf',
+  'application/zip': 'zip',
+  'application/x-zip-compressed': 'zip',
+  'application/x-zip': 'zip',
+  'application/zip-compressed': 'zip',
+  'multipart/x-zip': 'zip',
 }
 
 const KIND_DEFAULT_EXT = {
@@ -45,7 +50,7 @@ export const CHAT_UPLOAD_LIMITS_MB = {
 const VALID_UPLOAD_EXTENSIONS = new Set([
   'jpg', 'jpeg', 'png', 'webp', 'gif', 'avif', 'heic', 'heif',
   'mp4', 'webm', 'mov', 'm4a', 'mp3', 'ogg', 'aac',
-  'pdf',
+  'pdf', 'zip',
 ])
 
 const HEIC_FTYP_BRANDS = new Set([
@@ -71,6 +76,7 @@ const EXT_KIND_MAP = {
   mov: 'video',
   webm: 'video',
   pdf: 'document',
+  zip: 'document',
 }
 
 const MIME_KIND_MAP = {
@@ -97,6 +103,11 @@ const MIME_KIND_MAP = {
   'video/x-m4v': 'video',
   'video/webm': 'video',
   'application/pdf': 'document',
+  'application/zip': 'document',
+  'application/x-zip-compressed': 'document',
+  'application/x-zip': 'document',
+  'application/zip-compressed': 'document',
+  'multipart/x-zip': 'document',
 }
 
 function bytesMatch(bytes, sig, offset = 0) {
@@ -112,6 +123,19 @@ function asciiAt(bytes, offset, len) {
   let out = ''
   for (let i = 0; i < len; i += 1) out += String.fromCharCode(bytes[offset + i])
   return out
+}
+
+function isZipMagicHeader(bytes) {
+  if (!bytes || bytes.length < 4) return false
+  return (
+    bytesMatch(bytes, [0x50, 0x4b, 0x03, 0x04]) || // local file header
+    bytesMatch(bytes, [0x50, 0x4b, 0x05, 0x06]) || // empty archive EOCD
+    bytesMatch(bytes, [0x50, 0x4b, 0x07, 0x08])    // spanned archive descriptor
+  )
+}
+
+function isPdfMagicHeader(bytes) {
+  return asciiAt(bytes, 0, 5) === '%PDF-'
 }
 
 function hasDangerousMagicHeader(bytes) {
@@ -143,8 +167,6 @@ function hasDangerousMagicHeader(bytes) {
   ) {
     return true
   }
-  // ZIP / APK / DOCX archive (`PK\x03\x04`)
-  if (bytesMatch(bytes, [0x50, 0x4b, 0x03, 0x04])) return true
   return false
 }
 
@@ -177,7 +199,14 @@ export function sniffChatFileHeader(bytes, expectedKind = null) {
   if (asciiAt(bytes, 0, 4) === 'RIFF' && asciiAt(bytes, 8, 4) === 'WEBP') return 'image' // WEBP
 
   // PDF Document (`%PDF-`)
-  if (asciiAt(bytes, 0, 5) === '%PDF-') return 'document'
+  if (isPdfMagicHeader(bytes)) return 'document'
+
+  // ZIP Archive (`PK\x03\x04`, empty `PK\x05\x06`, spanned `PK\x07\x08`) — only
+  // accepted when the caller explicitly expects a document attachment so
+  // archives can never disguise themselves as images, videos, or audio.
+  if (isZipMagicHeader(bytes)) {
+    return expectedKind === 'document' ? 'document' : null
+  }
 
   // RIFF WAVE audio
   if (asciiAt(bytes, 0, 4) === 'RIFF' && asciiAt(bytes, 8, 4) === 'WAVE') return 'audio'
@@ -227,7 +256,11 @@ export async function validateChatUploadFile(file, { allowedKinds = null } = {})
   const ext = dotIdx > 0 ? rawName.slice(dotIdx + 1).toLowerCase() : ''
   const mime = String(file.type || '').split(';')[0].trim().toLowerCase()
 
-  const kindFromMime = mime ? MIME_KIND_MAP[mime] || null : null
+  // Android/Linux/some browsers label .zip files as application/octet-stream.
+  // Allow that generic MIME strictly for .zip; magic-byte validation below
+  // still verifies a real ZIP header.
+  const isGenericZipMime = ext === 'zip' && mime === 'application/octet-stream'
+  const kindFromMime = mime ? (isGenericZipMime ? 'document' : (MIME_KIND_MAP[mime] || null)) : null
   const kindFromExt = ext ? EXT_KIND_MAP[ext] || null : null
 
   if (mime && !kindFromMime) {
@@ -242,7 +275,7 @@ export async function validateChatUploadFile(file, { allowedKinds = null } = {})
     : (kindFromExt || kindFromMime)
 
   if (!declaredKind) {
-    return { ok: false, error: 'Only JPG, PNG, WebP, GIF, AVIF, HEIC, MP4, MOV, WebM, audio, or PDF files are allowed.' }
+    return { ok: false, error: 'Only JPG, PNG, WebP, GIF, AVIF, HEIC, MP4, MOV, WebM, audio, PDF, or ZIP files are allowed.' }
   }
   if (kindFromMime && kindFromExt && kindFromMime !== kindFromExt && !(ext === 'webm' && (kindFromMime === 'audio' || kindFromMime === 'video'))) {
     return { ok: false, error: 'File type does not match its filename extension.' }
@@ -257,6 +290,22 @@ export async function validateChatUploadFile(file, { allowedKinds = null } = {})
     return {
       ok: false,
       error: `File contents of "${rawName || 'attachment'}" do not match a valid ${declaredKind} file.`,
+    }
+  }
+  if (declaredKind === 'document') {
+    const expectsZip = ext === 'zip' || (!ext && MIME_EXT_MAP[mime] === 'zip')
+    const expectsPdf = ext === 'pdf' || (!ext && mime === 'application/pdf')
+    if (expectsZip && !isZipMagicHeader(headerBytes)) {
+      return {
+        ok: false,
+        error: `File contents of "${rawName || 'attachment'}" do not match a valid ZIP archive.`,
+      }
+    }
+    if (expectsPdf && !isPdfMagicHeader(headerBytes)) {
+      return {
+        ok: false,
+        error: `File contents of "${rawName || 'attachment'}" do not match a valid PDF document.`,
+      }
     }
   }
 
@@ -309,6 +358,44 @@ export function normalizeUploadFilename(file, kind = 'image') {
 
   const stem = cleanStem || `chat_${kind || 'file'}`
   return `${stem}.${ext}`
+}
+
+/**
+ * Extracts pasted File objects from a ClipboardEvent's DataTransfer across
+ * browsers and OS file managers. Prefers `clipboardData.files` (which reliably
+ * preserves real filenames like `notes.zip` on Linux/Windows/macOS) and falls
+ * back to `clipboardData.items` for screenshot blobs. Returns `[]` for text-only
+ * clipboard payloads so normal text pasting is never intercepted.
+ */
+export function extractPastedFiles(clipboardData, now = Date.now()) {
+  if (!clipboardData) return []
+  const rawFiles = []
+
+  if (clipboardData.files && clipboardData.files.length > 0) {
+    for (let i = 0; i < clipboardData.files.length; i += 1) {
+      const f = clipboardData.files[i]
+      if (f) rawFiles.push(f)
+    }
+  } else if (clipboardData.items && clipboardData.items.length > 0) {
+    for (let i = 0; i < clipboardData.items.length; i += 1) {
+      const item = clipboardData.items[i]
+      if (item?.kind === 'file' && typeof item.getAsFile === 'function') {
+        const f = item.getAsFile()
+        if (f) rawFiles.push(f)
+      }
+    }
+  }
+
+  return rawFiles.map((file, idx) => {
+    const type = String(file.type || '')
+    const name = String(file.name || '').trim()
+    if (type.startsWith('image/') && !name && typeof File === 'function') {
+      const ext = MIME_EXT_MAP[type.split(';')[0].trim().toLowerCase()] || 'png'
+      const suffix = idx > 0 ? `_${idx}` : ''
+      return new File([file], `screenshot_${now}${suffix}.${ext}`, { type })
+    }
+    return file
+  })
 }
 
 /**

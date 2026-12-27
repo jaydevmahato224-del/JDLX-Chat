@@ -206,13 +206,13 @@ export async function downloadHistoryFile(row, candidates, backendOrigin) {
         const bytes = decrypted.bytes
         const type = decrypted.mime
         if (sniffChatFileHeader(new Uint8Array(bytes, 0, Math.min(32, bytes.byteLength)), kind) !== kind) continue
-        if (!/^(image\/(jpeg|png|gif|webp|avif|heic|heif)|audio\/(mpeg|aac|mp4|ogg|webm)|video\/(mp4|webm|quicktime)|application\/pdf)$/.test(type)) continue
+        if (!/^(image\/(jpeg|png|gif|webp|avif|heic|heif)|audio\/(mpeg|aac|mp4|ogg|webm)|video\/(mp4|webm|quicktime)|application\/(pdf|zip))$/.test(type)) continue
         return { bytes, type, serverDigest }
       }
       const bytes = rawBytes
       if (sniffChatFileHeader(new Uint8Array(bytes, 0, Math.min(32, bytes.byteLength)), kind) !== kind) continue
       const type = blob.type.split(';')[0].toLowerCase()
-      if (!/^(image\/(jpeg|png|gif|webp|avif|heic|heif)|audio\/(mpeg|aac|mp4|ogg|webm)|video\/(mp4|webm|quicktime)|application\/pdf)$/.test(type)) continue
+      if (!/^(image\/(jpeg|png|gif|webp|avif|heic|heif)|audio\/(mpeg|aac|mp4|ogg|webm)|video\/(mp4|webm|quicktime)|application\/(pdf|zip))$/.test(type)) continue
       return { bytes, type }
     } catch {
       // Try the next existing media fallback. Failure never counts as saved.
@@ -357,7 +357,7 @@ export async function inspectHistoryStorage(uid, identity = null) {
         decoded = await decode(matchedMsg.key, matchedMsg.record, secret)
       }
       const fileType = decoded?._fileType || ''
-      const messageType = decoded?.message_type || (fileType.startsWith('video/') ? 'video' : fileType.startsWith('audio/') ? 'audio' : fileType === 'application/pdf' ? 'document' : 'image')
+      const messageType = decoded?.message_type || (fileType.startsWith('video/') ? 'video' : fileType.startsWith('audio/') ? 'audio' : (fileType === 'application/pdf' || fileType === 'application/zip' || fileType === 'application/x-zip-compressed') ? 'document' : 'image')
       files.push({
         uid: String(uid),
         roomId,
