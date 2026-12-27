@@ -3445,43 +3445,269 @@ button, a, [role="button"], input, textarea, select {
 .status-updates-panel::before {
   content: "";
   position: absolute;
-  inset: -80px -30px auto auto;
-  width: 210px;
-  height: 150px;
+  inset: -48px -40px auto auto;
+  width: 170px;
+  height: 118px;
   pointer-events: none;
-  background: radial-gradient(circle, rgb(245 158 11 / 0.09), transparent 68%);
+  opacity: 0.65;
+  transform: translate3d(0, 0, 0) scale(1);
+  background: radial-gradient(circle, rgb(250 204 21 / 0.11), transparent 70%);
+  transition: opacity 320ms cubic-bezier(0.22, 1, 0.36, 1), transform 420ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+.status-updates-panel[data-open="true"]::before {
+  opacity: 0.95;
+  transform: translate3d(-10px, 6px, 0) scale(1.18);
+}
+
+.status-avatar-stack {
+  max-width: 78px;
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  transition:
+    max-width 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 200ms ease,
+    transform 300ms cubic-bezier(0.22, 1, 0.36, 1),
+    margin 320ms cubic-bezier(0.22, 1, 0.36, 1);
+  overflow: hidden;
+  padding: 3px;
+}
+
+.status-avatar-stack.is-hidden {
+  max-width: 0;
+  opacity: 0;
+  margin-right: -8px;
+  transform: translate3d(8px, 0, 0) scale(0.76);
+  padding-left: 0;
+  padding-right: 0;
+  pointer-events: none;
+}
+
+.status-stack-avatar {
+  transform: translate3d(0, 0, 0);
+  transition: transform 260ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.group:hover .status-stack-avatar:nth-child(1) {
+  transform: translate3d(-3px, 0, 0);
+}
+
+.group:hover .status-stack-avatar:nth-child(3) {
+  transform: translate3d(3px, 0, 0);
+}
+
+.status-unseen-pill {
+  position: relative;
+  animation: status-pill-pop 340ms cubic-bezier(0.34, 1.56, 0.64, 1) both;
+}
+
+.status-unseen-pill::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  background: rgb(250 204 21 / 0.55);
+  pointer-events: none;
+  z-index: -1;
+  animation: status-pill-ping 2.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.status-toggle-label {
+  display: inline-block;
+  animation: status-label-swap 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Soft GPU-only ambient aura behind unseen status rings (avoids animating filter/shadow). */
+.status-ring-aura {
+  position: absolute;
+  inset: -1px;
+  border-radius: 9999px;
+  pointer-events: none;
+  background: radial-gradient(circle, rgb(250 204 21 / 0.28) 54%, transparent 74%);
+  animation: status-unseen-breathe 2.6s ease-in-out infinite;
+}
+
+.status-ring-svg {
+  transform: rotate(-90deg);
+  transition: transform 420ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.group:hover .status-ring-svg {
+  transform: rotate(-72deg) scale(1.03);
+}
+
+.status-upload-bar-sheen {
+  position: relative;
+  overflow: hidden;
+}
+
+.status-upload-bar-sheen::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, rgb(255 255 255 / 0.72), transparent);
+  transform: translate3d(-100%, 0, 0);
+  animation: status-bar-shimmer 1.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+/* Asymmetric spring open (360ms) / snappy close (240ms) drawer transition. */
 .status-stories-reveal {
   display: grid;
   grid-template-rows: 0fr;
   opacity: 0;
-  transform: translateY(-5px);
+  transform: translate3d(0, -6px, 0);
   transition:
-    grid-template-rows 320ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 220ms ease,
-    transform 320ms cubic-bezier(0.22, 1, 0.36, 1);
+    grid-template-rows 240ms cubic-bezier(0.4, 0, 0.2, 1),
+    opacity 160ms ease-out,
+    transform 240ms cubic-bezier(0.4, 0, 0.2, 1);
 }
 
 .status-stories-reveal.is-open {
   grid-template-rows: 1fr;
   opacity: 1;
-  transform: translateY(0);
+  transform: translate3d(0, 0, 0);
+  transition:
+    grid-template-rows 360ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 240ms ease,
+    transform 360ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .status-stories-reveal.is-open .status-story-item {
-  animation: status-story-arrive 360ms both cubic-bezier(0.22, 1, 0.36, 1);
-  animation-delay: min(calc(var(--story-index, 0) * 28ms), 196ms);
+  animation: status-story-arrive 380ms both cubic-bezier(0.16, 1, 0.3, 1);
+  animation-delay: min(calc(var(--story-index, 0) * 38ms), 228ms);
+}
+
+.status-stories-reveal.is-open .status-ring-svg {
+  animation: status-ring-bloom 460ms backwards cubic-bezier(0.34, 1.56, 0.64, 1);
+  animation-delay: min(calc(var(--story-index, 0) * 38ms + 40ms), 268ms);
+}
+
+.status-stories-reveal.is-open .status-type-badge {
+  animation: status-badge-pop 320ms backwards cubic-bezier(0.34, 1.56, 0.64, 1);
+  animation-delay: min(calc(var(--story-index, 0) * 38ms + 110ms), 320ms);
+}
+
+.status-stories-reveal.is-open .status-add-badge {
+  animation: status-badge-pop 340ms backwards cubic-bezier(0.34, 1.56, 0.64, 1);
+  animation-delay: 140ms;
+}
+
+.status-add-badge:hover .status-add-plus {
+  transform: rotate(90deg);
+}
+
+.status-add-plus {
+  transition: transform 240ms cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 
 @keyframes status-story-arrive {
   from {
     opacity: 0;
-    transform: translateY(7px) scale(0.96);
+    transform: translate3d(6px, 10px, 0) scale(0.92);
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes status-ring-bloom {
+  from {
+    opacity: 0;
+    transform: rotate(-135deg) scale(0.84);
+  }
+  to {
+    opacity: 1;
+    transform: rotate(-90deg) scale(1);
+  }
+}
+
+@keyframes status-badge-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.45);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes status-label-swap {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 3px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes status-pill-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.75);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes status-pill-ping {
+  0% {
+    opacity: 0.45;
+    transform: scale(1);
+  }
+  65%, 100% {
+    opacity: 0;
+    transform: scale(1.65);
+  }
+}
+
+@keyframes status-unseen-breathe {
+  0%, 100% {
+    opacity: 0.55;
+    transform: scale(0.98);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.06);
+  }
+}
+
+@keyframes status-bar-shimmer {
+  to {
+    transform: translate3d(200%, 0, 0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .status-updates-panel::before,
+  .status-avatar-stack,
+  .status-stack-avatar,
+  .status-stories-reveal,
+  .status-unseen-pill,
+  .status-unseen-pill::after,
+  .status-toggle-label,
+  .status-ring-aura,
+  .status-ring-svg,
+  .status-upload-bar-sheen::after,
+  .status-add-plus,
+  .status-stories-reveal.is-open .status-story-item,
+  .status-stories-reveal.is-open .status-ring-svg,
+  .status-stories-reveal.is-open .status-type-badge,
+  .status-stories-reveal.is-open .status-add-badge {
+    transition: none !important;
+    animation: none !important;
+    transform: none !important;
+  }
+  .status-ring-svg {
+    transform: rotate(-90deg) !important;
+  }
+  .status-unseen-pill::after {
+    display: none !important;
   }
 }
 

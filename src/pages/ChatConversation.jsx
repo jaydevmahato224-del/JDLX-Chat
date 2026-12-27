@@ -322,6 +322,7 @@ import StatusViewerModal from '../components/StatusViewerModal'
 import ShareToChatSheet from '../components/ShareToChatSheet'
 import { consumeIncomingShare, subscribeIncomingShare } from '../utils/shareTarget'
 import StatusUploadRing from '../components/StatusUploadRing'
+import StatusUpdatesSection from '../components/StatusUpdatesSection'
 import SocialHost from '../vibe/SocialHost'
 import VibeYouTubeHost, { VibeHeaderStatus, VibeYouTubeSlot } from '../vibe/VibeYouTubeHost'
 import '../vibe/youtubeHost.css'
@@ -5857,7 +5858,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
   // ad manager. The remote killed-switch, route allowlist, mobile-viewport
   // gate, and opt-out are enforced centrally in adManager/ads-config.
   const adsSnapshot = useSyncExternalStore(subscribeAds, getAdsSnapshot, getAdsSnapshot)
-  const adsBlockingSheetOpen = Boolean(
+  const modalBlockingSheetOpen = Boolean(
     socialOpen || showProfileDrawer || permissionRequest
     || Boolean(incomingShare)
     || (appLockEnabled && !appLockUnlocked)
@@ -5869,7 +5870,6 @@ export default function ChatConversation({ isVibeRoute = false }) {
     || showBroadcastComposer
     || showCreateGroupModal
     || showStatusComposer
-    || (showViewedStatuses && !isVibeRoute)
     || showMoodModal
     || showCapsuleModal
     || showMemoriesModal
@@ -5891,6 +5891,9 @@ export default function ChatConversation({ isVibeRoute = false }) {
     || showStarredModal
     || showMuteModal
   )
+  // Keep inline Updates expansion blocking ads (docs/advertising.md contract),
+  // without hiding the floating bottom Chats/Vibe navigation or header player.
+  const adsBlockingSheetOpen = modalBlockingSheetOpen || (showViewedStatuses && !isVibeRoute)
   useChatAds({
     placement: 'chat_list',
     // On wide/desktop layouts the list pane stays visible beside the open
@@ -6082,7 +6085,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
     }
   }, [mobileView, isVibeRoute])
   const vibeNavBlockingOverlay = Boolean(
-    adsBlockingSheetOpen
+    modalBlockingSheetOpen
     || quitMode
     || hasCallEndedOverlay
     || showShield
@@ -11453,216 +11456,52 @@ export default function ChatConversation({ isVibeRoute = false }) {
           )}
 
           {featureFlags?.status_stories !== false && hasStatuses && (
-            <section
-              aria-label="Status updates"
-              className={`status-updates-panel relative isolate overflow-hidden border-b ${
-                isLight
-                  ? 'border-slate-200/90 bg-[#fffdf8] text-slate-950'
-                  : 'border-white/[0.07] bg-[#0f1114] text-white'
-              }`}
-            >
-              <div ref={statusSectionHeaderRef} className="relative z-10 flex min-h-[62px] select-none items-center justify-between gap-3 px-3.5 py-2.5 sm:px-4">
-                <div className="flex min-w-0 items-center gap-2.5">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <h2 className="text-[13px] font-extrabold tracking-[-0.01em]">Updates</h2>
-                      <span className={`rounded-full border px-1.5 py-px text-[8px] font-bold uppercase tracking-[0.12em] ${
-                        isLight ? 'border-slate-200 bg-white/80 text-slate-400' : 'border-white/[0.08] bg-white/[0.04] text-zinc-500'
-                      }`}>24h</span>
-                    </div>
-                    <p className={`mt-0.5 truncate text-[10px] font-medium ${isLight ? 'text-slate-500' : 'text-zinc-500'}`}>
-                      Moments from you and your friends
-                    </p>
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  aria-expanded={showStatusRings}
-                  aria-controls="status-stories-list"
-                  aria-label={showStatusRings ? 'Hide status updates' : 'Show status updates'}
-                  onClick={() => {
-                    triggerHaptic('light')
-                    setShowViewedStatuses(!showViewedStatuses)
-                  }}
-                  className={`group flex min-h-9 shrink-0 cursor-pointer items-center gap-2 rounded-full border py-1 pl-1 pr-2.5 text-[10px] font-bold transition-all active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
-                    isLight
-                      ? 'border-slate-200/90 bg-white text-slate-500 shadow-sm hover:border-amber-200 hover:text-slate-800'
-                      : 'border-white/[0.08] bg-white/[0.035] text-zinc-400 hover:border-amber-400/25 hover:bg-white/[0.06] hover:text-zinc-100'
-                  }`}
-                >
-                  {unseenStatusCount > 0 && (
-                    <span className="rounded-full bg-gradient-to-r from-amber-300 to-yellow-500 px-2 py-1 text-[9px] font-black tabular-nums text-[#211b08] shadow-sm">
-                      {unseenStatusCount} new
-                    </span>
-                  )}
-                  <span>{showStatusRings ? 'Hide' : 'View'}</span>
-                  <ChevronDown ref={statusChevronRef} className={`h-3.5 w-3.5 transition-transform duration-300 ${showStatusRings ? 'rotate-180' : 'group-hover:translate-y-0.5'}`} />
-                </button>
-              </div>
-
-              <div className={`status-stories-reveal relative z-10 ${showStatusRings ? 'is-open' : ''}`} aria-hidden={!showStatusRings}>
-                <div className="min-h-0 overflow-hidden">
-                  <div
-                    id="status-stories-list"
-                    inert={!showStatusRings}
-                    className="flex snap-x snap-mandatory items-start gap-1.5 overflow-x-auto overscroll-x-contain px-2.5 pb-3 pt-0.5 scrollbar-none touch-scroll sm:gap-2 sm:px-3"
-                  >
-                    {/* My Status Ring */}
-                    <div className="status-story-item relative shrink-0 snap-start" style={{ '--story-index': 0 }}>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          triggerHaptic('light')
-                          if (statusUploadFailed) {
-                            setShowStatusComposer(true)
-                          } else if (myStatuses && myStatuses.length > 0) {
-                            setStatusViewerState({ bundleIndex: 0, statusIndex: 0 })
-                          } else {
-                            setShowStatusComposer(true)
-                          }
-                        }}
-                        disabled={uploadingStatus && !myStatuses?.length}
-                        title={statusUploadFailed ? 'Review and retry status' : myStatuses?.length > 0 ? `View my status (${myStatuses.length})` : 'Add a 24h status update'}
-                        className={`group flex w-[76px] cursor-pointer select-none flex-col items-center rounded-[18px] border px-1 pb-2 pt-2 transition-all duration-200 active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 sm:w-[82px] ${
-                          isLight
-                            ? 'border-amber-200/70 bg-gradient-to-b from-amber-50/90 to-white shadow-[0_3px_12px_rgba(146,94,10,0.06)] hover:-translate-y-0.5 hover:border-amber-300 hover:shadow-md'
-                            : 'border-amber-400/15 bg-gradient-to-b from-amber-400/[0.08] to-white/[0.025] shadow-[0_3px_14px_rgba(0,0,0,0.12)] hover:-translate-y-0.5 hover:border-amber-400/30 hover:bg-amber-400/[0.08]'
-                        }`}
-                      >
-                        <span className="relative mb-1.5 block shrink-0">
-                          <span className={`block rounded-full p-[2.5px] ${
-                            myStatuses && myStatuses.length > 0
-                              ? 'status-story-ring bg-gradient-to-tr from-amber-400 via-yellow-500 to-rose-500'
-                              : isLight
-                                ? 'border border-dashed border-amber-300 bg-amber-50'
-                                : 'border border-dashed border-amber-400/30 bg-amber-400/[0.04]'
-                          }`}>
-                            <span className={`flex h-[50px] w-[50px] items-center justify-center overflow-hidden rounded-full border-[3px] text-sm font-bold ${
-                              isLight ? 'border-white bg-amber-50 text-amber-800' : 'border-[#141414] bg-[#1a1d22] text-amber-300'
-                            }`}>
-                              <AvatarImage
-                                src={chatUser?.profile_image || chatUser?.avatar}
-                                className="h-full w-full object-cover pointer-events-none"
-                                fallback={(chatUser?.name?.[0] || chatUser?.username?.[0] || 'U').toUpperCase()}
-                              />
-                            </span>
-                          </span>
-                          <StatusUploadRing />
-                          {!uploadingStatus && !statusUploadFailed && <span
-                            role="button"
-                            tabIndex={0}
-                            aria-label="Create new status"
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              triggerHaptic('light')
-                              setShowStatusComposer(true)
-                            }}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' || e.key === ' ') {
-                                e.preventDefault()
-                                e.stopPropagation()
-                                setShowStatusComposer(true)
-                              }
-                            }}
-                            className={`absolute -bottom-0.5 -right-0.5 flex h-[22px] w-[22px] cursor-pointer items-center justify-center rounded-full border-[2.5px] bg-gradient-to-br from-yellow-300 to-amber-500 text-[#171204] shadow-md transition-transform hover:scale-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
-                              isLight ? 'border-white' : 'border-[#141414]'
-                            }`}
-                            title="Post a new status"
-                          >
-                            <Plus className="h-3 w-3 stroke-[3]" />
-                          </span>}
-                        </span>
-                        <span className={`w-full truncate text-center text-[11px] font-bold leading-tight ${isLight ? 'text-slate-800' : 'text-zinc-100'}`}>
-                          Your status
-                        </span>
-                        <span className={`mt-1 max-w-full truncate text-[9px] font-medium leading-none ${isLight ? 'text-amber-700' : 'text-amber-300/80'}`}>
-                          {statusUploadFailed ? 'Tap to retry' : statusUploadPhase === 'preparing' ? 'Preparing…'
-                            : statusUploadPhase === 'uploading' ? 'Uploading…' : statusUploadPhase === 'posting' ? 'Posting…'
-                              : statusUploadPhase === 'done' ? 'Posted' : myStatuses?.length > 0 ? `${myStatuses.length} update${myStatuses.length > 1 ? 's' : ''}` : 'Add update'}
-                        </span>
-                      </button>
-                    </div>
-
-                    <div aria-hidden="true" className={`mx-0.5 h-[58px] w-px shrink-0 self-center ${isLight ? 'bg-slate-200/80' : 'bg-white/[0.07]'}`} />
-
-                    {/* Friends' Active Status Rings */}
-                    {(friendStatuses || []).map((fb, friendIndex) => {
-                      const hasUnseen = (fb.unseen_count || 0) > 0
-                      const displayName =
-                        getContactDisplayName({ friend_id: fb.user_id, name: fb.name, username: fb.username }) ||
-                        fb.name ||
-                        (fb.username ? `@${fb.username}` : 'Friend')
-
-                      return (
-                        <div key={fb.user_id} className="status-story-item relative shrink-0 snap-start" style={{ '--story-index': friendIndex + 1 }}>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              triggerHaptic('light')
-                              const bIdx = statusBundles.findIndex((b) => !b.isMe && sameId(b.user_id, fb.user_id))
-                              if (bIdx < 0) return
-                              const firstUnseen = (fb.statuses || []).findIndex((st) => !st.viewed_by_me)
-                              setStatusViewerState({
-                                bundleIndex: bIdx,
-                                statusIndex: firstUnseen >= 0 ? firstUnseen : 0,
-                              })
-                            }}
-                            title={`View ${displayName}'s status (${fb.total_count})`}
-                            className={`group flex w-[76px] cursor-pointer select-none flex-col items-center rounded-[18px] border border-transparent px-1 pb-2 pt-2 transition-all duration-200 active:scale-[0.96] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 sm:w-[82px] ${
-                              isLight
-                                ? 'hover:-translate-y-0.5 hover:border-slate-200/80 hover:bg-white hover:shadow-sm'
-                                : 'hover:-translate-y-0.5 hover:border-white/[0.07] hover:bg-white/[0.04]'
-                            }`}
-                          >
-                            <span className="relative mb-1.5 block shrink-0">
-                              <span className={`block rounded-full p-[2.5px] ${
-                                hasUnseen
-                                  ? 'status-story-ring bg-gradient-to-tr from-amber-300 via-yellow-500 to-rose-500 shadow-[0_0_14px_rgba(245,158,11,0.16)]'
-                                  : isLight
-                                    ? 'border-[2px] border-slate-200 bg-slate-100'
-                                    : 'border-[2px] border-white/10 bg-white/[0.03]'
-                              }`}>
-                                <span className={`flex h-[50px] w-[50px] items-center justify-center overflow-hidden rounded-full border-[3px] text-sm font-bold ${
-                                  isLight ? 'border-[#fffdf8] bg-slate-100 text-slate-700' : 'border-[#111315] bg-[#1a1d22] text-zinc-200'
-                                }`}>
-                                  <AvatarImage
-                                    src={fb.avatar}
-                                    className={`h-full w-full object-cover pointer-events-none ${hasUnseen ? '' : 'opacity-80'}`}
-                                    fallback={(displayName[0] || 'U').toUpperCase()}
-                                  />
-                                </span>
-                              </span>
-                              {fb.unseen_count > 0 && (
-                                <span className={`absolute -right-1 -top-0.5 flex h-[18px] min-w-[18px] items-center justify-center rounded-full border-2 bg-amber-400 px-1 text-[9px] font-black tabular-nums text-[#211b08] shadow-sm ${
-                                  isLight ? 'border-[#fffdf8]' : 'border-[#111315]'
-                                }`}>
-                                  {fb.unseen_count}
-                                </span>
-                              )}
-                            </span>
-                            <span className={`w-full truncate text-center text-[11px] leading-tight ${
-                              hasUnseen
-                                ? isLight ? 'font-bold text-slate-900' : 'font-bold text-white'
-                                : isLight ? 'font-semibold text-slate-500' : 'font-medium text-zinc-400'
-                            }`}>
-                              {displayName}
-                            </span>
-                            <span className={`mt-1 text-[9px] font-semibold leading-none ${
-                              hasUnseen
-                                ? isLight ? 'text-amber-700' : 'text-amber-300/80'
-                                : isLight ? 'text-slate-400' : 'text-zinc-600'
-                            }`}>
-                              {hasUnseen ? 'New update' : 'Viewed'}
-                            </span>
-                          </button>
-                        </div>
-                      )
-                    })}
-                  </div>
-                </div>
-              </div>
-            </section>
+            <StatusUpdatesSection
+              isLight={isLight}
+              headerRef={statusSectionHeaderRef}
+              chevronRef={statusChevronRef}
+              showStatusRings={showStatusRings}
+              onToggleExpand={() => {
+                triggerHaptic('light')
+                setShowViewedStatuses(!showViewedStatuses)
+              }}
+              myStatuses={myStatuses}
+              friendStatuses={friendStatuses}
+              chatUser={chatUser}
+              unseenStatusCount={unseenStatusCount}
+              statusUploadPhase={statusUploadPhase}
+              statusUploadFailed={statusUploadFailed}
+              uploadingStatus={uploadingStatus}
+              getFriendDisplayName={(fb) =>
+                getContactDisplayName({ friend_id: fb.user_id, name: fb.name, username: fb.username })
+                || fb.name
+                || (fb.username ? `@${fb.username}` : 'Friend')
+              }
+              onOpenMyStatus={() => {
+                triggerHaptic('light')
+                if (statusUploadFailed) {
+                  setShowStatusComposer(true)
+                } else if (myStatuses && myStatuses.length > 0) {
+                  setStatusViewerState({ bundleIndex: 0, statusIndex: 0 })
+                } else {
+                  setShowStatusComposer(true)
+                }
+              }}
+              onOpenComposer={() => {
+                triggerHaptic('light')
+                setShowStatusComposer(true)
+              }}
+              onOpenFriendStatus={(fb) => {
+                triggerHaptic('light')
+                const bIdx = statusBundles.findIndex((b) => !b.isMe && sameId(b.user_id, fb.user_id))
+                if (bIdx < 0) return
+                const firstUnseen = (fb.statuses || []).findIndex((st) => !st.viewed_by_me)
+                setStatusViewerState({
+                  bundleIndex: bIdx,
+                  statusIndex: firstUnseen >= 0 ? firstUnseen : 0,
+                })
+              }}
+            />
           )}
 
           {/* Conversation Threads Scroll List */}
