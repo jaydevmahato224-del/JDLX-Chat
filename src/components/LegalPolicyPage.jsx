@@ -5,6 +5,7 @@ import { ArrowLeft, Loader2 } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { useChatStore } from '../store/useChatStore'
 import { apiFetch } from '../utils/apiFetch'
+import LegalContent from './LegalContent'
 import { DEFAULT_SUPPORT_EMAIL } from '../utils/chatWebsite'
 import { executePolicyAccept, resolvePostAcceptTarget } from '../utils/legalAcceptHelper'
 
@@ -177,7 +178,7 @@ export default function LegalPolicyPage({
   const resolvedSubtitle = typeof subtitle === 'function' ? subtitle(chatBrandName) : subtitle
 
   return (
-    <div className={`min-h-[100dvh] w-full font-sans select-text transition-colors duration-200 ${
+    <div className={`app-scroll-root w-full font-sans select-text transition-colors duration-200 ${
       isLight ? 'bg-[#f6f7f9] text-slate-900' : 'official-chat-dark dark bg-[#090a0c] text-white'
     }`}>
       <header className={`sticky top-0 z-30 w-full border-b px-3.5 pt-[max(0.85rem,env(safe-area-inset-top))] pb-2.5 transition-colors duration-200 sm:px-6 ${
@@ -211,7 +212,7 @@ export default function LegalPolicyPage({
         </div>
       </header>
 
-      <div className="mx-auto flex w-full max-w-[440px] flex-1 flex-col px-3.5 sm:px-6 pb-[env(safe-area-inset-bottom)]">
+      <div className="mx-auto flex w-full max-w-[440px] flex-1 flex-col px-3.5 sm:px-6">
         <main className="flex w-full flex-1 flex-col pt-4 sm:pt-6 pb-4 sm:pb-8">
           {!contentLoaded && (
             <div className="flex h-[60vh] items-center justify-center">
@@ -230,21 +231,7 @@ export default function LegalPolicyPage({
                   : 'border-white/[0.08] bg-[#0f1114]/80 shadow-2xl backdrop-blur-sm'
               }`}
             >
-              {policyContent.split('\n\n').map((block, i) => {
-                const trimmed = block.trim()
-                if (!trimmed) return null
-                const isHeading = trimmed.startsWith('#')
-                const clean = isHeading ? trimmed.replace(/^#+\s*/, '') : trimmed
-                return (
-                  <section key={i} className="space-y-2 text-[12.5px] leading-relaxed">
-                    {isHeading ? (
-                      <p className={`font-semibold text-base ${isLight ? 'text-slate-900' : 'text-white'}`}>{clean}</p>
-                    ) : (
-                      <p className={`whitespace-pre-line ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>{clean}</p>
-                    )}
-                  </section>
-                )
-              })}
+              <LegalContent text={policyContent} isLight={isLight} />
             </div>
           )}
 

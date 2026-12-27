@@ -40,6 +40,26 @@ test('computeVisualViewportMetrics tracks shrunk keyboard viewport height and in
   assert.equal(opened.vh, 460)
 })
 
+test('a shorter window without text focus resets the baseline for the next keyboard', () => {
+  const resized = computeVisualViewportMetrics({
+    innerHeight: 568, visualHeight: 568, maxSeenHeight: 740, inputFocused: false,
+  })
+  assert.equal(resized.baseline, 568)
+  assert.equal(resized.keyboardOpen, false)
+  assert.equal(resized.keyboardInset, 0)
+
+  const typing = computeVisualViewportMetrics({
+    innerHeight: 340, visualHeight: 340, maxSeenHeight: resized.baseline, inputFocused: true,
+  })
+  assert.equal(typing.keyboardOpen, true)
+  assert.equal(typing.keyboardInset, 228)
+  const zoomed = computeVisualViewportMetrics({
+    innerHeight: 568, visualHeight: 260, maxSeenHeight: 568, inputFocused: false,
+  })
+  assert.equal(zoomed.keyboardOpen, false)
+  assert.equal(zoomed.keyboardInset, 0)
+})
+
 test('computeScrollAdjustmentForElement keeps covered bottom textarea above the keyboard without clipping its top', () => {
   const coveredDelta = computeScrollAdjustmentForElement({
     elTop: 430,

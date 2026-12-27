@@ -36,6 +36,10 @@ function createFakeYouTubePlayer() {
     mute() { calls.push(['mute']) },
     unMute() { calls.push(['unMute']) },
     setVolume(v) { calls.push(['setVolume', v]) },
+    setPlaybackQuality(q) { calls.push(['setPlaybackQuality', q]) },
+    setPlaybackQualityRange(min, max) { calls.push(['setPlaybackQualityRange', min, max]) },
+    getPlaybackQuality() { return 'medium' },
+    getAvailableQualityLevels() { return ['hd720', 'large', 'medium', 'small', 'tiny'] },
     loadVideoById(opts) { calls.push(['loadVideoById', opts]) },
     cueVideoById(opts) { calls.push(['cueVideoById', opts]) },
     destroy() { calls.push(['destroy']) },
@@ -124,7 +128,20 @@ test('YouTubePlayerAdapter implements full lifecycle without side effects', asyn
 
   capturedOptions.events.onReady()
   assert.equal(adapter.isReady(), true)
-  assert.deepEqual(player.calls, [['setVolume', 45], ['mute'], ['playVideo']])
+  assert.deepEqual(player.calls.slice(0, 5), [
+    ['setVolume', 45],
+    ['mute'],
+    ['setPlaybackQualityRange', 'tiny', 'highres'],
+    ['setPlaybackQuality', 'default'],
+    ['playVideo'],
+  ])
+  assert.equal(adapter.setPlaybackQuality('hd720'), 'hd720')
+  assert.deepEqual(player.calls.slice(-2), [
+    ['setPlaybackQualityRange', 'tiny', 'hd720'],
+    ['setPlaybackQuality', 'hd720'],
+  ])
+  assert.deepEqual(adapter.getAvailableQualityLevels(), ['hd720', 'large', 'medium', 'small', 'tiny'])
+  assert.equal(adapter.getPlaybackQuality(), 'medium')
 
   adapter.setMuted(false)
   adapter.setVolume(1.5) // clamps to 1.0 -> 100
@@ -231,7 +248,7 @@ test('autoplay calls playVideo on ready, skips pre-play unMute, retries once on 
 
   capturedOptions.events.onReady()
   // Skips unMute() before initial autoplay starts, and explicitly calls playVideo().
-  assert.deepEqual(player.calls, [['setVolume', 100], ['playVideo']])
+  assert.deepEqual(player.calls.filter((c) => c[0] !== 'setPlaybackQualityRange' && c[0] !== 'setPlaybackQuality'), [['setVolume', 100], ['playVideo']])
 
   // First CUED after autoplay retries playVideo() once instead of immediately forcing a second user tap.
   capturedOptions.events.onStateChange({ data: YT_STATE.CUED })
@@ -245,7 +262,7 @@ test('autoplay calls playVideo on ready, skips pre-play unMute, retries once on 
   // Switching videos with autoplay: true skips pre-play unMute and invokes playVideo() immediately.
   player.calls.length = 0
   await adapter.load(ALT_ID, { startSeconds: 3, autoplay: true })
-  assert.deepEqual(player.calls, [
+  assert.deepEqual(player.calls.filter((c) => c[0] !== 'setPlaybackQualityRange' && c[0] !== 'setPlaybackQuality'), [
     ['setVolume', 100],
     ['loadVideoById', { videoId: ALT_ID, startSeconds: 3 }],
     ['playVideo'],
@@ -272,5 +289,5 @@ test('autoplay calls playVideo on ready, skips pre-play unMute, retries once on 
   })
   await cueAdapter.load(VALID_ID, { autoplay: false })
   cueOptions.events.onReady()
-  assert.deepEqual(cuePlayer.calls, [['setVolume', 100], ['unMute']])
+  assert.deepEqual(cuePlayer.calls.filter((c) => c[0] !== 'setPlaybackQualityRange' && c[0] !== 'setPlaybackQuality'), [['setVolume', 100], ['unMute']])
 })

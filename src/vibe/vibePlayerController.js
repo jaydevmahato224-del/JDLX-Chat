@@ -15,7 +15,12 @@
  */
 
 import { isIOSDevice } from '../utils/iosPlatformHelpers.js'
-import { YouTubePlayerAdapter, isValidYouTubeVideoId } from './youtubePlayerAdapter.js'
+import {
+  YouTubePlayerAdapter,
+  isValidYouTubeVideoId,
+  normalizeYouTubeQuality,
+  stepDownYouTubeQuality,
+} from './youtubePlayerAdapter.js'
 
 const STREAM_REUSE_MARGIN_MS = 25_000
 const STREAM_RESUME_MARGIN_MS = 10_000
@@ -23,6 +28,42 @@ const PREV_RESTART_THRESHOLD_S = 3
 const YOUTUBE_PROGRESS_INTERVAL_MS = 500
 const YOUTUBE_AUTOPLAY_CHECK_MS = 4500
 const YOUTUBE_CONTAINER_WAIT_MS = 2000
+const YOUTUBE_BUFFER_DOWNGRADE_MS = 3500
+const YOUTUBE_BUFFER_WINDOW_MS = 20_000
+const YOUTUBE_DOWNGRADE_COOLDOWN_MS = 10_000
+const STREAM_PREFS_STORAGE_KEY = 'jdlx_vibe_stream_prefs_v1'
+export const VIBE_PLAYBACK_SPEEDS = Object.freeze([0.75, 1, 1.25, 1.5])
+
+function normalizePlaybackSpeed(value) {
+  const num = Number(value)
+  return VIBE_PLAYBACK_SPEEDS.includes(num) ? num : 1
+}
+
+function readStreamPrefs(getStorage) {
+  const defaults = {
+    videoQuality: 'auto',
+    autoQualityDrop: true,
+    dataSaver: false,
+    playbackSpeed: 1,
+    autoPlayNext: true,
+  }
+  try {
+    const storage = getStorage?.()
+    const raw = storage?.getItem?.(STREAM_PREFS_STORAGE_KEY)
+    if (!raw) return defaults
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object') return defaults
+    return {
+      videoQuality: normalizeYouTubeQuality(parsed.videoQuality),
+      autoQualityDrop: parsed.autoQualityDrop !== false,
+      dataSaver: Boolean(parsed.dataSaver),
+      playbackSpeed: normalizePlaybackSpeed(parsed.playbackSpeed),
+      autoPlayNext: parsed.autoPlayNext !== false,
+    }
+  } catch {
+    return defaults
+  }
+}
 
 function isYouTubeTrack(track) {
   return Boolean(
@@ -43,6 +84,16 @@ const INITIAL_STATE = Object.freeze({
   offline: false,
   isRefreshingUrl: false,
   sheetOpen: false,
+  videoQuality: 'auto',
+  effectiveQuality: 'auto',
+  availableQualities: [],
+  autoDowngraded: false,
+  mutedByAutoplay: false,
+  autoQualityDrop: true,
+  dataSaver: false,
+  playbackSpeed: 1,
+  autoPlayNext: true,
+  streamMuted: false,
 })
 
 function defaultCreateAudio() {
@@ -85,6 +136,8 @@ export class VibePlayerController {
       if (typeof window !== 'undefined') window.removeEventListener(evt, fn)
     },
     getMediaSession = () => (typeof navigator !== 'undefined' ? navigator.mediaSession || null : null),
+    getNetworkConnection = () => (typeof navigator !== 'undefined' ? navigator.connection || navigator.mozConnection || navigator.webkitConnection || null : null),
+    getStorage = () => (typeof localStorage !== 'undefined' ? localStorage : null),
   } = {}) {
     this._createAudio = createAudio
     this._createYouTubeAdapter = createYouTubeAdapter
@@ -94,6 +147,10 @@ export class VibePlayerController {
     this._addWindowListener = addWindowListener
     this._removeWindowListener = removeWindowListener
     this._getMediaSession = getMediaSession
+    this._getNetworkConnection = getNetworkConnection
+    this._getStorage = getStorage
+
+    const savedPrefs = readStreamPrefs(this._getStorage)
 
     this._audio = null
     this._audioBound = false
@@ -102,8 +159,22 @@ export class VibePlayerController {
     this._youtube = null
     this._youtubeProgressTimer = null
     this._youtubeAutoplayTimer = null
+    this._youtubeBufferTimer = null
     this._youtubeWaiters = new Set()
     this._youtubeMuted = false
+    this._streamMuted = false
+    this._autoMutedForPlay = false
+    this._autoMuteRetriedForToken = -1
+    this._videoQuality = savedPrefs.videoQuality
+    this._autoQualityDrop = savedPrefs.autoQualityDrop
+    this._dataSaver = savedPrefs.dataSaver
+    this._playbackSpeed = savedPrefs.playbackSpeed
+    this._autoPlayNext = savedPrefs.autoPlayNext
+    this._effectiveQuality = 'auto'
+    this._availableQualities = []
+    this._autoDowngraded = false
+    this._bufferEvents = []
+    this._lastAutoDowngradeAt = 0
     this._listeners = new Set()
     this._streamCache = new Map() // trackId -> { url, expiresAtMs, durationMs }
     this._inFlightStream = new Map() // trackId -> Promise<streamInfo>
@@ -116,7 +187,15 @@ export class VibePlayerController {
     this._roomVolume = 1
     this._beforeStatus = null
     this._windowListenersBound = false
-    this._state = { ...INITIAL_STATE, offline: !this._getOnline() }
+    this._state = {
+      ...INITIAL_STATE,
+      offline: !this._getOnline(),
+      videoQuality: this._videoQuality,
+      autoQualityDrop: this._autoQualityDrop,
+      dataSaver: this._dataSaver,
+      playbackSpeed: this._playbackSpeed,
+      autoPlayNext: this._autoPlayNext,
+    }
 
     this._onOnline = () => this._handleOnline()
     this._onOffline = () => this._handleOffline()
@@ -276,6 +355,208 @@ export class VibePlayerController {
       clearTimeout(this._youtubeAutoplayTimer)
       this._youtubeAutoplayTimer = null
     }
+    if (this._youtubeBufferTimer) {
+      clearTimeout(this._youtubeBufferTimer)
+      this._youtubeBufferTimer = null
+    }
+  }
+
+  _persistStreamPrefs() {
+    try {
+      const storage = this._getStorage?.()
+      storage?.setItem?.(STREAM_PREFS_STORAGE_KEY, JSON.stringify({
+        videoQuality: this._videoQuality,
+        autoQualityDrop: this._autoQualityDrop,
+        dataSaver: this._dataSaver,
+        playbackSpeed: this._playbackSpeed,
+        autoPlayNext: this._autoPlayNext,
+      }))
+    } catch { /* ignore private mode / quota errors */ }
+  }
+
+  _resolveNetworkInitialQuality() {
+    if (this._dataSaver) return 'small'
+    if (!this._autoQualityDrop) return 'auto'
+    try {
+      const conn = this._getNetworkConnection?.()
+      if (!conn) return 'auto'
+      const type = String(conn.effectiveType || '').toLowerCase()
+      const downlink = Number(conn.downlink)
+      if (conn.saveData || type === 'slow-2g' || type === '2g') return 'small'
+      if (type === '3g' || (Number.isFinite(downlink) && downlink > 0 && downlink < 1.5)) return 'medium'
+      if (Number.isFinite(downlink) && downlink >= 1.5 && downlink < 3.5) return 'large'
+    } catch { /* ignore */ }
+    return 'auto'
+  }
+
+  _maybeAutoDowngradeQuality() {
+    if (!this._autoQualityDrop || this._activeProvider !== 'youtube' || this._videoQuality !== 'auto') return
+    if (!this._youtube || !this._youtube.isReady?.()) return
+    const ts = this._now()
+    if (this._lastAutoDowngradeAt && ts - this._lastAutoDowngradeAt < YOUTUBE_DOWNGRADE_COOLDOWN_MS) return
+    const current = this._effectiveQuality !== 'auto'
+      ? this._effectiveQuality
+      : this._youtube.getPlaybackQuality?.() || 'large'
+    const next = stepDownYouTubeQuality(current)
+    if (next === current && current === 'tiny') return
+    if (next === this._effectiveQuality && this._autoDowngraded) return
+    this._lastAutoDowngradeAt = ts
+    this._effectiveQuality = next
+    this._autoDowngraded = true
+    try { this._youtube.setPlaybackQuality?.(next) } catch { /* ignore */ }
+    this._emit({ effectiveQuality: next, autoDowngraded: true })
+  }
+
+  setVideoQuality(quality, { fromRoom = false } = {}) {
+    const normalized = normalizeYouTubeQuality(quality)
+    if (fromRoom && normalized === this._videoQuality && this._autoDowngraded) return
+    if (this._youtubeBufferTimer) {
+      clearTimeout(this._youtubeBufferTimer)
+      this._youtubeBufferTimer = null
+    }
+    this._bufferEvents = []
+    this._lastAutoDowngradeAt = 0
+    this._videoQuality = normalized
+    const target = normalized === 'auto' ? this._resolveNetworkInitialQuality() : normalized
+    const downgraded = normalized === 'auto' && target !== 'auto'
+    this._effectiveQuality = target
+    this._autoDowngraded = downgraded
+    if (this._youtube) {
+      try { this._youtube.setPlaybackQuality?.(target) } catch { /* ignore */ }
+    }
+    if (!fromRoom) this._persistStreamPrefs()
+    this._emit({
+      videoQuality: normalized,
+      effectiveQuality: target,
+      autoDowngraded: downgraded,
+    })
+  }
+
+  setAutoQualityDrop(enabled) {
+    this._autoQualityDrop = Boolean(enabled)
+    if (!this._autoQualityDrop && this._youtubeBufferTimer) {
+      clearTimeout(this._youtubeBufferTimer)
+      this._youtubeBufferTimer = null
+    }
+    this._bufferEvents = []
+    if (this._videoQuality === 'auto') {
+      const target = this._resolveNetworkInitialQuality()
+      this._effectiveQuality = target
+      this._autoDowngraded = target !== 'auto'
+      if (this._youtube) {
+        try { this._youtube.setPlaybackQuality?.(target) } catch { /* ignore */ }
+      }
+    }
+    this._persistStreamPrefs()
+    this._emit({
+      autoQualityDrop: this._autoQualityDrop,
+      effectiveQuality: this._effectiveQuality,
+      autoDowngraded: this._autoDowngraded,
+    })
+  }
+
+  setDataSaver(enabled) {
+    this._dataSaver = Boolean(enabled)
+    if (this._videoQuality === 'auto') {
+      const target = this._resolveNetworkInitialQuality()
+      this._effectiveQuality = target
+      this._autoDowngraded = target !== 'auto'
+      if (this._youtube) {
+        try { this._youtube.setPlaybackQuality?.(target) } catch { /* ignore */ }
+      }
+    }
+    this._persistStreamPrefs()
+    this._emit({
+      dataSaver: this._dataSaver,
+      effectiveQuality: this._effectiveQuality,
+      autoDowngraded: this._autoDowngraded,
+    })
+  }
+
+  setPlaybackSpeed(speed) {
+    const next = normalizePlaybackSpeed(speed)
+    this._playbackSpeed = next
+    if (!this._room && this._activeProvider === 'b2' && this._audio) {
+      try { this._audio.playbackRate = next } catch { /* unsupported */ }
+    }
+    this._persistStreamPrefs()
+    this._emit({ playbackSpeed: next })
+  }
+
+  setAutoPlayNext(enabled) {
+    this._autoPlayNext = Boolean(enabled)
+    this._persistStreamPrefs()
+    this._emit({ autoPlayNext: this._autoPlayNext })
+  }
+
+  setStreamMuted(muted) {
+    const next = Boolean(muted)
+    if (this._room?.together) {
+      this.muteRoom(next)
+      return
+    }
+    this._streamMuted = next
+    this._youtubeMuted = next
+    this._autoMutedForPlay = false
+    if (this._audio) {
+      try { this._audio.muted = next } catch { /* ignore */ }
+    }
+    if (this._youtube) {
+      try { this._youtube.setMuted(next) } catch { /* ignore */ }
+    }
+    this._emit({ streamMuted: next, mutedByAutoplay: false })
+  }
+
+  resetStreamPreferences() {
+    this._videoQuality = 'auto'
+    this._autoQualityDrop = true
+    this._dataSaver = false
+    this._playbackSpeed = 1
+    this._autoPlayNext = true
+    this._streamMuted = false
+    this._youtubeMuted = false
+    this._autoMutedForPlay = false
+    this._bufferEvents = []
+    this._lastAutoDowngradeAt = 0
+    if (this._youtubeBufferTimer) {
+      clearTimeout(this._youtubeBufferTimer)
+      this._youtubeBufferTimer = null
+    }
+    const target = this._resolveNetworkInitialQuality()
+    this._effectiveQuality = target
+    this._autoDowngraded = target !== 'auto'
+    if (this._youtube) {
+      try { this._youtube.setPlaybackQuality?.(target) } catch { /* ignore */ }
+      try { this._youtube.setMuted(Boolean(this._room?.muted)) } catch { /* ignore */ }
+    }
+    if (this._audio) {
+      if (!this._room?.together) {
+        try { this._audio.muted = false } catch { /* ignore */ }
+      }
+      if (!this._room) {
+        try { this._audio.playbackRate = 1 } catch { /* ignore */ }
+      }
+    }
+    try { this._getStorage?.()?.removeItem?.(STREAM_PREFS_STORAGE_KEY) } catch { /* ignore */ }
+    this._emit({
+      videoQuality: 'auto',
+      effectiveQuality: target,
+      autoDowngraded: this._autoDowngraded,
+      autoQualityDrop: true,
+      dataSaver: false,
+      playbackSpeed: 1,
+      autoPlayNext: true,
+      streamMuted: Boolean(this._room?.muted),
+      mutedByAutoplay: false,
+    })
+  }
+
+  unmuteAutoplay() {
+    this._autoMutedForPlay = false
+    if (this._youtube) {
+      try { this._youtube.setMuted(Boolean(this._youtubeMuted)) } catch { /* ignore */ }
+    }
+    this._emit({ mutedByAutoplay: false })
   }
 
   _startYouTubeProgressTimer() {
@@ -329,18 +610,52 @@ export class VibePlayerController {
     }
     if (!this._youtubeContainer) return null
     const adapter = this._createYouTubeAdapter({ container: this._youtubeContainer })
-    adapter.on('ready', () => {
+    adapter.on('ready', (payload) => {
       if (this._activeProvider !== 'youtube' || this._youtube !== adapter) return
       const dur = adapter.getDuration()
-      if (dur > 0) this._emit({ duration: dur })
+      const levels = Array.isArray(payload?.availableQualities)
+        ? payload.availableQualities
+        : adapter.getAvailableQualityLevels?.() || []
+      if (levels.length > 0) this._availableQualities = levels
+      this._emit({
+        ...(dur > 0 ? { duration: dur } : {}),
+        ...(levels.length > 0 ? { availableQualities: levels } : {}),
+      })
+    })
+    adapter.on('qualitychange', (payload) => {
+      if (this._activeProvider !== 'youtube' || this._youtube !== adapter) return
+      const patch = {}
+      if (Array.isArray(payload?.availableQualities) && payload.availableQualities.length > 0) {
+        this._availableQualities = payload.availableQualities
+        patch.availableQualities = payload.availableQualities
+      }
+      if (payload?.quality && payload.quality !== 'auto' && payload.rawQuality !== 'unknown') {
+        this._effectiveQuality = payload.quality
+        patch.effectiveQuality = payload.quality
+      }
+      if (Object.keys(patch).length > 0) this._emit(patch)
     })
     adapter.on('buffering', () => {
       if (this._activeProvider !== 'youtube' || this._youtube !== adapter) return
       if (this._state.currentTrack && (this._state.status === 'playing' || this._state.status === 'loading')) {
         this._emit({ status: 'buffering' })
       }
+      if (this._autoQualityDrop && this._videoQuality === 'auto' && this._state.currentTrack) {
+        const ts = this._now()
+        this._bufferEvents = [...this._bufferEvents.filter((t) => ts - t < YOUTUBE_BUFFER_WINDOW_MS), ts]
+        if (this._bufferEvents.length >= 2) {
+          this._maybeAutoDowngradeQuality()
+        }
+        if (this._youtubeBufferTimer) clearTimeout(this._youtubeBufferTimer)
+        this._youtubeBufferTimer = setTimeout(() => {
+          this._youtubeBufferTimer = null
+          if (this._activeProvider === 'youtube' && this._youtube === adapter && this._state.status === 'buffering') {
+            this._maybeAutoDowngradeQuality()
+          }
+        }, YOUTUBE_BUFFER_DOWNGRADE_MS)
+      }
     })
-    adapter.on('playing', () => {
+    adapter.on('playing', (payload) => {
       if (this._activeProvider !== 'youtube' || this._youtube !== adapter) return
       if (this._state.offline || (this._socialSuspended && this._state.currentTrack?.social)) {
         this.pause()
@@ -350,21 +665,33 @@ export class VibePlayerController {
         clearTimeout(this._youtubeAutoplayTimer)
         this._youtubeAutoplayTimer = null
       }
+      if (this._youtubeBufferTimer) {
+        clearTimeout(this._youtubeBufferTimer)
+        this._youtubeBufferTimer = null
+      }
       this._gestureRetryUntil = 0
       const dur = adapter.getDuration()
       this._emit({
         status: 'playing',
         error: null,
         isRefreshingUrl: false,
+        mutedByAutoplay: this._autoMutedForPlay,
         ...(dur > 0 ? { duration: dur } : {}),
       })
       this._startYouTubeProgressTimer()
+      if (payload?.external && this._room?.onExternalPlay) {
+        try { this._room.onExternalPlay() } catch { /* ignore */ }
+      }
     })
-    adapter.on('paused', () => {
+    adapter.on('paused', (payload) => {
       if (this._activeProvider !== 'youtube' || this._youtube !== adapter) return
       if (this._youtubeProgressTimer) {
         clearInterval(this._youtubeProgressTimer)
         this._youtubeProgressTimer = null
+      }
+      if (this._youtubeBufferTimer) {
+        clearTimeout(this._youtubeBufferTimer)
+        this._youtubeBufferTimer = null
       }
       if (
         this._state.currentTrack &&
@@ -372,6 +699,9 @@ export class VibePlayerController {
         this._state.status !== 'error'
       ) {
         this._emit({ status: 'paused', currentTime: adapter.getCurrentTime() })
+        if (payload?.external && this._room?.onExternalPause) {
+          try { this._room.onExternalPause() } catch { /* ignore */ }
+        }
       }
     })
     adapter.on('cued', () => {
@@ -381,6 +711,17 @@ export class VibePlayerController {
         this._youtubeAutoplayTimer = null
       }
       if (this._state.currentTrack && this._state.status === 'loading') {
+        // Fallback once to muted autoplay so clicking a track never stalls on
+        // YouTube's center play button when the browser drops user activation.
+        if (!this._youtubeMuted && this._autoMuteRetriedForToken !== this._playToken) {
+          this._autoMuteRetriedForToken = this._playToken
+          this._autoMutedForPlay = true
+          try { adapter.setMuted(true) } catch { /* ignore */ }
+          this._scheduleYouTubeAutoplayCheck(this._playToken)
+          this._emit({ mutedByAutoplay: true })
+          try { adapter.play() } catch { /* ignore */ }
+          return
+        }
         this._gestureRetryUntil = this._now() + 8000
         this._emit({
           status: 'paused',
@@ -404,6 +745,10 @@ export class VibePlayerController {
       })
     })
     adapter.setMuted(this._youtubeMuted)
+    const initialQuality = this._videoQuality === 'auto' ? this._resolveNetworkInitialQuality() : this._videoQuality
+    this._effectiveQuality = initialQuality
+    this._autoDowngraded = this._videoQuality === 'auto' && initialQuality !== 'auto'
+    try { adapter.setPlaybackQuality?.(initialQuality) } catch { /* ignore */ }
     this._youtube = adapter
     return adapter
   }
@@ -539,8 +884,10 @@ export class VibePlayerController {
     if (!this._room?.together) return
     this._room.muted = Boolean(value)
     this._youtubeMuted = Boolean(value)
+    this._autoMutedForPlay = false
     if (this._audio) this._audio.muted = Boolean(value)
     if (this._youtube) this._youtube.setMuted(Boolean(value))
+    this._emit({ streamMuted: Boolean(value), mutedByAutoplay: false })
   }
 
   _clearRoomAudio() {
@@ -548,13 +895,13 @@ export class VibePlayerController {
       clearInterval(this._fadeTimer)
       this._fadeTimer = null
     }
-    this._youtubeMuted = false
+    this._youtubeMuted = this._streamMuted
     if (this._youtube) {
-      try { this._youtube.setMuted(false) } catch { /* optional */ }
+      try { this._youtube.setMuted(this._streamMuted) } catch { /* optional */ }
     }
     if (!this._room?.together || !this._audio) return
     this._audio.pause()
-    this._audio.muted = false
+    this._audio.muted = this._streamMuted
     try { this._audio.volume = this._roomVolume || 1 } catch { /* hardware volume */ }
     const ms = this._getMediaSession()
     if (ms) { try { ms.metadata = null } catch { /* optional */ } }
@@ -612,7 +959,7 @@ export class VibePlayerController {
       this._room.ended()
       return
     }
-    if (this._state.currentIndex + 1 < this._state.queue.length) {
+    if (this._autoPlayNext && this._state.currentIndex + 1 < this._state.queue.length) {
       this.playNext()
       return
     }
@@ -771,6 +1118,12 @@ export class VibePlayerController {
     }
     this._syncMediaSession(track)
     this._prepareRoomAudio(audio)
+    if (!this._room?.together) {
+      try { audio.muted = Boolean(this._streamMuted) } catch { /* ignore */ }
+    }
+    if (!this._room && this._playbackSpeed !== 1) {
+      try { audio.playbackRate = this._playbackSpeed } catch { /* unsupported */ }
+    }
     this._emit({
       duration: knownDuration || this._state.duration,
       currentTime: startSeconds > 0 ? startSeconds : 0,
@@ -920,7 +1273,23 @@ export class VibePlayerController {
         const dur = typeof streamInfo.durationMs === 'number' && streamInfo.durationMs > 0
           ? streamInfo.durationMs / 1000
           : knownDur
-        this._emit({ duration: dur, currentTime: startSeconds, isRefreshingUrl: false })
+        this._autoMutedForPlay = false
+        this._autoMuteRetriedForToken = -1
+        this._bufferEvents = []
+        this._lastAutoDowngradeAt = 0
+        const initQuality = this._videoQuality === 'auto' ? this._resolveNetworkInitialQuality() : this._videoQuality
+        this._effectiveQuality = initQuality
+        this._autoDowngraded = this._videoQuality === 'auto' && initQuality !== 'auto'
+        try { adapter.setPlaybackQuality?.(initQuality) } catch { /* ignore */ }
+        try { adapter.setMuted(Boolean(this._youtubeMuted)) } catch { /* ignore */ }
+        this._emit({
+          duration: dur,
+          currentTime: startSeconds,
+          isRefreshingUrl: false,
+          mutedByAutoplay: false,
+          effectiveQuality: initQuality,
+          autoDowngraded: this._autoDowngraded,
+        })
         await adapter.load(streamInfo.youtubeVideoId, { startSeconds, autoplay: true })
         if (token !== this._playToken) return
         if (this._state.status === 'loading') {
@@ -1012,10 +1381,13 @@ export class VibePlayerController {
         if (token !== this._playToken) return
       }
       this._gestureRetryUntil = 0
+      this._autoMutedForPlay = false
+      this._autoMuteRetriedForToken = -1
+      try { this._youtube.setMuted(Boolean(this._youtubeMuted)) } catch { /* ignore */ }
       if (fromRoom && Math.abs(this._youtube.getCurrentTime() - target) > 0.25) {
         this._youtube.seekTo(target, true)
       }
-      this._emit({ status: 'loading', error: null })
+      this._emit({ status: 'loading', error: null, mutedByAutoplay: false })
       this._scheduleYouTubeAutoplayCheck(token)
       this._youtube.play()
       return
@@ -1046,6 +1418,12 @@ export class VibePlayerController {
       try { audio.currentTime = target } catch { this._pendingSeekSeconds = target }
     }
     this._prepareRoomAudio(audio)
+    if (!this._room && this._playbackSpeed !== 1) {
+      try { audio.playbackRate = this._playbackSpeed } catch { /* unsupported */ }
+    }
+    if (!this._room?.together) {
+      try { audio.muted = Boolean(this._streamMuted) } catch { /* ignore */ }
+    }
     // Mark loading & clear stale error synchronously so socialStore.align()
     // does not abort/restart an in-flight audio.play() or revert to Tap to resume.
     this._emit({ status: 'loading', error: null, isRefreshingUrl: false })
@@ -1197,6 +1575,13 @@ export class VibePlayerController {
     this._pendingSeekSeconds = null
     this._activeUrlExpiresAtMs = 0
     this._gestureRetryUntil = 0
+    this._autoMutedForPlay = false
+    this._autoMuteRetriedForToken = -1
+    this._bufferEvents = []
+    this._lastAutoDowngradeAt = 0
+    this._effectiveQuality = 'auto'
+    this._availableQualities = []
+    this._autoDowngraded = false
     this._refreshedForAttempt.clear()
     this._streamCache.clear()
     this._inFlightStream.clear()
@@ -1219,6 +1604,12 @@ export class VibePlayerController {
     this._emit({
       ...INITIAL_STATE,
       offline: !this._getOnline(),
+      videoQuality: this._videoQuality,
+      autoQualityDrop: this._autoQualityDrop,
+      dataSaver: this._dataSaver,
+      playbackSpeed: this._playbackSpeed,
+      autoPlayNext: this._autoPlayNext,
+      streamMuted: this._room?.together ? Boolean(this._room.muted) : this._streamMuted,
     })
   }
 }

@@ -1,5 +1,6 @@
 import { memo, useState } from 'react'
-import { PLAY_LISTING, IS_PLAY_BUILD } from '../utils/androidDistribution'
+import { PLAY_LISTING, IS_ANDROID_BUILD, IS_PLAY_BUILD } from '../utils/androidDistribution'
+import { isCapacitorNative } from '../config'
 import { SHIELD_TEXT } from '../utils/screenProtectionHelpers'
 import {
   AlertTriangle,
@@ -153,6 +154,10 @@ export const PwaInstallModal = memo(function PwaInstallModal({
           <a href={PLAY_LISTING} target="_blank" rel="noopener noreferrer" className="text-amber-500 font-semibold">
             Open Google Play
           </a>
+        ) : IS_ANDROID_BUILD || isCapacitorNative() ? (
+          <p className="text-xs text-center opacity-75">
+            You’re already using the JDLX Chat Android app.
+          </p>
         ) : (
           <div className="space-y-2">
             <a

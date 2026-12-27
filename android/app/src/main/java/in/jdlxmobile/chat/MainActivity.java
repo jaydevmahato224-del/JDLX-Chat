@@ -5,6 +5,7 @@ import android.content.res.Configuration;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
@@ -33,8 +34,18 @@ public class MainActivity extends BridgeActivity {
         }
         CallNotificationHelper.ensureDefaultChatChannel(this);
         configureWebViewDownloads();
+        configureKeyboardInsets();
         dismissCallNotification(getIntent());
         ShareIntentPlugin.captureIntent(this, getIntent());
+    }
+
+    private void configureKeyboardInsets() {
+        if (getBridge() == null) return;
+        WebView webView = getBridge().getWebView();
+        if (webView == null || !(webView.getParent() instanceof View)) return;
+        Window window = getWindow();
+        if (window == null) return;
+        SystemBarsKeyboardFix.install(window.getDecorView(), (View) webView.getParent());
     }
 
     private void configureWebViewDownloads() {

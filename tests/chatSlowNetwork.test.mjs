@@ -61,6 +61,28 @@ function success(data) {
   return Response.json({ success: true, data })
 }
 
+test('friend request results follow the server when both people tap Add or another device responds', async t => {
+  const { store } = await setup(t)
+  let refreshes = 0
+  let inboxRefreshes = 0
+  store.setState({
+    contactSuggestions: [{ id: 8, friend_status: 'none' }],
+    fetchFriendsAndRequests: async () => { refreshes++ },
+    fetchConversations: async () => { inboxRefreshes++ },
+    fetchContactSuggestions: async () => {},
+  })
+  globalThis.fetch = async () => success({ status: 'pending' })
+  assert.equal((await store.getState().sendFriendRequest(8)).friendStatus, 'pending_sent')
+  globalThis.fetch = async () => success({ status: 'friends' })
+  assert.equal((await store.getState().sendFriendRequest(8)).friendStatus, 'friends')
+  assert.equal(store.getState().contactSuggestions[0].friend_status, 'friends')
+  assert.equal(inboxRefreshes, 1)
+  globalThis.fetch = async () => Response.json({ success: false, message: 'Already answered' }, { status: 409 })
+  assert.equal((await store.getState().respondFriendRequest(4, 'decline')).success, false)
+  assert.equal(refreshes, 3)
+  assert.equal(inboxRefreshes, 2)
+})
+
 async function setupUpload(t) {
   const fixture = await setup(t)
   const { store, conv } = fixture

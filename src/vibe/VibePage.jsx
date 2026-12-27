@@ -2,9 +2,10 @@ import { memo, useEffect, useRef, useState } from 'react'
 import toast from 'react-hot-toast'
 import {
   AudioLines, Check, Headphones, Heart, LayoutGrid, List, ListPlus, Loader2,
-  Pause, Play, RefreshCw, Search, Shuffle, SlidersHorizontal, Video, WifiOff, X,
+  MoreVertical, Pause, Play, RefreshCw, Search, Shuffle, Video, WifiOff, X,
 } from 'lucide-react'
 import { useChatStore } from '../store/useChatStore'
+import { registerNativeBackHandler } from '../utils/nativeBackHandler'
 import { TrackMenu } from './MusicCard'
 import { command, favouriteIds, openMusic, useSocial } from './socialStore'
 import { availableUses } from './socialCore'
@@ -12,6 +13,7 @@ import VibeArtwork from './VibeArtwork'
 import VibeMiniPlayer from './VibeMiniPlayer'
 import VibePlayerSheet from './VibePlayerSheet'
 import VibeSpotlight from './VibeSpotlight'
+import VibeStreamSettingsModal from './VibeStreamSettingsModal'
 import { VibeYouTubeSlot } from './VibeYouTubeHost'
 import { formatDurationMs, getCategoryDisplayLabel } from './vibeHelpers'
 import { useVibeCatalogueState, vibePlayer } from './useVibePlayerStore'
@@ -251,7 +253,6 @@ function VibePage({ isLight = false, closing = false, onCatalogueScroll }) {
   const socialUses = availableUses(flags)
   const pair = room?.mode === 'together'
   const hasMiniPlayer = !pair && Boolean(room || (currentTrack ? currentTrack.playback_provider !== 'youtube' : queue.length))
-  const expanded = Boolean(sheetOpen && currentTrack)
   const currentId = pair ? null : currentTrack?.id
   const playing = status === 'playing'
   const busy = status === 'loading' || status === 'buffering' || isRefreshingUrl
@@ -272,7 +273,22 @@ function VibePage({ isLight = false, closing = false, onCatalogueScroll }) {
   }, [closing, offline, youtubeEnabled])
 
   const [layout, setLayout] = useState(readInitialLayout)
+  const [streamSettingsOpen, setStreamSettingsOpen] = useState(false)
+  // Both sheets need the catalogue inert and the floating navigation out of the way.
+  const expanded = streamSettingsOpen || Boolean(sheetOpen && currentTrack)
   const changeLayout = next => setLayout(next)
+
+  useEffect(() => {
+    if (!streamSettingsOpen) return
+    if (closing) {
+      setStreamSettingsOpen(false)
+      return
+    }
+    return registerNativeBackHandler(() => {
+      setStreamSettingsOpen(false)
+      return true
+    })
+  }, [closing, streamSettingsOpen])
 
   const trimmedInput = input.trim()
   const searching = trimmedInput !== query && Boolean(trimmedInput)
@@ -345,13 +361,18 @@ function VibePage({ isLight = false, closing = false, onCatalogueScroll }) {
                   {room && <i className="vd-tool-dot" aria-hidden="true" />}
                 </button>
               )}
-              {socialUses.some(u => ['mood', 'profile', 'status'].includes(u)) && (
-                <button type="button" className="vd-tool-btn vd-tool-icon" title="Music settings" aria-label="Music settings"
-                  onClick={() => openMusic('settings')}>
-                  <SlidersHorizontal size={17} />
-                </button>
-              )}
             </>}
+            <button
+              type="button"
+              className="vd-tool-btn vd-tool-icon"
+              title="Stream & quality settings"
+              aria-label="Stream settings and more"
+              aria-haspopup="dialog"
+              aria-expanded={streamSettingsOpen}
+              onClick={() => setStreamSettingsOpen(true)}
+            >
+              <MoreVertical size={18} />
+            </button>
           </div>
         </header>
 
@@ -455,6 +476,11 @@ function VibePage({ isLight = false, closing = false, onCatalogueScroll }) {
     </div>
     {!sheetOpen && <VibeMiniPlayer isLight={isLight} />}
     <VibePlayerSheet isLight={isLight} />
+    <VibeStreamSettingsModal
+      open={streamSettingsOpen && !closing}
+      isLight={isLight}
+      onClose={() => setStreamSettingsOpen(false)}
+    />
   </section>
 }
 

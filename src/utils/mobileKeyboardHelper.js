@@ -39,14 +39,17 @@ export function computeVisualViewportMetrics({
   visualHeight = 0,
   offsetTop = 0,
   maxSeenHeight = 0,
+  inputFocused = true,
 } = {}) {
   const safeInner = Math.max(0, Math.round(Number(innerHeight) || 0))
   const rawVisual = Number(visualHeight)
   const vh = Math.max(0, Math.round(Number.isFinite(rawVisual) && rawVisual > 0 ? rawVisual : safeInner))
   const vTop = Math.max(0, Math.round(Number(offsetTop) || 0))
-  const baseline = Math.max(safeInner, vh, Math.round(Number(maxSeenHeight) || 0))
-  const keyboardInset = Math.max(0, baseline - (vTop + vh))
-  const keyboardOpen = (baseline - vh) > 100
+  // Resizing the window or entering split screen can shorten both viewports.
+  // Only retain the taller baseline for an actual text entry session.
+  const baseline = Math.max(safeInner, vh, inputFocused ? Math.round(Number(maxSeenHeight) || 0) : 0)
+  const keyboardInset = inputFocused ? Math.max(0, baseline - (vTop + vh)) : 0
+  const keyboardOpen = inputFocused && (baseline - vh) > 100
 
   return {
     vh,
@@ -153,6 +156,8 @@ export function installGlobalMobileKeyboardViewportFix() {
   let activeEditable = null
   let rafId = null
   let focusTimers = []
+  let blurTimer
+  let orientationTimer
 
   const clearFocusTimers = () => {
     focusTimers.forEach((id) => clearTimeout(id))
@@ -163,15 +168,14 @@ export function installGlobalMobileKeyboardViewportFix() {
     if (rafId) cancelAnimationFrame(rafId)
     rafId = requestAnimationFrame(() => {
       const innerH = Math.round(window.innerHeight || 0)
-      const currentH = Math.round(vv ? vv.height : innerH)
-      if (currentH > maxSeenHeight && Math.abs(currentH - innerH) < 120) {
-        maxSeenHeight = currentH
-      }
+      const focused = document.activeElement
       const metrics = computeVisualViewportMetrics({
         innerHeight: innerH,
         visualHeight: vv ? vv.height : innerH,
         offsetTop: vv ? vv.offsetTop : 0,
         maxSeenHeight,
+        // Composer scrolling is handled in ChatConversation, but it still opens the keyboard.
+        inputFocused: isEditableInputElement(focused) || focused?.dataset?.chatComposer === 'true',
       })
       maxSeenHeight = metrics.baseline
 
@@ -181,7 +185,10 @@ export function installGlobalMobileKeyboardViewportFix() {
       rootStyle.setProperty('--mobile-vv-top', `${metrics.vTop}px`)
       rootStyle.setProperty('--mobile-vv-height', `${metrics.vh}px`)
       rootStyle.setProperty('--app-keyboard-inset', `${metrics.keyboardInset}px`)
-      document.documentElement.dataset.keyboardOpen = metrics.keyboardOpen ? 'true' : 'false'
+      const keyboardState = String(metrics.keyboardOpen)
+      if (document.documentElement.dataset.keyboardOpen !== keyboardState) {
+        document.documentElement.dataset.keyboardOpen = keyboardState
+      }
 
       if (shouldReveal && activeEditable && document.activeElement === activeEditable) {
         revealFocusedEditableElement(activeEditable)
@@ -213,7 +220,8 @@ export function installGlobalMobileKeyboardViewportFix() {
   }
 
   const onFocusOut = () => {
-    setTimeout(() => {
+    clearTimeout(blurTimer)
+    blurTimer = setTimeout(() => {
       const current = document.activeElement
       if (!isEditableInputElement(current)) {
         activeEditable = null
@@ -228,7 +236,8 @@ export function installGlobalMobileKeyboardViewportFix() {
   }
 
   const onOrientationChange = () => {
-    setTimeout(() => {
+    clearTimeout(orientationTimer)
+    orientationTimer = setTimeout(() => {
       const nextH = Math.round(vv ? vv.height : window.innerHeight || 0)
       maxSeenHeight = nextH
       syncRootViewportVars(Boolean(activeEditable))
@@ -247,6 +256,8 @@ export function installGlobalMobileKeyboardViewportFix() {
 
   return () => {
     if (rafId) cancelAnimationFrame(rafId)
+    clearTimeout(blurTimer)
+    clearTimeout(orientationTimer)
     clearFocusTimers()
     if (vv) {
       vv.removeEventListener('resize', onViewportResize)

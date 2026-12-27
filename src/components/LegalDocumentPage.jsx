@@ -4,6 +4,7 @@ import { useShallow } from 'zustand/react/shallow'
 import { ArrowLeft } from 'lucide-react'
 import { useChatStore } from '../store/useChatStore'
 import { apiFetch } from '../utils/apiFetch'
+import LegalContent from './LegalContent'
 import { DEFAULT_SUPPORT_EMAIL } from '../utils/chatWebsite'
 
 const LEGAL_LINKS = [
@@ -143,21 +144,7 @@ export default function LegalDocumentPage({
                   : 'border-white/[0.08] bg-[#0f1114]/80 shadow-2xl backdrop-blur-sm'
               }`}
             >
-              {policyContent.split('\n\n').map((block, i) => {
-                const trimmed = block.trim()
-                if (!trimmed) return null
-                const isHeading = trimmed.startsWith('#')
-                const clean = isHeading ? trimmed.replace(/^#+\s*/, '') : trimmed
-                return (
-                  <section key={i} className="space-y-2 text-[12.5px] leading-relaxed">
-                    {isHeading ? (
-                      <p className={`font-semibold text-base ${isLight ? 'text-slate-900' : 'text-white'}`}>{clean}</p>
-                    ) : (
-                      <p className={`whitespace-pre-line ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>{clean}</p>
-                    )}
-                  </section>
-                )
-              })}
+              <LegalContent text={policyContent} isLight={isLight} />
             </div>
           )}
 

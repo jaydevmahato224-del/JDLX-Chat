@@ -211,3 +211,117 @@ test('VibeTogether and MusicSheet apply YouTube status, offset, and hide unsuppo
     assert.doesNotMatch(b2SheetHtml, /data-yt-room="true"/)
   }
 })
+
+test('Vibe Together shows quality control for admin, manual Sync button for listener, and never auto-seeks while playing', async t => {
+  installDomShims(t)
+  const mod = await loadVirtualJsxModule(`
+    export { default as Bar, TogetherOptions } from './src/vibe/VibeTogether.jsx'
+    export { useChatStore } from './src/store/useChatStore.js'
+    export { useSocial, syncRoom, manualSyncRoom, setRoomVideoQuality, resetSocial } from './src/vibe/socialStore.js'
+    export { vibePlayer } from './src/vibe/useVibePlayerStore.js'
+    export { supabase } from './src/utils/supabaseClient.js'
+  `, 'yt-event-sync-test')
+  t.after(() => {
+    mod.resetSocial()
+    mod.supabase?.auth?.stopAutoRefresh?.()
+  })
+
+  const anchorNow = Date.now() - 10_000
+  let revision = 2
+  let playing = true
+  let positionMs = 15_000
+  let anchorMs = anchorNow
+  const actions = []
+  t.mock.method(globalThis, 'fetch', async (_url, opts) => {
+    const parsed = opts?.body ? JSON.parse(opts.body) : {}
+    if (parsed.action) actions.push(parsed)
+    if (parsed.action === 'quality') revision += 1
+    return Response.json({
+      success: true,
+      data: {
+        id: ROOM_ID,
+        mode: 'together',
+        room_id: 7,
+        host_id: 1,
+        state: 'joined',
+        waiting: false,
+        held: false,
+        needs_ready: false,
+        control_version: 1,
+        revision,
+        playing,
+        position_ms: positionMs,
+        anchor_ms: anchorMs,
+        server_ms: Date.now(),
+        expires_ms: Date.now() + 3600_000,
+        video_quality: parsed.quality || 'auto',
+        track_id: YT_TRACK.id,
+        track: YT_TRACK,
+        queue: [],
+        members: [{ id: 1, name: 'Host' }, { id: 2, name: 'Peer' }],
+      },
+    })
+  })
+
+  // Render UI checks: Admin gets quality controls; Peer gets Sync button + local quality override.
+  const ytRoom = {
+    id: ROOM_ID, mode: 'together', room_id: 7, host_id: 1, state: 'joined',
+    waiting: false, held: false, needs_ready: false, control_version: 1, revision: 2,
+    playing: true, position_ms: 15_000, anchor_ms: anchorNow, server_ms: anchorNow,
+    expires_ms: anchorNow + 3600_000, video_quality: 'medium',
+    track_id: YT_TRACK.id, track: YT_TRACK, queue: [],
+    members: [{ id: 1, name: 'Host' }, { id: 2, name: 'Peer' }],
+  }
+  mod.useChatStore.setState({ chatUser: { id: 1 }, activeRoomId: 7, featureFlags: { music_listen: true, music_chat_listen: true, music_youtube: true } })
+  mod.useSocial.setState({ room: ytRoom, connection: 'In sync' })
+  const adminOpts = renderComponent(mod.TogetherOptions, { room: ytRoom, uid: 1, busy: false })
+  assert.match(adminOpts, /Video quality/)
+  assert.match(adminOpts, /Controls room quality/)
+  assert.doesNotMatch(adminOpts, /Sync now/)
+
+  mod.useChatStore.setState({ chatUser: { id: 2 } })
+  const peerBar = renderComponent(mod.Bar, { roomId: 7, light: false })
+  assert.match(peerBar, /aria-label="Sync with admin"/)
+  const peerOpts = renderComponent(mod.TogetherOptions, { room: ytRoom, uid: 2, busy: false })
+  assert.match(peerOpts, /Sync now/)
+  assert.match(peerOpts, /Admin set 360p/)
+
+  // Event-driven sync: once playing, periodic sync polls MUST NOT auto-seek or change playback rate.
+  let seekCalls = 0
+  let pauseCalls = 0
+  const origSeek = mod.vibePlayer.seekTo.bind(mod.vibePlayer)
+  const origPause = mod.vibePlayer.pause.bind(mod.vibePlayer)
+  const origRate = mod.vibePlayer.setRate.bind(mod.vibePlayer)
+  let nonUnityRates = 0
+  mod.vibePlayer.seekTo = async (...args) => { seekCalls += 1; return origSeek(...args) }
+  mod.vibePlayer.pause = (...args) => { pauseCalls += 1; return origPause(...args) }
+  mod.vibePlayer.setRate = (r = 1) => { if (r !== 1) nonUnityRates += 1; return origRate(r) }
+  t.after(() => {
+    mod.vibePlayer.seekTo = origSeek
+    mod.vibePlayer.pause = origPause
+    mod.vibePlayer.setRate = origRate
+  })
+
+  mod.vibePlayer._emit({
+    currentTrack: { ...YT_TRACK, social: { use: 'listen', subject: ROOM_ID } },
+    status: 'playing',
+    currentTime: 5, // 10s drift! Still must NOT auto-seek on periodic sync.
+  })
+  await mod.syncRoom()
+  await mod.syncRoom()
+  assert.equal(seekCalls, 0)
+  assert.equal(nonUnityRates, 0)
+
+  // Manual sync explicitly seeks once.
+  await mod.manualSyncRoom()
+  assert.equal(seekCalls, 1)
+
+  // Admin pause syncs immediately and pauses listener.
+  playing = false
+  revision += 1
+  anchorMs = Date.now()
+  positionMs = 17_000
+  await mod.syncRoom()
+  assert.ok(pauseCalls >= 1)
+  assert.equal(mod.useSocial.getState().connection, 'Paused')
+})

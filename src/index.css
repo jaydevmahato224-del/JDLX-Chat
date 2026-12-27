@@ -3390,13 +3390,6 @@ html.jdlx-quit-mode-active .jdlx-quit-dim {
   }
 }
 
-/* ── Login page: mobile-app refinements (no business logic changes) ── */
-.login-sheet {
-  min-height: calc(100dvh - env(safe-area-inset-top));
-  display: flex;
-  flex-direction: column;
-}
-
 .ios-safe-header {
   backdrop-filter: blur(12px) saturate(180%);
   -webkit-backdrop-filter: blur(12px) saturate(180%);

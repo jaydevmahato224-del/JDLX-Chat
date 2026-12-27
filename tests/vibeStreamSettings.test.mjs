@@ -1,0 +1,228 @@
+import { readFileSync } from 'node:fs'
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { VibePlayerController } from '../src/vibe/vibePlayerController.js'
+import { normalizeVibeTrack } from '../src/vibe/vibeHelpers.js'
+import { installDomShims, loadVirtualJsxModule, renderComponent } from './helpers/renderReact.mjs'
+
+const YT_ID = 'dQw4w9WgXcQ'
+
+const B2_1 = normalizeVibeTrack({ id: 'b2-s1', title: 'Track 1', artist_name: 'A', duration_ms: 180_000 })
+const B2_2 = normalizeVibeTrack({ id: 'b2-s2', title: 'Track 2', artist_name: 'B', duration_ms: 180_000 })
+const YT_1 = normalizeVibeTrack({
+  id: 'yt-s1',
+  title: 'YT Video 1',
+  artist_name: 'Y',
+  duration_ms: 200_000,
+  playback_provider: 'youtube',
+  youtube_video_id: YT_ID,
+})
+
+function createFakeAudio() {
+  const listeners = new Map()
+  return {
+    src: '',
+    preload: 'none',
+    currentTime: 0,
+    duration: 180,
+    paused: true,
+    muted: false,
+    playbackRate: 1,
+    addEventListener(name, fn) {
+      const list = listeners.get(name) || []
+      list.push(fn)
+      listeners.set(name, list)
+    },
+    emit(name) { for (const fn of listeners.get(name) || []) fn() },
+    setAttribute() {},
+    removeAttribute(k) { if (k === 'src') this.src = ''; if (k === 'title') this.title = '' },
+    load() {},
+    async play() { this.paused = false },
+    pause() { this.paused = true },
+  }
+}
+
+function createFakeAdapter() {
+  const listeners = new Map()
+  const calls = []
+  let ready = false
+  let destroyed = false
+  return {
+    calls,
+    on(name, fn) {
+      const list = listeners.get(name) || []
+      list.push(fn)
+      listeners.set(name, list)
+      return () => {}
+    },
+    emit(name, payload) { for (const fn of listeners.get(name) || []) fn(payload) },
+    async load(videoId, opts) { calls.push(['load', videoId, opts]); ready = true },
+    play() { calls.push(['play']) },
+    pause() { calls.push(['pause']) },
+    seekTo(sec, allow) { calls.push(['seekTo', sec, allow]) },
+    getCurrentTime() { return 0 },
+    getDuration() { return 200 },
+    setMuted(v) { calls.push(['setMuted', Boolean(v)]) },
+    setPlaybackQuality(q) { calls.push(['setPlaybackQuality', q]) },
+    getPlaybackQuality() { return 'hd720' },
+    getAvailableQualityLevels() { return ['hd1080', 'hd720', 'large', 'medium', 'small', 'tiny'] },
+    isReady() { return ready && !destroyed },
+    isDestroyed() { return destroyed },
+    destroy() { destroyed = true; ready = false },
+  }
+}
+
+function createMemoryStorage(initial = null) {
+  const map = new Map()
+  if (initial !== null) map.set('jdlx_vibe_stream_prefs_v1', initial)
+  return {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+    removeItem: (k) => map.delete(k),
+  }
+}
+
+test('stream preferences persist, survive corrupted storage, and apply to audio & YouTube', async () => {
+  // Corrupted storage falls back cleanly to defaults.
+  const badCtrl = new VibePlayerController({
+    createAudio: createFakeAudio,
+    getStorage: () => createMemoryStorage('{not-json'),
+  })
+  assert.equal(badCtrl.getState().videoQuality, 'auto')
+  assert.equal(badCtrl.getState().autoQualityDrop, true)
+  assert.equal(badCtrl.getState().dataSaver, false)
+  assert.equal(badCtrl.getState().playbackSpeed, 1)
+  assert.equal(badCtrl.getState().autoPlayNext, true)
+  badCtrl.destroy()
+
+  const storage = createMemoryStorage()
+  const audio = createFakeAudio()
+  const adapters = []
+  const ctrl = new VibePlayerController({
+    createAudio: () => audio,
+    getStorage: () => storage,
+    getNetworkConnection: () => ({ effectiveType: '4g', downlink: 10, saveData: false }),
+    createYouTubeAdapter: () => {
+      const a = createFakeAdapter()
+      adapters.push(a)
+      return a
+    },
+    requestStream: async (trackId) => trackId.startsWith('yt-')
+      ? { trackId, provider: 'youtube', youtubeVideoId: YT_ID, durationMs: 200_000 }
+      : { trackId, url: `https://example.invalid/${trackId}.mp3`, expiresAtMs: Date.now() + 180_000, durationMs: 180_000 },
+  })
+  ctrl.setYouTubeContainer({ id: 'yt-settings' })
+
+  // Solo B2 playback speed + mute + autoplay-next OFF.
+  ctrl.setPlaybackSpeed(1.25)
+  ctrl.setStreamMuted(true)
+  ctrl.setAutoPlayNext(false)
+  await ctrl.playTrack(B2_1, [B2_1, B2_2])
+  assert.equal(audio.playbackRate, 1.25)
+  assert.equal(audio.muted, true)
+
+  // Pause -> resume preserves playback speed cleanly.
+  ctrl.pause()
+  assert.equal(audio.playbackRate, 1)
+  await ctrl.togglePlayPause()
+  assert.equal(audio.playbackRate, 1.25)
+
+  // With autoPlayNext OFF, ending B2_1 stops instead of advancing to B2_2.
+  audio.emit('ended')
+  assert.equal(ctrl.getState().currentTrack.id, B2_1.id)
+  assert.equal(ctrl.getState().status, 'paused')
+
+  // Data saver caps YouTube Auto mode to small (240p) immediately.
+  ctrl.setDataSaver(true)
+  await ctrl.playTrack(YT_1, [YT_1])
+  assert.equal(ctrl.getState().effectiveQuality, 'small')
+  assert.equal(ctrl.getState().autoDowngraded, true)
+  assert.equal(adapters[0].calls.some(([m, v]) => m === 'setMuted' && v === true), true)
+
+  // Turning autoQualityDrop OFF stops buffering step-downs.
+  ctrl.setDataSaver(false)
+  ctrl.setAutoQualityDrop(false)
+  assert.equal(ctrl.getState().effectiveQuality, 'auto')
+  adapters[0].emit('buffering')
+  adapters[0].emit('buffering')
+  assert.equal(ctrl.getState().effectiveQuality, 'auto')
+
+  // Preferences reload into a fresh controller instance.
+  const reloaded = new VibePlayerController({
+    createAudio: createFakeAudio,
+    getStorage: () => storage,
+  })
+  assert.equal(reloaded.getState().playbackSpeed, 1.25)
+  assert.equal(reloaded.getState().autoPlayNext, false)
+  assert.equal(reloaded.getState().autoQualityDrop, false)
+  assert.equal(reloaded.getState().dataSaver, false)
+
+  // Reset restores defaults cleanly.
+  ctrl.resetStreamPreferences()
+  assert.equal(ctrl.getState().videoQuality, 'auto')
+  assert.equal(ctrl.getState().autoQualityDrop, true)
+  assert.equal(ctrl.getState().dataSaver, false)
+  assert.equal(ctrl.getState().playbackSpeed, 1)
+  assert.equal(ctrl.getState().autoPlayNext, true)
+  assert.equal(ctrl.getState().streamMuted, false)
+  assert.equal(storage.getItem('jdlx_vibe_stream_prefs_v1'), null)
+
+  ctrl.destroy()
+  reloaded.destroy()
+})
+
+test('VibePage renders 3-dot button and VibeStreamSettingsModal renders all controls in light/dark themes', async t => {
+  installDomShims(t)
+  const vibePageSrc = readFileSync(new URL('../src/vibe/VibePage.jsx', import.meta.url), 'utf8')
+  assert.match(vibePageSrc, /<MoreVertical\b/)
+  assert.match(vibePageSrc, /aria-label="Stream settings and more"/)
+  assert.match(vibePageSrc, /title="Stream & quality settings"/)
+  assert.match(vibePageSrc, /<VibeStreamSettingsModal\b/)
+  assert.match(vibePageSrc, /const expanded = streamSettingsOpen \|\| Boolean\(sheetOpen && currentTrack\)/)
+  assert.match(vibePageSrc, /data-expanded=\{expanded\}/)
+  assert.match(vibePageSrc, /registerNativeBackHandler\(\(\) => \{\s*setStreamSettingsOpen\(false\)/)
+
+  const mod = await loadVirtualJsxModule(`
+    export { default as SettingsModal } from './src/vibe/VibeStreamSettingsModal.jsx'
+    export { useChatStore } from './src/store/useChatStore.js'
+    export { useSocial, resetSocial } from './src/vibe/socialStore.js'
+    export { vibePlayer } from './src/vibe/useVibePlayerStore.js'
+    export { supabase } from './src/utils/supabaseClient.js'
+  `, 'vibe-stream-settings-ui')
+  t.after(() => {
+    mod.resetSocial()
+    mod.vibePlayer.destroy()
+    mod.supabase?.auth?.stopAutoRefresh?.()
+  })
+
+  mod.useChatStore.setState({
+    chatUser: { id: 1 },
+    featureFlags: { music_listen: true, music_mood: true, music_youtube: true },
+  })
+  mod.vibePlayer._emit({
+    currentTrack: B2_1,
+    queue: [B2_1, B2_2],
+    videoQuality: 'medium',
+    playbackSpeed: 1.25,
+    dataSaver: false,
+    autoQualityDrop: true,
+    autoPlayNext: true,
+  })
+
+  const modalDark = renderComponent(mod.SettingsModal, { open: true, isLight: false, onClose: () => {} })
+  assert.match(modalDark, /Stream &amp; quality/)
+  assert.match(modalDark, /Video quality/)
+  assert.match(modalDark, /Auto-lower on slow internet/)
+  assert.match(modalDark, /Data saver \(240p cap\)/)
+  assert.match(modalDark, /Autoplay next track/)
+  assert.match(modalDark, /Mute playback/)
+  assert.match(modalDark, /Audio playback speed/)
+  assert.match(modalDark, /Music &amp; visibility/)
+  assert.match(modalDark, /Clear queue \(2\)/)
+  assert.match(modalDark, /Reset defaults/)
+
+  const modalLight = renderComponent(mod.SettingsModal, { open: true, isLight: true, onClose: () => {} })
+  assert.match(modalLight, /data-theme="light"/)
+
+  assert.equal(renderComponent(mod.SettingsModal, { open: false, isLight: false, onClose: () => {} }), '')
+})

@@ -503,7 +503,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
   isVibeRouteRef.current = isVibeRoute
   const vibeSavedScrollTopRef = useRef(0)
   const prevVibeRouteRef = useRef(isVibeRoute)
-  const [docKeyboardOpen, setDocKeyboardOpen] = useState(
+  const [isKeyboardOpen, setIsKeyboardOpen] = useState(
     () => typeof document !== 'undefined' && document.documentElement?.dataset?.keyboardOpen === 'true'
   )
   const { 
@@ -794,10 +794,8 @@ export default function ChatConversation({ isVibeRoute = false }) {
 
   // Mobile VisualViewport & Keyboard Docking (Zero-jitter layout)
   const rootContainerRef = useRef(null)
-  const [isKeyboardOpen, setIsKeyboardOpen] = useState(false)
   const isKeyboardOpenRef = useRef(false)
   isKeyboardOpenRef.current = isKeyboardOpen
-  const maxViewportHeightRef = useRef(typeof window !== 'undefined' ? window.innerHeight : 800)
   const syncVisualViewportRef = useRef(null)
   const focusViewportTimersRef = useRef([])
 
@@ -3103,6 +3101,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
   const [globalSearchQuery, setGlobalSearchQuery] = useState('')
   const [globalSearchResults, setGlobalSearchResults] = useState([])
   const [searchingGlobal, setSearchingGlobal] = useState(false)
+  const friendSearchRef = useRef(null)
   const [requestActionLoading, setRequestActionLoading] = useState(null)
 
   // Messaging state & unsent drafts per room (persisted in encrypted per-user IndexedDB vault)
@@ -4706,18 +4705,6 @@ export default function ChatConversation({ isVibeRoute = false }) {
         const vh = Math.round(vv ? vv.height : window.innerHeight)
         const vTop = Math.round(vv?.offsetTop || 0)
 
-        if (vh > maxViewportHeightRef.current) {
-          maxViewportHeightRef.current = vh
-        }
-        const keyboardOpen = (maxViewportHeightRef.current - vh) > 100
-
-        setIsKeyboardOpen((prev) => {
-          if (!prev && keyboardOpen && mobileView === 'chat') {
-            setTimeout(() => scrollToBottom(false), 160)
-          }
-          return keyboardOpen
-        })
-
         // Dock root container and .mobile-chat-pane via CSS vars so React re-renders never reset them
         if (rootContainerRef.current) {
           const elStyle = rootContainerRef.current.style
@@ -4744,14 +4731,10 @@ export default function ChatConversation({ isVibeRoute = false }) {
       }
     }
 
+    let orientationTimer
     const handleOrientationChange = () => {
-      setTimeout(() => {
-        if (typeof window !== 'undefined') {
-          const nextVh = window.visualViewport ? window.visualViewport.height : window.innerHeight
-          maxViewportHeightRef.current = Math.round(nextVh)
-          handleViewportChange()
-        }
-      }, 150)
+      clearTimeout(orientationTimer)
+      orientationTimer = setTimeout(handleViewportChange, 150)
     }
 
     handleViewportChange()
@@ -4765,6 +4748,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
 
     return () => {
       if (rafId) cancelAnimationFrame(rafId)
+      clearTimeout(orientationTimer)
       syncVisualViewportRef.current = null
       focusViewportTimersRef.current.forEach((id) => clearTimeout(id))
       focusViewportTimersRef.current = []
@@ -4776,7 +4760,13 @@ export default function ChatConversation({ isVibeRoute = false }) {
       window.removeEventListener('scroll', handleWindowScroll)
       window.removeEventListener('orientationchange', handleOrientationChange)
     }
-  }, [mobileView, scrollToBottom])
+  }, [mobileView])
+
+  useEffect(() => {
+    if (!isKeyboardOpen || mobileView !== 'chat') return
+    const timer = setTimeout(() => scrollToBottom(false), 160)
+    return () => clearTimeout(timer)
+  }, [isKeyboardOpen, mobileView, scrollToBottom])
 
   // Mobile Edge Swipe-to-Back gesture handlers
   // Drag updates go straight to the pane's --mobile-chat-x var and the pill
@@ -5471,6 +5461,14 @@ export default function ChatConversation({ isVibeRoute = false }) {
         return
       }
 
+      // An invite identifies a person, but starting a DM still requires
+      // mutual consent. Show the existing request actions for new contacts.
+      if (target.friend_status !== 'friends') {
+        setGlobalSearchQuery(target.username)
+        setFriendModalTab('search')
+        setShowAddFriendModal(true)
+        return
+      }
       const res = await openDirectChat(target.id)
       if (cancelled) return
       if (res.success) {
@@ -5834,7 +5832,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
       const params = new URLSearchParams(window.location.search)
       if (['requests', 'suggestions', 'team', 'mood'].includes(params.get('open')) || params.get('room') || params.get('incoming_call')) {
         const target = window.location.href
-        window.history.replaceState({}, document.title, window.location.pathname)
+        window.history.replaceState(window.history.state || {}, document.title, window.location.pathname)
         openNotificationTargetUrl(target)
       }
     } catch {
@@ -5914,7 +5912,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
   useEffect(() => {
     if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return undefined
     const root = document.documentElement
-    const sync = () => setDocKeyboardOpen(root.dataset?.keyboardOpen === 'true')
+    const sync = () => setIsKeyboardOpen(root.dataset?.keyboardOpen === 'true')
     sync()
     const observer = new MutationObserver(sync)
     observer.observe(root, { attributes: true, attributeFilter: ['data-keyboard-open'] })
@@ -5946,15 +5944,38 @@ export default function ChatConversation({ isVibeRoute = false }) {
   const hasAnyActiveCall = Boolean(activeCall || groupCallSessionActive || groupCallIncomingActive)
   const pushedChatRoomHistoryRef = useRef(false)
   const pushedCallGuardHistoryRef = useRef(false)
-  const skipNextPopRef = useRef(false)
+  const oauthGuardInstalledRef = useRef(false)
+
+  // Prevent iOS Safari / Home Screen PWA back gestures after Google OAuth from
+  // popping straight back onto accounts.google.com in an in-app Safari sheet.
+  useEffect(() => {
+    if (typeof window === 'undefined' || isCapacitorNative() || oauthGuardInstalledRef.current) return
+    let shouldGuard = false
+    try {
+      if (sessionStorage.getItem('jdlx_post_oauth_guard') === '1') {
+        sessionStorage.removeItem('jdlx_post_oauth_guard')
+        shouldGuard = true
+      }
+    } catch { /* ignore */ }
+    if (!shouldGuard) {
+      try {
+        shouldGuard = /^https:\/\/accounts\.google\.com(\/|$)/i.test(document.referrer || '')
+      } catch { /* ignore */ }
+    }
+    if (!shouldGuard) return
+    oauthGuardInstalledRef.current = true
+    try {
+      const base = window.history.state || {}
+      if (!base.jdlxOAuthGuard) {
+        window.history.replaceState({ ...base, jdlxChatView: 'list', jdlxOAuthGuard: true }, '')
+        window.history.pushState({ ...base, jdlxChatView: 'list', jdlxOAuthGuard: false }, '')
+      }
+    } catch { /* ignore */ }
+  }, [])
 
   useEffect(() => {
     if (typeof window === 'undefined' || isCapacitorNative()) return undefined
     const onPopState = () => {
-      if (skipNextPopRef.current) {
-        skipNextPopRef.current = false
-        return
-      }
       const groupSt = useGroupCallStore.getState()
       const callActiveNow = Boolean(useChatStore.getState().activeCall || groupSt?.session || groupSt?.incoming)
       if (callActiveNow) {
@@ -5963,7 +5984,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
         const nextState = { ...(window.history.state || {}) }
         if (!handledOverlay && !isVibeRouteRef.current && backHandlerStateRef.current.mobileView === 'chat') {
           pushedChatRoomHistoryRef.current = false
-          delete nextState.jdlxChatView
+          nextState.jdlxChatView = 'list'
           setMobileView('list')
         } else if (!handledOverlay && isVibeRouteRef.current) {
           navigate(CHATS_ROUTE, { replace: true })
@@ -5972,6 +5993,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
         }
         try {
           nextState.jdlxCallGuard = true
+          nextState.jdlxOAuthGuard = false
           window.history.pushState(nextState, '')
           pushedCallGuardHistoryRef.current = true
         } catch {}
@@ -5983,7 +6005,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
         if (closeTopmostOverlayRef.current?.()) {
           try {
             window.history.pushState(
-              { ...(window.history.state || {}), jdlxChatView: 'room' },
+              { ...(window.history.state || {}), jdlxChatView: 'room', jdlxOAuthGuard: false },
               ''
             )
             pushedChatRoomHistoryRef.current = true
@@ -5991,6 +6013,15 @@ export default function ChatConversation({ isVibeRoute = false }) {
           return
         }
         setMobileView('list')
+        return
+      }
+      if (window.history.state?.jdlxOAuthGuard === true) {
+        try {
+          window.history.pushState(
+            { ...(window.history.state || {}), jdlxChatView: 'list', jdlxOAuthGuard: false },
+            ''
+          )
+        } catch {}
       }
     }
     window.addEventListener('popstate', onPopState)
@@ -6003,7 +6034,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
       if (!window.history.state?.jdlxCallGuard && !pushedCallGuardHistoryRef.current) {
         try {
           window.history.pushState(
-            { ...(window.history.state || {}), jdlxCallGuard: true },
+            { ...(window.history.state || {}), jdlxCallGuard: true, jdlxOAuthGuard: false },
             ''
           )
           pushedCallGuardHistoryRef.current = true
@@ -6011,13 +6042,14 @@ export default function ChatConversation({ isVibeRoute = false }) {
       }
     } else if (pushedCallGuardHistoryRef.current) {
       pushedCallGuardHistoryRef.current = false
+      // Clear guard marker in-place instead of calling window.history.back(),
+      // which on iOS PWA could race swipe-back and pop onto accounts.google.com.
       if (window.history.state?.jdlxCallGuard) {
-        skipNextPopRef.current = true
         try {
-          window.history.back()
-        } catch {
-          skipNextPopRef.current = false
-        }
+          const nextState = { ...(window.history.state || {}) }
+          delete nextState.jdlxCallGuard
+          window.history.replaceState(nextState, '')
+        } catch {}
       }
     }
   }, [hasAnyActiveCall])
@@ -6026,10 +6058,10 @@ export default function ChatConversation({ isVibeRoute = false }) {
     if (typeof window === 'undefined' || isCapacitorNative()) return
     const isMobilePane = !isWideChatViewport() && !isVibeRoute
     if (isMobilePane && mobileView === 'chat') {
-      if (!window.history.state?.jdlxChatView && !pushedChatRoomHistoryRef.current) {
+      if (window.history.state?.jdlxChatView !== 'room' && !pushedChatRoomHistoryRef.current) {
         try {
           window.history.pushState(
-            { ...(window.history.state || {}), jdlxChatView: 'room' },
+            { ...(window.history.state || {}), jdlxChatView: 'room', jdlxOAuthGuard: false },
             ''
           )
           pushedChatRoomHistoryRef.current = true
@@ -6037,13 +6069,15 @@ export default function ChatConversation({ isVibeRoute = false }) {
       }
     } else if (mobileView === 'list' && pushedChatRoomHistoryRef.current) {
       pushedChatRoomHistoryRef.current = false
+      // Replace room marker in-place instead of calling window.history.back():
+      // exiting a chat room must never risk popping past /chat into OAuth history.
       if (window.history.state?.jdlxChatView === 'room') {
-        skipNextPopRef.current = true
         try {
-          window.history.back()
-        } catch {
-          skipNextPopRef.current = false
-        }
+          window.history.replaceState(
+            { ...(window.history.state || {}), jdlxChatView: 'list' },
+            ''
+          )
+        } catch {}
       }
     }
   }, [mobileView, isVibeRoute])
@@ -6093,7 +6127,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
     isVibeRoute,
     isWideViewport,
     mobileView,
-    keyboardOpen: isKeyboardOpen || docKeyboardOpen,
+    keyboardOpen: isKeyboardOpen,
     hasActiveCall: Boolean(activeCall),
     hasGroupCall: groupCallSessionActive || groupCallIncomingActive,
     appLocked: appLockEnabled && !appLockUnlocked,
@@ -8725,50 +8759,41 @@ export default function ChatConversation({ isVibeRoute = false }) {
     }
   }
 
-  // 8. Global User Search in Add Friend modal
-  const handleGlobalSearch = async (e) => {
-    if (e) e.preventDefault()
-    const trimmed = globalSearchQuery.trim()
-    if (!trimmed) return
-
+  // Manual submission and debounced typing share one in-flight search.
+  const runFriendSearch = useCallback(async (query) => {
+    friendSearchRef.current?.abort()
+    const controller = new AbortController()
+    friendSearchRef.current = controller
     setSearchingGlobal(true)
     try {
-      const results = await searchUsers(trimmed)
-      setGlobalSearchResults(results || [])
+      const results = await searchUsers(query, controller.signal)
+      if (!controller.signal.aborted) setGlobalSearchResults(results || [])
     } finally {
-      setSearchingGlobal(false)
-    }
-  }
-
-  // Live debounced search as user types in Add Friend modal
-  useEffect(() => {
-    const trimmed = globalSearchQuery.trim()
-    if (!trimmed) {
-      setGlobalSearchResults([])
-      setSearchingGlobal(false)
-      return
-    }
-
-    if (trimmed.length < 2) {
-      setGlobalSearchResults([])
-      setSearchingGlobal(false)
-      return
-    }
-
-    setSearchingGlobal(true)
-    const timer = setTimeout(async () => {
-      try {
-        const results = await searchUsers(trimmed)
-        setGlobalSearchResults(results || [])
-      } catch (err) {
-        console.error('Live user search failed:', err)
-      } finally {
+      if (friendSearchRef.current === controller) {
+        friendSearchRef.current = null
         setSearchingGlobal(false)
       }
-    }, 280)
+    }
+  }, [searchUsers])
 
-    return () => clearTimeout(timer)
-  }, [globalSearchQuery, searchUsers])
+  const handleGlobalSearch = (e) => {
+    e.preventDefault()
+    const trimmed = globalSearchQuery.trim()
+    if (trimmed && !searchingGlobal) runFriendSearch(trimmed)
+  }
+
+  useEffect(() => {
+    const trimmed = globalSearchQuery.trim()
+    const live = showAddFriendModal && friendModalTab === 'search' && trimmed.length >= 2
+    setGlobalSearchResults([])
+    setSearchingGlobal(live)
+    const timer = live ? setTimeout(() => runFriendSearch(trimmed), 280) : null
+    return () => {
+      clearTimeout(timer)
+      friendSearchRef.current?.abort()
+      friendSearchRef.current = null
+    }
+  }, [globalSearchQuery, showAddFriendModal, friendModalTab, runFriendSearch])
 
   // 9. Send Friend Request
   const handleSendFriendRequest = async (targetUser) => {
@@ -8776,10 +8801,11 @@ export default function ChatConversation({ isVibeRoute = false }) {
     try {
       const res = await sendFriendRequest(targetUser.id, targetUser.username)
       if (res.success) {
-        toast.success(`Friend request sent to @${targetUser.username}!`)
-        // Update local search results to show pending
+        toast.success(res.friendStatus === 'friends'
+          ? `Connected with @${targetUser.username}!`
+          : `Friend request sent to @${targetUser.username}!`)
         setGlobalSearchResults((prev) =>
-          prev.map((u) => (sameId(u.id, targetUser.id) ? { ...u, friend_status: 'pending_sent' } : u))
+          prev.map((u) => (sameId(u.id, targetUser.id) ? { ...u, friend_status: res.friendStatus } : u))
         )
       } else {
         toast.error(res.error || 'Failed to send request')
@@ -13613,7 +13639,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
 
               {directChat && !isSearchingChat && !isActiveChatLocked && !showShield && !moodLocked && !hasAnyActiveCall &&
                 <TogetherBar roomId={directChat} light={isLight} messages={togetherEntry ? messages : null}
-                  compact={isKeyboardOpen || docKeyboardOpen || isRecording} />}
+                  compact={isKeyboardOpen || isRecording} />}
               {(isBrowserOffline || offlineSession) && (
                 <div
                   role="status"
@@ -14989,7 +15015,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
             {friendModalTab === 'search' && (
               <div className="flex-1 flex flex-col min-h-0 space-y-3">
                 <form onSubmit={handleGlobalSearch} className="flex items-center gap-2">
-                  <div className="relative flex-1 flex items-center">
+                  <div className="relative min-w-0 flex-1 flex items-center">
                     <span className={`pointer-events-none absolute inset-y-0 left-3.5 flex select-none items-center text-xs font-semibold ${
                       isLight ? 'text-amber-700' : 'text-amber-400'
                     }`}>@</span>
@@ -15039,7 +15065,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
                     <div className="py-8 text-center space-y-2">
                       <Loader2 className="w-6 h-6 animate-spin mx-auto text-amber-500" />
                       <p className={`text-xs ${isLight ? 'text-slate-400' : 'text-[#71717a]'}`}>
-                        Searching for users matching &ldquo;{globalSearchQuery}&rdquo;...
+                        Searching for users matching &ldquo;<span className="[overflow-wrap:anywhere]">{globalSearchQuery}</span>&rdquo;...
                       </p>
                     </div>
                   ) : globalSearchResults.length === 0 ? (
@@ -20436,7 +20462,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
         topClearancePx={isVibeRoute ? 12 : 66}
         bottomClearancePx={showVibeNav ? (92 + (isVibeRoute ? 0 : (adsSnapshot?.spacerPx || 0))) : (14 + (isVibeRoute ? 0 : (adsSnapshot?.spacerPx || 0)))}
         sheetHidden={!isVibeRoute && hideChatPlayer}
-        keyboardOpen={Boolean(isKeyboardOpen || docKeyboardOpen)}
+        keyboardOpen={isKeyboardOpen}
         suspended={Boolean(moodLocked || showShield || hasAnyActiveCall || (!isVibeRoute && isActiveChatLocked))} />
       {!isVibeRoute && !hideChatPlayer && <VibeChatSheet isLight={isLight} dismissRef={dismissChatPlayerRef}
         onTogether={togetherEntry ? openChatTogether : undefined} />}

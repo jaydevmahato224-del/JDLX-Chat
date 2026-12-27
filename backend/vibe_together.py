@@ -22,6 +22,7 @@ OFFER_MS = 30000
 CHAT_STALE_MS = STALE_MS
 CHAT_PRESENT_MS = 3000
 TRANSPORT = ("play", "pause", "seek", "change", "enqueue", "remove", "next", "finished")
+QUALITY_LEVELS = ("auto", "tiny", "small", "medium", "large", "hd720", "hd1080")
 EXIT = ("leave", "decline", "end")
 
 
@@ -119,7 +120,8 @@ def _result(room, uid, members, state, tracks):
                   in_chat=_chat_fresh(state, uid, now),
                   peer_in_chat=_chat_fresh(state, peer, now) if peer is not None else False,
                   pending=pending if pending and pending["until"] > now_ms() else None,
-                  control_version=state["control_version"])
+                  control_version=state["control_version"],
+                  video_quality=state.get("quality", "auto"))
     return result
 
 
@@ -272,6 +274,12 @@ def pair_action(db, uid, body, room, me, members, action, flags):
                     room["host_id"] = peer if host else uid
                     state["control_version"] += 1
                 state.pop("pending")
+        elif action == "quality":
+            require(host and body.get("control_version") == state["control_version"])
+            require(both and not state["hold"], "Wait for both listeners.", 409)
+            quality = str(body.get("quality") or "").strip().lower()
+            require(quality in QUALITY_LEVELS, "Invalid video quality.", 400)
+            state["quality"] = quality
         elif action in TRANSPORT:
             require(host and body.get("control_version") == state["control_version"])
             require(_chat_fresh(state, uid, now),

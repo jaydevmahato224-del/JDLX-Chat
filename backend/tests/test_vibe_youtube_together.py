@@ -250,3 +250,34 @@ def test_youtube_group_listen_together_and_legacy_guard(client, yt_social_env):
         json={"social": {"use": "listen", "subject": sid}, "providers": ["b2", "youtube"]},
     ).status_code == 200
     assert client.post(path, headers=ha, json={**cap, "action": "leave", "revision": 4}).json["data"]["state"] == "left"
+
+
+def test_youtube_vibe_together_admin_quality_action(client, yt_social_env):
+    a, ha, _b, hb, _c, _hc, rid, _cat, db = yt_social_env
+    cap = {"providers": ["b2", "youtube"]}
+    db.execute("UPDATE chat_feature_flags SET enabled=1 WHERE flag_key='music_youtube'")
+    db.commit()
+    ctx_a = {"mode": "together", "room_id": rid, "device": "a" * 32, "chat_present": True}
+    ctx_b = {"mode": "together", "room_id": rid, "device": "b" * 32, "chat_present": True}
+    created = client.post(ROOT + "/sessions", headers=ha, json={**ctx_a, **cap, "track_id": YT_ID}).json["data"]
+    path = ROOT + "/sessions/" + created["id"]
+    joined = client.post(path, headers=hb, json={**ctx_b, **cap, "action": "join", "revision": created["revision"]}).json["data"]
+    assert joined["video_quality"] == "auto"
+
+    # Non-admin cannot change room quality.
+    assert client.post(
+        path, headers=hb, json={**ctx_b, **cap, "action": "quality", "quality": "small", "revision": joined["revision"], "control_version": 1}
+    ).status_code == 403
+
+    # Invalid quality value is rejected.
+    assert client.post(
+        path, headers=ha, json={**ctx_a, **cap, "action": "quality", "quality": "4k", "revision": joined["revision"], "control_version": 1}
+    ).status_code == 400
+
+    # Admin updates quality and peer sees it on sync.
+    updated = client.post(
+        path, headers=ha, json={**ctx_a, **cap, "action": "quality", "quality": "medium", "revision": joined["revision"], "control_version": 1}
+    ).json["data"]
+    assert updated["video_quality"] == "medium"
+    peer_sync = client.post(path, headers=hb, json={**ctx_b, **cap, "action": "sync"}).json["data"]
+    assert peer_sync["video_quality"] == "medium"

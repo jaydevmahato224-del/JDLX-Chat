@@ -102,6 +102,7 @@ const playRelease = process.env.JDLX_ANDROID_BUILD === '1' && process.env.JDLX_A
 
 export default defineConfig({
   define: {
+    __JDLX_ANDROID_BUILD__: JSON.stringify(process.env.JDLX_ANDROID_BUILD === '1'),
     __JDLX_PLAY_BUILD__: JSON.stringify(Boolean(playRelease)),
     __JDLX_PLAY_RELEASE__: JSON.stringify(playRelease),
   },

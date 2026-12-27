@@ -5168,7 +5168,8 @@ _DISCOVERY_USER_SELECT = """
     FROM (SELECT * FROM chat_users WHERE COALESCE(role, '') != 'team_system') u
     LEFT JOIN official_chat_friend_requests fr ON fr.id = (
         SELECT id FROM official_chat_friend_requests
-        WHERE (sender_id = ? AND receiver_id = u.id) OR (sender_id = u.id AND receiver_id = ?)
+        WHERE status IN ('pending', 'accepted')
+          AND ((sender_id = ? AND receiver_id = u.id) OR (sender_id = u.id AND receiver_id = ?))
         ORDER BY id DESC LIMIT 1
     )
     LEFT JOIN official_chat_rooms r ON r.id = (
@@ -7658,9 +7659,12 @@ def send_chat_friend_request():
             else:
                 # Target user had already sent us a request! Auto-accept it!
                 cursor.execute(
-                    "UPDATE official_chat_friend_requests SET status = 'accepted', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    """UPDATE official_chat_friend_requests SET status = 'accepted', updated_at = CURRENT_TIMESTAMP
+                       WHERE id = ? AND status = 'pending'""",
                     (ex_dict['id'],)
                 )
+                if cursor.rowcount == 0:
+                    return error_response("This friend request has already changed. Please refresh.", 409)
                 conn.commit()
                 _notify_user_social_event(my_id, target_id)
                 get_or_create_direct_room(conn, my_id, target_id)
@@ -7731,19 +7735,36 @@ def respond_chat_friend_request():
     conn = get_db()
     try:
         cursor = conn.cursor()
-        cursor.execute("SELECT * FROM official_chat_friend_requests WHERE id = ? AND receiver_id = ? AND sender_id NOT IN (SELECT id FROM chat_users WHERE role = 'team_system')", (request_id, my_id))
-        fr = cursor.fetchone()
-        if not fr:
-            return error_response("Friend request not found", 404)
+        # Only the first response can decide a pending request. Another device
+        # may have answered it while this client's request sheet was open.
+        decision = 'accepted' if action == 'accept' else 'declined'
+        changed = cursor.execute(
+            """UPDATE official_chat_friend_requests SET status = ?, updated_at = CURRENT_TIMESTAMP
+               WHERE id = ? AND receiver_id = ? AND status = 'pending'
+                 AND sender_id NOT IN (SELECT id FROM chat_users WHERE role = 'team_system')
+               RETURNING sender_id""",
+            (decision, request_id, my_id),
+        ).fetchone()
+        if not changed:
+            previous = cursor.execute(
+                """SELECT sender_id, status FROM official_chat_friend_requests
+                   WHERE id = ? AND receiver_id = ?
+                     AND sender_id NOT IN (SELECT id FROM chat_users WHERE role = 'team_system')""",
+                (request_id, my_id),
+            ).fetchone()
+            if not previous:
+                return error_response("Friend request not found", 404)
+            if previous['status'] != decision:
+                return error_response("This friend request was already answered.", 409)
+            # A retry after a lost response gets the original outcome without
+            # inserting another notification or broadcasting the decision again.
+            data = {'status': decision}
+            if action == 'accept':
+                data['room_id'] = get_or_create_direct_room(conn, my_id, previous['sender_id'])['id']
+            return success_response(data, "Friend request already answered.")
 
-        fr_dict = dict(fr)
-        sender_id = fr_dict['sender_id']
-
+        sender_id = changed['sender_id']
         if action == 'accept':
-            cursor.execute(
-                "UPDATE official_chat_friend_requests SET status = 'accepted', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-                (request_id,)
-            )
             room = get_or_create_direct_room(conn, my_id, sender_id)
 
             my_uname = request.chat_user.get('username') or f"user_{my_id}"
@@ -7761,10 +7782,6 @@ def respond_chat_friend_request():
             )])
             return success_response({'status': 'accepted', 'room_id': room['id']}, "Friend request accepted! Chat ready.")
         else:
-            cursor.execute(
-                "UPDATE official_chat_friend_requests SET status = 'declined', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-                (request_id,)
-            )
             conn.commit()
             _notify_user_social_event(my_id, sender_id)
             broadcast_supabase_chat_event([(

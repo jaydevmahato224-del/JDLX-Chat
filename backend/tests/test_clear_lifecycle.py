@@ -236,6 +236,44 @@ def test_delete_from_list_hides_room_for_deleter_only_until_new_message(client, 
     assert bob_convs[0]["last_message"] == ""
 
 
+def test_friend_request_retry_cannot_reverse_a_decision_or_notify_twice(client, db):
+    alice = _register(client, "Retry Alice", "retry_alice", "9866000511")
+    bob = _register(client, "Retry Bob", "retry_bob", "9866000512")
+    auth_a = {"Authorization": f"Bearer {alice['chat_token']}"}
+    auth_b = {"Authorization": f"Bearer {bob['chat_token']}"}
+
+    def request_friend():
+        result = client.post("/api/chat/friends/request", headers=auth_a,
+                             json={"target_user_id": bob["user"]["id"]})
+        return result.get_json()["data"]["request_id"]
+
+    def respond(request_id, action):
+        return client.post("/api/chat/friends/respond", headers=auth_b,
+                           json={"request_id": request_id, "action": action})
+
+    declined = request_friend()
+    assert respond(declined, "decline").status_code == 200
+    for headers, peer in [(auth_a, bob), (auth_b, alice)]:
+        found = client.get("/api/chat/users/search", headers=headers,
+                           query_string={"q": peer["user"]["username"]}).json["data"][0]
+        assert found["friend_status"] == "none"
+        assert found["friend_request_id"] is None
+    assert respond(declined, "decline").status_code == 200
+    assert respond(declined, "accept").status_code == 409
+    assert not client.get("/api/chat/friends", headers=auth_a).json["data"]["friends"]
+
+    accepted = request_friend()
+    room_id = respond(accepted, "accept").json["data"]["room_id"]
+    assert respond(accepted, "accept").json["data"]["room_id"] == room_id
+    assert respond(accepted, "decline").status_code == 409
+    friends = client.get("/api/chat/friends", headers=auth_a).json["data"]["friends"]
+    assert [f["friend_id"] for f in friends] == [bob["user"]["id"]]
+    assert db.execute(
+        "SELECT COUNT(*) FROM official_chat_notifications WHERE user_id = ? AND room_id = ?",
+        (alice["user"]["id"], room_id),
+    ).fetchone()[0] == 1
+
+
 def test_unfriend_empty_room_disappears_but_room_with_history_stays(client, db):
     """Unfriend deletes only the friendship row (history stays available),
     but a never-messaged/cleared-empty DM room of an ex-friend must not keep

@@ -4,7 +4,7 @@ import { useShallow } from 'zustand/react/shallow'
 import { useChatStore } from '../store/useChatStore'
 import { isCapacitorNative } from '../config'
 import { PLAY_LISTING, IS_PLAY_BUILD } from '../utils/androidDistribution'
-import { ArrowLeft, Info, ShieldCheck, Smartphone, RefreshCw, Sparkles, MessageSquare, Phone, Users, Smile, Clock, Bell, Lock, Search, Star, Pin, Image, UserPlus, QrCode, Trash2, EyeOff, Link2, Flag, Timer, History, Sparkle } from 'lucide-react'
+import { ArrowLeft, Info, ShieldCheck, Smartphone, RefreshCw, Sparkles, MessageSquare, Phone, Users, Smile, Clock, Bell, Lock, Search, Star, Pin, Image, UserPlus, QrCode, Trash2, EyeOff, Link2, Flag, Timer, History, Sparkle, MapPin, Music2, Headphones, Youtube } from 'lucide-react'
 import toast from 'react-hot-toast'
 import ChatAdSlot, { AdDebugBadge, useChatAds } from '../components/ChatAdSlot'
 import AdStatus from '../components/AdStatus'
@@ -45,11 +45,22 @@ const FEATURE_GROUPS = [
     title: 'Friends & Sharing',
     items: [
       { Icon: UserPlus, title: 'Friend requests & contacts', desc: 'Send friend requests and optionally sync your phone contacts to find people on JDLX Chat.' },
+      { Icon: MapPin, title: 'Location & live location', desc: 'Share a place or live location for 15 minutes, 1 hour or 8 hours in a chat, and stop sharing at any time.' },
       { Icon: Users, title: 'Status updates', desc: 'Post a status for your friends that expires after 24 hours.' },
       { Icon: Smile, title: 'Daily mood & Mood Connect', desc: 'Choose a mood at the start of your day and share it with the friends you choose.' },
       { Icon: Sparkles, title: 'Memories', desc: 'Keep personal moments and memories protected in your account.' },
       { Icon: Timer, title: 'Secret message capsules', desc: 'Schedule encrypted messages that unlock only at the time you choose.' },
       { Icon: Bell, title: 'JDLX Reconnect', desc: 'Optional gentle reminders to reconnect with friends you have not talked to in a while.' },
+    ],
+  },
+  {
+    title: 'Vibe & Music',
+    items: [
+      { Icon: Music2, title: 'Vibe music catalogue', desc: 'Browse licensed tracks, queue songs and save favourites on this device when Vibe is enabled.' },
+      { Icon: Headphones, title: 'Listen Together & Vibe Together', desc: 'Listen in sync with a room or with one friend in a direct chat, with roles and playback controls.' },
+      { Icon: Smile, title: 'Songs on profiles, moods & stories', desc: 'Add a song to your profile, daily mood or 24-hour music story for the audience you choose.' },
+      { Icon: MessageSquare, title: 'Share music in chats', desc: 'Share a licensed track to an existing chat with an optional note when music sharing is enabled.' },
+      { Icon: Youtube, title: 'YouTube tracks', desc: 'Play supported videos in the embedded YouTube player. Playback is handled by YouTube under Google’s terms.' },
     ],
   },
   {
@@ -258,10 +269,10 @@ export default function AboutApp() {
                 <span>About</span>
               </p>
               <p className={`text-[12.5px] leading-relaxed ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
-                {chatBrandName} is a private, standalone messenger for chats, group conversations, voice and video calls, status updates, moods and more.
+                {chatBrandName} is a private, standalone messenger for encrypted chats, group conversations, voice and video calls, status updates, moods, location sharing and Vibe music.
               </p>
               <p className={`text-[12.5px] leading-relaxed ${isLight ? 'text-slate-600' : 'text-zinc-400'}`}>
-                Message text in direct and group chats is encrypted on your device before it is sent, so we cannot read it. Photos, videos, voice notes and files are delivered through our servers and are not end-to-end encrypted. Older messages and chats may also be unencrypted and are marked &quot;Not E2EE&quot;. Read our Privacy Policy for full details.
+                Message text in direct and group chats is encrypted on your device before it is sent, so we cannot read it. Photos, videos, voice notes, files and live-location updates are delivered through our servers and are not end-to-end encrypted. Older messages and chats may also be unencrypted and are marked &quot;Not E2EE&quot;. Vibe music features depend on licences and remote switches and may include licensed tracks or embedded YouTube playback. Read our Privacy Policy for full details.
               </p>
             </section>
 
@@ -346,7 +357,7 @@ export default function AboutApp() {
 
             <section className={`pt-4 border-t space-y-2 ${isLight ? 'border-slate-100' : 'border-white/[0.05]'}`}>
               <p className={`text-[11px] ${isLight ? 'text-slate-400' : 'text-zinc-500'}`}>
-                {chatBrandName} · Private standalone messenger
+                {chatBrandName} · Private standalone messenger · Updated 27 December 2026
               </p>
               <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-[10px]">
                 <Link

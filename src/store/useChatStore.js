@@ -10,6 +10,7 @@ import {
   bootstrapChatSession,
   chatRestoreBlocked,
   clearMemoryChatToken,
+  DEFAULT_API_TIMEOUT_MS,
   endChatSession,
   getChatSessionEpoch,
   getMemoryChatToken,
@@ -6898,6 +6899,7 @@ export const useChatStore = create((set, get) => ({
 
   sendFriendRequest: async (targetUserId, username = null) => {
     const token = get().chatToken
+    const accountId = get().chatUser?.id
     if (!token) return { success: false, error: 'Not authenticated' }
     if (
       targetUserId === 'jdlx-team' ||
@@ -6919,23 +6921,26 @@ export const useChatStore = create((set, get) => ({
         })
       })
       const json = await res.json()
+      if (!sameId(get().chatUser?.id, accountId)) return { success: false }
       if (res.ok && json.success) {
+        const friendStatus = json.data?.status === 'friends' ? 'friends' : 'pending_sent'
         if (targetUserId) {
           sendSupabaseUserAlert(targetUserId, 'friend_event', {
-            from_user_id: get().chatUser?.id,
-            action: 'request'
+            from_user_id: accountId,
+            action: friendStatus === 'friends' ? 'accept' : 'request'
           })
         }
         set((state) => ({
           contactSuggestions: (state.contactSuggestions || []).map((u) =>
-            sameId(u.id, targetUserId) ? { ...u, friend_status: 'pending_sent' } : u
+            sameId(u.id, targetUserId) ? { ...u, friend_status: friendStatus } : u
           )
         }))
         get().fetchFriendsAndRequests()
+        if (friendStatus === 'friends') get().fetchConversations()
         if (get().contactSuggestions.length > 0) {
           get().fetchContactSuggestions()
         }
-        return { success: true, message: json.message }
+        return { success: true, message: json.message, friendStatus }
       }
       return { success: false, error: json.message || 'Failed to send request' }
     } catch (err) {
@@ -6945,6 +6950,7 @@ export const useChatStore = create((set, get) => ({
 
   respondFriendRequest: async (requestId, action) => {
     const token = get().chatToken
+    const accountId = get().chatUser?.id
     if (!token) return { success: false }
 
     try {
@@ -6957,6 +6963,12 @@ export const useChatStore = create((set, get) => ({
         body: JSON.stringify({ request_id: requestId, action })
       })
       const json = await res.json()
+      if (!sameId(get().chatUser?.id, accountId)) return { success: false }
+      if (res.status === 404 || res.status === 409) {
+        get().fetchFriendsAndRequests()
+        get().fetchConversations()
+        if (get().contactSuggestions.length > 0) get().fetchContactSuggestions()
+      }
       if (res.ok && json.success) {
         const targetFriendId = json.data?.friend_id
         if (targetFriendId) {
@@ -7145,12 +7157,14 @@ export const useChatStore = create((set, get) => ({
   },
 
   // Global User Search
-  searchUsers: async (query) => {
+  searchUsers: async (query, signal) => {
     const token = get().chatToken
     if (!token || !query?.trim()) return []
 
     try {
       const res = await apiFetch(`/chat/users/search?q=${encodeURIComponent(query.trim())}`, {
+        signal,
+        timeoutMs: DEFAULT_API_TIMEOUT_MS,
         headers: { Authorization: `Bearer ${token}` }
       })
       const json = await res.json()

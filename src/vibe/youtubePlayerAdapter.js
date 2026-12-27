@@ -29,6 +29,49 @@ export const YT_STATE = Object.freeze({
   CUED: 5,
 })
 
+// Lowest -> highest YouTube IFrame quality ladder.
+export const YT_QUALITY_ORDER = Object.freeze([
+  'tiny',
+  'small',
+  'medium',
+  'large',
+  'hd720',
+  'hd1080',
+])
+
+export const YT_QUALITY_LEVELS = Object.freeze([
+  { value: 'auto', label: 'Auto' },
+  { value: 'tiny', label: '144p' },
+  { value: 'small', label: '240p' },
+  { value: 'medium', label: '360p' },
+  { value: 'large', label: '480p' },
+  { value: 'hd720', label: '720p' },
+  { value: 'hd1080', label: '1080p' },
+])
+
+const YT_QUALITY_LABEL_MAP = Object.freeze(
+  Object.fromEntries(YT_QUALITY_LEVELS.map((item) => [item.value, item.label]))
+)
+
+export function normalizeYouTubeQuality(value) {
+  const clean = typeof value === 'string' ? value.trim().toLowerCase() : ''
+  if (!clean || clean === 'auto' || clean === 'default') return 'auto'
+  return YT_QUALITY_ORDER.includes(clean) ? clean : 'auto'
+}
+
+export function formatYouTubeQuality(value) {
+  const normalized = normalizeYouTubeQuality(value)
+  return YT_QUALITY_LABEL_MAP[normalized] || 'Auto'
+}
+
+export function stepDownYouTubeQuality(current) {
+  const normalized = normalizeYouTubeQuality(current)
+  if (normalized === 'auto') return 'large'
+  const idx = YT_QUALITY_ORDER.indexOf(normalized)
+  if (idx <= 0) return YT_QUALITY_ORDER[0]
+  return YT_QUALITY_ORDER[idx - 1]
+}
+
 const YT_ERROR_MESSAGES = Object.freeze({
   2: 'Invalid YouTube video ID.',
   5: 'This video cannot be played in the embedded player.',
@@ -183,6 +226,11 @@ export class YouTubePlayerAdapter {
     this._pendingCall = null
     this._autoplayPending = false
     this._autoplayRetried = false
+    this._preferredQuality = 'auto'
+    this._effectiveQuality = 'auto'
+    this._availableQualities = []
+    this._suppressExternalPauseUntil = 0
+    this._suppressExternalPlayUntil = 0
   }
 
   on(eventName, handler) {
@@ -239,6 +287,36 @@ export class YouTubePlayerAdapter {
     } catch { /* ignore unsupported call */ }
   }
 
+  _applyQualityPreferences() {
+    if (!this._player || !this._ready || this._destroyed) return
+    const target = this._preferredQuality || 'auto'
+    try {
+      if (target === 'auto') {
+        this._player.setPlaybackQualityRange?.('tiny', 'highres')
+        this._player.setPlaybackQuality?.('default')
+      } else {
+        this._player.setPlaybackQualityRange?.('tiny', target)
+        this._player.setPlaybackQuality?.(target)
+      }
+    } catch { /* ignore unsupported call */ }
+  }
+
+  _handleQualityChange(event) {
+    if (this._destroyed) return
+    const raw = typeof event?.data === 'string' ? event.data : ''
+    const next = raw ? normalizeYouTubeQuality(raw) : 'auto'
+    if (raw && raw !== 'unknown') {
+      this._effectiveQuality = next
+    }
+    const available = this.getAvailableQualityLevels()
+    if (available.length > 0) this._availableQualities = available
+    this._emit('qualitychange', {
+      quality: this._effectiveQuality,
+      rawQuality: raw || 'unknown',
+      availableQualities: this._availableQualities,
+    })
+  }
+
   _ensureIframeAutoplayAllow() {
     try {
       const iframe = this._player?.getIframe?.() || this._container?.querySelector?.('iframe')
@@ -253,19 +331,26 @@ export class YouTubePlayerAdapter {
   _handleStateChange(event) {
     if (this._destroyed) return
     const code = event?.data
+    const now = Date.now()
     if (code === YT_STATE.PLAYING) {
+      const external = now > this._suppressExternalPlayUntil
+      this._suppressExternalPlayUntil = 0
       this._autoplayPending = false
       this._autoplayRetried = false
       this._state = 'playing'
-      this._emit('playing', { videoId: this._videoId })
+      this._emit('playing', { videoId: this._videoId, external })
     } else if (code === YT_STATE.PAUSED) {
+      const external = now > this._suppressExternalPauseUntil && this._state === 'playing'
+      this._suppressExternalPauseUntil = 0
       if (this._state === 'playing') this._autoplayPending = false
       this._state = 'paused'
-      this._emit('paused', { videoId: this._videoId })
+      this._emit('paused', { videoId: this._videoId, external })
     } else if (code === YT_STATE.BUFFERING) {
       this._state = 'buffering'
       this._emit('buffering', { videoId: this._videoId })
     } else if (code === YT_STATE.ENDED) {
+      this._suppressExternalPauseUntil = 0
+      this._suppressExternalPlayUntil = 0
       this._autoplayPending = false
       this._state = 'ended'
       this._emit('ended', { videoId: this._videoId })
@@ -274,11 +359,13 @@ export class YouTubePlayerAdapter {
       // issue one explicit playVideo() call instead of forcing a second user tap.
       if (this._autoplayPending && !this._autoplayRetried && this._player && this._ready) {
         this._autoplayRetried = true
+        this._suppressExternalPlayUntil = now + 2000
         try { this._player.playVideo?.() } catch { /* ignore */ }
       }
     } else if (code === YT_STATE.CUED) {
       if (this._autoplayPending && !this._autoplayRetried && this._player && this._ready) {
         this._autoplayRetried = true
+        this._suppressExternalPlayUntil = now + 2000
         try { this._player.playVideo?.() } catch { /* ignore */ }
         return
       }
@@ -315,7 +402,11 @@ export class YouTubePlayerAdapter {
 
     if (this._player && this._ready) {
       this._applyAudioPreferences({ skipUnmute: shouldAutoplay })
+      this._applyQualityPreferences()
       const method = shouldAutoplay ? 'loadVideoById' : 'cueVideoById'
+      if (shouldAutoplay) {
+        this._suppressExternalPlayUntil = Date.now() + 3000
+      }
       this._player[method]?.({ videoId: safeId, startSeconds: safeStart })
       if (shouldAutoplay) {
         try { this._player.playVideo?.() } catch { /* ignore */ }
@@ -389,18 +480,26 @@ export class YouTubePlayerAdapter {
           // Avoid issuing unMute() right before initial autoplay starts, as
           // browsers treat pre-playback unMute() as a reason to block autoplay.
           this._applyAudioPreferences({ skipUnmute: targetAutoplay })
+          this._applyQualityPreferences()
           if (pending && (pending.videoId !== safeId || pending.startSeconds !== safeStart || pending.autoplay !== shouldAutoplay)) {
             const method = pending.autoplay ? 'loadVideoById' : 'cueVideoById'
+            if (pending.autoplay) {
+              this._suppressExternalPlayUntil = Date.now() + 3000
+            }
             this._player?.[method]?.({ videoId: pending.videoId, startSeconds: pending.startSeconds })
             if (pending.autoplay) {
               try { this._player?.playVideo?.() } catch { /* ignore */ }
             }
           } else if (shouldAutoplay) {
+            this._suppressExternalPlayUntil = Date.now() + 3000
             try { this._player?.playVideo?.() } catch { /* ignore */ }
           }
-          this._emit('ready', { videoId: this._videoId })
+          const available = this.getAvailableQualityLevels()
+          if (available.length > 0) this._availableQualities = available
+          this._emit('ready', { videoId: this._videoId, availableQualities: this._availableQualities })
         },
         onStateChange: (ev) => this._handleStateChange(ev),
+        onPlaybackQualityChange: (ev) => this._handleQualityChange(ev),
         onError: (ev) => this._handleError(ev),
       },
     })
@@ -408,12 +507,16 @@ export class YouTubePlayerAdapter {
   }
 
   play() {
+    this._autoplayPending = true
+    this._autoplayRetried = false
+    this._suppressExternalPlayUntil = Date.now() + 2000
     if (this._destroyed || !this._player || !this._ready) return
     this._player.playVideo?.()
   }
 
   pause() {
     this._autoplayPending = false
+    this._suppressExternalPauseUntil = Date.now() + 1500
     if (this._destroyed || !this._player || !this._ready) return
     this._player.pauseVideo?.()
   }
@@ -450,6 +553,40 @@ export class YouTubePlayerAdapter {
     this._player.setVolume?.(Math.round(this._volume * 100))
   }
 
+  setPlaybackQuality(quality) {
+    const normalized = normalizeYouTubeQuality(quality)
+    this._preferredQuality = normalized
+    this._effectiveQuality = normalized
+    this._applyQualityPreferences()
+    return normalized
+  }
+
+  getPlaybackQuality() {
+    if (this._destroyed || !this._player || !this._ready) return this._effectiveQuality
+    try {
+      const raw = this._player.getPlaybackQuality?.()
+      if (typeof raw === 'string' && raw && raw !== 'unknown') {
+        return normalizeYouTubeQuality(raw)
+      }
+    } catch { /* ignore */ }
+    return this._effectiveQuality
+  }
+
+  getAvailableQualityLevels() {
+    if (this._destroyed || !this._player || !this._ready) return this._availableQualities
+    try {
+      const levels = this._player.getAvailableQualityLevels?.()
+      if (Array.isArray(levels)) {
+        const filtered = levels.filter((lvl) => typeof lvl === 'string' && YT_QUALITY_ORDER.includes(lvl))
+        if (filtered.length > 0) {
+          this._availableQualities = filtered
+          return filtered
+        }
+      }
+    } catch { /* ignore */ }
+    return this._availableQualities
+  }
+
   destroy() {
     if (this._destroyed) return
     this._destroyed = true
@@ -458,6 +595,8 @@ export class YouTubePlayerAdapter {
     this._pendingCall = null
     this._autoplayPending = false
     this._autoplayRetried = false
+    this._suppressExternalPauseUntil = 0
+    this._suppressExternalPlayUntil = 0
     this._state = 'idle'
     const player = this._player
     this._player = null

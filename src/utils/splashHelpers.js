@@ -3,7 +3,7 @@
  * Used across both the Web/PWA shell and the Android Capacitor APK.
  */
 
-export const SPLASH_MIN_DURATION_MS = 0
+export const SPLASH_MIN_DURATION_MS = 300
 export const SPLASH_MAX_HOLD_MS = 2200
 export const SPLASH_EXIT_DURATION_MS = 180
 
@@ -33,7 +33,8 @@ export function shouldBypassSplashDelay({
     normalizedPath.startsWith('/call') ||
     combinedQuery.includes('jdlxchat://call') ||
     combinedQuery.includes('action=answer') ||
-    combinedQuery.includes('action=decline')
+    combinedQuery.includes('action=decline') ||
+    /[?&](?:code|google_ticket|oauth_error)=/i.test(String(search || ''))
   ) {
     return true
   }

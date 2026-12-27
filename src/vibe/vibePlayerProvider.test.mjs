@@ -96,6 +96,9 @@ function createFakeAdapter() {
     setTime(v) { currentTime = v },
     setDuration(v) { duration = v },
     setMuted(v) { muted = Boolean(v); calls.push(['setMuted', muted]) },
+    setPlaybackQuality(q) { calls.push(['setPlaybackQuality', q]) },
+    getPlaybackQuality() { return 'hd720' },
+    getAvailableQualityLevels() { return ['hd1080', 'hd720', 'large', 'medium', 'small', 'tiny'] },
     isReady() { return ready && !destroyed },
     isDestroyed() { return destroyed },
     destroy() { destroyed = true; ready = false; calls.push(['destroy']) },
@@ -232,7 +235,25 @@ test('YouTube autoplay blocked (cued), unavailable error, offline pause, and mix
   await h.ctrl.playTrack(YT_TRACK, [YT_TRACK, B2_TRACK])
   const adapter = h.adapters[0]
 
-  // Autoplay blocked -> cued event surfaces tap-to-play prompt.
+  // First cued event retries once with muted autoplay so the user isn't stuck
+  // clicking the center YouTube play button.
+  adapter.emit('cued')
+  assert.equal(h.ctrl.getState().mutedByAutoplay, true)
+  assert.equal(h.ctrl.getState().status, 'loading')
+  assert.equal(adapter.muted, true)
+
+  // Calling unmuteAutoplay restores sound cleanly once playback starts.
+  adapter.emit('playing')
+  assert.equal(h.ctrl.getState().mutedByAutoplay, true)
+  h.ctrl.unmuteAutoplay()
+  assert.equal(h.ctrl.getState().mutedByAutoplay, false)
+  assert.equal(adapter.muted, false)
+
+  // If even the muted retry is blocked (second cued while loading), show tap-to-play.
+  h.ctrl.pause()
+  await h.ctrl.playTrack(YT_TRACK, [YT_TRACK, B2_TRACK])
+  adapter.emit('cued')
+  assert.equal(adapter.muted, true)
   adapter.emit('cued')
   assert.equal(h.ctrl.getState().status, 'paused')
   assert.match(h.ctrl.getState().error, /tap play/i)
@@ -258,6 +279,70 @@ test('YouTube autoplay blocked (cued), unavailable error, offline pause, and mix
   assert.equal(h.ctrl.getState().currentTrack.id, B2_TRACK.id)
   assert.equal(h.audio.paused, false)
   h.ctrl.destroy()
+})
+
+test('YouTube quality control supports manual selection, slow-network auto-downgrade, and external pause forwarding', async () => {
+  const adapters = []
+  let fakeConn = { effectiveType: '3g', downlink: 1.1, saveData: false }
+  const pauseEvents = []
+  const playEvents = []
+  const ctrl = new VibePlayerController({
+    createAudio: createFakeAudio,
+    getNetworkConnection: () => fakeConn,
+    createYouTubeAdapter: () => {
+      const adapter = createFakeAdapter()
+      adapters.push(adapter)
+      return adapter
+    },
+    requestStream: async () => ({
+      trackId: YT_TRACK.id,
+      provider: 'youtube',
+      youtubeVideoId: YT_ID,
+      durationMs: 210_000,
+    }),
+  })
+  ctrl.setRoom({
+    id: 'r'.repeat(32),
+    together: true,
+    onExternalPause: () => pauseEvents.push('pause'),
+    onExternalPlay: () => playEvents.push('play'),
+  })
+  ctrl.setYouTubeContainer({ id: 'yt-q' })
+
+  await ctrl.playTrack({ ...YT_TRACK, social: { use: 'listen', subject: 'r'.repeat(32) } })
+  const adapter = adapters[0]
+  // 3g starts capped smoothly at medium (360p).
+  assert.equal(ctrl.getState().effectiveQuality, 'medium')
+  assert.equal(ctrl.getState().autoDowngraded, true)
+
+  // Repeated buffering steps quality down one rung automatically.
+  adapter.emit('playing', { external: false })
+  adapter.emit('buffering')
+  adapter.emit('buffering')
+  assert.equal(ctrl.getState().effectiveQuality, 'small')
+  assert.equal(adapter.calls.at(-1)[0], 'setPlaybackQuality')
+  assert.equal(adapter.calls.at(-1)[1], 'small')
+
+  // Manual selection overrides auto-downgrade cleanly.
+  ctrl.setVideoQuality('hd720')
+  assert.equal(ctrl.getState().videoQuality, 'hd720')
+  assert.equal(ctrl.getState().effectiveQuality, 'hd720')
+  assert.equal(ctrl.getState().autoDowngraded, false)
+
+  // Switching back to auto on 2g caps to small (240p).
+  fakeConn = { effectiveType: '2g', downlink: 0.2, saveData: true }
+  ctrl.setVideoQuality('auto')
+  assert.equal(ctrl.getState().effectiveQuality, 'small')
+  assert.equal(ctrl.getState().autoDowngraded, true)
+
+  // Only external iframe pause/play notifies room callbacks.
+  adapter.emit('paused', { external: false })
+  assert.deepEqual(pauseEvents, [])
+  adapter.emit('playing', { external: true })
+  assert.deepEqual(playEvents, ['play'])
+  adapter.emit('paused', { external: true })
+  assert.deepEqual(pauseEvents, ['pause'])
+  ctrl.destroy()
 })
 
 test('playTrack waits for persistent container mount and errors cleanly if never mounted', async () => {
@@ -430,7 +515,15 @@ test('VibeYouTubeHost stays null for B2/suspended and keeps >=200x200 visible vi
   assert.match(css, /min-width:\s*200px/)
   assert.match(css, /min-height:\s*200px/)
   assert.doesNotMatch(css, /opacity:\s*0\b/)
-  assert.doesNotMatch(css, /display:\s*none\b/)
+  // Short landscape screens hide the gesture hint to leave room for the video.
+  // Check each selector so a grouped rule cannot also hide the player.
+  for (const [, selectors, rules] of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    if (/display\s*:\s*none\b/i.test(rules)) {
+      for (const selector of selectors.split(',')) {
+        assert.match(selector.trim(), /\.jdlx-yt-fs-hint$/)
+      }
+    }
+  }
   assert.match(css, /--yt-glow:/)
   assert.match(css, /box-sizing:\s*border-box/)
   assert.match(css, /272px/)

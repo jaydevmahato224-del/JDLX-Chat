@@ -1,13 +1,13 @@
 import { useEffect, useState, useSyncExternalStore } from 'react'
-import { Crown, Flag, Pause, Play, Plus, SkipForward, UserPlus, X } from 'lucide-react'
+import { Crown, Flag, Pause, Play, Plus, RefreshCw, SkipForward, UserPlus, X } from 'lucide-react'
 import toast from 'react-hot-toast'
 import AvatarImage from '../components/AvatarImage'
 import { useChatStore } from '../store/useChatStore'
-import { command, openMusic, resumeRoom, useSocial } from './socialStore'
+import { command, manualSyncRoom, openMusic, resumeRoom, useSocial } from './socialStore'
 import { roomPosition } from './socialCore'
 import { vibePlayer } from './useVibePlayerStore'
 import { formatSeconds } from './vibeHelpers'
-import { TogetherOptions } from './VibeTogether'
+import { TogetherOptions, VideoQualityControl } from './VibeTogether'
 import VibeArtwork from './VibeArtwork'
 
 const subscribePlayer = fn => vibePlayer.subscribe(fn)
@@ -82,6 +82,15 @@ export default function ListeningRoom({ room, uid, busy }) {
   return <>
     <RoomArt key={room.track_id} track={room.track} />
     <div className="vs-sync" role="status" data-live={connection === 'In sync'}>{connection} · {room.members.length} listening</div>
+    {!host && room.playing && !room.held && !room.waiting && (
+      <div className="vs-row" style={{ justifyContent: 'center' }}>
+        <button type="button" className="vt-sync-btn" disabled={busy}
+          onClick={() => manualSyncRoom().catch(err => toast.error(err.message))}>
+          <RefreshCw size={14} aria-hidden="true" />
+          <span>Sync manually</span>
+        </button>
+      </div>
+    )}
     <Timeline room={room} host={controls} run={run} />
     {playerError && room.playing && (
       <small role={isTapPrompt ? 'status' : 'alert'} className={isTapPrompt ? undefined : 'vs-end'}>
@@ -89,6 +98,9 @@ export default function ListeningRoom({ room, uid, busy }) {
       </small>
     )}
     {connection === 'Tap to resume' && <button className="vs-primary" type="button" onClick={resumeRoom}>Tap to resume audio</button>}
+    {!pair && room.track?.playback_provider === 'youtube' && !room.held && (
+      <VideoQualityControl room={room} isAdmin={host} busy={busy} />
+    )}
     {controls && <div className="vs-row vs-transport">
       <button className="vs-link" type="button" onClick={() => panel('change')}>Change song</button>
       <button className="vs-play" type="button" disabled={busy || !room.track} aria-label={room.playing ? 'Pause room' : 'Play room'}

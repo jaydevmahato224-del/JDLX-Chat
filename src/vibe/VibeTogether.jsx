@@ -1,15 +1,57 @@
 import { useEffect, useMemo, useState } from 'react'
-import { ChevronDown, Crown, Headphones, Music2, Pause, Play, Volume2, VolumeX, X } from 'lucide-react'
+import { ChevronDown, Crown, Headphones, Music2, Pause, Play, RefreshCw, SlidersHorizontal, Volume2, VolumeX, X } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { useChatStore } from '../store/useChatStore'
-import { useVibePlayerState } from './useVibePlayerStore'
+import { useVibePlayerState, vibePlayer } from './useVibePlayerStore'
 import { musicApi } from './vibeApi'
 import { cueIndex } from './socialCore'
-import { command, deliverTogether, muteTogether, openMusic, resumeRoom, useSocial } from './socialStore'
+import { command, deliverTogether, manualSyncRoom, muteTogether, openMusic, resumeRoom, setRoomVideoQuality, useSocial } from './socialStore'
 import { entryPlayback, pairContext, recentTogetherInvite } from './together'
+import { YT_QUALITY_LEVELS, formatYouTubeQuality } from './youtubePlayerAdapter'
 import VibeArtwork from './VibeArtwork'
 
 const run = action => command(action).catch(err => toast.error(err.message))
+
+export function VideoQualityControl({ room, isAdmin, busy }) {
+  const player = useVibePlayerState()
+  const videoQuality = player.videoQuality || 'auto'
+  const effectiveQuality = player.effectiveQuality || 'auto'
+  const autoDowngraded = Boolean(player.autoDowngraded)
+  const roomQuality = room?.video_quality || 'auto'
+  const activeValue = videoQuality === 'auto'
+    ? (autoDowngraded && effectiveQuality !== 'auto'
+      ? `Auto · ${formatYouTubeQuality(effectiveQuality)}`
+      : 'Auto')
+    : formatYouTubeQuality(videoQuality)
+  const select = (value) => {
+    if (isAdmin && room?.mode === 'together') {
+      setRoomVideoQuality(value)
+    } else {
+      vibePlayer.setVideoQuality(value)
+    }
+  }
+  return <div className="vt-quality" role="group" aria-label="Video quality">
+    <div className="vs-row">
+      <span className="vs-label"><SlidersHorizontal size={13} aria-hidden="true" /> Video quality</span>
+      <small className="vt-quality-active">{activeValue}{autoDowngraded ? ' · smooth' : ''}</small>
+    </div>
+    <div className="vt-quality-chips">
+      {YT_QUALITY_LEVELS.map(level => (
+        <button key={level.value} type="button" className="vt-quality-chip"
+          aria-pressed={videoQuality === level.value}
+          disabled={busy}
+          onClick={() => select(level.value)}>
+          {level.label}
+        </button>
+      ))}
+    </div>
+    <small>
+      {isAdmin
+        ? 'Controls room quality · auto-lowers on slow internet.'
+        : `Admin set ${formatYouTubeQuality(roomQuality)} · tap to adjust locally for smoother playback.`}
+    </small>
+  </div>
+}
 
 export function EntryToggle({ roomId }) {
   const uid = useChatStore(s => s.chatUser?.id)
@@ -69,6 +111,7 @@ export function TogetherOptions({ room, uid, busy }) {
   const hidden = useSocial(s => s.lyricsHidden)
   const muted = useSocial(s => s.muted)
   const failed = useSocial(s => s.deliveryFailed)
+  const player = useVibePlayerState()
   const admin = String(uid) === String(room.host_id)
   const pending = room.pending
   const incoming = pending && String(pending.from) !== String(uid)
@@ -79,6 +122,12 @@ export function TogetherOptions({ room, uid, busy }) {
       {failed && <button type="button" className="vs-link" onClick={deliverTogether}>Retry invite</button>}
     </div> : <>
       {isYouTube ? <small>Synced lyrics aren’t available for YouTube tracks.</small> : (!hidden && <Lyrics room={room} expanded />)}
+      {isYouTube && !room.held && <VideoQualityControl room={room} isAdmin={admin} busy={busy} />}
+      {player.mutedByAutoplay && !muted && (
+        <button className="vs-primary" type="button" onClick={() => vibePlayer.unmuteAutoplay()}>
+          <Volume2 size={16} /> Tap to unmute sound
+        </button>
+      )}
       {room.needs_ready && <button className="vs-primary" type="button" disabled={busy} onClick={() => run('ready')}>Resume together</button>}
       {!room.held && (pending ? <div className="vs-summary vt-transfer">
         <strong>{incoming ? (admin ? 'Your partner requested music control' : 'Take over music control?') : 'Waiting for a response'}</strong>
@@ -90,6 +139,11 @@ export function TogetherOptions({ room, uid, busy }) {
       </div> : <button type="button" className="vs-secondary" disabled={busy}
         onClick={() => run(admin ? 'offer' : 'request')}><Crown size={16} />{admin ? 'Pass music control' : 'Request music control'}</button>)}
       <div className="vs-row">
+        {!admin && room.playing && !room.held && (
+          <button type="button" className="vs-secondary" disabled={busy} onClick={() => manualSyncRoom().catch(err => toast.error(err.message))}>
+            <RefreshCw size={15} /> Sync now
+          </button>
+        )}
         <button type="button" className="vs-secondary" onClick={muteTogether}>{muted ? 'Unmute here' : 'Mute here'}</button>
         {!isYouTube && room.lyricsVersion && <button type="button" className="vs-secondary" onClick={() => useSocial.setState({ lyricsHidden: !hidden })}>
           {hidden ? 'Show lyrics' : 'Hide lyrics'}</button>}
@@ -104,6 +158,7 @@ function ActiveBar({ room, light, compact }) {
   const admin = String(room.host_id) === String(uid)
   const owner = room.members.find(m => m.id === room.host_id)
   const { muted, lyricsHidden, connection, busy, deliveryFailed } = useSocial()
+  const mutedByAutoplay = useVibePlayerState().mutedByAutoplay
   const incoming = room.pending && String(room.pending.from) !== String(uid)
   const special = incoming ? (admin ? 'Control requested' : 'Control offered') :
     deliveryFailed && room.waiting ? 'Retry invitation' : connection
@@ -119,11 +174,21 @@ function ActiveBar({ room, light, compact }) {
       </button>
       {room.needs_ready || needsTap ? <button className="vs-link" type="button" disabled={busy}
         onClick={needsTap ? resumeRoom : () => run('ready')}>Resume</button>
-        : admin && !room.waiting && !room.held && <button type="button" className="vs-play"
+        : admin && !room.waiting && !room.held ? <button type="button" className="vs-play"
           disabled={busy || !room.track} aria-label={room.playing ? 'Pause for both' : 'Play for both'}
-          onClick={() => run(room.playing ? 'pause' : 'play')}>{room.playing ? <Pause /> : <Play />}</button>}
-      <button type="button" className="vs-icon" aria-label={muted ? 'Unmute here' : 'Mute here'}
-        aria-pressed={muted} onClick={muteTogether}>{muted ? <VolumeX size={19} /> : <Volume2 size={19} />}</button>
+          onClick={() => run(room.playing ? 'pause' : 'play')}>{room.playing ? <Pause /> : <Play />}</button>
+        : !admin && room.playing && !room.waiting && !room.held && (
+          <button type="button" className="vt-sync-btn" disabled={busy} aria-label="Sync with admin"
+            title="Sync to admin position"
+            onClick={() => manualSyncRoom().catch(err => toast.error(err.message))}>
+            <RefreshCw size={14} aria-hidden="true" />
+            <span>Sync</span>
+          </button>
+        )}
+      <button type="button" className="vs-icon" aria-label={mutedByAutoplay && !muted ? 'Unmute autoplay sound' : muted ? 'Unmute here' : 'Mute here'}
+        aria-pressed={muted || mutedByAutoplay} onClick={() => mutedByAutoplay && !muted ? vibePlayer.unmuteAutoplay() : muteTogether()}>
+        {muted || mutedByAutoplay ? <VolumeX size={19} /> : <Volume2 size={19} />}
+      </button>
     </div>
     {!compact && !lyricsHidden && !room.waiting && !isYouTube && <Lyrics room={room} />}
   </section>

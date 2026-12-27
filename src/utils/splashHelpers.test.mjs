@@ -18,6 +18,8 @@ test('shouldBypassSplashDelay immediately bypasses active calls, reduced motion,
   assert.equal(shouldBypassSplashDelay({ isActiveCall: true, pathname: '/chat' }), true)
   assert.equal(shouldBypassSplashDelay({ prefersReducedMotion: true, pathname: '/chat' }), true)
   assert.equal(shouldBypassSplashDelay({ pathname: '/chat', search: '?action=answer' }), true)
+  assert.equal(shouldBypassSplashDelay({ pathname: '/login', search: '?code=abc&state=xyz' }), true)
+  assert.equal(shouldBypassSplashDelay({ pathname: '/login', search: '?google_ticket=tok' }), true)
   assert.equal(shouldBypassSplashDelay({ pathname: '/privacy' }), true)
   assert.equal(shouldBypassSplashDelay({ pathname: '/terms' }), true)
   assert.equal(shouldBypassSplashDelay({ pathname: '/support' }), true)

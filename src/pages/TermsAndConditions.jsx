@@ -5,6 +5,9 @@ import { DEFAULT_SUPPORT_EMAIL } from '../utils/chatWebsite'
 
 const DEFAULT_TERMS = `# Terms & Conditions
 
+Last updated: 27 December 2026
+Effective date: 27 December 2026
+
 ## 1. Acceptance of Terms
 By creating an account, accessing or using JDLX Chat (the "App"), you agree to these Terms and Conditions, our Privacy Policy and our other policies published in the App. If you do not agree, do not use the App. If you use the App on behalf of another person, you confirm that you are allowed to accept these Terms for them.
 
@@ -24,11 +27,14 @@ Our Privacy Policy explains what data we collect, how we use and share it, how l
 ## 5. Messages, Media and Encryption
 - Current versions encrypt direct and group message text on your device. We cannot read encrypted message text. We can see message metadata, such as sender, recipient, room, time and delivery and read state, as needed to deliver messages.
 - Not everything is end-to-end encrypted. Photos, videos, voice notes, files, avatars, status updates and support attachments are stored on our servers as sent. Older chats or messages from older app versions may not be encrypted and are marked as "Not E2EE".
+- Location pins and live-location share cards are sent as messages in the chat. During live location sharing, your device sends updated coordinates and accuracy to our servers so participants can receive them. Live-location updates are stored on our servers in readable form, are not end-to-end encrypted, and stop updating when you stop sharing or the selected time ends.
 - We do not hold your private key or recovery PIN. If you lose your device, forget your PIN and have no encrypted backup, encrypted chats may be permanently unreadable. Keep your own backup.
 - You are responsible for the content you send, upload, share or store in the App. Only send content you have the right to send. You grant us a limited licence to host, store, transmit and display that content only as needed to operate the App, enforce these Terms and comply with law.
 
-## 6. Calls, Groups and Other Features
+## 6. Calls, Location, Vibe and Other Features
 - Voice and video calls use the internet and depend on your device, network and connection servers. Call quality is not guaranteed. Calls are not a replacement for emergency services. Do not rely on JDLX Chat for urgent or emergency communication.
+- Location sharing and live location: one-time location pins and live location (15 minutes, 1 hour or 8 hours) may be available in chats when enabled. Location data comes from your device, may be inaccurate, and depends on device permissions, network coverage and map services. Only share location when you have the right and consent to do so. Never rely on JDLX Chat for emergency services or emergency location.
+- Vibe music and YouTube: JDLX Vibe may let you browse and play licensed tracks, save favourites on your device, share music in chats, add songs to profiles, moods or stories, and listen together in rooms when those features are enabled. Availability depends on licences, location, feature settings and third-party services. YouTube tracks play through YouTube's embedded player under YouTube's and Google's terms. Do not download, capture, re-upload or redistribute third-party music or video unless allowed by law or the rights holder.
 - Groups, statuses, moods, polls, message capsules, personal memories, reconnect reminders, ghost mode, app lock and screenshot protection are provided as convenience features. Encryption and protection features depend on your device and app version.
 - If you are a group admin, you are responsible for managing your group and for the content shared in it. Admin rights may pass to another member if you leave or your account is deleted.
 - We may add, change, limit or remove features at any time.
@@ -40,31 +46,33 @@ You agree not to use the App to:
 - Share, request or promote child sexual abuse material or any sexual exploitation of minors.
 - Post or share content that is unlawful, obscene, pornographic where prohibited, hateful, terror-related or that threatens the unity, integrity, defence, security or sovereignty of India, or encourages illegal acts.
 - Share non-consensual intimate images or another person's private information without permission.
+- Use location sharing, live location, music sharing or listening rooms to track, monitor, stalk or locate anyone without consent, or share another person's location without permission.
 - Impersonate a person or claim to represent JDLX Chat when you do not.
+- Infringe copyright or other rights in music, video, images or other content, or bypass licence, paywall or access restrictions.
 - Send viruses, malware, phishing links, or attempt to hack, probe, overload, bypass security or reverse-engineer the App, except as allowed by applicable law.
-- Use the App for free bulk file storage, or abuse uploads, calls, reports or notifications.
+- Use the App for free bulk file storage, or abuse uploads, calls, reports, location sharing, music rooms or notifications.
 - Violate any applicable law.
 
 ## 8. Reports, Blocks and Moderation
 - You can report a profile, message or group, and block any user from the App. Reports are sent to our moderation team.
 - Do not make false or malicious reports.
-- We may review reported content and accounts, remove or restrict content, disable accounts and keep records of such actions as needed to protect our users and to comply with the law. We may report unlawful content and related account data to law enforcement, including child protection authorities, when required or permitted by law.
+- We may review reported content and accounts, remove or restrict content, stop a live-location or music session where needed, disable accounts and keep records of such actions as needed to protect our users and to comply with the law. We may report unlawful content and related account data to law enforcement, including child protection authorities, when required or permitted by law.
 - Because encrypted messages cannot be read by us, we generally rely on user reports, metadata and moderation information visible to us to act on abuse.
 
 ## 9. Advertising and Third-Party Services
 - The Android app may show ads from Start.io on the chat list screen and the About page only, when enabled. The website may show a sponsored Monetag link and a separate isolated sponsored page when enabled. Ads never appear inside conversations, calls, login or legal pages.
 - Sponsored links and ads from third parties are not endorsements by JDLX Chat. Your dealings with advertisers are solely between you and the advertiser. Data shared with advertising providers is described in our Privacy Policy.
-- The App also relies on third-party providers such as cloud hosting, Google sign-in, push notification, crash reporting and connection services. Their own terms may apply.
+- The App also relies on third-party providers such as cloud hosting, database and storage providers (including Backblaze B2 for Vibe audio), Google sign-in, YouTube and Google for embedded YouTube playback, OpenStreetMap for map tiles and external map apps you choose, push notification, crash reporting and connection services. Their own terms and privacy policies may apply.
 - The App is distributed through the website and may be distributed through app stores such as Google Play. Store terms also apply to your use of the downloaded app.
 
 ## 10. Intellectual Property
-The App, its design, logo, software and content provided by us are owned by or licensed to JDLX Chat and are protected by applicable law. We grant you a personal, limited, non-exclusive, non-transferable and revocable licence to use the App for lawful purposes under these Terms. You may not copy, modify, distribute, sell, sublicense or reverse-engineer the App, except as allowed by law.
+The App, its design, logo, software and content provided by us are owned by or licensed to JDLX Chat and are protected by applicable law. We grant you a personal, limited, non-exclusive, non-transferable and revocable licence to use the App for lawful purposes under these Terms. You may not copy, modify, distribute, sell, sublicense or reverse-engineer the App, except as allowed by law. Third-party music, videos, artwork, lyrics and other content made available through the App belong to their respective rights holders and are provided only for personal listening and viewing through the App, subject to their licences and third-party terms.
 
 ## 11. Suspension and Termination
 We may suspend or terminate your access immediately, with or without notice, if you violate these Terms, our policies or the law, or to protect the App, our users or the public. Upon termination, your right to use the App ends immediately. We may preserve and disclose records as required or permitted by law. Sections on acceptable use, content responsibility, disclaimers, liability and governing law survive termination.
 
 ## 12. Disclaimer of Warranties
-The App is provided on an "as is" and "as available" basis. To the fullest extent permitted by law, we do not make any express or implied warranties, including merchantability, fitness for a particular purpose, accuracy, uninterrupted availability, or that messages will always be delivered on time or that content cannot be lost. Use of the App is at your own risk.
+The App is provided on an "as is" and "as available" basis. To the fullest extent permitted by law, we do not make any express or implied warranties, including merchantability, fitness for a particular purpose, accuracy, uninterrupted availability, or that messages will always be delivered on time or that content cannot be lost. Location data and live location may be inaccurate or delayed, and Vibe tracks or third-party playback may be unavailable. Use of the App is at your own risk.
 
 ## 13. Limitation of Liability
 To the fullest extent permitted by law, JDLX Chat and its team are not liable for any indirect, incidental, special, consequential or punitive damages, or for any loss of data, messages, media, encryption keys, profits, reputation or goodwill, arising out of your use of or inability to use the App. Nothing in these Terms limits liability that cannot be limited under applicable law.
