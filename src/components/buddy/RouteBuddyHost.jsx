@@ -39,7 +39,13 @@ const RouteBuddyHost = memo(function RouteBuddyHost({
     if (typeof window === 'undefined') return undefined
     const onResize = () => setIsWideViewport(window.innerWidth >= 768)
     window.addEventListener('resize', onResize, { passive: true })
-    return () => window.removeEventListener('resize', onResize)
+    window.addEventListener('orientationchange', onResize, { passive: true })
+    window.visualViewport?.addEventListener?.('resize', onResize, { passive: true })
+    return () => {
+      window.removeEventListener('resize', onResize)
+      window.removeEventListener('orientationchange', onResize)
+      window.visualViewport?.removeEventListener?.('resize', onResize)
+    }
   }, [])
 
   useEffect(() => {

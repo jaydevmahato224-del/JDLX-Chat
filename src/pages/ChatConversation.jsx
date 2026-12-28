@@ -20345,7 +20345,6 @@ export default function ChatConversation({ isVibeRoute = false }) {
           || showShield
           || moodLocked
           || (appLockEnabled && !appLockUnlocked)
-          || isKeyboardOpen
           || modalBlockingSheetOpen
           || confirmDialog
           || forwardMessage
@@ -20354,7 +20353,10 @@ export default function ChatConversation({ isVibeRoute = false }) {
           || callHistoryOpen
           || showPwaInstallModal
           || appOnlyNoticeTitle
+          || (!isWideViewport && (showEmojiPicker || showAttachmentTray))
+          || (isKeyboardOpen && !(!isVibeRoute && activeRoomId && activeConversation && !messagesLoading && (isWideViewport || mobileView === 'chat')))
         )}
+        keyboardOpen={isKeyboardOpen}
         anchorRef={buddyAvatarAnchorRef}
         headerRef={buddyHeaderRef}
         headerLeftEndRef={buddyLeftEndRef}

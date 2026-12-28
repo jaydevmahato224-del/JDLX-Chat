@@ -35,15 +35,28 @@ import {
 } from '../../buddy/buddyPhysics'
 
 const DESKTOP_SPRITE_PX = 34
-const MOBILE_SPRITE_PX = 28
+const MOBILE_SPRITE_PX = 30
 const CHAT_ROOM_SPRITE_PX = 34
-const VIBE_SPRITE_PX = 44
+const CHAT_ROOM_MOBILE_SPRITE_PX = 32
+const VIBE_SPRITE_PX = 48
+const VIBE_MOBILE_SPRITE_PX = 46
 const PAGE_SPRITE_PX = 40
 const LOGIN_DESKTOP_SPRITE_PX = 56
-const LOGIN_MOBILE_SPRITE_PX = 44
+const LOGIN_MOBILE_SPRITE_PX = 46
 const MAX_PARTICLES = 14
 const MAX_RINGS = 3
 const EMPTY_SIGNALS = Object.freeze({})
+
+function readViewportMetrics() {
+  if (typeof window === 'undefined') return { w: 390, h: 844, top: 0, left: 0 }
+  const vv = window.visualViewport
+  return {
+    w: Math.round(vv?.width || window.innerWidth || 390),
+    h: Math.round(vv?.height || window.innerHeight || 844),
+    top: Math.round(vv?.offsetTop || 0),
+    left: Math.round(vv?.offsetLeft || 0),
+  }
+}
 const VIBE_ROUTINES = ['vibe', 'vibe_chill', 'vibe_dj', 'vibe_wave', 'vibe_shuffle', 'vibe_spin']
 const VIBE_STAGE_STATES = ['vibe', 'vibe_chill', 'vibe_dj', 'vibe_wave']
 const CHAT_ROOM_POSES = ['sit_perch', 'peek', 'think', 'laugh', 'greet', 'idle']
@@ -138,6 +151,7 @@ function JdlxBuddy({
   isVibeRoute = false,
   isWideViewport = false,
   suppressed = false,
+  keyboardOpen = false,
   anchorRef = null,
   headerRef = null,
   headerLeftEndRef = null,
@@ -173,13 +187,13 @@ function JdlxBuddy({
   const roamingEnabled = Boolean(prefs?.roamingEnabled)
 
   const spriteSize = isVibeMode
-    ? VIBE_SPRITE_PX
+    ? (isWideViewport ? VIBE_SPRITE_PX : VIBE_MOBILE_SPRITE_PX)
     : isLoginMode
       ? (isWideViewport ? LOGIN_DESKTOP_SPRITE_PX : LOGIN_MOBILE_SPRITE_PX)
       : isBottomLedgeMode
         ? (isQuietMode ? 32 : PAGE_SPRITE_PX)
         : chatRoomActive
-          ? (isWideViewport ? CHAT_ROOM_SPRITE_PX : 30)
+          ? (isWideViewport ? CHAT_ROOM_SPRITE_PX : CHAT_ROOM_MOBILE_SPRITE_PX)
           : isWideViewport
             ? DESKTOP_SPRITE_PX
             : MOBILE_SPRITE_PX
@@ -234,6 +248,8 @@ function JdlxBuddy({
   onShelfRef.current = onShelf
   const isTypingRef = useRef(Boolean(signals?.isTyping))
   isTypingRef.current = Boolean(signals?.isTyping)
+  const keyboardOpenRef = useRef(Boolean(keyboardOpen))
+  keyboardOpenRef.current = Boolean(keyboardOpen)
   const isThrownRef = useRef(false)
   const perchedBubbleRef = useRef(null) // { id, offsetX }
   const typingAnticRef = useRef(null) // { kind, pose, ratioX, linePool }
@@ -300,18 +316,19 @@ function JdlxBuddy({
   const getFullArenaBounds = useCallback(() => {
     const lay = layoutRef.current
     const sz = spriteSizeRef.current
+    const vv = readViewportMetrics()
     const safeBottom = isVibeMode
-      ? Math.max(76, 72 + (Number(adSpacerPx) || 0))
+      ? Math.max(88, (isWideViewport ? 76 : 88) + (Number(adSpacerPx) || 0))
       : isQuietMode
         ? 14
         : Math.max(14, 12 + (Number(adSpacerPx) || 0))
     return {
-      minX: 6,
-      maxX: Math.max(12, lay.viewportW - sz - 6),
-      minY: 6,
-      maxY: Math.max(80, lay.viewportH - safeBottom - sz),
+      minX: Math.max(6, vv.left + 6),
+      maxX: Math.max(12, vv.left + vv.w - sz - 6),
+      minY: Math.max(6, vv.top + 6),
+      maxY: Math.max(vv.top + 80, Math.min(lay.viewportH, vv.top + vv.h) - safeBottom - sz),
     }
-  }, [isVibeMode, isQuietMode, adSpacerPx])
+  }, [isVibeMode, isWideViewport, isQuietMode, adSpacerPx])
 
   const emitParticles = useCallback((kind, originX, originY, count = 4) => {
     if (!motionEnabled) return
@@ -793,6 +810,7 @@ function JdlxBuddy({
   }, [motionEnabled, emitParticles, startPhysicsLoop])
 
   // Side-wall peek -> walk out cleanly on BOTH chat-room open & room switch (NO falling from ceiling!)
+  // On mobile, wait for .mobile-chat-pane's 310ms slide-in animation so cRect is on-screen.
   useEffect(() => {
     const prevRoom = prevRoomIdRef.current
     const switchedRoom = prevRoom != null && roomId != null && String(prevRoom) !== String(roomId)
@@ -805,6 +823,7 @@ function JdlxBuddy({
     climbRef.current = null
     wallPeekRef.current = false
     setClimbProp(null)
+    clearTimer('wallPeekWait')
     clearTimer('wallPeekWalk')
     clearTimer('headerSlip')
     clearTimer('climbDelay')
@@ -813,24 +832,41 @@ function JdlxBuddy({
     if (!chatRoomActive) return undefined
 
     if (enabled && !suppressed && pageVisible && motionEnabled) {
-      const body = bodyRef.current
-      const cRect = messagesContainerRef?.current?.getBoundingClientRect?.()
-      const compRect = composerRef?.current?.getBoundingClientRect?.()
-      const sz = spriteSizeRef.current
-      if (body && cRect && !body.dragging && body.stunState === 'none') {
+      let attempts = 0
+      const startWallPeek = () => {
+        const body = bodyRef.current
+        const vv = readViewportMetrics()
+        const rawRect = messagesContainerRef?.current?.getBoundingClientRect?.()
+        const compRect = composerRef?.current?.getBoundingClientRect?.()
+        if (!body || !rawRect || body.dragging || body.stunState !== 'none') return
+
+        // Wait until mobile slide-in puts the chat pane visibly on screen (up to ~700ms)
+        if ((rawRect.left > vv.left + vv.w - 64 || rawRect.right < vv.left + 64 || rawRect.width < 120) && attempts < 10) {
+          attempts += 1
+          timersRef.current.wallPeekWait = setTimeout(startWallPeek, 70)
+          return
+        }
+
+        const cRect = {
+          left: Math.max(vv.left, rawRect.left),
+          right: Math.min(vv.left + vv.w, rawRect.right),
+          top: Math.max(vv.top, rawRect.top),
+          bottom: Math.min(vv.top + vv.h, rawRect.bottom),
+        }
+        const sz = spriteSizeRef.current
         const fromRight = Math.random() < 0.5
-        const useHeader = Math.random() < 0.52
+        const useHeader = !keyboardOpenRef.current && Math.random() < 0.5
         const startX = fromRight
-          ? Math.min(layoutRef.current.viewportW - Math.round(sz * 0.45), Math.round(cRect.right - sz * 0.42))
-          : Math.max(2, Math.round(cRect.left - sz * 0.52))
+          ? Math.min(vv.left + vv.w - Math.round(sz * 0.45), Math.round(cRect.right - sz * 0.42))
+          : Math.max(vv.left - Math.round(sz * 0.35), Math.round(cRect.left - sz * 0.5))
         const entryY = useHeader
-          ? Math.max(6, Math.round(cRect.top + 4))
-          : compRect
+          ? Math.max(vv.top + 6, Math.round(cRect.top + 4))
+          : compRect && compRect.top > vv.top + sz + 20
             ? Math.round(compRect.top - sz + 5)
             : Math.round(cRect.bottom - sz - 8)
         const walkTargetX = fromRight
-          ? Math.max(cRect.left + 12, Math.round(cRect.right - sz - (useHeader ? 46 : 64)))
-          : Math.min(cRect.right - sz - 12, Math.round(cRect.left + (useHeader ? 46 : 64)))
+          ? Math.max(cRect.left + 12, Math.round(cRect.right - sz - (useHeader ? 42 : 58)))
+          : Math.min(cRect.right - sz - 12, Math.round(cRect.left + (useHeader ? 42 : 58)))
 
         wallPeekRef.current = true
         body.x = startX
@@ -857,16 +893,13 @@ function JdlxBuddy({
             sayFromPool(switchedRoom ? 'room_switch' : 'wall_peek_enter', 2100)
           }
           setPersonaPose('idle')
-          if (!useHeader && compRect) {
-            typingAnticRef.current = null
-          }
           onShelfRef.current = true
           setOnShelf(true)
           startMoveTo(curBody, walkTargetX, 'walk', entryY)
           startPhysicsLoop()
 
           // If Buddy walked out along the header, playfully slip off & climb back up once!
-          if (useHeader && roamingEnabled) {
+          if (useHeader && roamingEnabled && !keyboardOpenRef.current) {
             timersRef.current.headerSlip = setTimeout(() => {
               timersRef.current.headerSlip = null
               if (!isTypingRef.current && !perchedBubbleRef.current && !typingAnticRef.current) {
@@ -876,7 +909,10 @@ function JdlxBuddy({
           }
         }, switchedRoom ? 700 : 950)
       }
+
+      timersRef.current.wallPeekWait = setTimeout(startWallPeek, isWideViewport ? 40 : 340)
       return () => {
+        clearTimer('wallPeekWait')
         clearTimer('wallPeekWalk')
         clearTimer('headerSlip')
       }
@@ -885,6 +921,7 @@ function JdlxBuddy({
   }, [
     chatRoomActive,
     roomId,
+    isWideViewport,
     roamingEnabled,
     enabled,
     suppressed,
@@ -898,6 +935,31 @@ function JdlxBuddy({
     startHeaderSlipAndClimb,
     clearTimer,
   ])
+
+  // On mobile keyboard open inside chat room, keep Buddy cozy above composer (never off-screen!)
+  useEffect(() => {
+    if (!chatRoomActive || !keyboardOpen || !enabled || suppressed || !pageVisible) return
+    const compEl = composerRef?.current
+    const body = bodyRef.current
+    if (!compEl || !body || body.dragging || isThrownRef.current || body.stunState !== 'none') return
+    const vv = readViewportMetrics()
+    const r = compEl.getBoundingClientRect()
+    const sz = spriteSizeRef.current
+    if (r.top < vv.top + sz + 12 || r.top > vv.top + vv.h) return
+    const rimY = Math.round(r.top - sz + 5)
+    if (body.y < r.top - sz - 24 || body.y > r.top + 8) {
+      climbRef.current = null
+      setClimbProp(null)
+      perchedBubbleRef.current = null
+      const safeX = Math.round(clamp(body.x, Math.max(8, r.left + 44), Math.min(vv.left + vv.w - sz - 8, r.right - sz - 22)))
+      body.x = safeX
+      body.y = rimY
+      body.floorY = rimY
+      body.onGround = true
+      applyBodyDom()
+      setPersonaPose('peek')
+    }
+  }, [chatRoomActive, keyboardOpen, enabled, suppressed, pageVisible, composerRef, applyBodyDom])
 
   // Real-physics reaction when an outgoing SMS/message takes too long to send (or fails)
   const pendingSendId = sendStatusMeta?.pendingId ?? null
@@ -1482,30 +1544,32 @@ function JdlxBuddy({
     }
     if (chatRoomActive) return undefined
 
-    // Memorable first-impression "Hiii!" entrance on /login!
+    // Memorable two-beat welcome on EVERY /login visit (new & returning, mobile & desktop!):
+    // Beat 1: "Hiii! Me hun aapka buddy!" -> Beat 2: "Welcome to JDLX Chat! 👋"
     if (isLoginMode) {
       setPersonaPose('greet')
       if (enabled && !suppressed && pageVisible) {
-        const viewportW = typeof window !== 'undefined' ? window.innerWidth : 1280
-        const viewportH = typeof window !== 'undefined' ? window.innerHeight : 720
+        const vv = readViewportMetrics()
+        const viewportW = vv.w
+        const viewportH = vv.h
         const wideHero = viewportW >= 920 && viewportH >= 520
         const sz = viewportW >= 768 ? LOGIN_DESKTOP_SPRITE_PX : LOGIN_MOBILE_SPRITE_PX
-        const floorY = Math.max(48, viewportH - 18 - sz)
-        const targetX = wideHero ? Math.max(36, Math.round(viewportW * 0.5 - 305)) : 18
-        const targetY = wideHero ? Math.round(viewportH * 0.49) : floorY
+        const floorY = Math.max(48, vv.top + viewportH - (viewportW >= 768 ? 18 : 20) - sz)
+        const targetX = wideHero ? Math.max(36, Math.round(viewportW * 0.5 - 305)) : vv.left + 16
+        const targetY = wideHero ? Math.round(vv.top + viewportH * 0.49) : vv.top + 14
 
         if (motionEnabled && bodyRef.current) {
           const body = bodyRef.current
           loginHeroActiveRef.current = true
-          body.x = 6
-          body.y = wideHero ? Math.min(floorY, targetY + 42) : floorY
+          body.x = wideHero ? 6 : vv.left + 2
+          body.y = wideHero ? Math.min(floorY, targetY + 42) : vv.top + 52
           body.vx = 0
           body.vy = 0
           body.onGround = true
           body.facing = 'right'
           applyBodyDom()
           launchJumpTo(body, targetX, targetY, {
-            arcHeight: wideHero ? 56 : 36,
+            arcHeight: wideHero ? 56 : 24,
             floorYAfter: targetY,
             spin: false,
             crouchSec: 0,
@@ -1518,10 +1582,19 @@ function JdlxBuddy({
           setPersonaPose('greet')
           const curBody = bodyRef.current
           if (curBody) emitParticles('sparkle', curBody.x + sz / 2, curBody.y + sz / 2, 6)
-          sayFromPool('login_hi', 3400)
+          sayFromPool('login_hi', 2300)
+
+          timersRef.current.loginWelcomeBeat = setTimeout(() => {
+            timersRef.current.loginWelcomeBeat = null
+            if (bodyRef.current && !bodyRef.current.dragging && bodyRef.current.stunState === 'none') {
+              applyVerticalHop(bodyRef.current, -120)
+              startPhysicsLoop()
+              sayFromPool('login_welcome_line', 3200)
+            }
+          }, 2350)
         }, motionEnabled ? 620 : 120)
 
-        // After welcoming the user, hop gracefully down to the bottom ledge to roam!
+        // After welcoming the user, desktop hops to bottom ledge; mobile rests cleanly in top-left corner away from APK/footer!
         timersRef.current.loginHero = setTimeout(() => {
           timersRef.current.loginHero = null
           if (!loginHeroActiveRef.current) return
@@ -1534,12 +1607,13 @@ function JdlxBuddy({
             launchJumpTo(curBody, dropX, floorY, { arcHeight: 38, floorYAfter: floorY, crouchSec: 0.08 })
             startPhysicsLoop()
           } else {
-            setPersonaPose('idle')
+            setPersonaPose('sit_perch')
           }
-        }, 6800)
+        }, 7200)
       }
       return () => {
         clearTimer('persona')
+        clearTimer('loginWelcomeBeat')
         clearTimer('loginHero')
       }
     }
@@ -1687,36 +1761,42 @@ function JdlxBuddy({
     }
   }, [enabled, suppressed, pageVisible, isQuietMode, vibeEnabled, vibeStatus, resetActivity, clearTimer])
 
-  // Measure safe anchors, chat-room container, and roam ledges dynamically
+  // Measure safe anchors, chat-room container, and roam ledges dynamically (visualViewport-aware for APK/PWA)
   const measureLayout = useCallback(() => {
     if (typeof window === 'undefined') return
-    const viewportW = window.innerWidth || 390
-    const viewportH = window.innerHeight || 844
+    const vv = readViewportMetrics()
+    const viewportW = vv.w
+    const viewportH = vv.h
 
     if (isBottomLedgeMode) {
-      const sz = isVibeMode ? VIBE_SPRITE_PX : isLoginMode ? (viewportW >= 768 ? LOGIN_DESKTOP_SPRITE_PX : LOGIN_MOBILE_SPRITE_PX) : isQuietMode ? 32 : PAGE_SPRITE_PX
+      const sz = isVibeMode
+        ? (viewportW >= 768 ? VIBE_SPRITE_PX : VIBE_MOBILE_SPRITE_PX)
+        : isLoginMode
+          ? (viewportW >= 768 ? LOGIN_DESKTOP_SPRITE_PX : LOGIN_MOBILE_SPRITE_PX)
+          : isQuietMode ? 32 : PAGE_SPRITE_PX
       const safeBottom = isVibeMode
-        ? Math.max(82, 76 + (Number(adSpacerPx) || 0))
+        ? Math.max(viewportW >= 768 ? 82 : 94, (viewportW >= 768 ? 76 : 88) + (Number(adSpacerPx) || 0))
         : isQuietMode
           ? 18
           : Math.max(18, 16 + (Number(adSpacerPx) || 0))
-      const floorY = Math.max(48, viewportH - safeBottom - sz)
-      const minX = 12
-      const maxX = Math.max(minX, viewportW - sz - 12)
-      const perchX = isQuietMode ? maxX : 14
-      const canRoam = !isQuietMode && maxX - minX >= 110
+      const mobileLoginTop = isLoginMode && viewportW < 920
+      const floorY = mobileLoginTop ? vv.top + 14 : Math.max(vv.top + 48, vv.top + viewportH - safeBottom - sz)
+      const minX = vv.left + (mobileLoginTop ? 16 : 12)
+      const maxX = Math.max(minX, vv.left + viewportW - sz - (mobileLoginTop ? 68 : 12))
+      const perchX = isQuietMode ? maxX : (mobileLoginTop ? vv.left + 16 : vv.left + 14)
+      const canRoam = !isQuietMode && !mobileLoginTop && maxX - minX >= 110
       const next = {
         perchX,
         perchY: floorY,
         roamY: floorY,
-        headerBottom: 0,
+        headerBottom: vv.top,
         canRoam,
         minX,
         maxX,
-        roomLeft: 0,
-        roomRight: viewportW,
-        roomTop: 0,
-        roomBottom: viewportH,
+        roomLeft: vv.left,
+        roomRight: vv.left + viewportW,
+        roomTop: vv.top,
+        roomBottom: vv.top + viewportH,
         viewportW,
         viewportH,
       }
@@ -1741,13 +1821,13 @@ function JdlxBuddy({
 
     const sz = isWideViewport ? DESKTOP_SPRITE_PX : MOBILE_SPRITE_PX
     const perchX = anchorRect
-      ? Math.max(4, Math.min(viewportW - sz - 6, Math.round(anchorRect.right - 14)))
-      : 42
+      ? Math.max(vv.left + 4, Math.min(vv.left + viewportW - sz - 6, Math.round(anchorRect.right - 14)))
+      : vv.left + 42
     const perchY = anchorRect
-      ? Math.max(2, Math.round(anchorRect.top - 9))
-      : 4
-    const headerBottom = headerRect ? Math.round(headerRect.bottom) : 64
-    const roamY = Math.max(6, headerBottom - sz - 2)
+      ? Math.max(vv.top + 2, Math.round(anchorRect.top - 9))
+      : vv.top + 4
+    const headerBottom = headerRect ? Math.round(headerRect.bottom) : vv.top + 64
+    const roamY = Math.max(vv.top + 6, headerBottom - sz - 2)
 
     const bounds = computeSafeRoamBounds({
       leftEndX: leftRect?.right ?? 0,
@@ -1758,18 +1838,23 @@ function JdlxBuddy({
       isVibeRoute: false,
     })
 
+    const safeRoomLeft = msgRect ? Math.max(vv.left, Math.round(msgRect.left)) : vv.left
+    const safeRoomRight = msgRect ? Math.min(vv.left + viewportW, Math.round(msgRect.right)) : vv.left + viewportW
+    const safeRoomTop = msgRect ? Math.max(vv.top, Math.round(msgRect.top)) : headerBottom
+    const safeRoomBottom = msgRect ? Math.min(vv.top + viewportH, Math.round(msgRect.bottom)) : vv.top + viewportH - 72
+
     const next = {
       perchX,
       perchY,
       roamY,
       headerBottom,
-      canRoam: bounds.canRoam || (chatRoomActive && Boolean(msgRect && msgRect.width >= 120)),
+      canRoam: bounds.canRoam || (chatRoomActive && Boolean(safeRoomRight - safeRoomLeft >= 120)),
       minX: bounds.minX,
       maxX: bounds.maxX,
-      roomLeft: msgRect ? Math.round(msgRect.left) : 0,
-      roomRight: msgRect ? Math.round(msgRect.right) : viewportW,
-      roomTop: msgRect ? Math.round(msgRect.top) : headerBottom,
-      roomBottom: msgRect ? Math.round(msgRect.bottom) : viewportH - 72,
+      roomLeft: safeRoomLeft,
+      roomRight: safeRoomRight,
+      roomTop: safeRoomTop,
+      roomBottom: safeRoomBottom,
       viewportW,
       viewportH,
     }
@@ -1790,6 +1875,9 @@ function JdlxBuddy({
     measureLayout()
     const rafId = requestAnimationFrame(measureLayout)
     window.addEventListener('resize', measureLayout, { passive: true })
+    window.addEventListener('orientationchange', measureLayout, { passive: true })
+    window.visualViewport?.addEventListener?.('resize', measureLayout, { passive: true })
+    window.visualViewport?.addEventListener?.('scroll', measureLayout, { passive: true })
     let ro = null
     if (typeof ResizeObserver === 'function') {
       ro = new ResizeObserver(measureLayout)
@@ -1799,9 +1887,12 @@ function JdlxBuddy({
     return () => {
       cancelAnimationFrame(rafId)
       window.removeEventListener('resize', measureLayout)
+      window.removeEventListener('orientationchange', measureLayout)
+      window.visualViewport?.removeEventListener?.('resize', measureLayout)
+      window.visualViewport?.removeEventListener?.('scroll', measureLayout)
       ro?.disconnect()
     }
-  }, [enabled, suppressed, pageVisible, pageMode, chatRoomActive, isWideViewport, measureLayout, headerRef, messagesContainerRef])
+  }, [enabled, suppressed, pageVisible, pageMode, chatRoomActive, keyboardOpen, isWideViewport, measureLayout, headerRef, messagesContainerRef])
 
   // Keep body anchored cleanly at perch / bottom ledge (never overrides thrown/stunned Buddy!)
   useEffect(() => {
@@ -2138,7 +2229,7 @@ function JdlxBuddy({
     })
     if (!candidate) return undefined
 
-    const delayMs = candidate.id === 'first_launch' || candidate.id === 'login_welcome' ? 2800 : 500
+    const delayMs = candidate.id === 'first_launch' || candidate.id === 'login_welcome' ? 5800 : 500
     timersRef.current.hintOpen = setTimeout(() => {
       timersRef.current.hintOpen = null
       sessionShownRef.current[candidate.id] = true
@@ -2531,6 +2622,12 @@ function JdlxBuddy({
 
   const currentX = bodyRef.current?.x ?? layout.perchX
   const currentY = bodyRef.current?.y ?? layout.perchY
+  const speechAnchorX = speechCoords?.x ?? (currentX + spriteSize / 2)
+  const speechAnchorTop = speechCoords?.y ?? currentY
+  const speechAnchorBottom = speechCoords?.bottomY ?? (currentY + spriteSize)
+  const speechHalfW = Math.min(122, Math.floor(Math.max(120, layout.viewportW - 24) / 2))
+  const isMobileLoginTop = isLoginMode && layout.viewportW < 920 && speechAnchorTop < 120
+
   const tooltipRect = clampTooltipLeft({
     anchorCenterX: isLoginMode && loginHeroActiveRef.current && layout.viewportW >= 920
       ? Math.max(118, currentX - 108)
@@ -2539,19 +2636,24 @@ function JdlxBuddy({
     viewportWidth: layout.viewportW,
     marginPx: 12,
   })
-  const tooltipTop = isLoginMode && loginHeroActiveRef.current && layout.viewportW >= 920
-    ? Math.max(12, Math.min(layout.viewportH - 135, currentY + spriteSize + 10))
-    : (isBottomLedgeMode || currentY > layout.viewportH * 0.55)
-      ? Math.max(12, currentY - 122)
-      : Math.min(layout.viewportH - 130, Math.max(layout.headerBottom + 6, currentY + spriteSize + 8))
+  const tooltipTop = isMobileLoginTop
+    ? Math.max(12, currentY + spriteSize + 10)
+    : isLoginMode && loginHeroActiveRef.current && layout.viewportW >= 920
+      ? Math.max(12, Math.min(layout.viewportH - 135, currentY + spriteSize + 10))
+      : (isBottomLedgeMode || currentY > layout.viewportH * 0.55)
+        ? Math.max(12, currentY - 122)
+        : Math.min(layout.viewportH - 130, Math.max(layout.headerBottom + 6, currentY + spriteSize + 8))
 
-  // Viewport-clamped speech pill so slammed wall dialogue never clips off-screen
-  const speechAnchorX = speechCoords?.x ?? (currentX + spriteSize / 2)
-  const speechAnchorTop = speechCoords?.y ?? currentY
-  const speechAnchorBottom = speechCoords?.bottomY ?? (currentY + spriteSize)
-  const speechLeft = Math.round(clamp(speechAnchorX, 88, Math.max(88, layout.viewportW - 88)))
-  const speechAbove = speechAnchorTop > 76
-  const speechTop = speechAbove ? Math.max(8, speechAnchorTop - 32) : Math.min(layout.viewportH - 36, speechAnchorBottom + 6)
+  // Viewport-clamped speech pill so mobile & slammed-wall dialogue never clips off-screen
+  const speechLeft = isMobileLoginTop
+    ? Math.round(Math.min(layout.viewportW - speechHalfW - 64, Math.max(speechHalfW + 12, speechAnchorX + 92)))
+    : Math.round(clamp(speechAnchorX, speechHalfW + 12, Math.max(speechHalfW + 12, layout.viewportW - speechHalfW - 12)))
+  const speechAbove = !isMobileLoginTop && speechAnchorTop > 88
+  const speechTop = isMobileLoginTop
+    ? Math.max(14, speechAnchorTop + 10)
+    : speechAbove
+      ? Math.max(8, speechAnchorTop - 44)
+      : Math.min(layout.viewportH - 48, speechAnchorBottom + 8)
 
   const stateLabel =
     buddyState === 'fainted'
@@ -2569,7 +2671,7 @@ function JdlxBuddy({
                 : 'JDLX Buddy. Tap to play, triple-tap to flip, or grab and toss against walls!'
 
   return (
-    <div className="pointer-events-none fixed inset-0 z-[38]" aria-live="polite">
+    <div className="pointer-events-none fixed inset-0 z-[42]" aria-live="polite">
       {climbProp && (
         <div
           className="jb-climb-prop"
@@ -2655,7 +2757,7 @@ function JdlxBuddy({
         <span
           role="status"
           style={{ left: speechLeft, top: speechTop }}
-          className={`jb-touch-pop pointer-events-none fixed z-[39] max-w-[188px] truncate whitespace-nowrap rounded-full border px-2.5 py-1 text-[10.5px] font-bold shadow-md ${
+          className={`jb-touch-pop pointer-events-none fixed z-[43] max-w-[min(244px,calc(100vw-24px))] whitespace-normal rounded-2xl border px-3 py-1.5 text-center text-[10.5px] font-bold leading-snug shadow-md ${
             isLight
               ? 'border-amber-200 bg-white/95 text-slate-900'
               : 'border-amber-400/35 bg-[#171a21]/95 text-amber-200'
@@ -2669,7 +2771,7 @@ function JdlxBuddy({
         <div
           role="status"
           aria-label={activeHint.title}
-          className={`jb-tooltip pointer-events-auto fixed rounded-2xl border p-3 shadow-xl backdrop-blur-md ${
+          className={`jb-tooltip pointer-events-auto fixed z-[44] rounded-2xl border p-3 shadow-xl backdrop-blur-md ${
             isLight
               ? 'border-amber-200/90 bg-white/95 text-slate-900 shadow-slate-900/10'
               : 'border-amber-400/25 bg-[#15181f]/95 text-white shadow-black/50'

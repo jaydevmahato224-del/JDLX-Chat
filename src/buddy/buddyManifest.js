@@ -330,6 +330,9 @@ export const BUDDY_REACTIONS = Object.freeze({
   login_hi: [
     'Hiii! Me hun aapka buddy!',
   ],
+  login_welcome_line: [
+    'Welcome to JDLX Chat! 👋',
+  ],
   vibe_play: [
     'Play! Chalo vibe karte hain! 🎶',
     'Headphones ON! Mast lag raha hai! 🎧',

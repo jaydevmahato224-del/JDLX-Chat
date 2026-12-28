@@ -493,4 +493,6 @@ test('JdlxBuddySvg and BuddySettingsCard render cleanly with unique gradient IDs
   assert.ok(pickBuddyLine('climb_caught').length > 0)
   assert.ok(pickBuddyLine('climb_done').length > 0)
   assert.ok(pickBuddyLine('wall_peek_enter').length > 0)
+  assert.match(pickBuddyLine('login_hi'), /aapka buddy/i)
+  assert.match(pickBuddyLine('login_welcome_line'), /Welcome to JDLX Chat/i)
 })
