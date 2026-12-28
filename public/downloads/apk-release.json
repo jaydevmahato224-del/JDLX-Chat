@@ -1,28 +1,28 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.45",
-  "versionCode": 48,
+  "versionName": "1.2.46",
+  "versionCode": 49,
   "channel": "production",
-  "releaseTitle": "Vibe Search & Grid Polish, Default Home & Buffy Updates",
-  "releasedAt": "2026-12-28T10:46:10Z",
-  "sizeBytes": 4738924,
-  "sha256": "ea7b5dfc99af1fc6318258e9ba2cbf85c70d742883c8e721f7706c9b8d55f825",
+  "releaseTitle": "Buffy Surface & Search Reactions, Profile Emerge & Notification Tap Control",
+  "releasedAt": "2026-12-28T16:37:27Z",
+  "sizeBytes": 4757757,
+  "sha256": "e4afcc16863671a4f0d1fdd9fbf5aed7245b13a1c9f3db89251adbeeb16ef533",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
-  "summary": "Floating Vibe search history dropdown, default grid view on mobile, Default Home Page selector (Chats or Vibe) with a Buffy tip, companion renamed to Buffy, and Buddy physics and ringtone stability polish.",
+  "summary": "Buffy now perches on Vibe cards and profile bars, reacts with a magnifying glass across search bars, emerges from behind your avatar in Profile & Settings, uses more natural Hinglish lines and physics, plus a new On Notification Tap setting (Open chat or Default home).",
   "highlights": [
     {
-      "category": "Vibe Search History & Mobile Grid",
-      "description": "Search history now opens as a clean dropdown directly under the search bar and closes on outside tap, and Vibe defaults to grid view on mobile."
+      "category": "Buffy Surfaces, Search & Guiding",
+      "description": "Buffy understands visible Vibe cards and app controls, perches cleanly on them, reacts with a magnifying glass on any search bar without reading search text, and points directly to on-screen options during hints."
     },
     {
-      "category": "Default Home Page (Chats / Vibe)",
-      "description": "Choose Chats or Vibe as the app launch page in Vibe 3-dot settings, plus a one-time Buffy suggestion with a one-tap Set Vibe home action."
+      "category": "Profile & Settings Animation & Physics",
+      "description": "Opening Profile & Settings now brings Buffy out from behind your profile photo, lets Buffy sit on Display Name, Username, Bio, tabs, and footer bars, and fixes false throw/faint reactions on gentle drops or slips."
     },
     {
-      "category": "Buffy Rename & Companion Fixes",
-      "description": "Renamed the companion from Penguin to Buffy across settings, accessibility labels, About, and Terms, with smoother Buddy positioning and ringtone cleanup fixes."
+      "category": "Notification Tap Routing & Reliability",
+      "description": "Choose whether tapping a notification opens the chat directly or your Default home page (Chats or Vibe) while keeping calls and locked-chat protections intact, plus typing stop and room-read visibility refinements."
     }
   ]
 }
