@@ -983,9 +983,10 @@
   overflow: hidden;
 }
 .jb-overlay[data-vibe="true"] { z-index: 45; }
+.jb-overlay[data-vibe-sheet="true"] { z-index: 62; }
 .jb-overlay[data-profile="true"] { z-index: 52; }
 [data-buddy-emerge="behind"] .jb-ground { opacity: 0 !important; }
-.jdlx-vibe-page[data-expanded="true"] ~ .jb-overlay[data-vibe="true"] { visibility: hidden; }
+.jdlx-vibe-page[data-expanded="true"]:not([data-player-sheet="true"]) ~ .jb-overlay[data-vibe="true"] { visibility: hidden; }
 
 /* Physics-driven actor: NO CSS transform transition so 60fps rAF stays exact. */
 .jb-roam-track-actor {

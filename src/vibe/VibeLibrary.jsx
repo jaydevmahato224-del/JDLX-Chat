@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Clock3, Compass, Flame, History, Loader2, Play, Search, Trash2, X } from 'lucide-react'
+import { Clock3, Compass, Flame, Headphones, History, Loader2, Play, Search, Trash2, X } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { registerNativeBackHandler } from '../utils/nativeBackHandler'
 import VibeArtwork from './VibeArtwork'
@@ -7,6 +7,7 @@ import { clearVibePlays, removeVibeSearch, saveVibeSearch } from './vibeHistory'
 
 const sections = [
   ['explore', 'Explore', Compass],
+  ['audio', 'Audio', Headphones],
   ['recent', 'Recently played', Clock3],
   ['most', 'Most played', Flame],
 ]
@@ -14,7 +15,11 @@ const sections = [
 export function LibraryNav({ section, select }) {
   return <nav className="vd-library-nav" aria-label="Music library">
     {sections.map(([id, label, Icon]) => (
-      <button key={id} type="button" aria-pressed={section === id} onClick={() => select(id)}>
+      <button key={id} type="button" aria-pressed={section === id}
+        onClick={event => {
+          select(id)
+          event.currentTarget.scrollIntoView?.({ inline: 'nearest', block: 'nearest' })
+        }}>
         <Icon size={17} aria-hidden="true" />{label}
       </button>
     ))}
@@ -210,5 +215,26 @@ export function LibraryBanner({ uid, section, hasHistory, tracks, playAll, explo
       <button type="button" onClick={() => setConfirm(false)}>Cancel</button>
       <button type="button" onClick={clear}>Clear history</button>
     </div>}
+  </div>
+}
+
+export function AudioBanner({ tracks, playAll, explore, loading, error }) {
+  const empty = !tracks.length && !loading && !error
+  return <div className="vd-library-banner" data-section="audio">
+    <div className="vd-album-stack" aria-hidden="true">
+      {tracks.length ? tracks.slice(0, 3).map(track =>
+        <VibeArtwork key={track.id} src={track.cover_url} title={track.title} size="mini" />) : <Headphones size={30} />}
+    </div>
+    <div className="vd-library-copy">
+      <h2>Audio music</h2>
+      <p>{empty
+        ? 'No audio-only tracks are published yet. Songs without video will appear here once added.'
+        : 'Audio only — no video. Keeps playing in the background and while you chat.'}</p>
+    </div>
+    <div className="vd-library-actions">
+      {empty && <button type="button" className="vd-primary" onClick={explore}>Explore all</button>}
+      {playAll && tracks.length > 0 &&
+        <button type="button" className="vd-primary" onClick={playAll}><Play size={15} fill="currentColor" />Play all</button>}
+    </div>
   </div>
 }

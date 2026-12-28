@@ -6,7 +6,7 @@ import { mergeTracks } from './catalogue'
 const PAGE_SIZE = 24
 const empty = { tracks: [], loading: true, error: '', more: false, pending: false, page: 0 }
 
-export function useVibeCatalogue({ offline, closing }) {
+export function useVibeCatalogue({ offline, closing, audioOnly = false }) {
   const [categories, setCategories] = useState([])
   const [category, setCategory] = useState('all')
   const [input, setInput] = useState('')
@@ -15,6 +15,7 @@ export function useVibeCatalogue({ offline, closing }) {
   const [request, setRequest] = useState(null)
   const [result, setResult] = useState(empty)
   const youtubeEnabled = useChatStore(s => Boolean(s.featureFlags?.music_youtube))
+  const providerKey = audioOnly ? 'b2' : (youtubeEnabled ? 'b2,youtube' : 'default')
 
   useEffect(() => {
     const value = input.trim()
@@ -30,7 +31,7 @@ export function useVibeCatalogue({ offline, closing }) {
     }
     const ctrl = new AbortController()
     fetchVibeCategories({
-      providers: youtubeEnabled ? ['b2', 'youtube'] : undefined,
+      providers: audioOnly ? ['b2'] : youtubeEnabled ? ['b2', 'youtube'] : undefined,
       signal: ctrl.signal,
     }).then(items => {
       if (ctrl.signal.aborted) return
@@ -38,7 +39,7 @@ export function useVibeCatalogue({ offline, closing }) {
       setCategory(old => items.some(c => c.id === old) ? old : 'all')
     }).catch(() => { /* The all-tracks catalogue works without category metadata. */ })
     return () => ctrl.abort()
-  }, [offline, closing, reload, youtubeEnabled])
+  }, [offline, closing, reload, audioOnly, youtubeEnabled])
 
   // Every filter change starts a fresh generation, even if a previous page
   // finishes after cancellation. A failed append keeps the playable rows.
@@ -46,13 +47,13 @@ export function useVibeCatalogue({ offline, closing }) {
     if (closing || offline) return
     const ctrl = new AbortController()
     const page = request?.category === category && request?.query === query &&
-      request?.reload === reload && request?.youtubeEnabled === youtubeEnabled ? request.page : 1
+      request?.reload === reload && request?.providerKey === providerKey ? request.page : 1
     if (page === 1) setResult(empty)
     else setResult(old => ({ ...old, pending: true, appendError: '' }))
     fetchVibeTracks({
       q: query,
       categorySlug: category,
-      providers: youtubeEnabled ? ['b2', 'youtube'] : undefined,
+      providers: audioOnly ? ['b2'] : youtubeEnabled ? ['b2', 'youtube'] : undefined,
       page,
       limit: PAGE_SIZE,
       signal: ctrl.signal,
@@ -72,7 +73,7 @@ export function useVibeCatalogue({ offline, closing }) {
           : { ...old, pending: false, appendError: message })
       })
     return () => ctrl.abort()
-  }, [category, query, reload, offline, closing, request, youtubeEnabled])
+  }, [category, query, reload, offline, closing, request, audioOnly, youtubeEnabled, providerKey])
 
   const resetPages = () => setRequest(null)
   const select = id => {
@@ -97,7 +98,7 @@ export function useVibeCatalogue({ offline, closing }) {
     retry: () => setReload(n => n + 1),
     loadMore: () => {
       if (!result.pending && result.more && input.trim() === query) {
-        setRequest({ category, query, page: result.page + 1, reload, youtubeEnabled })
+        setRequest({ category, query, page: result.page + 1, reload, providerKey })
       }
     },
   }

@@ -360,3 +360,46 @@ def test_batch_routes_rbac_lookup_duplicates_and_pending_review_only(client, adm
         json={"items": [{"video_id": YT_3, "title": "T", "artist_name": "A"}]},
     )
     assert paused.status_code == 403
+
+    # Verify source_provider filter + full verify -> approve -> publish flow on imported YouTube track
+    yt_list = client.get(
+        "/api/vibe/admin/tracks?license_status=unverified&source_provider=youtube",
+        headers=admin_env["admin"],
+    )
+    assert yt_list.status_code == 200
+    yt_tracks = yt_list.get_json()["data"]["tracks"]
+    assert len(yt_tracks) == 3
+    assert all(t["source_provider"] == "youtube" for t in yt_tracks)
+    b2_list = client.get(
+        "/api/vibe/admin/tracks?license_status=unverified&source_provider=b2",
+        headers=admin_env["admin"],
+    )
+    assert b2_list.status_code == 200
+    assert b2_list.get_json()["data"]["tracks"] == []
+
+    target_id = yt_tracks[0]["id"]
+    ver = client.post(
+        f"/api/vibe/admin/tracks/{target_id}/verify-license",
+        headers=admin_env["admin"],
+        json={
+            "license_status": "verified",
+            "composition_verified": True,
+            "recording_verified": True,
+            "notes": "Manually reviewed official YouTube embed and rights.",
+            "permissions": {"stream": True},
+        },
+    )
+    assert ver.status_code == 200, ver.get_json()
+    app_res = client.post(
+        f"/api/vibe/admin/tracks/{target_id}/review",
+        headers=admin_env["admin"],
+        json={"action": "approve"},
+    )
+    assert app_res.status_code == 200, app_res.get_json()
+    pub_res = client.post(
+        f"/api/vibe/admin/tracks/{target_id}/review",
+        headers=admin_env["admin"],
+        json={"action": "publish"},
+    )
+    assert pub_res.status_code == 200, pub_res.get_json()
+    assert pub_res.get_json()["data"]["status"] == "published"

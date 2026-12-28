@@ -11,10 +11,13 @@ import {
   computeSurfacePerchSeat,
   computeTargetAwareTooltip,
   computeTargetHighlightBox,
+  computeVibeSheetSeat,
   findDropSurfacePerch,
   findHintTarget,
   findProfileDropSpot,
+  findVibeSheetDropSpot,
   getProfileSurfaceLinePool,
+  getVibeSheetLinePool,
   isSearchInputElement,
   pickAutonomousSurface,
   resolveProfileFieldFocus,
@@ -364,4 +367,50 @@ test('findProfileDropSpot snaps to Display Name, Username, Bio, Tabs, and Footer
     assert.ok(Array.isArray(BUDDY_REACTIONS[pool]) && BUDDY_REACTIONS[pool].length > 0, `Missing dialogue pool for ${key}`)
   }
   assert.ok(computeProfileSurfaceSeat(nameBar.getBoundingClientRect(), { feature: 'display_name', viewport, spriteSize: 56 }).x > 388)
+})
+
+test('computeVibeSheetSeat and findVibeSheetDropSpot keep Buddy clear of controls and tabs', () => {
+  const viewport = { left: 0, top: 0, w: 1280, h: 720 }
+  const sheetRect = { left: 428, right: 852, top: 80, bottom: 680, width: 424, height: 600 }
+  const artRect = { left: 536, right: 744, top: 150, bottom: 358, width: 208, height: 208 }
+  const queueHdrRect = { left: 444, right: 836, top: 146, bottom: 196, width: 392, height: 50 }
+
+  const rimSeat = computeVibeSheetSeat(sheetRect, { feature: 'vibe_player_sheet', viewport, spriteSize: 56 })
+  assert.equal(rimSeat.anchorMode, 'vibe_player_sheet')
+  assert.equal(rimSeat.y, 80 - 56 + 8)
+  assert.ok(rimSeat.x >= sheetRect.left + 14 && rimSeat.x + 56 <= sheetRect.right - 14)
+
+  // Low-top mobile sheet stays clamped inside viewport
+  const mobileSeat = computeVibeSheetSeat({ left: 0, right: 360, top: 20, bottom: 720, width: 360, height: 700 }, {
+    feature: 'vibe_player_sheet',
+    viewport: { left: 0, top: 0, w: 360, h: 740 },
+    spriteSize: 46,
+  })
+  assert.ok(mobileSeat.y >= 4)
+
+  const artEl = mockEl({ attrs: { 'data-buddy-surface': 'vibe_player_art' }, rect: artRect })
+  const queueHdrEl = mockEl({ attrs: { 'data-buddy-surface': 'vibe_player_queue_hdr' }, rect: queueHdrRect })
+  const sheetEl = {
+    ...mockEl({
+      attrs: { 'data-buddy-player-sheet': 'true', 'data-buddy-surface': 'vibe_player_sheet' },
+      rect: sheetRect,
+    }),
+    querySelectorAll: (sel) => (sel === '[data-buddy-surface]' ? [artEl, queueHdrEl] : []),
+  }
+  const doc = {
+    querySelector: (sel) => (sel === '[data-buddy-player-sheet="true"]' ? sheetEl : null),
+  }
+
+  const onArt = findVibeSheetDropSpot({ doc, dropX: 600, dropY: 112, viewport, spriteSize: 56 })
+  assert.equal(onArt?.feature, 'vibe_player_art')
+  assert.equal(onArt?.y, artRect.top - 56 + 8)
+
+  const onRim = findVibeSheetDropSpot({ doc, dropX: 760, dropY: 44, viewport, spriteSize: 56 })
+  assert.equal(onRim?.feature, 'vibe_player_sheet')
+  assert.equal(onRim?.y, sheetRect.top - 56 + 8)
+
+  for (const [feature, playing] of [['vibe_player_sheet', true], ['vibe_player_sheet', false], ['vibe_player_art', true], ['vibe_player_queue_hdr', true]]) {
+    const pool = getVibeSheetLinePool(feature, playing)
+    assert.ok(Array.isArray(BUDDY_REACTIONS[pool]) && BUDDY_REACTIONS[pool].length > 0, `Missing pool ${pool}`)
+  }
 })

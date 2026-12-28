@@ -19,7 +19,7 @@ import { notifyVibePlaylistsState, subscribeOpenVibePlaylists } from './vibePlay
 import { VibeYouTubeSlot } from './VibeYouTubeHost'
 import { formatDurationMs, getCategoryDisplayLabel } from './vibeHelpers'
 import { useVibeCatalogueState, vibePlayer } from './useVibePlayerStore'
-import { LibraryBanner, LibraryNav, SearchBox } from './VibeLibrary'
+import { AudioBanner, LibraryBanner, LibraryNav, SearchBox } from './VibeLibrary'
 import { useVibeHistory } from './useVibeHistory'
 import { useVibeCatalogue } from './useVibeCatalogue'
 import { loadYouTubeIframeApi } from './youtubePlayerAdapter'
@@ -78,17 +78,20 @@ function ActiveRoomBanner({ room, canQueue, pair }) {
   )
 }
 
-function CatalogueNotice({ offline, error, filtered, query, clear, retry }) {
+function CatalogueNotice({ offline, error, filtered, query, clear, retry, audioOnly = false }) {
   const Icon = offline ? WifiOff : error ? RefreshCw : filtered ? Search : Headphones
   return <div className="vd-notice" role={offline || error ? 'alert' : 'status'}>
     <div className="vd-notice-icon"><Icon size={26} /></div>
     <h2>{offline ? 'You are offline' : error ? 'Could not load music'
-      : filtered ? 'No matching tracks' : 'No music available yet'}</h2>
+      : filtered ? (audioOnly ? 'No matching audio tracks' : 'No matching tracks')
+        : (audioOnly ? 'No audio-only tracks yet' : 'No music available yet')}</h2>
     <p>{offline ? 'Your online stream will reload automatically once your connection returns.'
       : error || (filtered
         ? (query ? `Nothing matched “${query}”. Try a different title, artist, or clear your filters.`
-          : 'No tracks are available in this category right now.')
-        : 'New reviewed tracks will appear here as soon as they are published.')}</p>
+          : audioOnly ? 'No audio-only tracks are available in this category right now.'
+            : 'No tracks are available in this category right now.')
+        : audioOnly ? 'Normal music without video will appear here as soon as it is published.'
+          : 'New reviewed tracks will appear here as soon as they are published.')}</p>
     {offline ? null : error || !filtered
       ? <button type="button" className="vd-primary" onClick={retry}><RefreshCw size={16} /> Retry</button>
       : <button type="button" className="vd-primary" onClick={clear}>Clear filters</button>}
@@ -207,16 +210,17 @@ function VibeCatalogue({ uid, isLight = false, closing = false, onCatalogueScrol
   const room = useSocial(s => s.room)
   const roomBusy = useSocial(s => s.busy)
   const [section, setSection] = useState('explore')
-  const personal = section !== 'explore'
+  const isAudio = section === 'audio'
+  const personal = section === 'recent' || section === 'most'
   const youtubeEnabled = Boolean(flags?.music_youtube)
-  const history = useVibeHistory(uid, section, !closing && !offline, youtubeEnabled)
+  const history = useVibeHistory(uid, personal ? section : 'explore', !closing && !offline, youtubeEnabled)
   const socialUses = availableUses(flags)
   const pair = room?.mode === 'together'
   const hasMiniPlayer = !pair && Boolean(room || (currentTrack ? currentTrack.playback_provider !== 'youtube' : queue.length))
   const currentId = pair ? null : currentTrack?.id
   const playing = status === 'playing'
   const busy = status === 'loading' || status === 'buffering' || isRefreshingUrl
-  const catalogue = useVibeCatalogue({ offline, closing })
+  const catalogue = useVibeCatalogue({ offline, closing, audioOnly: isAudio })
   const { categories, query, category, input, clear, pending, more, loadMore, appendError } = catalogue
   const { tracks, loading, error, retry } = personal ? history : catalogue
   const selectSection = id => {
@@ -224,7 +228,7 @@ function VibeCatalogue({ uid, isLight = false, closing = false, onCatalogueScrol
     setSection(id)
   }
   const search = text => {
-    if (text.trim()) setSection('explore')
+    if (text.trim() && personal) setSection('explore')
     catalogue.search(text)
   }
   const recall = text => {
@@ -282,7 +286,7 @@ function VibeCatalogue({ uid, isLight = false, closing = false, onCatalogueScrol
   const trimmedInput = input.trim()
   const searching = trimmedInput !== query && Boolean(trimmedInput)
   const filtered = Boolean(query || category !== 'all')
-  const showSpotlight = !personal && !filtered
+  const showSpotlight = !personal && !isAudio && !filtered
   const activeCategoryLabel = category !== 'all'
     ? categories.find(item => item.id === category)?.label || category
     : ''
@@ -316,11 +320,12 @@ function VibeCatalogue({ uid, isLight = false, closing = false, onCatalogueScrol
   }
   const sectionTitle = query
     ? 'Search results'
-    : activeCategoryLabel || 'Explore'
+    : activeCategoryLabel || (isAudio ? 'Audio only' : 'Explore')
 
   return <section className="jdlx-vibe-page" data-theme={isLight ? 'light' : 'dark'}
     data-state={closing ? 'closing' : 'open'} data-has-player={hasMiniPlayer}
-    data-expanded={expanded} aria-labelledby="jdlx-vibe-heading" aria-hidden={closing || undefined} inert={closing}>
+    data-expanded={expanded} data-player-sheet={Boolean(sheetOpen && currentTrack) || undefined}
+    aria-labelledby="jdlx-vibe-heading" aria-hidden={closing || undefined} inert={closing}>
     <div className="jdlx-vibe-scroll" onScroll={onCatalogueScroll} inert={expanded}>
       <div className="vd-content">
         <header className="vd-header">
@@ -381,6 +386,10 @@ function VibeCatalogue({ uid, isLight = false, closing = false, onCatalogueScrol
           )}
 
           <LibraryNav section={section} select={selectSection} />
+          {isAudio && !offline && !error && !filtered && (
+            <AudioBanner tracks={tracks} playAll={!room ? playAll : null}
+              explore={() => selectSection('explore')} loading={loading} error={error} />
+          )}
           {personal && !offline && (
             <LibraryBanner key={section} uid={uid} section={section} tracks={tracks} hasHistory={history.hasHistory}
               playAll={!room ? playAll : null} explore={() => selectSection('explore')} loading={loading} error={error} />
@@ -436,10 +445,10 @@ function VibeCatalogue({ uid, isLight = false, closing = false, onCatalogueScrol
 
           {!personal && <CategoryRail catalogue={catalogue} />}
 
-          {offline || error ? <CatalogueNotice {...{ offline, error, filtered, query, clear, retry }} />
+          {offline || error ? <CatalogueNotice {...{ offline, error, filtered, query, clear, retry, audioOnly: isAudio }} />
             : loading ? <TrackSkeleton layout={layout} />
-            : tracks.length === 0 ? (personal ? null : <CatalogueNotice {...{ filtered, query, clear, retry }} />) : <>
-              <div className="vd-tracks" role="list" aria-label="Published music tracks">
+            : tracks.length === 0 ? ((personal || (isAudio && !filtered)) ? null : <CatalogueNotice {...{ filtered, query, clear, retry, audioOnly: isAudio }} />) : <>
+              <div className="vd-tracks" role="list" aria-label={isAudio ? 'Published audio-only music tracks' : 'Published music tracks'}>
                 {tracks.map(track => <TrackCard key={track.id} track={track} personal={personal}
                   current={track.id === currentId}
                   inRoom={Boolean(room && room.track_id === track.id)}

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import {
+  AlertTriangle,
   CheckCircle2,
   Download,
   ExternalLink,
@@ -794,6 +795,7 @@ export function VibeLicensesTab({ canVerify, canPublish = false, categories = []
   const [page, setPage] = useState(1)
   const [total, setTotal] = useState(0)
   const [filter, setFilter] = useState('unverified')
+  const [sourceFilter, setSourceFilter] = useState('')
   const [categoryFilter, setCategoryFilter] = useState('')
   const [searchInput, setSearchInput] = useState('')
   const [query, setQuery] = useState('')
@@ -802,7 +804,7 @@ export function VibeLicensesTab({ canVerify, canPublish = false, categories = []
   const [didLoad, setDidLoad] = useState(false)
   const [busyId, setBusyId] = useState('')
 
-  // Fast manual batch-verification state (always requires explicit admin confirmation)
+  // Fast manual batch-verification & publish state (always requires explicit alert confirmation)
   const [selectedIds, setSelectedIds] = useState(() => new Set())
   const [batchNotes, setBatchNotes] = useState('')
   const [batchOverrideNotes, setBatchOverrideNotes] = useState(false)
@@ -810,8 +812,16 @@ export function VibeLicensesTab({ canVerify, canPublish = false, categories = []
   const [batchCompOk, setBatchCompOk] = useState(false)
   const [batchRecOk, setBatchRecOk] = useState(false)
   const [batchBusy, setBatchBusy] = useState(false)
-  const [batchProgress, setBatchProgress] = useState({ done: 0, total: 0 })
+  const [batchLoadingAll, setBatchLoadingAll] = useState(false)
+  const [batchProgress, setBatchProgress] = useState({ done: 0, total: 0, verified: 0, published: 0, failed: 0 })
   const [batchResult, setBatchResult] = useState(null)
+  // Alert confirmation dialog state: { mode: 'verify'|'verify_publish'|'publish_only', scope: 'selected'|'all_matching', tracks: [] }
+  const [confirmModal, setConfirmModal] = useState(null)
+  const [modalNote, setModalNote] = useState('')
+  const [modalOverwrite, setModalOverwrite] = useState(false)
+  const [modalPreset, setModalPreset] = useState('stream')
+  const [modalCompOk, setModalCompOk] = useState(false)
+  const [modalRecOk, setModalRecOk] = useState(false)
   const batchCancelRef = useRef(false)
   const focusCardRef = useRef(null)
 
@@ -819,6 +829,7 @@ export function VibeLicensesTab({ canVerify, canPublish = false, categories = []
     setLoading(true)
     const res = await getVibeTracks({
       license_status: filter || undefined,
+      source_provider: sourceFilter || undefined,
       category_slug: categoryFilter || undefined,
       q: query || undefined,
       page,
@@ -827,7 +838,12 @@ export function VibeLicensesTab({ canVerify, canPublish = false, categories = []
     setLoading(false)
     setDidLoad(true)
     if (res.success) {
-      const nextTracks = res.data?.tracks || []
+      const rawTracks = res.data?.tracks || []
+      const nextTracks = sourceFilter === 'youtube'
+        ? rawTracks.filter((t) => t.source_provider === 'youtube')
+        : sourceFilter === 'b2'
+          ? rawTracks.filter((t) => t.source_provider !== 'youtube')
+          : rawTracks
       setTracks(nextTracks)
       setTotal(res.data?.total || 0)
       setSelectedIds((prev) => {
@@ -840,7 +856,19 @@ export function VibeLicensesTab({ canVerify, canPublish = false, categories = []
 
   useEffect(() => {
     load()
-  }, [filter, categoryFilter, query, page]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [filter, sourceFilter, categoryFilter, query, page]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!confirmModal) return undefined
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape' && !batchBusy && !batchLoadingAll) {
+        event.preventDefault()
+        setConfirmModal(null)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [confirmModal, batchBusy, batchLoadingAll])
 
   useEffect(() => {
     if (!focusTrackId || loading || !didLoad) return
@@ -884,7 +912,7 @@ export function VibeLicensesTab({ canVerify, canPublish = false, categories = []
 
   const runApprovePublish = async (trackId) => {
     const appRes = await reviewVibeTrack(trackId, { action: 'approve' })
-    if (!appRes.success && appRes.status !== 409) return appRes
+    if (!appRes.success) return appRes
     return reviewVibeTrack(trackId, { action: 'publish' })
   }
 
@@ -932,76 +960,209 @@ export function VibeLicensesTab({ canVerify, canPublish = false, categories = []
     load()
   }
 
-  const handleBatchVerify = async ({ alsoPublish = false } = {}) => {
-    const targets = tracks.filter((t) => selectedIds.has(t.id))
-    if (targets.length === 0) return
-    if (!batchCompOk || !batchRecOk) {
-      onNotify('error', 'Tick both composition and sound recording confirmations first.')
-      return
-    }
-    const cleanBatchNote = batchNotes.trim()
-    if (!cleanBatchNote && targets.some((t) => !String(getDraft(t).notes || '').trim())) {
-      onNotify('error', 'Add a verification note (applies to selected tracks missing notes).')
+  const openBulkModal = async ({ mode, scope = 'selected', prefillChecked = false }) => {
+    const resolvedMode = mode === 'verify_publish' && !canPublish ? 'verify' : mode
+    setModalNote(batchNotes)
+    setModalOverwrite(batchOverrideNotes)
+    setModalPreset(batchPreset)
+    setModalCompOk(Boolean(prefillChecked && batchCompOk))
+    setModalRecOk(Boolean(prefillChecked && batchRecOk))
+
+    if (scope === 'selected') {
+      const selected = tracks.filter((t) => selectedIds.has(t.id))
+      const chosen = resolvedMode === 'publish_only'
+        ? selected.filter((t) => t.status !== 'published')
+        : selected
+      if (chosen.length === 0) {
+        onNotify(
+          'error',
+          resolvedMode === 'publish_only' && selected.length > 0
+            ? 'Selected tracks are already published.'
+            : 'Select at least one track first.'
+        )
+        return
+      }
+      setConfirmModal({ mode: resolvedMode, scope: 'selected', tracks: chosen })
       return
     }
 
-    const perms = batchPreset === 'stream_listen'
+    // Fetch up to 500 matching tracks across pages for full bulk review
+    const requiredStatus = resolvedMode === 'publish_only' ? 'verified' : 'unverified'
+    setBatchLoadingAll(true)
+    const collected = []
+    const seen = new Set()
+    const maxItems = 500
+    let pageNum = 1
+    let fetchError = ''
+    while (collected.length < maxItems && pageNum <= 15) {
+      const res = await getVibeTracks({
+        license_status: requiredStatus,
+        source_provider: sourceFilter || undefined,
+        category_slug: categoryFilter || undefined,
+        q: query || undefined,
+        page: pageNum,
+        limit: 50,
+      })
+      if (!res.success) {
+        fetchError = res.error || 'Failed to load matching tracks.'
+        break
+      }
+      const rows = res.data?.tracks || []
+      if (rows.length === 0) break
+      for (const row of rows) {
+        if (seen.has(row.id)) continue
+        if (sourceFilter === 'youtube' && row.source_provider !== 'youtube') continue
+        if (sourceFilter === 'b2' && row.source_provider === 'youtube') continue
+        if (resolvedMode === 'publish_only' && row.status === 'published') continue
+        seen.add(row.id)
+        collected.push(row)
+        if (collected.length >= maxItems) break
+      }
+      const serverTotal = Number(res.data?.total || 0)
+      if (rows.length < 50 || (serverTotal > 0 && pageNum * 50 >= serverTotal)) break
+      pageNum += 1
+    }
+    setBatchLoadingAll(false)
+
+    if (fetchError && collected.length === 0) {
+      onNotify('error', fetchError)
+      return
+    }
+    if (collected.length === 0) {
+      onNotify('error', resolvedMode === 'publish_only'
+        ? 'No unpublished verified tracks matched the current filter.'
+        : 'No unverified tracks matched the current filter.')
+      return
+    }
+    setConfirmModal({
+      mode: resolvedMode,
+      scope: 'all_matching',
+      tracks: collected,
+      truncated: collected.length >= maxItems,
+    })
+  }
+
+  const executeConfirmedBulk = async () => {
+    if (!confirmModal) return
+    const { mode, tracks: targets } = confirmModal
+    const needsVerify = mode === 'verify' || mode === 'verify_publish'
+    const alsoPublish = mode === 'verify_publish' || mode === 'publish_only'
+    if (needsVerify && !canVerify) return
+    if (mode === 'publish_only' && !canPublish) return
+
+    if (needsVerify && (!modalCompOk || !modalRecOk)) {
+      onNotify('error', 'Tick both composition and sound recording confirmations first.')
+      return
+    }
+    const cleanBatchNote = modalNote.trim()
+    if (needsVerify && !cleanBatchNote && targets.some((t) => !String(getDraft(t).notes || '').trim())) {
+      onNotify('error', 'Add a verification note before continuing.')
+      return
+    }
+
+    const perms = modalPreset === 'stream_listen'
       ? { stream: true, reference: true, listen: true }
       : { stream: true }
+
+    setBatchNotes(modalNote)
+    setBatchOverrideNotes(modalOverwrite)
+    setBatchPreset(modalPreset)
 
     batchCancelRef.current = false
     setBatchBusy(true)
     setBatchResult(null)
-    setBatchProgress({ done: 0, total: targets.length })
+    setBatchProgress({ done: 0, total: targets.length, verified: 0, published: 0, failed: 0 })
     let verifiedCount = 0
     let publishedCount = 0
     let failedCount = 0
+    let abortedAuth = false
+    const processedIds = []
     const errors = []
 
     for (let i = 0; i < targets.length; i += 1) {
       if (batchCancelRef.current) break
       const track = targets[i]
-      const d = getDraft(track)
-      const noteToUse = batchOverrideNotes || !String(d.notes || '').trim() ? cleanBatchNote : d.notes
-      const res = await verifyVibeTrackLicense(track.id, {
-        license_status: 'verified',
-        composition_verified: true,
-        recording_verified: true,
-        rights_holder: d.rights_holder || track.artist_name || '',
-        notes: noteToUse,
-        permissions: perms,
-      })
-      if (!res.success) {
-        failedCount += 1
-        if (errors.length < 4) errors.push(`${track.title}: ${res.error}`)
-      } else {
-        verifiedCount += 1
-        if (alsoPublish && canPublish) {
-          const pubRes = await runApprovePublish(track.id)
-          if (pubRes.success) publishedCount += 1
-          else {
-            failedCount += 1
-            if (errors.length < 4) errors.push(`${track.title} (publish): ${pubRes.error}`)
+      let okForPublish = !needsVerify
+
+      if (needsVerify) {
+        const d = getDraft(track)
+        const noteToUse = modalOverwrite || !String(d.notes || '').trim() ? cleanBatchNote : d.notes
+        // Preserve existing timed-lyrics permission on audio tracks so bulk verify never wipes approved lyrics.
+        const rowPerms = track.permissions?.lyrics ? { ...perms, lyrics: true } : perms
+        const res = await verifyVibeTrackLicense(track.id, {
+          license_status: 'verified',
+          composition_verified: true,
+          recording_verified: true,
+          rights_holder: d.rights_holder || track.artist_name || '',
+          notes: noteToUse,
+          permissions: rowPerms,
+        })
+        if (!res.success) {
+          failedCount += 1
+          if (errors.length < 4) errors.push(`${track.title}: ${res.error}`)
+          if (res.status === 401 || res.status === 403) {
+            abortedAuth = true
+            batchCancelRef.current = true
+          }
+        } else {
+          verifiedCount += 1
+          processedIds.push(track.id)
+          okForPublish = true
+        }
+      }
+
+      if (okForPublish && alsoPublish && canPublish && !batchCancelRef.current) {
+        const pubRes = await runApprovePublish(track.id)
+        if (pubRes.success) {
+          publishedCount += 1
+          processedIds.push(track.id)
+        } else {
+          failedCount += 1
+          if (errors.length < 4) errors.push(`${track.title} (publish): ${pubRes.error}`)
+          if (pubRes.status === 401 || pubRes.status === 403) {
+            abortedAuth = true
+            batchCancelRef.current = true
           }
         }
       }
-      setBatchProgress({ done: i + 1, total: targets.length })
+
+      setBatchProgress({
+        done: i + 1,
+        total: targets.length,
+        verified: verifiedCount,
+        published: publishedCount,
+        failed: failedCount,
+      })
     }
 
     setBatchBusy(false)
+    setConfirmModal(null)
+    if (processedIds.length > 0) {
+      setDrafts((prev) => {
+        const next = { ...prev }
+        for (const id of processedIds) delete next[id]
+        return next
+      })
+    }
     setBatchResult({
+      mode,
       verifiedCount,
       publishedCount,
       failedCount,
       cancelled: batchCancelRef.current,
+      abortedAuth,
       errors,
     })
     clearSelection()
+    const summaryParts = []
+    if (needsVerify) summaryParts.push(`${verifiedCount} verified`)
+    if (alsoPublish) summaryParts.push(`${publishedCount} published`)
+    summaryParts.push(`${failedCount} failed`)
     onNotify(
-      verifiedCount > 0 ? 'success' : 'error',
-      alsoPublish
-        ? `Done: ${verifiedCount} verified, ${publishedCount} published, ${failedCount} failed.`
-        : `Done: ${verifiedCount} verified, ${failedCount} failed.`
+      abortedAuth ? 'error' : (verifiedCount > 0 || publishedCount > 0) ? 'success' : 'error',
+      abortedAuth
+        ? `Stopped (auth/permission error). ${summaryParts.join(', ')}.`
+        : `Done: ${summaryParts.join(', ')}.`
     )
     load()
   }
@@ -1016,14 +1177,44 @@ export function VibeLicensesTab({ canVerify, canPublish = false, categories = []
               Fast manual review — tick both composition &amp; sound recording rights individually or in selected batches. Total matching: <strong>{total}</strong>
             </p>
           </div>
-          {canVerify && tracks.length > 0 && (
+          {(canVerify || canPublish) && tracks.length > 0 && (
             <div className="flex flex-wrap gap-2">
-              <button type="button" className={BTN_SECONDARY} onClick={selectAllVisible} disabled={batchBusy}>
+              <button type="button" className={BTN_SECONDARY} onClick={selectAllVisible} disabled={batchBusy || batchLoadingAll}>
                 Select page ({tracks.length})
               </button>
               {selectedIds.size > 0 && (
-                <button type="button" className={BTN_SECONDARY} onClick={clearSelection} disabled={batchBusy}>
+                <button type="button" className={BTN_SECONDARY} onClick={clearSelection} disabled={batchBusy || batchLoadingAll}>
                   Clear ({selectedIds.size})
+                </button>
+              )}
+              {canVerify && filter === 'unverified' && (
+                <button
+                  type="button"
+                  className={BTN_SECONDARY}
+                  disabled={batchBusy || batchLoadingAll || loading}
+                  onClick={() => openBulkModal({ mode: 'verify', scope: 'all_matching' })}
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" /> {batchLoadingAll ? 'Loading…' : `Bulk Verify All${total > 0 ? ` (${Math.min(total, 500)})` : ''}`}
+                </button>
+              )}
+              {canVerify && canPublish && filter === 'unverified' && (
+                <button
+                  type="button"
+                  className={BTN_PRIMARY}
+                  disabled={batchBusy || batchLoadingAll || loading}
+                  onClick={() => openBulkModal({ mode: 'verify_publish', scope: 'all_matching' })}
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" /> {batchLoadingAll ? 'Loading…' : `Bulk Verify & Publish All${total > 0 ? ` (${Math.min(total, 500)})` : ''}`}
+                </button>
+              )}
+              {canPublish && filter === 'verified' && (
+                <button
+                  type="button"
+                  className={BTN_PRIMARY}
+                  disabled={batchBusy || batchLoadingAll || loading}
+                  onClick={() => openBulkModal({ mode: 'publish_only', scope: 'all_matching' })}
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" /> {batchLoadingAll ? 'Loading…' : 'Bulk Publish All Verified'}
                 </button>
               )}
             </div>
@@ -1036,7 +1227,7 @@ export function VibeLicensesTab({ canVerify, canPublish = false, categories = []
             setQuery(searchInput.trim())
             setPage(1)
           }}
-          className="grid grid-cols-1 sm:grid-cols-[1fr_170px_150px_auto] gap-2"
+          className="grid grid-cols-1 sm:grid-cols-[1fr_140px_160px_145px_auto] gap-2"
         >
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -1047,6 +1238,16 @@ export function VibeLicensesTab({ canVerify, canPublish = false, categories = []
               onChange={(e) => setSearchInput(e.target.value)}
             />
           </div>
+          <select
+            className={`${INPUT_CLS} !py-1.5 text-xs`}
+            value={sourceFilter}
+            onChange={(e) => { setSourceFilter(e.target.value); setPage(1) }}
+            aria-label="Filter by source"
+          >
+            <option value="">All sources</option>
+            <option value="youtube">YouTube only</option>
+            <option value="b2">Audio / B2 only</option>
+          </select>
           <select
             className={`${INPUT_CLS} !py-1.5 text-xs`}
             value={categoryFilter}
@@ -1077,70 +1278,85 @@ export function VibeLicensesTab({ canVerify, canPublish = false, categories = []
       {batchResult && (
         <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/10 p-3.5 text-xs text-emerald-200 space-y-1">
           <p className="font-black">
-            {batchResult.cancelled ? 'Batch stopped — saved so far:' : 'Batch verification complete:'}{' '}
-            {batchResult.verifiedCount} verified
-            {batchResult.publishedCount > 0 ? ` · ${batchResult.publishedCount} published` : ''}
+            {batchResult.abortedAuth
+              ? 'Batch stopped (auth/permission error) — saved so far:'
+              : batchResult.cancelled
+                ? 'Batch stopped — saved so far:'
+                : batchResult.mode === 'publish_only'
+                  ? 'Batch publish complete:'
+                  : 'Batch verification complete:'}{' '}
+            {batchResult.mode !== 'publish_only' ? `${batchResult.verifiedCount} verified` : ''}
+            {batchResult.mode !== 'publish_only' && batchResult.publishedCount > 0 ? ' · ' : ''}
+            {(batchResult.mode === 'publish_only' || batchResult.publishedCount > 0) ? `${batchResult.publishedCount} published` : ''}
             {batchResult.failedCount > 0 ? ` · ${batchResult.failedCount} failed` : ''}
           </p>
           {batchResult.errors.length > 0 && <p className="text-amber-300">{batchResult.errors.join(' | ')}</p>}
         </div>
       )}
 
-      {canVerify && selectedIds.size > 0 && (
+      {(canVerify || canPublish) && selectedIds.size > 0 && (
         <div className="sticky top-2 z-20 rounded-2xl border border-amber-400/40 bg-[#14171c]/95 backdrop-blur-md p-4 shadow-xl space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-sm font-black text-amber-300">
-              Fast Verify Selected ({selectedIds.size} track{selectedIds.size === 1 ? '' : 's'})
+              {filter === 'verified'
+                ? `Selected Verified Tracks (${selectedIds.size})`
+                : `Fast Verify Selected (${selectedIds.size} track${selectedIds.size === 1 ? '' : 's'})`}
             </p>
-            <div className="flex flex-wrap gap-1.5">
-              <button
-                type="button"
-                className={batchPreset === 'stream' ? BTN_PRIMARY : BTN_SECONDARY}
-                onClick={() => setBatchPreset('stream')}
-                disabled={batchBusy}
-              >
-                Streaming only
-              </button>
-              <button
-                type="button"
-                className={batchPreset === 'stream_listen' ? BTN_PRIMARY : BTN_SECONDARY}
-                onClick={() => setBatchPreset('stream_listen')}
-                disabled={batchBusy}
-              >
-                Streaming + Listen Together
-              </button>
-            </div>
+            {canVerify && filter !== 'verified' && (
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  className={batchPreset === 'stream' ? BTN_PRIMARY : BTN_SECONDARY}
+                  onClick={() => setBatchPreset('stream')}
+                  disabled={batchBusy}
+                >
+                  Streaming only
+                </button>
+                <button
+                  type="button"
+                  className={batchPreset === 'stream_listen' ? BTN_PRIMARY : BTN_SECONDARY}
+                  onClick={() => setBatchPreset('stream_listen')}
+                  disabled={batchBusy}
+                >
+                  Streaming + Listen Together
+                </button>
+              </div>
+            )}
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-[1fr_auto] gap-2 items-center">
-            <input
-              className={`${INPUT_CLS} !py-1.5 text-xs`}
-              placeholder="Verification note for selected tracks (e.g. Manually reviewed official embed & license proof)"
-              value={batchNotes}
-              onChange={(e) => setBatchNotes(e.target.value)}
-              disabled={batchBusy}
-            />
-            <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer shrink-0">
-              <input
-                type="checkbox"
-                checked={batchOverrideNotes}
-                onChange={(e) => setBatchOverrideNotes(e.target.checked)}
-                disabled={batchBusy}
-              />
-              <span>Overwrite existing notes</span>
-            </label>
-          </div>
+          {canVerify && filter !== 'verified' && (
+            <>
+              <div className="grid grid-cols-1 md:grid-cols-[1fr_auto] gap-2 items-center">
+                <input
+                  className={`${INPUT_CLS} !py-1.5 text-xs`}
+                  placeholder="Verification note for selected tracks (e.g. Manually reviewed official embed & license proof)"
+                  value={batchNotes}
+                  onChange={(e) => setBatchNotes(e.target.value)}
+                  disabled={batchBusy}
+                />
+                <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer shrink-0">
+                  <input
+                    type="checkbox"
+                    checked={batchOverrideNotes}
+                    onChange={(e) => setBatchOverrideNotes(e.target.checked)}
+                    disabled={batchBusy}
+                  />
+                  <span>Overwrite existing notes</span>
+                </label>
+              </div>
 
-          <div className="flex flex-col sm:flex-row sm:flex-wrap gap-2 sm:gap-4 text-xs text-slate-200">
-            <label className="inline-flex items-center gap-2 cursor-pointer">
-              <input type="checkbox" checked={batchCompOk} onChange={(e) => setBatchCompOk(e.target.checked)} disabled={batchBusy} />
-              <span>Composition rights verified for selected</span>
-            </label>
-            <label className="inline-flex items-center gap-2 cursor-pointer">
-              <input type="checkbox" checked={batchRecOk} onChange={(e) => setBatchRecOk(e.target.checked)} disabled={batchBusy} />
-              <span>Sound recording rights verified for selected</span>
-            </label>
-          </div>
+              <div className="flex flex-col sm:flex-row sm:flex-wrap gap-2 sm:gap-4 text-xs text-slate-200">
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input type="checkbox" checked={batchCompOk} onChange={(e) => setBatchCompOk(e.target.checked)} disabled={batchBusy} />
+                  <span>Composition rights verified for selected</span>
+                </label>
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input type="checkbox" checked={batchRecOk} onChange={(e) => setBatchRecOk(e.target.checked)} disabled={batchBusy} />
+                  <span>Sound recording rights verified for selected</span>
+                </label>
+              </div>
+            </>
+          )}
 
           {batchBusy && (
             <div className="space-y-1">
@@ -1157,27 +1373,244 @@ export function VibeLicensesTab({ canVerify, canPublish = false, categories = []
           )}
 
           <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              className={BTN_SECONDARY}
-              disabled={batchBusy || !batchCompOk || !batchRecOk}
-              onClick={() => handleBatchVerify({ alsoPublish: false })}
-            >
-              <ShieldCheck className="w-3.5 h-3.5" /> Verify Selected ({selectedIds.size})
-            </button>
-            {canPublish && (
+            {canVerify && filter !== 'verified' && (
+              <button
+                type="button"
+                className={BTN_SECONDARY}
+                disabled={batchBusy || batchLoadingAll}
+                onClick={() => openBulkModal({ mode: 'verify', scope: 'selected', prefillChecked: true })}
+              >
+                <ShieldCheck className="w-3.5 h-3.5" /> Verify Selected ({selectedIds.size})
+              </button>
+            )}
+            {canVerify && canPublish && filter !== 'verified' && (
               <button
                 type="button"
                 className={BTN_PRIMARY}
-                disabled={batchBusy || !batchCompOk || !batchRecOk}
-                onClick={() => handleBatchVerify({ alsoPublish: true })}
+                disabled={batchBusy || batchLoadingAll}
+                onClick={() => openBulkModal({ mode: 'verify_publish', scope: 'selected', prefillChecked: true })}
               >
                 <CheckCircle2 className="w-3.5 h-3.5" /> Verify &amp; Publish Selected ({selectedIds.size})
+              </button>
+            )}
+            {canPublish && filter === 'verified' && (
+              <button
+                type="button"
+                className={BTN_PRIMARY}
+                disabled={batchBusy || batchLoadingAll}
+                onClick={() => openBulkModal({ mode: 'publish_only', scope: 'selected' })}
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" /> Publish Selected ({selectedIds.size})
               </button>
             )}
           </div>
         </div>
       )}
+
+      {confirmModal && (() => {
+        const needsVerify = confirmModal.mode === 'verify' || confirmModal.mode === 'verify_publish'
+        const alsoPublish = confirmModal.mode === 'verify_publish' || confirmModal.mode === 'publish_only'
+        const ytCount = confirmModal.tracks.filter((t) => t.source_provider === 'youtube').length
+        const needsNoteError = needsVerify && !modalNote.trim() && confirmModal.tracks.some((t) => !String(getDraft(t).notes || '').trim())
+        const canConfirm = !batchBusy && (!needsVerify || (modalCompOk && modalRecOk && !needsNoteError))
+        const title = confirmModal.mode === 'verify_publish'
+          ? 'Confirm Bulk Verify & Publish'
+          : confirmModal.mode === 'publish_only'
+            ? 'Confirm Bulk Publish'
+            : 'Confirm Bulk Verification'
+        const preview = confirmModal.tracks.slice(0, 5)
+        const moreCount = Math.max(0, confirmModal.tracks.length - preview.length)
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="bulk-verify-alert-title"
+            onClick={(e) => {
+              if (e.target === e.currentTarget && !batchBusy) setConfirmModal(null)
+            }}
+          >
+            <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl border border-amber-400/40 bg-[#12151b] p-5 shadow-2xl space-y-4">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-start gap-3">
+                  <span className="mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-500/15 text-amber-300 border border-amber-400/30">
+                    <AlertTriangle className="h-5 w-5" />
+                  </span>
+                  <div>
+                    <h4 id="bulk-verify-alert-title" className="text-base font-black text-white">
+                      {title}
+                    </h4>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      {confirmModal.tracks.length} track{confirmModal.tracks.length === 1 ? '' : 's'}
+                      {ytCount > 0 ? ` (${ytCount} YouTube)` : ''}
+                      {confirmModal.scope === 'all_matching' ? ' · all matching current filters' : ' · selected'}
+                      {confirmModal.truncated ? ' (capped at 500 per run)' : ''}
+                    </p>
+                  </div>
+                </div>
+                {!batchBusy && (
+                  <button
+                    type="button"
+                    className="rounded-lg p-1 text-slate-400 hover:bg-white/10 hover:text-white cursor-pointer"
+                    aria-label="Close confirmation"
+                    onClick={() => setConfirmModal(null)}
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                )}
+              </div>
+
+              <div className="rounded-xl border border-amber-400/35 bg-amber-500/10 p-3 text-xs text-amber-100 leading-relaxed space-y-1.5">
+                <p className="font-black text-amber-300">Rights &amp; Policy Alert</p>
+                <p>
+                  {needsVerify
+                    ? 'A YouTube video being embeddable does NOT automatically grant copyright or distribution rights. By continuing, you confirm you manually reviewed these tracks and take responsibility for composition rights, sound recording rights, YouTube API ToS, and Play Store compliance.'
+                    : 'These verified tracks will be approved and published live to JDLX Vibe listeners immediately.'}
+                </p>
+                {confirmModal.mode === 'publish_only' && confirmModal.tracks.some((t) => !t.permissions?.stream) && (
+                  <p className="text-rose-200 font-bold">
+                    Note: {confirmModal.tracks.filter((t) => !t.permissions?.stream).length} track(s) have On-demand streaming unchecked and will stay hidden from listeners until enabled.
+                  </p>
+                )}
+              </div>
+
+              <div className="rounded-xl border border-white/10 bg-[#0a0c0f] p-3 text-xs text-slate-300 space-y-1">
+                <p className="font-bold text-slate-200">Preview:</p>
+                {preview.map((item) => (
+                  <p key={item.id} className="truncate text-slate-400">
+                    • {item.title} {item.source_provider === 'youtube' ? '(YouTube)' : '(Audio)'}
+                  </p>
+                ))}
+                {moreCount > 0 && (
+                  <p className="text-slate-500">…and {moreCount} more track{moreCount === 1 ? '' : 's'}</p>
+                )}
+              </div>
+
+              {needsVerify && !batchBusy && (
+                <div className="space-y-3">
+                  {canPublish && (
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        className={confirmModal.mode === 'verify' ? BTN_PRIMARY : BTN_SECONDARY}
+                        onClick={() => setConfirmModal((prev) => ({ ...prev, mode: 'verify' }))}
+                      >
+                        Verify only
+                      </button>
+                      <button
+                        type="button"
+                        className={confirmModal.mode === 'verify_publish' ? BTN_PRIMARY : BTN_SECONDARY}
+                        onClick={() => setConfirmModal((prev) => ({ ...prev, mode: 'verify_publish' }))}
+                      >
+                        Verify &amp; Publish live
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      className={modalPreset === 'stream' ? BTN_PRIMARY : BTN_SECONDARY}
+                      onClick={() => setModalPreset('stream')}
+                    >
+                      Streaming only
+                    </button>
+                    <button
+                      type="button"
+                      className={modalPreset === 'stream_listen' ? BTN_PRIMARY : BTN_SECONDARY}
+                      onClick={() => setModalPreset('stream_listen')}
+                    >
+                      Streaming + Listen Together
+                    </button>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <input
+                      className={`${INPUT_CLS} !py-2 text-xs`}
+                      placeholder="Required verification note (e.g. Manually reviewed official YouTube embeds)"
+                      value={modalNote}
+                      onChange={(e) => setModalNote(e.target.value)}
+                    />
+                    <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={modalOverwrite}
+                        onChange={(e) => setModalOverwrite(e.target.checked)}
+                      />
+                      <span>Overwrite existing notes on these tracks</span>
+                    </label>
+                  </div>
+
+                  <div className="space-y-2 rounded-xl border border-white/10 bg-white/[0.03] p-3 text-xs text-slate-200">
+                    <label className="flex items-start gap-2 cursor-pointer">
+                      <input type="checkbox" className="mt-0.5 shrink-0" checked={modalCompOk} onChange={(e) => setModalCompOk(e.target.checked)} />
+                      <span>I confirm <strong>composition rights</strong> (lyrics/melody) are verified for these {confirmModal.tracks.length} tracks.</span>
+                    </label>
+                    <label className="flex items-start gap-2 cursor-pointer">
+                      <input type="checkbox" className="mt-0.5 shrink-0" checked={modalRecOk} onChange={(e) => setModalRecOk(e.target.checked)} />
+                      <span>I confirm <strong>sound recording rights</strong> are verified for these {confirmModal.tracks.length} tracks.</span>
+                    </label>
+                  </div>
+                </div>
+              )}
+
+              {batchBusy && (
+                <div className="space-y-2 rounded-xl border border-amber-400/25 bg-amber-500/5 p-3">
+                  <div className="flex items-center justify-between text-xs text-amber-300 font-bold">
+                    <span>Processing {batchProgress.done} / {batchProgress.total}…</span>
+                    <button
+                      type="button"
+                      className="text-rose-300 hover:underline cursor-pointer"
+                      onClick={() => { batchCancelRef.current = true }}
+                    >
+                      Stop
+                    </button>
+                  </div>
+                  <div className="h-2 rounded-full bg-white/10 overflow-hidden">
+                    <div
+                      className="h-full bg-amber-400 transition-all"
+                      style={{ width: `${batchProgress.total ? Math.round((batchProgress.done / batchProgress.total) * 100) : 0}%` }}
+                    />
+                  </div>
+                  <p className="text-[11px] text-slate-300">
+                    {needsVerify ? `${batchProgress.verified} verified · ` : ''}
+                    {alsoPublish ? `${batchProgress.published} published · ` : ''}
+                    {batchProgress.failed} failed
+                  </p>
+                </div>
+              )}
+
+              <div className="flex flex-wrap justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  className={BTN_SECONDARY}
+                  disabled={batchBusy}
+                  onClick={() => setConfirmModal(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className={BTN_PRIMARY}
+                  disabled={!canConfirm}
+                  onClick={executeConfirmedBulk}
+                >
+                  {alsoPublish ? <CheckCircle2 className="w-3.5 h-3.5" /> : <ShieldCheck className="w-3.5 h-3.5" />}
+                  <span>
+                    {batchBusy
+                      ? 'Working…'
+                      : confirmModal.mode === 'verify_publish'
+                        ? `Confirm Verify & Publish (${confirmModal.tracks.length})`
+                        : confirmModal.mode === 'publish_only'
+                          ? `Confirm Publish (${confirmModal.tracks.length})`
+                          : `Confirm Verify (${confirmModal.tracks.length})`}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )
+      })()}
 
       {(page > 1 || total > 30) && (
         <div className="flex items-center gap-4 text-sm">

@@ -909,3 +909,154 @@ export function findProfileDropSpot({
     ...seat,
   }
 }
+
+const VIBE_SHEET_SURFACE_PRIORITY = Object.freeze({
+  vibe_player_art: { priority: 4, avoidTopRightPx: 8 },
+  vibe_player_controls: { priority: 3, avoidTopRightPx: 8 },
+  vibe_player_queue_hdr: { priority: 3, avoidTopRightPx: 14 },
+  vibe_player_sheet: { priority: 1, avoidTopRightPx: 54 },
+})
+
+/**
+ * Computes a comfortable perch on the top rim of VibePlayerSheet that stays
+ * completely clear of the left minimize button, centered Now Playing/Queue
+ * switcher, right close button, and YouTube iframe slot.
+ */
+export function computeVibeSheetSeat(sheetRect, {
+  feature = 'vibe_player_sheet',
+  preferX = null,
+  viewport = { left: 0, top: 0, w: 390, h: 844 },
+  spriteSize = 56,
+} = {}) {
+  if (!isRectFinite(sheetRect)) return null
+  const vpLeft = viewport.left ?? 0
+  const vpTop = viewport.top ?? 0
+  const vpW = Math.max(240, viewport.w || 390)
+  const vpH = Math.max(320, viewport.h || 844)
+  const minX = vpLeft + 6
+  const maxX = Math.max(minX, vpLeft + vpW - spriteSize - 6)
+  const minY = vpTop + 4
+  const maxY = Math.max(minY, vpTop + vpH - spriteSize - 6)
+
+  const meta = VIBE_SHEET_SURFACE_PRIORITY[feature] || VIBE_SHEET_SURFACE_PRIORITY.vibe_player_sheet
+  const hasTopRoom = sheetRect.top - vpTop >= spriteSize - 6
+
+  if (feature === 'vibe_player_art') {
+    const artMinX = sheetRect.left + 6
+    const artMaxX = Math.max(artMinX, sheetRect.right - spriteSize - 6)
+    const rawX = Number.isFinite(preferX)
+      ? preferX
+      : sheetRect.right - spriteSize - 4
+    const x = Math.round(clampNum(clampNum(rawX, artMinX, artMaxX), minX, maxX))
+    const y = Math.round(clampNum(sheetRect.top - spriteSize + 8, minY, maxY))
+    const facing = x + spriteSize / 2 >= sheetRect.left + sheetRect.width / 2 ? 'left' : 'right'
+    return { x, y, facing, offsetX: x - sheetRect.left, anchorMode: feature }
+  }
+
+  if (feature === 'vibe_player_controls' || feature === 'vibe_player_queue_hdr') {
+    const barMinX = sheetRect.left + 8
+    const barMaxX = Math.max(barMinX, sheetRect.right - spriteSize - meta.avoidTopRightPx)
+    const rawX = Number.isFinite(preferX)
+      ? preferX
+      : sheetRect.right - spriteSize - meta.avoidTopRightPx
+    const x = Math.round(clampNum(clampNum(rawX, barMinX, barMaxX), minX, maxX))
+    const y = Math.round(clampNum(sheetRect.top - spriteSize + 6, minY, maxY))
+    const facing = x + spriteSize / 2 >= sheetRect.left + sheetRect.width / 2 ? 'left' : 'right'
+    return { x, y, facing, offsetX: x - sheetRect.left, anchorMode: feature }
+  }
+
+  // Default: perch gracefully on the top-right rim edge of the card (clear of close button & tabs)
+  const rimMinX = sheetRect.left + 14
+  const rimMaxX = Math.max(rimMinX, sheetRect.right - spriteSize - 14)
+  const defaultRimX = sheetRect.right - spriteSize - 18
+  const rawX = Number.isFinite(preferX) ? preferX : defaultRimX
+  const x = Math.round(clampNum(clampNum(rawX, rimMinX, rimMaxX), minX, maxX))
+  const y = hasTopRoom
+    ? Math.round(clampNum(sheetRect.top - spriteSize + 8, minY, maxY))
+    : Math.round(clampNum(sheetRect.top + 8, minY, maxY))
+  const facing = x + spriteSize / 2 >= sheetRect.left + sheetRect.width / 2 ? 'left' : 'right'
+  return { x, y, facing, offsetX: x - sheetRect.left, anchorMode: 'vibe_player_sheet' }
+}
+
+/**
+ * Resolves the exact visible VibePlayerSheet perch under a manual drop
+ * (card rim, hero artwork, controls bar, or queue header).
+ */
+export function findVibeSheetDropSpot({
+  doc,
+  dropX = 0,
+  dropY = 0,
+  viewport = { left: 0, top: 0, w: 390, h: 844 },
+  spriteSize = 56,
+} = {}) {
+  if (!doc || typeof doc.querySelector !== 'function') return null
+  const sheet = doc.querySelector('[data-buddy-player-sheet="true"]')
+  if (!sheet) return null
+  const sheetRect = sheet.getBoundingClientRect?.()
+  if (!isRectFinite(sheetRect)) return null
+
+  const centerX = dropX + spriteSize / 2
+  const footY = dropY + spriteSize
+  const candidates = []
+
+  const inner = sheet.querySelectorAll?.('[data-buddy-surface]') || []
+  for (let i = 0; i < inner.length; i += 1) {
+    const el = inner[i]
+    const rawKey = String(el?.getAttribute?.('data-buddy-surface') || '')
+    const meta = VIBE_SHEET_SURFACE_PRIORITY[rawKey]
+    if (!meta || rawKey === 'vibe_player_sheet') continue
+    if (!isElementVisibleForBuddy(el, { minWidth: spriteSize + 10, minHeight: 24 })) continue
+    const rect = el.getBoundingClientRect()
+    if (!isRectFinite(rect)) continue
+    const insideX = centerX >= rect.left - 18 && centerX <= rect.right + 18
+    const nearRim = footY >= rect.top - 52 && dropY <= rect.top + Math.min(44, rect.height * 0.45)
+    if (!insideX || !nearRim) continue
+    candidates.push({
+      el,
+      rect,
+      feature: rawKey,
+      dist: Math.abs(footY - rect.top),
+      priority: meta.priority,
+    })
+  }
+
+  // Always allow dropping onto the rounded top rim of the sheet itself
+  const insideSheetX = centerX >= sheetRect.left - 14 && centerX <= sheetRect.right + 14
+  const nearSheetRim = footY >= sheetRect.top - 64 && dropY <= sheetRect.top + 38
+  if (insideSheetX && nearSheetRim) {
+    candidates.push({
+      el: sheet,
+      rect: sheetRect,
+      feature: 'vibe_player_sheet',
+      dist: Math.abs(footY - sheetRect.top),
+      priority: VIBE_SHEET_SURFACE_PRIORITY.vibe_player_sheet.priority,
+    })
+  }
+
+  if (candidates.length === 0) return null
+  candidates.sort((a, b) => (a.dist - b.dist) || (b.priority - a.priority))
+  const winner = candidates[0]
+  const seat = computeVibeSheetSeat(winner.rect, {
+    feature: winner.feature,
+    preferX: dropX,
+    viewport,
+    spriteSize,
+  })
+  if (!seat) return null
+  return {
+    el: winner.el,
+    sheetEl: sheet,
+    feature: winner.feature,
+    rect: winner.rect,
+    ...seat,
+  }
+}
+
+/**
+ * Returns a zero-PII natural Hinglish reaction pool key for VibePlayerSheet perches.
+ */
+export function getVibeSheetLinePool(feature, isPlaying = false) {
+  if (feature === 'vibe_player_queue_hdr') return 'vibe_sheet_queue'
+  if (feature === 'vibe_player_art') return isPlaying ? 'vibe_sheet_art' : 'vibe_sheet_paused'
+  return isPlaying ? 'vibe_sheet_playing' : 'vibe_sheet_paused'
+}

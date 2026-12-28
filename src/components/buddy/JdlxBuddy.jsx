@@ -50,12 +50,15 @@ import {
   computeSurfacePerchSeat,
   computeTargetAwareTooltip,
   computeTargetHighlightBox,
+  computeVibeSheetSeat,
   findDropSurfacePerch,
   findHintTarget,
   findProfileDropSpot,
+  findVibeSheetDropSpot,
   getElementClipBounds,
   getProfileSurfaceLinePool,
   getSearchContainerElement,
+  getVibeSheetLinePool,
   isElementVisibleForBuddy,
   isSearchInputElement,
   measureProfileMetaRight,
@@ -190,8 +193,9 @@ function JdlxBuddy({
   const lightEffects = native && (navigator.deviceMemory <= 2 || navigator.hardwareConcurrency <= 4)
   const prefersReducedMotion = usePrefersReducedMotion()
   const pageVisible = usePageVisible(native)
-  const { status: vibeStatus, currentTrack, queue } = useVibeCatalogueState()
+  const { status: vibeStatus, currentTrack, queue, sheetOpen: vibeSheetRawOpen } = useVibeCatalogueState()
   const vibeTrackId = currentTrack?.id ?? null
+  const vibeSheetOpen = Boolean(isVibeMode && vibeSheetRawOpen && currentTrack && !profileOpen)
   const vibeAudioDock = isVibeMode && Boolean(currentTrack ? currentTrack.playback_provider !== 'youtube' : queue?.length)
 
   const enabled = Boolean(prefs?.enabled)
@@ -287,6 +291,9 @@ function JdlxBuddy({
   profileTabRef.current = profileTab
   const profileEmergeRef = useRef(null) // { phase, avatarEl, cardEl, metaEl, dialogEl, peekY, springVy, holdT, dest }
   const profileAnchorRef = useRef(null) // { anchorMode, avatarEl, cardEl, metaEl, dialogEl }
+  const vibeSheetOpenRef = useRef(vibeSheetOpen)
+  vibeSheetOpenRef.current = vibeSheetOpen
+  const vibeSheetAnchorRef = useRef(null) // { el, sheetEl, feature, offsetX }
   const prevProfileTabRef = useRef(profileTab)
   const prevCostumeIdRef = useRef(prefs?.costumeId || 'classic_gold')
   const typingAnticRef = useRef(null) // { kind, pose, ratioX, linePool }
@@ -428,7 +435,7 @@ function JdlxBuddy({
     if (!speech) return
     const bounds = buddyPopupBounds(
       layoutRef.current,
-      chatRoomActiveRef.current && !isThrownRef.current && !searchSessionRef.current && !guideTargetRef.current && !profileOpenRef.current
+      chatRoomActiveRef.current && !isThrownRef.current && !searchSessionRef.current && !guideTargetRef.current && !profileOpenRef.current && !vibeSheetOpenRef.current
     )
     const { left, top, width } = buddySpeechPlacement(bodyRef.current, spriteSizeRef.current, bounds, isLoginMode, speechWidthRef.current)
     speech.style.left = `${left}px`
@@ -664,7 +671,7 @@ function JdlxBuddy({
       }
 
       const freeArena = isThrownRef.current || body.dragging || body.moveMode === 'free'
-      const surfaceArena = Boolean(perchedSurfaceRef.current || guideTargetRef.current || searchSessionRef.current || profileOpenRef.current)
+      const surfaceArena = Boolean(perchedSurfaceRef.current || guideTargetRef.current || searchSessionRef.current || profileOpenRef.current || vibeSheetOpenRef.current)
       const arena = (freeArena || surfaceArena) ? getFullArenaBounds() : null
 
       let minX = arena?.minX
@@ -1144,6 +1151,31 @@ function JdlxBuddy({
     const lay = layoutRef.current
     if (!body || body.dragging || body.stunState !== 'none') return
     if (searchActiveRef.current || guideTargetRef.current) return
+    if (vibeSheetOpenRef.current) {
+      const sheetEl = document.querySelector('[data-buddy-player-sheet="true"]')
+      const sheetRect = sheetEl?.getBoundingClientRect?.() || null
+      if (sheetRect) {
+        const vv = readViewportMetrics()
+        const dest = computeVibeSheetSeat(sheetRect, {
+          feature: 'vibe_player_sheet',
+          viewport: vv,
+          spriteSize: spriteSizeRef.current,
+        })
+        if (dest) {
+          vibeSheetAnchorRef.current = { el: sheetEl, sheetEl, feature: dest.anchorMode, offsetX: dest.offsetX }
+          onShelfRef.current = true
+          setOnShelf(true)
+          setPersonaPose('sit_perch')
+          launchJumpTo(body, dest.x, dest.y, {
+            arcHeight: Math.min(44, Math.max(20, Math.abs(body.y - dest.y) * 0.2)),
+            floorYAfter: dest.y,
+            crouchSec: 0.06,
+          })
+          startPhysicsLoop()
+          return
+        }
+      }
+    }
     if (profileOpenRef.current) {
       const dialogEl = document.querySelector('[data-buddy-profile-dialog="true"]')
       const cardEl = document.querySelector('[data-buddy-profile-card="true"]')
@@ -1665,6 +1697,36 @@ function JdlxBuddy({
       // 3. Autonomous / manually dropped grid card perch (Vibe cards, Spotlight, Info cards, etc.)
       const perch = perchedSurfaceRef.current
       if (!perch?.el) {
+        // 3b. VibePlayerSheet anchor: stay glued to player sheet rim / artwork / controls / queue header
+        const va = vibeSheetAnchorRef.current
+        if (vibeSheetOpenRef.current && va) {
+          const sheetEl = va.sheetEl?.isConnected ? va.sheetEl : document.querySelector('[data-buddy-player-sheet="true"]')
+          const sheetRect = sheetEl?.getBoundingClientRect?.() || null
+          if (!sheetRect) return
+          const targetEl = va.el?.isConnected && isElementVisibleForBuddy(va.el, { minWidth: sz + 8, minHeight: 20 })
+            ? va.el
+            : sheetEl
+          const targetRect = targetEl.getBoundingClientRect()
+          const targetFeature = targetEl === sheetEl ? 'vibe_player_sheet' : va.feature
+          const seat = computeVibeSheetSeat(targetRect, {
+            feature: targetFeature,
+            preferX: targetRect.left + (Number.isFinite(va.offsetX) ? va.offsetX : 18),
+            viewport: vv,
+            spriteSize: sz,
+          })
+          if (seat && body.onGround && body.moveMode === 'idle') {
+            if (Math.abs(body.x - seat.x) > 0.5 || Math.abs(body.y - seat.y) > 0.5) {
+              body.x = seat.x
+              body.y = seat.y
+              body.floorY = seat.y
+              applyBodyDom()
+            }
+          }
+          if (targetEl !== va.el) {
+            vibeSheetAnchorRef.current = { el: sheetEl, sheetEl, feature: 'vibe_player_sheet', offsetX: seat?.offsetX ?? 0 }
+          }
+          return
+        }
         // 4. Profile & Settings anchor: stay glued to Profile bars, inputs, cards, or modal rim on scroll!
         const pa = profileAnchorRef.current
         if (profileOpenRef.current && pa && !profileEmergeRef.current) {
@@ -2008,6 +2070,68 @@ function JdlxBuddy({
     sayFromPool(profileTab === 'security' ? 'profile_security' : 'profile_settings', 2100)
     return undefined
   }, [profileOpen, profileTab, enabled, suppressed, pageVisible, motionEnabled, startProfileAvatarEmerge, clearProfileClip, applyBodyDom, startPhysicsLoop, sayFromPool])
+
+  // Hop smoothly onto VibePlayerSheet's rim when the full player opens, and return on close.
+  useEffect(() => {
+    if (!vibeSheetOpen || !enabled || suppressed || !pageVisible) {
+      if (vibeSheetAnchorRef.current) {
+        vibeSheetAnchorRef.current = null
+        if (enabled && !suppressed && pageVisible && !profileOpenRef.current) {
+          onShelfRef.current = false
+          setOnShelf(false)
+          if (isVibeMode) returnAfterTossRef.current?.()
+        }
+      }
+      return undefined
+    }
+    let cancelled = false
+    const rafId = requestAnimationFrame(() => {
+      if (cancelled || !vibeSheetOpenRef.current) return
+      const sheetEl = document.querySelector('[data-buddy-player-sheet="true"]')
+      const sheetRect = sheetEl?.getBoundingClientRect?.() || null
+      const body = bodyRef.current
+      if (!sheetRect || !body || body.dragging || body.stunState !== 'none') return
+      perchedSurfaceRef.current = null
+      perchedBubbleRef.current = null
+      guideTargetRef.current = null
+      const vv = readViewportMetrics()
+      const seat = computeVibeSheetSeat(sheetRect, {
+        feature: 'vibe_player_sheet',
+        viewport: vv,
+        spriteSize: spriteSizeRef.current,
+      })
+      if (!seat) return
+      vibeSheetAnchorRef.current = { el: sheetEl, sheetEl, feature: seat.anchorMode, offsetX: seat.offsetX }
+      onShelfRef.current = true
+      setOnShelf(true)
+      setPersonaPose('sit_perch')
+      body.facing = seat.facing
+      if (lastFacingRef.current !== seat.facing) {
+        lastFacingRef.current = seat.facing
+        setFacing(seat.facing)
+      }
+      if (motionEnabled) {
+        launchJumpTo(body, seat.x, seat.y, {
+          arcHeight: Math.min(48, Math.max(18, Math.abs(body.y - seat.y) * 0.25)),
+          floorYAfter: seat.y,
+          crouchSec: 0.05,
+        })
+        startPhysicsLoop()
+      } else {
+        body.x = seat.x
+        body.y = seat.y
+        body.floorY = seat.y
+        applyBodyDom()
+      }
+      if (Math.random() < 0.7) {
+        sayFromPool(getVibeSheetLinePool(seat.anchorMode, vibeStatus === 'playing'), 2400)
+      }
+    })
+    return () => {
+      cancelled = true
+      cancelAnimationFrame(rafId)
+    }
+  }, [vibeSheetOpen, enabled, suppressed, pageVisible, isVibeMode, motionEnabled, applyBodyDom, startPhysicsLoop, sayFromPool]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Celebrate joyfully with a spin-hop & sparkles when the user switches Buddy's outfit!
   const currentCostumeId = prefs?.costumeId || 'classic_gold'
@@ -3142,7 +3266,7 @@ function JdlxBuddy({
   useLayoutEffect(() => {
     const body = bodyRef.current
     if (!body || isThrownRef.current || body.dragging || body.stunState !== 'none') return
-    if (perchedSurfaceRef.current || guideTargetRef.current || searchSessionRef.current || profileOpen || profileEmergeRef.current || profileAnchorRef.current) {
+    if (perchedSurfaceRef.current || guideTargetRef.current || searchSessionRef.current || profileOpen || profileEmergeRef.current || profileAnchorRef.current || vibeSheetOpen || vibeSheetAnchorRef.current) {
       syncSurfaceRef.current?.()
       return
     }
@@ -3240,6 +3364,7 @@ function JdlxBuddy({
       motionEnabled &&
       !isQuietMode &&
       !profileOpen &&
+      !vibeSheetOpen &&
       !isAsleep &&
       !activeHint &&
       !searchActive &&
@@ -3860,8 +3985,54 @@ function JdlxBuddy({
       }
     }
 
+    // Gentle manual drop onto VibePlayerSheet (rim, hero artwork, controls bar, or queue header)
+    if (vibeSheetOpenRef.current && releaseSpeed < 280 && shakeIntensity < 0.55) {
+      const sz = spriteSizeRef.current
+      const vv = readViewportMetrics()
+      const spot = findVibeSheetDropSpot({
+        doc: document,
+        dropX: body.x,
+        dropY: body.y,
+        viewport: vv,
+        spriteSize: sz,
+      })
+      if (spot) {
+        isThrownRef.current = false
+        body.dragging = false
+        body.stunState = 'none'
+        body.stunTimer = 0
+        perchedBubbleRef.current = null
+        perchedSurfaceRef.current = null
+        typingAnticRef.current = null
+        vibeSheetAnchorRef.current = {
+          el: spot.el,
+          sheetEl: spot.sheetEl,
+          feature: spot.feature,
+          offsetX: spot.offsetX,
+        }
+        onShelfRef.current = true
+        setOnShelf(true)
+        setPersonaPose(spot.feature === 'vibe_player_art' ? 'idle' : 'sit_perch')
+        body.facing = spot.facing
+        if (lastFacingRef.current !== spot.facing) {
+          lastFacingRef.current = spot.facing
+          setFacing(spot.facing)
+        }
+        launchJumpTo(body, spot.x, spot.y, {
+          arcHeight: Math.min(26, Math.max(10, Math.abs(body.y - spot.y) * 0.25)),
+          floorYAfter: spot.y,
+          crouchSec: 0.04,
+        })
+        emitParticles('dust', spot.x + sz / 2, spot.y + sz - 2, 3)
+        triggerHaptic('light')
+        sayFromPool(getVibeSheetLinePool(spot.feature, vibeStatus === 'playing'), 2400)
+        startPhysicsLoop()
+        return
+      }
+    }
+
     // Gentle manual drop onto ANY visible grid/card (Vibe music cards, Spotlight, Library bar, Info/About cards, Status!)
-    if (releaseSpeed < 240 && shakeIntensity < 0.55 && !isQuietMode && !isLoginMode && !searchSessionRef.current && !profileOpenRef.current) {
+    if (releaseSpeed < 240 && shakeIntensity < 0.55 && !isQuietMode && !isLoginMode && !searchSessionRef.current && !profileOpenRef.current && !vibeSheetOpenRef.current) {
       const sz = spriteSizeRef.current
       const vv = readViewportMetrics()
       const surfaces = collectBuddySurfaces(document, {
@@ -3951,6 +4122,20 @@ function JdlxBuddy({
       applyVerticalHop(body, -155)
       startPhysicsLoop()
       sayFromPool(pool, 1800)
+      return
+    }
+    if (vibeSheetOpenRef.current && vibeSheetAnchorRef.current && !searchActiveRef.current) {
+      const feat = vibeSheetAnchorRef.current.feature || 'vibe_player_sheet'
+      const nowTap = Date.now()
+      recentTapsRef.current = [...recentTapsRef.current.filter((t) => nowTap - t < 1100), nowTap]
+      const isTriple = recentTapsRef.current.length >= 3
+      if (isTriple) recentTapsRef.current = []
+      if (motionEnabled && body) {
+        applyVerticalHop(body, isTriple ? -255 : -170, { spin: isTriple })
+        emitParticles(isTriple ? 'sparkle' : 'dust', body.x + spriteSizeRef.current / 2, body.y + spriteSizeRef.current - 2, isTriple ? 6 : 3)
+        startPhysicsLoop()
+      }
+      sayFromPool(isTriple ? 'chat_new_msg' : getVibeSheetLinePool(feat, vibeStatus === 'playing'), 2300)
       return
     }
     if (profileOpenRef.current && profileAnchorRef.current && !searchActiveRef.current) {
@@ -4171,6 +4356,7 @@ function JdlxBuddy({
         visibility: layout.roomBottom - (chatRoomActive && !profileOpen ? layout.roomTop : layout.viewportTop) < spriteSize + 12 ? 'hidden' : undefined,
       }}
       data-vibe={isVibeMode || undefined}
+      data-vibe-sheet={vibeSheetOpen || undefined}
       data-profile={profileOpen || undefined}
       aria-live="polite">
       {highlightTarget && (

@@ -628,7 +628,8 @@ test('fetchVibeCategories omits providers for legacy callers and opts in only wh
   assert.equal(cats[0].slug, 'yt-only')
 
   const src = readFileSync(new URL('./useVibeCatalogue.js', import.meta.url), 'utf8')
-  assert.match(src, /fetchVibeCategories\(\{[\s\S]*?providers:\s*youtubeEnabled\s*\?\s*\['b2',\s*'youtube'\]\s*:\s*undefined/)
+  assert.match(src, /fetchVibeCategories\(\{[\s\S]*?providers:\s*audioOnly\s*\?\s*\['b2'\]\s*:\s*youtubeEnabled\s*\?\s*\['b2',\s*'youtube'\]\s*:\s*undefined/)
+  assert.match(src, /fetchVibeTracks\(\{[\s\S]*?providers:\s*audioOnly\s*\?\s*\['b2'\]\s*:\s*youtubeEnabled\s*\?\s*\['b2',\s*'youtube'\]\s*:\s*undefined/)
 })
 
 test('requestVibeStreamUrl exposes 429 reset time from JSON body and Retry-After header', async t => {

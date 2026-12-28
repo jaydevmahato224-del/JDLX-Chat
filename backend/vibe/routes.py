@@ -3515,6 +3515,12 @@ def admin_list_tracks():
         clauses.append("t.category_slug = ?")
         params.append(cat_slug)
 
+    source_filter = (request.args.get("source_provider") or "").strip().lower()
+    if source_filter == "youtube":
+        clauses.append("t.source_provider = 'youtube'")
+    elif source_filter == "b2":
+        clauses.append("t.audio_object_key IS NOT NULL")
+
     if (request.args.get("featured") or "").strip().lower() in ("1", "true"):
         clauses.append("COALESCE(t.is_featured, 0) = 1")
 

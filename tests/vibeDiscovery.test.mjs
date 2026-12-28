@@ -43,11 +43,12 @@ test('Vibe discovery and playback controls', async t => {
   installDomShims(t)
   const app = await loadVirtualJsxModule(`
     export { default as Mini } from './src/vibe/VibeMiniPlayer.jsx'
+    export { default as Sheet } from './src/vibe/VibePlayerSheet.jsx'
     export { default as Spotlight } from './src/vibe/VibeSpotlight.jsx'
     export { vibePlayer } from './src/vibe/useVibePlayerStore.js'
     export { useSocial } from './src/vibe/socialStore.js'
     export { supabase } from './src/utils/supabaseClient.js'
-    export { fetchVibeTracks } from './src/vibe/vibeApi.js'
+    export { fetchVibeCategories, fetchVibeTracks } from './src/vibe/vibeApi.js'
   `, 'vibe-discovery')
   t.after(() => {
     app.vibePlayer.destroy()
@@ -68,6 +69,21 @@ test('Vibe discovery and playback controls', async t => {
     assert.equal(requests[0].get('page'), '2')
     assert.equal(requests[0].get('q'), 'Song')
     assert.equal(requests[1].get('region_tag'), 'lofi')
+  })
+
+  await t.test('audio-only requests scope both categories and tracks to b2', async () => {
+    const { fetchVibeCategories, fetchVibeTracks } = app
+    const urls = []
+    t.mock.method(globalThis, 'fetch', async url => {
+      urls.push(new URL(url, 'https://fixture.invalid'))
+      return Response.json({ success: true, data: { categories: [], tracks: [] } })
+    })
+    await fetchVibeCategories({ providers: ['b2'] })
+    await fetchVibeTracks({ providers: ['b2'], page: 1 })
+    assert.equal(urls[0].pathname, '/api/vibe/categories')
+    assert.equal(urls[0].searchParams.get('providers'), 'b2')
+    assert.equal(urls[1].pathname, '/api/vibe/tracks')
+    assert.equal(urls[1].searchParams.get('providers'), 'b2')
   })
 
   await t.test('Spotlight requires a user action and keeps shared playback in the room', () => {
@@ -100,5 +116,51 @@ test('Vibe discovery and playback controls', async t => {
     assert.doesNotMatch(room, /Play queue|Song A/)
     useSocial.setState({ room: { mode: 'together', track: tracks[1] } })
     assert.equal(renderComponent(Mini), '')
+  })
+
+  await t.test('VibePlayerSheet exposes quick utilities, collapsible credits, clean artist fallback, and Buddy markers', () => {
+    const { Sheet, vibePlayer, useSocial } = app
+    useSocial.setState({ room: null })
+    const sample = {
+      id: 'lofi-1',
+      title: 'Midnight Rain',
+      artist_name: 'None',
+      region_tag: 'lofi',
+      duration_ms: 160_000,
+      license: {
+        code: 'CC0',
+        version: '1.0',
+        source_name: 'admin_panel',
+        attribution: 'Midnight Rain — CC0 1.0',
+        url: 'https://creativecommons.org/publicdomain/zero/1.0/',
+      },
+    }
+    vibePlayer._emit({
+      currentTrack: sample,
+      queue: [sample, tracks[0]],
+      currentIndex: 0,
+      status: 'playing',
+      currentTime: 2,
+      duration: 160,
+      sheetOpen: true,
+      playbackSpeed: 1,
+      autoPlayNext: true,
+      streamMuted: false,
+      offline: false,
+      error: null,
+    })
+    const html = renderComponent(Sheet, { isLight: false })
+    assert.match(html, /data-buddy-player-sheet="true"/)
+    assert.match(html, /Unknown artist/)
+    assert.doesNotMatch(html, />None</)
+    assert.match(html, /Audio · Online only/)
+    assert.match(html, /Back 15 seconds/)
+    assert.match(html, /Forward 15 seconds/)
+    assert.match(html, /Playback speed 1x/)
+    assert.match(html, /Auto next/)
+    assert.match(html, /aria-expanded="false"/)
+    assert.match(html, /Credits &amp; License/)
+    assert.doesNotMatch(html, /admin_panel/)
+    assert.match(html, /jdlx-vibe-tab-count[^>]*>2</)
   })
 })

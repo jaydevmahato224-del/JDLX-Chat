@@ -449,6 +449,25 @@ export const BUDDY_REACTIONS = Object.freeze({
     'Isme video bhi hai! Chala ke dekhein? 🎬',
     'Video song! Mazaa aayega! ✨',
   ],
+  vibe_sheet_playing: [
+    'Arre wah, full vibe baj raha hai! 🎧',
+    'Main yahin upar baith ke sun raha hoon! 🎶',
+    'Mast beat hai, chill scene set! ✨',
+  ],
+  vibe_sheet_paused: [
+    'Gaana pause hai — play dabao na! 😊',
+    'Main ready hoon, jab bolenge bajaa denge! 🎧',
+    'Thoda break? Fir se play karein? 🎵',
+  ],
+  vibe_sheet_queue: [
+    'Aage ke gaane ready hain line me! 🎶',
+    'Queue sahi set kiya hai tumne! ✨',
+    'Next track ka intezaar ho raha hai! 😄',
+  ],
+  vibe_sheet_art: [
+    'Cover mast lag raha hai yahan se! ✨',
+    'Iske upar baith ke sunne ka alag hi mazaa hai! 🎧',
+  ],
   grid_vibe_spot: [
     'Ye wala gaana aaj special lag raha hai! ✨',
     'Waah, yahan sabse mast vibe aa rahi hai! 🎶',
