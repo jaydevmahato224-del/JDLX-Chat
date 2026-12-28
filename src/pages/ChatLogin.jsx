@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from 'react'
 import { IS_ANDROID_BUILD, IS_PLAY_BUILD } from '../utils/androidDistribution'
+import { resolveDefaultHomeRoute } from '../vibe/vibeNavHelpers'
 import { useNavigate, Link, useSearchParams } from 'react-router-dom'
 import {
   ShieldCheck,
@@ -312,7 +313,7 @@ export default function ChatLogin() {
   // go straight to chat/terms unless explicitly changing password.
   useEffect(() => {
     if (!chatToken || !chatUser?.id || wantsPasswordChange) return
-    navigate(termsAccepted ? '/chat' : '/terms', { replace: true })
+    navigate(termsAccepted ? resolveDefaultHomeRoute(chatUser?.id) : '/terms', { replace: true })
   }, [chatToken, chatUser?.id, wantsPasswordChange, termsAccepted, navigate])
 
   const isIOS = isIOSDevice()
@@ -525,7 +526,7 @@ export default function ChatLogin() {
               /* ignore */
             }
             toast.success(`Welcome to ${chatBrandName}, ${data.user?.name || 'User'}!`, { icon: '💬' })
-            navigate('/chat', { replace: true })
+            navigate(resolveDefaultHomeRoute(data.user?.id), { replace: true })
           })
           .catch((e) => {
             setGoogleAuthPhase(null)
@@ -618,7 +619,7 @@ export default function ChatLogin() {
             setGoogleAuthPhase('finishing')
             setChatAuth(chat_token, user, null)
             toast.success(`Welcome to ${chatBrandName}, ${user.name || 'User'}!`, { icon: '💬' })
-            navigate('/chat', { replace: true })
+            navigate(resolveDefaultHomeRoute(user.id), { replace: true })
           } catch (e) {
             setGoogleAuthPhase(null)
             setErrorMsg(e.message || 'Could not complete Google sign-in. Please try again.')
@@ -710,7 +711,7 @@ export default function ChatLogin() {
     const result = await loginWithPassword(cleanIdentifier, loginPassword)
     if (result.success) {
       toast.success(`Welcome back, ${result.user?.name || 'User'}!`)
-      navigate('/chat', { replace: true })
+      navigate(resolveDefaultHomeRoute(result.user?.id), { replace: true })
     } else {
       setErrorMsg(result.error || 'Login failed. Please check your credentials.')
     }

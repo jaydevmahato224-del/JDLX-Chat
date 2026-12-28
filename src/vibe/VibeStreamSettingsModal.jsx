@@ -1,7 +1,10 @@
 import { memo, useSyncExternalStore } from 'react'
 import {
+  AudioLines,
   Gauge,
   Headphones,
+  Home,
+  MessageCircle,
   RotateCcw,
   SlidersHorizontal,
   Trash2,
@@ -16,6 +19,7 @@ import { useDialogA11y } from '../hooks/useDialogA11y'
 import { useChatStore } from '../store/useChatStore'
 import { availableUses } from './socialCore'
 import { muteTogether, openMusic, setRoomVideoQuality, useSocial } from './socialStore'
+import { useDefaultHome } from './useDefaultHome'
 import { useVibePlayerState, vibePlayer } from './useVibePlayerStore'
 import { VIBE_PLAYBACK_SPEEDS } from './vibePlayerController'
 import { YT_QUALITY_LEVELS, formatYouTubeQuality } from './youtubePlayerAdapter'
@@ -55,6 +59,7 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
   const network = useSyncExternalStore(watchConnection, readNetworkSummary, readNetworkSummary)
   const uid = useChatStore((s) => s.chatUser?.id)
   const flags = useChatStore((s) => s.featureFlags)
+  const { defaultHome, setDefaultHome } = useDefaultHome(uid)
   const dialogRef = useDialogA11y(Boolean(open), onClose, 'h2')
 
   if (!open) return null
@@ -117,6 +122,18 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
     vibePlayer.resetStreamPreferences()
     if (isAdminInTogether) setRoomVideoQuality('auto')
     toast.success?.('Stream settings reset', { id: 'vibe-stream-reset', duration: 1500 })
+  }
+
+  const selectDefaultHome = (page) => {
+    if (!uid || page === defaultHome) return
+    if (setDefaultHome(page)) {
+      toast.success?.(
+        page === 'vibe' ? 'App will open on Vibe next time' : 'App will open on Chats next time',
+        { id: 'vibe-default-home', duration: 2200 }
+      )
+    } else {
+      toast.error?.('Could not save default home page on this device.', { id: 'vibe-default-home' })
+    }
   }
 
   return (
@@ -286,6 +303,45 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
                 : isYouTube
                   ? 'Applies to JDLX audio tracks; YouTube videos use native player speed.'
                   : 'Adjust speed for solo JDLX audio streaming.'}
+            </small>
+          </div>
+
+          <div className="vd-stream-group" role="group" aria-label="Default home page">
+            <div className="vd-stream-group-head">
+              <strong className="vd-stream-label-icon">
+                <Home size={14} aria-hidden="true" />
+                <span>Default home page</span>
+              </strong>
+              <span className="vd-stream-badge">{defaultHome === 'vibe' ? 'Vibe' : 'Chats'}</span>
+            </div>
+            <div className="vd-stream-home-grid">
+              <button
+                type="button"
+                className="vd-stream-chip vd-stream-home-btn"
+                disabled={!uid}
+                aria-pressed={defaultHome === 'chat'}
+                onClick={() => selectDefaultHome('chat')}
+              >
+                <MessageCircle size={14} aria-hidden="true" />
+                <span>Chats</span>
+              </button>
+              <button
+                type="button"
+                className="vd-stream-chip vd-stream-home-btn"
+                disabled={!uid}
+                aria-pressed={defaultHome === 'vibe'}
+                onClick={() => selectDefaultHome('vibe')}
+              >
+                <AudioLines size={14} aria-hidden="true" />
+                <span>Vibe</span>
+              </button>
+            </div>
+            <small className="vd-stream-note">
+              {!uid
+                ? 'Sign in to save a default home page on this device.'
+                : defaultHome === 'vibe'
+                  ? 'JDLX Chat will open directly on Vibe when you launch the app on this device.'
+                  : 'Choose which page opens first when you launch the app on this device.'}
             </small>
           </div>
 

@@ -40,7 +40,7 @@ import RouteBuddyHost from './components/buddy/RouteBuddyHost'
 import './components/buddy/buddy.css'
 import PageLoader, { CircularSpinner } from './components/CircularLoader'
 import { initAds, setAdsRoute } from './utils/adManager'
-import { isVibePathname, isWorkspaceRoute } from './vibe/vibeNavHelpers'
+import { isVibePathname, isWorkspaceRoute, resolveDefaultHomeRoute } from './vibe/vibeNavHelpers'
 import {
   SPLASH_EXIT_DURATION_MS,
   SPLASH_MAX_HOLD_MS,
@@ -797,7 +797,7 @@ function App() {
           path="/"
           element={
             canEnterWorkspace ? (
-              !termsAccepted ? <Navigate to="/terms" replace /> : <Navigate to="/chat" replace />
+              !termsAccepted ? <Navigate to="/terms" replace /> : <Navigate to={resolveDefaultHomeRoute(chatUser?.id)} replace />
             ) : sessionReconnectPending ? (
               maintenanceEnabled ? maintenanceScreen : sessionReconnectScreen
             ) : (

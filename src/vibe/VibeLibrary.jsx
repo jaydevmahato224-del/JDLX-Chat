@@ -23,6 +23,8 @@ export function LibraryNav({ section, select }) {
 
 export function SearchBox({ uid, input, query, search, enabled, searching, searches, ready, recall }) {
   const ref = useRef(null)
+  const wrapRef = useRef(null)
+  const pointerDownInside = useRef(false)
   const [open, setOpen] = useState(false)
   const pending = useRef('')
   const visible = open && enabled
@@ -57,7 +59,11 @@ export function SearchBox({ uid, input, query, search, enabled, searching, searc
   }, [enabled])
 
   useEffect(() => {
-    if (!visible) return
+    if (!visible) {
+      pointerDownInside.current = false
+      return
+    }
+    let resetTimer = null
     const close = () => { setOpen(false); return true }
     const escape = e => {
       if (e.key === 'Escape') {
@@ -65,10 +71,32 @@ export function SearchBox({ uid, input, query, search, enabled, searching, searc
         close()
       }
     }
+    const onPointerDown = event => {
+      if (!wrapRef.current?.contains(event.target)) setOpen(false)
+    }
+    const onPointerEnd = () => {
+      if (resetTimer) clearTimeout(resetTimer)
+      resetTimer = setTimeout(() => {
+        resetTimer = null
+        pointerDownInside.current = false
+      }, 0)
+    }
+    const onFocusIn = event => {
+      if (!wrapRef.current?.contains(event.target)) setOpen(false)
+    }
     window.addEventListener('keydown', escape)
+    window.addEventListener('pointerup', onPointerEnd, true)
+    window.addEventListener('pointercancel', onPointerEnd, true)
+    document.addEventListener('pointerdown', onPointerDown, true)
+    document.addEventListener('focusin', onFocusIn, true)
     const unsubscribe = registerNativeBackHandler(close)
     return () => {
+      if (resetTimer) clearTimeout(resetTimer)
       window.removeEventListener('keydown', escape)
+      window.removeEventListener('pointerup', onPointerEnd, true)
+      window.removeEventListener('pointercancel', onPointerEnd, true)
+      document.removeEventListener('pointerdown', onPointerDown, true)
+      document.removeEventListener('focusin', onFocusIn, true)
       unsubscribe()
     }
   }, [visible])
@@ -88,15 +116,28 @@ export function SearchBox({ uid, input, query, search, enabled, searching, searc
       pending.current = ''
     }
   }
-  return <>
-    <div className="vd-search" data-active={Boolean(input)}>
+  const openFromInput = () => {
+    if (!input && searches.length) setOpen(true)
+  }
+  return <div className="vd-search-wrap" ref={wrapRef} data-open={visible}
+    onPointerDownCapture={() => { if (visible) pointerDownInside.current = true }}>
+    <div className="vd-search" data-active={Boolean(input)}
+      onClick={event => {
+        if (!event.target.closest?.('button')) ref.current?.focus()
+      }}>
       {searching
         ? <Loader2 size={17} className="jdlx-vibe-spin vd-search-spin" aria-hidden="true" />
         : <Search size={17} aria-hidden="true" />}
       <input type="search" value={input} ref={ref} maxLength={80} autoComplete="off"
         onChange={event => change(event.target.value)} placeholder="Songs, artists or moods"
-        onFocus={() => { if (!input && searches.length) setOpen(true) }}
-        onBlur={() => { if (ready && query === input.trim()) commit() }}
+        onClick={openFromInput}
+        onFocus={openFromInput}
+        onBlur={event => {
+          if (ready && query === input.trim()) commit()
+          if (!pointerDownInside.current && !wrapRef.current?.contains(event.relatedTarget)) {
+            setOpen(false)
+          }
+        }}
         onKeyDown={event => {
           if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
             commit()
@@ -132,7 +173,7 @@ export function SearchBox({ uid, input, query, search, enabled, searching, searc
         </div>)}
       </div> : <p>Your recent searches will appear here on this device.</p>}
     </section>}
-  </>
+  </div>
 }
 
 export function LibraryBanner({ uid, section, hasHistory, tracks, playAll, explore, loading, error }) {

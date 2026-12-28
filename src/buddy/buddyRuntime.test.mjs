@@ -1,8 +1,39 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { buddyMessageMeta, oncePerFrame, watchBuddyVisibility } from './buddyRuntime.js'
+import { readFileSync } from 'node:fs'
+import { buddyMessageMeta, collectVisibleBubbles, oncePerFrame, watchBuddyVisibility } from './buddyRuntime.js'
+import { findDropBubblePerch } from './buddyEngine.js'
 
 const flush = () => new Promise(resolve => setImmediate(resolve))
+
+test('Buddy can land on older messages without measuring the whole chat', () => {
+  let reads = 0
+  const rows = Array.from({ length: 2000 }, (_, index) => ({
+    dataset: { messageId: String(index) },
+    getBoundingClientRect() {
+      reads++
+      const top = (index - 25) * 100 + 80
+      const left = index % 2 ? 12 : 240
+      return { top, bottom: top + 60, left, right: left + 120, width: 120, height: 60 }
+    },
+  }))
+  const containerRect = { left: 0, right: 390, width: 390, top: 100, bottom: 380 }
+  const bubbles = collectVisibleBubbles({ querySelectorAll: () => rows }, containerRect)
+  assert.deepEqual(bubbles.map(b => b.id), ['25', '26', '27'])
+  assert.ok(reads < 25)
+  const drop = findDropBubblePerch({ bubbles, containerRect, dropX: 280, dropY: 150 })
+  assert.equal(drop.id, '26')
+  assert.equal(drop.side, 'right')
+})
+
+test('Buddy and the status composer have distinct React keys for the same account', () => {
+  // A shared account key leaves old Buddy overlays behind when chat siblings change.
+  const page = readFileSync(new URL('../pages/ChatConversation.jsx', import.meta.url), 'utf8')
+  const buddy = page.match(/<JdlxBuddy\b[^>]*>/)?.[0]
+  const composer = page.match(/<DeferredChatDialog\b[^>]*load=\{loadStatusComposer\}[^>]*>/)?.[0]
+  assert.match(buddy, /key=\{`buddy:\$\{chatUser\?\.id/)
+  assert.match(composer, /key=\{`status-composer:\$\{chatUser\?\.id/)
+})
 
 test('Buddy keeps upload, failure and reaction signals without exposing message text', () => {
   const mine = { user_id: 1, sender_type: 'user' }

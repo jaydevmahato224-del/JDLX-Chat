@@ -2,9 +2,12 @@
  * Workspace navigation, scroll behaviour and legacy account preferences.
  */
 import { registerNativeBackHandler } from '../utils/nativeBackHandler.js'
+import { ACCOUNT_SCOPED_PREF_BASES, buildAccountPrefKey } from '../utils/accountPrefsStorage.js'
 
 export const CHATS_ROUTE = '/chat'
 export const VIBE_ROUTE = '/vibe'
+export const DEFAULT_HOME_PAGES = Object.freeze(['chat', 'vibe'])
+export const DEFAULT_HOME_EVENT = 'jdlx:default-home-changed'
 export const VIBE_NAV_COLLAPSED_PREFIX = 'jdlx_vibe_nav_collapsed_'
 
 // Browser Back and the room's edge swipe use the chat overlay stack.
@@ -139,4 +142,68 @@ export function writeVibeNavCollapsed(userId, collapsed, storage = getDefaultSto
   } catch {
     return false
   }
+}
+
+export function normalizeDefaultHome(raw) {
+  return raw === 'vibe' ? 'vibe' : 'chat'
+}
+
+function defaultHomeStorageKey(userId) {
+  const id = userId == null ? '' : String(userId).trim()
+  return id ? buildAccountPrefKey(ACCOUNT_SCOPED_PREF_BASES.defaultHome, id) : ''
+}
+
+export function readDefaultHomePref(userId, storage = getDefaultStorage()) {
+  const key = defaultHomeStorageKey(userId)
+  if (!key || !storage) return 'chat'
+  try {
+    return normalizeDefaultHome(storage.getItem(key))
+  } catch {
+    return 'chat'
+  }
+}
+
+export function writeDefaultHomePref(userId, page, storage = getDefaultStorage()) {
+  const key = defaultHomeStorageKey(userId)
+  if (!key || !storage) return false
+  const normalized = normalizeDefaultHome(page)
+  try {
+    if (normalized === 'vibe') storage.setItem(key, 'vibe')
+    else storage.removeItem(key)
+  } catch {
+    return false
+  }
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    try {
+      window.dispatchEvent(new CustomEvent(DEFAULT_HOME_EVENT, {
+        detail: { userId: String(userId).trim(), defaultHome: normalized },
+      }))
+    } catch {
+      /* ignore CustomEvent failures in restricted runtimes */
+    }
+  }
+  return true
+}
+
+export function subscribeDefaultHomePref(userId, sync, target = window) {
+  const id = userId == null ? '' : String(userId).trim()
+  const key = defaultHomeStorageKey(userId)
+  if (!id || !key || !target?.addEventListener) return () => {}
+  const onStorage = (event) => {
+    if (event.key == null || event.key === key) sync(readDefaultHomePref(userId))
+  }
+  const onChange = ({ detail }) => {
+    if (String(detail?.userId ?? '').trim() !== id) return
+    sync(normalizeDefaultHome(detail?.defaultHome))
+  }
+  target.addEventListener(DEFAULT_HOME_EVENT, onChange)
+  target.addEventListener('storage', onStorage)
+  return () => {
+    target.removeEventListener(DEFAULT_HOME_EVENT, onChange)
+    target.removeEventListener('storage', onStorage)
+  }
+}
+
+export function resolveDefaultHomeRoute(userId, storage = getDefaultStorage()) {
+  return readDefaultHomePref(userId, storage) === 'vibe' ? VIBE_ROUTE : CHATS_ROUTE
 }

@@ -27,11 +27,6 @@ import { shuffleTracks } from './catalogue'
 import './vibe.css'
 import './discovery.css'
 
-function readInitialLayout() {
-  if (typeof window === 'undefined') return 'grid'
-  return window.matchMedia?.('(max-width: 620px)')?.matches ? 'list' : 'grid'
-}
-
 function PlayingBars({ active }) {
   return (
     <span className="vd-eq" data-active={active} aria-hidden="true">
@@ -249,7 +244,7 @@ function VibeCatalogue({ uid, isLight = false, closing = false, onCatalogueScrol
     loadYouTubeIframeApi().catch(() => { /* retried on actual playback */ })
   }, [closing, offline, youtubeEnabled])
 
-  const [layout, setLayout] = useState(readInitialLayout)
+  const [layout, setLayout] = useState('grid')
   const [streamSettingsOpen, setStreamSettingsOpen] = useState(false)
   const [playlistsOpen, setPlaylistsOpen] = useState(false)
   // All sheets need the catalogue inert and the floating navigation out of the way.

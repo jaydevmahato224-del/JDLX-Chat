@@ -1,28 +1,28 @@
 {
   "appId": "in.jdlxmobile.chat",
-  "versionName": "1.2.44",
-  "versionCode": 47,
+  "versionName": "1.2.45",
+  "versionCode": 48,
   "channel": "production",
-  "releaseTitle": "Refreshed Chat UI, Vibe Autoplay & Seamless Login",
-  "releasedAt": "2026-12-28T02:43:26Z",
-  "sizeBytes": 4736545,
-  "sha256": "55b8b9c3c21273c572c14a4753adbb00c99326b6cce5fc737c1e829c5d1a807d",
+  "releaseTitle": "Vibe Search & Grid Polish, Default Home & Buffy Updates",
+  "releasedAt": "2026-12-28T10:46:10Z",
+  "sizeBytes": 4738924,
+  "sha256": "ea7b5dfc99af1fc6318258e9ba2cbf85c70d742883c8e721f7706c9b8d55f825",
   "minSupportedVersionCode": 1,
   "forceUpdate": false,
   "downloadUrl": "https://jdlx-chat.vercel.app/downloads/official-chat.apk",
-  "summary": "A cleaner chat list with WhatsApp-style draft, sending, failed, and reaction previews, direct YouTube playback in Vibe, a full-screen Welcome and Google sign-in loading experience, plain circular loading UI, and faster room switching.",
+  "summary": "Floating Vibe search history dropdown, default grid view on mobile, Default Home Page selector (Chats or Vibe) with a Buffy tip, companion renamed to Buffy, and Buddy physics and ringtone stability polish.",
   "highlights": [
     {
-      "category": "Refreshed Chat List & Last Status",
-      "description": "Cleaner header, search, filter pills, and rounded chat rows with WhatsApp-style Draft, Sending/Uploading, Not sent, reaction, and photo caption previews (including mobile Back drafts)."
+      "category": "Vibe Search History & Mobile Grid",
+      "description": "Search history now opens as a clean dropdown directly under the search bar and closes on outside tap, and Vibe defaults to grid view on mobile."
     },
     {
-      "category": "Welcome, Google Login & Clean Loaders",
-      "description": "Full-bleed Welcome screen with pop-out logo elements, clear Google sign-in progress screen, calm call halos with no blinking rings, and a plain circular loader across routes and themes."
+      "category": "Default Home Page (Chats / Vibe)",
+      "description": "Choose Chats or Vibe as the app launch page in Vibe 3-dot settings, plus a one-time Buffy suggestion with a one-tap Set Vibe home action."
     },
     {
-      "category": "Vibe Autoplay & Faster Switching",
-      "description": "Redesigned Vibe discovery UI with one-tap YouTube playback inside the WebView and bounded in-memory room caching for faster chat switching without weakening local encryption."
+      "category": "Buffy Rename & Companion Fixes",
+      "description": "Renamed the companion from Penguin to Buffy across settings, accessibility labels, About, and Terms, with smoother Buddy positioning and ringtone cleanup fixes."
     }
   ]
 }

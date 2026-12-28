@@ -338,6 +338,7 @@ import { ProfileMusic } from '../vibe/MusicCard'
 import { closeMusic, openMusic, openTogether, useSocial } from '../vibe/socialStore'
 import VibeBottomNav from '../vibe/VibeBottomNav'
 import VibeChatPlayer, { VibeChatSheet } from '../vibe/VibeChatPlayer'
+import { useDefaultHome } from '../vibe/useDefaultHome'
 import {
   CHATS_ROUTE,
   VIBE_MOTION_MS,
@@ -907,6 +908,16 @@ export default function ChatConversation({ isVibeRoute = false }) {
     prefs: buddyPrefs, update: handleUpdateBuddyPrefs,
     dismiss: handleDismissBuddyHint, reset: handleResetBuddyHints,
   } = useBuddyPrefs(chatUser?.id)
+  const { defaultHome, setDefaultHome } = useDefaultHome(chatUser?.id)
+  const handleBuddyHintAction = useCallback((actionId) => {
+    if (actionId === 'set_default_home_vibe' && chatUser?.id) {
+      if (setDefaultHome('vibe')) {
+        toast.success('App will open on Vibe next time', { id: 'vibe-default-home', duration: 2200 })
+      } else {
+        toast.error('Could not save default home page on this device.', { id: 'vibe-default-home' })
+      }
+    }
+  }, [chatUser?.id, setDefaultHome])
   const [buddyErrorTick, setBuddyErrorTick] = useState(0)
   const [buddyCelebrateTick, setBuddyCelebrateTick] = useState(0)
   const buddyHeaderRef = useRef(null)
@@ -10287,9 +10298,10 @@ export default function ChatConversation({ isVibeRoute = false }) {
       attachmentTrayOpen: showAttachmentTray, alertNudgeMode, isTyping: length > 0,
       typingLength: Math.min(500, length), typingSweetKind: detectSweetKeywordKind(buddyInput),
       errorTick: buddyErrorTick, celebrateTick: buddyCelebrateTick,
+      canSetDefaultHome: Boolean(chatUser?.id), defaultHome,
     }
   }, [showFirstFriendAction, buddyRoomEmpty, showStatusRings, showAttachmentTray, alertNudgeMode,
-    buddyInput, buddyErrorTick, buddyCelebrateTick])
+    buddyInput, buddyErrorTick, buddyCelebrateTick, chatUser?.id, defaultHome])
 
   const renderSharedMediaPanel = (activeConversation) => (
     <div
@@ -10669,7 +10681,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
             role="button"
             tabIndex={0}
             aria-label="Open profile and settings"
-            className="group flex min-w-0 cursor-pointer select-none items-center gap-2.5"
+            className={`group flex min-w-0 cursor-pointer select-none items-center ${buddyPrefs.enabled && !buddyRoomReady ? 'gap-7' : 'gap-2.5'}`}
             title="Open Profile & Settings"
           >
             {/* User Avatar */}
@@ -20338,10 +20350,11 @@ export default function ChatConversation({ isVibeRoute = false }) {
       )}
 
       {buddyPrefs.enabled && <JdlxBuddy
-        key={chatUser?.id ?? 'guest'}
+        key={`buddy:${chatUser?.id ?? 'guest'}`}
         prefs={buddyPrefs}
         onDismissHint={handleDismissBuddyHint}
         onMarkHintSeen={handleDismissBuddyHint}
+        onHintAction={handleBuddyHintAction}
         isLight={isLight}
         isVibeRoute={isVibeRoute}
         isWideViewport={isWideViewport}
@@ -20559,7 +20572,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
         isLight={isLight}
       />
       <DeferredChatDialog
-        key={chatUser?.id}
+        key={`status-composer:${chatUser?.id ?? 'guest'}`}
         load={loadStatusComposer}
         label="Status composer"
         open={showStatusComposer}

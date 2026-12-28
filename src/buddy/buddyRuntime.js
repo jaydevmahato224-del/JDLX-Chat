@@ -1,6 +1,30 @@
 import { isOwnChatMessage } from '../utils/messageSender.js'
 import { detectSweetKeywordKind } from './buddyEngine.js'
 
+// Rows are ordered from top to bottom. Locate the visible slice even when
+// the user has scrolled far back, without measuring the entire history.
+export function collectVisibleBubbles(container, containerRect) {
+  if (!container || !containerRect) return []
+  const nodes = container.querySelectorAll('[data-message-bubble="true"]')
+  let start = 0
+  let end = nodes.length
+  while (start < end) {
+    const middle = Math.floor((start + end) / 2)
+    if (nodes[middle].getBoundingClientRect().bottom <= containerRect.top) start = middle + 1
+    else end = middle
+  }
+  const midX = containerRect.left + containerRect.width / 2
+  const visible = []
+  for (let i = start; i < nodes.length; i++) {
+    const rect = nodes[i].getBoundingClientRect()
+    if (rect.top >= containerRect.bottom) break
+    const id = nodes[i].dataset.messageId
+    if (!id || rect.width <= 0 || rect.height <= 0 || rect.bottom <= containerRect.top) continue
+    visible.push({ id, rect, side: rect.left + rect.width / 2 >= midX ? 'right' : 'left' })
+  }
+  return visible
+}
+
 // Keep message contents out of the companion. Only check authorship on the
 // last message and on rows that could still be sending.
 export function buddyMessageMeta(messages, userId, username) {

@@ -23,6 +23,8 @@ import {
 } from './buddyPrefs.js'
 import {
   BUDDY_TIMINGS,
+  buddyPopupBounds,
+  buddySpeechPlacement,
   clampTooltipLeft,
   computeNextHint,
   computeSafeRoamBounds,
@@ -30,6 +32,7 @@ import {
   detectSweetKeywordKind,
   findDropBubblePerch,
   pickBuddyLine,
+  pickBuddyRoomEntry,
   pickChatBubblePerch,
   pickNextRoamX,
   pickTapReaction,
@@ -39,6 +42,37 @@ import {
   resolveBuddyState,
   resolveEffectiveMotion,
 } from './buddyEngine.js'
+
+test('room entry keeps both directions and checks visible message and player positions', () => {
+  const room = { left: 0, top: 88, right: 390, bottom: 669 }
+  const left = { left: 12, top: 80, right: 220, bottom: 160 }
+  assert.equal(pickBuddyRoomEntry(room, 32, [], false, true).fromRight, false)
+  assert.equal(pickBuddyRoomEntry(room, 32, [left], false, true).fromRight, true)
+  const entry = pickBuddyRoomEntry(room, 32, [left, { ...left, top: 620, bottom: 670 }], true, true, true)
+  assert.deepEqual(entry, { fromRight: true, useHeader: false, x: 300, y: 629 })
+})
+
+test('speech stays clear of the chat list, room header and composer while Buddy moves', () => {
+  const layout = {
+    viewportW: 1366, viewportH: 649,
+    roomLeft: 384, roomRight: 1366, roomTop: 131, roomBottom: 533,
+  }
+  const room = buddyPopupBounds(layout, true)
+  const entry = buddySpeechPlacement({ x: 367, y: 135 }, 34, room)
+  assert.ok(entry.left - entry.width / 2 >= layout.roomLeft + 12)
+  assert.ok(entry.top >= 135 + 34)
+  const low = buddySpeechPlacement({ x: 1350, y: 502 }, 34, room)
+  assert.ok(low.left + low.width / 2 <= layout.roomRight - 12)
+  assert.ok(low.top + 44 <= 502)
+  const scrolled = buddySpeechPlacement({ x: 1350, y: 442 }, 34, room)
+  assert.equal(low.top - scrolled.top, 60)
+  const viewport = buddyPopupBounds({ ...layout, viewportLeft: 32, viewportTop: 96, viewportW: 240, viewportH: 310 }, false)
+  const login = buddySpeechPlacement({ x: 48, y: 110 }, 46, viewport, true)
+  assert.ok(login.left - login.width / 2 >= viewport.left)
+  assert.ok(login.left + login.width / 2 <= viewport.right)
+  assert.ok(login.top >= viewport.top)
+  assert.deepEqual(clampTooltipLeft({ viewportWidth: 170 }), { left: 12, width: 146 })
+})
 
 function createMemStorage() {
   const map = new Map()
@@ -190,6 +224,38 @@ test('computeNextHint evaluates rules, respects dismiss/seen/cooldown/cap, and h
   assert.equal(
     computeNextHint({ prefs: afterFirst, isVibeRoute: true, nowMs: 2000 })?.id,
     'vibe_first_use'
+  )
+
+  // Vibe default-home suggestion fires on /vibe after vibe_first_use when not already set
+  const afterVibeFirst = dismissBuddyHint(afterFirst, 'vibe_first_use', { permanent: true, nowMs: 2500 })
+  const homeTip = computeNextHint({
+    prefs: afterVibeFirst,
+    isVibeRoute: true,
+    signals: { canSetDefaultHome: true, defaultHome: 'chat' },
+    nowMs: 3000,
+    bypassCooldown: true,
+  })
+  assert.equal(homeTip?.id, 'vibe_default_home_tip')
+  assert.equal(homeTip?.actionId, 'set_default_home_vibe')
+  assert.equal(
+    computeNextHint({
+      prefs: afterVibeFirst,
+      isVibeRoute: true,
+      signals: { canSetDefaultHome: true, defaultHome: 'vibe' },
+      nowMs: 3000,
+      bypassCooldown: true,
+    }),
+    null
+  )
+  assert.equal(
+    computeNextHint({
+      prefs: afterVibeFirst,
+      isVibeRoute: false,
+      signals: { canSetDefaultHome: true, defaultHome: 'chat' },
+      nowMs: 3000,
+      bypassCooldown: true,
+    }),
+    null
   )
 
   // Disabled hints never emit

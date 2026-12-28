@@ -538,7 +538,7 @@
 }
 
 .jb-impact-ring {
-  position: fixed;
+  position: absolute;
   top: 0;
   left: 0;
   width: 30px;
@@ -799,7 +799,7 @@
 }
 
 .jb-climb-prop {
-  position: fixed;
+  position: absolute;
   top: 0;
   pointer-events: none;
   z-index: 41;
@@ -859,7 +859,6 @@
   align-items: center;
   justify-content: center;
   transform-origin: 50% 92%;
-  will-change: transform;
 }
 
 /* Floating micro-glyphs for sleep / vibe */
@@ -889,21 +888,26 @@
 }
 
 /* Buddy follows the Vibe page in DOM order. Keep it above the catalogue,
- * below the docked video (46), and out of focus order under either sheet. */
-.jb-overlay { z-index: 42; }
+ * below the docked video (46), and out of focus order under either sheet.
+ * Children use position: absolute inside this fixed inset-0 layer to avoid
+ * nested fixed + backface-visibility compositor ghost trails on Linux/WebView. */
+.jb-overlay {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 42;
+  overflow: hidden;
+}
 .jb-overlay[data-vibe="true"] { z-index: 45; }
 .jdlx-vibe-page[data-expanded="true"] ~ .jb-overlay[data-vibe="true"] { visibility: hidden; }
 
 /* Physics-driven actor: NO CSS transform transition so 60fps rAF stays exact. */
 .jb-roam-track-actor {
-  position: fixed;
+  position: absolute;
   top: 0;
   left: 0;
   z-index: 42;
   pointer-events: none;
-  will-change: transform;
-  backface-visibility: hidden;
-  -webkit-backface-visibility: hidden;
 }
 
 .jb-hitbox {
@@ -939,7 +943,7 @@
 }
 
 .jb-dust-layer {
-  position: fixed;
+  position: absolute;
   inset: 0;
   pointer-events: none;
   z-index: 41;
@@ -947,7 +951,7 @@
 }
 
 .jb-particle {
-  position: fixed;
+  position: absolute;
   top: 0;
   left: 0;
   border-radius: 9999px;
@@ -981,6 +985,7 @@
 }
 
 .jb-touch-pop {
+  width: max-content;
   transform: translate3d(-50%, 0, 0);
   animation: jb-speech-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
   overflow-wrap: break-word;

@@ -238,6 +238,29 @@ export function pickBuddyLine(poolKey, lastLine = '', rand = Math.random) {
   return source[Math.floor(rand() * source.length) % source.length]
 }
 
+// Keep the same random entry when its path is clear. If it crosses a message
+// or a music control, try the other corners before walking into the room.
+export function pickBuddyRoomEntry(rect, size, obstacles, preferRight, preferHeader, floatingPlayer = false) {
+  let fallback
+  for (const useHeader of [preferHeader, !preferHeader]) {
+    for (const fromRight of [preferRight, !preferRight]) {
+      // The disc may still be sliding into position with the mobile pane.
+      if (floatingPlayer && useHeader && fromRight) continue
+      const inset = Math.min(useHeader ? 42 : 58, (rect.right - rect.left - size) / 2)
+      const x = Math.round(fromRight ? rect.right - size - inset : rect.left + inset)
+      const y = Math.round(useHeader ? rect.top + 4 : rect.bottom - size - 8)
+      const left = fromRight ? x - 8 : rect.left
+      const right = fromRight ? rect.right : x + size + 8
+      const blocked = obstacles.some(r => r.left < right && r.right > left &&
+        r.top < y + size + 8 && r.bottom > y - 8)
+      const entry = { fromRight, useHeader, x, y }
+      if (!blocked) return entry
+      fallback ??= entry
+    }
+  }
+  return fallback
+}
+
 /**
  * Selects a visible chat message bubble where Buddy can perch safely on top of
  * its upper edge WITHOUT overlapping message text or neighboring bubbles.
@@ -452,11 +475,39 @@ export function clampTooltipLeft({
   viewportWidth = 390,
   marginPx = 12,
 } = {}) {
-  const safeWidth = Math.max(180, Math.min(tooltipWidth, viewportWidth - marginPx * 2))
+  const safeWidth = Math.max(0, Math.min(tooltipWidth, viewportWidth - marginPx * 2))
   const ideal = anchorCenterX - 36
   const maxLeft = Math.max(marginPx, viewportWidth - safeWidth - marginPx)
   const left = Math.max(marginPx, Math.min(maxLeft, Math.round(ideal)))
   return { left, width: safeWidth }
+}
+
+// All coordinates are in the same space as getBoundingClientRect, including
+// visual viewport offsets when a mobile keyboard pans the page.
+export function buddyPopupBounds(layout, inRoom) {
+  if (inRoom && layout.roomRight - layout.roomLeft >= 120 && layout.roomBottom - layout.roomTop >= 72) {
+    return { left: layout.roomLeft, right: layout.roomRight, top: layout.roomTop, bottom: layout.roomBottom }
+  }
+  const { viewportLeft: left = 0, viewportTop: top = 0, viewportW, viewportH } = layout
+  return { left, right: left + viewportW, top, bottom: top + viewportH }
+}
+
+export function buddySpeechPlacement(body, size, bounds, login = false, speechWidth = 244) {
+  const { left, right, top, bottom } = bounds
+  const width = Math.min(244, Math.max(0, right - left - 24))
+  const beside = login && right - left < 920 && body.y < top + 120
+  const center = body.x + size / 2 + (beside ? 92 : 0)
+  const half = Math.min(width, speechWidth) / 2
+  const minX = left + 12 + half
+  const maxX = right - 12 - half
+  // Allow two lines of text above the sprite. Near the room header place
+  // speech underneath so call, search and connection controls stay readable.
+  const y = beside ? body.y + 10 : body.y >= top + 56 ? body.y - 48 : body.y + size + 8
+  return {
+    left: Math.round(Math.max(minX, Math.min(maxX, center))),
+    top: Math.round(Math.max(top + 8, Math.min(bottom - 52, y))),
+    width,
+  }
 }
 
 /**

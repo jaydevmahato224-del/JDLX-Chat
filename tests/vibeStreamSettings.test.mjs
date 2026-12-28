@@ -288,6 +288,10 @@ test('VibePage renders 3-dot button and VibeStreamSettingsModal renders all cont
   assert.match(modalDark, /Music &amp; visibility/)
   assert.match(modalDark, /Clear queue/)
   assert.doesNotMatch(modalDark, /Clear queue \(/)
+  assert.match(modalDark, /Default home page/)
+  assert.match(modalDark, /aria-label="Default home page"/)
+  assert.match(modalDark, />Chats<\/span>/)
+  assert.match(modalDark, />Vibe<\/span>/)
   assert.match(modalDark, /Reset defaults/)
 
   const modalLight = renderComponent(mod.SettingsModal, { open: true, isLight: true, onClose: () => {} })

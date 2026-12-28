@@ -3,17 +3,20 @@ import { X } from 'lucide-react'
 import JdlxBuddySvg from './JdlxBuddySvg'
 import { useVibeCatalogueState } from '../../vibe/useVibePlayerStore'
 import { isCapacitorNative } from '../../config'
-import { oncePerFrame, watchBuddyVisibility } from '../../buddy/buddyRuntime'
+import { collectVisibleBubbles, oncePerFrame, watchBuddyVisibility } from '../../buddy/buddyRuntime'
 import { triggerHaptic } from '../../utils/haptics'
 import { BUDDY_TOUCH_LINES } from '../../buddy/buddyManifest'
 import {
   BUDDY_TIMINGS,
+  buddyPopupBounds,
+  buddySpeechPlacement,
   clampTooltipLeft,
   computeNextHint,
   computeSafeRoamBounds,
   createBuddyErrorTracker,
   findDropBubblePerch,
   pickBuddyLine,
+  pickBuddyRoomEntry,
   pickChatBubblePerch,
   pickNextRoamX,
   pickTapReaction,
@@ -98,32 +101,12 @@ function findBubbleElement(container, bubbleId) {
   return container.querySelector('[data-message-bubble="true"][data-message-id="' + CSS.escape(id) + '"]')
 }
 
-function collectVisibleBubbles(container, containerRect) {
-  if (!container || !containerRect) return []
-  const nodes = container.querySelectorAll('[data-message-bubble="true"]')
-  const start = Math.max(0, nodes.length - 26)
-  const midX = containerRect.left + containerRect.width / 2
-  const out = []
-  for (let i = start; i < nodes.length; i += 1) {
-    const el = nodes[i]
-    const id = el.dataset?.messageId
-    if (!id) continue
-    const rect = el.getBoundingClientRect()
-    if (rect.width <= 0 || rect.height <= 0) continue
-    out.push({
-      id,
-      rect: {
-        left: rect.left,
-        right: rect.right,
-        top: rect.top,
-        bottom: rect.bottom,
-        width: rect.width,
-        height: rect.height,
-      },
-      side: rect.left + rect.width / 2 >= midX ? 'right' : 'left',
-    })
-  }
-  return out
+function roomEntry(container, rect, size, animate) {
+  const obstacles = collectVisibleBubbles(container, rect).map(b => b.rect)
+  const disc = container?.parentElement?.querySelector('.vcd-slot[data-placement="floating"] .vcd-toggle')
+  const preferRight = animate && Math.random() < 0.5
+  const preferHeader = !animate || Math.random() < 0.5
+  return pickBuddyRoomEntry(rect, size, obstacles, preferRight, preferHeader, Boolean(disc))
 }
 
 /**
@@ -145,6 +128,7 @@ function JdlxBuddy({
   prefs,
   onDismissHint,
   onMarkHintSeen,
+  onHintAction = null,
   isLight = false,
   pageMode: pageModeProp = null,
   isVibeRoute = false,
@@ -209,7 +193,6 @@ function JdlxBuddy({
   const [celebrating, setCelebrating] = useState(false)
   const [reaction, setReaction] = useState(null)
   const [touchBubble, setTouchBubble] = useState(null)
-  const [speechCoords, setSpeechCoords] = useState(null)
   const [activeHint, setActiveHint] = useState(null)
   const [vibeSlowBuffering, setVibeSlowBuffering] = useState(false)
   const [vibeRoutine, setVibeRoutine] = useState('vibe')
@@ -233,6 +216,8 @@ function JdlxBuddy({
     roomRight: 390,
     roomTop: 64,
     roomBottom: 700,
+    viewportTop: 0,
+    viewportLeft: 0,
     viewportW: typeof window !== 'undefined' ? window.innerWidth : 390,
     viewportH: typeof window !== 'undefined' ? window.innerHeight : 844,
   })
@@ -253,6 +238,9 @@ function JdlxBuddy({
   isTypingRef.current = Boolean(signals?.isTyping)
   const keyboardOpenRef = useRef(Boolean(keyboardOpen))
   keyboardOpenRef.current = Boolean(keyboardOpen)
+  const speechRef = useRef(null)
+  const speechWidthRef = useRef(244)
+  const syncPerchRef = useRef(null)
   const isThrownRef = useRef(false)
   const perchedBubbleRef = useRef(null) // { id, offsetX }
   const typingAnticRef = useRef(null) // { kind, pose, ratioX, linePool }
@@ -282,7 +270,6 @@ function JdlxBuddy({
   const trickIndexRef = useRef(0)
   const particleIdRef = useRef(0)
   const dustCooldownRef = useRef(0)
-  const speechSyncRef = useRef(0)
   const dragRef = useRef(null)
   const suppressClickRef = useRef(false)
   const seenMsgRef = useRef({ roomId: null, msgId: null })
@@ -331,7 +318,7 @@ function JdlxBuddy({
       minX: Math.max(6, vv.left + 6),
       maxX: Math.max(12, vv.left + vv.w - sz - 6),
       minY: Math.max(6, vv.top + 6),
-      maxY: Math.max(vv.top + 80, Math.min(lay.viewportH, vv.top + vv.h) - safeBottom - sz),
+      maxY: Math.max(vv.top + 80, vv.top + vv.h - safeBottom - sz),
     }
   }, [isVibeMode, isQuietMode, adSpacerPx])
 
@@ -380,9 +367,6 @@ function JdlxBuddy({
   const sayText = useCallback((text, durationMs = 2200) => {
     if (!text) return
     lastLineRef.current = text
-    const body = bodyRef.current
-    const sz = spriteSizeRef.current
-    if (body) setSpeechCoords({ x: body.x + sz / 2, y: body.y, bottomY: body.y + sz })
     setTouchBubble(text)
     clearTimer('speech')
     timersRef.current.speech = setTimeout(() => {
@@ -396,17 +380,50 @@ function JdlxBuddy({
     sayText(line, durationMs)
   }, [sayText])
 
+  // Position speech with the same DOM update as the sprite, including
+  // scroll, drag, climb and resize events that run outside the physics loop.
+  const positionSpeech = useCallback(() => {
+    const speech = speechRef.current
+    if (!speech) return
+    const bounds = buddyPopupBounds(layoutRef.current, chatRoomActiveRef.current && !isThrownRef.current)
+    const { left, top, width } = buddySpeechPlacement(bodyRef.current, spriteSizeRef.current, bounds, isLoginMode, speechWidthRef.current)
+    speech.style.left = `${left}px`
+    speech.style.top = `${top}px`
+    speech.style.maxWidth = `${width}px`
+  }, [isLoginMode])
+
+  useLayoutEffect(() => {
+    if (!speechRef.current) return
+    // Read the text width only when it changes, never in the animation loop.
+    speechRef.current.style.maxWidth = '244px'
+    speechWidthRef.current = speechRef.current.offsetWidth
+    positionSpeech()
+  }, [touchBubble, activeHint, layout, spriteSize, positionSpeech])
+
   const applyBodyDom = useCallback(() => {
     const body = bodyRef.current
     const actor = actorRef.current
     const squash = squashRef.current
     if (!body || !actor) return
-    actor.style.transform = `translate3d(${body.x.toFixed(1)}px, ${body.y.toFixed(1)}px, 0)`
+    const y = Math.round(body.y)
+    actor.style.left = `${Math.round(body.x)}px`
+    actor.style.top = `${y}px`
+    // Clip the button's extra touch padding as well as the peeking SVG.
+    // Taps inside the composer must still place the caret in the draft.
+    const rim = composerTopRef.current
+    const size = spriteSizeRef.current
+    const atComposer = chatRoomActiveRef.current && !isThrownRef.current && rim != null &&
+      rim - y >= size / 2 && rim - y < size + 10
+    actor.style.clipPath = atComposer ? `inset(-32px -32px ${y + size - rim}px)` : ''
+    positionSpeech()
     if (squash) {
       const rot = body.flipping ? body.spinDeg : body.tiltDeg
-      squash.style.transform = `rotate(${rot.toFixed(2)}deg) scale(${body.scaleX.toFixed(3)}, ${body.scaleY.toFixed(3)})`
+      const atIdentity = Math.abs(rot) < 0.05 && Math.abs(body.scaleX - 1) < 0.005 && Math.abs(body.scaleY - 1) < 0.005
+      squash.style.transform = atIdentity
+        ? ''
+        : `rotate(${rot.toFixed(2)}deg) scale(${body.scaleX.toFixed(3)}, ${body.scaleY.toFixed(3)})`
     }
-  }, [])
+  }, [positionSpeech])
 
   const returnAfterTossRef = useRef(null)
 
@@ -634,12 +651,6 @@ function JdlxBuddy({
         setFacing(body.facing)
       }
 
-      // Sync speech pill anchor softly while stunned/moving after slam (throttled ~8Hz)
-      if (isThrownRef.current && now - speechSyncRef.current > 120) {
-        speechSyncRef.current = now
-        setSpeechCoords({ x: body.x + sz / 2, y: body.y, bottomY: body.y + sz })
-      }
-
       if (body.dragging && dragRef.current && now - dragRef.current.lastT > 360) {
         // A stationary finger holds the pose. The next move/up restarts physics.
         stopPhysicsLoop()
@@ -649,6 +660,7 @@ function JdlxBuddy({
         rafRef.current = null
         lastFrameRef.current = 0
         if (wallPeekRef.current) wallPeekRef.current = false
+        if (perchedBubbleRef.current) syncPerchRef.current?.()
         if (climbRef.current?.phase === 'to_wall') {
           const cl = climbRef.current
           climbRef.current = { ...cl, phase: 'climbing', phaseT: 0 }
@@ -660,7 +672,7 @@ function JdlxBuddy({
         }
         if (isThrownRef.current && body.stunState === 'none') {
           isThrownRef.current = false
-          setSpeechCoords({ x: body.x + sz / 2, y: body.y, bottomY: body.y + sz })
+          positionSpeech()
           if (!isBottomLedgeMode) {
             clearTimer('returnAfterToss')
             timersRef.current.returnAfterToss = setTimeout(() => {
@@ -683,6 +695,7 @@ function JdlxBuddy({
     speedScale,
     stopPhysicsLoop,
     getFullArenaBounds,
+    positionSpeech,
     applyBodyDom,
     emitParticles,
     emitImpactRing,
@@ -702,27 +715,38 @@ function JdlxBuddy({
     stopPhysicsLoop()
     for (const key of ['msgHop', 'msgPose', 'sendPose', 'sendSlow', 'sendVerySlow', 'chatSitSay',
       'scrollRehop', 'typingSay', 'typingLeave', 'typingSlow', 'typingAntic', 'returnAfterToss',
+      'wallPeekWait', 'wallPeekWalk', 'headerSlip', 'climbDelay', 'climbResume', 'climbFade',
       'speech', 'reaction', 'hintOpen', 'hintClose']) clearTimer(key)
     dragRef.current = null
     isThrownRef.current = false
+    perchedBubbleRef.current = null
+    typingAnticRef.current = null
+    wallPeekRef.current = false
+    climbRef.current = null
+    setClimbProp(null)
     recentTapsRef.current = []
     lastFailedMsgIdRef.current = null
     lastTypingSweetRef.current = null
     typingSessionStartRef.current = 0
     typingLongSaidRef.current = false
-    bodyRef.current = createBuddyBody()
+    const lay = layoutRef.current
+    const sz = spriteSizeRef.current
+    const hasRoom = chatRoomActiveRef.current && lay.roomRight - lay.roomLeft >= sz + 16 && lay.roomBottom - lay.roomTop >= sz + 16
+    const resetX = hasRoom ? lay.roomLeft + 12 : (isBottomLedgeMode ? clamp(lay.perchX, lay.minX, lay.maxX) : lay.perchX)
+    const resetY = hasRoom ? lay.roomTop + 8 : (isBottomLedgeMode ? lay.roamY : lay.perchY)
+    bodyRef.current = createBuddyBody({ x: resetX, y: resetY, floorY: resetY })
+    applyBodyDom()
     lastPoseRef.current = 'idle'
     lastFacingRef.current = 'right'
     setFacing('right')
     setPhysicsPose('idle')
     setReaction(null)
     setTouchBubble(null)
-    setSpeechCoords(null)
     setActiveHint(null)
     setPersonaPose('peek')
     setParticles([])
     setImpactRings([])
-  }, [activeRoomKey, pageMode, enabled, suppressed, pageVisible, motionEnabled, stopPhysicsLoop, clearTimer])
+  }, [activeRoomKey, pageMode, isBottomLedgeMode, enabled, suppressed, pageVisible, motionEnabled, stopPhysicsLoop, applyBodyDom, clearTimer])
 
   // Jump cleanly to a visible chat bubble top edge (or safe chat-room bottom ledge)
   const hopToChatRoomSpot = useCallback(({ preferNewest = false, quiet = false } = {}) => {
@@ -871,11 +895,11 @@ function JdlxBuddy({
         const body = bodyRef.current
         const vv = readViewportMetrics()
         const rawRect = messagesContainerRef?.current?.getBoundingClientRect?.()
-        const compRect = composerRef?.current?.getBoundingClientRect?.()
         if (!body || !rawRect || body.dragging || body.stunState !== 'none' || keyboardOpenRef.current) return
 
         // Wait until mobile slide-in puts the chat pane visibly on screen (up to ~700ms)
-        if ((rawRect.left > vv.left + vv.w - 64 || rawRect.right < vv.left + 64 || rawRect.width < 120) && attempts < 10) {
+        const sliding = !isWideViewport && rawRect.right > vv.left + vv.w + 1
+        if ((sliding || rawRect.left > vv.left + vv.w - 64 || rawRect.right < vv.left + 64 || rawRect.width < 120) && attempts < 10) {
           attempts += 1
           timersRef.current.wallPeekWait = setTimeout(startWallPeek, 70)
           return
@@ -884,23 +908,16 @@ function JdlxBuddy({
         const cRect = {
           left: Math.max(vv.left, rawRect.left),
           right: Math.min(vv.left + vv.w, rawRect.right),
+          width: rawRect.width,
           top: Math.max(vv.top, rawRect.top),
           bottom: Math.min(vv.top + vv.h, rawRect.bottom),
         }
         const sz = spriteSizeRef.current
-        const fromRight = Math.random() < 0.5
-        const useHeader = !keyboardOpenRef.current && Math.random() < 0.5
+        if (cRect.right - cRect.left < sz + 16 || cRect.bottom - cRect.top < sz + 16) return
+        const { fromRight, useHeader, x: walkTargetX, y: entryY } = roomEntry(messagesContainerRef.current, cRect, sz, true)
         const startX = fromRight
           ? Math.min(vv.left + vv.w - Math.round(sz * 0.45), Math.round(cRect.right - sz * 0.42))
           : Math.max(vv.left - Math.round(sz * 0.35), Math.round(cRect.left - sz * 0.5))
-        const entryY = useHeader
-          ? Math.max(vv.top + 6, Math.round(cRect.top + 4))
-          : compRect && compRect.top > vv.top + sz + 20
-            ? Math.round(compRect.top - sz + 5)
-            : Math.round(cRect.bottom - sz - 8)
-        const walkTargetX = fromRight
-          ? Math.max(cRect.left + 12, Math.round(cRect.right - sz - (useHeader ? 42 : 58)))
-          : Math.min(cRect.right - sz - 12, Math.round(cRect.left + (useHeader ? 42 : 58)))
 
         wallPeekRef.current = true
         body.x = startX
@@ -962,7 +979,6 @@ function JdlxBuddy({
     pageVisible,
     motionEnabled,
     messagesContainerRef,
-    composerRef,
     applyBodyDom,
     startPhysicsLoop,
     sayFromPool,
@@ -1186,9 +1202,11 @@ function JdlxBuddy({
     }
 
     const scheduleScroll = oncePerFrame(onScroll)
+    syncPerchRef.current = scheduleScroll
     container.addEventListener('scroll', scheduleScroll, { passive: true })
     return () => {
       container.removeEventListener('scroll', scheduleScroll)
+      syncPerchRef.current = null
       scheduleScroll.cancel()
       clearTimer('scrollRehop')
     }
@@ -1854,6 +1872,8 @@ function JdlxBuddy({
         roomRight: vv.left + viewportW,
         roomTop: vv.top,
         roomBottom: vv.top + viewportH,
+        viewportTop: vv.top,
+        viewportLeft: vv.left,
         viewportW,
         viewportH,
       }
@@ -1863,6 +1883,7 @@ function JdlxBuddy({
         prev.minX === next.minX && prev.maxX === next.maxX &&
         prev.roomLeft === next.roomLeft && prev.roomRight === next.roomRight &&
         prev.roomTop === next.roomTop && prev.roomBottom === next.roomBottom &&
+        prev.viewportTop === next.viewportTop && prev.viewportLeft === next.viewportLeft &&
         prev.viewportW === next.viewportW && prev.viewportH === next.viewportH
           ? prev
           : next
@@ -1879,7 +1900,7 @@ function JdlxBuddy({
 
     const sz = spriteSizeRef.current
     const perchX = anchorRect
-      ? Math.max(vv.left + 4, Math.min(vv.left + viewportW - sz - 6, Math.round(anchorRect.right - 14)))
+      ? Math.max(vv.left + 4, Math.min(vv.left + viewportW - sz - 6, Math.round(anchorRect.right - 10)))
       : vv.left + 42
     const perchY = anchorRect
       ? Math.max(vv.top + 2, Math.round(anchorRect.top - 9))
@@ -1913,6 +1934,8 @@ function JdlxBuddy({
       roomRight: safeRoomRight,
       roomTop: safeRoomTop,
       roomBottom: safeRoomBottom,
+      viewportTop: vv.top,
+      viewportLeft: vv.left,
       viewportW,
       viewportH,
     }
@@ -1922,6 +1945,7 @@ function JdlxBuddy({
       prev.minX === next.minX && prev.maxX === next.maxX &&
       prev.roomLeft === next.roomLeft && prev.roomRight === next.roomRight &&
       prev.roomTop === next.roomTop && prev.roomBottom === next.roomBottom &&
+      prev.viewportTop === next.viewportTop && prev.viewportLeft === next.viewportLeft &&
       prev.viewportW === next.viewportW && prev.viewportH === next.viewportH
         ? prev
         : next
@@ -1947,6 +1971,8 @@ function JdlxBuddy({
     if (typeof ResizeObserver === 'function') {
       ro = new ResizeObserver(scheduleLayout)
       if (headerRef?.current) ro.observe(headerRef.current)
+      if (headerLeftEndRef?.current) ro.observe(headerLeftEndRef.current)
+      if (headerRightStartRef?.current) ro.observe(headerRightStartRef.current)
       if (messagesContainerRef?.current) ro.observe(messagesContainerRef.current)
       const scroll = isVibeMode && document.querySelector('.jdlx-vibe-scroll')
       if (scroll) ro.observe(scroll)
@@ -1960,7 +1986,7 @@ function JdlxBuddy({
       window.visualViewport?.removeEventListener?.('scroll', scheduleLayout)
       ro?.disconnect()
     }
-  }, [enabled, suppressed, pageVisible, pageMode, chatRoomActive, activeRoomKey, keyboardOpen, isWideViewport, isVibeMode, measureLayout, headerRef, messagesContainerRef])
+  }, [enabled, suppressed, pageVisible, pageMode, chatRoomActive, activeRoomKey, keyboardOpen, isWideViewport, isVibeMode, measureLayout, headerRef, headerLeftEndRef, headerRightStartRef, messagesContainerRef])
 
   // Keep body anchored cleanly at perch / bottom ledge (never overrides thrown/stunned Buddy!)
   useLayoutEffect(() => {
@@ -1977,8 +2003,11 @@ function JdlxBuddy({
       if (roomRight - roomLeft < sz + 16 || roomBottom - roomTop < sz + 16) return
       if (!wallPeekRef.current && body.atRest && (!motionEnabled ||
         body.x < roomLeft || body.x + sz > roomRight || body.y < roomTop || body.y + sz > roomBottom)) {
-        body.x = roomLeft + 12
-        body.y = body.floorY = roomTop + 8
+        const entry = roomEntry(messagesContainerRef?.current, {
+          left: roomLeft, right: roomRight, width: roomRight - roomLeft, top: roomTop, bottom: roomBottom,
+        }, sz, false)
+        body.x = entry.x
+        body.y = body.floorY = entry.y
         applyBodyDom()
       }
       return
@@ -2028,6 +2057,7 @@ function JdlxBuddy({
     activeRoomKey,
     enabled,
     layout,
+    messagesContainerRef,
     isBottomLedgeMode,
     isLoginMode,
     roamingEnabled,
@@ -2309,7 +2339,11 @@ function JdlxBuddy({
   useEffect(() => {
     if (!candidate) return undefined
 
-    const delayMs = candidate.id === 'first_launch' || candidate.id === 'login_welcome' ? 5800 : 500
+    const delayMs = candidate.id === 'first_launch' || candidate.id === 'login_welcome'
+      ? 5800
+      : candidate.id === 'vibe_default_home_tip'
+        ? 3200
+        : 500
     timersRef.current.hintOpen = setTimeout(() => {
       timersRef.current.hintOpen = null
       sessionShownRef.current[candidate.id] = true
@@ -2336,6 +2370,16 @@ function JdlxBuddy({
       setRepeatedErrorCount(0)
     }
   }, [activeHint, onDismissHint, clearTimer])
+
+  const handleHintCta = useCallback(() => {
+    if (!activeHint) return
+    if (activeHint.actionId && onHintAction) {
+      onHintAction(activeHint.actionId)
+      closeHint(true)
+      return
+    }
+    closeHint(false)
+  }, [activeHint, onHintAction, closeHint])
 
   // Full-viewport Grab, Shake, & Wall-Slam Toss across ALL pages!
   const onPointerDown = useCallback((e) => {
@@ -2690,38 +2734,25 @@ function JdlxBuddy({
 
   const currentX = bodyRef.current?.x ?? layout.perchX
   const currentY = bodyRef.current?.y ?? layout.perchY
-  const speechAnchorX = speechCoords?.x ?? (currentX + spriteSize / 2)
-  const speechAnchorTop = speechCoords?.y ?? currentY
-  const speechAnchorBottom = speechCoords?.bottomY ?? (currentY + spriteSize)
-  const speechHalfW = Math.min(122, Math.floor(Math.max(120, layout.viewportW - 24) / 2))
-  const isMobileLoginTop = isLoginMode && layout.viewportW < 920 && speechAnchorTop < 120
+  const popup = buddyPopupBounds(layout, chatRoomActive)
+  const popupWidth = popup.right - popup.left
+  const popupHeight = popup.bottom - popup.top
+  const isMobileLoginTop = isLoginMode && popupWidth < 920 && currentY < popup.top + 120
+  const loginHero = isLoginMode && loginHeroActiveRef.current && popupWidth >= 920
 
   const tooltipRect = clampTooltipLeft({
-    anchorCenterX: isLoginMode && loginHeroActiveRef.current && layout.viewportW >= 920
-      ? Math.max(118, currentX - 108)
-      : currentX + spriteSize / 2,
+    anchorCenterX: (loginHero ? Math.max(118, currentX - 108) : currentX + spriteSize / 2) - popup.left,
     tooltipWidth: 238,
-    viewportWidth: layout.viewportW,
+    viewportWidth: popupWidth,
     marginPx: 12,
   })
-  const tooltipTop = isMobileLoginTop
-    ? Math.max(12, currentY + spriteSize + 10)
-    : isLoginMode && loginHeroActiveRef.current && layout.viewportW >= 920
-      ? Math.max(12, Math.min(layout.viewportH - 135, currentY + spriteSize + 10))
-      : (isBottomLedgeMode || currentY > layout.viewportH * 0.55)
-        ? Math.max(12, currentY - 122)
-        : Math.min(layout.viewportH - 130, Math.max(layout.headerBottom + 6, currentY + spriteSize + 8))
-
-  // Viewport-clamped speech pill so mobile & slammed-wall dialogue never clips off-screen
-  const speechLeft = isMobileLoginTop
-    ? Math.round(Math.min(layout.viewportW - speechHalfW - 64, Math.max(speechHalfW + 12, speechAnchorX + 92)))
-    : Math.round(clamp(speechAnchorX, speechHalfW + 12, Math.max(speechHalfW + 12, layout.viewportW - speechHalfW - 12)))
-  const speechAbove = !isMobileLoginTop && speechAnchorTop > 88
-  const speechTop = isMobileLoginTop
-    ? Math.max(14, speechAnchorTop + 10)
-    : speechAbove
-      ? Math.max(8, speechAnchorTop - 44)
-      : Math.min(layout.viewportH - 48, speechAnchorBottom + 8)
+  const below = currentY + spriteSize + 8
+  const tipY = isMobileLoginTop || loginHero
+    ? below + 2
+    : (isBottomLedgeMode || currentY > popup.top + popupHeight * 0.55)
+      ? currentY - 130
+      : Math.max(layout.headerBottom + 6, below)
+  const tooltipTop = Math.max(popup.top + 8, Math.min(popup.bottom - 138, tipY))
 
   const stateLabel =
     buddyState === 'fainted'
@@ -2786,7 +2817,7 @@ function JdlxBuddy({
         </div>
       )}
 
-      {/* Transform is owned exclusively by applyBodyDom() so React re-renders never snap rAF backwards */}
+      {/* applyBodyDom owns the position between React renders. */}
       <div
         ref={actorRef}
         className="jb-roam-track-actor"
@@ -2826,8 +2857,8 @@ function JdlxBuddy({
       {touchBubble && !activeHint && (
         <span
           role="status"
-          style={{ left: speechLeft, top: speechTop }}
-          className={`jb-touch-pop pointer-events-none fixed z-[43] max-w-[min(244px,calc(100vw-24px))] whitespace-normal rounded-2xl border px-3 py-1.5 text-center text-[10.5px] font-bold leading-snug shadow-md ${
+          ref={speechRef}
+          className={`jb-touch-pop pointer-events-none absolute z-[43] whitespace-normal rounded-2xl border px-3 py-1.5 text-center text-[10.5px] font-bold leading-snug shadow-md ${
             isLight
               ? 'border-amber-200 bg-white/95 text-slate-900'
               : 'border-amber-400/35 bg-[#171a21]/95 text-amber-200'
@@ -2841,14 +2872,15 @@ function JdlxBuddy({
         <div
           role="status"
           aria-label={activeHint.title}
-          className={`jb-tooltip pointer-events-auto fixed z-[44] rounded-2xl border p-3 shadow-xl backdrop-blur-md ${
+          className={`jb-tooltip pointer-events-auto absolute z-[44] overflow-y-auto rounded-2xl border p-3 shadow-xl backdrop-blur-md ${
             isLight
               ? 'border-amber-200/90 bg-white/95 text-slate-900 shadow-slate-900/10'
               : 'border-amber-400/25 bg-[#15181f]/95 text-white shadow-black/50'
           }`}
           style={{
-            left: tooltipRect.left,
+            left: popup.left + tooltipRect.left,
             top: tooltipTop,
+            maxHeight: Math.max(0, popup.bottom - tooltipTop - 8),
             width: tooltipRect.width,
           }}
         >
@@ -2882,7 +2914,7 @@ function JdlxBuddy({
             </button>
             <button
               type="button"
-              onClick={() => closeHint(false)}
+              onClick={handleHintCta}
               className="cursor-pointer rounded-full bg-amber-400 px-3 py-1 text-[10.5px] font-bold text-[#171204] transition-transform active:scale-95 hover:bg-amber-300"
             >
               {activeHint.ctaLabel || 'Got it'}

@@ -20,6 +20,25 @@ async function callFixture(t) {
 const connected = { hasHeadset: true, headsetType: 'bluetooth', mode: 'loud', routeManaged: false }
 const disconnected = { hasHeadset: false, headsetType: '' }
 
+test('idle call cleanup leaves vibration alone and an active ringtone stops just once', async t => {
+  installDomShims(t)
+  const original = Object.getOwnPropertyDescriptor(navigator, 'vibrate')
+  const calls = []
+  Object.defineProperty(navigator, 'vibrate', { configurable: true, value: pattern => calls.push(pattern) })
+  t.after(() => {
+    if (original) Object.defineProperty(navigator, 'vibrate', original)
+    else delete navigator.vibrate
+  })
+  const { startIncomingRingtone, stopIncomingRingtone, stopAllCallSounds } = await import('../src/utils/sounds.js')
+  stopIncomingRingtone()
+  stopAllCallSounds()
+  assert.deepEqual(calls, [])
+  startIncomingRingtone()
+  stopIncomingRingtone()
+  stopAllCallSounds()
+  assert.deepEqual(calls, [0])
+})
+
 test('Bluetooth is selectable while ringing, honors manual choices and leaves mute and call state alone', async (t) => {
   const { store, render } = await callFixture(t)
   const chat = store.getState()

@@ -38,6 +38,19 @@ test('solveParabolicJump launches along a smooth upward arc and lands on target'
   assert.equal(body.atRest, true)
 })
 
+test('jumping from the composer to a higher message lands only on the way down', () => {
+  const body = createBuddyBody({ x: 450, y: 520, floorY: 520 })
+  const bounds = { minX: 386, maxX: 1300, minY: 130, maxY: 520 }
+  launchJumpTo(body, 840, 186, { crouchSec: 0, spin: true })
+  const first = stepBuddyPhysics(body, 1 / 60, bounds)
+  assert.ok(!first.includes('land'))
+  assert.ok(body.x > 450 && body.x < 840 && body.y < 520 && body.y > 186)
+  assert.ok(body.flipping)
+  const events = simulate(body, 2, bounds)
+  assert.equal(events.filter(event => event === 'land').length, 1)
+  assert.deepEqual([body.x, body.y, body.atRest], [840, 186, true])
+})
+
 test('rotation or a narrower pane cannot leave a walking Buddy running against a wall', () => {
   for (const mode of ['walk', 'run', 'think_walk', 'hop_skip']) {
     const body = createBuddyBody({ x: 150, y: 26, floorY: 26 })

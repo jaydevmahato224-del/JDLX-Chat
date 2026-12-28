@@ -189,10 +189,11 @@ export const startIncomingRingtone = () => {
 }
 
 export const stopIncomingRingtone = () => {
-  if (ringtoneTimer) {
-    clearInterval(ringtoneTimer)
-    ringtoneTimer = null
-  }
+  // The incoming call modal also runs cleanup on initial mount. Only cancel
+  // vibration when a ringtone was active, leaving other haptics alone.
+  if (ringtoneTimer == null) return
+  clearInterval(ringtoneTimer)
+  ringtoneTimer = null
   vibrate(0)
 }
 

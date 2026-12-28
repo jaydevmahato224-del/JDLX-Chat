@@ -2,16 +2,22 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   CHATS_ROUTE,
+  DEFAULT_HOME_EVENT,
   VIBE_MOTION_MS,
   VIBE_ROUTE,
   createNavAutoHide,
   isVibePathname,
   isWorkspaceRoute,
+  readDefaultHomePref,
   readVibeNavCollapsed,
+  resolveDefaultHomeRoute,
   shouldShowVibeNav,
+  subscribeDefaultHomePref,
   vibeNavCollapsedKey,
+  writeDefaultHomePref,
   writeVibeNavCollapsed,
 } from './vibeNavHelpers.js'
+import { clearAccountPrefKeys } from '../utils/accountPrefsStorage.js'
 
 test('auto-hide ignores jitter, follows an upward swipe and comes back on reversal or idle', t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
@@ -181,4 +187,56 @@ test('VibeBottomNav renders collapsed to only the current section with inert gla
   assert.match(chatHtml, /data-expanded="false"/)
   assert.match(chatHtml, /Chats<\/span>/)
   assert.match(chatHtml, /aria-label="Switch to Vibe"/)
+})
+
+test('defaultHome preference is account-scoped, fails closed, clears on logout, and filters live events', () => {
+  const map = new Map()
+  const storage = {
+    getItem: (k) => map.get(k) ?? null,
+    setItem: (k, v) => map.set(k, v),
+    removeItem: (k) => map.delete(k),
+  }
+
+  assert.equal(readDefaultHomePref(10, storage), 'chat')
+  assert.equal(resolveDefaultHomeRoute(10, storage), CHATS_ROUTE)
+  assert.equal(writeDefaultHomePref(null, 'vibe', storage), false)
+  assert.equal(writeDefaultHomePref(10, 'vibe', storage), true)
+  assert.equal(readDefaultHomePref(10, storage), 'vibe')
+  assert.equal(resolveDefaultHomeRoute(10, storage), VIBE_ROUTE)
+  assert.equal(readDefaultHomePref(20, storage), 'chat')
+  assert.equal(resolveDefaultHomeRoute(20, storage), CHATS_ROUTE)
+
+  // Invalid values fail closed to /chat
+  storage.setItem('jdlx_chat_default_home_20', '//evil.example')
+  assert.equal(readDefaultHomePref(20, storage), 'chat')
+  assert.equal(resolveDefaultHomeRoute(20, storage), CHATS_ROUTE)
+  assert.equal(writeDefaultHomePref(10, 'unknown', storage), true)
+  assert.equal(readDefaultHomePref(10, storage), 'chat')
+  assert.equal(writeDefaultHomePref(10, 'vibe', storage), true)
+
+  // Logout cleanup wipes Account 1 without touching Account 2
+  writeDefaultHomePref(20, 'vibe', storage)
+  clearAccountPrefKeys(storage, 10)
+  assert.equal(readDefaultHomePref(10, storage), 'chat')
+  assert.equal(readDefaultHomePref(20, storage), 'vibe')
+
+  // Throwing storage fails safely
+  const throwingStorage = {
+    getItem: () => { throw new Error('blocked') },
+    setItem: () => { throw new Error('blocked') },
+    removeItem: () => { throw new Error('blocked') },
+  }
+  assert.equal(readDefaultHomePref(10, throwingStorage), 'chat')
+  assert.equal(writeDefaultHomePref(10, 'vibe', throwingStorage), false)
+
+  // Live subscription ignores unrelated accounts
+  const target = new EventTarget()
+  const seen = []
+  const stop = subscribeDefaultHomePref(10, (val) => seen.push(val), target)
+  target.dispatchEvent(new CustomEvent(DEFAULT_HOME_EVENT, { detail: { userId: 20, defaultHome: 'vibe' } }))
+  target.dispatchEvent(new CustomEvent(DEFAULT_HOME_EVENT, { detail: { userId: 10, defaultHome: 'vibe' } }))
+  target.dispatchEvent(new CustomEvent(DEFAULT_HOME_EVENT, { detail: { userId: '10', defaultHome: 'invalid' } }))
+  stop()
+  target.dispatchEvent(new CustomEvent(DEFAULT_HOME_EVENT, { detail: { userId: 10, defaultHome: 'vibe' } }))
+  assert.deepEqual(seen, ['vibe', 'chat'])
 })

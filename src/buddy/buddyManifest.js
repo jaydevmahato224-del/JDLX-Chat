@@ -187,6 +187,20 @@ export const BUDDY_HINTS = Object.freeze([
     when: (ctx) => Boolean(ctx.isVibeRoute && ctx.prefs?.vibeIntegration),
   },
   {
+    id: 'vibe_default_home_tip',
+    priority: 68,
+    title: 'Open straight on Vibe?',
+    body: 'Set Vibe as your default home page so the app opens right here. Switch back anytime in ⋮ settings.',
+    ctaLabel: 'Set Vibe home',
+    actionId: 'set_default_home_vibe',
+    oneTime: true,
+    when: (ctx) => Boolean(
+      ctx.isVibeRoute &&
+      ctx.signals?.canSetDefaultHome &&
+      ctx.signals?.defaultHome !== 'vibe'
+    ),
+  },
+  {
     id: 'vibe_buffering_hint',
     priority: 70,
     title: 'Stream taking a moment',

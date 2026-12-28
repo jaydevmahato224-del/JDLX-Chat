@@ -110,7 +110,7 @@ const BuddySettingsCard = memo(function BuddySettingsCard({
 
           <div className="min-w-0 flex-1">
             <div className={`text-xs font-black ${isLight ? 'text-slate-900' : 'text-white'}`}>
-              Your Little Penguin
+              Your Little Buffy
             </div>
             <p className={`mt-0.5 text-[10.5px] font-medium leading-snug ${isLight ? 'text-slate-500' : 'text-zinc-400'}`}>
               Local rule-based helper — no AI, no tracking, on-device phrase reactions only. Tap to preview: <span className="font-bold capitalize text-amber-500">{previewState}</span>
@@ -120,7 +120,7 @@ const BuddySettingsCard = memo(function BuddySettingsCard({
 
         <BuddyToggleRow
           label="Enable JDLX Buddy"
-          description="Shows your penguin perched by your profile icon without blocking chats."
+          description="Shows Buffy perched by your profile icon without blocking chats."
           checked={prefs?.enabled}
           isLight={isLight}
           onChange={(enabled) => onUpdate({ enabled })}

@@ -89,7 +89,7 @@ function JdlxBuddySvg({
         height={size}
         className="jb-rig"
         role={decorative ? undefined : 'img'}
-        aria-label={decorative ? undefined : 'JDLX Buddy — Little Penguin'}
+        aria-label={decorative ? undefined : 'JDLX Buddy — Buffy'}
       >
         <defs>
           <linearGradient id={id('hood')} x1="0" y1="0" x2=".8" y2="1" gradientUnits="objectBoundingBox">

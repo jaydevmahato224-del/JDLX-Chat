@@ -51,7 +51,7 @@ const FEATURE_GROUPS = [
       { Icon: Sparkles, title: 'Memories', desc: 'Keep personal moments and memories protected in your account.' },
       { Icon: Timer, title: 'Secret message capsules', desc: 'Schedule encrypted messages that unlock only at the time you choose.' },
       { Icon: Bell, title: 'JDLX Reconnect', desc: 'Optional gentle reminders to reconnect with friends you have not talked to in a while.' },
-      { Icon: Sparkles, title: 'JDLX Buddy (2.5D companion)', desc: 'Optional local little penguin companion with real-physics play, wall-peek entrances, rope/ladder climbing, Vibe dance routines, contextual tips and customizable outfits — no AI or extra backend.' },
+      { Icon: Sparkles, title: 'JDLX Buddy (2.5D companion)', desc: 'Optional local Buffy companion with real-physics play, wall-peek entrances, rope/ladder climbing, Vibe dance routines, contextual tips and customizable outfits — no AI or extra backend.' },
     ],
   },
   {

@@ -543,7 +543,8 @@ export function stepBuddyPhysics(body, rawDt, {
       }
 
       const activeFloor = clamp(body.floorY, minY, maxY)
-      if (body.y >= activeFloor) {
+      // A jump to a higher perch starts below its landing surface.
+      if (body.y >= activeFloor && (body.moveMode !== 'jump_arc' || body.vy >= 0)) {
         const impactVy = body.vy
         // Mild gravity drops shouldn't instantly KO; slamming downward or high falls do!
         const effectiveFloorImpact = impactVy * 0.62
