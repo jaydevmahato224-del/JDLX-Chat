@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
-import { Check, ChevronDown, ChevronRight, FolderOpen, Headphones, Heart, ListMusic, Music, Radio, Search, Send, Smile, UserRound, X } from 'lucide-react'
+import { Check, ChevronDown, ChevronRight, FolderOpen, Headphones, Heart, ListMusic, Music, Radio, Search, Send, Smile, Trash2, UserRound, X } from 'lucide-react'
 import toast from 'react-hot-toast'
+import { clearVibePlays } from './vibeHistory'
 import { useDialogA11y } from '../hooks/useDialogA11y'
 import { useChatStore } from '../store/useChatStore'
 import AvatarImage from '../components/AvatarImage'
@@ -14,6 +15,7 @@ import { HeartButton, MusicCard } from './MusicCard'
 import TrackPicker from './TrackPicker'
 import ListeningRoom from './ListeningRoom'
 import VibeArtwork from './VibeArtwork'
+import { PlaylistPicker } from './VibePlaylistsSheet'
 
 const titles = {
   together: 'Vibe Together', togetherConfirm: 'Vibe Together', switch: 'Switch listening sessions?',
@@ -21,6 +23,7 @@ const titles = {
   profile: 'Profile song', actions: 'Song details', settings: 'Music & visibility', room: 'Listen Together',
   send: 'Share in Chat', invite: 'Invite friends', invitation: 'Listening invitation',
   enqueue: 'Add to queue', change: 'Change song', favourites: 'Favourites', choose: 'Select a song',
+  playlists: 'Add to playlist',
 }
 const actions = {
   share: [Send, 'Share in Chat'], mood: [Smile, 'Set as Mood Song'], profile: [UserRound, 'Set as Profile Song'],
@@ -169,14 +172,20 @@ function Associations({ panel, light, uses, uid, mood }) {
   const [mine, setMine] = useState(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
+  const [retry, setRetry] = useState(0)
   const use = panel.view
   const version = useSocial(s => s.profileVersion)
   useEffect(() => {
     const ctrl = new AbortController()
-    musicApi('/profiles/' + uid, null, 'GET', ctrl.signal).then(setMine)
+    musicApi('/profiles/' + uid, null, 'GET', ctrl.signal)
+      .then(data => {
+        if (ctrl.signal.aborted) return
+        setError('')
+        setMine(data)
+      })
       .catch(e => { if (!ctrl.signal.aborted) setError(e.message) })
     return () => ctrl.abort()
-  }, [uid, version])
+  }, [uid, version, retry])
   const save = async (kind, fields) => {
     if (saving) return
     setSaving(true)
@@ -186,11 +195,18 @@ function Associations({ panel, light, uses, uid, mood }) {
       setMine(data)
       profileChanged()
       if (kind === 'status') useChatStore.getState().fetchStatuses()
-      else openMusic(null)
+      else if (useSocial.getState().panel === panel) openMusic(null)
       toast.success(kind === 'status' ? 'Visibility saved' : fields.track_id ? 'Song saved' : 'Song removed')
     } catch (err) { fail(err) } finally { setSaving(false) }
   }
-  if (error) return <p>{error}</p>
+  if (error) return <>
+    <p role="alert">{error}</p>
+    <button type="button" className="vs-secondary" onClick={() => {
+      setError('')
+      setMine(null)
+      setRetry(n => n + 1)
+    }}>Retry</button>
+  </>
   if (!mine) return <small>Loading settings…</small>
   if (use === 'settings') return <>
     {uses.includes('mood') && !mood && <p>Choose a mood in Chats to attach a song.</p>}
@@ -253,7 +269,7 @@ export default function MusicSheet({ panel, light, targets, activeChat, activeCh
   }
   const launch = use => {
     if (use === 'listen') return startRoom(track.id).catch(fail)
-    openMusic(use === 'share' ? 'send' : use, { track, ...back })
+    openMusic(use === 'share' ? 'send' : use, { track, ...back, mood: use === 'mood' ? mood : null })
   }
   if (starting && !inChat) return null
   const ytRoomOpen = room?.track?.playback_provider === 'youtube' &&
@@ -294,6 +310,9 @@ export default function MusicSheet({ panel, light, targets, activeChat, activeCh
             else if (current.status === 'paused' || current.status === 'idle') vibePlayer.togglePlayPause()
             vibePlayer.setSheetOpen(true)
           }}>Play in Vibe</Option>}
+          {track?.id && <Option icon={ListMusic} onClick={() => openMusic('playlists', { track, ...back })}>
+            Add to playlist
+          </Option>}
           {uses.map(use => {
             const [Icon, label] = actions[use]
             if (use === 'listen' && pair) return null
@@ -307,6 +326,10 @@ export default function MusicSheet({ panel, light, targets, activeChat, activeCh
               {label}{use === 'mood' && !mood && <small>Choose your mood in Chats first</small>}
             </Option>
           })}
+          {panel.historyEntry && track.id && <Option icon={Trash2} onClick={() => {
+            if (!clearVibePlays(uid, track.id)) return toast.error('Could not update listening history on this device.')
+            closeMusic()
+          }}>Remove from listening history</Option>}
           {!uses.length && <small>Social uses are unavailable for this song.</small>}
         </>}
         {view === 'chat' && <>
@@ -349,6 +372,7 @@ export default function MusicSheet({ panel, light, targets, activeChat, activeCh
         {['send','invite'].includes(view) && <Recipients panel={panel} targets={targets} />}
         {view === 'invitation' && <Invitation key={panel.sid} panel={panel} />}
         {['settings','mood','profile'].includes(view) && <Associations {...{ panel, light, uses, uid, mood }} />}
+        {view === 'playlists' && track && <PlaylistPicker uid={uid} track={track} onDone={() => openMusic(null)} />}
         {view === 'room' && room && <ListeningRoom room={room} uid={uid} busy={busy} />}
         {(['choose','listen','share','enqueue','change','favourites'].includes(view) || (view === 'together' && available)) && (
           favourites && !favourites.length ? <p><Heart size={18} /> Save songs with the heart on a music card. Favourites stay on this device.</p> :

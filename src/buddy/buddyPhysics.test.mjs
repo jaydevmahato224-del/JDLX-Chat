@@ -38,6 +38,17 @@ test('solveParabolicJump launches along a smooth upward arc and lands on target'
   assert.equal(body.atRest, true)
 })
 
+test('rotation or a narrower pane cannot leave a walking Buddy running against a wall', () => {
+  for (const mode of ['walk', 'run', 'think_walk', 'hop_skip']) {
+    const body = createBuddyBody({ x: 150, y: 26, floorY: 26 })
+    startMoveTo(body, 560, mode, 26)
+    simulate(body, 0.3)
+    simulate(body, 4, { minX: 8, maxX: 278, minY: 0, maxY: 600 })
+    assert.equal(body.atRest, true, mode)
+    assert.equal(body.x, 278)
+  }
+})
+
 test('run movement accelerates, triggers skid-to-stop, and settles to rest without teleporting', () => {
   const body = createBuddyBody({ x: 180, y: 26, floorY: 26 })
   startMoveTo(body, 600, 'run', 26)

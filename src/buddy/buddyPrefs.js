@@ -5,6 +5,7 @@
 
 import {
   ACCOUNT_SCOPED_PREF_BASES,
+  buildAccountPrefKey,
   readAccountPrefJson,
   writeAccountPrefJson,
 } from '../utils/accountPrefsStorage.js'
@@ -84,6 +85,25 @@ export function readBuddyPrefs(userId, storage = defaultStorage()) {
 }
 
 export const BUDDY_PREFS_EVENT = 'jdlx:buddy-prefs-changed'
+
+// Route and workspace hosts can be mounted together. Filter both in-tab
+// events and updates arriving from another tab before touching local state.
+export function subscribeBuddyPrefs(userId, sync, target = window) {
+  const key = buildAccountPrefKey(ACCOUNT_SCOPED_PREF_BASES.buddyPrefs, userId)
+  const onStorage = event => {
+    if (event.key == null || event.key === key) sync(readBuddyPrefs(userId))
+  }
+  const onChange = ({ detail }) => {
+    if (String(detail?.userId ?? '') !== String(userId ?? '')) return
+    sync(detail?.prefs ? normalizeBuddyPrefs(detail.prefs) : readBuddyPrefs(userId))
+  }
+  target.addEventListener(BUDDY_PREFS_EVENT, onChange)
+  target.addEventListener('storage', onStorage)
+  return () => {
+    target.removeEventListener(BUDDY_PREFS_EVENT, onChange)
+    target.removeEventListener('storage', onStorage)
+  }
+}
 
 export function writeBuddyPrefs(userId, nextPrefs, storage = defaultStorage()) {
   const normalized = normalizeBuddyPrefs(nextPrefs)

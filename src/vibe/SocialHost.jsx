@@ -6,6 +6,7 @@ import { useChatStore } from '../store/useChatStore'
 import { registerNativeBackHandler } from '../utils/nativeBackHandler'
 import { closeMusic, monitorRoom, openMusic, resetSocial, suspendRoom, useSocial } from './socialStore'
 import { vibePlayer } from './useVibePlayerStore'
+import { recordVibePlay } from './vibeHistory'
 import { resolveMusic } from './vibeApi'
 import { loadYouTubeIframeApi } from './youtubePlayerAdapter'
 import PageLoader from '../components/CircularLoader'
@@ -75,6 +76,7 @@ export default function SocialHost({ suspended, light, activeChat, recording, ..
       }
     }
     const watch = state => {
+      recordVibePlay(uid, state)
       const t = state.currentTrack
       const current = t?.social && t.social.use !== 'listen' && state.status === 'playing' ? t : null
       if (prior === current) return

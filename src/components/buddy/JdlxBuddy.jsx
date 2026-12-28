@@ -2,6 +2,8 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { X } from 'lucide-react'
 import JdlxBuddySvg from './JdlxBuddySvg'
 import { useVibeCatalogueState } from '../../vibe/useVibePlayerStore'
+import { isCapacitorNative } from '../../config'
+import { oncePerFrame, watchBuddyVisibility } from '../../buddy/buddyRuntime'
 import { triggerHaptic } from '../../utils/haptics'
 import { BUDDY_TOUCH_LINES } from '../../buddy/buddyManifest'
 import {
@@ -76,27 +78,24 @@ function usePrefersReducedMotion() {
   return reduced
 }
 
-function usePageVisible() {
+function usePageVisible(native) {
   const [visible, setVisible] = useState(() => {
     if (typeof document === 'undefined') return true
     return document.visibilityState !== 'hidden'
   })
   useEffect(() => {
     if (typeof document === 'undefined') return undefined
-    const onVis = () => setVisible(document.visibilityState !== 'hidden')
-    document.addEventListener('visibilitychange', onVis)
-    return () => document.removeEventListener('visibilitychange', onVis)
-  }, [])
+    return watchBuddyVisibility(document, setVisible, native ? () => import('@capacitor/app') : null)
+  }, [native])
   return visible
 }
 
 function findBubbleElement(container, bubbleId) {
   if (!container || !bubbleId) return null
-  const nodes = container.querySelectorAll('[data-message-bubble="true"]')
-  for (let i = nodes.length - 1; i >= 0; i -= 1) {
-    if (nodes[i].dataset?.messageId === String(bubbleId)) return nodes[i]
-  }
-  return null
+  const id = String(bubbleId)
+  const bubble = container.ownerDocument.getElementById('msg-' + id)
+  if (bubble?.dataset.messageId === id && container.contains(bubble)) return bubble
+  return container.querySelector('[data-message-bubble="true"][data-message-id="' + CSS.escape(id) + '"]')
 }
 
 function collectVisibleBubbles(container, containerRect) {
@@ -172,11 +171,15 @@ function JdlxBuddy({
   const isQuietMode = pageMode === 'quiet'
   const isBottomLedgeMode = isVibeMode || isLoginMode || pageMode === 'about' || pageMode === 'support' || pageMode === 'info' || isQuietMode
   const chatRoomActive = Boolean(isChatMode && hasActiveRoom && messagesContainerRef)
+  const activeRoomKey = chatRoomActive ? String(roomId) : null
 
+  const native = isCapacitorNative()
+  const lightEffects = native && (navigator.deviceMemory <= 2 || navigator.hardwareConcurrency <= 4)
   const prefersReducedMotion = usePrefersReducedMotion()
-  const pageVisible = usePageVisible()
-  const { status: vibeStatus, currentTrack } = useVibeCatalogueState()
+  const pageVisible = usePageVisible(native)
+  const { status: vibeStatus, currentTrack, queue } = useVibeCatalogueState()
   const vibeTrackId = currentTrack?.id ?? null
+  const vibeAudioDock = isVibeMode && Boolean(currentTrack ? currentTrack.playback_provider !== 'youtube' : queue?.length)
 
   const enabled = Boolean(prefs?.enabled)
   const effectiveMotion = resolveEffectiveMotion(prefs?.motionIntensity, prefersReducedMotion)
@@ -253,6 +256,7 @@ function JdlxBuddy({
   const isThrownRef = useRef(false)
   const perchedBubbleRef = useRef(null) // { id, offsetX }
   const typingAnticRef = useRef(null) // { kind, pose, ratioX, linePool }
+  const composerTopRef = useRef(null)
   const lastTypingAnticRef = useRef(null)
   const typingCooldownRef = useRef(0)
   const typingLongSaidRef = useRef(false)
@@ -263,6 +267,7 @@ function JdlxBuddy({
   const lastFailedMsgIdRef = useRef(null)
   const prevRoomIdRef = useRef(null)
   const loginHeroActiveRef = useRef(false)
+  const loginWelcomedRef = useRef(false)
   const prevVibeStatusRef = useRef(vibeStatus)
   const prevVibeTrackIdRef = useRef(vibeTrackId)
   const vibeRoutineIdxRef = useRef(0)
@@ -318,7 +323,7 @@ function JdlxBuddy({
     const sz = spriteSizeRef.current
     const vv = readViewportMetrics()
     const safeBottom = isVibeMode
-      ? Math.max(88, (isWideViewport ? 76 : 88) + (Number(adSpacerPx) || 0))
+      ? Math.max(88, vv.top + vv.h - lay.roamY - sz)
       : isQuietMode
         ? 14
         : Math.max(14, 12 + (Number(adSpacerPx) || 0))
@@ -328,10 +333,12 @@ function JdlxBuddy({
       minY: Math.max(6, vv.top + 6),
       maxY: Math.max(vv.top + 80, Math.min(lay.viewportH, vv.top + vv.h) - safeBottom - sz),
     }
-  }, [isVibeMode, isWideViewport, isQuietMode, adSpacerPx])
+  }, [isVibeMode, isQuietMode, adSpacerPx])
 
   const emitParticles = useCallback((kind, originX, originY, count = 4) => {
     if (!motionEnabled) return
+    // Keep every reaction, with fewer simultaneous layers on smaller devices.
+    if (lightEffects) count = Math.ceil(count / 2)
     const now = Date.now()
     const batch = []
     for (let i = 0; i < count; i += 1) {
@@ -350,13 +357,13 @@ function JdlxBuddy({
         at: now,
       })
     }
-    setParticles((prev) => [...prev.slice(-(MAX_PARTICLES - count)), ...batch])
+    setParticles((prev) => [...prev, ...batch].slice(lightEffects ? -7 : -MAX_PARTICLES))
     clearTimer('particleSweep')
     timersRef.current.particleSweep = setTimeout(() => {
       const cutoff = Date.now() - 680
       setParticles((prev) => prev.filter((p) => p.at > cutoff))
     }, 700)
-  }, [motionEnabled, clearTimer])
+  }, [motionEnabled, lightEffects, clearTimer])
 
   const emitImpactRing = useCallback((hitX, hitY) => {
     if (!motionEnabled) return
@@ -481,12 +488,12 @@ function JdlxBuddy({
       }
 
       const freeArena = isThrownRef.current || body.dragging || body.moveMode === 'free'
-      const arena = getFullArenaBounds()
+      const arena = freeArena ? getFullArenaBounds() : null
 
-      let minX = arena.minX
-      let maxX = arena.maxX
-      let minY = arena.minY
-      let maxY = arena.maxY
+      let minX = arena?.minX
+      let maxX = arena?.maxX
+      let minY = arena?.minY
+      let maxY = arena?.maxY
 
       if (!freeArena) {
         if (chatRoomActiveRef.current) {
@@ -495,8 +502,10 @@ function JdlxBuddy({
             ? lay.roomRight + sz
             : Math.max(minX, Math.min(lay.viewportW - sz - 8, lay.roomRight - sz - 8))
           minY = Math.max(6, lay.roomTop + 4)
-          const compRect = typingAnticRef.current ? composerRef?.current?.getBoundingClientRect?.() : null
-          const composerFloorMax = compRect ? Math.round(compRect.top + 20) : 0
+          // Position changes are captured by viewport and composer observers.
+          // Avoid forcing a layout read inside every animation tick.
+          const composerFloorMax = typingAnticRef.current && composerTopRef.current != null
+            ? Math.round(composerTopRef.current + 20) : 0
           maxY = Math.max(minY, Math.max(lay.roomBottom - sz - 4, composerFloorMax))
         } else if (isBottomLedgeMode) {
           minX = isLoginMode && loginHeroActiveRef.current ? 4 : lay.minX
@@ -631,7 +640,10 @@ function JdlxBuddy({
         setSpeechCoords({ x: body.x + sz / 2, y: body.y, bottomY: body.y + sz })
       }
 
-      if (!body.atRest) {
+      if (body.dragging && dragRef.current && now - dragRef.current.lastT > 360) {
+        // A stationary finger holds the pose. The next move/up restarts physics.
+        stopPhysicsLoop()
+      } else if (!body.atRest) {
         rafRef.current = requestAnimationFrame(tick)
       } else {
         rafRef.current = null
@@ -669,12 +681,12 @@ function JdlxBuddy({
     isBottomLedgeMode,
     isLoginMode,
     speedScale,
+    stopPhysicsLoop,
     getFullArenaBounds,
     applyBodyDom,
     emitParticles,
     emitImpactRing,
     sayFromPool,
-    composerRef,
     clearTimer,
   ])
 
@@ -684,11 +696,33 @@ function JdlxBuddy({
     timersRef.current = {}
   }, [stopPhysicsLoop])
 
-  useEffect(() => {
-    if (!enabled || suppressed || !pageVisible || !motionEnabled) {
-      stopPhysicsLoop()
-    }
-  }, [enabled, suppressed, pageVisible, motionEnabled, stopPhysicsLoop])
+  // A delayed reaction or captured drag must never carry into another chat,
+  // a locked screen, or a new viewport after the app returns from background.
+  useLayoutEffect(() => {
+    stopPhysicsLoop()
+    for (const key of ['msgHop', 'msgPose', 'sendPose', 'sendSlow', 'sendVerySlow', 'chatSitSay',
+      'scrollRehop', 'typingSay', 'typingLeave', 'typingSlow', 'typingAntic', 'returnAfterToss',
+      'speech', 'reaction', 'hintOpen', 'hintClose']) clearTimer(key)
+    dragRef.current = null
+    isThrownRef.current = false
+    recentTapsRef.current = []
+    lastFailedMsgIdRef.current = null
+    lastTypingSweetRef.current = null
+    typingSessionStartRef.current = 0
+    typingLongSaidRef.current = false
+    bodyRef.current = createBuddyBody()
+    lastPoseRef.current = 'idle'
+    lastFacingRef.current = 'right'
+    setFacing('right')
+    setPhysicsPose('idle')
+    setReaction(null)
+    setTouchBubble(null)
+    setSpeechCoords(null)
+    setActiveHint(null)
+    setPersonaPose('peek')
+    setParticles([])
+    setImpactRings([])
+  }, [activeRoomKey, pageMode, enabled, suppressed, pageVisible, motionEnabled, stopPhysicsLoop, clearTimer])
 
   // Jump cleanly to a visible chat bubble top edge (or safe chat-room bottom ledge)
   const hopToChatRoomSpot = useCallback(({ preferNewest = false, quiet = false } = {}) => {
@@ -831,14 +865,14 @@ function JdlxBuddy({
     clearTimer('climbFade')
     if (!chatRoomActive) return undefined
 
-    if (enabled && !suppressed && pageVisible && motionEnabled) {
+    if (enabled && !suppressed && pageVisible && motionEnabled && !keyboardOpenRef.current) {
       let attempts = 0
       const startWallPeek = () => {
         const body = bodyRef.current
         const vv = readViewportMetrics()
         const rawRect = messagesContainerRef?.current?.getBoundingClientRect?.()
         const compRect = composerRef?.current?.getBoundingClientRect?.()
-        if (!body || !rawRect || body.dragging || body.stunState !== 'none') return
+        if (!body || !rawRect || body.dragging || body.stunState !== 'none' || keyboardOpenRef.current) return
 
         // Wait until mobile slide-in puts the chat pane visibly on screen (up to ~700ms)
         if ((rawRect.left > vv.left + vv.w - 64 || rawRect.right < vv.left + 64 || rawRect.width < 120) && attempts < 10) {
@@ -947,7 +981,10 @@ function JdlxBuddy({
     const sz = spriteSizeRef.current
     if (r.top < vv.top + sz + 12 || r.top > vv.top + vv.h) return
     const rimY = Math.round(r.top - sz + 5)
-    if (body.y < r.top - sz - 24 || body.y > r.top + 8) {
+    if (body.y < r.top - sz - 24 || body.y > rimY || wallPeekRef.current) {
+      clearTimer('wallPeekWalk')
+      clearTimer('headerSlip')
+      wallPeekRef.current = false
       climbRef.current = null
       setClimbProp(null)
       perchedBubbleRef.current = null
@@ -959,7 +996,7 @@ function JdlxBuddy({
       applyBodyDom()
       setPersonaPose('peek')
     }
-  }, [chatRoomActive, keyboardOpen, enabled, suppressed, pageVisible, composerRef, applyBodyDom])
+  }, [chatRoomActive, activeRoomKey, keyboardOpen, enabled, suppressed, pageVisible, composerRef, applyBodyDom, clearTimer])
 
   // Real-physics reaction when an outgoing SMS/message takes too long to send (or fails)
   const pendingSendId = sendStatusMeta?.pendingId ?? null
@@ -1083,6 +1120,7 @@ function JdlxBuddy({
     suppressed,
     pageVisible,
     motionEnabled,
+    activeRoomKey,
     pendingSendId,
     pendingIsUploading,
     lastOutFailed,
@@ -1147,12 +1185,14 @@ function JdlxBuddy({
       }
     }
 
-    container.addEventListener('scroll', onScroll, { passive: true })
+    const scheduleScroll = oncePerFrame(onScroll)
+    container.addEventListener('scroll', scheduleScroll, { passive: true })
     return () => {
-      container.removeEventListener('scroll', onScroll)
+      container.removeEventListener('scroll', scheduleScroll)
+      scheduleScroll.cancel()
       clearTimer('scrollRehop')
     }
-  }, [chatRoomActive, enabled, suppressed, pageVisible, messagesContainerRef, roamingEnabled, hopToChatRoomSpot, applyBodyDom, clearTimer])
+  }, [chatRoomActive, activeRoomKey, enabled, suppressed, pageVisible, messagesContainerRef, roamingEnabled, hopToChatRoomSpot, applyBodyDom, clearTimer])
 
   // Randomly react while user is typing (only when Buddy "feels like it"!)
   // Uses strictly numeric `signals.typingLength` — never reads text content.
@@ -1384,6 +1424,7 @@ function JdlxBuddy({
     suppressed,
     pageVisible,
     motionEnabled,
+    activeRoomKey,
     isTypingActive,
     typingLength,
     typingSweetKind,
@@ -1397,13 +1438,14 @@ function JdlxBuddy({
 
   // Keep composer-perched Buddy glued cleanly to top rim when multi-line textarea grows
   useEffect(() => {
-    if (!chatRoomActive || !composerRef?.current || typeof ResizeObserver !== 'function') return undefined
+    if (!chatRoomActive || !enabled || suppressed || !pageVisible || !composerRef?.current || typeof ResizeObserver !== 'function') return undefined
     const el = composerRef.current
-    const syncRim = () => {
+    const syncRim = oncePerFrame(() => {
+      const r = el.getBoundingClientRect()
+      composerTopRef.current = r.top
       const antic = typingAnticRef.current
       const body = bodyRef.current
       if (!antic || !body || body.dragging || isThrownRef.current || body.stunState !== 'none' || !body.onGround) return
-      const r = el.getBoundingClientRect()
       const sz = spriteSizeRef.current
       const rimY = antic.kind === 'composer_peek_behind'
         ? Math.round(r.top - sz + 15)
@@ -1413,11 +1455,14 @@ function JdlxBuddy({
         body.floorY = rimY
         applyBodyDom()
       }
-    }
+    })
     const ro = new ResizeObserver(syncRim)
     ro.observe(el)
-    return () => ro.disconnect()
-  }, [chatRoomActive, composerRef, applyBodyDom])
+    return () => {
+      ro.disconnect()
+      syncRim.cancel()
+    }
+  }, [chatRoomActive, activeRoomKey, enabled, suppressed, pageVisible, composerRef, applyBodyDom])
   useEffect(() => {
     const msgId = lastMessageMeta?.id ?? null
     if (!chatRoomActive || !msgId) {
@@ -1529,6 +1574,7 @@ function JdlxBuddy({
     clearTimer('persona')
     clearTimer('loginHero')
     loginHeroActiveRef.current = false
+    if (!isLoginMode) loginWelcomedRef.current = false
     if (!chatRoomActive) {
       setOnShelf(false)
       onShelfRef.current = false
@@ -1547,6 +1593,11 @@ function JdlxBuddy({
     // Memorable two-beat welcome on EVERY /login visit (new & returning, mobile & desktop!):
     // Beat 1: "Hiii! Me hun aapka buddy!" -> Beat 2: "Welcome to JDLX Chat! 👋"
     if (isLoginMode) {
+      // Closing the keyboard or returning from background is the same visit.
+      if (loginWelcomedRef.current) {
+        setPersonaPose('sit_perch')
+        return undefined
+      }
       setPersonaPose('greet')
       if (enabled && !suppressed && pageVisible) {
         const vv = readViewportMetrics()
@@ -1587,8 +1638,11 @@ function JdlxBuddy({
           timersRef.current.loginWelcomeBeat = setTimeout(() => {
             timersRef.current.loginWelcomeBeat = null
             if (bodyRef.current && !bodyRef.current.dragging && bodyRef.current.stunState === 'none') {
-              applyVerticalHop(bodyRef.current, -120)
-              startPhysicsLoop()
+              if (motionEnabled) {
+                applyVerticalHop(bodyRef.current, -120)
+                startPhysicsLoop()
+              }
+              loginWelcomedRef.current = true
               sayFromPool('login_welcome_line', 3200)
             }
           }, 2350)
@@ -1641,7 +1695,7 @@ function JdlxBuddy({
     prevVibeStatusRef.current = vibeStatus
     prevVibeTrackIdRef.current = vibeTrackId
 
-    if (!enabled || !vibeEnabled) return undefined
+    if (!enabled || !vibeEnabled || suppressed || !pageVisible) return undefined
     const body = bodyRef.current
     const canAnimate = !suppressed && pageVisible && motionEnabled && body && !body.dragging && !isThrownRef.current && body.stunState === 'none'
     const now = Date.now()
@@ -1680,7 +1734,7 @@ function JdlxBuddy({
         timersRef.current.vibeBuf = null
         setVibeSlowBuffering(true)
       }, BUDDY_TIMINGS.vibeSlowBufferMs)
-    } else if (vibeStatus === 'error') {
+    } else if (vibeStatus === 'error' && (prevStatus !== 'error' || prevTrack !== vibeTrackId)) {
       setRepeatedErrorCount(errorTrackerRef.current.record('vibe_error'))
     }
     return () => clearTimer('vibeBuf')
@@ -1774,8 +1828,11 @@ function JdlxBuddy({
         : isLoginMode
           ? (viewportW >= 768 ? LOGIN_DESKTOP_SPRITE_PX : LOGIN_MOBILE_SPRITE_PX)
           : isQuietMode ? 32 : PAGE_SPRITE_PX
+      const scroll = isVibeMode && document.querySelector('.jdlx-vibe-scroll')
+      const dockClearance = (scroll && parseFloat(getComputedStyle(scroll).marginBottom)) ||
+        (viewportW >= 768 ? 82 : 91) + (vibeAudioDock ? 68 : 0)
       const safeBottom = isVibeMode
-        ? Math.max(viewportW >= 768 ? 82 : 94, (viewportW >= 768 ? 76 : 88) + (Number(adSpacerPx) || 0))
+        ? dockClearance + 10
         : isQuietMode
           ? 18
           : Math.max(18, 16 + (Number(adSpacerPx) || 0))
@@ -1818,8 +1875,9 @@ function JdlxBuddy({
     const leftRect = headerLeftEndRef?.current?.getBoundingClientRect?.()
     const rightRect = headerRightStartRef?.current?.getBoundingClientRect?.()
     const msgRect = messagesContainerRef?.current?.getBoundingClientRect?.()
+    composerTopRef.current = chatRoomActive ? composerRef?.current?.getBoundingClientRect?.().top : null
 
-    const sz = isWideViewport ? DESKTOP_SPRITE_PX : MOBILE_SPRITE_PX
+    const sz = spriteSizeRef.current
     const perchX = anchorRect
       ? Math.max(vv.left + 4, Math.min(vv.left + viewportW - sz - 6, Math.round(anchorRect.right - 14)))
       : vv.left + 42
@@ -1868,40 +1926,63 @@ function JdlxBuddy({
         ? prev
         : next
     ))
-  }, [isBottomLedgeMode, isLoginMode, isVibeMode, isQuietMode, adSpacerPx, anchorRef, headerRef, headerLeftEndRef, headerRightStartRef, messagesContainerRef, isWideViewport, chatRoomActive])
+  }, [isBottomLedgeMode, isLoginMode, isVibeMode, vibeAudioDock, isQuietMode, adSpacerPx, anchorRef, headerRef, headerLeftEndRef, headerRightStartRef, messagesContainerRef, composerRef, isWideViewport, chatRoomActive])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!enabled || suppressed || !pageVisible) return undefined
     measureLayout()
-    const rafId = requestAnimationFrame(measureLayout)
-    window.addEventListener('resize', measureLayout, { passive: true })
-    window.addEventListener('orientationchange', measureLayout, { passive: true })
-    window.visualViewport?.addEventListener?.('resize', measureLayout, { passive: true })
-    window.visualViewport?.addEventListener?.('scroll', measureLayout, { passive: true })
+    const scheduleLayout = oncePerFrame(measureLayout)
+    scheduleLayout()
+    // A translating pane changes its screen coordinates without resizing.
+    const pane = chatRoomActive && messagesContainerRef?.current?.closest?.('.mobile-chat-pane')
+    const onSlideEnd = event => {
+      if (event.target === pane && event.propertyName === 'transform') scheduleLayout()
+    }
+    if (pane) pane.addEventListener('transitionend', onSlideEnd)
+    window.addEventListener('resize', scheduleLayout, { passive: true })
+    window.addEventListener('orientationchange', scheduleLayout, { passive: true })
+    window.visualViewport?.addEventListener?.('resize', scheduleLayout, { passive: true })
+    window.visualViewport?.addEventListener?.('scroll', scheduleLayout, { passive: true })
     let ro = null
     if (typeof ResizeObserver === 'function') {
-      ro = new ResizeObserver(measureLayout)
+      ro = new ResizeObserver(scheduleLayout)
       if (headerRef?.current) ro.observe(headerRef.current)
       if (messagesContainerRef?.current) ro.observe(messagesContainerRef.current)
+      const scroll = isVibeMode && document.querySelector('.jdlx-vibe-scroll')
+      if (scroll) ro.observe(scroll)
     }
     return () => {
-      cancelAnimationFrame(rafId)
-      window.removeEventListener('resize', measureLayout)
-      window.removeEventListener('orientationchange', measureLayout)
-      window.visualViewport?.removeEventListener?.('resize', measureLayout)
-      window.visualViewport?.removeEventListener?.('scroll', measureLayout)
+      scheduleLayout.cancel()
+      if (pane) pane.removeEventListener('transitionend', onSlideEnd)
+      window.removeEventListener('resize', scheduleLayout)
+      window.removeEventListener('orientationchange', scheduleLayout)
+      window.visualViewport?.removeEventListener?.('resize', scheduleLayout)
+      window.visualViewport?.removeEventListener?.('scroll', scheduleLayout)
       ro?.disconnect()
     }
-  }, [enabled, suppressed, pageVisible, pageMode, chatRoomActive, keyboardOpen, isWideViewport, measureLayout, headerRef, messagesContainerRef])
+  }, [enabled, suppressed, pageVisible, pageMode, chatRoomActive, activeRoomKey, keyboardOpen, isWideViewport, isVibeMode, measureLayout, headerRef, messagesContainerRef])
 
   // Keep body anchored cleanly at perch / bottom ledge (never overrides thrown/stunned Buddy!)
-  useEffect(() => {
+  useLayoutEffect(() => {
     const body = bodyRef.current
     if (!body || isThrownRef.current || body.dragging || body.stunState !== 'none') return
     const targetX = layout.perchX
     const targetY = layout.perchY
 
-    if (chatRoomActive) return
+    if (chatRoomActive) {
+      // The avatar perch belongs to the chat list. In a room it sits over
+      // Back, especially with reduced motion where there is no entry walk.
+      const sz = spriteSizeRef.current
+      const { roomLeft, roomRight, roomTop, roomBottom } = layout
+      if (roomRight - roomLeft < sz + 16 || roomBottom - roomTop < sz + 16) return
+      if (!wallPeekRef.current && body.atRest && (!motionEnabled ||
+        body.x < roomLeft || body.x + sz > roomRight || body.y < roomTop || body.y + sz > roomBottom)) {
+        body.x = roomLeft + 12
+        body.y = body.floorY = roomTop + 8
+        applyBodyDom()
+      }
+      return
+    }
 
     if (isBottomLedgeMode) {
       if (isLoginMode && loginHeroActiveRef.current) return
@@ -1944,14 +2025,11 @@ function JdlxBuddy({
     }
   }, [
     chatRoomActive,
+    activeRoomKey,
+    enabled,
+    layout,
     isBottomLedgeMode,
     isLoginMode,
-    layout.perchX,
-    layout.perchY,
-    layout.roamY,
-    layout.minX,
-    layout.maxX,
-    layout.canRoam,
     roamingEnabled,
     onShelf,
     motionEnabled,
@@ -1986,7 +2064,7 @@ function JdlxBuddy({
       !(isBottomLedgeMode && !roamingEnabled && !isPlayingVibe)
 
     if (!canPerform) {
-      if (enabled && !suppressed && pageVisible && isChatMode && !chatRoomActive && !layout.canRoam && !isAsleep && !activeHint && !celebrating && !reaction) {
+      if (enabled && !suppressed && pageVisible && motionEnabled && isChatMode && !chatRoomActive && !layout.canRoam && !isAsleep && !activeHint && !celebrating && !reaction) {
         const mobileCycle = ['peek', 'think', 'sit_perch', 'greet']
         const scheduleMobile = () => {
           timersRef.current.trick = setTimeout(() => {
@@ -2210,10 +2288,11 @@ function JdlxBuddy({
     clearTimer,
   ])
 
-  // Deterministic contextual hint evaluator
-  useEffect(() => {
-    if (!enabled || !hintsEnabled || suppressed || !pageVisible || activeHint || isQuietMode) return undefined
-    const candidate = computeNextHint({
+  // The parent creates a fresh signals object on every render. Only restart
+  // the delay if the selected hint or its screen actually changes.
+  const candidate = !enabled || !hintsEnabled || suppressed || !pageVisible || activeHint || isQuietMode
+    ? null
+    : computeNextHint({
       prefs,
       signals,
       pageMode,
@@ -2227,6 +2306,7 @@ function JdlxBuddy({
       lastHintAt: lastHintAtRef.current,
       bypassCooldown: repeatedErrorCount >= 2 || Boolean(signals?.showFirstFriendAction) || isVibeMode || pageMode === 'login',
     })
+  useEffect(() => {
     if (!candidate) return undefined
 
     const delayMs = candidate.id === 'first_launch' || candidate.id === 'login_welcome' ? 5800 : 500
@@ -2244,24 +2324,7 @@ function JdlxBuddy({
     }, delayMs)
 
     return () => clearTimer('hintOpen')
-  }, [
-    enabled,
-    hintsEnabled,
-    suppressed,
-    pageVisible,
-    activeHint,
-    isQuietMode,
-    pageMode,
-    isVibeMode,
-    prefs,
-    signals,
-    vibeStatus,
-    vibeSlowBuffering,
-    repeatedErrorCount,
-    isIdleNudgeReady,
-    onMarkHintSeen,
-    clearTimer,
-  ])
+  }, [candidate, activeRoomKey, pageMode, motionEnabled, onMarkHintSeen, clearTimer])
 
   const closeHint = useCallback((permanent = false) => {
     if (!activeHint) return
@@ -2276,7 +2339,7 @@ function JdlxBuddy({
 
   // Full-viewport Grab, Shake, & Wall-Slam Toss across ALL pages!
   const onPointerDown = useCallback((e) => {
-    if (e.button !== undefined && e.button !== 0) return
+    if (dragRef.current || e.isPrimary === false || (e.button !== undefined && e.button !== 0)) return
     e.stopPropagation()
     const body = bodyRef.current
     if (!body) return
@@ -2299,7 +2362,7 @@ function JdlxBuddy({
       offsetX: e.clientX - body.x,
       offsetY: e.clientY - body.y,
     }
-    e.currentTarget.setPointerCapture?.(e.pointerId)
+    try { e.currentTarget.setPointerCapture?.(e.pointerId) } catch { dragRef.current = null }
   }, [clearTimer])
 
   const onPointerMove = useCallback((e) => {
@@ -2335,7 +2398,6 @@ function JdlxBuddy({
       setPersonaPose('idle')
       resetActivity()
       triggerHaptic('light')
-      startPhysicsLoop()
     }
 
     const now = performance.now()
@@ -2371,6 +2433,7 @@ function JdlxBuddy({
     body.vy = d.vy
     if (Math.abs(d.vx) > 20) body.facing = d.vx < 0 ? 'left' : 'right'
     applyBodyDom()
+    startPhysicsLoop()
   }, [motionEnabled, getFullArenaBounds, resetActivity, sayFromPool, emitParticles, startPhysicsLoop, applyBodyDom, clearTimer])
 
   const finishDrag = useCallback((e) => {
@@ -2383,6 +2446,11 @@ function JdlxBuddy({
     setTimeout(() => { suppressClickRef.current = false }, 0)
     const body = bodyRef.current
     const arena = getFullArenaBounds()
+    // A hold, interrupted touch or OS gesture isn't a fling.
+    if (e.type !== 'pointerup' || performance.now() - d.lastT > 120) {
+      d.vx = d.vy = 0
+      d.shakeCount = 0
+    }
     const shakeIntensity = Math.min(1, d.shakeCount / 4)
     const releaseSpeed = Math.hypot(d.vx, d.vy)
 
@@ -2611,12 +2679,12 @@ function JdlxBuddy({
   ])
 
   const expression = resolveBuddyExpression({ state: buddyState, reaction, vibeStatus })
-  const accessories = resolveBuddyAccessories({
+  const accessories = useMemo(() => resolveBuddyAccessories({
     accessoryIds: prefs?.accessoryIds,
     vibeIntegration: vibeEnabled,
     vibeStatus,
     state: buddyState,
-  })
+  }), [prefs?.accessoryIds, vibeEnabled, vibeStatus, buddyState])
 
   if (buddyState === 'hidden') return null
 
@@ -2671,7 +2739,8 @@ function JdlxBuddy({
                 : 'JDLX Buddy. Tap to play, triple-tap to flip, or grab and toss against walls!'
 
   return (
-    <div className="pointer-events-none fixed inset-0 z-[42]" aria-live="polite">
+    <div className="jb-overlay pointer-events-none fixed inset-0" data-buddy-motion={effectiveMotion}
+      data-vibe={isVibeMode || undefined} aria-live="polite">
       {climbProp && (
         <div
           className="jb-climb-prop"
@@ -2734,6 +2803,7 @@ function JdlxBuddy({
             onPointerMove={onPointerMove}
             onPointerUp={finishDrag}
             onPointerCancel={finishDrag}
+            onLostPointerCapture={finishDrag}
             aria-label={stateLabel}
             title="Tap to play · Triple-tap to flip · Grab & slam anywhere!"
             className="jb-hitbox"

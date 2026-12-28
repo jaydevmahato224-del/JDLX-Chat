@@ -337,7 +337,7 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
                 }}
               >
                 <Trash2 size={15} aria-hidden="true" />
-                <span>Clear queue ({queue.length})</span>
+                <span>Clear queue</span>
               </button>
             )}
 

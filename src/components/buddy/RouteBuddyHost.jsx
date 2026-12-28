@@ -1,13 +1,8 @@
-import { memo, useCallback, useEffect, useState } from 'react'
+import { memo, useEffect, useState } from 'react'
 import { useLocation } from 'react-router-dom'
 import JdlxBuddy from './JdlxBuddy'
 import { resolveBuddyPageMode } from '../../buddy/buddyManifest'
-import {
-  BUDDY_PREFS_EVENT,
-  dismissBuddyHint,
-  readBuddyPrefs,
-  writeBuddyPrefs,
-} from '../../buddy/buddyPrefs'
+import { useBuddyPrefs } from '../../buddy/useBuddyPrefs'
 import { isWorkspaceRoute } from '../../vibe/vibeNavHelpers'
 
 /**
@@ -21,19 +16,19 @@ const RouteBuddyHost = memo(function RouteBuddyHost({
   suppressed = false,
 }) {
   const { pathname } = useLocation()
-  const onWorkspace = isWorkspaceRoute(pathname)
-  const pageMode = resolveBuddyPageMode(pathname)
-  const [prefs, setPrefs] = useState(() => readBuddyPrefs(userId))
+  if (isWorkspaceRoute(pathname) || suppressed) return null
+  return <RouteCompanion key={userId ?? 'guest'} userId={userId} isLight={isLight}
+    pageMode={resolveBuddyPageMode(pathname)} />
+})
+
+function RouteCompanion({ userId, isLight, pageMode }) {
+  const { prefs, dismiss } = useBuddyPrefs(userId)
   const [keyboardOpen, setKeyboardOpen] = useState(
     () => typeof document !== 'undefined' && document.documentElement?.dataset?.keyboardOpen === 'true'
   )
   const [isWideViewport, setIsWideViewport] = useState(
     () => (typeof window !== 'undefined' ? window.innerWidth >= 768 : true)
   )
-
-  useEffect(() => {
-    setPrefs(readBuddyPrefs(userId))
-  }, [userId])
 
   useEffect(() => {
     if (typeof window === 'undefined') return undefined
@@ -58,46 +53,20 @@ const RouteBuddyHost = memo(function RouteBuddyHost({
     return () => mo.disconnect()
   }, [])
 
-  useEffect(() => {
-    if (typeof window === 'undefined') return undefined
-    const onPrefsChanged = (event) => {
-      if (event?.detail?.prefs) {
-        setPrefs(event.detail.prefs)
-      } else {
-        setPrefs(readBuddyPrefs(userId))
-      }
-    }
-    const onStorage = () => setPrefs(readBuddyPrefs(userId))
-    window.addEventListener(BUDDY_PREFS_EVENT, onPrefsChanged)
-    window.addEventListener('storage', onStorage)
-    return () => {
-      window.removeEventListener(BUDDY_PREFS_EVENT, onPrefsChanged)
-      window.removeEventListener('storage', onStorage)
-    }
-  }, [userId])
-
-  const handleDismissHint = useCallback((hintId, options) => {
-    setPrefs((prev) => writeBuddyPrefs(userId, dismissBuddyHint(prev, hintId, options)))
-  }, [userId])
-
-  const handleMarkHintSeen = useCallback((hintId) => {
-    setPrefs((prev) => writeBuddyPrefs(userId, dismissBuddyHint(prev, hintId, { permanent: false })))
-  }, [userId])
-
-  if (onWorkspace || suppressed || keyboardOpen) return null
+  if (!prefs.enabled) return null
 
   return (
     <JdlxBuddy
       prefs={prefs}
-      onDismissHint={handleDismissHint}
-      onMarkHintSeen={handleMarkHintSeen}
+      onDismissHint={dismiss}
+      onMarkHintSeen={dismiss}
       isLight={isLight}
       pageMode={pageMode}
       isVibeRoute={false}
       isWideViewport={isWideViewport}
-      suppressed={suppressed || keyboardOpen}
+      suppressed={keyboardOpen}
     />
   )
-})
+}
 
 export default RouteBuddyHost

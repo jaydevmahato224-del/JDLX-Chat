@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
-import { AudioWaveform, ChevronRight, MessageCircle } from 'lucide-react'
+import { AudioWaveform, ChevronRight, ListMusic, MessageCircle } from 'lucide-react'
 import { createNavAutoHide } from './vibeNavHelpers'
+import { requestOpenVibePlaylists, subscribeVibePlaylistsState } from './vibePlaylists'
 import './vibe.css'
 
 const EXPAND_DRAG_PX = 24
@@ -26,6 +27,7 @@ function VibeBottomNav({
   const [expanded, setExpanded] = useState(false)
   const [dragOffset, setDragOffset] = useState(0)
   const [hovered, setHovered] = useState(false)
+  const [playlistsOpen, setPlaylistsOpen] = useState(false)
   const navRef = useRef(null)
   const dragRef = useRef(null)
   const suppressClickRef = useRef(false)
@@ -85,7 +87,13 @@ function VibeBottomNav({
     clearIdleTimer()
     setExpanded(false)
     setDragOffset(0)
-  }, [activeRoute, clearIdleTimer])
+    if (!isVibe) setPlaylistsOpen(false)
+  }, [activeRoute, isVibe, clearIdleTimer])
+
+  useEffect(() => {
+    if (!isVibe) return undefined
+    return subscribeVibePlaylistsState(setPlaylistsOpen)
+  }, [isVibe])
 
   // Auto-collapse on idle when expanded (paused while hovered or focused).
   useEffect(() => {
@@ -260,6 +268,26 @@ function VibeBottomNav({
           </div>
         </div>
       </nav>
+      {isVibe && (
+        <button
+          type="button"
+          className="jdlx-vibe-playlist-fab"
+          data-theme={isLight ? 'light' : 'dark'}
+          data-hidden={hidden}
+          data-active={playlistsOpen}
+          aria-label="Playlists"
+          aria-haspopup="dialog"
+          aria-expanded={playlistsOpen}
+          title="Playlists"
+          onClick={() => {
+            scrollHandlerRef?.current?.show()
+            setExpanded(false)
+            requestOpenVibePlaylists()
+          }}
+        >
+          <ListMusic size={21} strokeWidth={2.05} aria-hidden="true" />
+        </button>
+      )}
     </div>
   )
 }

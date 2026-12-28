@@ -113,7 +113,7 @@ export default function VibeSpotlight({
         {picks.map((pick, n) => (
           <button key={pick.id} type="button" role="tab"
             aria-selected={active === n}
-            aria-label={`Show spotlight ${n + 1} of ${picks.length}: ${pick.title}`}
+            aria-label={`Show spotlight for ${pick.title}`}
             data-current={active === n}
             onClick={() => setIndex(n)} />
         ))}

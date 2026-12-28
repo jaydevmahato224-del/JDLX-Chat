@@ -7,7 +7,6 @@ import { buildAccountPrefKey } from '../utils/accountPrefsStorage'
 import { musicApi, resolveMusic, formatDurationMs } from './vibeApi'
 import { vibePlayer } from './useVibePlayerStore'
 import { favouriteIds, openMusic, useSocial } from './socialStore'
-import { availableUses } from './socialCore'
 import VibeArtwork from './VibeArtwork'
 
 
@@ -17,7 +16,7 @@ export function HeartButton({ id }) {
   const toggle = () => {
     const ids = favouriteIds(uid)
     const next = ids.includes(id) ? ids.filter(t => t !== id) : [id, ...ids]
-    if (next.length > 100) return toast.error('You can save 100 favourites on this device.')
+    if (next.length > 100) return toast.error('Favourites are full. Remove a saved song to add another.')
     try {
       localStorage.setItem(buildAccountPrefKey('vibe_hearts', uid), JSON.stringify(next))
       setLiked(next.includes(id))
@@ -34,11 +33,9 @@ export function HeartButton({ id }) {
     className="vs-icon" onClick={toggle}><Heart size={17} fill={liked ? 'currentColor' : 'none'} /></button>
 }
 
-export function TrackMenu({ track }) {
-  const flags = useChatStore(s => s.featureFlags)
-  if (!availableUses(flags).length) return null
+export function TrackMenu({ track, historyEntry = false }) {
   return <button type="button" className="jdlx-vibe-icon-btn" aria-label={'More actions for ' + track.title}
-    onClick={() => { vibePlayer.setSheetOpen(false); openMusic('actions', { track }) }}>
+    onClick={() => { vibePlayer.setSheetOpen(false); openMusic('actions', { track, historyEntry }) }}>
     <MoreHorizontal size={19} />
   </button>
 }

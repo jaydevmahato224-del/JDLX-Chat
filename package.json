@@ -12,7 +12,7 @@
     "build": "rm -rf dist && vite build && cp dist/index.html dist/200.html && rm -f dist/_redirects",
     "deploy": "wrangler deploy",
     "lint": "eslint .",
-    "test": "node --test src/utils/*.test.mjs src/vibe/*.test.mjs tests/*.test.mjs",
+    "test": "node --test src/buddy/*.test.mjs src/utils/*.test.mjs src/vibe/*.test.mjs tests/*.test.mjs",
     "preview": "vite preview --port 5177",
     "android:sync": "JDLX_ANDROID_BUILD=1 npm run build && npx cap sync android && rm -rf android/app/src/main/assets/public/downloads",
     "android:play": "bash scripts/build-android-play.sh",

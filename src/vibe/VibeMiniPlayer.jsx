@@ -36,7 +36,7 @@ function VibeMiniPlayer({ isLight = false }) {
       <button type="button" className="jdlx-vibe-mini vd-pending" onClick={() => vibePlayer.playNext()} disabled={offline}>
         <VibeArtwork src={queue[0].cover_url} title={queue[0].title} size="mini" />
         <span className="vs-copy">
-          <strong>Play queue · {queue.length}</strong>
+          <strong>Play queue</strong>
           <small>{offline ? 'Connect to play' : `Next: ${queue[0].title}`}</small>
         </span>
         <span className="jdlx-vibe-mini-play" aria-hidden="true"><Play size={16} fill="currentColor" /></span>

@@ -49,6 +49,9 @@ test('independent grants and parent flags gate music actions', () => {
   assert.deepEqual(availableUses(all,{permissions}),['share','mood','status'])
   assert.deepEqual(availableUses({...all,status_stories:false,mood_connect:false},{permissions}),['share'])
   assert.deepEqual(availableUses(all,{permissions:{...permissions,reference:false}}),[])
+  const granted = { ...permissions, profile: true, listen: true }
+  assert.deepEqual(availableUses(all, { permissions: granted }), ['share', 'mood', 'profile', 'listen', 'status'])
+  assert.deepEqual(availableUses(all, { permissions: granted, playback_provider: 'youtube' }), ['share', 'listen'])
   assert.deepEqual(availableUses({}, {permissions}),[])
 })
 

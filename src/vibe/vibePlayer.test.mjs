@@ -322,3 +322,29 @@ test('service worker never caches audio streams and Vibe UI has no download cont
     assert.doesNotMatch(src, /localStorage|indexedDB|caches\.open/i, `${file} must not persist audio`)
   }
 })
+
+test('play identity survives pauses, URL refresh, seeking and room restoration, then changes on replay', async t => {
+  const h = makeHarness()
+  t.after(() => h.ctrl.destroy())
+  const track = { id: 'demo_song_a', title: 'Example' }
+  const identity = () => h.ctrl.getState().playSession
+  await h.ctrl.playTrack(track, [track])
+  const first = identity()
+  assert.ok(first)
+  h.ctrl.pause()
+  h.advanceTime(181_000)
+  await h.ctrl.togglePlayPause()
+  assert.equal(identity(), first)
+  await h.ctrl.seekTo(32)
+  assert.equal(identity(), first)
+  h.ctrl.setRoom({ id: 'test' })
+  h.ctrl.setRoom(null)
+  await h.ctrl.togglePlayPause()
+  assert.equal(identity(), first)
+  h.audio.emit('ended')
+  await h.ctrl.togglePlayPause()
+  const replay = identity()
+  assert.notEqual(replay, first)
+  await h.ctrl.playTrack(track)
+  assert.notEqual(identity(), replay)
+})

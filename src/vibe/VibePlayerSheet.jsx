@@ -144,7 +144,7 @@ function VibePlayerSheet({ isLight = false, onTogether }) {
               onClick={() => setTab('queue')}
             >
               <ListMusic size={14} strokeWidth={2} aria-hidden="true" />
-              <span>Queue ({queue.length})</span>
+              <span>Queue</span>
             </button>
           </div>
 
@@ -299,10 +299,9 @@ function VibePlayerSheet({ isLight = false, onTogether }) {
             <div className="jdlx-vibe-queue-header">
               <div>
                 <span id="jdlx-vibe-sheet-title" className="jdlx-vibe-queue-heading">Up next in queue</span>
-                <small className="jdlx-vibe-queue-sub">
-                  {queue.length} {queue.length === 1 ? 'track' : 'tracks'}
-                  {totalQueueMs > 0 ? ` · ${formatDurationMs(totalQueueMs)}` : ''}
-                </small>
+                {totalQueueMs > 0 && (
+                  <small className="jdlx-vibe-queue-sub">{formatDurationMs(totalQueueMs)} total</small>
+                )}
               </div>
               <button
                 type="button"
@@ -315,7 +314,7 @@ function VibePlayerSheet({ isLight = false, onTogether }) {
             </div>
 
             <ul className="jdlx-vibe-queue-list">
-              {queue.map((item, idx) => {
+              {queue.map(item => {
                 const isActive = item.id === currentTrack.id
                 return (
                   <li
@@ -332,7 +331,7 @@ function VibePlayerSheet({ isLight = false, onTogether }) {
                         {isActive && isPlaying ? (
                           <span className="vd-eq" data-active="true"><i /><i /><i /></span>
                         ) : (
-                          String(idx + 1).padStart(2, '0')
+                          <Play size={13} />
                         )}
                       </span>
                       <VibeArtwork src={item.cover_url} title={item.title} size="mini" active={isActive && isPlaying} />

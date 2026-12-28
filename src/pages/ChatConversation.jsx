@@ -327,14 +327,9 @@ import StatusUploadRing from '../components/StatusUploadRing'
 import StatusUpdatesSection from '../components/StatusUpdatesSection'
 import JdlxBuddy from '../components/buddy/JdlxBuddy'
 import '../components/buddy/buddy.css'
-import {
-  dismissBuddyHint,
-  patchBuddyPrefs,
-  readBuddyPrefs,
-  resetBuddyHints,
-  writeBuddyPrefs,
-} from '../buddy/buddyPrefs'
+import { useBuddyPrefs } from '../buddy/useBuddyPrefs'
 import { detectSweetKeywordKind } from '../buddy/buddyEngine'
+import { buddyMessageMeta } from '../buddy/buddyRuntime'
 import SocialHost from '../vibe/SocialHost'
 import VibeYouTubeHost, { VibeHeaderStatus, VibeYouTubeSlot } from '../vibe/VibeYouTubeHost'
 import '../vibe/youtubeHost.css'
@@ -908,7 +903,10 @@ export default function ChatConversation({ isVibeRoute = false }) {
   const [showGhostModal, setShowGhostModal] = useState(false)
   const [showStatusComposer, setShowStatusComposer] = useState(false)
   const [showViewedStatuses, setShowViewedStatuses] = useState(false)
-  const [buddyPrefs, setBuddyPrefs] = useState(() => readBuddyPrefs(chatUser?.id))
+  const {
+    prefs: buddyPrefs, update: handleUpdateBuddyPrefs,
+    dismiss: handleDismissBuddyHint, reset: handleResetBuddyHints,
+  } = useBuddyPrefs(chatUser?.id)
   const [buddyErrorTick, setBuddyErrorTick] = useState(0)
   const [buddyCelebrateTick, setBuddyCelebrateTick] = useState(0)
   const buddyHeaderRef = useRef(null)
@@ -918,21 +916,6 @@ export default function ChatConversation({ isVibeRoute = false }) {
   const buddyComposerRef = useRef(null)
   const prevBuddyConvErrRef = useRef(false)
   const prevBuddyStatusPhaseRef = useRef('idle')
-  useEffect(() => {
-    setBuddyPrefs(readBuddyPrefs(chatUser?.id))
-  }, [chatUser?.id])
-  const handleUpdateBuddyPrefs = useCallback((patch) => {
-    setBuddyPrefs((prev) => writeBuddyPrefs(chatUser?.id, patchBuddyPrefs(prev, patch)))
-  }, [chatUser?.id])
-  const handleDismissBuddyHint = useCallback((hintId, options) => {
-    setBuddyPrefs((prev) => writeBuddyPrefs(chatUser?.id, dismissBuddyHint(prev, hintId, options)))
-  }, [chatUser?.id])
-  const handleMarkBuddyHintSeen = useCallback((hintId) => {
-    setBuddyPrefs((prev) => writeBuddyPrefs(chatUser?.id, dismissBuddyHint(prev, hintId, { permanent: false })))
-  }, [chatUser?.id])
-  const handleResetBuddyHints = useCallback(() => {
-    setBuddyPrefs((prev) => writeBuddyPrefs(chatUser?.id, resetBuddyHints(prev)))
-  }, [chatUser?.id])
   useEffect(() => {
     const hasErr = Boolean(conversationsError)
     if (hasErr && !prevBuddyConvErrRef.current) setBuddyErrorTick((t) => t + 1)
@@ -6150,6 +6133,8 @@ export default function ChatConversation({ isVibeRoute = false }) {
   const vibePagePresence = useAnimatedPresence(isVibeRoute, VIBE_MOTION_MS.pageSwitchExit)
   const hideChatPlayer = vibeNavBlockingOverlay || hasAnyActiveCall
   const inChatRoom = mobileView === 'chat' && Boolean(activeConversation || teamUpdatesOpen)
+  const buddyRoomReady = Boolean(!isVibeRoute && activeRoomId && activeConversation &&
+    !messagesLoading && (isWideViewport || mobileView === 'chat'))
   const directChat = !isVibeRoute && (mobileView === 'chat' || isWideViewport) && activeConversation &&
     !teamUpdatesOpen && !isGroupConversation(activeConversation) && !activeConversation.is_system &&
     !isTeamSystemIdentity(activeConversation) && !activeConversation.blocked_me && !activeConversation.blocked_by_me &&
@@ -10284,6 +10269,27 @@ export default function ChatConversation({ isVibeRoute = false }) {
   }, [unseenStatusCount])
   const showFirstFriendAction = conversationsLoaded && !conversationsLoading && !conversationsError &&
     conversationTabFilter === 'all' && !conversationFilter.trim() && !friends.length && !conversations.length
+
+  // Preserve stable props across unrelated chat updates. Typing should not
+  // rescan message history or restart Buddy's pending-send timers.
+  const buddyMessages = buddyRoomReady && buddyPrefs.enabled ? messages : null
+  const { lastMessageMeta, sendStatusMeta } = useMemo(
+    () => buddyMessageMeta(buddyMessages, chatUser?.id, chatUser?.username),
+    [buddyMessages, chatUser?.id, chatUser?.username]
+  )
+  const buddyInput = buddyRoomReady && buddyPrefs.enabled ? inputText : ''
+  const buddyRoomEmpty = Boolean(activeRoomId && activeConversation && !messagesLoading &&
+    Array.isArray(messages) && messages.length === 0)
+  const buddySignals = useMemo(() => {
+    const length = buddyInput.trim().length
+    return {
+      showFirstFriendAction, activeRoomEmpty: buddyRoomEmpty, statusExpanded: showStatusRings,
+      attachmentTrayOpen: showAttachmentTray, alertNudgeMode, isTyping: length > 0,
+      typingLength: Math.min(500, length), typingSweetKind: detectSweetKeywordKind(buddyInput),
+      errorTick: buddyErrorTick, celebrateTick: buddyCelebrateTick,
+    }
+  }, [showFirstFriendAction, buddyRoomEmpty, showStatusRings, showAttachmentTray, alertNudgeMode,
+    buddyInput, buddyErrorTick, buddyCelebrateTick])
 
   const renderSharedMediaPanel = (activeConversation) => (
     <div
@@ -20331,10 +20337,11 @@ export default function ChatConversation({ isVibeRoute = false }) {
         />
       )}
 
-      <JdlxBuddy
+      {buddyPrefs.enabled && <JdlxBuddy
+        key={chatUser?.id ?? 'guest'}
         prefs={buddyPrefs}
         onDismissHint={handleDismissBuddyHint}
-        onMarkHintSeen={handleMarkBuddyHintSeen}
+        onMarkHintSeen={handleDismissBuddyHint}
         isLight={isLight}
         isVibeRoute={isVibeRoute}
         isWideViewport={isWideViewport}
@@ -20354,7 +20361,8 @@ export default function ChatConversation({ isVibeRoute = false }) {
           || showPwaInstallModal
           || appOnlyNoticeTitle
           || (!isWideViewport && (showEmojiPicker || showAttachmentTray))
-          || (isKeyboardOpen && !(!isVibeRoute && activeRoomId && activeConversation && !messagesLoading && (isWideViewport || mobileView === 'chat')))
+          || (isKeyboardOpen && !buddyRoomReady)
+          || (!isVibeRoute && !isWideViewport && mobileChatPresence.mounted && !buddyRoomReady)
         )}
         keyboardOpen={isKeyboardOpen}
         anchorRef={buddyAvatarAnchorRef}
@@ -20363,57 +20371,13 @@ export default function ChatConversation({ isVibeRoute = false }) {
         headerRightStartRef={buddyRightStartRef}
         messagesContainerRef={messagesContainerRef}
         composerRef={buddyComposerRef}
-        hasActiveRoom={Boolean(!isVibeRoute && activeRoomId && activeConversation && !messagesLoading && (isWideViewport || mobileView === 'chat'))}
+        hasActiveRoom={buddyRoomReady}
         roomId={activeRoomId}
-        lastMessageMeta={(() => {
-          if (!Array.isArray(messages) || messages.length === 0) return null
-          const last = messages[messages.length - 1]
-          const isReadable = Boolean(last && !last.deleted && !last._locked && last.message_type !== 'deleted')
-          return {
-            id: last?.id ?? null,
-            isMine: isOwnChatMessage(last, chatUser?.id, chatUser?.username),
-            count: messages.length,
-            sweetKind: isReadable ? detectSweetKeywordKind(last?.message) : null,
-          }
-        })()}
-        sendStatusMeta={(() => {
-          if (!Array.isArray(messages) || messages.length === 0) return null
-          let pendingId = null
-          let isUploading = false
-          let pendingCount = 0
-          for (let i = messages.length - 1; i >= 0; i -= 1) {
-            const m = messages[i]
-            if (!m || !isOwnChatMessage(m, chatUser?.id, chatUser?.username)) continue
-            const isFailed = Boolean(m._failed || m._uploadFailed)
-            const isPending = !isFailed && Boolean(m._pending || m._uploading || (typeof m.id === 'number' && m.id < 0))
-            if (isPending) {
-              pendingCount += 1
-              if (pendingId == null) {
-                pendingId = m.id
-                isUploading = Boolean(m._uploading)
-              }
-            }
-          }
-          const last = messages[messages.length - 1]
-          const lastOutFailed = Boolean(
-            last && isOwnChatMessage(last, chatUser?.id, chatUser?.username) && (last._failed || last._uploadFailed)
-          )
-          return { pendingId, isUploading, pendingCount, lastOutFailed, failedId: lastOutFailed ? (last?.id ?? null) : null }
-        })()}
+        lastMessageMeta={lastMessageMeta}
+        sendStatusMeta={sendStatusMeta}
         adSpacerPx={isVibeRoute ? 0 : (adsSnapshot?.spacerPx || 0)}
-        signals={{
-          showFirstFriendAction,
-          activeRoomEmpty: Boolean(activeRoomId && activeConversation && !messagesLoading && Array.isArray(messages) && messages.length === 0),
-          statusExpanded: showStatusRings,
-          attachmentTrayOpen: showAttachmentTray,
-          alertNudgeMode,
-          isTyping: Boolean(inputText.trim()),
-          typingLength: Math.min(500, inputText.trim().length),
-          typingSweetKind: detectSweetKeywordKind(inputText),
-          errorTick: buddyErrorTick,
-          celebrateTick: buddyCelebrateTick,
-        }}
-      />
+        signals={buddySignals}
+      />}
 
       <PrivacyShieldOverlay show={showShield} onDismiss={dismissShield} />
 

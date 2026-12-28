@@ -126,7 +126,7 @@ export default function ListeningRoom({ room, uid, busy }) {
       <button type="button" className="vs-link" onClick={() => setReport(null)}>Cancel</button>
     </div>}
     <div className="vs-row">
-      <h3 className="vs-copy">Up next · {room.queue.length}</h3>
+      <h3 className="vs-copy">Up next</h3>
       {controls && <button type="button" className="vs-link" onClick={() => panel('enqueue')}><Plus size={16} /> Add song</button>}
     </div>
     {!room.queue.length && <small>The queue is empty.</small>}

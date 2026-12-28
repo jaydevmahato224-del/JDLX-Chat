@@ -77,6 +77,7 @@ const INITIAL_STATE = Object.freeze({
   queue: [],
   currentIndex: -1,
   currentTrack: null,
+  playSession: null,
   status: 'idle', // idle | loading | buffering | playing | paused | error
   currentTime: 0,
   duration: 0,
@@ -208,6 +209,7 @@ export class VibePlayerController {
       this._parked = null
       this._clearRoomAudio()
       this._room = null
+      this._videoQuality = this._personalQuality
       this.stopAndReset()
     }
     this._bindWindowListeners()
@@ -850,8 +852,8 @@ export class VibePlayerController {
   }
 
   _queueSnapshot() {
-    const { currentTrack, currentIndex, currentTime, duration, queue } = this._state
-    return { currentTrack, currentIndex, currentTime, duration, queue }
+    const { currentTrack, currentIndex, currentTime, duration, queue, playSession } = this._state
+    return { currentTrack, currentIndex, currentTime, duration, queue, playSession }
   }
 
   closeStatus(id) {
@@ -981,7 +983,7 @@ export class VibePlayerController {
       this.playNext()
       return
     }
-    this._emit({ status: 'paused', currentTime: 0 })
+    this._emit({ status: 'paused', currentTime: 0, playSession: {} })
     if (this._activeProvider === 'youtube') {
       // Do not call seekTo() while YouTube is in ENDED state: YouTube's IFrame
       // API restarts playback on seekTo() after ENDED, causing an infinite loop.
@@ -1205,7 +1207,7 @@ export class VibePlayerController {
     this._emit({ sheetOpen: Boolean(open) })
   }
 
-  async playTrack(track, queue = null, { startSeconds = 0, startAt = null } = {}) {
+  async playTrack(track, queue = null, { startSeconds = 0, startAt = null, resume = false } = {}) {
     if (this._room && track?.social?.subject !== this._room.id) return this._room.open()
     if (!track?.id || (track.social && this._socialSuspended)) return
     if (track.social?.use === 'status') this._beforeStatus ||= this._queueSnapshot()
@@ -1223,6 +1225,11 @@ export class VibePlayerController {
     const token = this._playToken
     this._refreshedForAttempt.delete(track.id)
 
+    // One identity per play, including when the same track is chosen again.
+    // Retries, seeks, room resyncs and parked queues keep their original identity.
+    const sameTrack = this._state.currentTrack?.id === track.id
+    const playSession = sameTrack && (resume || this._room) ? this._state.playSession || {} : {}
+
     const knownDur =
       typeof track.duration_ms === 'number' && track.duration_ms > 0 ? track.duration_ms / 1000 : 0
 
@@ -1233,6 +1240,7 @@ export class VibePlayerController {
         queue: nextQueue,
         currentIndex: nextIndex,
         currentTrack: track,
+        playSession,
         duration: knownDur,
         currentTime: startSeconds,
         offline: true,
@@ -1263,6 +1271,7 @@ export class VibePlayerController {
       queue: nextQueue,
       currentIndex: nextIndex,
       currentTrack: track,
+      playSession,
       duration: knownDur,
       currentTime: startSeconds,
       status: 'loading',
@@ -1385,7 +1394,7 @@ export class VibePlayerController {
       const target = fromRoom && Number.isFinite(roomPosition)
         ? Math.max(0, roomPosition) : Math.max(0, this._state.currentTime || 0)
       if (!this._youtube || !this._youtube.isReady() || this._state.status === 'error') {
-        await this.playTrack(track, this._state.queue, { startSeconds: target })
+        await this.playTrack(track, this._state.queue, { resume: true, startSeconds: target })
         return
       }
       this._playToken += 1
@@ -1422,7 +1431,7 @@ export class VibePlayerController {
       this._state.status === 'error' ||
       this._activeUrlExpiresAtMs - this._now() <= STREAM_RESUME_MARGIN_MS
     if (needsFreshUrl) {
-      await this.playTrack(track, this._state.queue, { startSeconds: target })
+      await this.playTrack(track, this._state.queue, { resume: true, startSeconds: target })
       return
     }
     this._playToken += 1
@@ -1476,7 +1485,7 @@ export class VibePlayerController {
         return
       }
       if (err?.name === 'AbortError') return
-      await this.playTrack(track, this._state.queue, { startSeconds: target })
+      await this.playTrack(track, this._state.queue, { resume: true, startSeconds: target })
     }
   }
 
@@ -1496,7 +1505,7 @@ export class VibePlayerController {
           this._handleOffline()
           return
         }
-        await this.playTrack(track, this._state.queue, { startSeconds: clamped })
+        await this.playTrack(track, this._state.queue, { resume: true, startSeconds: clamped })
         return
       }
       this._youtube.seekTo(clamped, true)
@@ -1510,7 +1519,7 @@ export class VibePlayerController {
         return
       }
       this._pendingSeekSeconds = clamped
-      await this.playTrack(track, this._state.queue, { startSeconds: clamped })
+      await this.playTrack(track, this._state.queue, { resume: true, startSeconds: clamped })
       return
     }
     try {
@@ -1550,6 +1559,7 @@ export class VibePlayerController {
     this._streamCache.delete(this._streamKey(track.id))
     this._refreshedForAttempt.delete(track.id)
     this.playTrack(track, this._state.queue, {
+      resume: true,
       startSeconds: Math.max(0, this._state.currentTime || 0),
     })
   }

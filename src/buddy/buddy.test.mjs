@@ -12,11 +12,13 @@ import {
   resolveBuddyPageMode,
 } from './buddyManifest.js'
 import {
+  BUDDY_PREFS_EVENT,
   dismissBuddyHint,
   normalizeBuddyPrefs,
   patchBuddyPrefs,
   readBuddyPrefs,
   resetBuddyHints,
+  subscribeBuddyPrefs,
   writeBuddyPrefs,
 } from './buddyPrefs.js'
 import {
@@ -94,6 +96,28 @@ test('buddyPrefs normalizes corrupt storage and isolates accounts cleanly', () =
   assert.deepEqual(r1.dismissedHints, {})
   assert.deepEqual(r1.seenHints, {})
   assert.equal(patchBuddyPrefs(saved, { enabled: true }).enabled, true)
+})
+
+test('live Buddy settings ignore other accounts, guest updates and unrelated storage writes', () => {
+  const target = new EventTarget()
+  const updates = []
+  const unsubscribe = subscribeBuddyPrefs(10, prefs => updates.push(prefs.enabled), target)
+  const change = userId => target.dispatchEvent(new CustomEvent(BUDDY_PREFS_EVENT, {
+    detail: { userId, prefs: { enabled: false } },
+  }))
+  const storage = key => target.dispatchEvent(Object.assign(new Event('storage'), { key }))
+  change(20)
+  change(null)
+  storage('jdlx_chat_buddy_prefs_20')
+  storage('unrelated')
+  assert.deepEqual(updates, [])
+  change('10')
+  storage('jdlx_chat_buddy_prefs_10')
+  assert.deepEqual(updates, [false, true])
+  unsubscribe()
+  change(10)
+  storage(null)
+  assert.equal(updates.length, 2)
 })
 
 test('resolveBuddyState obeys strict priority order and hiding gates', () => {

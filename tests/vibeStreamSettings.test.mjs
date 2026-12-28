@@ -171,6 +171,74 @@ test('stream preferences persist, survive corrupted storage, and apply to audio 
   reloaded.destroy()
 })
 
+test('room quality stays temporary and a muted room stays muted after Reset and reload', async t => {
+  const storage = createMemoryStorage()
+  const adapter = createFakeAdapter()
+  const events = new EventTarget()
+  const player = new VibePlayerController({
+    getStorage: () => storage,
+    addWindowListener: (name, fn) => events.addEventListener(name, fn),
+    removeWindowListener: (name, fn) => events.removeEventListener(name, fn),
+    createYouTubeAdapter: () => adapter,
+    requestStream: async () => ({ provider: 'youtube', youtubeVideoId: YT_ID }),
+  })
+  t.after(() => player.destroy())
+  player.setVideoQuality('large')
+  player.setStreamMuted(true)
+  player.setRoom({ id: 'room', together: true })
+  player.setVideoQuality('tiny', { fromRoom: true })
+  player.setDataSaver(true)
+  assert.equal(JSON.parse(storage.getItem('jdlx_vibe_stream_prefs_v1')).videoQuality, 'large')
+  assert.equal(player.getState().streamMuted, true)
+  player.setRoom(null)
+  assert.equal(player.getState().videoQuality, 'large')
+
+  player.setRoom({ id: 'room', together: true })
+  player.resetStreamPreferences()
+  player.setYouTubeContainer({})
+  await player.playTrack({ ...YT_1, social: { use: 'listen', subject: 'room' } })
+  adapter.emit('playing')
+  assert.equal(player.getState().streamMuted, true)
+  assert.deepEqual(adapter.calls.findLast(([name]) => name === 'setMuted'), ['setMuted', true])
+  player.muteRoom(false)
+  assert.deepEqual(adapter.calls.at(-1), ['setMuted', false])
+  player.setVideoQuality('tiny', { fromRoom: true })
+  events.dispatchEvent(new Event('jdlx:chat-session-expired'))
+  assert.equal(player.getState().videoQuality, 'auto')
+  assert.equal(player.getState().currentTrack, null)
+})
+
+test('network hints, reported YouTube resolution and autoplay mute follow the current provider', async t => {
+  const connection = Object.assign(new EventTarget(), { effectiveType: '4g', downlink: 10 })
+  const adapter = createFakeAdapter()
+  const player = new VibePlayerController({
+    createAudio: createFakeAudio,
+    getNetworkConnection: () => connection,
+    createYouTubeAdapter: () => adapter,
+    requestStream: async id => id === YT_1.id
+      ? { provider: 'youtube', youtubeVideoId: YT_ID }
+      : { url: 'https://example.invalid/test.mp3' },
+  })
+  t.after(() => player.destroy())
+  player.setYouTubeContainer({})
+  await player.playTrack(YT_1)
+  adapter.emit('cued')
+  adapter.emit('playing')
+  assert.equal(player.getState().mutedByAutoplay, true)
+  connection.effectiveType = '3g'
+  connection.dispatchEvent(new Event('change'))
+  assert.equal(player.getState().effectiveQuality, 'medium')
+  player.setVideoQuality('hd720')
+  connection.effectiveType = '2g'
+  connection.dispatchEvent(new Event('change'))
+  adapter.emit('qualitychange', { quality: 'small', rawQuality: 'small' })
+  assert.equal(player.getState().reportedQuality, 'small')
+  assert.equal(player.getState().effectiveQuality, 'hd720')
+  await player.playTrack(B2_1)
+  assert.equal(player.getState().reportedQuality, null)
+  assert.equal(player.getState().mutedByAutoplay, false)
+})
+
 test('VibePage renders 3-dot button and VibeStreamSettingsModal renders all controls in light/dark themes', async t => {
   installDomShims(t)
   const vibePageSrc = readFileSync(new URL('../src/vibe/VibePage.jsx', import.meta.url), 'utf8')
@@ -178,7 +246,7 @@ test('VibePage renders 3-dot button and VibeStreamSettingsModal renders all cont
   assert.match(vibePageSrc, /aria-label="Stream settings and more"/)
   assert.match(vibePageSrc, /title="Stream & quality settings"/)
   assert.match(vibePageSrc, /<VibeStreamSettingsModal\b/)
-  assert.match(vibePageSrc, /const expanded = streamSettingsOpen \|\| Boolean\(sheetOpen && currentTrack\)/)
+  assert.match(vibePageSrc, /const expanded = streamSettingsOpen \|\| playlistsOpen \|\| Boolean\(sheetOpen && currentTrack\)/)
   assert.match(vibePageSrc, /data-expanded=\{expanded\}/)
   assert.match(vibePageSrc, /registerNativeBackHandler\(\(\) => \{\s*setStreamSettingsOpen\(false\)/)
 
@@ -218,11 +286,21 @@ test('VibePage renders 3-dot button and VibeStreamSettingsModal renders all cont
   assert.match(modalDark, /Mute playback/)
   assert.match(modalDark, /Audio playback speed/)
   assert.match(modalDark, /Music &amp; visibility/)
-  assert.match(modalDark, /Clear queue \(2\)/)
+  assert.match(modalDark, /Clear queue/)
+  assert.doesNotMatch(modalDark, /Clear queue \(/)
   assert.match(modalDark, /Reset defaults/)
 
   const modalLight = renderComponent(mod.SettingsModal, { open: true, isLight: true, onClose: () => {} })
   assert.match(modalLight, /data-theme="light"/)
 
+  mod.useSocial.setState({ room: { mode: 'together', host_id: '1', track: YT_1 }, busy: true })
+  mod.vibePlayer._emit({ currentTrack: YT_1, autoPlayNext: false, reportedQuality: 'small' })
+  const shared = renderComponent(mod.SettingsModal, { open: true })
+  assert.match(shared, /YouTube reports<\/small><strong>240p/)
+  assert.match(shared, /Follows the shared queue/)
+  assert.match(shared, /disabled="" aria-pressed="true">1×/)
+  const reset = shared.split('<button ').find(button => button.includes('Reset defaults'))
+  assert.match(reset, /^[^>]*disabled=""/)
+  assert.doesNotMatch(shared, /Clear queue/)
   assert.equal(renderComponent(mod.SettingsModal, { open: false, isLight: false, onClose: () => {} }), '')
 })

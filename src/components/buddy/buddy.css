@@ -888,8 +888,13 @@
   animation: jb-note-drift 1.8s ease-in-out infinite;
 }
 
-/* Physics-driven actor: NO CSS transform transition so 60fps rAF stays exact.
- * z-index 42 sits strictly above .mobile-chat-pane (40) and below modals/sheets (50+). */
+/* Buddy follows the Vibe page in DOM order. Keep it above the catalogue,
+ * below the docked video (46), and out of focus order under either sheet. */
+.jb-overlay { z-index: 42; }
+.jb-overlay[data-vibe="true"] { z-index: 45; }
+.jdlx-vibe-page[data-expanded="true"] ~ .jb-overlay[data-vibe="true"] { visibility: hidden; }
+
+/* Physics-driven actor: NO CSS transform transition so 60fps rAF stays exact. */
 .jb-roam-track-actor {
   position: fixed;
   top: 0;
@@ -1353,6 +1358,8 @@
 }
 
 /* Explicit user motion="off" */
+[data-buddy-motion="off"] .jb-touch-pop,
+[data-buddy-motion="off"] .jb-rig,
 [data-buddy-motion="off"] .jb-rig *,
 [data-buddy-motion="off"] .jb-zzz,
 [data-buddy-motion="off"] .jb-note,

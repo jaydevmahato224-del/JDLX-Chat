@@ -417,6 +417,9 @@ export function stepBuddyPhysics(body, rawDt, {
     if (body.onGround) {
       if (body.moveMode === 'walk' || body.moveMode === 'think_walk' || body.moveMode === 'run' || body.moveMode === 'hop_skip') {
         if (body.targetX != null) {
+          // Rotation and split-screen can move the destination past a wall.
+          // Retarget so the walk can finish and release its animation frame.
+          body.targetX = clamp(body.targetX, minX, maxX)
           const dx = body.targetX - body.x
           const dist = Math.abs(dx)
           const dir = dx < 0 ? -1 : 1

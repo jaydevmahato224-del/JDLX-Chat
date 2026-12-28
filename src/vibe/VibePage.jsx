@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useState } from 'react'
 import toast from 'react-hot-toast'
 import {
   AudioLines, Check, Headphones, Heart, LayoutGrid, List, ListPlus, Loader2,
@@ -7,16 +7,20 @@ import {
 import { useChatStore } from '../store/useChatStore'
 import { registerNativeBackHandler } from '../utils/nativeBackHandler'
 import { TrackMenu } from './MusicCard'
-import { command, favouriteIds, openMusic, useSocial } from './socialStore'
+import { command, openMusic, useSocial } from './socialStore'
 import { availableUses } from './socialCore'
 import VibeArtwork from './VibeArtwork'
 import VibeMiniPlayer from './VibeMiniPlayer'
 import VibePlayerSheet from './VibePlayerSheet'
 import VibeSpotlight from './VibeSpotlight'
 import VibeStreamSettingsModal from './VibeStreamSettingsModal'
+import VibePlaylistsSheet from './VibePlaylistsSheet'
+import { notifyVibePlaylistsState, subscribeOpenVibePlaylists } from './vibePlaylists'
 import { VibeYouTubeSlot } from './VibeYouTubeHost'
 import { formatDurationMs, getCategoryDisplayLabel } from './vibeHelpers'
 import { useVibeCatalogueState, vibePlayer } from './useVibePlayerStore'
+import { LibraryBanner, LibraryNav, SearchBox } from './VibeLibrary'
+import { useVibeHistory } from './useVibeHistory'
 import { useVibeCatalogue } from './useVibeCatalogue'
 import { loadYouTubeIframeApi } from './youtubePlayerAdapter'
 import { shuffleTracks } from './catalogue'
@@ -28,49 +32,12 @@ function readInitialLayout() {
   return window.matchMedia?.('(max-width: 620px)')?.matches ? 'list' : 'grid'
 }
 
-function useFavouriteCount(uid) {
-  const [count, setCount] = useState(() => favouriteIds(uid).length)
-  useEffect(() => {
-    const sync = () => setCount(favouriteIds(uid).length)
-    sync()
-    window.addEventListener('jdlx:hearts', sync)
-    return () => window.removeEventListener('jdlx:hearts', sync)
-  }, [uid])
-  return count
-}
-
 function PlayingBars({ active }) {
   return (
     <span className="vd-eq" data-active={active} aria-hidden="true">
       <i /><i /><i />
     </span>
   )
-}
-
-function SearchBox({ input, search, enabled, searching }) {
-  const ref = useRef(null)
-  useEffect(() => {
-    if (!enabled) return
-    const focusSearch = event => {
-      if (event.key !== '/' || event.altKey || event.ctrlKey || event.metaKey || event.defaultPrevented ||
-          event.target.closest?.('input,textarea,select,[contenteditable=true]') ||
-          document.querySelector('[role="dialog"][aria-modal="true"]')) return
-      event.preventDefault()
-      ref.current?.focus()
-    }
-    window.addEventListener('keydown', focusSearch)
-    return () => window.removeEventListener('keydown', focusSearch)
-  }, [enabled])
-  return <div className="vd-search" data-active={Boolean(input)}>
-    {searching
-      ? <Loader2 size={17} className="jdlx-vibe-spin vd-search-spin" aria-hidden="true" />
-      : <Search size={17} aria-hidden="true" />}
-    <input type="search" value={input} ref={ref} maxLength={80}
-      onChange={event => search(event.target.value)} placeholder="Search tracks, artists or moods"
-      aria-label="Search music tracks, artists or tags" />
-    {input ? <button type="button" onClick={() => { search(''); ref.current?.focus() }} aria-label="Clear search">
-      <X size={16} /></button> : <kbd aria-hidden="true">/</kbd>}
-  </div>
 }
 
 function CategoryRail({ catalogue }) {
@@ -85,7 +52,6 @@ function CategoryRail({ catalogue }) {
             event.currentTarget.scrollIntoView({ inline: 'nearest', block: 'nearest' })
           }}>
           <span>{item.label}</span>
-          {item.published_count > 0 && <small className="vd-rail-count">{item.published_count}</small>}
         </button>)}
     </div>
   </div>
@@ -150,7 +116,7 @@ function TrackSkeleton({ layout }) {
   )
 }
 
-function TrackCard({ track, number, current, inRoom, playing, busy, inQueue, onPlay, room, canQueue, roomBusy }) {
+function TrackCard({ track, personal, current, inRoom, playing, busy, inQueue, onPlay, room, canQueue, roomBusy }) {
   const add = () => {
     if (room) {
       command('enqueue', { track_id: track.id }).then(() => toast.success('Added to room queue'))
@@ -170,10 +136,6 @@ function TrackCard({ track, number, current, inRoom, playing, busy, inQueue, onP
 
   return <article className="vd-track" data-current={highlighted} data-playing={playing}
     data-provider={isYouTube ? 'youtube' : 'audio'} role="listitem">
-    <span className="vd-number" aria-hidden="true">
-      {playing ? <PlayingBars active /> : String(number).padStart(2, '0')}
-    </span>
-
     <div className="vd-cover-wrap">
       <div className="vd-cover-btn" onClick={() => onPlay(track)}>
         <span className="vd-cover">
@@ -184,6 +146,7 @@ function TrackCard({ track, number, current, inRoom, playing, busy, inQueue, onP
               <span>Video</span>
             </span>
           )}
+          {playing && <span className="vd-playing" aria-hidden="true"><PlayingBars active /></span>}
           {hasDuration && <span className="vd-duration">{durationLabel}</span>}
           {!room && <span className="vd-play" aria-hidden="true">
             {busy ? <Loader2 size={16} className="jdlx-vibe-spin" /> : playing
@@ -212,7 +175,7 @@ function TrackCard({ track, number, current, inRoom, playing, busy, inQueue, onP
         </span>
       </button>
       <div className="vd-grid-menu">
-        <TrackMenu track={track} />
+        <TrackMenu track={track} historyEntry={personal} />
       </div>
     </div>
 
@@ -233,7 +196,7 @@ function TrackCard({ track, number, current, inRoom, playing, busy, inQueue, onP
         title={inQueue ? 'In queue' : room ? 'Add to room queue' : 'Add to queue'}
         aria-label={inQueue ? `${track.title} is in queue` : `Add ${track.title} to ${room ? 'room ' : ''}queue`}>
         {inQueue ? <Check size={16} strokeWidth={2.4} /> : <ListPlus size={17} />}</button>}
-      <TrackMenu track={track} />
+      <TrackMenu track={track} historyEntry={personal} />
       {!room && <button type="button" className="vd-row-play" onClick={() => onPlay(track)}
         aria-label={`${action} ${track.title}`}>
         {busy ? <Loader2 size={15} className="jdlx-vibe-spin" /> :
@@ -243,13 +206,15 @@ function TrackCard({ track, number, current, inRoom, playing, busy, inQueue, onP
   </article>
 }
 
-function VibePage({ isLight = false, closing = false, onCatalogueScroll }) {
+function VibeCatalogue({ uid, isLight = false, closing = false, onCatalogueScroll }) {
   const { currentTrack, status, offline, isRefreshingUrl, queue, sheetOpen } = useVibeCatalogueState()
   const flags = useChatStore(s => s.featureFlags)
-  const uid = useChatStore(s => s.chatUser?.id)
   const room = useSocial(s => s.room)
   const roomBusy = useSocial(s => s.busy)
-  const favCount = useFavouriteCount(uid)
+  const [section, setSection] = useState('explore')
+  const personal = section !== 'explore'
+  const youtubeEnabled = Boolean(flags?.music_youtube)
+  const history = useVibeHistory(uid, section, !closing && !offline, youtubeEnabled)
   const socialUses = availableUses(flags)
   const pair = room?.mode === 'together'
   const hasMiniPlayer = !pair && Boolean(room || (currentTrack ? currentTrack.playback_provider !== 'youtube' : queue.length))
@@ -257,7 +222,20 @@ function VibePage({ isLight = false, closing = false, onCatalogueScroll }) {
   const playing = status === 'playing'
   const busy = status === 'loading' || status === 'buffering' || isRefreshingUrl
   const catalogue = useVibeCatalogue({ offline, closing })
-  const { tracks, categories, query, category, input, loading, error, clear, retry, pending, more, loadMore, appendError } = catalogue
+  const { categories, query, category, input, clear, pending, more, loadMore, appendError } = catalogue
+  const { tracks, loading, error, retry } = personal ? history : catalogue
+  const selectSection = id => {
+    if (input || category !== 'all') clear()
+    setSection(id)
+  }
+  const search = text => {
+    if (text.trim()) setSection('explore')
+    catalogue.search(text)
+  }
+  const recall = text => {
+    catalogue.select('all')
+    search(text)
+  }
 
   useEffect(() => {
     if (closing || offline) return
@@ -266,7 +244,6 @@ function VibePage({ isLight = false, closing = false, onCatalogueScroll }) {
 
   // Warm the official YouTube IFrame API while YouTube tracks are enabled so
   // clicking a video can start playing immediately without a script-load stall.
-  const youtubeEnabled = Boolean(flags?.music_youtube)
   useEffect(() => {
     if (closing || offline || !youtubeEnabled) return
     loadYouTubeIframeApi().catch(() => { /* retried on actual playback */ })
@@ -274,9 +251,26 @@ function VibePage({ isLight = false, closing = false, onCatalogueScroll }) {
 
   const [layout, setLayout] = useState(readInitialLayout)
   const [streamSettingsOpen, setStreamSettingsOpen] = useState(false)
-  // Both sheets need the catalogue inert and the floating navigation out of the way.
-  const expanded = streamSettingsOpen || Boolean(sheetOpen && currentTrack)
+  const [playlistsOpen, setPlaylistsOpen] = useState(false)
+  // All sheets need the catalogue inert and the floating navigation out of the way.
+  const expanded = streamSettingsOpen || playlistsOpen || Boolean(sheetOpen && currentTrack)
   const changeLayout = next => setLayout(next)
+
+  useEffect(() => {
+    notifyVibePlaylistsState(playlistsOpen && !closing)
+  }, [playlistsOpen, closing])
+
+  useEffect(() => {
+    if (closing) {
+      setPlaylistsOpen(false)
+      return undefined
+    }
+    return subscribeOpenVibePlaylists(() => {
+      setStreamSettingsOpen(false)
+      vibePlayer.setSheetOpen(false)
+      setPlaylistsOpen(true)
+    })
+  }, [closing])
 
   useEffect(() => {
     if (!streamSettingsOpen) return
@@ -293,7 +287,7 @@ function VibePage({ isLight = false, closing = false, onCatalogueScroll }) {
   const trimmedInput = input.trim()
   const searching = trimmedInput !== query && Boolean(trimmedInput)
   const filtered = Boolean(query || category !== 'all')
-  const showSpotlight = !filtered && !query
+  const showSpotlight = !personal && !filtered
   const activeCategoryLabel = category !== 'all'
     ? categories.find(item => item.id === category)?.label || category
     : ''
@@ -301,7 +295,7 @@ function VibePage({ isLight = false, closing = false, onCatalogueScroll }) {
   const canQueueInRoom = Boolean(!pair && room && String(room.host_id) === String(uid))
 
   const onPlay = track => {
-    if (useSocial.getState().room) return openMusic('actions', { track })
+    if (useSocial.getState().room) return openMusic('actions', { track, historyEntry: personal })
     if (currentId === track.id) {
       if (status === 'error') vibePlayer.retryCurrent()
       else vibePlayer.togglePlayPause()
@@ -322,6 +316,9 @@ function VibePage({ isLight = false, closing = false, onCatalogueScroll }) {
     if (shuffled.length) vibePlayer.playTrack(shuffled[0], shuffled)
   }
 
+  const playAll = () => {
+    if (tracks.length && !useSocial.getState().room) vibePlayer.playTrack(tracks[0], tracks)
+  }
   const sectionTitle = query
     ? 'Search results'
     : activeCategoryLabel || 'Explore'
@@ -339,16 +336,17 @@ function VibePage({ isLight = false, closing = false, onCatalogueScroll }) {
               <span className="vd-brand-sub">Licensed streaming</span>
             </div>
           </div>
-          <SearchBox input={input} search={catalogue.search} enabled={!closing && !expanded} searching={searching} />
+          <SearchBox uid={uid} input={input} query={query} search={search} recall={recall}
+            enabled={!closing && !expanded} searching={searching} searches={history.searches}
+            ready={!offline && !catalogue.loading && !catalogue.error} />
           <div className="vd-tools">
             {offline ? <span className="vd-offline-pill" role="status"><WifiOff size={14} /> Offline</span> : <>
               {socialUses.length > 0 && (
                 <button type="button" className="vd-tool-btn" title="Favourites"
-                  aria-label={favCount > 0 ? `Favourites (${favCount} saved)` : 'Favourites'}
+                  aria-label="Favourites"
                   onClick={() => openMusic('favourites')}>
                   <Heart size={18} />
                   <span className="vd-tool-label">Saved</span>
-                  {favCount > 0 && <span className="vd-tool-badge" aria-hidden="true">{favCount > 99 ? '99+' : favCount}</span>}
                 </button>
               )}
               {socialUses.includes('listen') && (
@@ -387,6 +385,11 @@ function VibePage({ isLight = false, closing = false, onCatalogueScroll }) {
             />
           )}
 
+          <LibraryNav section={section} select={selectSection} />
+          {personal && !offline && (
+            <LibraryBanner key={section} uid={uid} section={section} tracks={tracks} hasHistory={history.hasHistory}
+              playAll={!room ? playAll : null} explore={() => selectSection('explore')} loading={loading} error={error} />
+          )}
           {showSpotlight && !offline && !error && (loading
             ? <div className="vd-spot vd-spot-skeleton vd-loading" aria-hidden="true" />
             : tracks.length > 0 && (
@@ -406,15 +409,9 @@ function VibePage({ isLight = false, closing = false, onCatalogueScroll }) {
             )
           )}
 
-          <div className="vd-section">
+          {(!personal || tracks.length > 0) && <div className="vd-section">
             <div className="vd-section-title">
-              <h2>{sectionTitle}</h2>
-              {!offline && !loading && !error && (
-                <span className="vd-count" aria-live="polite">
-                  {tracks.length} {tracks.length === 1 ? 'track' : 'tracks'}
-                  {more ? '+' : ''}
-                </span>
-              )}
+              <h2>{personal ? 'Your songs' : sectionTitle}</h2>
               {filtered && (
                 <button type="button" className="vd-clear-chip" onClick={clear} aria-label="Clear active filters">
                   <span>Clear</span>
@@ -440,15 +437,15 @@ function VibePage({ isLight = false, closing = false, onCatalogueScroll }) {
                 </button>
               </div>
             </div>
-          </div>
+          </div>}
 
-          <CategoryRail catalogue={catalogue} />
+          {!personal && <CategoryRail catalogue={catalogue} />}
 
           {offline || error ? <CatalogueNotice {...{ offline, error, filtered, query, clear, retry }} />
             : loading ? <TrackSkeleton layout={layout} />
-            : tracks.length === 0 ? <CatalogueNotice {...{ filtered, query, clear, retry }} /> : <>
+            : tracks.length === 0 ? (personal ? null : <CatalogueNotice {...{ filtered, query, clear, retry }} />) : <>
               <div className="vd-tracks" role="list" aria-label="Published music tracks">
-                {tracks.map((track, i) => <TrackCard key={track.id} track={track} number={i + 1}
+                {tracks.map(track => <TrackCard key={track.id} track={track} personal={personal}
                   current={track.id === currentId}
                   inRoom={Boolean(room && room.track_id === track.id)}
                   playing={playing && track.id === currentId}
@@ -457,19 +454,13 @@ function VibePage({ isLight = false, closing = false, onCatalogueScroll }) {
                   canQueue={!pair && String(room?.host_id) === String(uid) && availableUses(flags, track).includes('listen')}
                   room={room} roomBusy={roomBusy} />)}
               </div>
-              <div className="vd-more">
-                <span className="vd-more-meta">
-                  Showing {tracks.length} {tracks.length === 1 ? 'track' : 'tracks'}
-                  {!more ? ' · End of catalogue' : ''}
-                </span>
+              {!personal && more && <div className="vd-more">
                 {appendError && <p role="alert">{appendError}</p>}
-                {more && (
-                  <button type="button" disabled={pending || searching} onClick={loadMore}>
-                    {pending && <Loader2 size={15} className="jdlx-vibe-spin" />}
-                    {pending ? 'Loading more…' : appendError ? 'Try again' : 'Load more tracks'}
-                  </button>
-                )}
-              </div>
+                <button type="button" disabled={pending || searching} onClick={loadMore}>
+                  {pending && <Loader2 size={15} className="jdlx-vibe-spin" />}
+                  {pending ? 'Loading more…' : appendError ? 'Try again' : 'Load more tracks'}
+                </button>
+              </div>}
             </>}
         </main>
       </div>
@@ -481,7 +472,21 @@ function VibePage({ isLight = false, closing = false, onCatalogueScroll }) {
       isLight={isLight}
       onClose={() => setStreamSettingsOpen(false)}
     />
+    <VibePlaylistsSheet
+      open={playlistsOpen && !closing}
+      uid={uid}
+      isLight={isLight}
+      offline={offline}
+      youtubeEnabled={youtubeEnabled}
+      room={room}
+      onClose={() => setPlaylistsOpen(false)}
+    />
   </section>
+}
+
+function VibePage(props) {
+  const uid = useChatStore(s => s.chatUser?.id)
+  return <VibeCatalogue key={uid ?? 'guest'} {...props} uid={uid} />
 }
 
 export default memo(VibePage)
