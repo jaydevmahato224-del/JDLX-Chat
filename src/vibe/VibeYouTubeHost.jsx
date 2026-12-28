@@ -1339,6 +1339,11 @@ function VibeYouTubeHost({
   if (mode === 'fullscreen' && fullscreenGeo) {
     frameWrapStyle.width = `${fullscreenGeo.frameWidth}px`
     frameWrapStyle.height = `${fullscreenGeo.frameHeight}px`
+  } else if (mode === 'sheet' || mode === 'room') {
+    const capW = mode === 'sheet' ? 388 : 368
+    const boxW = Math.max(YT_MIN_WIDTH, Math.min(viewport.vw - 20, capW))
+    frameWrapStyle.width = '100%'
+    frameWrapStyle.height = `${Math.max(YT_MIN_HEIGHT, Math.round((boxW * 9) / 16))}px`
   } else if (mode === 'floating' && floatingGeo) {
     hostStyle.left = '0px'
     hostStyle.top = '0px'

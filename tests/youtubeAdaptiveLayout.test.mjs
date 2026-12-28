@@ -134,6 +134,20 @@ test('dock geometry adapts across wide Vibe, narrow Vibe, wide room, narrow room
   assert.equal(wideRoom.frameWidth, 356)
   assert.equal(wideRoom.frameHeight, 200)
 
+  // Locked 16:9 prevents black side bars on capped split widths and larger mobile screens.
+  const locked = computeFrameDimensions(560, { maxFrameHeight: 300, lockAspect: true })
+  assert.deepEqual(locked, { frameWidth: 533, frameHeight: 300 })
+
+  const phabletRoom = computeDockGeometry({ surface: 'room', slotWidth: 480, viewportH: 900, slotTop: 64 })
+  assert.equal(phabletRoom.layout, 'stacked')
+  assert.equal(phabletRoom.frameWidth, 480)
+  assert.equal(phabletRoom.frameHeight, 270)
+
+  const maxWideVibe = computeDockGeometry({ surface: 'vibe', slotWidth: 1280, viewportH: 800, slotTop: 80, preferredWidth: 560 })
+  assert.equal(maxWideVibe.layout, 'split')
+  assert.equal(maxWideVibe.frameWidth, 560)
+  assert.equal(maxWideVibe.frameHeight, 315)
+
   const narrowRoomKb = computeDockGeometry({
     surface: 'room',
     slotWidth: 360,

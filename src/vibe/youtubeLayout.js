@@ -61,15 +61,18 @@ export function normalizeSurface(surface) {
  */
 export function computeFrameDimensions(
   rawWidth,
-  { aspectRatio = YT_DEFAULT_ASPECT, maxFrameHeight = 420 } = {},
+  { aspectRatio = YT_DEFAULT_ASPECT, maxFrameHeight = 420, lockAspect = false } = {},
 ) {
   const safeAspect = Number.isFinite(aspectRatio) && aspectRatio > 0.5 && aspectRatio < 3
     ? aspectRatio
     : YT_DEFAULT_ASPECT
   const safeMaxH = Math.max(YT_MIN_HEIGHT, Number.isFinite(maxFrameHeight) ? maxFrameHeight : 420)
-  const frameWidth = Math.max(YT_MIN_WIDTH, Math.round(Number.isFinite(rawWidth) ? rawWidth : 356))
+  let frameWidth = Math.max(YT_MIN_WIDTH, Math.round(Number.isFinite(rawWidth) ? rawWidth : 356))
   const idealHeight = Math.round(frameWidth / safeAspect)
   const frameHeight = Math.round(clampNum(idealHeight, YT_MIN_HEIGHT, safeMaxH))
+  if (lockAspect && idealHeight > safeMaxH) {
+    frameWidth = Math.max(YT_MIN_WIDTH, Math.round(frameHeight * safeAspect))
+  }
   return { frameWidth, frameHeight }
 }
 
@@ -314,6 +317,7 @@ export function resolveFloatingGeometry({
   )
   const { frameWidth, frameHeight } = computeFrameDimensions(rawW, {
     maxFrameHeight: keyboardOpen ? YT_MIN_HEIGHT : maxFrameH,
+    lockAspect: !keyboardOpen,
   })
   const totalH = frameHeight + chromeHeight + statusHeight
   const candidateX = !keyboardOpen && Number.isFinite(saved?.x)
@@ -367,7 +371,7 @@ export function computeDockGeometry({
       const targetFrameW = Number.isFinite(preferredWidth)
         ? clampNum(preferredWidth, 280, Math.min(560, Math.round(safeW * 0.56)))
         : clampNum(Math.round(safeW * 0.44), 356, 512)
-      const { frameWidth, frameHeight } = computeFrameDimensions(targetFrameW, { maxFrameHeight: 300 })
+      const { frameWidth, frameHeight } = computeFrameDimensions(targetFrameW, { maxFrameHeight: 315, lockAspect: true })
       return {
         layout: 'split',
         width: safeW,
@@ -377,7 +381,8 @@ export function computeDockGeometry({
       }
     }
     const { frameWidth, frameHeight } = computeFrameDimensions(safeW, {
-      maxFrameHeight: keyboardOpen ? YT_MIN_HEIGHT : 320,
+      maxFrameHeight: keyboardOpen ? YT_MIN_HEIGHT : 384,
+      lockAspect: !keyboardOpen,
     })
     return {
       layout: 'stacked',
@@ -396,6 +401,7 @@ export function computeDockGeometry({
       : 356
     const { frameWidth, frameHeight } = computeFrameDimensions(targetFrameW, {
       maxFrameHeight: 248,
+      lockAspect: true,
     })
     return {
       layout: 'split',
@@ -407,11 +413,12 @@ export function computeDockGeometry({
     }
   }
 
-  // Mobile / narrow room: exact 16:9 width inside slot so there are no black bars,
+  // Mobile / narrow room: exact 16:9 width inside slot so there are no black side bars,
   // with a strict 200px height floor required by YouTube.
-  const maxMobileFrameH = keyboardOpen ? YT_MIN_HEIGHT : 224
+  const maxMobileFrameH = keyboardOpen ? YT_MIN_HEIGHT : 326
   const { frameWidth, frameHeight } = computeFrameDimensions(safeW, {
     maxFrameHeight: maxMobileFrameH,
+    lockAspect: !keyboardOpen,
   })
   const totalHeight = frameHeight + headerHeight + statusHeight
   // If keyboard leaves too little vertical space in a narrow room (< 280px),

@@ -189,10 +189,10 @@
   to { translate: 0 0; }
 }
 
-/* Give the video card itself crisp inner top/bottom softness without clipping native controls. */
+/* Keep the video card edges completely borderless with zero black gaps. */
 .jdlx-yt-host[data-chrome='hidden'][data-mode='floating'] .jdlx-yt-frame-wrap,
 .jdlx-yt-host[data-chrome='hidden'][data-mode='dock'][data-surface='vibe'] .jdlx-yt-frame-wrap {
-  border-radius: 18px;
+  border-radius: inherit;
 }
 
 /* Above .mobile-chat-pane (z-index 40) and chat headers (20/30), below VibePage (45) and modals (50+). */
@@ -734,14 +734,17 @@
   width: 100%;
   min-width: 200px;
   min-height: 200px;
-  height: 200px;
+  aspect-ratio: 16 / 9;
+  height: auto;
   background: #000;
   overflow: hidden;
+  border: 0;
+  padding: 0;
 }
 
 .jdlx-yt-host[data-mode='fullscreen'] .jdlx-yt-frame-wrap {
   border-radius: 0;
-  box-shadow: 0 26px 80px -24px rgba(0, 0, 0, 0.9);
+  box-shadow: none;
 }
 
 .jdlx-yt-host[data-size='large'][data-mode='dock'][data-surface='legacy'] .jdlx-yt-frame-wrap {
