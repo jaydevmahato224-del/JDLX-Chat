@@ -99,6 +99,9 @@ export default function VibeAdminSection() {
   const canVerify = permissions.has('vibe.verify_license')
   const canPublish = permissions.has('vibe.publish')
   const canDelete = permissions.has('vibe.delete')
+  const unverifiedCount = typeof overview?.tracks?.unverified === 'number'
+    ? overview.tracks.unverified
+    : (typeof overview?.tracks?.pending_review === 'number' ? overview.tracks.pending_review : null)
   const roleName = String(overview?.role || statusData?.role || '').trim().toLowerCase()
   const canToggleYoutubePlayback = ['super_admin', 'admin', 'manager'].includes(roleName)
 
@@ -174,6 +177,14 @@ export default function VibeAdminSection() {
             >
               <tab.icon className="w-3.5 h-3.5 shrink-0" />
               <span>{tab.label}</span>
+              {tab.id === 'licenses' && typeof unverifiedCount === 'number' && unverifiedCount > 0 && (
+                <span
+                  className="inline-flex min-w-5 items-center justify-center rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-black tabular-nums text-amber-300 border border-amber-400/30"
+                  aria-label={`${unverifiedCount} unverified tracks`}
+                >
+                  {unverifiedCount}
+                </span>
+              )}
             </button>
           )
         })}
@@ -271,6 +282,8 @@ export default function VibeAdminSection() {
           canVerify={canVerify}
           canPublish={canPublish}
           categories={categories}
+          trackCounts={overview?.tracks || null}
+          onCountsChanged={loadCore}
           focusTrackId={licenseFocusTrackId}
           onClearFocus={() => setLicenseFocusTrackId('')}
           onNotify={notify}

@@ -266,6 +266,18 @@ export default function VibeYouTubeTab({
       const autoNote = noteParts.join(' · ')
       setRightsNotes((prev) => (prev.trim() ? prev : autoNote))
     }
+    if (meta.classification_matched && meta.suggested_region_tag) {
+      setRegionTag((prev) => (prev === 'other' || prev === 'auto' ? meta.suggested_region_tag : prev))
+      if (meta.suggested_category_slug) {
+        setCategorySlug((prev) => (prev || meta.suggested_category_slug))
+      }
+      if (meta.suggested_genre) {
+        setGenre((prev) => (prev.trim() ? prev : meta.suggested_genre))
+      }
+      if (meta.suggested_mood) {
+        setMood((prev) => (prev.trim() ? prev : meta.suggested_mood))
+      }
+    }
   }
 
   const handleLookupMetadata = async (targetId = videoId, { silent = false } = {}) => {

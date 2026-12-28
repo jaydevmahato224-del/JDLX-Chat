@@ -42,7 +42,7 @@ export default function VibeYouTubeBatchPanel({
   const [rawLinks, setRawLinks] = useState('')
 
   const [categorySlug, setCategorySlug] = useState('')
-  const [regionTag, setRegionTag] = useState('other')
+  const [regionTag, setRegionTag] = useState('auto')
   const [genre, setGenre] = useState('')
   const [mood, setMood] = useState('')
   const [language, setLanguage] = useState('')
@@ -350,6 +350,7 @@ export default function VibeYouTubeBatchPanel({
               <div>
                 <label className="block text-[11px] font-bold text-slate-400 mb-1">Style / Region Tag</label>
                 <select className={INPUT_CLS} value={regionTag} onChange={(e) => setRegionTag(e.target.value)} disabled={saving || !canImport}>
+                  <option value="auto">Auto-detect from YouTube metadata (Recommended)</option>
                   {regionOptions.map((opt) => (
                     <option key={opt.value} value={opt.value}>{opt.label}</option>
                   ))}
@@ -513,6 +514,14 @@ export default function VibeYouTubeBatchPanel({
                               )}
                               {it.description && (
                                 <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 font-bold text-emerald-300">Desc ✓</span>
+                              )}
+                              {it.classification_matched && it.classification_label && (
+                                <span
+                                  className="rounded bg-violet-500/20 border border-violet-400/30 px-1.5 py-0.5 font-bold text-violet-200"
+                                  title={it.classification_reason ? `Detected via ${it.classification_reason}` : 'Auto-detected category'}
+                                >
+                                  → {it.classification_label}
+                                </span>
                               )}
                             </div>
                             {((Array.isArray(it.tags) && it.tags.length > 0) || it.description) && (

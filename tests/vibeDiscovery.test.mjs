@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mergeTracks, shuffleTracks, sleeveIndex, spotlightTracks } from '../src/vibe/catalogue.js'
-import { normalizeVibeTrack } from '../src/vibe/vibeHelpers.js'
+import { NONSTOP_DURATION_THRESHOLD_MS, isNonstopTrack, normalizeVibeTrack } from '../src/vibe/vibeHelpers.js'
 import { installDomShims, loadVirtualJsxModule, renderComponent } from './helpers/renderReact.mjs'
 
 const tracks = Object.freeze(['A', 'B', 'C', 'D', 'E', 'F'].map(id =>
@@ -84,6 +84,26 @@ test('Vibe discovery and playback controls', async t => {
     assert.equal(urls[0].searchParams.get('providers'), 'b2')
     assert.equal(urls[1].pathname, '/api/vibe/tracks')
     assert.equal(urls[1].searchParams.get('providers'), 'b2')
+  })
+
+  await t.test('nonstop duration helpers and API params separate >15 min mixes cleanly', async () => {
+    assert.equal(NONSTOP_DURATION_THRESHOLD_MS, 900_000)
+    assert.equal(isNonstopTrack({ duration_ms: 900_000 }), false)
+    assert.equal(isNonstopTrack({ duration_ms: 900_001 }), true)
+    assert.equal(isNonstopTrack({ duration_ms: null }), false)
+
+    const { fetchVibeCategories, fetchVibeTracks } = app
+    const urls = []
+    t.mock.method(globalThis, 'fetch', async url => {
+      urls.push(new URL(url, 'https://fixture.invalid'))
+      return Response.json({ success: true, data: { categories: [], tracks: [] } })
+    })
+    await fetchVibeCategories({ minDurationMs: 900_001 })
+    await fetchVibeTracks({ minDurationMs: 900_001 })
+    await fetchVibeTracks({ maxDurationMs: 900_000 })
+    assert.equal(urls[0].searchParams.get('min_duration_ms'), '900001')
+    assert.equal(urls[1].searchParams.get('min_duration_ms'), '900001')
+    assert.equal(urls[2].searchParams.get('max_duration_ms'), '900000')
   })
 
   await t.test('Spotlight requires a user action and keeps shared playback in the room', () => {

@@ -1,12 +1,12 @@
 import { useEffect, useState } from 'react'
 import { useChatStore } from '../store/useChatStore'
-import { fetchVibeCategories, fetchVibeTracks } from './vibeApi'
+import { NONSTOP_DURATION_THRESHOLD_MS, fetchVibeCategories, fetchVibeTracks, isNonstopTrack } from './vibeApi'
 import { mergeTracks } from './catalogue'
 
 const PAGE_SIZE = 24
 const empty = { tracks: [], loading: true, error: '', more: false, pending: false, page: 0 }
 
-export function useVibeCatalogue({ offline, closing, audioOnly = false }) {
+export function useVibeCatalogue({ offline, closing, audioOnly = false, durationMode = 'all' }) {
   const [categories, setCategories] = useState([])
   const [category, setCategory] = useState('all')
   const [input, setInput] = useState('')
@@ -16,6 +16,10 @@ export function useVibeCatalogue({ offline, closing, audioOnly = false }) {
   const [result, setResult] = useState(empty)
   const youtubeEnabled = useChatStore(s => Boolean(s.featureFlags?.music_youtube))
   const providerKey = audioOnly ? 'b2' : (youtubeEnabled ? 'b2,youtube' : 'default')
+  // Keep global searches inclusive on Explore while keeping Nonstop scoped to >15 min mixes.
+  const effectiveDurationMode = durationMode === 'standard' && query ? 'all' : durationMode
+  const minDurationMs = effectiveDurationMode === 'nonstop' ? NONSTOP_DURATION_THRESHOLD_MS + 1 : undefined
+  const maxDurationMs = effectiveDurationMode === 'standard' ? NONSTOP_DURATION_THRESHOLD_MS : undefined
 
   useEffect(() => {
     const value = input.trim()
@@ -32,6 +36,8 @@ export function useVibeCatalogue({ offline, closing, audioOnly = false }) {
     const ctrl = new AbortController()
     fetchVibeCategories({
       providers: audioOnly ? ['b2'] : youtubeEnabled ? ['b2', 'youtube'] : undefined,
+      minDurationMs,
+      maxDurationMs,
       signal: ctrl.signal,
     }).then(items => {
       if (ctrl.signal.aborted) return
@@ -39,7 +45,7 @@ export function useVibeCatalogue({ offline, closing, audioOnly = false }) {
       setCategory(old => items.some(c => c.id === old) ? old : 'all')
     }).catch(() => { /* The all-tracks catalogue works without category metadata. */ })
     return () => ctrl.abort()
-  }, [offline, closing, reload, audioOnly, youtubeEnabled])
+  }, [offline, closing, reload, audioOnly, youtubeEnabled, minDurationMs, maxDurationMs])
 
   // Every filter change starts a fresh generation, even if a previous page
   // finishes after cancellation. A failed append keeps the playable rows.
@@ -47,22 +53,27 @@ export function useVibeCatalogue({ offline, closing, audioOnly = false }) {
     if (closing || offline) return
     const ctrl = new AbortController()
     const page = request?.category === category && request?.query === query &&
-      request?.reload === reload && request?.providerKey === providerKey ? request.page : 1
+      request?.reload === reload && request?.providerKey === providerKey &&
+      request?.durationMode === effectiveDurationMode ? request.page : 1
     if (page === 1) setResult(empty)
     else setResult(old => ({ ...old, pending: true, appendError: '' }))
     fetchVibeTracks({
       q: query,
       categorySlug: category,
       providers: audioOnly ? ['b2'] : youtubeEnabled ? ['b2', 'youtube'] : undefined,
+      minDurationMs,
+      maxDurationMs,
       page,
       limit: PAGE_SIZE,
       signal: ctrl.signal,
     })
       .then(({ tracks }) => {
         if (ctrl.signal.aborted) return
+        // Safety guard for older backends that ignore min_duration_ms on Nonstop.
+        const filteredRows = effectiveDurationMode === 'nonstop' ? tracks.filter(isNonstopTrack) : tracks
         setResult(old => ({
           ...empty, page, loading: false,
-          tracks: mergeTracks(page === 1 ? [] : old.tracks, tracks),
+          tracks: mergeTracks(page === 1 ? [] : old.tracks, filteredRows),
           more: tracks.length === PAGE_SIZE && page < 200,
         }))
       })
@@ -73,7 +84,7 @@ export function useVibeCatalogue({ offline, closing, audioOnly = false }) {
           : { ...old, pending: false, appendError: message })
       })
     return () => ctrl.abort()
-  }, [category, query, reload, offline, closing, request, audioOnly, youtubeEnabled, providerKey])
+  }, [category, query, reload, offline, closing, request, audioOnly, youtubeEnabled, providerKey, effectiveDurationMode, minDurationMs, maxDurationMs])
 
   const resetPages = () => setRequest(null)
   const select = id => {
@@ -98,7 +109,7 @@ export function useVibeCatalogue({ offline, closing, audioOnly = false }) {
     retry: () => setReload(n => n + 1),
     loadMore: () => {
       if (!result.pending && result.more && input.trim() === query) {
-        setRequest({ category, query, page: result.page + 1, reload, providerKey })
+        setRequest({ category, query, page: result.page + 1, reload, providerKey, durationMode: effectiveDurationMode })
       }
     },
   }

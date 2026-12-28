@@ -403,3 +403,41 @@ def test_batch_routes_rbac_lookup_duplicates_and_pending_review_only(client, adm
     )
     assert pub_res.status_code == 200, pub_res.get_json()
     assert pub_res.get_json()["data"]["status"] == "published"
+
+    overview = client.get("/api/vibe/admin/overview", headers=admin_env["admin"])
+    assert overview.status_code == 200, overview.get_json()
+    counts = overview.get_json()["data"]["tracks"]
+    assert counts["unverified"] == 2
+    assert counts["unverified_youtube"] == 2
+    assert counts["unverified_audio"] == 0
+    assert counts["published"] == 1
+    assert counts["verified_unpublished"] == 0
+
+    # Verify duration filters separate >15 min Nonstop mixes cleanly on public /tracks
+    conn = vibe_db.open_vibe_connection()
+    try:
+        conn.execute(
+            "UPDATE vibe_tracks SET duration_ms = 1200000 WHERE id = ?",
+            (target_id,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    reg = client.post(
+        "/api/chat/auth/register",
+        json={
+            "full_name": "Listener",
+            "username": "nonstop_listener",
+            "phone": "9877712345",
+            "password": "ExamplePassword123",
+        },
+    )
+    assert reg.status_code == 201, reg.get_json()
+    monkeypatch.setattr("vibe.routes.is_music_youtube_enabled", lambda: True)
+    chat_hdr = {"Authorization": f"Bearer {reg.json['data']['chat_token']}"}
+    nonstop = client.get("/api/vibe/tracks?providers=b2,youtube&min_duration_ms=900001", headers=chat_hdr)
+    assert nonstop.status_code == 200, nonstop.get_json()
+    assert [t["id"] for t in nonstop.get_json()["data"]["tracks"]] == [target_id]
+    regular = client.get("/api/vibe/tracks?providers=b2,youtube&max_duration_ms=900000", headers=chat_hdr)
+    assert regular.status_code == 200, regular.get_json()
+    assert target_id not in [t["id"] for t in regular.get_json()["data"]["tracks"]]

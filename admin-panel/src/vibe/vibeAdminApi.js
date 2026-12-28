@@ -194,6 +194,18 @@ export const createVibeYouTubeBatch = (payload) =>
   })
 
 /**
+ * Analyze existing track metadata (title, tags, description, artist) to
+ * preview or apply automatic Vibe category routing (e.g. Lo-Fi, Relaxing).
+ * Never changes license verification or publish status.
+ */
+export const autoCategorizeVibeTracks = (payload) =>
+  vibeAdminFetch('/tracks/auto-categorize', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    timeoutMs: 60000,
+  })
+
+/**
  * Multipart audio upload with real XHR progress reporting.
  * Never exposes B2 credentials — uploads through the protected admin backend,
  * which verifies magic bytes, SHA-256 deduplication, and stores as pending_review.

@@ -19,6 +19,7 @@ import {
   HardDrive,
 } from 'lucide-react'
 import {
+  autoCategorizeVibeTracks,
   deleteVibeTrack,
   formatBytes,
   formatDurationMs,
@@ -100,7 +101,20 @@ export function VibeOverviewTab({ overview, statusData, loading, onRefresh, onNa
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <StatCard label="Total Tracks" value={tracks.total ?? '—'} hint="Measured (Vibe DB)" />
         <StatCard label="Published" value={tracks.published ?? '—'} hint="Live & verified" accent="text-emerald-400" />
-        <StatCard label="Pending Review" value={tracks.pending_review ?? '—'} hint="Needs rights check" accent="text-amber-400" />
+        <StatCard
+          label="Unverified Licenses"
+          value={tracks.unverified ?? tracks.pending_review ?? '—'}
+          hint={typeof tracks.unverified_youtube === 'number'
+            ? `YouTube: ${tracks.unverified_youtube} · Audio: ${tracks.unverified_audio ?? 0}`
+            : 'Needs rights check'}
+          accent="text-amber-400"
+        />
+        <StatCard
+          label="Ready to Publish"
+          value={tracks.verified_unpublished ?? tracks.approved ?? '—'}
+          hint="Verified, not live yet"
+          accent="text-sky-400"
+        />
         <StatCard label="Rejected" value={tracks.rejected ?? '—'} hint="Blocked / revoked" accent="text-rose-400" />
         <StatCard label="Stream URLs Issued" value={streams.total_stream_urls_issued ?? '—'} hint="Estimated plays (no personal ID)" />
         <StatCard label="Audio Storage" value={formatBytes(storage.audio_bytes_measured)} hint="Measured (DB object sizes)" />
@@ -506,6 +520,8 @@ export function VibeTracksTab({ canPublish, canVerify, canDelete, categories, on
   const [preview, setPreview] = useState(null)
   const [editing, setEditing] = useState(null)
   const [confirmDelete, setConfirmDelete] = useState(null)
+  const [autoCatModal, setAutoCatModal] = useState(null)
+  const [autoCatBusy, setAutoCatBusy] = useState(false)
 
   const load = async (nextPage = page, qVal = search) => {
     setLoading(true)
@@ -605,9 +621,43 @@ export function VibeTracksTab({ canPublish, canVerify, canDelete, categories, on
     }
   }
 
+  const runAutoCatPreview = async (onlyUnassigned = true) => {
+    setAutoCatBusy(true)
+    const res = await autoCategorizeVibeTracks({
+      dry_run: true,
+      only_unassigned: onlyUnassigned,
+      source_provider: 'youtube',
+    })
+    setAutoCatBusy(false)
+    if (!res.success) {
+      onNotify('error', res.error || 'Could not scan metadata for auto-categorization.')
+      return
+    }
+    setAutoCatModal({ data: res.data, onlyUnassigned })
+  }
+
+  const applyAutoCategorize = async () => {
+    if (!autoCatModal) return
+    setAutoCatBusy(true)
+    const res = await autoCategorizeVibeTracks({
+      dry_run: false,
+      only_unassigned: autoCatModal.onlyUnassigned,
+      source_provider: 'youtube',
+    })
+    setAutoCatBusy(false)
+    if (!res.success) {
+      onNotify('error', res.error || 'Auto-categorize failed.')
+      return
+    }
+    const updated = Number(res.data?.updated || 0)
+    setAutoCatModal(null)
+    onNotify('success', `Auto-categorized ${updated} track${updated === 1 ? '' : 's'} from YouTube metadata.`)
+    load()
+  }
+
   return (
     <div className="space-y-4">
-      <div className={CARD_CLS}>
+      <div className={`${CARD_CLS} space-y-2.5`}>
         <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
           <input className={`${INPUT_CLS} sm:col-span-2`} placeholder="Search title or artist..." value={search} onChange={(e) => setSearch(e.target.value)} />
           <select className={INPUT_CLS} value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
@@ -626,6 +676,101 @@ export function VibeTracksTab({ canPublish, canVerify, canDelete, categories, on
             <option value="featured">Featured First</option>
           </select>
         </div>
+
+        {canPublish && (
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
+            <span className="text-slate-400">
+              Auto-route existing YouTube songs into <strong>Lo-Fi</strong>, Relaxing, Classical &amp; more using title, tags &amp; description.
+            </span>
+            <button
+              type="button"
+              className={BTN_SECONDARY}
+              disabled={autoCatBusy}
+              onClick={() => runAutoCatPreview(false)}
+            >
+              <Star className="w-3.5 h-3.5 text-amber-400" />
+              {autoCatBusy ? 'Scanning…' : 'Auto-Categorize from Metadata'}
+            </button>
+          </div>
+        )}
+
+        {autoCatModal && (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="auto-cat-title"
+            onClick={(e) => {
+              if (e.target === e.currentTarget && !autoCatBusy) setAutoCatModal(null)
+            }}
+          >
+            <div className="w-full max-w-lg max-h-[88vh] overflow-y-auto rounded-2xl border border-amber-400/40 bg-[#12151b] p-5 shadow-2xl space-y-4">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h4 id="auto-cat-title" className="text-base font-black text-white">Auto-Categorize Preview</h4>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Scanned {autoCatModal.data?.scanned || 0} YouTube tracks · <strong>{autoCatModal.data?.matched || 0}</strong> will be moved. License &amp; publish status stay untouched.
+                  </p>
+                </div>
+                {!autoCatBusy && (
+                  <button type="button" className="rounded-lg p-1 text-slate-400 hover:bg-white/10 hover:text-white cursor-pointer" onClick={() => setAutoCatModal(null)} aria-label="Close">
+                    <X className="h-4 w-4" />
+                  </button>
+                )}
+              </div>
+
+              <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoCatModal.onlyUnassigned}
+                  disabled={autoCatBusy}
+                  onChange={(e) => runAutoCatPreview(e.target.checked)}
+                />
+                <span>Only update unassigned tracks (skip already categorized)</span>
+              </label>
+
+              {Object.keys(autoCatModal.data?.breakdown || {}).length > 0 ? (
+                <div className="flex flex-wrap gap-2">
+                  {Object.entries(autoCatModal.data.breakdown).map(([label, count]) => (
+                    <span key={label} className="rounded-full border border-violet-400/30 bg-violet-500/15 px-3 py-1 text-xs font-bold text-violet-200">
+                      {label}: {count}
+                    </span>
+                  ))}
+                </div>
+              ) : (
+                <p className="rounded-xl border border-white/10 bg-[#0a0c0f] p-3 text-xs text-slate-400">
+                  No tracks need re-categorization for this scan mode.
+                </p>
+              )}
+
+              {(autoCatModal.data?.samples || []).length > 0 && (
+                <div className="rounded-xl border border-white/10 bg-[#0a0c0f] p-3 space-y-1.5 text-xs">
+                  <p className="font-bold text-slate-200">Sample moves:</p>
+                  {autoCatModal.data.samples.map((s) => (
+                    <p key={s.id} className="text-slate-400 truncate" title={s.reason}>
+                      • <span className="text-slate-200">{s.title}</span> → <strong className="text-violet-300">{s.to_label}</strong>
+                      {s.reason ? <span className="text-slate-500"> ({s.reason})</span> : null}
+                    </p>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2">
+                <button type="button" className={BTN_SECONDARY} disabled={autoCatBusy} onClick={() => setAutoCatModal(null)}>
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className={BTN_PRIMARY}
+                  disabled={autoCatBusy || !(autoCatModal.data?.matched > 0)}
+                  onClick={applyAutoCategorize}
+                >
+                  {autoCatBusy ? 'Applying…' : `Apply (${autoCatModal.data?.matched || 0})`}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {preview && (
           <div className="mt-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 flex flex-col sm:flex-row sm:items-start gap-3">
@@ -790,10 +935,11 @@ export function VibeTracksTab({ canPublish, canVerify, canDelete, categories, on
 }
 
 // ── 5. License Verification Tab (Fast & Safe Manual Review) ──
-export function VibeLicensesTab({ canVerify, canPublish = false, categories = [], focusTrackId, onClearFocus, onNotify }) {
+export function VibeLicensesTab({ canVerify, canPublish = false, categories = [], trackCounts = null, onCountsChanged, focusTrackId, onClearFocus, onNotify }) {
   const [tracks, setTracks] = useState([])
   const [page, setPage] = useState(1)
   const [total, setTotal] = useState(0)
+  const [fallbackCounts, setFallbackCounts] = useState({ unverified: null, verified: null })
   const [filter, setFilter] = useState('unverified')
   const [sourceFilter, setSourceFilter] = useState('')
   const [categoryFilter, setCategoryFilter] = useState('')
@@ -854,9 +1000,26 @@ export function VibeLicensesTab({ canVerify, canPublish = false, categories = []
     } else onNotify('error', res.error)
   }
 
+  const refreshFallbackCounts = async () => {
+    const [unvRes, verRes] = await Promise.all([
+      getVibeTracks({ license_status: 'unverified', page: 1, limit: 1 }),
+      getVibeTracks({ license_status: 'verified', page: 1, limit: 1 }),
+    ])
+    setFallbackCounts({
+      unverified: unvRes.success ? Number(unvRes.data?.total ?? 0) : null,
+      verified: verRes.success ? Number(verRes.data?.total ?? 0) : null,
+    })
+  }
+
   useEffect(() => {
     load()
   }, [filter, sourceFilter, categoryFilter, query, page]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (typeof trackCounts?.unverified !== 'number') {
+      refreshFallbackCounts()
+    }
+  }, [trackCounts?.unverified]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!confirmModal) return undefined
@@ -939,6 +1102,8 @@ export function VibeLicensesTab({ canVerify, canPublish = false, categories = []
       if (!pubRes.success) {
         onNotify('error', `Verified, but publish failed: ${pubRes.error}`)
         load()
+        onCountsChanged?.()
+        if (typeof trackCounts?.unverified !== 'number') refreshFallbackCounts()
         return
       }
       setDrafts((prev) => {
@@ -948,6 +1113,8 @@ export function VibeLicensesTab({ canVerify, canPublish = false, categories = []
       })
       onNotify('success', 'Verified & Published live!')
       load()
+      onCountsChanged?.()
+      if (typeof trackCounts?.unverified !== 'number') refreshFallbackCounts()
       return
     }
     setBusyId('')
@@ -958,6 +1125,8 @@ export function VibeLicensesTab({ canVerify, canPublish = false, categories = []
     })
     onNotify('success', `License marked "${newStatus}".`)
     load()
+    onCountsChanged?.()
+    if (typeof trackCounts?.unverified !== 'number') refreshFallbackCounts()
   }
 
   const openBulkModal = async ({ mode, scope = 'selected', prefillChecked = false }) => {
@@ -1165,7 +1334,17 @@ export function VibeLicensesTab({ canVerify, canPublish = false, categories = []
         : `Done: ${summaryParts.join(', ')}.`
     )
     load()
+    onCountsChanged?.()
+    if (typeof trackCounts?.unverified !== 'number') refreshFallbackCounts()
   }
+
+  const unverifiedTotal = typeof trackCounts?.unverified === 'number'
+    ? trackCounts.unverified
+    : fallbackCounts.unverified
+  const verifiedTotal = typeof trackCounts?.verified_unpublished === 'number'
+    ? trackCounts.verified_unpublished
+    : fallbackCounts.verified
+  const publishedTotal = typeof trackCounts?.published === 'number' ? trackCounts.published : null
 
   return (
     <div className="space-y-4">
@@ -1218,6 +1397,44 @@ export function VibeLicensesTab({ canVerify, canPublish = false, categories = []
                 </button>
               )}
             </div>
+          )}
+        </div>
+
+        <div className="flex flex-wrap gap-2 text-xs">
+          <button
+            type="button"
+            onClick={() => { setFilter('unverified'); setSourceFilter(''); setCategoryFilter(''); setQuery(''); setSearchInput(''); setPage(1) }}
+            className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 font-bold cursor-pointer transition ${
+              filter === 'unverified'
+                ? 'border-amber-400/50 bg-amber-500/20 text-amber-200'
+                : 'border-amber-500/25 bg-amber-500/10 text-amber-300 hover:bg-amber-500/15'
+            }`}
+          >
+            <span>Unverified:</span>
+            <strong className="tabular-nums">{unverifiedTotal ?? '—'}</strong>
+            {typeof trackCounts?.unverified_youtube === 'number' && (
+              <span className="opacity-80 font-semibold">
+                (YT: {trackCounts.unverified_youtube} · Audio: {trackCounts.unverified_audio ?? 0})
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => { setFilter('verified'); setSourceFilter(''); setCategoryFilter(''); setQuery(''); setSearchInput(''); setPage(1) }}
+            className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 font-bold cursor-pointer transition ${
+              filter === 'verified'
+                ? 'border-sky-400/50 bg-sky-500/20 text-sky-200'
+                : 'border-sky-500/25 bg-sky-500/10 text-sky-300 hover:bg-sky-500/15'
+            }`}
+          >
+            <span>{typeof trackCounts?.verified_unpublished === 'number' ? 'Verified (Unpublished):' : 'Verified:'}</span>
+            <strong className="tabular-nums">{verifiedTotal ?? '—'}</strong>
+          </button>
+          {typeof publishedTotal === 'number' && (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-3 py-1 font-bold text-emerald-300">
+              <span>Published Live:</span>
+              <strong className="tabular-nums">{publishedTotal}</strong>
+            </span>
           )}
         </div>
 

@@ -9,30 +9,40 @@
 import { apiFetch } from '../utils/apiFetch'
 import { isValidYouTubeVideoId } from './youtubePlayerAdapter'
 import {
+  NONSTOP_DURATION_THRESHOLD_MS,
   VIBE_CATEGORIES,
   buildVibeCategoryParams,
   buildVibeErrorMessage,
   formatDurationMs,
   formatSeconds,
   getCategoryDisplayLabel,
+  isNonstopTrack,
   normalizeVibeTrack,
   sanitizeHttpsUrl,
 } from './vibeHelpers'
 
 export {
+  NONSTOP_DURATION_THRESHOLD_MS,
   VIBE_CATEGORIES,
   buildVibeCategoryParams,
   buildVibeErrorMessage,
   formatDurationMs,
   formatSeconds,
   getCategoryDisplayLabel,
+  isNonstopTrack,
   normalizeVibeTrack,
   sanitizeHttpsUrl,
 }
 
-export async function fetchVibeCategories({ providers, signal } = {}) {
+export async function fetchVibeCategories({ providers, minDurationMs, maxDurationMs, signal } = {}) {
   const params = new URLSearchParams()
   if (providers) params.set('providers', Array.isArray(providers) ? providers.join(',') : String(providers))
+  if (typeof minDurationMs === 'number' && Number.isFinite(minDurationMs) && minDurationMs >= 0) {
+    params.set('min_duration_ms', String(Math.round(minDurationMs)))
+  }
+  if (typeof maxDurationMs === 'number' && Number.isFinite(maxDurationMs) && maxDurationMs >= 0) {
+    params.set('max_duration_ms', String(Math.round(maxDurationMs)))
+  }
   const qs = params.toString()
   const res = await apiFetch(qs ? `/vibe/categories?${qs}` : '/vibe/categories', { signal })
   let payload = null
@@ -66,6 +76,8 @@ export async function fetchVibeTracks({
   recommend,
   lyrics,
   providers,
+  minDurationMs,
+  maxDurationMs,
   page = 1,
   limit = 24,
   signal,
@@ -78,6 +90,12 @@ export async function fetchVibeTracks({
   if (lyrics) params.set('lyrics', '1')
   if (recommend) params.set('recommend', recommend)
   if (providers) params.set('providers', Array.isArray(providers) ? providers.join(',') : String(providers))
+  if (typeof minDurationMs === 'number' && Number.isFinite(minDurationMs) && minDurationMs >= 0) {
+    params.set('min_duration_ms', String(Math.round(minDurationMs)))
+  }
+  if (typeof maxDurationMs === 'number' && Number.isFinite(maxDurationMs) && maxDurationMs >= 0) {
+    params.set('max_duration_ms', String(Math.round(maxDurationMs)))
+  }
   const cleanQ = String(q || '').trim()
   if (cleanQ) params.set('q', cleanQ)
   const cleanCat = String(category || 'all').trim().toLowerCase()

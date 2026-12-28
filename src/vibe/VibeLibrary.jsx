@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Clock3, Compass, Flame, Headphones, History, Loader2, Play, Search, Trash2, X } from 'lucide-react'
+import { Clock3, Compass, Flame, Headphones, History, Infinity as InfinityIcon, Loader2, Play, Search, Trash2, X } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { registerNativeBackHandler } from '../utils/nativeBackHandler'
 import VibeArtwork from './VibeArtwork'
@@ -233,6 +233,27 @@ export function AudioBanner({ tracks, playAll, explore, loading, error }) {
     </div>
     <div className="vd-library-actions">
       {empty && <button type="button" className="vd-primary" onClick={explore}>Explore all</button>}
+      {playAll && tracks.length > 0 &&
+        <button type="button" className="vd-primary" onClick={playAll}><Play size={15} fill="currentColor" />Play all</button>}
+    </div>
+  </div>
+}
+
+export function NonstopBanner({ tracks, playAll, explore, loading, error }) {
+  const empty = !tracks.length && !loading && !error
+  return <div className="vd-library-banner" data-section="nonstop">
+    <div className="vd-album-stack" aria-hidden="true">
+      {tracks.length ? tracks.slice(0, 3).map(track =>
+        <VibeArtwork key={track.id} src={track.cover_url} title={track.title} size="mini" />) : <InfinityIcon size={32} />}
+    </div>
+    <div className="vd-library-copy">
+      <h2>Nonstop &amp; Mixes</h2>
+      <p>{empty
+        ? 'No mixes over 15 minutes are published yet. Long jukeboxes and mashups will appear here automatically.'
+        : 'Long-form mixes, jukeboxes & mashups over 15 minutes — sit back and enjoy nonstop.'}</p>
+    </div>
+    <div className="vd-library-actions">
+      {empty && <button type="button" className="vd-primary" onClick={explore}>Explore songs</button>}
       {playAll && tracks.length > 0 &&
         <button type="button" className="vd-primary" onClick={playAll}><Play size={15} fill="currentColor" />Play all</button>}
     </div>

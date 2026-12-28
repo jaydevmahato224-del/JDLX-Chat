@@ -93,6 +93,7 @@ from vibe.youtube_api import (
     normalize_search_tags_list,
     normalize_search_tags_text,
 )
+from vibe.youtube_classifier import classify_youtube_metadata
 
 _LANG_LABELS = {
     "hi": "Hindi",
@@ -755,6 +756,39 @@ def vibe_health():
 # Authenticated listener endpoints (published, license-verified tracks only)
 # ---------------------------------------------------------------------------
 
+def _load_enabled_categories_safe(conn=None) -> list[dict]:
+    """Read enabled Vibe categories for metadata auto-routing; return [] on error."""
+    own_conn = False
+    try:
+        if conn is None:
+            conn = _open_ready_vibe_db()
+            own_conn = True
+        rows = conn.execute(
+            "SELECT slug, name, region_tag FROM vibe_categories WHERE is_enabled = 1 ORDER BY sort_order ASC, name ASC"
+        ).fetchall()
+        return [row_to_dict(r) for r in rows]
+    except Exception:
+        return []
+    finally:
+        if own_conn and conn is not None:
+            conn.close()
+
+
+def _parse_duration_bounds() -> tuple[int | None, int | None]:
+    """Parse optional min/max duration filters in ms (0..24h), ignoring invalid input."""
+    def _parse(name: str) -> int | None:
+        raw = request.args.get(name)
+        if raw is None or str(raw).strip() == "":
+            return None
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            return None
+        return max(0, min(86_400_000, val))
+
+    return _parse("min_duration_ms"), _parse("max_duration_ms")
+
+
 @vibe_bp.get("/categories")
 @chat_token_required
 def list_public_categories():
@@ -768,6 +802,16 @@ def list_public_categories():
             return blocked
         allow_b2, allow_youtube = _resolve_client_providers(request.args.get("providers"))
         media_sql = playable_track_sql("t", allow_b2=allow_b2, allow_youtube=allow_youtube)
+        min_dur, max_dur = _parse_duration_bounds()
+        dur_clauses = []
+        dur_params: list[object] = []
+        if min_dur is not None:
+            dur_clauses.append("t.duration_ms >= ?")
+            dur_params.append(min_dur)
+        if max_dur is not None:
+            dur_clauses.append("(t.duration_ms IS NULL OR t.duration_ms <= ?)")
+            dur_params.append(max_dur)
+        dur_sql = (" AND " + " AND ".join(dur_clauses)) if dur_clauses else ""
         rows = conn.execute(
             f"""
             SELECT c.id, c.name, c.slug, c.region_tag, c.description, c.sort_order, c.is_featured,
@@ -775,7 +819,7 @@ def list_public_categories():
             FROM vibe_categories c
             INNER JOIN vibe_tracks t
                 ON (t.category_slug = c.slug OR (t.category_slug IS NULL AND t.region_tag = c.region_tag))
-                AND t.status = 'published' AND t.is_active = 1 AND {media_sql}
+                AND t.status = 'published' AND t.is_active = 1 AND {media_sql}{dur_sql}
             INNER JOIN vibe_track_licenses l
                 ON l.track_id = t.id AND l.license_status = 'verified'
                 AND {dual_verified_sql('l')} AND (l.usage_mask & 1) = 1
@@ -783,7 +827,8 @@ def list_public_categories():
             GROUP BY c.id
             HAVING COUNT(t.id) > 0
             ORDER BY c.is_featured DESC, c.sort_order ASC, c.name ASC
-            """
+            """,
+            tuple(dur_params),
         ).fetchall()
         return _attach_no_store(success_response({"categories": [row_to_dict(r) for r in rows]}))
     except (VibeConfigError, VibeDatabaseUnavailable):
@@ -825,6 +870,14 @@ def list_published_tracks():
     if use == "listen" and request.args.get("lyrics") == "1":
         clauses.append(f"{VERSION_SQL} IS NOT NULL")
     clauses.append("(l.usage_mask & 1) = 1")
+
+    min_dur, max_dur = _parse_duration_bounds()
+    if min_dur is not None:
+        clauses.append("t.duration_ms >= ?")
+        params.append(min_dur)
+    if max_dur is not None:
+        clauses.append("(t.duration_ms IS NULL OR t.duration_ms <= ?)")
+        params.append(max_dur)
 
     region_tag = (request.args.get("region_tag") or "").strip().lower()
     if region_tag in _ALLOWED_REGION_TAGS:
@@ -1261,13 +1314,18 @@ def admin_vibe_overview():
             """
             SELECT
                 COUNT(*) AS total,
-                SUM(CASE WHEN status = 'published' AND is_active = 1 THEN 1 ELSE 0 END) AS published,
-                SUM(CASE WHEN status = 'pending_review' THEN 1 ELSE 0 END) AS pending_review,
-                SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END) AS approved,
-                SUM(CASE WHEN status = 'rejected' THEN 1 ELSE 0 END) AS rejected,
-                SUM(CASE WHEN status = 'archived' THEN 1 ELSE 0 END) AS archived,
-                COALESCE(SUM(audio_size_bytes), 0) AS storage_bytes_measured
-            FROM vibe_tracks
+                SUM(CASE WHEN t.status = 'published' AND t.is_active = 1 THEN 1 ELSE 0 END) AS published,
+                SUM(CASE WHEN t.status = 'pending_review' THEN 1 ELSE 0 END) AS pending_review,
+                SUM(CASE WHEN t.status = 'approved' THEN 1 ELSE 0 END) AS approved,
+                SUM(CASE WHEN t.status = 'rejected' THEN 1 ELSE 0 END) AS rejected,
+                SUM(CASE WHEN t.status = 'archived' THEN 1 ELSE 0 END) AS archived,
+                COALESCE(SUM(t.audio_size_bytes), 0) AS storage_bytes_measured,
+                SUM(CASE WHEN l.license_status = 'unverified' OR l.license_status IS NULL THEN 1 ELSE 0 END) AS unverified,
+                SUM(CASE WHEN (l.license_status = 'unverified' OR l.license_status IS NULL) AND t.source_provider = 'youtube' THEN 1 ELSE 0 END) AS unverified_youtube,
+                SUM(CASE WHEN (l.license_status = 'unverified' OR l.license_status IS NULL) AND t.audio_object_key IS NOT NULL THEN 1 ELSE 0 END) AS unverified_audio,
+                SUM(CASE WHEN l.license_status = 'verified' AND NOT (t.status = 'published' AND t.is_active = 1) THEN 1 ELSE 0 END) AS verified_unpublished
+            FROM vibe_tracks t
+            LEFT JOIN vibe_track_licenses l ON l.track_id = t.id
             """
         ).fetchone()
         stream_row = conn.execute(
@@ -1306,6 +1364,10 @@ def admin_vibe_overview():
                         "approved": int(counts_row[3] or 0),
                         "rejected": int(counts_row[4] or 0),
                         "archived": int(counts_row[5] or 0),
+                        "unverified": int(counts_row[7] or 0),
+                        "unverified_youtube": int(counts_row[8] or 0),
+                        "unverified_audio": int(counts_row[9] or 0),
+                        "verified_unpublished": int(counts_row[10] or 0),
                         "measurement": "measured_from_vibe_db",
                     },
                     "streams": {
@@ -2498,7 +2560,25 @@ def admin_lookup_youtube_metadata():
 
     try:
         meta = fetch_youtube_video_metadata(video_id)
-        return _attach_no_store(success_response(meta))
+        cats = _load_enabled_categories_safe()
+        suggestion = classify_youtube_metadata(
+            title=meta.get("title"),
+            tags=meta.get("tags"),
+            description=meta.get("description"),
+            artist_name=meta.get("channel_title"),
+            categories=cats,
+        )
+        enriched = dict(meta)
+        enriched.update({
+            "suggested_region_tag": suggestion["region_tag"],
+            "suggested_category_slug": suggestion["category_slug"],
+            "suggested_genre": suggestion["genre"],
+            "suggested_mood": suggestion["mood"],
+            "classification_label": suggestion["label"],
+            "classification_reason": suggestion["reason"],
+            "classification_matched": suggestion["matched"],
+        })
+        return _attach_no_store(success_response(enriched))
     except YouTubeApiError as exc:
         return _attach_no_store(error_response(str(exc), exc.status_code, data={"code": exc.code}))
 
@@ -2565,9 +2645,11 @@ def admin_create_youtube_track():
             )
         duration_ms = raw_dur
 
-    region_tag = str(body.get("region_tag") or "other").strip().lower()
-    if region_tag not in _ALLOWED_REGION_TAGS:
+    raw_region = str(body.get("region_tag") or "auto").strip().lower()
+    region_is_auto = raw_region in ("", "auto", "other")
+    if not region_is_auto and raw_region not in _ALLOWED_REGION_TAGS:
         return _attach_no_store(error_response("Invalid region_tag.", 400))
+    region_tag = "other" if region_is_auto else raw_region
 
     raw_cat = body.get("category_slug")
     category_slug = None
@@ -2730,6 +2812,24 @@ def admin_create_youtube_track():
                     data={"track_id": existing[0], "status": existing[1], "video_id": video_id},
                 )
             )
+
+        # Auto-classify from title/tags/description when no explicit category/style was chosen
+        if region_is_auto and not category_slug:
+            cats = _load_enabled_categories_safe(conn)
+            suggestion = classify_youtube_metadata(
+                title=title,
+                tags=search_tags,
+                description=description,
+                artist_name=artist_name,
+                categories=cats,
+            )
+            if suggestion["matched"]:
+                region_tag = suggestion["region_tag"]
+                category_slug = suggestion["category_slug"]
+                if not genre and suggestion["genre"]:
+                    genre = suggestion["genre"]
+                if not mood and suggestion["mood"]:
+                    mood = suggestion["mood"]
 
         track_id = str(uuid.uuid4())
         job_id = str(uuid.uuid4())
@@ -3010,6 +3110,7 @@ def admin_lookup_youtube_batch():
     quota_exceeded = False
 
     if lookup_ids:
+        cats_for_lookup = _load_enabled_categories_safe()
         if yt_cfg.is_configured:
             batch_res = fetch_youtube_videos_metadata_batch(lookup_ids, config=yt_cfg)
             api_calls += int(batch_res.get("api_calls") or 0)
@@ -3017,6 +3118,13 @@ def admin_lookup_youtube_batch():
             for vid in lookup_ids:
                 meta = batch_res["items"].get(vid)
                 if meta is not None:
+                    suggestion = classify_youtube_metadata(
+                        title=meta.get("title"),
+                        tags=meta.get("tags"),
+                        description=meta.get("description"),
+                        artist_name=meta.get("channel_title"),
+                        categories=cats_for_lookup,
+                    )
                     items.append(
                         {
                             "video_id": vid,
@@ -3041,6 +3149,13 @@ def admin_lookup_youtube_batch():
                             "yt_license": meta.get("yt_license"),
                             "cached": bool(meta.get("cached")),
                             "api_status": "verified",
+                            "suggested_region_tag": suggestion["region_tag"],
+                            "suggested_category_slug": suggestion["category_slug"],
+                            "suggested_genre": suggestion["genre"],
+                            "suggested_mood": suggestion["mood"],
+                            "classification_label": suggestion["label"],
+                            "classification_reason": suggestion["reason"],
+                            "classification_matched": suggestion["matched"],
                         }
                     )
                 else:
@@ -3130,9 +3245,11 @@ def admin_create_youtube_tracks_batch():
         )
 
     defaults = body.get("defaults") if isinstance(body.get("defaults"), dict) else {}
-    def_region = str(defaults.get("region_tag") or "other").strip().lower()
-    if def_region not in _ALLOWED_REGION_TAGS:
+    def_region_raw = str(defaults.get("region_tag") or "auto").strip().lower()
+    def_region_is_auto = def_region_raw in ("", "auto", "other")
+    if not def_region_is_auto and def_region_raw not in _ALLOWED_REGION_TAGS:
         return _attach_no_store(error_response("Invalid default region_tag.", 400))
+    def_region = "other" if def_region_is_auto else def_region_raw
     def_cat_raw = str(defaults.get("category_slug") or "").strip().lower()
     if def_cat_raw and not _SLUG_RE.match(def_cat_raw):
         return _attach_no_store(error_response("Invalid default category_slug.", 400))
@@ -3202,9 +3319,16 @@ def admin_create_youtube_tracks_batch():
                 continue
             duration_ms = raw_dur
 
-        region_tag = str(entry.get("region_tag") or def_region).strip().lower()
-        if region_tag not in _ALLOWED_REGION_TAGS:
+        raw_item_region = str(entry.get("region_tag") or "").strip().lower()
+        if raw_item_region == "auto":
+            region_tag = "other"
+            auto_classify_row = not bool(str(entry.get("category_slug") or def_cat or "").strip())
+        elif raw_item_region in _ALLOWED_REGION_TAGS:
+            region_tag = raw_item_region
+            auto_classify_row = raw_item_region == "other" and not bool(str(entry.get("category_slug") or def_cat or "").strip())
+        else:
             region_tag = def_region
+            auto_classify_row = def_region_is_auto and not bool(str(entry.get("category_slug") or def_cat or "").strip())
 
         cat_val = str(entry.get("category_slug") or def_cat or "").strip().lower()
         category_slug = cat_val if (cat_val and _SLUG_RE.match(cat_val)) else def_cat
@@ -3277,6 +3401,7 @@ def admin_create_youtube_tracks_batch():
             "rights_holder": rights_holder,
             "duration_ms": duration_ms,
             "region_tag": region_tag,
+            "auto_classify": auto_classify_row,
             "category_slug": category_slug,
             "genre": genre,
             "mood": mood,
@@ -3302,6 +3427,7 @@ def admin_create_youtube_tracks_batch():
             return _attach_no_store(error_response("Music imports are currently paused in Vibe Settings.", 403))
 
         existing_map = _existing_youtube_statuses(conn, [p["video_id"] for p in prepared])
+        cats = _load_enabled_categories_safe(conn)
         now = _utc_now_iso()
 
         for item in prepared:
@@ -3309,6 +3435,21 @@ def admin_create_youtube_tracks_batch():
             if vid in existing_map:
                 skipped_duplicates.append({"video_id": vid, "reason": "already_in_catalogue"})
                 continue
+            if item.get("auto_classify"):
+                suggestion = classify_youtube_metadata(
+                    title=item["title"],
+                    tags=item["search_tags"],
+                    description=item["description"],
+                    artist_name=item["artist_name"],
+                    categories=cats,
+                )
+                if suggestion["matched"]:
+                    item["region_tag"] = suggestion["region_tag"]
+                    item["category_slug"] = suggestion["category_slug"]
+                    if not item["genre"] and suggestion["genre"]:
+                        item["genre"] = suggestion["genre"]
+                    if not item["mood"] and suggestion["mood"]:
+                        item["mood"] = suggestion["mood"]
             track_id = str(uuid.uuid4())
             job_id = str(uuid.uuid4())
             try:
@@ -3442,6 +3583,123 @@ def admin_list_import_jobs():
         ).fetchall()
         total = int(conn.execute("SELECT COUNT(*) FROM vibe_import_jobs").fetchone()[0] or 0)
         return _attach_no_store(success_response({"jobs": [row_to_dict(r) for r in rows], "total": total, "page": page, "limit": limit}))
+    except VibeConfigError as exc:
+        return _attach_no_store(error_response(str(exc), 503))
+    except VibeDatabaseUnavailable:
+        return _attach_no_store(error_response("JDLX Vibe database is temporarily unavailable.", 503))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+@vibe_bp.post("/admin/tracks/auto-categorize")
+@admin_token_required
+def admin_auto_categorize_tracks():
+    """Classify existing tracks into Vibe categories using stored YouTube metadata.
+
+    Only updates `region_tag`, `category_slug`, and empty `genre`/`mood`.
+    Never alters `status`, `is_active`, `license_status`, or verification flags.
+    """
+    denied = _require_vibe_permission("vibe.publish")
+    if denied:
+        return denied
+
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return _attach_no_store(error_response("Invalid JSON request body.", 400))
+
+    dry_run = bool(body.get("dry_run", True))
+    only_unassigned = bool(body.get("only_unassigned", True))
+    source_filter = str(body.get("source_provider") or "youtube").strip().lower()
+    if source_filter not in ("youtube", "all"):
+        source_filter = "youtube"
+
+    clauses = []
+    if source_filter == "youtube":
+        clauses.append("source_provider = 'youtube'")
+    if only_unassigned:
+        clauses.append("(region_tag IS NULL OR TRIM(region_tag) = '' OR LOWER(region_tag) IN ('other', 'music'))")
+        clauses.append("(category_slug IS NULL OR TRIM(category_slug) = '')")
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+    admin_id = _admin_id()
+    conn = None
+    try:
+        conn = _open_ready_vibe_db()
+        cats = _load_enabled_categories_safe(conn)
+        rows = conn.execute(
+            f"""
+            SELECT id, title, artist_name, search_tags, description,
+                   region_tag, category_slug, genre, mood
+            FROM vibe_tracks
+            {where_sql}
+            LIMIT 2000
+            """
+        ).fetchall()
+
+        now = _utc_now_iso()
+        updates: list[tuple] = []
+        breakdown: dict[str, int] = {}
+        samples: list[dict[str, object]] = []
+        matched = 0
+
+        for r in rows:
+            item = row_to_dict(r)
+            suggestion = classify_youtube_metadata(
+                title=item.get("title"),
+                tags=item.get("search_tags"),
+                description=item.get("description"),
+                artist_name=item.get("artist_name"),
+                categories=cats,
+            )
+            if not suggestion["matched"]:
+                continue
+            target_region = suggestion["region_tag"]
+            target_cat = suggestion["category_slug"]
+            cur_region = str(item.get("region_tag") or "").strip().lower()
+            cur_cat = str(item.get("category_slug") or "").strip().lower() or None
+            if cur_region == target_region and cur_cat == target_cat:
+                continue
+            matched += 1
+            label = suggestion["label"] or target_region
+            breakdown[label] = breakdown.get(label, 0) + 1
+            if len(samples) < 10:
+                samples.append({
+                    "id": item["id"],
+                    "title": item.get("title") or "",
+                    "from_region": cur_region or "other",
+                    "to_region": target_region,
+                    "to_label": label,
+                    "reason": suggestion["reason"],
+                })
+            next_genre = item.get("genre") or suggestion["genre"]
+            next_mood = item.get("mood") or suggestion["mood"]
+            updates.append((target_region, target_cat, next_genre, next_mood, now, item["id"]))
+
+        if not dry_run and updates:
+            conn.executemany(
+                """
+                UPDATE vibe_tracks
+                SET region_tag = ?, category_slug = ?, genre = ?, mood = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                updates,
+            )
+            conn.commit()
+            _audit(conn, admin_id, "vibe_auto_categorize", "vibe_catalogue", "batch", f"updated={len(updates)} source={source_filter} only_unassigned={only_unassigned}")
+
+        return _attach_no_store(
+            success_response(
+                {
+                    "dry_run": dry_run,
+                    "scanned": len(rows),
+                    "matched": matched,
+                    "updated": 0 if dry_run else len(updates),
+                    "breakdown": breakdown,
+                    "samples": samples,
+                }
+            )
+        )
     except VibeConfigError as exc:
         return _attach_no_store(error_response(str(exc), 503))
     except VibeDatabaseUnavailable:

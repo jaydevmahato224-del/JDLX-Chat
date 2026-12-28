@@ -5,6 +5,12 @@
 
 import { isValidYouTubeVideoId } from './youtubePlayerAdapter.js'
 
+export const NONSTOP_DURATION_THRESHOLD_MS = 15 * 60 * 1000 // > 15 min => Nonstop & Mixes
+
+export function isNonstopTrack(track) {
+  return typeof track?.duration_ms === 'number' && Number.isFinite(track.duration_ms) && track.duration_ms > NONSTOP_DURATION_THRESHOLD_MS
+}
+
 export const VIBE_CATEGORIES = Object.freeze([
   { id: 'all', label: 'All' },
   { id: 'indian_instrumental', label: 'Indian Instrumental' },
