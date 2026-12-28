@@ -7,7 +7,7 @@ import {
 } from '../../buddy/buddyManifest'
 import { triggerHaptic } from '../../utils/haptics'
 
-const PREVIEW_STATES = ['peek', 'think_walk', 'think', 'sit_perch', 'climb', 'climb_caught', 'innocent', 'funny', 'peek_behind', 'inspect_type', 'love', 'miss', 'vibe', 'vibe_chill', 'vibe_dj', 'vibe_wave', 'idle', 'greet', 'walk', 'run', 'slide', 'flip', 'laugh', 'ouch', 'dizzy', 'fainted', 'sleep', 'celebrate']
+const PREVIEW_STATES = ['peek', 'search', 'think_walk', 'think', 'sit_perch', 'climb', 'climb_caught', 'innocent', 'funny', 'peek_behind', 'inspect_type', 'love', 'miss', 'vibe', 'vibe_chill', 'vibe_dj', 'vibe_wave', 'idle', 'greet', 'walk', 'run', 'slide', 'flip', 'laugh', 'ouch', 'dizzy', 'fainted', 'sleep', 'celebrate']
 
 function BuddyToggleRow({ label, description, checked, disabled = false, onChange, isLight }) {
   return (
@@ -77,6 +77,7 @@ const BuddySettingsCard = memo(function BuddySettingsCard({
       </div>
 
       <div
+        data-buddy-surface="buddy_settings"
         className={`rounded-2xl border overflow-hidden divide-y ${
           isLight
             ? 'bg-slate-50/85 border-slate-200/90 divide-slate-200/80'

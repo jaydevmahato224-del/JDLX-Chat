@@ -15,6 +15,7 @@ import { ensureStartupPermissions } from './utils/appPermissions'
 import { installGlobalMobileKeyboardViewportFix } from './utils/mobileKeyboardHelper'
 import { initNativePlugins, syncNativeTheme } from './utils/nativePlugins'
 import { initDeepLinkHandler } from './utils/deepLink'
+import { useNotificationTaps } from './hooks/useNotificationTaps'
 import { flushPendingNativeCrashes, initSentry } from './utils/sentry'
 import { initOfflineQueue } from './utils/offlineQueue'
 import {
@@ -91,15 +92,26 @@ function WorkspaceHost({
   maintenanceEnabled,
   sessionReconnectPending,
   chatUserId,
+  notificationTap,
+  queueNotificationTap,
   maintenanceScreen,
   sessionReconnectScreen,
 }) {
   const { pathname } = useLocation()
-  if (!isWorkspaceRoute(pathname)) return null
+  if (!isWorkspaceRoute(pathname)) {
+    if (notificationTap && isChatAuthed && termsAccepted && !maintenanceEnabled && pathname !== '/') {
+      return <Navigate to={notificationTap.home || '/chat'} replace />
+    }
+    return null
+  }
   if (isChatAuthed) {
     if (!termsAccepted) return <Navigate to="/terms" replace />
     if (maintenanceEnabled) return maintenanceScreen
-    return <ChatConversation key={chatUserId} isVibeRoute={isVibePathname(pathname)} />
+    if (notificationTap?.launch && notificationTap.home && pathname !== notificationTap.home) {
+      return <Navigate to={notificationTap.home} replace />
+    }
+    return <ChatConversation key={chatUserId} isVibeRoute={isVibePathname(pathname)}
+      notificationTap={notificationTap} queueNotificationTap={queueNotificationTap} />
   }
   if (sessionReconnectPending) {
     return maintenanceEnabled ? maintenanceScreen : sessionReconnectScreen
@@ -628,6 +640,9 @@ function App() {
 
   const isChatAuthed = Boolean(chatToken && chatUser)
   const canEnterWorkspace = Boolean(isChatAuthed || (offlineSession && chatUser))
+  const { tap: notificationTap, queue: queueNotificationTap } = useNotificationTaps(
+    chatUser?.id, authHydrating || sessionReconnectPending
+  )
   const isDark = resolvedChatTheme === 'dark'
   const splashStatusText = resolveSplashStatusText({
     authHydrating,
@@ -788,6 +803,8 @@ function App() {
         maintenanceEnabled={maintenanceEnabled}
         sessionReconnectPending={sessionReconnectPending}
         chatUserId={chatUser?.id}
+        notificationTap={notificationTap}
+        queueNotificationTap={queueNotificationTap}
         maintenanceScreen={maintenanceScreen}
         sessionReconnectScreen={sessionReconnectScreen}
       />
@@ -797,7 +814,9 @@ function App() {
           path="/"
           element={
             canEnterWorkspace ? (
-              !termsAccepted ? <Navigate to="/terms" replace /> : <Navigate to={resolveDefaultHomeRoute(chatUser?.id)} replace />
+              !termsAccepted ? <Navigate to="/terms" replace /> : <Navigate to={
+                notificationTap?.home || (notificationTap?.roomId ? '/chat' : resolveDefaultHomeRoute(chatUser?.id))
+              } replace />
             ) : sessionReconnectPending ? (
               maintenanceEnabled ? maintenanceScreen : sessionReconnectScreen
             ) : (

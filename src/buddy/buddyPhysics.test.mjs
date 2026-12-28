@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { buddyFloorY, buddyPlayBottom } from './buddyEngine.js'
 import {
   classifyImpact,
   createBuddyBody,
@@ -148,6 +149,22 @@ test('classifyImpact scales bump -> dizzy -> ko cleanly from speed and dizzy met
   assert.equal(classifyImpact(220, 2.2), 'ko')
 })
 
+test('a hard downward throw and recovery stay above a rising composer', () => {
+  const size = 32
+  const start = buddyPlayBottom({ viewportBottom: 844, messagesBottom: 778 })
+  const body = createBuddyBody({ x: 190, y: 690 })
+  releaseToss(body, 0, 880, buddyFloorY(start, size))
+  let fainted = false
+  for (let i = 0; i < 500 && !body.atRest; i++) {
+    const bottom = i < 60 ? start : 440
+    stepBuddyPhysics(body, 1 / 60, { minY: 6, maxY: buddyFloorY(bottom, size) })
+    assert.ok(body.y + size < bottom)
+    if (body.stunState === 'fainted') fainted = true
+  }
+  assert.ok(fainted && body.atRest)
+  assert.equal(body.stunState, 'none')
+})
+
 test('hard wall slam makes Buddy dizzy, severe slam causes fainted KO then recovery', () => {
   // Moderate slam -> dizzy (chakkar aana), then wakes up cleanly
   const dizzyBody = createBuddyBody({ x: 300, y: 180, floorY: 360 })
@@ -196,5 +213,41 @@ test('aggressive shake on release immediately induces dizzy stun', () => {
   const body = createBuddyBody({ x: 220, y: 200, floorY: 360 })
   releaseToss(body, 90, -20, 360, { shakeIntensity: 0.9 })
   assert.equal(body.stunState, 'dizzy')
+  assert.equal(body.lastStunWasThrown, true)
   assert.ok(body.stunTimer > 1.5)
+})
+
+test('autonomous header slip_fall and gentle drops never faint or blame the user for throwing', () => {
+  // High autonomous slip from chat header (~560px drop)
+  const slipBody = createBuddyBody({ x: 180, y: 80, floorY: 640 })
+  slipBody.moveMode = 'slip_fall'
+  slipBody.wasThrown = false
+  slipBody.onGround = false
+  slipBody.vx = 36
+  slipBody.vy = 25
+  const slipEvents = simulate(slipBody, 6, { minX: 6, maxX: 390, minY: 6, maxY: 640 })
+  assert.ok(slipEvents.includes('land'))
+  assert.equal(slipEvents.includes('impact_ko'), false)
+  assert.equal(slipEvents.includes('impact_dizzy'), false)
+  assert.equal(slipEvents.includes('impact_bump'), false)
+  assert.equal(slipBody.stunState, 'none')
+  assert.equal(slipBody.lastStunWasThrown, false)
+  assert.equal(slipBody.atRest, true)
+
+  // Gentle manual drop with zero fling velocity from high up
+  const dropBody = createBuddyBody({ x: 180, y: 80, floorY: 640 })
+  releaseToss(dropBody, 0, 0, 640, { shakeIntensity: 0, userThrew: false })
+  const dropEvents = simulate(dropBody, 6, { minX: 6, maxX: 390, minY: 6, maxY: 640 })
+  assert.ok(dropEvents.includes('land'))
+  assert.equal(dropEvents.includes('impact_ko'), false)
+  assert.equal(dropEvents.includes('impact_dizzy'), false)
+  assert.equal(dropBody.stunState, 'none')
+  assert.equal(dropBody.wasThrown, false)
+  assert.equal(dropBody.atRest, true)
+
+  // Real hard fling still triggers KO and flags lastStunWasThrown = true
+  const throwBody = createBuddyBody({ x: 180, y: 80, floorY: 640 })
+  releaseToss(throwBody, 0, 880, 640)
+  simulate(throwBody, 1.5, { minX: 6, maxX: 390, minY: 6, maxY: 640 })
+  assert.equal(throwBody.lastStunWasThrown, true)
 })

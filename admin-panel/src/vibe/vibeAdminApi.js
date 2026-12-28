@@ -172,6 +172,28 @@ export const createVibeYouTubeTrack = (payload) =>
   })
 
 /**
+ * Expand a YouTube playlist URL or multi-link list into a metadata preview
+ * using batched official YouTube Data API v3 calls (50 IDs per quota unit).
+ */
+export const lookupVibeYouTubeBatch = (payload) =>
+  vibeAdminFetch('/tracks/youtube/batch/lookup', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    timeoutMs: 90000,
+  })
+
+/**
+ * Register a batch of reviewed YouTube track references as pending_review.
+ * Always unverified until admin verifies dual rights manually.
+ */
+export const createVibeYouTubeBatch = (payload) =>
+  vibeAdminFetch('/tracks/youtube/batch', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    timeoutMs: 120000,
+  })
+
+/**
  * Multipart audio upload with real XHR progress reporting.
  * Never exposes B2 credentials — uploads through the protected admin backend,
  * which verifies magic bytes, SHA-256 deduplication, and stores as pending_review.

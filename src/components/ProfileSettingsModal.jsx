@@ -117,6 +117,7 @@ function SectionHeading({ icon, title, subtitle, isLight }) {
 function SettingsGroup({ children, isLight, className = '' }) {
   return (
     <div
+      data-buddy-surface="modal_group"
       className={`rounded-2xl border overflow-hidden divide-y ${
         isLight
           ? 'bg-slate-50/85 border-slate-200/90 divide-slate-200/80'
@@ -393,6 +394,8 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
         role="dialog"
         aria-modal="true"
         aria-label="My profile"
+        data-buddy-profile-dialog="true"
+        data-buddy-profile-tab={profileTab}
         tabIndex={-1}
         className={`w-full max-w-xl rounded-t-[24px] sm:rounded-3xl border border-b-0 sm:border-b shadow-2xl relative overflow-hidden transition-colors flex flex-col max-h-[92dvh] sm:max-h-[88dvh] pb-[max(0.75rem,env(safe-area-inset-bottom,0px))] sm:pb-0 ${sheetModalMotionClass(presence.isClosing, 'sm')} jdlx-privacy-sensitive ${
           isLight ? 'bg-white border-slate-200 text-slate-900' : 'bg-[#0f1114] border-white/[0.08] text-white'
@@ -408,6 +411,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
         >
           <div className="flex items-center gap-3 min-w-0">
             <div
+              data-buddy-profile-header-avatar="true"
               className={`w-10 h-10 rounded-2xl overflow-hidden border flex items-center justify-center font-black shrink-0 ${
                 isLight
                   ? 'bg-amber-100 border-amber-200 text-amber-800'
@@ -464,6 +468,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
           }`}
         >
           <div
+            data-buddy-surface="profile_tabs"
             className={`grid grid-cols-3 gap-1.5 p-1 rounded-2xl border ${
               isLight
                 ? 'bg-slate-100 border-slate-200/80'
@@ -520,6 +525,8 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
 
               {/* Profile Hero Card */}
               <div
+                data-buddy-profile-card="true"
+                data-buddy-surface="profile_card"
                 className={`rounded-2xl border p-4 relative overflow-hidden ${
                   isLight
                     ? 'bg-gradient-to-br from-amber-50/90 via-white to-slate-50 border-amber-200/80'
@@ -540,6 +547,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                     title={chatUser?.profile_image ? 'Tap to view full photo' : 'Tap to upload photo'}
                   >
                     <div
+                      data-buddy-profile-avatar="true"
                       className={`w-20 h-20 sm:w-24 sm:h-24 rounded-[22px] overflow-hidden flex items-center justify-center font-black text-2xl border-2 transition-all shadow-lg ${
                         isLight
                           ? 'bg-amber-100 text-amber-800 border-amber-300 ring-4 ring-amber-100/70'
@@ -575,7 +583,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                   </div>
 
                   {/* Live Identity Preview + Photo Actions */}
-                  <div className="min-w-0 flex-1 space-y-1.5">
+                  <div data-buddy-profile-meta="true" className="min-w-0 flex-1 space-y-1.5">
                     <div>
                       <div className="flex items-center gap-1.5 flex-wrap">
                         <h4 className={`text-base font-black truncate ${isLight ? 'text-slate-900' : 'text-white'}`}>
@@ -638,6 +646,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                   isLight={isLight}
                 />
                 <div
+                  data-buddy-surface="profile_details"
                   className={`rounded-2xl border p-3.5 sm:p-4 space-y-3.5 ${
                     isLight ? 'bg-slate-50/85 border-slate-200/90' : 'bg-[#16171c] border-white/[0.07]'
                   }`}
@@ -647,12 +656,13 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                     <label className={`block text-[11px] font-black uppercase tracking-wider ${isLight ? 'text-slate-700' : 'text-zinc-300'}`}>
                       Display Name <span className="text-amber-500">*</span>
                     </label>
-                    <div className="relative">
+                    <div data-buddy-surface="display_name" className="relative">
                       <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
                         <User className="w-4 h-4" />
                       </div>
                       <input
                         type="text"
+                        data-buddy-field="display_name"
                         value={editName}
                         onChange={(e) => setEditName(e.target.value)}
                         placeholder="Your full name"
@@ -677,12 +687,13 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                         Letters, numbers &amp; _
                       </span>
                     </div>
-                    <div className="relative">
+                    <div data-buddy-surface="username" className="relative">
                       <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-amber-500 font-bold">
                         @
                       </div>
                       <input
                         type="text"
+                        data-buddy-field="username"
                         value={editUsername}
                         onChange={(e) => {
                           const raw = e.target.value
@@ -721,6 +732,8 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
                       </span>
                     </div>
                     <textarea
+                      data-buddy-surface="bio"
+                      data-buddy-field="bio"
                       value={editBio}
                       onChange={(e) => setEditBio(e.target.value)}
                       placeholder="Hey there! I am using JDLX Chat"
@@ -2300,6 +2313,7 @@ const ProfileSettingsModal = memo(function ProfileSettingsModal({
 
         {/* Bottom Action Bar */}
         <div
+          data-buddy-surface="profile_footer"
           className={`px-4 py-3 border-t shrink-0 flex items-center justify-between gap-3 ${
             isLight ? 'border-slate-200 bg-slate-50/80' : 'border-white/[0.07] bg-[#141519]'
           }`}

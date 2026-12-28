@@ -39,7 +39,9 @@ function JdlxBuddySvg({
   const isWink = !isFainted && !isDizzy && !isOuch && !isFunny && !isLove && !isMiss && !isLaugh && expression === 'wink'
   const isExcited = !isFainted && !isDizzy && !isOuch && !isFunny && !isLove && !isMiss && (expression === 'excited' || state === 'celebrate' || state === 'vibe_dj' || state === 'flip' || state === 'run' || state === 'slide')
   const isHappy = !isFainted && !isDizzy && !isOuch && !isFunny && !isMiss && (isLove || isLaugh || isVibeAny || expression === 'happy' || state === 'greet' || state === 'sit_perch')
-  const isWideEyes = !isFainted && !isDizzy && !isOuch && !isFunny && !isLove && !isMiss && !isLaugh && (isInnocent || expression === 'curious' || state === 'air' || state === 'drag' || state === 'peek' || state === 'climb' || state === 'climb_caught')
+  const isWideEyes = !isFainted && !isDizzy && !isOuch && !isFunny && !isLove && !isMiss && !isLaugh && (isInnocent || expression === 'curious' || state === 'air' || state === 'drag' || state === 'peek' || state === 'climb' || state === 'climb_caught' || state === 'search')
+  const isSearching = state === 'search'
+  const isGuiding = state === 'guide'
   const isHandsBehindBack = state === 'think_walk'
   const isThinking = state === 'think' || state === 'think_walk'
   const blushOpacity = isFainted ? 0.36 : isLove ? 1 : isExcited || isLaugh || isOuch || isInnocent || isFunny || isMiss ? 0.94 : isHappy || isWink ? 0.86 : isSleep ? 0.48 : 0.72
@@ -133,6 +135,11 @@ function JdlxBuddySvg({
             <stop stopColor="#59606C" />
             <stop offset="1" stopColor="#20232D" />
           </linearGradient>
+          <radialGradient id={id('lens')} cx=".32" cy=".28" r=".78">
+            <stop stopColor="#FFFFFF" stopOpacity=".86" />
+            <stop offset=".42" stopColor="#BAE6FD" stopOpacity=".56" />
+            <stop offset="1" stopColor="#38BDF8" stopOpacity=".36" />
+          </radialGradient>
         </defs>
 
         <g className="jb-ground">
@@ -346,6 +353,28 @@ function JdlxBuddySvg({
             <path d="M221 286 Q212 305 215 325 M259 286 Q268 305 265 325" fill="none" stroke={costume.drawstringHighlight} strokeWidth="2.5" />
             <path d="M215 326 L216 331 M265 326 L264 331" stroke="#60412A" strokeWidth="4.5" />
           </g>
+
+          {isSearching && (
+            <g className="jb-magnifying-glass">
+              {/* Handle gripped in right flipper */}
+              <path d="M352 296 L402 356" stroke="#4B3325" strokeWidth="22" strokeLinecap="round" />
+              <path d="M352 296 L402 356" stroke="#D97706" strokeWidth="14" strokeLinecap="round" />
+              <path d="M358 303 L396 349" stroke="#FCD34D" strokeWidth="4" strokeLinecap="round" opacity=".75" />
+              {/* Brass ferrule collar */}
+              <path d="M342 284 L356 300" stroke="#3F3F46" strokeWidth="18" strokeLinecap="round" />
+              <path d="M342 284 L356 300" stroke="#FBBF24" strokeWidth="11" strokeLinecap="round" />
+              {/* Lens ring + translucent glass */}
+              <circle cx="316" cy="248" r="50" fill={fillUrl('lens')} stroke="#27272A" strokeWidth="13" />
+              <circle cx="316" cy="248" r="50" fill="none" stroke="#FDE047" strokeWidth="5.5" />
+              <circle cx="316" cy="248" r="41" fill="none" stroke="#E0F2FE" strokeWidth="2.2" opacity=".72" />
+              {/* Specular curved glass glints */}
+              <g className="jb-glass-glint">
+                <path d="M289 235 Q297 215 320 212" fill="none" stroke="#FFFFFF" strokeWidth="8" strokeLinecap="round" opacity=".9" />
+                <circle cx="337" cy="222" r="5" fill="#FFFFFF" opacity=".88" />
+                <path d="M294 268 Q305 280 326 280" fill="none" stroke="#FFFFFF" strokeWidth="3.5" strokeLinecap="round" opacity=".55" />
+              </g>
+            </g>
+          )}
         </g>
       </svg>
 
@@ -408,6 +437,12 @@ function JdlxBuddySvg({
       )}
       {isMiss && (
         <span className="jb-miss-hearts" aria-hidden="true">♥</span>
+      )}
+      {isSearching && (
+        <span className="jb-search-sparkle" aria-hidden="true">✦</span>
+      )}
+      {isGuiding && (
+        <span className="jb-guide-dot" aria-hidden="true" />
       )}
     </span>
   )

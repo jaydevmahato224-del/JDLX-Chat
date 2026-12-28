@@ -8,6 +8,7 @@ import {
   BUDDY_HINTS,
   BUDDY_MANIFEST_VERSION,
   BUDDY_MOTION_INTENSITIES,
+  BUDDY_REACTIONS,
   getBuddyCostumeById,
   resolveBuddyPageMode,
 } from './buddyManifest.js'
@@ -23,6 +24,8 @@ import {
 } from './buddyPrefs.js'
 import {
   BUDDY_TIMINGS,
+  buddyFloorY,
+  buddyPlayBottom,
   buddyPopupBounds,
   buddySpeechPlacement,
   clampTooltipLeft,
@@ -42,6 +45,31 @@ import {
   resolveBuddyState,
   resolveEffectiveMotion,
 } from './buddyEngine.js'
+
+test('Buddy stays above system bars, the navigation dock and changing chat controls', () => {
+  const mobile = { viewportBottom: 844, safeInset: 48 }
+  const safeBottom = buddyPlayBottom(mobile)
+  assert.equal(safeBottom, 796)
+  assert.equal(buddyFloorY(safeBottom, 40) + 40, 790)
+  // The nav position already includes the spacer and bottom inset.
+  const list = { ...mobile, navTop: 680.75, spacer: 60 }
+  assert.equal(buddyPlayBottom(list), 680)
+  assert.equal(buddyPlayBottom({ ...list, viewportBottom: 500 }), 392)
+  assert.equal(buddyPlayBottom({ ...mobile, messagesBottom: 725, composerTop: 734 }), 725)
+  assert.equal(buddyPlayBottom({ ...mobile, messagesBottom: 725, composerTop: 630 }), 630)
+  assert.equal(buddyPlayBottom({ ...mobile, messagesBottom: 716 }), 716)
+  assert.equal(buddyPopupBounds({ viewportW: 390, viewportH: 844, roomBottom: 725 }, false).bottom, 725)
+})
+
+test('every typing pose including peek stays fully above the message bar', () => {
+  const composerRect = { left: 8, right: 330, width: 322, top: 492 }
+  for (const roll of [0.1, 0.35, 0.6, 0.85]) {
+    const antic = pickTypingComposerAntic({
+      composerRect, roomBottom: 480, spriteSize: 32, triggerChance: 1, rand: () => roll,
+    })
+    assert.equal(antic.y + 32, 474)
+  }
+})
 
 test('room entry keeps both directions and checks visible message and player positions', () => {
   const room = { left: 0, top: 88, right: 390, bottom: 669 }
@@ -585,4 +613,33 @@ test('JdlxBuddySvg and BuddySettingsCard render cleanly with unique gradient IDs
   assert.ok(pickBuddyLine('wall_peek_enter').length > 0)
   assert.match(pickBuddyLine('login_hi'), /aapka buddy/i)
   assert.match(pickBuddyLine('login_welcome_line'), /Welcome to JDLX Chat/i)
+
+  // Magnifying-glass search pose + grid/guide reaction lines + unique SVG IDs
+  assert.equal(resolveBuddyExpression({ state: 'search' }), 'curious')
+  const searchHtml = renderToStaticMarkup(
+    React.createElement(JdlxBuddySvg, { state: 'search', expression: 'curious', size: 46 })
+  )
+  assert.match(searchHtml, /jb-magnifying-glass/)
+  assert.match(searchHtml, /jb-glass-glint/)
+  assert.match(searchHtml, /jb-search-sparkle/)
+  const searchIds = [...searchHtml.matchAll(/id="([^"]+)"/g)].map((m) => m[1])
+  assert.equal(searchIds.length, new Set(searchIds).size)
+  const guideHtml = renderToStaticMarkup(
+    React.createElement(JdlxBuddySvg, { state: 'guide', expression: 'curious', size: 46 })
+  )
+  assert.match(guideHtml, /jb-guide-dot/)
+  assert.ok(pickBuddyLine('search_music').length > 0)
+  assert.ok(pickBuddyLine('search_chats').length > 0)
+  assert.ok(pickBuddyLine('search_messages').length > 0)
+  assert.ok(pickBuddyLine('search_found').length > 0)
+  assert.ok(pickBuddyLine('search_empty').length > 0)
+  assert.ok(pickBuddyLine('grid_vibe_track').length > 0)
+  assert.ok(pickBuddyLine('grid_vibe_spot').length > 0)
+  assert.ok(pickBuddyLine('grid_card_sit').length > 0)
+  assert.ok(pickBuddyLine('guide_point').length > 0)
+  assert.ok(pickBuddyLine('recover_drop').length > 0)
+  assert.ok(BUDDY_REACTIONS.recover_drop.every((line) => !/feko/i.test(line)))
+  for (const poolKey of ['grid_vibe_track', 'grid_vibe_playing', 'grid_vibe_video', 'grid_vibe_spot', 'grid_card_sit', 'outfit_gold', 'outfit_obsidian', 'outfit_mint']) {
+    assert.ok(BUDDY_REACTIONS[poolKey].every((line) => !/\b(card|grid|seat)\b/i.test(line)))
+  }
 })

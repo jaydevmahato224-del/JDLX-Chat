@@ -30,6 +30,9 @@ from vibe.youtube import validate_youtube_video_id
 logger = logging.getLogger("jdlx_vibe.youtube_api")
 
 YOUTUBE_DATA_API_VIDEOS_URL = "https://www.googleapis.com/youtube/v3/videos"
+YOUTUBE_DATA_API_PLAYLIST_ITEMS_URL = "https://www.googleapis.com/youtube/v3/playlistItems"
+YOUTUBE_BATCH_CHUNK_SIZE = 50
+YOUTUBE_BATCH_MAX_ITEMS = 500
 _ISO_DURATION_RE = re.compile(
     r"^P(?:(?P<days>\d+)D)?(?:T(?:(?P<hours>\d+)H)?(?:(?P<minutes>\d+)M)?(?:(?P<seconds>\d+)S)?)?$"
 )
@@ -496,3 +499,340 @@ def fetch_youtube_video_metadata(
             now_mono=now_mono,
         )
     return metadata
+
+
+def fetch_youtube_videos_metadata_batch(
+    video_ids: list[str] | tuple[str, ...],
+    *,
+    config: VibeYouTubeDataConfig | None = None,
+    session: requests.Session | None = None,
+    use_cache: bool = True,
+) -> dict:
+    """Fetch and validate metadata for up to 500 YouTube video IDs in 50-ID chunks.
+
+    Each `videos.list` call fetches up to 50 videos for 1 YouTube Data API quota
+    unit. Private, deleted, or non-embeddable videos are recorded in `errors`
+    without aborting valid entries. Never downloads media or verifies rights.
+    """
+    cfg = config or get_vibe_youtube_data_config()
+    if not cfg.is_configured:
+        raise YouTubeApiNotConfiguredError()
+
+    unique_ids: list[str] = []
+    seen: set[str] = set()
+    errors: dict[str, dict[str, str]] = {}
+    for raw in video_ids[:YOUTUBE_BATCH_MAX_ITEMS]:
+        try:
+            safe_id = validate_youtube_video_id(raw)
+        except ValueError as exc:
+            key = str(raw or "").strip()[:32] or "invalid"
+            errors[key] = {"code": "invalid_id", "message": str(exc)}
+            continue
+        if safe_id in seen:
+            continue
+        seen.add(safe_id)
+        unique_ids.append(safe_id)
+
+    items: dict[str, dict] = {}
+    misses: list[str] = []
+    now_mono = time.monotonic()
+
+    for safe_id in unique_ids:
+        if use_cache:
+            cached = _cache_get(safe_id, now_mono)
+            if cached is not None:
+                _hit, is_ok, val = cached
+                if is_ok and isinstance(val, dict):
+                    items[safe_id] = {**val, "cached": True}
+                else:
+                    errors[safe_id] = {
+                        "code": "not_found",
+                        "message": "YouTube video was not found, is private, or was removed.",
+                    }
+                continue
+        misses.append(safe_id)
+
+    api_calls = 0
+    quota_exceeded = False
+
+    if misses:
+        http_ctx = contextlib.nullcontext(session) if session is not None else requests.Session()
+        with http_ctx as http:
+            for offset in range(0, len(misses), YOUTUBE_BATCH_CHUNK_SIZE):
+                chunk = misses[offset : offset + YOUTUBE_BATCH_CHUNK_SIZE]
+                if not _reserve_daily_quota(cfg.daily_lookup_cap, _utc_today()):
+                    quota_exceeded = True
+                    for pending_id in misses[offset:]:
+                        errors[pending_id] = {
+                            "code": "quota_exceeded",
+                            "message": "Daily YouTube API lookup cap reached.",
+                        }
+                    break
+
+                api_calls += 1
+                try:
+                    resp = http.get(
+                        YOUTUBE_DATA_API_VIDEOS_URL,
+                        params={
+                            "part": "snippet,contentDetails,status",
+                            "id": ",".join(chunk),
+                            "maxResults": len(chunk),
+                        },
+                        headers={
+                            "X-Goog-Api-Key": cfg.api_key or "",
+                            "Accept": "application/json",
+                        },
+                        timeout=(cfg.connect_timeout_s, cfg.read_timeout_s),
+                    )
+                except requests.exceptions.Timeout:
+                    logger.warning("YouTube Data API batch timeout (chunk=%d)", len(chunk))
+                    for pending_id in chunk:
+                        errors[pending_id] = {
+                            "code": "timeout",
+                            "message": "YouTube metadata lookup timed out.",
+                        }
+                    continue
+                except requests.exceptions.RequestException as exc:
+                    logger.warning("YouTube Data API batch error (%s)", type(exc).__name__)
+                    for pending_id in chunk:
+                        errors[pending_id] = {
+                            "code": "network_error",
+                            "message": "Could not reach YouTube Data API right now.",
+                        }
+                    continue
+
+                if resp.status_code != 200:
+                    reason = _extract_error_reason(resp)
+                    logger.warning(
+                        "YouTube Data API batch HTTP %s (reason=%s)",
+                        resp.status_code,
+                        _scrub_secret(reason or "unknown", cfg.api_key),
+                    )
+                    if resp.status_code == 403 and reason in _QUOTA_REASONS:
+                        quota_exceeded = True
+                        for pending_id in misses[offset:]:
+                            errors[pending_id] = {
+                                "code": "quota_exceeded",
+                                "message": "YouTube metadata lookup quota reached. Try again later.",
+                            }
+                        break
+                    if resp.status_code == 429 or reason in _RATE_REASONS:
+                        for pending_id in chunk:
+                            errors[pending_id] = {
+                                "code": "rate_limited",
+                                "message": "YouTube API rate limit reached. Please wait a moment.",
+                            }
+                        break
+                    for pending_id in chunk:
+                        errors[pending_id] = {
+                            "code": "upstream_error",
+                            "message": f"YouTube Data API returned HTTP {resp.status_code}.",
+                        }
+                    continue
+
+                try:
+                    payload = resp.json()
+                except ValueError:
+                    for pending_id in chunk:
+                        errors[pending_id] = {
+                            "code": "invalid_response",
+                            "message": "YouTube Data API returned an unreadable response.",
+                        }
+                    continue
+
+                returned_by_id: dict[str, dict] = {}
+                raw_items = payload.get("items") if isinstance(payload, dict) else None
+                if isinstance(raw_items, list):
+                    for raw_item in raw_items:
+                        if isinstance(raw_item, dict):
+                            rid = str(raw_item.get("id") or "").strip()
+                            if rid:
+                                returned_by_id[rid] = raw_item
+
+                for safe_id in chunk:
+                    raw_item = returned_by_id.get(safe_id)
+                    if raw_item is None:
+                        if use_cache:
+                            _cache_put(
+                                safe_id,
+                                is_ok=False,
+                                value="not_found",
+                                ttl_s=_NEGATIVE_CACHE_TTL_S,
+                                now_mono=time.monotonic(),
+                            )
+                        errors[safe_id] = {
+                            "code": "not_found",
+                            "message": "YouTube video was not found, is private, or was removed.",
+                        }
+                        continue
+                    try:
+                        meta = _normalize_video_item(safe_id, raw_item)
+                        items[safe_id] = meta
+                        if use_cache:
+                            _cache_put(
+                                safe_id,
+                                is_ok=True,
+                                value=meta,
+                                ttl_s=cfg.cache_ttl_s,
+                                now_mono=time.monotonic(),
+                            )
+                    except YouTubeVideoUnavailableError as exc:
+                        errors[safe_id] = {"code": exc.code, "message": str(exc)}
+
+    return {
+        "items": items,
+        "errors": errors,
+        "api_calls": api_calls,
+        "quota_exceeded": quota_exceeded,
+    }
+
+
+def fetch_youtube_playlist_video_ids(
+    playlist_id: str,
+    *,
+    max_items: int = YOUTUBE_BATCH_MAX_ITEMS,
+    config: VibeYouTubeDataConfig | None = None,
+    session: requests.Session | None = None,
+) -> dict:
+    """List up to `max_items` (hard-capped at 500) unique video IDs from a YouTube playlist.
+
+    Uses official `playlistItems.list` (1 quota unit per 50 items).
+    """
+    cfg = config or get_vibe_youtube_data_config()
+    if not cfg.is_configured:
+        raise YouTubeApiNotConfiguredError()
+
+    safe_playlist_id = str(playlist_id or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{12,64}", safe_playlist_id):
+        raise YouTubeApiError("Invalid YouTube playlist ID.", code="invalid_playlist", status_code=400)
+
+    target_max = max(1, min(int(max_items or YOUTUBE_BATCH_MAX_ITEMS), YOUTUBE_BATCH_MAX_ITEMS))
+    video_ids: list[str] = []
+    seen: set[str] = set()
+    page_token: str | None = None
+    total_results: int | None = None
+    api_calls = 0
+    truncated = False
+    max_pages = (target_max + YOUTUBE_BATCH_CHUNK_SIZE - 1) // YOUTUBE_BATCH_CHUNK_SIZE
+
+    http_ctx = contextlib.nullcontext(session) if session is not None else requests.Session()
+    with http_ctx as http:
+        for _page in range(max_pages):
+            if not _reserve_daily_quota(cfg.daily_lookup_cap, _utc_today()):
+                raise YouTubeQuotaExceededError(
+                    "Daily YouTube API lookup cap reached. Try again later."
+                )
+            remaining = target_max - len(video_ids)
+            if remaining <= 0:
+                truncated = bool(page_token)
+                break
+            params = {
+                "part": "contentDetails",
+                "playlistId": safe_playlist_id,
+                "maxResults": min(YOUTUBE_BATCH_CHUNK_SIZE, remaining),
+            }
+            if page_token:
+                params["pageToken"] = page_token
+            api_calls += 1
+            try:
+                resp = http.get(
+                    YOUTUBE_DATA_API_PLAYLIST_ITEMS_URL,
+                    params=params,
+                    headers={
+                        "X-Goog-Api-Key": cfg.api_key or "",
+                        "Accept": "application/json",
+                    },
+                    timeout=(cfg.connect_timeout_s, cfg.read_timeout_s),
+                )
+            except requests.exceptions.Timeout as exc:
+                raise YouTubeApiError(
+                    "YouTube playlist lookup timed out. Please try again.",
+                    code="timeout",
+                    status_code=504,
+                ) from exc
+            except requests.exceptions.RequestException as exc:
+                raise YouTubeApiError(
+                    "Could not reach YouTube Data API right now.",
+                    code="network_error",
+                    status_code=502,
+                ) from exc
+
+            if resp.status_code != 200:
+                reason = _extract_error_reason(resp)
+                logger.warning(
+                    "YouTube playlistItems HTTP %s (reason=%s)",
+                    resp.status_code,
+                    _scrub_secret(reason or "unknown", cfg.api_key),
+                )
+                if resp.status_code == 404 or reason in ("playlistNotFound", "channelNotFound"):
+                    raise YouTubeVideoUnavailableError(
+                        "YouTube playlist was not found or is private.",
+                        code="playlist_not_found",
+                        status_code=404,
+                    )
+                if resp.status_code == 429 or reason in _RATE_REASONS:
+                    raise YouTubeApiRateLimitError()
+                if resp.status_code == 403 and reason in _QUOTA_REASONS:
+                    raise YouTubeQuotaExceededError()
+                if resp.status_code == 403:
+                    raise YouTubeApiError(
+                        "YouTube playlist is private or API key rejected the request.",
+                        code="forbidden",
+                        status_code=502,
+                    )
+                raise YouTubeApiError(
+                    f"YouTube Data API returned HTTP {resp.status_code}.",
+                    code="upstream_error",
+                    status_code=502,
+                )
+
+            try:
+                payload = resp.json()
+            except ValueError as exc:
+                raise YouTubeApiError(
+                    "YouTube Data API returned an unreadable playlist response.",
+                    code="invalid_response",
+                    status_code=502,
+                ) from exc
+
+            page_info = payload.get("pageInfo") if isinstance(payload, dict) else None
+            if isinstance(page_info, dict) and isinstance(page_info.get("totalResults"), int):
+                total_results = page_info["totalResults"]
+
+            raw_items = payload.get("items") if isinstance(payload, dict) else None
+            if isinstance(raw_items, list):
+                for entry in raw_items:
+                    if not isinstance(entry, dict):
+                        continue
+                    details = entry.get("contentDetails")
+                    raw_vid = details.get("videoId") if isinstance(details, dict) else None
+                    if not isinstance(raw_vid, str):
+                        continue
+                    raw_vid = raw_vid.strip()
+                    if raw_vid in seen:
+                        continue
+                    try:
+                        safe_id = validate_youtube_video_id(raw_vid)
+                    except ValueError:
+                        continue
+                    seen.add(safe_id)
+                    video_ids.append(safe_id)
+                    if len(video_ids) >= target_max:
+                        break
+
+            next_token = payload.get("nextPageToken") if isinstance(payload, dict) else None
+            if isinstance(next_token, str) and next_token.strip() and len(video_ids) < target_max:
+                page_token = next_token.strip()
+            else:
+                if isinstance(next_token, str) and next_token.strip() and len(video_ids) >= target_max:
+                    truncated = True
+                page_token = None
+                break
+
+    return {
+        "playlist_id": safe_playlist_id,
+        "video_ids": video_ids,
+        "total_results": total_results,
+        "api_calls": api_calls,
+        "truncated": truncated,
+    }

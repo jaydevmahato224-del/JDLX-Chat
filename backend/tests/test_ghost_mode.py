@@ -42,6 +42,53 @@ def _make_friends_and_dm(client, tok_a, user_a, tok_b, user_b):
     return room_res.get_json()["data"]["room"]["id"]
 
 
+def test_typing_stop_only_clears_callers_room_and_ghost_mode_is_reciprocal(client, db):
+    token_a, a = _register_chat_user(client, 'ta', '9833330041')
+    token_b, b = _register_chat_user(client, 'tb', '9833330042')
+    room = _make_friends_and_dm(client, token_a, a, token_b, b)
+    path = f"/api/chat/rooms/{room}"
+    alice = {"Authorization": f"Bearer {token_a}"}
+    bob = {"Authorization": f"Bearer {token_b}"}
+
+    def poll(headers):
+        return client.get(path + "/events?timeout=1&online=0", headers=headers).get_json()["data"]
+
+    for headers in (alice, bob):
+        assert client.post(path + "/typing", headers=headers).status_code == 200
+    assert poll(alice)["peer_typing_user_id"] == b["id"]
+    for _ in range(2):
+        assert client.delete(path + "/typing", headers=bob).status_code == 200
+    assert poll(alice)["peer_typing"] is False
+    assert poll(bob)["peer_typing_user_id"] == a["id"]
+    assert client.put("/api/chat/ghost-mode", headers=bob,
+                      json={"hide_typing_indicator": True}).status_code == 200
+    hidden = poll(bob)
+    assert hidden["peer_typing"] is False
+    assert hidden["peer_typing_user_id"] is None
+    assert hidden["peer_typing_user_name"] is None
+
+
+def test_poll_uses_current_typing_state_after_waiting(client, db, monkeypatch):
+    import chat_routes
+
+    token_a, a = _register_chat_user(client, 'wa', '9833330051')
+    token_b, b = _register_chat_user(client, 'wb', '9833330052')
+    room = _make_friends_and_dm(client, token_a, a, token_b, b)
+    path = f"/api/chat/rooms/{room}"
+    assert client.post(path + "/typing", headers={"Authorization": f"Bearer {token_b}"}).status_code == 200
+    monkeypatch.setattr(chat_routes, "_is_single_worker_mode", lambda: True)
+
+    def expire_while_waiting(*args):
+        db.execute("UPDATE chat_typing SET updated_at = updated_at - 10")
+        db.commit()
+        return False
+
+    monkeypatch.setattr(chat_routes._ROOM_EVENT_HUB, "wait", expire_while_waiting)
+    event = client.get(path + "/events?after_message_id=999999&timeout=1",
+                       headers={"Authorization": f"Bearer {token_a}"}).get_json()["data"]
+    assert event["peer_typing"] is False
+
+
 def test_ghost_mode_feature_flag_limits_and_persistence_across_relogin(client, db):
     import database
 

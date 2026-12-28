@@ -64,12 +64,13 @@ from vibe.openverse import (
 )
 from vibe.incompetech import IncompetechClient
 from vibe.wikimedia import ArchiveOrgClient, WikimediaCommonsClient
-from vibe.permissions import USES, grants, encode_grants, permitted_sql
+from vibe.permissions import USES, dual_verified_sql, grants, encode_grants, permitted_sql
 from vibe.lyrics import VERSION_SQL, update_lyrics
 from vibe.rate_limit import check_vibe_rate_limit, check_vibe_rate_limit_status
 from vibe.youtube import (
     B2_PROVIDER,
     YOUTUBE_PROVIDER,
+    extract_youtube_playlist_id,
     extract_youtube_video_id,
     is_music_youtube_enabled,
     is_youtube_only_track_row,
@@ -80,12 +81,15 @@ from vibe.youtube import (
     youtube_watch_url,
 )
 from vibe.youtube_api import (
+    YOUTUBE_BATCH_MAX_ITEMS,
     YouTubeApiError,
     YouTubeApiNotConfiguredError,
     YouTubeQuotaExceededError,
     YouTubeVideoUnavailableError,
     clean_track_description,
+    fetch_youtube_playlist_video_ids,
     fetch_youtube_video_metadata,
+    fetch_youtube_videos_metadata_batch,
     normalize_search_tags_list,
     normalize_search_tags_text,
 )
@@ -773,7 +777,8 @@ def list_public_categories():
                 ON (t.category_slug = c.slug OR (t.category_slug IS NULL AND t.region_tag = c.region_tag))
                 AND t.status = 'published' AND t.is_active = 1 AND {media_sql}
             INNER JOIN vibe_track_licenses l
-                ON l.track_id = t.id AND l.license_status = 'verified' AND (l.usage_mask & 1) = 1
+                ON l.track_id = t.id AND l.license_status = 'verified'
+                AND {dual_verified_sql('l')} AND (l.usage_mask & 1) = 1
             WHERE c.is_enabled = 1
             GROUP BY c.id
             HAVING COUNT(t.id) > 0
@@ -797,7 +802,12 @@ def list_published_tracks():
 
     page, limit = _parse_pagination()
     offset = (page - 1) * limit
-    clauses = ["t.status = 'published'", "t.is_active = 1", "l.license_status = 'verified'"]
+    clauses = [
+        "t.status = 'published'",
+        "t.is_active = 1",
+        "l.license_status = 'verified'",
+        dual_verified_sql("l"),
+    ]
     params: list[object] = []
     if "ids" in request.args:
         ids = request.args.get("ids", "").split(",")
@@ -946,6 +956,7 @@ def get_published_track(track_id: str):
             FROM vibe_tracks t
             INNER JOIN vibe_track_licenses l
                 ON l.track_id = t.id AND l.license_status = 'verified'
+                AND {dual_verified_sql('l')}
             WHERE t.id = ? AND t.status = 'published' AND t.is_active = 1
               AND (l.usage_mask & 1) = 1 AND {media_sql}
             LIMIT 1
@@ -976,7 +987,7 @@ def create_stream_session(track_id: str):
     body = request.get_json(silent=True) if request.data else {}
     if not isinstance(body, dict):
         return _attach_no_store(error_response("Invalid stream request", 400))
-    usage_check = "(l.usage_mask & 1) = 1"
+    usage_check = f"(l.usage_mask & 1) = 1 AND {dual_verified_sql('l')}"
     is_social = "social" in body
     # Legacy callers omit `providers` and never hit the Chat feature-flag table.
     raw_providers = body["providers"] if "providers" in body else request.args.get("providers")
@@ -2829,6 +2840,572 @@ def admin_create_youtube_track():
                 "This YouTube video is already in the catalogue.",
                 409,
                 data={"video_id": video_id},
+            )
+        )
+    except VibeConfigError as exc:
+        return _attach_no_store(error_response(str(exc), 503))
+    except VibeDatabaseUnavailable:
+        return _attach_no_store(error_response("JDLX Vibe database is temporarily unavailable.", 503))
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _parse_batch_video_tokens(body: dict) -> tuple[list[str], list[dict[str, str]]]:
+    """Extract up to `YOUTUBE_BATCH_MAX_ITEMS` unique YouTube IDs from `urls` or `raw_text`."""
+    raw_tokens: list[str] = []
+    if isinstance(body.get("urls"), list):
+        for entry in body["urls"][:YOUTUBE_BATCH_MAX_ITEMS * 2]:
+            if isinstance(entry, str) and entry.strip():
+                raw_tokens.append(entry.strip())
+    elif isinstance(body.get("raw_text"), str):
+        for token in re.split(r"[\s,;]+", body["raw_text"]):
+            if token.strip():
+                raw_tokens.append(token.strip())
+
+    video_ids: list[str] = []
+    seen: set[str] = set()
+    invalid: list[dict[str, str]] = []
+    for tok in raw_tokens:
+        if len(video_ids) >= YOUTUBE_BATCH_MAX_ITEMS:
+            break
+        try:
+            vid = extract_youtube_video_id(tok)
+        except ValueError as exc:
+            invalid.append({"input": tok[:120], "code": "invalid_url", "message": str(exc)})
+            continue
+        if vid not in seen:
+            seen.add(vid)
+            video_ids.append(vid)
+    return video_ids, invalid
+
+
+def _existing_youtube_statuses(conn, video_ids: list[str]) -> dict[str, tuple[str, str]]:
+    """Lookup existing `(track_id, status)` for YouTube video IDs in bounded SQL chunks."""
+    found: dict[str, tuple[str, str]] = {}
+    for offset in range(0, len(video_ids), 80):
+        chunk = video_ids[offset : offset + 80]
+        if not chunk:
+            continue
+        placeholders = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT source_track_id, id, status FROM vibe_tracks WHERE source_provider = 'youtube' AND source_track_id IN ({placeholders})",
+            tuple(chunk),
+        ).fetchall()
+        for r in rows:
+            if r and r[0]:
+                found[str(r[0])] = (str(r[1]), str(r[2]))
+    return found
+
+
+@vibe_bp.post("/admin/tracks/youtube/batch/lookup")
+@admin_token_required
+def admin_lookup_youtube_batch():
+    """Expand a YouTube playlist URL or list of URLs/IDs into a review preview.
+
+    Uses official `playlistItems.list` + batched `videos.list` (50 IDs/call =
+    ~1 quota unit per 50 videos). Never downloads media, never uses `search.list`,
+    and never auto-verifies licensing rights.
+    """
+    denied = _require_vibe_permission("vibe.import")
+    if denied:
+        return denied
+    admin_id = _admin_id()
+    if not check_vibe_rate_limit("vibe_admin_youtube_batch_lookup", str(admin_id), max_requests=12, window_seconds=60):
+        return _attach_no_store(error_response("Rate limit reached. Please wait a moment.", 429))
+
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return _attach_no_store(error_response("Invalid JSON request body.", 400))
+
+    raw_playlist = body.get("playlist_url") or body.get("playlist_id")
+    raw_max = body.get("max_items", 200)
+    try:
+        max_items = max(1, min(int(raw_max), YOUTUBE_BATCH_MAX_ITEMS))
+    except (TypeError, ValueError):
+        max_items = 200
+
+    yt_cfg = get_vibe_youtube_data_config()
+    api_calls = 0
+    truncated = False
+    playlist_id = None
+    total_results = None
+    invalid: list[dict[str, str]] = []
+
+    if raw_playlist is not None and str(raw_playlist).strip() != "":
+        try:
+            playlist_id = extract_youtube_playlist_id(str(raw_playlist).strip())
+        except ValueError as exc:
+            return _attach_no_store(error_response(str(exc), 400))
+        if not yt_cfg.is_configured:
+            return _attach_no_store(
+                error_response(
+                    "YouTube Data API v3 is not configured on the backend. Add YOUTUBE_API_KEY to import playlists.",
+                    503,
+                    data={"code": "not_configured"},
+                )
+            )
+        try:
+            pl_res = fetch_youtube_playlist_video_ids(playlist_id, max_items=max_items, config=yt_cfg)
+        except YouTubeApiError as exc:
+            return _attach_no_store(error_response(str(exc), exc.status_code, data={"code": exc.code}))
+        video_ids = pl_res["video_ids"]
+        api_calls += int(pl_res.get("api_calls") or 0)
+        truncated = bool(pl_res.get("truncated"))
+        total_results = pl_res.get("total_results")
+    else:
+        video_ids, invalid = _parse_batch_video_tokens(body)
+        if not video_ids and not invalid:
+            return _attach_no_store(
+                error_response("Provide a YouTube playlist URL or at least one valid YouTube URL / video ID.", 400)
+            )
+
+    if not video_ids:
+        return _attach_no_store(
+            success_response(
+                {
+                    "items": [],
+                    "duplicates": [],
+                    "skipped": invalid,
+                    "api_configured": bool(yt_cfg.is_configured),
+                    "playlist_id": playlist_id,
+                    "total_results": total_results,
+                    "stats": {
+                        "requested": len(invalid),
+                        "ready": 0,
+                        "duplicates": 0,
+                        "skipped": len(invalid),
+                        "api_calls": api_calls,
+                        "truncated": truncated,
+                        "quota_exceeded": False,
+                    },
+                }
+            )
+        )
+
+    existing_map: dict[str, tuple[str, str]] = {}
+    conn = None
+    try:
+        conn = _open_ready_vibe_db()
+        existing_map = _existing_youtube_statuses(conn, video_ids)
+    except VibeConfigError as exc:
+        return _attach_no_store(error_response(str(exc), 503))
+    except VibeDatabaseUnavailable:
+        return _attach_no_store(error_response("JDLX Vibe database is temporarily unavailable.", 503))
+    finally:
+        if conn is not None:
+            conn.close()
+
+    duplicates: list[dict[str, object]] = []
+    lookup_ids: list[str] = []
+    for vid in video_ids:
+        if vid in existing_map:
+            track_id, status = existing_map[vid]
+            duplicates.append({"video_id": vid, "track_id": track_id, "status": status})
+        else:
+            lookup_ids.append(vid)
+
+    items: list[dict[str, object]] = []
+    skipped: list[dict[str, str]] = list(invalid)
+    quota_exceeded = False
+
+    if lookup_ids:
+        if yt_cfg.is_configured:
+            batch_res = fetch_youtube_videos_metadata_batch(lookup_ids, config=yt_cfg)
+            api_calls += int(batch_res.get("api_calls") or 0)
+            quota_exceeded = bool(batch_res.get("quota_exceeded"))
+            for vid in lookup_ids:
+                meta = batch_res["items"].get(vid)
+                if meta is not None:
+                    items.append(
+                        {
+                            "video_id": vid,
+                            "title": meta.get("title") or "",
+                            "artist_name": meta.get("channel_title") or "",
+                            "channel_title": meta.get("channel_title") or "",
+                            "duration_ms": meta.get("duration_ms"),
+                            "thumbnail_url": meta.get("thumbnail_url"),
+                            "description": meta.get("description"),
+                            "tags": meta.get("tags") or [],
+                            "category_id": meta.get("category_id"),
+                            "language": _language_label(meta.get("default_language")) if meta.get("default_language") else None,
+                            "embeddable": meta.get("embeddable"),
+                            "privacy_status": meta.get("privacy_status"),
+                            "region_restricted": bool(meta.get("region_restricted")),
+                            "blocked_regions": meta.get("blocked_regions") or [],
+                            "allowed_regions": meta.get("allowed_regions") or [],
+                            "age_restricted": bool(meta.get("age_restricted")),
+                            "made_for_kids": bool(meta.get("made_for_kids")),
+                            "licensed_content": bool(meta.get("licensed_content")),
+                            "live_broadcast_content": meta.get("live_broadcast_content") or "none",
+                            "yt_license": meta.get("yt_license"),
+                            "cached": bool(meta.get("cached")),
+                            "api_status": "verified",
+                        }
+                    )
+                else:
+                    err = batch_res["errors"].get(vid) or {"code": "unavailable", "message": "Unavailable video."}
+                    skipped.append({"input": vid, "code": err["code"], "message": err["message"]})
+        else:
+            for vid in lookup_ids:
+                items.append(
+                    {
+                        "video_id": vid,
+                        "title": "",
+                        "artist_name": "",
+                        "channel_title": "",
+                        "duration_ms": None,
+                        "thumbnail_url": None,
+                        "description": None,
+                        "tags": [],
+                        "category_id": None,
+                        "language": None,
+                        "embeddable": None,
+                        "privacy_status": None,
+                        "region_restricted": False,
+                        "blocked_regions": [],
+                        "allowed_regions": [],
+                        "age_restricted": False,
+                        "made_for_kids": False,
+                        "licensed_content": False,
+                        "live_broadcast_content": "none",
+                        "yt_license": None,
+                        "cached": False,
+                        "api_status": "not_configured",
+                    }
+                )
+
+    return _attach_no_store(
+        success_response(
+            {
+                "items": items,
+                "duplicates": duplicates,
+                "skipped": skipped,
+                "api_configured": bool(yt_cfg.is_configured),
+                "playlist_id": playlist_id,
+                "total_results": total_results,
+                "stats": {
+                    "requested": len(video_ids) + len(invalid),
+                    "ready": len(items),
+                    "duplicates": len(duplicates),
+                    "skipped": len(skipped),
+                    "api_calls": api_calls,
+                    "truncated": truncated,
+                    "quota_exceeded": quota_exceeded,
+                },
+            }
+        )
+    )
+
+
+@vibe_bp.post("/admin/tracks/youtube/batch")
+@admin_token_required
+def admin_create_youtube_tracks_batch():
+    """Register up to 500 reviewed YouTube track references as pending_review.
+
+    Security & licensing guarantees (identical to single-track endpoint):
+    - Requires `vibe.import` permission and `imports_enabled=true`.
+    - Strictly rejects arbitrary media URLs (`audio_url`, `stream_url`, etc.).
+    - Deduplicates inside the batch and against existing `vibe_tracks` rows.
+    - Always inserts `audio_object_key=NULL`, `composition_verified=0`,
+      `recording_verified=0`, `status='pending_review'`, `license_status='unverified'`.
+    - Admin manually verifies & publishes each track later.
+    """
+    denied = _require_vibe_permission("vibe.import")
+    if denied:
+        return denied
+    admin_id = _admin_id()
+    if not check_vibe_rate_limit("vibe_admin_youtube_batch", str(admin_id), max_requests=10, window_seconds=60):
+        return _attach_no_store(error_response("Rate limit reached. Please wait a moment.", 429))
+
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return _attach_no_store(error_response("Invalid JSON request body.", 400))
+    raw_items = body.get("items")
+    if not isinstance(raw_items, list) or not raw_items:
+        return _attach_no_store(error_response("Provide a non-empty items array.", 400))
+    if len(raw_items) > YOUTUBE_BATCH_MAX_ITEMS:
+        return _attach_no_store(
+            error_response(f"Batch limit is {YOUTUBE_BATCH_MAX_ITEMS} tracks per request.", 400)
+        )
+
+    defaults = body.get("defaults") if isinstance(body.get("defaults"), dict) else {}
+    def_region = str(defaults.get("region_tag") or "other").strip().lower()
+    if def_region not in _ALLOWED_REGION_TAGS:
+        return _attach_no_store(error_response("Invalid default region_tag.", 400))
+    def_cat_raw = str(defaults.get("category_slug") or "").strip().lower()
+    if def_cat_raw and not _SLUG_RE.match(def_cat_raw):
+        return _attach_no_store(error_response("Invalid default category_slug.", 400))
+    def_cat = def_cat_raw or None
+    def_license = str(defaults.get("license_code") or "original").strip().lower()
+    if def_license not in _ALLOWED_MANUAL_LICENSES:
+        return _attach_no_store(
+            error_response("Default license_code must be cc0, pdm, cc-by, or original.", 400)
+        )
+    def_ver, def_lic_url = _ALLOWED_MANUAL_LICENSES[def_license]
+    def_lic_version = str(defaults.get("license_version") or def_ver).strip()[:20] or def_ver
+    try:
+        def_lic_url_clean = _valid_https_url_or_none(str(defaults.get("license_url") or def_lic_url).strip()) or ""
+    except ValueError:
+        return _attach_no_store(error_response("Default License URL must be a valid HTTPS URL.", 400))
+    if def_license in ("cc0", "pdm", "cc-by") and not def_lic_url_clean:
+        def_lic_url_clean = def_lic_url
+    def_genre = str(defaults.get("genre") or "").strip()[:40] or None
+    def_mood = str(defaults.get("mood") or "").strip()[:40] or None
+    def_language = str(defaults.get("language") or "").strip()[:40] or None
+    def_rights_notes = str(defaults.get("rights_notes") or "").strip()[:400]
+
+    # Pre-validate every row cleanly before opening a write transaction
+    prepared: list[dict[str, object]] = []
+    failed: list[dict[str, str]] = []
+    seen_ids: set[str] = set()
+    skipped_duplicates: list[dict[str, str]] = []
+
+    for idx, entry in enumerate(raw_items):
+        if not isinstance(entry, dict):
+            failed.append({"index": str(idx), "video_id": "", "message": "Invalid item object."})
+            continue
+        if any(k in entry for k in ("audio_url", "stream_url", "remote_url", "file_url")):
+            failed.append({
+                "index": str(idx),
+                "video_id": str(entry.get("video_id") or "")[:32],
+                "message": "Arbitrary remote media URLs are forbidden.",
+            })
+            continue
+
+        raw_id = entry.get("video_id") if entry.get("video_id") is not None else entry.get("youtube_url", entry.get("url"))
+        try:
+            video_id = extract_youtube_video_id(raw_id)
+        except ValueError as exc:
+            failed.append({"index": str(idx), "video_id": str(raw_id or "")[:32], "message": str(exc)})
+            continue
+
+        if video_id in seen_ids:
+            skipped_duplicates.append({"video_id": video_id, "reason": "duplicate_in_batch"})
+            continue
+        seen_ids.add(video_id)
+
+        title = str(entry.get("title") or "").strip()[:180]
+        artist_name = str(entry.get("artist_name") or entry.get("channel_title") or "").strip()[:140]
+        if not title:
+            failed.append({"index": str(idx), "video_id": video_id, "message": "Track title is required."})
+            continue
+        if not artist_name:
+            failed.append({"index": str(idx), "video_id": video_id, "message": "Artist name is required."})
+            continue
+
+        duration_ms = None
+        if entry.get("duration_ms") is not None and entry.get("duration_ms") != "":
+            raw_dur = entry.get("duration_ms")
+            if type(raw_dur) is not int or raw_dur < 0 or raw_dur > _MAX_MANUAL_DURATION_MS:
+                failed.append({"index": str(idx), "video_id": video_id, "message": "Invalid duration_ms."})
+                continue
+            duration_ms = raw_dur
+
+        region_tag = str(entry.get("region_tag") or def_region).strip().lower()
+        if region_tag not in _ALLOWED_REGION_TAGS:
+            region_tag = def_region
+
+        cat_val = str(entry.get("category_slug") or def_cat or "").strip().lower()
+        category_slug = cat_val if (cat_val and _SLUG_RE.match(cat_val)) else def_cat
+
+        lic_code = str(entry.get("license_code") or def_license).strip().lower()
+        if lic_code not in _ALLOWED_MANUAL_LICENSES:
+            lic_code = def_license
+        l_def_ver, l_def_url = _ALLOWED_MANUAL_LICENSES[lic_code]
+        lic_ver = str(entry.get("license_version") or (def_lic_version if lic_code == def_license else l_def_ver)).strip()[:20] or l_def_ver
+        lic_url = def_lic_url_clean if lic_code == def_license else l_def_url
+
+        try:
+            cover_url = _valid_https_url_or_none(entry.get("cover_url") or entry.get("thumbnail_url"))
+        except ValueError:
+            cover_url = None
+
+        genre = str(entry.get("genre") or def_genre or "").strip()[:40] or None
+        mood = str(entry.get("mood") or def_mood or "").strip()[:40] or None
+        language = str(entry.get("language") or def_language or "").strip()[:40] or None
+        description = clean_track_description(entry.get("description"))
+        raw_tags = entry.get("search_tags") if "search_tags" in entry else entry.get("tags")
+        search_tags = normalize_search_tags_text(raw_tags)
+        rights_holder = str(entry.get("rights_holder") or artist_name).strip()[:140] or artist_name
+        watch_url = youtube_watch_url(video_id)
+        embed_url = youtube_embed_url(video_id)
+
+        if lic_code == "cc-by":
+            attribution = f'"{title}" by {artist_name} — Licensed under CC BY {lic_ver} ({lic_url})'
+        elif lic_code in ("cc0", "pdm"):
+            attribution = f"{title} — {artist_name} ({lic_code.upper()} {lic_ver})"
+        else:
+            attribution = f"{title} — {artist_name} (YouTube)"
+
+        note_parts = ["YouTube reference added via Admin Panel batch import (no audio stored)."]
+        if entry.get("api_status") == "verified":
+            note_parts.append(f"YouTube API checked ({entry.get('privacy_status') or 'unknown'}, embeddable).")
+            if entry.get("region_restricted"):
+                note_parts.append("Warning: region restrictions reported.")
+            if entry.get("age_restricted"):
+                note_parts.append("Warning: age-restricted video.")
+        if def_rights_notes:
+            note_parts.append(def_rights_notes)
+        note_parts.append("Dual-rights verification required before publishing.")
+        verification_notes = " ".join(note_parts)[:500]
+
+        safe_meta = {
+            "video_id": video_id,
+            "embed_url": embed_url,
+            "uploader_admin_id": admin_id,
+            "batch_import": True,
+            "composition_declared": False,
+            "recording_declared": False,
+            "api_verification": {
+                "status": entry.get("api_status") if entry.get("api_status") in ("verified", "not_configured") else "not_checked",
+                "privacy_status": entry.get("privacy_status"),
+                "embeddable": entry.get("embeddable"),
+                "category_id": str(entry.get("category_id") or "")[:16] or None,
+                "blocked_regions": [str(c).upper()[:2] for c in (entry.get("blocked_regions") or [])[:50] if isinstance(c, str) and len(c) == 2],
+                "allowed_regions": [str(c).upper()[:2] for c in (entry.get("allowed_regions") or [])[:50] if isinstance(c, str) and len(c) == 2],
+                "made_for_kids": bool(entry.get("made_for_kids")),
+                "licensed_content": bool(entry.get("licensed_content")),
+                "yt_license": entry.get("yt_license"),
+            },
+        }
+
+        prepared.append({
+            "video_id": video_id,
+            "title": title,
+            "artist_name": artist_name,
+            "rights_holder": rights_holder,
+            "duration_ms": duration_ms,
+            "region_tag": region_tag,
+            "category_slug": category_slug,
+            "genre": genre,
+            "mood": mood,
+            "language": language,
+            "cover_url": cover_url,
+            "description": description,
+            "search_tags": search_tags,
+            "license_code": lic_code,
+            "license_version": lic_ver,
+            "license_url": lic_url,
+            "attribution": attribution,
+            "verification_notes": verification_notes,
+            "watch_url": watch_url,
+            "safe_meta": safe_meta,
+        })
+
+    added: list[dict[str, str]] = []
+    conn = None
+    try:
+        conn = _open_ready_vibe_db()
+        settings = _read_settings(conn)
+        if not settings["imports_enabled"]:
+            return _attach_no_store(error_response("Music imports are currently paused in Vibe Settings.", 403))
+
+        existing_map = _existing_youtube_statuses(conn, [p["video_id"] for p in prepared])
+        now = _utc_now_iso()
+
+        for item in prepared:
+            vid = item["video_id"]
+            if vid in existing_map:
+                skipped_duplicates.append({"video_id": vid, "reason": "already_in_catalogue"})
+                continue
+            track_id = str(uuid.uuid4())
+            job_id = str(uuid.uuid4())
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO vibe_tracks (
+                        id, title, artist_name, album_title, genre, mood, language, region_tag,
+                        category_slug, is_featured, rights_holder, composition_verified, recording_verified,
+                        duration_ms, audio_object_key, audio_mime_type, audio_size_bytes,
+                        audio_sha256, audio_etag, cover_url, description, search_tags,
+                        source_provider, source_track_id,
+                        source_url, source_landing_url, status, is_active, submitted_by_admin_id,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, 0, ?, 0, 0, ?, NULL, NULL, NULL, NULL, NULL, ?, ?, ?, 'youtube', ?, ?, ?, 'pending_review', 1, ?, ?, ?)
+                    """,
+                    (
+                        track_id,
+                        item["title"],
+                        item["artist_name"],
+                        item["genre"],
+                        item["mood"],
+                        item["language"],
+                        item["region_tag"],
+                        item["category_slug"],
+                        item["rights_holder"],
+                        item["duration_ms"],
+                        item["cover_url"],
+                        item["description"],
+                        item["search_tags"],
+                        vid,
+                        item["watch_url"],
+                        item["watch_url"],
+                        admin_id,
+                        now,
+                        now,
+                    ),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO vibe_track_licenses (
+                        id, track_id, license_code, license_version, license_url, license_status,
+                        source_provider, source_name, source_landing_url, source_audio_url_host,
+                        creator_name, creator_url, rights_holder, composition_verified, recording_verified,
+                        attribution_text, verification_notes, raw_metadata_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 'unverified', 'youtube', 'youtube', ?, 'www.youtube-nocookie.com', ?, NULL, ?, 0, 0, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(uuid.uuid4()),
+                        track_id,
+                        item["license_code"],
+                        item["license_version"],
+                        item["license_url"],
+                        item["watch_url"],
+                        item["artist_name"],
+                        item["rights_holder"],
+                        item["attribution"],
+                        item["verification_notes"],
+                        _json.dumps(item["safe_meta"]),
+                        now,
+                        now,
+                    ),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO vibe_import_jobs
+                        (id, provider, provider_track_id, track_id, requested_by_admin_id, state, bytes_downloaded, error_message, created_at, updated_at)
+                    VALUES (?, 'youtube', ?, ?, ?, 'awaiting_approval', 0, NULL, ?, ?)
+                    """,
+                    (job_id, vid, track_id, admin_id, now, now),
+                )
+                added.append({"track_id": track_id, "video_id": vid, "title": item["title"]})
+            except sqlite3.IntegrityError:
+                skipped_duplicates.append({"video_id": vid, "reason": "already_in_catalogue"})
+
+        conn.commit()
+        _audit(
+            conn,
+            admin_id,
+            "vibe_youtube_batch_add",
+            "vibe_track",
+            f"batch:{len(added)}",
+            f"Batch added {len(added)} YouTube tracks as pending_review (duplicates={len(skipped_duplicates)}, failed={len(failed)}, license={def_license})",
+        )
+        return _attach_no_store(
+            success_response(
+                {
+                    "added": added,
+                    "skipped_duplicates": skipped_duplicates,
+                    "failed": failed,
+                    "summary": {
+                        "added_count": len(added),
+                        "duplicate_count": len(skipped_duplicates),
+                        "failed_count": len(failed),
+                    },
+                },
+                message=f"Added {len(added)} YouTube tracks for manual verification and approval",
+                code=201,
             )
         )
     except VibeConfigError as exc:

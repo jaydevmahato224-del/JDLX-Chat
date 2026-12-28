@@ -24,6 +24,8 @@ DEFAULT_LEGACY_PROVIDERS = frozenset({B2_PROVIDER})
 
 # Standard YouTube 11-character base64url-like video ID.
 YOUTUBE_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+# Official YouTube playlist IDs (PL..., OLAK5uy_..., UU..., RD..., FL..., etc.)
+YOUTUBE_PLAYLIST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{12,64}$")
 YOUTUBE_EMBED_HOST = "https://www.youtube-nocookie.com"
 _YOUTUBE_ALLOWED_HOSTS = frozenset({
     "youtube.com",
@@ -101,6 +103,35 @@ def extract_youtube_video_id(value: object) -> str:
                 return validate_youtube_video_id(seg)
 
     raise ValueError("Unsupported YouTube URL. Supply an 11-character video ID or standard HTTPS watch/embed/shorts/youtu.be link.")
+
+
+def extract_youtube_playlist_id(value: object) -> str:
+    """Extract and strictly validate a YouTube playlist ID from an ID or HTTPS URL."""
+    if not isinstance(value, str):
+        raise ValueError("Provide a valid HTTPS YouTube playlist URL or playlist ID.")
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > 500:
+        raise ValueError("Provide a valid HTTPS YouTube playlist URL or playlist ID.")
+    if YOUTUBE_PLAYLIST_ID_RE.fullmatch(cleaned):
+        return cleaned
+
+    parsed = urlparse(cleaned)
+    if parsed.scheme != "https" or parsed.username or parsed.password or not parsed.hostname:
+        raise ValueError("Only valid HTTPS YouTube playlist URLs or playlist IDs are accepted.")
+    if parsed.port is not None:
+        raise ValueError("Unexpected port in YouTube playlist URL.")
+    host = parsed.hostname.lower()
+    if host not in _YOUTUBE_ALLOWED_HOSTS:
+        raise ValueError("Unsupported YouTube playlist URL host.")
+
+    qs = parse_qs(parsed.query, keep_blank_values=True)
+    values = qs.get("list") or []
+    if len(values) != 1:
+        raise ValueError("YouTube playlist URL must contain exactly one 'list' playlist ID parameter.")
+    playlist_id = str(values[0] or "").strip()
+    if not YOUTUBE_PLAYLIST_ID_RE.fullmatch(playlist_id):
+        raise ValueError("Invalid YouTube playlist ID format.")
+    return playlist_id
 
 
 def youtube_embed_url(video_id: str) -> str:

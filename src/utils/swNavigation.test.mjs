@@ -104,8 +104,8 @@ function loadServiceWorkerHarness(origin = 'https://jdlx-chat.vercel.app', idbTa
     postedMessages,
     setClients: (list) => { existingClients = list },
     dispatchPush: (payload) => dispatch('push', { data: { json: () => payload } }),
-    dispatchNotificationClick: (url) => dispatch('notificationclick', {
-      notification: { data: { url }, close() {} },
+    dispatchNotificationClick: (url, details = {}) => dispatch('notificationclick', {
+      notification: { data: { url, ...details }, close() {} },
     }),
   }
 }
@@ -146,6 +146,17 @@ test('Issue 7: sw.js notificationclick rejects external/arbitrary URLs and allow
   }])
   await sw.dispatchNotificationClick('https://evil.example/phish')
   assert.equal(clientMessages.at(-1).url, `${origin}/chat`)
+})
+
+test('notification clicks keep a target when a push only includes a room or a type', async () => {
+  const origin = 'https://jdlx-chat.vercel.app'
+  const sw = loadServiceWorkerHarness(origin)
+  await sw.dispatchNotificationClick('/chat', { type: 'chat_message', roomId: '51' })
+  assert.equal(sw.openedWindows.at(-1), origin + '/chat?room=51')
+  await sw.dispatchNotificationClick('/chat', { type: 'chat' })
+  assert.equal(sw.openedWindows.at(-1), origin + '/chat?open=notifications')
+  await sw.dispatchNotificationClick('/chat?open=team', { type: 'chat' })
+  assert.equal(sw.openedWindows.at(-1), origin + '/chat?open=team')
 })
 
 test('sw.js resolves saved nickname, hides preview when OFF ("Sent you a chat"), and decrypts E2EE message when ON', async () => {

@@ -8,6 +8,8 @@ import { triggerHaptic } from '../../utils/haptics'
 import { BUDDY_TOUCH_LINES } from '../../buddy/buddyManifest'
 import {
   BUDDY_TIMINGS,
+  buddyFloorY,
+  buddyPlayBottom,
   buddyPopupBounds,
   buddySpeechPlacement,
   clampTooltipLeft,
@@ -38,14 +40,38 @@ import {
   triggerSquash,
   wakeFromStun,
 } from '../../buddy/buddyPhysics'
+import {
+  classifySearchCategory,
+  collectBuddySurfaces,
+  computeAvatarClipBottom,
+  computeProfilePerchSpot,
+  computeProfileSurfaceSeat,
+  computeSearchScanX,
+  computeSurfacePerchSeat,
+  computeTargetAwareTooltip,
+  computeTargetHighlightBox,
+  findDropSurfacePerch,
+  findHintTarget,
+  findProfileDropSpot,
+  getElementClipBounds,
+  getProfileSurfaceLinePool,
+  getSearchContainerElement,
+  isElementVisibleForBuddy,
+  isSearchInputElement,
+  measureProfileMetaRight,
+  pickAutonomousSurface,
+  resolveProfileFieldFocus,
+  resolveScrollContainer,
+} from '../../buddy/buddySurfaces'
 
-const DESKTOP_SPRITE_PX = 34
-const MOBILE_SPRITE_PX = 30
-const CHAT_ROOM_SPRITE_PX = 34
-const CHAT_ROOM_MOBILE_SPRITE_PX = 32
-const VIBE_SPRITE_PX = 48
+// Unified buddy size everywhere — same as the login page (56 desktop / 46 mobile).
+const DESKTOP_SPRITE_PX = 56
+const MOBILE_SPRITE_PX = 46
+const CHAT_ROOM_SPRITE_PX = 56
+const CHAT_ROOM_MOBILE_SPRITE_PX = 46
+const VIBE_SPRITE_PX = 56
 const VIBE_MOBILE_SPRITE_PX = 46
-const PAGE_SPRITE_PX = 40
+const PAGE_SPRITE_PX = 56
 const LOGIN_DESKTOP_SPRITE_PX = 56
 const LOGIN_MOBILE_SPRITE_PX = 46
 const MAX_PARTICLES = 14
@@ -112,7 +138,7 @@ function roomEntry(container, rect, size, animate) {
 /**
  * Production-ready, context-aware, real-physics JDLX Buddy companion.
  *
- * - Grab & slam anywhere in the viewport: velocity-scaled bounces off left/right
+ * - Grab & slam above the bottom controls: velocity-scaled bounces off left/right
  *   walls, ceiling, and floor; rapid shake triggers dizzy spin; hard slams cause
  *   orbiting-stars dizziness (`chakkar`) or sideways fainting KO (`behos`) with
  *   funny Hinglish recovery lines!
@@ -147,6 +173,9 @@ function JdlxBuddy({
   sendStatusMeta = null,
   signals = EMPTY_SIGNALS,
   adSpacerPx = 0,
+  bottomNavVisible = false,
+  profileOpen = false,
+  profileTab = 'profile',
 }) {
   const pageMode = pageModeProp || (isVibeRoute ? 'vibe' : 'chat')
   const isChatMode = pageMode === 'chat'
@@ -178,7 +207,7 @@ function JdlxBuddy({
     : isLoginMode
       ? (isWideViewport ? LOGIN_DESKTOP_SPRITE_PX : LOGIN_MOBILE_SPRITE_PX)
       : isBottomLedgeMode
-        ? (isQuietMode ? 32 : PAGE_SPRITE_PX)
+        ? (isWideViewport ? PAGE_SPRITE_PX : MOBILE_SPRITE_PX)
         : chatRoomActive
           ? (isWideViewport ? CHAT_ROOM_SPRITE_PX : CHAT_ROOM_MOBILE_SPRITE_PX)
           : isWideViewport
@@ -204,6 +233,8 @@ function JdlxBuddy({
   const [particles, setParticles] = useState([])
   const [impactRings, setImpactRings] = useState([])
   const [climbProp, setClimbProp] = useState(null) // { kind: 'rope' | 'ladder', x, topY, height, side }
+  const [searchActive, setSearchActive] = useState(false)
+  const [highlightTarget, setHighlightTarget] = useState(null) // { kind, feature }
   const [layout, setLayout] = useState({
     perchX: 44,
     perchY: 4,
@@ -222,14 +253,15 @@ function JdlxBuddy({
     viewportH: typeof window !== 'undefined' ? window.innerHeight : 844,
   })
 
+  const overlayRef = useRef(null)
   const actorRef = useRef(null)
   const squashRef = useRef(null)
+  const highlightRef = useRef(null)
   const bodyRef = useRef(null)
   const rafRef = useRef(null)
   const lastFrameRef = useRef(0)
   const accumulatorRef = useRef(0)
   const layoutRef = useRef(layout)
-  layoutRef.current = layout
   const spriteSizeRef = useRef(spriteSize)
   spriteSizeRef.current = spriteSize
   const onShelfRef = useRef(onShelf)
@@ -241,10 +273,23 @@ function JdlxBuddy({
   const speechRef = useRef(null)
   const speechWidthRef = useRef(244)
   const syncPerchRef = useRef(null)
+  const syncSurfaceRef = useRef(null)
   const isThrownRef = useRef(false)
   const perchedBubbleRef = useRef(null) // { id, offsetX }
+  const perchedSurfaceRef = useRef(null) // { el, scroller, kind, feature, offsetX, anchorMode, avoidTopRightPx }
+  const guideTargetRef = useRef(null) // { el, scroller, kind, feature, offsetX, anchorMode, avoidTopRightPx }
+  const searchSessionRef = useRef(null) // { inputEl, shellEl, scroller, category, anchorMode, lastLen, lastSpeechAt, resultChecked, hadInput }
+  const searchActiveRef = useRef(false)
+  searchActiveRef.current = searchActive
+  const profileOpenRef = useRef(profileOpen)
+  profileOpenRef.current = profileOpen
+  const profileTabRef = useRef(profileTab)
+  profileTabRef.current = profileTab
+  const profileEmergeRef = useRef(null) // { phase, avatarEl, cardEl, metaEl, dialogEl, peekY, springVy, holdT, dest }
+  const profileAnchorRef = useRef(null) // { anchorMode, avatarEl, cardEl, metaEl, dialogEl }
+  const prevProfileTabRef = useRef(profileTab)
+  const prevCostumeIdRef = useRef(prefs?.costumeId || 'classic_gold')
   const typingAnticRef = useRef(null) // { kind, pose, ratioX, linePool }
-  const composerTopRef = useRef(null)
   const lastTypingAnticRef = useRef(null)
   const typingCooldownRef = useRef(0)
   const typingLongSaidRef = useRef(false)
@@ -309,18 +354,14 @@ function JdlxBuddy({
     const lay = layoutRef.current
     const sz = spriteSizeRef.current
     const vv = readViewportMetrics()
-    const safeBottom = isVibeMode
-      ? Math.max(88, vv.top + vv.h - lay.roamY - sz)
-      : isQuietMode
-        ? 14
-        : Math.max(14, 12 + (Number(adSpacerPx) || 0))
+    const minY = Math.max(6, vv.top + 6)
     return {
       minX: Math.max(6, vv.left + 6),
       maxX: Math.max(12, vv.left + vv.w - sz - 6),
-      minY: Math.max(6, vv.top + 6),
-      maxY: Math.max(vv.top + 80, vv.top + vv.h - safeBottom - sz),
+      minY,
+      maxY: Math.max(minY, buddyFloorY(Math.min(lay.roomBottom, vv.top + vv.h), sz)),
     }
-  }, [isVibeMode, isQuietMode, adSpacerPx])
+  }, [])
 
   const emitParticles = useCallback((kind, originX, originY, count = 4) => {
     if (!motionEnabled) return
@@ -385,12 +426,35 @@ function JdlxBuddy({
   const positionSpeech = useCallback(() => {
     const speech = speechRef.current
     if (!speech) return
-    const bounds = buddyPopupBounds(layoutRef.current, chatRoomActiveRef.current && !isThrownRef.current)
+    const bounds = buddyPopupBounds(
+      layoutRef.current,
+      chatRoomActiveRef.current && !isThrownRef.current && !searchSessionRef.current && !guideTargetRef.current && !profileOpenRef.current
+    )
     const { left, top, width } = buddySpeechPlacement(bodyRef.current, spriteSizeRef.current, bounds, isLoginMode, speechWidthRef.current)
     speech.style.left = `${left}px`
     speech.style.top = `${top}px`
     speech.style.maxWidth = `${width}px`
   }, [isLoginMode])
+
+  const syncSpotlightDom = useCallback(() => {
+    const el = highlightRef.current
+    if (!el) return
+    const targetEl = guideTargetRef.current?.el || searchSessionRef.current?.shellEl || null
+    if (!targetEl || !isElementVisibleForBuddy(targetEl, { minWidth: 20, minHeight: 16 })) {
+      el.style.opacity = '0'
+      return
+    }
+    const vv = readViewportMetrics()
+    const box = computeTargetHighlightBox(targetEl.getBoundingClientRect(), vv, layoutRef.current.roomBottom)
+    if (!box) {
+      el.style.opacity = '0'
+      return
+    }
+    el.style.transform = `translate3d(${box.left}px, ${box.top}px, 0)`
+    el.style.width = `${box.width}px`
+    el.style.height = `${box.height}px`
+    el.style.opacity = '1'
+  }, [])
 
   useLayoutEffect(() => {
     if (!speechRef.current) return
@@ -400,24 +464,45 @@ function JdlxBuddy({
     positionSpeech()
   }, [touchBubble, activeHint, layout, spriteSize, positionSpeech])
 
+  const clearProfileClip = useCallback(() => {
+    const actor = actorRef.current
+    if (!actor) return
+    if (actor.style.clipPath) actor.style.clipPath = ''
+    if (actor.dataset.buddyEmerge) delete actor.dataset.buddyEmerge
+  }, [])
+
+  const applyAvatarClip = useCallback((avatarTop) => {
+    const actor = actorRef.current
+    const body = bodyRef.current
+    if (!actor || !body) return 0
+    const clipBottom = computeAvatarClipBottom(body.y, spriteSizeRef.current, avatarTop, 2)
+    if (clipBottom > 0) {
+      actor.style.clipPath = `inset(-999px -999px ${clipBottom}px -999px)`
+      actor.dataset.buddyEmerge = 'behind'
+    } else {
+      clearProfileClip()
+    }
+    return clipBottom
+  }, [clearProfileClip])
+
   const applyBodyDom = useCallback(() => {
     const body = bodyRef.current
     const actor = actorRef.current
     const squash = squashRef.current
     if (!body || !actor) return
-    const y = Math.round(body.y)
+    // A held drag, a scroll-linked perch or a stunned Buddy can be outside
+    // the physics loop when the keyboard or bottom controls move up.
+    const floor = buddyFloorY(layoutRef.current.roomBottom, spriteSizeRef.current)
+    if (body.y > floor) {
+      body.y = floor
+      if (body.onGround) body.floorY = floor
+    }
     actor.style.left = `${Math.round(body.x)}px`
-    actor.style.top = `${y}px`
-    // Clip the button's extra touch padding as well as the peeking SVG.
-    // Taps inside the composer must still place the caret in the draft.
-    const rim = composerTopRef.current
-    const size = spriteSizeRef.current
-    const atComposer = chatRoomActiveRef.current && !isThrownRef.current && rim != null &&
-      rim - y >= size / 2 && rim - y < size + 10
-    actor.style.clipPath = atComposer ? `inset(-32px -32px ${y + size - rim}px)` : ''
+    actor.style.top = `${Math.round(body.y)}px`
     positionSpeech()
     if (squash) {
       const rot = body.flipping ? body.spinDeg : body.tiltDeg
+      squash.style.transformOrigin = body.flipping || body.stunState === 'fainted' ? 'center' : ''
       const atIdentity = Math.abs(rot) < 0.05 && Math.abs(body.scaleX - 1) < 0.005 && Math.abs(body.scaleY - 1) < 0.005
       squash.style.transform = atIdentity
         ? ''
@@ -504,26 +589,97 @@ function JdlxBuddy({
         return
       }
 
+      // Profile photo emerge choreography: Buddy springs UP from behind the avatar's
+      // flat top border (real CSS clip mask + underdamped spring), waves, crouches,
+      // and launches out via true parabolic gravity physics!
+      const pe = profileEmergeRef.current
+      if (pe && !body.dragging && (pe.phase === 'rising' || pe.phase === 'peeking')) {
+        const avEl = pe.avatarEl
+        if (!avEl || !avEl.isConnected) {
+          profileEmergeRef.current = null
+          clearProfileClip()
+        } else {
+          const avRect = avEl.getBoundingClientRect()
+          const targetX = Math.round(avRect.left + avRect.width / 2 - sz / 2)
+          const peekY = Math.round(avRect.top - Math.round(sz * 0.56))
+          body.x = targetX
+          body.facing = 'right'
+          if (pe.phase === 'rising') {
+            const k = 210
+            const d = 17
+            const disp = peekY - body.y
+            pe.springVy += (disp * k - pe.springVy * d) * rawDt
+            body.y += pe.springVy * rawDt
+            body.scaleX = clamp(1 - Math.abs(pe.springVy) * 0.0005, 0.9, 1.06)
+            body.scaleY = clamp(1 + Math.abs(pe.springVy) * 0.0006, 0.94, 1.12)
+            body.tiltDeg = Math.sin(pe.springVy * 0.015) * 4
+            applyBodyDom()
+            applyAvatarClip(avRect.top)
+            if (Math.abs(disp) < 1.2 && Math.abs(pe.springVy) < 14) {
+              body.y = peekY
+              body.scaleX = 1
+              body.scaleY = 1
+              body.tiltDeg = 0
+              pe.phase = 'peeking'
+              pe.holdT = 0
+              setPersonaPose('greet')
+              emitParticles('sparkle', targetX + sz / 2, avRect.top + 2, 5)
+              sayFromPool('profile_emerge', 2200)
+              applyBodyDom()
+              applyAvatarClip(avRect.top)
+            }
+          } else {
+            pe.holdT += rawDt
+            body.y = peekY + Math.sin(pe.holdT * 4.2) * 1.6
+            body.tiltDeg = Math.sin(pe.holdT * 3.1) * 3.5
+            applyBodyDom()
+            applyAvatarClip(avRect.top)
+            if (pe.holdT >= 0.92) {
+              const vv = readViewportMetrics()
+              const cardRect = pe.cardEl?.isConnected ? pe.cardEl.getBoundingClientRect() : null
+              const dialogRect = pe.dialogEl?.isConnected ? pe.dialogEl.getBoundingClientRect() : null
+              const contentRight = pe.metaEl?.isConnected ? measureProfileMetaRight(pe.metaEl) : null
+              const dest = computeProfilePerchSpot({
+                avatarRect: avRect,
+                cardRect,
+                contentRight,
+                dialogRect,
+                viewport: vv,
+                spriteSize: sz,
+              })
+              pe.dest = dest
+              pe.phase = 'leaping'
+              body.floorY = dest.y
+              setPersonaPose('idle')
+              launchJumpTo(body, dest.x, dest.y, {
+                arcHeight: Math.min(58, Math.max(32, Math.abs(body.y - dest.y) * 0.3 + 26)),
+                floorYAfter: dest.y,
+                crouchSec: 0.08,
+              })
+            }
+          }
+          rafRef.current = requestAnimationFrame(tick)
+          return
+        }
+      }
+
       const freeArena = isThrownRef.current || body.dragging || body.moveMode === 'free'
-      const arena = freeArena ? getFullArenaBounds() : null
+      const surfaceArena = Boolean(perchedSurfaceRef.current || guideTargetRef.current || searchSessionRef.current || profileOpenRef.current)
+      const arena = (freeArena || surfaceArena) ? getFullArenaBounds() : null
 
       let minX = arena?.minX
       let maxX = arena?.maxX
       let minY = arena?.minY
       let maxY = arena?.maxY
 
-      if (!freeArena) {
+      if (!freeArena && !surfaceArena) {
         if (chatRoomActiveRef.current) {
           minX = wallPeekRef.current ? Math.max(-sz, lay.roomLeft - sz) : Math.max(6, lay.roomLeft + 8)
           maxX = wallPeekRef.current
             ? lay.roomRight + sz
             : Math.max(minX, Math.min(lay.viewportW - sz - 8, lay.roomRight - sz - 8))
           minY = Math.max(6, lay.roomTop + 4)
-          // Position changes are captured by viewport and composer observers.
-          // Avoid forcing a layout read inside every animation tick.
-          const composerFloorMax = typingAnticRef.current && composerTopRef.current != null
-            ? Math.round(composerTopRef.current + 20) : 0
-          maxY = Math.max(minY, Math.max(lay.roomBottom - sz - 4, composerFloorMax))
+          maxY = Math.max(minY, buddyFloorY(lay.roomBottom, sz))
         } else if (isBottomLedgeMode) {
           minX = isLoginMode && loginHeroActiveRef.current ? 4 : lay.minX
           maxX = lay.maxX
@@ -567,6 +723,21 @@ function JdlxBuddy({
 
       applyBodyDom()
 
+      // Release behind-avatar clip mask the instant Buddy clears the photo top border!
+      const peAir = profileEmergeRef.current
+      if (peAir && (peAir.phase === 'leaping' || peAir.phase === 'clearing')) {
+        if (peAir.phase === 'leaping' && peAir.avatarEl?.isConnected) {
+          const avTop = peAir.avatarEl.getBoundingClientRect().top
+          const rem = applyAvatarClip(avTop)
+          if (rem === 0 && !body.onGround) {
+            peAir.phase = 'clearing'
+            emitParticles('sparkle', body.x + sz / 2, avTop + 2, 6)
+          }
+        } else {
+          clearProfileClip()
+        }
+      }
+
       const footX = body.x + sz / 2
       const footY = body.y + sz - 4
       if (events.includes('takeoff')) emitParticles('dust', footX, footY, 3)
@@ -601,8 +772,8 @@ function JdlxBuddy({
         if (body.stunState === 'bump') sayFromPool('bump', 1400)
       } else if (events.includes('land')) {
         emitParticles('dust', footX, footY, 4)
-        // Finish slip-fall from header -> express fell -> walk to wall -> climb rope/ladder!
-        if (climbRef.current?.phase === 'falling') {
+        // Finish slip-fall from header once truly settled -> express fell -> walk to wall -> climb rope/ladder!
+        if (climbRef.current?.phase === 'falling' && body.onGround) {
           const cl = climbRef.current
           climbRef.current = null
           setPersonaPose('ouch')
@@ -625,7 +796,7 @@ function JdlxBuddy({
             sayFromPool('climb_start', 2200)
             startMoveTo(curBody, cl.wallX, 'walk', cl.floorY)
             startPhysicsLoop()
-          }, 1650)
+          }, 1450)
         }
       } else if (events.includes('wall_bounce')) {
         emitParticles('sparkle', body.facing === 'right' ? body.x + 2 : body.x + sz - 2, body.y + sz / 2, 4)
@@ -634,7 +805,7 @@ function JdlxBuddy({
       if (events.includes('stun_recover')) {
         emitParticles('sparkle', footX, body.y + sz / 2, 5)
         triggerHaptic('light')
-        sayFromPool('recover', 2400)
+        sayFromPool(body.lastStunWasThrown ? 'recover' : 'recover_drop', 2400)
       }
 
       if ((body.lastPose === 'run' || body.lastPose === 'slide') && body.onGround && now - dustCooldownRef.current > 170) {
@@ -660,7 +831,39 @@ function JdlxBuddy({
         rafRef.current = null
         lastFrameRef.current = 0
         if (wallPeekRef.current) wallPeekRef.current = false
+        const peDone = profileEmergeRef.current
+        if (peDone && (peDone.phase === 'leaping' || peDone.phase === 'clearing')) {
+          profileEmergeRef.current = null
+          clearProfileClip()
+          if (peDone.dest) {
+            profileAnchorRef.current = {
+              anchorMode: peDone.dest.anchorMode,
+              feature: peDone.dest.anchorMode,
+              avatarEl: peDone.avatarEl,
+              cardEl: peDone.cardEl,
+              metaEl: peDone.metaEl,
+              dialogEl: peDone.dialogEl,
+            }
+            body.facing = peDone.dest.facing
+            if (lastFacingRef.current !== body.facing) {
+              lastFacingRef.current = body.facing
+              setFacing(body.facing)
+            }
+            setPersonaPose(peDone.dest.anchorMode === 'profile_card_right' ? 'idle' : 'sit_perch')
+            if (peDone.sayLand !== false) sayFromPool('profile_land', 2100)
+          }
+        }
         if (perchedBubbleRef.current) syncPerchRef.current?.()
+        if (perchedSurfaceRef.current || guideTargetRef.current || searchSessionRef.current) {
+          const anchor = guideTargetRef.current || perchedSurfaceRef.current
+          if (anchor?.anchorMode === 'beside_left') body.facing = 'right'
+          else if (anchor?.anchorMode === 'beside_right') body.facing = 'left'
+          if (lastFacingRef.current !== body.facing) {
+            lastFacingRef.current = body.facing
+            setFacing(body.facing)
+          }
+          syncSurfaceRef.current?.()
+        }
         if (climbRef.current?.phase === 'to_wall') {
           const cl = climbRef.current
           climbRef.current = { ...cl, phase: 'climbing', phaseT: 0 }
@@ -701,6 +904,8 @@ function JdlxBuddy({
     emitImpactRing,
     sayFromPool,
     clearTimer,
+    clearProfileClip,
+    applyAvatarClip,
   ])
 
   useEffect(() => () => {
@@ -716,10 +921,19 @@ function JdlxBuddy({
     for (const key of ['msgHop', 'msgPose', 'sendPose', 'sendSlow', 'sendVerySlow', 'chatSitSay',
       'scrollRehop', 'typingSay', 'typingLeave', 'typingSlow', 'typingAntic', 'returnAfterToss',
       'wallPeekWait', 'wallPeekWalk', 'headerSlip', 'climbDelay', 'climbResume', 'climbFade',
-      'speech', 'reaction', 'hintOpen', 'hintClose']) clearTimer(key)
+      'speech', 'reaction', 'hintOpen', 'hintClose', 'searchBlur', 'searchResultCheck', 'surfaceSay',
+      'profileWait']) clearTimer(key)
     dragRef.current = null
     isThrownRef.current = false
     perchedBubbleRef.current = null
+    perchedSurfaceRef.current = null
+    guideTargetRef.current = null
+    searchSessionRef.current = null
+    profileEmergeRef.current = null
+    profileAnchorRef.current = null
+    clearProfileClip()
+    setSearchActive(false)
+    setHighlightTarget(null)
     typingAnticRef.current = null
     wallPeekRef.current = false
     climbRef.current = null
@@ -746,7 +960,7 @@ function JdlxBuddy({
     setPersonaPose('peek')
     setParticles([])
     setImpactRings([])
-  }, [activeRoomKey, pageMode, isBottomLedgeMode, enabled, suppressed, pageVisible, motionEnabled, stopPhysicsLoop, applyBodyDom, clearTimer])
+  }, [activeRoomKey, pageMode, isBottomLedgeMode, enabled, suppressed, pageVisible, motionEnabled, stopPhysicsLoop, applyBodyDom, clearTimer, clearProfileClip])
 
   // Jump cleanly to a visible chat bubble top edge (or safe chat-room bottom ledge)
   const hopToChatRoomSpot = useCallback(({ preferNewest = false, quiet = false } = {}) => {
@@ -814,13 +1028,161 @@ function JdlxBuddy({
     return true
   }, [messagesContainerRef, motionEnabled, startPhysicsLoop, sayFromPool, clearTimer])
 
+  const getSurfaceLinePool = useCallback((feature, el = null) => {
+    if (feature === 'vibe_track') {
+      if (el?.dataset?.playing === 'true') return 'grid_vibe_playing'
+      if (el?.dataset?.provider === 'youtube') return 'grid_vibe_video'
+      return 'grid_vibe_track'
+    }
+    if (feature === 'vibe_spotlight') return 'grid_vibe_spot'
+    if (feature === 'vibe_library') return 'grid_vibe_library'
+    if (feature === 'vibe_listen') return 'grid_vibe_listen'
+    return 'grid_card_sit'
+  }, [])
+
+  const getSearchLinePool = useCallback((category) => {
+    if (category === 'music') return 'search_music'
+    if (category === 'messages') return 'search_messages'
+    if (category === 'chats') return 'search_chats'
+    if (category === 'people') return 'search_people'
+    if (category === 'memories') return 'search_memories'
+    if (category === 'settings') return 'search_settings'
+    return 'search_generic'
+  }, [])
+
+  const hopToSurface = useCallback((surface, {
+    pose = 'sit_perch',
+    speak = false,
+    quiet = false,
+    isGuide = false,
+  } = {}) => {
+    const body = bodyRef.current
+    if (!body || !surface?.el || !surface?.seat || body.dragging || isThrownRef.current || body.stunState !== 'none') {
+      return false
+    }
+    perchedBubbleRef.current = null
+    typingAnticRef.current = null
+    const record = {
+      el: surface.el,
+      scroller: surface.scroller || resolveScrollContainer(surface.el),
+      kind: surface.kind,
+      feature: surface.feature,
+      offsetX: Number.isFinite(surface.offsetX) ? surface.offsetX : surface.seat.x - surface.rect.left,
+      anchorMode: surface.seat.anchorMode || 'top',
+      avoidTopRightPx: surface.avoidTopRightPx || 18,
+    }
+    if (isGuide) guideTargetRef.current = record
+    else perchedSurfaceRef.current = record
+
+    onShelfRef.current = true
+    setOnShelf(true)
+    if (!isGuide && !searchActiveRef.current) setPersonaPose(quiet ? 'sit_perch' : pose)
+    if (motionEnabled) {
+      launchJumpTo(body, surface.seat.x, surface.seat.y, {
+        arcHeight: Math.min(54, Math.max(20, Math.abs(body.y - surface.seat.y) * 0.25)),
+        floorYAfter: surface.seat.y,
+        crouchSec: 0.06,
+      })
+      if (Math.abs(surface.seat.x - body.x) < 6) {
+        body.facing = surface.seat.facing
+        if (lastFacingRef.current !== body.facing) {
+          lastFacingRef.current = body.facing
+          setFacing(body.facing)
+        }
+      }
+      startPhysicsLoop()
+    } else {
+      body.x = surface.seat.x
+      body.y = surface.seat.y
+      body.floorY = surface.seat.y
+      body.onGround = true
+      body.facing = surface.seat.facing
+      if (lastFacingRef.current !== body.facing) {
+        lastFacingRef.current = body.facing
+        setFacing(body.facing)
+      }
+      applyBodyDom()
+    }
+    if (isGuide) syncSpotlightDom()
+    if (speak && !quiet) {
+      const pool = getSurfaceLinePool(surface.feature, surface.el)
+      clearTimer('surfaceSay')
+      timersRef.current.surfaceSay = setTimeout(() => {
+        timersRef.current.surfaceSay = null
+        if (!isThrownRef.current && bodyRef.current?.stunState === 'none' && !searchActiveRef.current) {
+          sayFromPool(pool, 2100)
+        }
+      }, motionEnabled ? 580 : 120)
+    }
+    return true
+  }, [motionEnabled, startPhysicsLoop, applyBodyDom, syncSpotlightDom, getSurfaceLinePool, sayFromPool, clearTimer])
+
+  const hopToAnyGridCard = useCallback(({ preferCurrentTrack = false, speak = false, quiet = false } = {}) => {
+    if (typeof document === 'undefined' || !motionEnabled || isQuietMode || isLoginMode) return false
+    const body = bodyRef.current
+    if (!body || body.dragging || isThrownRef.current || body.stunState !== 'none') return false
+    const vv = readViewportMetrics()
+    const surfaces = collectBuddySurfaces(document, {
+      pageMode,
+      isVibeRoute: isVibeMode,
+      viewport: vv,
+      roomBottom: layoutRef.current.roomBottom,
+      spriteSize: spriteSizeRef.current,
+    })
+    const pick = pickAutonomousSurface(surfaces, {
+      currentEl: perchedSurfaceRef.current?.el || null,
+      preferCurrentTrack,
+    })
+    if (!pick) return false
+    const pose = preferCurrentTrack && pick.isCurrent ? 'idle' : (pick.feature === 'vibe_spotlight' ? 'sit_perch' : (Math.random() < 0.68 ? 'sit_perch' : 'peek'))
+    return hopToSurface(pick, { pose, speak, quiet })
+  }, [motionEnabled, isQuietMode, isLoginMode, pageMode, isVibeMode, hopToSurface])
+
   // Register return-after-toss callback
   returnAfterTossRef.current = () => {
     const body = bodyRef.current
     const lay = layoutRef.current
     if (!body || body.dragging || body.stunState !== 'none') return
+    if (searchActiveRef.current || guideTargetRef.current) return
+    if (profileOpenRef.current) {
+      const dialogEl = document.querySelector('[data-buddy-profile-dialog="true"]')
+      const cardEl = document.querySelector('[data-buddy-profile-card="true"]')
+      const avatarEl = document.querySelector('[data-buddy-profile-avatar="true"]')
+      const metaEl = document.querySelector('[data-buddy-profile-meta="true"]')
+      const vv = readViewportMetrics()
+      const dest = computeProfilePerchSpot({
+        avatarRect: avatarEl?.getBoundingClientRect?.() || null,
+        cardRect: cardEl?.getBoundingClientRect?.() || null,
+        contentRight: metaEl ? measureProfileMetaRight(metaEl) : null,
+        dialogRect: dialogEl?.getBoundingClientRect?.() || null,
+        viewport: vv,
+        spriteSize: spriteSizeRef.current,
+      })
+      profileAnchorRef.current = { anchorMode: dest.anchorMode, avatarEl, cardEl, metaEl, dialogEl }
+      setPersonaPose(dest.anchorMode === 'profile_card_right' ? 'idle' : 'sit_perch')
+      launchJumpTo(body, dest.x, dest.y, {
+        arcHeight: Math.min(48, Math.max(24, Math.abs(body.y - dest.y) * 0.2)),
+        floorYAfter: dest.y,
+        crouchSec: 0.07,
+      })
+      startPhysicsLoop()
+      return
+    }
     if (chatRoomActiveRef.current && roamingEnabled) {
       hopToChatRoomSpot()
+      return
+    }
+    if (isVibeMode && roamingEnabled) {
+      if (hopToAnyGridCard({ preferCurrentTrack: vibeStatus === 'playing', quiet: true })) return
+      onShelfRef.current = false
+      setOnShelf(false)
+      setPersonaPose('idle')
+      launchJumpTo(body, clamp(lay.perchX, lay.minX, lay.maxX), lay.roamY, {
+        arcHeight: Math.min(48, Math.max(24, Math.abs(body.y - lay.roamY) * 0.2)),
+        floorYAfter: lay.roamY,
+        crouchSec: 0.08,
+      })
+      startPhysicsLoop()
       return
     }
     if (isChatMode && !isBottomLedgeMode) {
@@ -845,7 +1207,8 @@ function JdlxBuddy({
       return false
     }
     const topY = Math.max(8, lay.roomTop + 4)
-    const floorY = Math.max(topY + 130, lay.roomBottom - sz - 8)
+    const floorY = lay.roomBottom - sz - 8
+    if (floorY < topY + 130) return false
     const side = body.x + sz / 2 < (lay.roomLeft + lay.roomRight) / 2 ? 'left' : 'right'
     const wallX = side === 'left'
       ? Math.max(8, lay.roomLeft + 8)
@@ -857,7 +1220,8 @@ function JdlxBuddy({
     climbRef.current = { phase: 'falling', side, wallX, topY, floorY, kind: 'rope', phaseT: 0, targetHeaderX }
     setPersonaPose('ouch')
     body.floorY = floorY
-    body.moveMode = 'free'
+    body.moveMode = 'slip_fall'
+    body.wasThrown = false
     body.onGround = false
     body.vx = side === 'left' ? 36 : -36
     body.vy = 25
@@ -996,7 +1360,7 @@ function JdlxBuddy({
     const r = compEl.getBoundingClientRect()
     const sz = spriteSizeRef.current
     if (r.top < vv.top + sz + 12 || r.top > vv.top + vv.h) return
-    const rimY = Math.round(r.top - sz + 5)
+    const rimY = buddyFloorY(layoutRef.current.roomBottom, sz)
     if (body.y < r.top - sz - 24 || body.y > rimY || wallPeekRef.current) {
       clearTimer('wallPeekWalk')
       clearTimer('headerSlip')
@@ -1212,6 +1576,809 @@ function JdlxBuddy({
     }
   }, [chatRoomActive, activeRoomKey, enabled, suppressed, pageVisible, messagesContainerRef, roamingEnabled, hopToChatRoomSpot, applyBodyDom, clearTimer])
 
+  // Passive scroll sync for ANY perched grid card, search bar, or guided option (0 re-renders!)
+  useEffect(() => {
+    if (!enabled || suppressed || !pageVisible) return undefined
+
+    const syncActiveAnchor = () => {
+      syncSpotlightDom()
+      const body = bodyRef.current
+      if (!body || body.dragging || isThrownRef.current || body.stunState !== 'none') return
+      const vv = readViewportMetrics()
+      const sz = spriteSizeRef.current
+      const roomBottom = layoutRef.current.roomBottom
+
+      // 1. Active guided hint target takes highest visual anchor priority
+      const guide = guideTargetRef.current
+      if (guide?.el) {
+        if (!isElementVisibleForBuddy(guide.el, { minWidth: 20, minHeight: 16 })) {
+          syncSpotlightDom()
+          return
+        }
+        const rect = guide.el.getBoundingClientRect()
+        const bounds = getElementClipBounds(guide.el, vv, roomBottom)
+        if (rect.bottom <= bounds.top + 6 || rect.top >= bounds.bottom - 6) {
+          syncSpotlightDom()
+          return
+        }
+        const seat = computeSurfacePerchSeat(rect, {
+          kind: guide.kind,
+          feature: guide.feature,
+          viewport: vv,
+          bounds,
+          spriteSize: sz,
+          avoidTopRightPx: guide.avoidTopRightPx || 18,
+        })
+        if (seat && body.onGround && body.moveMode !== 'jump_arc') {
+          if (Math.abs(body.x - seat.x) > 0.5 || Math.abs(body.y - seat.y) > 0.5) {
+            body.x = seat.x
+            body.y = seat.y
+            body.floorY = seat.y
+            body.facing = seat.facing
+            if (lastFacingRef.current !== seat.facing) {
+              lastFacingRef.current = seat.facing
+              setFacing(seat.facing)
+            }
+            applyBodyDom()
+          }
+        }
+        syncSpotlightDom()
+        return
+      }
+
+      // 2. Active search bar anchor keeps magnifying-glass Buddy beside/atop bar
+      const sess = searchSessionRef.current
+      if (sess?.shellEl) {
+        if (!isElementVisibleForBuddy(sess.shellEl, { minWidth: 20, minHeight: 16 })) {
+          syncSpotlightDom()
+          return
+        }
+        const rect = sess.shellEl.getBoundingClientRect()
+        const bounds = getElementClipBounds(sess.shellEl, vv, roomBottom)
+        const seat = computeSurfacePerchSeat(rect, {
+          kind: 'search',
+          feature: sess.category === 'music' ? 'vibe_search' : sess.category,
+          viewport: vv,
+          bounds,
+          spriteSize: sz,
+        })
+        if (seat && body.onGround && body.moveMode === 'idle') {
+          const nextX = seat.anchorMode === 'top' && sess.lastLen > 0
+            ? computeSearchScanX(rect, sess.lastLen, {
+              feature: sess.category === 'music' ? 'vibe_search' : sess.category,
+              viewport: vv,
+              bounds,
+              spriteSize: sz,
+            }) ?? seat.x
+            : seat.x
+          if (Math.abs(body.x - nextX) > 0.5 || Math.abs(body.y - seat.y) > 0.5) {
+            body.x = nextX
+            body.y = seat.y
+            body.floorY = seat.y
+            applyBodyDom()
+          }
+        }
+        syncSpotlightDom()
+        return
+      }
+
+      // 3. Autonomous / manually dropped grid card perch (Vibe cards, Spotlight, Info cards, etc.)
+      const perch = perchedSurfaceRef.current
+      if (!perch?.el) {
+        // 4. Profile & Settings anchor: stay glued to Profile bars, inputs, cards, or modal rim on scroll!
+        const pa = profileAnchorRef.current
+        if (profileOpenRef.current && pa && !profileEmergeRef.current) {
+          const dlg = pa.dialogEl?.isConnected ? pa.dialogEl : document.querySelector('[data-buddy-profile-dialog="true"]')
+          const dlgRect = dlg?.getBoundingClientRect?.() || null
+          if (!dlgRect) return
+          if (pa.anchorMode === 'profile_surface' && pa.el) {
+            const targetVisible = pa.el.isConnected && isElementVisibleForBuddy(pa.el, { minWidth: 24, minHeight: 20 })
+            if (targetVisible) {
+              const r = pa.el.getBoundingClientRect()
+              const scrollerRect = pa.scrollable && pa.scroller?.isConnected ? pa.scroller.getBoundingClientRect() : dlgRect
+              const inView = !pa.scrollable || (r.top >= scrollerRect.top + 4 && r.top <= scrollerRect.bottom - 10)
+              if (inView) {
+                const seat = computeProfileSurfaceSeat(r, {
+                  feature: pa.feature,
+                  preferX: r.left + (Number.isFinite(pa.offsetX) ? pa.offsetX : 12),
+                  avoidTopRightPx: pa.avoidTopRightPx || 16,
+                  viewport: vv,
+                  spriteSize: sz,
+                })
+                if (seat && body.onGround && body.moveMode === 'idle') {
+                  if (Math.abs(body.x - seat.x) > 0.5 || Math.abs(body.y - seat.y) > 0.5) {
+                    body.x = seat.x
+                    body.y = seat.y
+                    body.floorY = seat.y
+                    applyBodyDom()
+                  }
+                }
+                return
+              }
+            }
+            // Bar scrolled out of view or detached -> hop cleanly onto golden modal rim!
+            const rimSpot = computeProfilePerchSpot({ dialogRect: dlgRect, viewport: vv, spriteSize: sz })
+            profileAnchorRef.current = { ...pa, anchorMode: rimSpot.anchorMode, feature: rimSpot.anchorMode, el: dlg, dialogEl: dlg }
+            if (motionEnabled && body.onGround) {
+              setPersonaPose('sit_perch')
+              launchJumpTo(body, rimSpot.x, rimSpot.y, { arcHeight: 34, floorYAfter: rimSpot.y, crouchSec: 0.05 })
+              startPhysicsLoop()
+            } else {
+              body.x = rimSpot.x
+              body.y = rimSpot.y
+              body.floorY = rimSpot.y
+              applyBodyDom()
+            }
+            return
+          }
+          if (pa.anchorMode === 'profile_card_right' && pa.cardEl?.isConnected && pa.avatarEl?.isConnected) {
+            const cardRect = pa.cardEl.getBoundingClientRect()
+            const scroller = resolveScrollContainer(pa.cardEl)
+            const sRect = scroller?.getBoundingClientRect?.() || dlgRect
+            if (cardRect.top >= sRect.top - 8 && cardRect.bottom <= sRect.bottom + 8) {
+              const spot = computeProfilePerchSpot({
+                avatarRect: pa.avatarEl.getBoundingClientRect(),
+                cardRect,
+                contentRight: pa.metaEl?.isConnected ? measureProfileMetaRight(pa.metaEl) : null,
+                dialogRect: dlgRect,
+                viewport: vv,
+                spriteSize: sz,
+              })
+              if (spot.anchorMode === 'profile_card_right' && body.onGround && body.moveMode === 'idle') {
+                if (Math.abs(body.x - spot.x) > 0.5 || Math.abs(body.y - spot.y) > 0.5) {
+                  body.x = spot.x
+                  body.y = spot.y
+                  body.floorY = spot.y
+                  applyBodyDom()
+                }
+                return
+              }
+            }
+            // Scrolled past the Profile Hero Card -> smoothly hop up onto the modal rim!
+            const rimSpot = computeProfilePerchSpot({ dialogRect: dlgRect, viewport: vv, spriteSize: sz })
+            profileAnchorRef.current = { ...pa, anchorMode: rimSpot.anchorMode, dialogEl: dlg }
+            if (motionEnabled && body.onGround) {
+              setPersonaPose('sit_perch')
+              launchJumpTo(body, rimSpot.x, rimSpot.y, { arcHeight: 34, floorYAfter: rimSpot.y, crouchSec: 0.05 })
+              startPhysicsLoop()
+            } else {
+              body.x = rimSpot.x
+              body.y = rimSpot.y
+              body.floorY = rimSpot.y
+              applyBodyDom()
+            }
+            return
+          }
+          const spot = computeProfilePerchSpot({ dialogRect: dlgRect, viewport: vv, spriteSize: sz })
+          if (body.onGround && body.moveMode === 'idle' && (Math.abs(body.x - spot.x) > 0.5 || Math.abs(body.y - spot.y) > 0.5)) {
+            body.x = spot.x
+            body.y = spot.y
+            body.floorY = spot.y
+            applyBodyDom()
+          }
+        }
+        return
+      }
+      if (!perch.el.isConnected || !isElementVisibleForBuddy(perch.el, { minWidth: sz + 16, minHeight: 28 })) {
+        perchedSurfaceRef.current = null
+        if (roamingEnabled && !isQuietMode && !isLoginMode && !chatRoomActiveRef.current) {
+          if (!hopToAnyGridCard({ preferCurrentTrack: vibeStatus === 'playing', quiet: true })) {
+            returnAfterTossRef.current?.()
+          }
+        }
+        return
+      }
+      const rect = perch.el.getBoundingClientRect()
+      const bounds = getElementClipBounds(perch.el, vv, roomBottom)
+      if (rect.top < bounds.top + sz * 0.58 || rect.top > bounds.bottom - 14) {
+        perchedSurfaceRef.current = null
+        if (roamingEnabled && !isQuietMode && !isLoginMode && !chatRoomActiveRef.current) {
+          if (!hopToAnyGridCard({ preferCurrentTrack: vibeStatus === 'playing', quiet: true })) {
+            returnAfterTossRef.current?.()
+          }
+        }
+        return
+      }
+      const safeMaxCardX = Math.max(rect.left + 6, rect.right - sz - Math.max(8, perch.avoidTopRightPx || 16))
+      const nextX = Math.round(clamp(clamp(rect.left + perch.offsetX, rect.left + 6, safeMaxCardX), bounds.left + 6, Math.max(bounds.left + 6, bounds.right - sz - 6)))
+      const nextY = Math.round(clamp(rect.top - sz + 6, bounds.top + 4, Math.max(bounds.top + 4, bounds.bottom - sz - 6)))
+      if (body.onGround && body.moveMode !== 'jump_arc' && (Math.abs(body.x - nextX) > 0.5 || Math.abs(body.y - nextY) > 0.5)) {
+        body.x = nextX
+        body.y = nextY
+        body.floorY = nextY
+        applyBodyDom()
+      }
+    }
+
+    const scheduleSurface = oncePerFrame(syncActiveAnchor)
+    syncSurfaceRef.current = scheduleSurface
+    const onAnyScroll = () => {
+      if (perchedSurfaceRef.current || guideTargetRef.current || searchSessionRef.current || profileAnchorRef.current) {
+        scheduleSurface()
+      }
+    }
+    window.addEventListener('scroll', onAnyScroll, { passive: true, capture: true })
+    window.addEventListener('resize', onAnyScroll, { passive: true })
+    return () => {
+      window.removeEventListener('scroll', onAnyScroll, { capture: true })
+      window.removeEventListener('resize', onAnyScroll)
+      syncSurfaceRef.current = null
+      scheduleSurface.cancel()
+    }
+  }, [enabled, suppressed, pageVisible, roamingEnabled, isQuietMode, isLoginMode, vibeStatus, motionEnabled, hopToAnyGridCard, applyBodyDom, syncSpotlightDom, startPhysicsLoop])
+
+  // Profile & Settings modal: Buddy pops out from BEHIND the profile image with
+  // real spring physics + clip-path mask, waves, and leaps onto a clear spot!
+  const startProfileAvatarEmerge = useCallback((sayLand = true) => {
+    clearTimer('profileWait')
+    if (!enabled || suppressed || !pageVisible || !profileOpenRef.current) return
+    let attempts = 0
+    const tryStart = () => {
+      if (!profileOpenRef.current || !enabled || suppressed || !pageVisible) return
+      const body = bodyRef.current
+      if (!body || body.dragging || body.stunState !== 'none') return
+      const dialogEl = document.querySelector('[data-buddy-profile-dialog="true"]')
+      const useBigAvatar = profileTabRef.current === 'profile'
+      const avatarEl = useBigAvatar
+        ? (document.querySelector('[data-buddy-profile-avatar="true"]') || document.querySelector('[data-buddy-profile-header-avatar="true"]'))
+        : document.querySelector('[data-buddy-profile-header-avatar="true"]')
+      const cardEl = useBigAvatar ? document.querySelector('[data-buddy-profile-card="true"]') : null
+      const metaEl = useBigAvatar ? document.querySelector('[data-buddy-profile-meta="true"]') : null
+      if ((!dialogEl || !avatarEl) && attempts < 14) {
+        attempts += 1
+        timersRef.current.profileWait = setTimeout(tryStart, 45)
+        return
+      }
+      if (!dialogEl || !avatarEl) return
+      const avRect = avatarEl.getBoundingClientRect()
+      if (avRect.height < 28 && attempts < 14) {
+        attempts += 1
+        timersRef.current.profileWait = setTimeout(tryStart, 45)
+        return
+      }
+      const sz = spriteSizeRef.current
+      perchedSurfaceRef.current = null
+      perchedBubbleRef.current = null
+      guideTargetRef.current = null
+      typingAnticRef.current = null
+      climbRef.current = null
+      wallPeekRef.current = false
+      isThrownRef.current = false
+      setClimbProp(null)
+      setHighlightTarget(null)
+      onShelfRef.current = true
+      setOnShelf(true)
+
+      if (!motionEnabled) {
+        clearProfileClip()
+        const vv = readViewportMetrics()
+        const dest = computeProfilePerchSpot({
+          avatarRect: avRect,
+          cardRect: cardEl?.getBoundingClientRect?.() || null,
+          contentRight: metaEl ? measureProfileMetaRight(metaEl) : null,
+          dialogRect: dialogEl.getBoundingClientRect(),
+          viewport: vv,
+          spriteSize: sz,
+        })
+        profileAnchorRef.current = { anchorMode: dest.anchorMode, avatarEl, cardEl, metaEl, dialogEl }
+        body.x = dest.x
+        body.y = dest.y
+        body.floorY = dest.y
+        body.onGround = true
+        body.facing = dest.facing
+        applyBodyDom()
+        setPersonaPose(dest.anchorMode === 'profile_card_right' ? 'idle' : 'sit_perch')
+        sayFromPool('profile_emerge', 2200)
+        return
+      }
+
+      // Tuck Buddy directly behind the avatar's top border, then spring UP!
+      const startX = Math.round(avRect.left + avRect.width / 2 - sz / 2)
+      const startY = Math.round(avRect.top + 8)
+      body.x = startX
+      body.y = startY
+      body.vx = 0
+      body.vy = 0
+      body.floorY = startY
+      body.moveMode = 'idle'
+      body.onGround = true
+      body.facing = 'right'
+      body.scaleX = 1
+      body.scaleY = 1
+      body.tiltDeg = 0
+      if (lastFacingRef.current !== 'right') {
+        lastFacingRef.current = 'right'
+        setFacing('right')
+      }
+      setPersonaPose('peek')
+      profileAnchorRef.current = null
+      profileEmergeRef.current = {
+        phase: 'rising',
+        avatarEl,
+        cardEl,
+        metaEl,
+        dialogEl,
+        springVy: 0,
+        holdT: 0,
+        dest: null,
+        sayLand,
+      }
+      applyBodyDom()
+      applyAvatarClip(avRect.top)
+      startPhysicsLoop()
+    }
+    // Wait briefly for ProfileSettingsModal entrance sheet animation to settle so avatar coordinates are crisp
+    timersRef.current.profileWait = setTimeout(tryStart, 220)
+  }, [enabled, suppressed, pageVisible, motionEnabled, clearTimer, clearProfileClip, applyBodyDom, applyAvatarClip, startPhysicsLoop, sayFromPool])
+
+  useEffect(() => {
+    if (profileOpen && enabled && !suppressed && pageVisible) {
+      prevProfileTabRef.current = profileTab
+      startProfileAvatarEmerge(true)
+      return () => {
+        clearTimer('profileWait')
+        profileEmergeRef.current = null
+        profileAnchorRef.current = null
+        clearProfileClip()
+      }
+    }
+    clearTimer('profileWait')
+    if (profileEmergeRef.current || profileAnchorRef.current) {
+      profileEmergeRef.current = null
+      profileAnchorRef.current = null
+      clearProfileClip()
+      isThrownRef.current = false
+      const body = bodyRef.current
+      const lay = layoutRef.current
+      if (body && !body.dragging && body.stunState === 'none') {
+        if (chatRoomActiveRef.current) {
+          hopToChatRoomSpot({ quiet: true })
+        } else if (isVibeMode) {
+          if (!hopToAnyGridCard({ preferCurrentTrack: vibeStatus === 'playing', quiet: true })) {
+            body.x = clamp(lay.perchX, lay.minX, lay.maxX)
+            body.y = lay.roamY
+            body.floorY = lay.roamY
+            applyBodyDom()
+          }
+        } else {
+          onShelfRef.current = false
+          setOnShelf(false)
+          setPersonaPose('peek')
+          if (motionEnabled) {
+            launchJumpTo(body, lay.perchX, lay.perchY, {
+              arcHeight: Math.min(48, Math.max(24, Math.abs(body.y - lay.perchY) * 0.2)),
+              floorYAfter: lay.perchY,
+              crouchSec: 0.06,
+            })
+            startPhysicsLoop()
+          } else {
+            body.x = lay.perchX
+            body.y = lay.perchY
+            body.floorY = lay.perchY
+            applyBodyDom()
+          }
+        }
+      }
+    }
+    return undefined
+  }, [profileOpen, enabled, suppressed, pageVisible]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // React smoothly when switching tabs inside Profile & Settings (Profile / Settings / Security)
+  useEffect(() => {
+    if (!profileOpen || !enabled || suppressed || !pageVisible) {
+      prevProfileTabRef.current = profileTab
+      return undefined
+    }
+    const prevTab = prevProfileTabRef.current
+    prevProfileTabRef.current = profileTab
+    if (prevTab === profileTab) return undefined
+    if (searchSessionRef.current) return undefined
+
+    if (profileTab === 'profile') {
+      startProfileAvatarEmerge(false)
+      return undefined
+    }
+
+    profileEmergeRef.current = null
+    clearProfileClip()
+    const body = bodyRef.current
+    if (!body || body.dragging || body.stunState !== 'none') return undefined
+    const dialogEl = document.querySelector('[data-buddy-profile-dialog="true"]')
+    const vv = readViewportMetrics()
+    const spot = computeProfilePerchSpot({
+      dialogRect: dialogEl?.getBoundingClientRect?.() || null,
+      viewport: vv,
+      spriteSize: spriteSizeRef.current,
+    })
+    profileAnchorRef.current = { anchorMode: spot.anchorMode, dialogEl, avatarEl: null, cardEl: null, metaEl: null }
+    setPersonaPose(profileTab === 'security' ? 'think' : 'sit_perch')
+    if (motionEnabled) {
+      launchJumpTo(body, spot.x, spot.y, {
+        arcHeight: Math.min(44, Math.max(20, Math.abs(body.y - spot.y) * 0.24)),
+        floorYAfter: spot.y,
+        crouchSec: 0.05,
+      })
+      startPhysicsLoop()
+    } else {
+      body.x = spot.x
+      body.y = spot.y
+      body.floorY = spot.y
+      applyBodyDom()
+    }
+    sayFromPool(profileTab === 'security' ? 'profile_security' : 'profile_settings', 2100)
+    return undefined
+  }, [profileOpen, profileTab, enabled, suppressed, pageVisible, motionEnabled, startProfileAvatarEmerge, clearProfileClip, applyBodyDom, startPhysicsLoop, sayFromPool])
+
+  // Celebrate joyfully with a spin-hop & sparkles when the user switches Buddy's outfit!
+  const currentCostumeId = prefs?.costumeId || 'classic_gold'
+  useEffect(() => {
+    const prev = prevCostumeIdRef.current
+    prevCostumeIdRef.current = currentCostumeId
+    if (prev === currentCostumeId || !enabled || suppressed || !pageVisible) return undefined
+    const body = bodyRef.current
+    if (!body || body.dragging || body.stunState !== 'none') return undefined
+    if (motionEnabled && !profileEmergeRef.current) {
+      applyVerticalHop(body, -210, { spin: true })
+      emitParticles('sparkle', body.x + spriteSizeRef.current / 2, body.y + spriteSizeRef.current / 2, 7)
+      startPhysicsLoop()
+    }
+    const pool = currentCostumeId === 'obsidian_night'
+      ? 'outfit_obsidian'
+      : currentCostumeId === 'mint_chill'
+        ? 'outfit_mint'
+        : 'outfit_gold'
+    triggerHaptic('light')
+    sayFromPool(pool, 2500)
+    return undefined
+  }, [currentCostumeId, enabled, suppressed, pageVisible, motionEnabled, emitParticles, startPhysicsLoop, sayFromPool])
+
+  // Cute human-like reactions when focusing/typing in Profile Name, Username, or Bio bars!
+  // Privacy-safe: inspects ONLY static field enum & numeric `value.length` (zero text read).
+  useEffect(() => {
+    if (!profileOpen || !enabled || suppressed || !pageVisible) return undefined
+    let lastTypingSayAt = 0
+    let lastField = null
+    let lastLen = 0
+
+    const reactToField = (inputEl, { fromInput = false } = {}) => {
+      const field = resolveProfileFieldFocus(inputEl)
+      if (!field) return
+      const body = bodyRef.current
+      if (!body || body.dragging || body.stunState !== 'none') return
+      const wrapper = inputEl.closest?.(`[data-buddy-surface="${field}"]`) || inputEl
+      if (!isElementVisibleForBuddy(wrapper, { minWidth: 24, minHeight: 20 })) return
+      const dialogEl = document.querySelector('[data-buddy-profile-dialog="true"]')
+      const scroller = dialogEl?.querySelector?.('.overflow-y-auto') || null
+      const vv = readViewportMetrics()
+      const sz = spriteSizeRef.current
+      const rect = wrapper.getBoundingClientRect()
+      const len = Number(inputEl.value?.length) || 0
+
+      if (!fromInput || lastField !== field) {
+        const seat = computeProfileSurfaceSeat(rect, {
+          feature: field,
+          avoidTopRightPx: 14,
+          viewport: vv,
+          spriteSize: sz,
+        })
+        if (!seat) return
+        profileEmergeRef.current = null
+        clearProfileClip()
+        isThrownRef.current = false
+        lastField = field
+        lastLen = len
+        profileAnchorRef.current = {
+          anchorMode: 'profile_surface',
+          el: wrapper,
+          dialogEl,
+          scroller,
+          feature: field,
+          offsetX: seat.offsetX,
+          avoidTopRightPx: 14,
+          scrollable: true,
+        }
+        onShelfRef.current = true
+        setOnShelf(true)
+        setPersonaPose('inspect_type')
+        if (motionEnabled) {
+          launchJumpTo(body, seat.x, seat.y, {
+            arcHeight: Math.min(44, Math.max(18, Math.abs(body.y - seat.y) * 0.25)),
+            floorYAfter: seat.y,
+            crouchSec: 0.05,
+          })
+          emitParticles('sparkle', seat.x + sz / 2, seat.y + sz / 2, 3)
+          startPhysicsLoop()
+        } else {
+          body.x = seat.x
+          body.y = seat.y
+          body.floorY = seat.y
+          body.onGround = true
+          applyBodyDom()
+        }
+        const now = Date.now()
+        if (now - lastTypingSayAt > 2500) {
+          lastTypingSayAt = now
+          sayFromPool(getProfileSurfaceLinePool(field), 2400)
+        }
+        return
+      }
+
+      if (len === lastLen) return
+      lastLen = len
+      // Gentle physical glance along the field rim driven purely by numeric length
+      if (motionEnabled && body.onGround && body.moveMode !== 'jump_arc') {
+        const ratio = ((len % 16) <= 8 ? (len % 16) / 8 : (16 - (len % 16)) / 8)
+        const minFieldX = rect.left + 12
+        const maxFieldX = Math.max(minFieldX, rect.right - sz - 14)
+        const scanX = Math.round(minFieldX + (maxFieldX - minFieldX) * (0.18 + ratio * 0.78))
+        if (Math.abs(scanX - body.x) > 12) {
+          const clampedY = computeProfileSurfaceSeat(rect, { feature: field, preferX: scanX, avoidTopRightPx: 14, viewport: vv, spriteSize: sz })?.y ?? body.floorY
+          startMoveTo(body, scanX, 'walk', clampedY)
+          startPhysicsLoop()
+        }
+        if (profileAnchorRef.current?.feature === field) {
+          profileAnchorRef.current.offsetX = scanX - rect.left
+        }
+      }
+      const now = Date.now()
+      if (len > 0 && now - lastTypingSayAt > 7500) {
+        lastTypingSayAt = now
+        sayFromPool(getProfileSurfaceLinePool(field, { typing: true }), 2200)
+      }
+    }
+
+    const onFocusIn = (e) => reactToField(e.target)
+    const onInput = (e) => reactToField(e.target, { fromInput: true })
+    document.addEventListener('focusin', onFocusIn, true)
+    document.addEventListener('input', onInput, true)
+    return () => {
+      document.removeEventListener('focusin', onFocusIn, true)
+      document.removeEventListener('input', onInput, true)
+    }
+  }, [profileOpen, enabled, suppressed, pageVisible, motionEnabled, clearProfileClip, applyBodyDom, emitParticles, startPhysicsLoop, sayFromPool])
+
+  // Global search-bar magnifying glass reaction (ANY search bar anywhere in the app!)
+  // Privacy-safe: inspects ONLY static category enum & numeric `el.value.length`.
+  useEffect(() => {
+    if (!enabled || suppressed || !pageVisible || isQuietMode) return undefined
+
+    const endSearchSession = (delayMs = 1100) => {
+      clearTimer('searchBlur')
+      clearTimer('searchResultCheck')
+      timersRef.current.searchBlur = setTimeout(() => {
+        timersRef.current.searchBlur = null
+        const activeEl = document.activeElement
+        if (activeEl && isSearchInputElement(activeEl)) return
+        searchSessionRef.current = null
+        setSearchActive(false)
+        if (!guideTargetRef.current) setHighlightTarget(null)
+        if (!activeHint && !perchedSurfaceRef.current && !perchedBubbleRef.current && !isThrownRef.current && bodyRef.current?.stunState === 'none') {
+          if (isVibeMode) {
+            hopToAnyGridCard({ preferCurrentTrack: vibeStatus === 'playing', quiet: true })
+          } else if (!chatRoomActiveRef.current && !isBottomLedgeMode) {
+            returnAfterTossRef.current?.()
+          }
+        }
+      }, delayMs)
+    }
+
+    const inspectVibeSearchOutcome = (session) => {
+      if (!session || session.category !== 'music' || session.lastLen <= 0 || session.resultChecked) return
+      clearTimer('searchResultCheck')
+      timersRef.current.searchResultCheck = setTimeout(() => {
+        timersRef.current.searchResultCheck = null
+        const cur = searchSessionRef.current
+        if (!cur || cur !== session || cur.lastLen <= 0) return
+        const spinning = Boolean(document.querySelector('.jdlx-vibe-page .vd-search-spin'))
+        if (spinning) {
+          inspectVibeSearchOutcome(session)
+          return
+        }
+        cur.resultChecked = true
+        const count = document.querySelectorAll('.jdlx-vibe-page .vd-track').length
+        const emptyNotice = Boolean(document.querySelector('.jdlx-vibe-page .vd-notice'))
+        const b = bodyRef.current
+        if (!b || b.dragging || isThrownRef.current || b.stunState !== 'none') return
+        if (count > 0 && !emptyNotice) {
+          if (motionEnabled) {
+            applyVerticalHop(b, -150)
+            emitParticles('sparkle', b.x + spriteSizeRef.current / 2, b.y + spriteSizeRef.current / 2, 5)
+            startPhysicsLoop()
+          }
+          sayFromPool('search_found', 2000)
+        } else if (emptyNotice || count === 0) {
+          sayFromPool('search_empty', 2400)
+        }
+      }, 650)
+    }
+
+    const engageSearch = (inputEl, { fromInput = false, submitted = false } = {}) => {
+      if (!isSearchInputElement(inputEl)) return
+      const shellEl = getSearchContainerElement(inputEl)
+      if (!shellEl || !isElementVisibleForBuddy(shellEl, { minWidth: 24, minHeight: 20 })) return
+      const body = bodyRef.current
+      if (!body || body.dragging || isThrownRef.current || body.stunState !== 'none') return
+
+      clearTimer('searchBlur')
+      const len = Number(inputEl.value?.length) || 0
+      const category = classifySearchCategory(inputEl)
+      const featureKey = category === 'music' ? 'vibe_search' : category
+      const vv = readViewportMetrics()
+      const sz = spriteSizeRef.current
+      const rect = shellEl.getBoundingClientRect()
+      const bounds = getElementClipBounds(shellEl, vv, layoutRef.current.roomBottom)
+      const seat = computeSurfacePerchSeat(rect, {
+        kind: 'search',
+        feature: featureKey,
+        viewport: vv,
+        bounds,
+        spriteSize: sz,
+      })
+      if (!seat) return
+
+      const now = Date.now()
+      const existing = searchSessionRef.current
+      const sameBar = existing && existing.inputEl === inputEl
+      if (!sameBar) {
+        const session = {
+          inputEl,
+          shellEl,
+          scroller: bounds.scroller,
+          category,
+          anchorMode: seat.anchorMode,
+          lastLen: len,
+          lastSpeechAt: now,
+          resultChecked: false,
+          hadInput: len > 0,
+        }
+        searchSessionRef.current = session
+        perchedSurfaceRef.current = null
+        perchedBubbleRef.current = null
+        typingAnticRef.current = null
+        setSearchActive(true)
+        setHighlightTarget({ kind: 'search', feature: featureKey })
+        onShelfRef.current = true
+        setOnShelf(true)
+        const targetX = seat.anchorMode === 'top' && len > 0
+          ? computeSearchScanX(rect, len, { feature: featureKey, viewport: vv, bounds, spriteSize: sz }) ?? seat.x
+          : seat.x
+        if (motionEnabled) {
+          launchJumpTo(body, targetX, seat.y, {
+            arcHeight: Math.min(46, Math.max(16, Math.abs(body.y - seat.y) * 0.25)),
+            floorYAfter: seat.y,
+            crouchSec: 0.05,
+          })
+          emitParticles('sparkle', targetX + sz / 2, seat.y + sz / 2, 4)
+          startPhysicsLoop()
+        } else {
+          body.x = targetX
+          body.y = seat.y
+          body.floorY = seat.y
+          body.onGround = true
+          body.facing = seat.facing
+          applyBodyDom()
+        }
+        syncSpotlightDom()
+        sayFromPool(getSearchLinePool(category), 2500)
+        if (category === 'music' && len > 0) inspectVibeSearchOutcome(session)
+        return
+      }
+
+      // Already watching this exact search bar: sweep magnifying glass with real physics!
+      existing.shellEl = shellEl
+      existing.anchorMode = seat.anchorMode
+      if (len > 0) {
+        existing.hadInput = true
+        if (len !== existing.lastLen) existing.resultChecked = false
+      }
+      existing.lastLen = len
+      if (!searchActiveRef.current) setSearchActive(true)
+      syncSpotlightDom()
+
+      if (fromInput && len > 0 && seat.anchorMode === 'top' && motionEnabled && body.onGround && body.moveMode !== 'jump_arc') {
+        const scanX = computeSearchScanX(rect, len, { feature: featureKey, viewport: vv, bounds, spriteSize: sz })
+        if (scanX != null && Math.abs(scanX - body.x) > 10) {
+          startMoveTo(body, scanX, 'walk', seat.y)
+          startPhysicsLoop()
+        }
+      }
+      if (fromInput && len > 0 && now - existing.lastSpeechAt > 8500) {
+        existing.lastSpeechAt = now
+        sayFromPool(getSearchLinePool(category), 2100)
+      }
+      if ((fromInput || submitted) && category === 'music' && len > 0) {
+        inspectVibeSearchOutcome(existing)
+      }
+      if (submitted && len > 0 && category !== 'music' && motionEnabled) {
+        applyVerticalHop(body, -135)
+        emitParticles('sparkle', body.x + sz / 2, body.y + sz / 2, 4)
+        startPhysicsLoop()
+        sayFromPool('search_found', 1800)
+      }
+    }
+
+    const onFocusIn = (e) => {
+      if (isSearchInputElement(e.target)) engageSearch(e.target)
+    }
+    const onInput = (e) => {
+      if (isSearchInputElement(e.target)) engageSearch(e.target, { fromInput: true })
+    }
+    const onKeyDown = (e) => {
+      if (e.key === 'Enter' && !e.isComposing && isSearchInputElement(e.target)) {
+        engageSearch(e.target, { submitted: true })
+      }
+    }
+    const onFocusOut = (e) => {
+      if (searchSessionRef.current && e.target === searchSessionRef.current.inputEl) {
+        endSearchSession(1100)
+      }
+    }
+    const onClearSearchClick = (e) => {
+      const btn = e.target?.closest?.('button[aria-label="Clear search"], button[aria-label="Clear blocked user search"]')
+      const sess = searchSessionRef.current
+      if (!btn || !sess) return
+      sess.lastLen = 0
+      sess.resultChecked = false
+      clearTimer('searchResultCheck')
+      const body = bodyRef.current
+      if (body && sess.anchorMode === 'top' && sess.shellEl?.isConnected && motionEnabled && body.onGround) {
+        const vv = readViewportMetrics()
+        const rect = sess.shellEl.getBoundingClientRect()
+        const bounds = getElementClipBounds(sess.shellEl, vv, layoutRef.current.roomBottom)
+        const seat = computeSurfacePerchSeat(rect, {
+          kind: 'search',
+          feature: sess.category === 'music' ? 'vibe_search' : sess.category,
+          viewport: vv,
+          bounds,
+          spriteSize: spriteSizeRef.current,
+        })
+        if (seat && Math.abs(seat.x - body.x) > 8) {
+          startMoveTo(body, seat.x, 'walk', seat.y)
+          startPhysicsLoop()
+        }
+      }
+    }
+
+    document.addEventListener('focusin', onFocusIn, true)
+    document.addEventListener('input', onInput, true)
+    document.addEventListener('keydown', onKeyDown, true)
+    document.addEventListener('focusout', onFocusOut, true)
+    document.addEventListener('click', onClearSearchClick, true)
+
+    // Pick up an already-focused search bar immediately on mount/route settle
+    if (document.activeElement && isSearchInputElement(document.activeElement)) {
+      engageSearch(document.activeElement)
+    }
+
+    return () => {
+      document.removeEventListener('focusin', onFocusIn, true)
+      document.removeEventListener('input', onInput, true)
+      document.removeEventListener('keydown', onKeyDown, true)
+      document.removeEventListener('focusout', onFocusOut, true)
+      document.removeEventListener('click', onClearSearchClick, true)
+      clearTimer('searchBlur')
+      clearTimer('searchResultCheck')
+    }
+  }, [
+    enabled,
+    suppressed,
+    pageVisible,
+    isQuietMode,
+    isVibeMode,
+    isBottomLedgeMode,
+    motionEnabled,
+    activeHint,
+    vibeStatus,
+    getSearchLinePool,
+    hopToAnyGridCard,
+    applyBodyDom,
+    syncSpotlightDom,
+    emitParticles,
+    sayFromPool,
+    startPhysicsLoop,
+    clearTimer,
+  ])
+
   // Randomly react while user is typing (only when Buddy "feels like it"!)
   // Uses strictly numeric `signals.typingLength` — never reads text content.
   const isTypingActive = Boolean(signals?.isTyping)
@@ -1258,7 +2425,7 @@ function JdlxBuddy({
         const targetX = Math.round(
           clamp(compRect.left + compRect.width * 0.5 - sz / 2, Math.max(8, compRect.left + 44), Math.min(layoutRef.current.viewportW - sz - 8, compRect.right - sz - 22))
         )
-        const rimY = Math.round(compRect.top - sz + 5)
+        const rimY = buddyFloorY(layoutRef.current.roomBottom, sz)
         perchedBubbleRef.current = null
         typingAnticRef.current = { kind: isLove ? 'sweet_love' : 'sweet_miss', pose: typingSweetKind, linePool, ratioX: 0.5 }
         onShelfRef.current = true
@@ -1290,6 +2457,7 @@ function JdlxBuddy({
         const compRect = compEl.getBoundingClientRect()
         const antic = pickTypingComposerAntic({
           composerRect: compRect,
+          roomBottom: layoutRef.current.roomBottom,
           viewportW: layoutRef.current.viewportW,
           spriteSize: spriteSizeRef.current,
           typingLength,
@@ -1342,6 +2510,7 @@ function JdlxBuddy({
           const compRect = compEl.getBoundingClientRect()
           const antic = pickTypingComposerAntic({
             composerRect: compRect,
+            roomBottom: layoutRef.current.roomBottom,
             viewportW: layoutRef.current.viewportW,
             spriteSize: spriteSizeRef.current,
             typingLength,
@@ -1379,7 +2548,7 @@ function JdlxBuddy({
         const safeRight = Math.min(layoutRef.current.viewportW - sz - 8, compRect.right - sz - 22)
         const ratio = Math.min(1, Math.max(0.08, (Math.max(1, typingLength) % 36) / 36))
         const targetX = Math.round(safeLeft + Math.max(0, safeRight - safeLeft) * ratio)
-        const rimY = Math.round(compRect.top - sz + 5)
+        const rimY = buddyFloorY(layoutRef.current.roomBottom, sz)
         if (Math.abs(targetX - body.x) > 16 && body.onGround) {
           startMoveTo(body, targetX, 'walk', rimY)
           startPhysicsLoop()
@@ -1400,6 +2569,7 @@ function JdlxBuddy({
       const compRect = compEl.getBoundingClientRect()
       const antic = pickTypingComposerAntic({
         composerRect: compRect,
+        roomBottom: layoutRef.current.roomBottom,
         viewportW: layoutRef.current.viewportW,
         spriteSize: spriteSizeRef.current,
         typingLength,
@@ -1454,33 +2624,6 @@ function JdlxBuddy({
     clearTimer,
   ])
 
-  // Keep composer-perched Buddy glued cleanly to top rim when multi-line textarea grows
-  useEffect(() => {
-    if (!chatRoomActive || !enabled || suppressed || !pageVisible || !composerRef?.current || typeof ResizeObserver !== 'function') return undefined
-    const el = composerRef.current
-    const syncRim = oncePerFrame(() => {
-      const r = el.getBoundingClientRect()
-      composerTopRef.current = r.top
-      const antic = typingAnticRef.current
-      const body = bodyRef.current
-      if (!antic || !body || body.dragging || isThrownRef.current || body.stunState !== 'none' || !body.onGround) return
-      const sz = spriteSizeRef.current
-      const rimY = antic.kind === 'composer_peek_behind'
-        ? Math.round(r.top - sz + 15)
-        : Math.round(r.top - sz + 5)
-      if (Math.abs(body.y - rimY) > 1) {
-        body.y = rimY
-        body.floorY = rimY
-        applyBodyDom()
-      }
-    })
-    const ro = new ResizeObserver(syncRim)
-    ro.observe(el)
-    return () => {
-      ro.disconnect()
-      syncRim.cancel()
-    }
-  }, [chatRoomActive, activeRoomKey, enabled, suppressed, pageVisible, composerRef, applyBodyDom])
   useEffect(() => {
     const msgId = lastMessageMeta?.id ?? null
     if (!chatRoomActive || !msgId) {
@@ -1833,29 +2976,56 @@ function JdlxBuddy({
     }
   }, [enabled, suppressed, pageVisible, isQuietMode, vibeEnabled, vibeStatus, resetActivity, clearTimer])
 
+  // ResizeObserver runs before paint. Move the floor and clip the enlarged
+  // touch target here so a growing draft never waits for a React render.
+  const syncLayout = useCallback((next) => {
+    const prev = layoutRef.current
+    overlayRef.current?.style.setProperty('--jb-bottom', `${Math.max(0, next.roomBottom)}px`)
+    if (Object.keys(next).every(key => next[key] === prev[key])) return
+    layoutRef.current = next
+    if (next.roomBottom !== prev.roomBottom) {
+      const body = bodyRef.current
+      if (typingAnticRef.current && body.onGround && !body.dragging && !isThrownRef.current && body.stunState === 'none') {
+        body.y = body.floorY = buddyFloorY(next.roomBottom, spriteSizeRef.current)
+      }
+      applyBodyDom()
+    }
+    setLayout(next)
+  }, [applyBodyDom])
+
   // Measure safe anchors, chat-room container, and roam ledges dynamically (visualViewport-aware for APK/PWA)
   const measureLayout = useCallback(() => {
     if (typeof window === 'undefined') return
     const vv = readViewportMetrics()
     const viewportW = vv.w
     const viewportH = vv.h
+    const viewportBottom = vv.top + viewportH
+    // CSS resolves the browser and Capacitor system bar insets to one length.
+    const safeInset = overlayRef.current ? parseFloat(getComputedStyle(overlayRef.current).bottom) || 0 : 0
+    const navRect = !profileOpen && bottomNavVisible ? document.querySelector('.jdlx-vibe-nav-anchor')?.getBoundingClientRect() : null
+    const msgRect = !profileOpen && chatRoomActive ? messagesContainerRef?.current?.getBoundingClientRect() : null
+    const composerRect = !profileOpen && chatRoomActive ? composerRef?.current?.getBoundingClientRect() : null
+    const playBottom = buddyPlayBottom({
+      viewportBottom,
+      safeInset,
+      spacer: profileOpen ? 0 : Math.max(0, Number(adSpacerPx) || 0),
+      navTop: navRect?.height ? navRect.top : undefined,
+      messagesBottom: msgRect?.bottom ?? (!profileOpen && chatRoomActive ? viewportBottom - 72 : undefined),
+      composerTop: composerRect?.top,
+    })
 
     if (isBottomLedgeMode) {
       const sz = isVibeMode
         ? (viewportW >= 768 ? VIBE_SPRITE_PX : VIBE_MOBILE_SPRITE_PX)
         : isLoginMode
           ? (viewportW >= 768 ? LOGIN_DESKTOP_SPRITE_PX : LOGIN_MOBILE_SPRITE_PX)
-          : isQuietMode ? 32 : PAGE_SPRITE_PX
+          : (viewportW >= 768 ? PAGE_SPRITE_PX : MOBILE_SPRITE_PX)
       const scroll = isVibeMode && document.querySelector('.jdlx-vibe-scroll')
       const dockClearance = (scroll && parseFloat(getComputedStyle(scroll).marginBottom)) ||
         (viewportW >= 768 ? 82 : 91) + (vibeAudioDock ? 68 : 0)
-      const safeBottom = isVibeMode
-        ? dockClearance + 10
-        : isQuietMode
-          ? 18
-          : Math.max(18, 16 + (Number(adSpacerPx) || 0))
+      const roomBottom = isVibeMode ? Math.min(playBottom, viewportBottom - dockClearance - 4) : playBottom
       const mobileLoginTop = isLoginMode && viewportW < 920
-      const floorY = mobileLoginTop ? vv.top + 14 : Math.max(vv.top + 48, vv.top + viewportH - safeBottom - sz)
+      const floorY = mobileLoginTop ? vv.top + 14 : Math.max(vv.top + 6, buddyFloorY(roomBottom, sz))
       const minX = vv.left + (mobileLoginTop ? 16 : 12)
       const maxX = Math.max(minX, vv.left + viewportW - sz - (mobileLoginTop ? 68 : 12))
       const perchX = isQuietMode ? maxX : (mobileLoginTop ? vv.left + 16 : vv.left + 14)
@@ -1871,23 +3041,13 @@ function JdlxBuddy({
         roomLeft: vv.left,
         roomRight: vv.left + viewportW,
         roomTop: vv.top,
-        roomBottom: vv.top + viewportH,
+        roomBottom,
         viewportTop: vv.top,
         viewportLeft: vv.left,
         viewportW,
         viewportH,
       }
-      setLayout((prev) => (
-        prev.perchX === next.perchX && prev.perchY === next.perchY && prev.roamY === next.roamY &&
-        prev.headerBottom === next.headerBottom && prev.canRoam === next.canRoam &&
-        prev.minX === next.minX && prev.maxX === next.maxX &&
-        prev.roomLeft === next.roomLeft && prev.roomRight === next.roomRight &&
-        prev.roomTop === next.roomTop && prev.roomBottom === next.roomBottom &&
-        prev.viewportTop === next.viewportTop && prev.viewportLeft === next.viewportLeft &&
-        prev.viewportW === next.viewportW && prev.viewportH === next.viewportH
-          ? prev
-          : next
-      ))
+      syncLayout(next)
       return
     }
 
@@ -1895,9 +3055,6 @@ function JdlxBuddy({
     const headerRect = headerRef?.current?.getBoundingClientRect?.()
     const leftRect = headerLeftEndRef?.current?.getBoundingClientRect?.()
     const rightRect = headerRightStartRef?.current?.getBoundingClientRect?.()
-    const msgRect = messagesContainerRef?.current?.getBoundingClientRect?.()
-    composerTopRef.current = chatRoomActive ? composerRef?.current?.getBoundingClientRect?.().top : null
-
     const sz = spriteSizeRef.current
     const perchX = anchorRect
       ? Math.max(vv.left + 4, Math.min(vv.left + viewportW - sz - 6, Math.round(anchorRect.right - 10)))
@@ -1920,7 +3077,6 @@ function JdlxBuddy({
     const safeRoomLeft = msgRect ? Math.max(vv.left, Math.round(msgRect.left)) : vv.left
     const safeRoomRight = msgRect ? Math.min(vv.left + viewportW, Math.round(msgRect.right)) : vv.left + viewportW
     const safeRoomTop = msgRect ? Math.max(vv.top, Math.round(msgRect.top)) : headerBottom
-    const safeRoomBottom = msgRect ? Math.min(vv.top + viewportH, Math.round(msgRect.bottom)) : vv.top + viewportH - 72
 
     const next = {
       perchX,
@@ -1933,24 +3089,14 @@ function JdlxBuddy({
       roomLeft: safeRoomLeft,
       roomRight: safeRoomRight,
       roomTop: safeRoomTop,
-      roomBottom: safeRoomBottom,
+      roomBottom: playBottom,
       viewportTop: vv.top,
       viewportLeft: vv.left,
       viewportW,
       viewportH,
     }
-    setLayout((prev) => (
-      prev.perchX === next.perchX && prev.perchY === next.perchY && prev.roamY === next.roamY &&
-      prev.headerBottom === next.headerBottom && prev.canRoam === next.canRoam &&
-      prev.minX === next.minX && prev.maxX === next.maxX &&
-      prev.roomLeft === next.roomLeft && prev.roomRight === next.roomRight &&
-      prev.roomTop === next.roomTop && prev.roomBottom === next.roomBottom &&
-      prev.viewportTop === next.viewportTop && prev.viewportLeft === next.viewportLeft &&
-      prev.viewportW === next.viewportW && prev.viewportH === next.viewportH
-        ? prev
-        : next
-    ))
-  }, [isBottomLedgeMode, isLoginMode, isVibeMode, vibeAudioDock, isQuietMode, adSpacerPx, anchorRef, headerRef, headerLeftEndRef, headerRightStartRef, messagesContainerRef, composerRef, isWideViewport, chatRoomActive])
+    syncLayout(next)
+  }, [syncLayout, isBottomLedgeMode, isLoginMode, isVibeMode, vibeAudioDock, isQuietMode, adSpacerPx, bottomNavVisible, profileOpen, anchorRef, headerRef, headerLeftEndRef, headerRightStartRef, messagesContainerRef, composerRef, isWideViewport, chatRoomActive])
 
   useLayoutEffect(() => {
     if (!enabled || suppressed || !pageVisible) return undefined
@@ -1969,11 +3115,15 @@ function JdlxBuddy({
     window.visualViewport?.addEventListener?.('scroll', scheduleLayout, { passive: true })
     let ro = null
     if (typeof ResizeObserver === 'function') {
-      ro = new ResizeObserver(scheduleLayout)
+      ro = new ResizeObserver(measureLayout)
+      if (overlayRef.current) ro.observe(overlayRef.current)
       if (headerRef?.current) ro.observe(headerRef.current)
       if (headerLeftEndRef?.current) ro.observe(headerLeftEndRef.current)
       if (headerRightStartRef?.current) ro.observe(headerRightStartRef.current)
       if (messagesContainerRef?.current) ro.observe(messagesContainerRef.current)
+      if (composerRef?.current) ro.observe(composerRef.current)
+      const nav = bottomNavVisible && document.querySelector('.jdlx-vibe-nav-anchor')
+      if (nav) ro.observe(nav)
       const scroll = isVibeMode && document.querySelector('.jdlx-vibe-scroll')
       if (scroll) ro.observe(scroll)
     }
@@ -1986,12 +3136,16 @@ function JdlxBuddy({
       window.visualViewport?.removeEventListener?.('scroll', scheduleLayout)
       ro?.disconnect()
     }
-  }, [enabled, suppressed, pageVisible, pageMode, chatRoomActive, activeRoomKey, keyboardOpen, isWideViewport, isVibeMode, measureLayout, headerRef, headerLeftEndRef, headerRightStartRef, messagesContainerRef])
+  }, [enabled, suppressed, pageVisible, pageMode, chatRoomActive, activeRoomKey, keyboardOpen, isWideViewport, isVibeMode, measureLayout, headerRef, headerLeftEndRef, headerRightStartRef, messagesContainerRef, composerRef, bottomNavVisible])
 
-  // Keep body anchored cleanly at perch / bottom ledge (never overrides thrown/stunned Buddy!)
+  // Keep body anchored cleanly at perch / bottom ledge (never overrides thrown/stunned/guided/searching/profile Buddy!)
   useLayoutEffect(() => {
     const body = bodyRef.current
     if (!body || isThrownRef.current || body.dragging || body.stunState !== 'none') return
+    if (perchedSurfaceRef.current || guideTargetRef.current || searchSessionRef.current || profileOpen || profileEmergeRef.current || profileAnchorRef.current) {
+      syncSurfaceRef.current?.()
+      return
+    }
     const targetX = layout.perchX
     const targetY = layout.perchY
 
@@ -2056,6 +3210,7 @@ function JdlxBuddy({
     chatRoomActive,
     activeRoomKey,
     enabled,
+    profileOpen,
     layout,
     messagesContainerRef,
     isBottomLedgeMode,
@@ -2072,7 +3227,7 @@ function JdlxBuddy({
   useLayoutEffect(() => {
     if (!enabled || suppressed || !pageVisible) return
     applyBodyDom()
-  }, [enabled, suppressed, pageVisible, applyBodyDom])
+  }, [enabled, suppressed, pageVisible, spriteSize, applyBodyDom])
 
   // Human-like autonomous antics (bubble-hopping inside chat room, think_walk on header/ledge)
   useEffect(() => {
@@ -2084,8 +3239,10 @@ function JdlxBuddy({
       pageVisible &&
       motionEnabled &&
       !isQuietMode &&
+      !profileOpen &&
       !isAsleep &&
       !activeHint &&
+      !searchActive &&
       !celebrating &&
       !reaction &&
       !signals?.isTyping &&
@@ -2094,7 +3251,7 @@ function JdlxBuddy({
       !(isBottomLedgeMode && !roamingEnabled && !isPlayingVibe)
 
     if (!canPerform) {
-      if (enabled && !suppressed && pageVisible && motionEnabled && isChatMode && !chatRoomActive && !layout.canRoam && !isAsleep && !activeHint && !celebrating && !reaction) {
+      if (enabled && !suppressed && pageVisible && motionEnabled && !profileOpen && isChatMode && !chatRoomActive && !layout.canRoam && !isAsleep && !activeHint && !searchActive && !celebrating && !reaction) {
         const mobileCycle = ['peek', 'think', 'sit_perch', 'greet']
         const scheduleMobile = () => {
           timersRef.current.trick = setTimeout(() => {
@@ -2161,7 +3318,7 @@ function JdlxBuddy({
           } else {
             // Hop down to chat-room bottom ledge and think_walk / run / slide!
             perchedBubbleRef.current = null
-            const floorY = Math.round(lay.roomBottom - spriteSizeRef.current - 6)
+            const floorY = buddyFloorY(lay.roomBottom, spriteSizeRef.current)
             const destX = pickNextRoamX({
               currentX: body.x,
               minX: Math.max(8, lay.roomLeft + 10),
@@ -2202,14 +3359,24 @@ function JdlxBuddy({
           const routine = VIBE_ROUTINES[vibeRoutineIdxRef.current % VIBE_ROUTINES.length]
           const now = Date.now()
 
+          // In Vibe mode, periodically hop up onto the currently playing / visible music card grid!
+          if (isVibeMode && roamingEnabled && (vibeRoutineIdxRef.current % 2 === 1 || !perchedSurfaceRef.current)) {
+            if (hopToAnyGridCard({ preferCurrentTrack: true, speak: now - lastVibeSpeechAtRef.current > 22_000 })) {
+              if (now - lastVibeSpeechAtRef.current > 22_000) lastVibeSpeechAtRef.current = now
+              scheduleNext()
+              return
+            }
+          }
+
           if (routine === 'vibe_shuffle' && roamingEnabled && lay.canRoam) {
+            perchedSurfaceRef.current = null
             const destX = pickNextRoamX({ currentX: body.x, minX: lay.minX, maxX: lay.maxX })
             const move = Math.random() < 0.4 ? 'slide' : (Math.random() < 0.5 ? 'hop_skip' : 'walk')
             startMoveTo(body, destX, move, lay.roamY)
             emitParticles('dust', body.x + spriteSizeRef.current / 2, lay.roamY + spriteSizeRef.current - 4, 3)
             startPhysicsLoop()
           } else if (routine === 'vibe_spin') {
-            if (roamingEnabled && lay.canRoam) {
+            if (roamingEnabled && lay.canRoam && !perchedSurfaceRef.current) {
               const destX = pickNextRoamX({ currentX: body.x, minX: lay.minX, maxX: lay.maxX })
               const hopX = clamp(Math.round(body.x + clamp(destX - body.x, -110, 110)), lay.minX, lay.maxX)
               launchJumpTo(body, hopX, lay.roamY, { arcHeight: 44, floorYAfter: lay.roamY, spin: true, crouchSec: 0.08 })
@@ -2224,7 +3391,7 @@ function JdlxBuddy({
               applyVerticalHop(body, -145)
               emitParticles('sparkle', body.x + spriteSizeRef.current / 2, body.y + spriteSizeRef.current / 2, 4)
               startPhysicsLoop()
-            } else if (roamingEnabled && lay.canRoam && Math.random() < 0.5) {
+            } else if (roamingEnabled && lay.canRoam && !perchedSurfaceRef.current && Math.random() < 0.5) {
               const destX = pickNextRoamX({ currentX: body.x, minX: lay.minX, maxX: lay.maxX })
               const smallHop = Math.round(body.x + clamp(destX - body.x, -100, 100))
               launchJumpTo(body, clamp(smallHop, lay.minX, lay.maxX), lay.roamY, { arcHeight: 24, floorYAfter: lay.roamY, crouchSec: 0.06 })
@@ -2237,6 +3404,28 @@ function JdlxBuddy({
           }
           scheduleNext()
           return
+        }
+
+        // Autonomous grid card exploration on Vibe (idle) & About/Support/Info pages!
+        if ((isVibeMode || pageMode === 'about' || pageMode === 'support' || pageMode === 'info') && roamingEnabled && !isQuietMode) {
+          const gridRoll = trickIndexRef.current % 3
+          if (gridRoll === 0 || gridRoll === 1) {
+            trickIndexRef.current += 1
+            if (hopToAnyGridCard({ preferCurrentTrack: false, speak: false })) {
+              scheduleNext()
+              return
+            }
+          } else if (perchedSurfaceRef.current) {
+            // Hop down cleanly to the safe bottom ledge for pacing/slides!
+            perchedSurfaceRef.current = null
+            trickIndexRef.current += 1
+            const destX = pickNextRoamX({ currentX: body.x, minX: lay.minX, maxX: lay.maxX })
+            setPersonaPose('idle')
+            launchJumpTo(body, destX, lay.roamY, { arcHeight: 36, floorYAfter: lay.roamY, crouchSec: 0.08 })
+            startPhysicsLoop()
+            scheduleNext()
+            return
+          }
         }
 
         const pool = isChatMode
@@ -2303,14 +3492,18 @@ function JdlxBuddy({
     roamingEnabled,
     layout.canRoam,
     isAsleep,
+    profileOpen,
     activeHint,
+    searchActive,
     celebrating,
     reaction,
     signals?.isTyping,
     vibeEnabled,
     vibeStatus,
     isVibeMode,
+    pageMode,
     hopToChatRoomSpot,
+    hopToAnyGridCard,
     startHeaderSlipAndClimb,
     startPhysicsLoop,
     emitParticles,
@@ -2318,9 +3511,48 @@ function JdlxBuddy({
     clearTimer,
   ])
 
+  // Whenever Buddy explains something (`activeHint`), physically hop in front
+  // of that visible option (or onto its grid card) and spotlight it smoothly!
+  useEffect(() => {
+    if (!activeHint || !enabled || suppressed || !pageVisible) {
+      if (guideTargetRef.current) {
+        guideTargetRef.current = null
+        if (!searchSessionRef.current) setHighlightTarget(null)
+      }
+      return undefined
+    }
+    if (searchSessionRef.current) return undefined
+    const body = bodyRef.current
+    if (!body || body.dragging || isThrownRef.current || body.stunState !== 'none') return undefined
+
+    const vv = readViewportMetrics()
+    const target = findHintTarget(document, activeHint.id, {
+      viewport: vv,
+      roomBottom: layoutRef.current.roomBottom,
+      spriteSize: spriteSizeRef.current,
+    })
+    if (!target) {
+      guideTargetRef.current = null
+      setHighlightTarget(null)
+      return undefined
+    }
+
+    setHighlightTarget({ kind: target.kind, feature: target.feature })
+    hopToSurface(target, { isGuide: true, quiet: true })
+    return () => {
+      guideTargetRef.current = null
+      if (!searchSessionRef.current) setHighlightTarget(null)
+    }
+  }, [activeHint, enabled, suppressed, pageVisible, hopToSurface])
+
+  useLayoutEffect(() => {
+    if (!highlightTarget) return
+    syncSpotlightDom()
+  }, [highlightTarget, layout, spriteSize, syncSpotlightDom])
+
   // The parent creates a fresh signals object on every render. Only restart
   // the delay if the selected hint or its screen actually changes.
-  const candidate = !enabled || !hintsEnabled || suppressed || !pageVisible || activeHint || isQuietMode
+  const candidate = !enabled || !hintsEnabled || suppressed || !pageVisible || activeHint || isQuietMode || profileOpen
     ? null
     : computeNextHint({
       prefs,
@@ -2381,7 +3613,7 @@ function JdlxBuddy({
     closeHint(false)
   }, [activeHint, onHintAction, closeHint])
 
-  // Full-viewport Grab, Shake, & Wall-Slam Toss across ALL pages!
+  // Dragging and tossing share the same floor as autonomous movement.
   const onPointerDown = useCallback((e) => {
     if (dragRef.current || e.isPrimary === false || (e.button !== undefined && e.button !== 0)) return
     e.stopPropagation()
@@ -2431,6 +3663,11 @@ function JdlxBuddy({
       clearTimer('climbDelay')
       clearTimer('climbResume')
       perchedBubbleRef.current = null
+      perchedSurfaceRef.current = null
+      guideTargetRef.current = null
+      profileEmergeRef.current = null
+      profileAnchorRef.current = null
+      clearProfileClip()
       typingAnticRef.current = null
       body.dragging = true
       body.sliding = false
@@ -2478,7 +3715,7 @@ function JdlxBuddy({
     if (Math.abs(d.vx) > 20) body.facing = d.vx < 0 ? 'left' : 'right'
     applyBodyDom()
     startPhysicsLoop()
-  }, [motionEnabled, getFullArenaBounds, resetActivity, sayFromPool, emitParticles, startPhysicsLoop, applyBodyDom, clearTimer])
+  }, [motionEnabled, getFullArenaBounds, resetActivity, sayFromPool, emitParticles, startPhysicsLoop, applyBodyDom, clearTimer, clearProfileClip])
 
   const finishDrag = useCallback((e) => {
     const d = dragRef.current
@@ -2545,7 +3782,7 @@ function JdlxBuddy({
         const cx = body.x + sz / 2
         if (cx >= r.left + 12 && cx <= r.right - 12 && body.y + sz >= r.top - 48 && body.y <= r.bottom + 12) {
           const clampedX = Math.round(clamp(body.x, Math.max(8, r.left + 44), Math.min(layoutRef.current.viewportW - sz - 8, r.right - sz - 22)))
-          const rimY = Math.round(r.top - sz + 5)
+          const rimY = buddyFloorY(layoutRef.current.roomBottom, sz)
           isThrownRef.current = false
           body.dragging = false
           perchedBubbleRef.current = null
@@ -2563,15 +3800,110 @@ function JdlxBuddy({
       }
     }
 
-    releaseToss(body, d.vx, d.vy, arena.maxY, { shakeIntensity })
-    triggerHaptic(releaseSpeed > 420 ? 'heavy' : 'medium')
+    // Gentle manual drop onto ANY Profile & Settings bar (Display Name, Username, Bio, Hero Card, Tabs, Settings/Security, Footer, Modal Rim)!
+    if (profileOpenRef.current && releaseSpeed < 280 && shakeIntensity < 0.55) {
+      const sz = spriteSizeRef.current
+      const vv = readViewportMetrics()
+      const spot = findProfileDropSpot({
+        doc: document,
+        dropX: body.x,
+        dropY: body.y,
+        viewport: vv,
+        spriteSize: sz,
+      })
+      if (spot) {
+        profileEmergeRef.current = null
+        clearProfileClip()
+        isThrownRef.current = false
+        body.dragging = false
+        body.stunState = 'none'
+        body.stunTimer = 0
+        perchedBubbleRef.current = null
+        perchedSurfaceRef.current = null
+        typingAnticRef.current = null
+        profileAnchorRef.current = {
+          anchorMode: 'profile_surface',
+          el: spot.el,
+          dialogEl: spot.dialogEl,
+          scroller: spot.scroller,
+          feature: spot.feature,
+          offsetX: spot.offsetX,
+          avoidTopRightPx: spot.avoidTopRightPx,
+          scrollable: spot.scrollable,
+        }
+        onShelfRef.current = true
+        setOnShelf(true)
+        const chosenPose =
+          spot.feature === 'display_name' || spot.feature === 'username' || spot.feature === 'bio'
+            ? (Math.random() < 0.55 ? 'inspect_type' : 'sit_perch')
+            : spot.feature === 'buddy_settings'
+              ? 'laugh'
+              : spot.feature === 'security_card'
+                ? 'think'
+                : 'sit_perch'
+        setPersonaPose(chosenPose)
+        body.facing = spot.facing
+        if (lastFacingRef.current !== spot.facing) {
+          lastFacingRef.current = spot.facing
+          setFacing(spot.facing)
+        }
+        launchJumpTo(body, spot.x, spot.y, {
+          arcHeight: Math.min(26, Math.max(10, Math.abs(body.y - spot.y) * 0.25)),
+          floorYAfter: spot.y,
+          crouchSec: 0.04,
+        })
+        emitParticles('dust', spot.x + sz / 2, spot.y + sz - 2, 3)
+        triggerHaptic('light')
+        sayFromPool(getProfileSurfaceLinePool(spot.feature), 2500)
+        startPhysicsLoop()
+        return
+      }
+    }
+
+    // Gentle manual drop onto ANY visible grid/card (Vibe music cards, Spotlight, Library bar, Info/About cards, Status!)
+    if (releaseSpeed < 240 && shakeIntensity < 0.55 && !isQuietMode && !isLoginMode && !searchSessionRef.current && !profileOpenRef.current) {
+      const sz = spriteSizeRef.current
+      const vv = readViewportMetrics()
+      const surfaces = collectBuddySurfaces(document, {
+        pageMode,
+        isVibeRoute: isVibeMode,
+        viewport: vv,
+        roomBottom: layoutRef.current.roomBottom,
+        spriteSize: sz,
+      })
+      const landedSurface = findDropSurfacePerch({
+        surfaces,
+        dropX: body.x,
+        dropY: body.y,
+        spriteSize: sz,
+      })
+      if (landedSurface) {
+        isThrownRef.current = false
+        body.dragging = false
+        body.stunState = 'none'
+        body.stunTimer = 0
+        perchedBubbleRef.current = null
+        typingAnticRef.current = null
+        hopToSurface(landedSurface, {
+          pose: landedSurface.isCurrent ? 'idle' : 'sit_perch',
+          speak: true,
+        })
+        emitParticles('dust', landedSurface.seat.x + sz / 2, landedSurface.seat.y + sz - 2, 3)
+        triggerHaptic('light')
+        return
+      }
+    }
+
+    const actuallyThrew = releaseSpeed >= 240 || shakeIntensity >= 0.55
+    releaseToss(body, d.vx, d.vy, arena.maxY, { shakeIntensity, userThrew: actuallyThrew })
+    triggerHaptic(releaseSpeed > 420 ? 'heavy' : actuallyThrew ? 'medium' : 'light')
     if (shakeIntensity >= 0.7) {
       sayFromPool('shake_dizzy', 2400)
     } else if (releaseSpeed > 360) {
       emitParticles('sparkle', body.x + spriteSizeRef.current / 2, body.y + spriteSizeRef.current / 2, 5)
     }
     startPhysicsLoop()
-  }, [getFullArenaBounds, messagesContainerRef, composerRef, sayFromPool, emitParticles, startPhysicsLoop])
+  }, [getFullArenaBounds, messagesContainerRef, composerRef, isQuietMode, isLoginMode, isVibeMode, pageMode, hopToSurface, clearProfileClip, sayFromPool, emitParticles, startPhysicsLoop])
 
   const handleTap = useCallback((e) => {
     e.stopPropagation()
@@ -2583,6 +3915,12 @@ function JdlxBuddy({
     triggerHaptic('light')
 
     const body = bodyRef.current
+    // Tapping Buddy while peeking out from behind the profile avatar pops him right out!
+    if (profileEmergeRef.current && (profileEmergeRef.current.phase === 'rising' || profileEmergeRef.current.phase === 'peeking')) {
+      profileEmergeRef.current.phase = 'peeking'
+      profileEmergeRef.current.holdT = 1.0
+      return
+    }
     // Tapping Buddy mid-climb catches/pauses it in surprise on the rope or ladder!
     if (climbRef.current && (climbRef.current.phase === 'climbing' || climbRef.current.phase === 'caught')) {
       climbRef.current = { ...climbRef.current, phase: 'caught', phaseT: 0 }
@@ -2600,9 +3938,10 @@ function JdlxBuddy({
     }
     // Tapping a dizzy or fainted Buddy wakes it up early with a startled hop!
     if (body && (body.stunState === 'fainted' || body.stunState === 'dizzy')) {
+      const wasThrownStun = Boolean(body.lastStunWasThrown)
       wakeFromStun(body, { hopImpulse: -215 })
       emitParticles('sparkle', body.x + spriteSizeRef.current / 2, body.y + spriteSizeRef.current / 2, 5)
-      sayFromPool('recover', 2200)
+      sayFromPool(wasThrownStun ? 'recover' : 'recover_drop', 2200)
       startPhysicsLoop()
       return
     }
@@ -2612,6 +3951,34 @@ function JdlxBuddy({
       applyVerticalHop(body, -155)
       startPhysicsLoop()
       sayFromPool(pool, 1800)
+      return
+    }
+    if (profileOpenRef.current && profileAnchorRef.current && !searchActiveRef.current) {
+      const feat = profileAnchorRef.current.feature || profileAnchorRef.current.anchorMode
+      const nowTap = Date.now()
+      recentTapsRef.current = [...recentTapsRef.current.filter((t) => nowTap - t < 1100), nowTap]
+      const isTriple = recentTapsRef.current.length >= 3
+      if (isTriple) recentTapsRef.current = []
+      if (motionEnabled && body) {
+        applyVerticalHop(body, isTriple ? -255 : -170, { spin: isTriple })
+        emitParticles(isTriple ? 'sparkle' : 'dust', body.x + spriteSizeRef.current / 2, body.y + spriteSizeRef.current - 2, isTriple ? 6 : 3)
+        startPhysicsLoop()
+      }
+      sayFromPool(isTriple ? 'chat_new_msg' : getProfileSurfaceLinePool(feat), 2300)
+      return
+    }
+    if (perchedSurfaceRef.current && !searchActiveRef.current) {
+      const perch = perchedSurfaceRef.current
+      const nowTap = Date.now()
+      recentTapsRef.current = [...recentTapsRef.current.filter((t) => nowTap - t < 1100), nowTap]
+      const isTriple = recentTapsRef.current.length >= 3
+      if (isTriple) recentTapsRef.current = []
+      if (motionEnabled && body) {
+        applyVerticalHop(body, isTriple ? -255 : -175, { spin: isTriple })
+        emitParticles(isTriple ? 'sparkle' : 'dust', body.x + spriteSizeRef.current / 2, body.y + spriteSizeRef.current - 2, isTriple ? 6 : 3)
+        startPhysicsLoop()
+      }
+      sayFromPool(isTriple ? 'chat_new_msg' : getSurfaceLinePool(perch.feature, perch.el), 2200)
       return
     }
 
@@ -2664,7 +4031,7 @@ function JdlxBuddy({
       setReaction(null)
       if (wasPeeking) setPersonaPose('idle')
     }, nextReaction === 'celebrate' ? BUDDY_TIMINGS.celebrateMs : BUDDY_TIMINGS.reactionMs)
-  }, [isAsleep, personaPose, motionEnabled, vibeEnabled, vibeStatus, resetActivity, emitParticles, sayFromPool, sayText, startPhysicsLoop, clearTimer])
+  }, [isAsleep, personaPose, motionEnabled, vibeEnabled, vibeStatus, resetActivity, emitParticles, getSurfaceLinePool, sayFromPool, sayText, startPhysicsLoop, clearTimer])
 
   const buddyState = useMemo(() => {
     const base = resolveBuddyState({
@@ -2685,8 +4052,14 @@ function JdlxBuddy({
     })
     if (base === 'hidden') return 'hidden'
     // Highest priority: physical impact/stun/motion poses!
-    if (motionEnabled && ['fainted', 'dizzy', 'ouch', 'climb', 'climb_caught', 'drag', 'crouch', 'flip', 'air', 'slide', 'skid', 'run', 'think_walk', 'walk'].includes(physicsPose)) {
+    if (motionEnabled && ['fainted', 'dizzy', 'ouch', 'climb', 'climb_caught', 'drag', 'crouch', 'flip', 'air', 'slide', 'skid', 'run', 'think_walk'].includes(physicsPose)) {
       return physicsPose
+    }
+    if (searchActive && !['fainted', 'dizzy', 'ouch', 'climb', 'climb_caught', 'drag', 'crouch', 'flip', 'air', 'slide', 'skid'].includes(physicsPose)) {
+      return 'search'
+    }
+    if (motionEnabled && physicsPose === 'walk') {
+      return 'walk'
     }
     if (base === 'vibe') {
       return VIBE_STAGE_STATES.includes(vibeRoutine) ? vibeRoutine : 'vibe'
@@ -2713,6 +4086,7 @@ function JdlxBuddy({
     vibeRoutine,
     isAsleep,
     personaPose,
+    searchActive,
     roamingEnabled,
     layout.canRoam,
     motionEnabled,
@@ -2740,18 +4114,38 @@ function JdlxBuddy({
   const isMobileLoginTop = isLoginMode && popupWidth < 920 && currentY < popup.top + 120
   const loginHero = isLoginMode && loginHeroActiveRef.current && popupWidth >= 920
 
-  const tooltipRect = clampTooltipLeft({
-    anchorCenterX: (loginHero ? Math.max(118, currentX - 108) : currentX + spriteSize / 2) - popup.left,
-    tooltipWidth: 238,
-    viewportWidth: popupWidth,
-    marginPx: 12,
-  })
+  const guidedEl = guideTargetRef.current?.el || null
+  const guidedRect = guidedEl && isElementVisibleForBuddy(guidedEl, { minWidth: 20, minHeight: 16 })
+    ? guidedEl.getBoundingClientRect()
+    : null
+  const smartTip = guidedRect
+    ? computeTargetAwareTooltip({
+      targetRect: guidedRect,
+      bodyX: currentX,
+      bodyY: currentY,
+      spriteSize,
+      popup,
+      tooltipWidth: 238,
+      estimatedHeight: 132,
+      marginPx: 12,
+    })
+    : null
+  const tooltipRect = smartTip
+    ? { left: smartTip.left - popup.left, width: smartTip.width }
+    : clampTooltipLeft({
+      anchorCenterX: (loginHero ? Math.max(118, currentX - 108) : currentX + spriteSize / 2) - popup.left,
+      tooltipWidth: 238,
+      viewportWidth: popupWidth,
+      marginPx: 12,
+    })
   const below = currentY + spriteSize + 8
-  const tipY = isMobileLoginTop || loginHero
-    ? below + 2
-    : (isBottomLedgeMode || currentY > popup.top + popupHeight * 0.55)
-      ? currentY - 130
-      : Math.max(layout.headerBottom + 6, below)
+  const tipY = smartTip
+    ? smartTip.top
+    : isMobileLoginTop || loginHero
+      ? below + 2
+      : (isBottomLedgeMode || currentY > popup.top + popupHeight * 0.55)
+        ? currentY - 130
+        : Math.max(layout.headerBottom + 6, below)
   const tooltipTop = Math.max(popup.top + 8, Math.min(popup.bottom - 138, tipY))
 
   const stateLabel =
@@ -2759,8 +4153,10 @@ function JdlxBuddy({
       ? 'JDLX Buddy fainted! Tap to wake up.'
       : buddyState === 'dizzy'
         ? 'JDLX Buddy is dizzy! Tap to help recover.'
-        : buddyState === 'vibe'
-          ? 'JDLX Buddy is dancing to Vibe. Tap to interact.'
+        : buddyState === 'search'
+          ? 'JDLX Buddy is searching with a magnifying glass. Tap to interact.'
+          : buddyState === 'vibe'
+            ? 'JDLX Buddy is dancing to Vibe. Tap to interact.'
           : buddyState === 'sleep'
             ? 'JDLX Buddy is sleeping. Tap to wake.'
             : buddyState === 'peek'
@@ -2770,8 +4166,23 @@ function JdlxBuddy({
                 : 'JDLX Buddy. Tap to play, triple-tap to flip, or grab and toss against walls!'
 
   return (
-    <div className="jb-overlay pointer-events-none fixed inset-0" data-buddy-motion={effectiveMotion}
-      data-vibe={isVibeMode || undefined} aria-live="polite">
+    <div ref={overlayRef} className="jb-overlay" data-buddy-motion={effectiveMotion}
+      style={{
+        visibility: layout.roomBottom - (chatRoomActive && !profileOpen ? layout.roomTop : layout.viewportTop) < spriteSize + 12 ? 'hidden' : undefined,
+      }}
+      data-vibe={isVibeMode || undefined}
+      data-profile={profileOpen || undefined}
+      aria-live="polite">
+      {highlightTarget && (
+        <div
+          ref={highlightRef}
+          className="jb-target-spotlight"
+          data-kind={highlightTarget.kind}
+          data-feature={highlightTarget.feature}
+          aria-hidden="true"
+          style={{ opacity: 0 }}
+        />
+      )}
       {climbProp && (
         <div
           className="jb-climb-prop"

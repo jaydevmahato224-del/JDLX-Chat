@@ -54,12 +54,125 @@ async function setup(t) {
     identityPublicKey: identity.publicKeyB64, initE2EE: async () => {},
     fetchConversations: async () => {}, fetchUnreadCount: async () => {}, fetchCallIceServers: async () => {},
   })
-  return { store, conv, events, setChatLocked, unlockChatInSession }
+  return { store, conv, events, setChatLocked, unlockChatInSession, supabase }
 }
 
 function success(data) {
   return Response.json({ success: true, data })
 }
+
+test('typing stops in order on a slow connection and a quick reply in another room cannot cancel it', async t => {
+  const { store, conv, setChatLocked } = await setup(t)
+  const chat = store.getState()
+  const sent = []
+  const first = Promise.withResolvers()
+  globalThis.fetch = async (url, init) => {
+    if (!url.endsWith('/typing')) return success([])
+    sent.push([init.method, url.endsWith('/rooms/12/typing')])
+    if (sent.length === 1) await first.promise
+    return success(null)
+  }
+  chat.sendTyping(conv.id)
+  chat.sendTyping(conv.id)
+  chat.stopTyping(13)
+  assert.ok(store.getState()._selfTypingStopTimer)
+  chat.stopTyping(conv.id)
+  assert.equal(store.getState()._selfTypingStopTimer, null)
+  await delay(10)
+  assert.deepEqual(sent, [['POST', true]])
+  first.resolve()
+  await delay(15)
+  assert.deepEqual(sent, [['POST', true], ['DELETE', true]])
+  chat.sendTyping(13)
+  setChatLocked(7, conv.id, true)
+  chat.sendTyping(conv.id)
+  store.setState({ ghostSettings: { hide_typing_indicator: true } })
+  setChatLocked(7, conv.id, false)
+  chat.sendTyping(conv.id)
+  await delay(10)
+  assert.equal(sent.length, 2)
+})
+
+test('a delayed poll and an old room socket cannot overwrite current typing, including group senders', async t => {
+  const { store, conv, supabase } = await setup(t)
+  const channels = []
+  const polls = []
+  supabase.channel = () => {
+    const channel = {
+      on(type, { event }, callback) {
+        if (type === 'broadcast') this[event] = payload => callback({ payload })
+        return this
+      },
+      subscribe() { return this }, unsubscribe() {}, send: async () => {},
+    }
+    channels.push(channel)
+    return channel
+  }
+  globalThis.fetch = async url => {
+    if (url.endsWith('/realtime-token')) return success({ token: 'test', topics: ['chat_room_12', 'chat_room_13'] })
+    if (!url.includes('/events?')) return success([])
+    const poll = Promise.withResolvers()
+    polls.push(poll)
+    return poll.promise
+  }
+  const start = async (id, n) => {
+    store.setState({ activeRoomId: id, activeConversation: { ...conv, id, room_type: 'group', member_ids: [7, 8, 9] } })
+    store.getState().startRealtime()
+    for (let i = 0; i < 40 && (!polls[n] || !channels[n]); i++) await delay(10)
+    assert.ok(channels[n])
+    return (user_id, is_typing) => channels[n].typing({ room_id: id, user_id, is_typing })
+  }
+  const old = await start(12, 0)
+  old(8, true)
+  old(9, true)
+  old(8, false)
+  assert.equal(store.getState().peerTypingUser?.id, 9)
+  polls[0].resolve(success({ messages: [], peer_typing: false }))
+  await delay(20)
+  assert.equal(store.getState().peerTypingUser?.id, 9)
+  const current = await start(13, 1)
+  old(8, true)
+  current(7, true)
+  current(99, true)
+  assert.equal(store.getState().peerTyping, false)
+  current(8, true)
+  current(8, false)
+  polls[1].resolve(success({ messages: [], peer_typing: true, peer_typing_user_id: 8 }))
+  await delay(20)
+  assert.equal(store.getState().peerTyping, false)
+  store.getState().stopRealtime()
+  current(8, true)
+  assert.equal(store.getState().peerTyping, false)
+})
+
+test('a privacy tap keeps the desktop inbox unselected through a pending refresh until a manual selection', async t => {
+  const { store, conv } = await setup(t)
+  window.matchMedia = () => ({ matches: true })
+  const incoming = { id: 13, room_type: 'direct', unread_count: 2 }
+  const loaded = []
+  store.setState({
+    fetchConversations: store.getInitialState().fetchConversations,
+    fetchRoomMessages: async id => { loaded.push(id) },
+    fetchRoomCalls: async () => [],
+    startRealtime() {},
+    messages: [{ id: 1, room_id: conv.id }],
+  })
+  let finish
+  const response = new Promise(resolve => { finish = resolve })
+  globalThis.fetch = async () => response
+  const refresh = store.getState().fetchConversations()
+  await store.getState().selectConversation(null, { notificationHome: true })
+  finish(success([incoming, conv]))
+  await refresh
+  assert.equal(store.getState().activeRoomId, null)
+  assert.equal(store.getState().activeConversation, null)
+  assert.deepEqual(store.getState().messages, [])
+  assert.deepEqual(loaded, [])
+  assert.equal(store.getState().conversations[0].unread_count, 2)
+  await store.getState().selectConversation(incoming)
+  assert.equal(store.getState().notificationHomeOnly, false)
+  assert.deepEqual(loaded, [incoming.id])
+})
 
 test('friend request results follow the server when both people tap Add or another device responds', async t => {
   const { store } = await setup(t)

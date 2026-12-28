@@ -259,6 +259,7 @@ export const BUDDY_TOUCH_LINES = Object.freeze({
   sit: 'Cozy spot!',
   slide: 'Wheee!',
   flip: 'Nailed it!',
+  search: 'Scanning with my lens!',
   vibe_pause: 'Ready for the next beat!',
 })
 
@@ -273,6 +274,7 @@ export const BUDDY_REACTIONS = Object.freeze({
   floor_slam: ['Dhap! Kamar toot gayi!', 'Zameen bahut tight hai!', 'Oof! Belly flop!'],
   fainted: ['Behos ho gaya main… 😵', 'Chai pila do koi…', 'System hang… 2 sec do!', 'Aakhon ke aage taare!'],
   recover: ['Uff… main zinda hoon!', 'Thoda slow feko bhai!', 'Okay okay, main theek hoon!', 'Phew… dimag hil gaya tha!'],
+  recover_drop: ['Uff… sambhal gaya main!', 'Okay okay, main theek hoon!', 'Phew… soft landing chahiye thi! ✨', 'Dhap! Par chot nahi lagi! 😊'],
   shake_dizzy: ['Hilaao mat, chakkar aayega!', 'Washing machine nahi hoon!', 'Ruko ruko ruko!'],
   chat_sit: ['Mast jagah hai baithne ko!', 'Main bas chupchaap baitha hoon!', 'Nice chat vibe!', 'Arre waah!'],
   chat_new_msg: ['Ooh, naya message!', 'Sent! 🚀', 'Mast chal raha hai!'],
@@ -293,10 +295,10 @@ export const BUDDY_REACTIONS = Object.freeze({
     'Scroll karna padega isko padhne me!',
   ],
   drop_on_bubble: [
-    'Yahan mast jagah hai!',
-    'Is bubble pe baith gaya!',
-    'Comfortable seat!',
-    'Ooh, good spot!',
+    'Yahan mast jagah hai! 😊',
+    'Aram se baith gaya yahan! ✨',
+    'Hehe, mast lag raha hai yahan!',
+    'Bilkul cozy corner mil gaya!',
   ],
   sweet_love: [
     'Aww! ❤️ Dil jeet liya yaar!',
@@ -376,7 +378,7 @@ export const BUDDY_REACTIONS = Object.freeze({
   header_fell: [
     'Uff! Gir gaya yaar! 😅',
     'Arey! Slip ho gaya main!',
-    'Dhap! Header se phisal gaya!',
+    'Dhap! Upar se phisal gaya!',
   ],
   climb_start: [
     'Ruko, main uppar ja raha hoon!',
@@ -395,6 +397,165 @@ export const BUDDY_REACTIONS = Object.freeze({
   wall_peek_enter: [
     'Hii! Chhupke aa raha tha!',
     'Peek-a-boo! Aa gaya main!',
+  ],
+  search_music: [
+    'Chalo, mast gaana dhoondhte hain! 🔍🎵',
+    'Ruko, accha music khoj raha hoon! 🔎',
+    'Bas dhoondh raha hoon, milte hi batata hoon! 🎧',
+  ],
+  search_chats: [
+    'Chats scan kar raha hoon! 🔍',
+    'Ruko, dhoondh ke nikaalta hoon! 🔎',
+  ],
+  search_messages: [
+    'Purane messages khoj raha hoon! 🔍',
+    'Detective Buddy on duty! 🕵️',
+  ],
+  search_people: [
+    'Doston ko dhoondh raha hoon! 🔍',
+    'Zoom karke check kar raha hoon! 🔎',
+  ],
+  search_memories: [
+    'Memories me khoj chalu hai! 🔍✨',
+  ],
+  search_settings: [
+    'Setting khoj raha hoon! 🔍⚙️',
+  ],
+  search_generic: [
+    'Glass ON! Khoj chalu hai! 🔍',
+    'Zoom karke dekh raha hoon! 🔎',
+  ],
+  search_found: [
+    'Mil gaya! Ye lo! ✨',
+    'Aha! Found it! 🔍🎉',
+    'Ye rahe results! Mast!',
+  ],
+  search_empty: [
+    'Arre, kuch nahi mila… dusra try karo! 🔍',
+    'Hmm, ye nahi mila! Thoda alag likh ke dekho!',
+  ],
+  grid_vibe_track: [
+    'Ye gaana mast lag raha hai! Sunoge? 🎶',
+    'Play dabao na, saath me sunte hain! 🎧',
+    'Ooh, ye wali vibe acchi hai! ✨',
+    'Isko chala ke dekho, mazaa aayega! 😊',
+  ],
+  grid_vibe_playing: [
+    'Arre waah, abhi yahi baj raha hai! 🎧🔥',
+    'Full vibe chal raha hai ispe! 🎶',
+    'Mast choice hai yaar! Dance mode ON! 🕺',
+  ],
+  grid_vibe_video: [
+    'Isme video bhi hai! Chala ke dekhein? 🎬',
+    'Video song! Mazaa aayega! ✨',
+  ],
+  grid_vibe_spot: [
+    'Ye wala gaana aaj special lag raha hai! ✨',
+    'Waah, yahan sabse mast vibe aa rahi hai! 🎶',
+  ],
+  grid_vibe_library: [
+    'Explore, Recent aur Most played sab yahin mil jayega! 🎵',
+  ],
+  grid_vibe_listen: [
+    'Saath me gaana sunna ho to yahin se aa jao! 🎧',
+  ],
+  grid_card_sit: [
+    'Mast jagah mil gayi baithne ko! ✨',
+    'Yahan se sab acche se dikh raha hai! 😊',
+  ],
+  guide_point: [
+    'Idhar dekho! Ye raha option! 👉',
+    'Main yahin bata raha hoon! ✨',
+  ],
+  profile_emerge: [
+    'Hii! Main photo ke pichhe chhupa tha! 👋',
+    'Arre! Profile khol liya? Peek-a-boo! ✨',
+    'Tadaa! Photo ke pichhe se aa gaya! 😊',
+  ],
+  profile_land: [
+    'Mast photo hai yaar! 📸',
+    'Kuch update karna ho to batao! ✨',
+    'Waah, full hero vibe hai! 😎',
+  ],
+  profile_settings: [
+    'Settings! Outfit aur tips yahin se badlo! ⚙️',
+    'Yahan se sab customize kar lo! ✨',
+  ],
+  profile_security: [
+    'Full security ON hai bhai! 🔒',
+    'Privacy ekdum tight rakho! 🛡️',
+  ],
+  profile_display_name: [
+    'Naam ekdum mast rakha hai! ✨',
+    'Ooh, naam badalne ka mood hai kya? 😊',
+    'Cool naam lag raha hai yaar! 👀',
+  ],
+  profile_username: [
+    'Ye wala @handle kaafi cool hai! 😎',
+    'Aapka unique @handle yahi hai! 🔥',
+    'Simple aur yaad rehne wala @handle rakho! 😉',
+  ],
+  profile_bio: [
+    'Yahan apne baare me kuch pyaara likho na! ✍️',
+    'Bio me koi mast si line add kar lo! 😊',
+    'Aram se soch ke likho, main yahin hoon! 💭',
+  ],
+  profile_card_sit: [
+    'Mast photo hai yaar! Smile karo! 📸',
+    'Aapki DP ke paas baithna sabse accha lagta hai! ✨',
+    'Hehe, yahan se aapki photo ekdum clear dikh rahi hai! 😎',
+  ],
+  profile_tabs_sit: [
+    'Profile, Settings aur Security — sab yahin se! ✨',
+    'Teen mast tabs! Kisi pe bhi tap karo! 😊',
+  ],
+  profile_buddy_card: [
+    'Arre! Ye toh mera room hai! Outfit change karna hai kya? 🐧✨',
+    'Ooh, mujhe customize kar rahe ho? Mint ya Gold? 💛',
+  ],
+  profile_settings_card: [
+    'Mast setting hai ye! Apne hisaab se set kar lo! ⚙️',
+    'Yahan se app ekdum smooth bana sakte ho! ✨',
+  ],
+  profile_security_card: [
+    'Guard Buddy on duty! Privacy tight rakhna! 🛡️',
+    'Full security zone! Safe & sound! 🔒',
+  ],
+  profile_details_sit: [
+    'Apni details mast update rakho! 😊',
+    'Cozy corner mil gaya mujhe yahan! ✨',
+  ],
+  profile_footer_sit: [
+    'Ho jaye to Done daba dena, main bahar aa jaunga! 😊',
+    'Save karna mat bhoolna yaar! ✨',
+  ],
+  profile_rim_sit: [
+    'Golden border pe full king feel aa raha hai! 👑',
+    'Upar se pura profile mast dikh raha hai! ✨',
+  ],
+  profile_typing_name: [
+    'Ooh, naya naam likh rahe ho! Mast! 😊',
+    'Cute lag raha hai! Save karna mat bhoolna! ✨',
+  ],
+  profile_typing_username: [
+    'Unique @handle ready ho raha hai! 🔥',
+    'Letters, numbers ya _ — mast choice! 😎',
+  ],
+  profile_typing_bio: [
+    'Waah, bio edit chal raha hai! ✍️',
+    'Preset bhi try kar sakte ho neeche! 😊',
+  ],
+  outfit_gold: [
+    'Oho! Classic Gold hoodie! Ekdum hero look! 💛',
+    'Gold hoodie wapas! Mast chamak raha hoon! ✨',
+  ],
+  outfit_obsidian: [
+    'Obsidian look! Ekdum cool lag raha hoon! 😎',
+    'Dark hoodie ON! Full stealth vibe! 🖤',
+  ],
+  outfit_mint: [
+    'Mint Chill! Ekdum fresh lag raha hoon! 💚✨',
+    'Ye green color mujhpe mast lagta hai na? 😊',
   ],
 })
 

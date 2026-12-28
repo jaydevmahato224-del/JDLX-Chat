@@ -24,11 +24,10 @@ export function extractPushTarget(notification) {
   if (rawUrl) {
     // Handle native custom-scheme deep links like jdlxchat://room/42, jdlxchat://reconnect/42 or jdlxchat://capsule/42
     const schemeMatch = rawUrl.match(/^jdlxchat:\/\/(?:room|reconnect|capsule)\/([^/?#]+)/i)
-    if (!roomId && schemeMatch?.[1]) {
-      roomId = decodeURIComponent(schemeMatch[1]).trim() || null
-    }
-
     try {
+      if (!roomId && schemeMatch?.[1]) {
+        roomId = decodeURIComponent(schemeMatch[1]).trim() || null
+      }
       const parsed = new URL(rawUrl, SAFE_URL_BASE)
       if (!roomId) {
         const paramRoom = parsed.searchParams.get('room')
@@ -60,6 +59,14 @@ export function extractPushTarget(notification) {
       ? String(data.sender_id).trim()
       : null,
   }
+}
+
+// Background workers cannot read the app's localStorage. Mirror only the
+// expiry, so timed mutes end even if the app has not been reopened.
+export function mutedRoomDeadlines(mutedRooms, nowMs = Date.now()) {
+  return Object.fromEntries(Object.entries(mutedRooms || {})
+    .filter(([id]) => isRoomMutedInMap(mutedRooms, id, nowMs))
+    .map(([id, entry]) => [id, typeof entry.until === 'number' ? entry.until : 'always']))
 }
 
 export function isRoomMutedInMap(mutedRooms, roomId, nowMs = Date.now()) {

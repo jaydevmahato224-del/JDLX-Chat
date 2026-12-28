@@ -62,6 +62,7 @@ export const FullScreenAlertNudgeBanner = memo(function FullScreenAlertNudgeBann
 
   return (
     <div
+      data-buddy-feature="alert_nudge"
       className={`border-b px-3 py-2.5 transition-colors ${
         copy.isDanger
           ? isLight

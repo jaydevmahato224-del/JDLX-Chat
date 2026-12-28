@@ -225,10 +225,11 @@ import {
   clearDeliveredNotificationsForTarget,
   getNativePushStatus,
   initChatNativePush,
-  syncChatPushToken,
-  consumePendingChatPushNav
+  syncChatPushToken
 } from '../utils/nativePush'
-import { setLiveNotificationTarget } from '../utils/liveNotificationContext'
+import { notificationDataUrl, parseNotificationTap, readNotificationTap } from '../utils/notificationNavigation'
+import { getLiveNotificationTarget, setLiveNotificationTarget } from '../utils/liveNotificationContext'
+import { extractPushTarget, mutedRoomDeadlines } from '../utils/pushNotificationHelpers'
 import {
   ACCOUNT_SCOPED_PREF_BASES,
   markFullScreenPromptShown,
@@ -506,7 +507,7 @@ const readSanitizedDisappearingSettings = (storage, userId) => {
   return cleaned
 }
 
-export default function ChatConversation({ isVibeRoute = false }) {
+export default function ChatConversation({ isVibeRoute = false, notificationTap, queueNotificationTap }) {
   const navigate = useNavigate()
   const isVibeRouteRef = useRef(isVibeRoute)
   isVibeRouteRef.current = isVibeRoute
@@ -857,6 +858,10 @@ export default function ChatConversation({ isVibeRoute = false }) {
   const [showNotificationPreview, setShowNotificationPreview] = useState(() =>
     readNotificationPreviewPref(typeof localStorage !== 'undefined' ? localStorage : null, chatUser?.id)
   )
+  const [mutedRooms, setMutedRooms] = useState(() =>
+    readMutedRoomsPref(typeof localStorage !== 'undefined' ? localStorage : null, chatUser?.id)
+  )
+  const mutedUntil = useMemo(() => mutedRoomDeadlines(mutedRooms), [mutedRooms])
   useEffect(() => {
     setShowNotificationPreview(
       readNotificationPreviewPref(typeof localStorage !== 'undefined' ? localStorage : null, chatUser?.id)
@@ -892,6 +897,8 @@ export default function ChatConversation({ isVibeRoute = false }) {
   const [moodFlight, setMoodFlight] = useState(null)
   const moodTarget = useRef(null)
   const openNotificationRoomRef = useRef(null)
+  const notificationVersion = useRef(0)
+  const handledTap = useRef(null)
   const [showCapsuleModal, setShowCapsuleModal] = useState(false)
   const [capsuleModalTab, setCapsuleModalTab] = useState('compose')
   const [capsuleClockMs, setCapsuleClockMs] = useState(() => Date.now())
@@ -1138,6 +1145,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
       nicknamesByUser,
       roomSecretsByRoom,
       lockedRoomIds: [...getLockedRoomIds(uid)],
+      mutedUntil,
     }).catch(() => {})
 
     if (isCapacitorNative()) {
@@ -1169,6 +1177,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
     conversationsError,
     loadedContactOwner,
     showNotificationPreview,
+    mutedUntil,
     identityKeypair,
     identityNeedsPassphrase,
     getContactDisplayName,
@@ -2137,10 +2146,6 @@ export default function ChatConversation({ isVibeRoute = false }) {
   // ── MUTE NOTIFICATIONS STATE & DURATION ENGINE (Item 2.6) ──
   const [showMuteModal, setShowMuteModal] = useState(false)
   const [selectedMuteDuration, setSelectedMuteDuration] = useState('8h')
-  const [mutedRooms, setMutedRooms] = useState(() =>
-    readMutedRoomsPref(typeof localStorage !== 'undefined' ? localStorage : null, chatUser?.id)
-  )
-
   const isRoomMuted = useCallback((roomId) => {
     if (!roomId) return false
     const entry = mutedRooms[roomId]
@@ -2361,7 +2366,10 @@ export default function ChatConversation({ isVibeRoute = false }) {
         if (!cancelled) setAppLockBiometricAvailable(Boolean(result?.available))
       })
       .catch(() => {})
-    const recordLeave = () => setLastActiveTime(Date.now())
+    const recordLeave = () => {
+      setLastActiveTime(Date.now())
+      stopTyping()
+    }
     const checkResume = () => { checkAppLockOnResume() }
     const onVisibilityChange = () => {
       if (document.hidden) recordLeave()
@@ -2389,7 +2397,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
       window.removeEventListener('blur', recordLeave)
       if (capHandle) capHandle.remove().catch(() => {})
     }
-  }, [hydrateAppLock, setAppLockUnlocked])
+  }, [hydrateAppLock, setAppLockUnlocked, stopTyping])
 
   // Per-chat / per-profile screenshot protection (room-level flags, both
   // participants): while the protected surface is open, force capture
@@ -5085,6 +5093,12 @@ export default function ChatConversation({ isVibeRoute = false }) {
     }
   }, [])
 
+  // Room reads and typing belong to the visible conversation. The inbox,
+  // social and call watchers keep running while Vibe or a lock is on top.
+  const roomPaneOpen = Boolean(!isVibeRoute && !notificationTap?.home &&
+    (isWideViewport || mobileView === 'chat') && !isActiveChatLocked &&
+    (!appLockEnabled || appLockUnlocked))
+
   // When an offline-opened session upgrades to a live token, refresh inbox,
   // open room, and realtime watchers automatically without remounting UI.
   const prevLiveTokenRef = useRef(chatToken)
@@ -5097,7 +5111,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
       fetchNotifications?.()
       startCallWatcher?.()
       startSocialRealtime?.()
-      if (activeRoomId && !isActiveChatLocked) {
+      if (activeRoomId && roomPaneOpen) {
         fetchRoomMessages?.(activeRoomId, { joinExisting: true, callsRequested: true })
         fetchRoomCalls?.(activeRoomId, { joinExisting: true }).catch?.(() => {})
         startRealtime?.()
@@ -5144,7 +5158,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
   })
 
   const syncVisibleRoom = useEffectEvent(({ wake = false } = {}) => {
-    if (!activeRoomId || isActiveChatLocked || isVibeRoute || (mobileView !== 'chat' && !isWideChatViewport())) return
+    if (!activeRoomId || !roomPaneOpen) return
     if (featureFlags?.secret_capsule !== false) fetchRoomCapsules(activeRoomId)
     if (wake) {
       fetchRoomMessages(activeRoomId)
@@ -5534,14 +5548,14 @@ export default function ChatConversation({ isVibeRoute = false }) {
     if (
       activeRoomId
       && initialRoomFetchedRef.current !== activeRoomId
-      && (isWideChatViewport() || mobileView === 'chat')
+      && roomPaneOpen
     ) {
       initialRoomFetchedRef.current = activeRoomId
       hydrateCachedMessages()
       fetchRoomMessages(activeRoomId, { joinExisting: true, callsRequested: true })
       fetchRoomCalls(activeRoomId, { joinExisting: true }).catch(() => {})
     }
-  }, [activeRoomId, mobileView, isActiveChatLocked, fetchRoomMessages, fetchRoomCalls, hydrateCachedMessages])
+  }, [activeRoomId, roomPaneOpen, isActiveChatLocked, fetchRoomMessages, fetchRoomCalls, hydrateCachedMessages])
 
   // A conversation restored from the ciphertext-only cache has no peer key
   // until the live inbox lands. Kick that fetch (deduped with the login
@@ -5562,12 +5576,10 @@ export default function ChatConversation({ isVibeRoute = false }) {
   // On a phone, do not subscribe until the conversation pane is actually open;
   // otherwise realtime read receipts mark messages read from the list screen.
   useEffect(() => {
-    if (!activeRoomId) return undefined
-    if (isActiveChatLocked) return undefined
-    if (!isWideChatViewport() && mobileView !== 'chat') return undefined
+    if (!activeRoomId || !roomPaneOpen) return undefined
     startRealtime()
     return () => stopRealtime()
-  }, [activeRoomId, mobileView, isActiveChatLocked, startRealtime, stopRealtime])
+  }, [activeRoomId, roomPaneOpen, startRealtime, stopRealtime])
 
   // 2b-1. Incoming-call watcher: polls for a ringing call in ANY of this
   // user's chats, so a call rings even when its conversation (or no
@@ -5623,12 +5635,9 @@ export default function ChatConversation({ isVibeRoute = false }) {
       notificationLike: { title: 'New friend request' },
       isLight: isLightRef.current,
       duration: 7000,
-      onOpen: () => {
-        setShowAddFriendModal(true)
-        setFriendModalTab('requests')
-      },
+      onOpen: () => queueNotificationTap({ open: 'requests' }, chatUser?.id),
     })
-  }, [incomingRequests])
+  }, [incomingRequests, queueNotificationTap, chatUser?.id])
 
   // 2e. Web Push: re-register silently when permission was already granted,
   // otherwise offer a one-time prompt (permission needs a user gesture on
@@ -5652,87 +5661,33 @@ export default function ChatConversation({ isVibeRoute = false }) {
     }
   }, [enablePushNotifications, chatUser?.id, refreshPushRuntimeState])
 
-  // 2f/2g. Notification + deep-link routing for web push, native FCM and a
-  // cold-start URL. A message notification opens that exact chat; a friend
-  // request opens the Requests tab.
-  const openNotificationTargetUrl = useCallback(async (targetUrl) => {
-    let parsed
-    try {
-      parsed = new URL(targetUrl, window.location.origin)
-    } catch {
-      return
-    }
-    if (parsed.origin !== window.location.origin) return
-    if (parsed.searchParams.get('open') === 'mood'
-      && !parsed.searchParams.has('room') && !parsed.searchParams.has('incoming_call')) {
-      onReminder()
-      return
-    }
-    cancelCheckin()
-    if (parsed.searchParams.get('open') === 'team') {
-      openNotificationRoomRef.current({ id: 'jdlx-team', room_type: 'team_updates' })
-      fetchConversations().catch(() => {})
-      return
-    }
-    if (parsed.searchParams.get('open') === 'requests') {
-      if (isVibeRouteRef.current) navigate(CHATS_ROUTE, { replace: true })
-      setShowAddFriendModal(true)
-      setFriendModalTab('requests')
-      return
-    }
-    if (parsed.searchParams.get('open') === 'suggestions') {
-      if (isVibeRouteRef.current) navigate(CHATS_ROUTE, { replace: true })
-      setShowAddFriendModal(true)
-      setFriendModalTab('contacts')
-      fetchContactSuggestions()
-      return
-    }
-    // Web Push / native FCM call notification: ring the in-app modal for the
-    // call that woke us, even if the watcher has not polled yet. Answering
-    // stays a manual tap in IncomingCallModal.
-    const incomingCallId = parsed.searchParams.get('incoming_call')
-    if (incomingCallId) {
-      handleCallDeepLink(incomingCallId, 'ring').catch(() => {})
-    }
-    const roomId = parsed.searchParams.get('room')
-    if (!roomId) return
-    const accountId = useChatStore.getState().chatUser?.id
-    await fetchConversations()
-    const current = useChatStore.getState()
-    if (!isConversationMountedRef.current || !sameId(current.chatUser?.id, accountId)) return
-    const conv = current.conversations.find((c) => sameId(c.id, roomId))
-    if (conv) {
-      openNotificationRoomRef.current(conv, parsed.searchParams.get('reconnect') === '1')
-      scrollToBottom(false)
-    }
-  }, [fetchConversations, scrollToBottom, handleCallDeepLink, fetchContactSuggestions, onReminder, cancelCheckin])
-
+  // Foreground banners use exactly the same tap policy as system alerts.
   useEffect(() => {
-    const onServiceWorkerMessage = (event) => {
-      if (event.data?.type === 'JDLX_CHAT_OPEN_REQUESTS') {
-        if (isVibeRouteRef.current) navigate(CHATS_ROUTE, { replace: true })
-        setShowAddFriendModal(true)
-        setFriendModalTab('requests')
-      } else if (event.data?.type === 'JDLX_CHAT_OPEN_URL') {
-        openNotificationTargetUrl(event.data.url)
-      }
-    }
-    const onNativePush = (event) => openNotificationTargetUrl(event.detail?.url)
+    // Web Push and the realtime inbox can deliver the same message in either order.
+    const shown = new Map()
+    let active = true
     const onForegroundPush = async (event) => {
       const detail = event?.detail || {}
       const recipient = useChatStore.getState().chatUser?.id
-      if (detail.recipient_id && !sameId(detail.recipient_id, recipient)) return
-      if (!detail.body && !detail.title && !detail.cipher_message && !detail.has_media) return
       event.preventDefault()
+      if (!recipient || (detail.recipient_id != null && !sameId(detail.recipient_id, recipient))) return
+      if (!detail.body && !detail.title && !detail.cipher_message && !detail.has_media) return
 
-      const roomId = detail.room_id != null && String(detail.room_id).trim() !== ''
-        ? String(detail.room_id).trim()
-        : null
-      if (roomId && sameId(activeRoomIdRef.current, roomId)) return
+      const { roomId, isTeamUpdate } = extractPushTarget(detail)
+      if (isTeamUpdate && getLiveNotificationTarget().isViewingTeamUpdates) return
+      if (roomId && sameId(getLiveNotificationTarget().activeChatRoomId, roomId)) return
       if (roomId && isRoomMutedRef.current(roomId)) return
 
       const isChatMessage = detail.type === 'chat_message' || Boolean(detail.cipher_message)
-      const isGroup = Boolean(detail.is_group)
+      const isGroup = detail.is_group === true || detail.is_group === '1'
+      const canShowPreview = () => {
+        const state = useChatStore.getState()
+        return active && sameId(recipient, state.chatUser?.id) && showNotificationPreviewRef.current &&
+          (!state.appLockEnabled || state.appLockUnlocked) &&
+          (!isChatLocked(recipient, roomId) || isChatUnlockedInSession(roomId))
+      }
+      const messageKey = roomId && detail.message_id ? `chat-msg-${roomId}-${detail.message_id}` : null
+      if (messageKey && shown.has(messageKey)) return
       const conv = roomId
         ? (conversationsRef.current || []).find((c) => sameId(c.id, roomId))
         : null
@@ -5761,60 +5716,65 @@ export default function ChatConversation({ isVibeRoute = false }) {
       }
 
       let displayBody = detail.body || ''
-      if (isChatMessage && roomId && recipient && isChatLocked(recipient, roomId) && !isChatUnlockedInSession(roomId)) {
-        // Locked chats never leak preview text into toasts.
+      if (isChatMessage && !canShowPreview()) {
         displayBody = isGroup ? `${senderLabel}: Sent you a chat` : 'Sent you a chat'
       } else if (isChatMessage && (detail.message_type === 'location' || detail.message_type === 'live_location')) {
         // Location payloads are encrypted JSON coordinates — never a readable
         // preview. Show the type label instead of decrypted coordinates.
         displayBody = detail.message_type === 'live_location' ? '📍 Live location' : '📍 Location'
       } else if (isChatMessage) {
-        if (!showNotificationPreviewRef.current) {
-          displayBody = isGroup ? `${senderLabel}: Sent you a chat` : 'Sent you a chat'
-        } else {
-          let previewText = ''
-          if (detail.cipher_message && roomId) {
-            try {
-              const dec = await decryptMessageForRoom(detail.cipher_message, {
-                roomId,
-                conv,
-                identity: identityKeypairRef.current,
-                peerKeys: detail.sender_public_key ? [detail.sender_public_key] : [],
-              })
-              if (dec && !dec.locked && dec.text) {
-                previewText = dec.text
-              }
-            } catch {
-              /* fallback cleanly below */
+        let previewText = ''
+        if (detail.cipher_message && roomId) {
+          try {
+            const dec = await decryptMessageForRoom(detail.cipher_message, {
+              roomId,
+              conv,
+              identity: identityKeypairRef.current,
+              peerKeys: detail.sender_public_key ? [detail.sender_public_key] : [],
+            })
+            if (dec && !dec.locked && dec.text) {
+              previewText = dec.text
             }
-          } else if (detail.body && detail.body !== 'Sent you a chat' && detail.body !== 'Sent an encrypted message') {
-            previewText = detail.body
+          } catch {
+            /* fallback cleanly below */
           }
+        } else if (detail.body && detail.body !== 'Sent you a chat' && detail.body !== 'Sent an encrypted message') {
+          previewText = detail.body
+        }
 
-          if (previewText) {
-            displayBody = (isGroup && !previewText.startsWith(`${senderLabel}:`))
-              ? `${senderLabel}: ${previewText}`
-              : previewText
-          } else if (detail.has_media) {
-            const mediaLabel = formatMediaLabel(detail.message_type)
-            displayBody = isGroup ? `${senderLabel}: ${mediaLabel}` : mediaLabel
-          } else {
-            displayBody = isGroup ? `${senderLabel}: Sent you a chat` : 'Sent you a chat'
-          }
+        if (previewText) {
+          displayBody = (isGroup && !previewText.startsWith(`${senderLabel}:`))
+            ? `${senderLabel}: ${previewText}`
+            : previewText
+        } else if (detail.has_media) {
+          const mediaLabel = formatMediaLabel(detail.message_type)
+          displayBody = isGroup ? `${senderLabel}: ${mediaLabel}` : mediaLabel
+        } else {
+          displayBody = isGroup ? `${senderLabel}: Sent you a chat` : 'Sent you a chat'
         }
       } else if (displayBody === 'Sent an encrypted message') {
         displayBody = 'Sent you a chat'
       }
 
-      if (!sameId(recipient, useChatStore.getState().chatUser?.id)) return
+      // Decryption can finish after leaving the account, opening the room,
+      // changing privacy settings or receiving the other copy of the push.
+      if (!active || !sameId(recipient, useChatStore.getState().chatUser?.id)) return
+      if (roomId && (sameId(getLiveNotificationTarget().activeChatRoomId, roomId) || isRoomMutedRef.current(roomId))) return
+      if (messageKey && shown.has(messageKey)) return
+      const state = useChatStore.getState()
+      const locked = (state.appLockEnabled && !state.appLockUnlocked) ||
+        (isChatLocked(recipient, roomId) && !isChatUnlockedInSession(roomId))
+      if (isChatMessage && !canShowPreview()) {
+        displayBody = !locked && isGroup ? `${senderLabel}: Sent you a chat` : 'Sent you a chat'
+      }
       if (chatSoundsRef.current) playSound('notification')
 
       const canReplyInline = Boolean(
-        isChatMessage && roomId && showNotificationPreviewRef.current && !identityNeedsPassphraseRef.current
+        isChatMessage && roomId && canShowPreview() && !identityNeedsPassphraseRef.current
       )
-      showForegroundPushToast({
-        id: detail.message_id ? `chat-msg-${detail.message_id}` : undefined,
-        title: displayTitle || 'JDLX Chat',
+      const toastId = showForegroundPushToast({
+        id: messageKey || undefined,
+        title: locked ? 'JDLX Chat' : displayTitle || 'JDLX Chat',
         body: displayBody,
         notificationLike: { ...detail, title: displayTitle, message: displayBody },
         isLight: isLightRef.current,
@@ -5822,7 +5782,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
         canQuickReply: canReplyInline,
         onQuickReply: canReplyInline
           ? async (replyText) => {
-              if (!sameId(recipient, useChatStore.getState().chatUser?.id)) return false
+              if (!canShowPreview() || identityNeedsPassphraseRef.current) return false
               const res = await useChatStore.getState().sendRoomMessage(roomId, replyText)
               if (!res?.success) {
                 toast.error(res?.error || 'Could not send reply')
@@ -5832,14 +5792,12 @@ export default function ChatConversation({ isVibeRoute = false }) {
             }
           : undefined,
         onOpen: () => {
-          if (detail.url) {
-            openNotificationTargetUrl(detail.url)
-          } else {
-            setShowNotificationsDrawer(true)
-            fetchNotifications()
-          }
+          if (!sameId(recipient, useChatStore.getState().chatUser?.id)) return
+          queueNotificationTap(parseNotificationTap(notificationDataUrl(detail), window.location.origin), recipient)
         },
       })
+      shown.set(messageKey || toastId, toastId)
+      if (shown.size > 128) shown.delete(shown.keys().next().value)
     }
     const onIncomingCallPush = (event) => {
       const data = event?.detail || {}
@@ -5852,40 +5810,18 @@ export default function ChatConversation({ isVibeRoute = false }) {
       useChatStore.getState().wakeIncomingCallWatcher?.()
     }
 
-    if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.addEventListener('message', onServiceWorkerMessage)
-    }
-    window.addEventListener('jdlx:chat-push-nav', onNativePush)
     window.addEventListener('jdlx:foreground-push', onForegroundPush)
     window.addEventListener('jdlx:incoming-call-push', onIncomingCallPush)
     window.addEventListener('jdlx:call-ended-push', onCallEndedPush)
 
-    const pendingPushUrl = consumePendingChatPushNav()
-    if (pendingPushUrl) {
-      openNotificationTargetUrl(pendingPushUrl)
-    }
-
-    try {
-      const params = new URLSearchParams(window.location.search)
-      if (['requests', 'suggestions', 'team', 'mood'].includes(params.get('open')) || params.get('room') || params.get('incoming_call')) {
-        const target = window.location.href
-        window.history.replaceState(window.history.state || {}, document.title, window.location.pathname)
-        openNotificationTargetUrl(target)
-      }
-    } catch {
-      /* ignore malformed URL */
-    }
-
     return () => {
-      if ('serviceWorker' in navigator) {
-        navigator.serviceWorker.removeEventListener('message', onServiceWorkerMessage)
-      }
-      window.removeEventListener('jdlx:chat-push-nav', onNativePush)
+      active = false
+      for (const id of shown.values()) toast.remove(id)
       window.removeEventListener('jdlx:foreground-push', onForegroundPush)
       window.removeEventListener('jdlx:incoming-call-push', onIncomingCallPush)
       window.removeEventListener('jdlx:call-ended-push', onCallEndedPush)
     }
-  }, [openNotificationTargetUrl, handleCallDeepLink, fetchNotifications])
+  }, [queueNotificationTap, handleCallDeepLink, appLockEnabled, appLockUnlocked, lockedRoomIds, showNotificationPreview])
 
   // Advertising on the mobile chat list only. See docs/advertising.md.
   // Eligible solely on the mobile conversation list with no call active and
@@ -5930,6 +5866,44 @@ export default function ChatConversation({ isVibeRoute = false }) {
   // Keep inline Updates expansion blocking ads (docs/advertising.md contract),
   // without hiding the floating bottom Chats/Vibe navigation or header player.
   const adsBlockingSheetOpen = modalBlockingSheetOpen || (showViewedStatuses && !isVibeRoute)
+  // Keep Buddy alive over Profile & Settings (it emerges from behind the avatar!),
+  // while still suppressing Buddy during any other modal or nested dialog.
+  const buddyProfileOpen = Boolean(showProfileDrawer && !profileDrawerPresence.isClosing)
+  const buddyModalSuppressed = Boolean(
+    socialOpen || permissionRequest
+    || Boolean(incomingShare)
+    || (appLockEnabled && !appLockUnlocked)
+    || appLockPinModalMode
+    || showNotificationsDrawer
+    || showAddFriendModal
+    || showPushPrompt
+    || showFullScreenPromptModal
+    || showBroadcastComposer
+    || showCreateGroupModal
+    || showStatusComposer
+    || showMoodModal
+    || showCapsuleModal
+    || showMemoriesModal
+    || showGhostModal
+    || showNotificationSettings
+    || showManageStorageModal
+    || statusViewerState
+    || showLocationSheet
+    || showPollSheet
+    || Boolean(viewOnceMsg)
+    || Boolean(videoSendModal)
+    || Boolean(imageSendModal?.items?.length)
+    || Boolean(selectedPreviewImage)
+    || showChatLockPinSetup
+    || isActiveChatLocked
+    || showGroupCallPicker
+    || showContactInfoModal
+    || showWallpaperModal
+    || showStarredModal
+    || showMuteModal
+    || showSafetyVerificationModal
+    || showDisappearingModal
+  )
   useChatAds({
     placement: 'chat_list',
     // On wide/desktop layouts the list pane stays visible beside the open
@@ -5970,9 +5944,11 @@ export default function ChatConversation({ isVibeRoute = false }) {
   // Use replace navigation for /chat <-> /vibe so toggling Vibe never leaves
   // a /vibe entry behind /chat in browser/iOS PWA history.
   const handleSelectChatsTab = useCallback(() => {
+    notificationVersion.current++
     if (isVibeRouteRef.current) navigate(CHATS_ROUTE, { replace: true })
   }, [navigate])
   const handleSelectVibeTab = useCallback(() => {
+    notificationVersion.current++
     if (!isVibeRouteRef.current) navigate(VIBE_ROUTE, { replace: true })
   }, [navigate])
 
@@ -6180,7 +6156,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
   useEffect(() => {
     const syncLiveRoomNotificationTarget = () => {
       const isVisible = typeof document === 'undefined' ? true : document.visibilityState === 'visible'
-      const isPaneVisible = !isVibeRoute && (mobileView === 'chat' || isWideChatViewport())
+      const isPaneVisible = roomPaneOpen
       const viewingTeam = Boolean(isVisible && isPaneVisible && teamUpdatesOpen && !activeRoomId)
       const liveRoomId =
         isVisible && isPaneVisible && !teamUpdatesOpen && activeConversation && activeRoomId != null
@@ -6220,7 +6196,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
       setLiveNotificationTarget({ isVisible: false, activeChatRoomId: null, isViewingTeamUpdates: false, userId: chatUser?.id })
       syncNativeActiveRoom({ roomId: null, isTeamUpdates: false })
     }
-  }, [activeRoomId, activeConversation, mobileView, teamUpdatesOpen, chatUser?.id, isVibeRoute])
+  }, [activeRoomId, activeConversation, roomPaneOpen, teamUpdatesOpen, chatUser?.id])
 
   // 3a. Scroll on timeline updates without smooth-scrolling across rooms or yanking
   // an untouched/reading user after they already started scrolling up.
@@ -6520,71 +6496,6 @@ export default function ChatConversation({ isVibeRoute = false }) {
     })
   }, [closeTopmostOverlay, navigate])
 
-  // Native incoming-call screen / notification action deep link:
-  // jdlxchat://call/<call_id>?action=answer|decline
-  useEffect(() => {
-    if (!isCapacitorNative()) return undefined
-    let active = true
-    let listener = null
-
-    const handleUrl = async (rawUrl) => {
-      if (!rawUrl) return
-      try {
-        const parsed = new URL(rawUrl)
-        if (parsed.protocol !== 'jdlxchat:') return
-        if (parsed.hostname === 'reconnect' || parsed.hostname === 'capsule' || parsed.hostname === 'room') {
-          const roomId = parsed.pathname.replace(/^\/+/, '')
-          if (roomId) {
-            const store = useChatStore.getState()
-            if (parsed.hostname === 'capsule') {
-              store.trackInnovationEvent('secret_capsule', 'opened')
-            }
-            await store.fetchConversations()
-            const current = useChatStore.getState()
-            if (!active || !sameId(store.chatUser?.id, current.chatUser?.id)) return
-            const conv = current.conversations.find((c) => sameId(c.id, roomId))
-            if (conv) {
-              openNotificationRoomRef.current(conv, parsed.hostname === 'reconnect')
-              if (parsed.hostname === 'capsule') {
-                store.fetchRoomCapsules(roomId)
-              }
-              scrollToBottom(false)
-            }
-          }
-          return
-        }
-        if (parsed.hostname !== 'call') return
-        const callId = parsed.pathname.replace(/^\/+/, '')
-        const rawAction = parsed.searchParams.get('action')
-        const action = rawAction === 'decline' ? 'decline' : rawAction === 'ring' ? 'ring' : 'answer'
-        handleCallDeepLink(callId, action).catch(() => {})
-      } catch {
-        /* malformed deep link */
-      }
-    }
-
-    ;(async () => {
-      try {
-        const { App } = await import('@capacitor/app')
-        const sub = await App.addListener('appUrlOpen', ({ url }) => handleUrl(url))
-        if (!active) {
-          sub.remove().catch(() => {})
-          return
-        }
-        listener = sub
-        const launch = await App.getLaunchUrl().catch(() => null)
-        if (launch?.url) handleUrl(launch.url)
-      } catch (e) {
-        console.warn('Call deep link handler unavailable:', e)
-      }
-    })()
-
-    return () => {
-      active = false
-      if (listener) listener.remove().catch(() => {})
-    }
-  }, [handleCallDeepLink])
-
   // Some entry points (e.g. opening a direct chat from a profile) change
   // the active room in the store without going through the inbox handler.
   // Bind the composer to the actual account and room before the next paint.
@@ -6630,6 +6541,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
 
   const handleSelectConversation = (conv, { fromReconnect = false } = {}) => {
     if (!conv) return
+    notificationVersion.current++
     triggerHaptic('light')
     if (activeRoomId && !sameId(activeRoomId, conv.id)) {
       if (!editingId && inputText) updateDraft(activeRoomId, inputText)
@@ -6669,6 +6581,93 @@ export default function ChatConversation({ isVibeRoute = false }) {
       useChatStore.getState().fetchReconnectState()
     }
   }
+
+  // Do not wait for an inbox refresh before leaving Vibe. Use a known
+  // conversation immediately and let the normal selection path enforce locks,
+  // preserve drafts, and synchronize messages.
+  const handleTap = async tap => {
+    const version = ++notificationVersion.current
+    const uid = chatUser?.id
+    if (tap.launch && window.location.search) {
+      window.history.replaceState(window.history.state, document.title, window.location.pathname)
+    }
+    if (tap.callId) {
+      handleCallDeepLink(tap.callId, tap.action).catch(() => {})
+      if (!tap.home && (!tap.roomId || (appLockEnabled && !appLockUnlocked))) return
+    }
+    if (tap.open === 'mood') {
+      onReminder()
+      return
+    }
+    cancelCheckin()
+    setShowNotificationsDrawer(false)
+    setShowNotificationSettings(false)
+    setShowProfileDrawer(false)
+    setShowAddFriendModal(false)
+    let conv = tap.roomId && useChatStore.getState().conversations.find(c => sameId(c.id, tap.roomId))
+    // Keep the previous chat and desktop auto-selection out of view while
+    // looking up a room that was not in the cached inbox.
+    if (tap.home || (tap.roomId && !conv)) {
+      if (activeRoomId && !editingId && inputText) updateDraft(activeRoomId, inputText)
+      setMobileView('list')
+      selectConversation(null, { notificationHome: true })
+    }
+    if (tap.home) {
+      if (window.location.pathname !== tap.home) navigate(tap.home, { replace: true })
+      return
+    }
+    if (tap.open === 'team') {
+      openNotificationRoomRef.current({ id: 'jdlx-team', room_type: 'team_updates' })
+      fetchConversations().catch(() => {})
+      return
+    }
+    if (!conv && isVibeRouteRef.current) navigate(CHATS_ROUTE, { replace: true })
+    if (tap.open === 'requests' || tap.open === 'suggestions') {
+      setShowAddFriendModal(true)
+      setFriendModalTab(tap.open === 'requests' ? 'requests' : 'contacts')
+      if (tap.open === 'suggestions') fetchContactSuggestions()
+      return
+    }
+    if (!tap.roomId) {
+      setShowNotificationsDrawer(true)
+      fetchNotifications()
+      return
+    }
+    if (!conv) {
+      await fetchConversations()
+      const current = useChatStore.getState()
+      if (!isConversationMountedRef.current || !sameId(uid, current.chatUser?.id) ||
+          version !== notificationVersion.current) return
+      if ((current.appLockEnabled && !current.appLockUnlocked) || readNotificationTap(uid) !== 'direct') {
+        queueNotificationTap({ roomId: tap.roomId, reconnect: tap.reconnect, capsule: tap.capsule }, uid)
+        return
+      }
+      conv = current.conversations.find(c => sameId(c.id, tap.roomId))
+    } else {
+      fetchConversations().catch(() => {})
+    }
+    if (!conv) {
+      setMobileView('list')
+      toast.error('This chat is unavailable. Check your connection or open it from Chats.')
+      return
+    }
+    openNotificationRoomRef.current(conv, tap.reconnect)
+    if (tap.capsule && (!isChatLocked(uid, tap.roomId) || isChatUnlockedInSession(tap.roomId))) {
+      trackInnovationEvent('secret_capsule', 'opened')
+      useChatStore.getState().fetchRoomCapsules(tap.roomId)
+    }
+    scrollToBottom(false)
+  }
+
+  // Check on each commit so an unlock can release the queued tap. The ticket
+  // identity prevents repeated effects (including Strict Mode) from replaying it.
+  useLayoutEffect(() => {
+    if (!notificationTap || handledTap.current === notificationTap) return
+    if (appLockEnabled && !appLockUnlocked && !notificationTap.callId && !notificationTap.home) return
+    handledTap.current = notificationTap
+    notificationTap.consume()
+    handleTap(notificationTap).catch(() => toast.error('Could not open this notification.'))
+  })
 
   // On a cold notification launch the encrypted draft may arrive after the
   // room. Restore it only while the user hasn't started editing.
@@ -9017,10 +9016,23 @@ export default function ChatConversation({ isVibeRoute = false }) {
   // 12. Handle clicking a notification in the Notifications Drawer
   const handleNotificationClick = async (n) => {
     if (!n) return
+    const version = ++notificationVersion.current
+    const stillCurrent = () => {
+      const current = useChatStore.getState()
+      return isConversationMountedRef.current && version === notificationVersion.current &&
+        sameId(chatUser?.id, current.chatUser?.id) && readNotificationTap(chatUser?.id) === 'direct' &&
+        (!current.appLockEnabled || current.appLockUnlocked)
+    }
+    if (readNotificationTap(chatUser?.id) === 'home') {
+      setShowNotificationsDrawer(false)
+      if (!n.is_team_update && !n.is_read) markNotificationRead(n.id)
+      queueNotificationTap({ open: 'notifications' }, chatUser?.id)
+      return
+    }
 
     if (n.is_team_update) {
       setShowNotificationsDrawer(false)
-      handleSelectConversation({ id: 'jdlx-team', room_type: 'team_updates' })
+      openNotificationRoomRef.current({ id: 'jdlx-team', room_type: 'team_updates' })
       return
     }
 
@@ -9034,6 +9046,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
       let targetConv = conversations.find((c) => sameId(c.id, n.room_id))
       if (!targetConv) {
         await fetchConversations()
+        if (!stillCurrent()) return
         targetConv = useChatStore.getState().conversations.find((c) => sameId(c.id, n.room_id))
       }
 
@@ -9077,13 +9090,14 @@ export default function ChatConversation({ isVibeRoute = false }) {
       )
       if (!targetConv) {
         await fetchConversations()
+        if (!stillCurrent()) return
         targetConv = useChatStore.getState().conversations.find(
           (c) => (c.contact_username || '').toLowerCase() === uname.toLowerCase()
         )
       }
       if (targetConv) {
         setShowNotificationsDrawer(false)
-        handleSelectConversation(targetConv)
+        openNotificationRoomRef.current(targetConv)
         return
       }
     }
@@ -15985,6 +15999,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
 
       {/* ── PUSH & NOTIFICATION PREFERENCES SHEET ── */}
       <NotificationSettingsSheet
+        userId={chatUser?.id}
         presence={notificationSettingsPresence}
         dialogRef={notificationSettingsDialogRef}
         isLight={isLight}
@@ -20358,6 +20373,8 @@ export default function ChatConversation({ isVibeRoute = false }) {
         isLight={isLight}
         isVibeRoute={isVibeRoute}
         isWideViewport={isWideViewport}
+        profileOpen={buddyProfileOpen && !buddyModalSuppressed}
+        profileTab={profileTab}
         suppressed={Boolean(
           quitMode
           || hasAnyActiveCall
@@ -20365,7 +20382,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
           || showShield
           || moodLocked
           || (appLockEnabled && !appLockUnlocked)
-          || modalBlockingSheetOpen
+          || buddyModalSuppressed
           || confirmDialog
           || forwardMessage
           || showReportModal
@@ -20373,9 +20390,9 @@ export default function ChatConversation({ isVibeRoute = false }) {
           || callHistoryOpen
           || showPwaInstallModal
           || appOnlyNoticeTitle
-          || (!isWideViewport && (showEmojiPicker || showAttachmentTray))
-          || (isKeyboardOpen && !buddyRoomReady)
-          || (!isVibeRoute && !isWideViewport && mobileChatPresence.mounted && !buddyRoomReady)
+          || (!isWideViewport && !buddyProfileOpen && (showEmojiPicker || showAttachmentTray))
+          || (isKeyboardOpen && !buddyRoomReady && !buddyProfileOpen)
+          || (!isVibeRoute && !isWideViewport && mobileChatPresence.mounted && !buddyRoomReady && !buddyProfileOpen)
         )}
         keyboardOpen={isKeyboardOpen}
         anchorRef={buddyAvatarAnchorRef}
@@ -20384,6 +20401,7 @@ export default function ChatConversation({ isVibeRoute = false }) {
         headerRightStartRef={buddyRightStartRef}
         messagesContainerRef={messagesContainerRef}
         composerRef={buddyComposerRef}
+        bottomNavVisible={showVibeNav}
         hasActiveRoom={buddyRoomReady}
         roomId={activeRoomId}
         lastMessageMeta={lastMessageMeta}

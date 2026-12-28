@@ -11,6 +11,7 @@ import { PushNotifications } from '@capacitor/push-notifications'
 import toast from 'react-hot-toast'
 import { apiFetch } from './apiFetch'
 import { isCapacitorNative } from '../config'
+import { notificationDataUrl } from './notificationNavigation'
 import { getAppPermissionsStatus, requestSingleAppPermission, waitForStartupPermissions } from './appPermissions'
 import {
   getLiveNotificationTarget,
@@ -310,6 +311,8 @@ export async function initChatNativePush({ userId = null } = {}) {
       }),
       await PushNotifications.addListener('pushNotificationReceived', (notification) => {
         const data = notification?.data || {}
+        if (generation !== initGeneration) return
+        if (data.recipient_id != null && String(data.recipient_id) !== activeUserId) return
         if (data.type === 'incoming_call') {
           // The in-app call watcher already opens the ringing modal; wake it
           // immediately when the push lands in foreground.
@@ -343,6 +346,7 @@ export async function initChatNativePush({ userId = null } = {}) {
               title,
               body: body || 'Sent you a chat',
               url: typeof data.url === 'string' ? data.url : '',
+              recipient_id: data.recipient_id ?? null,
               type: typeof data.type === 'string' ? data.type : '',
               room_id: data.room_id ?? null,
               message_id: data.message_id ?? null,
@@ -359,16 +363,21 @@ export async function initChatNativePush({ userId = null } = {}) {
           })
           const notHandled = window.dispatchEvent(event)
           if (notHandled) {
-            toast(`${title}: ${body || 'Sent you a chat'}`, { duration: 5000 })
+            // While the workspace is mounting there is no preview/lock
+            // policy available here. Never expose the raw chat payload.
+            toast(data.type === 'chat_message' || data.cipher_message
+              ? 'New chat message'
+              : `${title}: ${body || 'Sent you a chat'}`, { duration: 5000 })
           }
         }
       }),
       await PushNotifications.addListener('pushNotificationActionPerformed', (action) => {
-        const url = action?.notification?.data?.url
-        if (typeof url === 'string' && url) {
-          pendingPushNavUrl = url
-          window.dispatchEvent(new CustomEvent('jdlx:chat-push-nav', { detail: { url } }))
-        }
+        const data = action?.notification?.data
+        if (!data || generation !== initGeneration) return
+        if (data.recipient_id != null && String(data.recipient_id) !== activeUserId) return
+        const url = notificationDataUrl(data)
+        pendingPushNavUrl = url
+        window.dispatchEvent(new CustomEvent('jdlx:chat-push-nav', { detail: { url } }))
       })
     ]
 

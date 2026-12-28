@@ -34,18 +34,33 @@ export function initDeepLinkHandler() {
   if (deepLinkInitialized) return undefined
   deepLinkInitialized = true
 
-  // Listen for appUrlOpen events (app opened via deep link while running)
-  const subPromise = App.addListener('appUrlOpen', (data) => {
-    const url = data && data.url || ''
-    if (url) {
-      pendingDeepLink = url
-      deepLinkListeners.forEach((cb) => cb(url))
-    }
+  // Android can report the launch intent both as a retained appUrlOpen
+  // and through getLaunchUrl. Never replay it on workspace remount.
+  let active = true
+  let received = false
+  let launchUrl = ''
+  let launchTime = 0
+  const emit = url => {
+    pendingDeepLink = url
+    deepLinkListeners.forEach(cb => cb(url))
+  }
+  const subPromise = App.addListener('appUrlOpen', ({ url }) => {
+    if (!active || !url) return
+    const duplicate = !received && url === launchUrl && Date.now() - launchTime < 1000
+    received = true
+    if (!duplicate) emit(url)
   })
+  Promise.resolve(subPromise).then(() => App.getLaunchUrl()).then(launch => {
+    if (!active || received || !launch?.url) return
+    launchTime = Date.now()
+    launchUrl = launch.url
+    emit(launchUrl)
+  }).catch(() => {})
 
   // Store a reference so we don't lose the subscription
   initDeepLinkHandler._subscription = subPromise
   return () => {
+    active = false
     deepLinkInitialized = false
     Promise.resolve(subPromise).then((handle) => handle?.remove?.()).catch(() => {})
   }

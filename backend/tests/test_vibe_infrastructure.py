@@ -639,8 +639,9 @@ def test_vibe_stream_enforces_daily_egress_cap(
         """
         INSERT INTO vibe_track_licenses (
             id, track_id, license_code, license_url, license_status,
-            source_provider, source_landing_url, created_at, updated_at
-        ) VALUES (?, ?, 'cc0', 'https://creativecommons.org/publicdomain/zero/1.0/', 'verified', 'manual', 'https://freesound.org/s/1', ?, ?)
+            source_provider, source_landing_url, composition_verified, recording_verified,
+            created_at, updated_at
+        ) VALUES (?, ?, 'cc0', 'https://creativecommons.org/publicdomain/zero/1.0/', 'verified', 'manual', 'https://freesound.org/s/1', 1, 1, ?, ?)
         """,
         (str(uuid.uuid4()), track_id, now, now),
     )
@@ -656,6 +657,62 @@ def test_vibe_stream_enforces_daily_egress_cap(
 
     res = client.post(f"/api/vibe/tracks/{track_id}/stream", headers=chat_headers)
     assert res.status_code == 429
+
+
+def test_legacy_unverified_dual_rights_tracks_hidden_from_public_catalogue_and_stream(
+    client, vibe_sqlite, vibe_b2_env
+):
+    chat_user = _register_chat_user(client)
+    chat_headers = {"Authorization": f"Bearer {chat_user['chat_token']}"}
+    now = "2026-12-21T12:00:00Z"
+    legacy_id = "legacy_track_01"
+    dual_id = "dual_track_0001"
+
+    conn = vibe_db.open_vibe_connection()
+    try:
+        rows = (
+            (legacy_id, "Legacy Track", "lofi", "lofi", 0),
+            (dual_id, "Dual Verified Track", "relaxing", "relaxing", 1),
+        )
+        for tid, title, slug, region, dual in rows:
+            conn.execute(
+                """INSERT INTO vibe_tracks (
+                       id, title, audio_object_key, audio_mime_type, audio_size_bytes,
+                       duration_ms, category_slug, region_tag, source_provider,
+                       status, is_active, published_at, created_at, updated_at
+                   ) VALUES (?, ?, ?, 'audio/mpeg', 2048, 180000, ?, ?, 'manual',
+                       'published', 1, ?, ?, ?)""",
+                (tid, title, f"tracks/2026/12/{tid}.mp3", slug, region, now, now, now),
+            )
+            conn.execute(
+                """INSERT INTO vibe_track_licenses (
+                       id, track_id, license_code, license_url, license_status,
+                       source_provider, source_landing_url,
+                       composition_verified, recording_verified, usage_mask,
+                       created_at, updated_at
+                   ) VALUES (?, ?, 'original', '', 'verified', 'manual',
+                       'https://chat.jdlxmobile.in', ?, ?, 1, ?, ?)""",
+                (str(uuid.uuid4()), tid, dual, dual, now, now),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    listed = client.get("/api/vibe/tracks", headers=chat_headers).get_json()["data"]["tracks"]
+    assert [t["id"] for t in listed] == [dual_id]
+
+    by_id = client.get(f"/api/vibe/tracks?ids={legacy_id}", headers=chat_headers).get_json()["data"]["tracks"]
+    assert by_id == []
+
+    assert client.get(f"/api/vibe/tracks/{legacy_id}", headers=chat_headers).status_code == 404
+    assert client.get(f"/api/vibe/tracks/{dual_id}", headers=chat_headers).status_code == 200
+
+    categories = client.get("/api/vibe/categories", headers=chat_headers).get_json()["data"]["categories"]
+    assert {c["slug"] for c in categories} == {"relaxing"}
+    assert categories[0]["published_count"] == 1
+
+    assert client.post(f"/api/vibe/tracks/{legacy_id}/stream", headers=chat_headers).status_code == 404
+    assert client.post(f"/api/vibe/tracks/{dual_id}/stream", headers=chat_headers).status_code == 200
 
 
 def test_vibe_admin_rbac_settings_categories_analytics_and_isolation(

@@ -16,6 +16,7 @@ import {
 } from 'lucide-react'
 import toast from 'react-hot-toast'
 import { useDialogA11y } from '../hooks/useDialogA11y'
+import NotificationTapSetting from '../components/NotificationTapSetting'
 import { useChatStore } from '../store/useChatStore'
 import { availableUses } from './socialCore'
 import { muteTogether, openMusic, setRoomVideoQuality, useSocial } from './socialStore'
@@ -344,6 +345,8 @@ function VibeStreamSettingsModal({ open, isLight = false, onClose }) {
                   : 'Choose which page opens first when you launch the app on this device.'}
             </small>
           </div>
+
+          <NotificationTapSetting userId={uid} isLight={isLight} />
 
           <div className="vd-stream-actions">
             <button

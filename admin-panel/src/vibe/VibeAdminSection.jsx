@@ -269,6 +269,8 @@ export default function VibeAdminSection() {
       {activeTab === 'licenses' && (
         <VibeLicensesTab
           canVerify={canVerify}
+          canPublish={canPublish}
+          categories={categories}
           focusTrackId={licenseFocusTrackId}
           onClearFocus={() => setLicenseFocusTrackId('')}
           onNotify={notify}

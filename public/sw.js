@@ -455,6 +455,28 @@ async function decryptChatPayloadSw(payload, meta) {
 // The backend delivers pushes with pywebpush. When a visible Chat tab exists
 // the in-app toast already informs the user, so we skip the OS notification
 // instead of showing it twice.
+async function acknowledgeChatPush(payload) {
+  // Best-effort delivery ack when the tab/app is closed so the sender gets
+  // double ticks as soon as the push arrives. Uses the scoped HMAC
+  // `delivery_token` — never touches cookies, auth tokens, or IndexedDB.
+  if (payload.type === 'chat_message' && payload.room_id != null && payload.message_id != null && payload.delivery_token) {
+    const ackRoomId = encodeURIComponent(String(payload.room_id));
+    const ackMsgId = Number(payload.message_id);
+    if (ackRoomId && Number.isFinite(ackMsgId) && ackMsgId > 0) {
+      await fetch(`/api/chat/rooms/${ackRoomId}/delivered`, {
+        method: 'POST',
+        credentials: 'omit',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          max_id: ackMsgId,
+          delivery_token: String(payload.delivery_token),
+        }),
+        keepalive: true,
+      }).catch(() => {});
+    }
+  }
+}
+
 self.addEventListener('push', (event) => {
   let payload = {};
   try {
@@ -500,8 +522,29 @@ self.addEventListener('push', (event) => {
     // "visible" state, and Safari/iOS PWAs all report "visible" while the
     // screen is off or another app is on top. That made background pushes
     // silently disappear. `focused` is true only for the foreground window.
-    const appIsFocused = windowClients.some((client) => client.focused === true);
-    if (appIsFocused) return;
+    const focused = windowClients.find(client => {
+      if (!client.focused || client.frameType === 'nested') return false;
+      try {
+        const url = new URL(client.url);
+        return url.origin === self.location.origin && !['/sponsored', '/sponsored.html'].includes(url.pathname);
+      } catch { return !client.url; }
+    });
+    if (focused) {
+      // The socket may be reconnecting. Route the same message through the
+      // app's mute/lock/deduplication checks without forwarding delivery tokens.
+      if (payload.type === 'chat_message' && payload.recipient_id && payload.room_id &&
+          focused.url && ['/chat', '/vibe'].includes(new URL(focused.url).pathname)) {
+        const detail = { type: 'chat_message', url: targetUrl };
+        for (const key of ['room_id', 'recipient_id', 'message_id', 'sender_id', 'sender_name',
+          'sender_public_key', 'cipher_message', 'room_title', 'title', 'body', 'message_type']) {
+          if (payload[key] != null) detail[key] = payload[key];
+        }
+        detail.has_media = payload.has_media === true || payload.has_media === '1';
+        detail.is_group = payload.is_group === true || payload.is_group === '1';
+        focused.postMessage({ type: 'JDLX_CHAT_FOREGROUND_PUSH', detail });
+      }
+      return acknowledgeChatPush(payload);
+    }
 
     let title = payload.title || 'JDLX Chat';
     let body = payload.body || 'You have a new notification';
@@ -526,16 +569,18 @@ self.addEventListener('push', (event) => {
         ? (payload.room_title || payload.title || 'Group')
         : senderName;
 
+      const mutedUntil = meta?.mutedUntil?.[roomId];
+      if (mutedUntil === 'always' || Number(mutedUntil) > Date.now()) return acknowledgeChatPush(payload);
       const showPreview = meta && typeof meta.showPreview === 'boolean' ? meta.showPreview : true;
       if (Array.isArray(meta?.lockedRoomIds) && roomId && meta.lockedRoomIds.includes(String(roomId))) {
-        // Locked chats never leak preview text into notifications.
+        title = 'JDLX Chat';
+        body = isGroup ? 'New group message' : 'New chat message';
+      } else if (!showPreview) {
         body = isGroup ? `${senderName}: Sent you a chat` : 'Sent you a chat';
       } else if (payload.message_type === 'location' || payload.message_type === 'live_location') {
         // Coordinates are encrypted JSON — never put them in a notification.
         const locationLabel = payload.message_type === 'live_location' ? '📍 Live location' : '📍 Location';
         body = isGroup ? `${senderName}: ${locationLabel}` : locationLabel;
-      } else if (!showPreview) {
-        body = isGroup ? `${senderName}: Sent you a chat` : 'Sent you a chat';
       } else {
         const plain = await decryptChatPayloadSw(payload, meta);
         if (plain) {
@@ -572,31 +617,21 @@ self.addEventListener('push', (event) => {
 
     await self.registration.showNotification(title, options);
 
-    // Best-effort delivery ack when the tab/app is closed so the sender gets
-    // double ticks as soon as the push arrives. Uses the scoped HMAC
-    // `delivery_token` — never touches cookies, auth tokens, or IndexedDB.
-    if (payload.type === 'chat_message' && payload.room_id != null && payload.message_id != null && payload.delivery_token) {
-      const ackRoomId = encodeURIComponent(String(payload.room_id));
-      const ackMsgId = Number(payload.message_id);
-      if (ackRoomId && Number.isFinite(ackMsgId) && ackMsgId > 0) {
-        await fetch(`/api/chat/rooms/${ackRoomId}/delivered`, {
-          method: 'POST',
-          credentials: 'omit',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            max_id: ackMsgId,
-            delivery_token: String(payload.delivery_token),
-          }),
-          keepalive: true,
-        }).catch(() => {});
-      }
-    }
+    await acknowledgeChatPush(payload);
   })());
 });
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const targetUrl = resolveSafeNotificationUrl(event.notification.data?.url, self.location.origin);
+  const data = event.notification.data;
+  const target = new URL(resolveSafeNotificationUrl(data?.url, self.location.origin));
+  // A cold launch has no postMessage event. Keep a generic notification
+  // distinguishable from a normal visit so the account's tap setting applies.
+  if (data?.type && target.pathname === '/chat' && !target.search) {
+    if (data.type === 'chat_message' && data.roomId) target.searchParams.set('room', data.roomId);
+    else target.searchParams.set('open', 'notifications');
+  }
+  const targetUrl = target.href;
 
   event.waitUntil((async () => {
     const windowClients = await self.clients.matchAll({

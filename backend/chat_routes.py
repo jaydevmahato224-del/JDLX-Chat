@@ -9596,12 +9596,13 @@ def clear_chat_history():
         conn.close()
 
 
-@chat_bp.route('/rooms/<int:room_id>/typing', methods=['POST'])
+@chat_bp.route('/rooms/<int:room_id>/typing', methods=['POST', 'DELETE'])
 @chat_token_required
 def set_room_typing(room_id):
-    """Mark the caller as typing in a room (short-lived, DB-backed)."""
+    """Refresh or clear only the caller's short-lived typing state."""
     my_id = request.chat_user['user_id']
-    if not check_chat_rate_limit("typing", f"user_{my_id}", max_requests=60, window_seconds=60):
+    stopping = request.method == 'DELETE'
+    if not check_chat_rate_limit("typing_stop" if stopping else "typing", f"user_{my_id}", max_requests=60, window_seconds=60):
         return error_response("Too many typing updates.", 429)
 
     conn = get_db()
@@ -9613,6 +9614,14 @@ def set_room_typing(room_id):
         if not room_allowed:
             return error_response("Access denied to this chat room", 403)
 
+        if stopping:
+            cursor.execute("DELETE FROM chat_typing WHERE room_id = ? AND user_id = ?", (room_id, my_id))
+            removed = cursor.rowcount
+            conn.commit()
+            if removed:
+                _notify_room_event(room_id)
+            return success_response(None, "Typing stopped")
+
         my_ghost = get_ghost_settings_for_user(cursor, my_id)
         if my_ghost.get('hide_typing_indicator'):
             return success_response(None, "Typing suppressed by Ghost Mode")
@@ -9622,6 +9631,10 @@ def set_room_typing(room_id):
             (room_id, my_id, int(time.time()))
         )
         conn.commit()
+        # Wake waiting peers for a new burst, not on every heartbeat.
+        data = request.get_json(silent=True)
+        if isinstance(data, dict) and data.get('started') is True:
+            _notify_room_event(room_id)
         return success_response(None, "Typing state updated")
     finally:
         conn.close()
@@ -9633,10 +9646,9 @@ def set_room_typing(room_id):
 def poll_room_events(room_id):
     """Long-poll realtime events for a room: new messages + presence.
 
-    Only the new-message query has to run every cycle. Typing, read receipts
-    and edit/delete/reaction changes used to add 3 more queries per 0.75s for
-    every open chat, which starved the gunicorn threads and delayed sends; they
-    are delivered by the Supabase broadcast channel instead.
+    Read typing once, immediately before responding. A snapshot taken before
+    waiting could replay an expired indicator or miss a new one. Read receipts
+    and edit/delete/reaction changes travel via the broadcast channel.
 
     Read state is still WRITTEN here (messages fetched by this poll are marked
     read, which drives unread badges); only the peer's receipt is no longer
@@ -9693,6 +9705,45 @@ def poll_room_events(room_id):
         can_see_peer_online = bool(other_id) and (not my_ghost.get('hide_online_status')) and (not peer_ghost.get('hide_online_status'))
         can_see_peer_last_seen = bool(other_id) and (not my_ghost.get('hide_last_seen')) and (not peer_ghost.get('hide_last_seen'))
         hide_receipts = bool(my_ghost.get('hide_read_receipts'))
+        def event_response(messages):
+            # The request may have released its DB connection while sleeping.
+            # The current cursor belongs to the reacquired connection.
+            now = int(time.time())
+            typing_user_id = typing_name = None
+            if (other_id or is_group_room) and not my_ghost.get('hide_typing_indicator'):
+                try:
+                    cursor.execute(
+                        """SELECT t.user_id, u.name, u.username
+                           FROM chat_typing t
+                           JOIN chat_users u ON u.id = t.user_id
+                           LEFT JOIN chat_ghost_settings g ON g.user_id = t.user_id
+                           LEFT JOIN chat_ghost_settings viewer ON viewer.user_id = ?
+                           WHERE t.room_id = ? AND t.updated_at >= ? AND t.user_id != ?
+                             AND COALESCE(g.hide_typing_indicator, 0) = 0
+                             AND COALESCE(viewer.hide_typing_indicator, 0) = 0
+                           ORDER BY t.updated_at DESC, t.user_id LIMIT 1""",
+                        (my_id, room_id, now - 5, my_id),
+                    )
+                    typing = cursor.fetchone()
+                    if typing:
+                        typing_user_id = typing["user_id"]
+                        if is_group_room:
+                            typing_name = typing["name"] or typing["username"] or None
+                except Exception:
+                    # Missing typing tables on older deployments must not break chat.
+                    pass
+            return success_response({
+                'messages': messages,
+                'peer_typing': typing_user_id is not None,
+                'peer_typing_user_id': typing_user_id,
+                'peer_typing_user_name': typing_name,
+                'peer_online': peer_online,
+                'peer_last_seen': peer_last_seen,
+                'cleared_upto_id': cleared_upto,
+                'server_time': now
+            }, "Events retrieved" if messages else "No new events")
+
+        woken = False
         while True:
             now = int(time.time())
             seen_seq = _ROOM_EVENT_HUB.current_seq(wait_entry) if wait_entry is not None else 0
@@ -9733,37 +9784,6 @@ def poll_room_events(room_id):
             )
             rows = cursor.fetchall()
 
-            peer_typing = False
-            peer_typing_user_id = None
-            peer_typing_user_name = None
-            if other_id or is_group_room:
-                # Typing indicator: read short-lived chat_typing row for this
-                # room. A row is "active" only if updated within the last 5s so
-                # the dots disappear as soon as the peer stops typing.
-                typing_cutoff = now - 5
-                try:
-                    cursor.execute(
-                        """SELECT user_id FROM chat_typing
-                           WHERE room_id = ? AND updated_at >= ? AND user_id != ?
-                           ORDER BY updated_at DESC LIMIT 1""",
-                        (room_id, typing_cutoff, my_id),
-                    )
-                    typing_row = cursor.fetchone()
-                    if typing_row and typing_row['user_id'] != my_id:
-                        peer_typing = True
-                        peer_typing_user_id = typing_row['user_id']
-                        if is_group_room:
-                            cursor.execute(
-                                "SELECT name, username FROM chat_users WHERE id = ? LIMIT 1",
-                                (peer_typing_user_id,),
-                            )
-                            typer_row = cursor.fetchone()
-                            if typer_row:
-                                peer_typing_user_name = typer_row['name'] or typer_row['username'] or None
-                except Exception:
-                    # chat_typing table may not exist on older deployments;
-                    # typing simply stays off instead of breaking the poll.
-                    peer_typing = False
             if other_id:
                 # The peer's online flag changes slowly; querying it every
                 # 0.75s cycle was one of the biggest remote-DB read loads.
@@ -9872,29 +9892,11 @@ def poll_room_events(room_id):
                             raise
                         logger.warning("Long-poll read-state commit failed: %s", commit_err)
 
-                return success_response({
-                    'messages': messages,
-                    'peer_typing': peer_typing,
-                    'peer_typing_user_id': peer_typing_user_id,
-                    'peer_typing_user_name': peer_typing_user_name,
-                    'peer_online': peer_online,
-                    'peer_last_seen': peer_last_seen,
-                    'cleared_upto_id': cleared_upto,
-                    'server_time': now
-                }, "Events retrieved")
+                return event_response(messages)
 
             remaining = deadline - time.time()
-            if remaining <= 0:
-                return success_response({
-                    'messages': [],
-                    'peer_typing': peer_typing,
-                    'peer_typing_user_id': peer_typing_user_id,
-                    'peer_typing_user_name': peer_typing_user_name,
-                    'peer_online': peer_online,
-                    'peer_last_seen': peer_last_seen,
-                    'cleared_upto_id': cleared_upto,
-                    'server_time': now
-                }, "No new events")
+            if woken or remaining <= 0:
+                return event_response([])
 
             # Hand the pooled stream back before sleeping. Holding it across
             # the gap meant every open chat occupied one pool slot for as long
@@ -9904,22 +9906,13 @@ def poll_room_events(room_id):
                 release()
             if wait_entry is not None:
                 woken = _ROOM_EVENT_HUB.wait(wait_entry, seen_seq, remaining)
-                if not woken:
-                    return success_response({
-                        'messages': [],
-                        'peer_typing': peer_typing,
-                        'peer_typing_user_id': peer_typing_user_id,
-                        'peer_typing_user_name': peer_typing_user_name,
-                        'peer_online': peer_online,
-                        'peer_last_seen': peer_last_seen,
-                        'cleared_upto_id': cleared_upto,
-                        'server_time': int(time.time())
-                    }, "No new events")
             else:
                 time.sleep(min(1.5, max(0.1, remaining)))
             if callable(release):
                 conn = get_db()
                 cursor = conn.cursor()
+            if wait_entry is not None and not woken:
+                return event_response([])
     finally:
         if wait_entry is not None:
             _ROOM_EVENT_HUB.release(hub_key, wait_entry)

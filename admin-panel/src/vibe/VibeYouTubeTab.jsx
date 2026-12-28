@@ -9,6 +9,7 @@ import {
   Video,
 } from 'lucide-react'
 import { createVibeYouTubeTrack, formatDurationMs, getVibeImportJobs, lookupVibeYouTubeMetadata } from './vibeAdminApi'
+import VibeYouTubeBatchPanel from './VibeYouTubeBatchPanel'
 
 const CARD_CLS = 'rounded-2xl border border-white/10 bg-[#0f1114] p-4 md:p-5'
 const INPUT_CLS =
@@ -180,6 +181,7 @@ export default function VibeYouTubeTab({
   const [createdResult, setCreatedResult] = useState(null)
   const [recentEntries, setRecentEntries] = useState([])
   const [loadingJobs, setLoadingJobs] = useState(false)
+  const [entryMode, setEntryMode] = useState('single') // 'single' | 'batch'
   const lastAutoLookupIdRef = useRef('')
   const lookupSeqRef = useRef(0)
 
@@ -369,6 +371,36 @@ export default function VibeYouTubeTab({
 
   return (
     <div className="space-y-4">
+      <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-white/10 bg-[#0f1114] p-2">
+        <button
+          type="button"
+          className={entryMode === 'single' ? BTN_PRIMARY : BTN_SECONDARY}
+          onClick={() => setEntryMode('single')}
+        >
+          <Video className="w-3.5 h-3.5" /> Single Track
+        </button>
+        <button
+          type="button"
+          className={entryMode === 'batch' ? BTN_PRIMARY : BTN_SECONDARY}
+          onClick={() => setEntryMode('batch')}
+        >
+          <Plus className="w-3.5 h-3.5" /> Batch Import (Playlist / Links, up to 500)
+        </button>
+      </div>
+
+      {entryMode === 'batch' ? (
+        <VibeYouTubeBatchPanel
+          canImport={canImport}
+          categories={categories}
+          regionOptions={REGION_OPTIONS}
+          licenseOptions={LICENSE_OPTIONS}
+          importsEnabled={importsEnabled}
+          onCreated={onCreated}
+          onNavigateTab={onNavigateTab}
+          onNotify={onNotify}
+          onRefreshJobs={loadRecentEntries}
+        />
+      ) : (
       <div className={CARD_CLS}>
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
@@ -677,6 +709,7 @@ export default function VibeYouTubeTab({
           </div>
         </form>
       </div>
+      )}
 
       <div className={CARD_CLS}>
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">

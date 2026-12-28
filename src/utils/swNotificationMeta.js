@@ -79,6 +79,7 @@ export async function syncSwNotificationMeta({
   nicknamesByUser = {},
   roomSecretsByRoom = {},
   lockedRoomIds = [],
+  mutedUntil = {},
 } = {}) {
   if (!userId) return false
   const db = await openSwMetaDb()
@@ -94,6 +95,7 @@ export async function syncSwNotificationMeta({
         nicknamesByUser: nicknamesByUser && typeof nicknamesByUser === 'object' ? nicknamesByUser : {},
         roomSecretsByRoom: roomSecretsByRoom && typeof roomSecretsByRoom === 'object' ? roomSecretsByRoom : {},
         lockedRoomIds: Array.isArray(lockedRoomIds) ? lockedRoomIds.map(String) : [],
+        mutedUntil,
         updatedAt: Date.now(),
       })
       tx.oncomplete = () => { try { db.close() } catch {}; resolve(true) }

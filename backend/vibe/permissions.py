@@ -22,8 +22,13 @@ def required_mask(use):
     return RIGHTS["stream"] | RIGHTS["reference"] | RIGHTS[USES[use]]
 
 
+def dual_verified_sql(alias: str = "l") -> str:
+    """SQL predicate requiring both composition and recording rights verification."""
+    return f"{alias}.composition_verified = 1 AND {alias}.recording_verified = 1"
+
+
 def permitted_sql(use, *, allow_youtube=False):
     mask = required_mask(use)
     media_sql = playable_track_sql("t", allow_b2=True, allow_youtube=allow_youtube)
-    return (f"(l.usage_mask & {mask}) = {mask} AND l.composition_verified=1 "
-            f"AND l.recording_verified=1 AND {media_sql}")
+    return (f"(l.usage_mask & {mask}) = {mask} AND {dual_verified_sql('l')} "
+            f"AND {media_sql}")

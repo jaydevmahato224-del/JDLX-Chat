@@ -29,6 +29,24 @@ export const MIN_ROAM_GAP_PX = 104
 export const BUDDY_ROAM_SPRITE_PX = 36
 export const BUDDY_PERCH_SPRITE_PX = 30
 
+// The overlay, drag bounds and landing targets share one bottom edge in
+// viewport coordinates. The message pane ends above the entire input bar,
+// including replies and the recording controls when the text field is gone.
+export function buddyPlayBottom({
+  viewportBottom, safeInset = 0, spacer = 0, navTop, messagesBottom, composerTop,
+}) {
+  return Math.floor(Math.min(
+    viewportBottom - Math.max(12, safeInset) - spacer,
+    navTop ?? Infinity,
+    messagesBottom ?? Infinity,
+    composerTop ?? Infinity,
+  ))
+}
+
+export function buddyFloorY(bottom, size) {
+  return Math.floor(bottom - size - 6)
+}
+
 /**
  * Resolves the active rig state deterministically from known app signals.
  * Valid outputs: 'hidden' | 'idle' | 'greet' | 'walk' | 'guide' | 'sleep' | 'vibe' | 'celebrate' | 'react'
@@ -81,7 +99,7 @@ export function resolveBuddyExpression({ state = 'idle', reaction = null, vibeSt
   if (reaction === 'wink') return 'wink'
   if (state === 'celebrate' || state === 'flip') return 'excited'
   if (state === 'vibe' || state === 'greet' || state === 'slide' || state === 'sit_perch') return 'happy'
-  if (state === 'guide' || state === 'think' || state === 'think_walk' || state === 'peek' || state === 'air' || state === 'drag') return 'curious'
+  if (state === 'guide' || state === 'search' || state === 'think' || state === 'think_walk' || state === 'peek' || state === 'air' || state === 'drag') return 'curious'
   if (vibeStatus === 'buffering' || vibeStatus === 'loading') return 'curious'
   return 'default'
 }
@@ -101,6 +119,7 @@ export const TYPING_ANTICS = Object.freeze([
 
 export function pickTypingComposerAntic({
   composerRect = null,
+  roomBottom = Infinity,
   viewportW = 390,
   spriteSize = 34,
   typingLength = 0,
@@ -131,10 +150,8 @@ export function pickTypingComposerAntic({
     x = Math.round(safeLeft + span * rand())
   }
 
-  // Peek-behind sits slightly lower so the CSS rim clip hides its lower half behind the box
-  const y = kind === 'composer_peek_behind'
-    ? Math.round(composerRect.top - spriteSize + 15)
-    : Math.round(composerRect.top - spriteSize + 5)
+  // The peek pose is clipped by the rig itself. Keep its touch target above the input.
+  const y = buddyFloorY(Math.min(composerRect.top, roomBottom), spriteSize)
 
   const pose =
     kind === 'composer_funny'
@@ -489,7 +506,7 @@ export function buddyPopupBounds(layout, inRoom) {
     return { left: layout.roomLeft, right: layout.roomRight, top: layout.roomTop, bottom: layout.roomBottom }
   }
   const { viewportLeft: left = 0, viewportTop: top = 0, viewportW, viewportH } = layout
-  return { left, right: left + viewportW, top, bottom: top + viewportH }
+  return { left, right: left + viewportW, top, bottom: Math.min(top + viewportH, layout.roomBottom ?? Infinity) }
 }
 
 export function buddySpeechPlacement(body, size, bounds, login = false, speechWidth = 244) {

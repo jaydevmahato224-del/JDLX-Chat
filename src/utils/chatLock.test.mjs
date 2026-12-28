@@ -142,7 +142,8 @@ test('chat lock UI flows, privacy guards, and swipe width stay consistent', asyn
   // Conversation effects must not fetch/subscribe while the gate is up, and
   // engaging a lock mid-session clears any already-loaded content.
   assert.match(conv, /if \(isActiveChatLocked\) \{\s*\/\/ Do not fetch or hydrate while the lock gate is up/)
-  assert.match(conv, /if \(isActiveChatLocked\) return undefined/)
+  assert.match(conv, /const roomPaneOpen = Boolean\([\s\S]{0,200}!isActiveChatLocked[\s\S]{0,120}\(!appLockEnabled \|\| appLockUnlocked\)\)/)
+  assert.match(conv, /if \(!activeRoomId \|\| !roomPaneOpen\) return undefined/)
   assert.match(conv, /if \(!isActiveChatLocked\) return\s+useChatStore\.setState\(\(state\) => \{[\s\S]{0,420}messages: \[\]/)
 
   // Cross-tab lock changes invalidate the parsed cache.

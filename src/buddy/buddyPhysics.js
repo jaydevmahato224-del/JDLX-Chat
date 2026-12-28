@@ -151,6 +151,8 @@ export function createBuddyBody({ x = 44, y = 6, floorY = 26 } = {}) {
     stunTimer: 0,
     dizzyScore: 0,
     koRestAngle: 0,
+    wasThrown: false,        // true only when the user actually flung/shook Buddy
+    lastStunWasThrown: false,
     lastCollision: null, // { surface, speed, severity, x, y }
   }
 }
@@ -191,18 +193,21 @@ export function applyImpact(body, surface, rawImpactSpeed, hitX, hitY, events = 
   if (severity === 'ko') {
     const alreadyFainted = body.stunState === 'fainted'
     body.stunState = 'fainted'
+    body.lastStunWasThrown = Boolean(body.wasThrown)
     body.stunTimer = alreadyFainted ? body.stunTimer : PHYSICS_CONSTANTS.koDurationSec
     body.koRestAngle = surface === 'left' ? 88 : surface === 'right' ? -88 : (body.vx >= 0 ? 88 : -88)
     if (!alreadyFainted) events.push('impact_ko')
   } else if (severity === 'dizzy') {
     if (body.stunState !== 'fainted') {
       body.stunState = 'dizzy'
+      body.lastStunWasThrown = Boolean(body.wasThrown)
       body.stunTimer = Math.max(body.stunTimer, PHYSICS_CONSTANTS.dizzyDurationSec)
     }
     events.push('impact_dizzy')
   } else if (severity === 'bump') {
     if (body.stunState === 'none') {
       body.stunState = 'bump'
+      body.lastStunWasThrown = Boolean(body.wasThrown)
       body.stunTimer = PHYSICS_CONSTANTS.bumpDurationSec
     }
     events.push('impact_bump')
@@ -220,6 +225,7 @@ export function wakeFromStun(body, { hopImpulse = -195 } = {}) {
   body.stunState = 'none'
   body.stunTimer = 0
   body.koRestAngle = 0
+  body.wasThrown = false
   body.dizzyScore = Math.max(0, body.dizzyScore * 0.25)
   if (hopImpulse < 0) {
     body.vy = hopImpulse
@@ -317,7 +323,7 @@ export function applyVerticalHop(body, impulseVy = -225, { spin = false } = {}) 
   body.restFrames = 0
 }
 
-export function releaseToss(body, vx, vy, floorY, { shakeIntensity = 0 } = {}) {
+export function releaseToss(body, vx, vy, floorY, { shakeIntensity = 0, userThrew = null } = {}) {
   body.dragging = false
   body.onGround = false
   body.sliding = false
@@ -332,17 +338,21 @@ export function releaseToss(body, vx, vy, floorY, { shakeIntensity = 0 } = {}) {
   body.landedBounceCount = 0
   if (Math.abs(body.vx) > 20) body.facing = body.vx < 0 ? 'left' : 'right'
 
+  const speed = Math.hypot(body.vx, body.vy)
+  const thrown = userThrew != null ? Boolean(userThrew) : (speed >= 240 || shakeIntensity >= 0.55)
+  body.wasThrown = thrown
+
   // Aggressive shaking while grabbed induces dizzy spin right on release!
   if (shakeIntensity >= 0.7) {
     body.dizzyScore = Math.min(3.0, body.dizzyScore + 1.05 * shakeIntensity)
     if (body.stunState !== 'fainted') {
       body.stunState = 'dizzy'
+      body.lastStunWasThrown = true
       body.stunTimer = Math.max(body.stunTimer, PHYSICS_CONSTANTS.dizzyDurationSec * 0.9)
     }
   }
 
-  const speed = Math.hypot(body.vx, body.vy)
-  if (Math.abs(body.vx) > 260 || speed > 360) {
+  if (thrown && (Math.abs(body.vx) > 260 || speed > 360)) {
     body.flipping = true
     body.spinDeg = body.tiltDeg
     const dir = Math.abs(body.vx) > 40 ? Math.sign(body.vx) : (body.facing === 'left' ? -1 : 1)
@@ -492,7 +502,7 @@ export function stepBuddyPhysics(body, rawDt, {
         body.vx = impactVx * PHYSICS_CONSTANTS.wallRestitution
         body.facing = 'right'
         if (body.flipping) body.spinVel = -body.spinVel * 0.65
-        if (body.moveMode === 'free') {
+        if (body.moveMode === 'free' && body.wasThrown) {
           applyImpact(body, 'left', impactVx, minX, body.y, events)
         } else {
           triggerSquash(body, 0.82, 1.14)
@@ -508,7 +518,7 @@ export function stepBuddyPhysics(body, rawDt, {
         body.vx = -impactVx * PHYSICS_CONSTANTS.wallRestitution
         body.facing = 'left'
         if (body.flipping) body.spinVel = -body.spinVel * 0.65
-        if (body.moveMode === 'free') {
+        if (body.moveMode === 'free' && body.wasThrown) {
           applyImpact(body, 'right', impactVx, maxX, body.y, events)
         } else {
           triggerSquash(body, 0.82, 1.14)
@@ -531,7 +541,7 @@ export function stepBuddyPhysics(body, rawDt, {
         if (body.vy < 0) {
           body.vy = impactVy * (body.moveMode === 'free' ? PHYSICS_CONSTANTS.ceilingRestitution : 0.3)
           if (body.flipping) body.spinVel = -body.spinVel * 0.7
-          if (body.moveMode === 'free') {
+          if (body.moveMode === 'free' && body.wasThrown) {
             applyImpact(body, 'ceiling', impactVy, body.x, minY, events)
           }
         }
@@ -564,16 +574,17 @@ export function stepBuddyPhysics(body, rawDt, {
           triggerSquash(body, 1.24, 0.76)
           events.push('land')
         } else if (impactVy > 155 && body.landedBounceCount < 2) {
-          body.vy = -impactVy * PHYSICS_CONSTANTS.floorRestitution
-          body.vx *= 0.78
+          const isSoftSelfFall = body.moveMode === 'slip_fall' || !body.wasThrown
+          body.vy = -impactVy * (isSoftSelfFall ? 0.32 : PHYSICS_CONSTANTS.floorRestitution)
+          body.vx *= isSoftSelfFall ? 0.55 : 0.78
           body.landedBounceCount += 1
           body.flipping = false
           body.spinDeg = 0
           body.spinVel = 0
-          if (body.moveMode === 'free' && effectiveFloorImpact >= PHYSICS_CONSTANTS.bumpThreshold) {
+          if (body.moveMode === 'free' && body.wasThrown && effectiveFloorImpact >= PHYSICS_CONSTANTS.bumpThreshold) {
             applyImpact(body, 'floor', effectiveFloorImpact, body.x, activeFloor, events)
           } else {
-            triggerSquash(body, 1.22, 0.78)
+            triggerSquash(body, 1.24, 0.76)
           }
           events.push('land')
         } else {
@@ -584,8 +595,12 @@ export function stepBuddyPhysics(body, rawDt, {
           body.spinDeg = 0
           body.spinVel = 0
           const wasFree = body.moveMode === 'free'
-          if (wasFree) body.moveMode = 'idle'
-          if (wasFree && effectiveFloorImpact >= PHYSICS_CONSTANTS.bumpThreshold) {
+          const wasThrown = Boolean(body.wasThrown)
+          if (wasFree || body.moveMode === 'slip_fall') {
+            body.moveMode = 'idle'
+            body.wasThrown = false
+          }
+          if (wasFree && wasThrown && effectiveFloorImpact >= PHYSICS_CONSTANTS.bumpThreshold) {
             applyImpact(body, 'floor', effectiveFloorImpact, body.x, activeFloor, events)
             events.push('land')
           } else if (impactVy > 65) {

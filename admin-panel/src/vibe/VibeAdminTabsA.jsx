@@ -788,32 +788,59 @@ export function VibeTracksTab({ canPublish, canVerify, canDelete, categories, on
   )
 }
 
-// ── 5. License Verification Tab ──
-export function VibeLicensesTab({ canVerify, focusTrackId, onClearFocus, onNotify }) {
+// ── 5. License Verification Tab (Fast & Safe Manual Review) ──
+export function VibeLicensesTab({ canVerify, canPublish = false, categories = [], focusTrackId, onClearFocus, onNotify }) {
   const [tracks, setTracks] = useState([])
   const [page, setPage] = useState(1)
   const [total, setTotal] = useState(0)
   const [filter, setFilter] = useState('unverified')
+  const [categoryFilter, setCategoryFilter] = useState('')
+  const [searchInput, setSearchInput] = useState('')
+  const [query, setQuery] = useState('')
   const [drafts, setDrafts] = useState({})
   const [loading, setLoading] = useState(false)
   const [didLoad, setDidLoad] = useState(false)
+  const [busyId, setBusyId] = useState('')
+
+  // Fast manual batch-verification state (always requires explicit admin confirmation)
+  const [selectedIds, setSelectedIds] = useState(() => new Set())
+  const [batchNotes, setBatchNotes] = useState('')
+  const [batchOverrideNotes, setBatchOverrideNotes] = useState(false)
+  const [batchPreset, setBatchPreset] = useState('stream') // 'stream' | 'stream_listen'
+  const [batchCompOk, setBatchCompOk] = useState(false)
+  const [batchRecOk, setBatchRecOk] = useState(false)
+  const [batchBusy, setBatchBusy] = useState(false)
+  const [batchProgress, setBatchProgress] = useState({ done: 0, total: 0 })
+  const [batchResult, setBatchResult] = useState(null)
+  const batchCancelRef = useRef(false)
   const focusCardRef = useRef(null)
 
   const load = async () => {
     setLoading(true)
-    const res = await getVibeTracks({ license_status: filter || undefined, page, limit: 30 })
+    const res = await getVibeTracks({
+      license_status: filter || undefined,
+      category_slug: categoryFilter || undefined,
+      q: query || undefined,
+      page,
+      limit: 30,
+    })
     setLoading(false)
     setDidLoad(true)
     if (res.success) {
-      setTracks(res.data?.tracks || [])
+      const nextTracks = res.data?.tracks || []
+      setTracks(nextTracks)
       setTotal(res.data?.total || 0)
-    }
-    else onNotify('error', res.error)
+      setSelectedIds((prev) => {
+        const visibleIds = new Set(nextTracks.map((t) => t.id))
+        const pruned = new Set([...prev].filter((id) => visibleIds.has(id)))
+        return pruned
+      })
+    } else onNotify('error', res.error)
   }
 
   useEffect(() => {
     load()
-  }, [filter, page]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [filter, categoryFilter, query, page]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!focusTrackId || loading || !didLoad) return
@@ -839,22 +866,64 @@ export function VibeLicensesTab({ canVerify, focusTrackId, onClearFocus, onNotif
     setDrafts((prev) => ({ ...prev, [trackId]: { ...(prev[trackId] || {}), ...patch } }))
   }
 
-  const submit = async (track, newStatus) => {
+  const toggleSelect = (trackId) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(trackId)) next.delete(trackId)
+      else next.add(trackId)
+      return next
+    })
+  }
+
+  const selectAllVisible = () => setSelectedIds(new Set(tracks.map((t) => t.id)))
+  const clearSelection = () => {
+    setSelectedIds(new Set())
+    setBatchCompOk(false)
+    setBatchRecOk(false)
+  }
+
+  const runApprovePublish = async (trackId) => {
+    const appRes = await reviewVibeTrack(trackId, { action: 'approve' })
+    if (!appRes.success && appRes.status !== 409) return appRes
+    return reviewVibeTrack(trackId, { action: 'publish' })
+  }
+
+  const submit = async (track, newStatus, { alsoPublish = false } = {}) => {
     const d = getDraft(track)
+    setBusyId(track.id)
     const res = await verifyVibeTrackLicense(track.id, {
       license_status: newStatus,
-      composition_verified: d.composition_verified,
-      recording_verified: d.recording_verified,
+      composition_verified: newStatus === 'verified' ? d.composition_verified : false,
+      recording_verified: newStatus === 'verified' ? d.recording_verified : false,
       rights_holder: d.rights_holder,
       notes: d.notes,
       permissions: d.permissions,
       timed_lyrics: d.timed_lyrics || undefined,
     })
     if (!res.success) {
+      setBusyId('')
       onNotify('error', res.error)
       return
     }
-    setDrafts(prev => {
+    if (alsoPublish && newStatus === 'verified' && canPublish) {
+      const pubRes = await runApprovePublish(track.id)
+      setBusyId('')
+      if (!pubRes.success) {
+        onNotify('error', `Verified, but publish failed: ${pubRes.error}`)
+        load()
+        return
+      }
+      setDrafts((prev) => {
+        const next = { ...prev }
+        delete next[track.id]
+        return next
+      })
+      onNotify('success', 'Verified & Published live!')
+      load()
+      return
+    }
+    setBusyId('')
+    setDrafts((prev) => {
       const next = { ...prev }
       delete next[track.id]
       return next
@@ -863,30 +932,266 @@ export function VibeLicensesTab({ canVerify, focusTrackId, onClearFocus, onNotif
     load()
   }
 
+  const handleBatchVerify = async ({ alsoPublish = false } = {}) => {
+    const targets = tracks.filter((t) => selectedIds.has(t.id))
+    if (targets.length === 0) return
+    if (!batchCompOk || !batchRecOk) {
+      onNotify('error', 'Tick both composition and sound recording confirmations first.')
+      return
+    }
+    const cleanBatchNote = batchNotes.trim()
+    if (!cleanBatchNote && targets.some((t) => !String(getDraft(t).notes || '').trim())) {
+      onNotify('error', 'Add a verification note (applies to selected tracks missing notes).')
+      return
+    }
+
+    const perms = batchPreset === 'stream_listen'
+      ? { stream: true, reference: true, listen: true }
+      : { stream: true }
+
+    batchCancelRef.current = false
+    setBatchBusy(true)
+    setBatchResult(null)
+    setBatchProgress({ done: 0, total: targets.length })
+    let verifiedCount = 0
+    let publishedCount = 0
+    let failedCount = 0
+    const errors = []
+
+    for (let i = 0; i < targets.length; i += 1) {
+      if (batchCancelRef.current) break
+      const track = targets[i]
+      const d = getDraft(track)
+      const noteToUse = batchOverrideNotes || !String(d.notes || '').trim() ? cleanBatchNote : d.notes
+      const res = await verifyVibeTrackLicense(track.id, {
+        license_status: 'verified',
+        composition_verified: true,
+        recording_verified: true,
+        rights_holder: d.rights_holder || track.artist_name || '',
+        notes: noteToUse,
+        permissions: perms,
+      })
+      if (!res.success) {
+        failedCount += 1
+        if (errors.length < 4) errors.push(`${track.title}: ${res.error}`)
+      } else {
+        verifiedCount += 1
+        if (alsoPublish && canPublish) {
+          const pubRes = await runApprovePublish(track.id)
+          if (pubRes.success) publishedCount += 1
+          else {
+            failedCount += 1
+            if (errors.length < 4) errors.push(`${track.title} (publish): ${pubRes.error}`)
+          }
+        }
+      }
+      setBatchProgress({ done: i + 1, total: targets.length })
+    }
+
+    setBatchBusy(false)
+    setBatchResult({
+      verifiedCount,
+      publishedCount,
+      failedCount,
+      cancelled: batchCancelRef.current,
+      errors,
+    })
+    clearSelection()
+    onNotify(
+      verifiedCount > 0 ? 'success' : 'error',
+      alsoPublish
+        ? `Done: ${verifiedCount} verified, ${publishedCount} published, ${failedCount} failed.`
+        : `Done: ${verifiedCount} verified, ${failedCount} failed.`
+    )
+    load()
+  }
+
   return (
     <div className="space-y-4">
-      <div className={`${CARD_CLS} flex flex-wrap items-start justify-between gap-3`}>
-        <div className="min-w-0">
-          <h3 className="text-lg font-black text-white">Copyright & License Verification</h3>
-          <p className="text-xs text-slate-400">Both composition AND sound recording rights must be manually verified before publishing.</p>
+      <div className={`${CARD_CLS} space-y-3`}>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0">
+            <h3 className="text-lg font-black text-white">Copyright & License Verification</h3>
+            <p className="text-xs text-slate-400">
+              Fast manual review — tick both composition &amp; sound recording rights individually or in selected batches. Total matching: <strong>{total}</strong>
+            </p>
+          </div>
+          {canVerify && tracks.length > 0 && (
+            <div className="flex flex-wrap gap-2">
+              <button type="button" className={BTN_SECONDARY} onClick={selectAllVisible} disabled={batchBusy}>
+                Select page ({tracks.length})
+              </button>
+              {selectedIds.size > 0 && (
+                <button type="button" className={BTN_SECONDARY} onClick={clearSelection} disabled={batchBusy}>
+                  Clear ({selectedIds.size})
+                </button>
+              )}
+            </div>
+          )}
         </div>
-        <select className="max-w-full rounded-xl border border-white/10 bg-[#0a0c0f] px-3 py-2 text-xs text-white" value={filter} onChange={(e) => { setFilter(e.target.value); setPage(1) }}>
-          <option value="unverified">Unverified</option>
-          <option value="verified">Verified</option>
-          <option value="revoked">Revoked</option>
-          <option value="rejected">Rejected</option>
-          <option value="">All</option>
-        </select>
+
+        <form
+          onSubmit={(e) => {
+            e.preventDefault()
+            setQuery(searchInput.trim())
+            setPage(1)
+          }}
+          className="grid grid-cols-1 sm:grid-cols-[1fr_170px_150px_auto] gap-2"
+        >
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              className={`${INPUT_CLS} !pl-8 !py-1.5 text-xs`}
+              placeholder="Search title, artist, tags, description…"
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+            />
+          </div>
+          <select
+            className={`${INPUT_CLS} !py-1.5 text-xs`}
+            value={categoryFilter}
+            onChange={(e) => { setCategoryFilter(e.target.value); setPage(1) }}
+          >
+            <option value="">All categories</option>
+            {(categories || []).map((c) => (
+              <option key={c.slug} value={c.slug}>{c.name}</option>
+            ))}
+          </select>
+          <select
+            className={`${INPUT_CLS} !py-1.5 text-xs`}
+            value={filter}
+            onChange={(e) => { setFilter(e.target.value); setPage(1) }}
+          >
+            <option value="unverified">Unverified</option>
+            <option value="verified">Verified</option>
+            <option value="revoked">Revoked</option>
+            <option value="rejected">Rejected</option>
+            <option value="">All statuses</option>
+          </select>
+          <button type="submit" className={BTN_SECONDARY} disabled={loading}>
+            Filter
+          </button>
+        </form>
       </div>
 
-      {(page > 1 || total > 30) && <div className="flex items-center gap-4 text-sm">
-        <button type="button" className={BTN_SECONDARY} disabled={loading || page === 1} onClick={() => setPage(page - 1)}>Previous</button>
-        <span>Page {page}</span>
-        <button type="button" className={BTN_SECONDARY} disabled={loading || page * 30 >= total} onClick={() => setPage(page + 1)}>Next</button>
-      </div>}
+      {batchResult && (
+        <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/10 p-3.5 text-xs text-emerald-200 space-y-1">
+          <p className="font-black">
+            {batchResult.cancelled ? 'Batch stopped — saved so far:' : 'Batch verification complete:'}{' '}
+            {batchResult.verifiedCount} verified
+            {batchResult.publishedCount > 0 ? ` · ${batchResult.publishedCount} published` : ''}
+            {batchResult.failedCount > 0 ? ` · ${batchResult.failedCount} failed` : ''}
+          </p>
+          {batchResult.errors.length > 0 && <p className="text-amber-300">{batchResult.errors.join(' | ')}</p>}
+        </div>
+      )}
+
+      {canVerify && selectedIds.size > 0 && (
+        <div className="sticky top-2 z-20 rounded-2xl border border-amber-400/40 bg-[#14171c]/95 backdrop-blur-md p-4 shadow-xl space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-sm font-black text-amber-300">
+              Fast Verify Selected ({selectedIds.size} track{selectedIds.size === 1 ? '' : 's'})
+            </p>
+            <div className="flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                className={batchPreset === 'stream' ? BTN_PRIMARY : BTN_SECONDARY}
+                onClick={() => setBatchPreset('stream')}
+                disabled={batchBusy}
+              >
+                Streaming only
+              </button>
+              <button
+                type="button"
+                className={batchPreset === 'stream_listen' ? BTN_PRIMARY : BTN_SECONDARY}
+                onClick={() => setBatchPreset('stream_listen')}
+                disabled={batchBusy}
+              >
+                Streaming + Listen Together
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-[1fr_auto] gap-2 items-center">
+            <input
+              className={`${INPUT_CLS} !py-1.5 text-xs`}
+              placeholder="Verification note for selected tracks (e.g. Manually reviewed official embed & license proof)"
+              value={batchNotes}
+              onChange={(e) => setBatchNotes(e.target.value)}
+              disabled={batchBusy}
+            />
+            <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer shrink-0">
+              <input
+                type="checkbox"
+                checked={batchOverrideNotes}
+                onChange={(e) => setBatchOverrideNotes(e.target.checked)}
+                disabled={batchBusy}
+              />
+              <span>Overwrite existing notes</span>
+            </label>
+          </div>
+
+          <div className="flex flex-col sm:flex-row sm:flex-wrap gap-2 sm:gap-4 text-xs text-slate-200">
+            <label className="inline-flex items-center gap-2 cursor-pointer">
+              <input type="checkbox" checked={batchCompOk} onChange={(e) => setBatchCompOk(e.target.checked)} disabled={batchBusy} />
+              <span>Composition rights verified for selected</span>
+            </label>
+            <label className="inline-flex items-center gap-2 cursor-pointer">
+              <input type="checkbox" checked={batchRecOk} onChange={(e) => setBatchRecOk(e.target.checked)} disabled={batchBusy} />
+              <span>Sound recording rights verified for selected</span>
+            </label>
+          </div>
+
+          {batchBusy && (
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-xs text-amber-300">
+                <span>Processing {batchProgress.done} / {batchProgress.total}…</span>
+                <button type="button" className="text-rose-300 hover:underline cursor-pointer" onClick={() => { batchCancelRef.current = true }}>
+                  Stop
+                </button>
+              </div>
+              <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
+                <div className="h-full bg-amber-400 transition-all" style={{ width: `${batchProgress.total ? Math.round((batchProgress.done / batchProgress.total) * 100) : 0}%` }} />
+              </div>
+            </div>
+          )}
+
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              className={BTN_SECONDARY}
+              disabled={batchBusy || !batchCompOk || !batchRecOk}
+              onClick={() => handleBatchVerify({ alsoPublish: false })}
+            >
+              <ShieldCheck className="w-3.5 h-3.5" /> Verify Selected ({selectedIds.size})
+            </button>
+            {canPublish && (
+              <button
+                type="button"
+                className={BTN_PRIMARY}
+                disabled={batchBusy || !batchCompOk || !batchRecOk}
+                onClick={() => handleBatchVerify({ alsoPublish: true })}
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" /> Verify &amp; Publish Selected ({selectedIds.size})
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {(page > 1 || total > 30) && (
+        <div className="flex items-center gap-4 text-sm">
+          <button type="button" className={BTN_SECONDARY} disabled={loading || page === 1} onClick={() => setPage(page - 1)}>Previous</button>
+          <span>Page {page}</span>
+          <button type="button" className={BTN_SECONDARY} disabled={loading || page * 30 >= total} onClick={() => setPage(page + 1)}>Next</button>
+        </div>
+      )}
+
       {tracks.map((track) => {
         const d = getDraft(track)
         const isFocused = Boolean(focusTrackId && track.id === focusTrackId)
+        const isSelected = selectedIds.has(track.id)
+        const isBusy = busyId === track.id || batchBusy
         const licCode = String(track.license_code || '').toLowerCase()
         const rightsSuffix =
           licCode === 'cc0' || licCode === 'pdm'
@@ -896,134 +1201,185 @@ export function VibeLicensesTab({ canVerify, focusTrackId, onClearFocus, onNotif
               : licCode === 'original'
                 ? '(Original / Direct)'
                 : '(documented rights)'
+        const tagCount = track.search_tags
+          ? String(track.search_tags).split(',').map((s) => s.trim()).filter(Boolean).length
+          : 0
         return (
           <div
             key={track.id}
             ref={isFocused ? focusCardRef : null}
-            className={`${CARD_CLS} space-y-3 ${isFocused ? 'ring-2 ring-amber-400/70' : ''}`}
+            className={`${CARD_CLS} space-y-3 ${isFocused ? 'ring-2 ring-amber-400/70' : ''} ${isSelected ? 'border-amber-400/50 bg-amber-500/[0.03]' : ''}`}
           >
             <div className="flex flex-wrap items-start justify-between gap-2">
-              <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <p className="text-sm font-black text-white break-words">{track.title}</p>
-                  {track.source_provider === 'youtube' && (
-                    <span className="inline-flex items-center rounded-full border border-rose-500/30 bg-rose-500/15 px-2 py-0.5 text-[10px] font-bold text-rose-300">
-                      YouTube
-                    </span>
-                  )}
-                  {isFocused && onClearFocus && (
-                    <button type="button" onClick={onClearFocus} className="text-[11px] font-bold text-amber-300 hover:underline">
-                      Clear highlight
-                    </button>
+              <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                {canVerify && (
+                  <input
+                    type="checkbox"
+                    className="mt-1 shrink-0"
+                    checked={isSelected}
+                    disabled={batchBusy}
+                    onChange={() => toggleSelect(track.id)}
+                    aria-label={`Select ${track.title}`}
+                  />
+                )}
+                {track.cover_url && (
+                  <img src={track.cover_url} alt="" className="w-14 h-10 rounded-lg object-cover shrink-0 bg-black" loading="lazy" />
+                )}
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="text-sm font-black text-white break-words">{track.title}</p>
+                    {track.source_provider === 'youtube' && (
+                      <span className="inline-flex items-center rounded-full border border-rose-500/30 bg-rose-500/15 px-2 py-0.5 text-[10px] font-bold text-rose-300">
+                        YouTube
+                      </span>
+                    )}
+                    {track.language && (
+                      <span className="rounded-full border border-white/10 bg-white/5 px-2 py-0.5 text-[10px] font-bold text-slate-300">
+                        {track.language}
+                      </span>
+                    )}
+                    {tagCount > 0 && (
+                      <span className="rounded-full border border-sky-500/25 bg-sky-500/10 px-2 py-0.5 text-[10px] font-bold text-sky-300">
+                        {tagCount} tags
+                      </span>
+                    )}
+                    {isFocused && onClearFocus && (
+                      <button type="button" onClick={onClearFocus} className="text-[11px] font-bold text-amber-300 hover:underline">
+                        Clear highlight
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-400 break-words">
+                    {track.artist_name || 'Unknown'} · {formatDurationMs(track.duration_ms)} · License: {String(track.license_code || '').toUpperCase()} {track.license_version || ''}
+                  </p>
+                  {track.verified_at && (
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      Last reviewed by admin #{track.verified_by_admin_id} at {track.verified_at}
+                    </p>
                   )}
                 </div>
-                <p className="text-xs text-slate-400 break-words">
-                  Artist: {track.artist_name || 'Unknown'} · License: {String(track.license_code || '').toUpperCase()} {track.license_version || ''}
-                </p>
-                {track.verified_at && (
-                  <p className="text-[11px] text-slate-500 mt-0.5">
-                    Last reviewed by admin #{track.verified_by_admin_id} at {track.verified_at}
-                  </p>
-                )}
               </div>
               <Badge value={track.license_status} />
             </div>
 
-            <div className="flex flex-wrap gap-3 text-xs">
+            <div className="flex flex-wrap items-center gap-3 text-xs">
               {track.source_landing_url && (
                 <a className="inline-flex items-center gap-1 text-amber-400 hover:underline" href={track.source_landing_url} target="_blank" rel="noopener noreferrer">
-                  Original Source URL <ExternalLink className="w-3 h-3" />
+                  Open Source <ExternalLink className="w-3 h-3" />
                 </a>
               )}
               {track.license_url && (
                 <a className="inline-flex items-center gap-1 text-slate-300 hover:underline" href={track.license_url} target="_blank" rel="noopener noreferrer">
-                  License Reference <ExternalLink className="w-3 h-3" />
+                  License Link <ExternalLink className="w-3 h-3" />
                 </a>
+              )}
+              {(track.search_tags || track.description) && (
+                <details className="text-slate-400">
+                  <summary className="cursor-pointer text-sky-300 hover:underline">Tags &amp; Description</summary>
+                  <div className="mt-1.5 rounded-xl border border-white/10 bg-[#0a0c0f] p-2.5 text-[11px] space-y-1 max-w-2xl">
+                    {track.search_tags && <p><strong className="text-slate-200">Tags:</strong> {track.search_tags}</p>}
+                    {track.description && <p className="whitespace-pre-wrap line-clamp-4"><strong className="text-slate-200">Desc:</strong> {track.description}</p>}
+                  </div>
+                </details>
               )}
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-              <input className={INPUT_CLS} placeholder="Rights holder / creator" value={d.rights_holder} disabled={!canVerify} onChange={(e) => setDraftField(track.id, { ...d, rights_holder: e.target.value })} />
-              <input className={INPUT_CLS} placeholder="Verification notes (required to verify)" value={d.notes} disabled={!canVerify} onChange={(e) => setDraftField(track.id, { ...d, notes: e.target.value })} />
+              <input className={INPUT_CLS} placeholder="Rights holder / creator" value={d.rights_holder} disabled={!canVerify || isBusy} onChange={(e) => setDraftField(track.id, { ...d, rights_holder: e.target.value })} />
+              <input className={INPUT_CLS} placeholder="Verification notes (required to verify)" value={d.notes} disabled={!canVerify || isBusy} onChange={(e) => setDraftField(track.id, { ...d, notes: e.target.value })} />
             </div>
 
             <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-4 text-xs text-slate-200">
               <label className="inline-flex items-start gap-2 cursor-pointer">
-                <input type="checkbox" className="mt-0.5 shrink-0" checked={Boolean(d.composition_verified)} disabled={!canVerify} onChange={(e) => setDraftField(track.id, { ...d, composition_verified: e.target.checked })} />
-                <span>Composition rights verified {rightsSuffix}</span>
+                <input type="checkbox" className="mt-0.5 shrink-0" checked={Boolean(d.composition_verified)} disabled={!canVerify || isBusy} onChange={(e) => setDraftField(track.id, { ...d, composition_verified: e.target.checked })} />
+                <span>Composition verified {rightsSuffix}</span>
               </label>
               <label className="inline-flex items-start gap-2 cursor-pointer">
-                <input type="checkbox" className="mt-0.5 shrink-0" checked={Boolean(d.recording_verified)} disabled={!canVerify} onChange={(e) => setDraftField(track.id, { ...d, recording_verified: e.target.checked })} />
-                <span>Sound recording rights verified {rightsSuffix}</span>
+                <input type="checkbox" className="mt-0.5 shrink-0" checked={Boolean(d.recording_verified)} disabled={!canVerify || isBusy} onChange={(e) => setDraftField(track.id, { ...d, recording_verified: e.target.checked })} />
+                <span>Recording verified {rightsSuffix}</span>
               </label>
+              {canVerify && (
+                <button
+                  type="button"
+                  className="text-[11px] font-bold text-amber-300 hover:underline cursor-pointer"
+                  disabled={isBusy}
+                  onClick={() => {
+                    const next = !(d.composition_verified && d.recording_verified)
+                    setDraftField(track.id, { ...d, composition_verified: next, recording_verified: next })
+                  }}
+                >
+                  {d.composition_verified && d.recording_verified ? 'Uncheck both' : 'Check both'}
+                </button>
+              )}
             </div>
 
-            <fieldset className="grid grid-cols-2 gap-2 rounded-xl border border-white/10 p-3 text-xs">
-              <legend>Permitted uses</legend>
-              <p className="col-span-2 text-slate-400">Grant only documented rights. Social playback requires streaming, references and its specific use. Save with Mark Verified.</p>
-              {canVerify && (
-                <div className="col-span-2 flex flex-wrap gap-2 pb-1">
-                  <button
-                    type="button"
-                    className={BTN_SECONDARY}
-                    onClick={() => setDraftField(track.id, { ...d, permissions: { ...d.permissions, stream: true } })}
-                  >
-                    Streaming only
-                  </button>
-                  <button
-                    type="button"
-                    className={BTN_SECONDARY}
-                    onClick={() => setDraftField(track.id, { ...d, permissions: { ...d.permissions, stream: true, reference: true, listen: true } })}
-                  >
-                    Streaming + Listen Together
-                  </button>
-                </div>
-              )}
-              {Object.entries({
-                stream: 'On-demand streaming', reference: 'In-app references', mood: 'Mood songs',
-                profile: 'Profile songs', listen: 'Listen Together', status: 'Music statuses',
-                excerpt: 'Preview clips', promotion: 'Promotional use', modify: 'Modification', visual_sync: 'Sync with visuals',
-                lyrics: 'Timed lyrics display',
-              }).map(([key, label]) => (
-                <label key={key} className="flex items-center gap-2">
-                  <input type="checkbox" disabled={!canVerify} checked={!!d.permissions[key]}
-                    onChange={e => setDraftField(track.id, { ...d, permissions: { ...d.permissions, [key]: e.target.checked } })} />
-                  {label}
-                </label>
-              ))}
-            </fieldset>
+            <details className="rounded-xl border border-white/10 px-3 py-2 text-xs">
+              <summary className="cursor-pointer font-bold text-slate-300">
+                Permitted uses ({Object.values(d.permissions || {}).filter(Boolean).length} enabled)
+              </summary>
+              <div className="grid grid-cols-2 gap-2 pt-2.5">
+                <p className="col-span-2 text-slate-400">Grant only documented rights. Social playback requires streaming, references and its specific use.</p>
+                {canVerify && (
+                  <div className="col-span-2 flex flex-wrap gap-2 pb-1">
+                    <button
+                      type="button"
+                      className={BTN_SECONDARY}
+                      disabled={isBusy}
+                      onClick={() => setDraftField(track.id, { ...d, permissions: { ...d.permissions, stream: true } })}
+                    >
+                      Streaming only
+                    </button>
+                    <button
+                      type="button"
+                      className={BTN_SECONDARY}
+                      disabled={isBusy}
+                      onClick={() => setDraftField(track.id, { ...d, permissions: { ...d.permissions, stream: true, reference: true, listen: true } })}
+                    >
+                      Streaming + Listen Together
+                    </button>
+                  </div>
+                )}
+                {Object.entries({
+                  stream: 'On-demand streaming', reference: 'In-app references', mood: 'Mood songs',
+                  profile: 'Profile songs', listen: 'Listen Together', status: 'Music statuses',
+                  excerpt: 'Preview clips', promotion: 'Promotional use', modify: 'Modification', visual_sync: 'Sync with visuals',
+                  lyrics: 'Timed lyrics display',
+                }).map(([key, label]) => (
+                  <label key={key} className="flex items-center gap-2">
+                    <input type="checkbox" disabled={!canVerify || isBusy} checked={!!d.permissions[key]}
+                      onChange={e => setDraftField(track.id, { ...d, permissions: { ...d.permissions, [key]: e.target.checked } })} />
+                    {label}
+                  </label>
+                ))}
+              </div>
+              {d.permissions.lyrics && <label className="block space-y-2 pt-3 text-xs text-slate-300">
+                <span>Vibe Together · Reviewed timed lyrics for this recording</span>
+                <textarea className={INPUT_CLS} rows={5} value={d.timed_lyrics || ''} disabled={!canVerify || isBusy}
+                  placeholder="[00:01.50] First line of approved text"
+                  onChange={e => setDraftField(track.id, { ...d, timed_lyrics: e.target.value })} />
+              </label>}
+            </details>
+
             {!d.permissions.stream && (
-              <p role="status" className="rounded-lg border border-amber-400/25 bg-amber-400/5 p-3 text-xs text-amber-200">
-                On-demand streaming is unchecked — listeners will not see or play this track even after verification unless covered rights include streaming.
+              <p role="status" className="rounded-lg border border-amber-400/25 bg-amber-400/5 p-2.5 text-xs text-amber-200">
+                On-demand streaming is unchecked — listeners will not see or play this track even after verification.
               </p>
             )}
-            {d.permissions.listen && (!d.permissions.stream || !d.permissions.reference) && (
-              <p role="status" className="rounded-lg border border-amber-400/25 bg-amber-400/5 p-3 text-xs text-amber-200">
-                This recording won’t appear in Listen Together or Vibe Together.
-                {' '}Missing {[
-                  !d.permissions.stream && 'On-demand streaming',
-                  !d.permissions.reference && 'In-app references',
-                ].filter(Boolean).join(' and ')}. Only enable uses covered by the documented rights.
-              </p>
-            )}
-            {d.permissions.lyrics && <label className="block space-y-2 text-xs text-slate-300">
-              <span>Vibe Together · Reviewed timed lyrics for this recording</span>
-              <textarea className={INPUT_CLS} rows={5} value={d.timed_lyrics || ''} disabled={!canVerify}
-                placeholder="[00:01.50] First line of approved text"
-                onChange={e => setDraftField(track.id, { ...d, timed_lyrics: e.target.value })} />
-              <span className="block">One timestamp per line. An empty timed line clears the text.
-                Leave this field blank to keep existing cues. Document display rights in verification notes.
-                Removing this grant or revoking the license deletes the cues.</span>
-            </label>}
+
             {canVerify && (
               <div className="flex flex-wrap gap-2">
-                <button type="button" className={BTN_PRIMARY} onClick={() => submit(track, 'verified')}>
+                {canPublish && (
+                  <button type="button" className={BTN_PRIMARY} disabled={isBusy} onClick={() => submit(track, 'verified', { alsoPublish: true })}>
+                    <CheckCircle2 className="w-3.5 h-3.5" /> {busyId === track.id ? 'Saving…' : 'Verify & Publish'}
+                  </button>
+                )}
+                <button type="button" className={canPublish ? BTN_SECONDARY : BTN_PRIMARY} disabled={isBusy} onClick={() => submit(track, 'verified')}>
                   <ShieldCheck className="w-3.5 h-3.5" /> Mark Verified
                 </button>
-                <button type="button" className={BTN_DANGER} onClick={() => submit(track, 'revoked')}>
+                <button type="button" className={BTN_DANGER} disabled={isBusy} onClick={() => submit(track, 'revoked')}>
                   <ShieldAlert className="w-3.5 h-3.5" /> Revoke & Unpublish
                 </button>
-                <button type="button" className={BTN_SECONDARY} onClick={() => submit(track, 'rejected')}>
+                <button type="button" className={BTN_SECONDARY} disabled={isBusy} onClick={() => submit(track, 'rejected')}>
                   Reject Rights
                 </button>
               </div>

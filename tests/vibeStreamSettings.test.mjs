@@ -252,6 +252,8 @@ test('VibePage renders 3-dot button and VibeStreamSettingsModal renders all cont
 
   const mod = await loadVirtualJsxModule(`
     export { default as SettingsModal } from './src/vibe/VibeStreamSettingsModal.jsx'
+    export { writeDefaultHomePref } from './src/vibe/vibeNavHelpers.js'
+    export { writeNotificationTap } from './src/utils/notificationNavigation.js'
     export { useChatStore } from './src/store/useChatStore.js'
     export { useSocial, resetSocial } from './src/vibe/socialStore.js'
     export { vibePlayer } from './src/vibe/useVibePlayerStore.js'
@@ -293,9 +295,17 @@ test('VibePage renders 3-dot button and VibeStreamSettingsModal renders all cont
   assert.match(modalDark, />Chats<\/span>/)
   assert.match(modalDark, />Vibe<\/span>/)
   assert.match(modalDark, /Reset defaults/)
+  assert.match(modalDark, /aria-label="On notification tap"/)
+  assert.match(modalDark, /Go straight to the conversation/)
 
+  mod.writeDefaultHomePref(1, 'vibe')
   const modalLight = renderComponent(mod.SettingsModal, { open: true, isLight: true, onClose: () => {} })
   assert.match(modalLight, /data-theme="light"/)
+  assert.match(modalLight, /Open Vibe without showing the conversation/)
+  mod.writeNotificationTap(1, 'direct')
+  const direct = renderComponent(mod.SettingsModal, { open: true })
+  assert.match(direct, /Go straight to the conversation/)
+  assert.match(direct, /Locked chats still require unlocking/)
 
   mod.useSocial.setState({ room: { mode: 'together', host_id: '1', track: YT_1 }, busy: true })
   mod.vibePlayer._emit({ currentTrack: YT_1, autoPlayNext: false, reportedQuality: 'small' })

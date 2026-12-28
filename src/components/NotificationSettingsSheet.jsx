@@ -16,6 +16,7 @@ import {
 } from 'lucide-react'
 import { backdropMotionClass, sheetModalMotionClass } from '../hooks/useAnimatedPresence'
 import { SheetGrabHandle } from './SwipeableConversationRow'
+import NotificationTapSetting from './NotificationTapSetting'
 import { getFullScreenCallUiPlatformHint, getNativeFullScreenSettingsAction } from '../utils/callUiPreference'
 import { getActiveMutedRoomEntries } from '../utils/notificationCenterHelpers'
 import { triggerHaptic } from '../utils/haptics'
@@ -24,6 +25,7 @@ const NotificationSettingsSheet = memo(function NotificationSettingsSheet({
   presence,
   dialogRef,
   isLight,
+  userId,
   isNative,
   isIOS,
   pushUiState,
@@ -226,6 +228,8 @@ const NotificationSettingsSheet = memo(function NotificationSettingsSheet({
               </p>
             )}
           </div>
+
+          <NotificationTapSetting userId={userId} isLight={isLight} />
 
           {/* 2. Message Preview & Quick Reply */}
           <div

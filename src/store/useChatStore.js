@@ -56,7 +56,7 @@ import {
   sanitizeCachedUser,
 } from '../utils/cacheSanitizers'
 import { clearAccountPrefKeys, writePushPausedPref } from '../utils/accountPrefsStorage'
-import { readMutedRoomsFromStorage } from '../utils/liveNotificationContext'
+import { getLiveNotificationTarget, readMutedRoomsFromStorage } from '../utils/liveNotificationContext'
 import { clearUserLocalVault, scrubLegacyLocalVaultStorage } from '../utils/localVault'
 import { clearSwNotificationMeta } from '../utils/swNotificationMeta'
 import {
@@ -894,7 +894,40 @@ const inFlightTempSendIds = new Set()
 // (disconnects, room switches, incoming messages, explicit stop broadcasts).
 const resetPeerTypingState = (get, set) => {
   clearTimeout(get()._typingTimer)
-  set({ peerTyping: false, peerTypingUser: null, _typingTimer: null })
+  if (get().peerTyping || get()._typingTimer || get().peerTypingUser) {
+    set({ peerTyping: false, peerTypingUser: null, _typingTimer: null })
+  }
+}
+
+// Keep at most one write and one trailing state per room. In particular, a
+// slow POST must finish before DELETE or it could bring the dots back.
+const typingWrites = new Map()
+async function syncTypingState(get, roomId, typing, started = false) {
+  const userId = get().chatUser?.id
+  if (!userId || !get().chatToken) return
+  const epoch = getChatSessionEpoch()
+  const key = `${epoch}:${userId}:${roomId}`
+  const pending = typingWrites.get(key)
+  if (pending) {
+    pending.next = { typing, started }
+    return
+  }
+  const write = { next: { typing, started } }
+  typingWrites.set(key, write)
+  try {
+    while (write.next && epoch === getChatSessionEpoch() && sameId(get().chatUser?.id, userId) && get().chatToken) {
+      const next = write.next
+      write.next = null
+      await apiFetch(`/chat/rooms/${encodeURIComponent(roomId)}/typing`, {
+        method: next.typing ? 'POST' : 'DELETE',
+        headers: { Authorization: `Bearer ${get().chatToken}`, 'Content-Type': 'application/json' },
+        body: next.typing ? JSON.stringify({ started: next.started }) : undefined,
+        timeoutMs: 5000,
+      }).catch(() => {}) // Server TTL still expires after a disconnect.
+    }
+  } finally {
+    typingWrites.delete(key)
+  }
 }
 
 // Bounded in-memory (RAM-only) cache of already-decrypted room timelines and
@@ -1929,6 +1962,7 @@ export const useChatStore = create((set, get) => ({
   activeRoom: null,
   activeRoomId: INITIAL_ACTIVE_ROOM_ID,
   activeConversation: INITIAL_ACTIVE_CONV,
+  notificationHomeOnly: false,
   conversations: INITIAL_CONVERSATIONS,
   teamUpdatesSummary: null,
   teamUpdatesOpen: false,
@@ -1985,6 +2019,7 @@ export const useChatStore = create((set, get) => ({
   supabaseUserChannel: null,
   _typingTimer: null,
   _selfTypingStopTimer: null,
+  _selfTypingRoomId: null,
   _lastTypingSentAt: 0,
   notifications: [],
   broadcastHistory: [],
@@ -2189,7 +2224,7 @@ export const useChatStore = create((set, get) => ({
       const cachedRoomId = getCachedActiveRoomId(uid)
       let cachedActiveConv = null
       let cachedMsgs = []
-      if (cachedConvs.length > 0 && isDesktopViewport()) {
+      if (cachedConvs.length > 0 && isDesktopViewport() && !get().notificationHomeOnly) {
         if (cachedRoomId) {
           cachedActiveConv = cachedConvs.find((c) => sameId(c.id, cachedRoomId)) || null
         }
@@ -2444,7 +2479,7 @@ export const useChatStore = create((set, get) => ({
     const cachedRoomId = uid ? getCachedActiveRoomId(uid) : null
     let cachedActiveConv = null
     let cachedMsgs = []
-    if (cachedConvs.length > 0 && isDesktopViewport()) {
+    if (cachedConvs.length > 0 && isDesktopViewport() && (userChanged || !get().notificationHomeOnly)) {
       if (cachedRoomId) {
         cachedActiveConv = cachedConvs.find((c) => sameId(c.id, cachedRoomId)) || null
       }
@@ -2529,6 +2564,7 @@ export const useChatStore = create((set, get) => ({
       identityHasBackup: nextIdentityHasBackup,
       activeRoom: userChanged ? (room || null) : (room || get().activeRoom),
       activeConversation: nextActiveConversation,
+      notificationHomeOnly: !userChanged && get().notificationHomeOnly,
       activeRoomId: nextActiveRoomId,
       conversations: nextConversations,
       teamUpdatesSummary: userChanged ? null : get().teamUpdatesSummary,
@@ -2714,6 +2750,7 @@ export const useChatStore = create((set, get) => ({
       activeRoom: null,
       activeConversation: null,
       activeRoomId: null,
+      notificationHomeOnly: false,
       conversations: [],
       teamUpdatesSummary: null,
       teamUpdatesOpen: false,
@@ -2759,6 +2796,7 @@ export const useChatStore = create((set, get) => ({
       peerTypingUser: null,
       _typingTimer: null,
       _selfTypingStopTimer: null,
+      _selfTypingRoomId: null,
       _lastTypingSentAt: 0,
       peerOnline: false,
       _peerPresenceKnown: false,
@@ -3618,7 +3656,7 @@ export const useChatStore = create((set, get) => ({
           && typeof window.matchMedia === 'function'
           && window.matchMedia('(min-width: 768px)').matches
         const currentActive = get().activeConversation
-        if (!currentActive && !get().teamUpdatesOpen && decryptedConvs.length > 0 && isDesktop) {
+        if (!currentActive && !get().teamUpdatesOpen && !get().notificationHomeOnly && decryptedConvs.length > 0 && isDesktop) {
           get().selectConversation(decryptedConvs[0])
         } else if (currentActive) {
           // Update active conversation reference
@@ -4016,11 +4054,11 @@ export const useChatStore = create((set, get) => ({
   },
 
   // 2. Select a Conversation Thread
-  selectConversation: async (conv, { fromReconnect = false } = {}) => {
-    if (!conv) return
+  selectConversation: async (conv, { fromReconnect = false, notificationHome = false } = {}) => {
+    if (!conv && !notificationHome) return
     olderMessagesRequestVersion++
     const prevRoomId = get().activeRoomId
-    if (prevRoomId && !sameId(prevRoomId, conv.id)) {
+    if (prevRoomId && !sameId(prevRoomId, conv?.id)) {
       get().stopTyping(prevRoomId)
     }
     get().stopRealtime()
@@ -4028,7 +4066,7 @@ export const useChatStore = create((set, get) => ({
     // Snapshot the leaving room's already-decrypted confirmed timeline in RAM
     // only (never disk, never locked rooms) so switching back paints in 0ms
     // and avoids re-downloading / re-decrypting unchanged messages.
-    if (uid && prevRoomId && !sameId(prevRoomId, conv.id) &&
+    if (uid && prevRoomId && !sameId(prevRoomId, conv?.id) &&
         !isChatLocked(uid, prevRoomId) && !isRoomLockedForSession(get, prevRoomId)) {
       const prevConv = (get().activeConversation && sameId(get().activeConversation.id, prevRoomId))
         ? get().activeConversation
@@ -4056,9 +4094,20 @@ export const useChatStore = create((set, get) => ({
         setRoomMemorySnapshot(decryptedRoomMemoryCache, uid, prevRoomId, snap, ROOM_RAM_MAX_ROOMS)
       }
     }
+    // A private notification tap leaves the inbox unselected, including on
+    // desktop where the next refresh would otherwise open the newest room.
+    if (notificationHome) {
+      set({
+        notificationHomeOnly: true, teamUpdatesOpen: false, activeRoomId: null, activeConversation: null,
+        reconnectOpenedRoomId: null, messages: [], messagesLoading: false, loadingOlderMessages: false,
+        roomCalls: [], roomCallsRoomId: null, peerTyping: false, peerTypingUser: null,
+        peerOnline: false, derivedRoomKey: null,
+      })
+      return
+    }
     if (conv.room_type === 'team_updates') {
       setCachedActiveRoomId(uid, null)
-      set({ teamUpdatesOpen: true, activeRoomId: null, activeConversation: null, reconnectOpenedRoomId: null, messages: [],
+      set({ teamUpdatesOpen: true, notificationHomeOnly: false, activeRoomId: null, activeConversation: null, reconnectOpenedRoomId: null, messages: [],
         roomCalls: [], roomCallsRoomId: null, peerTyping: false, peerOnline: false, derivedRoomKey: null })
       return
     }
@@ -4099,6 +4148,7 @@ export const useChatStore = create((set, get) => ({
     if (!isRoomLocked) get().fetchCallIceServers().catch(() => {})
     set((state) => ({
       teamUpdatesOpen: false,
+      notificationHomeOnly: false,
       activeConversation: isRoomLocked ? { ...conv } : { ...conv, unread_count: 0 },
       activeRoomId: conv.id,
       reconnectOpenedRoomId: fromReconnect ? conv.id : null,
@@ -4656,6 +4706,24 @@ export const useChatStore = create((set, get) => ({
       eventsCursor: 0
     })
 
+    let typingRevision = 0
+    const showPeerTyping = (peerId, hintName, lifetime) => {
+      const activeConv = get().activeConversation
+      const name = resolveTypingDisplayName({
+        isGroup: isGroupConversation(activeConv), peerId, hintName,
+        activeConv, messages: get().messages, friends: get().friends,
+      })
+      clearTimeout(get()._typingTimer)
+      const timer = setTimeout(() => {
+        if (!controller.signal.aborted && get()._typingTimer === timer) resetPeerTypingState(get, set)
+      }, lifetime)
+      set({
+        peerTyping: true,
+        peerTypingUser: { id: peerId, name },
+        _typingTimer: timer,
+      })
+    }
+
     // 1. Supabase WebSocket channel for instant (<50ms) message, typing, and read receipt delivery
     const myId = get().chatUser?.id
     if (supabase) {
@@ -4691,7 +4759,7 @@ export const useChatStore = create((set, get) => ({
             // Supabase broadcasts are unauthenticated hints, never content.
             // Anyone who knows a room id can publish here, so ignore the
             // payload and fetch the authoritative message through the API.
-            if (!payload || !payload.id) return
+            if (controller.signal.aborted || !payload || !payload.id) return
             if (isRoomLockedForSession(get, roomId)) return
             const preFetchMyId = get().chatUser?.id
             const payloadIdNum = Number(payload.id)
@@ -4712,7 +4780,7 @@ export const useChatStore = create((set, get) => ({
             // Room-switch guard: fetchRoomMessages is async; if the user
             // switched rooms while it ran, get().messages belongs to the other
             // room and receipts computed below would carry foreign ids.
-            if (!sameId(get().realtimeRoomId, roomId)) return
+            if (controller.signal.aborted || !sameId(get().realtimeRoomId, roomId)) return
 
             const currentMyId = get().chatUser?.id
             const peerMsgs = get().messages.filter(
@@ -4803,7 +4871,8 @@ export const useChatStore = create((set, get) => ({
           })
           .on('broadcast', { event: 'typing' }, ({ payload }) => {
             if (isRoomLockedForSession(get, roomId)) return
-            if (get().ghostSettings?.hide_typing_indicator) return
+            if (controller.signal.aborted || !sameId(get().activeRoomId, roomId) ||
+                get().ghostSettings?.hide_typing_indicator) return
             const currentMyId = get().chatUser?.id
             if (!payload || payload.user_id == null) return
             if (currentMyId && sameId(payload.user_id, currentMyId)) return
@@ -4813,7 +4882,9 @@ export const useChatStore = create((set, get) => ({
             const isGroupConv = isGroupConversation(activeConv)
             if (!isAuthorizedRoomBroadcastSender(activeConv, currentMyId, payload.user_id)) return
 
-            const isTyping = Boolean(payload.is_typing)
+            if (typeof payload.is_typing !== 'boolean') return
+            typingRevision++
+            const isTyping = payload.is_typing
             if (!isTyping) {
               const typingUser = get().peerTypingUser
               if (!isGroupConv || !typingUser?.id || sameId(typingUser.id, payload.user_id)) {
@@ -4822,26 +4893,7 @@ export const useChatStore = create((set, get) => ({
               return
             }
 
-            const senderName = resolveTypingDisplayName({
-              isGroup: isGroupConv,
-              peerId: payload.user_id,
-              hintName: payload.user_name,
-              activeConv,
-              messages: get().messages,
-              friends: get().friends,
-            })
-
-            clearTimeout(get()._typingTimer)
-            const timer = setTimeout(() => {
-              if (sameId(get().realtimeRoomId, roomId) && get()._typingTimer === timer) {
-                set({ peerTyping: false, peerTypingUser: null, _typingTimer: null })
-              }
-            }, 4000)
-            set({
-              peerTyping: true,
-              peerTypingUser: { id: payload.user_id, name: senderName },
-              _typingTimer: timer
-            })
+            showPeerTyping(payload.user_id, payload.user_name, 4000)
           })
           .on('broadcast', { event: 'read_receipt' }, ({ payload }) => {
             if (isRoomLockedForSession(get, roomId)) return
@@ -5003,6 +5055,7 @@ export const useChatStore = create((set, get) => ({
             }
           })
           .subscribe((status) => {
+            if (controller.signal.aborted) return
             roomWsSubscribed = (status === 'SUBSCRIBED')
             if (status === 'SUBSCRIBED' && myId && !isRoomLockedForSession(get, roomId)) {
               realtimePrivateFailures = 0
@@ -5092,9 +5145,9 @@ export const useChatStore = create((set, get) => ({
         try {
           const msgs = get().messages
           const afterId = newestSyncedMessageId(msgs)
-          // Typing, read receipts and edit/delete updates are deliberately not
-          // polled: the extra DB reads every 0.75s per open chat were starving
-          // the server threads. They arrive over the Supabase broadcast channel.
+          // A socket start or stop received during this request is newer
+          // than the poll snapshot. Keep processing its messages and presence.
+          const typingAtRequest = typingRevision
           const res = await apiFetch(
             `/chat/rooms/${roomId}/events?after_message_id=${afterId}` +
             `&timeout=3&online=${get().peerOnline ? 1 : 0}`,
@@ -5132,9 +5185,16 @@ export const useChatStore = create((set, get) => ({
                 get().activeConversation?.other_user?.is_online
               )
           const nextPeerLastSeen = (isGroupConv || get().ghostSettings?.hide_last_seen) ? null : (data.peer_last_seen ?? undefined)
-          const nextPeerTyping = get().ghostSettings?.hide_typing_indicator
-            ? false
-            : Boolean(data.peer_typing)
+          if (get().ghostSettings?.hide_typing_indicator) {
+            resetPeerTypingState(get, set)
+          } else if (typingRevision === typingAtRequest && typeof data.peer_typing === 'boolean') {
+            const peerId = data.peer_typing_user_id
+            if (data.peer_typing && !sameId(peerId, myId)) {
+              showPeerTyping(peerId, data.peer_typing_user_name, 6000)
+            } else {
+              resetPeerTypingState(get, set)
+            }
+          }
           set((state) => {
             const convChanged = (
               !isGroupConv
@@ -5143,41 +5203,8 @@ export const useChatStore = create((set, get) => ({
               && sameId(state.activeConversation.id, roomId)
               && state.activeConversation.contact_last_seen !== nextPeerLastSeen
             )
-            const nextTypingId = nextPeerTyping ? (data.peer_typing_user_id ?? null) : null
-            const typingChanged = (
-              state.peerTyping !== nextPeerTyping
-              || (nextPeerTyping && !sameId(state.peerTypingUser?.id, nextTypingId))
-            )
-            if (
-              state.peerOnline === nextPeerOnline
-              && !typingChanged
-              && !convChanged
-            ) return state
-            const patch = { peerOnline: nextPeerOnline, peerTyping: nextPeerTyping }
-            if (nextPeerTyping && data.peer_typing_user_id) {
-              const peerId = data.peer_typing_user_id
-              const activeConv = get().activeConversation
-              const peerName = resolveTypingDisplayName({
-                isGroup: isGroupConversation(activeConv),
-                peerId,
-                hintName: data.peer_typing_user_name,
-                activeConv,
-                messages: get().messages,
-                friends: get().friends,
-              })
-              patch.peerTypingUser = { id: peerId, name: peerName }
-              clearTimeout(get()._typingTimer)
-              const timer = setTimeout(() => {
-                if (get().peerTyping && sameId(get().peerTypingUser?.id, peerId)) {
-                  set({ peerTyping: false, peerTypingUser: null, _typingTimer: null })
-                }
-              }, 6000)
-              patch._typingTimer = timer
-            } else if (!nextPeerTyping) {
-              patch.peerTypingUser = null
-              clearTimeout(get()._typingTimer)
-              patch._typingTimer = null
-            }
+            if (state.peerOnline === nextPeerOnline && !convChanged) return state
+            const patch = { peerOnline: nextPeerOnline }
             if (convChanged) {
               patch.activeConversation = {
                 ...state.activeConversation,
@@ -5266,7 +5293,7 @@ export const useChatStore = create((set, get) => ({
               && (!typingPeerId || sameId(m.user_id, typingPeerId))
             ))
             set({ messages: merged })
-            if (clearPeerTyping) resetPeerTypingState(get, set)
+            if (clearPeerTyping && typingRevision === typingAtRequest) resetPeerTypingState(get, set)
             const uid = get().chatUser?.id
             if (uid) {
               setCachedMessages(uid, roomId, merged)
@@ -5276,7 +5303,7 @@ export const useChatStore = create((set, get) => ({
           }
           // Brief pause before next cycle releases connection pool and worker slots;
           // relax cadence cleanly while Supabase WebSocket is actively delivering events.
-          await wait(roomWsSubscribed ? 4000 : 350)
+          await wait(roomWsSubscribed && !get().peerTyping ? 4000 : 350)
         } catch (err) {
           if (controller.signal.aborted) return
           if (err?.isTimeout) noteChatTimeout()
@@ -5288,8 +5315,7 @@ export const useChatStore = create((set, get) => ({
   },
 
   stopRealtime: () => {
-    const activeRtRoom = get().realtimeRoomId
-    if (activeRtRoom) get().stopTyping(activeRtRoom)
+    get().stopTyping()
     clearTimeout(get()._typingTimer)
     clearTimeout(get()._selfTypingStopTimer)
     const presenceVisibilityHandler = get()._presenceVisibilityHandler
@@ -5320,6 +5346,7 @@ export const useChatStore = create((set, get) => ({
       peerTypingUser: null,
       _typingTimer: null,
       _selfTypingStopTimer: null,
+      _selfTypingRoomId: null,
       _lastTypingSentAt: 0,
       _peerPresenceKnown: false,
       supabaseRoomChannel: null,
@@ -5328,13 +5355,14 @@ export const useChatStore = create((set, get) => ({
   },
 
   stopTyping: (roomId) => {
+    const target = get()._selfTypingRoomId
+    // A reply from a banner or a late blur can belong to a different room.
+    if (!target || (roomId != null && !sameId(target, roomId))) return
     clearTimeout(get()._selfTypingStopTimer)
-    const target = roomId || get().activeRoomId
-    const wasActive = Boolean(get()._lastTypingSentAt)
-    set({ _selfTypingStopTimer: null, _lastTypingSentAt: 0 })
+    set({ _selfTypingStopTimer: null, _selfTypingRoomId: null, _lastTypingSentAt: 0 })
 
-    const token = get().chatToken
-    if (!token || !target || !wasActive) return
+    if (!get().chatToken) return
+    syncTypingState(get, target, false)
     const roomChannel = get().supabaseRoomChannel
     if (roomChannel && sameId(get().realtimeRoomId, target)) {
       roomChannel.send({
@@ -5350,10 +5378,13 @@ export const useChatStore = create((set, get) => ({
   },
 
   sendTyping: (roomId) => {
-    if (get().ghostSettings?.hide_typing_indicator) return
-    const token = get().chatToken
     const target = roomId || get().activeRoomId
-    if (!token || !target) return
+    if (!get().chatToken || !target || !sameId(target, get().activeRoomId) ||
+        get().ghostSettings?.hide_typing_indicator || isRoomLockedForSession(get, target) ||
+        (get().appLockEnabled && !get().appLockUnlocked) ||
+        (typeof document !== 'undefined' && document.hidden)) return
+    const started = !sameId(get()._selfTypingRoomId, target)
+    if (started && get()._selfTypingRoomId) get().stopTyping()
 
     // Keep extending the idle stop timer even while the outbound socket
     // heartbeat is throttled so continuous typing stays smooth on the peer's UI.
@@ -5363,10 +5394,10 @@ export const useChatStore = create((set, get) => ({
         get().stopTyping(target)
       }
     }, 2600)
-    set({ _selfTypingStopTimer: autoStopTimer })
+    set({ _selfTypingStopTimer: autoStopTimer, _selfTypingRoomId: target })
 
     const now = Date.now()
-    if (now - (get()._lastTypingSentAt || 0) < 1500) return
+    if (!started && now - get()._lastTypingSentAt < 1500) return
 
     // Instant Supabase WebSocket broadcast (<10ms); advance throttle for both
     // WS and REST /typing fallback so keystrokes never flood POST /typing.
@@ -5386,16 +5417,8 @@ export const useChatStore = create((set, get) => ({
       }).catch(() => {})
     }
 
-    // REST API fallback: mark typing in DB when the Supabase channel isn't
-    // available (e.g. SUPABASE_JWT_SECRET not configured, or private channels
-    // not ready). The backend /rooms/<id>/typing endpoint writes to chat_typing
-    // and the long-poll /events endpoint reads it back as peer_typing.
-    apiFetch(`/chat/rooms/${encodeURIComponent(target)}/typing`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({}),
-      timeoutMs: 5000,
-    }).catch(() => {})
+    // A peer may rely on HTTP even when our own socket is connected.
+    syncTypingState(get, target, true, started)
   },
 
   // 3d. Safety controls: block/unblock + report
@@ -6671,16 +6694,18 @@ export const useChatStore = create((set, get) => ({
                 }).catch(() => {})
               }
             }
-            if (roomId && String(get().activeRoomId) === String(roomId)) {
+            // A cached selection can still be mounted behind Vibe or the inbox.
+            const isVisible = typeof document !== 'undefined' && document.visibilityState === 'visible'
+            const visibleRoomId = isVisible ? getLiveNotificationTarget().activeChatRoomId : get().activeRoomId
+            if (roomId && sameId(visibleRoomId, roomId)) {
               get().fetchRoomMessages(roomId)
             } else if (roomId && !isRoomSoundMuted(roomId, myId)) {
               // Message for a room that is not on screen: the open-room chime
               // cannot fire, so cue it here — softer when the app is backgrounded.
-              const isVisible = typeof document !== 'undefined' && document.visibilityState === 'visible'
               playSound(isVisible ? 'receive' : 'notification')
               if (!isCapacitorNative() && isVisible && typeof window !== 'undefined') {
                 get().fetchConversations().then(() => {
-                  if (String(get().activeRoomId || '') === String(roomId)) return
+                  if (!sameId(get().chatUser?.id, myId) || sameId(getLiveNotificationTarget().activeChatRoomId, roomId)) return
                   const conv = get().conversations.find((c) => sameId(c.id, roomId))
                   if (!conv) return
                   const senderName = conv.is_group
@@ -10586,6 +10611,9 @@ export const useChatStore = create((set, get) => ({
           if (ch) ch.untrack().catch(() => {})
         }
         if (next.hide_typing_indicator) {
+          get().stopTyping()
+          clearTimeout(get()._typingTimer)
+          patch._typingTimer = null
           patch.peerTyping = false
           patch.peerTypingUser = null
         }
@@ -10616,6 +10644,8 @@ export const useChatStore = create((set, get) => ({
       immediatePatch._peerPresenceKnown = false
     }
     if (optimistic.hide_typing_indicator) {
+      clearTimeout(get()._typingTimer)
+      immediatePatch._typingTimer = null
       immediatePatch.peerTyping = false
       immediatePatch.peerTypingUser = null
     }
